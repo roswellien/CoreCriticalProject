@@ -24,6 +24,7 @@
     <None Update="asset-pack-updates.json" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
     <None Update="update-trust.json" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
     <EmbeddedResource Include="Core\SupportedMedia.json" />
+    <EmbeddedResource Include="../../docs/packs/schemas/content-report-v1.schema.json" Link="Core/content-report-v1.schema.json" LogicalName="MW3RemasterLauncher.Core.content-report-v1.schema.json" />
     <EmbeddedResource Include="Core\Mw3ControlActions.json" />
     <EmbeddedResource Include="../remaster-launcher/legacy_content_capabilities.json" Link="Core/legacy_content_capabilities.json" LogicalName="MW3RemasterLauncher.Core.legacy_content_capabilities.json" />
     <EmbeddedResource Include="../../docs/packs/schemas/pack-manifest-v3.schema.json" Link="Core/pack-manifest-v3.schema.json" LogicalName="MW3RemasterLauncher.Core.pack-manifest-v3.schema.json" />

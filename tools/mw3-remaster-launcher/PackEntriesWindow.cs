@@ -30,13 +30,18 @@ public sealed class PackEntriesWindow : Window
         var footer = new StackPanel { Margin = new Thickness(0, 12, 0, 0) };
         footer.Children.Add(status);
         var refresh = new Button { Content = "Refresh entries", Margin = new Thickness(0, 10, 0, 0) };
-        refresh.Click += (_, _) => RefreshEntries();
+        refresh.Click += async (_, _) => { await manager.RefreshContentReportAsync(); RefreshEntries(); };
         footer.Children.Add(refresh);
         DockPanel.SetDock(footer, Dock.Bottom); panel.Children.Add(footer);
         panel.Children.Add(new ScrollViewer { Content = entries, VerticalScrollBarVisibility = ScrollBarVisibility.Auto });
         Content = panel;
-        Activated += (_, _) => RefreshEntries();
+        Loaded += (_, _) => RefreshEntries();
+        Activated += async (_, _) => { RefreshEntries(); await manager.RefreshContentReportAsync(); };
+        manager.ContentReportChanged += ReportChanged;
+        Closed += (_, _) => manager.ContentReportChanged -= ReportChanged;
     }
+
+    private void ReportChanged() => Dispatcher.BeginInvoke(new Action(RefreshEntries));
 
     private void RefreshEntries()
     {
@@ -56,7 +61,7 @@ public sealed class PackEntriesWindow : Window
                 {
                     try
                     {
-                        manager.EntryTicks.SetTick(pack, tick.Entry, checkbox.IsChecked == true);
+                        manager.SetEntryTick(pack, tick.Entry, checkbox.IsChecked == true);
                         RefreshEntries();
                         status.Text = "Saved. The game's MODS screen uses these ticks.\n" + status.Text;
                     }

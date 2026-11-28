@@ -7,6 +7,126 @@ ticked per campaign (and for Instant Action) and mounted when that campaign
 is played from the MODS screen (Mods by campaign: how it works, below).
 Nothing is ever written into the install or into a mod someone else made.
 
+## Runtime content report
+
+Launchers and editors can ask the runtime what is installed:
+
+```text
+mw3 --content-report --install <game folder> --write-dir <player folder> --pack-library <pack library>
+```
+
+This prints one JSON document to standard output and exits before SDL, the log,
+or the game starts. It creates no folders, changes no ticks, and mounts nothing.
+All three folder arguments are required. A missing or unreadable library is a
+nonzero exit with a plain error on standard error. Broken packs stay in the
+document with problems; they do not stop other sources being listed.
+
+The output follows contract 3, version 1.0 in `docs/packs/contracts.md` and
+`docs/packs/schemas/content-report-v1.schema.json` at the repository root.
+`sources` includes pack and player-mod identities, gameplay additions, visual
+bindings, the entries whose `mods.txt` names each source, and problems. It reads
+gameplay through the runtime's mod, row and campaign readers, never through the
+manifest's display-only `provides`. The report reads only `pack.json`, `mod.txt`,
+campaign text files and entry tick files. For payloads it checks directory metadata: every
+declared file exists, is a regular file rather than a link, and has its stated
+size; every file on disk is declared. A size difference is `file-hash-mismatch`.
+It never opens payload contents, including model/definition archive tables.
+The launcher verifies SHA-256 at install before moving a pack into place;
+rehashing multi-gigabyte HD packs whenever this screen opens would be too slow.
+Same-size payload corruption therefore remains an install/load-time concern.
+This inventory does not prove that an asset will decode or a mission will play.
+
+In `adds.campaigns`, `name` is the runtime campaign entry id, exactly as its tick
+folder under `campaigns/` is named. A listed campaign file yields
+`<source id>~<campaign id>`; a whole-mod campaign or player copy yields the source
+id alone. `title` is the name the game displays for that entry. The report uses
+the runtime's entry builder for both fields. Entries appear even without ticks;
+an entry with a campaign-file load error remains listed with `used: false` and
+its problem, using the id and displayed name supplied by that builder.
+
+In `adds.missions`, `name` remains `<world>/<number>` from a campaign's mission
+row. It identifies the mission itself, independently of the campaign entry id;
+the campaign entry prefix is not part of this name. Several entries can use the
+same mission, so matching mission items are deduplicated within a source. The
+report does not add a separate campaign-to-mission association field.
+
+Each pack's directory walk inspects at most 65,536 entries, counting directories
+as well as files (including `pack.json`). A larger tree is reported as unreadable
+with `manifest-invalid` and the source is excluded. This bounds the work even
+for an enormous tree of empty directories.
+
+The same 65,536-entry ceiling applies to each player mod's recursive walk and
+to each root-directory or case-insensitive lookup enumeration. Player mods
+containing links or junctions are refused without entering them. Their source
+gets `mod-unreadable` on a link, an enumeration failure or an excessive tree.
+
+For this command, `mod.txt` (pack or player), each campaign file and each entry's
+`mods.txt` have a **1 MiB byte limit**; `pack.json` retains its 4 MiB limit. A
+bounded stream also detects growth after the initial size check. Oversized mod
+text excludes the source with `mod-text-unreadable`; oversized campaign text
+leaves its entry unused with `mod-campaign-invalid`. An unreadable/oversized
+tick file is `mod-ticks-unreadable`: it excludes its owning source when there is
+one, or is a top-level problem for an official or orphan entry. No partial tick
+list is accepted. Normal game startup keeps its existing reader behavior.
+
+Per-file bounds alone would still allow repeated rows to multiply the work. The
+report therefore also applies these totals to **each source**:
+
+| Work | Limit |
+| --- | --- |
+| `campaign=`, `world=`, `ia_world=`, `mech=`, `weapon=` rows | 1,024 of each kind, counting repeats |
+| `needs=` and `conflicts=` rows | 1,024 of each kind, counting repeats |
+| Report items | 4,096 of each kind |
+| Campaign mission rows across distinct files | 16,384 |
+| Text read, including the manifest, mod, campaigns and owned tick files | 16 MiB |
+| Metadata steps across walks and target lookups | 131,072 |
+
+A metadata step is a directory entry inspected, a declared payload size checked,
+or a target lookup/component checked. Lookup results are cached. Repeated rows
+are removed before building items; each distinct campaign file is loaded once
+per source and reused by the runtime entry builder and the inventory. Successful
+and failed campaign loads are both cached. Official and orphan tick files share
+a separate 16 MiB text budget because they have no owning source.
+
+Exceeding an aggregate limit leaves the **whole source** unused, clears its
+additions, and reports one `mod-report-limit` problem naming the limit. Partial
+inventories could otherwise look complete to the launcher. Literal ticks remain
+literal ticks. These limits and caches are used only by the report; the shared
+campaign reader and entry builder keep their ordinary startup defaults.
+
+`pack.json` must be a regular file, not a pipe, device or link, before it is
+opened. JSON nesting beyond 64 levels and repeated object keys are refused with
+distinct messages. A UTF-8 byte order mark is refused with `manifest-invalid`,
+matching `tools/packs/check_pack.py`, whose UTF-8 reader does not strip a BOM.
+
+Native paths are converted through UTF-8, independently of the Windows active
+code page. The Windows executable requests UTF-8 through its application
+manifest. A path the runtime cannot represent, including malformed native
+filenames, becomes a source problem rather than stopping the whole report.
+
+The command has no selected entry. Target and dependency checks use gameplay
+ticked in any listed entry or owning a playable campaign entry. A campaign's
+own mod is mounted for its entry even without a `mod=` line, including whole-mod
+campaigns and player copies. `ticked_for` still records only literal tick lines;
+ownership does not add a synthetic tick. Visual-only packs are available because
+contract 2 specifies no runtime file for their whole-pack toggle. A visual with
+`needs_gameplay` is left unused when its own pack is neither ticked nor an entry
+owner. Visual-only dependency cycles remain accepted. These
+checks do not choose a renderer override or resolve competing visual bindings.
+Mission targets accept the same regular archive files as the game:
+`zbd/<world>/readerm<number>.zbd`, `.zbd.entries`, or `.zip`.
+`used` on a source means no error excludes the whole source; it does not mean
+that the player ticked it for every entry. Problems never include absolute paths
+in their messages; the source's `location` holds its folder.
+
+`src/upgrades/mods/pack_manifest.h` exposes the manifest identity, dependencies,
+gameplay root, visual files/options and validation problems for other runtime
+code to reuse. Other callers can explicitly set
+`PackManifestReadOptions::verify_payload_hashes` to request SHA-256 checks;
+the report explicitly disables them. Callers can lower the directory-entry
+limit but cannot raise it above 65,536. Neither reader nor report writes to the
+pack library.
+
 Every key each file a mod can change takes, with its type, default and
 limits: `docs/modding-reference.md`, generated from `src/upgrades/reference/`
 (`mw3 --reference docs/modding-reference.md`; the test `reference_*` fails

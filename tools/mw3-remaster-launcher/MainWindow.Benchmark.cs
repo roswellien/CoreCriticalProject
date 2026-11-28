@@ -25,6 +25,7 @@ public partial class MainWindow
         // while the benchmark runs, so they cannot change under it.
         var mode = RadioBenchmarkStock.IsChecked == true ? BenchmarkRunner.StockMode : BenchmarkRunner.CurrentMode;
         _nativeSessionActive = true; // Blocks Play, pack installs and update prompts meanwhile.
+        _packMgr.SuspendContentReport("Close the game to refresh the report.");
         // Restore exactly these afterwards: Play may have been disabled for another reason.
         var playWasEnabled = BtnLaunchGame.IsEnabled;
         var installWasEnabled = BtnInstallPack.IsEnabled;

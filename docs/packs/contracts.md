@@ -11,7 +11,7 @@ changes: [Changing a contract](workstreams.md#changing-a-contract).
 | --- | --- | --- | --- |
 | [1. Pack manifest](#1-pack-manifest) | 1.1 | The fields of `pack.json` | Everyone |
 | [2. Installed layout](#2-installed-layout) | 1.0 | Where payloads sit on disk and how ticks are stored | Runtime, launcher |
-| [3. Runtime content report](#3-runtime-content-report) | 1.0 | What the runtime says it found | Launcher, Mod Studio |
+| [3. Runtime content report](#3-runtime-content-report) | 1.1 | What the runtime says it found | Launcher, Mod Studio |
 | [4. Visual binding rules](#4-visual-binding-rules) | 1.1 | How visuals find the thing they dress | Runtime, mod tools, pack authors |
 | [5. Feed format](#5-feed-format) | 0 (draft) | The catalogue a launcher downloads | Launcher, pack publishers |
 
@@ -196,6 +196,19 @@ example packs.
   - `adds`: what it brings, by kind (`mechs`, `weapons`, `skins`, `maps`, `missions`,
     `campaigns`, `visuals`). Each item has a stable `name`, and where it applies a
     `title`, a `target`, a `kind`, and `used: false` when that one item is left out;
+  - a campaign item's `name` is the runtime's campaign entry id, with its spelling
+    kept, and is the folder name under `campaigns\`. A reader uses it as given and
+    never builds an entry id itself:
+    - for a source with `campaign=` rows, each entry is `<source id>~<campaign id>`,
+      also when the source has `kind=campaign` or `base=`. The campaign id is the file
+      name of the row's path with a final `.txt` removed, whatever its case;
+    - for a source the runtime treats as a campaign with no `campaign=` rows, such as
+      a player's copy, the entry id is `<source id>` alone;
+    - `title` is the campaign's own name for a campaign file that loads. For a
+      whole-mod entry, or a campaign file that fails to load, it is the source's
+      shown name, or its id when it has none;
+    - an entry found only as a saved folder under `campaigns\`, with no source
+      behind it, is not listed here. This report does not list every saved entry;
   - `ticked_for`: the entries it is on for;
   - `problems`.
 - `problems`: those that belong to no one source.
@@ -219,7 +232,14 @@ they apply a `file` and a `line`.
 
 ### Settled questions
 
-- This command checks manifests, file tables, names and targets. It does not decode
+- This command checks manifests, file tables, names and targets. For the file table it
+  checks that each listed file is present with the stated size, and that no file is
+  unlisted. It does not hash files or read them to verify the file table: hashes are
+  verified at install ([contract 2](#2-installed-layout)), and hashing a pack of
+  several gigabytes would make the report too slow to show each time the launcher
+  asks. The file table check therefore does not find a change of content that keeps
+  the file's size. The command does read `mod.txt` and campaign files, to list what a
+  source adds, and may find problems in them, but does not verify their hashes. It does not decode
   meshes or textures. A file that fails to decode is found when it is first needed, falls
   back to the base model or texture, and is named in the log with the same problem form.
 

@@ -364,6 +364,10 @@
                                     <TextBlock x:Name="TxtAssetUpdateAvailability" Foreground="{StaticResource BrushAmber}" TextWrapping="Wrap" />
                                 </StackPanel>
                                 <TextBlock x:Name="TxtPackLibraryStatus" Text="MechWarrior 3 packs. Install .mw3pack files or drag them into this window." TextWrapping="Wrap" MaxWidth="410" HorizontalAlignment="Left" FontSize="12" Foreground="{StaticResource BrushMuted}" Margin="0,8,12,0" />
+                                <Button Content="Refresh game's content report" Click="RefreshContentReport_Click" Style="{StaticResource SecondaryButton}" HorizontalAlignment="Left" Margin="0,8,0,0" />
+                                <ScrollViewer MaxHeight="110" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+                                    <TextBlock x:Name="TxtContentReportStatus" TextWrapping="Wrap" MaxWidth="410" FontSize="12" Foreground="{StaticResource BrushAmber}" Margin="0,6,12,0" />
+                                </ScrollViewer>
                             </StackPanel>
 
                             <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
@@ -409,7 +413,7 @@
                                             </Grid.ColumnDefinitions>
 
                                             <!-- Checkbox to Enable/Disable -->
-                                            <CheckBox Grid.Column="0" IsChecked="{Binding IsEnabled}" VerticalAlignment="Center" Margin="0,0,16,0" Click="PackCheckbox_Click" />
+                                            <CheckBox Grid.Column="0" IsChecked="{Binding IsEnabled}" IsEnabled="{Binding CanManage}" VerticalAlignment="Center" Margin="0,0,16,0" Click="PackCheckbox_Click" />
 
                                             <!-- Pack Information -->
                                             <StackPanel Grid.Column="1" VerticalAlignment="Center">
@@ -421,10 +425,11 @@
                                                     <TextBlock Text="{Binding Version, StringFormat='v{0}'}" FontSize="11" Foreground="{StaticResource BrushMuted}" Margin="8,2,0,0" VerticalAlignment="Center" />
                                                 </StackPanel>
                                                 <TextBlock Text="{Binding RuntimeLabel}" FontSize="11" Foreground="{StaticResource BrushAmber}" Margin="0,4,0,0" />
+                                                <TextBlock Text="{Binding ReportDetails}" TextWrapping="Wrap" FontSize="12" Foreground="{StaticResource BrushInk}" Margin="0,4,0,0" />
                                                 <TextBlock Text="{Binding Description}" FontSize="12" Foreground="{StaticResource BrushMuted}" TextTrimming="CharacterEllipsis" Margin="0,4,0,0" />
                                                 <TextBlock Text="{Binding Author, StringFormat='Author: {0}'}" FontSize="11" Foreground="#888880" Margin="0,2,0,0" />
                                                 <Button Content="Gameplay entries..." HorizontalAlignment="Left"
-                                                        Margin="0,8,0,0" Click="BtnPackEntries_Click" Tag="{Binding}">
+                                                        Margin="0,8,0,0" Click="BtnPackEntries_Click" Tag="{Binding Manifest}">
                                                     <Button.Style>
                                                         <Style TargetType="Button" BasedOn="{StaticResource SecondaryButton}">
                                                             <Setter Property="Visibility" Value="Collapsed" />
@@ -439,14 +444,14 @@
                                             </StackPanel>
 
                                             <!-- Priority Reordering Buttons -->
-                                            <StackPanel Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center" Margin="14,0">
-                                                <Button Content="↶" Style="{StaticResource SecondaryButton}" Padding="8,4" Margin="0,0,4,0" Click="BtnRollbackPack_Click" Tag="{Binding}" ToolTip="Restore previous installed version" />
-                                                <Button Content="▲" Style="{StaticResource SecondaryButton}" Padding="8,4" Margin="0,0,4,0" Click="BtnMoveUp_Click" Tag="{Binding}" ToolTip="Move Up in Priority (Load First)" />
-                                                <Button Content="▼" Style="{StaticResource SecondaryButton}" Padding="8,4" Click="BtnMoveDown_Click" Tag="{Binding}" ToolTip="Move Down in Priority" />
+                                            <StackPanel Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center" Margin="14,0" IsEnabled="{Binding CanManage}">
+                                                <Button Content="↶" Style="{StaticResource SecondaryButton}" Padding="8,4" Margin="0,0,4,0" Click="BtnRollbackPack_Click" Tag="{Binding Manifest}" ToolTip="Restore previous installed version" />
+                                                <Button Content="▲" Style="{StaticResource SecondaryButton}" Padding="8,4" Margin="0,0,4,0" Click="BtnMoveUp_Click" Tag="{Binding Manifest}" ToolTip="Move Up in Priority (Load First)" />
+                                                <Button Content="▼" Style="{StaticResource SecondaryButton}" Padding="8,4" Click="BtnMoveDown_Click" Tag="{Binding Manifest}" ToolTip="Move Down in Priority" />
                                             </StackPanel>
 
                                             <!-- Delete / Uninstall Button -->
-                                            <Button Grid.Column="3" Content="✕" Style="{StaticResource SecondaryButton}" Padding="8,4" Foreground="#E06060" Click="BtnUninstallPack_Click" Tag="{Binding}" ToolTip="Uninstall / Delete this pack" />
+                                            <Button Grid.Column="3" Content="✕" Style="{StaticResource SecondaryButton}" Padding="8,4" Foreground="#E06060" Click="BtnUninstallPack_Click" Tag="{Binding Manifest}" IsEnabled="{Binding CanManage}" ToolTip="Uninstall / Delete this pack" />
                                         </Grid>
                                     </Border>
                                 </DataTemplate>

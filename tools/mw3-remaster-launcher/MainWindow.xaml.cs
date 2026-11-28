@@ -53,6 +53,7 @@ namespace MW3RemasterLauncher
         private void SetLaunchPreparing(bool preparing)
         {
             _launchPreparing = preparing;
+            if (preparing) _packMgr.SuspendContentReport("Close the game to refresh the report.");
             LaunchActivity.IsActive = preparing || _assetInstallActive;
         }
         private int _assetInstallSequence;
@@ -94,6 +95,12 @@ namespace MW3RemasterLauncher
             CmbPackGame.SelectedValue = GameCatalog.Mw3;
             _nativeGameRunner = new NativeGameRunner(_basePath, _dataRoot);
             _d7vkRunner = new D7VkRunner(_basePath, _dataRoot);
+            var reportReader = new ContentReportReader();
+            _packMgr.ConfigureContentReport(token => reportReader.ReadAsync(
+                () => _nativeGameRunner.ContentReportCommand(_settingsMgr.Current.GamePath, _packMgr.ModsRoot),
+                () => _launchPreparing || _nativeSessionActive || _packMgr.EntryTicks.GameIsRunning, token));
+            _packMgr.ContentReportChanged += () => Dispatcher.BeginInvoke(new Action(DisplayPackRows));
+            Closed += (_, _) => _packMgr.SuspendContentReport("The launcher was closed.");
 
             Loaded += MainWindow_Loaded;
         }
@@ -225,21 +232,40 @@ namespace MW3RemasterLauncher
             var game = CmbPackGame.SelectedItem as GameDefinition ?? GameCatalog.Get(GameCatalog.Mw3);
             _libraryPackMgr = game.Id == GameCatalog.Mw3 ? _packMgr : new PackManager(_dataRoot, game.Id);
             if (game.Id != GameCatalog.Mw3) _libraryPackMgr.RefreshPacks();
-            var view = System.Windows.Data.CollectionViewSource.GetDefaultView(_libraryPackMgr.Packs);
-            view.GroupDescriptions.Clear();
-            view.GroupDescriptions.Add(new System.Windows.Data.PropertyGroupDescription(nameof(PackManifest.Category)));
-            ListPacks.ItemsSource = view;
+            DisplayPackRows();
+            if (game.Id == GameCatalog.Mw3) _ = _packMgr.RefreshContentReportAsync();
             ListPacks.IsHitTestVisible = ListPacks.Focusable = game.Playable;
             BtnWatchCinematics.IsEnabled = game.Playable;
             AssetPackUpdateControls.Visibility = game.Id == GameCatalog.Mw3 &&
                 AssetPackUpdateService.IsConfigured(_basePath) ? Visibility.Visible : Visibility.Collapsed;
             BtnInstallPack.IsEnabled = BtnInspectConflicts.IsEnabled = game.Playable && !_nativeSessionActive && !_assetInstallActive;
             TxtEnvironmentMigration.Visibility = Visibility.Collapsed;
-            TxtPackEmpty.Text = game.Playable ? "No packs installed for MechWarrior 3. Choose Install New Pack to add one."
-                : game.Name + " is coming later. Its packs will appear here when support is available.";
             TxtPackLibraryStatus.Text = game.Playable
                 ? $"{game.Name} packs, grouped by type. Install {game.PackExtension} files or drag them into this window."
                 : $"{game.Name} support is planned. Its {game.PackExtension} content and {game.UpdateExtension} updates will have their own library. Installation is not available yet.";
+        }
+
+        private void DisplayPackRows()
+        {
+            var manager = _libraryPackMgr ?? _packMgr;
+            var report = manager.ContentReportState.Report;
+            var game = GameCatalog.Get(manager.GameId);
+            if (!game.Playable)
+                TxtPackEmpty.Text = game.Name + " is coming later. Its packs will appear here when support is available.";
+            else if (report == null)
+                TxtPackEmpty.Text = manager.ContentReportState.Status;
+            else
+                TxtPackEmpty.Text = "No content reported or installed packs. Choose Install New Pack to add one.";
+            var view = System.Windows.Data.CollectionViewSource.GetDefaultView(PackContentRow.Build(manager.Packs, report));
+            view.GroupDescriptions.Add(new System.Windows.Data.PropertyGroupDescription(nameof(PackContentRow.Category)));
+            ListPacks.ItemsSource = view;
+            TxtContentReportStatus.Text = manager.ContentReportState.Status;
+            if (report?.ProblemsText.Length > 0) TxtContentReportStatus.Text += "\n" + report.ProblemsText;
+        }
+
+        private async void RefreshContentReport_Click(object sender, RoutedEventArgs e)
+        {
+            await (_libraryPackMgr ?? _packMgr).RefreshContentReportAsync();
         }
 
         private void LoadSettingsIntoUi()
@@ -418,6 +444,7 @@ namespace MW3RemasterLauncher
             ViewMods.Visibility = TabMods.IsChecked == true ? Visibility.Visible : Visibility.Collapsed;
             ViewPhotoReplay.Visibility = TabPhotoReplay.IsChecked == true ? Visibility.Visible : Visibility.Collapsed;
             ViewSettings.Visibility = TabSettings.IsChecked == true ? Visibility.Visible : Visibility.Collapsed;
+            if (TabMods.IsChecked == true && _packMgr != null) _ = _packMgr.RefreshContentReportAsync();
         }
 
         private void EngineRadio_Checked(object sender, RoutedEventArgs e)
@@ -525,6 +552,7 @@ namespace MW3RemasterLauncher
         {
             _settingsMgr.Current.ActivePacks = _packMgr.GetActivePackIds();
             _settingsMgr.Save();
+            _ = _packMgr.RefreshContentReportAsync();
             UpdateSummaryDisplay();
         }
 
@@ -539,6 +567,7 @@ namespace MW3RemasterLauncher
             if (sender is Button btn && btn.Tag is PackManifest pack)
             {
                 _packMgr.MovePriority(pack, -1);
+                DisplayPackRows();
                 _settingsMgr.Current.ActivePacks = _packMgr.GetActivePackIds();
                 _settingsMgr.Save();
             }
@@ -549,6 +578,7 @@ namespace MW3RemasterLauncher
             if (sender is Button btn && btn.Tag is PackManifest pack)
             {
                 _packMgr.MovePriority(pack, 1);
+                DisplayPackRows();
                 _settingsMgr.Current.ActivePacks = _packMgr.GetActivePackIds();
                 _settingsMgr.Save();
             }
@@ -1134,6 +1164,7 @@ namespace MW3RemasterLauncher
             {
                 if (_nativeSessionActive || _launchPreparing || _assetInstallActive)
                     throw new InvalidOperationException("Close the current game session before opening the AI Arena.");
+                _packMgr.SuspendContentReport("Close the game to refresh the report.");
                 var activeDirectories = _packMgr.GetActivePackDirectories();
                 new ArenaWindow(_settingsMgr.Current, activeDirectories, _dataRoot, _nativeGameRunner) { Owner = this }.ShowDialog();
             }

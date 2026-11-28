@@ -34,6 +34,86 @@ namespace MW3RemasterLauncher.Core
         public string ModsRoot => _modsRoot;
         public List<string> DiscoveryErrors { get; } = new();
         public List<PackEntryWarning> EntryWarnings { get; } = new();
+        public ContentReportResult ContentReportState { get; private set; } = new(null, "It has not been read yet.");
+        public event Action? ContentReportChanged;
+        private Func<System.Threading.CancellationToken, System.Threading.Tasks.Task<ContentReportResult>>? reportReader;
+        private System.Threading.CancellationTokenSource? reportCancellation;
+        private int reportGeneration;
+
+        public void ConfigureContentReport(
+            Func<System.Threading.CancellationToken, System.Threading.Tasks.Task<ContentReportResult>> reader) => reportReader = reader;
+
+        public void SuspendContentReport(string reason)
+        {
+            reportGeneration++;
+            var previous = reportCancellation;
+            reportCancellation = null;
+            try { previous?.Cancel(); }
+            catch (Exception) { reason += " The previous report could not be cancelled."; }
+            ContentReportState = new(null, reason);
+            NotifyContentReportChanged();
+        }
+
+        public async System.Threading.Tasks.Task RefreshContentReportAsync()
+        {
+            var generation = reportGeneration;
+            System.Threading.CancellationTokenSource? cancellation = null;
+            ContentReportResult result;
+            try
+            {
+                // Startup notification belongs inside the guard too: this method is awaited
+                // by async event handlers, so no synchronous adapter failure may escape it.
+                SuspendContentReport("Refreshing the report…");
+                generation = reportGeneration;
+                cancellation = new System.Threading.CancellationTokenSource();
+                reportCancellation = cancellation;
+                if (EntryTicks.GameIsRunning) result = new(null, "Close the game to refresh the report.");
+                else if (reportReader == null) result = new(null, "This runtime has no report reader.");
+                // Command setup may inspect runtime metadata. It must never hold up the UI or
+                // pack mutations, even when the adapter fails to observe cancellation.
+                else result = await System.Threading.Tasks.Task.Run(() => reportReader(cancellation.Token))
+                    .WaitAsync(TimeSpan.FromSeconds(6), cancellation.Token);
+            }
+            catch (OperationCanceledException) when (cancellation?.IsCancellationRequested == true) { return; }
+            catch (TimeoutException)
+            {
+                var reason = "The report command timed out.";
+                try { cancellation?.Cancel(); }
+                catch (Exception) { reason += " The previous report could not be cancelled."; }
+                result = new(null, reason);
+            }
+            catch (Exception) { result = new(null, "The report command failed."); }
+            finally
+            {
+                if (ReferenceEquals(reportCancellation, cancellation)) reportCancellation = null;
+                cancellation?.Dispose();
+            }
+            if (generation != reportGeneration) return;
+            ContentReportState = result;
+            NotifyContentReportChanged();
+        }
+
+        private void NotifyContentReportChanged()
+        {
+            var subscribers = ContentReportChanged?.GetInvocationList();
+            if (subscribers == null) return;
+            foreach (Action subscriber in subscribers)
+            {
+                try { subscriber(); }
+                catch (Exception)
+                {
+                    // A display adapter must not break pack operations or async UI handlers.
+                    // Keep the failure visible without exposing arbitrary exception paths.
+                    ContentReportState = new(null, "A content report subscriber failed.");
+                }
+            }
+        }
+
+        public void SetEntryTick(PackManifest pack, PackCampaignEntry entry, bool ticked)
+        {
+            EntryTicks.SetTick(pack, entry, ticked);
+            _ = RefreshContentReportAsync();
+        }
 
         public PackManager(string basePath, string gameId = GameCatalog.Mw3, PackEntryTicks? entryTicks = null)
         {
@@ -197,6 +277,11 @@ namespace MW3RemasterLauncher.Core
         public IReadOnlyList<PackEntryTick> ReadEntryTicks(PackManifest pack)
         {
             EntryWarnings.Clear();
+            if (ContentReportState.Report is { } report)
+                return EntryTicks.ReadReported(pack, report, EntryWarnings);
+            // Temporary compatibility fallback until all supported runtimes implement contract 3.
+            EntryWarnings.Add(new("Gameplay entries", "Using temporary local discovery; the list may be incomplete. " +
+                ContentReportState.Status));
             return EntryTicks.Read(pack, InstalledGameplayPacks(EntryWarnings), EntryWarnings);
         }
 
@@ -220,6 +305,7 @@ namespace MW3RemasterLauncher.Core
                 try { File.Delete(archivePath); } catch { }
             }
 
+            _ = RefreshContentReportAsync();
             return manifest;
         }
 
@@ -250,6 +336,7 @@ namespace MW3RemasterLauncher.Core
 
             _packs.Remove(pack);
             for (int i = 0; i < _packs.Count; i++) _packs[i].Priority = i;
+            _ = RefreshContentReportAsync();
             return true;
         }
 
@@ -276,6 +363,7 @@ namespace MW3RemasterLauncher.Core
             restored.IsEnabled = pack.IsEnabled;
             restored.Priority = pack.Priority;
             _packs[_packs.IndexOf(pack)] = restored;
+            _ = RefreshContentReportAsync();
         }
 
         /// <summary>Move a discovered pack by an index offset and renumber display priorities.</summary>
