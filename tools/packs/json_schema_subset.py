@@ -94,6 +94,65 @@ def _same_json_value(left: Any, right: Any) -> bool:
     return type(left) is type(right) and left == right
 
 
+def _freeze(value: Any) -> Any:
+    """A hashable stand-in for a JSON value: containers become tuples and frozensets.
+
+    Two frozen values are equal exactly when the values themselves compare equal
+    with ==, so a frozen value can be a dict key. Scalars stay as they are: Python
+    already gives equal numbers (1 and 1.0) and equal booleans (true and 1) the
+    same hash, and _same_json_value settles those cases when two items share a
+    bucket, so nothing here decides equality on its own.
+    """
+    if isinstance(value, dict):
+        return frozenset((name, _freeze(member)) for name, member in value.items())
+    if isinstance(value, list):
+        return tuple(_freeze(member) for member in value)
+    return value
+
+
+def _bucket_key(item: Any) -> tuple[str, Any]:
+    """The dict key of an item's bucket: its type name plus its frozen form.
+
+    The type name keeps values that == calls equal but JSON does not (true and 1,
+    1 and 1.0) in separate buckets, so one bucket never holds a long run of
+    unequal scalars. hash() is called here so an unhashable item raises before any
+    violation is reported, letting the caller fall back to comparing every pair.
+    """
+    key = (type(item).__name__, _freeze(item))
+    hash(key)
+    return key
+
+
+def _check_unique_items(value: list[Any], report: Any) -> None:
+    """Report every item that _same_json_value calls equal to an earlier item.
+
+    Comparing every pair is quadratic, and one array a report can hold (a source's
+    ticked_for) runs to tens of thousands of entries. Each item instead goes into
+    a bucket keyed by _bucket_key, so only items that could be equal are compared;
+    with all items distinct that is one dictionary operation per item.
+    """
+    try:
+        keys = [_bucket_key(item) for item in value]
+    except TypeError:
+        # Not plain JSON values (an unhashable leaf); compare every pair as before.
+        keys = None
+    if keys is None:
+        for index, item in enumerate(value):
+            repeated = any(_same_json_value(item, earlier) for earlier in value[:index])
+            if repeated:
+                report("uniqueItems", f"item {index} repeats an earlier item")
+        return
+    buckets: dict[Any, list[Any]] = {}
+    for index, (key, item) in enumerate(zip(keys, value)):
+        bucket = buckets.setdefault(key, [])
+        # The key only narrows the candidates; _same_json_value decides, so two
+        # items count as equal exactly when they did before.
+        repeated = any(_same_json_value(item, earlier) for earlier in bucket)
+        if repeated:
+            report("uniqueItems", f"item {index} repeats an earlier item")
+        bucket.append(item)
+
+
 def _check(
     value: Any,
     schema: dict[str, Any],
@@ -161,10 +220,7 @@ def _check_array(
     if "maxItems" in schema and len(value) > schema["maxItems"]:
         report("maxItems", f"more than {schema['maxItems']} items")
     if schema.get("uniqueItems"):
-        for index, item in enumerate(value):
-            repeated = any(_same_json_value(item, earlier) for earlier in value[:index])
-            if repeated:
-                report("uniqueItems", f"item {index} repeats an earlier item")
+        _check_unique_items(value, report)
     if "items" in schema:
         for index, item in enumerate(value):
             _check(item, schema["items"], root_schema, f"{path}/{index}", violations)
