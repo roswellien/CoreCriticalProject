@@ -346,6 +346,42 @@ class PackCheckerTests(unittest.TestCase):
         )
         self.assertIn("1 error, 2 warnings", output)
 
+    def test_a_problem_with_an_absolute_path_prints_no_path_of_the_players_machine(self) -> None:
+        # Contract 3 keeps an absolute path of the player's machine out of a
+        # report's message; whatever the runtime put there, the checker prints
+        # "(a path was removed)" for a message and only the last component for a
+        # file — in every form: a drive letter with either slash, two leading
+        # backslashes, and a leading slash.
+        pack = copy_pack(EXAMPLES / "valid" / "gameplay-only", self.root / "gameplay-only")
+        absolute_paths = [
+            r"C:\Users\player\packs\example-gameplay\mod.txt",
+            r"D:/packs/example-gameplay/mod.txt",
+            r"\\server\share\packs\example-gameplay\mod.txt",
+            "/home/player/packs/example-gameplay/mod.txt",
+        ]
+        problems = []
+        for index, path in enumerate(absolute_paths):
+            problems.append(
+                {
+                    "code": "mod-needs-missing",
+                    "severity": "warning",
+                    "message": f"It failed at {path} just now.",
+                    "file": path,
+                }
+            )
+        report = make_report("example-gameplay")
+        report["sources"][0]["problems"] = problems
+        runtime = FakeRuntime(output=json.dumps(report))
+
+        exit_code, output = self.run_checker(self.runtime_arguments(pack), runtime)
+
+        self.assertEqual(exit_code, 0)
+        for path in absolute_paths:
+            self.assertNotIn(path, output)
+        self.assertEqual(output.count("(a path was removed)"), len(absolute_paths))
+        self.assertEqual(output.count("(mod.txt)"), len(absolute_paths))
+        self.assertIn("0 errors, 4 warnings", output)
+
     def test_warnings_alone_exit_zero_and_are_counted(self) -> None:
         pack = copy_pack(EXAMPLES / "valid" / "gameplay-only", self.root / "gameplay-only")
         report = make_report("example-gameplay")
@@ -475,6 +511,30 @@ class PackCheckerTests(unittest.TestCase):
 
         self.assertEqual(exit_code, 2)
         self.assertIn("does not name pack example-gameplay", output)
+
+    def test_a_report_naming_the_pack_more_than_once_is_refused(self) -> None:
+        pack = copy_pack(EXAMPLES / "valid" / "gameplay-only", self.root / "gameplay-only")
+        report = make_report("example-gameplay")
+        # A second source for the same pack, this one with an error: with two
+        # sources for one pack the report is ambiguous — one may be clean while
+        # the other holds an error — so it is unreadable, never a clean pack.
+        clashing = make_report("example-gameplay")["sources"][0]
+        clashing["problems"] = [
+            {
+                "code": "pack-id-clash",
+                "severity": "error",
+                "message": "A player mod has the same name.",
+            }
+        ]
+        report["sources"].append(clashing)
+        runtime = FakeRuntime(output=json.dumps(report))
+
+        exit_code, output = self.run_checker(self.runtime_arguments(pack), runtime)
+
+        self.assertEqual(exit_code, 2)
+        self.assertIn("the runtime's report could not be read", output)
+        self.assertIn("it names pack example-gameplay more than once", output)
+        self.assertNotIn("0 errors", output)
 
     def test_a_timeout_exits_2(self) -> None:
         pack = copy_pack(EXAMPLES / "valid" / "gameplay-only", self.root / "gameplay-only")
@@ -659,6 +719,49 @@ class PackCheckerTests(unittest.TestCase):
         self.assertIn("example-both/pack.json", call["library_files"])
         self.assertIn("example-both/mod/mod.txt", call["library_files"])
         self.assertFalse(call["pack_library"].exists())
+
+    def test_a_cleanup_failure_keeps_the_exit_code_and_hides_the_folder(self) -> None:
+        # Both temporary folders (the unpack one and the run one) are made with
+        # ignore_cleanup_errors: on Windows a process that outlives the runtime can
+        # still hold a file in one for a moment, so removing it can fail once. That
+        # failure must not change the exit code or print the folder's path.
+        source = copy_pack(EXAMPLES / "valid" / "gameplay-and-visuals", self.root / "source")
+        archive = pack_builder.build_pack(source, self.root / "out")
+        runtime = FakeRuntime(output=json.dumps(make_report("example-both")))
+        created: list[str] = []
+        kwargs_seen: list[dict] = []
+        real_temporary_directory = tempfile.TemporaryDirectory
+
+        def recording_temporary_directory(*args, **kwargs):
+            kwargs_seen.append(kwargs)
+            directory = real_temporary_directory(*args, **kwargs)
+            created.append(directory.name)
+            return directory
+
+        def failing_unlink(path, *args, **kwargs):
+            # A file in a temporary folder is still held open, so removing it fails.
+            raise OSError(f"cannot remove {path} right now")
+
+        with (
+            unittest.mock.patch.object(
+                tempfile, "TemporaryDirectory", recording_temporary_directory
+            ),
+            unittest.mock.patch.object(os, "unlink", failing_unlink),
+        ):
+            exit_code, output = self.run_checker(self.runtime_arguments(archive), runtime)
+
+        self.assertEqual(exit_code, 0)
+        self.assertIn("0 errors, 0 warnings", output)
+        # Both temporary folders asked for cleanup errors to be ignored, and
+        # neither folder's path was printed.
+        self.assertEqual(len(kwargs_seen), 2)
+        for kwargs in kwargs_seen:
+            self.assertTrue(kwargs.get("ignore_cleanup_errors"))
+        for name in created:
+            self.assertNotIn(name, output)
+        # Remove what the failing cleanup left behind, now that unlink works again.
+        for name in created:
+            shutil.rmtree(name, ignore_errors=True)
 
     def test_mw3pack_with_an_unsafe_entry_is_refused(self) -> None:
         archive = self.root / "evil.mw3pack"
@@ -998,6 +1101,24 @@ class PackCheckerTests(unittest.TestCase):
         self.assertNotIn(str(write_dir.parent), message)
         self.assertIn("<temporary folder>", message)
 
+    def test_the_temporary_folder_path_is_replaced_in_both_slash_spellings_and_any_case(
+        self,
+    ) -> None:
+        # A path comes in both slash spellings and, on Windows, in any letter case
+        # (the file system there ignores case), so the replacement covers them all.
+        root = Path(r"C:\Users\player\AppData\Local\Temp\mw3pack-check-abc")
+        text = (
+            r"one C:\Users\player\AppData\Local\Temp\mw3pack-check-abc, "
+            "two C:/Users/player/AppData/Local/Temp/mw3pack-check-abc, "
+            r"three C:\USERS\PLAYER\APPDATA\LOCAL\TEMP\MW3PACK-CHECK-ABC"
+        )
+        with unittest.mock.patch.object(os, "name", "nt"):
+            replaced = pack_checker._without_temporary_root(text, root)
+        self.assertEqual(
+            replaced,
+            "one <temporary folder>, two <temporary folder>, three <temporary folder>",
+        )
+
     def test_run_content_report_keeps_the_end_of_a_long_standard_error(self) -> None:
         # A runtime that floods standard error leaves its last words at the end;
         # only the tail is kept for the message, so the start is not shown.
@@ -1035,13 +1156,18 @@ class PackCheckerTests(unittest.TestCase):
         self.assertEqual(output, '{"report_version": "1.0"}')
 
     def test_run_content_report_refuses_output_longer_than_the_report_limit(self) -> None:
-        # One byte more than the limit proves the runtime printed without end; the
-        # output file's size is checked before it is read, and at most the limit
-        # is read.
+        # One byte more than the limit proves the runtime printed without end. The
+        # limit is enforced by reading at most MAX_REPORT_BYTES + 1 bytes from the
+        # one open of the output file; stat is not called first.
         recorded = RecordedRun(stdout=b"x" * (pack_checker.MAX_REPORT_BYTES + 1))
         runtime_exe, install_dir, write_dir, pack_library = self.runtime_call_paths()
+
+        def no_stat(*args, **kwargs):
+            raise AssertionError("the report's size must be learned by reading it, not by stat")
+
         with (
             unittest.mock.patch.object(pack_checker.subprocess, "run", recorded),
+            unittest.mock.patch.object(Path, "stat", no_stat),
             self.assertRaises(pack_checker.ReportUnreadableError) as raised,
         ):
             pack_checker.run_content_report(runtime_exe, install_dir, write_dir, pack_library)

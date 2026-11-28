@@ -17,7 +17,8 @@ at most MAX_REPORT_BYTES of it, decoded strictly as UTF-8; anything longer, or a
 byte that is not UTF-8, is not a report this tool can read —
 (contract 3 in docs/packs/contracts.md), checks it against the rules a reader must
 enforce — a known first number in report_version, the required fields present, no
-unknown field — and prints in plain words what the game would see: what the pack
+unknown field, the checked pack named exactly once — and prints in plain words what
+the game would see: what the pack
 adds by kind, which items are not used, and every problem with its code, severity,
 message, and file and line when present, errors before warnings. A report that fails
 those rules is reported as "the runtime's report could not be read", exit 2, never
@@ -56,6 +57,7 @@ import argparse
 import contextlib
 import json
 import os
+import re
 import shutil
 import stat
 import subprocess
@@ -99,8 +101,8 @@ MAX_ARCHIVE_UNCOMPRESSED_BYTES = 16 * 1024 * 1024 * 1024
 ARCHIVE_COPY_CHUNK_SIZE = 64 * 1024
 # The runtime's report is a small JSON document, so at most this much of its standard
 # output is accepted; a bigger output file is an unreadable report, which also keeps
-# a runtime that prints without end from filling memory. The file's size is checked
-# before it is read, and at most this many bytes are read from it.
+# a runtime that prints without end from filling memory. The report file is read once,
+# at most MAX_REPORT_BYTES + 1 bytes of it, and more than MAX_REPORT_BYTES is too long.
 MAX_REPORT_BYTES = 1024 * 1024
 # Only this much of the runtime's standard error is kept for the failure message,
 # read from the end of its file: standard error is shown to a person, never parsed.
@@ -313,7 +315,13 @@ def pack_folder_argument(argument: str) -> Iterator[Path]:
         yield path
         return
     if path.is_file() and path.suffix.lower() == ARCHIVE_SUFFIX:
-        with tempfile.TemporaryDirectory(prefix="mw3pack-check-") as temporary:
+        # ignore_cleanup_errors: on Windows a process that outlives the runtime can
+        # still hold a file in the temporary folder for a moment, so removing the
+        # folder can fail once; that failure is ignored, so cleanup never prints a
+        # traceback or a path.
+        with tempfile.TemporaryDirectory(
+            prefix="mw3pack-check-", ignore_cleanup_errors=True
+        ) as temporary:
             unpacked = Path(temporary) / "pack"
             unpack_archive(path, unpacked)
             yield unpacked
@@ -353,15 +361,35 @@ def _copy_pack(source: Path, destination: Path) -> None:
     shutil.copytree(source, destination)
 
 
+def _without_temporary_root(text: str, temporary_root: Path) -> str:
+    """Every spelling of the temporary folder's path in text, replaced.
+
+    The runtime was given paths inside the temporary folder on its command line and
+    may repeat them in either slash spelling, so both spellings are replaced; on
+    Windows the match ignores letter case, as the file system there does.
+    """
+    spellings = {
+        str(temporary_root).replace("/", "\\"),
+        str(temporary_root).replace("\\", "/"),
+    }
+    for spelling in spellings:
+        if os.name == "nt":
+            text = re.sub(re.escape(spelling), "<temporary folder>", text, flags=re.IGNORECASE)
+        else:
+            text = text.replace(spelling, "<temporary folder>")
+    return text
+
+
 def _read_stderr_detail(stderr_path: Path, temporary_root: Path) -> str:
     """At most MAX_RUNTIME_DETAIL_BYTES from the end of the runtime's standard error.
 
     Standard error is only ever shown to a person in a failure message, never
     parsed, so it is decoded with replacement and an invalid byte is not fatal.
     The end is kept because a runtime that floods standard error leaves its last
-    words there. The temporary folder's path is replaced first: the runtime was
-    given paths inside it on its command line and may repeat them, and this tool
-    never prints an absolute path from this machine that nobody gave it.
+    words there. The temporary folder's path is replaced first, in both slash
+    spellings: the runtime was given paths inside it on its command line and may
+    repeat them, and this tool never prints an absolute path from this machine that
+    nobody gave it.
     """
     size = stderr_path.stat().st_size
     with open(stderr_path, "rb") as error_file:
@@ -369,7 +397,7 @@ def _read_stderr_detail(stderr_path: Path, temporary_root: Path) -> str:
             error_file.seek(-MAX_RUNTIME_DETAIL_BYTES, os.SEEK_END)
         detail_bytes = error_file.read(MAX_RUNTIME_DETAIL_BYTES)
     detail = detail_bytes.decode("utf-8", errors="replace").strip()
-    return detail.replace(str(temporary_root), "<temporary folder>")
+    return _without_temporary_root(detail, temporary_root)
 
 
 def run_content_report(
@@ -390,9 +418,9 @@ def run_content_report(
     so the timeout is the only wait. When the limit passes, subprocess.run kills
     the runtime and raises subprocess.TimeoutExpired.
 
-    Once the runtime has ended, the output file's size is checked before the file
-    is read: more than MAX_REPORT_BYTES is raised as ReportUnreadableError, and at
-    most MAX_REPORT_BYTES are read. Those bytes are decoded strictly as UTF-8 —
+    Once the runtime has ended, the output file is read once — at most
+    MAX_REPORT_BYTES + 1 bytes — and more than MAX_REPORT_BYTES is raised as
+    ReportUnreadableError. Those bytes are decoded strictly as UTF-8 —
     a leading byte order mark is accepted — and a decoding error is also raised as
     ReportUnreadableError, never repaired. The function raises FileNotFoundError
     when no such executable is found, and RuntimeFailedError when the runtime
@@ -426,14 +454,17 @@ def run_content_report(
             # code is read by hand and no exception is wanted here.
             check=False,
         )
-    if stdout_path.stat().st_size > MAX_REPORT_BYTES:
+    # The report file is read once, at most one byte past the limit: more than
+    # MAX_REPORT_BYTES means the runtime printed without end. stat is not called;
+    # the length is what the one read returns.
+    with open(stdout_path, "rb") as report_file:
+        report_bytes = report_file.read(MAX_REPORT_BYTES + 1)
+    if len(report_bytes) > MAX_REPORT_BYTES:
         raise ReportUnreadableError(f"its standard output is longer than {MAX_REPORT_BYTES} bytes")
     if completed.returncode != 0:
         detail = _read_stderr_detail(stderr_path, temporary_root)
         message = f"the runtime exited with code {completed.returncode}"
         raise RuntimeFailedError(f"{message}: {detail}" if detail else message)
-    with open(stdout_path, "rb") as report_file:
-        report_bytes = report_file.read(MAX_REPORT_BYTES)
     try:
         text = report_bytes.decode("utf-8")
     except UnicodeDecodeError as error:
@@ -484,11 +515,20 @@ def parse_report(text: str) -> dict[str, Any]:
 
 
 def find_pack_source(report: dict[str, Any], pack_id: str) -> dict[str, Any] | None:
-    """The report's source for this pack, or None when the report does not name it."""
-    for source in report["sources"]:
-        if source["origin"] == "pack" and source["id"] == pack_id:
-            return source
-    return None
+    """The report's source for this pack, or None when the report does not name it.
+
+    Raises ReportUnreadableError when more than one source is the checked pack: two
+    sources for one pack make the report ambiguous — one may be clean while the
+    other holds an error — so it is not a report this tool can read.
+    """
+    matches = [
+        source
+        for source in report["sources"]
+        if source["origin"] == "pack" and source["id"] == pack_id
+    ]
+    if len(matches) > 1:
+        raise ReportUnreadableError(f"it names pack {pack_id} more than once")
+    return matches[0] if matches else None
 
 
 def _item_line(item: dict[str, Any]) -> str:
@@ -504,10 +544,35 @@ def _item_line(item: dict[str, Any]) -> str:
     return text
 
 
+# An absolute path of the machine the runtime ran on, in any of its three forms: a
+# drive letter followed by a colon and a slash or backslash, a path starting with
+# two backslashes, or a path starting with a slash. Contract 3 keeps such a path out
+# of a report's message; whatever the runtime put there, this tool prints no absolute
+# path of the player's machine either. A path runs to the next space or quote.
+_ABSOLUTE_PATH_PATTERN = re.compile(
+    r"""[A-Za-z]:[\\/][^\s"']*|\\\\[^\s"']*|(?<![A-Za-z0-9\\/])/[^\s"']*"""
+)
+
+
+def _printable_message(message: str) -> str:
+    """A problem's message to print: each absolute path in it becomes the note."""
+    return _ABSOLUTE_PATH_PATTERN.sub("(a path was removed)", message)
+
+
+def _printable_file(file: str) -> str:
+    """A problem's file to print: each absolute path in it becomes its last component."""
+
+    def last_component(match: re.Match[str]) -> str:
+        parts = [part for part in re.split(r"[\\/]+", match.group(0)) if part]
+        return parts[-1] if parts else "(a path was removed)"
+
+    return _ABSOLUTE_PATH_PATTERN.sub(last_component, file)
+
+
 def _problem_line(problem: dict[str, Any]) -> str:
-    text = f"{problem['severity']} {problem['code']}: {problem['message']}"
+    text = f"{problem['severity']} {problem['code']}: {_printable_message(problem['message'])}"
     if problem.get("file"):
-        where = problem["file"]
+        where = _printable_file(problem["file"])
         if problem.get("line") is not None:
             where += f", line {problem['line']}"
         text += f" ({where})"
@@ -577,7 +642,13 @@ def check_pack_folder(pack: Path, runtime: str | None, install: str | None) -> i
     # the temporary library is named by it (contract 2).
     manifest = json.loads((pack / MANIFEST_NAME).read_text(encoding="utf-8"))
     pack_id = manifest["id"]
-    with tempfile.TemporaryDirectory(prefix="mw3pack-check-") as temporary:
+    # The same ignore_cleanup_errors as in pack_folder_argument: on Windows a
+    # process that outlives the runtime can still hold a file in the temporary
+    # folder for a moment, and a cleanup failure must never print a traceback or
+    # a path.
+    with tempfile.TemporaryDirectory(
+        prefix="mw3pack-check-", ignore_cleanup_errors=True
+    ) as temporary:
         temporary_root = Path(temporary)
         pack_library = temporary_root / "pack-library"
         _copy_pack(pack, pack_library / pack_id)
@@ -605,10 +676,10 @@ def check_pack_folder(pack: Path, runtime: str | None, install: str | None) -> i
             return 2
     try:
         report = parse_report(output_text)
+        source = find_pack_source(report, pack_id)
     except ReportUnreadableError as error:
         print(f"{REPORT_UNREADABLE_MESSAGE}: {error}")
         return 2
-    source = find_pack_source(report, pack_id)
     if source is None:
         print(f"{REPORT_UNREADABLE_MESSAGE}: it does not name pack {pack_id}")
         return 2

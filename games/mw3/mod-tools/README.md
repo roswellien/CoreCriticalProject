@@ -100,6 +100,11 @@ line), 1 the pack has errors, 2 the check itself could not run. With no `--runti
 only the contract 1 check runs and the output says plainly that the game was not
 asked.
 
+The checker treats the pack as untrusted and the runtime you name as trusted: it is
+your own `mw3` executable. A runtime that misbehaves — keeps writing until the time
+limit, or leaves a child process running — is not something the checker defends
+against.
+
 A `.mw3pack` is unpacked into a temporary folder only after the whole archive is
 accepted — no entry path may leave the folder, no entry may be a link, no two entry
 names may repeat or clash when letter case is ignored (a file and a folder of the
