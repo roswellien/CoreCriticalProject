@@ -63,9 +63,15 @@ def sync(
     _refuse_edited_copies(source_files, copy_files)
     _refuse_untracked_removals(source_files, copy_files, tracked_paths)
 
+    normalized_ignored = {path.rstrip("/") for path in ignored_paths if path.rstrip("/")}
     changes = []
     for relative_path, source_file in sorted(source_files.items()):
         copy_file = copy / relative_path
+        # copy_files leaves out ignored copies, so without this check an ignored copy
+        # would look missing and be overwritten, skipping the edited-copy protection.
+        # Git can't track an ignored copy anyway, so leave it untouched.
+        if _is_ignored(f"{SKILL_COPY}/{relative_path}", normalized_ignored):
+            continue
         if relative_path not in copy_files:
             action = "added"
         elif source_file.read_bytes() != copy_file.read_bytes():
@@ -227,6 +233,7 @@ def ignored_paths_from_git(root: Path) -> frozenset[str]:
             [
                 "git",
                 "ls-files",
+                "-z",
                 "--others",
                 "--ignored",
                 "--exclude-standard",
@@ -242,7 +249,9 @@ def ignored_paths_from_git(root: Path) -> frozenset[str]:
         raise GitUnavailable("git is not on PATH") from missing_git
     if result.returncode != 0:
         raise GitUnavailable(result.stderr.decode("utf-8", errors="replace").strip())
-    return frozenset(path for path in result.stdout.decode("utf-8").splitlines() if path)
+    # -z gives raw NUL-separated paths; without it git C-quotes non-ASCII names
+    # ("caf\303\251.pyc"), which would never match the real file names.
+    return frozenset(path for path in result.stdout.decode("utf-8").split("\0") if path)
 
 
 def main() -> int:

@@ -3,6 +3,7 @@
 import importlib.util
 import io
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -323,6 +324,25 @@ class SyncTests(FixtureTree):
         changes = syncer.sync(self.root, [], ignored_paths=ignored)
         self.assertEqual(changes, ["added .claude/skills/core-critical-demo/SKILL.md"])
         self.assertTrue(self.copy("core-critical-demo/__pycache__/x.pyc").exists())
+
+    def test_ignored_copy_is_not_overwritten_by_its_source(self):
+        # A copy-side ignore rule must keep sync from overwriting that copy.
+        self.write_skill()
+        self.write(".agents/skills/core-critical-demo/notes.txt", "Source notes.\n")
+        self.write(".claude/skills/core-critical-demo/notes.txt", "Local notes.\n")
+        ignored = frozenset([".claude/skills/core-critical-demo/notes.txt"])
+        changes = syncer.sync(self.root, [], ignored_paths=ignored)
+        self.assertEqual(changes, ["added .claude/skills/core-critical-demo/SKILL.md"])
+        self.assertEqual(self.copy("core-critical-demo/notes.txt").read_text(), "Local notes.\n")
+
+    @unittest.skipUnless(shutil.which("git"), "needs git")
+    def test_git_lists_ignored_non_ascii_names_unquoted(self):
+        # Without -z git would return the name C-quoted ("caf\303\251.pyc"), matching nothing.
+        subprocess.run(["git", "init", "-q"], cwd=self.root, check=True)
+        self.write(".gitignore", "*.pyc\n")
+        self.write(".claude/skills/core-critical-demo/café.pyc", "bytecode\n")
+        ignored = syncer.ignored_paths_from_git(self.root)
+        self.assertIn(".claude/skills/core-critical-demo/café.pyc", ignored)
 
     def test_missing_source_stops(self):
         self.write(".claude/skills/core-critical-demo/SKILL.md", SKILL)
