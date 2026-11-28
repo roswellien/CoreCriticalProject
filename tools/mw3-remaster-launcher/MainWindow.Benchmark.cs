@@ -112,21 +112,25 @@ public partial class MainWindow
         TxtBenchmarkReferenceNote.Visibility = referenceNote is null ? Visibility.Collapsed : Visibility.Visible;
     }
 
-    // Reloads the card from the saved history so it always shows the newest saved run.
-    private async void RefreshBenchmarkCard()
+    // Every saved report, newest first. Reading them touches the disk, so it runs off the UI
+    // thread. A results folder that cannot be read must not crash the launcher; it reads as
+    // no saved runs instead.
+    private async Task<IReadOnlyList<BenchmarkReport>> LoadBenchmarkHistoryAsync()
     {
-        IReadOnlyList<BenchmarkReport> history;
         try
         {
-            // Reading the saved reports touches the disk, so keep that off the UI thread.
-            history = await Task.Run(() => new BenchmarkRunner(_basePath, _nativeGameRunner).LoadHistory());
+            return await Task.Run(() => new BenchmarkRunner(_basePath, _nativeGameRunner).LoadHistory());
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException)
         {
-            // A results folder that cannot be read must not crash the launcher; the card just
-            // shows its empty state instead.
-            history = Array.Empty<BenchmarkReport>();
+            return Array.Empty<BenchmarkReport>();
         }
+    }
+
+    // Reloads the card from the saved history so it always shows the newest saved run.
+    private async void RefreshBenchmarkCard()
+    {
+        var history = await LoadBenchmarkHistoryAsync();
         ShowBenchmarkReport(history.Count > 0 ? history[0] : null);
     }
 
@@ -137,8 +141,9 @@ public partial class MainWindow
         if (e.NewValue is true) RefreshBenchmarkCard();
     }
 
-    private void BtnBenchmarkHistory_Click(object sender, RoutedEventArgs e)
+    private async void BtnBenchmarkHistory_Click(object sender, RoutedEventArgs e)
     {
-        new BenchmarkHistoryWindow(new BenchmarkRunner(_basePath, _nativeGameRunner).LoadHistory()) { Owner = this }.ShowDialog();
+        var history = await LoadBenchmarkHistoryAsync();
+        new BenchmarkHistoryWindow(history) { Owner = this }.ShowDialog();
     }
 }
