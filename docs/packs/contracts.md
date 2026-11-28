@@ -198,8 +198,10 @@ example packs.
     `title`, a `target`, a `kind`, and `used: false` when that one item is left out;
   - a campaign item's `name` is its campaign entry id, exactly as its tick folder under
     `campaigns\` is named: `<source id>~<campaign id>` for a campaign a mod or pack
-    lists, and `<source id>` alone for a whole-mod campaign such as a player's copy. A
-    reader uses the name as given and never builds an entry id itself;
+    lists, where `<campaign id>` is the `campaign=` file's name without `.txt` and
+    `title` is that file's `name=` line; and `<source id>` alone for a whole-mod
+    campaign (`kind=campaign`, or a player's `base=` copy). A reader uses the name as
+    given and never builds an entry id itself;
   - `ticked_for`: the entries it is on for;
   - `problems`.
 - `problems`: those that belong to no one source.
@@ -225,10 +227,11 @@ they apply a `file` and a `line`.
 
 - This command checks manifests, file tables, names and targets. For the file table it
   checks that each listed file is present with the stated size, and that no file is
-  unlisted. It does not read a payload file's contents: hashes are verified at install
-  ([contract 2](#2-installed-layout)), and hashing a pack of several gigabytes would
-  make the report too slow to show each time the launcher asks. A file changed without
-  a change of size is therefore not found by the report. It does not decode
+  unlisted. It does not hash files or read them to verify the file table: hashes are
+  verified at install ([contract 2](#2-installed-layout)), and hashing a pack of
+  several gigabytes would make the report too slow to show each time the launcher
+  asks. A file changed without a change of size is therefore not found by the report.
+  It does read `mod.txt` and campaign files, to list what a source adds. It does not decode
   meshes or textures. A file that fails to decode is found when it is first needed, falls
   back to the base model or texture, and is named in the log with the same problem form.
 
