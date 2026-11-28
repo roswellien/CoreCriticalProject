@@ -77,6 +77,12 @@ MechWarrior 3 installation with `mw3 --make-starter mech` (see
 generated `zbd/dfn_thor_b.zrd` to `mod/zbd/dfn_example_thor_b.zrd`, and edit its values in
 any text editor.
 
+- `mw3` here is the MW3-RE program the launcher installs. Run it with your own game folder
+  as the install. It writes the starter to `<write dir>\mods\starter_mech\zbd\dfn_thor_b.zrd`.
+- Add the file before you build the pack. If you add it later, build the pack again and
+  install the new archive in the launcher: the pack's file table must list every file,
+  so an archive built before the file was added does not hold it.
+
 ## 3. Write `pack.json`
 
 Create `pack.json` at the top of your folder:
@@ -106,8 +112,8 @@ What each field means (checked against
   is also the pack's folder name and its name in tick files (`mod=example-gameplay`).
 - `name`: the title shown in the launcher (`1` to `80` characters).
 - `version`: three numbers separated by dots, such as `"1.0.0"`.
-- `author` and `description`: optional text shown in the launcher (`homepage`, starting
-  with `https://`, and `category` are also optional).
+- `author`, `description` and `category`: optional text shown in the launcher. `homepage`,
+  which must start with `https://`, is also optional.
 - `gameplay.root`: the relative path inside the pack to the folder that holds `mod.txt`
   (`"mod"`). Use forward slashes (`/`), never backslashes (`\`).
 
@@ -162,8 +168,10 @@ fills in `provides` and `files`, runs the contract 1 check, and writes
 `<id>-<version>.mw3pack` into the output folder. You should see:
 
 ```text
-wrote <output folder>\example-gameplay-1.0.0.mw3pack (sha256 <64 characters>)
+wrote example-gameplay-1.0.0.mw3pack (sha256 <64 characters>)
 ```
+
+When you pass an output folder, the line shows the file's path in that folder.
 
 Notes on building:
 
@@ -284,8 +292,9 @@ mounted for the mode you are playing:
 
 ## When it goes wrong
 
-If `pack_builder.py`, `pack_checker.py` or the launcher refuses your pack, it prints one of
-the problem codes from [`docs/packs/contracts.md`](../contracts.md#problem-codes):
+If `pack_builder.py`, `pack_checker.py` or the launcher refuses your pack, it prints a
+problem code. The full list is in [`docs/packs/contracts.md`](../contracts.md#problem-codes).
+These are the ones a first pack most often meets:
 
 - `manifest-invalid`: `pack.json` is missing, unreadable, repeats a key, or a field has the
   wrong form.
@@ -293,6 +302,10 @@ the problem codes from [`docs/packs/contracts.md`](../contracts.md#problem-codes
 - `file-undeclared`: A file in the pack is not in `files`.
 - `gameplay-root-invalid`: `gameplay.root` has no `mod.txt` listed in `files`.
 - `payload-executable`: The pack holds a program, script or library.
+- `file-missing`, `file-hash-mismatch`: A file listed in `files` is not in the pack, or its
+  size or SHA-256 differs. This happens when you check a pack folder after changing a
+  file by hand. Build it again and the builder rewrites `files`.
+- `path-unsafe`: A path could leave the pack folder or is not portable.
 
 Two more things to watch for once the pack is built:
 
@@ -305,8 +318,9 @@ Two more things to watch for once the pack is built:
 ## What does not work yet
 
 - **An HD model of your own for a new mech:** A mech that borrows a stock model (such as
-  `model=thor`) is drawn with that stock mech's HD model today. The runtime does not yet
-  read a pack's `visuals` section itself, so a pack cannot yet bring its own HD model.
+  `model=thor`) is drawn with that stock mech's HD model today. The runtime lists a
+  pack's `visuals` in its content report but does not yet use them in game, so a pack
+  cannot yet bring its own HD model.
 - **Third-party feeds:** The launcher does not yet support adding third-party feed
   addresses (contract 5 is still a draft). Distribute your `.mw3pack` file directly;
   players install it from the file by hand, and the launcher labels it `no update source`
