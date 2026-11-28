@@ -4,8 +4,10 @@ Run from the repository root:
     python -m unittest discover -s games/mw3/mod-tools/tests -p "test_pack_checker.py"
 or run this file directly. Standard library only, like tools/packs/test_example_packs.py.
 The shared example packs in tests/fixtures/packs are the inputs. No test runs a real
-mw3 executable: the one function that starts the runtime, pack_checker.run_content_report,
-is replaced in every test that asks for a runtime.
+mw3 executable: the tests that ask for a runtime replace the one function that starts
+it, pack_checker.run_content_report, and the tests of the runtime call itself replace
+subprocess.run and write into the files it is given, so no stand-in executable is
+started either.
 """
 
 from __future__ import annotations
@@ -121,34 +123,39 @@ class FakeRuntime:
         return self.output
 
 
-class FakeProcess:
-    """A stand-in for the process subprocess.Popen returns, with fixed streams.
+class RecordedRun:
+    """A stand-in for subprocess.run that writes into the files it is given.
 
-    wait raises TimeoutExpired while the process is "running" (hang=True) and not
-    yet killed, like a stuck runtime; kill records that it was called.
+    No stand-in executable is started: the checker's one call to subprocess.run is
+    replaced, and this fake writes the bytes the test chose into the open file
+    objects the checker passed as stdout= and stderr=, the way the real runtime
+    writes into them. A timeout is simulated by raising, like subprocess.run does
+    after it has killed the process.
     """
 
     def __init__(
-        self, returncode: int = 0, stdout: bytes = b"", stderr: bytes = b"", hang: bool = False
+        self,
+        stdout: bytes = b"",
+        stderr: bytes = b"",
+        returncode: int = 0,
+        raises: Exception | None = None,
     ) -> None:
-        self._returncode = returncode
-        self._hang = hang
-        self.stdout = io.BytesIO(stdout)
-        self.stderr = io.BytesIO(stderr)
-        self.returncode: int | None = None
-        self.killed = False
+        self.stdout = stdout
+        self.stderr = stderr
+        self.returncode = returncode
+        self.raises = raises
+        self.calls: list[dict] = []
 
-    def wait(self, timeout: float | None = None) -> int:
-        if self._hang and not self.killed:
-            raise subprocess.TimeoutExpired(cmd="mw3", timeout=timeout)
-        if self.killed:
-            self.returncode = -9
-        elif self.returncode is None:
-            self.returncode = self._returncode
-        return self.returncode
-
-    def kill(self) -> None:
-        self.killed = True
+    def __call__(self, command, **kwargs):
+        self.calls.append({"command": command, "kwargs": kwargs})
+        if self.raises is not None:
+            raise self.raises
+        for key, payload in (("stdout", self.stdout), ("stderr", self.stderr)):
+            stream = kwargs.get(key)
+            if stream is not None and stream is not subprocess.PIPE:
+                stream.write(payload)
+                stream.flush()
+        return subprocess.CompletedProcess(command, self.returncode)
 
 
 class PackCheckerTests(unittest.TestCase):
@@ -170,6 +177,26 @@ class PackCheckerTests(unittest.TestCase):
         with runtime_replaced, redirect_stdout(printed):
             exit_code = pack_checker.main(arguments)
         return exit_code, printed.getvalue()
+
+    def run_checker_with_a_recorded_run(
+        self, arguments: list[str], recorded: RecordedRun
+    ) -> tuple[int, str]:
+        """Run pack_checker.main with subprocess.run replaced; return (exit code, output).
+
+        run_content_report itself is NOT replaced here: these tests go through the
+        real runtime call, with only the process start faked.
+        """
+        printed = io.StringIO()
+        run_replaced = unittest.mock.patch.object(pack_checker.subprocess, "run", recorded)
+        with run_replaced, redirect_stdout(printed):
+            exit_code = pack_checker.main(arguments)
+        return exit_code, printed.getvalue()
+
+    def runtime_call_paths(self) -> tuple[Path, Path, Path, Path]:
+        """A write dir inside this test's temporary folder, for direct calls."""
+        write_dir = self.root / "write-dir"
+        write_dir.mkdir(exist_ok=True)
+        return Path("mw3"), self.install, write_dir, self.root / "pack-library"
 
     def runtime_arguments(self, pack: Path) -> list[str]:
         return [str(pack), "--runtime", "mw3", "--install", str(self.install)]
@@ -482,6 +509,103 @@ class PackCheckerTests(unittest.TestCase):
         self.assertEqual(exit_code, 2)
         self.assertIn("the runtime's report could not be read", output)
         self.assertIn("exited with code 3", output)
+
+    def test_a_report_that_is_not_utf8_exits_2(self) -> None:
+        # These tests go through the real run_content_report with only
+        # subprocess.run replaced, so no stand-in executable is started.
+        pack = copy_pack(EXAMPLES / "valid" / "gameplay-only", self.root / "gameplay-only")
+        report = json.dumps(make_report("example-gameplay")).encode("utf-8")
+        # A broken byte inside a pack name: a reader that repairs invalid bytes
+        # would let this report through and the pack would check clean.
+        report = report.replace(b"Pack example-gameplay", b"Pack example-gameplay\xff")
+        recorded = RecordedRun(stdout=report)
+
+        exit_code, output = self.run_checker_with_a_recorded_run(
+            self.runtime_arguments(pack), recorded
+        )
+
+        self.assertEqual(exit_code, 2)
+        self.assertIn("the runtime's report could not be read", output)
+        self.assertIn("not UTF-8", output)
+        self.assertNotIn("0 errors", output)
+        self.assertEqual(len(recorded.calls), 1)
+
+    def test_a_report_larger_than_the_cap_exits_2(self) -> None:
+        pack = copy_pack(EXAMPLES / "valid" / "gameplay-only", self.root / "gameplay-only")
+        recorded = RecordedRun(stdout=b"x" * (pack_checker.MAX_REPORT_BYTES + 1))
+
+        exit_code, output = self.run_checker_with_a_recorded_run(
+            self.runtime_arguments(pack), recorded
+        )
+
+        self.assertEqual(exit_code, 2)
+        self.assertIn("the runtime's report could not be read", output)
+        self.assertIn("longer than", output)
+        self.assertNotIn("0 errors", output)
+        self.assertEqual(len(recorded.calls), 1)
+
+    def test_a_large_standard_error_with_a_valid_report_still_succeeds(self) -> None:
+        pack = copy_pack(EXAMPLES / "valid" / "gameplay-only", self.root / "gameplay-only")
+        report = json.dumps(make_report("example-gameplay")).encode("utf-8")
+        # Far more standard error than the failure-message limit: read through a
+        # capped pipe this would block the runtime on a full pipe and be reported
+        # as a timeout.
+        recorded = RecordedRun(stdout=report, stderr=b"noise\n" * 200_000)
+
+        exit_code, output = self.run_checker_with_a_recorded_run(
+            self.runtime_arguments(pack), recorded
+        )
+
+        self.assertEqual(exit_code, 0)
+        self.assertIn("0 errors, 0 warnings", output)
+        self.assertEqual(len(recorded.calls), 1)
+
+    def test_a_timeout_exits_2_with_the_standard_phrase(self) -> None:
+        pack = copy_pack(EXAMPLES / "valid" / "gameplay-only", self.root / "gameplay-only")
+        recorded = RecordedRun(
+            raises=subprocess.TimeoutExpired(
+                cmd="mw3", timeout=pack_checker.RUNTIME_TIMEOUT_SECONDS
+            )
+        )
+
+        exit_code, output = self.run_checker_with_a_recorded_run(
+            self.runtime_arguments(pack), recorded
+        )
+
+        self.assertEqual(exit_code, 2)
+        self.assertIn("the runtime's report could not be read", output)
+        self.assertIn("did not answer", output)
+        self.assertEqual(len(recorded.calls), 1)
+
+    def test_the_runtime_is_started_with_files_not_pipes(self) -> None:
+        pack = copy_pack(EXAMPLES / "valid" / "gameplay-only", self.root / "gameplay-only")
+        report = json.dumps(make_report("example-gameplay")).encode("utf-8")
+        recorded = RecordedRun(stdout=report)
+
+        exit_code, _output = self.run_checker_with_a_recorded_run(
+            self.runtime_arguments(pack), recorded
+        )
+
+        self.assertEqual(exit_code, 0)
+        self.assertEqual(len(recorded.calls), 1)
+        call = recorded.calls[0]
+        # The command is a list of arguments, started with no shell.
+        self.assertIsInstance(call["command"], list)
+        self.assertEqual(call["command"][0], "mw3")
+        self.assertIn("--content-report", call["command"])
+        self.assertFalse(call["kwargs"].get("shell", False))
+        self.assertIs(call["kwargs"].get("stdin"), subprocess.DEVNULL)
+        self.assertEqual(call["kwargs"].get("timeout"), pack_checker.RUNTIME_TIMEOUT_SECONDS)
+        stdout_file = call["kwargs"].get("stdout")
+        stderr_file = call["kwargs"].get("stderr")
+        for stream in (stdout_file, stderr_file):
+            # Each stream is its own open file, not subprocess.PIPE, inside the
+            # temporary folder the run already has.
+            self.assertIsInstance(stream, io.IOBase)
+            self.assertIsNot(stream, subprocess.PIPE)
+            self.assertTrue(Path(stream.name).parent.name.startswith("mw3pack-check-"))
+        self.assertNotEqual(stdout_file.name, stderr_file.name)
+        self.assertEqual(Path(stdout_file.name).parent, Path(stderr_file.name).parent)
 
     def test_a_missing_game_folder_exits_2(self) -> None:
         pack = copy_pack(EXAMPLES / "valid" / "gameplay-only", self.root / "gameplay-only")
@@ -818,78 +942,141 @@ class PackCheckerTests(unittest.TestCase):
         self.assertIsNone(pack_checker.find_pack_source(report, "no-such-pack"))
 
     def test_run_content_report_builds_the_contract_command(self) -> None:
-        process = FakeProcess(returncode=0, stdout=b'{"report_version": "1.0"}')
-        with unittest.mock.patch.object(
-            pack_checker.subprocess, "Popen", return_value=process
-        ) as popen:
+        recorded = RecordedRun(stdout=b'{"report_version": "1.0"}')
+        runtime_exe, install_dir, write_dir, pack_library = self.runtime_call_paths()
+        with unittest.mock.patch.object(pack_checker.subprocess, "run", recorded):
             output = pack_checker.run_content_report(
-                Path("mw3"), Path("game"), Path("write"), Path("lib")
+                runtime_exe, install_dir, write_dir, pack_library
             )
 
         self.assertEqual(output, '{"report_version": "1.0"}')
-        command = popen.call_args.args[0]
+        self.assertEqual(len(recorded.calls), 1)
+        call = recorded.calls[0]
         self.assertEqual(
-            command,
+            call["command"],
             [
                 "mw3",
                 "--content-report",
                 "--install",
-                str(Path("game")),
+                str(install_dir),
                 "--write-dir",
-                str(Path("write")),
+                str(write_dir),
                 "--pack-library",
-                str(Path("lib")),
+                str(pack_library),
             ],
         )
-        keywords = popen.call_args.kwargs
-        self.assertEqual(keywords["stdout"], subprocess.PIPE)
-        self.assertEqual(keywords["stderr"], subprocess.PIPE)
+        keywords = call["kwargs"]
+        # The streams are open files, each its own file in the temporary folder
+        # that holds write_dir — never pipes — and the runtime is started with no
+        # shell, no standard input and the time limit.
+        self.assertIs(keywords["stdin"], subprocess.DEVNULL)
+        self.assertEqual(keywords["timeout"], pack_checker.RUNTIME_TIMEOUT_SECONDS)
+        self.assertFalse(keywords.get("shell", False))
+        for key in ("stdout", "stderr"):
+            stream = keywords[key]
+            self.assertIsInstance(stream, io.IOBase)
+            self.assertIsNot(stream, subprocess.PIPE)
+            self.assertEqual(Path(stream.name).parent, write_dir.parent)
+        self.assertNotEqual(keywords["stdout"].name, keywords["stderr"].name)
 
     def test_run_content_report_raises_on_a_nonzero_exit(self) -> None:
-        process = FakeProcess(returncode=3, stderr=b"boom")
+        runtime_exe, install_dir, write_dir, pack_library = self.runtime_call_paths()
+        # The runtime repeats the path it was given and prints an invalid byte; the
+        # message must keep the words, replace the byte, and not show the
+        # temporary folder's absolute path.
+        stderr = b"boom at " + str(write_dir).encode("utf-8") + b" \xff"
+        recorded = RecordedRun(returncode=3, stderr=stderr)
         with (
-            unittest.mock.patch.object(pack_checker.subprocess, "Popen", return_value=process),
+            unittest.mock.patch.object(pack_checker.subprocess, "run", recorded),
             self.assertRaises(pack_checker.RuntimeFailedError) as raised,
         ):
-            pack_checker.run_content_report(Path("mw3"), Path("game"), Path("write"), Path("lib"))
+            pack_checker.run_content_report(runtime_exe, install_dir, write_dir, pack_library)
         message = str(raised.exception)
         self.assertIn("code 3", message)
         self.assertIn("boom", message)
+        self.assertIn("\ufffd", message)
+        self.assertNotIn(str(write_dir.parent), message)
+        self.assertIn("<temporary folder>", message)
 
-    def test_run_content_report_reads_only_up_to_the_report_limit(self) -> None:
-        # One byte more than the limit proves the runtime printed without end; the
-        # read stops there instead of filling memory, and the output is refused.
-        process = FakeProcess(returncode=0, stdout=b"x" * (pack_checker.MAX_REPORT_BYTES + 1))
+    def test_run_content_report_keeps_the_end_of_a_long_standard_error(self) -> None:
+        # A runtime that floods standard error leaves its last words at the end;
+        # only the tail is kept for the message, so the start is not shown.
+        stderr = (
+            b"start noise\n" + b"y" * (pack_checker.MAX_RUNTIME_DETAIL_BYTES + 100) + b"final boom"
+        )
+        recorded = RecordedRun(returncode=1, stderr=stderr)
+        runtime_exe, install_dir, write_dir, pack_library = self.runtime_call_paths()
         with (
-            unittest.mock.patch.object(pack_checker.subprocess, "Popen", return_value=process),
+            unittest.mock.patch.object(pack_checker.subprocess, "run", recorded),
+            self.assertRaises(pack_checker.RuntimeFailedError) as raised,
+        ):
+            pack_checker.run_content_report(runtime_exe, install_dir, write_dir, pack_library)
+        message = str(raised.exception)
+        self.assertIn("final boom", message)
+        self.assertNotIn("start noise", message)
+
+    def test_run_content_report_refuses_output_that_is_not_utf8(self) -> None:
+        recorded = RecordedRun(stdout=b'{"report_version": "1.0", "name": "\xff"}')
+        runtime_exe, install_dir, write_dir, pack_library = self.runtime_call_paths()
+        with (
+            unittest.mock.patch.object(pack_checker.subprocess, "run", recorded),
             self.assertRaises(pack_checker.ReportUnreadableError) as raised,
         ):
-            pack_checker.run_content_report(Path("mw3"), Path("game"), Path("write"), Path("lib"))
+            pack_checker.run_content_report(runtime_exe, install_dir, write_dir, pack_library)
+        self.assertIn("not UTF-8", str(raised.exception))
+
+    def test_run_content_report_accepts_a_leading_byte_order_mark(self) -> None:
+        recorded = RecordedRun(stdout=b"\xef\xbb\xbf" + b'{"report_version": "1.0"}')
+        runtime_exe, install_dir, write_dir, pack_library = self.runtime_call_paths()
+        with unittest.mock.patch.object(pack_checker.subprocess, "run", recorded):
+            output = pack_checker.run_content_report(
+                runtime_exe, install_dir, write_dir, pack_library
+            )
+        self.assertEqual(output, '{"report_version": "1.0"}')
+
+    def test_run_content_report_refuses_output_longer_than_the_report_limit(self) -> None:
+        # One byte more than the limit proves the runtime printed without end; the
+        # output file's size is checked before it is read, and at most the limit
+        # is read.
+        recorded = RecordedRun(stdout=b"x" * (pack_checker.MAX_REPORT_BYTES + 1))
+        runtime_exe, install_dir, write_dir, pack_library = self.runtime_call_paths()
+        with (
+            unittest.mock.patch.object(pack_checker.subprocess, "run", recorded),
+            self.assertRaises(pack_checker.ReportUnreadableError) as raised,
+        ):
+            pack_checker.run_content_report(runtime_exe, install_dir, write_dir, pack_library)
         self.assertIn("longer than", str(raised.exception))
         self.assertIn(str(pack_checker.MAX_REPORT_BYTES), str(raised.exception))
 
     def test_run_content_report_accepts_output_up_to_the_limit(self) -> None:
         text = "x" * pack_checker.MAX_REPORT_BYTES
-        process = FakeProcess(returncode=0, stdout=text.encode("utf-8"))
-        with unittest.mock.patch.object(pack_checker.subprocess, "Popen", return_value=process):
+        recorded = RecordedRun(stdout=text.encode("utf-8"))
+        runtime_exe, install_dir, write_dir, pack_library = self.runtime_call_paths()
+        with unittest.mock.patch.object(pack_checker.subprocess, "run", recorded):
             output = pack_checker.run_content_report(
-                Path("mw3"), Path("game"), Path("write"), Path("lib")
+                runtime_exe, install_dir, write_dir, pack_library
             )
         self.assertEqual(output, text)
 
-    def test_run_content_report_times_out_and_kills_the_runtime(self) -> None:
-        process = FakeProcess(hang=True)
+    def test_run_content_report_propagates_a_timeout(self) -> None:
+        # subprocess.run has killed the runtime and raised; nothing else waits.
+        recorded = RecordedRun(
+            raises=subprocess.TimeoutExpired(
+                cmd="mw3", timeout=pack_checker.RUNTIME_TIMEOUT_SECONDS
+            )
+        )
+        runtime_exe, install_dir, write_dir, pack_library = self.runtime_call_paths()
         with (
-            unittest.mock.patch.object(pack_checker.subprocess, "Popen", return_value=process),
+            unittest.mock.patch.object(pack_checker.subprocess, "run", recorded),
             self.assertRaises(subprocess.TimeoutExpired),
         ):
-            pack_checker.run_content_report(Path("mw3"), Path("game"), Path("write"), Path("lib"))
-        self.assertTrue(process.killed)
+            pack_checker.run_content_report(runtime_exe, install_dir, write_dir, pack_library)
 
     def test_run_content_report_propagates_a_missing_executable(self) -> None:
+        _runtime_exe, install_dir, write_dir, pack_library = self.runtime_call_paths()
         with self.assertRaises(FileNotFoundError):
             pack_checker.run_content_report(
-                self.root / "no-such-mw3.exe", Path("game"), Path("write"), Path("lib")
+                self.root / "no-such-mw3.exe", install_dir, write_dir, pack_library
             )
 
 

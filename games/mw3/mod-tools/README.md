@@ -88,11 +88,12 @@ with a time limit, then prints the runtime's content report (contract 3,
 in plain words: what the pack adds by kind, which items are not used, and every
 problem with its code, severity, message, and file and line when present, errors
 before warnings. The tool never decides those things itself; it shows the runtime's
-report, of which it reads at most a bounded amount — more output than that is not a
-report it can read. Anything that goes wrong while asking the runtime — no runtime
-found, a runtime that could not be started or exited nonzero, a timeout, or an
-unreadable report (an unknown first number in `report_version`, a missing required
-field, an unknown field, more output than the checker reads) — is reported as "the
+report, decoded strictly as UTF-8 and of which it reads at most a bounded amount —
+more output than that, or a byte that is not UTF-8, is not a report it can read.
+Anything that goes wrong while asking the runtime — no runtime found, a runtime that
+could not be started or exited nonzero, a timeout, or an unreadable report (an unknown
+first number in `report_version`, a missing required field, an unknown field, more
+output than the checker reads, output that is not UTF-8) — is reported as "the
 runtime's report could not be read" followed by the reason, with exit 2, never as a
 clean pack. Exit codes: 0 no errors (warnings are allowed and counted in the last
 line), 1 the pack has errors, 2 the check itself could not run. With no `--runtime`,

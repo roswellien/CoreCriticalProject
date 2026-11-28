@@ -13,7 +13,8 @@ With --runtime, the checker also puts the pack in a temporary pack library and r
     mw3 --content-report --install <game folder> --write-dir <temporary folder> --pack-library <temporary library>
 
 with a time limit, reads the JSON document the runtime prints on standard output —
-at most MAX_REPORT_BYTES of it; anything longer is not a report this tool can read —
+at most MAX_REPORT_BYTES of it, decoded strictly as UTF-8; anything longer, or any
+byte that is not UTF-8, is not a report this tool can read —
 (contract 3 in docs/packs/contracts.md), checks it against the rules a reader must
 enforce — a known first number in report_version, the required fields present, no
 unknown field — and prints in plain words what the game would see: what the pack
@@ -26,9 +27,10 @@ Exit codes: 0 the pack has no errors (warnings are allowed and counted in the la
 line); 1 the pack has errors; 2 the check itself could not run — an unsafe or
 ambiguous pack or archive, a bad argument, or anything that went wrong while asking
 the runtime: no runtime found when one was asked for, a runtime that could not be
-started or exited nonzero, a timeout, or more output than the checker reads. Every
-exit 2 that comes from the runtime call starts with "the runtime's report could not
-be read" followed by the reason, and so does an unreadable report. With no
+started or exited nonzero, a timeout, more output than the checker reads, or
+standard output that is not UTF-8. Every exit 2 that comes from the runtime call
+starts with "the runtime's report could not be read" followed by the reason, and
+so does an unreadable report. With no
 --runtime the checker runs the contract 1 check only and says plainly that the
 game was not asked.
 
@@ -59,7 +61,6 @@ import stat
 import subprocess
 import sys
 import tempfile
-import threading
 import zipfile
 from collections.abc import Iterator
 from pathlib import Path
@@ -97,12 +98,12 @@ MAX_ARCHIVE_UNCOMPRESSED_BYTES = 16 * 1024 * 1024 * 1024
 # size plus one byte.
 ARCHIVE_COPY_CHUNK_SIZE = 64 * 1024
 # The runtime's report is a small JSON document, so at most this much of its standard
-# output is read and accepted; more than this is an unreadable report, which also
-# keeps a runtime that prints without end from filling memory.
+# output is accepted; a bigger output file is an unreadable report, which also keeps
+# a runtime that prints without end from filling memory. The file's size is checked
+# before it is read, and at most this many bytes are read from it.
 MAX_REPORT_BYTES = 1024 * 1024
-# The runtime's output is read in chunks of this size, and only this much of its
-# standard error is kept for the failure message.
-RUNTIME_OUTPUT_CHUNK_SIZE = 64 * 1024
+# Only this much of the runtime's standard error is kept for the failure message,
+# read from the end of its file: standard error is shown to a person, never parsed.
 MAX_RUNTIME_DETAIL_BYTES = 64 * 1024
 # Every exit 2 that comes from the runtime call starts with this phrase, followed by
 # the reason; the README promises the same words.
@@ -352,21 +353,23 @@ def _copy_pack(source: Path, destination: Path) -> None:
     shutil.copytree(source, destination)
 
 
-def _read_up_to(stream: BinaryIO, limit: int) -> tuple[bytes, bool]:
-    """Read stream until EOF or until limit + 1 bytes; return (the bytes, passed_limit).
+def _read_stderr_detail(stderr_path: Path, temporary_root: Path) -> str:
+    """At most MAX_RUNTIME_DETAIL_BYTES from the end of the runtime's standard error.
 
-    Reading stops one byte past the limit, so a stream that never ends is still
-    bounded: the caller learns the limit was passed instead of reading it all.
+    Standard error is only ever shown to a person in a failure message, never
+    parsed, so it is decoded with replacement and an invalid byte is not fatal.
+    The end is kept because a runtime that floods standard error leaves its last
+    words there. The temporary folder's path is replaced first: the runtime was
+    given paths inside it on its command line and may repeat them, and this tool
+    never prints an absolute path from this machine that nobody gave it.
     """
-    parts: list[bytes] = []
-    size = 0
-    while size <= limit:
-        chunk = stream.read(min(RUNTIME_OUTPUT_CHUNK_SIZE, limit + 1 - size))
-        if not chunk:
-            break
-        parts.append(chunk)
-        size += len(chunk)
-    return b"".join(parts), size > limit
+    size = stderr_path.stat().st_size
+    with open(stderr_path, "rb") as error_file:
+        if size > MAX_RUNTIME_DETAIL_BYTES:
+            error_file.seek(-MAX_RUNTIME_DETAIL_BYTES, os.SEEK_END)
+        detail_bytes = error_file.read(MAX_RUNTIME_DETAIL_BYTES)
+    detail = detail_bytes.decode("utf-8", errors="replace").strip()
+    return detail.replace(str(temporary_root), "<temporary folder>")
 
 
 def run_content_report(
@@ -378,11 +381,23 @@ def run_content_report(
     it and no test runs a real mw3. The command is contract 3's:
     `mw3 --content-report --install <game folder> --write-dir <folder> --pack-library <folder>`.
 
-    Standard output is read up to MAX_REPORT_BYTES + 1 bytes, so a runtime that
-    prints without end cannot fill memory; more than MAX_REPORT_BYTES is raised as
-    ReportUnreadableError. The function raises subprocess.TimeoutExpired when the
-    runtime does not finish within RUNTIME_TIMEOUT_SECONDS, FileNotFoundError when
-    no such executable is found, and RuntimeFailedError when it exits nonzero.
+    The runtime's standard output and standard error each go to their own file in
+    the temporary folder of the run — the folder that holds write_dir — passed to
+    subprocess.run as open files, with stdin=DEVNULL, the command as a list of
+    arguments with no shell, and timeout=RUNTIME_TIMEOUT_SECONDS. A file cannot
+    fill and block the runtime the way a pipe can, and a child process that
+    inherits the handle cannot make this function wait once the runtime is gone,
+    so the timeout is the only wait. When the limit passes, subprocess.run kills
+    the runtime and raises subprocess.TimeoutExpired.
+
+    Once the runtime has ended, the output file's size is checked before the file
+    is read: more than MAX_REPORT_BYTES is raised as ReportUnreadableError, and at
+    most MAX_REPORT_BYTES are read. Those bytes are decoded strictly as UTF-8 —
+    a leading byte order mark is accepted — and a decoding error is also raised as
+    ReportUnreadableError, never repaired. The function raises FileNotFoundError
+    when no such executable is found, and RuntimeFailedError when the runtime
+    exits nonzero, with at most MAX_RUNTIME_DETAIL_BYTES of its standard error in
+    the message.
     """
     command = [
         str(runtime_exe),
@@ -394,48 +409,37 @@ def run_content_report(
         "--pack-library",
         str(pack_library),
     ]
-    process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-    # Each stream is drained by its own thread up to its limit: the main thread's
-    # wait keeps the timeout working for a runtime that prints nothing, and a stream
-    # nobody drains could block the runtime on a full pipe.
-    results: dict[str, tuple[bytes, bool]] = {}
-
-    def drain(key: str, stream: BinaryIO, limit: int) -> None:
-        results[key] = _read_up_to(stream, limit)
-
-    readers = [
-        threading.Thread(
-            target=drain, args=("stdout", process.stdout, MAX_REPORT_BYTES), daemon=True
-        ),
-        threading.Thread(
-            target=drain, args=("stderr", process.stderr, MAX_RUNTIME_DETAIL_BYTES), daemon=True
-        ),
-    ]
-    for reader in readers:
-        reader.start()
-    try:
-        returncode = process.wait(timeout=RUNTIME_TIMEOUT_SECONDS)
-    except subprocess.TimeoutExpired:
-        process.kill()
-        process.wait()
-        for reader in readers:
-            reader.join()
-        _stdout, passed_limit = results.get("stdout", (b"", False))
-        if passed_limit:
-            raise ReportUnreadableError(
-                f"its standard output is longer than {MAX_REPORT_BYTES} bytes"
-            ) from None
-        raise
-    for reader in readers:
-        reader.join()
-    stdout, passed_limit = results["stdout"]
-    if passed_limit:
+    # The temporary folder check_pack_folder made for this run holds write_dir and
+    # pack_library; the two capture files sit beside them, where the runtime — told
+    # only about write_dir and pack_library — never looks.
+    temporary_root = write_dir.parent
+    stdout_path = temporary_root / "content-report.stdout"
+    stderr_path = temporary_root / "content-report.stderr"
+    with open(stdout_path, "wb") as stdout_file, open(stderr_path, "wb") as stderr_file:
+        completed = subprocess.run(
+            command,
+            stdin=subprocess.DEVNULL,
+            stdout=stdout_file,
+            stderr=stderr_file,
+            timeout=RUNTIME_TIMEOUT_SECONDS,
+            # A failing runtime is reported below with its own message, so the exit
+            # code is read by hand and no exception is wanted here.
+            check=False,
+        )
+    if stdout_path.stat().st_size > MAX_REPORT_BYTES:
         raise ReportUnreadableError(f"its standard output is longer than {MAX_REPORT_BYTES} bytes")
-    if returncode != 0:
-        detail = results["stderr"][0].decode("utf-8", errors="replace").strip()
-        message = f"the runtime exited with code {returncode}"
+    if completed.returncode != 0:
+        detail = _read_stderr_detail(stderr_path, temporary_root)
+        message = f"the runtime exited with code {completed.returncode}"
         raise RuntimeFailedError(f"{message}: {detail}" if detail else message)
-    return stdout.decode("utf-8", errors="replace")
+    with open(stdout_path, "rb") as report_file:
+        report_bytes = report_file.read(MAX_REPORT_BYTES)
+    try:
+        text = report_bytes.decode("utf-8")
+    except UnicodeDecodeError as error:
+        raise ReportUnreadableError(f"its standard output is not UTF-8: {error}") from error
+    # A leading byte order mark is accepted and dropped.
+    return text.removeprefix("\ufeff")
 
 
 def parse_report(text: str) -> dict[str, Any]:
