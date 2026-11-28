@@ -3,30 +3,29 @@ MechWarrior 3 Rebuild for Windows (64-bit)
 
 What this is
 ------------
-An unofficial fan rebuild of the programs of MechWarrior 3 and its expansion
-Pirate's Moon: the original games' logic, rewritten to run on modern Windows
-without DDrawCompat, dgVoodoo or other helpers. One package holds both games
-and a launcher to pick between them. It is a personal learning project, free and not sold, and is
+An unofficial fan rebuild of MechWarrior 3's program: the original game's
+logic, rewritten to run on modern Windows without DDrawCompat, dgVoodoo or
+other helpers. It is a personal learning project, free and not sold, and is
 not affiliated with or endorsed by Microsoft or MicroProse. MechWarrior is a
 trademark of Microsoft.
 
 Please report bugs (below).
 
-It contains no part of either game. You need your own MechWarrior 3: an
+It contains no part of the game. You need your own MechWarrior 3: an
 installed copy (version 1.2 is best; 1.0 plays), the disc, a disc image or a
-download of one (.zip, .7z, .rar). Pirate's Moon needs your own Pirate's
-Moon the same way; each game works without the other.
+download of one (.zip, .7z, .rar).
+
+Pirate's Moon has its own rebuild, and the BattleTech launcher can install
+and start both; this package is MechWarrior 3 on its own.
 
 Installing
 ----------
-Run MW3-Rebuild-Setup.exe and start "MechWarrior 3 Rebuild" from the Start
-menu or the desktop: the launcher, which finds your games, sets them up and
-starts the one you click (MECHWARRIOR 3 or PIRATE'S MOON). Its GAME FILES
-finds or installs either game and adds music from the disc; UPDATES looks
-for a newer release. "MechWarrior 3" in the Start menu goes straight into
-that game.
+Run MW3-alone-Setup.exe and start "MechWarrior 3" from the Start menu or the
+desktop. It installs to Program Files\MechWarrior 3 (or, for just you, your
+own Programs folder). A MechWarrior 3 Rebuild installed on its own before
+1.8.3 is replaced in its own folder.
 (Or, from the zip: unzip this folder anywhere (not inside your MechWarrior 3
-folder) and run mw3launcher.exe, or mw3.exe or mw3pm.exe for a game alone.)
+folder) and run mw3.exe.)
 
 The setup asks for the folder every time. Installing a new version to a
 different folder leaves the old folder's files there; delete them yourself.
@@ -48,10 +47,7 @@ On the first start:
   even a zip inside a zip; nothing to unpack by hand). It says what it
   found, installs it into a folder of its own with a progress bar and
   Cancel, then goes on into the game. SEARCH AGAIN looks again, and for a
-  disc in a drive. Pirate's Moon's own program (mw3pm.exe) does the same
-  for Pirate's Moon. From the launcher (GAME FILES, or a game not found
-  yet), an install ends back on the launcher's games, so you can set up the
-  other game too; then click the game to play.
+  disc in a drive.
 - It names the data version it found. Version 1.0 plays as 1.2: the
   rebuild makes the 1.2 patch's changes itself as the data loads, without
   changing your files. Only data of another version (or a mod) is offered
@@ -61,6 +57,21 @@ On the first start:
   small helper mw3indeo.exe. If that cannot play them, mw3import.exe
   converts them once instead, with a progress window (about a minute). The
   game runs without movies if both fail.
+
+The setup menu and updates
+--------------------------
+Shift + Alt + F1 opens the setup menu over any screen, a mission included,
+and pauses the game until you leave it (Esc). GAME FILES shows the game
+files in use (CHANGE picks others), UPDATES checks for a newer version,
+REPORT A PROBLEM opens the report page, CHECK MY FILES checks the program
+and game files, RESET SETTINGS puts every setting back to its default,
+UPGRADES opens the Upgrades page and OPEN MY DATA FOLDER opens the folder
+below.
+
+The game checks for a new version once a day. When one is out, a small
+notice in the corner says so, with the keys to press; the update backs up
+your pilots and settings, replaces the game in place and starts it again.
+UPDATES turns the daily check off.
 
 From the command line
 ---------------------
@@ -87,8 +98,8 @@ track03.ogg and so on (or .wav, .flac, .mp3), numbered as the CD's tracks.
 
 Mods
 ----
-A start from the launcher or the main menu always plays the original game.
-Mods are turned on inside the game, per campaign:
+A start from the main menu always plays the original game. Mods are turned
+on inside the game, per campaign:
 
 1. MODS on the main menu. Campaigns are at the left (the game's own first),
    your mods at the right.
@@ -108,9 +119,6 @@ If IMPORT says "N warnings", the mod has files the game cannot use as they
 are; the rest is added, and INFO lists each warning. MISSIONS plays any one
 mission of a campaign at once. Every button says what it does when the
 mouse is over it.
-Pirate's Moon has its own MODS screen. A Pirate's Moon mod imported in
-MechWarrior 3 (or the other way round), with the game started from the
-launcher, is handed to the other game, which adds it at its next start.
 In multiplayer every player needs the same mods.
 How to make a mod: docs/modding.md in the project on GitHub.
 
@@ -127,7 +135,7 @@ Keys and options that differ from the original
       mw3.exe --original
   for one run. The fixes the game needs to run on a modern PC stay on.
 - On a wide screen the menus use the whole width (WIDE MENUS on the
-  UPGRADES page; off gives the original's 4:3 menus, centred).
+  UPGRADES page; off gives the original's 4:3 menus, centered).
 - MULTIPLAYER on the main menu plays the original's network games over the
   internet or a local network; every player needs the same game and the
   same mods (its MODS tab), and 1.0 and 1.2 game files play together. Two
@@ -144,13 +152,9 @@ Everything the game writes goes to:
 (paste that into Explorer's address bar). It holds mw3.cfg (the install
 folder, windowed=), your pilots and saves, the settings, the converted
 movies (video\) and music (music\), your mods (mods\) and mw3.log.
-Pirate's Moon keeps its own beside it, in
-%APPDATA%\BattleTech\Pirate's Moon\. Uninstalling the rebuild keeps
-these folders, and installing a new version keeps your pilots,
-saves, settings and mods. Your MechWarrior 3 install is only read, never changed.
-Deleting this folder resets everything. To keep it on another drive: in the
-launcher, GAME FILES, MY DATA FOLDER. It is copied and checked first, and the old
-copy is removed only if you say so.
+Uninstalling the rebuild keeps this folder, and installing a new version
+keeps your pilots, saves, settings and mods. Your MechWarrior 3 install is
+only read, never changed. Deleting this folder resets everything.
 
 mw3.log is written new at every start; the start before it is kept as
 mw3.old.log, so after a crash the crash's log is mw3.old.log if you have
@@ -159,20 +163,20 @@ started the game again since.
 Known gaps
 ----------
 - Resizing the window in the middle of a mission may put the HUD out of
-  place (we could not make that happen here; a report with your window size
+  place (it has not been seen in testing; a report with your window size
   helps).
 - Mech speed in shallow water and on hills is the original's.
 
 Reporting a bug
 ---------------
-Open an issue at https://github.com/telltaleatheist/mw3-re/issues
+Open an issue at https://github.com/telltaleatheist/mech3-re/issues
+(REPORT A PROBLEM in the setup menu opens it).
 Please include:
 - what you did and what happened (a screenshot helps),
 - the mission, and whether --original plays the same way,
-- mw3.log from the folder above (mw3.old.log if you started again since;
-  Pirate's Moon's is in its own folder beside it).
+- mw3.log from the folder above (mw3.old.log if you started again since).
 
-Licences
+Licenses
 --------
-The libraries this program uses and their licences are listed in
-THIRD-PARTY.txt; their own licence files are in licenses\.
+The libraries this program uses and their licenses are listed in
+THIRD-PARTY.txt; their own license files are in licenses\.

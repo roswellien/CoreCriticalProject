@@ -1462,7 +1462,9 @@ rekit::sdl::MenuHooks menu_hooks(const Args& a, mech3::Mech3App& app, mech3::Gam
   h.update.restart_args = sdlfe::restart_args(g_start_args, sdlfe::RestartTo{});
   if (world && *world) {
     const std::filesystem::path w(world);
-    h.update.catalogs = {"file://" + (w / "catalog.json").generic_string()};
+    // file:/// with a drive path too (file:///E:/...): the kit's fetch takes only file:/// (2026-11-28).
+    const std::string cat = (w / "catalog.json").generic_string();
+    h.update.catalogs = {"file://" + std::string(cat.rfind('/', 0) == 0 ? "" : "/") + cat};
     const char* key = SDL_getenv("MW3_UPDATE_KEY");
     h.update.keys = {key ? key : ""};
     h.update.temp = (w / "temp").string();

@@ -178,7 +178,8 @@ begin
       OldUninstaller := RemoveQuotes(Un);
       if not RegQueryStringValue(HKA, OldKey, 'Inno Setup: Selected Tasks', OldTasks) then OldTasks := '';
       Log('An earlier MechWarrior 3 alone in ' + OldDir + ': replaced in place.');
-    end;
+    end else
+      Log('The launcher''s earlier registration (' + Loc + ') is not MechWarrior 3 alone: left alone.');
   end;
 end;
 
