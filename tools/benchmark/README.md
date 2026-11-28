@@ -79,8 +79,22 @@ The launcher's Settings & Steam page has a **Run Benchmark** button for players.
 `player.py` with the bundled planner Python (`Tools/PlannerPython`), the installed
 `Planner` folder and the installed `NativePreview` runtime. The installer copies
 `player.py`, `run.py`, `freeze.py` and the suite and recipe fixtures into a `Benchmark`
-folder. The coordinator reads the saved Play settings and active packs the same way as
-`run.py`, so the run uses what Play would launch.
+folder.
+
+The player picks one of two modes; `run.py` takes the same choice as `--mode`:
+
+- **Current launcher settings** (`current`, the default): the coordinator reads the saved
+  Play settings and active packs the same way as `run.py`, so the run uses what Play would
+  launch.
+- **Stock settings** (`stock`): the original game's look at the saved resolution and window
+  mode, as a baseline for what the upgrades cost. No packs are loaded, so there are no
+  upgraded models, skins or normal maps. Lighting and parallax are off, as are dynamic
+  lighting, shadows, headlights, water detail and cloud detail. Anti-aliasing is off,
+  anisotropic filtering is 1, the draw range is the original 800 with the game's own fog,
+  and flares use the original style. The night scene (c4mp2) gets no forced headlights
+  in this mode, so it is dark.
+
+Both modes replay the same frozen logs.
 
 The reference logs come from the player's original install and never ship. On the first
 run, the coordinator generates each scene's log with `freeze.py`, which records twice
@@ -93,12 +107,27 @@ run and names the folder to delete.
 The digests in `suite-benchmark.json` belong to the build that qualified the suite.
 Determinism is proven only for one build on one machine, so a different digest only
 warns. Each report is compared only with the player's own newest earlier report that
-has the same KEY and effective settings.
+has the same mode, KEY and effective settings.
 
 The coordinator prints progress lines that start with `BENCHMARK-EVENT ` followed by JSON.
 Results go under `results/TIMESTAMP/`, with `report.json` beside the suite output. The
-report lists average FPS, 1% low FPS, and p95 and p99 frame times for each scene. The
-overall figures pool the measured frames from all four scenes, using the native formulas.
+report (version 2) lists average FPS, 1% low FPS, and p95 and p99 frame times for each
+scene, and the mode. The `overall` figures pool the measured frames from all four scenes,
+using the native formulas, so the longer scenes weigh more. `average_fps` and
+`average_low_1_percent_fps` are plain means of the four scene figures, so each scene
+counts equally. The score is built from those two:
+
+```text
+score = (average_fps + average_low_1_percent_fps) x 50, rounded to a whole number
+```
+
+Halves round up. Higher is better, and both raw speed and smoothness raise it.
+
+The launcher shows the newest saved report in a card under the button: the score, the
+two averages, each scene's average FPS and 1% low, the mode, the finish time and the GPU.
+**Results History** lists every saved report, newest first. A report saved before scores
+existed (version 1) is listed as a current-settings run, and the launcher computes its
+averages and score from the saved scene figures with the same formula.
 If a scene loses window focus, the native summary records the reason. The launcher then
 reports that the run was stopped and not scored, and asks the player to keep the game
 in front. The button requires a game executable that supports `--arena-record-every-update`
