@@ -1,7 +1,7 @@
 """Check the agent instruction files and shared skills for missing paths, size and drift.
 
-`AGENTS.md` is the single source of agent rules; `CLAUDE.md` and
-`.github/copilot-instructions.md` only point to it. This check keeps the three
+`AGENTS.md` is the single source of agent rules; `CLAUDE.md`, `GEMINI.md` and
+`.github/copilot-instructions.md` only point to it. This check keeps the four
 files trustworthy:
 
 - Every repository path they name in backticks, and every Claude Code `@` import,
@@ -14,8 +14,9 @@ files trustworthy:
   stay under 200 lines.
 - The must-follow part of `AGENTS.md` (everything before the first
   "## Commands and layout" or "## Where to find more" heading) fits in 4,000
-  characters, because Copilot code review reads only the first 4,000 characters
-  of an instruction file.
+  characters. Every agent reads it first, and short rule lists are followed more
+  reliably, so reference material belongs further down or in docs/. (GitHub's
+  documentation names no character limit for Copilot; checked 2026-11-27.)
 
 Shared skills live in `.agents/skills/core-critical-<task>/`, with an exact copy
 in `.claude/skills/` for Claude Code (made by `tools/agents/sync_skills.py`):
@@ -47,7 +48,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-AGENT_FILES = ("AGENTS.md", "CLAUDE.md", ".github/copilot-instructions.md")
+AGENT_FILES = ("AGENTS.md", "CLAUDE.md", "GEMINI.md", ".github/copilot-instructions.md")
 
 MAX_LINES = 200
 WARNING_LINES = 150
@@ -269,7 +270,8 @@ def _check_size(agents_text: str) -> list[Finding]:
             Finding(
                 "error",
                 f"AGENTS.md's must-follow part is {must_follow} characters, over the "
-                f"{MAX_MUST_FOLLOW_CHARACTERS} that Copilot code review reads; {SHRINK_ADVICE}.",
+                f"{MAX_MUST_FOLLOW_CHARACTERS}-character limit that keeps the rules every agent reads "
+                f"first short; {SHRINK_ADVICE}.",
             )
         )
     return findings
