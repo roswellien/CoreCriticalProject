@@ -58,8 +58,8 @@ internal static class BenchmarkRunnerChecks
             "\"previous\":{\"finished\":\"2026-11-25T10:00:00Z\",\"overall\":{\"average_fps\":50,\"low_1_percent_fps\":35,\"p95_ms\":22,\"p99_ms\":28}}}}";
         var result = BenchmarkRunner.ParseEvent(Result)!;
         var report = result.Report!;
-        Check(report.Scenes.Count == 1 && report.Scenes[0].Name == "c1mp1" && report.Scenes[0].P99Ms == 24.25, "scene figures");
-        Check(report.Overall.AverageFps == 60 && report.Previous!.AverageFps == 50, "overall and previous figures");
+        Check(report.Scenes.Count == 1 && report.Scenes[0].Name == "c1mp1" && report.Scenes[0].LowOnePercentFps == 41.2,
+            "scene figures");
         Check(report.OutputDirectory == "C:/results/1" && report.Gpu == "Test GPU", "report metadata");
         Check(report.Mode == "current", "version 1 report counts as current mode");
         Check(report.AverageFps == 64.93 && report.AverageLowOnePercentFps == 41.2,

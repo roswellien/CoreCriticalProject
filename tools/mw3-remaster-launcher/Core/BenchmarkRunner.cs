@@ -7,7 +7,9 @@ using System.Text.Json;
 namespace MW3RemasterLauncher.Core;
 
 /// <summary>One figure set for a benchmark scene or the whole suite.</summary>
-public sealed record BenchmarkFigures(string Name, double AverageFps, double LowOnePercentFps, double P95Ms, double P99Ms);
+// report.json also holds p95/p99 frame times and pooled overall figures; the card shows
+// only these, so the launcher reads only these.
+public sealed record BenchmarkFigures(string Name, double AverageFps, double LowOnePercentFps);
 
 /// <summary>
 /// What the settings page shows after a finished benchmark: the scene table plus the mode, the
@@ -15,9 +17,6 @@ public sealed record BenchmarkFigures(string Name, double AverageFps, double Low
 /// </summary>
 public sealed record BenchmarkReport(
     IReadOnlyList<BenchmarkFigures> Scenes,
-    BenchmarkFigures Overall,
-    BenchmarkFigures? Previous,
-    string? PreviousFinished,
     string? Gpu,
     IReadOnlyList<string> ReferenceMismatchScenes,
     string? OutputDirectory,
@@ -229,9 +228,7 @@ public sealed class BenchmarkRunner
 
     private static BenchmarkFigures Figures(string name, JsonElement element) => new(name,
         element.GetProperty("average_fps").GetDouble(),
-        element.GetProperty("low_1_percent_fps").GetDouble(),
-        element.GetProperty("p95_ms").GetDouble(),
-        element.GetProperty("p99_ms").GetDouble());
+        element.GetProperty("low_1_percent_fps").GetDouble());
 
     private static BenchmarkReport ParseReport(JsonElement report, string? output)
     {
@@ -246,21 +243,16 @@ public sealed class BenchmarkRunner
         var score = scoreNumber.HasValue
             ? (int)scoreNumber.Value
             : BenchmarkScore.Compute(averageFps, averageLowOnePercentFps);
-        BenchmarkFigures? previous = null;
-        string? previousFinished = null;
         int? previousScore = null;
         if (report.TryGetProperty("previous", out var earlier) && earlier.ValueKind == JsonValueKind.Object)
         {
-            previous = Figures("Previous", earlier.GetProperty("overall"));
-            previousFinished = Text(earlier, "finished");
             var earlierScore = Number(earlier, "score");
             if (earlierScore.HasValue) previousScore = (int)earlierScore.Value;
         }
         var mismatches = report.TryGetProperty("reference_mismatch_scenes", out var list)
             ? list.EnumerateArray().Select(item => item.GetString()!).ToList()
             : new List<string>();
-        return new BenchmarkReport(scenes, Figures("Overall", report.GetProperty("overall")), previous,
-            previousFinished, Text(report, "gpu"), mismatches, output,
+        return new BenchmarkReport(scenes, Text(report, "gpu"), mismatches, output,
             mode, finished, averageFps, averageLowOnePercentFps, score, previousScore);
     }
 
