@@ -281,30 +281,88 @@ public sealed class BenchmarkRunner
         "unsupported" => item.Message ?? "This game build does not include the benchmark. Update Core Critical.",
         _ => "The benchmark failed: " + (item.Message ?? "unknown error"),
     };
+}
 
-    /// <summary>A fixed-width results table for the settings page.</summary>
-    public static string FormatReport(BenchmarkReport report)
+/// <summary>
+/// Turns a saved report into the text the results card and the history window show, so those
+/// texts can be checked without a window.
+/// </summary>
+public static class BenchmarkDisplay
+{
+    /// <summary>One row of the per-scene table on the results card.</summary>
+    public sealed record BenchmarkSceneRow(string Label, string AverageFps, string LowOnePercentFps);
+
+    /// <summary>One row of the results history window.</summary>
+    public sealed record BenchmarkHistoryRow(string Finished, string Mode, string Score, string AverageFps, string AverageLowOnePercentFps);
+
+    public static string ModeLabel(string mode) =>
+        mode == BenchmarkRunner.StockMode ? "Stock settings" : "Current launcher settings";
+
+    // The suite always plays its scenes in the same order, so a letter per scene is easier to
+    // talk about than the map ids.
+    public static string SceneLabel(int index, string sceneId) =>
+        "Scene " + (char)('A' + index) + "  " + sceneId;
+
+    public static IReadOnlyList<BenchmarkSceneRow> SceneRows(BenchmarkReport report)
     {
         var culture = CultureInfo.InvariantCulture;
-        var text = new StringBuilder();
-        text.AppendLine(string.Format(culture, "{0,-9}{1,10}{2,10}{3,10}{4,10}", "Scene", "Avg FPS", "1% low", "p95 ms", "p99 ms"));
-        void Row(BenchmarkFigures row) => text.AppendLine(string.Format(culture, "{0,-9}{1,10:F1}{2,10:F1}{3,10:F2}{4,10:F2}",
-            row.Name, row.AverageFps, row.LowOnePercentFps, row.P95Ms, row.P99Ms));
-        foreach (var scene in report.Scenes) Row(scene);
-        Row(report.Overall);
-        if (report.Previous is { AverageFps: > 0 } previous)
+        var rows = new List<BenchmarkSceneRow>();
+        for (var index = 0; index < report.Scenes.Count; index++)
         {
-            var change = (report.Overall.AverageFps - previous.AverageFps) / previous.AverageFps * 100;
-            text.AppendLine();
-            text.AppendLine(string.Format(culture, "Previous run with the same settings ({0}): {1:F1} average FPS ({2:+0.0;-0.0}%).",
-                report.PreviousFinished ?? "earlier", previous.AverageFps, change));
+            var scene = report.Scenes[index];
+            rows.Add(new BenchmarkSceneRow(
+                SceneLabel(index, scene.Name),
+                scene.AverageFps.ToString("F1", culture),
+                scene.LowOnePercentFps.ToString("F1", culture)));
         }
-        if (report.ReferenceMismatchScenes.Count > 0)
+        return rows;
+    }
+
+    public static string FinishedText(string? finished)
+    {
+        // Reports store the finish time as UTC ISO text, but the player reads local time.
+        if (DateTimeOffset.TryParse(finished, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out var moment))
+            return moment.ToLocalTime().ToString("yyyy-MM-dd HH:mm", CultureInfo.InvariantCulture);
+        return "unknown time";
+    }
+
+    public static string DetailsText(BenchmarkReport report)
+    {
+        var parts = new List<string> { ModeLabel(report.Mode), FinishedText(report.Finished) };
+        if (!string.IsNullOrEmpty(report.Gpu)) parts.Add(report.Gpu);
+        return string.Join(" · ", parts);
+    }
+
+    public static string? ChangeText(BenchmarkReport report)
+    {
+        // Without a positive previous score there is nothing meaningful to compare against.
+        if (report.PreviousScore is not { } previousScore || previousScore <= 0) return null;
+        var culture = CultureInfo.InvariantCulture;
+        var changePercent = (report.Score - previousScore) / (double)previousScore * 100;
+        return "Previous run in this mode with the same settings: score " + previousScore.ToString(culture) +
+            " (" + changePercent.ToString("+0.0;-0.0", culture) + "%).";
+    }
+
+    public static string? ReferenceNote(BenchmarkReport report)
+    {
+        if (report.ReferenceMismatchScenes.Count == 0) return null;
+        return "Your replays for " + string.Join(", ", report.ReferenceMismatchScenes) +
+            " differ from the reference build's, so compare these results only with your own earlier runs.";
+    }
+
+    public static IReadOnlyList<BenchmarkHistoryRow> HistoryRows(IReadOnlyList<BenchmarkReport> reports)
+    {
+        var culture = CultureInfo.InvariantCulture;
+        var rows = new List<BenchmarkHistoryRow>();
+        foreach (var report in reports)
         {
-            text.AppendLine();
-            text.AppendLine("Your replays for " + string.Join(", ", report.ReferenceMismatchScenes) +
-                " differ from the reference build's, so compare these results only with your own earlier runs.");
+            rows.Add(new BenchmarkHistoryRow(
+                FinishedText(report.Finished),
+                ModeLabel(report.Mode),
+                report.Score.ToString("0", culture),
+                report.AverageFps.ToString("F1", culture),
+                report.AverageLowOnePercentFps.ToString("F1", culture)));
         }
-        return text.ToString().TrimEnd();
+        return rows;
     }
 }

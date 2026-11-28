@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.IO;
 using MW3RemasterLauncher.Core;
 
@@ -60,12 +61,6 @@ internal static class BenchmarkRunnerChecks
         Check(report.Scenes.Count == 1 && report.Scenes[0].Name == "c1mp1" && report.Scenes[0].P99Ms == 24.25, "scene figures");
         Check(report.Overall.AverageFps == 60 && report.Previous!.AverageFps == 50, "overall and previous figures");
         Check(report.OutputDirectory == "C:/results/1" && report.Gpu == "Test GPU", "report metadata");
-        var table = BenchmarkRunner.FormatReport(report);
-        Check(table.Contains("Avg FPS") && table.Contains("1% low") && table.Contains("p95 ms") && table.Contains("p99 ms"),
-            "table header");
-        Check(table.Contains("c1mp1          64.9      41.2     19.50     24.25"), "scene row layout:\n" + table);
-        Check(table.Contains("Overall") && table.Contains("+20.0%"), "overall row or previous-run change:\n" + table);
-        Check(table.Contains("c4mp2") && table.Contains("your own earlier runs"), "reference mismatch note");
         Check(report.Mode == "current", "version 1 report counts as current mode");
         Check(report.AverageFps == 64.93 && report.AverageLowOnePercentFps == 41.2,
             "version 1 averages fall back to the scene mean");
@@ -95,6 +90,34 @@ internal static class BenchmarkRunnerChecks
             "version 2 averages come from the report");
         Check(stockResult.Score == 4000, "version 2 score comes from the report");
         Check(stockResult.PreviousScore == 3900, "previous score comes from the previous block");
+
+        // The results card's and history window's text decisions, checked without a window.
+        Check(BenchmarkDisplay.ModeLabel(BenchmarkRunner.CurrentMode) == "Current launcher settings", "current mode label");
+        Check(BenchmarkDisplay.ModeLabel(BenchmarkRunner.StockMode) == "Stock settings", "stock mode label");
+        Check(BenchmarkDisplay.SceneLabel(0, "c1mp1") == "Scene A  c1mp1", "first scene gets letter A");
+        Check(BenchmarkDisplay.SceneLabel(3, "c4mp2") == "Scene D  c4mp2", "fourth scene gets letter D");
+        var sceneRows = BenchmarkDisplay.SceneRows(report);
+        Check(sceneRows.Count == 1 && sceneRows[0].Label == "Scene A  c1mp1" &&
+            sceneRows[0].AverageFps == "64.9" && sceneRows[0].LowOnePercentFps == "41.2",
+            "scene rows format the figures with one decimal");
+        Check(BenchmarkDisplay.ChangeText(report) == null, "a report without a previous score has no comparison");
+        var changeText = BenchmarkDisplay.ChangeText(stockResult);
+        Check(changeText != null && changeText.Contains("3900") && changeText.Contains("+2.6%"),
+            "comparison names the previous score and the signed change:\n" + changeText);
+        var referenceNote = BenchmarkDisplay.ReferenceNote(report);
+        Check(referenceNote != null && referenceNote.Contains("c4mp2") && referenceNote.Contains("your own earlier runs"),
+            "reference mismatch note");
+        Check(BenchmarkDisplay.ReferenceNote(stockResult) == null, "no mismatched scenes means no note");
+        Check(BenchmarkDisplay.FinishedText(null) == "unknown time", "missing finish time reads as unknown");
+        Check(BenchmarkDisplay.FinishedText("not a date") == "unknown time", "unparseable finish time reads as unknown");
+        Check(BenchmarkDisplay.FinishedText("2026-11-28T10:00:00Z") ==
+            new DateTimeOffset(2026, 11, 28, 10, 0, 0, TimeSpan.Zero).ToLocalTime().ToString("yyyy-MM-dd HH:mm", CultureInfo.InvariantCulture),
+            "finish time is shown in local time");
+        var historyRows = BenchmarkDisplay.HistoryRows(new[] { stockResult, report });
+        Check(historyRows.Count == 2 && historyRows[0].Mode == "Stock settings" && historyRows[1].Mode == "Current launcher settings",
+            "history keeps the report order");
+        Check(historyRows[0].Score == "4000" && historyRows[0].AverageFps == "50.0" && historyRows[0].AverageLowOnePercentFps == "30.0",
+            "history formats the score as a whole number and the averages with one decimal");
 
         // tools/benchmark/tests/test_player.py pins the same numbers for the coordinator.
         var sharedV1 = BenchmarkRunner.ParseEvent("BENCHMARK-EVENT {\"event\":\"result\",\"output\":\"C:/results/3\",\"report\":{" +

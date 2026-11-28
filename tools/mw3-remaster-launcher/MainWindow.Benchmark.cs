@@ -1,3 +1,5 @@
+using System.Globalization;
+using System.IO;
 using System.Windows;
 using MW3RemasterLauncher.Core;
 
@@ -16,9 +18,12 @@ public partial class MainWindow
                 MessageBoxButton.OK, MessageBoxImage.Information);
             return;
         }
-        // Settings are saved as they change, and the benchmark reads that saved file through
-        // the Play planner, so it uses the same graphics settings and packs Play would.
+        // In the current mode the benchmark reads the saved settings through the Play planner,
+        // so save first: it then uses the same graphics settings and packs Play would.
         _settingsMgr.Save();
+        // Read the chosen mode once, before the run starts: the radio buttons are disabled
+        // while the benchmark runs, so they cannot change under it.
+        var mode = RadioBenchmarkStock.IsChecked == true ? BenchmarkRunner.StockMode : BenchmarkRunner.CurrentMode;
         _nativeSessionActive = true; // Blocks Play, pack installs and update prompts meanwhile.
         // Restore exactly these afterwards: Play may have been disabled for another reason.
         var playWasEnabled = BtnLaunchGame.IsEnabled;
@@ -28,8 +33,9 @@ public partial class MainWindow
         BtnInstallPack.IsEnabled = false;
         ListPacks.IsEnabled = false;
         BtnRunBenchmark.IsEnabled = false;
+        RadioBenchmarkCurrent.IsEnabled = false;
+        RadioBenchmarkStock.IsEnabled = false;
         BtnCancelBenchmark.Visibility = Visibility.Visible;
-        TxtBenchmarkResult.Visibility = Visibility.Collapsed;
         TxtBenchmarkStatus.Visibility = Visibility.Visible;
         TxtBenchmarkStatus.Foreground = (System.Windows.Media.Brush)FindResource("BrushMuted");
         TxtBenchmarkStatus.Text = "Starting the benchmark...";
@@ -38,15 +44,14 @@ public partial class MainWindow
         {
             var runner = new BenchmarkRunner(_basePath, _nativeGameRunner);
             var outcome = await runner.RunAsync(
-                BenchmarkRunner.CurrentMode,
+                mode,
                 // RunAsync resumes on the UI thread, so progress can update the page directly.
                 item => TxtBenchmarkStatus.Text = BenchmarkRunner.DescribeProgress(item),
                 _benchmarkCancellation.Token);
             if (outcome.Report is { } report)
             {
                 TxtBenchmarkStatus.Text = report.Gpu is { } gpu ? $"Finished on {gpu}." : "Finished.";
-                TxtBenchmarkResult.Text = BenchmarkRunner.FormatReport(report);
-                TxtBenchmarkResult.Visibility = Visibility.Visible;
+                ShowBenchmarkReport(report);
             }
             else
             {
@@ -69,6 +74,8 @@ public partial class MainWindow
             _benchmarkCancellation = null;
             BtnCancelBenchmark.Visibility = Visibility.Collapsed;
             BtnRunBenchmark.IsEnabled = true;
+            RadioBenchmarkCurrent.IsEnabled = true;
+            RadioBenchmarkStock.IsEnabled = true;
             _nativeSessionActive = false;
             BtnLaunchGame.IsEnabled = playWasEnabled;
             BtnInstallPack.IsEnabled = installWasEnabled;
@@ -77,4 +84,60 @@ public partial class MainWindow
     }
 
     private void BtnCancelBenchmark_Click(object sender, RoutedEventArgs e) => _benchmarkCancellation?.Cancel();
+
+    // Fills the results card from a report, or shows the card's empty state when there is no
+    // saved run yet.
+    private void ShowBenchmarkReport(BenchmarkReport? report)
+    {
+        if (report is null)
+        {
+            PanelBenchmarkResults.Visibility = Visibility.Collapsed;
+            TxtBenchmarkEmpty.Visibility = Visibility.Visible;
+            return;
+        }
+        PanelBenchmarkResults.Visibility = Visibility.Visible;
+        TxtBenchmarkEmpty.Visibility = Visibility.Collapsed;
+        var culture = CultureInfo.InvariantCulture;
+        TxtBenchmarkScore.Text = report.Score.ToString(culture);
+        TxtBenchmarkAverageFps.Text = report.AverageFps.ToString("F1", culture);
+        TxtBenchmarkAverageLow.Text = report.AverageLowOnePercentFps.ToString("F1", culture);
+        ListBenchmarkScenes.ItemsSource = BenchmarkDisplay.SceneRows(report);
+        TxtBenchmarkDetails.Text = BenchmarkDisplay.DetailsText(report);
+        var change = BenchmarkDisplay.ChangeText(report);
+        TxtBenchmarkChange.Text = change ?? string.Empty;
+        TxtBenchmarkChange.Visibility = change is null ? Visibility.Collapsed : Visibility.Visible;
+        var referenceNote = BenchmarkDisplay.ReferenceNote(report);
+        TxtBenchmarkReferenceNote.Text = referenceNote ?? string.Empty;
+        TxtBenchmarkReferenceNote.Visibility = referenceNote is null ? Visibility.Collapsed : Visibility.Visible;
+    }
+
+    // Reloads the card from the saved history so it always shows the newest saved run.
+    private async void RefreshBenchmarkCard()
+    {
+        IReadOnlyList<BenchmarkReport> history;
+        try
+        {
+            // Reading the saved reports touches the disk, so keep that off the UI thread.
+            history = await Task.Run(() => new BenchmarkRunner(_basePath, _nativeGameRunner).LoadHistory());
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        {
+            // A results folder that cannot be read must not crash the launcher; the card just
+            // shows its empty state instead.
+            history = Array.Empty<BenchmarkReport>();
+        }
+        ShowBenchmarkReport(history.Count > 0 ? history[0] : null);
+    }
+
+    // The card must show the newest saved run whenever the settings page is opened. Hooking the
+    // panel's own visibility keeps this out of the shared tab-switching code.
+    private void BenchmarkPanel_IsVisibleChanged(object sender, DependencyPropertyChangedEventArgs e)
+    {
+        if (e.NewValue is true) RefreshBenchmarkCard();
+    }
+
+    private void BtnBenchmarkHistory_Click(object sender, RoutedEventArgs e)
+    {
+        new BenchmarkHistoryWindow(new BenchmarkRunner(_basePath, _nativeGameRunner).LoadHistory()) { Owner = this }.ShowDialog();
+    }
 }
