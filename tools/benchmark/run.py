@@ -14,7 +14,6 @@ ROOT = Path(__file__).resolve().parents[2]
 BENCHMARK_ROOT = ROOT / "local" / "benchmark"
 FIXTURES = ROOT / "tools" / "benchmark" / "fixtures"
 SUITE_SCENES = ("c1mp1", "c2mp2", "c3mp1", "c4mp2")
-BLOCK_ORDER = ("A1", "B1", "B2", "A2")
 sys.path.insert(0, str(ROOT / "tools" / "remaster-launcher"))
 from mw3_re_launch import plan_launch
 
@@ -161,7 +160,7 @@ def build_launch(
         raise ValueError(f"Expected one benchmark scene named {scene_id}")
     if matches[0].get("headlights"):
         # A night scene shows every mech's headlights, which need dynamic lighting.
-        # Forcing them here keeps that scene the same in both arms.
+        # Forcing them here keeps that scene the same in every run.
         settings = {**settings, "Headlights": True, "DynamicLighting": True}
     installed = read_packs(data_root, settings["ActivePacks"])
     preview = {field: [] for field in PACK_FIELDS.values()}
@@ -299,9 +298,7 @@ def run_scene(
     return launch_scene(plan)
 
 
-def run_suite(
-    definition, output, label, data_root, runtime, executable, settings, digest_cache=None
-):
+def run_suite(definition, output, data_root, runtime, executable, settings, digest_cache=None):
     definition_hash = sha256(definition)
     document = read_json(definition)
     scenes = tuple(scene["id"] for scene in document["scenes"])
@@ -310,7 +307,6 @@ def run_suite(
     output.mkdir(parents=True)
     manifest = {
         "version": 1,
-        "label": label,
         "host": socket.gethostname(),
         "definition_sha256": definition_hash,
         "started_ns": time.time_ns(),
@@ -350,15 +346,13 @@ def run_suite(
             "finished_ns": finished,
         }
 
-    if label == "A1":
-        manifest["conditioning"] = run_entry(SUITE_SCENES[0], "conditioning")
     for scene in scenes:
         manifest["scenes"].append(run_entry(scene, scene))
     if sha256(definition) != definition_hash:
         raise ValueError("Definition changed during the suite")
     manifest["finished_ns"] = time.time_ns()
     total = (manifest["finished_ns"] - manifest["started_ns"]) / 1e9
-    print(f"Suite {label} wall time {total:.1f} s", flush=True)
+    print(f"Suite wall time {total:.1f} s", flush=True)
     (output / "suite.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
     return 0
 
@@ -398,7 +392,6 @@ def main():
     parser.add_argument(
         "--strict-capture", type=int, metavar="TICK", help="Save this tick as a PNG"
     )
-    parser.add_argument("--run-label", choices=(*BLOCK_ORDER, "smoke"))
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument(
         "--digest-cache",
@@ -412,8 +405,6 @@ def main():
             raise ValueError("Strict diagnostics are single-scene only and excluded from suites")
         if args.strict_capture is not None and (not args.strict or args.strict_capture < 0):
             raise ValueError("--strict-capture requires --strict and a nonnegative tick index")
-        if args.suite != (args.run_label is not None):
-            raise ValueError("--suite and --run-label must be supplied together")
         data_root = (Path(os.environ["LOCALAPPDATA"]) / "MW3Remaster").resolve(strict=True)
         overrides = {
             field: getattr(args, flag.replace("-", "_")) for flag, field in OPTIONS.items()
@@ -444,7 +435,7 @@ def main():
                 raise ValueError(f"Expected a fresh path under local/benchmark: {path}")
             if any(path.is_relative_to(root) for root in (data_root, game, launcher_runtime)):
                 raise ValueError(f"Benchmark write path overlaps a read-only input: {path}")
-        # Remembered pack-member SHA-256s, shared by every scene and arm
+        # Remembered pack-member SHA-256s, shared by every scene and run
         # (MW3_DIGEST_CACHE_DIR). Without it each scene spent about 94 s rehashing the
         # environment packs. Only digests are kept; decoded assets still load cold
         # because the derived disk cache stays off.
@@ -464,7 +455,6 @@ def main():
             return run_suite(
                 definition,
                 output,
-                args.run_label,
                 data_root,
                 launcher_runtime,
                 executable,

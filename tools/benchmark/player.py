@@ -258,7 +258,6 @@ def run(args):
         runner.run_suite(
             definition_path,
             suite_root,
-            "smoke",
             data_root,
             runtime,
             executable,

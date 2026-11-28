@@ -1,4 +1,4 @@
-"""Exercise strict diagnostics and their exclusion from scored suites."""
+"""Exercise strict diagnostics."""
 
 import copy
 import json
@@ -9,7 +9,6 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from compare import compare as compare_scored
 from strict_compare import compare
 
 
@@ -67,15 +66,6 @@ class StrictComparisonTest(unittest.TestCase):
         shorter.update(valid=False, failure={"tick": 2, "reason": "timed out"})
         with self.assertRaisesRegex(ValueError, "timed out"):
             compare(first, self.write_fixture("failed", shorter))
-
-    def test_scored_comparator_rejects_strict_file_and_directory(self):
-        strict = self.write_fixture("first", self.fixture)
-        for argument in (strict, strict.parent):
-            with (
-                self.subTest(argument=argument),
-                self.assertRaisesRegex(ValueError, "strict diagnostics are unscored"),
-            ):
-                compare_scored([argument, self.root / "B1", self.root / "B2", self.root / "A2"])
 
 
 if __name__ == "__main__":

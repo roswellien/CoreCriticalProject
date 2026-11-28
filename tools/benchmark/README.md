@@ -43,13 +43,13 @@ foreach ($recipe in 'scene1-c1mp1-2v2', 'scene2-c2mp2-4v4', 'scene3-c3mp1-6v6', 
 ```
 
 Compare the emitted digests with `fixtures/suite-benchmark.json`. Use the qualified
-recordings for both arms. Each recording takes about 15 to 45 s.
+recordings for every run. Each recording takes about 15 to 45 s.
 If a new generator or install changes a digest, qualify the new workload under a
 new definition and use `--definition` in every invocation. Keep that materialized
 definition and the logs under `local/benchmark/`, with log paths relative to the
 definition. The original single-scene runner still defaults to `c1mp1-benchmark.json`.
 
-## Condition and run the suites
+## Run the suite
 
 Use one machine and a fixed desktop resolution, window mode, power configuration, and
 set of installed packs. Keep the replay in focus and wait for each command to return
@@ -59,53 +59,19 @@ before starting the next. The runner reads the saved Play settings and packs und
 `MW3_DIGEST_CACHE_DIR` to `local/benchmark/digest-cache`, which only remembers the
 SHA-256 of each environment pack file by its file identity, size and times. The first
 scene of a new cache hashes about 29 GB of packs (about 100 s); every later scene and
-arm reuses the digests (about 4 s). A rewritten pack file is hashed again.
-The cache is shared on purpose so both arms of a block reuse it; use
-`--digest-cache PATH` for another folder or `--digest-cache off` to hash in every scene. A1 first runs a separate c1mp1 replay to condition the GPU. Its
-results are stored under `A1/conditioning` and excluded from the comparison.
+run reuses the digests (about 4 s). A rewritten pack file is hashed again.
+The cache is shared on purpose so later runs reuse it; use
+`--digest-cache PATH` for another folder or `--digest-cache off` to hash in every scene.
 
 ```powershell
-$common = @('-B', 'tools/benchmark/run.py', '--launcher-runtime', $launcher,
-  '--game-dir', $game, '--resolution', '3440x1440', '--window-mode', 'borderless',
-  '--suite')
-$exeA = 'local/benchmark/build/Release/mw3.exe'
-$exeB = $exeA  # Use the other build's executable for a build comparison.
-
-python @common --run-label smoke --exe $exeA --out local/benchmark/smoke
-python @common --run-label A1 --exe $exeA --out local/benchmark/A1
-python @common --run-label B1 --exe $exeB --out local/benchmark/B1
-python @common --run-label B2 --exe $exeB --out local/benchmark/B2
-python @common --run-label A2 --exe $exeA --out local/benchmark/A2
+python -B tools/benchmark/run.py --launcher-runtime $launcher --game-dir $game `
+  --resolution 3440x1440 --window-mode borderless --suite `
+  --exe local/benchmark/build/Release/mw3.exe --out local/benchmark/suite-1
 ```
 
-Use a fresh output root for another run. For a setting comparison, change that setting
-in both B commands only. For example, use `--flare-style original` in A and
-`--flare-style modern` in B, then declare `--setting flare_style_modern` below.
-The declared keys are the effective keys in `summary.json`. Repeat `--dependent KEY`
-for settings that necessarily change with the primary setting. Each arm must use
-one consistent primary value across all scenes, and the two values must differ.
-
-## Compare
-
-```powershell
-python -B tools/benchmark/compare.py local/benchmark/A1 local/benchmark/B1 `
-  local/benchmark/B2 local/benchmark/A2 --out local/benchmark/comparison.json
-```
-
-The four arguments can also be paths to their `suite.json` manifests. Run each suite
-at its final location and keep the profiles and scene output at the absolute paths
-recorded in the launch plans. The comparator checks the
-recorded timestamps, native results, frame CSV hashes, effective settings, and ordered
-pack identities before it scores the block. For an A/A or build-only comparison, omit
-`--setting`. The command prints a readable report and writes a JSON report. It exits
-with status 2 if the inputs fail validation. A valid noisy block reports
-`inconclusive`. After checking run conditions, repeat it as a fresh block.
-
-Each scene weights its two runs equally within each arm, even when the renderers
-present different numbers of frames. The overall score weights the four scene ratios
-equally with a geometric mean. Verdicts use mean frame time. Negative changes are
-faster. A change must exceed 5% and the applicable spread. A within-arm spread greater
-than 5% in any scene makes the full block inconclusive.
+Use a fresh output root for another run. The suite plays the four scenes once each, in
+the order of `fixtures/suite-benchmark.json`, and writes each scene's `summary.json` and
+`frames.csv` plus one `suite.json`.
 
 ## Launcher Run benchmark button
 
@@ -171,7 +137,7 @@ The result retains completed ticks and records the failure reason. `strict_compa
 accepts result directories or `strict.json` files and exits 0 for matching ticks, 1 for
 the first difference, or 2 for invalid or incompatible input. Use the same scene,
 settings, packs, resolution, GPU and driver for repeatability checks. Strict runs are
-unscored, and `compare.py` rejects them from A-B-B-A.
+unscored.
 
 ### Limitations
 
@@ -191,7 +157,7 @@ Use the native summary's `measured_effects` and `video_memory_pressure` fields t
 the activity and allocation failures. On Windows, sample
 `Win32_PerfFormattedData_GPUPerformanceCounters_GPUProcessMemory.DedicatedUsage` for the
 game PID during each diagnostic replay. Compare the samples across candidate routes.
-Use fresh processes without a sampler for the scored A-B-B-A block.
+Use fresh processes without a sampler for scored runs.
 
 ## Windows validation
 

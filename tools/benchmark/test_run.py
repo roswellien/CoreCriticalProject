@@ -183,7 +183,7 @@ class BenchmarkLaunchTest(unittest.TestCase):
         self.saved["RenderThread"] = False
         self.assertTrue(run.effective_settings(self.saved, {})["RenderThread"])
 
-    def test_suite_runs_conditioning_then_all_scenes_with_fresh_profiles(self):
+    def test_suite_runs_all_scenes_in_order_with_fresh_profiles(self):
         self.write(
             self.definition,
             {"version": 1, "scenes": [{"id": scene, "seed": 7} for scene in run.SUITE_SCENES]},
@@ -199,18 +199,13 @@ class BenchmarkLaunchTest(unittest.TestCase):
 
         with patch.object(run, "run_scene", side_effect=fake_scene):
             run.run_suite(
-                self.definition, self.output, "A1", self.data, self.runtime, self.exe, self.saved
+                self.definition, self.output, self.data, self.runtime, self.exe, self.saved
             )
         manifest = run.read_json(self.output / "suite.json")
         self.assertEqual(manifest["definition_sha256"], run.sha256(self.definition))
-        self.assertEqual(manifest["label"], "A1")
-        self.assertEqual(
-            [profile.name for profile in profiles], ["conditioning", *run.SUITE_SCENES]
-        )
+        self.assertEqual([profile.name for profile in profiles], list(run.SUITE_SCENES))
         self.assertEqual([entry["id"] for entry in manifest["scenes"]], list(run.SUITE_SCENES))
-        self.assertLessEqual(
-            manifest["conditioning"]["finished_ns"], manifest["scenes"][0]["started_ns"]
-        )
+        self.assertNotIn("label", manifest)
 
     def test_suite_does_not_publish_manifest_after_scene_failure(self):
         self.write(
@@ -223,7 +218,6 @@ class BenchmarkLaunchTest(unittest.TestCase):
             run.run_suite(
                 self.definition,
                 self.output,
-                "B1",
                 self.data,
                 self.runtime,
                 self.exe,
@@ -261,7 +255,7 @@ class BenchmarkLaunchTest(unittest.TestCase):
     def test_strict_cli_rejects_suite_and_invalid_capture(self):
         required = ["run.py", "--launcher-runtime", str(self.runtime), "--out", str(self.output)]
         for flags, message in (
-            (["--strict", "--suite", "--run-label", "A1"], "single-scene only"),
+            (["--strict", "--suite"], "single-scene only"),
             (["--strict-capture", "0"], "requires --strict and a nonnegative tick index"),
             (
                 ["--strict", "--strict-capture", "-1"],
