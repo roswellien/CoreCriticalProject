@@ -94,6 +94,7 @@ internal static class BenchmarkRunnerChecks
         // The results card's and history window's text decisions, checked without a window.
         Check(BenchmarkDisplay.ModeLabel(BenchmarkRunner.CurrentMode) == "Current launcher settings", "current mode label");
         Check(BenchmarkDisplay.ModeLabel(BenchmarkRunner.StockMode) == "Stock settings", "stock mode label");
+        Check(BenchmarkDisplay.ModeLabel("future") == "future", "an unknown mode is shown as written");
         Check(BenchmarkDisplay.SceneLabel(0, "c1mp1") == "Scene A  c1mp1", "first scene gets letter A");
         Check(BenchmarkDisplay.SceneLabel(3, "c4mp2") == "Scene D  c4mp2", "fourth scene gets letter D");
         var sceneRows = BenchmarkDisplay.SceneRows(report);

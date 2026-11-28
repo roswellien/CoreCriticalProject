@@ -90,6 +90,8 @@ public partial class MainWindow
     // saved run yet.
     private void ShowBenchmarkReport(BenchmarkReport? report)
     {
+        // The card starts hidden so an empty frame doesn't flash before the saved runs load.
+        BorderBenchmarkCard.Visibility = Visibility.Visible;
         if (report is null)
         {
             PanelBenchmarkResults.Visibility = Visibility.Collapsed;

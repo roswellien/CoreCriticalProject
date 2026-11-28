@@ -295,8 +295,14 @@ public static class BenchmarkDisplay
     /// <summary>One row of the results history window.</summary>
     public sealed record BenchmarkHistoryRow(string Finished, string Mode, string Score, string AverageFps, string AverageLowOnePercentFps);
 
-    public static string ModeLabel(string mode) =>
-        mode == BenchmarkRunner.StockMode ? "Stock settings" : "Current launcher settings";
+    public static string ModeLabel(string mode)
+    {
+        if (mode == BenchmarkRunner.StockMode) return "Stock settings";
+        if (mode == BenchmarkRunner.CurrentMode) return "Current launcher settings";
+        // A report from a newer coordinator may name a mode this launcher doesn't know;
+        // show it as written rather than calling it a current-settings run.
+        return mode;
+    }
 
     // The suite always plays its scenes in the same order, so a letter per scene is easier to
     // talk about than the map ids.

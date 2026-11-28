@@ -178,6 +178,10 @@ class ReportTest(unittest.TestCase):
             )
             self.assertEqual(report["version"], 2)
             self.assertEqual(report["mode"], "current")
+            # The mode stays out of the hash, so a report saved before modes existed (same
+            # settings, no Mode) can still match a current-settings run.
+            settings_without_mode = json.dumps({"Width": 1}, sort_keys=True).encode("utf-8")
+            self.assertEqual(report["settings_sha256"], player.sha256_bytes(settings_without_mode))
             self.assertEqual([scene["id"] for scene in report["scenes"]], list(SCENES))
             self.assertEqual(report["scenes"][1]["average_fps"], 50.0)
             self.assertAlmostEqual(report["overall"]["average_fps"], 16 / 120)

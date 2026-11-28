@@ -543,7 +543,7 @@
                             <Border IsVisibleChanged="BenchmarkPanel_IsVisibleChanged" Background="#1C2220" BorderBrush="{StaticResource BrushRule}" BorderThickness="1" CornerRadius="4" Padding="16" Margin="0,0,0,20">
                                 <StackPanel>
                                     <TextBlock Text="GRAPHICS BENCHMARK" FontFamily="{StaticResource FontDisplay}" FontSize="13" Foreground="{StaticResource BrushAmber}" Margin="0,0,0,6" />
-                                    <TextBlock Text="Replays four arena battles and shows a score, average FPS and 1% low for each scene. The first run prepares the replays from your MechWarrior 3 install, which takes several extra minutes. Keep the game window in front until it closes."
+                                    <TextBlock Text="Replays four arena battles and shows a score, average FPS and 1% low for each scene. The first run prepares the replays from your MechWarrior 3 install, which takes several extra minutes. Keep the game window in front until it closes: switching to another app stops the run without a score."
                                                FontSize="12" Foreground="{StaticResource BrushMuted}" TextWrapping="Wrap" Margin="0,0,0,14" />
                                     <StackPanel Margin="0,0,0,14">
                                         <RadioButton x:Name="RadioBenchmarkCurrent" GroupName="BenchmarkMode" Content="Current launcher settings" IsChecked="True" Margin="0,0,0,4" Foreground="{StaticResource BrushInk}" FontSize="13" Cursor="Hand" />
@@ -555,7 +555,7 @@
                                         <Button x:Name="BtnCancelBenchmark" Content="Cancel" Style="{StaticResource SecondaryButton}" Click="BtnCancelBenchmark_Click" Visibility="Collapsed" />
                                     </WrapPanel>
                                     <TextBlock x:Name="TxtBenchmarkStatus" FontSize="12" Foreground="{StaticResource BrushMuted}" TextWrapping="Wrap" Margin="0,12,0,0" Visibility="Collapsed" />
-                                    <Border BorderBrush="{StaticResource BrushRule}" BorderThickness="1" CornerRadius="4" Padding="14" Margin="0,14,0,0" Background="{StaticResource BrushGroundCard}">
+                                    <Border x:Name="BorderBenchmarkCard" Visibility="Collapsed" BorderBrush="{StaticResource BrushRule}" BorderThickness="1" CornerRadius="4" Padding="14" Margin="0,14,0,0" Background="{StaticResource BrushGroundCard}">
                                         <StackPanel>
                                             <StackPanel x:Name="PanelBenchmarkResults" Visibility="Collapsed">
                                                 <TextBlock Text="LATEST RESULT" FontFamily="{StaticResource FontDisplay}" FontSize="12" Foreground="{StaticResource BrushAmber}" Margin="0,0,0,8" />

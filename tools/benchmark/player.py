@@ -178,12 +178,17 @@ def build_report(suite_root, definition, settings, key, notes):
     average_fps = sum(scene["average_fps"] for scene in scenes) / len(scenes)
     average_low_1_percent_fps = sum(scene["low_1_percent_fps"] for scene in scenes) / len(scenes)
     first = json.loads((suite_root / scenes[0]["id"] / "summary.json").read_text(encoding="utf-8"))
+    # The mode is compared on its own, so it stays out of the settings hash. Reports saved
+    # before modes existed hashed the same settings without it, and can then still match a
+    # current-settings run.
+    settings_without_mode = {name: value for name, value in settings.items() if name != "Mode"}
+    settings_hash = sha256_bytes(json.dumps(settings_without_mode, sort_keys=True).encode("utf-8"))
     return {
         "version": 2,
         "mode": settings["Mode"],
         "finished": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "reference_key": key,
-        "settings_sha256": sha256_bytes(json.dumps(settings, sort_keys=True).encode("utf-8")),
+        "settings_sha256": settings_hash,
         "settings": settings,
         "gpu": first.get("gpu"),
         "scenes": scenes,
@@ -317,7 +322,8 @@ def main():
     parser.add_argument("--planner-dir", type=Path, required=True)
     parser.add_argument("--work-root", type=Path, required=True)
     parser.add_argument("--fixtures", type=Path, default=HERE / "fixtures")
-    parser.add_argument("--mode", choices=("current", "stock"), default="current")
+    # run.MODES owns the list of modes; run.apply_mode rejects any other value.
+    parser.add_argument("--mode", default="current", help="current or stock")
     args = parser.parse_args()
     try:
         return run(args)
