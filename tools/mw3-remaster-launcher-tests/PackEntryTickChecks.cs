@@ -69,7 +69,7 @@ public static class PackEntryTickChecks
 
     private static void Lifecycle(string root)
     {
-        var manager = new PackManager(root);
+        var manager = new PackManager(root, entryTicks: new PackEntryTicks(root, gameIsRunning: () => false));
         var writeDirectory = manager.EntryTicks.WriteDirectory;
         var originalMw3 = "# Original campaign\r\nmod=player-mod\r\n"u8.ToArray();
         WriteEntry(writeDirectory, "mw3", originalMw3);
@@ -107,7 +107,7 @@ public static class PackEntryTickChecks
         manager.InstallPack(archive);
         var updated = manager.InstallPackAsync(Archive(root, "gameplay-only", "1.1.0")).GetAwaiter().GetResult();
         Assert(updated.Version == "1.1.0", "Update fixture did not change version.");
-        var reopened = new PackManager(root);
+        var reopened = new PackManager(root, entryTicks: new PackEntryTicks(root, gameIsRunning: () => false));
         reopened.RefreshPacks();
         entries = reopened.ReadEntryTicks(updated);
         Assert(!entries.Single(tick => tick.Entry.Id == "ia").IsTicked && entries.Single(tick => tick.Entry.Id == "mw3").IsTicked, "Reinstall or update reset player choices.");
@@ -203,44 +203,35 @@ public static class PackEntryTickChecks
         Console.WriteLine("PASS: byte preservation, exact removal, idempotence, failed replacement, game refusal and session gate.");
     }
 
-    private static void FailedDefaults(string root, bool keepEmptyDirectory = false, bool denyReads = false)
+    private static void BlockedDefaults(string root, bool keepEmptyDirectory = false, bool denyReads = false)
     {
-        var manager = new PackManager(root);
+        var manager = new PackManager(root, entryTicks: new PackEntryTicks(root, gameIsRunning: () => false));
         WriteEntry(manager.EntryTicks.WriteDirectory, "mp", "mod=other\n"u8.ToArray());
         WriteEntry(manager.EntryTicks.WriteDirectory, "empty-saved", []);
         WriteEntry(manager.EntryTicks.WriteDirectory, "zz-failure", "mod=other\n"u8.ToArray());
         var iaDirectory = Path.GetDirectoryName(TickPath(manager.EntryTicks.WriteDirectory, "ia"))!;
         if (keepEmptyDirectory) Directory.CreateDirectory(iaDirectory);
         var path = TickPath(manager.EntryTicks.WriteDirectory, "zz-failure");
-        var failed = false;
+        PackManifest pack;
         using (var held = new FileStream(path, FileMode.Open, FileAccess.Read,
             denyReads ? FileShare.None : FileShare.Read))
         {
-            try { manager.InstallPack(Archive(root, "gameplay-only", campaign: true)); }
-            catch (Exception error) when (error is IOException or UnauthorizedAccessException) { failed = true; }
+            pack = manager.InstallPack(Archive(root, "gameplay-only", campaign: true));
         }
-        Assert(failed, "Failed default write reported success.");
-        Assert(File.ReadAllText(path) == "mod=other\n", "Failed default write changed old file.");
-        Assert(!Directory.Exists(Path.Combine(manager.ModsRoot, "example-campaign")), "Failed install activated the pack.");
-        Assert(!File.Exists(TickPath(manager.EntryTicks.WriteDirectory, "ia")), "Failed defaults retained an earlier tick.");
-        Assert(!File.Exists(Path.Combine(iaDirectory, "mw3-campaign.txt")),
-            "Failed defaults retained a newly created marker.");
-        Assert(Directory.Exists(iaDirectory) == keepEmptyDirectory,
-            "Failed defaults retained a new folder or deleted a preexisting empty folder.");
-        if (keepEmptyDirectory)
-            Assert(!Directory.EnumerateFileSystemEntries(iaDirectory).Any(),
-                "Failed defaults changed a preexisting empty folder.");
-        Assert(!Directory.Exists(Path.GetDirectoryName(
-            TickPath(manager.EntryTicks.WriteDirectory, "example-campaign~First"))),
-            "Failed campaign-pack install left an orphan campaign folder.");
-        Assert(File.ReadAllText(TickPath(manager.EntryTicks.WriteDirectory, "mp")) == "mod=other\n",
-            "Failed defaults did not restore the preexisting multiplayer ticks.");
+        Assert(Directory.Exists(pack.DirectoryPath), "One blocked default prevented pack activation.");
+        Assert(pack.DefaultTickWarnings.Any(warning => warning.EntryId == "zz-failure"),
+            "Blocked default had no warning.");
+        Assert(File.ReadAllText(path) == "mod=other\n", "Blocked default changed its old file.");
+        foreach (var id in new[] { "ia", "mp", "empty-saved", "example-campaign~First" })
+            Assert(File.ReadAllText(TickPath(manager.EntryTicks.WriteDirectory, id)).Contains("mod=" + pack.Id),
+                "Blocked default prevented another entry's tick: " + id);
         Assert(File.ReadAllText(Path.Combine(manager.EntryTicks.WriteDirectory, "campaigns", "mp",
-            "mw3-campaign.txt")) == "Test campaign entry\n", "Rollback replaced a preexisting marker.");
-        var emptyTicks = TickPath(manager.EntryTicks.WriteDirectory, "empty-saved");
-        Assert(File.Exists(emptyTicks) && new FileInfo(emptyTicks).Length == 0,
-            "Rollback deleted or changed a preexisting empty tick file.");
-        Console.WriteLine("PASS: failed defaults restore earlier ticks and roll back pack activation.");
+            "mw3-campaign.txt")) == "Test campaign entry\n", "Defaults replaced a preexisting marker.");
+        Assert(Directory.GetFiles(Path.GetDirectoryName(path)!, "*.new").Length == 0,
+            "Blocked default left temporary files.");
+        manager.UninstallPack(pack);
+        Assert(File.ReadAllText(path) == "mod=other\n", "Uninstall changed an unrelated tick.");
+        Console.WriteLine("PASS: a blocked default is warned about while other entries remain usable.");
     }
 
     private static void CreateJunction(string path, string target)
@@ -272,7 +263,7 @@ public static class PackEntryTickChecks
 
     private static void OddEntry(string root, string kind, string operation)
     {
-        var manager = new PackManager(root);
+        var manager = new PackManager(root, entryTicks: new PackEntryTicks(root, gameIsRunning: () => false));
         PackManifest pack = null;
         if (operation != "install") pack = manager.InstallPack(Archive(root, "gameplay-only"));
         var campaigns = Path.Combine(manager.EntryTicks.WriteDirectory, "campaigns");
@@ -332,7 +323,7 @@ public static class PackEntryTickChecks
 
     private static void UninstallOwnership(string root)
     {
-        var manager = new PackManager(root);
+        var manager = new PackManager(root, entryTicks: new PackEntryTicks(root, gameIsRunning: () => false));
         var pack = manager.InstallPack(Archive(root, "gameplay-only"));
         var original = Encoding.UTF8.GetBytes("# keep\r\nmod=" + pack.Id + "\nother=bytes");
         var unmarked = TickPath(manager.EntryTicks.WriteDirectory, "unmarked-custom");
@@ -362,7 +353,7 @@ public static class PackEntryTickChecks
 
     private static void BrokenOfficialLink(string root)
     {
-        var manager = new PackManager(root);
+        var manager = new PackManager(root, entryTicks: new PackEntryTicks(root, gameIsRunning: () => false));
         var campaigns = Path.Combine(manager.EntryTicks.WriteDirectory, "campaigns");
         Directory.CreateDirectory(campaigns);
         var target = Path.Combine(root, "missing-target");
@@ -385,7 +376,7 @@ public static class PackEntryTickChecks
 
     private static void UppercaseGame(string root)
     {
-        var manager = new PackManager(root);
+        var manager = new PackManager(root, entryTicks: new PackEntryTicks(root, gameIsRunning: () => false));
         var source = Path.Combine(manager.EntryTicks.WriteDirectory, "mods", "uppercase");
         Directory.CreateDirectory(source);
         File.WriteAllText(Path.Combine(source, "mod.txt"),
@@ -398,7 +389,7 @@ public static class PackEntryTickChecks
 
     private static void ForeignFolder(string root, bool existingTick)
     {
-        var ticks = new PackEntryTicks(root);
+        var ticks = new PackEntryTicks(root, gameIsRunning: () => false);
         var pack = new PackManifest { SchemaVersion = 3, Id = "example-gameplay", Gameplay = new() };
         var path = TickPath(ticks.WriteDirectory, "ia");
         Directory.CreateDirectory(Path.GetDirectoryName(path)!);
@@ -419,7 +410,7 @@ public static class PackEntryTickChecks
 
     private static void RuntimeMarker(string root, bool existingEmpty)
     {
-        var ticks = new PackEntryTicks(root);
+        var ticks = new PackEntryTicks(root, gameIsRunning: () => false);
         var directory = Path.GetDirectoryName(TickPath(ticks.WriteDirectory, "ia"))!;
         if (existingEmpty) Directory.CreateDirectory(directory);
         var pack = new PackManifest { SchemaVersion = 3, Id = "example-gameplay", Gameplay = new() };
@@ -475,8 +466,9 @@ public static class PackEntryTickChecks
         cases.Add(("4-foreign-existing-tick", folder => ForeignFolder(folder, true)));
         cases.Add(("4-new-marker", folder => RuntimeMarker(folder, false)));
         cases.Add(("4-empty-marker", folder => RuntimeMarker(folder, true)));
-        cases.Add(("5-new-folder-cleanup", folder => FailedDefaults(folder)));
-        cases.Add(("5-preserve-empty-folder", folder => FailedDefaults(folder, true)));
+        cases.Add(("5-blocked-default-new-folder", folder => BlockedDefaults(folder)));
+        cases.Add(("5-blocked-default-empty-folder", folder => BlockedDefaults(folder, true)));
+        cases.Add(("663-interrupted-defaults", InterruptedDefaults));
         cases.Add(("6-running-rollback", folder => RollbackGuards(folder, true)));
         cases.Add(("6-session-rollback", folder => RollbackGuards(folder, false)));
         cases.Add(("r2-1-refused-defaults", RefusedDefaults));
@@ -488,9 +480,13 @@ public static class PackEntryTickChecks
             cases.Add(($"r2-3-{kind}-dialog", folder => InvalidSibling(folder, kind, true)));
         }
         cases.Add(("r2-campaign-labels", CampaignLabels));
-        cases.Add(("r2-locked-tick-read", folder => FailedDefaults(folder, denyReads: true)));
+        foreach (var kind in new[] { "locked-read", "locked-replace", "read-only" })
+            cases.Add(($"663-uninstall-{kind}", folder => UninstallBlockedTick(folder, kind)));
+        cases.Add(("663-empty-mod-clash", EmptyModClash));
+        cases.Add(("663-duplicate-warning", DuplicateWarning));
+        cases.Add(("r2-locked-tick-read", folder => BlockedDefaults(folder, denyReads: true)));
         cases.Add(("r2-unreadable-player-mod", UnreadablePlayerMod));
-        foreach (var kind in new[] { "tick-folder", "marker-folder", "entry-file", "campaigns-file" })
+        foreach (var kind in new[] { "tick-folder", "marker-folder", "entry-file", "campaigns-file", "write-file" })
             cases.Add(($"r2-{kind}", folder => TickPathCollision(folder, kind)));
         var failures = new List<Exception>();
         foreach (var (name, check) in cases)
@@ -513,7 +509,7 @@ public static class PackEntryTickChecks
 
     private static void RefusedDefaults(string root)
     {
-        var manager = new PackManager(root);
+        var manager = new PackManager(root, entryTicks: new PackEntryTicks(root, gameIsRunning: () => false));
         var ia = TickPath(manager.EntryTicks.WriteDirectory, "ia");
         Directory.CreateDirectory(Path.GetDirectoryName(ia)!);
         File.WriteAllText(ia, "mod=player-mod\n");
@@ -543,7 +539,7 @@ public static class PackEntryTickChecks
 
     private static void LinkedPlayerMods(string root)
     {
-        var manager = new PackManager(root);
+        var manager = new PackManager(root, entryTicks: new PackEntryTicks(root, gameIsRunning: () => false));
         var target = Path.Combine(root, "player-mods-target");
         var source = Path.Combine(target, "redirected");
         Directory.CreateDirectory(source);
@@ -569,7 +565,7 @@ public static class PackEntryTickChecks
 
     private static void LinkedCampaigns(string root)
     {
-        var manager = new PackManager(root);
+        var manager = new PackManager(root, entryTicks: new PackEntryTicks(root, gameIsRunning: () => false));
         var target = Path.Combine(root, "campaigns-target");
         Directory.CreateDirectory(target);
         var sentinel = Path.Combine(target, "mods.txt");
@@ -602,7 +598,7 @@ public static class PackEntryTickChecks
 
     private static void InvalidSibling(string root, string kind, bool openingDialog)
     {
-        var manager = new PackManager(root);
+        var manager = new PackManager(root, entryTicks: new PackEntryTicks(root, gameIsRunning: () => false));
         var archive = Archive(root, "gameplay-only");
         PackManifest pack = openingDialog ? manager.InstallPack(archive) : null;
         var sibling = Path.Combine(manager.ModsRoot, "broken-sibling");
@@ -630,20 +626,106 @@ public static class PackEntryTickChecks
         Assert(File.ReadAllBytes(manifestPath).SequenceEqual(before), "Bad sibling was edited.");
     }
 
+    private static void InterruptedDefaults(string root)
+    {
+        var writeDirectory = NativeGameRunner.StandardWriteDirectory(root);
+        var interrupted = false;
+        var ticks = new PackEntryTicks(root, gameIsRunning: () =>
+        {
+            // Interrupt only after an earlier tick has actually reached disk. The
+            // next probe sees the game closed again, so rollback may safely restore it.
+            if (!interrupted && File.Exists(TickPath(writeDirectory, "ia")))
+            {
+                interrupted = true;
+                return true;
+            }
+            return false;
+        });
+        var manager = new PackManager(root, entryTicks: ticks);
+        WriteEntry(writeDirectory, "mp", "mod=player-mod\n"u8.ToArray());
+        Refused(() => manager.InstallPack(Archive(root, "gameplay-only")));
+        Assert(interrupted && !Directory.Exists(Path.Combine(manager.ModsRoot, "example-gameplay")),
+            "Game-start interruption was skipped rather than rolling back installation.");
+        Assert(!Directory.Exists(Path.GetDirectoryName(TickPath(writeDirectory, "ia"))) &&
+            File.ReadAllText(TickPath(writeDirectory, "mp")) == "mod=player-mod\n",
+            "Interrupted install did not restore earlier ticks and owned folders.");
+    }
+
+    private static void UninstallBlockedTick(string root, string kind)
+    {
+        var manager = new PackManager(root, entryTicks: new PackEntryTicks(root, gameIsRunning: () => false));
+        var pack = manager.InstallPack(Archive(root, "gameplay-only"));
+        var path = TickPath(manager.EntryTicks.WriteDirectory, "ia");
+        FileStream held = null;
+        try
+        {
+            if (kind == "read-only") File.SetAttributes(path, FileAttributes.ReadOnly);
+            else held = new FileStream(path, FileMode.Open, FileAccess.Read,
+                kind == "locked-read" ? FileShare.None : FileShare.Read);
+            Assert(manager.UninstallPack(pack), "Blocked tick prevented uninstall.");
+            Assert(!Directory.Exists(pack.DirectoryPath), "Blocked tick retained pack folder.");
+            Assert(manager.EntryWarnings.Any(warning => warning.EntryId == "ia"), "Blocked cleanup had no warning.");
+            Assert(!File.ReadAllText(TickPath(manager.EntryTicks.WriteDirectory, "mp")).Contains("mod=" + pack.Id),
+                "Blocked IA cleanup prevented multiplayer cleanup.");
+        }
+        finally
+        {
+            held?.Dispose();
+            File.SetAttributes(path, FileAttributes.Normal);
+        }
+        Assert(File.ReadAllText(path).Contains("mod=" + pack.Id), "Blocked tick was unexpectedly edited.");
+        Assert(Directory.GetFiles(Path.GetDirectoryName(path)!, "*.new").Length == 0, "Cleanup left temporary files.");
+    }
+
+    private static void EmptyModClash(string root)
+    {
+        var manager = new PackManager(root, entryTicks: new PackEntryTicks(root, gameIsRunning: () => false));
+        var empty = Path.Combine(manager.EntryTicks.WriteDirectory, "mods", "example-campaign");
+        Directory.CreateDirectory(empty);
+        var pack = manager.InstallPack(Archive(root, "gameplay-only", campaign: true));
+        Assert(manager.ReadEntryTicks(pack).Any(tick => tick.Entry.Id == "example-campaign~First" && tick.IsTicked),
+            "Empty player-mod folder hid the pack's campaign.");
+        File.WriteAllText(Path.Combine(empty, "mod.txt"), "name=Player mod\nkind=assets\n");
+        File.Delete(Path.Combine(manager.EntryTicks.WriteDirectory, "campaigns", "example-campaign~First", "mw3-campaign.txt"));
+        Assert(manager.EntryTicks.Entries([pack]).All(entry => entry.Id != "example-campaign~First"),
+            "Real player mod did not take precedence.");
+    }
+
+    private static void DuplicateWarning(string root)
+    {
+        var manager = new PackManager(root, entryTicks: new PackEntryTicks(root, gameIsRunning: () => false));
+        var packFolder = Path.Combine(manager.ModsRoot, "sibling");
+        Directory.CreateDirectory(Path.Combine(packFolder, "mod"));
+        File.WriteAllText(Path.Combine(packFolder, "pack.json"),
+            """{"schema_version":3,"game_id":"mw3","id":"sibling","name":"Sibling","version":"1.0.0","files":{"mod/mod.txt":{"sha256":"0000000000000000000000000000000000000000000000000000000000000000","bytes":0}},"gameplay":{"root":"mod"}}""");
+        File.WriteAllText(Path.Combine(packFolder, "mod", "mod.txt"), "name=Sibling\ncampaign=missing.txt\ncampaign=missing.txt\n");
+        var entryFolder = Path.GetDirectoryName(TickPath(manager.EntryTicks.WriteDirectory, "sibling~missing"))!;
+        Directory.CreateDirectory(entryFolder);
+        File.WriteAllText(Path.Combine(entryFolder, "player-note.txt"), "Keep this note\n");
+        var pack = manager.InstallPack(Archive(root, "gameplay-only"));
+        Assert(pack.DefaultTickWarnings.Count(warning => warning.EntryId == "sibling~missing") == 1,
+            "Install message repeated the same skipped entry.");
+        var warning = pack.DefaultTickWarnings.Single(item => item.EntryId == "sibling~missing");
+        Assert(warning.Reason.Contains("campaign title") && warning.Reason.Contains("game did not put there"),
+            "Combining entry warnings lost one of the reasons.");
+    }
+
     private static void CampaignLabels(string root)
     {
-        var manager = new PackManager(root);
+        var manager = new PackManager(root, entryTicks: new PackEntryTicks(root, gameIsRunning: () => false));
         var source = Path.Combine(manager.EntryTicks.WriteDirectory, "mods", "named");
         Directory.CreateDirectory(source);
         File.WriteAllText(Path.Combine(source, "mod.txt"),
-            "name=Mod fallback\ncampaign=Chapter.txt\ncampaign=Untitled.txt\ncampaign=Missing.txt\n");
+            "name=Mod fallback\ncampaign=Chapter.txt\ncampaign=Untitled.txt\ncampaign=Missing.txt\ncampaign=NoMissions.txt\ncampaign=Repeated.txt\n");
         File.WriteAllText(Path.Combine(source, "Chapter.txt"), "name=Campaign heading\nmission=c1 1\n");
         File.WriteAllText(Path.Combine(source, "Untitled.txt"), "mission=c1 1\n");
+        File.WriteAllText(Path.Combine(source, "NoMissions.txt"), "name=Not a loaded campaign\n");
+        File.WriteAllText(Path.Combine(source, "Repeated.txt"), "name=First heading\nmission=c1 1\nname=Second heading\n");
         var pack = manager.InstallPack(Archive(root, "gameplay-only"));
         var entries = manager.ReadEntryTicks(pack);
         Assert(entries.Single(tick => tick.Entry.Id == "named~Chapter").Entry.Name == "Campaign heading",
             "Campaign heading did not come from its own name= line.");
-        foreach (var id in new[] { "named~Untitled", "named~Missing" })
+        foreach (var id in new[] { "named~Untitled", "named~Missing", "named~NoMissions", "named~Repeated" })
             Assert(entries.Single(tick => tick.Entry.Id == id).Entry.Name == "Mod fallback",
                 "Campaign without a readable name did not fall back to the mod name.");
         Assert(File.ReadAllText(Path.Combine(manager.EntryTicks.WriteDirectory, "campaigns", "named~Chapter",
@@ -653,7 +735,7 @@ public static class PackEntryTickChecks
 
     private static void UnreadablePlayerMod(string root)
     {
-        var manager = new PackManager(root);
+        var manager = new PackManager(root, entryTicks: new PackEntryTicks(root, gameIsRunning: () => false));
         var source = Path.Combine(manager.EntryTicks.WriteDirectory, "mods", "locked-source");
         Directory.CreateDirectory(source);
         var path = Path.Combine(source, "mod.txt");
@@ -670,11 +752,12 @@ public static class PackEntryTickChecks
 
     private static void TickPathCollision(string root, string kind)
     {
-        var manager = new PackManager(root);
+        var manager = new PackManager(root, entryTicks: new PackEntryTicks(root, gameIsRunning: () => false));
         var campaigns = Path.Combine(manager.EntryTicks.WriteDirectory, "campaigns");
         var entry = Path.Combine(campaigns, "ia");
         var collision = kind switch
         {
+            "write-file" => manager.EntryTicks.WriteDirectory,
             "campaigns-file" => campaigns,
             "entry-file" => entry,
             "marker-folder" => Path.Combine(entry, "mw3-campaign.txt"),
@@ -686,7 +769,7 @@ public static class PackEntryTickChecks
         var pack = manager.InstallPack(Archive(root, "gameplay-only"));
         Assert(pack.DefaultTickWarnings.Count > 0, "An unusable tick path was not reported.");
         var entries = manager.ReadEntryTicks(pack);
-        Assert(kind == "campaigns-file" ? entries.Count == 0 :
+        Assert(kind is "campaigns-file" or "write-file" ? entries.Count == 0 :
             entries.Any(tick => tick.Entry.Id == "mp" && tick.IsTicked),
             "An unrelated tick path collision blocked usable defaults.");
         manager.UninstallPack(pack);

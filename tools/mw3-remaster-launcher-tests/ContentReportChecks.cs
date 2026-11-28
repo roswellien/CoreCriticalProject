@@ -67,8 +67,8 @@ public static class ContentReportChecks
         try { await manager.RefreshContentReportAsync(); }
         catch (Exception error) { refreshError = error; }
         Check(refreshError == null, "An initial synchronous subscriber failure cannot fault the refresh task.");
-        Check(manager.ContentReportState.Report == null && manager.ContentReportState.Status.Contains("subscriber"),
-            "A subscriber failure is reported as unavailable rather than left refreshing.");
+        Check(manager.ContentReportState.Report == report && manager.ContentReportState.Status.Contains("subscriber"),
+            "A subscriber failure is visible while preserving the good report.");
         Check(healthyNotifications > 0, "One failing subscriber does not prevent other subscribers being notified.");
         manager.ContentReportChanged -= brokenSubscriber;
         await manager.RefreshContentReportAsync();
@@ -82,8 +82,8 @@ public static class ContentReportChecks
         refreshError = null;
         try { await manager.RefreshContentReportAsync(); }
         catch (Exception error) { refreshError = error; }
-        Check(refreshError == null && manager.ContentReportState.Report == null,
-            "A synchronous subscriber failure at completion cannot fault the refresh task.");
+        Check(refreshError == null && manager.ContentReportState.Report == report,
+            "A synchronous subscriber failure at completion preserves the good report.");
         manager.ContentReportChanged -= finalSubscriber;
         manager.ConfigureContentReport(_ => throw new IOException("Injected synchronous reader failure."));
         refreshError = null;
@@ -92,6 +92,29 @@ public static class ContentReportChecks
         Check(refreshError == null && manager.ContentReportState.Status.Contains("not available") &&
             manager.ContentReportState.Reason == "The report command failed.",
             "A synchronous injected reader failure remains a visible unavailable result.");
+
+        foreach (var id in new[] { "mw3", "ia", "mp" })
+        {
+            var reserved = Example();
+            reserved["sources"]![0]!["id"] = id;
+            reserved["sources"]![0]!["adds"]!["campaigns"] = new JsonArray(
+                new JsonObject { ["name"] = id, ["title"] = "Impersonated label" });
+            Check(Parse(reserved).Entries().Single(entry => entry.Id == id).Name != "Impersonated label",
+                "Whole-mod campaign preserves built-in label: " + id);
+        }
+        var caseVariants = Example();
+        caseVariants["sources"]![0]!["ticked_for"] = new JsonArray("saved", "SAVED", "IA");
+        caseVariants["sources"]![0]!["adds"]!["campaigns"] = new JsonArray(
+            new JsonObject { ["name"] = "example-both~First" },
+            new JsonObject { ["name"] = "example-both~FIRST" });
+        var uniqueEntries = Parse(caseVariants).Entries();
+        Check(uniqueEntries.Select(entry => entry.Id).Distinct(StringComparer.OrdinalIgnoreCase).Count() == uniqueEntries.Count,
+            "Case variants give one row per Windows tick folder.");
+        var tickWarnings = new List<PackEntryWarning>();
+        var reportedTicks = manager.EntryTicks.ReadReported(new PackManifest
+        { Id = "example-both", SchemaVersion = 3, Gameplay = new() { Root = "mod" } }, Parse(caseVariants), tickWarnings);
+        Check(reportedTicks.Single(tick => tick.Entry.Id == "ia").IsTicked,
+            "Reported tick spelling variants preserve the built-in tick state.");
 
         if (failures.Count > 0) throw new Exception("Follow-up regressions failed:\n" + string.Join("\n", failures));
     }
@@ -211,6 +234,28 @@ public static class ContentReportChecks
         var throws = new ContentReportReader((_, _) => throw new IOException(@"C:\private\secret"));
         var unavailable = await throws.ReadAsync(Command, () => false);
         Assert(unavailable.Report == null && !unavailable.Status.Contains("secret"), "Process failure leaked a private path.");
+        // Use the real process reader for both streams; injected documents bypass its size limit.
+        foreach (var stream in new[] { "Out", "Error" })
+        {
+            var oversized = new ContentReportReader(timeout: TimeSpan.FromSeconds(10));
+            var result = await oversized.ReadAsync(() =>
+            {
+                var start = new ProcessStartInfo(Path.Combine(Environment.SystemDirectory,
+                    "WindowsPowerShell", "v1.0", "powershell.exe"))
+                {
+                    UseShellExecute = false, CreateNoWindow = true,
+                    RedirectStandardOutput = true, RedirectStandardError = true
+                };
+                start.ArgumentList.Add("-NoProfile");
+                start.ArgumentList.Add("-NonInteractive");
+                start.ArgumentList.Add("-Command");
+                start.ArgumentList.Add("[Console]::" + stream + ".Write(('x' * " +
+                    (ContentReportReader.MaxDocumentCharacters + 1) + "))");
+                return start;
+            }, () => false);
+            Assert(result.Report == null && result.Reason.Contains("too large"),
+                "Real process output cap had no specific reason for " + stream + ": " + result.Reason);
+        }
         using var cancelled = new CancellationTokenSource(); cancelled.Cancel();
         Assert((await reader.ReadAsync(Command, () => false, cancelled.Token)).Report == null && calls == 1,
             "Cancelled refresh started a process.");
@@ -262,14 +307,18 @@ public static class ContentReportChecks
         });
         var refresh = manager.RefreshContentReportAsync();
         await started.Task.WaitAsync(TimeSpan.FromSeconds(3));
+        Assert(manager.ContentReportState.Report != null &&
+            manager.ReadEntryTicks(pack).Any(tick => tick.Entry.Id == "reported-copy"),
+            "A pending refresh discarded the last good report.");
         var watch = Stopwatch.StartNew();
         manager.SetEntryTick(pack, new("ia", "Instant Action"), false);
         Assert(watch.Elapsed < TimeSpan.FromSeconds(1), "A slow report blocked a tick change.");
         await tickRefreshed.Task.WaitAsync(TimeSpan.FromSeconds(3));
         Assert(!File.ReadAllText(Path.Combine(manager.EntryTicks.WriteDirectory, "campaigns/ia/mods.txt"))
             .Contains("mod=" + pack.Id), "Tick writing changed.");
-        Assert(manager.ReadEntryTicks(pack).Any(tick => tick.Entry.Id == "local-discovery") &&
-            manager.EntryWarnings.Any(warning => warning.Reason.Contains("may be incomplete")), "Temporary fallback is hidden or broken.");
+        Assert(manager.ReadEntryTicks(pack).Any(tick => tick.Entry.Id == "reported-copy") &&
+            manager.ReadEntryTicks(pack).All(tick => tick.Entry.Id != "local-discovery"),
+            "A second pending refresh lost the last good report.");
         manager.SuspendContentReport("Test cancellation.");
         pending.SetResult(new(Parse(document), ""));
         await refresh;
@@ -331,6 +380,8 @@ public static class ContentReportChecks
             var loaded = typeof(MainWindow).GetMethod("MainWindow_Loaded", flags)!;
             window.Loaded -= loaded.CreateDelegate<RoutedEventHandler>(window);
             var manager = (PackManager)typeof(MainWindow).GetField("_packMgr", flags)!.GetValue(window)!;
+            typeof(PackEntryTicks).GetField("gameIsRunning", flags)!.SetValue(manager.EntryTicks,
+                (Func<bool>)(() => false));
             manager.Packs.Add(new PackManifest
             {
                 Id = "example-both",
@@ -420,15 +471,22 @@ public static class ContentReportChecks
     {
         Documents();
         var temporary = Directory.CreateTempSubdirectory("MW3ContentReport-");
+        var failures = new List<Exception>();
+        async Task Check(Func<Task> check)
+        {
+            try { await check(); }
+            catch (Exception error) { failures.Add(error); Console.WriteLine("FAIL: " + error.Message); }
+        }
         try
         {
-            await FollowUpRegressions(Path.Combine(temporary.FullName, "follow-up"));
-            await Processes(temporary.FullName);
+            await Check(() => FollowUpRegressions(Path.Combine(temporary.FullName, "follow-up")));
+            await Check(() => Processes(temporary.FullName));
             var lifecycle = Path.Combine(temporary.FullName, "lifecycle"); Directory.CreateDirectory(lifecycle);
-            await Lifecycle(lifecycle);
+            await Check(() => Lifecycle(lifecycle));
             if (openWindow) Window(Path.Combine(temporary.FullName, "window"));
         }
         finally { temporary.Delete(recursive: true); }
+        if (failures.Count > 0) throw new AggregateException("Content report regressions failed.", failures);
         Console.WriteLine("Content report checks passed.");
     }
 }

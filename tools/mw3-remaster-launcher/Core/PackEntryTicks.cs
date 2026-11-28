@@ -96,8 +96,11 @@ public sealed class PackEntryTicks
         }
     }
 
-    private static void Warn(ICollection<PackEntryWarning>? warnings, string id, string reason) =>
-        warnings?.Add(new(id, reason));
+    private static void Warn(ICollection<PackEntryWarning>? warnings, string id, string reason)
+    {
+        var warning = new PackEntryWarning(id, reason);
+        if (warnings != null && !warnings.Contains(warning)) warnings.Add(warning);
+    }
 
     private bool TryCampaignsDirectory(ICollection<PackEntryWarning>? warnings, out string directory)
     {
@@ -105,6 +108,9 @@ public sealed class PackEntryTicks
         try
         {
             PackStorage.EnsureNoLinks(directory);
+            for (var parent = WriteDirectory; parent != null; parent = Path.GetDirectoryName(parent))
+                if (File.Exists(parent))
+                    throw new EntryRefusedException("The write directory or a parent is a file rather than a folder.");
             if (File.Exists(directory))
                 throw new EntryRefusedException("The campaigns path is a file rather than a folder.");
             return true;
@@ -142,7 +148,7 @@ public sealed class PackEntryTicks
         ICollection<PackEntryWarning>? warnings = null)
     {
         if (!TryCampaignsDirectory(warnings, out var campaigns)) return [];
-        var entries = new Dictionary<string, PackCampaignEntry>(StringComparer.Ordinal);
+        var entries = new Dictionary<string, PackCampaignEntry>(StringComparer.OrdinalIgnoreCase);
         void Add(string id, string name)
         {
             if (TryTickPath(id, out _, out var reason)) entries.TryAdd(id, new(id, name));
@@ -159,9 +165,9 @@ public sealed class PackEntryTicks
         foreach (var pack in installedPacks.Where(pack => pack.HasGameplay))
         {
             // The runtime leaves a pack out when a player's mod already owns its folder name.
-            if (Directory.Exists(Path.Combine(mods, pack.Id))) continue;
             try
             {
+                if (File.Exists(Path.Combine(mods, pack.Id, "mod.txt"))) continue;
                 AddModEntries(PackStorage.Resolve(pack.DirectoryPath, pack.Gameplay!.Root), pack.Id, Add, warnings);
             }
             catch (Exception error) when (IsDiscoveryFailure(error))
@@ -239,16 +245,29 @@ public sealed class PackEntryTicks
                 // Validate the relative path without rejecting a read-only mods junction.
                 var relative = campaign.Replace('\\', '/');
                 PackStorage.ValidatePath(relative);
+                string? campaignName = null;
+                var repeatedName = false;
+                var hasMission = false;
                 foreach (var raw in File.ReadLines(Path.Combine(directory,
                     relative.Replace('/', Path.DirectorySeparatorChar))))
                 {
                     var line = raw.Trim();
+                    if (line.StartsWith('#')) continue;
                     var equals = line.IndexOf('=');
-                    if (equals < 0 || !line[..equals].Trim().Equals("name", StringComparison.OrdinalIgnoreCase)) continue;
-                    var title = line[(equals + 1)..].Trim();
-                    if (title.Length > 0) shownName = title;
-                    break;
+                    if (equals < 0) continue;
+                    var key = line[..equals].Trim();
+                    var value = line[(equals + 1)..].Trim();
+                    if (key.Equals("name", StringComparison.OrdinalIgnoreCase))
+                    {
+                        if (campaignName != null) repeatedName = true;
+                        campaignName = value;
+                    }
+                    if (key.Equals("mission", StringComparison.OrdinalIgnoreCase) && value.Length > 0) hasMission = true;
                 }
+                // campaign_parse refuses repeated names and files with no missions.
+                // This is temporary entry discovery; the runtime report remains authoritative.
+                if (!repeatedName && hasMission && !string.IsNullOrEmpty(campaignName)) shownName = campaignName;
+                else Warn(warnings, entryId, "The campaign has no unique name or no missions; using the mod name.");
             }
             catch (Exception error) when (IsDiscoveryFailure(error))
             {
@@ -283,7 +302,7 @@ public sealed class PackEntryTicks
         foreach (var entry in report.Entries())
         {
             if (TryTickPath(entry.Id, out _, out var reason))
-                ticks.Add(new(entry, source?.TickedFor.Contains(entry.Id) == true));
+                ticks.Add(new(entry, source?.TickedFor.Contains(entry.Id, StringComparer.OrdinalIgnoreCase) == true));
             else Warn(warnings, entry.Id, reason);
         }
         return ticks;
@@ -439,7 +458,7 @@ public sealed class PackEntryTicks
                     originals.Add((path, File.Exists(path), ReadBytes(path)));
                     WriteTick(entry, pack.Id, true, createdFiles, createdDirectories);
                 }
-                catch (EntryRefusedException refusal)
+                catch (Exception refusal) when (refusal is EntryRefusedException || IsDiscoveryFailure(refusal))
                 {
                     Warn(warnings, entry.Id, refusal.Message);
                 }
@@ -448,7 +467,8 @@ public sealed class PackEntryTicks
         }
         catch (Exception failure)
         {
-            // A default-tick failure must not leave a failed install ticked in earlier entries.
+            // A global failure (for example, the game starting) still rolls back the install.
+            // Ordinary per-entry I/O failures above only skip that entry with a warning.
             var failures = new List<Exception> { failure };
             foreach (var original in originals.AsEnumerable().Reverse())
             {
@@ -509,9 +529,16 @@ public sealed class PackEntryTicks
             if (!File.Exists(path)) continue;
             // entry_ticks reads the three built-ins even without a marker. Cleanup
             // only edits their existing ticks; it must not adopt these folders.
-            var before = ReadBytes(path);
-            var after = Change(before, PackStorage.ValidateId(packId), false);
-            if (!before.AsSpan().SequenceEqual(after)) Replace(path, after);
+            try
+            {
+                var before = ReadBytes(path);
+                var after = Change(before, PackStorage.ValidateId(packId), false);
+                if (!before.AsSpan().SequenceEqual(after)) Replace(path, after);
+            }
+            catch (Exception error) when (IsDiscoveryFailure(error))
+            {
+                Warn(warnings, id, "Cannot remove this pack's tick; the entry was skipped. " + error.Message);
+            }
         }
         return warnings;
     }
