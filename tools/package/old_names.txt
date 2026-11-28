@@ -1,0 +1,5 @@
+# Old names a released copy still asks for (docs/release.md, Old names). Each line: <new prefix> <old prefix>. A file
+# in a release folder whose name starts with the new prefix gets a byte copy under the old prefix, listed in
+# SHA256SUMS like the rest. Released kits before 1.8.3 ask for the old exact names (rekit release_file_name), so these
+# ride on every release until the download counts show those copies are no longer fetched; then delete the line.
+Mech3- MW3-alone-

@@ -15,7 +15,7 @@
 #   MW3_PKG_PM_BIN=<mw3pm built on pm>  adds Pirate's Moon beside mw3 (its libraries gathered as mw3's)
 #   MW3_PKG_MW1_DIR=<mw1's build tree>  adds MechWarrior 1 Remake: mw1 and its mw1data/ beside the launcher
 #   MW3_PKG_STEM=<stem>                 the AppImage's name: <stem>-<version>-x86_64.AppImage (default MW3-Rebuild;
-#                                       MW3 alone is MW3-alone, which the launcher's updater never takes)
+#                                       MW3 alone is Mech3 (MW3-alone before 1.8.3), which the launcher's updater never takes)
 #   MW3_PKG_KEEP_BUILD=1                reuse build-linux-pkg's build (a second package from it)
 #   MW3_PKG_LAUNCHER_ONLY=1             the launcher alone, no game in it: the combined package since the launcher
 #                                       downloads each game (2026-11-22; docs/launcher.md, Games on demand)
@@ -64,10 +64,10 @@ LAUNCHER_ONLY="${MW3_PKG_LAUNCHER_ONLY:-}"
 if [ -n "$LAUNCHER_ONLY" ] && { [ -n "${MW3_PKG_PM_BIN:-}" ] || [ -n "${MW3_PKG_MW1_DIR:-}" ]; }; then
   echo "MW3_PKG_LAUNCHER_ONLY carries no game: no MW3_PKG_PM_BIN or MW3_PKG_MW1_DIR" >&2; exit 1
 fi
-# MechWarrior 3 alone (MW3_PKG_STEM=MW3-alone, no other game): mw3 is the entry and there is no launcher in it (the
+# MechWarrior 3 alone (MW3_PKG_STEM=Mech3, or its old name MW3-alone; no other game): mw3 is the entry and there is no launcher in it (the
 # launcher is its own package since the split; 2026-11-28).
 ALONE=""
-if [ "${MW3_PKG_STEM:-}" = "MW3-alone" ] && [ -z "${MW3_PKG_PM_BIN:-}${MW3_PKG_MW1_DIR:-}$LAUNCHER_ONLY" ]; then ALONE=1; fi
+if [ "${MW3_PKG_STEM:-}" = "Mech3" ] || [ "${MW3_PKG_STEM:-}" = "MW3-alone" ] && [ -z "${MW3_PKG_PM_BIN:-}${MW3_PKG_MW1_DIR:-}$LAUNCHER_ONLY" ]; then ALONE=1; fi
 MAIN=mw3launcher
 if [ -n "$ALONE" ]; then MAIN=mw3; fi
 EXES=""

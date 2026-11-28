@@ -5,7 +5,8 @@
 #   MW3-Rebuild-<v>-mac.dmg / -x86_64.AppImage   the launcher alone (what the launcher's updater takes); it downloads
 #                                               each game from the game's own release (2026-11-22;
 #                                               docs/launcher.md, Games on demand)
-#   MW3-alone-<v>-...                           the launcher and mw3: MechWarrior 3's own download
+#   Mech3-<v>-...                               mw3: MechWarrior 3's own download (and MW3-alone-<v>-..., byte
+#                                               copies under the names released copies ask for: old_names.txt)
 #   PM-Rebuild-<pm v>-...                       mw3pm alone (branch pm's own package)
 #   MW1-Remake-<mw1 v>-...                      mw1 and its data (branch mw1's mw1/tools/package), with --mw1
 # Then tools/package/sums.py writes their SHA256SUMS (and again over every platform's files once collected).
@@ -62,8 +63,8 @@ if [ "$PLATFORM" = mac ]; then
   (cd "$W/pm" && tools/macos/make_app.sh ${EXTRA[@]+"${EXTRA[@]}"})
   cp "$W"/pm/build-mac/dist/PM-Rebuild-*-mac.dmg "$OUT/"
   # MechWarrior 3 alone, then the launcher alone from the same build.
-  (cd "$W/main" && MW3_PKG_STEM=MW3-alone tools/macos/make_app.sh ${EXTRA[@]+"${EXTRA[@]}"})
-  cp "$W"/main/build-mac/dist/MW3-alone-*-mac.dmg "$OUT/"
+  (cd "$W/main" && MW3_PKG_STEM=Mech3 tools/macos/make_app.sh ${EXTRA[@]+"${EXTRA[@]}"})
+  cp "$W"/main/build-mac/dist/Mech3-*-mac.dmg "$OUT/"
   (cd "$W/main" && MW3_PKG_KEEP_BUILD=1 MW3_PKG_LAUNCHER_ONLY=1 tools/macos/make_app.sh ${EXTRA[@]+"${EXTRA[@]}"})
   cp "$W"/main/build-mac/dist/MW3-Rebuild-*-mac.dmg "$OUT/"
   if [ -n "$MW1_REF" ]; then  # its own script (on mw1, beside pm's untouched ones), with the release's libraries
@@ -75,8 +76,8 @@ if [ "$PLATFORM" = mac ]; then
 else
   (cd "$W/pm" && tools/linux/make-appimage.sh ${EXTRA[@]+"${EXTRA[@]}"})
   cp "$W"/pm/build-linux-pkg/dist/PM-Rebuild-*-x86_64.AppImage "$OUT/"
-  (cd "$W/main" && MW3_PKG_STEM=MW3-alone tools/linux/make-appimage.sh ${EXTRA[@]+"${EXTRA[@]}"})
-  cp "$W"/main/build-linux-pkg/dist/MW3-alone-*-x86_64.AppImage "$OUT/"
+  (cd "$W/main" && MW3_PKG_STEM=Mech3 tools/linux/make-appimage.sh ${EXTRA[@]+"${EXTRA[@]}"})
+  cp "$W"/main/build-linux-pkg/dist/Mech3-*-x86_64.AppImage "$OUT/"
   (cd "$W/main" && MW3_PKG_KEEP_BUILD=1 MW3_PKG_LAUNCHER_ONLY=1 tools/linux/make-appimage.sh ${EXTRA[@]+"${EXTRA[@]}"})
   cp "$W"/main/build-linux-pkg/dist/MW3-Rebuild-*-x86_64.AppImage "$OUT/"
   if [ -n "$MW1_REF" ]; then
@@ -84,5 +85,6 @@ else
     cp "$W"/mw1/build-mw1-linux/dist/MW1-Remake-*-x86_64.AppImage "$OUT/"
   fi
 fi
+python3 -I tools/package/old_names.py "$OUT"
 python3 -I tools/package/sums.py "$OUT"
 ls -l "$OUT"

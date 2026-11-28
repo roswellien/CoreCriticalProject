@@ -11472,11 +11472,11 @@ std::string make_update_world(const std::string& root) {
   put(r / "catalog.json", cat), put(r / "catalog.json.sig", test_keys::sign(cat, 1));
   // The release's file by its own name (as the packaging names it), so a wrong name in update_file is caught.
 #if defined(_WIN32)
-  const std::string named = "MW3-alone-v9.9.0-win64.zip";
+  const std::string named = "Mech3-v9.9.0-win64.zip";
 #elif defined(__APPLE__)
-  const std::string named = "MW3-alone-v9.9.0-mac.dmg";
+  const std::string named = "Mech3-v9.9.0-mac.dmg";
 #else
-  const std::string named = "MW3-alone-v9.9.0-x86_64.AppImage";
+  const std::string named = "Mech3-v9.9.0-x86_64.AppImage";
 #endif
   const std::string payload = "the new MechWarrior 3", sums = rekit::sha256_hex(reinterpret_cast<const uint8_t*>(payload.data()), payload.size()) + "  " + named + "\n";
   const fs::path d = r / "github" / "v9.9.0";

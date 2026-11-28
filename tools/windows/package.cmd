@@ -16,7 +16,8 @@ rem   MW3_PKG_MW1_DIR=<mw1's build tree on mw1>  adds MechWarrior 1 Remake: mw1.
 rem   MW3_PKG_LAUNCHER_ONLY=1   the launcher alone, no game in it: the combined package since the launcher downloads
 rem                             each game (2026-11-22; docs/launcher.md, Games on demand)
 rem   MW3_PKG_STEM=<stem>   names <stem>-<version>-win64 (folder, zip) and <stem>-Setup-<version>.exe
-rem                         (default MW3-Rebuild; MW3 alone is MW3-alone, which the launcher's updater never takes)
+rem                         (default MW3-Rebuild; MW3 alone is Mech3, before 1.8.3 MW3-alone, which the launcher's
+rem                         updater never takes)
 rem   MW3_PKG_KEEP_BUILD=1  reuse build-win-pkg (a second package from the same build)
 setlocal
 cd /d "%~dp0\..\.."
@@ -38,9 +39,12 @@ if not exist deps\archive\lib\archive.lib (echo No deps\archive: run tools\windo
 if not exist deps\archive\share\licenses\libarchive-3.7.9\COPYING (echo deps\archive has no licences: run tools\windows\build_deps_archive.cmd again. & exit /b 1)
 
 if not defined MW3_PKG_STEM set MW3_PKG_STEM=MW3-Rebuild
-rem MechWarrior 3 alone (MW3-alone, no other game in it): mw3.exe is the program, no launcher (2026-11-28).
+rem MechWarrior 3 alone (Mech3, or its old name MW3-alone; no other game in it): mw3.exe is the program, no launcher.
 set ALONE=
-if /i "%MW3_PKG_STEM%"=="MW3-alone" if not defined MW3_PKG_PM_BIN if not defined MW3_PKG_MW1_DIR if not defined MW3_PKG_LAUNCHER_ONLY set ALONE=1
+set ALONE_STEM=
+if /i "%MW3_PKG_STEM%"=="Mech3" set ALONE_STEM=1
+if /i "%MW3_PKG_STEM%"=="MW3-alone" set ALONE_STEM=1
+if defined ALONE_STEM if not defined MW3_PKG_PM_BIN if not defined MW3_PKG_MW1_DIR if not defined MW3_PKG_LAUNCHER_ONLY set ALONE=1
 if defined MW3_PKG_PM_BIN if not exist "%MW3_PKG_PM_BIN%" (echo MW3_PKG_PM_BIN: no program at %MW3_PKG_PM_BIN% & exit /b 1)
 if defined MW3_PKG_MW1_DIR if not exist "%MW3_PKG_MW1_DIR%\mw1.exe" (echo MW3_PKG_MW1_DIR: no mw1.exe in %MW3_PKG_MW1_DIR% & exit /b 1)
 

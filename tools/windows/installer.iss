@@ -15,13 +15,17 @@
   #error Give /DDist=<the package folder> (package.cmd does).
 #endif
 #ifndef Stem
-  ; MW3-Rebuild (the combined package, the name the launcher's updater takes) or MW3-alone
+  ; MW3-Rebuild (the combined package, the name the launcher's updater takes) or Mech3 (MechWarrior 3 alone; its
+  ; name before 1.8.3, MW3-alone, means the same)
   #define Stem "MW3-Rebuild"
+#endif
+#if Stem == "Mech3" || Stem == "MW3-alone"
+  #define Alone
 #endif
 
 ; The shortcut's name: BattleTech for the combined package, which holds more than MW3 (2026-11-20), its
 ; comment naming the games for the Start menu's search; MW3 alone keeps its own name.
-#if Stem == "MW3-alone"
+#ifdef Alone
   #define Shortcut "MechWarrior 3"
   #define ShortcutComment "MechWarrior 3, rebuilt"
 #else
@@ -47,7 +51,7 @@
 ; The same AppId every version: a new installer upgrades the old install in place. MechWarrior 3 alone has its own
 ; (2026-11-28), so it and the launcher's Setup no longer install over each other; mw3.exe is its program, and an
 ; earlier MechWarrior 3 alone (the shared AppId, before 1.8.3) is replaced in its own folder ([Code] below).
-#if Stem == "MW3-alone"
+#ifdef Alone
 AppId={#AloneAppIdSetting}
 AppName=MechWarrior 3
 AppVerName=MechWarrior 3 {#AppVersion}
@@ -88,7 +92,7 @@ LicenseFile={#Dist}\LICENSE.txt
 #endif
 
 [Tasks]
-#if Stem == "MW3-alone"
+#ifdef Alone
 ; Replacing an earlier MechWarrior 3 alone ([Code]), its own choice: no desktop icon when it had none.
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Check: KeepDesktopIcon
 #else
@@ -98,7 +102,7 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{
 [Files]
 Source: "{#Dist}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 
-#if Stem == "MW3-alone"
+#ifdef Alone
 [InstallDelete]
 ; MechWarrior 3 alone over the combined package: Pirate's Moon's program goes, so the launcher does not offer
 ; an old one (its settings, %APPDATA%\BattleTech\Pirate's Moon, stay).
@@ -110,7 +114,7 @@ Type: files; Name: "{app}\README-MW1.txt"
 Type: files; Name: "{app}\THIRD-PARTY-MW1.txt"
 #endif
 
-#if Stem != "MW3-alone"
+#ifndef Alone
 [InstallDelete]
 ; An earlier version's shortcuts, named MechWarrior 3 before the combined package became BattleTech.
 Type: files; Name: "{autoprograms}\MechWarrior 3.lnk"
@@ -155,7 +159,7 @@ Type: dirifempty; Name: "{app}"
 [Messages]
 UninstalledAll=%1 was removed from your computer.%n%nYour settings, pilots and saved games, and any MechWarrior 3 installed from your disc, are kept in %APPDATA%\BattleTech\MechWarrior 3. Delete that folder to remove them too.
 
-#if Stem == "MW3-alone"
+#ifdef Alone
 [Code]
 // An earlier MechWarrior 3 alone (1.8.2 and before) was registered under the launcher's AppId. Its folder holds mw3.exe
 // and no mw3pm.exe (the launcher's own install has no mw3.exe; the old combined package had mw3pm.exe). This Setup

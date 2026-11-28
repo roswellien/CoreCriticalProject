@@ -8,7 +8,7 @@
 # image archive packed from its repo's art) is ours, not a game file.
 # -LauncherOnly: the combined package since the launcher downloads each game (launcher.md, Games on demand):
 # mw3launcher.exe and no game program.
-# -Alone: MechWarrior 3 alone (MW3-alone): mw3.exe is the program and no launcher is in it (2026-11-28).
+# -Alone: MechWarrior 3 alone (Mech3; MW3-alone before 1.8.3): mw3.exe is the program and no launcher is in it (2026-11-28).
 param([Parameter(Mandatory = $true)][string]$Dist, [switch]$Pm, [switch]$Mw1, [switch]$LauncherOnly, [switch]$Alone)
 $ErrorActionPreference = 'Stop'
 $sys = Join-Path $env:SystemRoot 'System32'

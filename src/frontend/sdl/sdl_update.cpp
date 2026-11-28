@@ -443,14 +443,14 @@ rekit::InstallKind install_kind() {
 
 std::string update_file(rekit::InstallKind kind) {
 #if defined(_WIN32)
-  if (kind == rekit::InstallKind::kWindowsSetupUser || kind == rekit::InstallKind::kWindowsSetupMachine) return "MW3-alone-Setup-{tag}.exe";
-  return "MW3-alone-{tag}-win64.zip";
+  if (kind == rekit::InstallKind::kWindowsSetupUser || kind == rekit::InstallKind::kWindowsSetupMachine) return "Mech3-Setup-{tag}.exe";
+  return "Mech3-{tag}-win64.zip";
 #elif defined(__APPLE__)
   (void)kind;
-  return "MW3-alone-{tag}-mac.dmg";
+  return "Mech3-{tag}-mac.dmg";
 #else
   (void)kind;
-  return "MW3-alone-{tag}-x86_64.AppImage";
+  return "Mech3-{tag}-x86_64.AppImage";
 #endif
 }
 

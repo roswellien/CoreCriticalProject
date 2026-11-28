@@ -4,7 +4,8 @@ rem Pirate's Moon from a pm-vX.Y.Z tag on pm, MechWarrior 1 Remake from an mw1-v
 rem clean worktree of its own; then, in build-pkg\dist\windows\:
 rem   MW3-Rebuild-Setup-<v>.exe and MW3-Rebuild-<v>-win64.zip   the launcher alone (the updater takes the Setup); it
 rem                                                              downloads each game (launcher.md, Games on demand)
-rem   MW3-alone-Setup-<v>.exe and MW3-alone-<v>-win64.zip       the launcher and mw3: MechWarrior 3's own download
+rem   Mech3-Setup-<v>.exe and Mech3-<v>-win64.zip               mw3: MechWarrior 3's own download (and byte copies
+rem                                                             under the old names: old_names.txt)
 rem   PM-Rebuild-Setup-<pm v>.exe and mw3pm-<pm v>-win64.zip     mw3pm alone (branch pm's own package)
 rem   MW1-Remake-<mw1 v>-win64.zip                               mw1 and mw1data\ (mw1\tools\package on mw1), with a third ref
 rem   MW1-Remake-Setup-<mw1 v>.exe                               its installer, when that ref's script makes one (from 1.1.0)
@@ -42,7 +43,7 @@ if not "%~3"=="" (
 
 rem MechWarrior 3 alone, then the launcher alone from the same build.
 pushd "%W%\main" || exit /b 1
-set MW3_PKG_STEM=MW3-alone
+set MW3_PKG_STEM=Mech3
 call tools\windows\package.cmd || (popd & exit /b 1)
 set MW3_PKG_STEM=
 set MW3_PKG_KEEP_BUILD=1
@@ -51,10 +52,11 @@ call tools\windows\package.cmd || (popd & exit /b 1)
 set MW3_PKG_KEEP_BUILD=
 set MW3_PKG_LAUNCHER_ONLY=
 popd
-copy /y "%W%\main\build-win\dist\MW3-alone-Setup-*.exe" "%OUT%\" >nul || exit /b 1
-copy /y "%W%\main\build-win\dist\MW3-alone-*-win64.zip" "%OUT%\" >nul || exit /b 1
+copy /y "%W%\main\build-win\dist\Mech3-Setup-*.exe" "%OUT%\" >nul || exit /b 1
+copy /y "%W%\main\build-win\dist\Mech3-*-win64.zip" "%OUT%\" >nul || exit /b 1
 copy /y "%W%\main\build-win\dist\MW3-Rebuild-Setup-*.exe" "%OUT%\" >nul || exit /b 1
 copy /y "%W%\main\build-win\dist\MW3-Rebuild-*-win64.zip" "%OUT%\" >nul || exit /b 1
+python tools\package\old_names.py "%OUT%" || exit /b 1
 python tools\package\sums.py "%OUT%" || exit /b 1
 dir /b "%OUT%"
 exit /b 0
