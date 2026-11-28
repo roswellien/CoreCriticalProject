@@ -61,6 +61,9 @@ bool mod_read_pack_text(const std::string& file, std::string* text, std::string*
 // Broken packs are skipped. Diagnostics go to `log`, or stderr when it is not supplied.
 std::vector<ModInfo> mods_found(const std::string& write_dir, std::vector<std::string>* log = nullptr);
 
+// The report shares the mount's world-file rules, using file metadata only.
+bool mod_content_world_available(const std::string& root, const std::string& world);
+
 // The enabled mods (folder names, in order) mounted (zutl::mount_mod) after
 // whatever is mounted now and before `later` (the patch and the install,
 // mounted after this by the caller). The log's lines: each mod and every

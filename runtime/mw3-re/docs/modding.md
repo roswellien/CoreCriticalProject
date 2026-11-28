@@ -7,6 +7,71 @@ ticked per campaign (and for Instant Action) and mounted when that campaign
 is played from the MODS screen (Mods by campaign: how it works, below).
 Nothing is ever written into the install or into a mod someone else made.
 
+## Runtime content report
+
+Launchers and editors can ask the runtime what is installed:
+
+```text
+mw3 --content-report --install <game folder> --write-dir <player folder> --pack-library <pack library>
+```
+
+This prints one JSON document to standard output and exits before SDL, the log,
+or the game starts. It creates no folders, changes no ticks, and mounts nothing.
+All three folder arguments are required. A missing or unreadable library is a
+nonzero exit with a plain error on standard error. Broken packs stay in the
+document with problems; they do not stop other sources being listed.
+
+The output follows contract 3, version 1.0 in `docs/packs/contracts.md` and
+`docs/packs/schemas/content-report-v1.schema.json` at the repository root.
+`sources` includes pack and player-mod identities, gameplay additions, visual
+bindings, the entries whose `mods.txt` names each source, and problems. It reads
+gameplay through the runtime's mod, row and campaign readers, never through the
+manifest's display-only `provides`. The report reads only `pack.json`, `mod.txt`,
+campaign text files and entry tick files. For payloads it checks directory metadata: every
+declared file exists, is a regular file rather than a link, and has its stated
+size; every file on disk is declared. A size difference is `file-hash-mismatch`.
+It never opens payload contents, including model/definition archive tables.
+The launcher verifies SHA-256 at install before moving a pack into place;
+rehashing multi-gigabyte HD packs whenever this screen opens would be too slow.
+Same-size payload corruption therefore remains an install/load-time concern.
+This inventory does not prove that an asset will decode or a mission will play.
+
+In `adds.campaigns`, `name` is the runtime campaign entry id, exactly as its tick
+folder under `campaigns/` is named. A listed campaign file yields
+`<source id>~<campaign id>`; a whole-mod campaign or player copy yields the source
+id alone. `title` is the name the game displays for that entry. The report uses
+the runtime's entry builder for both fields. Entries appear even without ticks;
+an entry with a campaign-file load error remains listed with `used: false` and
+its problem, using the id and displayed name supplied by that builder.
+
+In `adds.missions`, `name` remains `<world>/<number>` from a campaign's mission
+row. It identifies the mission itself, independently of the campaign entry id;
+the campaign entry prefix is not part of this name. Several entries can use the
+same mission, so matching mission items are deduplicated within a source. The
+report does not add a separate campaign-to-mission association field.
+
+Each pack's directory walk inspects at most 65,536 entries, counting directories
+as well as files (including `pack.json`). A larger tree is reported as unreadable
+with `manifest-invalid` and the source is excluded. This bounds the work even
+for an enormous tree of empty directories.
+
+The command has no selected entry. Target and dependency checks use gameplay
+ticked in any listed entry; visual-only packs are considered available because
+contract 2 specifies no runtime file for their whole-pack toggle. A visual with
+`needs_gameplay` is left unused when its own pack has no gameplay ticks. These
+checks do not choose a renderer override or resolve competing visual bindings.
+`used` on a source means no error excludes the whole source; it does not mean
+that the player ticked it for every entry. Problems never include absolute paths
+in their messages; the source's `location` holds its folder.
+
+`src/upgrades/mods/pack_manifest.h` exposes the manifest identity, dependencies,
+gameplay root, visual files/options and validation problems for other runtime
+code to reuse. Other callers can explicitly set
+`PackManifestReadOptions::verify_payload_hashes` to request SHA-256 checks;
+the report explicitly disables them. Callers can lower the directory-entry
+limit but cannot raise it above 65,536. Neither reader nor report writes to the
+pack library.
+
 Every key each file a mod can change takes, with its type, default and
 limits: `docs/modding-reference.md`, generated from `src/upgrades/reference/`
 (`mw3 --reference docs/modding-reference.md`; the test `reference_*` fails

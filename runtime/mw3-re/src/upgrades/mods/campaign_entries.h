@@ -46,6 +46,10 @@ bool mod_is_campaign(const ModInfo& m);
 // rows and no game file of its own (no zbd folder). It has nothing to lay over Instant Action.
 bool mod_is_only_campaign(const ModInfo& m);
 
+// One source's entries, using the same ids, displayed names and load errors as
+// the complete catalog. Includes whole-mod entries without reading any ticks.
+std::vector<CampaignEntry> campaign_entries_for_mod(const ModInfo& mod);
+
 // Every entry: the game's own, then the mods' (by folder; a campaign mod's
 // each campaign=, or the mod itself over the game's campaign), then the
 // folders under campaigns\ with our marker whose mod is gone (`missing`).

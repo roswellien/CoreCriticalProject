@@ -108,10 +108,18 @@ bool mod_is_only_campaign(const ModInfo& m) {
   return zutl::any_case(m.path, "zbd").empty() || std::filesystem::is_empty(zutl::any_case(m.path, "zbd"), ec);
 }
 
+std::vector<CampaignEntry> campaign_entries_for_mod(const ModInfo& mod) {
+  std::vector<CampaignEntry> out;
+  if (mod.error.empty() && mod_is_campaign(mod)) mod_entries(mod, out);
+  return out;
+}
+
 std::vector<CampaignEntry> campaign_entries(const std::string& write_dir) {
   std::vector<CampaignEntry> out = official_entries();
-  for (const ModInfo& m : mods_found(write_dir))
-    if (m.error.empty() && mod_is_campaign(m)) mod_entries(m, out);
+  for (const ModInfo& m : mods_found(write_dir)) {
+    const auto entries = campaign_entries_for_mod(m);
+    out.insert(out.end(), entries.begin(), entries.end());
+  }
   // The folders whose mod is gone (removed, renamed, unusable): their saves stay listed.
   std::vector<std::string> extra;
   std::error_code ec;

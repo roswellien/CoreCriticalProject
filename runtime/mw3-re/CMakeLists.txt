@@ -374,6 +374,8 @@ add_library(mw3core STATIC
   src/upgrades/mods/mod_test.cpp
   src/upgrades/mods/mod_needs.cpp
   src/upgrades/mods/campaign_entries.cpp
+  src/upgrades/mods/content_report.cpp
+  src/upgrades/mods/pack_manifest.cpp
   src/upgrades/mods/entry_pilot_copy.cpp
   src/upgrades/mods/entry_run.cpp
   src/upgrades/mods/mods_delete.cpp
@@ -728,6 +730,7 @@ add_executable(mw3tests
   tests/test_hd_movie.cpp
   tests/test_mods.cpp
   src/upgrades/mods/tests/test_pack_library.cpp
+  src/upgrades/mods/tests/test_content_report.cpp
   tests/test_mod_install.cpp
   tests/test_import_folder.cpp
   tests/test_found_worlds.cpp
