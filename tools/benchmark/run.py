@@ -1,4 +1,4 @@
-"""Run the full-graphics arena benchmark using the native Play launch planner."""
+"""Run the arena benchmark using the native Play launch planner in "current" or "stock" mode."""
 
 import argparse
 import hashlib
@@ -22,6 +22,15 @@ PACK_FIELDS = {
     "prepared-skins-v1": "skin_packs",
     "prepared-environment-v1": "environment_packs",
     "prepared-ui-v1": "ui_packs",
+}
+
+# What each benchmark mode fixes regardless of the saved launcher settings.
+# "current" plays what Play would launch. "stock" is the original game's look at the
+# player's resolution, as a baseline for what the upgrades cost: no packs, no normal-map
+# lighting, no parallax, and no lights forced on for a night scene.
+MODES = {
+    "current": {"lighting": "normal", "pom": True, "scene_lights": True},
+    "stock": {"lighting": "off", "pom": False, "scene_lights": False},
 }
 
 
@@ -144,6 +153,29 @@ def effective_settings(saved, overrides):
     }
 
 
+def apply_mode(settings, mode):
+    """Return a new settings dict with a benchmark mode applied; settings is unchanged.
+
+    "current" keeps what Play would launch. "stock" pins the original game's look at
+    the saved resolution, so the two modes can be compared on the same machine.
+    """
+    if mode not in MODES:
+        raise ValueError(f"Unknown benchmark mode: {mode}")
+    applied = {**settings, "Mode": mode}
+    if mode == "stock":
+        applied["ActivePacks"] = []
+        for toggle in TOGGLES:
+            applied[toggle] = False
+        applied["AntiAliasing"] = "off"
+        applied["AnisotropicFiltering"] = 1
+        # 800 is the original range, for which the planner adds no option.
+        applied["DrawDistance"] = 800
+        # None makes the planner add no fog option, so the game uses its own fog.
+        applied["FogDistance"] = None
+        applied["FlareStyle"] = "original"
+    return applied
+
+
 def resolve_game(settings):
     path = Path(settings["GamePath"])
     if not (path / "zbd" / "reader.zbd").is_file():
@@ -154,13 +186,15 @@ def resolve_game(settings):
 def build_launch(
     definition_path, scene_id, output, profile, data_root, launcher_runtime, executable, settings
 ):
+    mode = MODES[settings["Mode"]]
     definition = read_json(definition_path)
     matches = [scene for scene in definition["scenes"] if scene["id"] == scene_id]
     if len(matches) != 1:
         raise ValueError(f"Expected one benchmark scene named {scene_id}")
-    if matches[0].get("headlights"):
+    if matches[0].get("headlights") and mode["scene_lights"]:
         # A night scene shows every mech's headlights, which need dynamic lighting.
-        # Forcing them here keeps that scene the same in every run.
+        # Forcing them here keeps that scene the same in every run. Stock keeps the
+        # scene unlit on purpose, the way the original game showed it.
         settings = {**settings, "Headlights": True, "DynamicLighting": True}
     installed = read_packs(data_root, settings["ActivePacks"])
     preview = {field: [] for field in PACK_FIELDS.values()}
@@ -199,11 +233,11 @@ def build_launch(
         "af": settings["AnisotropicFiltering"],
         "window_mode": WINDOW_MODES[settings["WindowMode"]],
         "render_thread": True,
-        "lighting": "normal",
+        "lighting": mode["lighting"],
         "flare_style": settings["FlareStyle"],
         "disk_cache": False,
         "assets": [],
-        "visuals": {"pom": True},
+        "visuals": {"pom": mode["pom"]},
         "preview": preview,
     }
     plan = plan_launch(request)
@@ -378,6 +412,13 @@ def main():
     parser.add_argument("--present-mode")
     parser.add_argument("--disk-cache", choices=("on", "off"))
     parser.add_argument(
+        "--mode",
+        choices=tuple(MODES),
+        default="current",
+        help="current: saved launcher settings and packs; stock: the original look "
+        "at the saved resolution",
+    )
+    parser.add_argument(
         "--launcher-runtime",
         type=Path,
         required=True,
@@ -423,6 +464,7 @@ def main():
             DiskCache=None if args.disk_cache is None else args.disk_cache == "on",
         )
         settings = effective_settings(read_json(data_root / "settings.json"), overrides)
+        settings = apply_mode(settings, args.mode)
         game = resolve_game(settings)
         settings["GamePath"] = str(game)
         launcher_runtime = args.launcher_runtime.resolve(strict=True)

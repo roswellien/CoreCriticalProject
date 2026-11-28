@@ -60,8 +60,8 @@ class BenchmarkLaunchTest(unittest.TestCase):
         )
         return str(path)
 
-    def build(self, overrides):
-        settings = run.effective_settings(self.saved, overrides)
+    def build(self, overrides, mode="current"):
+        settings = run.apply_mode(run.effective_settings(self.saved, overrides), mode)
         return run.build_launch(
             self.definition,
             "c1mp1",
@@ -245,7 +245,7 @@ class BenchmarkLaunchTest(unittest.TestCase):
                 self.data,
                 self.runtime,
                 self.exe,
-                self.saved,
+                run.apply_mode(self.saved, "current"),
             )
         self.assertEqual(code, 0)
         self.assertTrue((self.profile / "catalog.bin").is_file())
@@ -313,6 +313,84 @@ class BenchmarkLaunchTest(unittest.TestCase):
                 self.assertEqual(native_strict, expected)
                 plan = output.with_name(output.name + "-profile") / "launch-plan.json"
                 self.assertEqual(run.read_json(plan)["argv"], executed)
+
+    def test_stock_mode_launches_the_original_look(self):
+        self.pack("environment", "prepared-environment-v1")
+        self.pack("ui", "prepared-ui-v1")
+        self.saved["ActivePacks"] = ["environment", "ui"]
+        fake_plan = {"ok": True, "argv": ["installed.exe"]}
+        with patch.object(run, "plan_launch", return_value=fake_plan) as planner:
+            plan = self.build({}, mode="stock")
+        # The planner is stubbed, so the stock fixes are checked on the request it got;
+        # the --benchmark-* arguments come from build_launch itself.
+        request = planner.call_args.args[0]
+        self.assertEqual(request["lighting"], "off")
+        self.assertEqual(request["visuals"], {"pom": False})
+        self.assertEqual((request["aa"], request["af"]), ("off", 1))
+        self.assertEqual(request["flare_style"], "original")
+        preview = request["preview"]
+        self.assertEqual(preview["draw_distance"], 800)
+        self.assertIsNone(preview["fog_distance"])
+        for field in (
+            "dynamic_lighting",
+            "shadows",
+            "headlights",
+            "water_detail",
+            "cloud_detail",
+        ):
+            self.assertFalse(preview[field])
+        for field in ("model_packs", "skin_packs", "environment_packs", "ui_packs"):
+            self.assertEqual(preview[field], [])
+        argv = plan["argv"]
+        self.assertNotIn("--benchmark-pack", argv)
+        self.assertEqual(argv[argv.index("--benchmark-resolution") + 1], "3440x1440")
+        self.assertEqual(argv[argv.index("--benchmark-window-mode") + 1], "borderless")
+        self.assertEqual(plan["launcher_settings"]["Mode"], "stock")
+
+    def test_stock_mode_leaves_a_night_scene_unlit(self):
+        self.write(
+            self.definition,
+            {"version": 1, "scenes": [{"id": "c1mp1", "seed": 7, "headlights": True}]},
+        )
+        # Start from lights off in the saved settings, so only the night-scene rule
+        # can turn them on in current mode.
+        self.saved["Headlights"] = False
+        self.saved["DynamicLighting"] = False
+        fake_plan = {"ok": True, "argv": ["installed.exe"]}
+        with patch.object(run, "plan_launch", return_value=fake_plan) as planner:
+            self.build({}, mode="stock")
+            self.build({})
+        stock_request, current_request = (call.args[0] for call in planner.call_args_list)
+        stock_preview = stock_request["preview"]
+        self.assertFalse(stock_preview["headlights"])
+        self.assertFalse(stock_preview["dynamic_lighting"])
+        current_preview = current_request["preview"]
+        self.assertTrue(current_preview["headlights"])
+        self.assertTrue(current_preview["dynamic_lighting"])
+
+    def test_apply_mode_rejects_an_unknown_mode(self):
+        settings = run.effective_settings(self.saved, {})
+        with self.assertRaisesRegex(ValueError, "Unknown benchmark mode: turbo"):
+            run.apply_mode(settings, "turbo")
+
+    def test_apply_mode_does_not_change_its_argument(self):
+        settings = run.effective_settings(self.saved, {})
+        before = dict(settings)
+        applied = run.apply_mode(settings, "stock")
+        self.assertEqual(settings, before)
+        self.assertIsNot(applied, settings)
+        self.assertEqual(applied["Mode"], "stock")
+        self.assertEqual(applied["ActivePacks"], [])
+        for toggle in run.TOGGLES:
+            self.assertFalse(applied[toggle])
+        self.assertEqual(applied["AntiAliasing"], "off")
+        self.assertEqual(applied["AnisotropicFiltering"], 1)
+        self.assertEqual(applied["DrawDistance"], 800)
+        self.assertIsNone(applied["FogDistance"])
+        self.assertEqual(applied["FlareStyle"], "original")
+        self.assertEqual((applied["Width"], applied["Height"]), (3440, 1440))
+        self.assertEqual(applied["WindowMode"], "fullscreen_windowed")
+        self.assertEqual(applied["GamePath"], self.saved["GamePath"])
 
 
 if __name__ == "__main__":
