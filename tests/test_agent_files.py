@@ -129,6 +129,14 @@ class PathTests(FixtureTree):
             [".github/copilot-instructions.md names `AGENT.md`, which isn't tracked."],
         )
 
+    def test_gemini_file_import_is_checked(self):
+        # Gemini CLI, like Claude Code, skips a missing @ import without a warning.
+        self.write("GEMINI.md", "@AGENT.md\n")
+        self.assertEqual(
+            messages(self.check()),
+            ["GEMINI.md imports @AGENT.md, which isn't tracked."],
+        )
+
     def test_tokens_that_are_not_paths_are_skipped(self):
         not_paths = (
             "`origin/develop` `main` `<username>/<type>/<issue>-<topic>` "

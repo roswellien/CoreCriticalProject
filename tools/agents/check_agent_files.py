@@ -1,7 +1,7 @@
 """Check the agent instruction files and shared skills for missing paths, size and drift.
 
-`AGENTS.md` is the single source of agent rules; `CLAUDE.md` and
-`.github/copilot-instructions.md` only point to it. This check keeps the three
+`AGENTS.md` is the single source of agent rules; `CLAUDE.md`, `GEMINI.md` and
+`.github/copilot-instructions.md` only point to it. This check keeps the four
 files trustworthy:
 
 - Every repository path they name in backticks, and every Claude Code `@` import,
@@ -48,7 +48,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-AGENT_FILES = ("AGENTS.md", "CLAUDE.md", ".github/copilot-instructions.md")
+AGENT_FILES = ("AGENTS.md", "CLAUDE.md", "GEMINI.md", ".github/copilot-instructions.md")
 
 MAX_LINES = 200
 WARNING_LINES = 150
