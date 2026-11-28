@@ -223,7 +223,18 @@ Hidden-match determinism adds three constraints to the candidate jobs above:
 - **The update order is part of the match.** The per-frame shuffle uses its own seeded generator and a fixed container order. The update walk starts at a carried resume position, wraps around and visits every entity every tick. Each mech whose `x09` flag is set enters its update, accumulates its frame time and clears its impulse before it checks the per-tick budget; only the full update is skipped once the budget is spent, and other entities never check it. A job must preserve that visit order, those partial visits and the budget, not the shuffled vector's index order or completion order. [Update walk](../runtime/mw3-re/src/gamez/zentity/zent_manager.h) · [Mech budget check](../runtime/mw3-re/src/mech3/mech_update.cpp)
 - **Repeatability alone is not equality.** `freeze.py` only requires its two fresh recordings to match each other; two jobs-on recordings can agree on changed behaviour. A threading experiment must compare jobs off against jobs on with the same build, recipe and seed, require identical log digests on all four suite recipes, and keep the per-tick state comparison described above before the throughput cohort is measured.
 
-The graphics A-B-B-A at draw distances 800 and 3200 on the 16-mech scene has not been scored yet. Two attempts on 2026-11-27 failed before scoring: one scene lost window focus, and others stopped at renderer start with `buffer memory failed (-2)`. At the time, dwm.exe held about 22 GB of dedicated video memory and a local model server up to 9.8 GB. That run needs a restarted machine. This section therefore makes no claim about geometry frame time.
+### Draw-distance A-B-B-A (2026-11-28)
+
+Two attempts on 2026-11-27 failed before scoring (lost window focus, then `buffer memory failed (-2)` while dwm.exe held about 22 GB of video memory). After a restart, with no local model server running, `tools/benchmark/run.py --suite` and `compare.py --setting draw_distance --dependent fog_distance` scored four complete suites in A1 B1 B2 A2 order. A is draw 800 / fog 700; B is draw 3200 / fog 3050. All packs and dynamic lighting came from the launcher planner. Both arms use the same executable (source `ee3560f3`) on an AMD Radeon RX 9070 at 3440x1440. The suite is a local definition in which `c1mp1` is replaced by the 16-mech reference fight; it uses each map's own time of day and weather, with scene headlights off, so it does not cover the night, rain or headlight scenes of the redesigned suite.
+
+| Scene | A mean frame | B mean frame | Change | Noise bound | A / B average FPS (A1, B1) | A / B 1% low FPS (A1, B1) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| c1mp1 (16 mechs) | 11.52 ms | 13.29 ms | +15.4% | 2.1% | 87.7 / 75.0 | 19.9 / 19.4 |
+| c2mp2 | 20.35 ms | 22.98 ms | +13.0% | 0.9% | 49.1 / 43.3 | 37.0 / 30.1 |
+| c3mp1 | 13.56 ms | 17.50 ms | +29.0% | 0.9% | 74.0 / 57.2 | 35.4 / 32.1 |
+| c4mp2 | 13.02 ms | 16.73 ms | +28.6% | 4.9% | 76.0 / 61.2 | 30.9 / 24.1 |
+
+`compare.py` reports a regression in every scene and +21.3% overall against a 4.9% noise bound. Draw distance 3200 costs 1.8 to 3.9 ms per presented frame in these replays, so geometry and its submission are a real share of frame time, and reducing them is worth a measured follow-up. The 16-mech scene's 1% low barely moves (about 20 FPS in both arms), so its worst frames come from something other than draw distance. c2mp2 is the slowest scene in both arms; it averages about 42 active effect lights against 12 to 25 elsewhere, which points to lighting cost rather than geometry, but that is not measured here. This is replay present throughput, not a CPU or GPU profile, and it does not attribute the extra time to a stage.
 
 ## Interpreting the geometry results
 
