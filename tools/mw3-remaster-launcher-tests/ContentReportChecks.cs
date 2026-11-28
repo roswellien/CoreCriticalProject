@@ -1,0 +1,360 @@
+using System.IO;
+using System.IO.Compression;
+using System.Diagnostics;
+using System.Reflection;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Controls.Primitives;
+using System.Windows.Media;
+using System.Windows.Threading;
+using MW3RemasterLauncher;
+using MW3RemasterLauncher.Core;
+
+namespace MW3RemasterLauncherTests;
+
+public static class ContentReportChecks
+{
+    private static void Assert(bool condition, string message)
+    {
+        if (!condition) throw new Exception(message);
+    }
+
+    private static JsonObject Example() => JsonNode.Parse(File.ReadAllText(Path.Combine(
+        PackContractChecks.FindRepositoryRoot(), "tests/fixtures/packs/example-content-report.json")))!.AsObject();
+
+    private static ContentReport Parse(JsonObject document) => ContentReport.Parse(document.ToJsonString());
+
+    private static void Refuse(JsonObject document, string expected)
+    {
+        try { Parse(document); }
+        catch (InvalidDataException error)
+        {
+            Assert(error.Message.Contains(expected), "Wrong refusal reason: " + error.Message);
+            return;
+        }
+        throw new Exception("Invalid report was accepted: " + expected);
+    }
+
+    private static void Documents()
+    {
+        var example = Example();
+        var report = Parse(example);
+        Assert(report.Sources.Count == 3, "The full example report must parse.");
+        Assert(JsonNode.DeepEquals(example, JsonNode.Parse(report.Document.GetRawText())),
+            "The example document lost fields while parsing.");
+        Assert(report.Sources[0].Details.Contains("mechs: example_thor_b") &&
+            report.Sources[0].Details.Contains("visuals: mech-model:thor/model/1"), "Reported additions are missing.");
+        Assert(report.Sources[1].Details.Contains("NOT USED") &&
+            report.Sources[1].Details.Contains("error [visual-target-unknown]") &&
+            report.Sources[2].Details.Contains("warning [mod-needs-missing]") &&
+            report.Sources[2].Details.Contains("line 6"), "Usage flags or complete problem details are missing.");
+
+        var future = Example(); future["report_version"] = "2.0"; Refuse(future, "major version");
+        future["report_version"] = "1.42"; Parse(future);
+        foreach (var select in new Func<JsonObject, JsonObject>[]
+        {
+            root => root,
+            root => root["sources"]![0]!.AsObject(),
+            root => root["sources"]![0]!["adds"]!.AsObject(),
+            root => root["sources"]![0]!["adds"]!["mechs"]![0]!.AsObject(),
+            root => root["sources"]![1]!["problems"]![0]!.AsObject()
+        })
+        {
+            var unknown = Example(); select(unknown)["typo"] = true; Refuse(unknown, "additionalProperties");
+        }
+        var missing = Example(); missing.Remove("sources"); Refuse(missing, "required");
+        var invalid = Example(); invalid["sources"]![0]!["used"] = "yes"; Refuse(invalid, "type");
+        var repeated = Example(); repeated["sources"]![0]!["ticked_for"]!.AsArray().Add("ia"); Refuse(repeated, "uniqueItems");
+        try
+        {
+            ContentReport.Parse(Example().ToJsonString().Replace("\"report_version\":", "\"report_version\":\"1.0\",\"report_version\":"));
+            throw new Exception("Repeated fields were accepted.");
+        }
+        catch (InvalidDataException) { }
+
+        var cases = Example();
+        cases["sources"]![0]!["used"] = false;
+        var details = Parse(cases).Sources[0].Details;
+        Assert(details.StartsWith("Not used by the game"), "Rejected source looks accepted.");
+        foreach (var kind in new[] { "weapons", "skins", "maps", "missions", "campaigns", "visuals" })
+            cases["sources"]![0]!["adds"]![kind] = new JsonArray(new JsonObject
+            { ["name"] = kind + "_fixture", ["title"] = "Fixture", ["used"] = false });
+        details = Parse(cases).Sources[0].Details;
+        foreach (var kind in new[] { "mechs", "weapons", "skins", "maps", "missions", "campaigns", "visuals" })
+            Assert(details.Contains(kind + ":"), "Missing content kind: " + kind);
+        cases["problems"]!.AsArray().Add(new JsonObject
+        { ["code"] = "library-unreadable", ["severity"] = "error", ["message"] = "Cannot read the library." });
+        Assert(Parse(cases).ProblemsText.Contains("error [library-unreadable]"), "Global problem hidden.");
+
+        foreach (var path in new[] { @"C:\private\player\pack.json", "C:/private/player/pack.json", "/home/player/pack.json", @"\\server\player\pack.json" })
+        {
+            var privateDocument = Example();
+            privateDocument["sources"]![0]!["location"] = path;
+            Assert(Parse(privateDocument).Sources[0].Details.Contains(path), "Location must remain available.");
+            privateDocument["sources"]![1]!["problems"]![0]!["message"] = "Cannot read " + path;
+            Refuse(privateDocument, "absolute path");
+            privateDocument["sources"]![1]!["problems"]![0]!["message"] = "Cannot read '" + path + "'.";
+            Refuse(privateDocument, "absolute path");
+            privateDocument = Example();
+            privateDocument["sources"]![1]!["problems"]![0]!["file"] = path;
+            Refuse(privateDocument, "absolute path");
+        }
+    }
+
+    private static async Task Processes(string root)
+    {
+        var executable = Path.Combine(root, "runtime with spaces", "mw3.exe");
+        var game = Path.Combine(root, "game with spaces");
+        var write = NativeGameRunner.StandardWriteDirectory(root);
+        var library = Path.Combine(GameCatalog.PackBase(root, GameCatalog.Mw3), "mods");
+        ProcessStartInfo Command() => NativeGameRunner.CreateContentReportCommand(executable, game, write, library);
+        var calls = 0;
+        var reader = new ContentReportReader((start, _) =>
+        {
+            calls++;
+            Assert(start.FileName == executable && !start.UseShellExecute && start.CreateNoWindow &&
+                start.RedirectStandardOutput && start.RedirectStandardError, "Unsafe report command setup.");
+            Assert(start.ArgumentList.SequenceEqual(new[] { "--content-report", "--install", game,
+                "--write-dir", write, "--pack-library", library }), "Report folders differ from the native profile/library.");
+            return Task.FromResult(new ContentReportProcessResult(0, Example().ToJsonString()));
+        });
+        Assert((await reader.ReadAsync(Command, () => false)).Report != null, "Injected report was unavailable.");
+        Assert((await reader.ReadAsync(Command, () => true)).Status.Contains("Close the game") && calls == 1,
+            "A report process was requested while the game was running.");
+        var failed = new ContentReportReader((_, _) => Task.FromResult(new ContentReportProcessResult(7, "")));
+        Assert((await failed.ReadAsync(Command, () => false)).Status.Contains("not available: The report command failed (exit 7)"),
+            "Failed command looked like an empty library.");
+        var slow = new ContentReportReader((_, _) => new TaskCompletionSource<ContentReportProcessResult>().Task,
+            TimeSpan.FromMilliseconds(40));
+        Assert((await slow.ReadAsync(Command, () => false)).Status.Contains("not available: The report command timed out"),
+            "An uncooperative process runner escaped the deadline.");
+        var malformed = new ContentReportReader((_, _) => Task.FromResult(new ContentReportProcessResult(0, "not JSON")));
+        Assert((await malformed.ReadAsync(Command, () => false)).Status.Contains("malformed JSON"), "Malformed JSON was hidden.");
+        var unknown = new ContentReportReader((_, _) => Task.FromResult(new ContentReportProcessResult(0,
+            Example().ToJsonString().Replace("\"1.0\"", "\"9.0\""))));
+        Assert((await unknown.ReadAsync(Command, () => false)).Status.Contains("major version"), "Unknown version was hidden.");
+        var throws = new ContentReportReader((_, _) => throw new IOException(@"C:\private\secret"));
+        var unavailable = await throws.ReadAsync(Command, () => false);
+        Assert(unavailable.Report == null && !unavailable.Status.Contains("secret"), "Process failure leaked a private path.");
+        using var cancelled = new CancellationTokenSource(); cancelled.Cancel();
+        Assert((await reader.ReadAsync(Command, () => false, cancelled.Token)).Report == null && calls == 1,
+            "Cancelled refresh started a process.");
+    }
+
+    private static async Task Lifecycle(string root)
+    {
+        var running = false;
+        var manager = new PackManager(root, entryTicks: new PackEntryTicks(root, gameIsRunning: () => running));
+        var calls = 0;
+        var refreshed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        manager.ConfigureContentReport(_ =>
+        {
+            Interlocked.Increment(ref calls);
+            return Task.FromResult(new ContentReportResult(Parse(Example()), ""));
+        });
+        manager.ContentReportChanged += () => { if (manager.ContentReportState.Report != null) refreshed.TrySetResult(); };
+        var archive = Path.Combine(root, "fixture.mw3pack");
+        ZipFile.CreateFromDirectory(Path.Combine(PackContractChecks.FindRepositoryRoot(),
+            "tests/fixtures/packs/valid/gameplay-only"), archive);
+        var pack = manager.InstallPack(archive);
+        await refreshed.Task.WaitAsync(TimeSpan.FromSeconds(3));
+        Assert(calls == 1, "Install did not refresh exactly once.");
+
+        var document = Example();
+        document["sources"]![0]!["id"] = pack.Id;
+        document["sources"]![0]!["adds"]!["campaigns"] = new JsonArray(new JsonObject
+        { ["name"] = "chapter", ["title"] = "Reported chapter" });
+        document["sources"]![0]!["ticked_for"]!.AsArray().Add("reported-copy");
+        manager.ConfigureContentReport(_ => Task.FromResult(new ContentReportResult(Parse(document), "")));
+        await manager.RefreshContentReportAsync();
+        // A local campaign absent from the document must not influence the available-report path.
+        var mod = Path.Combine(manager.EntryTicks.WriteDirectory, "mods", "local-discovery");
+        Directory.CreateDirectory(mod);
+        File.WriteAllText(Path.Combine(mod, "mod.txt"), "name=Local only\nkind=campaign\n");
+        var ticks = manager.ReadEntryTicks(pack);
+        Assert(ticks.Any(tick => tick.Entry.Id == pack.Id + "~chapter" && tick.Entry.Name == "Reported chapter") &&
+            ticks.Any(tick => tick.Entry.Id == "reported-copy") && ticks.Single(tick => tick.Entry.Id == "ia").IsTicked &&
+            ticks.All(tick => tick.Entry.Id != "local-discovery"), "Entry choices were not drawn from the report.");
+
+        var pending = new TaskCompletionSource<ContentReportResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var tickRefreshed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var pendingCalls = 0;
+        manager.ConfigureContentReport(_ =>
+        {
+            if (Interlocked.Increment(ref pendingCalls) == 2) tickRefreshed.TrySetResult();
+            started.TrySetResult(); return pending.Task;
+        });
+        var refresh = manager.RefreshContentReportAsync();
+        await started.Task.WaitAsync(TimeSpan.FromSeconds(3));
+        var watch = Stopwatch.StartNew();
+        manager.SetEntryTick(pack, new("ia", "Instant Action"), false);
+        Assert(watch.Elapsed < TimeSpan.FromSeconds(1), "A slow report blocked a tick change.");
+        await tickRefreshed.Task.WaitAsync(TimeSpan.FromSeconds(3));
+        Assert(!File.ReadAllText(Path.Combine(manager.EntryTicks.WriteDirectory, "campaigns/ia/mods.txt"))
+            .Contains("mod=" + pack.Id), "Tick writing changed.");
+        Assert(manager.ReadEntryTicks(pack).Any(tick => tick.Entry.Id == "local-discovery") &&
+            manager.EntryWarnings.Any(warning => warning.Reason.Contains("may be incomplete")), "Temporary fallback is hidden or broken.");
+        manager.SuspendContentReport("Test cancellation.");
+        pending.SetResult(new(Parse(document), ""));
+        await refresh;
+        Assert(manager.ContentReportState.Report == null, "A cancelled stale report replaced current state.");
+
+        manager.ConfigureContentReport(_ => Task.FromResult(new ContentReportResult(null, "Older runtime.")));
+        await manager.RefreshContentReportAsync();
+        Assert(manager.ContentReportState.Reason == "Older runtime.", "Refresh failed after cancelling a previous one.");
+        running = true;
+        manager.ConfigureContentReport(_ => throw new Exception("Should never be called while running."));
+        await manager.RefreshContentReportAsync();
+        Assert(manager.ContentReportState.Reason.Contains("Close the game"), "Running-game refresh was not refused.");
+        running = false;
+        var uninstallStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        manager.ConfigureContentReport(_ => { uninstallStarted.TrySetResult(); return new TaskCompletionSource<ContentReportResult>().Task; });
+        manager.UninstallPack(pack);
+        await uninstallStarted.Task.WaitAsync(TimeSpan.FromSeconds(3));
+        Assert(!Directory.Exists(pack.DirectoryPath), "A slow report blocked uninstall.");
+        manager.SuspendContentReport("Test complete.");
+
+        var failingRoot = Path.Combine(root, "failing-report");
+        var failing = new PackManager(failingRoot,
+            entryTicks: new PackEntryTicks(failingRoot, gameIsRunning: () => false));
+        var failedRefresh = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        failing.ConfigureContentReport(_ => throw new IOException("Injected failure."));
+        failing.ContentReportChanged += () =>
+        {
+            if (failing.ContentReportState.Reason == "The report command failed.") failedRefresh.TrySetResult();
+        };
+        var installed = failing.InstallPack(archive);
+        await failedRefresh.Task.WaitAsync(TimeSpan.FromSeconds(3));
+        Assert(Directory.Exists(installed.DirectoryPath) && failing.Packs.Count == 1,
+            "A failing report broke installation or listing.");
+        failing.SetEntryTick(installed, new("ia", "Instant Action"), false);
+        failing.UninstallPack(installed);
+        Assert(failing.Packs.Count == 0, "A failing report broke uninstall.");
+        failing.SuspendContentReport("Test complete.");
+    }
+
+    private static IEnumerable<T> Descendants<T>(DependencyObject parent) where T : DependencyObject
+    {
+        for (var index = 0; index < VisualTreeHelper.GetChildrenCount(parent); index++)
+        {
+            var child = VisualTreeHelper.GetChild(parent, index);
+            if (child is T match) yield return match;
+            foreach (var descendant in Descendants<T>(child)) yield return descendant;
+        }
+    }
+
+    private static void Window(string root)
+    {
+        Exception failure = null;
+        var thread = new Thread(() =>
+        {
+            var app = new App(false); app.InitializeComponent();
+            var window = new MainWindow(root) { ShowInTaskbar = false, ShowActivated = false };
+            var flags = BindingFlags.Instance | BindingFlags.NonPublic;
+            // Opening the real surface needs no startup discovery, media, runtime or network.
+            var loaded = typeof(MainWindow).GetMethod("MainWindow_Loaded", flags)!;
+            window.Loaded -= loaded.CreateDelegate<RoutedEventHandler>(window);
+            var manager = (PackManager)typeof(MainWindow).GetField("_packMgr", flags)!.GetValue(window)!;
+            manager.Packs.Add(new PackManifest
+            {
+                Id = "example-both",
+                Name = "Fixture",
+                SchemaVersion = 3,
+                Gameplay = new PackGameplay { Root = "mod" },
+                Provides = new PackProvides { Mechs = ["must_not_display"] }
+            });
+            var document = Example(); document["sources"]![0]!["used"] = false;
+            manager.ConfigureContentReport(_ => Task.FromResult(new ContentReportResult(Parse(document), "")));
+            window.Loaded += async (_, _) =>
+            {
+                try
+                {
+                    ((UIElement)window.FindName("ViewPlay")).Visibility = Visibility.Collapsed;
+                    ((UIElement)window.FindName("ViewMods")).Visibility = Visibility.Visible;
+                    await manager.RefreshContentReportAsync();
+                    await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+                    window.UpdateLayout();
+                    var list = (ListView)window.FindName("ListPacks");
+                    var rows = list.Items.Cast<PackContentRow>().ToArray();
+                    Assert(rows.Length == 3 && rows[2].Category.Contains("Player's own") && !rows[2].CanManage,
+                        "Player mod was not presented read-only.");
+                    Assert(rows[1].Manifest == null && rows[1].ReportDetails.Contains("visual-target-unknown"),
+                        "Source rejected by launcher discovery disappeared.");
+                    var text = string.Join("\n", Descendants<TextBlock>(list).Select(block => block.Text));
+                    Assert(text.Contains("Not used by the game") && text.Contains("NOT USED") &&
+                        text.Contains("error [visual-target-unknown]") && !text.Contains("must_not_display"),
+                        "Mods & Packs did not render report flags/problems instead of provides.");
+                    var player = Descendants<ListViewItem>(list).Single(item => ((PackContentRow)item.DataContext).Category.Contains("Player's own"));
+                    Assert(Descendants<Button>(player).All(button => !button.IsEnabled || button.Visibility != Visibility.Visible),
+                        "Player mod has an enabled mutation action.");
+
+                    document["sources"]![0]!["used"] = true;
+                    document["sources"]![0]!["adds"]!["campaigns"] = new JsonArray(new JsonObject
+                    { ["name"] = "chapter", ["title"] = "Chapter from report" });
+                    await manager.RefreshContentReportAsync();
+                    var entriesWindow = new PackEntriesWindow(manager, manager.Packs[0]) { Owner = window, ShowActivated = false };
+                    try
+                    {
+                        entriesWindow.Show();
+                        await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+                        entriesWindow.UpdateLayout();
+                        var chapter = Descendants<CheckBox>(entriesWindow).Single(box => (string)box.ToolTip == "example-both~chapter");
+                        Assert((string)chapter.Content == "Chapter from report", "Entry dialog did not show a reported campaign.");
+                        chapter.IsChecked = true;
+                        document["sources"]![0]!["ticked_for"]!.AsArray().Add("example-both~chapter");
+                        chapter.RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
+                        await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+                        Assert(File.ReadAllText(Path.Combine(manager.EntryTicks.WriteDirectory,
+                            "campaigns/example-both~chapter/mods.txt")) == "mod=example-both\n", "Reported entry did not use contract 2 tick writing.");
+                    }
+                    finally { entriesWindow.Close(); }
+
+                    manager.ConfigureContentReport(_ => Task.FromResult(new ContentReportResult(null, "The report command timed out.")));
+                    await manager.RefreshContentReportAsync();
+                    await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+                    Assert(((TextBlock)window.FindName("TxtContentReportStatus")).Text.Contains("not available: The report command timed out") &&
+                        list.Items.Count == 1, "An unavailable report hid installed packs or its reason.");
+
+                    var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                    manager.ConfigureContentReport(token =>
+                    {
+                        started.TrySetResult();
+                        return Task.Delay(Timeout.Infinite, token).ContinueWith(_ => new ContentReportResult(Parse(document), ""));
+                    });
+                    var activeRefresh = manager.RefreshContentReportAsync();
+                    await started.Task;
+                    var preparing = typeof(MainWindow).GetMethod("SetLaunchPreparing", flags)!;
+                    preparing.Invoke(window, [true]);
+                    await activeRefresh;
+                    Assert(manager.ContentReportState.Report == null && manager.ContentReportState.Reason.Contains("Close the game"),
+                        "Launch preparation did not cancel the active report.");
+                    preparing.Invoke(window, [false]);
+                    Console.WriteLine("PASS: Mods & Packs opened using only a temporary library and injected report.");
+                }
+                catch (Exception error) { failure = error; }
+                finally { window.Close(); }
+            };
+            app.Run(window);
+        });
+        thread.SetApartmentState(ApartmentState.STA); thread.Start(); thread.Join();
+        if (failure != null) throw new Exception("Content report window failed.", failure);
+    }
+
+    public static async Task Run(bool openWindow = true)
+    {
+        Documents();
+        var temporary = Directory.CreateTempSubdirectory("MW3ContentReport-");
+        try
+        {
+            await Processes(temporary.FullName);
+            var lifecycle = Path.Combine(temporary.FullName, "lifecycle"); Directory.CreateDirectory(lifecycle);
+            await Lifecycle(lifecycle);
+            if (openWindow) Window(Path.Combine(temporary.FullName, "window"));
+        }
+        finally { temporary.Delete(recursive: true); }
+        Console.WriteLine("Content report checks passed.");
+    }
+}

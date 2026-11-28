@@ -45,6 +45,32 @@ public sealed class NativeGameRunner
     }
 
     public const string ProfileId = "native-preview";
+    public static string StandardWriteDirectory(string dataRoot) =>
+        Path.GetFullPath(Path.Combine(dataRoot, "mw3-re", "profiles", ProfileId));
+
+    public ProcessStartInfo ContentReportCommand(string gameDirectory, string packLibrary)
+    {
+        var root = FindRuntimeRoot() ?? throw new FileNotFoundException("The bundled runtime is missing.");
+        var contract = Mw3ReRuntimeContract.ReadStructure(root);
+        return CreateContentReportCommand(contract.Executable, gameDirectory,
+            StandardWriteDirectory(_dataRoot), packLibrary);
+    }
+
+    public static ProcessStartInfo CreateContentReportCommand(string executable, string gameDirectory,
+        string writeDirectory, string packLibrary)
+    {
+        var start = new ProcessStartInfo(Path.GetFullPath(executable))
+        {
+            UseShellExecute = false, CreateNoWindow = true,
+            RedirectStandardOutput = true, RedirectStandardError = true,
+            StandardOutputEncoding = Encoding.UTF8, StandardErrorEncoding = Encoding.UTF8,
+            WorkingDirectory = Path.GetDirectoryName(Path.GetFullPath(executable))!
+        };
+        foreach (var argument in new[] { "--content-report", "--install", Path.GetFullPath(gameDirectory),
+            "--write-dir", Path.GetFullPath(writeDirectory), "--pack-library", Path.GetFullPath(packLibrary) })
+            start.ArgumentList.Add(argument);
+        return start;
+    }
     /// <summary>The largest scenery distance the native runtime accepts in this release.</summary>
     public const int MaxDrawDistance = 3200;
 
@@ -445,7 +471,7 @@ public sealed class NativeGameRunner
         var (models, environments) = SelectPreviewPacks(activePacks);
         var uiPacks = SelectUiPacks(activePacks, log);
         var skinPacks = SelectSkinPacks(activePacks, log);
-        var writeDirectory = Path.Combine(_dataRoot, "mw3-re", "profiles", ProfileId);
+        var writeDirectory = StandardWriteDirectory(_dataRoot);
         log("Startup: Preparing controls...");
         var (inputBindings, headlightBindings) = PrepareLaunchControls(launchControls, _dataRoot,
             writeDirectory, validation.GameDirectory, settings, controllerProfile, log);
