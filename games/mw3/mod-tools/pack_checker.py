@@ -64,6 +64,7 @@ import subprocess
 import sys
 import tempfile
 import zipfile
+import zlib
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any, BinaryIO
@@ -263,9 +264,11 @@ def unpack_archive(archive_path: Path, destination: Path) -> None:
                 target.parent.mkdir(parents=True, exist_ok=True)
                 with archive.open(info) as entry, open(target, "wb") as sink:
                     _copy_entry(entry, sink, info.file_size, raw_name)
-        except (OSError, RuntimeError, zipfile.BadZipFile) as error:
+        except (OSError, RuntimeError, EOFError, zipfile.BadZipFile, zlib.error) as error:
             # A truncated or corrupt archive fails partway through; that is
-            # reported, never half-unpacked and accepted.
+            # reported, never half-unpacked and accepted. A cut-off compressed
+            # entry raises EOFError and corrupt compressed bytes raise zlib.error,
+            # neither of which is an OSError.
             raise UnsafeArchiveError(f"could not unpack {archive_path}: {error}") from error
 
 
@@ -549,8 +552,14 @@ def _item_line(item: dict[str, Any]) -> str:
 # two backslashes, or a path starting with a slash. Contract 3 keeps such a path out
 # of a report's message; whatever the runtime put there, this tool prints no absolute
 # path of the player's machine either. A path runs to the next space or quote.
+#
+# A slash counts as the start of a path only at the start of the text or after a
+# space, quote, bracket or one of "=,;". Without that rule the slash inside a
+# pack-relative path such as "my-mod/mod.txt" would be taken for the start of an
+# absolute path, and the path a modder needs to see would be cut. For the same reason
+# a drive letter must not be the end of a longer word.
 _ABSOLUTE_PATH_PATTERN = re.compile(
-    r"""[A-Za-z]:[\\/][^\s"']*|\\\\[^\s"']*|(?<![A-Za-z0-9\\/])/[^\s"']*"""
+    r"""(?<![A-Za-z0-9])[A-Za-z]:[\\/][^\s"']*|\\\\[^\s"']*|(?<![^\s"'(\[=,;])/[^\s"']*"""
 )
 
 

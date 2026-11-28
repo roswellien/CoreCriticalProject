@@ -1208,3 +1208,54 @@ class PackCheckerTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class PrintablePaths(unittest.TestCase):
+    """What is printed from a report's problem: machine paths go, pack paths stay."""
+
+    def test_a_pack_relative_path_is_printed_whole(self) -> None:
+        # The slash inside these is not the start of an absolute path, whatever
+        # character the folder name ends with.
+        paths = (
+            "my-mod/mod.txt",
+            "mod/mod.txt",
+            # A folder name may end in "-", "_" or ".", none of which starts a path.
+            "skins_/red.bwtex",
+            "pack-/mod.txt",
+            "v1./mod.txt",
+        )
+        for path in paths:
+            with self.subTest(path=path):
+                self.assertEqual(pack_checker._printable_file(path), path)
+                message = f"Missing entry in {path}"
+                self.assertEqual(pack_checker._printable_message(message), message)
+
+    def test_a_target_is_printed_whole(self) -> None:
+        message = "The skin is for mech-model:thor and mission:c1/2"
+        self.assertEqual(pack_checker._printable_message(message), message)
+
+    def test_an_absolute_path_is_removed_from_a_message(self) -> None:
+        for path in ("C:/Users/someone/pack/mod.txt", "/home/someone/pack/mod.txt"):
+            with self.subTest(path=path):
+                printed = pack_checker._printable_message(f"Cannot read {path} here")
+                self.assertEqual(printed, "Cannot read (a path was removed) here")
+
+    def test_an_absolute_file_keeps_only_its_last_part(self) -> None:
+        self.assertEqual(pack_checker._printable_file("/home/someone/pack/mod.txt"), "mod.txt")
+
+
+class CorruptArchive(unittest.TestCase):
+    def test_a_cut_off_compressed_entry_is_refused_not_a_crash(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            archive_path = Path(folder) / "cut.mw3pack"
+            with zipfile.ZipFile(archive_path, "w", zipfile.ZIP_DEFLATED) as archive:
+                archive.writestr("pack.json", "{}")
+                archive.writestr("mod/data.bin", b"abcdefgh" * 4096)
+            whole = archive_path.read_bytes()
+            # Damage the compressed bytes of the second entry, leaving the table
+            # at the end of the file readable.
+            start = whole.index(b"mod/data.bin") + len(b"mod/data.bin") + 4
+            damaged = whole[:start] + bytes(40) + whole[start + 40 :]
+            archive_path.write_bytes(damaged)
+            with self.assertRaises(pack_checker.UnsafeArchiveError):
+                pack_checker.unpack_archive(archive_path, Path(folder) / "out")
