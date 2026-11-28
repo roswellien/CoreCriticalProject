@@ -8,6 +8,7 @@ Home for MechWarrior 3 modding tools built on the native recompilation (`MW34Rec
 | [Format Support Matrix](docs/format-support-matrix.md) | **Documented & Tested**, 2026-10-20 | Binary format specifications for ZBD, ZRD, GameZ, and explicit labeling of unresolved fields |
 | [Map and mission editor plan](map-mission-editor-plan.md) | Architectural roadmap, 2026-10-17 | Long-term staged plan from viewer to full mission scripting and terrain sculpting |
 | [Pack builder](pack_builder.py) | **Working**, 2026-11-27 | Turns a folder of authored content into a schema 3 `.mw3pack`; see [Build a pack](#build-a-pack) |
+| [Pack checker](pack_checker.py) | **Working**, 2026-11-28 | Runs the contract 1 check, then shows the runtime's content report on the pack; see [Check a pack](#check-a-pack) |
 
 ## Quick Start: Launching the Editor
 
@@ -68,6 +69,56 @@ Building the same source twice gives a byte-identical archive on any platform, s
 pack's hash is reproducible. The manifest's fields are contract 1 in
 [docs/packs/contracts.md](../../../docs/packs/contracts.md), with example packs in
 [tests/fixtures/packs/](../../../tests/fixtures/packs/).
+
+## Check a pack
+
+`pack_checker.py` tells a modder what the game would see in a pack, in one command:
+
+```powershell
+python games/mw3/mod-tools/pack_checker.py <pack folder or .mw3pack> [--runtime <mw3 executable>] [--install <game folder>]
+```
+
+It first runs the contract 1 check (`tools/packs/check_pack.py`, imported) and prints
+each problem with its problem code. If that check fails it stops there with exit 1
+and never asks the game. With `--runtime`, it puts the pack in a temporary pack
+library and runs
+`mw3 --content-report --install <game folder> --write-dir <temporary folder> --pack-library <temporary library>`
+with a time limit, then prints the runtime's content report (contract 3,
+[docs/packs/schemas/content-report-v1.schema.json](../../../docs/packs/schemas/content-report-v1.schema.json))
+in plain words: what the pack adds by kind, which items are not used, and every
+problem with its code, severity, message, and file and line when present, errors
+before warnings. The tool never decides those things itself; it shows the runtime's
+report, decoded strictly as UTF-8 and of which it reads at most a bounded amount —
+more output than that, or a byte that is not UTF-8, is not a report it can read.
+Anything that goes wrong while asking the runtime — no runtime found, a runtime that
+could not be started or exited nonzero, a timeout, or an unreadable report (an unknown
+first number in `report_version`, a missing required field, an unknown field, more
+output than the checker reads, output that is not UTF-8) — is reported as "the
+runtime's report could not be read" followed by the reason, with exit 2, never as a
+clean pack. Exit codes: 0 no errors (warnings are allowed and counted in the last
+line), 1 the pack has errors, 2 the check itself could not run. With no `--runtime`,
+only the contract 1 check runs and the output says plainly that the game was not
+asked.
+
+The checker treats the pack as untrusted and the runtime you name as trusted: it is
+your own `mw3` executable. A runtime that misbehaves — keeps writing until the time
+limit, or leaves a child process running — is not something the checker defends
+against.
+
+A `.mw3pack` is unpacked into a temporary folder only after the whole archive is
+accepted — no entry path may leave the folder, no entry may be a link, no two entry
+names may repeat or clash when letter case is ignored (a file and a folder of the
+same name included), the entry count and the total declared uncompressed size are
+bounded, and no entry is copied past its declared size — and the temporary folder is
+removed afterwards; the source is never modified. A pack folder is never modified
+either, and a folder that is itself a link or junction, or whose paths clash when
+letter case is ignored, is refused. The runtime is started through
+one function (`run_content_report`) that the tests replace, so the test suite never
+runs a real mw3 executable:
+
+```powershell
+python -m unittest discover -s games/mw3/mod-tools/tests -p "test_pack_checker.py"
+```
 
 ## Ground rules for every mod tool
 
