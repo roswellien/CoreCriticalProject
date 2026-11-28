@@ -347,6 +347,48 @@ class BenchmarkLaunchTest(unittest.TestCase):
         self.assertEqual(argv[argv.index("--benchmark-window-mode") + 1], "borderless")
         self.assertEqual(plan["launcher_settings"]["Mode"], "stock")
 
+    def test_stock_mode_plan_has_no_upgrade_arguments(self):
+        # The real planner runs here, so this checks the arguments the game is given.
+        self.pack("environment", "prepared-environment-v1")
+        self.saved["ActivePacks"] = ["environment"]
+        (self.root / "game").mkdir()
+        # A night scene, which in current mode would force headlights on.
+        self.write(
+            self.definition,
+            {"version": 1, "scenes": [{"id": "c1mp1", "seed": 7, "headlights": True}]},
+        )
+        argv = self.build({}, mode="stock")["argv"]
+
+        def value_of(flag):
+            return argv[argv.index(flag) + 1]
+
+        self.assertEqual(value_of("--cc-lighting"), "off")
+        self.assertEqual(value_of("--cc-aa"), "off")
+        self.assertEqual(value_of("--cc-af"), "1")
+        self.assertEqual(value_of("--cc-flare-style"), "original")
+        for flag in (
+            "--cc-dynamic-lighting",
+            "--cc-sun-shadows",
+            "--cc-water-detail",
+            "--cc-cloud-detail",
+        ):
+            self.assertEqual(value_of(flag), "0")
+        for flag in (
+            "--benchmark-pack",
+            "--cc-pom",
+            "--cc-draw-distance",
+            "--cc-fog-distance",
+            "--cc-effect-lights",
+            "--cc-fixture-lights",
+            "--cc-mech-headlights",
+            "--cc-hud",
+        ):
+            self.assertNotIn(flag, argv)
+        pack_root = str(self.data / "mods")
+        self.assertFalse([argument for argument in argv if argument.startswith(pack_root)])
+        self.assertEqual(value_of("--benchmark-resolution"), "3440x1440")
+        self.assertEqual(value_of("--benchmark-window-mode"), "borderless")
+
     def test_stock_mode_leaves_a_night_scene_unlit(self):
         self.write(
             self.definition,
