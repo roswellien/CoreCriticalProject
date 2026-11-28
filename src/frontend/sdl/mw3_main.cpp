@@ -1450,7 +1450,10 @@ rekit::sdl::MenuHooks menu_hooks(const Args& a, mech3::Mech3App& app, mech3::Gam
   // A development build (no package) has no update source: it cannot be updated, so it never checks or prompts.
   const char* world = SDL_getenv("MW3_UPDATE_WORLD");
   if (h.install != rekit::InstallKind::kDevelopment || (world && *world))
-    h.update.recipe = {"mw3", "mech3-re", "v", MW3_VERSION, sdlfe::update_file(h.install)};
+    h.update.recipe = {"mw3", "mech3-re", "v", MW3_VERSION, sdlfe::update_file(h.install), h.install};
+  // The family folder (kit DESIGN.md, Where a game lives): a Setup copy in the old default folder moves into
+  // <family root>\MechWarrior 3 at its update; any other folder is the player's pick and stays.
+  h.update.game_name = "MechWarrior 3", h.update.old_defaults = {"MechWarrior 3 Rebuild"};
   // The catalogs: a fallback too, for a copy without the settings file (it wins; never with MW3_UPDATE_WORLD's file://).
   h.update.catalogs = {"https://reverse-engineered.com/launcher/catalog.json",
                        "https://raw.githubusercontent.com/telltaleatheist/mw3-re/main/catalog/games.json",
