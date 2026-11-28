@@ -6,7 +6,9 @@
 #include <array>
 #include <iterator>
 #include <sstream>
-#if !defined(_WIN32)
+#if defined(_WIN32)
+#include <winternl.h>
+#else
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -17,14 +19,6 @@ namespace {
 namespace fs = std::filesystem;
 constexpr uint64_t payload_limit = 512ULL * 1024 * 1024;
 constexpr uint64_t session_limit = 64ULL * 1024 * 1024 * 1024;
-struct Resource {
-    uint64_t bytes;
-    std::string pack;
-};
-std::map<std::string, Resource> resources;
-using ModelKey = std::tuple<std::string, std::string, std::string, std::string>;
-std::map<ModelKey, PackModelSource> model_sources;
-
 std::string absolute_name(const std::string &path) {
     return mech3::content_io::utf8(fs::absolute(fs::u8path(path)).lexically_normal());
 }
@@ -34,19 +28,31 @@ bool pack_id_valid(const std::string &id) {
            id.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789_-") == std::string::npos;
 }
 
-// Hold every ancestor while using the manifest reader. Windows denies writes
-// and renames on these handles, including junction replacement during reads.
-// Payloads are opened separately with the same no-follow walk below.
+// Directory handles are shared with writers and renames. Relative single-component
+// opens bypass reparse processing; identity rechecks reject observed namespace swaps.
+// These handles pin objects, not names, and never claim to prevent concurrent writes.
 class DirectoryGuard {
   public:
-    explicit DirectoryGuard(const fs::path &directory) {
+    explicit DirectoryGuard(const fs::path &directory) : path_(directory) {
         try {
+#if defined(_WIN32)
+            auto handle = CreateFileW(
+                directory.root_path().c_str(),
+                FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | SYNCHRONIZE, sharing, nullptr,
+                OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+            inspect(handle);
+            for (const auto &part : directory.relative_path())
+                inspect(open_child(handles_.back(), part, true));
+#else
+            // Metadata guard only: POSIX retains identities, but no descriptors or locks
+            // here. Payload I/O below uses a separate O_NOFOLLOW/openat descriptor walk.
             fs::path current = directory.root_path();
-            check(current);
+            inspect(current);
             for (const auto &part : directory.relative_path()) {
                 current /= part;
-                check(current);
+                inspect(current);
             }
+#endif
         } catch (...) {
             close();
             throw;
@@ -55,15 +61,57 @@ class DirectoryGuard {
     ~DirectoryGuard() { close(); }
     DirectoryGuard(const DirectoryGuard &) = delete;
     DirectoryGuard &operator=(const DirectoryGuard &) = delete;
-
-  private:
-    void check(const fs::path &path) {
+    void verify() const {
+        DirectoryGuard current(path_);
+        if (identities_ != current.identities_)
+            throw PackVisualError("path-unsafe", "A pack ancestor changed during admission");
+    }
 #if defined(_WIN32)
-        HANDLE handle =
-            CreateFileW(path.c_str(), 0, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
-                        FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    HANDLE open_file(const fs::path &name) const {
+        return open_child(handles_.back(), name, false);
+    }
+#endif
+  private:
+    fs::path path_;
+#if defined(_WIN32)
+    // A directory may be in normal use by another program. Protection comes
+    // from relative no-follow opens and identity checks, not denial of sharing.
+    static constexpr DWORD sharing = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+    std::vector<HANDLE> handles_;
+    std::vector<std::tuple<DWORD, DWORD, DWORD>> identities_;
+    static HANDLE open_child(HANDLE parent, const fs::path &part, bool directory) {
+        // https://learn.microsoft.com/windows/win32/api/winternl/nf-winternl-ntcreatefile
+        using Open = decltype(&NtCreateFile);
+        const auto native_open =
+            reinterpret_cast<Open>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtCreateFile"));
+        if (!native_open)
+            throw PackVisualError("path-unsafe", "Relative no-follow opens are unavailable");
+        const auto &name = part.native();
+        UNICODE_STRING text{};
+        text.Length = static_cast<USHORT>(name.size() * sizeof(wchar_t));
+        text.MaximumLength = text.Length;
+        text.Buffer = const_cast<wchar_t *>(name.data());
+        OBJECT_ATTRIBUTES attributes{};
+        attributes.Length = sizeof attributes;
+        attributes.RootDirectory = parent;
+        attributes.ObjectName = &text;
+        attributes.Attributes = OBJ_CASE_INSENSITIVE;
+        IO_STATUS_BLOCK status{};
+        HANDLE handle = INVALID_HANDLE_VALUE;
+        const ACCESS_MASK access =
+            directory ? FILE_LIST_DIRECTORY | FILE_TRAVERSE | FILE_READ_ATTRIBUTES | SYNCHRONIZE
+                      : GENERIC_READ | SYNCHRONIZE;
+        const auto result =
+            native_open(&handle, access, &attributes, &status, nullptr, 0, sharing, FILE_OPEN,
+                        FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT, nullptr, 0);
+        if (result < 0)
+            throw PackVisualError("file-missing",
+                                  "A pack path cannot be opened relative to its parent");
+        return handle;
+    }
+    void inspect(HANDLE handle) {
         if (handle == INVALID_HANDLE_VALUE)
-            throw PackVisualError("file-missing", "A pack ancestor is unreadable or busy");
+            throw PackVisualError("file-missing", "A pack ancestor cannot be opened");
         handles_.push_back(handle);
         BY_HANDLE_FILE_INFORMATION info{};
         if (!GetFileInformationByHandle(handle, &info))
@@ -72,13 +120,22 @@ class DirectoryGuard {
             throw PackVisualError("path-unsafe", "A pack ancestor is a link");
         if (!(info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY))
             throw PackVisualError("path-unsafe", "A pack ancestor is not a directory");
-#else
-        if (mech3::content_io::is_link(path))
-            throw PackVisualError("path-unsafe", "A pack ancestor is a link");
-        if (!fs::is_directory(path))
-            throw PackVisualError("file-missing", "A pack ancestor is not a readable directory");
-#endif
+        identities_.emplace_back(info.dwVolumeSerialNumber, info.nFileIndexHigh,
+                                 info.nFileIndexLow);
     }
+#else
+    std::vector<std::pair<dev_t, ino_t>> identities_;
+    void inspect(const fs::path &path) {
+        struct stat info {};
+        if (::lstat(path.c_str(), &info))
+            throw PackVisualError("file-missing", "A pack ancestor cannot be inspected");
+        if (S_ISLNK(info.st_mode))
+            throw PackVisualError("path-unsafe", "A pack ancestor is a link");
+        if (!S_ISDIR(info.st_mode))
+            throw PackVisualError("file-missing", "A pack ancestor is not a directory");
+        identities_.emplace_back(info.st_dev, info.st_ino);
+    }
+#endif
     void close() {
 #if defined(_WIN32)
         for (auto handle : handles_)
@@ -86,18 +143,18 @@ class DirectoryGuard {
         handles_.clear();
 #endif
     }
-#if defined(_WIN32)
-    std::vector<HANDLE> handles_;
-#endif
 };
 
-std::string read_resource(const std::string &name, uint64_t expected_bytes) {
+std::string read_resource(const PackFileSet &files, const std::string &name,
+                          uint64_t expected_bytes) {
     const auto path = fs::u8path(name);
     std::string bytes;
-#if defined(_WIN32)
     DirectoryGuard guard(path.parent_path());
-    const HANDLE file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
-                                    OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    if (files.on_open_for_test)
+        files.on_open_for_test(name);
+    guard.verify();
+#if defined(_WIN32)
+    const HANDLE file = guard.open_file(path.filename());
     if (file == INVALID_HANDLE_VALUE)
         throw PackVisualError("file-missing", "Pack visual file cannot be opened");
     struct CloseFile {
@@ -117,6 +174,12 @@ std::string read_resource(const std::string &name, uint64_t expected_bytes) {
         throw PackVisualError("file-hash-mismatch", "Pack visual file changed size");
     if (expected_bytes > payload_limit)
         throw std::runtime_error("Pack visual file exceeds the byte limit");
+    ++files.payload_reads;
+    guard.verify();
+    BY_HANDLE_FILE_INFORMATION checked{};
+    if (!GetFileInformationByHandle(file, &checked) ||
+        (checked.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT))
+        throw PackVisualError("path-unsafe", "Pack visual file changed to a link");
     bytes.resize(static_cast<size_t>(expected_bytes));
     for (size_t offset = 0; offset < bytes.size();) {
         DWORD got = 0;
@@ -157,6 +220,9 @@ std::string read_resource(const std::string &name, uint64_t expected_bytes) {
         throw PackVisualError("file-hash-mismatch", "Pack visual file changed size");
     if (expected_bytes > payload_limit)
         throw std::runtime_error("Pack visual file exceeds the byte limit");
+    ++files.payload_reads;
+    guard.verify();
+
     bytes.resize(static_cast<size_t>(expected_bytes));
     for (size_t offset = 0; offset < bytes.size();) {
         const auto got = ::read(descriptor, bytes.data() + offset,
@@ -169,44 +235,69 @@ std::string read_resource(const std::string &name, uint64_t expected_bytes) {
     if (::read(descriptor, &extra, 1) != 0)
         throw PackVisualError("file-hash-mismatch", "Pack visual file grew during read");
 #endif
+    guard.verify();
+#if defined(_WIN32)
+    BY_HANDLE_FILE_INFORMATION after{};
+    if (!GetFileInformationByHandle(file, &after) || after.nFileSizeHigh != info.nFileSizeHigh ||
+        after.nFileSizeLow != info.nFileSizeLow ||
+        after.ftLastWriteTime.dwHighDateTime != info.ftLastWriteTime.dwHighDateTime ||
+        after.ftLastWriteTime.dwLowDateTime != info.ftLastWriteTime.dwLowDateTime)
+        throw PackVisualError("file-hash-mismatch", "Pack visual file changed while reading");
+#endif
     return bytes;
 }
 } // namespace
 
-void remember_pack_model(const std::string &model, const std::string &lod, const std::string &mesh,
-                         const std::string &textures, PackModelSource source) {
-    model_sources.emplace(ModelKey{model, lod, mesh, textures}, std::move(source));
-}
-
-std::optional<PackModelSource> pack_model_source(const std::string &model, const std::string &lod,
-                                                 const std::string &mesh,
-                                                 const std::string &textures) {
-    const auto found = model_sources.find(ModelKey{model, lod, mesh, textures});
-    if (found == model_sources.end())
-        return std::nullopt;
-    return found->second;
-}
-
-std::unique_ptr<std::istream> open_pack_visual_payload(const std::string &path) {
-    const auto name = absolute_name(path);
-    const auto found = resources.find(name);
-    if (found == resources.end())
+std::unique_ptr<std::istream> open_pack_visual_payload(const PackFileSet &files,
+                                                       const std::string &path) {
+    const auto found = files.files.find(path);
+    if (found == files.files.end())
         throw PackVisualError("visual-file-undeclared", "Schema 3 payload was not admitted");
-    return std::make_unique<std::istringstream>(read_resource(name, found->second.bytes),
+    return std::make_unique<std::istringstream>(read_resource(files, path, found->second),
                                                 std::ios::binary | std::ios::in);
 }
 
-std::string pack_visual_sha256(const std::string &path) {
-    auto input = open_pack_visual_payload(path);
+PackPayload read_pack_payload(const PackFileSet &files, const std::string &path) {
+    const auto found = files.files.find(path);
+    if (found == files.files.end())
+        throw PackVisualError("visual-file-undeclared", "Schema 3 payload was not admitted");
+    auto bytes = read_resource(files, path, found->second);
     platform::integrity::Sha256 sha;
-    std::array<char, 65536> buffer{};
-    while (*input) {
-        input->read(buffer.data(), buffer.size());
-        sha.update(buffer.data(), static_cast<size_t>(input->gcount()));
+    sha.update(bytes.data(), bytes.size());
+    return {
+        static_cast<uint64_t>(bytes.size()), sha.hex(),
+        std::make_shared<std::istringstream>(std::move(bytes), std::ios::binary | std::ios::in)};
+}
+
+bool admit_pack_visual(const PackVisualBinding &binding, PackVisualBudget &budget,
+                       std::vector<std::string> &log) {
+    uint64_t additional = 0;
+    std::set<std::string> unique;
+    const auto fail = [&](const std::string &why) {
+        log.push_back("Pack visuals " + binding.pack + ": " + binding.visual.target + " skipped; " +
+                      why);
+        return false;
+    };
+    for (const auto &[role, path] : binding.visual.files) {
+        const auto found = binding.files->files.find(path);
+        if (found == binding.files->files.end()) {
+            log.push_back("visual-file-undeclared: Pack visuals " + binding.pack + ": " +
+                          binding.visual.target + " skipped; role file was not admitted");
+            return false;
+        }
+        if (found->second > payload_limit)
+            return fail("512 MiB file limit exceeded");
+        if (!budget.files.count(path) && unique.insert(path).second)
+            additional += found->second;
     }
-    if (!input->eof())
-        throw PackVisualError("file-missing", "Pack visual hash read failed");
-    return sha.hex();
+    if (budget.bindings >= 512)
+        return fail("512-binding limit exceeded");
+    if (additional > session_limit - budget.bytes)
+        return fail("64 GiB selected byte limit exceeded");
+    budget.bytes += additional;
+    ++budget.bindings;
+    budget.files.insert(unique.begin(), unique.end());
+    return true;
 }
 
 std::vector<PackVisualBinding>
@@ -216,10 +307,7 @@ select_pack_visuals(const std::string &library, const std::vector<std::string> &
     std::vector<PackVisualBinding> result;
     if (ids.empty())
         return result;
-    resources.clear();
-    model_sources.clear();
     std::set<std::string> seen;
-    uint64_t total_bytes = 0;
     for (const auto &id : ids) {
         if (!seen.insert(id).second)
             continue;
@@ -248,6 +336,8 @@ select_pack_visuals(const std::string &library, const std::vector<std::string> &
             }
             DirectoryGuard guard(folder);
             const auto pack = mech3::read_pack_manifest(mech3::content_io::utf8(folder));
+            guard.verify();
+            auto files = std::make_shared<PackFileSet>();
             if (!pack.usable()) {
                 // Name the source's own problem once, including repeated selections.
                 const auto &problem = pack.problems.front();
@@ -283,24 +373,15 @@ select_pack_visuals(const std::string &library, const std::vector<std::string> &
                 if (visual.options.kind != zutl_json::Value::Null)
                     log.push_back(label + " options ignored; not handled here yet");
                 try {
-                    std::map<std::string, Resource> pending;
-                    uint64_t binding_bytes = 0;
                     for (auto &[role, relative] : visual.files) {
                         // read_pack_manifest has established membership in files.
                         const auto path = folder / fs::u8path(relative);
-                        const auto bytes = fs::file_size(path);
-                        if (bytes > payload_limit || binding_bytes > session_limit - bytes)
-                            throw std::runtime_error("visual file byte limit exceeded");
+                        const auto bytes = pack.file_bytes.at(relative);
                         relative = mech3::content_io::utf8(path);
-                        if (!resources.count(relative) && !pending.count(relative))
-                            binding_bytes += bytes;
-                        pending.emplace(relative, Resource{bytes, id});
+                        files->files.emplace(relative, bytes);
                     }
-                    if (result.size() >= 512 || total_bytes > session_limit - binding_bytes)
-                        throw std::runtime_error("session visual count or byte limit exceeded");
-                    resources.insert(pending.begin(), pending.end());
-                    total_bytes += binding_bytes;
-                    result.push_back({id, std::move(visual)});
+                    guard.verify();
+                    result.push_back({id, std::move(visual), files});
                 } catch (const fs::filesystem_error &error) {
                     log.push_back("file-missing: " + label + " skipped; " + error.what());
                 } catch (const std::exception &error) {

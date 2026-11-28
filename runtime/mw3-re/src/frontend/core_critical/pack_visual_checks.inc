@@ -40,6 +40,29 @@ static void make_visual_test_junction(const std::filesystem::path &link,
     CloseHandle(handle);
     require(created, "Cannot create fixture junction");
 }
+
+// A non-Microsoft GUID reparse point is legal on a regular NTFS file without
+// symlink privilege. It exercises the same mandatory refusal of file reparse
+// points; no unsupported symlink attempt can become a missing-file test.
+static void make_visual_test_file_reparse(const std::filesystem::path &file) {
+    struct Buffer {
+        DWORD tag = 0x42;
+        WORD length = 0, reserved = 0;
+        GUID identity{0x3823fb63, 0xe206, 0x4d78, {0xb4, 0x60, 0x27, 0x4f, 0x01, 0x57, 0x66, 0x82}};
+    } buffer;
+    const auto handle = CreateFileW(file.c_str(), GENERIC_WRITE,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+        FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    require(handle != INVALID_HANDLE_VALUE, "Cannot open file-reparse fixture");
+    DWORD returned = 0;
+    const auto created = DeviceIoControl(handle, FSCTL_SET_REPARSE_POINT, &buffer,
+        sizeof buffer, nullptr, 0, &returned, nullptr);
+    CloseHandle(handle);
+    const auto attributes = GetFileAttributesW(file.c_str());
+    require(created && attributes != INVALID_FILE_ATTRIBUTES &&
+                (attributes & FILE_ATTRIBUTE_REPARSE_POINT) && !(attributes & FILE_ATTRIBUTE_DIRECTORY),
+            "Cannot create required regular-file reparse fixture");
+}
 #endif
 
 template <typename Action> static std::string capture_visual_stderr(Action action) {
@@ -156,6 +179,7 @@ static void check_pack_visuals(const std::string &rework_case = "") {
             return line.find(text) != std::string::npos;
         });
     };
+#include "pack_visual_review_checks.inc"
 #include "pack_visual_rework_checks.inc"
     write_pack("first", Json::array({model, skin}));
     write_pack("second", Json::array({model}));
@@ -196,8 +220,20 @@ static void check_pack_visuals(const std::string &rework_case = "") {
                 catalog->front().textures[0] == path("first", "skin.tex") &&
                 catalog->front().textures[1] == path("first", "skin.tex"),
             "Pack skins did not use the shared model-keyed catalogue");
-    cc_mw3_re::PreparedModels pack_models(pack_options, pack_options.materials);
+    register_pack_visuals("", {}, {}, explicit_options, log);
+    auto explicit_catalog = *catalog;
+    for (auto &record : explicit_catalog) record.pack_files.reset();
+    platform::prepared::configured_skin_catalog() =
+        std::make_shared<const platform::prepared::SkinCatalog>(std::move(explicit_catalog));
+    const auto pack_files = pack_options.models.front().pack_source->files;
+    require(pack_files->payload_reads == 0, "Equivalence fixture performed premature pack reads");
     cc_mw3_re::PreparedModels explicit_models(explicit_options, explicit_options.materials);
+    require(pack_files->payload_reads == 0, "Explicit equivalence side performed strict pack I/O");
+    platform::prepared::configured_skin_catalog() = catalog;
+    cc_mw3_re::PreparedModels pack_models(pack_options, pack_options.materials);
+    require(explicit_models.loaded_assets().pack_lods == 0 &&
+                pack_models.loaded_assets().pack_lods == 1,
+            "Equivalence test did not compare distinct explicit and pack loaders");
     const auto loaded = pack_models.loaded_assets();
     require(loaded.lods == 1 && loaded.normals == 1 && loaded.materials == 1,
             "Prepared renderer did not decode schema 3 payloads");
@@ -323,9 +359,14 @@ static void check_pack_visuals(const std::string &rework_case = "") {
             std::error_code error;
             fs::create_symlink(directory / "first/model.mesh", directory / "broken/model.mesh",
                                error);
-            if (error)
-                std::printf("Pack visuals: symlink creation not run: %s\n",
-                            error.message().c_str());
+#if defined(_WIN32)
+            if (error) {
+                std::ofstream(directory / "broken/model.mesh", std::ios::binary) << mesh_bytes;
+                make_visual_test_file_reparse(directory / "broken/model.mesh");
+            }
+#else
+            require(!error, "Cannot create required file-link fixture");
+#endif
         }
         if (fault == "undeclared" || fault == "outside" || fault == "oversize")
             std::ofstream(directory / "broken/pack.json") << document.dump();
@@ -337,6 +378,9 @@ static void check_pack_visuals(const std::string &rework_case = "") {
                     fallback.models.front().mesh == path("second", "model.mesh") &&
                     log_count(log, "broken") >= 1,
                 "Broken pack hid a healthy pack or had no diagnostic");
+        if (fault == "symlink")
+            require(!log.empty() && log.front().rfind("path-unsafe:", 0) == 0,
+                    "File link fixture degraded to a missing-file test");
         fs::remove_all(directory / "broken");
     }
     sdlfe::CoreCriticalAssets missing_library;

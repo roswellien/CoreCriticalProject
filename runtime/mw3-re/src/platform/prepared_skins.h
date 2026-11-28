@@ -17,10 +17,12 @@
 
 namespace platform::prepared {
 
+struct PackFileSet;
+
 struct SkinCatalogRecord {
     std::string id, name, chassis;
     std::array<std::string, 2> textures;
-    bool from_pack_visuals = false; // BWSKIN1/explicit catalogues retain their original I/O.
+    std::shared_ptr<const PackFileSet> pack_files; // Absent for BWSKIN1/explicit catalogues.
 };
 using SkinCatalog = std::vector<SkinCatalogRecord>;
 

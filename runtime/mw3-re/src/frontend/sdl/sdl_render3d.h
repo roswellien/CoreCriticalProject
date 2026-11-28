@@ -19,6 +19,7 @@
 // SPIR-V and DXIL come with the Windows build.
 namespace platform::prepared {
 struct EnvironmentSelection;
+struct PackModelSource;
 }
 
 namespace sdlfe {
@@ -46,6 +47,8 @@ struct CoreCriticalQuality {
 
 struct PreparedModelBinding {
   std::string chassis, lod, mesh, textures;
+  // Ours (#682): origin belongs to this binding, never inferred from its paths.
+  std::shared_ptr<const platform::prepared::PackModelSource> pack_source;
 };
 struct PreparedNormalBinding {
   std::string chassis, lod, path;

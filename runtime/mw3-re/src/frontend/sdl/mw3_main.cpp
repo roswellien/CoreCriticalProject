@@ -1510,7 +1510,8 @@ int program(int argc, char** argv) {
   // Requested ticks are insufficient: needs_gameplay uses actual mounted roots.
   std::vector<std::string> visual_log;
   platform::prepared::register_pack_visuals(a.pack_library, a.pack_visuals,
-                                          zutl::mounts().mods, a.cc_assets, visual_log);
+                                          zutl::mounts().mods, a.cc_assets, visual_log,
+                                          a.backend != sdlfe::RendererBackend::sdl);
   for (const auto& line : visual_log) std::fprintf(stderr, "%s\n", line.c_str());
   if (!a.entry.empty()) {  // a saved game records its entry, bases and ticks (upgrades/mods/save_mods.h)
     const std::vector<mech3::CampaignEntry> all = mech3::campaign_entries(a.write_dir);

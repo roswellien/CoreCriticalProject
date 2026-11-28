@@ -29,9 +29,9 @@ class PreparedSkinCache {
 
     std::shared_ptr<const platform::prepared::Textures>
     resolve_normalized(const std::string &normalized_key,
-                       const platform::prepared::Mesh &mesh, bool from_pack = false) {
+                       const platform::prepared::Mesh &mesh, const platform::prepared::PackFileSet *files = nullptr) {
         // Explicit and schema 3 paths must not share admission or failure cache entries.
-        const auto cache_key = from_pack ? "pack-visuals:" + normalized_key : normalized_key;
+        const auto cache_key = files ? "pack-visuals:" + normalized_key : normalized_key;
         if (failed_.count(cache_key))
             throw std::runtime_error("Prepared skin previously failed to load");
         auto found = entries_.find(cache_key);
@@ -42,8 +42,8 @@ class PreparedSkinCache {
         }
         std::shared_ptr<platform::prepared::Textures> textures;
         try {
-            if (from_pack) {
-                auto input = platform::prepared::open_pack_visual_payload(normalized_key);
+            if (files) {
+                auto input = platform::prepared::open_pack_visual_payload(*files, normalized_key);
                 textures = std::make_shared<platform::prepared::Textures>(
                     platform::prepared::read_textures(*input));
             } else {

@@ -1,6 +1,5 @@
 // Uses the same authored payloads as the registration/draw fixtures.
 const auto explicit_regression = [&] {
-#if defined(_WIN32)
     write_pack("legacy", Json::array({model, skin}));
     const auto legacy_path = [&](const std::string &name) {
         return (directory / "legacy" / name).generic_string();
@@ -31,7 +30,11 @@ const auto explicit_regression = [&] {
     };
     const auto before = capture_visual_stderr(load_legacy);
     fs::rename(directory / "legacy", directory / "legacy-real");
+#if defined(_WIN32)
     make_visual_test_junction(directory / "legacy", directory / "legacy-real");
+#else
+    fs::create_directory_symlink(directory / "legacy-real", directory / "legacy");
+#endif
     const auto through_junction = capture_visual_stderr(load_legacy);
     require(through_junction == before, "Explicit junction route changed loader messages");
     const auto must_throw = [&](const std::string &message, const std::string &expected_log = "") {
@@ -88,9 +91,6 @@ const auto explicit_regression = [&] {
     });
     require(explicit_normal_failed && mixed_log.empty(),
             "Explicit normal override on a schema 3 model was turned into fallback");
-#else
-    std::puts("Explicit junction regression not run: Windows fixture");
-#endif
 };
 
 const auto contract_regression = [&] {

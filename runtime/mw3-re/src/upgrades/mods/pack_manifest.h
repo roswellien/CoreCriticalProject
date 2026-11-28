@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
 #include <map>
 #include <string>
 #include <vector>
@@ -36,6 +37,8 @@ struct PackVisual {
 
 struct PackManifest {
     std::string id, name, version, gameplay_root;
+    // Validated declared sizes let payload consumers avoid another path-based stat.
+    std::map<std::string, std::uint64_t> file_bytes;
     std::vector<PackDependency> dependencies;
     std::vector<PackVisual> visuals;
     std::vector<ContentProblem> problems;
