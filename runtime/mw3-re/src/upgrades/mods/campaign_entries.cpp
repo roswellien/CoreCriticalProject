@@ -8,6 +8,7 @@
 
 #include "gamez/zutil/zutl_path.h"
 #include "mech3/mod_campaign.h"
+#include "upgrades/mods/content_io.h"
 
 namespace fs = std::filesystem;
 
@@ -57,7 +58,7 @@ void add_once(std::vector<std::string>& v, const std::string& s) {
 }
 
 // A mod's entries: each campaign= (its file read for the name), else the mod over the game's own campaign.
-void mod_entries(const ModInfo& m, std::vector<CampaignEntry>& out) {
+void mod_entries(const ModInfo& m, std::vector<CampaignEntry>& out, size_t text_limit) {
   const CampaignEntry::Kind kind = m.base.empty() ? CampaignEntry::kImported : CampaignEntry::kCopy;
   const std::string shown = m.name.empty() ? m.folder : m.name;
   if (m.campaigns.empty()) {
@@ -70,10 +71,10 @@ void mod_entries(const ModInfo& m, std::vector<CampaignEntry>& out) {
     ModCampaign c;
     CampaignEntry e;
     e.kind = kind, e.mod = m.folder, e.base = m.base;
-    if (campaign_load(m.path, m.folder, file, &c)) {
+    if (campaign_load(m.path, m.folder, file, &c, text_limit)) {
       e.campaign = c.id, e.name = c.name.empty() ? shown : c.name;
     } else {
-      e.campaign = c.id.empty() ? fs::path(file).stem().string() : c.id;
+      e.campaign = c.id.empty() ? (text_limit ? content_io::utf8(fs::u8path(file).stem()) : fs::path(file).stem().string()) : c.id;
       e.name = shown, e.error = c.error;
     }
     e.id = m.folder + "~" + e.campaign;
@@ -108,9 +109,9 @@ bool mod_is_only_campaign(const ModInfo& m) {
   return zutl::any_case(m.path, "zbd").empty() || std::filesystem::is_empty(zutl::any_case(m.path, "zbd"), ec);
 }
 
-std::vector<CampaignEntry> campaign_entries_for_mod(const ModInfo& mod) {
+std::vector<CampaignEntry> campaign_entries_for_mod(const ModInfo& mod, size_t text_limit) {
   std::vector<CampaignEntry> out;
-  if (mod.error.empty() && mod_is_campaign(mod)) mod_entries(mod, out);
+  if (mod.error.empty() && mod_is_campaign(mod)) mod_entries(mod, out, text_limit);
   return out;
 }
 
@@ -174,8 +175,12 @@ bool entry_ensure(const std::string& write_dir, const CampaignEntry& e, std::str
 }
 
 std::vector<std::string> entry_ticks(const std::string& write_dir, const std::string& id) {
+  return entry_ticks_parse(read_text(fs::path(entry_dir(write_dir, id)) / kEntryTicksFile));
+}
+
+std::vector<std::string> entry_ticks_parse(const std::string& text) {
   std::vector<std::string> out;
-  std::istringstream in(read_text(fs::path(entry_dir(write_dir, id)) / kEntryTicksFile));
+  std::istringstream in(text);
   for (std::string line; std::getline(in, line);) {
     if (!line.empty() && line.back() == '\r') line.pop_back();
     if (line.rfind("mod=", 0) == 0 && line.size() > 4) add_once(out, line.substr(4));

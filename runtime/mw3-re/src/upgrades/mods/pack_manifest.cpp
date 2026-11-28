@@ -10,7 +10,7 @@
 
 #include "mech3/mods.h"
 #include "platform/sha256.hpp"
-#include "upgrades/mods/marked_remove.h"
+#include "upgrades/mods/content_io.h"
 
 namespace mech3 {
 namespace {
@@ -222,13 +222,21 @@ void check_files(PackManifest &pack, const fs::path &folder, const Json &table,
             return;
         }
         ++visited;
-        if (path_is_link(it->path().string())) {
+        if (content_io::is_link(it->path())) {
             it.disable_recursion_pending();
             problem(pack, "path-unsafe", "The pack contains a link.");
             continue;
         }
+        if (!content_io::runtime_path_supported(it->path())) {
+            problem(pack, "path-unsafe", "The runtime cannot represent a pack filename.");
+            return;
+        }
         if (it->is_regular_file(ec)) {
-            const std::string relative = it->path().lexically_relative(folder).generic_string();
+            std::string relative;
+            if (!content_io::utf8(it->path().lexically_relative(folder), &relative)) {
+                problem(pack, "path-unsafe", "A pack filename cannot be represented as UTF-8.");
+                return;
+            }
             if (relative != "pack.json")
                 on_disk.insert(relative);
         }
@@ -243,7 +251,7 @@ void check_files(PackManifest &pack, const fs::path &folder, const Json &table,
             problem(pack, "file-undeclared", "A pack file is absent from the file table.");
         if (!pack_relative_path_valid(path))
             problem(pack, "path-unsafe", "A pack file path is unsafe.");
-        if (executables.count(lower(fs::path(path).extension().string())))
+        if (executables.count(lower(content_io::utf8(fs::u8path(path).extension()))))
             problem(pack, "payload-executable", "The pack contains a program, script or library.");
     }
     for (auto it = table.begin(); it != table.end(); ++it) {
@@ -260,13 +268,15 @@ void check_files(PackManifest &pack, const fs::path &folder, const Json &table,
             problem(pack, "path-unsafe", "A file table path is unsafe.");
             continue;
         }
+        if (executables.count(lower(content_io::utf8(fs::u8path(it.key()).extension()))))
+            problem(pack, "payload-executable", "A declared file is a program, script or library.");
         if (!on_disk.count(it.key())) {
             problem(pack, "file-missing", "A declared pack file is missing or unreadable.");
             continue;
         }
         try {
             const auto path = folder / fs::u8path(it.key());
-            if (path_is_link(path.string()) || !fs::is_regular_file(path)) {
+            if (content_io::is_link(path) || !fs::is_regular_file(path)) {
                 problem(pack, "file-missing",
                         "A declared pack file is not a regular non-link file.");
                 continue;
@@ -310,7 +320,7 @@ PackManifest read_pack_manifest(const std::string &folder_name,
                                 const PackManifestReadOptions &options) {
     PackManifest pack;
     const fs::path folder = fs::u8path(folder_name);
-    if (path_is_link(folder_name) || path_is_link((folder / "pack.json").string())) {
+    if (content_io::is_link(folder) || content_io::is_link(folder / "pack.json")) {
         problem(pack, "path-unsafe", "The pack folder or manifest is a link.");
         return pack;
     }
@@ -373,7 +383,7 @@ PackManifest read_pack_manifest(const std::string &folder_name,
     string_field(pack, document, "description", 2000);
     string_field(pack, document, "category", 40);
     string_field(pack, document, "min_engine_version", 40, true, kVersion);
-    if (pack.id != folder.filename().string())
+    if (pack.id != content_io::utf8(folder.filename()))
         problem(pack, "manifest-invalid", "The installed folder name differs from the pack id.");
     if (document.contains("dependencies") && array_field(pack, document, "dependencies", 32)) {
         for (const auto &dependency : document["dependencies"]) {

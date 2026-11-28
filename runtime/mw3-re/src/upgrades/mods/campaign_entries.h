@@ -1,4 +1,5 @@
 #pragma once
+#include <cstddef>
 #include <string>
 #include <vector>
 
@@ -48,7 +49,8 @@ bool mod_is_only_campaign(const ModInfo& m);
 
 // One source's entries, using the same ids, displayed names and load errors as
 // the complete catalog. Includes whole-mod entries without reading any ticks.
-std::vector<CampaignEntry> campaign_entries_for_mod(const ModInfo& mod);
+// A nonzero report limit is passed through to campaign_load; default unchanged.
+std::vector<CampaignEntry> campaign_entries_for_mod(const ModInfo& mod, size_t text_limit = 0);
 
 // Every entry: the game's own, then the mods' (by folder; a campaign mod's
 // each campaign=, or the mod itself over the game's campaign), then the
@@ -69,6 +71,8 @@ bool entry_ensure(const std::string& write_dir, const CampaignEntry& e, std::str
 // Its ticked asset mods (mods.txt), in the order they win; written beside it
 // and renamed over it (false: the old file left as it was).
 std::vector<std::string> entry_ticks(const std::string& write_dir, const std::string& id);
+// Same tick parser, also usable with the report's bounded text reader.
+std::vector<std::string> entry_ticks_parse(const std::string& text);
 bool entry_save_ticks(const std::string& write_dir, const CampaignEntry& e, const std::vector<std::string>& ticks);
 
 // What the entry mounts, in the order it wins: its own mod and its bases'

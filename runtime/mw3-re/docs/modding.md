@@ -55,10 +55,33 @@ as well as files (including `pack.json`). A larger tree is reported as unreadabl
 with `manifest-invalid` and the source is excluded. This bounds the work even
 for an enormous tree of empty directories.
 
+The same 65,536-entry ceiling applies to each player mod's recursive walk and
+to each root-directory or case-insensitive lookup enumeration. Player mods
+containing links or junctions are refused without entering them. Their source
+gets `mod-unreadable` on a link, an enumeration failure or an excessive tree.
+
+For this command, `mod.txt` (pack or player), each campaign file and each entry's
+`mods.txt` have a **1 MiB byte limit**; `pack.json` retains its 4 MiB limit. A
+bounded stream also detects growth after the initial size check. Oversized mod
+text excludes the source with `mod-text-unreadable`; oversized campaign text
+leaves its entry unused with `mod-campaign-invalid`. An unreadable/oversized
+tick file is `mod-ticks-unreadable`: it excludes its owning source when there is
+one, or is a top-level problem for an official or orphan entry. No partial tick
+list is accepted. Normal game startup keeps its existing reader behavior.
+
+Native paths are converted through UTF-8, independently of the Windows active
+code page. The Windows executable requests UTF-8 through its application
+manifest. A path the runtime cannot represent, including malformed native
+filenames, becomes a source problem rather than stopping the whole report.
+
 The command has no selected entry. Target and dependency checks use gameplay
-ticked in any listed entry; visual-only packs are considered available because
+ticked in any listed entry or owning a playable campaign entry. A campaign's
+own mod is mounted for its entry even without a `mod=` line, including whole-mod
+campaigns and player copies. `ticked_for` still records only literal tick lines;
+ownership does not add a synthetic tick. Visual-only packs are available because
 contract 2 specifies no runtime file for their whole-pack toggle. A visual with
-`needs_gameplay` is left unused when its own pack has no gameplay ticks. These
+`needs_gameplay` is left unused when its own pack is neither ticked nor an entry
+owner. Visual-only dependency cycles remain accepted. These
 checks do not choose a renderer override or resolve competing visual bindings.
 `used` on a source means no error excludes the whole source; it does not mean
 that the player ticked it for every entry. Problems never include absolute paths

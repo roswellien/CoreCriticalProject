@@ -1,4 +1,5 @@
 #pragma once
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <string>
@@ -40,7 +41,8 @@ bool campaign_parse(const std::string& text, ModCampaign* out);
 // campaign=<file> of the mod at `mod_path` (folder name `mod`): the name
 // checked (a plain file in the mod, its id letters, digits, _ and -), read
 // and parsed. False with `out->error`.
-bool campaign_load(const std::string& mod_path, const std::string& mod, const std::string& file, ModCampaign* out);
+// Report-only limit: zero preserves the normal startup reader and behavior.
+bool campaign_load(const std::string& mod_path, const std::string& mod, const std::string& file, ModCampaign* out, size_t text_limit = 0);
 
 // The first mission whose world `known` refuses, null when all are known.
 const CampaignMission* campaign_missing_world(const ModCampaign& c, const std::function<bool(const std::string&)>& known);

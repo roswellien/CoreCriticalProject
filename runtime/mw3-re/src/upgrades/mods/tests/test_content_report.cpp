@@ -1,5 +1,6 @@
 #include "check.h"
 
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
@@ -243,9 +244,8 @@ TEST(content_report_errors_dependencies_targets_and_private_paths) {
     EXPECT(source(report, "too-old")["used"] == false);
 
     test.pack("provider", {{"gameplay", {{"root", "mod"}}}},
-              {{"mod/mod.txt", "name=Provider\nworld=custom\ncampaign=story.txt\nmech=custommech "
+              {{"mod/mod.txt", "name=Provider\nworld=custom\nmech=custommech "
                                "tech=sphere mass=50 class=medium model=custommodel\n"},
-               {"mod/story.txt", "name=Custom story\nmission=custom 1\n"},
                {"mod/zbd/custom/gamez.zbd", "invented world"},
                {"mod/zbd/custom/readerm2.zbd", "invented mission archive table placeholder"},
                {"mod/zbd/dfn_custommech.zrd", "invented definition"},
@@ -459,4 +459,180 @@ TEST(content_report_campaign_items_use_runtime_entry_ids) {
         for (const auto &tick : value["ticked_for"])
             EXPECT(entry_ids.count(tick.get<std::string>()) == 1);
     }
+}
+
+TEST(content_report_limits_untrusted_text) {
+    Library test;
+    const std::string oversized = "#" + std::string(1024 * 1024, 'x') + "\n";
+    put(test.write / "mods/big-mod/mod.txt", "name=Big mod\n" + oversized);
+    put(test.write / "mods/big-campaign/mod.txt", "name=Big campaign\ncampaign=story.txt\n");
+    put(test.write / "mods/big-campaign/story.txt", "name=Story\nmission=c1 2\n" + oversized);
+    test.pack("big-pack-campaign", {{"gameplay", {{"root", "mod"}}}},
+              {{"mod/mod.txt", "name=Big pack campaign\ncampaign=story.txt\n"},
+               {"mod/story.txt", "name=Story\nmission=c1 2\n" + oversized}});
+    put(test.write / "mods/big-ticks/mod.txt", "name=Big ticks\nkind=campaign\n");
+    put(test.write / "campaigns/big-ticks/mods.txt", "mod=big-ticks\n" + oversized);
+    const auto report = Json::parse(test.report());
+    EXPECT(source(report, "big-mod", "player-mod")["used"] == false);
+    EXPECT(has_code(source(report, "big-mod", "player-mod"), "mod-text-unreadable"));
+    for (const auto &id : {"big-campaign", "big-pack-campaign"}) {
+        const auto &value =
+            source(report, id, std::string(id) == "big-campaign" ? "player-mod" : "pack");
+        EXPECT(has_code(value, "mod-campaign-invalid"));
+        EXPECT(value["adds"]["campaigns"][0]["used"] == false);
+    }
+    EXPECT(has_code(source(report, "big-ticks", "player-mod"), "mod-ticks-unreadable"));
+    EXPECT(source(report, "big-ticks", "player-mod")["used"] == false);
+    EXPECT(source(report, "big-ticks", "player-mod")["ticked_for"].empty());
+    const std::string prefix = "name=Boundary\n#";
+    put(test.write / "mods/big-mod/mod.txt",
+        prefix + std::string(1024 * 1024 - prefix.size(), 'x'));
+    const auto boundary = Json::parse(test.report());
+    EXPECT(source(boundary, "big-mod", "player-mod")["used"] == true);
+    EXPECT(!has_code(source(boundary, "big-mod", "player-mod"), "mod-text-unreadable"));
+}
+
+TEST(content_report_bounds_player_directory_walk) {
+    Library test;
+    put(test.write / "mods/tree/mod.txt", "name=Tree\n");
+    for (size_t i = 0; i < mech3::kPackDirectoryEntryLimit; ++i)
+        fs::create_directory(test.write / "mods/tree" / ("empty-" + std::to_string(i)));
+    const auto report = Json::parse(test.report());
+    EXPECT(has_code(source(report, "tree", "player-mod"), "mod-unreadable"));
+    EXPECT(source(report, "tree", "player-mod")["used"] == false);
+}
+
+TEST(content_report_refuses_player_directory_links) {
+    Library test;
+    put(test.write / "mods/linked/mod.txt", "name=Linked\n");
+    put(test.root / "outside/payload.bin", "invented external payload");
+    const fs::path junction = test.write / "mods/linked/alias";
+    const fs::path target = test.root / "outside";
+#if defined(_WIN32)
+    // A directory junction needs no symbolic-link privilege. Both paths belong
+    // to this test's private scratch tree, and cleanup removes only the junction.
+    const std::string command =
+        "mklink /J \"" + junction.string() + "\" \"" + target.string() + "\" >nul";
+    const bool created = std::system(command.c_str()) == 0;
+#else
+    std::error_code link_error;
+    fs::create_directory_symlink(target, junction, link_error);
+    const bool created = !link_error;
+#endif
+    EXPECT(created);
+    if (!created)
+        return;
+    struct Unlink {
+        fs::path path;
+        ~Unlink() {
+#if defined(_WIN32)
+            RemoveDirectoryW(path.c_str());
+#else
+            std::error_code error;
+            fs::remove(path, error);
+#endif
+        }
+    } cleanup{junction};
+    const auto report = Json::parse(test.report());
+    EXPECT(has_code(source(report, "linked", "player-mod"), "mod-unreadable"));
+    EXPECT(source(report, "linked", "player-mod")["used"] == false);
+    EXPECT(read(target / "payload.bin") == "invented external payload");
+}
+
+TEST(content_report_unicode_paths_stay_source_local) {
+    Library test;
+    const auto unicode_mod = test.write / "mods" / fs::u8path("mod-\xce\xb1-\xf0\x9f\x8c\x9e");
+    put(unicode_mod / "mod.txt", "name=Unicode\nkind=campaign\n");
+    test.pack("unicode-pack", Json::object(), {{"payload.dat", "data"}});
+    put(test.library / "unicode-pack" / fs::u8path("\xf0\x9f\x8c\x9e.dat"), "undeclared");
+    auto report = Json::parse(test.report());
+    EXPECT(source(report, "mod-\xce\xb1-\xf0\x9f\x8c\x9e", "player-mod")["used"] == true);
+    EXPECT(has_code(source(report, "unicode-pack"), "file-undeclared"));
+#if defined(_WIN32)
+    std::printf("content-report test active code page: %u\n", GetACP());
+    std::wstring invalid = L"invalid-";
+    invalid.push_back(static_cast<wchar_t>(0xd800));
+    invalid += L".dat";
+    put(unicode_mod / invalid, "unrepresentable filename");
+    put(test.library / "unicode-pack" / invalid, "unrepresentable pack filename");
+    bool completed = false;
+    try {
+        report = Json::parse(test.report());
+        completed = true;
+    } catch (const std::exception &) {
+    }
+    EXPECT(completed);
+    if (completed) {
+        EXPECT(has_code(source(report, "mod-\xce\xb1-\xf0\x9f\x8c\x9e", "player-mod"),
+                        "mod-path-unrepresentable"));
+        EXPECT(has_code(source(report, "unicode-pack"), "path-unsafe"));
+        EXPECT(source(report, "unicode-pack")["used"] == false);
+    }
+#endif
+}
+
+TEST(content_report_campaign_owner_enables_its_visuals) {
+    Library test;
+    const Json visual = {{"kind", "environment"},
+                         {"target", "world:custom"},
+                         {"needs_gameplay", true},
+                         {"files", {{"registry", "visual.txt"}}}};
+    test.pack("owner", {{"gameplay", {{"root", "mod"}}}, {"visuals", Json::array({visual})}},
+              {{"mod/mod.txt", "name=Owner\nkind=campaign\nworld=custom\n"},
+               {"mod/zbd/custom/gamez.zbd", "invented world"},
+               {"visual.txt", "registry"}});
+    auto dependent_visual = visual;
+    dependent_visual.erase("needs_gameplay");
+    test.pack("dress-owner",
+              {{"dependencies", Json::array({{{"id", "owner"}}})},
+               {"visuals", Json::array({dependent_visual})}},
+              {{"visual.txt", "registry"}});
+    put(test.write / "mods/copy-owner/mod.txt", "name=Copied owner\nbase=mw3\nworld=copied\n");
+    put(test.write / "mods/copy-owner/zbd/copied/gamez.zbd", "invented world");
+    dependent_visual["target"] = "world:copied";
+    test.pack("dress-copy", {{"visuals", Json::array({dependent_visual})}},
+              {{"visual.txt", "registry"}});
+    // Visual-only dependency cycles are explicitly accepted, not an error.
+    test.pack("cycle-a", {{"dependencies", Json::array({{{"id", "cycle-b"}}})}}, {});
+    test.pack("cycle-b", {{"dependencies", Json::array({{{"id", "cycle-a"}}})}}, {});
+    const auto report = Json::parse(test.report());
+    const auto &owner = source(report, "owner");
+    EXPECT(owner["ticked_for"].empty());
+    EXPECT(owner["adds"]["visuals"][0]["used"] == true);
+    EXPECT(!has_code(owner, "visual-target-unknown"));
+    EXPECT(source(report, "dress-owner")["used"] == true);
+    EXPECT(source(report, "dress-owner")["adds"]["visuals"][0]["used"] == true);
+    EXPECT(source(report, "dress-copy")["adds"]["visuals"][0]["used"] == true);
+    EXPECT(source(report, "copy-owner", "player-mod")["ticked_for"].empty());
+    EXPECT(source(report, "cycle-a")["used"] == true &&
+           source(report, "cycle-a")["problems"].empty());
+    EXPECT(source(report, "cycle-b")["used"] == true &&
+           source(report, "cycle-b")["problems"].empty());
+}
+
+TEST(content_report_declared_missing_executable_is_rejected) {
+    Library test;
+    test.pack("missing-executable", Json::object(), {{"helper.cmd", "not executable content"}});
+    fs::remove(test.library / "missing-executable/helper.cmd");
+    const auto value = source(Json::parse(test.report()), "missing-executable");
+    EXPECT(has_code(value, "payload-executable"));
+    EXPECT(has_code(value, "file-missing"));
+}
+
+TEST(content_report_needs_gameplay_and_mod_row_problems_are_enforced) {
+    Library test;
+    auto visual = skin();
+    visual["needs_gameplay"] = true;
+    test.pack("assets", {{"gameplay", {{"root", "mod"}}}, {"visuals", Json::array({visual})}},
+              {{"mod/mod.txt", "name=Assets\n"}, {"stripe.txt", "texture"}});
+    put(test.write / "mods/broken-rows/mod.txt",
+        "name=Broken rows\nmech=invalid\nweapon=invalid\nworld=../bad\nia_world=missing Bad Map\n");
+    auto report = Json::parse(test.report());
+    EXPECT(source(report, "assets")["adds"]["skins"][0]["used"] == false);
+    for (const auto &code :
+         {"mod-mech-invalid", "mod-weapon-invalid", "mod-world-invalid", "mod-map-invalid"})
+        EXPECT(has_code(source(report, "broken-rows", "player-mod"), code));
+    put(test.write / "campaigns/ia/mods.txt", "mod=assets\n");
+    report = Json::parse(test.report());
+    EXPECT(source(report, "assets")["adds"]["skins"][0]["used"] == true);
 }
