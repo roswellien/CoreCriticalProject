@@ -1,8 +1,11 @@
 #pragma once
 
+#include <cstddef>
 #include <string>
 
 namespace mech3 {
+constexpr size_t kContentRowsPerKind = 1024;
+constexpr size_t kContentItemsPerKind = 4096;
 
 // Contract 3, version 1.0: one deterministic JSON document, with a trailing newline.
 // Reads only; never initializes SDL, mounts content, migrates ticks or writes.

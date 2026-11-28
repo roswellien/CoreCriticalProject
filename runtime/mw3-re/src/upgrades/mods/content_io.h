@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <map>
 #include <stdexcept>
 #include <string>
 
@@ -20,6 +21,28 @@ namespace mech3::content_io {
 namespace fs = std::filesystem;
 constexpr size_t kTextLimit = 1024 * 1024;
 constexpr size_t kDirectoryLimit = 65536;
+constexpr size_t kSourceTextLimit = 16 * 1024 * 1024;
+constexpr size_t kSourceMetadataLimit = 131072;
+
+struct Limit : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
+struct Budget {
+    size_t text_bytes = 0, metadata_steps = 0;
+    std::map<std::pair<fs::path, std::string>, bool> metadata_results;
+    bool cached_queries_only = false;
+    size_t remaining_text() const { return kSourceTextLimit - text_bytes; }
+    void text(size_t bytes) {
+        if (bytes > remaining_text())
+            throw Limit("The source exceeds the 16 MiB total text read limit.");
+        text_bytes += bytes;
+    }
+    void metadata() {
+        if (metadata_steps == kSourceMetadataLimit)
+            throw Limit("The source exceeds the 131072 total metadata step limit.");
+        ++metadata_steps;
+    }
+};
 
 inline bool utf8(const fs::path &path, std::string *out) {
     try {
@@ -71,7 +94,8 @@ inline bool runtime_path_supported(const fs::path &path) {
     return utf8(path, &ignored);
 }
 
-inline bool read_text(const fs::path &path, size_t limit, std::string *text, std::string *why) {
+inline bool read_text(const fs::path &path, size_t limit, std::string *text, std::string *why,
+                      Budget *budget = nullptr) {
     text->clear();
     std::error_code error;
     if (is_link(path) || !fs::is_regular_file(path, error) || error) {
@@ -83,6 +107,9 @@ inline bool read_text(const fs::path &path, size_t limit, std::string *text, std
         *why = "The text file is unreadable or exceeds " + std::to_string(limit) + " bytes.";
         return false;
     }
+    size_t reserved = static_cast<size_t>(bytes);
+    if (budget)
+        budget->text(reserved);
     std::ifstream file(path, std::ios::binary);
     if (!file) {
         *why = "The text file cannot be opened.";
@@ -91,9 +118,24 @@ inline bool read_text(const fs::path &path, size_t limit, std::string *text, std
     char buffer[8192];
     while (file) {
         // Read one extra byte to detect a file growing after the size query.
-        const auto wanted = std::min(sizeof buffer, limit - text->size() + 1);
+        auto wanted = std::min(sizeof buffer, limit - text->size() + 1);
+        if (budget) {
+            wanted = std::min(wanted, reserved - text->size() + budget->remaining_text());
+            if (!wanted) {
+                // A fully reserved file need not be read past its EOF merely to
+                // discover EOF. A growing file must not exceed the source quota.
+                const auto current = fs::file_size(path, error);
+                if (!error && current <= text->size())
+                    break;
+                throw Limit("The source exceeds the 16 MiB total text read limit.");
+            }
+        }
         file.read(buffer, static_cast<std::streamsize>(wanted));
         text->append(buffer, static_cast<size_t>(file.gcount()));
+        if (budget && text->size() > reserved) {
+            budget->text(text->size() - reserved);
+            reserved = text->size();
+        }
         if (text->size() > limit) {
             text->clear();
             *why = "The text file exceeds " + std::to_string(limit) + " bytes.";
@@ -117,13 +159,31 @@ inline std::string lower(std::string text) {
 
 // Like the runtime's case-insensitive lookup, but every fallback enumeration
 // has a ceiling and refuses links. No payload contents are opened.
-inline bool metadata_file(const fs::path &root, const std::string &relative) {
+inline bool metadata_file(const fs::path &root, const std::string &relative,
+                          Budget *budget = nullptr) {
+    const auto key = std::make_pair(root, relative);
+    if (budget) {
+        if (!budget->cached_queries_only)
+            budget->metadata();
+        const auto known = budget->metadata_results.find(key);
+        if (known != budget->metadata_results.end())
+            return known->second;
+        if (budget->cached_queries_only)
+            throw std::runtime_error("A target lookup was not in its bounded metadata plan.");
+    }
+    const auto finish = [&](bool found) {
+        if (budget)
+            budget->metadata_results.emplace(key, found);
+        return found;
+    };
     fs::path at = root;
     if (is_link(at))
         throw std::runtime_error("A content root is a link.");
     for (const auto &part : fs::u8path(relative)) {
+        if (budget)
+            budget->metadata();
         if (part == ".." || part == "." || part.has_root_path())
-            return false;
+            return finish(false);
         fs::path next = at / part;
         std::error_code error;
         if (!fs::exists(next, error)) {
@@ -131,6 +191,8 @@ inline bool metadata_file(const fs::path &root, const std::string &relative) {
             size_t count = 0;
             for (fs::directory_iterator it(at, error), end; !error && it != end;
                  it.increment(error)) {
+                if (budget)
+                    budget->metadata();
                 if (++count > kDirectoryLimit)
                     throw std::runtime_error("A content directory exceeds the entry limit.");
                 std::string name;
@@ -143,13 +205,13 @@ inline bool metadata_file(const fs::path &root, const std::string &relative) {
                 }
             }
             if (!found)
-                return false;
+                return finish(false);
         }
         if (is_link(next))
             throw std::runtime_error("A content path is a link.");
         at = next;
     }
     std::error_code error;
-    return fs::is_regular_file(at, error) && !error;
+    return finish(fs::is_regular_file(at, error) && !error);
 }
 } // namespace mech3::content_io

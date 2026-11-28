@@ -1,5 +1,6 @@
 #pragma once
 #include <cstddef>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -15,6 +16,9 @@
 // nothing here removes a folder but campaign_entry_remove, on the player's
 // confirm, and only one with our marker.
 namespace mech3 {
+struct ModCampaign;
+// Optional report cache. Startup continues to use campaign_load directly.
+using CampaignEntryLoader = std::function<bool(const std::string&, ModCampaign*)>;
 
 constexpr const char* kEntriesFolder = "campaigns";        // under the write dir
 constexpr const char* kEntryTicksFile = "mods.txt";        // in an entry's folder
@@ -50,7 +54,8 @@ bool mod_is_only_campaign(const ModInfo& m);
 // One source's entries, using the same ids, displayed names and load errors as
 // the complete catalog. Includes whole-mod entries without reading any ticks.
 // A nonzero report limit is passed through to campaign_load; default unchanged.
-std::vector<CampaignEntry> campaign_entries_for_mod(const ModInfo& mod, size_t text_limit = 0);
+std::vector<CampaignEntry> campaign_entries_for_mod(const ModInfo& mod, size_t text_limit = 0,
+                                                   const CampaignEntryLoader& loader = {});
 
 // Every entry: the game's own, then the mods' (by folder; a campaign mod's
 // each campaign=, or the mod itself over the game's campaign), then the

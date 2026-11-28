@@ -12,6 +12,7 @@
 // the original's screens. A campaign with any line that does not read, or a
 // mission on a world no enabled mod or the install has, is left out whole.
 namespace mech3 {
+namespace content_io { struct Budget; }
 
 struct CampaignMission {
   std::string world;     // a mission folder: the game's (c1..c4b, t1) or a mod's world=
@@ -42,7 +43,7 @@ bool campaign_parse(const std::string& text, ModCampaign* out);
 // checked (a plain file in the mod, its id letters, digits, _ and -), read
 // and parsed. False with `out->error`.
 // Report-only limit: zero preserves the normal startup reader and behavior.
-bool campaign_load(const std::string& mod_path, const std::string& mod, const std::string& file, ModCampaign* out, size_t text_limit = 0);
+bool campaign_load(const std::string& mod_path, const std::string& mod, const std::string& file, ModCampaign* out, size_t text_limit = 0, content_io::Budget* budget = nullptr);
 
 // The first mission whose world `known` refuses, null when all are known.
 const CampaignMission* campaign_missing_world(const ModCampaign& c, const std::function<bool(const std::string&)>& known);

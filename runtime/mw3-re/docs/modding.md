@@ -69,6 +69,36 @@ tick file is `mod-ticks-unreadable`: it excludes its owning source when there is
 one, or is a top-level problem for an official or orphan entry. No partial tick
 list is accepted. Normal game startup keeps its existing reader behavior.
 
+Per-file bounds alone would still allow repeated rows to multiply the work. The
+report therefore also applies these totals to **each source**:
+
+| Work | Limit |
+| --- | --- |
+| `campaign=`, `world=`, `ia_world=`, `mech=`, `weapon=` rows | 1,024 of each kind, counting repeats |
+| `needs=` and `conflicts=` rows | 1,024 of each kind, counting repeats |
+| Report items | 4,096 of each kind |
+| Campaign mission rows across distinct files | 16,384 |
+| Text read, including the manifest, mod, campaigns and owned tick files | 16 MiB |
+| Metadata steps across walks and target lookups | 131,072 |
+
+A metadata step is a directory entry inspected, a declared payload size checked,
+or a target lookup/component checked. Lookup results are cached. Repeated rows
+are removed before building items; each distinct campaign file is loaded once
+per source and reused by the runtime entry builder and the inventory. Successful
+and failed campaign loads are both cached. Official and orphan tick files share
+a separate 16 MiB text budget because they have no owning source.
+
+Exceeding an aggregate limit leaves the **whole source** unused, clears its
+additions, and reports one `mod-report-limit` problem naming the limit. Partial
+inventories could otherwise look complete to the launcher. Literal ticks remain
+literal ticks. These limits and caches are used only by the report; the shared
+campaign reader and entry builder keep their ordinary startup defaults.
+
+`pack.json` must be a regular file, not a pipe, device or link, before it is
+opened. JSON nesting beyond 64 levels and repeated object keys are refused with
+distinct messages. A UTF-8 byte order mark is refused with `manifest-invalid`,
+matching `tools/packs/check_pack.py`, whose UTF-8 reader does not strip a BOM.
+
 Native paths are converted through UTF-8, independently of the Windows active
 code page. The Windows executable requests UTF-8 through its application
 manifest. A path the runtime cannot represent, including malformed native
@@ -83,6 +113,8 @@ contract 2 specifies no runtime file for their whole-pack toggle. A visual with
 `needs_gameplay` is left unused when its own pack is neither ticked nor an entry
 owner. Visual-only dependency cycles remain accepted. These
 checks do not choose a renderer override or resolve competing visual bindings.
+Mission targets accept the same regular archive files as the game:
+`zbd/<world>/readerm<number>.zbd`, `.zbd.entries`, or `.zip`.
 `used` on a source means no error excludes the whole source; it does not mean
 that the player ticked it for every entry. Problems never include absolute paths
 in their messages; the source's `location` holds its folder.

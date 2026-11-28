@@ -123,7 +123,7 @@ bool campaign_parse(const std::string& text, ModCampaign* out) {
   return out->error.empty();
 }
 
-bool campaign_load(const std::string& mod_path, const std::string& mod, const std::string& file, ModCampaign* out, size_t text_limit) {
+bool campaign_load(const std::string& mod_path, const std::string& mod, const std::string& file, ModCampaign* out, size_t text_limit, content_io::Budget* budget) {
   out->mod = mod;
   out->file = file;
   // The report opts into native UTF-8 paths and a bounded reader. Ordinary
@@ -149,7 +149,7 @@ bool campaign_load(const std::string& mod_path, const std::string& mod, const st
       if (content_io::is_link(path)) { out->error = "A campaign path is a link."; return false; }
     }
     std::string text;
-    if (!content_io::read_text(path, text_limit, &text, &out->error)) return false;
+    if (!content_io::read_text(path, text_limit, &text, &out->error, budget)) return false;
     return campaign_parse(text, out);
   }
   std::ifstream f(fs::path(mod_path) / rel);

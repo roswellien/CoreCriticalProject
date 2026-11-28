@@ -216,6 +216,8 @@ void check_files(PackManifest &pack, const fs::path &folder, const Json &table,
     size_t visited = 0;
     const size_t entry_limit = std::min(options.directory_entry_limit, kPackDirectoryEntryLimit);
     for (fs::recursive_directory_iterator it(folder, ec), end; !ec && it != end; it.increment(ec)) {
+        if (options.budget)
+            options.budget->metadata();
         if (visited == entry_limit) {
             problem(pack, "manifest-invalid",
                     "The pack folder cannot be read within the directory entry limit.");
@@ -275,6 +277,8 @@ void check_files(PackManifest &pack, const fs::path &folder, const Json &table,
             continue;
         }
         try {
+            if (options.budget)
+                options.budget->metadata();
             const auto path = folder / fs::u8path(it.key());
             if (content_io::is_link(path) || !fs::is_regular_file(path)) {
                 problem(pack, "file-missing",
@@ -286,6 +290,8 @@ void check_files(PackManifest &pack, const fs::path &folder, const Json &table,
                  platform::integrity::sha256_file(path) != entry["sha256"].get<std::string>()))
                 problem(pack, "file-hash-mismatch",
                         "A pack file differs from its declared size or SHA-256.");
+        } catch (const content_io::Limit &) {
+            throw;
         } catch (const std::exception &) {
             problem(pack, "file-missing", "A declared pack file cannot be read.");
         }
@@ -324,17 +330,18 @@ PackManifest read_pack_manifest(const std::string &folder_name,
         problem(pack, "path-unsafe", "The pack folder or manifest is a link.");
         return pack;
     }
-    std::ifstream file(folder / "pack.json", std::ios::binary);
     std::string text;
-    char buffer[8192];
+    std::string why;
     constexpr size_t kManifestLimit = 4 * 1024 * 1024;
-    while (file && text.size() <= kManifestLimit) {
-        file.read(buffer, sizeof buffer);
-        text.append(buffer, static_cast<size_t>(file.gcount()));
-    }
-    if (!file.eof() || file.bad() || text.size() > kManifestLimit) {
+    if (!content_io::read_text(folder / "pack.json", kManifestLimit, &text, &why, options.budget)) {
         problem(pack, "manifest-invalid",
-                "The manifest is missing, unreadable or exceeds four MiB.");
+                "The manifest is missing, not a regular file, unreadable or exceeds four MiB.");
+        return pack;
+    }
+    // check_pack.py reads utf-8 (not utf-8-sig), so json.loads rejects a BOM.
+    if (text.compare(0, 3, "\xef\xbb\xbf") == 0) {
+        problem(pack, "manifest-invalid",
+                "The manifest must not begin with a UTF-8 byte order mark.");
         return pack;
     }
     Json document;
@@ -357,10 +364,11 @@ PackManifest read_pack_manifest(const std::string &folder_name,
         });
     } catch (const std::exception &) {
         problem(pack, "manifest-invalid",
-                "The manifest is not a finite, valid JSON document within the depth limit.");
+                too_deep ? "The manifest exceeds the 64-level JSON nesting limit."
+                         : "The manifest is not a finite, valid JSON document.");
         return pack;
     }
-    if (duplicate || too_deep) {
+    if (duplicate) {
         problem(pack, "manifest-invalid", "The manifest repeats an object key.");
         return pack;
     }

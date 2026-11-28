@@ -1,11 +1,14 @@
 #include "check.h"
 
+#include <atomic>
+#include <chrono>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
 #include <map>
 #include <set>
+#include <thread>
 
 #include <nlohmann-json/json.hpp>
 
@@ -13,7 +16,12 @@
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
+#include <io.h>
 #include <windows.h>
+#else
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #endif
 
 #include "gamez/zutil/zutl_path.h"
@@ -635,4 +643,304 @@ TEST(content_report_needs_gameplay_and_mod_row_problems_are_enforced) {
     put(test.write / "campaigns/ia/mods.txt", "mod=assets\n");
     report = Json::parse(test.report());
     EXPECT(source(report, "assets")["adds"]["skins"][0]["used"] == true);
+}
+
+TEST(content_report_source_row_and_text_totals_are_bounded) {
+    Library test;
+    const std::map<std::string, std::string> rows = {{"campaign", "x.txt"},
+                                                     {"world", "custom"},
+                                                     {"ia_world", "c1 Map"},
+                                                     {"mech", "invalid"},
+                                                     {"weapon", "invalid"}};
+    for (const auto &[key, value] : rows) {
+        std::string text = "name=Too many rows\n";
+        for (int i = 0; i < 1025; ++i)
+            text += key + "=" + value + "\n";
+        put(test.write / "mods" / ("rows-" + key) / "mod.txt", text);
+        put(test.write / "mods" / ("rows-" + key) / "x.txt", "name=Small\nmission=c1 2\n");
+    }
+    std::string declarations = "name=Too much text\n";
+    for (int i = 0; i < 17; ++i) {
+        const auto name = "story" + std::to_string(i) + ".txt";
+        declarations += "campaign=" + name + "\n";
+        const std::string prefix = "name=Story\nmission=c1 2\n#";
+        put(test.write / "mods/text-total" / name,
+            prefix + std::string(1024 * 1024 - prefix.size(), 'x'));
+    }
+    put(test.write / "mods/text-total/mod.txt", declarations);
+    const auto report = Json::parse(test.report());
+    for (const auto &[key, value] : rows) {
+        const auto &item = source(report, "rows-" + key, "player-mod");
+        EXPECT(item["used"] == false);
+        EXPECT(item["problems"].size() == 1);
+        EXPECT(has_code(item, "mod-report-limit"));
+        if (!item["problems"].empty())
+            EXPECT(item["problems"][0]["message"].get<std::string>().find("1024") !=
+                   std::string::npos);
+    }
+    const auto &total = source(report, "text-total", "player-mod");
+    EXPECT(total["used"] == false);
+    EXPECT(total["problems"].size() == 1);
+    EXPECT(has_code(total, "mod-report-limit"));
+    if (!total["problems"].empty())
+        EXPECT(total["problems"][0]["message"].get<std::string>().find("16 MiB") !=
+               std::string::npos);
+}
+
+TEST(content_report_repeated_rows_are_removed_before_items) {
+    Library test;
+    std::string text = "name=Repeated campaign\n";
+    for (int i = 0; i < 16; ++i)
+        text += "campaign=story.txt\n";
+    put(test.write / "mods/repeats/mod.txt", text);
+    const std::string prefix = "name=Story\nmission=c1 2\n#";
+    put(test.write / "mods/repeats/story.txt",
+        prefix + std::string(1024 * 1024 - prefix.size(), 'x'));
+    const auto item = source(Json::parse(test.report()), "repeats", "player-mod");
+    EXPECT(item["used"] == true);
+    EXPECT(item["adds"]["campaigns"].size() == 1);
+    EXPECT(item["adds"]["missions"].size() == 1);
+    EXPECT(item["problems"].empty());
+}
+
+TEST(content_report_caps_distinct_mission_items) {
+    Library test;
+    std::string declarations = "name=Many missions\n";
+    for (int i = 0; i < 42; ++i) {
+        const auto name = "story" + std::to_string(i) + ".txt";
+        declarations += "campaign=" + name + "\n";
+        std::string text = "name=Story\n";
+        for (int mission = 1; mission <= 99; ++mission)
+            text += "mission=w" + std::to_string(i) + " " + std::to_string(mission) + "\n";
+        put(test.write / "mods/items" / name, text);
+    }
+    put(test.write / "mods/items/mod.txt", declarations);
+    const auto item = source(Json::parse(test.report()), "items", "player-mod");
+    EXPECT(item["used"] == false);
+    EXPECT(item["problems"].size() == 1);
+    EXPECT(has_code(item, "mod-report-limit"));
+    if (!item["problems"].empty())
+        EXPECT(item["problems"][0]["message"].get<std::string>().find("4096") != std::string::npos);
+}
+
+TEST(content_report_bounds_total_metadata_lookups) {
+    Library test;
+    std::string text = "name=Many missing worlds\n";
+    for (int i = 0; i < 1024; ++i)
+        text += "world=w" + std::to_string(i) + "\n";
+    put(test.write / "mods/lookups/mod.txt", text);
+    for (int i = 0; i < 512; ++i)
+        put(test.write / "mods/lookups/zbd" / ("unused" + std::to_string(i)), "placeholder");
+    const auto item = source(Json::parse(test.report()), "lookups", "player-mod");
+    EXPECT(item["used"] == false);
+    EXPECT(item["adds"].empty());
+    EXPECT(item["problems"].size() == 1);
+    EXPECT(has_code(item, "mod-report-limit"));
+    if (!item["problems"].empty())
+        EXPECT(item["problems"][0]["message"].get<std::string>().find("131072") !=
+               std::string::npos);
+}
+
+TEST(content_report_campaign_cache_keeps_invalid_paths_invalid) {
+    Library test;
+    put(test.write / "mods/aliases/mod.txt",
+        "name=Aliases\ncampaign=folder/../story.txt\ncampaign=story.txt\n");
+    put(test.write / "mods/aliases/story.txt", "name=Story\nmission=c1 2\n");
+    const auto item = source(Json::parse(test.report()), "aliases", "player-mod");
+    EXPECT(has_code(item, "mod-campaign-invalid"));
+    EXPECT(item["adds"].contains("missions"));
+    if (item["adds"].contains("missions") && !item["adds"]["missions"].empty())
+        EXPECT(item["adds"]["missions"][0]["used"] == true);
+}
+
+TEST(content_report_accepts_all_runtime_mission_archive_forms) {
+    Library test;
+    for (const auto &suffix : {".zbd", ".zbd.entries", ".zip"}) {
+        fs::remove(test.install / "zbd/c1/readerm2.zbd");
+        fs::remove(test.install / "zbd/c1/readerm2.zbd.entries");
+        fs::remove(test.install / "zbd/c1/readerm2.zip");
+        put(test.install / (std::string("zbd/c1/readerm2") + suffix), "invented archive metadata");
+        test.pack("mission-visual",
+                  {{"visuals", Json::array({{{"kind", "environment"},
+                                             {"target", "mission:c1/2"},
+                                             {"files", {{"registry", "environment.txt"}}}}})}},
+                  {{"environment.txt", "registry"}});
+        const auto item = source(Json::parse(test.report()), "mission-visual");
+        EXPECT(item["adds"]["visuals"][0]["used"] == true);
+        EXPECT(!has_code(item, "visual-target-unknown"));
+    }
+}
+
+TEST(content_report_manifest_bom_and_parser_guards) {
+    Library test;
+    test.pack("bom", Json::object(), {});
+    put(test.library / "bom/pack.json", "\xef\xbb\xbf" + read(test.library / "bom/pack.json"));
+    EXPECT(!mech3::read_pack_manifest((test.library / "bom").generic_string()).usable());
+    put(test.library / "duplicate/pack.json",
+        "{\"schema_version\":3,\"game_id\":\"mw3\",\"id\":\"duplicate\",\"name\":\"One\",\"name\":"
+        "\"Two\",\"version\":\"1.0.0\",\"files\":{}}");
+    const auto duplicate = mech3::read_pack_manifest((test.library / "duplicate").generic_string());
+    EXPECT(!duplicate.usable());
+    EXPECT(!duplicate.problems.empty());
+    Json nested = nullptr;
+    for (int i = 0; i < 100; ++i)
+        nested = Json::array({nested});
+    test.pack("deep",
+              {{"visuals", Json::array({{{"kind", "ui"},
+                                         {"target", "game:mw3"},
+                                         {"files", {{"registry", "ui.txt"}}},
+                                         {"options", {{"nested", nested}}}}})}},
+              {{"ui.txt", "registry"}});
+    const auto deep = mech3::read_pack_manifest((test.library / "deep").generic_string());
+    EXPECT(!deep.usable());
+    EXPECT(!deep.problems.empty());
+    if (!deep.problems.empty()) {
+        EXPECT(deep.problems[0].message.find("depth") != std::string::npos ||
+               deep.problems[0].message.find("nesting") != std::string::npos);
+        EXPECT(deep.problems[0].message.find("repeat") == std::string::npos);
+    }
+}
+
+TEST(content_report_manifest_does_not_open_special_files) {
+    Library test;
+    std::atomic<bool> stop{false}, opened{false};
+#if defined(_WIN32)
+    const std::wstring folder = L"\\\\.\\pipe\\cc670-" + std::to_wstring(GetCurrentProcessId());
+    const std::wstring name = folder + L"\\pack.json";
+    HANDLE pipe = CreateNamedPipeW(name.c_str(), PIPE_ACCESS_OUTBOUND, PIPE_TYPE_BYTE | PIPE_NOWAIT,
+                                   1, 4096, 4096, 0, nullptr);
+    EXPECT(pipe != INVALID_HANDLE_VALUE);
+    if (pipe == INVALID_HANDLE_VALUE)
+        return;
+    const std::string location(folder.begin(), folder.end());
+    std::thread writer([&] {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (!stop && std::chrono::steady_clock::now() < deadline) {
+            ConnectNamedPipe(pipe, nullptr);
+            DWORD sent = 0;
+            if (WriteFile(pipe, "{}", 2, &sent, nullptr)) {
+                opened = true;
+                DisconnectNamedPipe(pipe);
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+    });
+#else
+    const auto folder = test.library / "special";
+    fs::create_directories(folder);
+    EXPECT(mkfifo((folder / "pack.json").c_str(), 0600) == 0);
+    const auto location = folder.string();
+    std::thread writer([&] {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (!stop && std::chrono::steady_clock::now() < deadline) {
+            const int file = open((folder / "pack.json").c_str(), O_WRONLY | O_NONBLOCK);
+            if (file >= 0) {
+                opened = true;
+                write(file, "{}", 2);
+                close(file);
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+    });
+#endif
+    const auto manifest = mech3::read_pack_manifest(location);
+    stop = true;
+    writer.join();
+#if defined(_WIN32)
+    CloseHandle(pipe);
+#endif
+    EXPECT(!manifest.usable());
+    EXPECT(!opened);
+}
+
+namespace {
+struct CommandCapture {
+    std::FILE *stream, *file;
+    int original, destination;
+    CommandCapture(std::FILE *selected, const fs::path &path) : stream(selected) {
+        std::fflush(stream);
+#if defined(_WIN32)
+        file = _wfopen(path.c_str(), L"w+b");
+        destination = _fileno(stream);
+        original = _dup(destination);
+        if (!file || original < 0 || _dup2(_fileno(file), destination) != 0)
+            throw std::runtime_error("Cannot capture command output.");
+#else
+        file = std::fopen(path.c_str(), "w+b");
+        destination = fileno(stream);
+        original = dup(destination);
+        if (!file || original < 0 || dup2(fileno(file), destination) < 0)
+            throw std::runtime_error("Cannot capture command output.");
+#endif
+    }
+    ~CommandCapture() {
+        std::fflush(stream);
+#if defined(_WIN32)
+        _dup2(original, destination);
+        _close(original);
+#else
+        dup2(original, destination);
+        close(original);
+#endif
+        std::fclose(file);
+    }
+    std::string text() {
+        std::fflush(stream);
+        std::rewind(file);
+        std::string output;
+        char buffer[4096];
+        for (size_t bytes; (bytes = std::fread(buffer, 1, sizeof buffer, file)) != 0;)
+            output.append(buffer, bytes);
+        return output;
+    }
+};
+struct CommandResult {
+    int status;
+    std::string output, error;
+};
+CommandResult report_command(const fs::path &root, std::vector<std::string> arguments) {
+    std::vector<char *> argv;
+    for (auto &argument : arguments)
+        argv.push_back(argument.data());
+    CommandCapture output(stdout, root / "command-out.txt");
+    CommandCapture error(stderr, root / "command-error.txt");
+    const int status =
+        mech3::content_report_command(static_cast<int>(argv.size()), argv.data(), "test-version");
+    return {status, output.text(), error.text()};
+}
+} // namespace
+
+TEST(content_report_command_validates_arguments_and_exit_codes) {
+    Library test;
+    const std::vector<std::string> valid = {
+        "mw3",         "--content-report",  "--install",      test.install.string(),
+        "--write-dir", test.write.string(), "--pack-library", test.library.string()};
+    auto result = report_command(test.root, valid);
+    EXPECT(result.status == 0);
+    EXPECT(result.error.empty());
+    EXPECT(Json::parse(result.output)["report_version"] == "1.0");
+    result = report_command(test.root, {"mw3", "--version"});
+    EXPECT(result.status == -1);
+    EXPECT(result.output.empty() && result.error.empty());
+    std::vector<std::vector<std::string>> invalid = {
+        {"mw3", "--content-report"},
+        {"mw3", "--content-report", "--install"},
+        {"mw3", "--content-report", "--install", "--write-dir", "somewhere"}};
+    auto duplicate = valid;
+    duplicate.insert(duplicate.end(), {"--install", test.install.string()});
+    invalid.push_back(duplicate);
+    auto unknown = valid;
+    unknown.push_back("--unknown");
+    invalid.push_back(unknown);
+    auto missing = valid;
+    missing.back() = (test.root / "absent-library").string();
+    invalid.push_back(missing);
+    for (const auto &arguments : invalid) {
+        result = report_command(test.root, arguments);
+        EXPECT(result.status == 2);
+        EXPECT(result.output.empty());
+        EXPECT(!result.error.empty());
+    }
 }

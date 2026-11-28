@@ -11,6 +11,9 @@
 // report. This reader checks metadata and optionally hashes files; it never decodes assets,
 // mounts a payload or writes to the pack. Problems never contain machine paths.
 namespace mech3 {
+namespace content_io {
+struct Budget;
+}
 
 struct ContentProblem {
     std::string code, severity, message;
@@ -47,6 +50,7 @@ constexpr size_t kPackDirectoryEntryLimit = 65536;
 struct PackManifestReadOptions {
     bool verify_payload_hashes = false;
     size_t directory_entry_limit = kPackDirectoryEntryLimit;
+    content_io::Budget *budget = nullptr; // optional report-wide source accounting
 };
 
 // folder is one installed pack, not the library. A broken manifest is returned
