@@ -11,7 +11,7 @@ changes: [Changing a contract](workstreams.md#changing-a-contract).
 | --- | --- | --- | --- |
 | [1. Pack manifest](#1-pack-manifest) | 1.1 | The fields of `pack.json` | Everyone |
 | [2. Installed layout](#2-installed-layout) | 1.1 | Where payloads sit on disk and how ticks are stored | Runtime, launcher |
-| [3. Runtime content report](#3-runtime-content-report) | 1.1 | What the runtime says it found | Launcher, Mod Studio |
+| [3. Runtime content report](#3-runtime-content-report) | 1.2 | What the runtime says it found | Launcher, Mod Studio |
 | [4. Visual binding rules](#4-visual-binding-rules) | 1.1 | How visuals find the thing they dress | Runtime, mod tools, pack authors |
 | [5. Feed format](#5-feed-format) | 0 (draft) | The catalogue a launcher downloads | Launcher, pack publishers |
 
@@ -57,9 +57,10 @@ launcher use the same codes, so a pack author sees the same word everywhere.
 | `pack-dependency-missing` | A pack this one depends on is absent, off or too old | Runtime |
 | `pack-visuals-unknown` | `--pack-visuals` names a pack that is not installed | Runtime |
 
-A new rule gets a new code here, a broken example pack named for it, and a line in the
-examples' `expected.json`. "Pack check" codes are all errors. The runtime adds its
-existing mod warnings under codes starting `mod-`.
+A new pack check rule gets a new code here, a broken example pack named for it, and a
+line in the examples' `expected.json`. A new runtime rule gets its code here only.
+"Pack check" codes are all errors. The runtime adds its existing mod warnings under codes
+starting `mod-`.
 
 ## 1. Pack manifest
 
@@ -121,7 +122,8 @@ bindings.
 - `mod.txt` stays the authored file for gameplay. The runtime, its reference and its
   editor already read and write it, and a second form would have to be kept in step.
 - A visual that dresses something its own pack adds sets `needs_gameplay: true`. The
-  runtime then uses it only where the pack's gameplay payload is ticked.
+  runtime then uses it only where the pack's gameplay payload is ticked, and only when
+  the pack is named for the run under [contract 2](#2-installed-layout).
 - A `campaign=` row that names a file the pack does not hold stays a runtime `mod-`
   warning; the pack check does not read `mod.txt`.
 
@@ -173,15 +175,23 @@ runtime's existing ones: `mw3` (the game's campaign), `ia` (Instant Action), `mp
   - Naming an installed pack that has no `visuals` section does nothing.
   - Naming an installed pack that an error leaves out adds no further problem; the
     pack's own problem already says why.
-  - A name that is not an installed pack is reported as `pack-visuals-unknown`, in the
-    log at start and in the top-level `problems` of the content report. It never stops
-    the game.
+  - A name that is not an installed pack is reported as `pack-visuals-unknown`: in the
+    log at start, and in the top-level `problems` of a content report given the same
+    arguments. It is a warning, since it leaves no source out, and is reported once
+    however often the name is given. It never stops the game.
+  - A pack id is compared exactly, character for character. Each `--pack-visuals` takes
+    one id. Without `--pack-library` every name is `pack-visuals-unknown`.
 - **This is about a schema 3 pack's `visuals` only.** Gameplay stays in the tick files.
   The arguments the launcher passes today for schema 1 and 2 packs (`--cc-model` and the
   like) are not affected. A visual with `needs_gameplay` is used in a run only when its
   pack is named and its gameplay payload is mounted for that run.
 - **No `--pack-visuals` means no pack visual.** A start with only `--pack-library`
   draws nothing from a pack's `visuals`, so a plain start is unchanged.
+- **Visuals are decided at launch.** The in-game MODS screen changes tick files only. A
+  change to which packs' visuals are on shows from the next start, and a pack ticked on
+  the MODS screen but not named by the launcher runs its gameplay without its visuals.
+  A pack id is at most 40 characters and the launcher limits how many packs it passes,
+  so these arguments stay far inside the limit on a command line.
 - **Uninstall** removes the pack's folder and its line from every `mods.txt`. Saves are
   left alone; the runtime already names a missing mech or weapon.
 
@@ -242,13 +252,18 @@ they apply a `file` and a `line`.
   pack contains or whether the game will accept it.
 - **A broken pack never stops the game.** It is left out and named.
 - **The report can be asked about the visuals that are on.** It takes the same
-  `--pack-visuals` arguments, or `--no-pack-visuals` to say that none is on. Then a
-  visual is reported with `used: false` when its pack is not named, or when it loses to
-  an earlier named pack that binds the same thing; a visual-only pack that is not named
-  counts as off for `pack-dependency-missing`; and a visual with `needs_gameplay` is
-  used when its pack is named and is ticked for at least one entry or owns a campaign
-  entry. With neither argument the report is a plain inventory: it lists every pack's
-  visuals as if every usable pack's visuals were on.
+  `--pack-visuals` arguments, or `--no-pack-visuals` to say that none is on. The two may
+  not be given together. Then a visual is reported with `used: false` when its pack is
+  not named, or when it loses to an earlier named pack that binds the same thing, and a
+  visual-only pack that is not named counts as off for `pack-dependency-missing`.
+- **`needs_gameplay` in the report.** A visual with `needs_gameplay` is used when both
+  hold: its pack counts as named, and its pack is ticked for at least one entry or owns
+  a campaign entry. The second part is the report's form of contract 2's "its gameplay
+  payload is mounted for that run", since the report mounts nothing.
+- **With neither argument the report is a plain inventory.** Every usable pack counts
+  as named. The `needs_gameplay` rule still applies, so such a visual is `used: false`
+  when its pack is ticked for no entry and owns no campaign entry. This is what the
+  report did before these arguments existed.
 - **Stable order.** `sources` are sorted by `origin`, then `id`; items by `name`. The
   same files give the same document.
 - **Versioning.** A reader refuses a `report_version` whose first number it does not

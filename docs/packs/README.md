@@ -10,8 +10,8 @@ This folder is the starting point for anyone working on that system.
 - [Workstreams](workstreams.md): who owns which folders, what depends on what, and the
   rules for changing a contract.
 
-Status on 2026-11-28: contracts 1 to 4 are at
-version 1.1, with schema files, example packs and a pack check for contract 1 and
+Status on 2026-11-28: contracts 1, 2 and 4 are at version 1.1 and contract 3 at
+version 1.2, with schema files, example packs and a pack check for contract 1 and
 contract 4's kind table. Also built: the pack builder, schema 3 install and uninstall
 from a file in the launcher, the runtime reading gameplay payloads from the pack library,
 and pack skins keyed by model name. "What exists today" below describes the systems
