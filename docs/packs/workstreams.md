@@ -51,7 +51,7 @@ built against, by their number in [contracts.md](contracts.md).
 
 - **Owns:** `runtime/mw3-re/src/frontend/core_critical/` and
   `runtime/mw3-re/src/platform/prepared_*`.
-- **Uses:** contracts 1, 3 and 4.
+- **Uses:** contracts 1, 2, 3 and 4.
 - **Delivers:**
   - the runtime reading a pack's `visuals` section itself, in place of flags worked out
     by the launcher;

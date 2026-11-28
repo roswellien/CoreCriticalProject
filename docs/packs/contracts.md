@@ -55,6 +55,7 @@ launcher use the same codes, so a pack author sees the same word everywhere.
 | `visual-target-unknown` | Nothing enabled provides the visual's target | Runtime |
 | `pack-id-clash` | A pack's `id` is also a folder in the player's `mods\` | Runtime |
 | `pack-dependency-missing` | A pack this one depends on is absent, off or too old | Runtime |
+| `pack-visuals-unknown` | `--pack-visuals` names a pack that is not installed | Runtime |
 
 A new rule gets a new code here, a broken example pack named for it, and a line in the
 examples' `expected.json`. "Pack check" codes are all errors. The runtime adds its
@@ -166,11 +167,19 @@ runtime's existing ones: `mw3` (the game's campaign), `ia` (Instant Action), `mp
 - **A visual-only pack has no ticks.** It is on or off as a whole, in the launcher.
 - **The launcher tells the runtime which packs' visuals are on.** It passes
   `--pack-visuals <pack id>` once for each such pack, in the launcher's pack order,
-  highest priority first. The runtime uses the `visuals` of exactly those packs, in that
-  order. A pack that is not named has its visuals off. A name that is not an installed
-  pack is a visible problem, never ignored.
-- **This is about visuals only.** Gameplay stays in the tick files. A visual with
-  `needs_gameplay` is used only when its pack is named and its gameplay is mounted.
+  highest priority first. The runtime uses the valid visuals of each usable pack named,
+  in that order. A pack that is not named has its visuals off.
+  - A pack id given twice keeps its first place.
+  - Naming an installed pack that has no `visuals` section does nothing.
+  - Naming an installed pack that an error leaves out adds no further problem; the
+    pack's own problem already says why.
+  - A name that is not an installed pack is reported as `pack-visuals-unknown`, in the
+    log at start and in the top-level `problems` of the content report. It never stops
+    the game.
+- **This is about a schema 3 pack's `visuals` only.** Gameplay stays in the tick files.
+  The arguments the launcher passes today for schema 1 and 2 packs (`--cc-model` and the
+  like) are not affected. A visual with `needs_gameplay` is used in a run only when its
+  pack is named and its gameplay payload is mounted for that run.
 - **No `--pack-visuals` means no pack visual.** A start with only `--pack-library`
   draws nothing from a pack's `visuals`, so a plain start is unchanged.
 - **Uninstall** removes the pack's folder and its line from every `mods.txt`. Saves are
@@ -188,6 +197,7 @@ One command prints one JSON document and exits:
 
 ```text
 mw3 --content-report --install <game folder> --write-dir <folder> --pack-library <folder>
+    [--pack-visuals <pack id>]... | [--no-pack-visuals]
 ```
 
 It mounts nothing and starts no game. The document's form is
@@ -231,9 +241,14 @@ they apply a `file` and a `line`.
 - **The launcher and Mod Studio show this report.** Neither works out for itself what a
   pack contains or whether the game will accept it.
 - **A broken pack never stops the game.** It is left out and named.
-- **The report takes the same `--pack-visuals` arguments.** When any is given, a visual
-  whose pack is not named is reported with `used: false`. With none given, the report
-  says what each pack holds and leaves the question of which are on to the launcher.
+- **The report can be asked about the visuals that are on.** It takes the same
+  `--pack-visuals` arguments, or `--no-pack-visuals` to say that none is on. Then a
+  visual is reported with `used: false` when its pack is not named, or when it loses to
+  an earlier named pack that binds the same thing; a visual-only pack that is not named
+  counts as off for `pack-dependency-missing`; and a visual with `needs_gameplay` is
+  used when its pack is named and is ticked for at least one entry or owns a campaign
+  entry. With neither argument the report is a plain inventory: it lists every pack's
+  visuals as if every usable pack's visuals were on.
 - **Stable order.** `sources` are sorted by `origin`, then `id`; items by `name`. The
   same files give the same document.
 - **Versioning.** A reader refuses a `report_version` whose first number it does not
