@@ -50,6 +50,7 @@ if (args.Length == 2 && args[0] == "--pack-contract-codes")
 }
 if (args.Length == 1 && args[0] == "--pack-storage-only") { PackStorageChecks.Run(); return; }
 if (args.Length == 1 && args[0] == "--pack-entry-ticks-only") { PackEntryTickChecks.Run(); return; }
+if (args.Length == 1 && args[0] == "--content-report-only") { await ContentReportChecks.Run(); return; }
 if (args.Length == 1 && args[0] == "--pack-schema-embedded-only") { PackContractChecks.CheckEmbeddedSchema(); return; }
 if(args.Length==1 && args[0]=="--pack-contracts-only") { PackContractChecks.Run(); return; }
 
@@ -141,6 +142,7 @@ if (args.Length == 1 && args[0] == "--content-only")
     PackStorageChecks.Run();
     PackContractChecks.Run();
     PackEntryTickChecks.Run();
+    await ContentReportChecks.Run(openWindow: false);
     EnvironmentPackChecks.Run();
     MusicPackChecks.Run();
     ArtworkCinematicChecks.Run();
@@ -446,6 +448,7 @@ if (!profilesOnly)
 PackStorageChecks.Run();
 PackContractChecks.Run();
 PackEntryTickChecks.Run();
+await ContentReportChecks.Run(openWindow: false);
 UniversalLauncherChecks.Run();
 SteamShortcutChecks.Run();
 OnlineUpdateChecks.Run();

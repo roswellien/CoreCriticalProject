@@ -28,8 +28,7 @@ public sealed class PackEntryTicks
         this.dataRoot = Path.GetFullPath(dataRoot);
         // This is NativeGameRunner's standard profile. Legacy modular content profiles
         // use a different write directory and are not part of this pack-tick path.
-        WriteDirectory = Path.GetFullPath(writeDirectory ?? Path.Combine(dataRoot,
-            "mw3-re", "profiles", NativeGameRunner.ProfileId));
+        WriteDirectory = Path.GetFullPath(writeDirectory ?? NativeGameRunner.StandardWriteDirectory(dataRoot));
         this.gameIsRunning = gameIsRunning ?? AnyGameRunning;
     }
 
@@ -49,6 +48,8 @@ public sealed class PackEntryTicks
         if (gameIsRunning())
             throw new InvalidOperationException("Close the game before changing gameplay pack ticks.");
     }
+
+    public bool GameIsRunning => gameIsRunning();
 
     private string EntryDirectory(string id)
     {
@@ -269,6 +270,21 @@ public sealed class PackEntryTicks
             {
                 Warn(warnings, entry.Id, "Cannot read this entry's ticks: " + error.Message);
             }
+        }
+        return ticks;
+    }
+
+    public IReadOnlyList<PackEntryTick> ReadReported(PackManifest pack, ContentReport report,
+        ICollection<PackEntryWarning> warnings)
+    {
+        if (!pack.HasGameplay || !TryCampaignsDirectory(warnings, out _)) return [];
+        var source = report.Sources.FirstOrDefault(source => !source.IsPlayerMod && source.Id == pack.Id);
+        var ticks = new List<PackEntryTick>();
+        foreach (var entry in report.Entries())
+        {
+            if (TryTickPath(entry.Id, out _, out var reason))
+                ticks.Add(new(entry, source?.TickedFor.Contains(entry.Id) == true));
+            else Warn(warnings, entry.Id, reason);
         }
         return ticks;
     }
