@@ -347,6 +347,9 @@ class BenchmarkLaunchTest(unittest.TestCase):
         self.assertEqual(argv[argv.index("--benchmark-window-mode") + 1], "borderless")
         self.assertEqual(plan["launcher_settings"]["Mode"], "stock")
 
+    # The Play planner accepts only Windows paths, so the real planner cannot run on the
+    # Linux CI build; the stubbed-planner test above covers the request on every platform.
+    @unittest.skipUnless(os.name == "nt", "The Play planner needs Windows paths")
     def test_stock_mode_plan_has_no_upgrade_arguments(self):
         # The real planner runs here, so this checks the arguments the game is given.
         self.pack("environment", "prepared-environment-v1")
