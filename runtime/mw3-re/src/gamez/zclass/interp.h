@@ -36,8 +36,10 @@ void prepare_cameras();
 // simulation reads: the reticle's zoom window. The steps place it instead:
 // prepare_cameras calls `place` each step, whether or not the last draw drew
 // the camera, and prepares it when `place` placed it (a draw would show it),
-// just after the first camera (the player view's, which the draw draws just
-// before the zoom pass). `restore` always puts back what a draw did to it.
+// where the last draw drew it, else just after the first camera (the player
+// view's, which the draw draws just before the zoom pass); `place` runs once
+// the cameras before it are prepared. `restore` always puts back what a draw
+// did to it.
 struct StepCamera {
   Node* (*camera)() = nullptr;  // that camera, shown or not; null with none
   bool (*place)() = nullptr;    // placed from the step's exact scene; false while no draw would show it
