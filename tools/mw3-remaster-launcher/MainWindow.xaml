@@ -546,8 +546,8 @@
                                     <TextBlock Text="Replays four arena battles and shows a score, average FPS and 1% low for each scene. The first run prepares the replays from your MechWarrior 3 install, which takes several extra minutes. Keep the game window in front until it closes."
                                                FontSize="12" Foreground="{StaticResource BrushMuted}" TextWrapping="Wrap" Margin="0,0,0,14" />
                                     <StackPanel Margin="0,0,0,14">
-                                        <RadioButton x:Name="RadioBenchmarkCurrent" GroupName="BenchmarkMode" Content="Current launcher settings" IsChecked="True" Margin="0,0,0,4" />
-                                        <RadioButton x:Name="RadioBenchmarkStock" GroupName="BenchmarkMode" Content="Stock settings" Margin="0,0,0,6" />
+                                        <RadioButton x:Name="RadioBenchmarkCurrent" GroupName="BenchmarkMode" Content="Current launcher settings" IsChecked="True" Margin="0,0,0,4" Foreground="{StaticResource BrushInk}" FontSize="13" Cursor="Hand" />
+                                        <RadioButton x:Name="RadioBenchmarkStock" GroupName="BenchmarkMode" Content="Stock settings" Margin="0,0,0,6" Foreground="{StaticResource BrushInk}" FontSize="13" Cursor="Hand" />
                                         <TextBlock Text="Stock plays the original game's look at your resolution: no packs or upgraded models, and dynamic lighting, shadows, headlights and detail effects off." FontSize="11" Foreground="{StaticResource BrushMuted}" TextWrapping="Wrap" />
                                     </StackPanel>
                                     <WrapPanel>
