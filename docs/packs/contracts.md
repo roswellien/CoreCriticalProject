@@ -56,6 +56,7 @@ launcher use the same codes, so a pack author sees the same word everywhere.
 | `pack-id-clash` | A pack's `id` is also a folder in the player's `mods\` | Runtime |
 | `pack-dependency-missing` | A pack this one depends on is absent, off or too old | Runtime |
 | `pack-visuals-unknown` | `--pack-visuals` names a pack that is not installed | Runtime |
+| `visual-skeleton-mismatch` | An HD model refers to a part that is missing from the base model, or is there more than once | Runtime |
 
 A new pack check rule gets a new code here, a broken example pack named for it, and a
 line in the examples' `expected.json`. A new runtime rule gets its code here only.
@@ -335,7 +336,8 @@ is `visual-role-unknown`; a `model` without `lod` or a `skin` without `name` is
   numbers borrows a stock model and is drawn as that stock mech.
 - **The HD model follows the base model's skeleton.** Each part name the HD model refers
   to exists exactly once in the base model. The pack tool checks this at build time. The
-  runtime checks again and, on a mismatch, draws the base model and reports a warning.
+  runtime checks again and, on a mismatch, draws the base model and reports
+  `visual-skeleton-mismatch` as a warning.
 - **No behaviour is keyed on a chassis name in code.** What one model needs is a named
   entry in its binding's `options`: `headlights` for the sockets the model's lights
   attach to, and `guard_fit` for the correction the Orion's model needs today.
