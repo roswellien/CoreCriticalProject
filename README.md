@@ -50,9 +50,7 @@ original.
 [docs/release-notes-1.8.3.md](docs/release-notes-1.8.3.md)): MechWarrior 3 on
 its own starts the game, not the launcher, and its Windows Setup has its own
 place (Program Files\MechWarrior 3), replacing a copy installed on its own
-before 1.8.3 in its folder; the SETUP reminder has no ×; a Linux folder copy
-keeps its program runnable after an update (after updating to 1.8.3, run
-chmod +x mw3 once). Installed on its own before 1.8.3? Download 1.8.3 by hand
+before 1.8.3 in its folder; the SETUP reminder has no ×. Installed on its own before 1.8.3? Download 1.8.3 by hand
 once.
 
 **1.8.2 (2026-11-28)** (the full notes are in

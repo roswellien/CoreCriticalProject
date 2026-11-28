@@ -1,8 +1,7 @@
 # MechWarrior 3 Rebuild 1.8.3 (2026-11-28)
 
 MechWarrior 3 on its own now starts the game itself, not the launcher, and
-has its own Windows install. Two small fixes to the setup menu's reminder
-and to updates of a Linux folder copy.
+has its own Windows install. One small fix to the setup menu's reminder.
 
 ## Fixed
 
@@ -21,10 +20,9 @@ and to updates of a Linux folder copy.
 - **The SETUP reminder in the corner has no ×.** It could not be clicked in
   the game; every click is the game's, and the reminder fades away on its
   own.
-- **A Linux folder copy keeps its program runnable after an update.**
-  Linux folder copies: after updating, run chmod +x mw3 once. The copy
-  doing the update still has the old setup kit; from 1.8.3 on, updates keep
-  the program runnable.
+- **Linux folder copies (an unpacked AppImage) can't update from inside the
+  game yet:** UPDATE NOW says the update could not be unpacked, and nothing
+  changes. Download the new AppImage instead.
 
 ## If you installed MechWarrior 3 on its own before 1.8.3
 

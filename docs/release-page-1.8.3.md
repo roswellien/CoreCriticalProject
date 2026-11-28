@@ -19,8 +19,7 @@ and mods.
 - **Its Windows Setup has its own place:** "MechWarrior 3" in Program Files\MechWarrior 3, never over the BattleTech
   launcher. A copy installed on its own before 1.8.3 is replaced in its own folder.
 - **The SETUP reminder has no ×;** it fades away on its own.
-- **A Linux folder copy keeps its program runnable after an update.** Linux folder copies: after updating, run
-  `chmod +x mw3` once.
+- **Linux folder copies (an unpacked AppImage) can't update from inside the game yet;** download the new AppImage.
 
 **Installed MechWarrior 3 on its own before 1.8.3?** Download 1.8.3 by hand once; it replaces the old copy in place.
 
