@@ -88,16 +88,25 @@ with a time limit, then prints the runtime's content report (contract 3,
 in plain words: what the pack adds by kind, which items are not used, and every
 problem with its code, severity, message, and file and line when present, errors
 before warnings. The tool never decides those things itself; it shows the runtime's
-report. A report that cannot be read — an unknown first number in `report_version`,
-a missing required field, an unknown field, a timeout, no runtime found — is
-reported as "the runtime's report could not be read" with exit 2, never as a clean
-pack. Exit codes: 0 no errors (warnings are allowed and counted in the last line),
-1 the pack has errors, 2 the check itself could not run. With no `--runtime`, only
-the contract 1 check runs and the output says plainly that the game was not asked.
+report, of which it reads at most a bounded amount — more output than that is not a
+report it can read. Anything that goes wrong while asking the runtime — no runtime
+found, a runtime that could not be started or exited nonzero, a timeout, or an
+unreadable report (an unknown first number in `report_version`, a missing required
+field, an unknown field, more output than the checker reads) — is reported as "the
+runtime's report could not be read" followed by the reason, with exit 2, never as a
+clean pack. Exit codes: 0 no errors (warnings are allowed and counted in the last
+line), 1 the pack has errors, 2 the check itself could not run. With no `--runtime`,
+only the contract 1 check runs and the output says plainly that the game was not
+asked.
 
-A `.mw3pack` is unpacked into a temporary folder with the builder's safety rules — no
-entry path may leave the folder and no entry may be a link — and the temporary folder
-is removed afterwards; the source is never modified. The runtime is started through
+A `.mw3pack` is unpacked into a temporary folder only after the whole archive is
+accepted — no entry path may leave the folder, no entry may be a link, no two entry
+names may repeat or clash when letter case is ignored (a file and a folder of the
+same name included), the entry count and the total declared uncompressed size are
+bounded, and no entry is copied past its declared size — and the temporary folder is
+removed afterwards; the source is never modified. A pack folder is never modified
+either, and a folder that is itself a link or junction, or whose paths clash when
+letter case is ignored, is refused. The runtime is started through
 one function (`run_content_report`) that the tests replace, so the test suite never
 runs a real mw3 executable:
 

@@ -12,7 +12,8 @@ With --runtime, the checker also puts the pack in a temporary pack library and r
 
     mw3 --content-report --install <game folder> --write-dir <temporary folder> --pack-library <temporary library>
 
-with a time limit, reads the JSON document the runtime prints on standard output
+with a time limit, reads the JSON document the runtime prints on standard output —
+at most MAX_REPORT_BYTES of it; anything longer is not a report this tool can read —
 (contract 3 in docs/packs/contracts.md), checks it against the rules a reader must
 enforce — a known first number in report_version, the required fields present, no
 unknown field — and prints in plain words what the game would see: what the pack
@@ -22,16 +23,26 @@ those rules is reported as "the runtime's report could not be read", exit 2, nev
 as a clean pack.
 
 Exit codes: 0 the pack has no errors (warnings are allowed and counted in the last
-line); 1 the pack has errors; 2 the check itself could not run — no runtime found
-when one was asked for, a timeout, an unreadable report, an unsafe pack or a bad
-argument. With no --runtime the checker runs the contract 1 check only and says
-plainly that the game was not asked.
+line); 1 the pack has errors; 2 the check itself could not run — an unsafe or
+ambiguous pack or archive, a bad argument, or anything that went wrong while asking
+the runtime: no runtime found when one was asked for, a runtime that could not be
+started or exited nonzero, a timeout, or more output than the checker reads. Every
+exit 2 that comes from the runtime call starts with "the runtime's report could not
+be read" followed by the reason, and so does an unreadable report. With no
+--runtime the checker runs the contract 1 check only and says plainly that the
+game was not asked.
 
-A .mw3pack file is unpacked into a temporary folder with the builder's safety rules
-— no entry path may leave the folder and no entry may be a link — and the temporary
-folder is removed afterwards; the archive itself is only read. A pack folder is
-never modified. The runtime is started through run_content_report, the one function
-the tests replace, so no test runs a real mw3 executable.
+A .mw3pack file is unpacked into a temporary folder only after the whole archive has
+been accepted: no entry path may leave the folder, no entry may be a link, no two
+entry names may repeat or clash when letter case is ignored (a file and a folder of
+the same name included), the entry count and the total declared uncompressed size
+must stay within MAX_ARCHIVE_ENTRIES and MAX_ARCHIVE_UNCOMPRESSED_BYTES, and no entry
+is copied past its declared size, so a lying header cannot fill the disk. The
+temporary folder is removed afterwards; the archive itself is only read. A pack
+folder is never modified either, and a folder that is itself a link or junction, or
+whose file paths clash when letter case is ignored, is refused. The runtime is
+started through run_content_report, the one function the tests replace, so no test
+runs a real mw3 executable.
 
 Example packs are in tests/fixtures/packs/; the report's form is
 docs/packs/schemas/content-report-v1.schema.json with an example beside the packs.
@@ -48,10 +59,11 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import zipfile
 from collections.abc import Iterator
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
 
 MOD_TOOLS_DIR = Path(__file__).resolve().parent
 REPO_ROOT = MOD_TOOLS_DIR.parents[2]
@@ -74,6 +86,27 @@ KNOWN_REPORT_MAJOR_VERSIONS = frozenset({"1"})
 RUNTIME_TIMEOUT_SECONDS = 60
 # The kinds of a report's "adds", in the order they are printed.
 ADD_KINDS = ("mechs", "weapons", "skins", "maps", "missions", "campaigns", "visuals")
+# Unpacking is bounded, so a corrupt or hostile archive can neither fill the disk
+# nor make the check hang. The size limit is the launcher's own install limit
+# (MaxExpandedBytes in tools/mw3-remaster-launcher/Core/PackStorage.cs), so a pack the
+# launcher would install is never refused here: an HD visual pack is several gibibytes.
+# The entry limit is far above any real pack and only stops an absurd archive.
+MAX_ARCHIVE_ENTRIES = 200_000
+MAX_ARCHIVE_UNCOMPRESSED_BYTES = 16 * 1024 * 1024 * 1024
+# An archive entry is copied in chunks of this size, and never past its declared
+# size plus one byte.
+ARCHIVE_COPY_CHUNK_SIZE = 64 * 1024
+# The runtime's report is a small JSON document, so at most this much of its standard
+# output is read and accepted; more than this is an unreadable report, which also
+# keeps a runtime that prints without end from filling memory.
+MAX_REPORT_BYTES = 1024 * 1024
+# The runtime's output is read in chunks of this size, and only this much of its
+# standard error is kept for the failure message.
+RUNTIME_OUTPUT_CHUNK_SIZE = 64 * 1024
+MAX_RUNTIME_DETAIL_BYTES = 64 * 1024
+# Every exit 2 that comes from the runtime call starts with this phrase, followed by
+# the reason; the README promises the same words.
+REPORT_UNREADABLE_MESSAGE = "the runtime's report could not be read"
 
 
 class InputError(Exception):
@@ -122,15 +155,41 @@ def _is_link_entry(info: zipfile.ZipInfo) -> bool:
     return stat.S_ISLNK(info.external_attr >> 16)
 
 
+def _copy_entry(entry: BinaryIO, sink: BinaryIO, declared_size: int, raw_name: str) -> None:
+    """Copy one archive entry to sink, stopping once it passes its declared size.
+
+    The ZIP header's uncompressed size is only a claim, so at most declared_size + 1
+    bytes are copied: one byte more than declared means the header lied, and a lying
+    header must not be allowed to fill the disk.
+    """
+    copied = 0
+    while copied <= declared_size:
+        chunk = entry.read(min(ARCHIVE_COPY_CHUNK_SIZE, declared_size + 1 - copied))
+        if not chunk:
+            break
+        sink.write(chunk)
+        copied += len(chunk)
+    if copied > declared_size:
+        raise UnsafeArchiveError(
+            f"refusing to unpack: {raw_name!r} holds more than its declared {declared_size} bytes"
+        )
+
+
 def unpack_archive(archive_path: Path, destination: Path) -> None:
     """Unpack a .mw3pack archive (a ZIP with pack.json at its root) into destination.
 
-    Every entry name must be a safe pack-relative path — check_pack.path_is_safe
-    refuses absolute paths, "..", backslashes and the reserved characters, so no
-    entry can land outside destination — and no entry may be a link. The archive
-    itself is only read, never modified.
+    Nothing is extracted before the whole archive has been accepted: every entry
+    name must be a safe pack-relative path — check_pack.path_is_safe refuses
+    absolute paths, "..", backslashes and the reserved characters, so no entry can
+    land outside destination — and no entry may be a link; the entry count and the
+    total declared uncompressed size must stay within MAX_ARCHIVE_ENTRIES and
+    MAX_ARCHIVE_UNCOMPRESSED_BYTES; and no two entry names may repeat or clash when
+    letter case is ignored, compared over the entry paths and their parent folders
+    with pack_builder.find_case_clash, nor may one name be both a file and a folder —
+    on a case-insensitive file system two such entries would silently overwrite each
+    other and the pack would then check clean while holding only one of them. The
+    archive itself is only read, never modified.
     """
-    destination.mkdir(parents=True)
     try:
         archive = zipfile.ZipFile(archive_path)
     except (OSError, zipfile.BadZipFile) as error:
@@ -138,17 +197,61 @@ def unpack_archive(archive_path: Path, destination: Path) -> None:
             f"{archive_path} is not a readable ZIP archive: {error}"
         ) from error
     with archive:
+        infos = archive.infolist()
+        if len(infos) > MAX_ARCHIVE_ENTRIES:
+            raise UnsafeArchiveError(
+                f"refusing to unpack: {archive_path} has {len(infos)} entries, "
+                f"more than the limit of {MAX_ARCHIVE_ENTRIES}"
+            )
+        total_declared = sum(info.file_size for info in infos)
+        if total_declared > MAX_ARCHIVE_UNCOMPRESSED_BYTES:
+            raise UnsafeArchiveError(
+                f"refusing to unpack: {archive_path} declares {total_declared} uncompressed "
+                f"bytes in total, more than the limit of {MAX_ARCHIVE_UNCOMPRESSED_BYTES}"
+            )
+        entry_names: list[str] = []
+        file_names: set[str] = set()
+        parent_folders: set[str] = set()
+        seen_names: set[str] = set()
+        for info in infos:
+            raw_name = info.filename
+            is_directory = raw_name.endswith("/")
+            name = raw_name[:-1] if is_directory else raw_name
+            if not check_pack.path_is_safe(name):
+                raise UnsafeArchiveError(
+                    f"refusing to unpack: {raw_name!r} is not a safe pack-relative path"
+                )
+            if _is_link_entry(info):
+                raise UnsafeArchiveError(f"refusing to unpack: {raw_name!r} is a link")
+            if name in seen_names:
+                raise UnsafeArchiveError(
+                    f"refusing to unpack: the entry name {name!r} appears more than once"
+                )
+            seen_names.add(name)
+            entry_names.append(name)
+            if not is_directory:
+                file_names.add(name)
+            prefix = name
+            while "/" in prefix:
+                prefix = prefix.rsplit("/", 1)[0]
+                parent_folders.add(prefix)
+        clash = pack_builder.find_case_clash(entry_names + sorted(parent_folders))
+        if clash is not None:
+            first, second = clash
+            raise UnsafeArchiveError(
+                f"refusing to unpack: {first!r} and {second!r} differ only in letter case"
+            )
+        for name in sorted(file_names):
+            if name in parent_folders:
+                raise UnsafeArchiveError(
+                    f"refusing to unpack: {name!r} is both a file and a folder"
+                )
+        destination.mkdir(parents=True)
         try:
-            for info in archive.infolist():
+            for info in infos:
                 raw_name = info.filename
                 is_directory = raw_name.endswith("/")
                 name = raw_name[:-1] if is_directory else raw_name
-                if not check_pack.path_is_safe(name):
-                    raise UnsafeArchiveError(
-                        f"refusing to unpack: {raw_name!r} is not a safe pack-relative path"
-                    )
-                if _is_link_entry(info):
-                    raise UnsafeArchiveError(f"refusing to unpack: {raw_name!r} is a link")
                 # name is safe, so destination / name stays inside destination.
                 target = destination / name
                 if is_directory:
@@ -156,11 +259,38 @@ def unpack_archive(archive_path: Path, destination: Path) -> None:
                     continue
                 target.parent.mkdir(parents=True, exist_ok=True)
                 with archive.open(info) as entry, open(target, "wb") as sink:
-                    shutil.copyfileobj(entry, sink)
+                    _copy_entry(entry, sink, info.file_size, raw_name)
         except (OSError, RuntimeError, zipfile.BadZipFile) as error:
             # A truncated or corrupt archive fails partway through; that is
             # reported, never half-unpacked and accepted.
             raise UnsafeArchiveError(f"could not unpack {archive_path}: {error}") from error
+
+
+def _pack_file_paths(pack_folder: Path) -> list[str]:
+    """Every file in the pack folder as a pack-relative path, in a fixed order.
+
+    os.walk with followlinks=False, like the unsafe-entry check below, so a link is
+    never walked into.
+    """
+    paths: list[str] = []
+    for directory, _dirnames, filenames in os.walk(pack_folder, followlinks=False):
+        for name in filenames:
+            paths.append((Path(directory) / name).relative_to(pack_folder).as_posix())
+    return sorted(paths)
+
+
+def _reject_case_clash(pack_folder: Path) -> None:
+    """Refuse a pack folder with two file paths that collide when letter case is ignored.
+
+    The launcher's installer compares entry names without regard to case, so a pack
+    holding both `mod/skin.bwtex` and `mod/Skin.bwtex` would check clean on a
+    case-sensitive disk and then lose one of the two when installed. The builder
+    refuses the same clash when it packs a source folder (pack_builder.find_case_clash).
+    """
+    clash = pack_builder.find_case_clash(_pack_file_paths(pack_folder))
+    if clash is not None:
+        first, second = clash
+        raise UnsafePackError(f"refusing to check: {first} and {second} differ only in letter case")
 
 
 @contextlib.contextmanager
@@ -173,6 +303,12 @@ def pack_folder_argument(argument: str) -> Iterator[Path]:
     """
     path = Path(argument)
     if path.is_dir():
+        # os.walk never looks at the top folder itself, so its own link test is
+        # here, before anything else: a junction would otherwise be walked into
+        # as if it were a plain folder.
+        if pack_builder._is_link(path):
+            raise UnsafePackError(f"refusing to check: {path} is a symbolic link or junction")
+        _reject_case_clash(path)
         yield path
         return
     if path.is_file() and path.suffix.lower() == ARCHIVE_SUFFIX:
@@ -216,6 +352,23 @@ def _copy_pack(source: Path, destination: Path) -> None:
     shutil.copytree(source, destination)
 
 
+def _read_up_to(stream: BinaryIO, limit: int) -> tuple[bytes, bool]:
+    """Read stream until EOF or until limit + 1 bytes; return (the bytes, passed_limit).
+
+    Reading stops one byte past the limit, so a stream that never ends is still
+    bounded: the caller learns the limit was passed instead of reading it all.
+    """
+    parts: list[bytes] = []
+    size = 0
+    while size <= limit:
+        chunk = stream.read(min(RUNTIME_OUTPUT_CHUNK_SIZE, limit + 1 - size))
+        if not chunk:
+            break
+        parts.append(chunk)
+        size += len(chunk)
+    return b"".join(parts), size > limit
+
+
 def run_content_report(
     runtime_exe: Path, install_dir: Path, write_dir: Path, pack_library: Path
 ) -> str:
@@ -224,9 +377,12 @@ def run_content_report(
     This is the one function that starts the game executable, so the tests replace
     it and no test runs a real mw3. The command is contract 3's:
     `mw3 --content-report --install <game folder> --write-dir <folder> --pack-library <folder>`.
-    It raises subprocess.TimeoutExpired when the runtime does not answer within
-    RUNTIME_TIMEOUT_SECONDS, FileNotFoundError when no such executable is found,
-    and RuntimeFailedError when it exits nonzero.
+
+    Standard output is read up to MAX_REPORT_BYTES + 1 bytes, so a runtime that
+    prints without end cannot fill memory; more than MAX_REPORT_BYTES is raised as
+    ReportUnreadableError. The function raises subprocess.TimeoutExpired when the
+    runtime does not finish within RUNTIME_TIMEOUT_SECONDS, FileNotFoundError when
+    no such executable is found, and RuntimeFailedError when it exits nonzero.
     """
     command = [
         str(runtime_exe),
@@ -238,18 +394,48 @@ def run_content_report(
         "--pack-library",
         str(pack_library),
     ]
-    completed = subprocess.run(
-        command,
-        capture_output=True,
-        text=True,
-        timeout=RUNTIME_TIMEOUT_SECONDS,
-        check=False,
-    )
-    if completed.returncode != 0:
-        detail = (completed.stderr or completed.stdout).strip()
-        message = f"the runtime exited with code {completed.returncode}"
+    process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    # Each stream is drained by its own thread up to its limit: the main thread's
+    # wait keeps the timeout working for a runtime that prints nothing, and a stream
+    # nobody drains could block the runtime on a full pipe.
+    results: dict[str, tuple[bytes, bool]] = {}
+
+    def drain(key: str, stream: BinaryIO, limit: int) -> None:
+        results[key] = _read_up_to(stream, limit)
+
+    readers = [
+        threading.Thread(
+            target=drain, args=("stdout", process.stdout, MAX_REPORT_BYTES), daemon=True
+        ),
+        threading.Thread(
+            target=drain, args=("stderr", process.stderr, MAX_RUNTIME_DETAIL_BYTES), daemon=True
+        ),
+    ]
+    for reader in readers:
+        reader.start()
+    try:
+        returncode = process.wait(timeout=RUNTIME_TIMEOUT_SECONDS)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        process.wait()
+        for reader in readers:
+            reader.join()
+        _stdout, passed_limit = results.get("stdout", (b"", False))
+        if passed_limit:
+            raise ReportUnreadableError(
+                f"its standard output is longer than {MAX_REPORT_BYTES} bytes"
+            ) from None
+        raise
+    for reader in readers:
+        reader.join()
+    stdout, passed_limit = results["stdout"]
+    if passed_limit:
+        raise ReportUnreadableError(f"its standard output is longer than {MAX_REPORT_BYTES} bytes")
+    if returncode != 0:
+        detail = results["stderr"][0].decode("utf-8", errors="replace").strip()
+        message = f"the runtime exited with code {returncode}"
         raise RuntimeFailedError(f"{message}: {detail}" if detail else message)
-    return completed.stdout
+    return stdout.decode("utf-8", errors="replace")
 
 
 def parse_report(text: str) -> dict[str, Any]:
@@ -260,6 +446,10 @@ def parse_report(text: str) -> dict[str, Any]:
     know, or breaks the report schema — a missing required field, an unknown field,
     a wrong type. Such a document is never treated as a clean pack.
     """
+    if len(text) > MAX_REPORT_BYTES:
+        # run_content_report already reads at most this much; the check here also
+        # covers a report handed to this function any other way.
+        raise ReportUnreadableError(f"it is longer than {MAX_REPORT_BYTES} bytes")
     try:
         report = json.loads(
             text,
@@ -392,25 +582,31 @@ def check_pack_folder(pack: Path, runtime: str | None, install: str | None) -> i
         try:
             output_text = run_content_report(Path(runtime), install_dir, write_dir, pack_library)
         except subprocess.TimeoutExpired:
-            print(f"the runtime did not answer within {RUNTIME_TIMEOUT_SECONDS} seconds")
+            print(
+                f"{REPORT_UNREADABLE_MESSAGE}: the runtime did not answer within "
+                f"{RUNTIME_TIMEOUT_SECONDS} seconds"
+            )
             return 2
         except FileNotFoundError:
-            print(f"no runtime found: {runtime}")
+            print(f"{REPORT_UNREADABLE_MESSAGE}: no runtime found: {runtime}")
             return 2
         except OSError as error:
-            print(f"the runtime could not be started: {error}")
+            print(f"{REPORT_UNREADABLE_MESSAGE}: the runtime could not be started: {error}")
             return 2
         except RuntimeFailedError as error:
-            print(error)
+            print(f"{REPORT_UNREADABLE_MESSAGE}: {error}")
+            return 2
+        except ReportUnreadableError as error:
+            print(f"{REPORT_UNREADABLE_MESSAGE}: {error}")
             return 2
     try:
         report = parse_report(output_text)
     except ReportUnreadableError as error:
-        print(f"the runtime's report could not be read: {error}")
+        print(f"{REPORT_UNREADABLE_MESSAGE}: {error}")
         return 2
     source = find_pack_source(report, pack_id)
     if source is None:
-        print(f"the runtime's report could not be read: it does not name pack {pack_id}")
+        print(f"{REPORT_UNREADABLE_MESSAGE}: it does not name pack {pack_id}")
         return 2
     lines, errors, warnings = format_report(report, source)
     for line in lines:

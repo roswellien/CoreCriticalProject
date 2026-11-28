@@ -121,6 +121,36 @@ class FakeRuntime:
         return self.output
 
 
+class FakeProcess:
+    """A stand-in for the process subprocess.Popen returns, with fixed streams.
+
+    wait raises TimeoutExpired while the process is "running" (hang=True) and not
+    yet killed, like a stuck runtime; kill records that it was called.
+    """
+
+    def __init__(
+        self, returncode: int = 0, stdout: bytes = b"", stderr: bytes = b"", hang: bool = False
+    ) -> None:
+        self._returncode = returncode
+        self._hang = hang
+        self.stdout = io.BytesIO(stdout)
+        self.stderr = io.BytesIO(stderr)
+        self.returncode: int | None = None
+        self.killed = False
+
+    def wait(self, timeout: float | None = None) -> int:
+        if self._hang and not self.killed:
+            raise subprocess.TimeoutExpired(cmd="mw3", timeout=timeout)
+        if self.killed:
+            self.returncode = -9
+        elif self.returncode is None:
+            self.returncode = self._returncode
+        return self.returncode
+
+    def kill(self) -> None:
+        self.killed = True
+
+
 class PackCheckerTests(unittest.TestCase):
     def setUp(self) -> None:
         self.temporary = tempfile.TemporaryDirectory()
@@ -428,6 +458,7 @@ class PackCheckerTests(unittest.TestCase):
         exit_code, output = self.run_checker(self.runtime_arguments(pack), runtime)
 
         self.assertEqual(exit_code, 2)
+        self.assertIn("the runtime's report could not be read", output)
         self.assertIn("did not answer", output)
 
     def test_a_missing_runtime_exits_2(self) -> None:
@@ -437,6 +468,7 @@ class PackCheckerTests(unittest.TestCase):
         exit_code, output = self.run_checker(self.runtime_arguments(pack), runtime)
 
         self.assertEqual(exit_code, 2)
+        self.assertIn("the runtime's report could not be read", output)
         self.assertIn("no runtime found", output)
 
     def test_a_nonzero_runtime_exit_exits_2(self) -> None:
@@ -448,6 +480,7 @@ class PackCheckerTests(unittest.TestCase):
         exit_code, output = self.run_checker(self.runtime_arguments(pack), runtime)
 
         self.assertEqual(exit_code, 2)
+        self.assertIn("the runtime's report could not be read", output)
         self.assertIn("exited with code 3", output)
 
     def test_a_missing_game_folder_exits_2(self) -> None:
@@ -532,6 +565,225 @@ class PackCheckerTests(unittest.TestCase):
         self.assertIn("is a link", output)
         self.assertEqual(runtime.calls, [])
 
+    def test_mw3pack_with_a_repeated_entry_name_is_refused(self) -> None:
+        archive = self.root / "repeated.mw3pack"
+        with zipfile.ZipFile(archive, "w") as repeated:
+            repeated.writestr("pack.json", "{}")
+            repeated.writestr("mod/mod.txt", "first")
+            repeated.writestr("mod/mod.txt", "second")
+        runtime = FakeRuntime(output=json.dumps(make_report("any-pack")))
+
+        exit_code, output = self.run_checker(self.runtime_arguments(archive), runtime)
+
+        self.assertEqual(exit_code, 2)
+        self.assertIn("refusing to unpack", output)
+        self.assertIn("appears more than once", output)
+        self.assertIn("mod/mod.txt", output)
+        self.assertEqual(runtime.calls, [])
+
+    def test_mw3pack_with_entries_clashing_in_letter_case_is_refused(self) -> None:
+        archive = self.root / "case-clash.mw3pack"
+        with zipfile.ZipFile(archive, "w") as clashing:
+            clashing.writestr("pack.json", "{}")
+            clashing.writestr("mod/skin.bwtex", "one")
+            clashing.writestr("mod/Skin.bwtex", "two")
+        runtime = FakeRuntime(output=json.dumps(make_report("any-pack")))
+
+        exit_code, output = self.run_checker(self.runtime_arguments(archive), runtime)
+
+        self.assertEqual(exit_code, 2)
+        self.assertIn("refusing to unpack", output)
+        self.assertIn("differ only in letter case", output)
+        self.assertIn("mod/skin.bwtex", output)
+        self.assertIn("mod/Skin.bwtex", output)
+        self.assertEqual(runtime.calls, [])
+
+    def test_mw3pack_with_a_file_and_a_folder_of_the_same_name_is_refused(self) -> None:
+        archive = self.root / "file-folder.mw3pack"
+        with zipfile.ZipFile(archive, "w") as clashing:
+            clashing.writestr("pack.json", "{}")
+            clashing.writestr("mod", "a file")
+            clashing.writestr("mod/skin.bwtex", "inside it")
+        runtime = FakeRuntime(output=json.dumps(make_report("any-pack")))
+
+        exit_code, output = self.run_checker(self.runtime_arguments(archive), runtime)
+
+        self.assertEqual(exit_code, 2)
+        self.assertIn("both a file and a folder", output)
+        self.assertIn("'mod'", output)
+        self.assertEqual(runtime.calls, [])
+
+    def test_mw3pack_with_a_file_and_a_dir_entry_of_the_same_name_is_refused(self) -> None:
+        # "mod/" and "mod" are the same entry name once the trailing slash is gone.
+        archive = self.root / "dir-file.mw3pack"
+        with zipfile.ZipFile(archive, "w") as clashing:
+            clashing.writestr("pack.json", "{}")
+            clashing.writestr("mod/", "")
+            clashing.writestr("mod", "a file")
+        runtime = FakeRuntime(output=json.dumps(make_report("any-pack")))
+
+        exit_code, output = self.run_checker(self.runtime_arguments(archive), runtime)
+
+        self.assertEqual(exit_code, 2)
+        self.assertIn("appears more than once", output)
+        self.assertIn("'mod'", output)
+        self.assertEqual(runtime.calls, [])
+
+    def test_a_refused_archive_is_not_unpacked_at_all(self) -> None:
+        archive = self.root / "clash.mw3pack"
+        with zipfile.ZipFile(archive, "w") as clashing:
+            clashing.writestr("pack.json", "{}")
+            clashing.writestr("mod/skin.bwtex", "one")
+            clashing.writestr("mod/Skin.bwtex", "two")
+        destination = self.root / "unpacked"
+
+        with self.assertRaises(pack_checker.UnsafeArchiveError) as raised:
+            pack_checker.unpack_archive(archive, destination)
+
+        self.assertIn("differ only in letter case", str(raised.exception))
+        # The clash was rejected before anything was extracted.
+        self.assertFalse(destination.exists())
+
+    def test_mw3pack_over_the_entry_limit_is_refused(self) -> None:
+        archive = self.root / "too-many.mw3pack"
+        with zipfile.ZipFile(archive, "w") as many:
+            many.writestr("pack.json", "{}")
+            many.writestr("a.txt", "a")
+            many.writestr("b.txt", "b")
+        runtime = FakeRuntime(output=json.dumps(make_report("any-pack")))
+        destination = self.root / "unpacked"
+
+        with unittest.mock.patch.object(pack_checker, "MAX_ARCHIVE_ENTRIES", 2):
+            exit_code, output = self.run_checker(self.runtime_arguments(archive), runtime)
+            with self.assertRaises(pack_checker.UnsafeArchiveError) as raised:
+                pack_checker.unpack_archive(archive, destination)
+
+        self.assertEqual(exit_code, 2)
+        self.assertIn("more than the limit", output)
+        self.assertIn("3 entries", output)
+        self.assertEqual(runtime.calls, [])
+        self.assertIn("more than the limit of 2", str(raised.exception))
+        self.assertFalse(destination.exists())
+
+    def test_mw3pack_over_the_total_size_limit_is_refused(self) -> None:
+        archive = self.root / "too-big.mw3pack"
+        with zipfile.ZipFile(archive, "w") as big:
+            big.writestr("pack.json", "{}")
+            big.writestr("payload.bin", "x" * 100)
+        runtime = FakeRuntime(output=json.dumps(make_report("any-pack")))
+        destination = self.root / "unpacked"
+
+        with unittest.mock.patch.object(pack_checker, "MAX_ARCHIVE_UNCOMPRESSED_BYTES", 10):
+            exit_code, output = self.run_checker(self.runtime_arguments(archive), runtime)
+            with self.assertRaises(pack_checker.UnsafeArchiveError) as raised:
+                pack_checker.unpack_archive(archive, destination)
+
+        self.assertEqual(exit_code, 2)
+        self.assertIn("more than the limit", output)
+        self.assertIn("uncompressed", output)
+        self.assertEqual(runtime.calls, [])
+        self.assertIn("more than the limit of 10", str(raised.exception))
+        self.assertFalse(destination.exists())
+
+    def test_unpack_stops_an_entry_that_passes_its_declared_size(self) -> None:
+        archive = self.root / "lying.mw3pack"
+        with zipfile.ZipFile(archive, "w") as lying:
+            lying.writestr("pack.json", "{}")
+            lying.writestr("big.bin", b"x" * 100)
+        real_infolist = zipfile.ZipFile.infolist
+        real_open = zipfile.ZipFile.open
+
+        def lying_infolist(self):
+            infos = real_infolist(self)
+            for info in infos:
+                if info.filename == "big.bin":
+                    info.file_size = 5
+            return infos
+
+        def lying_open(self, info, *args, **kwargs):
+            if info.filename == "big.bin":
+                return io.BytesIO(b"x" * 100)
+            return real_open(self, info, *args, **kwargs)
+
+        destination = self.root / "unpacked"
+        with (
+            unittest.mock.patch.object(zipfile.ZipFile, "infolist", lying_infolist),
+            unittest.mock.patch.object(zipfile.ZipFile, "open", lying_open),
+            self.assertRaises(pack_checker.UnsafeArchiveError) as raised,
+        ):
+            pack_checker.unpack_archive(archive, destination)
+
+        self.assertIn("more than its declared 5 bytes", str(raised.exception))
+        self.assertIn("big.bin", str(raised.exception))
+
+    def test_copy_entry_copies_an_honest_entry_completely(self) -> None:
+        sink = io.BytesIO()
+        pack_checker._copy_entry(io.BytesIO(b"hello"), sink, 100, "ok.bin")
+        self.assertEqual(sink.getvalue(), b"hello")
+
+    def test_copy_entry_refuses_an_entry_past_its_declared_size(self) -> None:
+        sink = io.BytesIO()
+        with self.assertRaises(pack_checker.UnsafeArchiveError) as raised:
+            pack_checker._copy_entry(io.BytesIO(b"x" * 100), sink, 5, "big.bin")
+        self.assertIn("more than its declared 5 bytes", str(raised.exception))
+        # Copying stopped one byte past the declared size.
+        self.assertEqual(len(sink.getvalue()), 6)
+
+    def test_a_pack_folder_with_a_case_clash_is_refused(self) -> None:
+        pack = copy_pack(EXAMPLES / "valid" / "gameplay-only", self.root / "gameplay-only")
+        (pack / "mod" / "a.txt").write_text("a\n", encoding="utf-8")
+        (pack / "mod" / "A.txt").write_text("A\n", encoding="utf-8")
+        if len(list((pack / "mod").iterdir())) < 4:
+            # A case-insensitive file system cannot hold both spellings at once
+            # (the second write replaces the first, leaving three entries).
+            self.skipTest("this file system cannot hold two names differing only in case")
+
+        exit_code, output = self.run_checker(self.runtime_arguments(pack))
+
+        self.assertEqual(exit_code, 2)
+        self.assertIn("differ only in letter case", output)
+        self.assertIn("a.txt", output)
+
+    def test_a_pack_folder_listing_with_a_case_clash_is_refused(self) -> None:
+        # This goes through the checker itself, so the clash check cannot be dropped
+        # from the folder path unnoticed: the listing is patched to hold two
+        # pack-relative paths that differ only in letter case (a case-sensitive disk
+        # is not always at hand).
+        pack = copy_pack(EXAMPLES / "valid" / "gameplay-only", self.root / "gameplay-only")
+        clashing = ["mod/mod.txt", "mod/MOD.TXT"]
+        with unittest.mock.patch.object(pack_checker, "_pack_file_paths", return_value=clashing):
+            exit_code, output = self.run_checker(self.runtime_arguments(pack))
+        self.assertEqual(exit_code, 2)
+        self.assertIn("differ only in letter case", output)
+        self.assertIn("mod/MOD.TXT", output)
+
+    def test_a_pack_folder_that_is_a_link_is_refused(self) -> None:
+        pack = copy_pack(EXAMPLES / "valid" / "gameplay-only", self.root / "gameplay-only")
+        link = self.root / "linked-pack"
+        try:
+            os.symlink(pack, link)
+        except (OSError, NotImplementedError) as error:
+            # Windows refuses to create symlinks without the privilege; then there
+            # is no link to test with here.
+            self.skipTest(f"cannot create a symbolic link: {error}")
+
+        exit_code, output = self.run_checker(self.runtime_arguments(link))
+
+        self.assertEqual(exit_code, 2)
+        self.assertIn("symbolic link or junction", output)
+        self.assertIn("linked-pack", output)
+
+    def test_runtime_output_longer_than_the_limit_is_refused(self) -> None:
+        pack = copy_pack(EXAMPLES / "valid" / "gameplay-only", self.root / "gameplay-only")
+        runtime = FakeRuntime(output="x" * (pack_checker.MAX_REPORT_BYTES + 1))
+
+        exit_code, output = self.run_checker(self.runtime_arguments(pack), runtime)
+
+        self.assertEqual(exit_code, 2)
+        self.assertIn("the runtime's report could not be read", output)
+        self.assertIn("longer than", output)
+        self.assertNotIn("0 errors", output)
+
     def test_a_pack_folder_is_never_modified(self) -> None:
         pack = copy_pack(EXAMPLES / "valid" / "gameplay-only", self.root / "gameplay-only")
         digest = tree_digest(pack)
@@ -566,18 +818,16 @@ class PackCheckerTests(unittest.TestCase):
         self.assertIsNone(pack_checker.find_pack_source(report, "no-such-pack"))
 
     def test_run_content_report_builds_the_contract_command(self) -> None:
-        completed = subprocess.CompletedProcess(
-            args=[], returncode=0, stdout='{"report_version": "1.0"}', stderr=""
-        )
+        process = FakeProcess(returncode=0, stdout=b'{"report_version": "1.0"}')
         with unittest.mock.patch.object(
-            pack_checker.subprocess, "run", return_value=completed
-        ) as run:
+            pack_checker.subprocess, "Popen", return_value=process
+        ) as popen:
             output = pack_checker.run_content_report(
                 Path("mw3"), Path("game"), Path("write"), Path("lib")
             )
 
         self.assertEqual(output, '{"report_version": "1.0"}')
-        command = run.call_args.args[0]
+        command = popen.call_args.args[0]
         self.assertEqual(
             command,
             [
@@ -591,21 +841,56 @@ class PackCheckerTests(unittest.TestCase):
                 str(Path("lib")),
             ],
         )
-        keywords = run.call_args.kwargs
-        self.assertEqual(keywords["timeout"], pack_checker.RUNTIME_TIMEOUT_SECONDS)
-        self.assertEqual(keywords["check"], False)
-        self.assertTrue(keywords["capture_output"])
+        keywords = popen.call_args.kwargs
+        self.assertEqual(keywords["stdout"], subprocess.PIPE)
+        self.assertEqual(keywords["stderr"], subprocess.PIPE)
 
     def test_run_content_report_raises_on_a_nonzero_exit(self) -> None:
-        failed = subprocess.CompletedProcess(args=[], returncode=3, stdout="", stderr="boom")
+        process = FakeProcess(returncode=3, stderr=b"boom")
         with (
-            unittest.mock.patch.object(pack_checker.subprocess, "run", return_value=failed),
+            unittest.mock.patch.object(pack_checker.subprocess, "Popen", return_value=process),
             self.assertRaises(pack_checker.RuntimeFailedError) as raised,
         ):
             pack_checker.run_content_report(Path("mw3"), Path("game"), Path("write"), Path("lib"))
         message = str(raised.exception)
         self.assertIn("code 3", message)
         self.assertIn("boom", message)
+
+    def test_run_content_report_reads_only_up_to_the_report_limit(self) -> None:
+        # One byte more than the limit proves the runtime printed without end; the
+        # read stops there instead of filling memory, and the output is refused.
+        process = FakeProcess(returncode=0, stdout=b"x" * (pack_checker.MAX_REPORT_BYTES + 1))
+        with (
+            unittest.mock.patch.object(pack_checker.subprocess, "Popen", return_value=process),
+            self.assertRaises(pack_checker.ReportUnreadableError) as raised,
+        ):
+            pack_checker.run_content_report(Path("mw3"), Path("game"), Path("write"), Path("lib"))
+        self.assertIn("longer than", str(raised.exception))
+        self.assertIn(str(pack_checker.MAX_REPORT_BYTES), str(raised.exception))
+
+    def test_run_content_report_accepts_output_up_to_the_limit(self) -> None:
+        text = "x" * pack_checker.MAX_REPORT_BYTES
+        process = FakeProcess(returncode=0, stdout=text.encode("utf-8"))
+        with unittest.mock.patch.object(pack_checker.subprocess, "Popen", return_value=process):
+            output = pack_checker.run_content_report(
+                Path("mw3"), Path("game"), Path("write"), Path("lib")
+            )
+        self.assertEqual(output, text)
+
+    def test_run_content_report_times_out_and_kills_the_runtime(self) -> None:
+        process = FakeProcess(hang=True)
+        with (
+            unittest.mock.patch.object(pack_checker.subprocess, "Popen", return_value=process),
+            self.assertRaises(subprocess.TimeoutExpired),
+        ):
+            pack_checker.run_content_report(Path("mw3"), Path("game"), Path("write"), Path("lib"))
+        self.assertTrue(process.killed)
+
+    def test_run_content_report_propagates_a_missing_executable(self) -> None:
+        with self.assertRaises(FileNotFoundError):
+            pack_checker.run_content_report(
+                self.root / "no-such-mw3.exe", Path("game"), Path("write"), Path("lib")
+            )
 
 
 if __name__ == "__main__":
