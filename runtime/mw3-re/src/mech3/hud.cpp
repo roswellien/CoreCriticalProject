@@ -1432,8 +1432,8 @@ void HudZoomWindow::place_camera() {
   else text.set_text_id(0x22e, d);
 }
 
-void HudZoomWindow::place_camera_pose() {
-  if ((flags & ztwod::kHidden) && zoom == 0.0f) return;
+bool HudZoomWindow::place_camera_pose() {
+  if ((flags & ztwod::kHidden) && zoom == 0.0f) return false;
   HudHooks& h = *g_hooks;
   const zwep::HitRecord& hit = static_cast<Hud*>(source)->reticle.hit;  // 0x00444330
   float place[3], angles[3];
@@ -1443,6 +1443,7 @@ void HudZoomWindow::place_camera_pose() {
   zmth::direction_angles(place, to, angles);
   h.camera_set_angles(view.camera, angles);
   h.camera_set_zone(view.camera, h.player_camera_zone());
+  return true;
 }
 
 // Mech3.exe 1.2 @ 0x00442f50. The zoom camera placed and the player's own
@@ -2949,11 +2950,8 @@ void HudTarget::update(float dt) {
 // Mech3.exe 1.2 @ 0x00442e30: hidden, the scale shrinks at 7 a second;
 // shown, it grows at 4.8. Full size, the light shows the reticle's state.
 void HudZoomWindow::update(float dt) {
-  const bool hidden = (flags & ztwod::kHidden) != 0;
-  zoom -= dt * (hidden ? 7.0f : -4.8f);
-  if (zoom > 1.0f) zoom = 1.0f;
-  else if (zoom < 0.0f) zoom = 0.0f;
-  if (hidden && zoom == 0.0f) return;
+  if (!hud_in_steps()) grow(dt);  // ours (#485): else once a step, Hud::lock_step
+  if ((flags & ztwod::kHidden) && zoom == 0.0f) return;
   if (zoom == 1.0f) {
     const HudReticle& r = static_cast<Hud*>(source)->reticle;
     light.select(hud_in_steps() ? r.state_seen : r.state);  // ours (#485): the last step's
@@ -2962,6 +2960,13 @@ void HudZoomWindow::update(float dt) {
   }
   if (round) frame.update(dt);
   else box.update(dt);
+}
+
+void HudZoomWindow::grow(float dt) {
+  const bool hidden = (flags & ztwod::kHidden) != 0;
+  zoom -= dt * (hidden ? 7.0f : -4.8f);
+  if (zoom > 1.0f) zoom = 1.0f;
+  else if (zoom < 0.0f) zoom = 0.0f;
 }
 
 // Mech3.exe 1.2 @ 0x004441a0: the reticle itself only while the zoom window
@@ -3529,6 +3534,10 @@ void Hud::lock_step(float dt) {
   if (reticle.state == 5)
     h.reticle_aim_state(&reticle, h.reticle_over_target(&target, reticle.get_x(), reticle.get_y()));
   reticle.state_seen = reticle.state;  // the light's (HudZoomWindow::update), as after the exe's aim state
+  // The zoom window's scale, which the next step's reticle sizes the window
+  // from (follow) and TARGET projects through: grown or shrunk here, where
+  // the exe's reticle update did it, between the aim state and the lock timer.
+  reticle.zoom.grow(dt);
   reticle.lock_tick(dt);
   reticle.state = 5;
 }

@@ -198,15 +198,13 @@ uint8_t g_zones_before[4];  // the zone list the weapons' casts read (zmod::zone
 // taken at `restore`: what each step prepares. Kept apart from
 // rendered_cameras, which a pause menu's own drawing may add to.
 std::vector<Node*> g_drawn_cameras;
-StepCameraPlacer g_step_placer = nullptr;
-// The cameras the placer placed in a step: a draw's changes to them never stay.
-std::vector<Node*> g_step_placed;
+StepCamera g_step_camera;
+// The cameras a step prepares, in the draw's order (prepare_cameras).
+std::vector<Node*> g_step_cameras;
 // The nodes that had kChangedMark when the draw began.
 std::vector<Node*> g_marked;
 
-bool step_placed(const Node* node) {
-  return std::find(g_step_placed.begin(), g_step_placed.end(), node) != g_step_placed.end();
-}
+Node* step_camera() { return g_step_camera.camera ? g_step_camera.camera() : nullptr; }
 
 // Node +0x2c bit 0: the bounding sphere (+0x64..+0x70) is out of date, so the
 // next renderer to walk the node works it out again and clears the bit. A node
@@ -240,14 +238,16 @@ void restore_cameras() {
     if (found != g_cameras.end()) found->second.blended = false;
   }
   g_blended_cameras.clear();
+  Node* const steps_place = step_camera();
   for (const CameraBefore& c : g_cameras_before) {
     if (!is_live_camera(c.node)) continue;
     // Placed again during the draw (a HUD view, the debug or arena camera):
     // its new place and what was worked out from it stand, unless the steps
-    // place it themselves (the zoom window's, set_step_camera_placer).
+    // place it themselves (the zoom window's, set_step_camera), even on the
+    // first draw that shows it.
     CameraPose now;
     const bool placed_by_draw = c.posed && read_camera(c.node, &now) && !same_pose(now, c.left);
-    if (placed_by_draw && !step_placed(c.node)) continue;
+    if (placed_by_draw && c.node != steps_place) continue;
     std::memcpy(static_cast<Camera*>(c.node->data)->raw, c.data, sizeof c.data);
   }
   g_cameras_before.clear();
@@ -424,29 +424,36 @@ void settle_world_caches() {
   }
 }
 
-void set_step_camera_placer(StepCameraPlacer placer) { g_step_placer = placer; }
-
-namespace {
-void place_and_prepare(Node* camera) {
-  const bool placed = g_step_placer && g_step_placer(camera);
-  if (placed && !step_placed(camera)) g_step_placed.push_back(camera);
-  camera_prepare(camera);
-}
-}  // namespace
+void set_step_camera(StepCamera step_camera) { g_step_camera = step_camera; }
 
 void prepare_cameras() {
-  // Before the mission's first draw (a frame of two steps at below 30 fps
-  // runs both before it), the cameras on the cameras' list a draw would draw.
+  Node* const steps_place = step_camera();
+  g_step_cameras.clear();
   if (g_drawn_cameras.empty()) {
+    // Before the mission's first draw (a frame of two steps at below 30 fps
+    // runs both before it), the cameras on the cameras' list a draw would draw.
     for (ListItem* item = list_head(kCameras); item; item = item->next)
-      if (is_live_camera(item->node) && camera_would_draw(item->node))
-        place_and_prepare(item->node);
-    return;
+      if (item->node != steps_place && is_live_camera(item->node) && camera_would_draw(item->node))
+        g_step_cameras.push_back(item->node);
+  } else {
+    // Still a camera of the engine's: a set kept across the pause menu
+    // (clear(true)) could name one the menu's own pools have since dropped.
+    for (Node* camera : g_drawn_cameras)
+      if (camera != steps_place && on_camera_list(camera) && is_live_camera(camera))
+        g_step_cameras.push_back(camera);
   }
-  // Still a camera of the engine's: a set kept across the pause menu
-  // (clear(true)) could name one the menu's own pools have since dropped.
-  for (Node* camera : g_drawn_cameras)
-    if (on_camera_list(camera) && is_live_camera(camera)) place_and_prepare(camera);
+  // The zoom window's camera by the step's own state, not by whether the last
+  // draw drew it: a draw between two steps (30 fps and up) and none (below)
+  // then give the steps the same cameras, the frame it opens or closes too.
+  // The weapons' zone list is the last prepared camera's, so it goes where the
+  // draw draws it: after the player view's camera, before the HUD's views.
+  if (steps_place && on_camera_list(steps_place) && is_live_camera(steps_place) &&
+      g_step_camera.place()) {
+    const size_t after_player_view = std::min<size_t>(1, g_step_cameras.size());
+    g_step_cameras.insert(g_step_cameras.begin() + static_cast<std::ptrdiff_t>(after_player_view),
+                          steps_place);
+  }
+  for (Node* camera : g_step_cameras) camera_prepare(camera);
 }
 
 void apply(float alpha) {
@@ -553,7 +560,7 @@ void forget(const Node* node) {
                                         [node](const CameraBefore& c) { return c.node == node; }),
                          g_cameras_before.end());
   g_followers.erase(std::remove(g_followers.begin(), g_followers.end(), node), g_followers.end());
-  std::vector<Node*>* const lists[] = {&rendered_cameras(), &g_drawn_cameras, &g_step_placed,
+  std::vector<Node*>* const lists[] = {&rendered_cameras(), &g_drawn_cameras, &g_step_cameras,
                                        &g_marked};
   for (std::vector<Node*>* nodes : lists)
     nodes->erase(std::remove(nodes->begin(), nodes->end(), node), nodes->end());
@@ -570,10 +577,8 @@ void clear(bool keep_drawn_cameras) {
   g_cameras_before.clear();
   g_followers.clear();
   rendered_cameras().clear();
-  if (!keep_drawn_cameras) {
-    g_drawn_cameras.clear();
-    g_step_placed.clear();
-  }
+  g_step_cameras.clear();
+  if (!keep_drawn_cameras) g_drawn_cameras.clear();
   g_marked.clear();
   g_before_draw.clear();
   // A draw that threw between apply and restore leaves no frame half drawn here.

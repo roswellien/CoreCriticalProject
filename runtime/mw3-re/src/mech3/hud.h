@@ -465,6 +465,10 @@ class HudZoomWindow : public HudZoomView {
   void show_for(float seconds) override;  // +0x60  0x004438d0: the view's, its text hidden
   void hide() override;              // +0x64  0x00443880
   void update(float dt) override;    // +0x24  0x00442e30: the scale grows (shown) or shrinks
+  // Ours (#485): update's scale part alone. With the fixed step it runs once a
+  // step (Hud::lock_step), as the steps size the window from it (follow), and
+  // update leaves it out.
+  void grow(float dt);
   void set_rect(int32_t px, int32_t py, int32_t w, int32_t h);  // 0x004438f0: scaled by the zoom, kept on screen
   void set_view_rect(int32_t* px, int32_t* py, int32_t* w, int32_t* h);  // 0x0043fa40: 2 pixels inside the display
   void follow(int32_t px, int32_t py);  // 0x00443660: centred on the reticle, when shown or scaled
@@ -479,7 +483,8 @@ class HudZoomWindow : public HudZoomView {
   void place_camera();
   // Ours (#485): place_camera's camera part alone (its place, angles and zone),
   // which each fixed step runs from the exact scene (program_place_step_camera).
-  void place_camera_pose();
+  // False, and nothing placed, while hidden with no scale: no draw shows it.
+  bool place_camera_pose();
   // +0x28 0x00442f50: the zoom's 3D pass (hud.md section 23). Direct3D only
   // (the software path is not ported, CLAUDE.md Rendering).
   void draw3d(float dt) override;

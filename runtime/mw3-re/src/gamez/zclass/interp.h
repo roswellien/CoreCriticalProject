@@ -33,12 +33,16 @@ void settle_world_caches();
 // frame did; `restore` puts each draw's own, from blended places, back.
 void prepare_cameras();
 // A camera the draw places itself from the drawn (blended) scene, which the
-// simulation reads through prepare_cameras: the reticle's zoom window. Called by
-// prepare_cameras just before it prepares each camera; true when it placed the
-// camera from the step's exact scene, and then `restore` always puts back what
-// a draw did to that camera, so it moves only in the steps.
-using StepCameraPlacer = bool (*)(Node* camera);
-void set_step_camera_placer(StepCameraPlacer placer);
+// simulation reads: the reticle's zoom window. The steps place it instead:
+// prepare_cameras calls `place` each step, whether or not the last draw drew
+// the camera, and prepares it when `place` placed it (a draw would show it),
+// just after the first camera (the player view's, which the draw draws just
+// before the zoom pass). `restore` always puts back what a draw did to it.
+struct StepCamera {
+  Node* (*camera)() = nullptr;  // that camera, shown or not; null with none
+  bool (*place)() = nullptr;    // placed from the step's exact scene; false while no draw would show it
+};
+void set_step_camera(StepCamera step_camera);
 void record();
 void apply(float alpha);
 void restore();

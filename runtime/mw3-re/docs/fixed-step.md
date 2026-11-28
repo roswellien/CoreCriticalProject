@@ -35,7 +35,11 @@ frame rates. So with the fixed step both run once a step, after
 the aim), and the drawn frame's HUD update leaves them out (`hud_in_steps`).
 The zoom window's light, which read the reticle's state right after the lock's
 aim state set it, reads it as the last step's aim state left it
-(`state_seen`). The rest of the
+(`state_seen`). The zoom window's scale (it grows at 4.8 a second opening and
+shrinks at 7 closing, `HudZoomWindow::grow`), which the reticle sizes the
+window from in each step (`follow`) and TARGET projects through, also moves
+once a step there, between the aim state and the lock timer as in the exe's
+reticle update, so the window opens and closes in 30 Hz steps. The rest of the
 HUD's frame stays in the drawn frame: its 2D parts draw themselves as they
 update (the radar's blips are blitted in `HudRadar::update`). Whether the
 reticle is over the target reads TARGET's bracket and lead circle, which
@@ -109,10 +113,16 @@ set a draw would draw.
 The reticle's zoom window places its camera itself, during the draw (0x004436c0:
 at the player camera, turned to the reticle point, in its zone), so it would
 follow the drawn (blended) view, and the last camera prepared leaves its zone
-list for the weapons' casts. So the HUD places it in each step from the exact
-view (`HudZoomWindow::place_camera_pose`, called by `prepare_cameras` through
-`interp::set_step_camera_placer` just before it prepares that camera), and each
-draw's own placing of it is always put back. Other cameras a draw moves (the
+list for the weapons' casts. So the steps place it: `interp::set_step_camera`
+names that camera and its placer (`HudZoomWindow::place_camera_pose`), and
+`prepare_cameras` places and prepares it in every step a draw would show the
+window, whether or not the last draw drew it, just after the player view's
+camera, where the draw's zoom pass draws it. The step that opens the window and
+the steps after it then see the same camera at every frame rate (a draw between
+two steps, or none), and each draw's own placing of it, the first one
+included, is always put back. On the step that opens it, TARGET projects
+through the camera as the window last left it, as the exe's first frame did
+before its first zoom pass. Other cameras a draw moves (the
 debug and arena cameras, the HUD's MFD views, which draw one model, not the
 world) keep their new place, as before; none of them is prepared for the steps.
 

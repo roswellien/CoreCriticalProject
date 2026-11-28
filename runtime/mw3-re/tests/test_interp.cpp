@@ -149,11 +149,13 @@ TEST(interp_changed_marks_are_cleared_by_the_step_not_the_draw) {
 
 namespace {
 zcls::Node* g_zoom_camera = nullptr;
+bool g_zoom_shows = true;
 int g_zoom_placed = 0;
-bool place_zoom_camera(zcls::Node* camera) {
-  if (camera != g_zoom_camera) return false;
+zcls::Node* zoom_camera() { return g_zoom_camera; }
+bool place_zoom_camera() {
+  if (!g_zoom_shows) return false;
   ++g_zoom_placed;
-  zcls::camera_set_position(camera, 1.0f, 2.0f, 3.0f);
+  zcls::camera_set_position(g_zoom_camera, 1.0f, 2.0f, 3.0f);
   return true;
 }
 float camera_x(zcls::Node* camera) {
@@ -161,10 +163,11 @@ float camera_x(zcls::Node* camera) {
 }
 }  // namespace
 
-// The reticle's zoom window camera is placed in each step through the placer
-// (interp::set_step_camera_placer), so a draw's own placing of it never stays;
-// another camera a draw moves (a debug or HUD view) keeps its new place. A
-// return from the pause menu (clear(true)) keeps the cameras the last frame drew.
+// The reticle's zoom window camera is placed in each step through the step
+// camera (interp::set_step_camera), so a draw's own placing of it never stays,
+// the first draw that shows it included; another camera a draw moves (a debug
+// or HUD view) keeps its new place. A return from the pause menu (clear(true))
+// keeps the cameras the last frame drew.
 TEST(interp_a_step_placed_camera_never_keeps_a_draws_place) {
   zcls::interp::clear();
   zcls::Node* zoom = zcls::camera_create();
@@ -172,13 +175,19 @@ TEST(interp_a_step_placed_camera_never_keeps_a_draws_place) {
   EXPECT(zoom != nullptr && other != nullptr);
   if (!zoom || !other) return;
   g_zoom_camera = zoom;
+  g_zoom_shows = true;
   g_zoom_placed = 0;
-  zcls::interp::set_step_camera_placer(&place_zoom_camera);
+  zcls::interp::set_step_camera({&zoom_camera, &place_zoom_camera});
+  // The window opens: no step has placed its camera yet, and the first draw
+  // that shows it places it from the blended view. That place never stays.
+  zcls::camera_set_position(zoom, 5.0f, 5.0f, 5.0f);
   zcls::interp::record();
   zcls::interp::apply(0.5f);
-  zcls::rendered_cameras().push_back(zoom);  // what render_world does for each camera it draws
-  zcls::rendered_cameras().push_back(other);
+  zcls::camera_set_position(zoom, 9.0f, 9.0f, 9.0f);
+  zcls::rendered_cameras().push_back(other);  // what render_world does for each camera it draws
+  zcls::rendered_cameras().push_back(zoom);
   zcls::interp::restore();
+  EXPECT(camera_x(zoom) == 5.0f);
   zcls::interp::prepare_cameras();
   EXPECT(g_zoom_placed == 1 && camera_x(zoom) == 1.0f);
   zcls::interp::record();
@@ -193,7 +202,12 @@ TEST(interp_a_step_placed_camera_never_keeps_a_draws_place) {
   zcls::interp::clear(true);
   zcls::interp::prepare_cameras();
   EXPECT(g_zoom_placed == 2);
-  zcls::interp::set_step_camera_placer(nullptr);
+  // Once no draw would show it, the steps leave it, drawn last frame or not.
+  g_zoom_shows = false;
+  zcls::camera_set_position(zoom, 4.0f, 4.0f, 4.0f);
+  zcls::interp::prepare_cameras();
+  EXPECT(g_zoom_placed == 2 && camera_x(zoom) == 4.0f);
+  zcls::interp::set_step_camera({});
   zcls::interp::clear();
   zcls::node_destroy(zoom);
   zcls::node_destroy(other);
