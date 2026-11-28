@@ -1,6 +1,7 @@
 #include "frame_renderer.hpp"
 #include "crt/msvc_rand.h"
 #include "frontend/sdl/cpu_interval.h"
+#include "frontend/sdl/log.h"
 #include "gamez/zclass/cls_zbd.h"
 #include "gamez/zclass/class.h"
 #include "gamez/zclass/cls_node.h"
@@ -536,7 +537,7 @@ public:
         // input or reentering the game. DXGI may send one while waiting.
         cc_mw3_re::platform::pump_presentation_messages();
       });
-      std::fprintf(stderr,
+      MW3_LOG(I,
                    "Core Critical render worker: enabled (8 jobs, 1024 MiB)\n");
     }
     std::vector<zcls::ZbdSourceRequest> requests;
@@ -588,9 +589,9 @@ public:
       try {
         std::rethrow_exception(failure);
       } catch (const std::exception &error) {
-        std::fprintf(stderr, "Core editor best-effort detach: %s\n", error.what());
+        MW3_LOG(W, "Core editor best-effort detach: %s\n", error.what());
       } catch (...) {
-        std::fprintf(stderr, "Core editor best-effort detach: non-standard exception\n");
+        MW3_LOG(W, "Core editor best-effort detach: non-standard exception\n");
       }
       std::fflush(stderr);
     }
@@ -602,7 +603,27 @@ public:
   }
   void benchmark_load() override {
     drain();
+    retire_memory_pressure(renderer_->memory_pressure);
     renderer_->memory_pressure = {};
+  }
+  void retire_memory_pressure(const vk::Renderer::VideoMemoryPressure &pressure) {
+    retired_memory_pressure_.recoveries += pressure.recoveries;
+    retired_memory_pressure_.model_omissions += pressure.model_omissions;
+    retired_memory_pressure_.texture_substitutions += pressure.texture_substitutions;
+    retired_memory_pressure_.preload_stops += pressure.preload_stops;
+  }
+  bool health(sdlfe::HealthSnapshot &snapshot) override {
+    // The render thread's copy (heaps and memory trouble counts); renderer_ is
+    // replaced only on this producer thread, after the worker drains.
+    snapshot = renderer_ ? renderer_->health_snapshot() : sdlfe::HealthSnapshot{};
+    snapshot.mem_recoveries += retired_memory_pressure_.recoveries;
+    snapshot.models_skipped += retired_memory_pressure_.model_omissions;
+    snapshot.textures_swapped += retired_memory_pressure_.texture_substitutions;
+    snapshot.preload_stops += retired_memory_pressure_.preload_stops;
+    snapshot.skins = prepared_.skin_texture_loads();
+    snapshot.page_loads = retired_page_loads_ + surface_normals_.cache.page_loads;
+    snapshot.worker_waits = worker_ ? worker_->statistics().waits : 0;
+    return true;
   }
 
   bool benchmark_ready() override {
@@ -948,6 +969,31 @@ public:
             entry.source_height, entry.generated_rgba, entry.pixels,
             entry.pack16};
   }
+  // #521 test switches that act inside a mission. They live on the Renderer,
+  // which a scene reset replaces, so the first mission start only marks them
+  // wanted; they are applied to the live Renderer, never one a pending reset is
+  // about to replace (then ensure_extent applies them to the new one).
+  void arm_test_switches_once(const ::platform::MissionIdentity &identity) {
+    if (test_switches_requested_ || identity.world_index < 0 || identity.number <= 0)
+      return;
+    test_switches_requested_ = true;
+    apply_pending_test_switches();
+  }
+  void apply_pending_test_switches() {
+    if (!test_switches_requested_ || test_switches_applied_ || reset_pending_ || !renderer_)
+      return;
+    // Both callers have the worker idle: mission_changed has just drained, and
+    // ensure_extent drained before replacing the Renderer.
+    test_switches_applied_ = true;
+    if (bridge_config_.test_fail_alloc) {
+      vk::PreloadFaultInjection fault{};
+      fault.fail_next_play_texture_allocations = bridge_config_.test_fail_alloc;
+      fault.injected_result = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+      renderer_->set_preload_fault(fault);
+    }
+    if (bridge_config_.test_device_lost)
+      renderer_->hang_gpu_after(std::chrono::seconds(30));
+  }
   void set_preload_fault_for_test(const vk::PreloadFaultInjection &fault) {
     drain();
     renderer_->set_preload_fault(fault);
@@ -1140,7 +1186,7 @@ public:
     }
     streamed_height_deferred_.swap(deferred);
     streamed_height_sample_ = budget->used();
-    std::fprintf(stderr,
+    MW3_LOG(I,
                  "[C1_HEIGHT_STREAM] world=%d cell=%d,%d available=%zu deferred=%zu "
                  "decoded_bytes=%llu peak_decoded_bytes=%llu\n",
                  world, x, z, admitted, streamed_height_deferred_.size(),
@@ -1213,6 +1259,7 @@ public:
     staging_early_logged_ = false;
     staging_oversized_logged_ = false;
     staging_first_flush_pending_ = true;
+    arm_test_switches_once(identity);
     const auto id = mw34::campaign::canonical_mission_id(identity.world_index,
                                                          identity.number);
     // An arena match (#507) may borrow a campaign mission's lighting for its
@@ -1241,13 +1288,13 @@ public:
       current_mission_lighting_ = resolved;
       if (lighting_.enabled && identity.world_index >= 0 &&
           identity.number > 0 && !resolved.has_profile)
-        std::fprintf(stderr,
+        MW3_LOG(W,
                      "[MISSION_CHANGED] warning=unknown-mission world_index=%d "
                      "number=%d; configured stock lighting restored\n",
                      identity.world_index, identity.number);
       else if (lighting_.enabled)
-        std::fprintf(
-            stderr,
+        MW3_LOG(
+            I,
             "[MISSION_CHANGED] id=%s world_index=%d number=%d has_profile=%d\n",
             current_mission_id_.c_str(), static_cast<int>(identity.world_index),
             static_cast<int>(identity.number), resolved.has_profile ? 1 : 0);
@@ -1324,12 +1371,13 @@ public:
     for (const auto &[index, handle] : surface_normal_textures_)
       textures_.at(handle) = {};
     surface_normal_textures_.clear();
+    retired_page_loads_ += surface_normals_.cache.page_loads;  // the health line's session total
     surface_normals_ = SurfaceNormalState{};
     deferred_material_binding_.reset();
     native_context_ = {};
     logged_first_normal_trace_ = false;
     if (bridge_config_.trace_native_bindings)
-      std::fprintf(stderr,
+      MW3_LOG(I,
                    "[SURFACE_EPOCH_RESET] epoch=%llu decoded_bytes=%llu "
                    "normal_handles=%zu\n",
                    (unsigned long long)group_load_epoch_,
@@ -1341,27 +1389,28 @@ public:
     try {
       detach_editor();
     } catch (...) {
-      std::fprintf(stderr, "Core editor detach failed during renderer shutdown\n");
+      MW3_LOG(E, "Core editor detach failed during renderer shutdown\n");
       std::fflush(stderr);
+      sdlfe::log::drain();  // the line above into mw3.log before _Exit (log.h)
       std::_Exit(3);
     }
     try {
       drain();
     } catch (const std::exception &error) {
-      std::fprintf(stderr, "Core Critical render worker shutdown: %s\n",
+      MW3_LOG(W, "Core Critical render worker shutdown: %s\n",
                    error.what());
     }
     local_lights_report();
     if (worker_) {
       worker_->stop();
       const auto statistics = worker_->statistics();
-      std::fprintf(
-          stderr,
+      MW3_LOG(
+          I,
           "Render worker: %zu submitted, %zu completed, %zu peak jobs, "
           "%zu peak bytes, %zu producer waits\n",
           statistics.submitted, statistics.completed, statistics.peak_jobs,
           statistics.peak_bytes, statistics.waits);
-      std::fprintf(stderr,
+      MW3_LOG(I,
                    "Local light staging: peak %zu bytes of %zu, %zu early completions, "
                    "%zu oversized packets\n",
                    staging_peak_bytes_, local_staging_budget_, staging_early_completions_,
@@ -1371,7 +1420,7 @@ public:
     }
     if (cpu_profile_) {
       const double milliseconds = 1000.0 / SDL_GetPerformanceFrequency();
-      std::fprintf(stderr,
+      MW3_LOG(I,
                    "CPU renderer profile (includes warmup): %llu presents, "
                    "%llu GPU sharp draws, "
                    "%llu render calls, render %.4f ms, "
@@ -1382,7 +1431,7 @@ public:
                    render_ticks_ * milliseconds,
                    transport_ticks_ * milliseconds);
       const auto &models = prepared_.cpu_statistics();
-      std::fprintf(stderr,
+      MW3_LOG(I,
                    "CPU prepared profile (includes warmup, nested intervals): "
                    "%llu calls, "
                    "selection %.4f ms, retarget %.4f ms, deform %.4f ms, "
@@ -1394,11 +1443,11 @@ public:
                    prepared_emit_ticks_ * milliseconds,
                    append_ticks_ * milliseconds);
       if (worker_render_ticks_ || worker_present_ticks_)
-        std::fprintf(stderr,
+        MW3_LOG(I,
                      "CPU worker profile: render %.4f ms, present %.4f ms\n",
                      worker_render_ticks_ * milliseconds,
                      worker_present_ticks_ * milliseconds);
-      std::fprintf(stderr,
+      MW3_LOG(I,
                    "CPU prepared vertices: %llu vertices, stage %.4f ms, "
                    "assembly %.4f ms\n",
                    static_cast<unsigned long long>(prepared_cpu_.vertices),
@@ -1406,8 +1455,8 @@ public:
                    prepared_cpu_.assembly_ticks * milliseconds);
     }
     if (geometry_mode_ != cc::geometry::Mode::legacy)
-      std::fprintf(
-          stderr,
+      MW3_LOG(
+          I,
           "Prepared geometry: %llu GPU vertices, %llu reference CPU vertices, "
           "%llu early models, %llu CPU fallback batches\n",
           (unsigned long long)gpu_prepared_vertices_,
@@ -1415,8 +1464,8 @@ public:
           (unsigned long long)early_prepared_models_,
           (unsigned long long)prepared_cpu_fallback_batches_);
     if (geometry_mode_ != cc::geometry::Mode::legacy)
-      std::fprintf(
-          stderr,
+      MW3_LOG(
+          I,
           "Geometry handoff: %llu submitted models, %llu CPU vertex "
           "preparations skipped, %llu CPU polygon preparations skipped, %llu "
           "unsupported models, %llu CPU 3D draw calls observed\n",
@@ -1426,8 +1475,8 @@ public:
           (unsigned long long)geometry_statistics_.unsupported_models,
           (unsigned long long)geometry_statistics_.cpu_draw_calls);
     const auto quality = quality_statistics();
-    std::fprintf(
-        stderr,
+    MW3_LOG(
+        I,
         "%s: %llu draws, %llu resident presents, %llu FXAA passes, %llu AF "
         "samplers, %llu mip "
         "levels\n",
@@ -1440,8 +1489,8 @@ public:
         static_cast<unsigned long long>(quality.mip_levels));
     const auto assets = asset_statistics();
     if (lighting_.normals)
-      std::fprintf(
-          stderr,
+      MW3_LOG(
+          I,
           "World normal pages: %llu decoded bytes, %llu peak decoded bytes, "
           "%llu loaded pages, %llu page reads (536870912-byte limit)\n",
           (unsigned long long)assets.world_normal_decoded_bytes,
@@ -1450,15 +1499,15 @@ public:
           (unsigned long long)assets.world_normal_page_loads);
     const auto &cache = prepared_draw_cache_.statistics();
     if (cache.hits || cache.misses || cache.bypasses)
-      std::fprintf(stderr,
+      MW3_LOG(I,
                    "Prepared staging cache: %llu hits, %llu misses, %llu "
                    "bypasses, %zu bytes\n",
                    (unsigned long long)cache.hits,
                    (unsigned long long)cache.misses,
                    (unsigned long long)cache.bypasses, cache.bytes);
     if (assets.prepared_batches || assets.named_textures)
-      std::fprintf(
-          stderr,
+      MW3_LOG(
+          I,
           "Prepared visuals: %llu batches, %llu GPU model draws, %llu "
           "CPU-clipped "
           "triangles, %llu named texture uploads\n",
@@ -1467,22 +1516,22 @@ public:
           static_cast<unsigned long long>(assets.cpu_clipped_triangles),
           static_cast<unsigned long long>(assets.named_textures));
     if (prepared_.skin_texture_loads() > 0 || prepared_.skin_cache_evictions() > 0)
-      std::fprintf(
-          stderr,
+      MW3_LOG(
+          I,
           "Prepared skins: %zu loads, %zu evictions, %zu bytes (budget %zu)\n",
           prepared_.skin_texture_loads(), prepared_.skin_cache_evictions(),
           prepared_.skin_cache_bytes(), prepared_.skin_cache_budget());
     if (lighting_.enabled)
-      std::fprintf(
-          stderr,
+      MW3_LOG(
+          I,
           "Prepared materials: %llu per-pixel draws, %llu normal-map draws\n",
           static_cast<unsigned long long>(assets.lit_draws),
           static_cast<unsigned long long>(assets.normal_draws));
     if (bridge_config_.parallax_materials) {
       const char *quality_label =
           bridge_config_.parallax_quality == 1U ? "low" : "high";
-      std::fprintf(
-          stderr,
+      MW3_LOG(
+          I,
           "Parallax occlusion mapping (%s): %llu draws, %llu height uploads "
           "(%llu bytes), %llu cache hits, %llu retired\n",
           quality_label,
@@ -1854,7 +1903,7 @@ private:
         scene_.height > std::uint32_t(std::numeric_limits<std::int32_t>::max())) {
       static std::atomic_flag invalid_world_zoom_scissor_logged = ATOMIC_FLAG_INIT;
       if (!invalid_world_zoom_scissor_logged.test_and_set())
-        std::fprintf(stderr,
+        MW3_LOG(W,
                      "Core renderer: invalid WorldZoom scissor inputs; "
                      "using full scene (logged once)\n");
       return full_scene;
@@ -2145,8 +2194,8 @@ private:
         }
         if (norm_idx >= 0 && !logged_first_normal_trace_) {
           logged_first_normal_trace_ = true;
-          std::fprintf(
-              stderr,
+          MW3_LOG(
+              I,
               "[SURFACE_NORMAL_TRACE] First authenticated surface "
               "normal bound: "
               "name=%s key={w=%u, h=%u, fmt=%u, hash=0x%llx} slot=%d "
@@ -2220,8 +2269,8 @@ private:
           queue = "transparent";
         else if (state.queue == ::platform::DrawQueue::Overlay)
           queue = "overlay";
-        std::fprintf(
-            stderr,
+        MW3_LOG(
+            I,
             "[FLARE_TEXTURE] slot=%d name=\"%s\" uploaded=%ux%u replacement=%s %s "
             "half_size_screen_px=%g half_size_target_px=[%g,%g] sampler=0x%x "
             "queue=%s source=%ux%u viewport=%dx%d target=%ux%u hud=%d\n",
@@ -2665,6 +2714,7 @@ private:
             lighting_.enabled,
         display_lighting(), geometry_mode_ != cc::geometry::Mode::legacy,
         bridge_config_);
+    renderer_->set_health_session(health_session_);
     renderer_->producer_view_observer = producer_observer_;
     texture_limit_ = renderer_->max_texture_dimension(native_window_);
     if (!native_wsi_ && !renderer_->dxgi_presenting()) {
@@ -2692,6 +2742,7 @@ private:
       retired_normal_draws_ += renderer_->normal_draws;
       retired_geometry_buffers_ += renderer_->retired_model_buffers;
       const auto pressure = renderer_->memory_pressure;
+      if (!benchmark_run_) retire_memory_pressure(pressure);  // a benchmark carries it over instead
       initialize_renderer();
       if (benchmark_run_) renderer_->memory_pressure = pressure;
       submitted_textures_.clear();
@@ -2702,6 +2753,7 @@ private:
       invalidate_scene_bindings();
       present_window_width_ = present_window_height_ = 0;
       reset_pending_ = false;
+      apply_pending_test_switches();
     }
     scene_.detail_settings = surface_detail_settings();
     scene_.detail_time = mw34::detail::presentation_time(
@@ -3044,7 +3096,7 @@ private:
             std::chrono::duration_cast<std::chrono::microseconds>(
                 start_time.time_since_epoch())
                 .count();
-        fprintf(stderr, "[PRELOAD_TIMING] start_us=%lld\n",
+        MW3_LOG(I, "[PRELOAD_TIMING] start_us=%lld\n",
                 static_cast<long long>(start_us));
       }
 
@@ -3060,7 +3112,7 @@ private:
             std::chrono::duration_cast<std::chrono::microseconds>(
                 end_time - start_time)
                 .count();
-        fprintf(stderr, "[PRELOAD_TIMING] end_us=%lld elapsed_us=%lld\n",
+        MW3_LOG(I, "[PRELOAD_TIMING] end_us=%lld elapsed_us=%lld\n",
                 static_cast<long long>(end_us),
                 static_cast<long long>(elapsed_us));
       }
@@ -3259,7 +3311,7 @@ private:
     preload_test_state_.native_staged_bytes += native_bytes;
     if (renderer_->preload_stopped() && !preload_test_state_.stop_log_lines) {
       const auto &info = renderer_->preload_stop_info();
-      std::fprintf(stderr,
+      MW3_LOG(W,
                    "[PRELOAD] stopped reason=%s result=%d heap=%u requested=%llu "
                    "usage=%llu budget=%llu headroom=%llu; remaining=lazy\n",
                    vk::preload_stop_reason_name(info.reason), int(info.vk_result), info.heap_index,
@@ -3268,7 +3320,7 @@ private:
       ++preload_test_state_.stop_log_lines;
     }
     if (producer_resource_timing_.enabled)
-      std::fprintf(stderr,
+      MW3_LOG(I,
                    "[RESOURCE_TIMING] owner=producer stage=prepared_preload "
                    "source_assets=%zu albedos=%zu normals=%zu staged_bytes=%llu "
                    "world_staged_bytes=%llu native_textures=%zu native_staged_bytes=%llu "
@@ -3279,7 +3331,7 @@ private:
                    (unsigned long long)renderer_->preload_peak_bytes(),
                    (unsigned long long)renderer_->texture_staging_size());
     if (producer_resource_timing_.enabled)
-      std::fprintf(stderr, "[PRELOAD_PROFILE] prepared_cpu_us=%llu\n",
+      MW3_LOG(I, "[PRELOAD_PROFILE] prepared_cpu_us=%llu\n",
                    (unsigned long long)(prepared_cpu_nanoseconds / 1000));
   }
 
@@ -3406,6 +3458,13 @@ private:
   };
   std::map<std::uint64_t, NativeGeometry> native_geometry_;
   std::uint64_t native_geometry_prune_passes_{};
+  // #521: once-per-session report state shared by every Renderer this frame
+  // renderer builds; declared before renderer_ so it outlives each of them.
+  sdlfe::HealthSession health_session_;
+  // Totals the health line keeps across scene resets, which replace these sources.
+  std::uint64_t retired_page_loads_{};
+  bool test_switches_requested_{}, test_switches_applied_{};
+  vk::Renderer::VideoMemoryPressure retired_memory_pressure_{};
   std::unique_ptr<vk::Renderer> renderer_;
   // Declared after renderer_: join before destroying the backend, including
   // unwinding. Only the producer accesses textures and builds the next scene.
@@ -3514,6 +3573,13 @@ RendererBridgeConfig configure_bridge(sdlfe::RendererBackend backend,
   }
   auto config = RendererBridgeConfig::from_diagnostic_env(
       !assets.dynamic_lighting_explicit, !assets.sun_shadows_explicit);
+  // #521: a report made with a test switch says so.
+  if (config.test_vram_budget_mb)
+    MW3_LOG(I, "mw3: test switch MW3_TEST_VRAM_BUDGET_MB=%u\n", config.test_vram_budget_mb);
+  if (config.test_fail_alloc)
+    MW3_LOG(I, "mw3: test switch MW3_TEST_FAIL_ALLOC=%u\n", config.test_fail_alloc);
+  if (config.test_device_lost)
+    MW3_LOG(I, "mw3: test switch MW3_TEST_DEVICE_LOST=1\n");
   config.environment_packs_explicit = assets.environment_packs_explicit;
   if (assets.environment_packs_explicit) {
     // The launcher's selected environment packs own normal-map inputs. Stale
@@ -3556,7 +3622,7 @@ RendererBridgeConfig configure_bridge(sdlfe::RendererBackend backend,
   config.water_detail = assets.water_detail_explicit && assets.water_detail;
   config.cloud_detail = assets.cloud_detail_explicit && assets.cloud_detail;
   if (assets.environment) {
-    std::fprintf(stderr,
+    MW3_LOG(I,
                  "Environment renderer catalogs: %zu authored, %zu world\n",
                  assets.environment->authored_manifests.size(),
                  assets.environment->world_manifests.size());
@@ -3638,14 +3704,14 @@ RendererBridgeConfig configure_bridge(sdlfe::RendererBackend backend,
   config.normal_maps_enabled = (assets.lighting == "normal");
 
   if (assets.lighting == "off" && config.sun_shadows) {
-    std::fprintf(stderr,
+    MW3_LOG(I,
                  "Sun shadows requested without sun lighting; sun shadows are disabled\n");
     config.sun_shadows = false;
   }
 
   if (!config.sun &&
       (config.effect_lights || config.fixture_lights || config.mech_headlights)) {
-    std::fprintf(stderr,
+    MW3_LOG(I,
                  "Dynamic lights requested without sun lighting; effect, "
                  "fixture, and mech headlights are disabled\n");
     config.effect_lights = false;
@@ -3777,6 +3843,30 @@ bool has_partial_model_buffer_entry(VulkanFrameRenderer &renderer, std::uint64_t
 std::size_t video_memory_full_log_count(VulkanFrameRenderer &renderer) {
   return preload_impl(renderer).backend_for_test().video_memory_full_log_count();
 }
+std::size_t memory_table_log_count(VulkanFrameRenderer &renderer) {
+  return preload_impl(renderer).backend_for_test().health_session().memory_table_log_count.load();
+}
+std::size_t memory_report_heaps_within_size(VulkanFrameRenderer &renderer, std::size_t &heaps) {
+  const auto report = preload_impl(renderer).backend_for_test().memory_report();
+  heaps = report.size();
+  std::size_t within = 0;
+  for (const auto &heap : report)
+    within += heap.used_bytes <= heap.size_bytes;
+  return within;
+}
+const void *health_session_of(VulkanFrameRenderer &renderer) {
+  return &preload_impl(renderer).backend_for_test().health_session();
+}
+bool renderer_header_printed(VulkanFrameRenderer &renderer) {
+  return preload_impl(renderer).backend_for_test().health_session().renderer_header_printed.load();
+}
+bool is_device_fault_owner(VulkanFrameRenderer &renderer) {
+  return vk::Renderer::device_fault_owner_for_test() == &preload_impl(renderer).backend_for_test();
+}
+bool device_fault_enabled(VulkanFrameRenderer &renderer) {
+  return preload_impl(renderer).backend_for_test().device_fault_enabled_for_test();
+}
+bool any_device_fault_owner() { return vk::Renderer::device_fault_owner_for_test() != nullptr; }
 std::uint64_t scene_render_frame(VulkanFrameRenderer &renderer) {
   return preload_impl(renderer).backend_for_test().render_frame();
 }

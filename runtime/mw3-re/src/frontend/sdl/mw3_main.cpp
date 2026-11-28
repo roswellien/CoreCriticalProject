@@ -101,6 +101,7 @@
 #include "upgrades/mods/save_mods.h"
 #include "upgrades/valve_map/valve_map.h"
 #include "frontend/sdl/sdl_child.h"
+#include "frontend/sdl/game_health.h"
 #include "frontend/sdl/sdl_focus.h"
 #include "frontend/sdl/launcher.h"
 #include "frontend/sdl/watch_launch.h"
@@ -184,9 +185,10 @@ void log_loop_exception(std::exception_ptr failure) noexcept {
   try {
     std::rethrow_exception(failure);
   } catch (const std::exception& error) {
-    std::fprintf(stderr, "mw3: game loop exception (%s): %s\n", typeid(error).name(), error.what());
+    sdlfe::log::line(sdlfe::log::Level::error, "mw3: game loop exception (%s): %s\n", typeid(error).name(),
+                     error.what());
   } catch (...) {
-    std::fprintf(stderr, "mw3: game loop exception (non-standard C++ exception)\n");
+    sdlfe::log::line(sdlfe::log::Level::error, "mw3: game loop exception (non-standard C++ exception)\n");
   }
   std::fflush(stderr);
 }
@@ -891,16 +893,33 @@ std::unique_ptr<platform::loading::Session> startup_loading;
 std::function<void()> g_net_pass;
 void net_log(uint32_t from, const uint8_t* m, size_t size) {
   const uint16_t type = static_cast<uint16_t>(m[0] | m[1] << 8);
+  // Peers choose names and chat text; a line break in either would start a log line with
+  // no "mw3: network:" prefix, which report redaction (PlaytestDiagnostics) can't see.
+  const auto one_line = [](const char* text, size_t length) {
+    std::string out(text, length);
+    for (char& c : out)
+      if (static_cast<unsigned char>(c) < 0x20 || c == 0x7f) c = '?';
+    return out;
+  };
   const char* name = znet::player_name(from);
-  const std::string who = std::to_string(from) + (name ? std::string(" (") + name + ")" : std::string());
+  const std::string who =
+      std::to_string(from) + (name ? std::string(" (") + one_line(name, std::strlen(name)) + ")" : std::string());
   switch (type) {
     case 0x3: std::printf("mw3: network: player %s joined\n", who.c_str()); break;
     case 0x6: std::printf("mw3: network: player %s left\n", who.c_str()); break;
     case 0x7: std::printf("mw3: network: we were kicked out\n"); break;
     case 0xd: std::printf("mw3: network: player %s is the host\n", who.c_str()); break;
-    case 0xc: std::printf("mw3: network: error: %.*s\n", static_cast<int>(size > 4 ? size - 5 : 0), m + 4); break;
+    case 0xc: {
+      const std::string error = one_line(reinterpret_cast<const char*>(m + 4), size > 4 ? size - 5 : 0);
+      std::printf("mw3: network: error: %s\n", error.c_str());
+      break;
+    }
     case 0x1f:
-      if (size > 8) std::printf("mw3: network: player %s says \"%.*s\"\n", who.c_str(), static_cast<int>(strnlen(reinterpret_cast<const char*>(m + 8), size - 8)), m + 8);
+      if (size > 8) {
+        const char* chat = reinterpret_cast<const char*>(m + 8);
+        const std::string said = one_line(chat, strnlen(chat, size - 8));
+        std::printf("mw3: network: player %s says \"%s\"\n", who.c_str(), said.c_str());
+      }
       break;
     default: break;
   }
@@ -1141,6 +1160,21 @@ bool watched_arena(const Args& a) { return !a.watch.arena_path.empty() && !a.hid
 
 namespace {
 int program(int argc, char** argv);
+
+// The display facts the launcher puts in a report's header (#521). Read once
+// the window is shown, which applies fullscreen (before that it's a hidden
+// 1280x960 window); a hidden run reports itself as hidden.
+void print_display_header(const sdlfe::SdlWindow& window, bool hidden) {
+  int width = 0, height = 0;
+  SDL_GetWindowSizeInPixels(window.sdl(), &width, &height);
+  const char* mode = hidden ? "hidden" : window.fullscreen() ? "borderless" : "windowed";
+  const SDL_DisplayMode* display = SDL_GetCurrentDisplayMode(SDL_GetDisplayForWindow(window.sdl()));
+  const int refresh_hz = display ? int(display->refresh_rate + 0.5f) : 0;
+  // The same window property the renderer reads for its own HDR choice.
+  const bool hdr = SDL_GetBooleanProperty(SDL_GetWindowProperties(window.sdl()), SDL_PROP_WINDOW_HDR_ENABLED_BOOLEAN,
+                                          false);
+  sdlfe::print_lines(stdout, sdlfe::display_header_lines(width, height, mode, refresh_hz, hdr));
+}
 }
 
 // Ours (sdl_restart.h): the run, then, when it asked, the program again into
@@ -1165,6 +1199,7 @@ int program(int argc, char** argv) {
   const int report_status = mech3::content_report_command(argc, argv, MW3_VERSION);
   if (report_status >= 0) return report_status;
   const auto process_epoch = sdlfe::benchmark::process_creation_epoch();
+  sdlfe::process_seconds();  // fixes the origin of every health line's t= (#521)
   if (sdlfe::crash_box_main(argc, argv)) return 0;
   // In order with the log on stderr. Windows' CRT has no line buffering (and takes size 0 as
   // an invalid argument): unbuffered there.
@@ -1247,13 +1282,11 @@ int program(int argc, char** argv) {
     if (ec) std::fprintf(stderr, "mw3: cannot make the write dir %s: %s\n", a.write_dir.c_str(), ec.message().c_str());
   }
   // Everything printed from here also goes to <write dir>/mw3.log, the last
-  // start's kept as mw3.old.log (ours): with no console (the Windows package
-  // build) stdout and stderr go to the file (log_to_file), else they are
-  // copied to it (run_log.h).
+  // start's kept as mw3.old.log (ours), each line stamped with its time and
+  // level, problems also in mw3-problems.log (run_log.h). With no console (the
+  // launcher's runs) the files are the only output.
   sdlfe::RunLog run_log;
-  if (sdlfe::log_to_file(a.write_dir))
-    std::printf("mw3 (MechWarrior 3 rebuild) %s: %s\n", MW3_VERSION, argc > 1 ? "started with arguments" : "started");
-  else if (!a.write_dir.empty() && run_log.open(a.write_dir))
+  if (!a.write_dir.empty() && run_log.open(a.write_dir))
     std::printf("mw3 (MechWarrior 3 rebuild) %s, log %s\n", MW3_VERSION, run_log.path().c_str());
   std::printf("mw3: timing log-open at %lld ms since process start\n",
               platform::loading::since_process_start_ms());
@@ -1711,7 +1744,7 @@ int program(int argc, char** argv) {
     result = run(a, vfw.get());
     std::printf("mw3: closed, result %d\n", result);
   } catch (const std::exception& error) {
-    std::fprintf(stderr, "mw3: rendering failed: %s\n", error.what());
+    sdlfe::log::line(sdlfe::log::Level::error, "mw3: rendering failed: %s\n", error.what());
     if (a.watch.benchmark_run) a.watch.benchmark_run->invalidate({}, error.what());
   }
   if (auto& benchmark = a.watch.benchmark_run) {
@@ -2018,6 +2051,31 @@ int run(const Args& a, platform::VideoForWindows* vfw) {
                   (unsigned long long)SDL_GetPerformanceFrequency());
       std::fflush(stdout);
     }
+    // #521: the minute health line and health events for playtest reports,
+    // always on. Per frame it is one clock read and a ring write; a line is
+    // printed once a minute of play, never per frame.
+    // Test switch (spec section 4): one stall of this many ms, 30 s into the first mission.
+    const int test_stall_ms = [] {
+      const char* v = std::getenv("MW3_TEST_STALL_MS");
+      return v ? std::max(0, std::atoi(v)) : 0;
+    }();
+    if (test_stall_ms) std::printf("mw3: test switch MW3_TEST_STALL_MS=%d\n", test_stall_ms);
+    sdlfe::HealthHooks health_hooks;
+    health_hooks.now = [] { return sdlfe::process_seconds(); };
+    health_hooks.in_mission = [&input] { return input.in_mission && input.in_mission(); };
+    health_hooks.window_ready = [&window, hidden = a.hidden] {
+      return hidden || !(SDL_GetWindowFlags(window.sdl()) & SDL_WINDOW_HIDDEN);
+    };
+    health_hooks.print_display_header = [&window, hidden = a.hidden] { print_display_header(window, hidden); };
+    health_hooks.renderer = [&window](sdlfe::HealthSnapshot& s) {
+      return window.render() && window.render()->health(s);
+    };
+    health_hooks.ram_mib = [] { return uint64_t(sdlfe::resident_kb() / 1024); };
+    health_hooks.stall = [](int ms) { SDL_Delay(Uint32(ms)); };
+    health_hooks.print = [](const std::string& line) { std::printf("%s\n", line.c_str()); };
+    health_hooks.flush = [] { std::fflush(stdout); };
+    sdlfe::HealthReporter health(std::move(health_hooks), test_stall_ms);
+    auto report_health = [&health](bool drew_scene) { health.frame(drew_scene); };
     uint64_t frame_last = 0;
     auto record_frame_time = [&](int frame) {
       if (a.frame_times <= 0 || frame < a.frame_times) return;
@@ -2185,6 +2243,7 @@ int run(const Args& a, platform::VideoForWindows* vfw) {
         }
         // Counted from the first frame with the scene: then every frame shown
         // (the pause and end screens draw none, and --frames must still end the run).
+        report_health(engine.drew_scene());
         if (!a.shot_any && !engine.drew_scene() && shots == 0) return;
         ++shots;
         record_frame_time(shots);
@@ -2407,6 +2466,7 @@ int run(const Args& a, platform::VideoForWindows* vfw) {
     if (!debug && !launch)
       engine.on_present = [&](int) {
         ++menu_frames;
+        report_health(engine.drew_scene());
         if (app.current() == &mech3::states().main) sdlfe::mark_menu_ready();
         record_frame_time(menu_frames);
         if (chain) chain->frame();
@@ -2810,8 +2870,9 @@ int run(const Args& a, platform::VideoForWindows* vfw) {
           try {
             r->detach_editor();
           } catch (...) {
-            std::fprintf(stderr, "mw3: editor detach failed; terminating before CPU owner destruction\n");
-            std::fflush(stderr);
+            sdlfe::log::line(sdlfe::log::Level::error,
+                             "mw3: editor detach failed; terminating before CPU owner destruction\n");
+            sdlfe::log::drain();  // into mw3.log before _Exit (log.h)
             std::_Exit(3);
           }
         }
@@ -2903,6 +2964,7 @@ int run(const Args& a, platform::VideoForWindows* vfw) {
         // Leave renderer resources to process teardown.
         std::fflush(stdout);
         std::fflush(stderr);
+        sdlfe::log::drain();  // the last lines into mw3.log before _Exit (log.h)
         std::_Exit(1);
       };
       try {
@@ -2924,9 +2986,10 @@ int run(const Args& a, platform::VideoForWindows* vfw) {
         std::sort(s.begin(), s.end());
         double sum = 0;
         for (double v : s) sum += v;
-        auto at = [&](double q) { return s[std::min(s.size() - 1, static_cast<size_t>(q * s.size()))]; };
+        // The one percentile rule the arena benchmark and the health line use (#521).
+        auto at = [&](std::size_t percent) { return sdlfe::nearest_rank(s, percent); };
         std::printf("mw3: frame times over %zu frames: mean %.4f ms, median %.4f, p95 %.4f, p99 %.4f, max %.4f\n",
-                    s.size(), sum / s.size(), at(0.5), at(0.95), at(0.99), s.back());
+                    s.size(), sum / s.size(), at(50), at(95), at(99), s.back());
       }
     }
     light_trace.finish();

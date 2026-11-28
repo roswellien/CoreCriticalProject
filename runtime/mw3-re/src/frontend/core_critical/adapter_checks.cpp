@@ -1,5 +1,6 @@
 #include "frame_renderer.hpp"
 #include "prepared_models.hpp"
+#include "renderer/device_diagnostics.hpp"
 
 #include "frontend/sdl/sdl_child.h"
 #include "frontend/sdl/sdl_platform.h"
@@ -95,6 +96,75 @@ void require(bool condition, const char *message) {
   if (!condition) {
     throw std::runtime_error(message);
   }
+}
+
+// #521: the device fault report's printing, against a fake driver entry point
+// (no GPU, no lost device), so every answer a driver can give is covered.
+#ifdef VK_EXT_DEVICE_FAULT_EXTENSION_NAME
+struct FakeFault {
+  VkResult first = VK_SUCCESS, second = VK_SUCCESS;
+  std::uint32_t addresses = 0, vendors = 0;
+};
+FakeFault fake_fault;
+VKAPI_ATTR VkResult VKAPI_CALL fake_fault_info(VkDevice, VkDeviceFaultCountsEXT *counts,
+                                                 VkDeviceFaultInfoEXT *info) {
+  if (!info) {
+    counts->addressInfoCount = fake_fault.addresses;
+    counts->vendorInfoCount = fake_fault.vendors;
+    return fake_fault.first;
+  }
+  std::snprintf(info->description, VK_MAX_DESCRIPTION_SIZE, "page fault");
+  for (std::uint32_t i = 0; i < counts->addressInfoCount; ++i)
+    info->pAddressInfos[i] = {VK_DEVICE_FAULT_ADDRESS_TYPE_READ_INVALID_EXT, 0x1000u * (i + 1), 16};
+  for (std::uint32_t i = 0; i < counts->vendorInfoCount; ++i) {
+    info->pVendorInfos[i] = {};
+    std::snprintf(info->pVendorInfos[i].description, VK_MAX_DESCRIPTION_SIZE, "vendor %u", i);
+  }
+  return fake_fault.second;
+}
+#endif
+
+std::vector<std::string> device_fault_lines(VkDevice device, mw34::vkscene::DeviceFaultInfoFn fn) {
+  std::FILE *out = std::tmpfile();
+  require(out != nullptr, "Device fault print check could not open a temporary file");
+  mw34::vkscene::print_device_fault(out, device, fn);
+  std::rewind(out);
+  std::vector<std::string> lines;
+  char line[512];
+  while (std::fgets(line, sizeof line, out)) {
+    std::string text(line);
+    if (!text.empty() && text.back() == '\n')
+      text.pop_back();
+    lines.push_back(text);
+  }
+  std::fclose(out);
+  return lines;
+}
+
+void check_device_fault_print() {
+  const auto unsupported = device_fault_lines(VK_NULL_HANDLE, {});
+  require(unsupported.size() == 1 && unsupported[0] == "mw3: device fault: not supported",
+          "A device without VK_EXT_device_fault did not print only 'not supported'");
+#ifdef VK_EXT_DEVICE_FAULT_EXTENSION_NAME
+  const auto device = reinterpret_cast<VkDevice>(std::uintptr_t{1});  // never dereferenced by the fake
+  fake_fault = {VK_SUCCESS, VK_SUCCESS, 1, 1};
+  const auto full = device_fault_lines(device, fake_fault_info);
+  require(full.size() == 3 && full[0] == "mw3: device fault: page fault; 1 addresses, 1 vendor faults" &&
+              full[1].find("address=0x0000000000001000") != std::string::npos &&
+              full[2].find("vendor 0") != std::string::npos,
+          "A device fault report did not print its description, address and vendor lines");
+  fake_fault = {VK_SUCCESS, VK_INCOMPLETE, 2, 0};
+  const auto incomplete = device_fault_lines(device, fake_fault_info);
+  require(!incomplete.empty() && incomplete[0].ends_with("(incomplete)"),
+          "An incomplete device fault report did not say so");
+  fake_fault = {VK_SUCCESS, VK_SUCCESS, 40, 40};
+  require(device_fault_lines(device, fake_fault_info).size() == 1 + 32,
+          "A device fault report printed more than 32 detail lines");
+  fake_fault = {VK_ERROR_UNKNOWN, VK_SUCCESS, 0, 0};
+  const auto failed = device_fault_lines(device, fake_fault_info);
+  require(failed.size() == 1 && failed[0] == "mw3: device fault: query failed (-13)",
+          "A failed device fault query did not print one 'query failed' line");
+#endif
 }
 
 #include "local_light_checks.inc"
@@ -3478,6 +3548,59 @@ void check_prepared(SDL_Window *window, sdlfe::RendererBackend backend,
                   is_texture_gpu_resident(*stand_in, handle) &&
                   !texture_awaiting_pixels(*stand_in, handle),
               "A texture that didn't fit did not draw once its pixels came back");
+    }
+    {
+      // #521: two textures that don't fit (three failed allocations): the
+      // per-heap memory table prints once for the session, and every heap's
+      // reported use fits its size.
+      auto twice = play_texture_fault(3, 0);
+      const auto first = twice->create_texture(2, 2, native_pixels, 1);
+      const auto second = twice->create_texture(2, 2, native_pixels, 1);
+      draw_texture(*twice, first);
+      draw_texture(*twice, second);
+      std::size_t heaps = 0;
+      const auto within = memory_report_heaps_within_size(*twice, heaps);
+      require(memory_table_log_count(*twice) == 1 && heaps > 0 && within == heaps,
+              "Two play allocation failures did not print the memory table exactly once");
+    }
+    {
+      // #521: the device fault report follows the live renderer. Destroying an
+      // older one leaves the newer registered; destroying that clears it. The
+      // report never throws, with or without VK_EXT_device_fault (asked on a
+      // working device, the driver may answer with an error, printed as one line).
+      auto older = play_texture_fault(0, 0);
+      draw_texture(*older, -1);
+      auto newer = play_texture_fault(0, 0);
+      draw_texture(*newer, -1);
+      require(is_device_fault_owner(*newer), "The newest renderer is not the device fault owner");
+      std::printf("Device fault report: VK_EXT_device_fault %s\n",
+                  device_fault_enabled(*newer) ? "on" : "not supported");
+      older.reset();
+      require(is_device_fault_owner(*newer), "Destroying an older renderer cleared the newer one's registration");
+      newer.reset();
+      require(!any_device_fault_owner(), "Destroying the last renderer left a device fault owner");
+      check_device_fault_print();
+    }
+    {
+      // #521: a scene reset builds a new backend Renderer, which reports into
+      // the same session, so the setup header block printed once stays printed.
+      // Its one recovered allocation stays in the health line's session total.
+      auto resets = play_texture_fault(1, 0);
+      draw_texture(*resets, resets->create_texture(2, 2, native_pixels, 1));
+      const auto session = health_session_of(*resets);
+      require(renderer_header_printed(*resets), "The first renderer did not print the setup header");
+      resets->reset_scene_resources();
+      draw_texture(*resets, -1);
+      require(health_session_of(*resets) == session && renderer_header_printed(*resets),
+              "A scene reset's new renderer did not keep the session's header state");
+      sdlfe::HealthSnapshot totals;
+      require(resets->health(totals) && totals.mem_recoveries == 1,
+              "The health line's memory recoveries did not survive a scene reset");
+      auto fresh = play_texture_fault(0, 0);
+      draw_texture(*fresh, -1);
+      require(health_session_of(*fresh) != session && renderer_header_printed(*fresh),
+              "A second frame renderer did not get its own session");
+      std::puts("#521 health session, memory table and device fault checks passed");
     }
     {
       // (f) Only textures unused past the age limit are freed, and a freed one
