@@ -7,6 +7,126 @@ ticked per campaign (and for Instant Action) and mounted when that campaign
 is played from the MODS screen (Mods by campaign: how it works, below).
 Nothing is ever written into the install or into a mod someone else made.
 
+## Runtime content report
+
+Launchers and editors can ask the runtime what is installed:
+
+```text
+mw3 --content-report --install <game folder> --write-dir <player folder> --pack-library <pack library>
+```
+
+This prints one JSON document to standard output and exits before SDL, the log,
+or the game starts. It creates no folders, changes no ticks, and mounts nothing.
+All three folder arguments are required. A missing or unreadable library is a
+nonzero exit with a plain error on standard error. Broken packs stay in the
+document with problems; they do not stop other sources being listed.
+
+The output follows contract 3, version 1.0 in `docs/packs/contracts.md` and
+`docs/packs/schemas/content-report-v1.schema.json` at the repository root.
+`sources` includes pack and player-mod identities, gameplay additions, visual
+bindings, the entries whose `mods.txt` names each source, and problems. It reads
+gameplay through the runtime's mod, row and campaign readers, never through the
+manifest's display-only `provides`. The report reads only `pack.json`, `mod.txt`,
+campaign text files and entry tick files. For payloads it checks directory metadata: every
+declared file exists, is a regular file rather than a link, and has its stated
+size; every file on disk is declared. A size difference is `file-hash-mismatch`.
+It never opens payload contents, including model/definition archive tables.
+The launcher verifies SHA-256 at install before moving a pack into place;
+rehashing multi-gigabyte HD packs whenever this screen opens would be too slow.
+Same-size payload corruption therefore remains an install/load-time concern.
+This inventory does not prove that an asset will decode or a mission will play.
+
+In `adds.campaigns`, `name` is the runtime campaign entry id, exactly as its tick
+folder under `campaigns/` is named. A listed campaign file yields
+`<source id>~<campaign id>`; a whole-mod campaign or player copy yields the source
+id alone. `title` is the name the game displays for that entry. The report uses
+the runtime's entry builder for both fields. Entries appear even without ticks;
+an entry with a campaign-file load error remains listed with `used: false` and
+its problem, using the id and displayed name supplied by that builder.
+
+In `adds.missions`, `name` remains `<world>/<number>` from a campaign's mission
+row. It identifies the mission itself, independently of the campaign entry id;
+the campaign entry prefix is not part of this name. Several entries can use the
+same mission, so matching mission items are deduplicated within a source. The
+report does not add a separate campaign-to-mission association field.
+
+Each pack's directory walk inspects at most 65,536 entries, counting directories
+as well as files (including `pack.json`). A larger tree is reported as unreadable
+with `manifest-invalid` and the source is excluded. This bounds the work even
+for an enormous tree of empty directories.
+
+The same 65,536-entry ceiling applies to each player mod's recursive walk and
+to each root-directory or case-insensitive lookup enumeration. Player mods
+containing links or junctions are refused without entering them. Their source
+gets `mod-unreadable` on a link, an enumeration failure or an excessive tree.
+
+For this command, `mod.txt` (pack or player), each campaign file and each entry's
+`mods.txt` have a **1 MiB byte limit**; `pack.json` retains its 4 MiB limit. A
+bounded stream also detects growth after the initial size check. Oversized mod
+text excludes the source with `mod-text-unreadable`; oversized campaign text
+leaves its entry unused with `mod-campaign-invalid`. An unreadable/oversized
+tick file is `mod-ticks-unreadable`: it excludes its owning source when there is
+one, or is a top-level problem for an official or orphan entry. No partial tick
+list is accepted. Normal game startup keeps its existing reader behavior.
+
+Per-file bounds alone would still allow repeated rows to multiply the work. The
+report therefore also applies these totals to **each source**:
+
+| Work | Limit |
+| --- | --- |
+| `campaign=`, `world=`, `ia_world=`, `mech=`, `weapon=` rows | 1,024 of each kind, counting repeats |
+| `needs=` and `conflicts=` rows | 1,024 of each kind, counting repeats |
+| Report items | 4,096 of each kind |
+| Campaign mission rows across distinct files | 16,384 |
+| Text read, including the manifest, mod, campaigns and owned tick files | 16 MiB |
+| Metadata steps across walks and target lookups | 131,072 |
+
+A metadata step is a directory entry inspected, a declared payload size checked,
+or a target lookup/component checked. Lookup results are cached. Repeated rows
+are removed before building items; each distinct campaign file is loaded once
+per source and reused by the runtime entry builder and the inventory. Successful
+and failed campaign loads are both cached. Official and orphan tick files share
+a separate 16 MiB text budget because they have no owning source.
+
+Exceeding an aggregate limit leaves the **whole source** unused, clears its
+additions, and reports one `mod-report-limit` problem naming the limit. Partial
+inventories could otherwise look complete to the launcher. Literal ticks remain
+literal ticks. These limits and caches are used only by the report; the shared
+campaign reader and entry builder keep their ordinary startup defaults.
+
+`pack.json` must be a regular file, not a pipe, device or link, before it is
+opened. JSON nesting beyond 64 levels and repeated object keys are refused with
+distinct messages. A UTF-8 byte order mark is refused with `manifest-invalid`,
+matching `tools/packs/check_pack.py`, whose UTF-8 reader does not strip a BOM.
+
+Native paths are converted through UTF-8, independently of the Windows active
+code page. The Windows executable requests UTF-8 through its application
+manifest. A path the runtime cannot represent, including malformed native
+filenames, becomes a source problem rather than stopping the whole report.
+
+The command has no selected entry. Target and dependency checks use gameplay
+ticked in any listed entry or owning a playable campaign entry. A campaign's
+own mod is mounted for its entry even without a `mod=` line, including whole-mod
+campaigns and player copies. `ticked_for` still records only literal tick lines;
+ownership does not add a synthetic tick. Visual-only packs are available because
+contract 2 specifies no runtime file for their whole-pack toggle. A visual with
+`needs_gameplay` is left unused when its own pack is neither ticked nor an entry
+owner. Visual-only dependency cycles remain accepted. These
+checks do not choose a renderer override or resolve competing visual bindings.
+Mission targets accept the same regular archive files as the game:
+`zbd/<world>/readerm<number>.zbd`, `.zbd.entries`, or `.zip`.
+`used` on a source means no error excludes the whole source; it does not mean
+that the player ticked it for every entry. Problems never include absolute paths
+in their messages; the source's `location` holds its folder.
+
+`src/upgrades/mods/pack_manifest.h` exposes the manifest identity, dependencies,
+gameplay root, visual files/options and validation problems for other runtime
+code to reuse. Other callers can explicitly set
+`PackManifestReadOptions::verify_payload_hashes` to request SHA-256 checks;
+the report explicitly disables them. Callers can lower the directory-entry
+limit but cannot raise it above 65,536. Neither reader nor report writes to the
+pack library.
+
 Every key each file a mod can change takes, with its type, default and
 limits: `docs/modding-reference.md`, generated from `src/upgrades/reference/`
 (`mw3 --reference docs/modding-reference.md`; the test `reference_*` fails
@@ -78,6 +198,26 @@ mod=newmaps
 At start the log names each enabled mod and every file it replaces or adds;
 a name that is no usable mod (no folder, no `mod.txt`, no `name`, another
 game) is said and left out.
+
+**Installed packs.** `--pack-library DIR` also lists each schema 3 pack's
+gameplay folder as a mod, marked `[pack]` in `--mods` and on the MODS screen.
+Use the pack's `id` in an entry's `mods.txt`, for example
+`mod=example-gameplay`. A ticked pack follows the same order as other mods;
+the write directory still wins. Nothing is copied into your `mods` folder.
+Without this argument only your own mods are listed. Visual-only packs and
+schema 1 and 2 packs are ignored here.
+
+If a pack ID is also a folder in your `mods` directory, your folder wins and
+the pack is left out with `pack-id-clash` in the log. Broken packs are named
+and skipped. Pack files are read only: DELETE directs you to uninstall the
+pack in the launcher.
+
+Install each pack under its manifest ID: `DIR/<id>/pack.json`. A different
+folder name is refused. UTF-8 manifests may have a byte order mark. To keep
+repeated scans bounded, `pack.json` is limited to 4 MiB and `mod.txt` to
+1 MiB. An existing but unusable `mod.txt` stays listed with its error, like
+a player's unusable mod. INFO, EXPORT and OPEN FOLDER use the payload's real
+location; exports must go outside the pack library.
 
 **Where it sits.** The settings folder's own files first (what the game
 saved: a player's files always win), then the enabled mods in order, then
@@ -377,9 +517,8 @@ waiting mech hold, so it is never a mod's. A name
 already a mech (any case, the exe's or an earlier mod's), an unknown key, a
 value out of range, or files the game would not find (`dfn_<name>.zrd` in the
 first `reader.zbd` of the enabled mods, the patch and the install, or loose
-beside it; `mech_<model>.flt` in the first `mechlib.zbd`: a mod's archive is
-the whole archive, so its own hides a later mod's) is said in the log and the
-row left out, so no list offers it; `--check-mod` says the same (the files
+beside it; `mech_<model>.flt` in any readable mounted `mechlib.zbd`) is said
+in the log and the row left out, so no list offers it; `--check-mod` says the same (the files
 against the mod and the install given). A row whose files fail anyway
 reaches the launch's error box, "Failed to create player[ <name> ]" (0xf30;
 the build's boxes, 0xf25 and 0xf30, are shown now, where they were only
@@ -1894,6 +2033,80 @@ dlls: 1.2's over 1.0's is 42 lines, 38 of them names, and gives exactly
 where it counted 4, five files unpacked where four). Breaks caught: every
 text taken, the dll kept in the mod, the names not given.
 
+### Mech model libraries across mods
+
+A model library is merged when the write directory or an enabled mod supplies
+`zbd/mechlib.zbd`, `zbd/mechlib.zip`, or model-library JSON. The write directory
+wins first, then enabled mods in tick-file order (player mods and packs have
+equal rank), then the patch and install mounts. A missing entry leaves later
+sources visible. Names match without regard to case. A repeated name within
+one archive uses its first occurrence and is reported as a repeated entry.
+Cross-source collisions name the winner and loser once; mission reloads do
+not repeat identical diagnostics.
+
+**Materials follow the model's source.** The lowest-ranked readable materials
+table (normally the game's) starts the combined table, with all its indices
+unchanged, including any duplicate slots. Other sources' materials are added
+only when their content is not already present. The texture-name presence
+pointer is compared as a marker, not as an address. Each source gets its own
+index map. Models supplied with their own readable table are relocated through
+that map before entering the merged library.
+
+`upgrades/mods/model_library_data.h` walks the same node, Object3d, model,
+polygon and optional-array layouts as `cls_mechlib.cpp` and its JSON writer.
+It checks the complete tree before changing any byte. An unparseable tree,
+unsupported lights or trailing data, or an index outside its applicable
+materials table leaves that model out with its source and entry named; a
+valid lower source can still provide the entry. A source with **no materials
+entry of its own inherits the base table**, preserving the existing model-only
+mod feature. Its model bytes are not rewritten. Every index must fit the
+original base table, including its duplicate slots; materials appended by
+other mods do not enlarge that allowed range. A source whose own materials
+entry exists but is unreadable supplies no models. A rejected materials JSON
+entry is still present for this distinction, even if it produced no bytes.
+Other valid sources remain available.
+The original model fingerprint is retained for renderer source matching even
+when material indices have been relocated.
+
+Within a source, a JSON folder entry wins over a zip entry, which wins over
+its binary archive entry. JSON materials and models participate in the same
+material mapping and tick order as binary sources; an earlier archive only
+wins names it actually supplies. Bad JSON is named and its binary entry, if
+present, remains available. As before, a refused JSON model does not fall
+through to a later mod's JSON copy. A model-only JSON folder or zip may omit
+materials and use the base table; an explicit readable binary or JSON table
+instead supplies that source's index map.
+
+An unreadable archive is named and skipped before it can win entries. The
+sum of entry lengths must not exceed the archive's actual data area, so
+repeated/overlapping ranges cannot multiply payload allocations beyond that
+size. Name lookups for the roster and conflict list read only the table.
+JSON is limited to 16 MiB per input entry and 64 MiB of input and decoded
+output per source. Decoded size is checked before conversion, including a
+model referenced by more than one node. Oversized entries are named and left
+out.
+
+`upgrades/mods/entry_archives` builds an ordinary temporary archive for the
+existing bounded model reader. It lives until the library closes and never
+changes the installed game, mod or pack. Reopening replaces the old stream
+and material state safely. A plain start with no write-directory or mod
+model-library content uses the original opener without a temporary stream.
+Host-path tools also retain the original opener. No other archive kind gains
+whole-archive entry merging.
+
+The MODS list reports shared binary model entries instead of claiming that
+one whole `mechlib.zbd` hides another. Multiplayer hashing still reads the
+original source file bytes; the temporary library and its relocated indices
+are not hashed in place of those files.
+
+Asset-free `model_library_*` tests in
+`src/upgrades/mods/tests/test_pack_library.cpp` build authored archives with
+triangles, child nodes, optional arrays and distinct materials. They inspect
+the loaded polygons' resolved materials and exercise invalid inputs, stream
+ownership, JSON/zip ordering, source fingerprints, conflict reporting and
+hash stability. This is archive/reader evidence, not a live gameplay or
+rendering playtest.
+
 ### Archives by their changed entries (2026-11-11)
 
 A mod made for the original carries whole reader archives (`zbd\reader.zbd`,
@@ -2647,10 +2860,12 @@ order, the refusals, the own-archive stop),
 **mech3ax's mechlib JSON (built 2026-11-09).** A mod may hold mechlib's
 entries as unzbd writes them: `zbd\mechlib\mech_thor.flt.json` (a model's
 node tree) and `zbd\mechlib\materials.json` (the shared materials), or
-unzbd's `zbd\mechlib.zip` itself. `mechlib_load` and the materials' read ask
-the enabled mods first to last, the folder then the zip, stopping at a mod
-with its own `zbd\mechlib.zbd`; a model the archive lacks is served too, so a
-new mech's model needs no repacked mechlib.zbd, and a `mech=` row finds its
+unzbd's `zbd\mechlib.zip` itself. The mount now selects entries first to last,
+the folder then the zip then that source's binary entries; an earlier archive
+does not block a later source's other models. The source must also supply a
+materials table only when its models need materials outside the base table;
+model-only JSON retains base-table inheritance, as described in "Mech model
+libraries across mods" above. A new mech's model needs no repacked mechlib.zbd, and a `mech=` row finds its
 `dfn_<name>.zrd` and `mech_<model>.flt` as JSON (a folder's or a zip's) as it
 finds them in an archive. The JSON (`zcls::mechlib_model_from_json`,
 `mechlib_materials_from_json`, `cls_mechlib_json.cpp`) becomes the entry's
