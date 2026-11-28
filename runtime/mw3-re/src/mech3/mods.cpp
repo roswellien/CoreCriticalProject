@@ -414,6 +414,10 @@ std::string mech_row_missing(const ModMech& r, const std::vector<std::string>& r
 }
 }  // namespace
 
+bool mod_content_world_available(const std::string& root, const std::string& world) {
+  return mod_world_file(root, world);
+}
+
 std::vector<ModIaWorld>& mod_ia_worlds() {
   static std::vector<ModIaWorld> w;
   return w;
