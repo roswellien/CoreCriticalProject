@@ -893,16 +893,33 @@ std::unique_ptr<platform::loading::Session> startup_loading;
 std::function<void()> g_net_pass;
 void net_log(uint32_t from, const uint8_t* m, size_t size) {
   const uint16_t type = static_cast<uint16_t>(m[0] | m[1] << 8);
+  // Peers choose names and chat text; a line break in either would start a log line with
+  // no "mw3: network:" prefix, which report redaction (PlaytestDiagnostics) can't see.
+  const auto one_line = [](const char* text, size_t length) {
+    std::string out(text, length);
+    for (char& c : out)
+      if (static_cast<unsigned char>(c) < 0x20 || c == 0x7f) c = '?';
+    return out;
+  };
   const char* name = znet::player_name(from);
-  const std::string who = std::to_string(from) + (name ? std::string(" (") + name + ")" : std::string());
+  const std::string who =
+      std::to_string(from) + (name ? std::string(" (") + one_line(name, std::strlen(name)) + ")" : std::string());
   switch (type) {
     case 0x3: std::printf("mw3: network: player %s joined\n", who.c_str()); break;
     case 0x6: std::printf("mw3: network: player %s left\n", who.c_str()); break;
     case 0x7: std::printf("mw3: network: we were kicked out\n"); break;
     case 0xd: std::printf("mw3: network: player %s is the host\n", who.c_str()); break;
-    case 0xc: std::printf("mw3: network: error: %.*s\n", static_cast<int>(size > 4 ? size - 5 : 0), m + 4); break;
+    case 0xc: {
+      const std::string error = one_line(reinterpret_cast<const char*>(m + 4), size > 4 ? size - 5 : 0);
+      std::printf("mw3: network: error: %s\n", error.c_str());
+      break;
+    }
     case 0x1f:
-      if (size > 8) std::printf("mw3: network: player %s says \"%.*s\"\n", who.c_str(), static_cast<int>(strnlen(reinterpret_cast<const char*>(m + 8), size - 8)), m + 8);
+      if (size > 8) {
+        const char* chat = reinterpret_cast<const char*>(m + 8);
+        const std::string said = one_line(chat, strnlen(chat, size - 8));
+        std::printf("mw3: network: player %s says \"%s\"\n", who.c_str(), said.c_str());
+      }
       break;
     default: break;
   }

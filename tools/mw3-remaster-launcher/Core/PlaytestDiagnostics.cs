@@ -368,7 +368,9 @@ public static class PlaytestDiagnostics
             if (string.IsNullOrEmpty(text)) continue;
             // A problems log with only setup and event lines (level I) has no problem to show;
             // mw3.log carries those lines anyway.
-            if (wireKey == "native_problems" && !GameProblemsLog.HasProblem(text)) continue;
+            // Checked on the whole file (the game caps it at 1 MB), since the read above keeps
+            // only its start and end.
+            if (wireKey == "native_problems" && !WholeLogHasProblem(path)) continue;
             if (isRunLog)
             {
                 text = UploadLogCuts.WithLastHealthLines(text, cap);
@@ -430,6 +432,20 @@ public static class PlaytestDiagnostics
     {
         try { return Redact(ReadWholeLog(path), roots); }
         catch { return ""; }
+    }
+
+    private static bool WholeLogHasProblem(string path)
+    {
+        try
+        {
+            using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            using var reader = new StreamReader(stream);
+            return GameProblemsLog.HasProblem(reader.ReadToEnd());
+        }
+        catch
+        {
+            return false;
+        }
     }
 
     private static string TryReadRedactedTail(string path, string[] roots)

@@ -625,8 +625,11 @@ static class PlaytestSupportChecks
             "A problems log with only I lines counted as having a problem, or one with an E line did not");
 
         // A tail that reaches back past the kept head starts where the head ends, on a whole line.
-        var shortLines = string.Concat(Enumerable.Range(0, 70000).Select(i => $"line {i:D8}\n"));
+        // 100,000 lines of 14 characters: 1.4 MB, past the 1 MB head, so the cut really runs.
+        var shortLines = string.Concat(Enumerable.Range(0, 100000).Select(i => $"line {i:D8}\n"));
         var cutWhole = ReportExport.CutLog(shortLines, shortLines.Length);
+        Check(cutWhole.Contains(ReportExport.CutMarker, StringComparison.Ordinal),
+            "Export's cut check did not reach the cut");
         Check(cutWhole.Replace(ReportExport.CutMarker + "\n", "") == shortLines,
             "Export's cut lost or split a line between its head and a tail covering the rest");
 
@@ -717,7 +720,7 @@ static class PlaytestSupportChecks
                 ["payload/bb.bin"] = new PackFile { Bytes = 20, Format = "BWSNR2" },
                 ["payload/cc.bin"] = new PackFile { Bytes = 9000, Format = "MWFX1" },
                 ["lighting.json"] = new PackFile { Bytes = 9000, Format = "MW34-lighting-v1" },
-                ["ui/background.mwhd"] = new PackFile { Bytes = 5 }
+                ["ui/background.mwhd"] = new PackFile { Bytes = 5, Format = "MWHDBG1" }
             } },
             new PackManifest { Id = "test.disabled", IsEnabled = false, Files = new Dictionary<string, PackFile>
             {

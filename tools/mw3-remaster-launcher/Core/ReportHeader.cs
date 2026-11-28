@@ -41,10 +41,11 @@ public static class ReportHeader
     private const int MaxRefreshHz = 1000;
 
     // Prepared packs name payloads by hash (payload/<sha256>.bin) and give their type in
-    // "format": world textures, mech textures, normal, surface normal and emission maps.
+    // "format": world textures, mech textures, normal, surface normal and emission maps,
+    // and the UI packs' sprites and menu background.
     private static readonly HashSet<string> TextureFormats = new(StringComparer.Ordinal)
     {
-        "ZBD-texture-v1", "BWTEX1", "BWNRM2", "BWSNR2", "BWSNR3", "BWMEM1"
+        "ZBD-texture-v1", "BWTEX1", "BWNRM2", "BWSNR2", "BWSNR3", "BWMEM1", "MW3H-v1", "MWHDBG1"
     };
     // Files without a format: plain image files and the UI packs' raw images.
     private static readonly string[] TextureExtensions = { ".dds", ".png", ".tga", ".bmp", ".ktx2", ".rgba", ".mwhd" };
