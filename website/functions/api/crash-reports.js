@@ -769,7 +769,9 @@ function headLines(text, max) {
     if (text.length <= max) return text;
     const head = text.slice(0, max);
     const lastNewline = head.lastIndexOf("\n");
-    return lastNewline >= 0 ? head.slice(0, lastNewline + 1) : head;
+    // A single line longer than `max` is cut, and still ends its line, so the
+    // omission note that follows starts on its own line.
+    return lastNewline >= 0 ? head.slice(0, lastNewline + 1) : `${head}\n`;
 }
 
 // Up to `max` characters from the end, starting at a whole line.
