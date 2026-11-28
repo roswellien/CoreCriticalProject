@@ -10,7 +10,7 @@ changes: [Changing a contract](workstreams.md#changing-a-contract).
 | Contract | Version | Fixes | Relied on by |
 | --- | --- | --- | --- |
 | [1. Pack manifest](#1-pack-manifest) | 1.1 | The fields of `pack.json` | Everyone |
-| [2. Installed layout](#2-installed-layout) | 1.0 | Where payloads sit on disk and how ticks are stored | Runtime, launcher |
+| [2. Installed layout](#2-installed-layout) | 1.1 | Where payloads sit on disk and how ticks are stored | Runtime, launcher |
 | [3. Runtime content report](#3-runtime-content-report) | 1.1 | What the runtime says it found | Launcher, Mod Studio |
 | [4. Visual binding rules](#4-visual-binding-rules) | 1.1 | How visuals find the thing they dress | Runtime, mod tools, pack authors |
 | [5. Feed format](#5-feed-format) | 0 (draft) | The catalogue a launcher downloads | Launcher, pack publishers |
@@ -164,6 +164,15 @@ runtime's existing ones: `mw3` (the game's campaign), `ia` (Instant Action), `mp
   file, so it never outranks what the player already ordered. A pack that is being
   updated keeps the ticks it had.
 - **A visual-only pack has no ticks.** It is on or off as a whole, in the launcher.
+- **The launcher tells the runtime which packs' visuals are on.** It passes
+  `--pack-visuals <pack id>` once for each such pack, in the launcher's pack order,
+  highest priority first. The runtime uses the `visuals` of exactly those packs, in that
+  order. A pack that is not named has its visuals off. A name that is not an installed
+  pack is a visible problem, never ignored.
+- **This is about visuals only.** Gameplay stays in the tick files. A visual with
+  `needs_gameplay` is used only when its pack is named and its gameplay is mounted.
+- **No `--pack-visuals` means no pack visual.** A start with only `--pack-library`
+  draws nothing from a pack's `visuals`, so a plain start is unchanged.
 - **Uninstall** removes the pack's folder and its line from every `mods.txt`. Saves are
   left alone; the runtime already names a missing mech or weapon.
 
@@ -222,6 +231,9 @@ they apply a `file` and a `line`.
 - **The launcher and Mod Studio show this report.** Neither works out for itself what a
   pack contains or whether the game will accept it.
 - **A broken pack never stops the game.** It is left out and named.
+- **The report takes the same `--pack-visuals` arguments.** When any is given, a visual
+  whose pack is not named is reported with `used: false`. With none given, the report
+  says what each pack holds and leaves the question of which are on to the launcher.
 - **Stable order.** `sources` are sorted by `origin`, then `id`; items by `name`. The
   same files give the same document.
 - **Versioning.** A reader refuses a `report_version` whose first number it does not
