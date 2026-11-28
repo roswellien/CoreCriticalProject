@@ -9,7 +9,10 @@ namespace MW3RemasterLauncher.Core;
 /// <summary>One figure set for a benchmark scene or the whole suite.</summary>
 public sealed record BenchmarkFigures(string Name, double AverageFps, double LowOnePercentFps, double P95Ms, double P99Ms);
 
-/// <summary>What the settings page shows after a finished benchmark.</summary>
+/// <summary>
+/// What the settings page shows after a finished benchmark: the scene table plus the mode, the
+/// averages and the score the coordinator computes. Saved reports are re-read for the history.
+/// </summary>
 public sealed record BenchmarkReport(
     IReadOnlyList<BenchmarkFigures> Scenes,
     BenchmarkFigures Overall,
@@ -17,21 +20,41 @@ public sealed record BenchmarkReport(
     string? PreviousFinished,
     string? Gpu,
     IReadOnlyList<string> ReferenceMismatchScenes,
-    string? OutputDirectory);
+    string? OutputDirectory,
+    string Mode,
+    string? Finished,
+    double AverageFps,
+    double AverageLowOnePercentFps,
+    int Score,
+    int? PreviousScore);
 
 /// <summary>One line the coordinator printed for the launcher.</summary>
 public sealed record BenchmarkEvent(string Kind, string? Stage, string? Scene, string? ErrorKind, string? Message,
     BenchmarkReport? Report);
 
 /// <summary>
+/// The benchmark score. The coordinator (tools/benchmark/player.py) computes it for new
+/// reports; this copy exists only so reports saved before scores existed can show one too.
+/// </summary>
+public static class BenchmarkScore
+{
+    /// <summary>(average FPS + average 1% low) x 50, halves rounded away from zero like the coordinator.</summary>
+    public static int Compute(double averageFps, double averageLowOnePercentFps) =>
+        (int)Math.Round((averageFps + averageLowOnePercentFps) * 50, MidpointRounding.AwayFromZero);
+}
+
+/// <summary>
 /// Runs the bundled four-scene arena benchmark (tools/benchmark/player.py) with the planner's
 /// Python. The coordinator reads the saved launcher settings and active packs itself through the
-/// Play planner, so the benchmark uses exactly what Play would launch.
+/// Play planner, so the current mode uses exactly what Play would launch; the stock mode plays
+/// the original look instead.
 /// </summary>
 public sealed class BenchmarkRunner
 {
     public const string BenchmarkFolder = "Benchmark";
     public const string EventPrefix = "BENCHMARK-EVENT ";
+    public const string CurrentMode = "current";
+    public const string StockMode = "stock";
 
     private readonly string _basePath;
     private readonly NativeGameRunner _nativeRunner;
@@ -53,11 +76,13 @@ public sealed class BenchmarkRunner
 
     /// <summary>Arguments after the Python executable. -I keeps the user's Python setup out.</summary>
     public static IReadOnlyList<string> BuildArguments(string coordinator, string runtimeRoot, string plannerDirectory,
-        string workRoot) =>
-        new[] { "-I", "-B", coordinator, "--runtime", runtimeRoot, "--planner-dir", plannerDirectory, "--work-root", workRoot };
+        string workRoot, string mode) =>
+        new[] { "-I", "-B", coordinator, "--runtime", runtimeRoot, "--planner-dir", plannerDirectory, "--work-root", workRoot, "--mode", mode };
 
-    public async Task<BenchmarkEvent> RunAsync(Action<BenchmarkEvent> progress, CancellationToken cancellation)
+    public async Task<BenchmarkEvent> RunAsync(string mode, Action<BenchmarkEvent> progress, CancellationToken cancellation)
     {
+        if (mode != CurrentMode && mode != StockMode)
+            throw new ArgumentException("Unknown benchmark mode: " + mode, nameof(mode));
         var coordinator = FindCoordinator() ?? throw new FileNotFoundException(
             "This launcher does not include the benchmark. Update Core Critical.");
         var runtimeRoot = _nativeRunner.RequireBundledMw3Re();
@@ -80,7 +105,7 @@ public sealed class BenchmarkRunner
             StandardOutputEncoding = Encoding.UTF8,
             StandardErrorEncoding = Encoding.UTF8,
         };
-        foreach (var argument in BuildArguments(coordinator, runtimeRoot, planner, _workRoot))
+        foreach (var argument in BuildArguments(coordinator, runtimeRoot, planner, _workRoot, mode))
             start.ArgumentList.Add(argument);
         start.Environment["PYTHONIOENCODING"] = "utf-8";
 
@@ -134,6 +159,44 @@ public sealed class BenchmarkRunner
             $"The benchmark stopped with status {process.ExitCode}. {tail}".Trim(), null);
     }
 
+    /// <summary>
+    /// Every saved report under the work root, newest first. One damaged report must not hide
+    /// the others, so unreadable or invalid report files are skipped.
+    /// </summary>
+    public IReadOnlyList<BenchmarkReport> LoadHistory()
+    {
+        var results = Path.Combine(_workRoot, "results");
+        if (!Directory.Exists(results)) return Array.Empty<BenchmarkReport>();
+        var reports = new List<BenchmarkReport>();
+        // Folder names are UTC timestamps yyyyMMdd-HHmmss, so name order is time order, newest first.
+        var folders = Directory.GetDirectories(results).OrderByDescending(folder => folder, StringComparer.Ordinal);
+        foreach (var folder in folders)
+        {
+            if (ReadReport(Path.Combine(folder, "report.json")) is { } report)
+                reports.Add(report);
+        }
+        return reports;
+    }
+
+    /// <summary>
+    /// Read one saved report.json, with the file's folder as the output directory. Returns null
+    /// when the file is missing, unreadable or not a valid report: one damaged report must not
+    /// hide the other saved runs.
+    /// </summary>
+    public static BenchmarkReport? ReadReport(string reportPath)
+    {
+        try
+        {
+            using var document = JsonDocument.Parse(File.ReadAllText(reportPath));
+            return ParseReport(document.RootElement, Path.GetDirectoryName(reportPath));
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException
+                                      or KeyNotFoundException or InvalidOperationException or FormatException)
+        {
+            return null;
+        }
+    }
+
     /// <summary>Parse one coordinator event line; other output is diagnostic text and returns null.</summary>
     public static BenchmarkEvent? ParseEvent(string line)
     {
@@ -156,6 +219,14 @@ public sealed class BenchmarkRunner
     private static string? Text(JsonElement element, string name) =>
         element.TryGetProperty(name, out var value) && value.ValueKind == JsonValueKind.String ? value.GetString() : null;
 
+    private static double? Number(JsonElement element, string name) =>
+        element.TryGetProperty(name, out var value) && value.ValueKind == JsonValueKind.Number ? value.GetDouble() : null;
+
+    // Older reports carry no suite averages, so fall back to the plain mean of the scenes;
+    // return 0 when there are no scenes rather than dividing by zero.
+    private static double MeanOf(IReadOnlyList<BenchmarkFigures> scenes, Func<BenchmarkFigures, double> pick) =>
+        scenes.Count == 0 ? 0 : scenes.Sum(pick) / scenes.Count;
+
     private static BenchmarkFigures Figures(string name, JsonElement element) => new(name,
         element.GetProperty("average_fps").GetDouble(),
         element.GetProperty("low_1_percent_fps").GetDouble(),
@@ -166,18 +237,31 @@ public sealed class BenchmarkRunner
     {
         var scenes = report.GetProperty("scenes").EnumerateArray()
             .Select(scene => Figures(scene.GetProperty("id").GetString()!, scene)).ToList();
+        // Reports saved before modes existed were all current-settings runs.
+        var mode = Text(report, "mode") ?? CurrentMode;
+        var finished = Text(report, "finished");
+        var averageFps = Number(report, "average_fps") ?? MeanOf(scenes, scene => scene.AverageFps);
+        var averageLowOnePercentFps = Number(report, "average_low_1_percent_fps") ?? MeanOf(scenes, scene => scene.LowOnePercentFps);
+        var scoreNumber = Number(report, "score");
+        var score = scoreNumber.HasValue
+            ? (int)scoreNumber.Value
+            : BenchmarkScore.Compute(averageFps, averageLowOnePercentFps);
         BenchmarkFigures? previous = null;
         string? previousFinished = null;
+        int? previousScore = null;
         if (report.TryGetProperty("previous", out var earlier) && earlier.ValueKind == JsonValueKind.Object)
         {
             previous = Figures("Previous", earlier.GetProperty("overall"));
             previousFinished = Text(earlier, "finished");
+            var earlierScore = Number(earlier, "score");
+            if (earlierScore.HasValue) previousScore = (int)earlierScore.Value;
         }
         var mismatches = report.TryGetProperty("reference_mismatch_scenes", out var list)
             ? list.EnumerateArray().Select(item => item.GetString()!).ToList()
             : new List<string>();
         return new BenchmarkReport(scenes, Figures("Overall", report.GetProperty("overall")), previous,
-            previousFinished, Text(report, "gpu"), mismatches, output);
+            previousFinished, Text(report, "gpu"), mismatches, output,
+            mode, finished, averageFps, averageLowOnePercentFps, score, previousScore);
     }
 
     /// <summary>Plain status text for a progress event.</summary>

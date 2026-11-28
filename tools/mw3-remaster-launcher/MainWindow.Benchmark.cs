@@ -38,6 +38,7 @@ public partial class MainWindow
         {
             var runner = new BenchmarkRunner(_basePath, _nativeGameRunner);
             var outcome = await runner.RunAsync(
+                BenchmarkRunner.CurrentMode,
                 // RunAsync resumes on the UI thread, so progress can update the page directly.
                 item => TxtBenchmarkStatus.Text = BenchmarkRunner.DescribeProgress(item),
                 _benchmarkCancellation.Token);
