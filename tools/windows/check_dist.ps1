@@ -8,7 +8,8 @@
 # image archive packed from its repo's art) is ours, not a game file.
 # -LauncherOnly: the combined package since the launcher downloads each game (launcher.md, Games on demand):
 # mw3launcher.exe and no game program.
-param([Parameter(Mandatory = $true)][string]$Dist, [switch]$Pm, [switch]$Mw1, [switch]$LauncherOnly)
+# -Alone: MechWarrior 3 alone (MW3-alone): mw3.exe is the program and no launcher is in it (2026-11-28).
+param([Parameter(Mandatory = $true)][string]$Dist, [switch]$Pm, [switch]$Mw1, [switch]$LauncherOnly, [switch]$Alone)
 $ErrorActionPreference = 'Stop'
 $sys = Join-Path $env:SystemRoot 'System32'
 $runtime = '^(vcruntime|msvcp|concrt|vccorlib)\d'
@@ -48,7 +49,12 @@ if ($LauncherOnly) {
   Get-ChildItem -LiteralPath $Dist -File -Filter '*.dll' | Where-Object { $_.Name -like 'av*.dll' -or $_.Name -like 'sw*.dll' } |
     ForEach-Object { $missing += "$($_.Name) (FFmpeg's) should not be in the launcher-only package" }
 }
-$programs = @('mw3launcher.exe') + $(if (-not $LauncherOnly) { @('mw3.exe') } else { @() }) + $(if ($Pm) { @('mw3pm.exe') } else { @() }) + $(if ($Mw1) { @('mw1.exe') } else { @() })
+if ($Alone) {
+  foreach ($exe in 'mw3launcher.exe', 'mw3pm.exe', 'mw1.exe') {
+    if (Test-Path -LiteralPath (Join-Path $Dist $exe)) { $missing += "$exe should not be in MechWarrior 3 alone" }
+  }
+}
+$programs = $(if (-not $Alone) { @('mw3launcher.exe') } else { @() }) + $(if (-not $LauncherOnly) { @('mw3.exe') } else { @() }) + $(if ($Pm) { @('mw3pm.exe') } else { @() }) + $(if ($Mw1) { @('mw1.exe') } else { @() })
 foreach ($exe in $programs) {
   if (-not (Test-Path -LiteralPath (Join-Path $Dist $exe))) { $missing += "$exe (the program itself)" }
 }

@@ -38,6 +38,9 @@ if not exist deps\archive\lib\archive.lib (echo No deps\archive: run tools\windo
 if not exist deps\archive\share\licenses\libarchive-3.7.9\COPYING (echo deps\archive has no licences: run tools\windows\build_deps_archive.cmd again. & exit /b 1)
 
 if not defined MW3_PKG_STEM set MW3_PKG_STEM=MW3-Rebuild
+rem MechWarrior 3 alone (MW3-alone, no other game in it): mw3.exe is the program, no launcher (2026-11-28).
+set ALONE=
+if /i "%MW3_PKG_STEM%"=="MW3-alone" if not defined MW3_PKG_PM_BIN if not defined MW3_PKG_MW1_DIR if not defined MW3_PKG_LAUNCHER_ONLY set ALONE=1
 if defined MW3_PKG_PM_BIN if not exist "%MW3_PKG_PM_BIN%" (echo MW3_PKG_PM_BIN: no program at %MW3_PKG_PM_BIN% & exit /b 1)
 if defined MW3_PKG_MW1_DIR if not exist "%MW3_PKG_MW1_DIR%\mw1.exe" (echo MW3_PKG_MW1_DIR: no mw1.exe in %MW3_PKG_MW1_DIR% & exit /b 1)
 
@@ -61,7 +64,7 @@ mkdir "%DIST%\licenses" || exit /b 1
 rem The three programs and the DLLs their builds copied beside them.
 if defined MW3_PKG_LAUNCHER_ONLY if defined MW3_PKG_PM_BIN (echo MW3_PKG_LAUNCHER_ONLY carries no game. & exit /b 1)
 if defined MW3_PKG_LAUNCHER_ONLY if defined MW3_PKG_MW1_DIR (echo MW3_PKG_LAUNCHER_ONLY carries no game. & exit /b 1)
-copy /y build-win-pkg\mw3launcher.exe "%DIST%\" >nul || exit /b 1
+if not defined ALONE copy /y build-win-pkg\mw3launcher.exe "%DIST%\" >nul || exit /b 1
 if not defined MW3_PKG_LAUNCHER_ONLY (
   copy /y build-win-pkg\mw3.exe "%DIST%\" >nul || exit /b 1
   copy /y build-win-pkg\mw3indeo.exe "%DIST%\" >nul || exit /b 1
@@ -144,6 +147,7 @@ set PMCHECK=
 if defined MW3_PKG_PM_BIN set PMCHECK=-Pm
 if defined MW3_PKG_MW1_DIR set PMCHECK=%PMCHECK% -Mw1
 if defined MW3_PKG_LAUNCHER_ONLY set PMCHECK=-LauncherOnly
+if defined ALONE set PMCHECK=-Alone
 powershell -NoProfile -ExecutionPolicy Bypass -File tools\windows\check_dist.ps1 "%DIST%" %PMCHECK% || exit /b 1
 
 rem The record of the folder's files for the in-game menu's CHECK MY FILES (the kit's files_manifest.ps1: no Python

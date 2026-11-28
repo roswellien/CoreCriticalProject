@@ -2,7 +2,7 @@
 ; (jrsoftware.org, free), built by tools\windows\package.cmd from the
 ; package folder it has just made:
 ;   iscc /DAppVersion=<git describe> /DDist=<the package folder> /O<out dir> tools\windows\installer.iss
-; It installs to Program Files\MechWarrior 3 Rebuild with a Start-menu
+; It installs to Program Files\MechWarrior 3 Rebuild (MechWarrior 3 alone: Program Files\MechWarrior 3) with a Start-menu
 ; shortcut (a desktop one ticked by default) and an uninstaller. The game
 ; writes nothing there: the player's settings, saves, imported movies, music
 ; and a disc install live in %APPDATA%\BattleTech\MechWarrior 3, which the
@@ -30,18 +30,32 @@
 #endif
 
 [Setup]
-; The same AppId every version: a new installer upgrades the old install in place.
+; The same AppId every version: a new installer upgrades the old install in place. MechWarrior 3 alone has its own
+; (2026-11-28), so it and the launcher's Setup no longer install over each other; mw3.exe is its program, and an
+; earlier MechWarrior 3 alone (the shared AppId, before 1.8.3) is replaced in its own folder ([Code] below).
+#if Stem == "MW3-alone"
+AppId={{8C7000EA-0732-4C93-ACD2-A39F84FC8CCD}
+AppName=MechWarrior 3
+AppVerName=MechWarrior 3 {#AppVersion}
+DefaultDirName={code:AloneDir}
+DefaultGroupName=MechWarrior 3
+UninstallDisplayName=MechWarrior 3
+  #define Program "mw3.exe"
+#else
 AppId={{920C98A6-550D-41A3-839E-540B93B8F40D}
 AppName=MechWarrior 3 Rebuild
-AppVersion={#AppVersion}
 AppVerName=MechWarrior 3 Rebuild {#AppVersion}
+DefaultDirName={autopf}\MechWarrior 3 Rebuild
+DefaultGroupName=MechWarrior 3 Rebuild
+UninstallDisplayName=MechWarrior 3 Rebuild
+  #define Program "mw3launcher.exe"
+#endif
+AppVersion={#AppVersion}
 AppPublisher=MechWarrior 3 Rebuild (a fan project)
 AppComments=A rebuild of MechWarrior 3's program; it needs your own copy of the game.
-DefaultDirName={autopf}\MechWarrior 3 Rebuild
 ; The folder page every time, an upgrade's too (the default hides it there),
 ; offering the folder already installed to.
 DisableDirPage=no
-DefaultGroupName=MechWarrior 3 Rebuild
 DisableProgramGroupPage=yes
 ; Program Files needs administrator rights; a player without them can pick
 ; "only for me" (the user's own Programs folder) in the first dialog.
@@ -50,8 +64,7 @@ PrivilegesRequiredOverridesAllowed=dialog
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 SetupIconFile=mw3.ico
-UninstallDisplayIcon={app}\mw3launcher.exe
-UninstallDisplayName=MechWarrior 3 Rebuild
+UninstallDisplayIcon={app}\{#Program}
 OutputBaseFilename={#Stem}-Setup-{#AppVersion}
 Compression=lzma2/max
 SolidCompression=yes
@@ -108,14 +121,13 @@ Type: files; Name: "{app}\sw*.dll"
 #endif
 
 [Icons]
-; The launcher is the shortcut; mw3.exe is installed
-; and starts alone too, but has no shortcut (2026-11-02; launcher.md).
-Name: "{autoprograms}\{#Shortcut}"; Filename: "{app}\mw3launcher.exe"; WorkingDir: "{app}"; Comment: "{#ShortcutComment}"
+; The launcher is the shortcut (mw3.exe beside it has none; 2026-11-02, launcher.md); MechWarrior 3 alone's is mw3.exe.
+Name: "{autoprograms}\{#Shortcut}"; Filename: "{app}\{#Program}"; WorkingDir: "{app}"; Comment: "{#ShortcutComment}"
 Name: "{autoprograms}\MechWarrior 3 Rebuild - Read me"; Filename: "{app}\README.txt"
-Name: "{autodesktop}\{#Shortcut}"; Filename: "{app}\mw3launcher.exe"; WorkingDir: "{app}"; Comment: "{#ShortcutComment}"; Tasks: desktopicon
+Name: "{autodesktop}\{#Shortcut}"; Filename: "{app}\{#Program}"; WorkingDir: "{app}"; Comment: "{#ShortcutComment}"; Tasks: desktopicon
 
 [Run]
-Filename: "{app}\mw3launcher.exe"; Description: "{cm:LaunchProgram,{#Shortcut}}"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\{#Program}"; Description: "{cm:LaunchProgram,{#Shortcut}}"; Flags: nowait postinstall skipifsilent
 
 [UninstallDelete]
 ; Only what the installer put in {app}; %APPDATA%\BattleTech\MechWarrior 3 stays.
@@ -123,3 +135,56 @@ Type: dirifempty; Name: "{app}"
 
 [Messages]
 UninstalledAll=%1 was removed from your computer.%n%nYour settings, pilots and saved games, and any MechWarrior 3 installed from your disc, are kept in %APPDATA%\BattleTech\MechWarrior 3. Delete that folder to remove them too.
+
+#if Stem == "MW3-alone"
+[Code]
+// An earlier MechWarrior 3 alone (1.8.2 and before) was registered under the launcher's AppId. Its folder holds mw3.exe
+// and no mw3pm.exe (the launcher's own install has no mw3.exe; the old combined package had mw3pm.exe). This Setup
+// installs into that folder and runs its uninstaller first, so one copy stays and the in-game update's restart of the
+// old path starts the new mw3.exe (2026-11-28).
+const
+  OldKey = 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{920C98A6-550D-41A3-839E-540B93B8F40D}_is1';
+var
+  OldDir, OldUninstaller: String;
+
+function InitializeSetup(): Boolean;
+var
+  Loc, Un: String;
+begin
+  Result := True;
+  if RegQueryStringValue(HKA, OldKey, 'InstallLocation', Loc) and RegQueryStringValue(HKA, OldKey, 'UninstallString', Un) then begin
+    Loc := RemoveBackslashUnlessRoot(Loc);
+    if FileExists(AddBackslash(Loc) + 'mw3.exe') and not FileExists(AddBackslash(Loc) + 'mw3pm.exe') then begin
+      OldDir := Loc;
+      OldUninstaller := RemoveQuotes(Un);
+      Log('An earlier MechWarrior 3 alone in ' + OldDir + ': replaced in place.');
+    end;
+  end;
+end;
+
+function AloneDir(Param: String): String;
+begin
+  if OldDir <> '' then Result := OldDir else Result := ExpandConstant('{autopf}\MechWarrior 3');
+end;
+
+// Inno's uninstaller starts a copy of itself and returns at once, so the wait is for its registration and its
+// unins*.exe to be gone.
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  Code, I: Integer;
+begin
+  Result := '';
+  if (OldDir = '') or not FileExists(OldUninstaller) then exit;
+  Exec(OldUninstaller, '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART', '', SW_HIDE, ewWaitUntilTerminated, Code);
+  for I := 1 to 240 do begin
+    if not RegKeyExists(HKA, OldKey) and not FileExists(OldUninstaller) then break;
+    Sleep(250);
+  end;
+  if RegKeyExists(HKA, OldKey) then
+    Result := 'The earlier MechWarrior 3 Rebuild could not be removed. Uninstall it in Settings, Apps, then run this Setup again.'
+  else begin
+    Sleep(1000);
+    Log('The earlier MechWarrior 3 alone was removed.');
+  end;
+end;
+#endif

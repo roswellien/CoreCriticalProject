@@ -64,8 +64,17 @@ LAUNCHER_ONLY="${MW3_PKG_LAUNCHER_ONLY:-}"
 if [ -n "$LAUNCHER_ONLY" ] && { [ -n "${MW3_PKG_PM_BIN:-}" ] || [ -n "${MW3_PKG_MW1_DIR:-}" ]; }; then
   echo "MW3_PKG_LAUNCHER_ONLY carries no game: no MW3_PKG_PM_BIN or MW3_PKG_MW1_DIR" >&2; exit 1
 fi
-cp build-linux-pkg/mw3launcher "$APPDIR/usr/bin/"
-EXES="-e $APPDIR/usr/bin/mw3launcher"
+# MechWarrior 3 alone (MW3_PKG_STEM=MW3-alone, no other game): mw3 is the entry and there is no launcher in it (the
+# launcher is its own package since the split; 2026-11-28).
+ALONE=""
+if [ "${MW3_PKG_STEM:-}" = "MW3-alone" ] && [ -z "${MW3_PKG_PM_BIN:-}${MW3_PKG_MW1_DIR:-}$LAUNCHER_ONLY" ]; then ALONE=1; fi
+MAIN=mw3launcher
+if [ -n "$ALONE" ]; then MAIN=mw3; fi
+EXES=""
+if [ -z "$ALONE" ]; then
+  cp build-linux-pkg/mw3launcher "$APPDIR/usr/bin/"
+  EXES="-e $APPDIR/usr/bin/mw3launcher"
+fi
 if [ -z "$LAUNCHER_ONLY" ]; then
   cp build-linux-pkg/mw3 "$APPDIR/usr/bin/"
   EXES="$EXES -e $APPDIR/usr/bin/mw3"
@@ -131,12 +140,19 @@ DESKTOP=tools/linux/mw3.desktop
 if [ -n "${MW3_PKG_PM_BIN:-}" ] || [ -n "$LAUNCHER_ONLY" ]; then
   mkdir -p build-linux-pkg/desktop && DESKTOP=build-linux-pkg/desktop/mw3.desktop
   sed -e 's/^Name=.*/Name=BattleTech/' -e "s/^Comment=.*/Comment=MechWarrior 3, Pirate's Moon and MechWarrior 1 rebuilt, with your own game files/" tools/linux/mw3.desktop > "$DESKTOP"
+elif [ -n "$ALONE" ]; then
+  mkdir -p build-linux-pkg/desktop && DESKTOP=build-linux-pkg/desktop/mw3.desktop
+  sed -e 's/^Exec=.*/Exec=mw3/' -e 's/^Keywords=.*/Keywords=MechWarrior;MechWarrior 3;MW3;BattleTech;/' tools/linux/mw3.desktop > "$DESKTOP"
 fi
 # The libraries they load (SDL's from PREFIX), the desktop entry and icon.
 LD_LIBRARY_PATH="$PREFIX/lib:$LD_LIBRARY_PATH" "$TOOLS/linuxdeploy-x86_64.AppImage" --appdir "$APPDIR" $EXES \
   -d "$DESKTOP" -i tools/linux/mw3.png
-# Both programs, the launcher as the entry (AppRun follows the desktop file's Exec).
+# Both programs, the launcher as the entry (AppRun follows the desktop file's Exec); MechWarrior 3 alone, mw3 alone.
 PROGRAMS="mw3launcher mw3"
+if [ -n "$ALONE" ]; then
+  PROGRAMS="mw3"
+  [ ! -e "$APPDIR/usr/bin/mw3launcher" ] || { echo "a launcher in MechWarrior 3 alone" >&2; exit 1; }
+fi
 if [ -n "$LAUNCHER_ONLY" ]; then
   PROGRAMS="mw3launcher"
   for p in mw3 mw3pm mw1 mw3import; do [ ! -e "$APPDIR/usr/bin/$p" ] || { echo "$p in the launcher-only AppImage" >&2; exit 1; }; done
@@ -147,7 +163,7 @@ if [ -n "${MW3_PKG_MW1_DIR:-}" ]; then
   [ -f "$APPDIR/usr/bin/mw1data/zbd/mw1image.zbd" ] || { echo "no mw1data in the AppDir" >&2; exit 1; }
 fi
 for p in $PROGRAMS; do [ -x "$APPDIR/usr/bin/$p" ] || { echo "no $p in the AppDir" >&2; exit 1; }; done
-grep -qx 'Exec=mw3launcher' "$APPDIR"/*.desktop || { echo "the AppImage does not start the launcher" >&2; exit 1; }
+grep -qx "Exec=$MAIN" "$APPDIR"/*.desktop || { echo "the AppImage does not start $MAIN" >&2; exit 1; }
 # The setup kit's settings file (rekit/settings.h) in the game's program_dir, the AppDir's top ($APPDIR, where the
 # menu reads it and the record is), so the record lists it. A game's own: the launcher alone has no in-game menu.
 if [ -z "$LAUNCHER_ONLY" ]; then cp assets/setup-kit-settings.json "$APPDIR/setup-kit-settings.json"; fi

@@ -82,13 +82,18 @@ if [ -n "$DEPS" ]; then cmake --build build-mac-pkg --target mw3import >/dev/nul
 
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Frameworks" "$APP/Contents/Resources"
-# The launcher is the app's own executable; the game beside it, started by it
-# and on its own (docs/games-layout.md).
-cp build-mac-pkg/mw3launcher "$APP/Contents/MacOS/mw3launcher"
 LAUNCHER_ONLY="${MW3_PKG_LAUNCHER_ONLY:-}"
 if [ -n "$LAUNCHER_ONLY" ] && { [ -n "$PM_BIN" ] || [ -n "$MW1_DIR" ]; }; then
   echo "MW3_PKG_LAUNCHER_ONLY carries no game: no MW3_PKG_PM_BIN or MW3_PKG_MW1_DIR" >&2; exit 1
 fi
+# MechWarrior 3 alone (MW3_PKG_STEM=MW3-alone, no other game): mw3 is the app's executable and there is no launcher
+# in it (the launcher is its own package since the split; 2026-11-28). Otherwise the launcher is the executable, the
+# games beside it, started by it and on their own (docs/games-layout.md).
+ALONE=""
+if [ "${MW3_PKG_STEM:-}" = "MW3-alone" ] && [ -z "$PM_BIN$MW1_DIR$LAUNCHER_ONLY" ]; then ALONE=1; fi
+MAIN=mw3launcher
+if [ -n "$ALONE" ]; then MAIN=mw3; fi
+if [ -z "$ALONE" ]; then cp build-mac-pkg/mw3launcher "$APP/Contents/MacOS/mw3launcher"; fi
 if [ -z "$LAUNCHER_ONLY" ]; then
   cp build-mac-pkg/mw3 "$APP/Contents/MacOS/mw3"
   if [ -n "$DEPS" ]; then cp build-mac-pkg/mw3import "$APP/Contents/MacOS/mw3import"; fi
@@ -236,13 +241,13 @@ cat > "$APP/Contents/Info.plist" <<EOF
   <key>CFBundleDevelopmentRegion</key><string>en</string>
   <key>LSHasLocalizedDisplayName</key><true/>
   <key>CFBundleIdentifier</key><string>$BUNDLE_ID</string>
-  <key>CFBundleExecutable</key><string>mw3launcher</string>
+  <key>CFBundleExecutable</key><string>$MAIN</string>
   <key>CFBundleIconFile</key><string>mw3</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>$VER</string>
   <key>CFBundleVersion</key><string>$VER</string>
   <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
-  <key>LSMinimumSystemVersion</key><string>$(otool -l "$APP/Contents/MacOS/mw3launcher" | awk '/LC_BUILD_VERSION/{b=1} b&&/minos/{print $2; exit}')</string>
+  <key>LSMinimumSystemVersion</key><string>$(otool -l "$APP/Contents/MacOS/$MAIN" | awk '/LC_BUILD_VERSION/{b=1} b&&/minos/{print $2; exit}')</string>
   <key>LSApplicationCategoryType</key><string>public.app-category.games</string>
   <key>NSHighResolutionCapable</key><true/>
   <key>LSArchitecturePriority</key><array><string>arm64</string></array>
@@ -320,11 +325,15 @@ if [ -z "$LAUNCHER_ONLY" ] && ! grep -q '  badge_mw3.png$' "$APP/Contents/Resour
 fi
 ENTS=(--entitlements tools/macos/mw3.entitlements)
 for p in mw3 mw3import mw3pm mw1; do
-  if [ -f "$APP/Contents/MacOS/$p" ]; then ENTS+=(--entitlements-for "Contents/MacOS/$p" tools/macos/mw3.entitlements); fi
+  if [ "$p" != "$MAIN" ] && [ -f "$APP/Contents/MacOS/$p" ]; then ENTS+=(--entitlements-for "Contents/MacOS/$p" tools/macos/mw3.entitlements); fi
 done
 "$SIGNER" app "$APP" "${ENTS[@]}"
-# The package carries both programs, the launcher as the app's executable.
+# The package carries both programs, the launcher as the app's executable; MechWarrior 3 alone, mw3 and no launcher.
 PROGRAMS="mw3launcher mw3"
+if [ -n "$ALONE" ]; then
+  PROGRAMS="mw3"
+  [ ! -e "$APP/Contents/MacOS/mw3launcher" ] || { echo "a launcher in MechWarrior 3 alone" >&2; exit 1; }
+fi
 if [ -n "$LAUNCHER_ONLY" ]; then
   PROGRAMS="mw3launcher"
   for p in mw3 mw3pm mw1 mw3import; do [ ! -e "$APP/Contents/MacOS/$p" ] || { echo "$p in the launcher-only app" >&2; exit 1; }; done
@@ -335,7 +344,7 @@ if [ -n "$MW1_DIR" ]; then
   [ -f "$APP/Contents/Resources/mw1data/zbd/mw1image.zbd" ] || { echo "no mw1data in the app" >&2; exit 1; }
 fi
 for p in $PROGRAMS; do [ -x "$APP/Contents/MacOS/$p" ] || { echo "no $p in the app" >&2; exit 1; }; done
-[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$APP/Contents/Info.plist")" = mw3launcher ] || { echo "the app does not start the launcher" >&2; exit 1; }
+[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$APP/Contents/Info.plist")" = "$MAIN" ] || { echo "the app does not start $MAIN" >&2; exit 1; }
 
 # The DMG: the app and a link to Applications, compressed, signed.
 DMG="$OUT/${MW3_PKG_STEM:-MW3-Rebuild}-$VER-mac.dmg"
