@@ -133,8 +133,10 @@ def _check_unique_items(value: list[Any], report: Any) -> None:
     """
     try:
         keys = [_bucket_key(item) for item in value]
-    except TypeError:
-        # Not plain JSON values (an unhashable leaf); compare every pair as before.
+    except (TypeError, RecursionError):
+        # Either not plain JSON values (an unhashable leaf), or nested so deeply that
+        # building a key runs out of stack. Compare every pair as before: the old
+        # comparison handles both, so the result for such a value does not change.
         keys = None
     if keys is None:
         for index, item in enumerate(value):

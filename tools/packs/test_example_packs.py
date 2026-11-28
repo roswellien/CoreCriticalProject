@@ -380,6 +380,21 @@ class UniqueItems(unittest.TestCase):
         # one falls back to comparing every pair instead of raising.
         self.assertEqual(self.violations_for([{1}, {1}]), ["item 1 repeats an earlier item"])
 
+    def test_deeply_nested_items_still_get_the_pairwise_check(self) -> None:
+        # Building a key for a value nested hundreds deep runs out of stack. The
+        # check must fall back, not raise: the pairwise comparison handles this depth.
+        for opening, closing in (("[", "]"), ('{"a":', "}")):
+            with self.subTest(opening=opening):
+                text = opening * 500 + "0" + closing * 500
+                items = [json.loads(text), json.loads(text)]
+                self.assertEqual(self.violations_for(items), ["item 1 repeats an earlier item"])
+
+    def test_negative_zero_repeats_zero(self) -> None:
+        # -0.0 and 0.0 are equal numbers of one type, so the second is a repeat. A key
+        # that told them apart would lose this.
+        self.assertEqual(self.violations_for([0.0, -0.0]), ["item 1 repeats an earlier item"])
+        self.assertEqual(self.violations_for([[0.0], [-0.0]]), ["item 1 repeats an earlier item"])
+
 
 if __name__ == "__main__":
     unittest.main()
