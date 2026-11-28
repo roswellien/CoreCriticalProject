@@ -20,6 +20,7 @@ namespace platform::prepared {
 struct SkinCatalogRecord {
     std::string id, name, chassis;
     std::array<std::string, 2> textures;
+    bool from_pack_visuals = false; // BWSKIN1/explicit catalogues retain their original I/O.
 };
 using SkinCatalog = std::vector<SkinCatalogRecord>;
 

@@ -1,0 +1,242 @@
+// Uses the same authored payloads as the registration/draw fixtures.
+const auto explicit_regression = [&] {
+#if defined(_WIN32)
+    write_pack("legacy", Json::array({model, skin}));
+    const auto legacy_path = [&](const std::string &name) {
+        return (directory / "legacy" / name).generic_string();
+    };
+    sdlfe::CoreCriticalAssets legacy;
+    legacy.models.push_back({"authored", "0", legacy_path("model.mesh"), legacy_path("model.tex")});
+    legacy.normals.push_back({"authored", "0", legacy_path("model.nrm")});
+    legacy.materials.push_back({"authored", "0", legacy_path("model.sfm")});
+    legacy.skins.push_back({"authored", "0", legacy_path("skin.tex"), 1});
+    platform::prepared::configured_skin_catalog() =
+        std::make_shared<const platform::prepared::SkinCatalog>(
+            platform::prepared::SkinCatalog{{"legacy:paint",
+                                             "Paint",
+                                             "authored",
+                                             {legacy_path("skin.tex"), legacy_path("skin.tex")}}});
+    std::vector<std::string> messages;
+    // Even a losing schema 3 candidate must not impose restrictions on the
+    // explicit winner, including its catalogue and retail skin selections.
+    register_pack_visuals(directory.string(), {"legacy"}, {}, legacy, messages);
+    const auto load_legacy = [&] {
+        cc_mw3_re::PreparedModels loaded(legacy, legacy.materials);
+        const auto counts = loaded.loaded_assets();
+        require(counts.lods == 1 && counts.normals == 1 && counts.materials == 1,
+                "Explicit model through junction lost its registered payloads");
+        require(loaded.resolve_skin("mech_authored.flt", 1) &&
+                    loaded.resolve_skin("mech_authored.flt", -2),
+                "Explicit retail/catalogue skins through junction did not load");
+    };
+    const auto before = capture_visual_stderr(load_legacy);
+    fs::rename(directory / "legacy", directory / "legacy-real");
+    make_visual_test_junction(directory / "legacy", directory / "legacy-real");
+    const auto through_junction = capture_visual_stderr(load_legacy);
+    require(through_junction == before, "Explicit junction route changed loader messages");
+    const auto must_throw = [&](const std::string &message, const std::string &expected_log = "") {
+        bool failed = false;
+        const auto diagnostics = capture_visual_stderr([&] {
+            try {
+                cc_mw3_re::PreparedModels loaded(legacy, legacy.materials);
+            } catch (const std::exception &error) {
+                failed = true;
+                require(error.what() == message, "Explicit failure message changed");
+            }
+        });
+        require(failed && diagnostics == expected_log,
+                "Explicit failure was converted into pack fallback");
+    };
+    std::ofstream(directory / "legacy/model.mesh", std::ios::binary)
+        << std::string(mesh_bytes.size(), '?');
+    must_throw("Prepared visuals: unsupported mesh format");
+    fs::remove(directory / "legacy/model.mesh");
+    must_throw("platform::integrity::sha256_file: cannot open file: " +
+               fs::u8path(legacy_path("model.mesh")).string());
+    std::ofstream(directory / "legacy/model.mesh", std::ios::binary) << mesh_bytes;
+    fs::remove(directory / "legacy/model.tex");
+    must_throw("Cannot open prepared visual payload: " + legacy_path("model.tex"));
+    std::ofstream(directory / "legacy/model.tex", std::ios::binary) << payloads.at("model.tex");
+    // Normal and material open failures must also retain the old error text.
+    fs::remove(directory / "legacy/model.nrm");
+    must_throw("Cannot open prepared visual payload: " + legacy_path("model.nrm"));
+    std::ofstream(directory / "legacy/model.nrm", std::ios::binary) << payloads.at("model.nrm");
+    fs::remove(directory / "legacy/model.sfm");
+    std::string material_error;
+    try {
+        fs::file_size(fs::u8path(legacy_path("model.sfm")));
+    } catch (const fs::filesystem_error &error) {
+        material_error = error.what();
+    }
+    require(!material_error.empty(), "Material metadata fixture was not missing");
+    must_throw(material_error, "Prepared normals loaded: mech_authored.flt, 1 images\n");
+    reset_catalog();
+
+    write_pack("mixed-origin", Json::array({model}));
+    sdlfe::CoreCriticalAssets mixed;
+    const auto absent_normal = (directory / "explicit-absent.nrm").generic_string();
+    mixed.normals.push_back({"authored", "0", absent_normal});
+    register_pack_visuals(directory.string(), {"mixed-origin"}, {}, mixed, messages);
+    bool explicit_normal_failed = false;
+    const auto mixed_log = capture_visual_stderr([&] {
+        try {
+            cc_mw3_re::PreparedModels loaded(mixed, mixed.materials);
+        } catch (const std::exception &error) {
+            explicit_normal_failed =
+                error.what() == "Cannot open prepared visual payload: " + absent_normal;
+        }
+    });
+    require(explicit_normal_failed && mixed_log.empty(),
+            "Explicit normal override on a schema 3 model was turned into fallback");
+#else
+    std::puts("Explicit junction regression not run: Windows fixture");
+#endif
+};
+
+const auto contract_regression = [&] {
+    write_pack("order-first", Json::array({model}));
+    write_pack("order-second", Json::array({model}));
+    auto gameplay_only = write_pack("gameplay-only", Json::array());
+    gameplay_only.erase("visuals");
+    std::ofstream(directory / "gameplay-only/pack.json") << gameplay_only.dump();
+    auto bad = write_pack("bad-contract", Json::array({model}));
+    bad["unknown-one"] = true;
+    bad["unknown-two"] = true;
+    std::ofstream(directory / "bad-contract/pack.json") << bad.dump();
+    std::vector<std::string> messages;
+    sdlfe::CoreCriticalAssets ordered;
+    register_pack_visuals(directory.string(), {"order-first", "order-second", "order-first"}, {},
+                          ordered, messages);
+    require(ordered.models.size() == 1 &&
+                ordered.models.front().mesh ==
+                    (directory / "order-first/model.mesh").generic_string() &&
+                messages.size() == 1,
+            "Repeated pack id did not retain its first place");
+    messages.clear();
+    sdlfe::CoreCriticalAssets none;
+    register_pack_visuals(directory.string(), {"gameplay-only"}, {}, none, messages);
+    require(none.empty() && messages.empty(), "A pack without visuals produced a problem");
+    messages.clear();
+    register_pack_visuals(directory.string(), {"bad-contract", "bad-contract"}, {}, none, messages);
+    const bool one_problem =
+        messages.size() == 1 && messages.front().rfind("manifest-unknown-field:", 0) == 0;
+    messages.clear();
+    register_pack_visuals(directory.string(), {"absent-contract", "absent-contract"}, {}, none,
+                          messages);
+    const bool unknown =
+        messages.size() == 1 && messages.front().rfind("pack-visuals-unknown:", 0) == 0;
+    require(one_problem && unknown, "Contract 2: broken pack must log its own problem once; absent "
+                                    "pack must use pack-visuals-unknown once");
+};
+
+const auto log_regression = [&] {
+    for (const auto &fault : {"invalid", "missing", "undeclared", "unsafe"}) {
+        auto document = write_pack("code-check", Json::array({model}));
+        std::string code;
+        if (std::string(fault) == "invalid") {
+            std::ofstream(directory / "code-check/pack.json") << "{";
+            code = "manifest-invalid";
+        } else if (std::string(fault) == "missing") {
+            fs::remove(directory / "code-check/model.mesh");
+            code = "file-missing";
+        } else {
+            if (std::string(fault) == "undeclared") {
+                document["visuals"][0]["files"]["mesh"] = "not-in-file-table.mesh";
+                code = "visual-file-undeclared";
+            } else {
+                document["visuals"][0]["files"]["mesh"] = "../escape.mesh";
+                code = "path-unsafe";
+            }
+            std::ofstream(directory / "code-check/pack.json") << document.dump();
+        }
+        std::vector<std::string> messages;
+        sdlfe::CoreCriticalAssets result;
+        register_pack_visuals(directory.string(), {"code-check"}, {}, result, messages);
+        require(result.empty() && messages.size() == 1 &&
+                    messages.front().rfind(code + ":", 0) == 0,
+                "Refused pack diagnostic does not start with its manifest problem code");
+        fs::remove_all(directory / "code-check");
+    }
+    write_pack("missing-material", Json::array({model}));
+    std::vector<std::string> messages;
+    sdlfe::CoreCriticalAssets missing_material;
+    register_pack_visuals(directory.string(), {"missing-material"}, {}, missing_material, messages);
+    fs::remove(directory / "missing-material/model.sfm");
+    const auto material_log = capture_visual_stderr([&] {
+        cc_mw3_re::PreparedModels loaded(missing_material, missing_material.materials);
+        require(loaded.empty(), "Missing pack material did not fall back");
+    });
+    require(material_log.find("file-missing: Pack visuals missing-material:") != std::string::npos,
+            "Missing pack material fallback lacks file-missing prefix");
+
+#if defined(_WIN32)
+    auto document = write_pack("late-skin", Json::array({model, skin}));
+    fs::create_directory(directory / "late-skin/paint");
+    fs::rename(directory / "late-skin/skin.tex", directory / "late-skin/paint/skin.tex");
+    document["files"]["paint/skin.tex"] = document["files"]["skin.tex"];
+    document["files"].erase("skin.tex");
+    document["visuals"][1]["files"]["textures"] = "paint/skin.tex";
+    std::ofstream(directory / "late-skin/pack.json") << document.dump();
+    reset_catalog();
+    sdlfe::CoreCriticalAssets late_skin;
+    register_pack_visuals(directory.string(), {"late-skin"}, {}, late_skin, messages);
+    fs::rename(directory / "late-skin/paint", directory / "late-skin/paint-real");
+    make_visual_test_junction(directory / "late-skin/paint", directory / "late-skin/paint-real");
+    const auto skin_log = capture_visual_stderr([&] {
+        cc_mw3_re::PreparedModels loaded(late_skin, late_skin.materials);
+        require(!loaded.resolve_skin("mech_authored.flt", -2),
+                "Schema 3 lazy skin followed a junction");
+    });
+    require(skin_log.find("path-unsafe: Prepared skin fallback:") != std::string::npos,
+            "Refused pack skin lacks path-unsafe prefix");
+#endif
+};
+
+const auto size_regression = [&] {
+    const auto folder = directory / "multi-gigabyte";
+    auto document = write_pack("multi-gigabyte", Json::array());
+    for (int index = 0; index < 9; ++index) {
+        const auto name = "large-" + std::to_string(index) + ".tex";
+        const auto file = folder / name;
+        std::ofstream(file, std::ios::binary).close();
+#if defined(_WIN32)
+        const auto handle =
+            CreateFileW(file.c_str(), GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+        require(handle != INVALID_HANDLE_VALUE, "Cannot open sparse fixture");
+        DWORD returned = 0;
+        const auto sparse =
+            DeviceIoControl(handle, FSCTL_SET_SPARSE, nullptr, 0, nullptr, 0, &returned, nullptr);
+        CloseHandle(handle);
+        require(sparse, "Cannot make sparse fixture");
+#endif
+        const uint64_t bytes = 300ULL * 1024 * 1024;
+        fs::resize_file(file, bytes);
+        document["files"][name] = {{"sha256", std::string(64, '0')}, {"bytes", bytes}};
+        document["visuals"].push_back({{"kind", "model"},
+                                       {"target", "mech-model:large" + std::to_string(index)},
+                                       {"lod", 0},
+                                       {"files", {{"mesh", "model.mesh"}, {"textures", name}}}});
+    }
+    std::ofstream(folder / "pack.json") << document.dump();
+    std::vector<std::string> messages;
+    sdlfe::CoreCriticalAssets selected;
+    register_pack_visuals(directory.string(), {"multi-gigabyte"}, {}, selected, messages);
+    require(selected.models.size() == 9 && messages.empty(),
+            "Multi-gigabyte pack with 300 MiB textures was refused by selection limits");
+};
+
+for (const std::string name : {"explicit", "contract", "logs", "limits"}) {
+    if (!rework_case.empty() && rework_case != name)
+        continue;
+    if (name == "explicit")
+        explicit_regression();
+    if (name == "contract")
+        contract_regression();
+    if (name == "logs")
+        log_regression();
+    if (name == "limits")
+        size_regression();
+    reset_catalog();
+}
+if (!rework_case.empty())
+    return;

@@ -90,6 +90,7 @@ class PreparedModels {
         mutable bool warned_skin_fallback{};
         mutable std::set<int32_t> logged_skins;
         std::map<int32_t, std::string> skins;
+        std::set<int32_t> pack_skins;
         mutable std::set<int32_t> failed_skins;
         ::platform::prepared::Mesh mesh;
         ::platform::prepared::Textures textures;

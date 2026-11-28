@@ -1,6 +1,7 @@
 #pragma once
 
 #include "platform/prepared_visuals.h"
+#include "platform/prepared_pack_visuals.h"
 
 #include <filesystem>
 #include <fstream>
@@ -28,10 +29,12 @@ class PreparedSkinCache {
 
     std::shared_ptr<const platform::prepared::Textures>
     resolve_normalized(const std::string &normalized_key,
-                       const platform::prepared::Mesh &mesh) {
-        if (failed_.count(normalized_key))
+                       const platform::prepared::Mesh &mesh, bool from_pack = false) {
+        // Explicit and schema 3 paths must not share admission or failure cache entries.
+        const auto cache_key = from_pack ? "pack-visuals:" + normalized_key : normalized_key;
+        if (failed_.count(cache_key))
             throw std::runtime_error("Prepared skin previously failed to load");
-        auto found = entries_.find(normalized_key);
+        auto found = entries_.find(cache_key);
         if (found != entries_.end()) {
             platform::prepared::validate_bindings(mesh, *found->second.textures);
             found->second.used = ++clock_;
@@ -39,15 +42,21 @@ class PreparedSkinCache {
         }
         std::shared_ptr<platform::prepared::Textures> textures;
         try {
-            std::ifstream input(std::filesystem::u8path(normalized_key), std::ios::binary);
-            if (!input)
-                throw std::runtime_error("Cannot open prepared skin texture payload");
-            textures = std::make_shared<platform::prepared::Textures>(
-                platform::prepared::read_textures(input));
+            if (from_pack) {
+                auto input = platform::prepared::open_pack_visual_payload(normalized_key);
+                textures = std::make_shared<platform::prepared::Textures>(
+                    platform::prepared::read_textures(*input));
+            } else {
+                std::ifstream input(std::filesystem::u8path(normalized_key), std::ios::binary);
+                if (!input)
+                    throw std::runtime_error("Cannot open prepared skin texture payload");
+                textures = std::make_shared<platform::prepared::Textures>(
+                    platform::prepared::read_textures(input));
+            }
             ++loads_;
         } catch (...) {
             if (failed_.size() < 512)
-                failed_.insert(normalized_key);
+                failed_.insert(cache_key);
             throw;
         }
         // A valid payload incompatible with one LOD must not poison another.
@@ -62,7 +71,7 @@ class PreparedSkinCache {
             entries_.erase(oldest);
             ++evictions_;
         }
-        entries_.emplace(normalized_key, Entry{textures, bytes, ++clock_});
+        entries_.emplace(cache_key, Entry{textures, bytes, ++clock_});
         bytes_ += bytes;
         return textures;
     }
