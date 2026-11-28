@@ -77,8 +77,18 @@ MechWarrior 3 installation with `mw3 --make-starter mech` (see
 generated `zbd/dfn_thor_b.zrd` to `mod/zbd/dfn_example_thor_b.zrd`, and edit its values in
 any text editor.
 
-- `mw3` here is the MW3-RE program the launcher installs. Run it with your own game folder
-  as the install. It writes the starter to `<write dir>\mods\starter_mech\zbd\dfn_thor_b.zrd`.
+- `mw3` here is the MW3-RE program the launcher installs. Give it your own game folder
+  and a settings folder, replacing the example paths:
+
+  ```powershell
+  & "C:\path\to\mw3.exe" --make-starter mech `
+    --install "C:\path\to\MechWarrior 3" `
+    --write-dir "C:\path\to\settings"
+  ```
+
+  It writes the starter to `settings\mods\starter_mech\zbd\dfn_thor_b.zrd`. If a
+  `starter_mech` folder is already there it refuses to overwrite it: use the definition
+  already in it, or rename the folder and run the command again.
 - Add the file before you build the pack. If you add it later, build the pack again and
   install the new archive in the launcher: the pack's file table must list every file,
   so an archive built before the file was added does not hold it.
@@ -111,9 +121,10 @@ What each field means (checked against
   `_` and `-`, at most 40 characters, starting with a letter or digit. Once installed, this
   is also the pack's folder name and its name in tick files (`mod=example-gameplay`).
 - `name`: the title shown in the launcher (`1` to `80` characters).
-- `version`: three numbers separated by dots, such as `"1.0.0"`.
+- `version`: three groups of one to five digits separated by dots, such as `"1.0.0"`.
 - `author`, `description` and `category`: optional text shown in the launcher. `homepage`,
-  which must start with `https://`, is also optional.
+  which must start with `https://`, is also optional. They may be at most 80, 2,000, 40
+  and 240 characters long.
 - `gameplay.root`: the relative path inside the pack to the folder that holds `mod.txt`
   (`"mod"`). Use forward slashes (`/`), never backslashes (`\`).
 
@@ -225,9 +236,11 @@ pack example-gameplay (Example: gameplay only), version 1.0.0
 0 errors, 0 warnings
 ```
 
-- `the game uses this pack, ticked for no entry` means the pack is valid and usable; it
-  shows `no entry` here because `pack_checker.py` uses a fresh temporary settings folder
-  where nothing has been ticked yet.
+- `the game uses this pack, ticked for no entry` means the game accepted what the pack
+  declares. It does not prove the mech's definition or models will load, or that the
+  mech can be played: the report does not open those files. It shows `no entry` here
+  because `pack_checker.py` uses a fresh temporary settings folder where nothing has been
+  ticked yet.
 - `adds mechs:` lists `example_thor_b (Example Thor B)`, read from `mod/mod.txt` by the
   runtime.
 - `0 errors, 0 warnings` means the check succeeded with exit code `0`.
