@@ -73,11 +73,9 @@ the salvage and debriefing lists' scroll arrows click.
 
 **1.7.0 (2026-11-27)** (the full notes are in
 [docs/release-notes-1.7.0.md](docs/release-notes-1.7.0.md)): started on its
-own without game files, the game offers to download the original files; a
-MechWarrior 3 disc in a drive is found; the setup takes reverse-engineered.com's
-compact copy of the original files; a dropped download picks up where it
-stopped; a crash at quit after the sound output changed is fixed (SDL 3.4.20).
-Nothing in play changes.
+own without game files, the game looks for your copy and finds a MechWarrior 3
+disc in a drive; a dropped download picks up where it stopped; a crash at quit
+after the sound output changed is fixed (SDL 3.4.20). Nothing in play changes.
 
 **1.6.1 (2026-11-27)** (the full notes are in
 [docs/release-notes-1.6.1.md](docs/release-notes-1.6.1.md)): the Mac app is

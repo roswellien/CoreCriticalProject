@@ -10,8 +10,7 @@ Rebuild, The Crescent Hawk's Inception and The Crescent Hawks' Revenge and keeps
 - **Mac:** `MW3-alone-v1.8.1-mac.dmg`
 - **Linux:** `MW3-alone-v1.8.1-x86_64.AppImage`
 
-No game files are included. Started without them, MechWarrior 3 finds your copy (an install, a disc or a disc image),
-or offers to download the original game files. Installing over an earlier version keeps your pilots, saves, settings
+No game files are included. Started without them, MechWarrior 3 finds your own copy (an install, a disc or a disc image). Installing over an earlier version keeps your pilots, saves, settings
 and mods.
 
 ## What's new
