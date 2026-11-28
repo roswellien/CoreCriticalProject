@@ -29,12 +29,26 @@
   #define ShortcutComment "MechWarrior 3, Pirate's Moon and MechWarrior 1, rebuilt"
 #endif
 
+; The two AppIds (without braces): /DSharedAppId= and /DAloneAppId= replace them only for the Windows install checks,
+; so a check never touches a player's own registration (docs/windows.md, Packaging).
+#ifndef SharedAppId
+  #define SharedAppId "920C98A6-550D-41A3-839E-540B93B8F40D"
+#endif
+#ifndef AloneAppId
+  #define AloneAppId "8C7000EA-0732-4C93-ACD2-A39F84FC8CCD"
+#endif
+; Inno's AppId spells a leading { as {{; the old registration's key name ([Code]). Here, as an inline {#...} ends at
+; its first }.
+#define AloneAppIdSetting "{{" + AloneAppId + "}"
+#define SharedAppIdSetting "{{" + SharedAppId + "}"
+#define SharedKeyName "{" + SharedAppId + "}_is1"
+
 [Setup]
 ; The same AppId every version: a new installer upgrades the old install in place. MechWarrior 3 alone has its own
 ; (2026-11-28), so it and the launcher's Setup no longer install over each other; mw3.exe is its program, and an
 ; earlier MechWarrior 3 alone (the shared AppId, before 1.8.3) is replaced in its own folder ([Code] below).
 #if Stem == "MW3-alone"
-AppId={{8C7000EA-0732-4C93-ACD2-A39F84FC8CCD}
+AppId={#AloneAppIdSetting}
 AppName=MechWarrior 3
 AppVerName=MechWarrior 3 {#AppVersion}
 DefaultDirName={code:AloneDir}
@@ -42,7 +56,7 @@ DefaultGroupName=MechWarrior 3
 UninstallDisplayName=MechWarrior 3
   #define Program "mw3.exe"
 #else
-AppId={{920C98A6-550D-41A3-839E-540B93B8F40D}
+AppId={#SharedAppIdSetting}
 AppName=MechWarrior 3 Rebuild
 AppVerName=MechWarrior 3 Rebuild {#AppVersion}
 DefaultDirName={autopf}\MechWarrior 3 Rebuild
@@ -74,7 +88,12 @@ LicenseFile={#Dist}\LICENSE.txt
 #endif
 
 [Tasks]
+#if Stem == "MW3-alone"
+; Replacing an earlier MechWarrior 3 alone ([Code]), its own choice: no desktop icon when it had none.
+Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Check: KeepDesktopIcon
+#else
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"
+#endif
 
 [Files]
 Source: "{#Dist}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
@@ -143,9 +162,9 @@ UninstalledAll=%1 was removed from your computer.%n%nYour settings, pilots and s
 // installs into that folder and runs its uninstaller first, so one copy stays and the in-game update's restart of the
 // old path starts the new mw3.exe (2026-11-28).
 const
-  OldKey = 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{920C98A6-550D-41A3-839E-540B93B8F40D}_is1';
+  OldKey = 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{#SharedKeyName}';
 var
-  OldDir, OldUninstaller: String;
+  OldDir, OldUninstaller, OldTasks: String;
 
 function InitializeSetup(): Boolean;
 var
@@ -157,9 +176,15 @@ begin
     if FileExists(AddBackslash(Loc) + 'mw3.exe') and not FileExists(AddBackslash(Loc) + 'mw3pm.exe') then begin
       OldDir := Loc;
       OldUninstaller := RemoveQuotes(Un);
+      if not RegQueryStringValue(HKA, OldKey, 'Inno Setup: Selected Tasks', OldTasks) then OldTasks := '';
       Log('An earlier MechWarrior 3 alone in ' + OldDir + ': replaced in place.');
     end;
   end;
+end;
+
+function KeepDesktopIcon(): Boolean;
+begin
+  Result := (OldDir = '') or (Pos('desktopicon', Lowercase(OldTasks)) > 0);
 end;
 
 function AloneDir(Param: String): String;
