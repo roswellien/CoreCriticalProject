@@ -12,6 +12,7 @@
 #include "gamez/zeffect/zeff_anim_save.h"
 #include "gamez/zclass/cls_zbd.h"
 #include "gamez/zclass/list.h"
+#include "gamez/zutil/ztimer.h"
 #include "mech3/app.h"
 #include "mech3/app_engine.h"
 #include "mech3/app_mech.h"
@@ -527,7 +528,7 @@ void CampaignChain::frame() {
   ++frames_;
   mech3::States& st = mech3::states();
   const zgame::State* now = app_.current();
-  if (now != last_state_) last_state_ = now, frames_in_state_ = 0;
+  if (now != last_state_) last_state_ = now, frames_in_state_ = 0, state_since_s_ = ztimer::state().total_raw;
   ++frames_in_state_;
   if (now == &st.main && mech3::main_menu() && frames_in_state_ == 30) {
     if (wins_ > 0 && !after_credits_) {  // the main menu's enter should have pressed CREDITS
@@ -712,7 +713,9 @@ void CampaignChain::frame() {
     std::printf("mw3: chain credits after %d wins (entered %d): CANCEL\n", wins_, credits_entered_);
     if (scr) scr->cancel.on_left_up();
     after_credits_ = true;
-  } else if (frames_in_state_ == 3000) {
+  } else if (frames_in_state_ >= 3000 && ztimer::state().total_raw - state_since_s_ >= 30.0f) {
+    // Stuck: 3000 frames and 30 s of the game's clock. Frames alone ran out inside a 2 s fade in a hidden Release run
+    // (about 0.4 ms a frame, 2026-11-28).
     const auto* ms = dynamic_cast<const mech3::State*>(now);
     std::printf("mw3: chain stuck in %s\n", ms ? ms->name() : "?");
     done_ = true;
