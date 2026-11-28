@@ -58,6 +58,7 @@ copy /y "%W%\main\build-win\dist\MW3-Rebuild-Setup-*.exe" "%OUT%\" >nul || exit 
 copy /y "%W%\main\build-win\dist\MW3-Rebuild-*-win64.zip" "%OUT%\" >nul || exit /b 1
 python tools\package\old_names.py "%OUT%" || exit /b 1
 python tools\package\sums.py "%OUT%" || exit /b 1
+python tools\package\old_names.py --check "%OUT%" || exit /b 1
 dir /b "%OUT%"
 exit /b 0
 

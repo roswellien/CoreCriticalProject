@@ -87,4 +87,5 @@ else
 fi
 python3 -I tools/package/old_names.py "$OUT"
 python3 -I tools/package/sums.py "$OUT"
+python3 -I tools/package/old_names.py --check "$OUT"
 ls -l "$OUT"
