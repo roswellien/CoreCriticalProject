@@ -55,9 +55,9 @@ From mw3-re's Releases, one package per platform:
 
 | Platform | The launcher (the one updates take) | MechWarrior 3 alone | Pirate's Moon alone | MechWarrior 1 Remake alone |
 |---|---|---|---|---|
-| Windows | `MW3-Rebuild-Setup-<v>.exe` (or `-win64.zip`) | `MW3-alone-Setup-<v>.exe`, `MW3-alone-<v>-win64.zip` | `PM-Rebuild-Setup-<pm v>.exe`, `mw3pm-<pm v>-win64.zip` | `MW1-Remake-Setup-<mw1 v>.exe` (from 1.1.0), `MW1-Remake-<mw1 v>-win64.zip` |
-| Mac | `MW3-Rebuild-<v>-mac.dmg` | `MW3-alone-<v>-mac.dmg` | `PM-Rebuild-<pm v>-mac.dmg` | `MW1-Remake-<mw1 v>-mac.dmg` |
-| Linux | `MW3-Rebuild-<v>-x86_64.AppImage` | `MW3-alone-<v>-x86_64.AppImage` | `PM-Rebuild-<pm v>-x86_64.AppImage` | `MW1-Remake-<mw1 v>-x86_64.AppImage` |
+| Windows | `MW3-Rebuild-Setup-<v>.exe` (or `-win64.zip`) | `Mech3-Setup-<v>.exe`, `Mech3-<v>-win64.zip` | `PM-Rebuild-Setup-<pm v>.exe`, `mw3pm-<pm v>-win64.zip` | `MW1-Remake-Setup-<mw1 v>.exe` (from 1.1.0), `MW1-Remake-<mw1 v>-win64.zip` |
+| Mac | `MW3-Rebuild-<v>-mac.dmg` | `Mech3-<v>-mac.dmg` | `PM-Rebuild-<pm v>-mac.dmg` | `MW1-Remake-<mw1 v>-mac.dmg` |
+| Linux | `MW3-Rebuild-<v>-x86_64.AppImage` | `Mech3-<v>-x86_64.AppImage` | `PM-Rebuild-<pm v>-x86_64.AppImage` | `MW1-Remake-<mw1 v>-x86_64.AppImage` |
 
 **Since 1.3.0 the launcher's package (`MW3-Rebuild-...`, named BattleTech)
 holds the launcher alone.** Each game card installs its game from that

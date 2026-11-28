@@ -450,7 +450,8 @@ downloads each game when you press its DOWNLOAD:
 | Linux | `MW3-Rebuild-<version>-x86_64.AppImage` | Make it executable (`chmod +x`) and run it. |
 
 This repo's [Releases](../../releases) hold MechWarrior 3 alone
-(`MW3-alone-*`), without the launcher.
+(`Mech3-*`; from 1.8.3, with the same files also under the older
+`MW3-alone-*` names), without the launcher.
 
 **On a Mac:** from 1.6.1 the app is signed and notarized by Apple, so it
 opens like any other app. A copy of 1.6.0 or older is not signed, and macOS

@@ -152,7 +152,8 @@ the kit's DESIGN.md, Updates). MechWarrior 3 fills `MenuHooks::update`:
 - **Its releases:** the recipe is `mw3`, repository `mech3-re`, tags `v<version>`,
   this copy `MW3_VERSION`. The release file by install kind is
   `sdlfe::update_file` (sdl_update.h). Windows' Setup installs take
-  `MW3-alone-Setup-<tag>.exe` and an unpacked Windows folder the `-win64.zip`. The
+  `Mech3-Setup-<tag>.exe` and an unpacked Windows folder the `-win64.zip` (1.8.2 and
+  earlier: `MW3-alone-*`, which releases keep as copies; release.md, Old names). The
   Mac takes the `-mac.dmg` and Linux the `-x86_64.AppImage`. These are MechWarrior
   3's own downloads, the same the launcher's catalog names.
 - **Where to look:** the signed catalog at the three addresses the launcher asks

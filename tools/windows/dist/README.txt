@@ -20,7 +20,7 @@ and start both; this package is MechWarrior 3 on its own.
 
 Installing
 ----------
-Run MW3-alone-Setup.exe and start "MechWarrior 3" from the Start menu or the
+Run the Mech3 Setup and start "MechWarrior 3" from the Start menu or the
 desktop. It installs to Program Files\MechWarrior 3 (or, for just you, your
 own Programs folder). A MechWarrior 3 Rebuild installed on its own before
 1.8.3 is replaced in its own folder.

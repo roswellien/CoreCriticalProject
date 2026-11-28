@@ -200,11 +200,22 @@ branch) go beside `mw1.exe`, in the .app's Resources and in the AppImage's
 
 | Platform | Combined (the updater's) | MechWarrior 3 alone | Pirate's Moon alone |
 |---|---|---|---|
-| Windows | `MW3-Rebuild-Setup-<v>.exe`, `MW3-Rebuild-<v>-win64.zip` | `MW3-alone-Setup-<v>.exe`, `MW3-alone-<v>-win64.zip` | `PM-Rebuild-Setup-<pm v>.exe`, `mw3pm-<pm v>-win64.zip` |
-| Mac | `MW3-Rebuild-<v>-mac.dmg` | `MW3-alone-<v>-mac.dmg` | `PM-Rebuild-<pm v>-mac.dmg` |
-| Linux | `MW3-Rebuild-<v>-x86_64.AppImage` | `MW3-alone-<v>-x86_64.AppImage` | `PM-Rebuild-<pm v>-x86_64.AppImage` |
+| Windows | `MW3-Rebuild-Setup-<v>.exe`, `MW3-Rebuild-<v>-win64.zip` | `Mech3-Setup-<v>.exe`, `Mech3-<v>-win64.zip` | `PM-Rebuild-Setup-<pm v>.exe`, `mw3pm-<pm v>-win64.zip` |
+| Mac | `MW3-Rebuild-<v>-mac.dmg` | `Mech3-<v>-mac.dmg` | `PM-Rebuild-<pm v>-mac.dmg` |
+| Linux | `MW3-Rebuild-<v>-x86_64.AppImage` | `Mech3-<v>-x86_64.AppImage` | `PM-Rebuild-<pm v>-x86_64.AppImage` |
 
-The combined and MW3-alone Windows installers share 1.0's AppId, so either
+**Old names (2026-11-28).** MechWarrior 3 alone was `MW3-alone-*` up to
+1.8.2, and every released copy asks its update for that exact name. So each
+release also carries byte copies of its files under the old names:
+`tools/package/old_names.txt` lists them (`Mech3- MW3-alone-`),
+`old_names.py` makes the copies before `sums.py`, and `old_names.py --check`
+after it fails the build unless every new name has its same-bytes old copy,
+both in SHA256SUMS. The line goes when the download counts show the old names
+are no longer fetched. From 1.8.3 a copy reads its file name from the signed
+catalog's `files` first (the setup kit's DESIGN.md, Release file names), so a
+later rename needs no copies.
+
+The combined and MechWarrior 3 alone Windows installers share 1.0's AppId, so either
 upgrades an existing install in place (MW3 alone removes a combined install's
 `mw3pm.exe`, and MW1's `mw1.exe` and `mw1data\`); PM alone has its own. The Mac apps are "MechWarrior 3.app"
 (combined and MW3 alone, one bundle id, replacing 1.0's) and "Pirate's

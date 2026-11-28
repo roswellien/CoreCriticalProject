@@ -5,9 +5,12 @@ Rebuild, The Crescent Hawk's Inception and The Crescent Hawks' Revenge and keeps
 
 ## Download
 
-- **Windows:** `MW3-alone-Setup-v1.8.3.exe` (or `MW3-alone-v1.8.3-win64.zip`)
-- **Mac:** `MW3-alone-v1.8.3-mac.dmg`
-- **Linux:** `MW3-alone-v1.8.3-x86_64.AppImage`
+- **Windows:** `Mech3-Setup-v1.8.3.exe` (or `Mech3-v1.8.3-win64.zip`)
+- **Mac:** `Mech3-v1.8.3-mac.dmg`
+- **Linux:** `Mech3-v1.8.3-x86_64.AppImage`
+
+The `MW3-alone-*` files are the same files under their old names, for copies of 1.8.2 and earlier to update
+themselves.
 
 No game files are included. Started without them, MechWarrior 3 finds your copy (an install, a disc or a disc image),
 or offers to download the original game files. Installing over an earlier version keeps your pilots, saves, settings
