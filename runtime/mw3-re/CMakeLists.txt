@@ -107,6 +107,7 @@ add_library(mw3core STATIC
   src/gamez/zclass/cls_mechlib.cpp
   src/gamez/zclass/cls_mechlib_json.cpp
   src/gamez/zclass/cls_node.cpp
+  src/gamez/zclass/interp.cpp  # ours (#485): drawing between fixed simulation steps
   src/gamez/zclass/cls_util.cpp
   src/gamez/zclass/cls_world.cpp
   src/gamez/zclass/cls_zbd.cpp
@@ -238,6 +239,8 @@ add_library(mw3core STATIC
   src/mech3/mech_waynet.cpp
   src/mech3/veh_controls.cpp
   src/mech3/veh_move.cpp
+  src/mech3/step_log.cpp  # ours (#485): --step-log, one record per simulation step
+  src/mech3/fixed_step.cpp  # ours (#485): the mission simulation's fixed 1/30 s step
   src/mech3/veh_stealth.cpp
   src/mech3/game_editor.cpp
   src/mech3/game_editor_net.cpp
@@ -374,6 +377,8 @@ add_library(mw3core STATIC
   src/upgrades/mods/mod_test.cpp
   src/upgrades/mods/mod_needs.cpp
   src/upgrades/mods/campaign_entries.cpp
+  src/upgrades/mods/content_report.cpp
+  src/upgrades/mods/pack_manifest.cpp
   src/upgrades/mods/entry_pilot_copy.cpp
   src/upgrades/mods/entry_run.cpp
   src/upgrades/mods/mods_delete.cpp
@@ -656,6 +661,35 @@ if(MSVC)
 endif()
 add_test(NAME mw3render_worker_checks COMMAND mw3render_worker_checks)
 set_tests_properties(mw3render_worker_checks PROPERTIES TIMEOUT 15)
+add_executable(mw3game_health_checks tests/test_game_health.cpp)
+target_include_directories(mw3game_health_checks PRIVATE src)
+# The header lines' shared format sample, read by the launcher's checks too (#521).
+target_compile_definitions(mw3game_health_checks PRIVATE
+  "MW3_HEADER_SAMPLE=\"${CMAKE_CURRENT_SOURCE_DIR}/../../tests/fixtures/game_header_lines.txt\"")
+if(MSVC)
+  target_compile_options(mw3game_health_checks PRIVATE /EHsc)
+endif()
+add_test(NAME mw3game_health_checks COMMAND mw3game_health_checks)
+set_tests_properties(mw3game_health_checks PROPERTIES TIMEOUT 15)
+# Log line stamping, the problems log and MW3_LOG repeat counts (#521).
+add_executable(mw3log_lines_checks tests/test_log_lines.cpp)
+target_include_directories(mw3log_lines_checks PRIVATE src)
+if(MSVC)
+  target_compile_options(mw3log_lines_checks PRIVATE /EHsc)
+endif()
+add_test(NAME mw3log_lines_checks COMMAND mw3log_lines_checks)
+set_tests_properties(mw3log_lines_checks PROPERTIES TIMEOUT 15)
+# RunLog with real pipes: the drain before a fast exit (#521).
+add_executable(mw3run_log_checks tests/test_run_log.cpp src/frontend/sdl/run_log.cpp
+                                 src/frontend/sdl/log_start.cpp)
+target_include_directories(mw3run_log_checks PRIVATE src)
+target_link_libraries(mw3run_log_checks PRIVATE Threads::Threads)
+target_compile_definitions(mw3run_log_checks PRIVATE MW3_TEST_TMP="${CMAKE_CURRENT_BINARY_DIR}/test-tmp")
+if(MSVC)
+  target_compile_options(mw3run_log_checks PRIVATE /EHsc)
+endif()
+add_test(NAME mw3run_log_checks COMMAND mw3run_log_checks)
+set_tests_properties(mw3run_log_checks PROPERTIES TIMEOUT 15)
 add_executable(mw3derived_cache_checks tests/test_derived_cache.cpp)
 target_include_directories(mw3derived_cache_checks PRIVATE src)
 target_link_libraries(mw3derived_cache_checks PRIVATE Threads::Threads)
@@ -671,6 +705,14 @@ if(MSVC)
   target_compile_options(mw3prepared_checks PRIVATE /EHsc)
 endif()
 add_test(NAME mw3prepared_checks COMMAND mw3prepared_checks)
+# How the renderer reports and stores textures (#518); pure code, no GPU needed.
+add_executable(mw3texture_checks tests/test_texture_storage.cpp)
+target_include_directories(mw3texture_checks PRIVATE src)
+if(MSVC)
+  target_compile_options(mw3texture_checks PRIVATE /EHsc)
+endif()
+add_test(NAME mw3texture_checks COMMAND mw3texture_checks)
+set_tests_properties(mw3texture_checks PROPERTIES TIMEOUT 30)
 add_executable(mw3menu_background_checks tests/test_prepared_menu_background.cpp)
 target_link_libraries(mw3menu_background_checks PRIVATE mw3core)
 if(MSVC)
@@ -693,6 +735,8 @@ add_executable(mw3tests
   tests/test_mech_reader.cpp
   tests/test_msvc_rand.cpp
   tests/test_ztimer.cpp
+  tests/test_fixed_step.cpp
+  tests/test_interp.cpp
   tests/test_zgameapp.cpp
   tests/test_app.cpp
   tests/test_mainmenu.cpp
@@ -728,6 +772,7 @@ add_executable(mw3tests
   tests/test_hd_movie.cpp
   tests/test_mods.cpp
   src/upgrades/mods/tests/test_pack_library.cpp
+  src/upgrades/mods/tests/test_content_report.cpp
   tests/test_mod_install.cpp
   tests/test_import_folder.cpp
   tests/test_found_worlds.cpp
@@ -1044,6 +1089,7 @@ if(SDL3_FOUND)
       src/frontend/sdl/sdl_update.cpp
       src/frontend/sdl/sdl_restart.cpp
       src/frontend/sdl/crash_report.cpp
+      src/frontend/sdl/run_log.cpp
       src/frontend/sdl/win_cmdline.cpp
       tests/test_net_enet.cpp
       tests/test_net_upnp.cpp

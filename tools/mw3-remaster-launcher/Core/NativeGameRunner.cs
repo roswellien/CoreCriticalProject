@@ -45,6 +45,32 @@ public sealed class NativeGameRunner
     }
 
     public const string ProfileId = "native-preview";
+    public static string StandardWriteDirectory(string dataRoot) =>
+        Path.GetFullPath(Path.Combine(dataRoot, "mw3-re", "profiles", ProfileId));
+
+    public ProcessStartInfo ContentReportCommand(string gameDirectory, string packLibrary)
+    {
+        var root = FindRuntimeRoot() ?? throw new FileNotFoundException("The bundled runtime is missing.");
+        var contract = Mw3ReRuntimeContract.ReadStructure(root);
+        return CreateContentReportCommand(contract.Executable, gameDirectory,
+            StandardWriteDirectory(_dataRoot), packLibrary);
+    }
+
+    public static ProcessStartInfo CreateContentReportCommand(string executable, string gameDirectory,
+        string writeDirectory, string packLibrary)
+    {
+        var start = new ProcessStartInfo(Path.GetFullPath(executable))
+        {
+            UseShellExecute = false, CreateNoWindow = true,
+            RedirectStandardOutput = true, RedirectStandardError = true,
+            StandardOutputEncoding = Encoding.UTF8, StandardErrorEncoding = Encoding.UTF8,
+            WorkingDirectory = Path.GetDirectoryName(Path.GetFullPath(executable))!
+        };
+        foreach (var argument in new[] { "--content-report", "--install", Path.GetFullPath(gameDirectory),
+            "--write-dir", Path.GetFullPath(writeDirectory), "--pack-library", Path.GetFullPath(packLibrary) })
+            start.ArgumentList.Add(argument);
+        return start;
+    }
     /// <summary>The largest scenery distance the native runtime accepts in this release.</summary>
     public const int MaxDrawDistance = 3200;
 
@@ -59,6 +85,12 @@ public sealed class NativeGameRunner
 
     public string? LastLogPath { get; private set; }
     public string? LastRuntimeVersion { get; private set; }
+
+    /// <summary>
+    /// Milliseconds from process start to the game's first frame in the latest launch, or
+    /// null when it never drew one. Problems logged before it are startup noise.
+    /// </summary>
+    public long? LastFirstFrameMilliseconds { get; private set; }
     public Task<int>? LastSessionCompletion { get; private set; }
 
     public static Mw3ReWindowMode WindowModeForSettings(string savedWindowMode) => savedWindowMode switch
@@ -234,6 +266,45 @@ public sealed class NativeGameRunner
         return arguments;
     }
 
+    /// <summary>
+    /// Checks whether any installed pack in the library contains a schema 3 gameplay payload.
+    /// When at least one such pack is installed, the launcher passes --pack-library &lt;folder&gt;
+    /// to the native runtime (#646).
+    /// </summary>
+    public static bool HasInstalledGameplayPack(string dataRoot, out string modsFolder)
+    {
+        modsFolder = Path.GetFullPath(Path.Combine(GameCatalog.PackBase(dataRoot, GameCatalog.Mw3), "mods"));
+        if (!Directory.Exists(modsFolder)) return false;
+
+        foreach (var dir in Directory.GetDirectories(modsFolder))
+        {
+            if (Path.GetFileName(dir).StartsWith('.')) continue;
+            var manifestFile = Path.Combine(dir, "pack.json");
+            if (!File.Exists(manifestFile)) continue;
+            try
+            {
+                var manifest = PackStorage.ReadManifest(manifestFile);
+                if (manifest.SchemaVersion == 3 && manifest.Gameplay != null &&
+                    string.Equals(Path.GetFileName(dir), manifest.Id, StringComparison.Ordinal))
+                {
+                    return true;
+                }
+            }
+            catch
+            {
+                // Broken or unreadable manifests do not qualify
+            }
+        }
+        return false;
+    }
+
+    public static IReadOnlyList<string> PackLibraryArguments(string dataRoot)
+    {
+        if (HasInstalledGameplayPack(dataRoot, out var folder))
+            return new[] { "--pack-library", folder };
+        return Array.Empty<string>();
+    }
+
     /// <summary>Project saved choices and prepared inputs; the planner applies shadow dependencies.</summary>
     public static Mw3RePlanningOptions PlanningOptionsForSettings(LauncherSettings settings,
         Mw3ReRuntimeContract contract, int drawDistance, IReadOnlyList<string> models,
@@ -332,6 +403,7 @@ public sealed class NativeGameRunner
         }
 
         LastRuntimeVersion = null;
+        LastFirstFrameMilliseconds = null;
         LastSessionCompletion = null;
         NativeSessionDiagnosticsBaseline? baseline = null;
         // Keep updates and pack changes out of the active MW3-RE session.
@@ -348,8 +420,10 @@ public sealed class NativeGameRunner
                 try
                 {
                     var exit = await GameRunner.WaitForCompletionAsync(process).ConfigureAwait(false);
-                    if (exit != 0)
-                        PlaytestDiagnostics.CollectNativeSessionArtifacts(baseline, session);
+                    // Copy the game's own log on every exit, not only crashes: a session that
+                    // ran out of video memory can recover and exit cleanly, and Export Report
+                    // reads this copy, so without it a clean exit exports no game log at all.
+                    PlaytestDiagnostics.CollectNativeSessionArtifacts(baseline, session);
                     return exit;
                 }
                 finally
@@ -406,7 +480,7 @@ public sealed class NativeGameRunner
         var (models, environments) = SelectPreviewPacks(activePacks);
         var uiPacks = SelectUiPacks(activePacks, log);
         var skinPacks = SelectSkinPacks(activePacks, log);
-        var writeDirectory = Path.Combine(_dataRoot, "mw3-re", "profiles", ProfileId);
+        var writeDirectory = StandardWriteDirectory(_dataRoot);
         log("Startup: Preparing controls...");
         var (inputBindings, headlightBindings) = PrepareLaunchControls(launchControls, _dataRoot,
             writeDirectory, validation.GameDirectory, settings, controllerProfile, log);
@@ -480,6 +554,12 @@ public sealed class NativeGameRunner
         {
             log("Music pack not used for this launch: " + error.Message);
         }
+
+        var packLibraryArguments = PackLibraryArguments(_dataRoot);
+        argv.AddRange(packLibraryArguments);
+        if (packLibraryArguments.Count > 0)
+            log("Pack library enabled for schema 3 gameplay packs: " + packLibraryArguments[1]);
+
         var start = new ProcessStartInfo(argv[0])
         {
             WorkingDirectory = plan.RootElement.GetProperty("working_directory").GetString()!,
@@ -514,7 +594,8 @@ public sealed class NativeGameRunner
         process.BeginOutputReadLine();
         process.BeginErrorReadLine();
         log("MW3-RE PID " + process.Id);
-        _ = ObserveReadinessAsync(process, readyFile, log);
+        _ = ObserveReadinessAsync(process, readyFile, log,
+            milliseconds => LastFirstFrameMilliseconds = milliseconds);
         return process;
     }
 
@@ -595,7 +676,8 @@ public sealed class NativeGameRunner
     /// Follows the game's ready/status files (they work even when the GUI native host sends its
     /// stdout to its own log) until the main menu is on screen, logging timings and progress.
     /// </summary>
-    public static async Task ObserveReadinessAsync(Process process, string readyFile, Action<string> log)
+    public static async Task ObserveReadinessAsync(Process process, string readyFile, Action<string> log,
+        Action<long>? onFirstFrame = null)
     {
         var clock = Stopwatch.StartNew();
         string lastStatus = "";
@@ -624,7 +706,9 @@ public sealed class NativeGameRunner
                 if (!shown && File.Exists(readyFile))
                 {
                     shown = true;
-                    log($"Native first frame: {clock.ElapsedMilliseconds} ms after process start");
+                    var firstFrameMilliseconds = clock.ElapsedMilliseconds;
+                    onFirstFrame?.Invoke(firstFrameMilliseconds);
+                    log($"Native first frame: {firstFrameMilliseconds} ms after process start");
                 }
                 if (!menu && File.Exists(readyFile + ".menu"))
                 {

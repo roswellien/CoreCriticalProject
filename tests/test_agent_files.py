@@ -3,6 +3,7 @@
 import importlib.util
 import io
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -126,6 +127,14 @@ class PathTests(FixtureTree):
         self.assertEqual(
             messages(self.check()),
             [".github/copilot-instructions.md names `AGENT.md`, which isn't tracked."],
+        )
+
+    def test_gemini_file_import_is_checked(self):
+        # Gemini CLI, like Claude Code, skips a missing @ import without a warning.
+        self.write("GEMINI.md", "@AGENT.md\n")
+        self.assertEqual(
+            messages(self.check()),
+            ["GEMINI.md imports @AGENT.md, which isn't tracked."],
         )
 
     def test_tokens_that_are_not_paths_are_skipped(self):
@@ -295,6 +304,53 @@ class SyncTests(FixtureTree):
             syncer.sync(self.root, [])
         self.assertTrue(self.copy("core-critical-new/SKILL.md").exists())
         self.assertFalse(self.copy("core-critical-demo").exists())
+
+    def test_ignored_untracked_copy_file_with_no_source_is_left_in_place(self):
+        # OS litter such as Thumbs.db in a copy skill folder should not stop sync.
+        self.write_skill()
+        self.write(".claude/skills/core-critical-demo/Thumbs.db", "litter\n")
+        ignored = frozenset([".claude/skills/core-critical-demo/Thumbs.db"])
+        changes = syncer.sync(self.root, [], ignored_paths=ignored)
+        self.assertEqual(changes, ["added .claude/skills/core-critical-demo/SKILL.md"])
+        self.assertTrue(self.copy("core-critical-demo/Thumbs.db").exists())
+
+    def test_ignored_source_file_is_not_copied(self):
+        # An ignored file in a source skill folder should be omitted from the copy.
+        self.write_skill()
+        self.write(".agents/skills/core-critical-demo/Thumbs.db", "litter\n")
+        ignored = frozenset([".agents/skills/core-critical-demo/Thumbs.db"])
+        changes = syncer.sync(self.root, [], ignored_paths=ignored)
+        self.assertEqual(changes, ["added .claude/skills/core-critical-demo/SKILL.md"])
+        self.assertTrue(self.copy("core-critical-demo/SKILL.md").exists())
+        self.assertFalse(self.copy("core-critical-demo/Thumbs.db").exists())
+
+    def test_file_under_ignored_folder_is_left_alone(self):
+        # Build artifacts in an ignored folder should not stop sync and stay in place.
+        self.write_skill()
+        self.write(".claude/skills/core-critical-demo/__pycache__/x.pyc", "bytecode\n")
+        ignored = frozenset([".claude/skills/core-critical-demo/__pycache__/"])
+        changes = syncer.sync(self.root, [], ignored_paths=ignored)
+        self.assertEqual(changes, ["added .claude/skills/core-critical-demo/SKILL.md"])
+        self.assertTrue(self.copy("core-critical-demo/__pycache__/x.pyc").exists())
+
+    def test_ignored_copy_is_not_overwritten_by_its_source(self):
+        # A copy-side ignore rule must keep sync from overwriting that copy.
+        self.write_skill()
+        self.write(".agents/skills/core-critical-demo/notes.txt", "Source notes.\n")
+        self.write(".claude/skills/core-critical-demo/notes.txt", "Local notes.\n")
+        ignored = frozenset([".claude/skills/core-critical-demo/notes.txt"])
+        changes = syncer.sync(self.root, [], ignored_paths=ignored)
+        self.assertEqual(changes, ["added .claude/skills/core-critical-demo/SKILL.md"])
+        self.assertEqual(self.copy("core-critical-demo/notes.txt").read_text(), "Local notes.\n")
+
+    @unittest.skipUnless(shutil.which("git"), "needs git")
+    def test_git_lists_ignored_non_ascii_names_unquoted(self):
+        # Without -z git would return the name C-quoted ("caf\303\251.pyc"), matching nothing.
+        subprocess.run(["git", "init", "-q"], cwd=self.root, check=True)
+        self.write(".gitignore", "*.pyc\n")
+        self.write(".claude/skills/core-critical-demo/café.pyc", "bytecode\n")
+        ignored = syncer.ignored_paths_from_git(self.root)
+        self.assertIn(".claude/skills/core-critical-demo/café.pyc", ignored)
 
     def test_missing_source_stops(self):
         self.write(".claude/skills/core-critical-demo/SKILL.md", SKILL)

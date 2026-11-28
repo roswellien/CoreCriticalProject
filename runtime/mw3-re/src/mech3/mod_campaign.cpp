@@ -12,6 +12,7 @@
 #include "mech3/mission.h"
 #include "mech3/pilot.h"
 #include "upgrades/mods/campaign_entries.h"
+#include "upgrades/mods/content_io.h"
 #include "upgrades/reference/reference.h"
 
 namespace mech3 {
@@ -122,11 +123,13 @@ bool campaign_parse(const std::string& text, ModCampaign* out) {
   return out->error.empty();
 }
 
-bool campaign_load(const std::string& mod_path, const std::string& mod, const std::string& file, ModCampaign* out) {
+bool campaign_load(const std::string& mod_path, const std::string& mod, const std::string& file, ModCampaign* out, size_t text_limit, content_io::Budget* budget) {
   out->mod = mod;
   out->file = file;
-  const fs::path rel = fs::path(file).lexically_normal();
-  std::string stem = rel.filename().string();
+  // The report opts into native UTF-8 paths and a bounded reader. Ordinary
+  // startup retains its existing read and filename interpretation below.
+  const fs::path rel = (text_limit ? fs::u8path(file) : fs::path(file)).lexically_normal();
+  std::string stem = text_limit ? content_io::utf8(rel.filename()) : rel.filename().string();
   if (lower(stem).size() > 4 && lower(stem).compare(stem.size() - 4, 4, ".txt") == 0) stem.resize(stem.size() - 4);
   out->id = stem;
   bool ok_id = !stem.empty() && stem.size() <= 32;
@@ -138,6 +141,16 @@ bool campaign_load(const std::string& mod_path, const std::string& mod, const st
   if (!ok_id) {
     out->error = "campaign=" + file + ": its name (its pilots' folder) is letters, digits, _ and -, up to 32";
     return false;
+  }
+  if (text_limit) {
+    fs::path path = fs::u8path(mod_path);
+    for (const auto& part : rel) {
+      path /= part;
+      if (content_io::is_link(path)) { out->error = "A campaign path is a link."; return false; }
+    }
+    std::string text;
+    if (!content_io::read_text(path, text_limit, &text, &out->error, budget)) return false;
+    return campaign_parse(text, out);
   }
   std::ifstream f(fs::path(mod_path) / rel);
   if (!f) {
