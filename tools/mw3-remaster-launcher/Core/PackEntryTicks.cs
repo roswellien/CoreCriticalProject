@@ -159,15 +159,18 @@ public sealed class PackEntryTicks
         Add("mp", "Multiplayer");
 
         var mods = Path.Combine(WriteDirectory, "mods");
+        var playerModDirectories = ReadDirectories(mods, "Player mods", warnings);
+        var playerModNames = playerModDirectories.Select(Path.GetFileName)
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
         // Player-mod discovery is read-only. Like the runtime, it follows redirected mods folders.
-        foreach (var directory in ReadDirectories(mods, "Player mods", warnings).OrderBy(path => path, StringComparer.Ordinal))
+        foreach (var directory in playerModDirectories.OrderBy(path => path, StringComparer.Ordinal))
             AddModEntries(directory, Path.GetFileName(directory), Add, warnings);
         foreach (var pack in installedPacks.Where(pack => pack.HasGameplay))
         {
-            // The runtime leaves a pack out when a player's mod already owns its folder name.
+            // find_pack_mods reserves every player folder name, even without mod.txt.
             try
             {
-                if (File.Exists(Path.Combine(mods, pack.Id, "mod.txt"))) continue;
+                if (playerModNames.Contains(pack.Id)) continue;
                 AddModEntries(PackStorage.Resolve(pack.DirectoryPath, pack.Gameplay!.Root), pack.Id, Add, warnings);
             }
             catch (Exception error) when (IsDiscoveryFailure(error))

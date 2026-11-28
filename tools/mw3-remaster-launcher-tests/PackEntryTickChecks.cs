@@ -482,7 +482,7 @@ public static class PackEntryTickChecks
         cases.Add(("r2-campaign-labels", CampaignLabels));
         foreach (var kind in new[] { "locked-read", "locked-replace", "read-only" })
             cases.Add(($"663-uninstall-{kind}", folder => UninstallBlockedTick(folder, kind)));
-        cases.Add(("663-empty-mod-clash", EmptyModClash));
+        cases.Add(("663-player-folder-clash", PlayerFolderClash));
         cases.Add(("663-duplicate-warning", DuplicateWarning));
         cases.Add(("r2-locked-tick-read", folder => BlockedDefaults(folder, denyReads: true)));
         cases.Add(("r2-unreadable-player-mod", UnreadablePlayerMod));
@@ -677,18 +677,37 @@ public static class PackEntryTickChecks
         Assert(Directory.GetFiles(Path.GetDirectoryName(path)!, "*.new").Length == 0, "Cleanup left temporary files.");
     }
 
-    private static void EmptyModClash(string root)
+    private static void PlayerFolderClash(string root)
     {
-        var manager = new PackManager(root, entryTicks: new PackEntryTicks(root, gameIsRunning: () => false));
-        var empty = Path.Combine(manager.EntryTicks.WriteDirectory, "mods", "example-campaign");
-        Directory.CreateDirectory(empty);
-        var pack = manager.InstallPack(Archive(root, "gameplay-only", campaign: true));
-        Assert(manager.ReadEntryTicks(pack).Any(tick => tick.Entry.Id == "example-campaign~First" && tick.IsTicked),
-            "Empty player-mod folder hid the pack's campaign.");
-        File.WriteAllText(Path.Combine(empty, "mod.txt"), "name=Player mod\nkind=assets\n");
-        File.Delete(Path.Combine(manager.EntryTicks.WriteDirectory, "campaigns", "example-campaign~First", "mw3-campaign.txt"));
-        Assert(manager.EntryTicks.Entries([pack]).All(entry => entry.Id != "example-campaign~First"),
-            "Real player mod did not take precedence.");
+        // Mirror find_pack_mods and pack_library_player_folder_clash_wins_even_without_mod_txt:
+        // every player folder reserves its name, with case ignored, even without mod.txt.
+        foreach (var (folderName, caseName) in new[]
+        {
+            ("example-campaign", "lowercase"), ("EXAMPLE-CAMPAIGN", "uppercase")
+        })
+        {
+            foreach (var hasModFile in new[] { false, true })
+            {
+                var caseRoot = Path.Combine(root, caseName + (hasModFile ? "-with-mod" : "-empty"));
+                Directory.CreateDirectory(caseRoot);
+                var manager = new PackManager(caseRoot,
+                    entryTicks: new PackEntryTicks(caseRoot, gameIsRunning: () => false));
+                var playerFolder = Path.Combine(manager.EntryTicks.WriteDirectory, "mods", folderName);
+                Directory.CreateDirectory(playerFolder);
+                if (hasModFile)
+                    File.WriteAllText(Path.Combine(playerFolder, "mod.txt"), "name=Player mod\nkind=assets\n");
+                var pack = manager.InstallPack(Archive(caseRoot, "gameplay-only", campaign: true));
+                const string campaignEntry = "example-campaign~First";
+                Assert(manager.EntryTicks.Entries([pack]).All(entry => entry.Id != campaignEntry) &&
+                    manager.ReadEntryTicks(pack).All(tick => tick.Entry.Id != campaignEntry),
+                    "Player folder clash offered a rejected pack's campaign: " + folderName +
+                    ", mod.txt present: " + hasModFile);
+                Assert(!Directory.Exists(Path.GetDirectoryName(TickPath(manager.EntryTicks.WriteDirectory, campaignEntry))),
+                    "Player folder clash default-ticked a rejected pack's campaign.");
+                Assert(manager.ReadEntryTicks(pack).Any(tick => tick.Entry.Id == "ia" && tick.IsTicked),
+                    "Player folder clash prevented unrelated default ticks.");
+            }
+        }
     }
 
     private static void DuplicateWarning(string root)
