@@ -1206,10 +1206,6 @@ class PackCheckerTests(unittest.TestCase):
             )
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class PrintablePaths(unittest.TestCase):
     """What is printed from a report's problem: machine paths go, pack paths stay."""
 
@@ -1259,3 +1255,7 @@ class CorruptArchive(unittest.TestCase):
             archive_path.write_bytes(damaged)
             with self.assertRaises(pack_checker.UnsafeArchiveError):
                 pack_checker.unpack_archive(archive_path, Path(folder) / "out")
+
+
+if __name__ == "__main__":
+    unittest.main()
