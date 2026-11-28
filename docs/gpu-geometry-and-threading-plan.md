@@ -231,10 +231,10 @@ Two attempts on 2026-11-27 failed before scoring (lost window focus, then `buffe
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | c1mp1 (16 mechs) | 11.52 ms | 13.29 ms | +15.4% | 2.1% | 87.7 / 75.0 | 19.9 / 19.4 |
 | c2mp2 | 20.35 ms | 22.98 ms | +13.0% | 0.9% | 49.1 / 43.3 | 37.0 / 30.1 |
-| c3mp1 | 13.56 ms | 17.50 ms | +29.0% | 0.9% | 74.0 / 57.2 | 35.4 / 32.1 |
-| c4mp2 | 13.02 ms | 16.73 ms | +28.6% | 4.9% | 76.0 / 61.2 | 30.9 / 24.1 |
+| c3mp1 | 13.56 ms | 17.50 ms | +29.0% | 0.9% | 74.0 / 57.2 | 35.4 / 32.0 |
+| c4mp2 | 13.01 ms | 16.73 ms | +28.6% | 4.9% | 76.0 / 61.2 | 30.9 / 24.1 |
 
-`compare.py` reports a regression in every scene and +21.3% overall against a 4.9% noise bound. Draw distance 3200 costs 1.8 to 3.9 ms per presented frame in these replays, so geometry and its submission are a real share of frame time, and reducing them is worth a measured follow-up. The 16-mech scene's 1% low barely moves (about 20 FPS in both arms), so its worst frames come from something other than draw distance. c2mp2 is the slowest scene in both arms; it averages about 42 active effect lights against 12 to 25 elsewhere, which points to lighting cost rather than geometry, but that is not measured here. This is replay present throughput, not a CPU or GPU profile, and it does not attribute the extra time to a stage.
+`compare.py` reports a regression in every scene and +21.3% overall against a 4.9% noise bound. Raising draw and fog distance together adds 1.8 to 3.9 ms per presented frame in these replays. The 16-mech scene's 1% low is about 20 FPS in both arms. c2mp2 is the slowest scene in both arms, and its per-scene `summary.json` records about 42 active effect lights on average against 12 to 25 in the other scenes. These are observations only: replay present throughput is not a CPU or GPU profile, so it does not assign the added time to geometry, submission or any other stage, and it does not explain the 1% lows or the gap between maps. A stage profile is needed before choosing a geometry change, and a lighting on/off comparison is needed before attributing c2mp2's lower frame rate to lighting.
 
 ## Interpreting the geometry results
 
