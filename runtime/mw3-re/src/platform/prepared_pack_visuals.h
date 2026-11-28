@@ -52,6 +52,7 @@ select_pack_visuals(const std::string &library, const std::vector<std::string> &
                     std::vector<std::string> &log);
 bool admit_pack_visual(const PackVisualBinding &binding, PackVisualBudget &budget,
                        std::vector<std::string> &log);
+void log_pack_visuals(const std::vector<std::string> &log);
 PackPayload read_pack_payload(const PackFileSet &files, const std::string &path);
 std::unique_ptr<std::istream> open_pack_visual_payload(const PackFileSet &files,
                                                        const std::string &path);

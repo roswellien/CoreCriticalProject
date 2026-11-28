@@ -28,15 +28,46 @@ const auto explicit_regression = [&] {
                     loaded.resolve_skin("mech_authored.flt", -2),
                 "Explicit retail/catalogue skins through junction did not load");
     };
-    const auto before = capture_visual_stderr(load_legacy);
+    std::string before_info;
+    const auto before = capture_visual_stderr([&] {
+        before_info = capture_visual_stream(stdout, load_legacy);
+    });
+    const std::string expected_info =
+        "Prepared normals loaded: mech_authored.flt, 1 images\n"
+        "Prepared surface materials loaded: mech_authored.flt, 1 records\n"
+        "Prepared model loaded: mech_authored.flt, BWMESH2, 1 batches, 1 materials\n"
+        "Prepared skin selected: mech_authored.flt index 1\n"
+        "Prepared skin selected: mech_authored.flt index -2\n";
+    require(before.empty() && before_info == expected_info,
+            "Explicit loader differs from merged develop's stdout/stderr messages");
     fs::rename(directory / "legacy", directory / "legacy-real");
 #if defined(_WIN32)
     make_visual_test_junction(directory / "legacy", directory / "legacy-real");
 #else
     fs::create_directory_symlink(directory / "legacy-real", directory / "legacy");
 #endif
-    const auto through_junction = capture_visual_stderr(load_legacy);
-    require(through_junction == before, "Explicit junction route changed loader messages");
+    std::string junction_info;
+    const auto through_junction = capture_visual_stderr([&] {
+        junction_info = capture_visual_stream(stdout, load_legacy);
+    });
+    require(through_junction == before && junction_info == before_info,
+            "Explicit junction route changed loader messages");
+    fs::rename(directory / "legacy/skin.tex", directory / "legacy/skin-hidden.tex");
+    {
+        VisualLogMarkers markers;
+        const auto fallback = capture_visual_stderr([&] {
+            capture_visual_stream(stdout, [&] {
+                cc_mw3_re::PreparedModels loaded(legacy, legacy.materials);
+                require(!loaded.resolve_skin("mech_authored.flt", 1) &&
+                            !loaded.resolve_skin("mech_authored.flt", -2),
+                        "Missing explicit skins did not use the primary texture");
+            });
+        });
+        require(fallback == std::string{sdlfe::log::kMarker, 'W'} +
+                                "Prepared skin fallback: mech_authored.flt index 1 missing or invalid; using primary\n",
+                "Explicit skin fallback differs from merged develop's exact warning");
+    }
+    fs::rename(directory / "legacy/skin-hidden.tex", directory / "legacy/skin.tex");
     const auto must_throw = [&](const std::string &message, const std::string &expected_log = "") {
         bool failed = false;
         const auto diagnostics = capture_visual_stderr([&] {
@@ -72,7 +103,10 @@ const auto explicit_regression = [&] {
         material_error = error.what();
     }
     require(!material_error.empty(), "Material metadata fixture was not missing");
-    must_throw(material_error, "Prepared normals loaded: mech_authored.flt, 1 images\n");
+    std::string material_info;
+    material_info = capture_visual_stream(stdout, [&] { must_throw(material_error); });
+    require(material_info == "Prepared normals loaded: mech_authored.flt, 1 images\n",
+            "Explicit material failure changed merged develop's informational line");
     reset_catalog();
 
     write_pack("mixed-origin", Json::array({model}));
@@ -130,6 +164,19 @@ const auto contract_regression = [&] {
 };
 
 const auto log_regression = [&] {
+    std::vector<std::string> selection_problems;
+    std::string expected_problems;
+    for (int index = 0; index < 14; ++index) {
+        selection_problems.push_back("pack-visuals-unknown: Pack visuals absent-" +
+                                     std::to_string(index) + ": pack is not installed");
+        expected_problems += selection_problems.back() + "\n";
+    }
+    const auto reported = capture_visual_warning([&] {
+        platform::prepared::log_pack_visuals(selection_problems);
+    });
+    require(reported == expected_problems,
+            "Distinct pack problems were changed or counted as repeated messages");
+    VisualLogMarkers markers;
     for (const auto &fault : {"invalid", "missing", "undeclared", "unsafe"}) {
         auto document = write_pack("code-check", Json::array({model}));
         std::string code;
@@ -166,8 +213,14 @@ const auto log_regression = [&] {
         cc_mw3_re::PreparedModels loaded(missing_material, missing_material.materials);
         require(loaded.empty(), "Missing pack material did not fall back");
     });
-    require(material_log.find("file-missing: Pack visuals missing-material:") != std::string::npos,
-            "Missing pack material fallback lacks file-missing prefix");
+    require(material_log.rfind(std::string{sdlfe::log::kMarker, 'W'} +
+                                  "file-missing: Pack visuals missing-material:", 0) == 0,
+            "Missing pack material fallback lacks develop's warning level and problem code");
+    sdlfe::LogOutput stamped;
+    sdlfe::LineStamper('I').feed(material_log.data(), material_log.size(), 1.0, stamped);
+    require(stamped.console.rfind("file-missing:", 0) == 0 &&
+                stamped.problems.rfind("[1.000] W file-missing:", 0) == 0,
+            "Pack problem code was lost from the console or stamped problems log");
 
 #if defined(_WIN32)
     auto document = write_pack("late-skin", Json::array({model, skin}));
@@ -187,8 +240,9 @@ const auto log_regression = [&] {
         require(!loaded.resolve_skin("mech_authored.flt", -2),
                 "Schema 3 lazy skin followed a junction");
     });
-    require(skin_log.find("path-unsafe: Prepared skin fallback:") != std::string::npos,
-            "Refused pack skin lacks path-unsafe prefix");
+    require(skin_log.rfind(std::string{sdlfe::log::kMarker, 'W'} +
+                              "path-unsafe: Prepared skin fallback:", 0) == 0,
+            "Refused pack skin lacks develop's warning level and path-unsafe prefix");
 #endif
 };
 
@@ -225,6 +279,8 @@ const auto size_regression = [&] {
             "Multi-gigabyte pack with 300 MiB textures was refused by selection limits");
 };
 
+// Exact explicit log comparisons run before other fixtures consume develop's
+// per-call-site repeat allowance. Production counters are never reset in tests.
 for (const std::string name : {"explicit", "contract", "logs", "limits"}) {
     if (!rework_case.empty() && rework_case != name)
         continue;
@@ -238,5 +294,5 @@ for (const std::string name : {"explicit", "contract", "logs", "limits"}) {
         size_regression();
     reset_catalog();
 }
-if (!rework_case.empty())
+if (!rework_case.empty() && rework_case.rfind("review", 0) != 0)
     return;

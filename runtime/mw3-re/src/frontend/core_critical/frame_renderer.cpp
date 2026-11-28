@@ -1,6 +1,7 @@
 #include "frame_renderer.hpp"
 #include "crt/msvc_rand.h"
 #include "frontend/sdl/cpu_interval.h"
+#include "frontend/sdl/log.h"
 #include "gamez/zclass/cls_zbd.h"
 #include "gamez/zclass/class.h"
 #include "gamez/zclass/cls_node.h"
@@ -41,6 +42,7 @@
 #include "platform/loading.hpp"
 #include "platform/render3d.h"
 #include "platform/prepared_visuals.h"
+#include "platform/rgb565.hpp"
 #include "platform/sha256.hpp"
 #include "renderer/surface_detail_bindings.hpp"
 #include <filesystem>
@@ -384,7 +386,28 @@ struct Texture {
   mw34::materials::SurfaceKey surface_key{};
   std::optional<mw34::materials::SurfaceKey> fixture_visual_key;
   std::uint64_t group_load_epoch{0};
+  // What the texture holds; set when the slot is allocated and sent with every
+  // upload, so the renderer can count memory by it and pick a storage format (#518).
+  vk::TextureSource source{vk::TextureSource::guest};
+  // The 16-bit format `pixels` was widened from, exactly (#518; content_pack16).
+  mw34::texture_staging::Pack16 pack16{mw34::texture_staging::Pack16::none};
 };
+
+// The 16-bit format a texture's current texels were widened from, exactly
+// (#518), from what made them. The game's own decode names it in the upload
+// key (format 1 RGB565, 2 ARGB1555, 3 ARGB4444). A pack replacement is RGB565
+// widened by image_pixels with the game texture's alpha, so it is exact only
+// where that texture was opaque (key format 1). A generated flare is drawn in
+// 8 bits. No key, or a kind that may not be narrowed, means none.
+mw34::texture_staging::Pack16 content_pack16(const Texture &entry,
+                                             const mw34::materials::SurfaceKey &key) {
+  using mw34::texture_staging::Pack16;
+  if (!mw34::texture_staging::may_pack16(entry.source) || entry.generated_rgba)
+    return Pack16::none;
+  if (entry.replacement)
+    return key.format == 1 ? Pack16::r5g6b5 : Pack16::none;
+  return mw34::texture_staging::pack16_for_upload_format(key.format);
+}
 
 struct LoggedFlareTexture {
   std::string name;
@@ -409,11 +432,10 @@ std::vector<uint32_t> image_pixels(const ::platform::prepared::Image &image,
                                         (uint64_t(image.height) * 2)));
         alpha = source[(std::size_t(sy) * source_width + sx) * 4 + 3];
       }
+      // The shared widening: the renderer stores these texels back at 16 bits
+      // (#518), which only works for the rounding platform/rgb565.hpp defines.
       pixels[std::size_t(y) * image.width + x] =
-          alpha == 0 ? 0
-                     : ((value >> 11) * 255 / 31) |
-                           (((value >> 5) & 63) * 255 / 63) << 8 |
-                           ((value & 31) * 255 / 31) << 16 | alpha << 24;
+          alpha == 0 ? 0 : ::platform::rgb565::to_rgba8(value, alpha);
     }
   return pixels;
 }
@@ -515,7 +537,7 @@ public:
         // input or reentering the game. DXGI may send one while waiting.
         cc_mw3_re::platform::pump_presentation_messages();
       });
-      std::fprintf(stderr,
+      MW3_LOG(I,
                    "Core Critical render worker: enabled (8 jobs, 1024 MiB)\n");
     }
     std::vector<zcls::ZbdSourceRequest> requests;
@@ -567,9 +589,9 @@ public:
       try {
         std::rethrow_exception(failure);
       } catch (const std::exception &error) {
-        std::fprintf(stderr, "Core editor best-effort detach: %s\n", error.what());
+        MW3_LOG(W, "Core editor best-effort detach: %s\n", error.what());
       } catch (...) {
-        std::fprintf(stderr, "Core editor best-effort detach: non-standard exception\n");
+        MW3_LOG(W, "Core editor best-effort detach: non-standard exception\n");
       }
       std::fflush(stderr);
     }
@@ -581,7 +603,27 @@ public:
   }
   void benchmark_load() override {
     drain();
+    retire_memory_pressure(renderer_->memory_pressure);
     renderer_->memory_pressure = {};
+  }
+  void retire_memory_pressure(const vk::Renderer::VideoMemoryPressure &pressure) {
+    retired_memory_pressure_.recoveries += pressure.recoveries;
+    retired_memory_pressure_.model_omissions += pressure.model_omissions;
+    retired_memory_pressure_.texture_substitutions += pressure.texture_substitutions;
+    retired_memory_pressure_.preload_stops += pressure.preload_stops;
+  }
+  bool health(sdlfe::HealthSnapshot &snapshot) override {
+    // The render thread's copy (heaps and memory trouble counts); renderer_ is
+    // replaced only on this producer thread, after the worker drains.
+    snapshot = renderer_ ? renderer_->health_snapshot() : sdlfe::HealthSnapshot{};
+    snapshot.mem_recoveries += retired_memory_pressure_.recoveries;
+    snapshot.models_skipped += retired_memory_pressure_.model_omissions;
+    snapshot.textures_swapped += retired_memory_pressure_.texture_substitutions;
+    snapshot.preload_stops += retired_memory_pressure_.preload_stops;
+    snapshot.skins = prepared_.skin_texture_loads();
+    snapshot.page_loads = retired_page_loads_ + surface_normals_.cache.page_loads;
+    snapshot.worker_waits = worker_ ? worker_->statistics().waits : 0;
+    return true;
   }
 
   bool benchmark_ready() override {
@@ -665,7 +707,7 @@ public:
         {"geometry_debug_normals", std::to_string(config.geometry_debug_normals)},
         {"temporal_inputs", std::to_string(config.temporal_inputs)},
         {"environment_packs_explicit", std::to_string(config.environment_packs_explicit)},
-        {"texture_staging", config.texture_staging}, {"sky_debug", config.sky_debug},
+        {"sky_debug", config.sky_debug},
         {"parallax", std::to_string(config.parallax_materials)},
         {"prepared_cache", std::to_string(prepared_cache_enabled_)},
         {"flare_style_modern", std::to_string(modern_flare_style_)}});
@@ -923,8 +965,34 @@ public:
   testing::NamedTextureTestState named_texture_state_for_test(
       int32_t handle) const {
     const auto &entry = textures_.at(std::size_t(handle));
-    return {entry.width, entry.height, entry.source_width, entry.source_height,
-            entry.generated_rgba, entry.pixels};
+    return {entry.width,         entry.height,         entry.source_width,
+            entry.source_height, entry.generated_rgba, entry.pixels,
+            entry.pack16};
+  }
+  // #521 test switches that act inside a mission. They live on the Renderer,
+  // which a scene reset replaces, so the first mission start only marks them
+  // wanted; they are applied to the live Renderer, never one a pending reset is
+  // about to replace (then ensure_extent applies them to the new one).
+  void arm_test_switches_once(const ::platform::MissionIdentity &identity) {
+    if (test_switches_requested_ || identity.world_index < 0 || identity.number <= 0)
+      return;
+    test_switches_requested_ = true;
+    apply_pending_test_switches();
+  }
+  void apply_pending_test_switches() {
+    if (!test_switches_requested_ || test_switches_applied_ || reset_pending_ || !renderer_)
+      return;
+    // Both callers have the worker idle: mission_changed has just drained, and
+    // ensure_extent drained before replacing the Renderer.
+    test_switches_applied_ = true;
+    if (bridge_config_.test_fail_alloc) {
+      vk::PreloadFaultInjection fault{};
+      fault.fail_next_play_texture_allocations = bridge_config_.test_fail_alloc;
+      fault.injected_result = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+      renderer_->set_preload_fault(fault);
+    }
+    if (bridge_config_.test_device_lost)
+      renderer_->hang_gpu_after(std::chrono::seconds(30));
   }
   void set_preload_fault_for_test(const vk::PreloadFaultInjection &fault) {
     drain();
@@ -956,6 +1024,7 @@ public:
       result.completed_texture_handles.push_back(int32_t((receipt.first - 1) / 2));
     return result;
   }
+  std::size_t texture_memory_log_count_for_test() const { return texture_memory_log_count_; }
   bool texture_receipt_for_test(int32_t handle, bool sharp) {
     drain();
     return submitted_textures_.count(std::uint64_t(handle) * 2 + unsigned(sharp) + 1) != 0;
@@ -976,9 +1045,9 @@ public:
     const auto &norm_img = surface_normal_image(normal_index);
     mw34::timing::ScopedDuration upload_timer(
         producer_resource_timing_.page_upload_target());
-    const auto handle = create_texture(
+    const auto handle = create_sourced_texture(
         int(norm_img.width), int(norm_img.height),
-        reinterpret_cast<const uint8_t *>(norm_img.pixels32.data()), 1);
+        reinterpret_cast<const uint8_t *>(norm_img.pixels32.data()), vk::TextureSource::normal);
     surface_normal_textures_.emplace(normal_index, handle);
     return handle;
   }
@@ -1117,7 +1186,7 @@ public:
     }
     streamed_height_deferred_.swap(deferred);
     streamed_height_sample_ = budget->used();
-    std::fprintf(stderr,
+    MW3_LOG(I,
                  "[C1_HEIGHT_STREAM] world=%d cell=%d,%d available=%zu deferred=%zu "
                  "decoded_bytes=%llu peak_decoded_bytes=%llu\n",
                  world, x, z, admitted, streamed_height_deferred_.size(),
@@ -1190,6 +1259,7 @@ public:
     staging_early_logged_ = false;
     staging_oversized_logged_ = false;
     staging_first_flush_pending_ = true;
+    arm_test_switches_once(identity);
     const auto id = mw34::campaign::canonical_mission_id(identity.world_index,
                                                          identity.number);
     // An arena match (#507) may borrow a campaign mission's lighting for its
@@ -1218,13 +1288,13 @@ public:
       current_mission_lighting_ = resolved;
       if (lighting_.enabled && identity.world_index >= 0 &&
           identity.number > 0 && !resolved.has_profile)
-        std::fprintf(stderr,
+        MW3_LOG(W,
                      "[MISSION_CHANGED] warning=unknown-mission world_index=%d "
                      "number=%d; configured stock lighting restored\n",
                      identity.world_index, identity.number);
       else if (lighting_.enabled)
-        std::fprintf(
-            stderr,
+        MW3_LOG(
+            I,
             "[MISSION_CHANGED] id=%s world_index=%d number=%d has_profile=%d\n",
             current_mission_id_.c_str(), static_cast<int>(identity.world_index),
             static_cast<int>(identity.number), resolved.has_profile ? 1 : 0);
@@ -1301,12 +1371,13 @@ public:
     for (const auto &[index, handle] : surface_normal_textures_)
       textures_.at(handle) = {};
     surface_normal_textures_.clear();
+    retired_page_loads_ += surface_normals_.cache.page_loads;  // the health line's session total
     surface_normals_ = SurfaceNormalState{};
     deferred_material_binding_.reset();
     native_context_ = {};
     logged_first_normal_trace_ = false;
     if (bridge_config_.trace_native_bindings)
-      std::fprintf(stderr,
+      MW3_LOG(I,
                    "[SURFACE_EPOCH_RESET] epoch=%llu decoded_bytes=%llu "
                    "normal_handles=%zu\n",
                    (unsigned long long)group_load_epoch_,
@@ -1318,27 +1389,28 @@ public:
     try {
       detach_editor();
     } catch (...) {
-      std::fprintf(stderr, "Core editor detach failed during renderer shutdown\n");
+      MW3_LOG(E, "Core editor detach failed during renderer shutdown\n");
       std::fflush(stderr);
+      sdlfe::log::drain();  // the line above into mw3.log before _Exit (log.h)
       std::_Exit(3);
     }
     try {
       drain();
     } catch (const std::exception &error) {
-      std::fprintf(stderr, "Core Critical render worker shutdown: %s\n",
+      MW3_LOG(W, "Core Critical render worker shutdown: %s\n",
                    error.what());
     }
     local_lights_report();
     if (worker_) {
       worker_->stop();
       const auto statistics = worker_->statistics();
-      std::fprintf(
-          stderr,
+      MW3_LOG(
+          I,
           "Render worker: %zu submitted, %zu completed, %zu peak jobs, "
           "%zu peak bytes, %zu producer waits\n",
           statistics.submitted, statistics.completed, statistics.peak_jobs,
           statistics.peak_bytes, statistics.waits);
-      std::fprintf(stderr,
+      MW3_LOG(I,
                    "Local light staging: peak %zu bytes of %zu, %zu early completions, "
                    "%zu oversized packets\n",
                    staging_peak_bytes_, local_staging_budget_, staging_early_completions_,
@@ -1348,7 +1420,7 @@ public:
     }
     if (cpu_profile_) {
       const double milliseconds = 1000.0 / SDL_GetPerformanceFrequency();
-      std::fprintf(stderr,
+      MW3_LOG(I,
                    "CPU renderer profile (includes warmup): %llu presents, "
                    "%llu GPU sharp draws, "
                    "%llu render calls, render %.4f ms, "
@@ -1359,7 +1431,7 @@ public:
                    render_ticks_ * milliseconds,
                    transport_ticks_ * milliseconds);
       const auto &models = prepared_.cpu_statistics();
-      std::fprintf(stderr,
+      MW3_LOG(I,
                    "CPU prepared profile (includes warmup, nested intervals): "
                    "%llu calls, "
                    "selection %.4f ms, retarget %.4f ms, deform %.4f ms, "
@@ -1371,11 +1443,11 @@ public:
                    prepared_emit_ticks_ * milliseconds,
                    append_ticks_ * milliseconds);
       if (worker_render_ticks_ || worker_present_ticks_)
-        std::fprintf(stderr,
+        MW3_LOG(I,
                      "CPU worker profile: render %.4f ms, present %.4f ms\n",
                      worker_render_ticks_ * milliseconds,
                      worker_present_ticks_ * milliseconds);
-      std::fprintf(stderr,
+      MW3_LOG(I,
                    "CPU prepared vertices: %llu vertices, stage %.4f ms, "
                    "assembly %.4f ms\n",
                    static_cast<unsigned long long>(prepared_cpu_.vertices),
@@ -1383,8 +1455,8 @@ public:
                    prepared_cpu_.assembly_ticks * milliseconds);
     }
     if (geometry_mode_ != cc::geometry::Mode::legacy)
-      std::fprintf(
-          stderr,
+      MW3_LOG(
+          I,
           "Prepared geometry: %llu GPU vertices, %llu reference CPU vertices, "
           "%llu early models, %llu CPU fallback batches\n",
           (unsigned long long)gpu_prepared_vertices_,
@@ -1392,8 +1464,8 @@ public:
           (unsigned long long)early_prepared_models_,
           (unsigned long long)prepared_cpu_fallback_batches_);
     if (geometry_mode_ != cc::geometry::Mode::legacy)
-      std::fprintf(
-          stderr,
+      MW3_LOG(
+          I,
           "Geometry handoff: %llu submitted models, %llu CPU vertex "
           "preparations skipped, %llu CPU polygon preparations skipped, %llu "
           "unsupported models, %llu CPU 3D draw calls observed\n",
@@ -1403,8 +1475,8 @@ public:
           (unsigned long long)geometry_statistics_.unsupported_models,
           (unsigned long long)geometry_statistics_.cpu_draw_calls);
     const auto quality = quality_statistics();
-    std::fprintf(
-        stderr,
+    MW3_LOG(
+        I,
         "%s: %llu draws, %llu resident presents, %llu FXAA passes, %llu AF "
         "samplers, %llu mip "
         "levels\n",
@@ -1417,8 +1489,8 @@ public:
         static_cast<unsigned long long>(quality.mip_levels));
     const auto assets = asset_statistics();
     if (lighting_.normals)
-      std::fprintf(
-          stderr,
+      MW3_LOG(
+          I,
           "World normal pages: %llu decoded bytes, %llu peak decoded bytes, "
           "%llu loaded pages, %llu page reads (536870912-byte limit)\n",
           (unsigned long long)assets.world_normal_decoded_bytes,
@@ -1427,15 +1499,15 @@ public:
           (unsigned long long)assets.world_normal_page_loads);
     const auto &cache = prepared_draw_cache_.statistics();
     if (cache.hits || cache.misses || cache.bypasses)
-      std::fprintf(stderr,
+      MW3_LOG(I,
                    "Prepared staging cache: %llu hits, %llu misses, %llu "
                    "bypasses, %zu bytes\n",
                    (unsigned long long)cache.hits,
                    (unsigned long long)cache.misses,
                    (unsigned long long)cache.bypasses, cache.bytes);
     if (assets.prepared_batches || assets.named_textures)
-      std::fprintf(
-          stderr,
+      MW3_LOG(
+          I,
           "Prepared visuals: %llu batches, %llu GPU model draws, %llu "
           "CPU-clipped "
           "triangles, %llu named texture uploads\n",
@@ -1444,22 +1516,22 @@ public:
           static_cast<unsigned long long>(assets.cpu_clipped_triangles),
           static_cast<unsigned long long>(assets.named_textures));
     if (prepared_.skin_texture_loads() > 0 || prepared_.skin_cache_evictions() > 0)
-      std::fprintf(
-          stderr,
+      MW3_LOG(
+          I,
           "Prepared skins: %zu loads, %zu evictions, %zu bytes (budget %zu)\n",
           prepared_.skin_texture_loads(), prepared_.skin_cache_evictions(),
           prepared_.skin_cache_bytes(), prepared_.skin_cache_budget());
     if (lighting_.enabled)
-      std::fprintf(
-          stderr,
+      MW3_LOG(
+          I,
           "Prepared materials: %llu per-pixel draws, %llu normal-map draws\n",
           static_cast<unsigned long long>(assets.lit_draws),
           static_cast<unsigned long long>(assets.normal_draws));
     if (bridge_config_.parallax_materials) {
       const char *quality_label =
           bridge_config_.parallax_quality == 1U ? "low" : "high";
-      std::fprintf(
-          stderr,
+      MW3_LOG(
+          I,
           "Parallax occlusion mapping (%s): %llu draws, %llu height uploads "
           "(%llu bytes), %llu cache hits, %llu retired\n",
           quality_label,
@@ -1543,14 +1615,18 @@ public:
   void prepare_canvas_textures(const std::vector<int32_t> &handles) override {
       std::vector<vk::TextureRef> references;
       for (const auto handle : handles) {
-          const auto &entry = textures_.at(handle);
+          auto &entry = textures_.at(handle);
+          // The HUD and menus draw into these every frame, so they are counted
+          // apart and never stored at 16 bits (#518).
+          entry.source = vk::TextureSource::canvas;
           references.push_back({std::uint64_t(handle) * 2 + 2,
                                 entry.version,
                                 entry.width,
                                 entry.height,
                                 vk::TexFormat::rgba8888,
                                 {},
-                                {}});
+                                {},
+                                entry.source});
       }
       const auto prepare = [this, &references] {
           // Return the failure as data: letting it escape a worker job permanently
@@ -1569,9 +1645,7 @@ public:
 
   int32_t create_texture(int width, int height, const uint8_t *rgba,
                          uint8_t) override {
-    const auto handle = allocate_texture_slot(width, height);
-    update_texture(handle, width, height, rgba);
-    return handle;
+    return create_sourced_texture(width, height, rgba, vk::TextureSource::guest);
   }
 
   void update_texture(int32_t handle, int width, int height,
@@ -1614,6 +1688,13 @@ public:
     entry.pixels.resize(std::size_t(width) * height);
     std::memcpy(entry.pixels.data(), rgba,
                 entry.pixels.size() * sizeof(std::uint32_t));
+    // The 16-bit storage format comes from the upload key around this call.
+    // Only zvid's create_texture and reload_texture set one, keyed by
+    // zvid::upload_format; the HUD, movies, menu images and the held frame
+    // upload with none and stay RGBA8. Anything that sets a key promises that
+    // the texels are exactly its format widened, since the card keeps only
+    // that format's bits.
+    entry.pack16 = content_pack16(entry, source_key);
     publish_texture_update(handle, source_key);
   }
 
@@ -1638,6 +1719,9 @@ public:
       entry.source_height = unsigned(height);
       entry.surface_key = active_key;
       entry.group_load_epoch = group_load_epoch_;
+      // create_texture's upload read the game's key before this was marked a
+      // flare; the generated texels are 8-bit (#518).
+      entry.pack16 = content_pack16(entry, active_key);
       // Generated and plain named textures are excluded from the prepared
       // replacement upload count.
       return handle;
@@ -1660,6 +1744,9 @@ public:
                        reinterpret_cast<const uint8_t *>(pixels.data()), type);
     auto &entry = textures_[handle];
     entry.replacement = replacement;
+    // create_texture's upload read the game's key before this was marked a
+    // replacement; the texels are image_pixels' RGB565 (#518).
+    entry.pack16 = content_pack16(entry, active_key);
     entry.source_width = unsigned(width);
     entry.source_height = unsigned(height);
     if (name)
@@ -1698,6 +1785,7 @@ public:
       if (lighting_.normals)
         surface_normals_.preload_pending = true;
       preload_mission_normal_textures();
+      log_mission_texture_memory();
       first_world_preload_pending_ = false;
     }
     local_lights_begin();
@@ -1815,7 +1903,7 @@ private:
         scene_.height > std::uint32_t(std::numeric_limits<std::int32_t>::max())) {
       static std::atomic_flag invalid_world_zoom_scissor_logged = ATOMIC_FLAG_INIT;
       if (!invalid_world_zoom_scissor_logged.test_and_set())
-        std::fprintf(stderr,
+        MW3_LOG(W,
                      "Core renderer: invalid WorldZoom scissor inputs; "
                      "using full scene (logged once)\n");
       return full_scene;
@@ -1930,9 +2018,9 @@ private:
     const auto found = prepared_normals_.find(&image);
     if (found != prepared_normals_.end())
       return found->second;
-    const auto handle = create_texture(
+    const auto handle = create_sourced_texture(
         int(image.width), int(image.height),
-        reinterpret_cast<const uint8_t *>(image.pixels.data()), 1);
+        reinterpret_cast<const uint8_t *>(image.pixels.data()), vk::TextureSource::normal);
     prepared_normals_.emplace(&image, handle);
     return handle;
   }
@@ -2106,8 +2194,8 @@ private:
         }
         if (norm_idx >= 0 && !logged_first_normal_trace_) {
           logged_first_normal_trace_ = true;
-          std::fprintf(
-              stderr,
+          MW3_LOG(
+              I,
               "[SURFACE_NORMAL_TRACE] First authenticated surface "
               "normal bound: "
               "name=%s key={w=%u, h=%u, fmt=%u, hash=0x%llx} slot=%d "
@@ -2181,8 +2269,8 @@ private:
           queue = "transparent";
         else if (state.queue == ::platform::DrawQueue::Overlay)
           queue = "overlay";
-        std::fprintf(
-            stderr,
+        MW3_LOG(
+            I,
             "[FLARE_TEXTURE] slot=%d name=\"%s\" uploaded=%ux%u replacement=%s %s "
             "half_size_screen_px=%g half_size_target_px=[%g,%g] sampler=0x%x "
             "queue=%s source=%ux%u viewport=%dx%d target=%ux%u hud=%d\n",
@@ -2397,7 +2485,16 @@ private:
 #include "frame_presentation.inc"
 
 private:
-  int32_t allocate_texture_slot(int width, int height) {
+  // Makes a texture slot and uploads its first pixels; create_texture is the
+  // game's entry point, this one also says what the texture holds.
+  int32_t create_sourced_texture(int width, int height, const uint8_t *rgba,
+                                 vk::TextureSource source) {
+    const auto handle = allocate_texture_slot(width, height, source);
+    update_texture(handle, width, height, rgba);
+    return handle;
+  }
+
+  int32_t allocate_texture_slot(int width, int height, vk::TextureSource source) {
     if (width <= 0 || height <= 0 || unsigned(width) > texture_limit_ ||
         unsigned(height) > texture_limit_) {
       throw std::runtime_error("Invalid mw3-re texture size");
@@ -2412,6 +2509,7 @@ private:
     auto &entry = textures_[handle];
     entry.width = unsigned(width);
     entry.height = unsigned(height);
+    entry.source = source;
     mw34::materials::SurfaceKey active_key{};
     if (mw34::materials::get_active_surface_key(&active_key)) {
       entry.surface_key = active_key;
@@ -2437,8 +2535,9 @@ private:
     }
   }
 
-  int32_t create_owned_texture(int width, int height, std::vector<std::uint32_t> pixels) {
-    const auto handle = allocate_texture_slot(width, height);
+  int32_t create_owned_texture(int width, int height, std::vector<std::uint32_t> pixels,
+                               vk::TextureSource source, mw34::texture_staging::Pack16 pack16) {
+    const auto handle = allocate_texture_slot(width, height, source);
     mw34::materials::SurfaceKey source_key{};
     mw34::materials::get_active_surface_key(&source_key);
     if (pixels.size() != std::size_t(width) * height)
@@ -2450,6 +2549,7 @@ private:
     // Prepared albedo conversion already owns this complete RGBA plane. Keep
     // that allocation instead of zeroing and copying a second full image.
     entry.pixels = std::move(pixels);
+    entry.pack16 = pack16;
     publish_texture_update(handle, source_key);
     return handle;
   }
@@ -2502,7 +2602,10 @@ private:
     }
     auto pixels = image_pixels(image);
     const auto handle =
-        create_owned_texture(int(image.width), int(image.height), std::move(pixels));
+        create_owned_texture(int(image.width), int(image.height), std::move(pixels),
+                             vk::TextureSource::prepared_skin,
+                             // image_pixels widened the prepared RGB565 plane, alpha 255 (#518).
+                             mw34::texture_staging::Pack16::r5g6b5);
     // The prepared reader preserves a declared hash without checking it. This
     // immutable slot gets an exact key from its complete visible RGB565 plane.
     textures_.at(handle).surface_key = prepared_fixture_key(image);
@@ -2611,6 +2714,7 @@ private:
             lighting_.enabled,
         display_lighting(), geometry_mode_ != cc::geometry::Mode::legacy,
         bridge_config_);
+    renderer_->set_health_session(health_session_);
     renderer_->producer_view_observer = producer_observer_;
     texture_limit_ = renderer_->max_texture_dimension(native_window_);
     if (!native_wsi_ && !renderer_->dxgi_presenting()) {
@@ -2638,6 +2742,7 @@ private:
       retired_normal_draws_ += renderer_->normal_draws;
       retired_geometry_buffers_ += renderer_->retired_model_buffers;
       const auto pressure = renderer_->memory_pressure;
+      if (!benchmark_run_) retire_memory_pressure(pressure);  // a benchmark carries it over instead
       initialize_renderer();
       if (benchmark_run_) renderer_->memory_pressure = pressure;
       submitted_textures_.clear();
@@ -2648,6 +2753,7 @@ private:
       invalidate_scene_bindings();
       present_window_width_ = present_window_height_ = 0;
       reset_pending_ = false;
+      apply_pending_test_switches();
     }
     scene_.detail_settings = surface_detail_settings();
     scene_.detail_time = mw34::detail::presentation_time(
@@ -2936,7 +3042,9 @@ private:
                                texture_height,
                                vk::TexFormat::rgba8888,
                                {},
-                               entry.pixels};
+                               entry.pixels,
+                               entry.source,
+                               entry.pack16};
     if (!renderer_->preload_texture(texture_ref)) {
       preload_test_state_.failed_texture_handle = handle;
       return;
@@ -2952,6 +3060,19 @@ private:
 
   // Warming is optional. Budget/OOM stops the mission's remaining warmup;
   // real draws retain their existing lazy upload path and exact cache keys.
+  // One texture memory line per mission, once its world preload is done (#518).
+  void log_mission_texture_memory() {
+    if (!renderer_)
+      return;
+    // The preload's early returns (nothing pending, stopped, producer failed)
+    // skip its own drain, and the worker may still be using the renderer.
+    if (worker_)
+      worker_->drain();
+    VisualFloatScope float_scope;
+    renderer_->log_texture_memory("mission preload");
+    ++texture_memory_log_count_;
+  }
+
   void preload_mission_normal_textures() {
     VisualFloatScope guard;
     const bool world_normals = surface_normals_.preload_pending &&
@@ -2975,7 +3096,7 @@ private:
             std::chrono::duration_cast<std::chrono::microseconds>(
                 start_time.time_since_epoch())
                 .count();
-        fprintf(stderr, "[PRELOAD_TIMING] start_us=%lld\n",
+        MW3_LOG(I, "[PRELOAD_TIMING] start_us=%lld\n",
                 static_cast<long long>(start_us));
       }
 
@@ -2991,7 +3112,7 @@ private:
             std::chrono::duration_cast<std::chrono::microseconds>(
                 end_time - start_time)
                 .count();
-        fprintf(stderr, "[PRELOAD_TIMING] end_us=%lld elapsed_us=%lld\n",
+        MW3_LOG(I, "[PRELOAD_TIMING] end_us=%lld elapsed_us=%lld\n",
                 static_cast<long long>(end_us),
                 static_cast<long long>(elapsed_us));
       }
@@ -3190,7 +3311,7 @@ private:
     preload_test_state_.native_staged_bytes += native_bytes;
     if (renderer_->preload_stopped() && !preload_test_state_.stop_log_lines) {
       const auto &info = renderer_->preload_stop_info();
-      std::fprintf(stderr,
+      MW3_LOG(W,
                    "[PRELOAD] stopped reason=%s result=%d heap=%u requested=%llu "
                    "usage=%llu budget=%llu headroom=%llu; remaining=lazy\n",
                    vk::preload_stop_reason_name(info.reason), int(info.vk_result), info.heap_index,
@@ -3199,7 +3320,7 @@ private:
       ++preload_test_state_.stop_log_lines;
     }
     if (producer_resource_timing_.enabled)
-      std::fprintf(stderr,
+      MW3_LOG(I,
                    "[RESOURCE_TIMING] owner=producer stage=prepared_preload "
                    "source_assets=%zu albedos=%zu normals=%zu staged_bytes=%llu "
                    "world_staged_bytes=%llu native_textures=%zu native_staged_bytes=%llu "
@@ -3210,7 +3331,7 @@ private:
                    (unsigned long long)renderer_->preload_peak_bytes(),
                    (unsigned long long)renderer_->texture_staging_size());
     if (producer_resource_timing_.enabled)
-      std::fprintf(stderr, "[PRELOAD_PROFILE] prepared_cpu_us=%llu\n",
+      MW3_LOG(I, "[PRELOAD_PROFILE] prepared_cpu_us=%llu\n",
                    (unsigned long long)(prepared_cpu_nanoseconds / 1000));
   }
 
@@ -3247,7 +3368,7 @@ private:
     const auto w = entry.width;
     const auto h = entry.height;
     vk::TextureRef ref{key, entry.version, w, h, vk::TexFormat::rgba8888, {},
-                       {}};
+                       {}, entry.source, entry.pack16};
     const auto current = submitted_textures_.find(ref.key);
     if (current == submitted_textures_.end() ||
         current->second != std::array<std::uint64_t, 3>{ref.hash, w, h}) {
@@ -3337,6 +3458,13 @@ private:
   };
   std::map<std::uint64_t, NativeGeometry> native_geometry_;
   std::uint64_t native_geometry_prune_passes_{};
+  // #521: once-per-session report state shared by every Renderer this frame
+  // renderer builds; declared before renderer_ so it outlives each of them.
+  sdlfe::HealthSession health_session_;
+  // Totals the health line keeps across scene resets, which replace these sources.
+  std::uint64_t retired_page_loads_{};
+  bool test_switches_requested_{}, test_switches_applied_{};
+  vk::Renderer::VideoMemoryPressure retired_memory_pressure_{};
   std::unique_ptr<vk::Renderer> renderer_;
   // Declared after renderer_: join before destroying the backend, including
   // unwinding. Only the producer accesses textures and builds the next scene.
@@ -3381,6 +3509,8 @@ private:
   testing::PreloadTestState preload_test_state_;
   bool prepared_preload_pending_{true};
   bool first_world_preload_pending_{false};
+  // Texture memory lines printed after mission preloads; never reset (#518 checks).
+  std::size_t texture_memory_log_count_{};
   bool logged_first_normal_trace_{false};
   // Names survive handle reuse/reloads; unknown names use the upload handle.
   // Stop after four distinct flare textures, with no growing set or log spam.
@@ -3443,6 +3573,13 @@ RendererBridgeConfig configure_bridge(sdlfe::RendererBackend backend,
   }
   auto config = RendererBridgeConfig::from_diagnostic_env(
       !assets.dynamic_lighting_explicit, !assets.sun_shadows_explicit);
+  // #521: a report made with a test switch says so.
+  if (config.test_vram_budget_mb)
+    MW3_LOG(I, "mw3: test switch MW3_TEST_VRAM_BUDGET_MB=%u\n", config.test_vram_budget_mb);
+  if (config.test_fail_alloc)
+    MW3_LOG(I, "mw3: test switch MW3_TEST_FAIL_ALLOC=%u\n", config.test_fail_alloc);
+  if (config.test_device_lost)
+    MW3_LOG(I, "mw3: test switch MW3_TEST_DEVICE_LOST=1\n");
   config.environment_packs_explicit = assets.environment_packs_explicit;
   if (assets.environment_packs_explicit) {
     // The launcher's selected environment packs own normal-map inputs. Stale
@@ -3485,7 +3622,7 @@ RendererBridgeConfig configure_bridge(sdlfe::RendererBackend backend,
   config.water_detail = assets.water_detail_explicit && assets.water_detail;
   config.cloud_detail = assets.cloud_detail_explicit && assets.cloud_detail;
   if (assets.environment) {
-    std::fprintf(stderr,
+    MW3_LOG(I,
                  "Environment renderer catalogs: %zu authored, %zu world\n",
                  assets.environment->authored_manifests.size(),
                  assets.environment->world_manifests.size());
@@ -3567,14 +3704,14 @@ RendererBridgeConfig configure_bridge(sdlfe::RendererBackend backend,
   config.normal_maps_enabled = (assets.lighting == "normal");
 
   if (assets.lighting == "off" && config.sun_shadows) {
-    std::fprintf(stderr,
+    MW3_LOG(I,
                  "Sun shadows requested without sun lighting; sun shadows are disabled\n");
     config.sun_shadows = false;
   }
 
   if (!config.sun &&
       (config.effect_lights || config.fixture_lights || config.mech_headlights)) {
-    std::fprintf(stderr,
+    MW3_LOG(I,
                  "Dynamic lights requested without sun lighting; effect, "
                  "fixture, and mech headlights are disabled\n");
     config.effect_lights = false;
@@ -3682,6 +3819,18 @@ bool has_texture_receipt(VulkanFrameRenderer &renderer, int32_t handle, bool sha
 bool is_texture_gpu_resident(VulkanFrameRenderer &renderer, int32_t handle, bool sharp) {
   return preload_impl(renderer).backend_for_test().texture_resident(std::uint64_t(handle) * 2 + unsigned(sharp) + 1);
 }
+std::size_t texture_memory_log_count(VulkanFrameRenderer &renderer) {
+  return preload_impl(renderer).texture_memory_log_count_for_test();
+}
+mw34::texture_staging::Pack16 texture_format(VulkanFrameRenderer &renderer, int32_t handle,
+                                             bool sharp) {
+  return preload_impl(renderer).backend_for_test().texture_format_for_test(
+      std::uint64_t(handle) * 2 + unsigned(sharp) + 1);
+}
+vk::TextureSource texture_source(VulkanFrameRenderer &renderer, int32_t handle, bool sharp) {
+  return preload_impl(renderer).backend_for_test().texture_source_for_test(
+      std::uint64_t(handle) * 2 + unsigned(sharp) + 1);
+}
 bool has_partial_texture_cache_entry(VulkanFrameRenderer &renderer, int32_t handle, bool sharp) {
   return preload_impl(renderer).backend_for_test().partial_texture(std::uint64_t(handle) * 2 + unsigned(sharp) + 1);
 }
@@ -3694,6 +3843,30 @@ bool has_partial_model_buffer_entry(VulkanFrameRenderer &renderer, std::uint64_t
 std::size_t video_memory_full_log_count(VulkanFrameRenderer &renderer) {
   return preload_impl(renderer).backend_for_test().video_memory_full_log_count();
 }
+std::size_t memory_table_log_count(VulkanFrameRenderer &renderer) {
+  return preload_impl(renderer).backend_for_test().health_session().memory_table_log_count.load();
+}
+std::size_t memory_report_heaps_within_size(VulkanFrameRenderer &renderer, std::size_t &heaps) {
+  const auto report = preload_impl(renderer).backend_for_test().memory_report();
+  heaps = report.size();
+  std::size_t within = 0;
+  for (const auto &heap : report)
+    within += heap.used_bytes <= heap.size_bytes;
+  return within;
+}
+const void *health_session_of(VulkanFrameRenderer &renderer) {
+  return &preload_impl(renderer).backend_for_test().health_session();
+}
+bool renderer_header_printed(VulkanFrameRenderer &renderer) {
+  return preload_impl(renderer).backend_for_test().health_session().renderer_header_printed.load();
+}
+bool is_device_fault_owner(VulkanFrameRenderer &renderer) {
+  return vk::Renderer::device_fault_owner_for_test() == &preload_impl(renderer).backend_for_test();
+}
+bool device_fault_enabled(VulkanFrameRenderer &renderer) {
+  return preload_impl(renderer).backend_for_test().device_fault_enabled_for_test();
+}
+bool any_device_fault_owner() { return vk::Renderer::device_fault_owner_for_test() != nullptr; }
 std::uint64_t scene_render_frame(VulkanFrameRenderer &renderer) {
   return preload_impl(renderer).backend_for_test().render_frame();
 }

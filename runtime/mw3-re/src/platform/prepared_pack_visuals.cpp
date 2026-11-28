@@ -2,6 +2,7 @@
 
 #include "platform/sha256.hpp"
 #include "upgrades/mods/content_io.h"
+#include "frontend/sdl/log.h"
 
 #include <array>
 #include <iterator>
@@ -255,6 +256,13 @@ std::unique_ptr<std::istream> open_pack_visual_payload(const PackFileSet &files,
         throw PackVisualError("visual-file-undeclared", "Schema 3 payload was not admitted");
     return std::make_unique<std::istringstream>(read_resource(files, path, found->second),
                                                 std::ios::binary | std::ios::in);
+}
+
+void log_pack_visuals(const std::vector<std::string> &log) {
+    // Selection already deduplicates these diagnostics. A shared repeat counter
+    // would hide distinct refused packs/bindings after the first ten messages.
+    for (const auto &line : log)
+        sdlfe::log::line(sdlfe::log::Level::warn, "%s\n", line.c_str());
 }
 
 PackPayload read_pack_payload(const PackFileSet &files, const std::string &path) {

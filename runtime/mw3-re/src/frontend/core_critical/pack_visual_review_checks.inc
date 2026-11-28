@@ -61,7 +61,7 @@ const auto run_review_case = [&](int finding) {
         prepared_fixture::DonorTree tree("", false);
         tree.asset->name = "mech_authored.flt";
         const auto context = tree.context();
-        const auto diagnostics = capture_visual_stderr([&] {
+        const auto diagnostics = capture_visual_warning([&] {
             require(!loaded.draw(context).replace, "Skeleton mismatch replaced the base model");
             require(!loaded.draw(context).replace && !loaded.has_binding(context),
                     "Failed skeleton model was not disabled for the session");
@@ -99,7 +99,7 @@ const auto run_review_case = [&](int finding) {
             else
                 donor_tree.controls.at("torso")->source_asset =
                     std::make_shared<zcls::SourceAsset>();
-            const auto warning = capture_visual_stderr([&] {
+            const auto warning = capture_visual_warning([&] {
                 if (path == "headlight-donor")
                     require(
                         !donor_models.donor_headlight_socket(donor_tree.context(), "Torso_Twist"),

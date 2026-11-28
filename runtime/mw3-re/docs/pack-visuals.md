@@ -57,6 +57,14 @@ the problem code first. A name that is not an installed pack logs
 `pack-visuals-unknown`. Known file/path failures also start with their contract
 codes; this loader does not infer `visual-target-unknown` from mounting decisions.
 
+Diagnostics use the runtime's leveled logging (`frontend/sdl/log.h`). Refused or
+skipped bindings are warnings, including skeleton mismatch fallback. Distinct
+one-off pack diagnostics use `log::line` so the shared call-site repeat counter
+cannot hide a different binding's problem. The no-normal-map vertex-normal
+notice is informational. The console text starts with the problem code; log files
+prepend `[<seconds since launch>] W ` before that text. Explicit selections keep
+develop's `MW3_LOG` messages, levels, output streams and repeat counting.
+
 `needs_gameplay` compares the pack's gameplay root with actual mounted mod roots,
 not requested tick names. A missing mount is logged and the binding is skipped.
 Model `options` are read and logged as ignored. Environment, UI, music and

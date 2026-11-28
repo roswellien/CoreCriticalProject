@@ -2,6 +2,7 @@
 #include "../../../third_party/nlohmann-json/json.hpp"
 #include "platform/prepared_pack_visuals.h"
 #include "platform/sha256.hpp"
+#include "frontend/sdl/log_lines.h"
 #if defined(_WIN32)
 #include <io.h>
 
@@ -65,35 +66,35 @@ static void make_visual_test_file_reparse(const std::filesystem::path &file) {
 }
 #endif
 
-template <typename Action> static std::string capture_visual_stderr(Action action) {
+template <typename Action> static std::string capture_visual_stream(std::FILE *stream, Action action) {
     auto *output = std::tmpfile();
     require(output != nullptr, "Cannot create stderr capture");
 #if defined(_WIN32)
-    const auto descriptor = ::_fileno(stderr);
+    const auto descriptor = ::_fileno(stream);
     const auto saved = ::_dup(descriptor);
     const auto capture = ::_fileno(output);
     const auto redirect = [&](int from) { return ::_dup2(from, descriptor); };
     const auto close_saved = [&] { ::_close(saved); };
 #else
-    const auto descriptor = ::fileno(stderr);
+    const auto descriptor = ::fileno(stream);
     const auto saved = ::dup(descriptor);
     const auto capture = ::fileno(output);
     const auto redirect = [&](int from) { return ::dup2(from, descriptor); };
     const auto close_saved = [&] { ::close(saved); };
 #endif
     require(saved >= 0, "Cannot save stderr");
-    std::fflush(stderr);
+    std::fflush(stream);
     require(redirect(capture) >= 0, "Cannot redirect stderr");
     try {
         action();
     } catch (...) {
-        std::fflush(stderr);
+        std::fflush(stream);
         redirect(saved);
         close_saved();
         std::fclose(output);
         throw;
     }
-    std::fflush(stderr);
+    std::fflush(stream);
     redirect(saved);
     close_saved();
     std::rewind(output);
@@ -102,6 +103,30 @@ template <typename Action> static std::string capture_visual_stderr(Action actio
     while (const auto count = std::fread(buffer, 1, sizeof buffer, output)) result.append(buffer, count);
     std::fclose(output);
     return result;
+}
+
+template <typename Action> static std::string capture_visual_stderr(Action action) {
+    return capture_visual_stream(stderr, action);
+}
+
+// Simulate an open RunLog without threads or files, then exercise its real
+// stamper. Raw stderr alone would miss a warning accidentally stamped as info.
+struct VisualLogMarkers {
+    decltype(sdlfe::log::g_drain.load()) previous = sdlfe::log::g_drain.load();
+    VisualLogMarkers() { sdlfe::log::g_drain = +[](unsigned, bool) {}; }
+    ~VisualLogMarkers() { sdlfe::log::g_drain = previous; }
+};
+
+template <typename Action> static std::string capture_visual_warning(Action action) {
+    VisualLogMarkers markers;
+    const auto raw = capture_visual_stderr(action);
+    require(raw.rfind(std::string{sdlfe::log::kMarker, 'W'}, 0) == 0,
+            "Pack warning lacks merged develop's warning marker");
+    sdlfe::LogOutput output;
+    sdlfe::LineStamper('I').feed(raw.data(), raw.size(), 1.0, output);
+    require(!output.problems.empty() && output.log == output.problems,
+            "Pack warning did not reach the problems log at warning level");
+    return output.console;
 }
 
 static void check_pack_visuals(const std::string &rework_case = "") {
@@ -179,8 +204,8 @@ static void check_pack_visuals(const std::string &rework_case = "") {
             return line.find(text) != std::string::npos;
         });
     };
-#include "pack_visual_review_checks.inc"
 #include "pack_visual_rework_checks.inc"
+#include "pack_visual_review_checks.inc"
     write_pack("first", Json::array({model, skin}));
     write_pack("second", Json::array({model}));
     std::vector<std::string> log;

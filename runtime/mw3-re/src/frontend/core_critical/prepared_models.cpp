@@ -6,6 +6,7 @@
 #include "platform/sha256.hpp"
 #include "platform/prepared_skins.h"
 #include "platform/prepared_pack_visuals.h"
+#include "frontend/sdl/log.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -416,7 +417,7 @@ PreparedModels::PreparedModels(const sdlfe::CoreCriticalAssets &options,
             auto input = open_payload(normal->second, source && source->normals && *source->normals == normal->second);
             model.normals = platform::prepared::read_normals(*input, model.textures);
             normals.erase(normal);
-            std::fprintf(stderr, "Prepared normals loaded: %s, %zu images\n",
+            MW3_LOG(I, "Prepared normals loaded: %s, %zu images\n",
                          model.source_asset.c_str(), model.normals.images.size());
         }
         if (mat != surface_materials.end()) {
@@ -469,7 +470,7 @@ PreparedModels::PreparedModels(const sdlfe::CoreCriticalAssets &options,
                 hash_payload(mat->second, from_pack) != sidecar_sha)
                 throw std::runtime_error("Prepared height source changed during admission");
             surface_materials.erase(mat);
-            std::fprintf(stderr, "Prepared surface materials loaded: %s, %zu records\n",
+            MW3_LOG(I, "Prepared surface materials loaded: %s, %zu records\n",
                          model.source_asset.c_str(), model.surface_materials->records.size());
         }
         optional_pack_failure = source != nullptr;
@@ -493,7 +494,7 @@ PreparedModels::PreparedModels(const sdlfe::CoreCriticalAssets &options,
                     throw std::runtime_error(
                         "Prepared donor rig is missing a required source reference");
         }
-        std::fprintf(stderr, "Prepared model loaded: %s, BWMESH%u, %zu batches, %zu materials\n",
+        MW3_LOG(I, "Prepared model loaded: %s, BWMESH%u, %zu batches, %zu materials\n",
                      model.source_asset.c_str(), model.mesh.version, model.mesh.batches.size(),
                      model.textures.images.size());
         models_.push_back(std::move(model));
@@ -521,9 +522,10 @@ PreparedModels::PreparedModels(const sdlfe::CoreCriticalAssets &options,
                 prefix = problem->code + ": ";
             else if (dynamic_cast<const std::filesystem::filesystem_error *>(&error))
                 prefix = "file-missing: ";
-            std::fprintf(stderr, "%sPack visuals %s: %s LOD %s skipped: %s; using base model\n",
-                         prefix.c_str(), source->pack.c_str(), binding.chassis.c_str(),
-                         binding.lod.c_str(), error.what());
+            sdlfe::log::line(sdlfe::log::Level::warn,
+                            "%sPack visuals %s: %s LOD %s skipped: %s; using base model\n",
+                            prefix.c_str(), source->pack.c_str(), binding.chassis.c_str(),
+                            binding.lod.c_str(), error.what());
         }
     }
     if (!surface_materials.empty())
@@ -545,7 +547,7 @@ PreparedModels::PreparedModels(const sdlfe::CoreCriticalAssets &options,
         if ((has_explicit_models && !has_explicit_normals) || (!has_pack_models && options.normals.empty()))
             throw std::runtime_error("Normal lighting requires --cc-model-normals");
         if (!has_explicit_models && options.normals.empty())
-            std::fprintf(stderr, "Pack visuals: no normal maps; using model vertex normals\n");
+            MW3_LOG(I, "Pack visuals: no normal maps; using model vertex normals\n");
     }
 }
 
@@ -571,14 +573,14 @@ PreparedModels::resolve_skin(const std::string &source_asset, int32_t index) con
             const auto *files = source == model->skin_sources.end() ? nullptr : source->second.get();
             auto textures = skin_cache_.resolve_normalized(found->second, model->mesh, files);
             if (skin_cache_.evictions() > prior_evictions && !warned_skin_eviction_) {
-                std::fprintf(stderr,
+                MW3_LOG(I,
                              "Prepared skin cache eviction: %zu bytes decoded, budget %zu, %zu evictions\n",
                              skin_cache_.bytes(), skin_cache_.budget(),
                              skin_cache_.evictions());
                 warned_skin_eviction_ = true;
             }
             if (model->logged_skins.insert(index).second)
-                std::fprintf(stderr, "Prepared skin selected: %s index %d\n", model->source_asset.c_str(), index);
+                MW3_LOG(I, "Prepared skin selected: %s index %d\n", model->source_asset.c_str(), index);
             return textures;
         } catch (const std::exception &error) {
             const auto *problem = dynamic_cast<const platform::prepared::PackVisualError *>(&error);
@@ -588,10 +590,14 @@ PreparedModels::resolve_skin(const std::string &source_asset, int32_t index) con
         }
     }
     if (!model->warned_skin_fallback) {
-        const auto prefix = problem_code.empty() ? std::string{} : problem_code + ": ";
-        std::fprintf(stderr, "%sPrepared skin fallback: %s index %d missing or invalid; "
-                             "using primary\n",
-                     prefix.c_str(), model->source_asset.c_str(), index);
+        if (!problem_code.empty()) {
+            sdlfe::log::line(sdlfe::log::Level::warn,
+                            "%s: Prepared skin fallback: %s index %d missing or invalid; using primary\n",
+                            problem_code.c_str(), model->source_asset.c_str(), index);
+        } else {
+            MW3_LOG(W, "Prepared skin fallback: %s index %d missing or invalid; using primary\n",
+                         model->source_asset.c_str(), index);
+        }
         model->warned_skin_fallback = true;
     }
     return {};
@@ -671,8 +677,11 @@ PreparedModels::resources_for_assets(const std::vector<std::string> &source_asse
 void PreparedModels::disable_pack_model(const Model &model, const std::exception &error) const {
     if (model.disabled) return;
     model.disabled = true;
-    std::fprintf(stderr, "visual-skeleton-mismatch: warning: Pack visuals %s: %s disabled for session: %s; using base model\n",
-                 model.pack.c_str(), model.source_asset.c_str(), error.what());
+    // This model is disabled once; unrelated models must each report their own
+    // mismatch rather than consume one shared call site's repeat allowance.
+    sdlfe::log::line(sdlfe::log::Level::warn,
+                    "visual-skeleton-mismatch: warning: Pack visuals %s: %s disabled for session: %s; using base model\n",
+                    model.pack.c_str(), model.source_asset.c_str(), error.what());
 }
 
 PreparedModelDraw PreparedModels::draw(const platform::ModelDrawContext &context,
@@ -747,7 +756,7 @@ PreparedModelDraw PreparedModels::draw_impl(const platform::ModelDrawContext &co
         // Native distance geometry can be untextured. Report the declined
         // replacement once per selected model instead of silently drawing it flat.
         if (!selected->warned_cross_lod_fallback) {
-            std::fprintf(stderr,
+            MW3_LOG(W,
                          "Prepared model fallback: %s cannot use %s (missing live frames); "
                          "retaining native geometry, which may be untextured. "
                          "Load a matching prepared LOD.\n",
@@ -817,7 +826,7 @@ PreparedModelDraw PreparedModels::draw_impl(const platform::ModelDrawContext &co
         guard_weights = orion_guard_weights(live, *guard_fit);
         if (!selected->logged_guard_clearance && (guard_weights[0] > 0.0f || guard_weights[1] > 0.0f)) {
             selected->logged_guard_clearance = true;
-            std::fprintf(stderr, "Orion guard clearance applied: %s, weights %.3f %.3f\n",
+            MW3_LOG(I, "Orion guard clearance applied: %s, weights %.3f %.3f\n",
                          selected->source_asset.c_str(), guard_weights[0], guard_weights[1]);
         }
     }
