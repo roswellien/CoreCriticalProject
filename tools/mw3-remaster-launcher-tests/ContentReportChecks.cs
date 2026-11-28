@@ -26,6 +26,76 @@ public static class ContentReportChecks
 
     private static ContentReport Parse(JsonObject document) => ContentReport.Parse(document.ToJsonString());
 
+    private static async Task FollowUpRegressions(string root)
+    {
+        var failures = new List<string>();
+        void Check(bool condition, string message)
+        {
+            Console.WriteLine((condition ? "PASS: " : "FAIL: ") + message);
+            if (!condition) failures.Add(message);
+        }
+
+        var document = Example();
+        document["sources"]![0]!["adds"]!["campaigns"] = new JsonArray(
+            new JsonObject { ["name"] = "example-both~chapter", ["title"] = "Reported chapter" },
+            new JsonObject { ["name"] = "example-both~untitled" },
+            new JsonObject { ["name"] = "example-both", ["title"] = "Whole mod campaign" },
+            new JsonObject { ["name"] = "foreign~chapter", ["title"] = "Wrong source" });
+        var report = Parse(document);
+        var entries = report.Entries();
+        Check(entries.Any(entry => entry.Id == "example-both~chapter" && entry.Name == "Reported chapter"),
+            "Full campaign entry ID is used directly with its title.");
+        Check(entries.Any(entry => entry.Id == "example-both~untitled" && entry.Name == "example-both~untitled"),
+            "A missing title falls back to the full campaign entry ID.");
+        Check(entries.Any(entry => entry.Id == "example-both" && entry.Name == "Whole mod campaign"),
+            "Whole-mod campaign keeps the source ID as its entry ID.");
+        Check(entries.All(entry => !entry.Id.Contains("foreign", StringComparison.Ordinal)),
+            "A mismatched campaign is not offered under any constructed ID.");
+        Check(report.Sources[0].Details.Contains("does not belong to source") &&
+            report.Sources[0].Details.Contains("foreign~chapter"),
+            "The source visibly reports the mismatched campaign in plain words.");
+        Check(entries.Any(entry => entry.Id == "ia") && report.Sources.Count == 3,
+            "A mismatched campaign leaves other entries and sources available.");
+
+        var manager = new PackManager(root, entryTicks: new PackEntryTicks(root, gameIsRunning: () => false));
+        manager.ConfigureContentReport(_ => Task.FromResult(new ContentReportResult(report, "")));
+        Action brokenSubscriber = () => throw new InvalidOperationException("Injected subscriber failure.");
+        manager.ContentReportChanged += brokenSubscriber;
+        var healthyNotifications = 0;
+        manager.ContentReportChanged += () => healthyNotifications++;
+        Exception refreshError = null;
+        try { await manager.RefreshContentReportAsync(); }
+        catch (Exception error) { refreshError = error; }
+        Check(refreshError == null, "An initial synchronous subscriber failure cannot fault the refresh task.");
+        Check(manager.ContentReportState.Report == null && manager.ContentReportState.Status.Contains("subscriber"),
+            "A subscriber failure is reported as unavailable rather than left refreshing.");
+        Check(healthyNotifications > 0, "One failing subscriber does not prevent other subscribers being notified.");
+        manager.ContentReportChanged -= brokenSubscriber;
+        await manager.RefreshContentReportAsync();
+        Check(manager.ContentReportState.Report != null, "Refresh recovers after a failing subscriber is removed.");
+
+        Action finalSubscriber = () =>
+        {
+            if (manager.ContentReportState.Report != null) throw new InvalidOperationException("Injected final subscriber failure.");
+        };
+        manager.ContentReportChanged += finalSubscriber;
+        refreshError = null;
+        try { await manager.RefreshContentReportAsync(); }
+        catch (Exception error) { refreshError = error; }
+        Check(refreshError == null && manager.ContentReportState.Report == null,
+            "A synchronous subscriber failure at completion cannot fault the refresh task.");
+        manager.ContentReportChanged -= finalSubscriber;
+        manager.ConfigureContentReport(_ => throw new IOException("Injected synchronous reader failure."));
+        refreshError = null;
+        try { await manager.RefreshContentReportAsync(); }
+        catch (Exception error) { refreshError = error; }
+        Check(refreshError == null && manager.ContentReportState.Status.Contains("not available") &&
+            manager.ContentReportState.Reason == "The report command failed.",
+            "A synchronous injected reader failure remains a visible unavailable result.");
+
+        if (failures.Count > 0) throw new Exception("Follow-up regressions failed:\n" + string.Join("\n", failures));
+    }
+
     private static void Refuse(JsonObject document, string expected)
     {
         try { Parse(document); }
@@ -79,8 +149,11 @@ public static class ContentReportChecks
         var details = Parse(cases).Sources[0].Details;
         Assert(details.StartsWith("Not used by the game"), "Rejected source looks accepted.");
         foreach (var kind in new[] { "weapons", "skins", "maps", "missions", "campaigns", "visuals" })
+        {
+            var itemName = kind == "campaigns" ? "example-both~fixture" : kind + "_fixture";
             cases["sources"]![0]!["adds"]![kind] = new JsonArray(new JsonObject
-            { ["name"] = kind + "_fixture", ["title"] = "Fixture", ["used"] = false });
+            { ["name"] = itemName, ["title"] = "Fixture", ["used"] = false });
+        }
         details = Parse(cases).Sources[0].Details;
         foreach (var kind in new[] { "mechs", "weapons", "skins", "maps", "missions", "campaigns", "visuals" })
             Assert(details.Contains(kind + ":"), "Missing content kind: " + kind);
@@ -165,7 +238,7 @@ public static class ContentReportChecks
         var document = Example();
         document["sources"]![0]!["id"] = pack.Id;
         document["sources"]![0]!["adds"]!["campaigns"] = new JsonArray(new JsonObject
-        { ["name"] = "chapter", ["title"] = "Reported chapter" });
+        { ["name"] = pack.Id + "~chapter", ["title"] = "Reported chapter" });
         document["sources"]![0]!["ticked_for"]!.AsArray().Add("reported-copy");
         manager.ConfigureContentReport(_ => Task.FromResult(new ContentReportResult(Parse(document), "")));
         await manager.RefreshContentReportAsync();
@@ -293,7 +366,7 @@ public static class ContentReportChecks
 
                     document["sources"]![0]!["used"] = true;
                     document["sources"]![0]!["adds"]!["campaigns"] = new JsonArray(new JsonObject
-                    { ["name"] = "chapter", ["title"] = "Chapter from report" });
+                    { ["name"] = "example-both~chapter", ["title"] = "Chapter from report" });
                     await manager.RefreshContentReportAsync();
                     var entriesWindow = new PackEntriesWindow(manager, manager.Packs[0]) { Owner = window, ShowActivated = false };
                     try
@@ -349,6 +422,7 @@ public static class ContentReportChecks
         var temporary = Directory.CreateTempSubdirectory("MW3ContentReport-");
         try
         {
+            await FollowUpRegressions(Path.Combine(temporary.FullName, "follow-up"));
             await Processes(temporary.FullName);
             var lifecycle = Path.Combine(temporary.FullName, "lifecycle"); Directory.CreateDirectory(lifecycle);
             await Lifecycle(lifecycle);

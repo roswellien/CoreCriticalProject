@@ -51,18 +51,22 @@ namespace MW3RemasterLauncher.Core
             try { previous?.Cancel(); }
             catch (Exception) { reason += " The previous report could not be cancelled."; }
             ContentReportState = new(null, reason);
-            ContentReportChanged?.Invoke();
+            NotifyContentReportChanged();
         }
 
         public async System.Threading.Tasks.Task RefreshContentReportAsync()
         {
-            SuspendContentReport("Refreshing the report…");
             var generation = reportGeneration;
-            using var cancellation = new System.Threading.CancellationTokenSource();
-            reportCancellation = cancellation;
+            System.Threading.CancellationTokenSource? cancellation = null;
             ContentReportResult result;
             try
             {
+                // Startup notification belongs inside the guard too: this method is awaited
+                // by async event handlers, so no synchronous adapter failure may escape it.
+                SuspendContentReport("Refreshing the report…");
+                generation = reportGeneration;
+                cancellation = new System.Threading.CancellationTokenSource();
+                reportCancellation = cancellation;
                 if (EntryTicks.GameIsRunning) result = new(null, "Close the game to refresh the report.");
                 else if (reportReader == null) result = new(null, "This runtime has no report reader.");
                 // Command setup may inspect runtime metadata. It must never hold up the UI or
@@ -70,13 +74,39 @@ namespace MW3RemasterLauncher.Core
                 else result = await System.Threading.Tasks.Task.Run(() => reportReader(cancellation.Token))
                     .WaitAsync(TimeSpan.FromSeconds(6), cancellation.Token);
             }
-            catch (OperationCanceledException) { return; }
-            catch (TimeoutException) { cancellation.Cancel(); result = new(null, "The report command timed out."); }
+            catch (OperationCanceledException) when (cancellation?.IsCancellationRequested == true) { return; }
+            catch (TimeoutException)
+            {
+                var reason = "The report command timed out.";
+                try { cancellation?.Cancel(); }
+                catch (Exception) { reason += " The previous report could not be cancelled."; }
+                result = new(null, reason);
+            }
             catch (Exception) { result = new(null, "The report command failed."); }
-            finally { if (ReferenceEquals(reportCancellation, cancellation)) reportCancellation = null; }
+            finally
+            {
+                if (ReferenceEquals(reportCancellation, cancellation)) reportCancellation = null;
+                cancellation?.Dispose();
+            }
             if (generation != reportGeneration) return;
             ContentReportState = result;
-            ContentReportChanged?.Invoke();
+            NotifyContentReportChanged();
+        }
+
+        private void NotifyContentReportChanged()
+        {
+            var subscribers = ContentReportChanged?.GetInvocationList();
+            if (subscribers == null) return;
+            foreach (Action subscriber in subscribers)
+            {
+                try { subscriber(); }
+                catch (Exception)
+                {
+                    // A display adapter must not break pack operations or async UI handlers.
+                    // Keep the failure visible without exposing arbitrary exception paths.
+                    ContentReportState = new(null, "A content report subscriber failed.");
+                }
+            }
         }
 
         public void SetEntryTick(PackManifest pack, PackCampaignEntry entry, bool ticked)

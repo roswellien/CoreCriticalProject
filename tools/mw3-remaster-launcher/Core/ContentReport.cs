@@ -100,12 +100,12 @@ public sealed class ContentReport
             {
                 if (campaign.TryGetProperty("used", out var used) && !used.GetBoolean()) continue;
                 var name = campaign.GetProperty("name").GetString()!;
-                // Contract 2 uses <source>~<campaign id>, with no filesystem discovery here.
-                var id = source.Id + "~" + name;
+                if (!source.OwnsCampaignEntry(name)) continue;
+                // The report supplies the exact tick-folder ID, including whole-mod campaigns.
                 var title = name;
                 if (campaign.TryGetProperty("title", out var titleValue) && titleValue.GetString()!.Length > 0)
                     title = titleValue.GetString()!;
-                entries[id] = new(id, title);
+                entries[name] = new(name, title);
             }
         }
         return entries.Values.ToArray();
@@ -123,6 +123,9 @@ public sealed class ContentSource(JsonElement document)
     public bool Used => Document.GetProperty("used").GetBoolean();
     public IReadOnlyList<string> TickedFor => Document.GetProperty("ticked_for").EnumerateArray()
         .Select(entry => entry.GetString()!).ToArray();
+
+    internal bool OwnsCampaignEntry(string entryId) => entryId == Id ||
+        entryId.StartsWith(Id + "~", StringComparison.Ordinal);
 
     public string Details
     {
@@ -145,6 +148,10 @@ public sealed class ContentSource(JsonElement document)
                     if (item.TryGetProperty("kind", out var itemKind)) text += " (" + itemKind.GetString() + ")";
                     if (item.TryGetProperty("used", out var used) && !used.GetBoolean()) text += " — NOT USED";
                     lines.Add(text);
+                    var name = item.GetProperty("name").GetString()!;
+                    if (kind.Name == "campaigns" && !OwnsCampaignEntry(name))
+                        lines.Add("Report problem: campaign entry '" + name + "' does not belong to source '" +
+                            Id + "' and is not offered as a gameplay entry.");
                 }
             }
             if (itemCount == 0) lines.Add("Adds: none reported");
