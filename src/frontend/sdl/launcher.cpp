@@ -2450,12 +2450,11 @@ void Launcher::layout() {
       if (confirm_go_ == 2) add(kMoveGo, "go", "MOVE");
       else if (confirm_go_ == 1) {  // one plate shows the find; clicking it picks other files (2026-11-21)
         add(kPickOther, "found", found_name_, found_sub_);
-        if (confirm_go_ == 1) {  // ours: CHANGE FOLDER, the game files' own folder (2026-11-22)
-          add_go(kGo, "INSTALL");
-        } else {
-          add(kGo, "go", "INSTALL");
-          add(kBack, "go", "BACK");
-        }
+        // A disc, an image or a download goes into the game's own folder, L/install, with no CHANGE FOLDER; a copy
+        // installed on this computer is read where it is and never comes here (2026-11-28, one location per game).
+        add(kGo, "go", "INSTALL").kind = "amber";
+        first_focus = static_cast<int>(buttons_.size()) - 1;
+        add(kBack, "go", "BACK");
         break;
       } else if (confirm_go_ == 7) {  // a card's first DOWNLOAD: where to (2026-11-22)
         add_go(kPlaceGo, "DOWNLOAD");
@@ -3704,7 +3703,8 @@ void Launcher::finish_work() {
       status_ = r.summary, status_good_ = f.cancelled;
       screen_ = kSetupScreen;
     } else if (std::error_code same; f.kind == mech3::source::Found::kInstall && f.on_disk &&
-                                     fs::equivalent(f.path, fs::path(files_wd()) / "install", same)) {  // this folder's own copy
+                                     (files_pm_ ? fs::equivalent(f.path, fs::path(files_wd()) / "install", same)  // its own copy
+                                                : sdlfe::read_in_place(f.path))) {  // MW3: an installed copy, where it is
       const own::Result c = mw3setup::check_install(f.path, files_wd(), files_pm_);
       const std::string dir = c.install_dir.empty() ? f.path : c.install_dir;
       if (c.ok && files_pm_) return use_pm(fs::is_regular_file(dir) ? fs::path(dir).parent_path().string() : dir, c.summary);

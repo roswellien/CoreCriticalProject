@@ -124,8 +124,10 @@ StatusFind mw3_status_find(const RecipePlaces& at) {
       continue;
     }
     out.ok = true, out.dir = r.install_dir.empty() ? d : r.install_dir, out.version = r.version, out.summary = r.summary;
-    // Offered, not taken: a find of the search, or any other copy while the game's own folder is set.
-    out.offered = (i >= searched_from && i < searched_to) || (has_own && i >= own_count && i < searched_to);
+    // Offered, not taken: a find of the search, or any other copy while the game's own folder is set; but a player's
+    // installed copy is read where it is (read_in_place, 2026-11-28), only a rebuild's own copy is copied in.
+    out.offered = ((i >= searched_from && i < searched_to) || (has_own && i >= own_count && i < searched_to)) &&
+                  !read_in_place(out.dir);
     out.own = i < own_count;
     return out;
   }
@@ -166,6 +168,13 @@ rekit::sdl::Game mw3_recipe(const RecipePlaces& at) {
   };
   g.install = [write_dir](const rekit::Found& k, const std::string& out, const std::string& media, const rekit::sdl::ProgressFn& p) {
     return from(mech3::setup::install_from_source(ours(k), out, "", (fs::path(media) / "music").string(), write_dir, to_ours(p)));
+  };
+  // A player's installed copy is read where it is (read_in_place): never written, its movies converted into the user
+  // folder (media_dir) and the 1.2 patch built in. A disc, an image or anything in an archive is copied.
+  g.in_place = [](const rekit::Found& k) {
+    const src::Found f = ours(k);
+    return f.kind == src::Found::kInstall && f.on_disk && f.game != src::Found::kPiratesMoon && read_in_place(f.path) ? f.path
+                                                                                                                  : std::string();
   };
   // GAME FILES' list (the launcher's find_copies): every copy where the start and the launcher look, each once, the one
   // in use first, with what the game would lack with it. Music or movies the media folder holds count for every copy.

@@ -6050,16 +6050,28 @@ TEST(sdl_program_status_and_setup_answer_the_launcher) {
   EXPECT(code == rekit::kSetupReady && m.ok && m.title == "MechWarrior 3" && m.into == into && m.pick_words.find("Mech3.exe") != std::string::npos);
   m = ask({"--search"}, "search");  // the start's places: the development copy here
   EXPECT(code == rekit::kSetupReady && m.ok && fs::equivalent(m.path, game, ec));
+  // A player's installed copy (2026-11-28): read where it is, set up by the look itself (the kit's contract).
   m = ask({"--look", game + "/Mech3.exe"}, "look");
-  EXPECT(code == rekit::kSetupReady && m.ok && !m.in_place && m.words.find("An installed copy of MechWarrior 3") == 0 && m.into == into);
-  EXPECT(!fs::exists(wd, ec));
+  EXPECT(code == rekit::kSetupReady && m.ok && m.in_place && m.words.find("An installed copy of MechWarrior 3") == 0 &&
+         fs::equivalent(m.where, game, ec) && m.into.empty());
+  m = ask({"--install", game}, "in_place");
+  EXPECT(code == rekit::kSetupReady && m.ok && fs::equivalent(m.where, game, ec) && m.summary.find("played where it is") != std::string::npos &&
+         !fs::exists(into, ec));
+  fs::remove_all(wd, ec);
+  // An older rebuild's copy (its mw3-install.txt): offered, then copied in.
+  const std::string old = dir + "/old";
+  fs::create_directories(old, ec);
+  for (const auto& e : fs::directory_iterator(game, ec)) fs::create_symlink(e.path(), old + "/" + e.path().filename().string(), ec);
+  std::ofstream(old + "/mw3-install.txt") << "x";
+  m = ask({"--look", old}, "look_old");
+  EXPECT(code == rekit::kSetupReady && m.ok && !m.in_place && m.into == into && !fs::exists(wd, ec));
   m = ask({"--look", dir + "/wd"}, "nothing");
   EXPECT(code == rekit::kSetupFailed && !m.ok && m.summary.find("No copy of MechWarrior 3 was found in wd.") == 0);
   if (fs::exists(game + "/../pm/zbd/reader.zbd")) {
     m = ask({"--install", game + "/../pm"}, "pm");
     EXPECT(code == rekit::kSetupFailed && !m.ok && m.summary.find("This is MechWarrior 3: Pirate's Moon, a game of its own") == 0 && !fs::exists(wd, ec));
   }
-  m = ask({"--install", game}, "install");
+  m = ask({"--install", old}, "install");
   std::printf("  served install: exit %d, %s\n", code, m.summary.c_str());
   EXPECT(code == rekit::kSetupReady && m.ok && m.where == into && fs::is_regular_file(into + "/zbd/reader.zbd"));
   std::ifstream saved(wd + "/mw3.cfg");
@@ -6121,11 +6133,15 @@ TEST(sdl_program_status_finds_as_the_launcher) {
     }
     EXPECT(row.copy == x && row.copy_missing == st.lacks);
   }
-  // The card INSTALL's folder set but empty: mw3.cfg's copy is offered, not taken; with its install/, that one.
+  // The card INSTALL's folder set but empty: mw3.cfg's copy, a player's own, read where it is (2026-11-28); an older
+  // rebuild's copy (its mw3-install.txt) offered, not taken (issue #10); with the folder's install/, that one.
   fs::create_directories(dir + "/g", ec);
   std::ofstream(dir + "/wd/mw3.cfg") << "install=" << x << "\ngames_mw3=" << dir << "/g\n";
-  EXPECT(rekit::parse_status(run(MW3_BIN, {"--status", "--write-dir", dir + "/wd"}, "b", &code), &st) && st.where == x &&
+  EXPECT(rekit::parse_status(run(MW3_BIN, {"--status", "--write-dir", dir + "/wd"}, "b", &code), &st) && st.where == x && st.note.empty());
+  std::ofstream(x + "/mw3-install.txt") << "x";
+  EXPECT(rekit::parse_status(run(MW3_BIN, {"--status", "--write-dir", dir + "/wd"}, "b2", &code), &st) && st.where == x &&
          st.note == "found by the search, not set up yet");
+  fs::remove(x + "/mw3-install.txt", ec);
   fs::create_directory_symlink(game, dir + "/g/install", ec);
   EXPECT(rekit::parse_status(run(MW3_BIN, {"--status", "--write-dir", dir + "/wd"}, "c", &code), &st) &&
          st.where == dir + "/g/install" && st.note.empty() && st.notes_once == 0);
@@ -7465,7 +7481,13 @@ TEST(sdl_program_launcher_takes_the_game_folders_own_files_first) {
       fs::create_directories(g, ec);
       std::ofstream(g + "/rebuild-game-folder.txt") << "# a game's folder\ngame=mw3\n";
       if (own) fs::create_directory_symlink(MW3_GAME_DIR, g + "/install", ec);
-      std::ofstream(d + "/wd/mw3.cfg") << "install=" << MW3_GAME_DIR << "\ngames_mw3=" << g << "\n";
+      // The older rebuild's copy: the game's files linked in, with the mark its copying left (mw3-install.txt).
+      const std::string old = d + "/old/install";
+      fs::create_directories(old, ec);
+      for (const auto& e : fs::directory_iterator(MW3_GAME_DIR, ec))
+        fs::create_symlink(e.path(), old + "/" + e.path().filename().string(), ec);
+      std::ofstream(old + "/mw3-install.txt") << "x";
+      std::ofstream(d + "/wd/mw3.cfg") << "install=" << old << "\ngames_mw3=" << g << "\n";
     };
   };
   const auto env = std::vector<std::pair<std::string, std::string>>{{"MW3_FIND_INSTALL", "1"}, {"MW3_LAUNCHER_GO", "1"},
@@ -7501,21 +7523,32 @@ TEST(sdl_program_launcher_finds_the_game_then_plays) {
   for (const char* gone : {"SETUP", "SEARCH AGAIN", "A FOLDER INSTEAD", "APPLY THE 1.2 PATCH", "POINT TO YOUR GAME",
                            "A DISC IMAGE OR DOWNLOAD", ", A FOLDER,", "THE DISC'S FOLDER"})
     EXPECT(!screen(a.log, gone));
-  // Found (an installed copy picked, copied into <write dir>/install: 2026-11-21), music there: straight
+  // Found (an installed copy picked, played where it is: 2026-11-28, was copied in), music there: straight
   // into the game.
   auto copied = [](const char* name) { return std::string(MW3_TEST_TMP) + "/" + name + "/wd/install"; };
+  // An older rebuild's copy (the game's files linked in, its copying's mw3-install.txt): copied in, never read in place.
+  auto rebuild_copy = [](const std::string& at) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    fs::remove_all(at, ec);
+    fs::create_directories(at, ec);
+    for (const auto& e : fs::directory_iterator(MW3_GAME_DIR, ec)) fs::create_symlink(e.path(), at + "/" + e.path().filename().string(), ec);
+    std::ofstream(at + "/mw3-install.txt") << "x";
+    return at;
+  };
   const auto pick = std::vector<std::pair<std::string, std::string>>{{"MW3_FIND_INSTALL", "1"}, {"MW3_LAUNCHER_PICK", MW3_GAME_DIR},
                                                                    {"MW3_LAUNCHER_FRAMES", "1800"}};
   const LauncherRun b = run_launcher_with("launcher_v1_music", "READY\nsleep 2", nullptr, pick, [](const std::string& d) {
     std::filesystem::create_directories(d + "/wd/music");
     std::ofstream(d + "/wd/music/track02.wav") << "x";
   });
-  EXPECT(b.exited && started_on(b, copied("launcher_v1_music")) && screen(b.log, "the game's first frame"));
-  EXPECT(screen(b.log, "copied from"));
+  EXPECT(b.exited && started_on(b, MW3_GAME_DIR) && screen(b.log, "the game's first frame"));
+  EXPECT(!screen(b.log, "copied from") && !std::filesystem::exists(copied("launcher_v1_music")));
   EXPECT(!screen(b.log, "screen notes:"));
-  // CHANGE FOLDER (2026-11-22: the game where the player picks, pilots and saves in the user folder): a folder
-  // holding someone's file gets a "MechWarrior 3" folder of the game's own inside it, the copy there, its mark, the
-  // user folder's mw3.cfg naming it; someone's file untouched. A "MechWarrior 3" folder that is not ours: refused.
+  // The game's own folder (2026-11-22; picked at its card's first DOWNLOAD since CHANGE FOLDER left the find screen
+  // 2026-11-28, MW3_LAUNCHER_FILES_TO standing in): a folder holding someone's file gets a "MechWarrior 3" folder of
+  // the game's own inside it, a copy made there (an older rebuild's), its mark, the user folder's mw3.cfg naming it;
+  // someone's file untouched. A "MechWarrior 3" folder that is not ours: refused.
   {
     namespace fs = std::filesystem;
     const std::string to = std::string(MW3_TEST_TMP) + "/launcher_v1_to_drive", game = to + "/MechWarrior 3";
@@ -7524,6 +7557,7 @@ TEST(sdl_program_launcher_finds_the_game_then_plays) {
     fs::create_directories(to, ec);
     std::ofstream(to + "/someone.txt") << "theirs";
     auto into = pick;
+    into[1].second = rebuild_copy(std::string(MW3_TEST_TMP) + "/launcher_v1_old_copy");  // MW3_LAUNCHER_PICK
     into.push_back({"MW3_LAUNCHER_FILES_TO", to});
     const LauncherRun e = run_launcher_with("launcher_v1_to", "READY\nsleep 2", nullptr, into, [](const std::string& d) {
       std::filesystem::create_directories(d + "/wd/music");
@@ -7531,7 +7565,7 @@ TEST(sdl_program_launcher_finds_the_game_then_plays) {
     });
     std::ifstream cfg(std::string(MW3_TEST_TMP) + "/launcher_v1_to/wd/mw3.cfg");
     const std::string cfg_text((std::istreambuf_iterator<char>(cfg)), std::istreambuf_iterator<char>());
-    std::printf("CHANGE FOLDER: started from %s, marked %d, cfg %d\n", e.args.empty() ? "-" : e.args[0].c_str(),
+    std::printf("game folder: started from %s, marked %d, cfg %d\n", e.args.empty() ? "-" : e.args[0].c_str(),
                 fs::exists(game + "/rebuild-game-folder.txt", ec), cfg_text.find("install=" + game + "/install") != std::string::npos);
     EXPECT(e.exited && started_on(e, game + "/install") && screen(e.log, "the game's first frame"));
     EXPECT(fs::exists(game + "/install/mw3-install.txt", ec) && fs::exists(game + "/rebuild-game-folder.txt", ec));
@@ -7554,7 +7588,7 @@ TEST(sdl_program_launcher_finds_the_game_then_plays) {
   }
   // Found, no music: the notes first (ADD FROM MY DISC, OK), their OK the start.
   const LauncherRun c = run_launcher_with("launcher_v1_notes", "READY\nsleep 2", nullptr, pick);
-  EXPECT(c.exited && started_on(c, copied("launcher_v1_notes")) && screen(c.log, "the game's first frame"));
+  EXPECT(c.exited && started_on(c, MW3_GAME_DIR) && screen(c.log, "the game's first frame"));
   EXPECT(screen(c.log, "screen notes: ADD FROM MY DISC, OK\n") && screen(c.log, "note: No music yet"));
   EXPECT(c.log.find("screen notes:") < c.log.find("the game's first frame"));
   // W13 (2026-11-12): a player's pick (no check's click on MECHWARRIOR 3 after it) ends on the games,
@@ -7582,7 +7616,7 @@ TEST(sdl_program_launcher_finds_the_game_then_plays) {
   const LauncherRun d = run_launcher_with("launcher_v1_cd", "READY\nsleep 2", nullptr, pick_cd);
   std::printf("a CD-type install: notes %d, both missing %d, started %d\n", screen(d.log, "screen notes: ADD FROM MY DISC, OK\n"),
               screen(d.log, "no movies (they stayed on the CD) and no music"), !d.args.empty());
-  EXPECT(d.exited && started_on(d, copied("launcher_v1_cd")));  // its linked zbd copied too
+  EXPECT(d.exited && started_on(d, cd));  // played where it is, as any installed copy
   EXPECT(screen(d.log, "screen notes: ADD FROM MY DISC, OK\n") && screen(d.log, "no movies (they stayed on the CD) and no music"));
   std::filesystem::remove_all(cd, ec);
 }
@@ -8362,8 +8396,10 @@ TEST(sdl_program_launcher_converts_the_movies_before_the_game) {
   const std::string nwd = std::string(MW3_TEST_TMP) + "/launcher_convert_none/wd";
   EXPECT(n.exited && !n.args.empty() && !seen(n.log, "work: CONVERTING THE MOVIES") && !seen(n.log, "--setup --first-run") &&
          !std::filesystem::exists(nwd + "/video/c1.fmv"));
-  // The game files in a folder of the game's own (CHANGE FOLDER, 2026-11-22): the converted movies there too,
-  // beside install/, none in the user folder; the music looked for there as well (a track there: no notes).
+  // The game files in a folder of the game's own (2026-11-22; MW3_LAUNCHER_FILES_TO standing in for its card's first
+  // DOWNLOAD, the pick an older rebuild's copy so it is copied there): the converted movies there too, beside
+  // install/, none in the user folder; the music looked for there as well (a track there: no notes).
+  std::ofstream(root + "/cd/mw3-install.txt") << "x";
   const std::string to = root + "/drive", game = to + "/MechWarrior 3";
   auto into = env;
   into.push_back({"MW3_LAUNCHER_FILES_TO", to});
@@ -8576,10 +8612,11 @@ TEST(sdl_program_launcher_says_the_picker_is_opening_before_it_asks) {
   std::filesystem::remove_all(dir, ec);
 }
 
-// 2026-11-21: an install the search finds (here a folder dropped beside the program) is offered to be
-// copied into <write dir>/install before anything starts, so the original may be deleted; once copied, a plain
-// start goes straight in. Its plate, clicked, picks other files instead. mw3launcher's MECHWARRIOR 3 offers the same.
-TEST(sdl_program_a_found_install_is_copied_in_first) {
+// 2026-11-28 (was 11-21's copy first): an installed copy the search finds (here a folder dropped beside the program)
+// is played where it is, nothing copied or written into it; mw3launcher's MECHWARRIOR 3 takes it the same way. An
+// older rebuild's own copy (its mw3-install.txt) is still offered to be copied into <write dir>/install first; once
+// copied, a plain start goes straight in, and its plate, clicked, picks other files instead.
+TEST(sdl_program_a_found_install_is_read_in_place) {
   namespace fs = std::filesystem;
   const std::string dir = std::string(MW3_TEST_TMP) + "/found_copy";
   std::error_code ec;
@@ -8599,9 +8636,26 @@ TEST(sdl_program_a_found_install_is_copied_in_first) {
   setenv("MW3_START_ONLY", "1", 1);
   setenv("MW3_LAUNCHER_FRAMES", "3600", 1);
   setenv("MW3_LAUNCHER_GO", "1", 1);
+  auto listing = [](const std::string& d) {
+    std::vector<std::string> names;
+    std::error_code e;
+    for (const auto& x : fs::directory_iterator(d, e)) names.push_back(x.path().filename().string());
+    std::sort(names.begin(), names.end());
+    return names;
+  };
+  const std::vector<std::string> before = listing(drop);
   int code = -1;
+  const std::string p = run({"--write-dir", dir + "/wdp", "--window", "640x480", "--nosound"}, dir + "/p.log", &code);
+  std::printf("  a player's copy: offered %d, copied %d, started where it is %d, written into %d\n",
+              p.find("offers to copy it in") != std::string::npos, p.find("copied from") != std::string::npos,
+              p.find("start only: install " + drop) != std::string::npos, listing(drop) != before);
+  EXPECT(code == 0 && p.find("offers to copy it in") == std::string::npos && p.find("copied from") == std::string::npos);
+  EXPECT(p.find("mw3: start only: install " + drop) != std::string::npos && !fs::exists(dir + "/wdp/install", ec) &&
+         listing(drop) == before);
+  // An older rebuild's copy: offered and copied in.
+  std::ofstream(drop + "/mw3-install.txt") << "x";
   const std::string a = run({"--write-dir", dir + "/wd", "--window", "640x480", "--nosound"}, dir + "/a.log", &code);
-  std::printf("  found beside: offered %d, copied %d, started from the copy %d\n", a.find("offers to copy it in") != std::string::npos,
+  std::printf("  a rebuild's copy: offered %d, copied %d, started from the copy %d\n", a.find("offers to copy it in") != std::string::npos,
               a.find("copied from") != std::string::npos, a.find("start only: install " + dir + "/wd/install") != std::string::npos);
   EXPECT(code == 0 && a.find("mw3: found " + drop + ": the find screen offers to copy it in") != std::string::npos);
   EXPECT(a.find("copied from") != std::string::npos && a.find("mw3: start only: install " + dir + "/wd/install") != std::string::npos);
@@ -8611,26 +8665,26 @@ TEST(sdl_program_a_found_install_is_copied_in_first) {
   const std::string b = run({"--write-dir", dir + "/wd", "--window", "640x480", "--nosound"}, dir + "/b.log", &code);
   EXPECT(code == 0 && b.find("offers to copy") == std::string::npos &&
          b.find("mw3: start only: install " + dir + "/wd/install") != std::string::npos);
-  // The player's choice wins (2026-11-21): the find's plate clicked, another copy picked, that one copied in.
+  // The player's choice wins (2026-11-21): the find's plate clicked, another copy picked, that one played where it is.
   const std::string other = dir + "/Other Copy";
   fs::create_directories(other + "/video", ec);
   fs::create_directory_symlink(std::string(MW3_GAME_DIR) + "/zbd", other + "/zbd", ec);
   fs::copy_file(std::string(MW3_GAME_DIR) + "/Mech3Msg.dll", other + "/Mech3Msg.dll", ec);
   fs::create_directories(drop + "/video", ec);
   fs::create_directory_symlink(std::string(MW3_GAME_DIR) + "/zbd", drop + "/zbd", ec);
+  std::ofstream(drop + "/mw3-install.txt") << "x";
   setenv("MW3_LAUNCHER_PICK_OTHER", "1", 1);
   setenv("MW3_LAUNCHER_PICKER", ("path:" + other + "/Mech3Msg.dll").c_str(), 1);
   const std::string d = run({"--write-dir", dir + "/wd2", "--window", "640x480", "--nosound"}, dir + "/d.log", &code);
   unsetenv("MW3_LAUNCHER_PICK_OTHER");
   unsetenv("MW3_LAUNCHER_PICKER");
-  std::printf("  plate clicked: picker %d, the pick copied %d\n", d.find("picker asked for") != std::string::npos,
-              d.find("copied from Other Copy") != std::string::npos);
+  std::printf("  plate clicked: picker %d, the pick copied %d, played where it is %d\n", d.find("picker asked for") != std::string::npos,
+              d.find("copied from Other Copy") != std::string::npos, d.find("start only: install " + other) != std::string::npos);
   EXPECT(code == 0 && d.find("found plate: My MW3 Copy") != std::string::npos && d.find("picker asked for") != std::string::npos);
-  EXPECT(d.find("copied from Other Copy") != std::string::npos && d.find("copied from My MW3 Copy") == std::string::npos &&
-         d.find("mw3: start only: install " + dir + "/wd2/install") != std::string::npos);
+  EXPECT(d.find("copied from") == std::string::npos && d.find("mw3: start only: install " + other) != std::string::npos);
   fs::remove_all(drop, ec);
   unsetenv("MW3_START_ONLY");
-  // mw3launcher: MECHWARRIOR 3 with a find elsewhere copies it in first, then back to the games.
+  // mw3launcher: MECHWARRIOR 3 with a player's copy elsewhere takes it where it is, then back to the games.
   fs::create_directories(drop + "/video", ec);
   fs::create_directory_symlink(std::string(MW3_GAME_DIR) + "/zbd", drop + "/zbd", ec);
   fs::copy_file(std::string(MW3_GAME_DIR) + "/Mech3Msg.dll", drop + "/Mech3Msg.dll", ec);
@@ -8643,14 +8697,16 @@ TEST(sdl_program_a_found_install_is_copied_in_first) {
   unsetenv("MW3_LAUNCHER_GO");
   const LauncherRun c = run_launcher_with("found_copy_launcher", "READY", nullptr, env, nullptr, false);
   const std::string cwd = std::string(MW3_TEST_TMP) + "/found_copy_launcher/wd";
-  std::printf("  launcher: focus %d, copied %d, back to the games %d\n", c.log.find("focus MECHWARRIOR 3") != std::string::npos,
-              c.log.find("copied from") != std::string::npos, c.log.find("screen main:", c.log.find("copied from")) != std::string::npos);
-  EXPECT(c.exited && c.log.find("copied from") != std::string::npos && fs::exists(cwd + "/install/zbd/reader.zbd"));
+  const std::string at = " at " + fs::path(drop).make_preferred().string() + ".";  // "Found MechWarrior 3 (...) at <it>."
+  std::printf("  launcher: copied %d, in use where it is %d\n", c.log.find("copied from") != std::string::npos,
+              c.log.find(at) != std::string::npos);
+  EXPECT(c.exited && c.log.find("copied from") == std::string::npos && c.log.find(at) != std::string::npos &&
+         !fs::exists(cwd + "/install", ec));
   fs::remove_all(dir, ec);
 }
 
 // Shift held at a plain start (2026-11-21): the find screen with the files in use said and PLAY to go on
-// with them; FIND THE GAME opens the picker (the copy in use is no answer), and the pick is copied in and played.
+// with them; FIND THE GAME opens the picker (the copy in use is no answer), and the pick is played where it is.
 TEST(sdl_program_shift_at_start_chooses_the_files_again) {
   namespace fs = std::filesystem;
   const std::string dir = std::string(MW3_TEST_TMP) + "/shift_start";
@@ -8680,27 +8736,28 @@ TEST(sdl_program_shift_at_start_chooses_the_files_again) {
   EXPECT(code == 0 && a.find("Shift held at the start") != std::string::npos && a.find("FIND THE GAME, PICK A FILE, PICK A FOLDER, ADD FROM MY DISC, PLAY") != std::string::npos);
   EXPECT(a.find(std::string("mw3: start only: install ") + MW3_GAME_DIR) != std::string::npos);
   // FIND THE GAME: the copies on this computer (2026-11-24), their PICK A FILE (before BACK, the last), the picker,
-  // another copy, INSTALL.
+  // another copy, played where it is (2026-11-28; was INSTALL, copied in).
   setenv("MW3_LAUNCHER_NAV", "next,press,prev,prev,prev,press", 1);
   setenv("MW3_LAUNCHER_PICKER", ("path:" + other + "/Mech3Msg.dll").c_str(), 1);
   setenv("MW3_LAUNCHER_GO", "1", 1);
   const std::string b = run(args, dir + "/b.log", &code);
   for (const char* v : {"MW3_SHIFT_HELD", "MW3_LAUNCHER_NAV", "MW3_LAUNCHER_PICKER", "MW3_LAUNCHER_GO", "MW3_START_ONLY", "MW3_LAUNCHER_FRAMES"})
     unsetenv(v);
-  std::printf("  shift: play on %d; find: picker %d, copied %d, started from it %d\n",
+  std::printf("  shift: play on %d; find: picker %d, copied %d, started where it is %d\n",
               a.find(std::string("start only: install ") + MW3_GAME_DIR) != std::string::npos, b.find("picker asked for") != std::string::npos,
-              b.find("copied from Other Copy") != std::string::npos, b.find("start only: install " + dir + "/wd/install") != std::string::npos);
+              b.find("copied from Other Copy") != std::string::npos, b.find("start only: install " + other) != std::string::npos);
   EXPECT(b.find("screen copies: IN USE") != std::string::npos && b.find("focus PICK A FILE") != std::string::npos);
-  EXPECT(code == 0 && b.find("picker asked for") != std::string::npos && b.find("copied from Other Copy") != std::string::npos);
-  EXPECT(b.find("mw3: start only: install " + dir + "/wd/install") != std::string::npos);
+  EXPECT(code == 0 && b.find("picker asked for") != std::string::npos && b.find("copied from") == std::string::npos);
+  EXPECT(b.find("mw3: start only: install " + other) != std::string::npos && !fs::exists(dir + "/wd/install", ec));
   if (!check::failures) fs::remove_all(dir, ec);
 }
 
 // GAME FILES (2026-11-02): the find screen at any time, by keys or a
 // pad as by the mouse (MW3_LAUNCHER_NAV); with the install in use lacking
 // its music, ADD FROM MY DISC there too. A repick of an installed copy:
-// copied in over the launcher's own earlier copy (<write dir>/install, its
-// marker; 2026-11-21), mw3.cfg pointing there, back to the games.
+// played where it is (2026-11-28, was copied in), mw3.cfg pointing there,
+// the launcher's own earlier copy (<write dir>/install, its marker) removed,
+// back to the games.
 TEST(sdl_program_launcher_game_files_repicks) {
   auto seen = [](const std::string& log, const std::string& line) { return log.find(line) != std::string::npos; };
   const auto keys = std::vector<std::pair<std::string, std::string>>{
@@ -8720,7 +8777,7 @@ TEST(sdl_program_launcher_game_files_repicks) {
   EXPECT(a.exited && a.args.empty());
   EXPECT(seen(a.log, "screen main: MECHWARRIOR 3, MECHWARRIOR 3 SETTINGS, PIRATE'S MOON, PIRATE'S MOON SETTINGS, MECHWARRIOR 1 ORIGINAL, MECHWARRIOR 1 ORIGINAL SETTINGS, MECHWARRIOR 1, MECHWARRIOR 1 SETTINGS, INCEPTION ORIGINAL, INCEPTION ORIGINAL SETTINGS, CHECK FOR UPDATES, QUIT\n") && seen(a.log, "focus MECHWARRIOR 3\n") &&
          seen(a.log, "focus GAME FILES\n") && seen(a.log, "screen find: FIND THE GAME, PICK A FILE, PICK A FOLDER, ADD FROM MY DISC, BACK\n"));
-  // GAME FILES, then the development copy picked (copied in).
+  // GAME FILES, then the development copy picked (played where it is).
   const auto repick = std::vector<std::pair<std::string, std::string>>{{"MW3_FIND_INSTALL", "1"},
                                                                      {"MW3_LAUNCHER_FRAMES", "1800"},
                                                                      {"MW3_LAUNCHER_NAV", "next,next,press,next,press"},
@@ -8729,12 +8786,11 @@ TEST(sdl_program_launcher_game_files_repicks) {
   const std::string dir = std::string(MW3_TEST_TMP) + "/launcher_files_repick";
   std::ifstream cfg(dir + "/wd/mw3.cfg");
   const std::string text((std::istreambuf_iterator<char>(cfg)), std::istreambuf_iterator<char>());
-  const std::string after = b.log.substr(std::min(b.log.find("copied from"), b.log.size()));
-  std::printf("repick: copied %d, cfg %d, back to the games %d\n", seen(b.log, "copied from"),
-              seen(text, "install=" + dir + "/wd/install"), seen(after, "screen main:"));
-  EXPECT(b.exited && b.args.empty() && seen(b.log, "copied from") && !std::filesystem::is_symlink(dir + "/wd/install/zbd") &&
-         std::filesystem::exists(dir + "/wd/install/zbd/reader.zbd") && std::filesystem::exists(dir + "/wd/install/mw3-install.txt"));
-  EXPECT(seen(text, "install=" + dir + "/wd/install") && !std::filesystem::exists(dir + "/wd/install.old"));
+  const std::string after = b.log.substr(std::min(b.log.find("is no longer used: removed"), b.log.size()));
+  std::printf("repick: copied %d, cfg %d, earlier copy removed %d, back to the games %d\n", seen(b.log, "copied from"),
+              seen(text, std::string("install=") + MW3_GAME_DIR), !std::filesystem::exists(dir + "/wd/install"), seen(after, "screen main:"));
+  EXPECT(b.exited && b.args.empty() && !seen(b.log, "copied from") && !std::filesystem::exists(dir + "/wd/install"));
+  EXPECT(seen(text, std::string("install=") + MW3_GAME_DIR) && std::filesystem::exists(std::string(MW3_GAME_DIR) + "/zbd/reader.zbd"));
   EXPECT(seen(after, "screen main:"));
 }
 

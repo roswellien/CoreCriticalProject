@@ -97,6 +97,11 @@ std::string media_dir(const std::string& install, const std::string& write_dir) 
   return std::filesystem::is_regular_file(up / kGameFolderMark, ec) ? up.string() : write_dir;
 }
 
+bool read_in_place(const std::string& install) {
+  std::error_code ec;
+  return !install.empty() && fs::is_directory(install, ec) && !fs::exists(fs::path(install) / "mw3-install.txt", ec);
+}
+
 std::string own_game_files(const std::string& key, const std::string& from) {
   std::string start = from;
   if (start.empty())

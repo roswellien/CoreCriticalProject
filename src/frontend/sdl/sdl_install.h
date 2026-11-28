@@ -52,6 +52,10 @@ std::string media_dir(const std::string& install, const std::string& write_dir);
 // program's folder when empty) carrying the mark with game=`key`, its install/; "" when there is none, the mark is
 // another game's, or it holds no install/ yet.
 std::string own_game_files(const std::string& key, const std::string& from = {});
+// An installed copy found on this computer is read where it is (2026-11-28, the kit's DESIGN.md, A player's own copy
+// is read where it is), except one a rebuild's own copying made (its mw3-install.txt): that one is copied into the
+// game's folder as before (issue #10, 2026-11-23).
+bool read_in_place(const std::string& install);
 
 // mw3.cfg's install= line set to `install` (added, or replacing the old one),
 // the other lines kept; false when the file cannot be written.

@@ -1539,12 +1539,23 @@ the movies again, once, there.
   INSTALL FROM A DOWNLOADED FILE still installs into the games folder and forgets a picked
   one (its unpacking is staged inside the games folder, and a rename does not
   cross drives).
-- **"Use these game files?"** has CHANGE FOLDER beside INSTALL, in the
-  launcher and in each game's own setup (`mw3 --setup`, `mw3pm`). The game
-  files go into `<folder>/install` (mw3.cfg `install=`, `pm_install=` as
-  before), the default being the folder its card's DOWNLOAD picked, else the
-  user folder's `install`. The line under the find says where, fitted to one
-  line.
+- **"Use these game files?"** (a disc, an image, a download, or an older
+  rebuild's copy) puts the game files into `<folder>/install` (mw3.cfg
+  `install=`, `pm_install=` as before), the folder its card's DOWNLOAD picked,
+  else the user folder's `install`; the line under the find says where. Its
+  CHANGE FOLDER went on 2026-11-28 (one place per game, picked at the card's
+  DOWNLOAD). `MW3_LAUNCHER_FILES_TO` stays for checks, standing in for that
+  folder.
+- **A player's installed copy is read where it is** (MW3, 2026-11-28; the
+  kit's DESIGN.md, A player's own copy is read where it is). The find screen,
+  GAME FILES' pick, a plain start's search and `--setup --look` (answering
+  `in_place: true`) all take an installed copy as it is: mw3.cfg `install=`
+  names it, nothing is copied or written into it, its converted movies go to
+  the user folder (`media_dir`) and the 1.2 patch is built in. One rule,
+  `sdlfe::read_in_place`: any installed folder except one a rebuild's copying
+  made (its `mw3-install.txt`), which is copied into the game's folder as
+  before (issue #10). Pirate's Moon keeps its own rule until its branch
+  takes this.
 - **The game folder's own files first** (issue #10, 2026-11-23). A player put 1.3 on E: while an older
   rebuild's copy of the game files stayed on C:, named by mw3.cfg's `install=`; the launcher used C:. The
   lookup now tries `<the card's folder>/install` (`games_mw3=`) before `install=`; when the files are only

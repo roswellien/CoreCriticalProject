@@ -1111,9 +1111,9 @@ int program(int argc, char** argv) {
                 a.choose_files ? "the setup menu's CHANGE (--choose-files)" : "Shift held at the start");
   }
   if (player_start && !a.no_launcher && !a.setup && !choose_again) {
-    // The copy the launcher's panel shows (mw3_status_find, as find_install). Offered by the status (a find of the
-    // installer's places, or any other while the game's own folder is set): the find screen offers to copy it in
-    // first (2026-11-21: once found, the original may be deleted). Others go straight in.
+    // The copy the launcher's panel shows (mw3_status_find, as find_install). Offered by the status (an older
+    // rebuild's copy found while the game's own folder is set, issue #10): the find screen offers to copy it in.
+    // Others, a player's installed copy among them, go straight in where they are (2026-11-28).
     const sdlfe::StatusFind f = sdlfe::mw3_status_find(recipe_places(a));
     if (f.ok && f.offered) {
       setup_only = true, look_first = f.dir;
