@@ -936,7 +936,12 @@ if(SDL3_FOUND)
     add_custom_command(OUTPUT ${MW3_KIT_SETTINGS_OUT}
                        COMMAND ${CMAKE_COMMAND} -E copy_if_different ${CMAKE_SOURCE_DIR}/assets/setup-kit-settings.json ${MW3_KIT_SETTINGS_OUT}
                        DEPENDS ${CMAKE_SOURCE_DIR}/assets/setup-kit-settings.json)
-    add_custom_target(mw3_kit_settings DEPENDS ${MW3_KIT_SETTINGS_OUT})
+    # The game's badge for the menu's header (menu_theme), beside mw3 as in every package.
+    set(MW3_BADGE_OUT ${CMAKE_BINARY_DIR}/badge_mw3.png)
+    add_custom_command(OUTPUT ${MW3_BADGE_OUT}
+                       COMMAND ${CMAKE_COMMAND} -E copy_if_different ${CMAKE_SOURCE_DIR}/assets/launcher/badge_mw3.png ${MW3_BADGE_OUT}
+                       DEPENDS ${CMAKE_SOURCE_DIR}/assets/launcher/badge_mw3.png)
+    add_custom_target(mw3_kit_settings DEPENDS ${MW3_KIT_SETTINGS_OUT} ${MW3_BADGE_OUT})
     add_dependencies(mw3 mw3_kit_settings)
     # The launcher (docs/launcher.md, The two programs; games-layout.md): the
     # main icon, its own program; MECHWARRIOR 3 starts mw3 beside it.

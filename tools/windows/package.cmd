@@ -100,6 +100,8 @@ copy /y tools\windows\dist\THIRD-PARTY.txt "%DIST%\" >nul || exit /b 1
 rem The setup kit's settings file (rekit/settings.h) beside mw3.exe, the game's program_dir, so the record lists it.
 rem A game's own: the launcher alone has no in-game menu.
 if not defined MW3_PKG_LAUNCHER_ONLY copy /y assets\setup-kit-settings.json "%DIST%\" >nul || exit /b 1
+rem The game's badge for the menu's header (menu_theme in mw3_main.cpp), beside the settings file.
+if not defined MW3_PKG_LAUNCHER_ONLY copy /y assets\launcher\badge_mw3.png "%DIST%\" >nul || exit /b 1
 if exist LICENSE copy /y LICENSE "%DIST%\LICENSE.txt" >nul
 rem libarchive, zlib and liblzma: linked into mw3.exe, their licences from
 rem tools\windows\build_deps_archive.cmd's prefix; SDL3_ttf's and its FreeType's from build_deps_ttf.cmd's.
@@ -148,6 +150,7 @@ rem The record of the folder's files for the in-game menu's CHECK MY FILES (the 
 rem here), before the zip and the setup are made from it; the setup's own uninstaller is not in it.
 powershell -NoProfile -ExecutionPolicy Bypass -File extern\re-setup-kit\tools\files_manifest.ps1 "%DIST%" || exit /b 1
 if not defined MW3_PKG_LAUNCHER_ONLY findstr /l /c:"  setup-kit-settings.json" "%DIST%\rebuild-files.sha256" >nul || (echo the record does not list setup-kit-settings.json & exit /b 1)
+if not defined MW3_PKG_LAUNCHER_ONLY findstr /l /c:"  badge_mw3.png" "%DIST%\rebuild-files.sha256" >nul || (echo the record does not list badge_mw3.png & exit /b 1)
 tar -a -c -f "build-win\dist\%NAME%.zip" -C build-win\dist "%NAME%" || exit /b 1
 
 rem The installer, MW3-Rebuild-Setup-<version>.exe (tools\windows\installer.iss),

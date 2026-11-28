@@ -11274,8 +11274,10 @@ std::string run(const std::string& log, const std::vector<std::string>& args,
   return read(log);
 }
 // A 32-bit BMP's pixel at (x, y) from the top as 0xRRGGBB; -1 when it cannot be read.
-long bmp_pixel(const std::string& path, int x, int y) {
-  const std::string d = read(path);
+long bmp_pixel_in(const std::string& d, int x, int y);
+long bmp_pixel(const std::string& path, int x, int y) { return bmp_pixel_in(read(path), x, y); }
+// A pixel of a BMP already read (bmp_pixel reads the file for each).
+long bmp_pixel_in(const std::string& d, int x, int y) {
   if (d.size() < 54 || d[0] != 'B' || d[1] != 'M' || static_cast<uint8_t>(d[28]) != 32) return -1;
   auto u32 = [&](size_t at) {
     return static_cast<uint32_t>(static_cast<uint8_t>(d[at]) | static_cast<uint8_t>(d[at + 1]) << 8 |
@@ -11295,6 +11297,26 @@ bool menu_in_shot(const std::string& path) {
   std::printf("  %s at the panel: %06lx\n", path.substr(path.rfind('/') + 1).c_str(), p);
   return p >= 0 && std::abs(r - 20) <= 6 && std::abs(g - 25) <= 6 && std::abs(b - 32) <= 6;
 }
+// The game's badge in the header (menu_theme, badge_mw3.png beside the program), in a 1280x960 shot (the kit's
+// 1280x720 frame centred 120 lower): the medallion fills its 40-unit box at 204,206, and the title moves 54 to the
+// right of it, so the amber SETUP line under the title starts past x 252. Without the badge the title starts at 204
+// (measured 2026-11-28: amber left of 252 138 pixels without, 2 with; the box 764 pixels off the band without, 1220).
+bool badge_in_shot(const std::string& path) {
+  const std::string shot = read(path);
+  int left = 0, right = 0, box = 0;
+  for (int y = 200; y < 260; ++y)
+    for (int x = 196; x < 420; ++x) {
+      const long p = bmp_pixel_in(shot, x, y);
+      if (p < 0) continue;
+      const int r = static_cast<int>(p >> 16 & 0xff), g = static_cast<int>(p >> 8 & 0xff), b = static_cast<int>(p & 0xff);
+      if (r > 200 && g > 130 && b < 90) ++(x < 252 ? left : right);  // the accent's amber
+      if (x >= 204 && x < 244 && y >= 206 && y < 246 && (std::abs(r - 17) >= 10 || std::abs(g - 21) >= 10 || std::abs(b - 28) >= 10))
+        ++box;  // off the header band
+    }
+  std::printf("  %s at the badge: amber left %d, right %d; box %d of 1600 off the band\n",
+              path.substr(path.rfind('/') + 1).c_str(), left, right, box);
+  return left <= 10 && right > 100 && box > 1000;
+}
 // MW3_MENU_SHOTS_TO=DIR: the test's shots copied there before its folder goes (to look at them).
 void keep_shots(const std::string& dir) {
   const char* to = std::getenv("MW3_MENU_SHOTS_TO");
@@ -11313,7 +11335,7 @@ double after(const std::string& log, const std::string& what) {
 }
 }  // namespace ingame
 
-// In the main menu: RESET SETTINGS asked and confirmed. MechWarrior 3's options are back to the loader's defaults at
+// In the main menu: RESET SETTINGS asked and confirmed, the header showing the game's badge. MechWarrior 3's options are back to the loader's defaults at
 // once (settings.reg written by the game's own writer), the rebuild's keys in mw3.cfg gone and its install= kept, the
 // old ones copied to Backups first; the game held while the menu was up, and drawn under it.
 TEST(sdl_menu_in_game_main_menu_reset_settings) {
@@ -11348,6 +11370,8 @@ TEST(sdl_menu_in_game_main_menu_reset_settings) {
     backed_up = backed_up || ingame::in(ingame::read((d.path() / "settings.reg").string()), "dword:00000002");
   EXPECT(backed_up);
   EXPECT(ingame::menu_in_shot(dir + "/menu.bmp"));
+  EXPECT(ingame::in(log, "mw3: menu: badge badge_mw3.png\n") && ingame::badge_in_shot(dir + "/menu.bmp"));
+  ingame::keep_shots(dir);
   fs::remove_all(dir, ec);
 }
 

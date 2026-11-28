@@ -151,6 +151,8 @@ grep -qx 'Exec=mw3launcher' "$APPDIR"/*.desktop || { echo "the AppImage does not
 # The setup kit's settings file (rekit/settings.h) in the game's program_dir, the AppDir's top ($APPDIR, where the
 # menu reads it and the record is), so the record lists it. A game's own: the launcher alone has no in-game menu.
 if [ -z "$LAUNCHER_ONLY" ]; then cp assets/setup-kit-settings.json "$APPDIR/setup-kit-settings.json"; fi
+# The game's badge for the menu's header (menu_theme in mw3_main.cpp), beside the settings file.
+if [ -z "$LAUNCHER_ONLY" ]; then cp assets/launcher/badge_mw3.png "$APPDIR/badge_mw3.png"; fi
 # No local path or user name in anything shipped (release.md, Privacy).
 python3 -I tools/deps/check_paths.py "$APPDIR" || exit 1
 # The record of the AppDir's files for the in-game menu's CHECK MY FILES (the kit's tools/files_manifest.py; the
@@ -158,6 +160,9 @@ python3 -I tools/deps/check_paths.py "$APPDIR" || exit 1
 python3 -I extern/re-setup-kit/tools/files_manifest.py "$APPDIR" || exit 1
 if [ -z "$LAUNCHER_ONLY" ] && ! grep -q '  setup-kit-settings.json$' "$APPDIR/rebuild-files.sha256"; then
   echo "the record does not list setup-kit-settings.json" >&2; exit 1
+fi
+if [ -z "$LAUNCHER_ONLY" ] && ! grep -q '  badge_mw3.png$' "$APPDIR/rebuild-files.sha256"; then
+  echo "the record does not list badge_mw3.png" >&2; exit 1
 fi
 mkdir -p build-linux-pkg/dist
 OUT="build-linux-pkg/dist/${MW3_PKG_STEM:-MW3-Rebuild}-$VER-x86_64.AppImage"

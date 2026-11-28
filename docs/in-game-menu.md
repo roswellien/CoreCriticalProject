@@ -115,6 +115,14 @@ corrected.
   `sdlfe::program_dir()` as the menu's, so the AppImage reads `$APPDIR` there too.
   `--choose-files` and Shift at the start show MechWarrior 3's own find screen, which
   reads no kit settings.
+- **The badge** (1.8.2, kit 8dc2e1b: one look in every game, a game's theme gives only
+  its header and badge): `menu_theme` sets `Theme::badge` to `badge_mw3.png` in the
+  same program folder, the launcher's medallion (`assets/launcher/badge_mw3.png`).
+  CMake copies it beside `build/mw3`; every package ships it beside the settings file
+  and refuses a record without it (check_dist too on Windows). The log says
+  `mw3: menu: badge badge_mw3.png`, or `missing` when the file is not there, and the
+  header is then drawn without it. `sdl_menu_in_game_main_menu_reset_settings` checks
+  the line and the shot (the title moved right of the badge).
 
 ## Packaging: the record of the files
 
