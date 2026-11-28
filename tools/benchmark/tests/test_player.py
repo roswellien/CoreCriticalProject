@@ -124,6 +124,28 @@ class ReferenceTest(unittest.TestCase):
 
 
 class ReportTest(unittest.TestCase):
+    FRAMES_HEADER = "scene_id,frame_seq,replay_time_seconds,present_elapsed_seconds,interval_ms\n"
+
+    def write_scene(self, suite, scene, average_fps, low_1_percent_fps, intervals, presents):
+        """Write one scene's frames.csv and summary.json the way the game does."""
+        directory = suite / scene
+        directory.mkdir()
+        rows = [f"{scene},0,0,0,"]
+        for number, interval in enumerate(intervals, start=1):
+            rows.append(f"{scene},{number},0,0,{interval}")
+        (directory / "frames.csv").write_text(
+            self.FRAMES_HEADER + "\n".join(rows) + "\n", encoding="utf-8"
+        )
+        statistics = {
+            "average_fps": average_fps,
+            "low_1_percent_fps": low_1_percent_fps,
+            "p95_ms": max(intervals),
+            "p99_ms": max(intervals),
+            "mean_ms": sum(intervals) / len(intervals),
+        }
+        summary = {"statistics": statistics, "measured_presents": presents, "gpu": "Test GPU"}
+        (directory / "summary.json").write_text(json.dumps(summary), encoding="utf-8")
+
     def test_pooled_statistics_match_native_formulas(self):
         intervals = [10.0] * 98 + [20.0, 40.0]
         stats = player.pooled_statistics(intervals, 101, 1.0)
@@ -132,36 +154,59 @@ class ReportTest(unittest.TestCase):
         self.assertEqual(stats["average_fps"], 101.0)
         self.assertEqual(stats["low_1_percent_fps"], 25.0)  # slowest 1 frame: 40 ms
 
+    def test_score_adds_speed_and_smoothness(self):
+        self.assertEqual(player.score(50, 30), 4000)
+        self.assertEqual(player.score(0, 0), 0)
+        # 12.5 is exact in binary and round() would give the even neighbour 12.
+        self.assertEqual(player.score(0.125, 0.125), 13)
+
     def test_report_lists_scenes_and_pooled_overall(self):
         with tempfile.TemporaryDirectory() as temporary:
             suite = Path(temporary)
             for index, scene in enumerate(SCENES):
-                directory = suite / scene
-                directory.mkdir()
                 interval = 10.0 * (index + 1)
-                rows = [f"{scene},0,0,0,"] + [f"{scene},{n},0,0,{interval}" for n in range(1, 4)]
-                (directory / "frames.csv").write_text(
-                    "scene_id,frame_seq,replay_time_seconds,present_elapsed_seconds,interval_ms\n"
-                    + "\n".join(rows)
-                    + "\n",
-                    encoding="utf-8",
+                self.write_scene(
+                    suite,
+                    scene,
+                    average_fps=100.0 / (index + 1),
+                    low_1_percent_fps=1.0,
+                    intervals=[interval] * 3,
+                    presents=4,
                 )
-                statistics = {
-                    "average_fps": 100.0 / (index + 1),
-                    "low_1_percent_fps": 1.0,
-                    "p95_ms": interval,
-                    "p99_ms": interval,
-                    "mean_ms": interval,
-                }
-                summary = {"statistics": statistics, "measured_presents": 4, "gpu": "Test GPU"}
-                (directory / "summary.json").write_text(json.dumps(summary), encoding="utf-8")
-            report = player.build_report(suite, definition(), {"Width": 1}, "key", ["c2mp2"])
+            report = player.build_report(
+                suite, definition(), {"Width": 1, "Mode": "current"}, "key", ["c2mp2"]
+            )
+            self.assertEqual(report["version"], 2)
+            self.assertEqual(report["mode"], "current")
             self.assertEqual([scene["id"] for scene in report["scenes"]], list(SCENES))
             self.assertEqual(report["scenes"][1]["average_fps"], 50.0)
             self.assertAlmostEqual(report["overall"]["average_fps"], 16 / 120)
             self.assertEqual(report["overall"]["p99_ms"], 40.0)
             self.assertEqual(report["gpu"], "Test GPU")
             self.assertEqual(report["reference_mismatch_scenes"], ["c2mp2"])
+
+    def test_report_averages_weight_each_scene_equally(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            suite = Path(temporary)
+            figures = ((100.0, 60.0), (50.0, 30.0), (30.0, 18.0), (20.0, 12.0))
+            for scene, (average_fps, low_1_percent_fps) in zip(SCENES, figures):
+                # A different number of frame rows per scene, so the pooled overall
+                # figures weight the longer scenes more than these averages do.
+                row_count = SCENES.index(scene) + 1
+                self.write_scene(
+                    suite,
+                    scene,
+                    average_fps=average_fps,
+                    low_1_percent_fps=low_1_percent_fps,
+                    intervals=[10.0] * row_count,
+                    presents=row_count + 1,
+                )
+            report = player.build_report(
+                suite, definition(), {"Width": 1, "Mode": "current"}, "key", []
+            )
+            self.assertEqual(report["average_fps"], 50.0)
+            self.assertEqual(report["average_low_1_percent_fps"], 30.0)
+            self.assertEqual(report["score"], 4000)
 
     def test_previous_report_needs_same_logs_and_settings(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -171,25 +216,69 @@ class ReportTest(unittest.TestCase):
                 earlier = {
                     "reference_key": key,
                     "settings_sha256": settings,
+                    "mode": "current",
                     "finished": name,
                     "overall": {"average_fps": float(name)},
+                    "score": 4000,
+                    "average_fps": 40.0,
+                    "average_low_1_percent_fps": 30.0,
                 }
                 (results / name / "report.json").write_text(json.dumps(earlier), encoding="utf-8")
             found = player.previous_report(
-                results, {"reference_key": "key", "settings_sha256": "s"}
+                results, {"reference_key": "key", "settings_sha256": "s", "mode": "current"}
             )
+            self.assertEqual(found["finished"], "1")
+            self.assertEqual(found["score"], 4000)
+            self.assertEqual(found["average_fps"], 40.0)
+            self.assertEqual(found["average_low_1_percent_fps"], 30.0)
+
+    def test_previous_report_needs_the_same_mode(self):
+        base = {"reference_key": "key", "settings_sha256": "s"}
+        with tempfile.TemporaryDirectory() as temporary:
+            results = Path(temporary)
+            # "1" is a stock report; "2" has no "mode" and predates modes.
+            for name, mode in (("1", "stock"), ("2", None)):
+                (results / name).mkdir()
+                earlier = {**base, "finished": name, "overall": {}}
+                if mode is not None:
+                    earlier["mode"] = mode
+                (results / name / "report.json").write_text(json.dumps(earlier), encoding="utf-8")
+            current = player.previous_report(results, {**base, "mode": "current"})
+            self.assertEqual(current["finished"], "2")
+            stock = player.previous_report(results, {**base, "mode": "stock"})
+            self.assertEqual(stock["finished"], "1")
+        with tempfile.TemporaryDirectory() as temporary:
+            results = Path(temporary)
+            (results / "1").mkdir()
+            # No "mode" key: written before modes existed, so it counts as "current".
+            earlier = {**base, "finished": "1", "overall": {}}
+            (results / "1" / "report.json").write_text(json.dumps(earlier), encoding="utf-8")
+            self.assertIsNone(player.previous_report(results, {**base, "mode": "stock"}))
+            found = player.previous_report(results, {**base, "mode": "current"})
             self.assertEqual(found["finished"], "1")
 
     def test_damaged_earlier_report_is_skipped(self):
         with tempfile.TemporaryDirectory() as temporary:
             results = Path(temporary)
             (results / "1").mkdir()
-            good = {"reference_key": "k", "settings_sha256": "s", "finished": "1", "overall": {}}
+            good = {
+                "reference_key": "k",
+                "settings_sha256": "s",
+                "mode": "current",
+                "finished": "1",
+                "overall": {},
+            }
             (results / "1" / "report.json").write_text(json.dumps(good), encoding="utf-8")
             (results / "2").mkdir()
             (results / "2" / "report.json").write_text("{truncated", encoding="utf-8")
-            found = player.previous_report(results, {"reference_key": "k", "settings_sha256": "s"})
+            found = player.previous_report(
+                results, {"reference_key": "k", "settings_sha256": "s", "mode": "current"}
+            )
             self.assertEqual(found["finished"], "1")
+            # A version 1 report carries no score figures yet.
+            self.assertIsNone(found["score"])
+            self.assertIsNone(found["average_fps"])
+            self.assertIsNone(found["average_low_1_percent_fps"])
 
     def test_focus_loss_is_classified(self):
         self.assertEqual(player.classify_failure("benchmark window lost focus"), "focus_lost")
