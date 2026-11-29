@@ -152,6 +152,64 @@ TEST(extended_sdl_wheel_routes_at_poll_boundary) {
   EXPECT(poll(input).z == 0 && input.mouse_suppressed(7) && input.extended_command_pressed(62));
 }
 
+// #693: the lancemate select keys need keyboard focus only (not the mouse), a
+// tap between two polls counts once, and focus loss drops a latched press.
+TEST(extended_sdl_lancemate_keys_need_only_keyboard_focus) {
+  SdlInput input;
+  input.set_input_bindings(fixture("lancemate-keys.txt", "CC_MW3_INPUT_V1\nKEY 167 0 K:3B\n"));
+  bool mission = true;
+  input.in_mission = [&] { return mission; };
+  input.windowed = [] { return true; };
+  acquire(input, Input::kMouse);
+  acquire(input, Input::kKeyboard);
+  poll(input);
+  auto tap = [&](SDL_Scancode scan) {
+    key(input, scan, true);
+    key(input, scan, false);
+  };
+
+  tap(SDL_SCANCODE_F1);  // pressed and let go between two polls
+  poll(input);
+  EXPECT(input.extended_command_pressed(167) && !input.extended_command_pressed(168));
+  poll(input);
+  EXPECT(!input.extended_command_pressed(167));
+  tap(SDL_SCANCODE_2);  // lancemate 2's default key; lancemate 1's 1 was replaced by F1
+  tap(SDL_SCANCODE_1);
+  poll(input);
+  EXPECT(input.extended_command_pressed(168) && !input.extended_command_pressed(167));
+
+  // The mouse let go in a window (Ctrl+Alt): the keys still pick.
+  key(input, SDL_SCANCODE_LCTRL, true);
+  key(input, SDL_SCANCODE_LALT, true);
+  key(input, SDL_SCANCODE_LALT, false);
+  key(input, SDL_SCANCODE_LCTRL, false);
+  EXPECT(input.released());
+  poll(input);
+  tap(SDL_SCANCODE_F1);
+  poll(input);
+  EXPECT(input.extended_command_pressed(167));
+
+  // A press latched before the focus went is dropped; without focus nothing counts.
+  tap(SDL_SCANCODE_F1);
+  SDL_Event focus{};
+  focus.type = SDL_EVENT_WINDOW_FOCUS_LOST;
+  input.on_event(focus);
+  poll(input);
+  EXPECT(!input.extended_command_pressed(167));
+  tap(SDL_SCANCODE_F1);
+  poll(input);
+  EXPECT(!input.extended_command_pressed(167));
+  // Text entry and commands off read nothing either.
+  focus.type = SDL_EVENT_WINDOW_FOCUS_GAINED;
+  input.on_event(focus);
+  tap(SDL_SCANCODE_F1);
+  poll(input, true);
+  EXPECT(!input.extended_command_pressed(167));
+  tap(SDL_SCANCODE_F1);
+  poll(input, false, false);
+  EXPECT(!input.extended_command_pressed(167));
+}
+
 TEST(extended_sdl_focus_loading_mission_and_mute_clear_input) {
   SdlInput input;
   input.set_input_bindings(fixture("extended-reset.txt",

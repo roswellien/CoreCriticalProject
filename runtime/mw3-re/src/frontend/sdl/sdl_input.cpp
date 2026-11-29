@@ -399,6 +399,8 @@ void SdlInput::set_headlight_wheel(uint32_t mask) {
 
 void SdlInput::reset_extended_input() {
   input_poll_eligible_ = false;
+  lancemate_keys_eligible_ = false;
+  lancemate_presses_.fill(0);
   input_state_.reset_transients();
   wheel_pending_.fill(0);
   wheel_frac_up_ = wheel_frac_down_ = 0;
@@ -443,7 +445,18 @@ void SdlInput::begin_poll(bool text_entry, bool commands_enabled) {
   }
   InputBindingState::Keys keys{};
   if (keyboard_ready) std::copy(std::begin(held_), std::end(held_), keys.begin());
-  input_state_.evaluate(input_config_, keys, buttons, text_entry, input_poll_eligible_);
+  // The game's joystick buttons as its last read saw them (DirectInput's
+  // numbering, 1 to 15), for a lancemate's JOY row.
+  InputBindingState::JoyButtons joy{};
+  if (joy_ && acquired_[kJoystick])
+    for (size_t b = 1; b < joy.size(); ++b) joy[b] = (last_.buttons[b - 1] & 0x80) != 0;
+  input_state_.evaluate(input_config_, keys, buttons, text_entry, input_poll_eligible_, joy);
+  // #693: the lancemate keys need keyboard focus only, not the mouse: a player
+  // who let the mouse go in a window still picks lancemates, as the throttle
+  // presets' keys did.
+  lancemate_keys_eligible_ = focused_ && acquired_[kKeyboard] && commands_enabled && !text_entry;
+  input_state_.evaluate_lancemate_keys(input_config_, lancemate_presses_, lancemate_keys_eligible_);
+  lancemate_presses_.fill(0);
 }
 
 bool SdlInput::key_suppressed(uint32_t scan) const {
@@ -455,7 +468,10 @@ bool SdlInput::mouse_suppressed(int32_t id) const {
 }
 
 bool SdlInput::extended_command_pressed(int32_t command) const {
-  return input_poll_eligible_ && input_state_.extended_command_pressed(command);
+  if (command < 0) return false;
+  const auto cmd = static_cast<unsigned>(command);
+  const bool by_key = lancemate_keys_eligible_ && input_state_.lancemate_key_pressed(cmd);
+  return by_key || (input_poll_eligible_ && input_state_.extended_command_pressed(cmd));
 }
 
 bool SdlInput::mouse_input_down(int32_t mouse_id) const {
@@ -996,6 +1012,12 @@ void SdlInput::on_event(const SDL_Event& e) {
       if (!dik) break;
       if (down && e.key.repeat) break;  // DirectInput reports a held key once
       held_[dik] = down;
+      if (down) {  // #693: latched for the lancemate keys with the modifiers held
+        const SDL_Keymod mod = e.key.mod;
+        const unsigned mods = ((mod & SDL_KMOD_ALT) ? 1u : 0u) | ((mod & SDL_KMOD_CTRL) ? 2u : 0u) |
+                              ((mod & SDL_KMOD_SHIFT) ? 4u : 0u);
+        lancemate_presses_[dik] = static_cast<uint8_t>(lancemate_presses_[dik] | 1u << mods);
+      }
       if (!acquired_[kKeyboard]) break;
       if (keys_.size() >= kBufferSize) {
         overflow_ = true;  // DirectInput keeps the oldest and drops the rest
