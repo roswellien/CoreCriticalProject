@@ -451,7 +451,7 @@ Done install_release(const std::string& root, u::Game g, const u::Release& r, co
 
 FileCheck check_file(const std::string& file) {
   FileCheck c;
-  c.sha256 = rekit::sha256_file_hex(file);
+  c.sha256 = rekit::sha256_path_hex(file);
   std::error_code ec;
   const fs::path sums = fs::path(file).parent_path() / "SHA256SUMS";
   const std::string name = fs::path(file).filename().string();

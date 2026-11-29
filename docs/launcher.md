@@ -1294,7 +1294,7 @@ program files are replaced.
    complete; no total limit, a minute without data ends it; the bar from the
    file's size against the asset's; CANCEL kills curl and removes the part),
    `download_update` (SHA256SUMS first, then the package, hashed by
-   `mech3::sha256_file_hex` a megabyte at a time). UPDATE runs it
+   `mech3::sha256_path_hex` a megabyte at a time). UPDATE runs it
    on the worker into `<temp>/MW3-Rebuild-update` (never a settings folder);
    every failure removes the file and says why ("did not match its checksum,
    so nothing was installed", "has no SHA256SUMS", "has no line for ...",

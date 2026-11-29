@@ -37,6 +37,6 @@ PatchImport import_patch_12(const std::string& source, const std::string& out_di
 // SHA-256 and MD5: the setup kit's (rekit/hash.h) since 2026-11-21.
 using rekit::md5;
 using rekit::Sha256;
-using rekit::sha256_file_hex;
+using rekit::sha256_path_hex;
 using rekit::sha256_hex;
 }  // namespace mech3

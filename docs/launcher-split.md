@@ -56,7 +56,7 @@ small copy that is the launcher's own.
 | `mech3/game_setup` | `check_install`: each copy's state and data version (the start's quiet search, GAME FILES' list, Pirate's Moon's notes). `start_check`: BEFORE YOU PLAY's notes (`mw3_ready`). `install_from_source`: INSTALL. `add_from_disc` and `add_pm_from_disc`: ADD FROM MY DISC (music, movies, Pirate's Moon's full sounds) for the files in use. `find_discs`: a disc in a drive, when FIND THE GAME's search finds no install. `apply_patch`: the 1.2 patch's zip (`kPatch`), unreachable since the patch is built in. Its types `Progress`, `Result` and `ProgressFn` are also the launcher's `Work` type. | Game: the served verbs (section 2). `apply_patch`'s button: removed. The `Work` types: own, a few lines. |
 | `mech3/source_map` | `map_source`: what a pick holds (`look_at`), and `is_pm_install` (find_pm, GAME FILES, a Pirate's Moon pick). | Game: `--setup --look`. |
 | `mech3/data_version` | Reached through `game_setup`, and through `launcher_notes`' words. | Game: status `data`. |
-| `mech3/patch_import.h` | Included by sdl_update and sdl_games for `mech3::sha256_file_hex`, an alias of the kit's. | Kit: `rekit::sha256_file_hex` called directly. |
+| `mech3/patch_import.h` | Included by sdl_update and sdl_games for `mech3::sha256_path_hex`, an alias of the kit's. | Kit: `rekit::sha256_path_hex` called directly. |
 | `frontend/sdl/sdl_install` | `install_candidates`: MW3's and Pirate's Moon's registry keys and folders (the search). `install_valid`. `pick_source`: what the one picker's pick means. `media_dir`. `save_install` and `save_config_value`: mw3.cfg's lines. `kGameFolderMark`. Its header also pulls `upgrades/settings/upgrades.h`. | The search and `install_valid`: game (`--search`). `pick_source`'s game-free part (a .bin means its .cue): own. `media_dir` and the mark: kit (`rekit/game_folder.h` has both, same file name). The line editor: own copy, for the launcher's own keys (below). |
 | `frontend/sdl/movie_import` (mw3text) | `importer_path`, `run_importer`, `movies_missing`: the launcher converts the movies with mw3import before the game starts (`convert_movies`). | Game: a served first-run step (section 2). |
 | `frontend/sdl/launcher_notes` (mw3text) | `have_music`, `have_movies`, `launcher_notes`: MW3's notes, in MW3's words. | Game: status `notes`. |
@@ -416,7 +416,7 @@ only kit games (`i >= 3`).
     `remove_old`, `moved_path`; `retarget_config` in sdl_games): MY DATA
     FOLDER and the start's family move. Goes to the kit's `rekit/data_folder`
     with the status's `user` (as above).
-  - **`mech3/patch_import`'s `sha256_file_hex`** (sdl_games, sdl_update: a
+  - **`mech3/patch_import`'s `sha256_path_hex`** (sdl_games, sdl_update: a
     download's checksum). Goes to the kit's `rekit/hash.h`.
   - **`gamez/zutil/zutl_zar`** (`zar::open/find/read`: the menu's sounds,
     read from the game's own archive; `crc32`). Goes: the launcher's own two

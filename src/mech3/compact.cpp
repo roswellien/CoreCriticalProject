@@ -88,7 +88,7 @@ bool verify(const std::string& dir, const std::string& game, Manifest* out, std:
     const fs::path p = fs::path(dir) / fs::path(x.path);
     const uintmax_t size = fs::file_size(p, ec);
     if (ec) return *why = "Its file " + x.path + " is missing.", false;
-    if (size != x.size || rekit::sha256_file_hex(p.string()) != x.sha256)
+    if (size != x.size || rekit::sha256_path_hex(p) != x.sha256)
       return *why = "Its file " + x.path + " is not as its list says (damaged or changed).", false;
   }
   return true;
