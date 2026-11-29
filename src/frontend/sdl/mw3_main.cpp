@@ -981,6 +981,14 @@ int program(int argc, char** argv) {
   // Ours (docs/launcher.md, Copies installed without the launcher): where this program is, for the launcher.
   if (!a.hidden) sdlfe::games::record_self(a.write_dir, upgrades::update::Game::kMw3, MW3_VERSION);
   if (!a.write_dir.empty()) read_config(a.write_dir, a);
+  // A Mac app dragged straight into Applications (every Mac install before 1.8.3): moved into BattleTech/MechWarrior 3
+  // and started again from there (the kit's move_loose_mac_app_at_start). Only a player's plain start: the restart
+  // through `open` takes no arguments, and a run no player is at never moves anything.
+  if (argc == 1 && !a.hidden && !platform::pointer_hands_off() &&
+      rekit::sdl::move_loose_mac_app_at_start("mw3", "MechWarrior 3", [](const std::string& line) { std::printf("mw3: %s\n", line.c_str()); })) {
+    SDL_Quit();
+    return 0;  // started again from its game folder
+  }
   settle_game_folder(a);
   // Ours (docs/mods-campaigns-plan.md): a plain start mounts no mods, the main menu plays the original;
   // mw3.cfg's mod= lines are only moved to the campaign entries (entries_migrate), mods mount for --entry

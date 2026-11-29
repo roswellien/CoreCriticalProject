@@ -346,18 +346,30 @@ fi
 for p in $PROGRAMS; do [ -x "$APP/Contents/MacOS/$p" ] || { echo "no $p in the app" >&2; exit 1; }; done
 [ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$APP/Contents/Info.plist")" = "$MAIN" ] || { echo "the app does not start $MAIN" >&2; exit 1; }
 
-# The DMG: the app and a link to Applications, compressed, signed.
-DMG="$OUT/${MW3_PKG_STEM:-MW3-Rebuild}-$VER-mac.dmg"
-STAGE="build-mac/dmg"
-rm -rf "$STAGE" "$DMG" && mkdir -p "$STAGE"
-cp -R "$APP" "$STAGE/"
-ln -s /Applications "$STAGE/Applications"
-cp build-mac/README.txt "$STAGE/Read me.txt"
-# No local path or user name in anything shipped (release.md, Privacy).
-python3 -I tools/deps/check_paths.py "$STAGE" || exit 1
-hdiutil create -volname "$NAME" -srcfolder "$STAGE" -ov -format UDZO "$DMG" >/dev/null
-# The DMG signed; when notarizing, its ticket stapled to it and to the app here, Gatekeeper's verdict on both, and
-# a rejection stops the build with Apple's log (the kit's script).
-"$SIGNER" dmg "$DMG" "$APP"
+# The DMG: the app and a link to Applications, compressed, signed. MechWarrior 3 alone (2026-11-28; the kit's
+# DESIGN.md, Release file names) ships its game's folder, "MechWarrior 3/MechWarrior 3.app", so the folder dragged to
+# Applications is the game's (Where a game lives); Read me.txt and the Applications link stay at the image's root.
+# Released kits' updates take only an app at the root, so the old-name copy (MW3-alone-, tools/package/old_names.txt)
+# is its own flat image of the same signed app, never a byte copy of the new one.
+make_dmg() {  # <dmg> folder|flat
+  local dmg="$1" layout="$2" stage="build-mac/dmg"
+  rm -rf "$stage" "$dmg" && mkdir -p "$stage"
+  if [ "$layout" = folder ]; then mkdir -p "$stage/$NAME" && cp -R "$APP" "$stage/$NAME/"; else cp -R "$APP" "$stage/"; fi
+  ln -s /Applications "$stage/Applications"
+  cp build-mac/README.txt "$stage/Read me.txt"
+  # No local path or user name in anything shipped (release.md, Privacy).
+  python3 -I tools/deps/check_paths.py "$stage" || exit 1
+  hdiutil create -volname "$NAME" -srcfolder "$stage" -ov -format UDZO "$dmg" >/dev/null
+  # The DMG signed; when notarizing, its ticket stapled to it and to the app here, Gatekeeper's verdict on both, and
+  # a rejection stops the build with Apple's log (the kit's script).
+  "$SIGNER" dmg "$dmg" "$APP"
+  echo "DMG: $dmg"
+}
+STEM="${MW3_PKG_STEM:-MW3-Rebuild}"
+if [ -n "$ALONE" ] && [ "$STEM" = Mech3 ]; then
+  make_dmg "$OUT/Mech3-$VER-mac.dmg" folder
+  make_dmg "$OUT/MW3-alone-$VER-mac.dmg" flat  # the old name, for released updaters
+else
+  make_dmg "$OUT/$STEM-$VER-mac.dmg" flat
+fi
 echo "App: $APP"
-echo "DMG: $DMG"

@@ -65,6 +65,7 @@ if [ "$PLATFORM" = mac ]; then
   # MechWarrior 3 alone, then the launcher alone from the same build.
   (cd "$W/main" && MW3_PKG_STEM=Mech3 tools/macos/make_app.sh ${EXTRA[@]+"${EXTRA[@]}"})
   cp "$W"/main/build-mac/dist/Mech3-*-mac.dmg "$OUT/"
+  cp "$W"/main/build-mac/dist/MW3-alone-*-mac.dmg "$OUT/"  # its own flat image for released updaters (old_names.py)
   (cd "$W/main" && MW3_PKG_KEEP_BUILD=1 MW3_PKG_LAUNCHER_ONLY=1 tools/macos/make_app.sh ${EXTRA[@]+"${EXTRA[@]}"})
   cp "$W"/main/build-mac/dist/MW3-Rebuild-*-mac.dmg "$OUT/"
   if [ -n "$MW1_REF" ]; then  # its own script (on mw1, beside pm's untouched ones), with the release's libraries

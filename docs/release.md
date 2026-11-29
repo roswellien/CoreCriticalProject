@@ -210,7 +210,12 @@ release also carries byte copies of its files under the old names:
 `tools/package/old_names.txt` lists them (`Mech3- MW3-alone-`),
 `old_names.py` makes the copies before `sums.py`, and `old_names.py --check`
 after it fails the build unless every new name has its same-bytes old copy,
-both in SHA256SUMS. The line goes when the download counts show the old names
+both in SHA256SUMS. The Mac image is the exception: from 1.8.3 `Mech3-*-mac.dmg`
+holds the game's folder (`MechWarrior 3/MechWarrior 3.app`), which released
+kits' updates can't take (they want an app at the image's root), so
+`make_app.sh` builds `MW3-alone-*-mac.dmg` as its own flat image of the same
+signed app; `old_names.py` keeps it (no copy) and the check asks only that it
+is there and listed. The line goes when the download counts show the old names
 are no longer fetched. From 1.8.3 a copy reads its file name from the signed
 catalog's `files` first (the setup kit's DESIGN.md, Release file names), so a
 later rename needs no copies.

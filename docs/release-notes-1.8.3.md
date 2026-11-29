@@ -50,6 +50,12 @@ reminder.
   (only if it had one) and taskbar pin start the game there. In a folder
   you picked, it is updated where it is. Updated from inside the game, it
   is updated where it is and moves at its next update.
+- **On the Mac, MechWarrior 3 lives in its own folder.** The disk image
+  holds a "MechWarrior 3" folder with the app inside: drag the folder to
+  Applications. A MechWarrior 3 app you dragged straight into Applications
+  before moves itself into Applications/BattleTech/MechWarrior 3 the next
+  time you start it, and starts again from there; its game files go beside
+  it.
 - **The SETUP reminder in the corner has no ×.** It could not be clicked in
   the game; every click is the game's, and the reminder fades away on its
   own.

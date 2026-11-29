@@ -4,6 +4,16 @@
 `build-mac/dist/MechWarrior 3.app` (the app as installed: CFBundleName and
 the display name "MechWarrior 3") and
 `build-mac/dist/MW3-Rebuild-<git describe>-mac.dmg`. Run from the repo root.
+MechWarrior 3 alone (`MW3_PKG_STEM=Mech3`, 2026-11-28) makes two images of
+the same signed app: `Mech3-*-mac.dmg` holds the game's folder,
+`MechWarrior 3/MechWarrior 3.app`, beside `Read me.txt` and the Applications
+link, so the folder dragged to Applications is the game's (the setup kit's
+DESIGN.md, Where a game lives); `MW3-alone-*-mac.dmg` is flat (the app at the
+root) for released copies' updates (release.md, Old names). An app already
+dragged straight into Applications moves itself into
+`BattleTech/MechWarrior 3` at its next plain start and starts again from there
+(the kit's `move_loose_mac_app_at_start`; a start with arguments, a hidden or
+scripted run never moves).
 The release form is `tools/macos/make_app.sh --deps` (after
 `tools/deps/build_deps.sh mac`, docs/deps.md): universal (arm64, x86_64),
 macOS 12 and later, against the libraries built from their release sources
