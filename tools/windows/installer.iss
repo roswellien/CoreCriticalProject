@@ -788,14 +788,20 @@ begin
   Stayed := 0;
   Refused := 0;
   Kept := '';
-  ByTable := not ReadUtf8File(AddBackslash(Dir) + 'rebuild-files.sha256', Text);
+  // A record there that can't be read (no rights, or not UTF-8): left, never taken for a record-less release.
+  if FileExists(AddBackslash(Dir) + 'rebuild-files.sha256') and not ReadUtf8File(AddBackslash(Dir) + 'rebuild-files.sha256', Text) then begin
+    Note('The earlier ' + 'MechWarrior 3' + ' folder ' + Dir + ' could not be read; it was left there.');
+    exit;
+  end;
+  ByTable := not FileExists(AddBackslash(Dir) + 'rebuild-files.sha256');
   if ByTable then begin
     ExtractTemporaryFile('known-files.txt');
     if not ReadUtf8File(ExpandConstant('{tmp}\known-files.txt'), Text) then begin
       Say('the known-files table could not be read: ' + Dir + ' left there');
       exit;
     end;
-  end;
+  end else
+    ReadUtf8File(AddBackslash(Dir) + 'rebuild-files.sha256', Text);
   Lines := TStringList.Create;
   Done := TStringList.Create;
   try

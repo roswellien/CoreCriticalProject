@@ -290,14 +290,15 @@ function Run-Table([string]$setupName, [string]$exe) {
   # Run C: an all-users folder a standard user can't write (the Setup for the current user, basic-user token).
   Clear-Fixtures
   $ro = Place 'pf64' $OldName; Fixture $ro @{ 'a.txt' = 'alpha' }
-  & icacls $ro /inheritance:r /grant:r '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-545:(OI)(CI)RX' /T /Q | Out-Null
+  # The folder only: its files inherit, so Users read them and can't delete them (as in Program Files).
+  & icacls $ro /inheritance:r /grant:r '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-545:(OI)(CI)RX' /Q | Out-Null
   $app = Join-Path $Work "app-$($setupName -replace ' ', '-')-c"; New-Item -ItemType Directory -Force $app | Out-Null
   & icacls $app /grant '*S-1-5-32-545:(OI)(CI)M' | Out-Null
   $log = Join-Path $Logs "$($setupName -replace ' ', '-')-c.log"
   Run-Setup $exe $app $log $true
   $L = if (Test-Path -LiteralPath $log) { Get-Content -LiteralPath $log -Raw } else { '' }
   Check $setupName 'the basic-user run finished' ($L -match 'Log closed')
-  Check $setupName "unwritable: all stays, said for the game's retry" ((Has "$ro\a.txt") -and (Has "$ro\rebuild-files.sha256") -and (Has "$ro\unins000.exe") -and ($L -match "can't be cleared without an administrator"))
+  Check $setupName "unwritable: all stays, said for the game's retry" ((Has "$ro\a.txt") -and (Has "$ro\rebuild-files.sha256") -and (Has "$ro\unins000.exe") -and ($L -match "can't be cleared without an administrator") -and ($L -notmatch 'no record'))
   Uninstall-Twin $app; Put-Back
   Clear-Fixtures
 }
