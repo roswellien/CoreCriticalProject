@@ -348,6 +348,28 @@ if [ -n "$MW1_DIR" ]; then
 fi
 for p in $PROGRAMS; do [ -x "$APP/Contents/MacOS/$p" ] || { echo "no $p in the app" >&2; exit 1; }; done
 [ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$APP/Contents/Info.plist")" = "$MAIN" ] || { echo "the app does not start $MAIN" >&2; exit 1; }
+# The smoke (2026-11-29): every program in the app starts as signed and answers --version, and the games --status
+# with a scratch write dir (nothing of the player's read or written). Run from an unlaunched ditto copy whose code
+# directory hash is the app's, never the app itself: a notarized bundle that has been launched can't be stapled
+# (stapler Error 73), and the images below staple it again.
+cdhash() { codesign -dvvv "$1" 2>&1 | sed -n 's/^CDHash=//p'; }
+SMOKE=$(mktemp -d "${TMPDIR:-/tmp}/mw3-smoke.XXXXXX")
+ditto "$APP" "$SMOKE/app.app"
+WANT=$(cdhash "$APP")
+[ -n "$WANT" ] && [ "$(cdhash "$SMOKE/app.app")" = "$WANT" ] || { echo "smoke: the copy is not signed as the app is" >&2; rm -rf "$SMOKE"; exit 1; }
+for p in $PROGRAMS; do
+  BIN="$SMOKE/app.app/Contents/MacOS/$p"
+  ( cd "$SMOKE" && HOME="$SMOKE/home" SDL_AUDIO_DRIVER=dummy SDL_VIDEO_DRIVER=dummy "$BIN" --version ) > "$SMOKE/$p.version" 2>&1 \
+    || { echo "smoke: $p --version failed:" >&2; tail -20 "$SMOKE/$p.version" >&2; rm -rf "$SMOKE"; exit 1; }
+  case "$p" in mw3|mw3pm|mw1)
+    mkdir -p "$SMOKE/wd-$p"
+    ( cd "$SMOKE" && HOME="$SMOKE/home" SDL_AUDIO_DRIVER=dummy SDL_VIDEO_DRIVER=dummy "$BIN" --status --write-dir "$SMOKE/wd-$p" ) \
+      > "$SMOKE/$p.status" 2>&1 || { echo "smoke: $p --status failed:" >&2; tail -20 "$SMOKE/$p.status" >&2; rm -rf "$SMOKE"; exit 1; }
+    grep -q '"game"' "$SMOKE/$p.status" || { echo "smoke: $p --status said no status:" >&2; tail -20 "$SMOKE/$p.status" >&2; rm -rf "$SMOKE"; exit 1; } ;;
+  esac
+  echo "smoke: $p as signed: $(head -1 "$SMOKE/$p.version")"
+done
+rm -rf "$SMOKE"
 
 # The DMG: the app and a link to Applications, compressed, signed. MechWarrior 3 alone (2026-11-28; the kit's
 # DESIGN.md, Release file names) ships its game's folder, "MechWarrior 3/MechWarrior 3.app", so the folder dragged to
