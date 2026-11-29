@@ -602,6 +602,13 @@ bool in_own_mount(const std::string& bin) {
   return bin.rfind(base, 0) == 0;
 }
 
+void tell_game_watched(bool watching) {
+  // FIX (bug): an empty value was set when not watching; the game's getenv saw it as set and showed no box, while the
+  // launcher shows its box only for a mount's game, so a crash showed none (every launcher since 1.3.0).
+  if (watching) SDL_SetEnvironmentVariable(SDL_GetEnvironment(), "MW3_LAUNCHER_WATCHES", "1", true);
+  else SDL_UnsetEnvironmentVariable(SDL_GetEnvironment(), "MW3_LAUNCHER_WATCHES");
+}
+
 
 // ---- Copies installed without the launcher (2026-11-24) ----
 

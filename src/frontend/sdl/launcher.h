@@ -45,6 +45,9 @@ struct LauncherOptions {
   // With offer_download: why mw3.cfg's copy is no answer any more (mw3_install_gone, 2026-11-28), said first on the
   // find screen.
   std::string gone;
+  // MechWarrior 3's folder L (mw3_game_location): a disc, image or download is copied into L/install; "" the user
+  // folder's install/ (2026-11-28).
+  std::string game_folder;
   // With setup_only: an install the plain start's search found elsewhere, looked at first and offered to be
   // copied in (INSTALL), so the original may be deleted afterwards (2026-11-21).
   std::string look_first;

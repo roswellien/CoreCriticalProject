@@ -15,6 +15,18 @@ QUIT there) and goes on into the game in the same window once one is
 found or installed. The launcher below is its own program, `mw3launcher`
 (the launcher split, 2026-11-01; The two programs, below):
 
+- **The game's folder L** (2026-11-28; the kit's DESIGN.md, Where a game
+  lives): `mw3_game_location` asks `rekit::game_location` (a Setup's folder,
+  a tarball's or zip's own folder holding only its files, an AppImage's
+  `<family root>/MechWarrior 3`; a development build, a folder holding other
+  files or a Mac app not yet moved has none). With one, a disc, image or
+  download goes into `L/install` (the setup verbs' `default_out`,
+  `--install-from`, the find screen), and each start (`settle_game_folder`)
+  marks L and moves `<write dir>/install` into `L/install` once when it is
+  MechWarrior 3's own copy (`mw3-install.txt` or the kit's manifest;
+  `rekit::move_user_install`), mw3.cfg's `install=` following. Only while mw3.cfg names it or nothing
+  (the kit's `remembered`): a copy the player chose since stays as it is. The finder looks in `L/install` first (`own_game_files`).
+
 1. SDL, the write dir, mw3.log (as now).
 2. The window, made once and kept for the game: fullscreen at the desktop
    size, its 854x480 frame (16:9 since 2026-11-08: it opened 4:3)

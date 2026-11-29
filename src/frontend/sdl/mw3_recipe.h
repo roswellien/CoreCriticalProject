@@ -7,6 +7,7 @@
 #include <string>
 #include <vector>
 
+#include "rekit/game_location.h"
 #include "rekit/sdl/setup_screen.h"
 
 namespace sdlfe {
@@ -42,5 +43,23 @@ StatusFind mw3_status_find(const RecipePlaces& places);
 // words for it ("MechWarrior 3's game files are gone from <it>.", or "... in <it> are no longer complete: <why>"),
 // "" when it is whole, unnamed, or a rebuild's own copy (whose incomplete state the game's own box says, as before).
 std::string mw3_install_gone(const std::string& cfg_install, const std::string& write_dir);
+
+// MechWarrior 3's folder L (rekit::game_location; the kit's DESIGN.md, Where a game lives): its program beside
+// L/install. `program` stands for this program in checks ("": its own: the Mac app, its own AppImage, the program's
+// folder). folder "" means the user folder's install/ (a development build, a folder holding other files, a Mac app
+// not yet moved into its folder), `why` saying so.
+rekit::GameLocation mw3_game_location(const std::string& program = {});
+// Where the setup copies a disc, image or download: L/install, else <user folder>/install.
+std::string mw3_default_out(const std::string& write_dir, const std::string& program = {});
+// On a start (2026-11-28; DESIGN.md, Existing installs): L found, it is marked (mark_game_folder), and the user
+// folder's install/ moves into L/install once when it is MechWarrior 3's own copy (mw3-install.txt or the kit's
+// manifest; never a player's copy, rekit::move_user_install); mw3.cfg's install= then names the new place when it
+// named the old one (`install` the new place, else ""). `log` lines for the run's log.
+struct GameFolderSettle {
+  std::string folder;
+  std::string install;
+  std::vector<std::string> log;
+};
+GameFolderSettle mw3_settle_game_folder(const std::string& write_dir, const std::string& cfg_install, const std::string& program = {});
 
 }  // namespace sdlfe

@@ -610,11 +610,20 @@ void net_say(const std::string& text) {
   znet::send(m.data(), size, false, 0);
 }
 
+// The game's folder L marked and the user folder's install/ moved into it once (ours, 2026-11-28: mw3_recipe.h), on a
+// start that names no --install; mw3.cfg's install= follows the move.
+void settle_game_folder(Args& a) {
+  if (a.write_dir.empty() || !a.install.empty()) return;
+  const sdlfe::GameFolderSettle g = sdlfe::mw3_settle_game_folder(a.write_dir, a.cfg_install);
+  for (const std::string& line : g.log) std::printf("mw3: %s\n", line.c_str());
+  if (!g.install.empty()) a.cfg_install = g.install;
+}
+
 // --install-from (ours, disc_install.h): the disc's files into a folder of
 // our own, no Windows installer run, the patch with it when given (then not
 // the overlay), the folder saved as mw3.cfg's install=. False: reported.
 bool install_from_disc(Args& a) {
-  const std::string out = !a.install_to.empty() ? a.install_to : a.write_dir.empty() ? std::string() : a.write_dir + "/install";
+  const std::string out = !a.install_to.empty() ? a.install_to : sdlfe::mw3_default_out(a.write_dir);  // L/install
   mech3::setup::Result r;
   if (out.empty()) {
     r.summary = "There is no settings folder: give --install-to DIR.";
@@ -863,8 +872,9 @@ int serve_setup_ask(Args& a) {
   }
   while (a.write_dir.size() > 1 && a.write_dir.back() == '/') a.write_dir.pop_back();
   read_config(a.write_dir, a);
+  settle_game_folder(a);
   rekit::sdl::SetupOptions o;
-  o.user_folder = a.write_dir, o.default_out = (std::filesystem::path(a.write_dir) / "install").make_preferred().string();
+  o.user_folder = a.write_dir, o.default_out = sdlfe::mw3_default_out(a.write_dir);  // L/install (DESIGN.md, Where a game lives)
   o.in_use = a.cfg_install;
   o.program_dir = sdlfe::program_dir();  // as the in-game menu's: the AppImage's $APPDIR, where setup-kit-settings.json is
   o.log_prefix = "mw3: setup: ";
@@ -971,6 +981,7 @@ int program(int argc, char** argv) {
   // Ours (docs/launcher.md, Copies installed without the launcher): where this program is, for the launcher.
   if (!a.hidden) sdlfe::games::record_self(a.write_dir, upgrades::update::Game::kMw3, MW3_VERSION);
   if (!a.write_dir.empty()) read_config(a.write_dir, a);
+  settle_game_folder(a);
   // Ours (docs/mods-campaigns-plan.md): a plain start mounts no mods, the main menu plays the original;
   // mw3.cfg's mod= lines are only moved to the campaign entries (entries_migrate), mods mount for --entry
   // (and --mod NAME, for checks and modders).
@@ -1132,7 +1143,7 @@ int program(int argc, char** argv) {
     lo.setup_only = setup_only;
     lo.shot = a.launcher_shot, lo.screen = a.launcher_screen;
     lo.look_first = look_first;
-    lo.offer_download = offer_download, lo.gone = gone;
+    lo.offer_download = offer_download, lo.gone = gone, lo.game_folder = sdlfe::mw3_game_location().folder;
     lo.choose_again = choose_again;
     lo.write_dir_fixed = write_dir_given;
     lo.write_dir = a.write_dir, lo.cfg_install = a.cfg_install, lo.cfg_mw1_game = a.cfg_mw1_game;

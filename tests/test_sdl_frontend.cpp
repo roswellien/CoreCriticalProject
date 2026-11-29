@@ -80,6 +80,7 @@ int unsetenv(const char* name) { return _putenv_s(name, ""); }
 #include "frontend/sdl/sdl_input.h"
 #include "mech3/controls_cfg.h"
 #include "frontend/sdl/sdl_install.h"
+#include "frontend/sdl/mw3_recipe.h"
 #include "frontend/sdl/launcher_own.h"
 #include "mech3/game_setup.h"
 #include "rekit/status.h"
@@ -8617,6 +8618,7 @@ TEST(sdl_program_launcher_says_the_picker_is_opening_before_it_asks) {
 
 // The movies' Indeo codec loaded safely (2026-11-28; Windows' helper loads it): a private copy in the user folder is
 // what is loaded; the build MW3 shipped from anywhere; another build from a player's own copy, but never from an
+
 // all-users family folder every user can write (refused, said, no copy left).
 TEST(sdl_indeo_codec_is_a_checked_private_copy) {
   namespace fs = std::filesystem;
@@ -8696,6 +8698,107 @@ TEST(sdl_own_appimage_never_an_inherited_one) {
   // This test program, with the launcher's variables inherited: none of its own (on Linux through /proc/self/exe).
   ProcessEnvVar ai("APPIMAGE", launcher), ad("APPDIR", "/tmp/.mount_BattlaBc12");
   EXPECT(sdlfe::own_appimage().empty());
+}
+
+// The game's folder L (2026-11-28; the kit's DESIGN.md, Where a game lives, and Existing installs): a folder package's
+// L marked on a start, the user folder's install/ (MW3's own copy) moved into L/install once and mw3.cfg following;
+// a player's copy, a folder holding other files and a development build never touched.
+// The game the launcher starts sees MW3_LAUNCHER_WATCHES only when the launcher shows its crash box (a mount's game);
+// otherwise not at all, so the game shows its own (an empty value had turned it off, and no box showed).
+TEST(sdl_launcher_watch_reaches_the_game_only_when_watching) {
+  auto child_env = [] {
+#if defined(_WIN32)
+    const char* args[] = {"cmd.exe", "/c", "set", nullptr};
+#else
+    const char* args[] = {"/usr/bin/env", nullptr};
+#endif
+    std::string out;
+    if (SDL_Process* p = SDL_CreateProcess(args, true)) {
+      size_t n = 0;
+      int code = -1;
+      if (void* d = SDL_ReadProcess(p, &n, &code)) out.assign(static_cast<const char*>(d), n), SDL_free(d);
+      SDL_DestroyProcess(p);
+    }
+    return out;
+  };
+  const bool had = SDL_GetEnvironmentVariable(SDL_GetEnvironment(), "MW3_LAUNCHER_WATCHES") != nullptr;
+  const std::string was = had ? SDL_GetEnvironmentVariable(SDL_GetEnvironment(), "MW3_LAUNCHER_WATCHES") : "";
+  SDL_SetEnvironmentVariable(SDL_GetEnvironment(), "MW3_LAUNCHER_WATCHES", "1", true);  // a watched game started before
+  sdlfe::games::tell_game_watched(false);
+  const std::string unwatched = child_env();
+  EXPECT(unwatched.find("PATH") != std::string::npos);  // the child ran and printed its environment
+  EXPECT(unwatched.find("MW3_LAUNCHER_WATCHES") == std::string::npos);
+  sdlfe::games::tell_game_watched(true);
+  const std::string watched = child_env();
+  EXPECT(watched.find("MW3_LAUNCHER_WATCHES=1") != std::string::npos);
+  std::printf("  unwatched child: %s; watched child: %s\n",
+              unwatched.find("MW3_LAUNCHER_WATCHES") == std::string::npos ? "no variable" : "has it",
+              watched.find("MW3_LAUNCHER_WATCHES=1") != std::string::npos ? "=1" : "missing");
+  if (had) SDL_SetEnvironmentVariable(SDL_GetEnvironment(), "MW3_LAUNCHER_WATCHES", was.c_str(), true);
+  else SDL_UnsetEnvironmentVariable(SDL_GetEnvironment(), "MW3_LAUNCHER_WATCHES");
+}
+
+TEST(sdl_game_folder_takes_the_user_folders_install) {
+  namespace fs = std::filesystem;
+  const std::string dir = std::string(MW3_TEST_TMP) + "/game_folder_settle";
+  std::error_code ec;
+  fs::remove_all(dir, ec);
+  auto put = [](const fs::path& p, const std::string& t) { fs::create_directories(p.parent_path()), std::ofstream(p, std::ios::binary) << t; };
+  auto text = [](const fs::path& p) {
+    std::ifstream f(p, std::ios::binary);
+    return std::string((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+  };
+  auto package = [&](const fs::path& l) {  // a tarball's folder: its program and its own record
+    put(l / "mw3", "program");
+    put(l / "rebuild-files.sha256", rekit::sha256_file_hex((l / "mw3").string()) + "  mw3\n");
+  };
+  auto user_copy = [&](const fs::path& wd) {
+    put(wd / "install" / "mw3-install.txt", "ours\n");
+    put(wd / "install" / "zbd" / "c1" / "gamez.zbd", "z");
+  };
+  ProcessEnvVar kind("MW3_INSTALL_KIND", "folder");
+  // A folder package: marked, the copy moved, mw3.cfg following.
+  fs::path l = fs::path(dir) / "a" / "MechWarrior 3", wd = fs::path(dir) / "a" / "user";
+  package(l), user_copy(wd);
+  sdlfe::save_install(wd.string(), (wd / "install").string());
+  sdlfe::GameFolderSettle g = sdlfe::mw3_settle_game_folder(wd.string(), (wd / "install").string(), l.string());
+  for (const std::string& line : g.log) std::printf("  a: %s\n", line.c_str());
+  EXPECT(g.folder == l.string() && text(l / "rebuild-game-folder.txt").find("game=mw3\n") != std::string::npos);
+  EXPECT(text(l / "install" / "zbd" / "c1" / "gamez.zbd") == "z" && !fs::exists(wd / "install"));
+  EXPECT(g.install == (l / "install").make_preferred().string() && text(wd / "mw3.cfg").find("install=" + g.install) != std::string::npos);
+  EXPECT(sdlfe::mw3_default_out(wd.string(), l.string()) == (l / "install").make_preferred().string());
+  // Again: nothing more.
+  g = sdlfe::mw3_settle_game_folder(wd.string(), g.install, l.string());
+  EXPECT(g.install.empty() && fs::exists(l / "install" / "mw3-install.txt"));
+  // mw3.cfg naming a player's copy elsewhere (chosen since): nothing behind their back, the user folder's stays, mw3.cfg too.
+  l = fs::path(dir) / "b" / "MechWarrior 3", wd = fs::path(dir) / "b" / "user";
+  package(l), user_copy(wd);
+  const std::string players = (fs::path(dir) / "b" / "MicroProse" / "MechWarrior 3").string();
+  sdlfe::save_install(wd.string(), players);
+  g = sdlfe::mw3_settle_game_folder(wd.string(), players, l.string());
+  EXPECT(fs::exists(wd / "install" / "mw3-install.txt") && !fs::exists(l / "install") && g.install.empty() &&
+         text(wd / "mw3.cfg").find("install=" + players) != std::string::npos);
+  // The user folder's install/ without MW3's mark: not moved.
+  l = fs::path(dir) / "c" / "MechWarrior 3", wd = fs::path(dir) / "c" / "user";
+  package(l), user_copy(wd), fs::remove(wd / "install" / "mw3-install.txt");
+  g = sdlfe::mw3_settle_game_folder(wd.string(), "", l.string());
+  EXPECT(fs::exists(wd / "install" / "zbd" / "c1" / "gamez.zbd") && !fs::exists(l / "install"));
+  // A folder holding other files (unpacked into the original's folder): the user folder, nothing moved or marked.
+  l = fs::path(dir) / "d" / "MechWarrior 3", wd = fs::path(dir) / "d" / "user";
+  package(l), user_copy(wd), put(l / "Mech3.exe", "the original");
+  g = sdlfe::mw3_settle_game_folder(wd.string(), "", l.string());
+  for (const std::string& line : g.log) std::printf("  d: %s\n", line.c_str());
+  EXPECT(g.folder.empty() && fs::exists(wd / "install" / "mw3-install.txt") && !fs::exists(l / "rebuild-game-folder.txt") &&
+         sdlfe::mw3_default_out(wd.string(), l.string()) == (wd / "install").make_preferred().string());
+  // A development build: nothing.
+  {
+    ProcessEnvVar dev("MW3_INSTALL_KIND", "dev");
+    l = fs::path(dir) / "e" / "MechWarrior 3", wd = fs::path(dir) / "e" / "user";
+    package(l), user_copy(wd);
+    g = sdlfe::mw3_settle_game_folder(wd.string(), "", l.string());
+    EXPECT(g.folder.empty() && fs::exists(wd / "install" / "mw3-install.txt"));
+  }
+  fs::remove_all(dir, ec);
 }
 
 

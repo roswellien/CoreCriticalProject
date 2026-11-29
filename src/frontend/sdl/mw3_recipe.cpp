@@ -1,5 +1,7 @@
 #include "frontend/sdl/mw3_recipe.h"
 
+#include <SDL3/SDL_filesystem.h>
+
 #include <atomic>
 #include <filesystem>
 #include <stdexcept>
@@ -8,6 +10,9 @@
 #include "frontend/sdl/launcher_notes.h"
 #include "frontend/sdl/movie_import.h"
 #include "frontend/sdl/sdl_install.h"
+#include "frontend/sdl/sdl_update.h"
+#include "rekit/game_folder.h"
+#include "rekit/manifest.h"
 #include "gamez/zutil/zutl_path.h"
 #include "mech3/game_setup.h"
 #include "mech3/source_map.h"
@@ -269,6 +274,55 @@ rekit::sdl::Game mw3_recipe(const RecipePlaces& at) {
     return r;
   };
   return g;
+}
+
+rekit::GameLocation mw3_game_location(const std::string& program) {
+  std::string self = program;
+  if (self.empty()) self = own_appimage();  // the AppImage file, never one inherited from the launcher's
+  if (self.empty())
+    if (const char* base = SDL_GetBasePath()) self = base;  // the program's folder; inside a Mac app, the app is found
+  rekit::GameLocation l = self.empty() ? rekit::GameLocation{} : rekit::game_location(self, "mw3", "MechWarrior 3", install_kind(),
+                                                                                      install_kind() == rekit::InstallKind::kWindowsSetupMachine);
+  if (self.empty()) l.why = "the program's place is unknown: the user folder is used";
+  if (l.move_mac_app) l.folder.clear(), l.why += " (not moved yet: the user folder is used)";  // the Mac move is its own step
+  return l;
+}
+
+std::string mw3_default_out(const std::string& write_dir, const std::string& program) {
+  const std::string l = mw3_game_location(program).folder;
+  if (!l.empty()) return (fs::path(l) / "install").make_preferred().string();
+  return write_dir.empty() ? std::string() : (fs::path(write_dir) / "install").make_preferred().string();
+}
+
+GameFolderSettle mw3_settle_game_folder(const std::string& write_dir, const std::string& cfg_install, const std::string& program) {
+  GameFolderSettle out;
+  const rekit::GameLocation l = mw3_game_location(program);
+  out.log.push_back("game folder: " + (l.folder.empty() ? std::string("the user folder") : l.folder) + " (" + l.why + ")");
+  if (l.folder.empty() || write_dir.empty()) return out;
+  out.folder = l.folder;
+  std::error_code ec;
+  if (!fs::is_regular_file(fs::path(l.folder) / rekit::kGameFolderMark, ec)) {
+    std::string error;
+    if (rekit::mark_game_folder(l.folder, "mw3", {"install", "music", "video", "rebuild-game-folder.txt", "rebuild-games.txt"}, &error, program))
+      out.log.push_back("game folder marked: " + l.folder);
+    else
+      out.log.push_back("game folder not marked: " + error);
+  }
+  const fs::path from = fs::path(write_dir) / "install", to = fs::path(l.folder) / "install";
+  // Nothing to move, unless a stopped move's mark in L/install is left to clear (the kit finishes it).
+  if (!fs::exists(from, ec) && !fs::exists(to / rekit::kMovePartMark, ec)) return out;
+  // Moved only while mw3.cfg names it (or nothing): a copy the player chose since stays theirs.
+  const rekit::InstallMove m = rekit::move_user_install(from.string(), to.string(), [](const std::string& d) {
+    std::error_code e;
+    return fs::is_regular_file(fs::path(d) / "mw3-install.txt", e) || fs::is_regular_file(fs::path(d) / rekit::kFilesManifest, e);
+  }, cfg_install);
+  out.log.push_back(m.why);
+  if (!m.moved) return out;
+  if (save_install(write_dir, fs::path(to).make_preferred().string())) {
+    out.install = fs::path(to).make_preferred().string();
+    out.log.push_back("install " + out.install + " saved to mw3.cfg");
+  }
+  return out;
 }
 
 }  // namespace sdlfe

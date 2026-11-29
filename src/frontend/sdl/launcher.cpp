@@ -744,6 +744,7 @@ void Launcher::find_install_older() {
   if (place.empty() && !o_.write_dir.empty())  // the start's lookup comes before resolve_games
     place = cfg_path(o_.write_dir, std::string("games_") + upgrades::update::game_info(upgrades::update::game_at(0)).key);
   const std::string own = place.empty() ? std::string() : (fs::path(place) / "install").make_preferred().string();
+  if (!o_.game_folder.empty()) tries.push_back((fs::path(o_.game_folder) / "install").make_preferred().string());  // L's
   if (!own.empty()) tries.push_back(own);
   if (!o_.cfg_install.empty()) tries.push_back(o_.cfg_install);
   if (!o_.write_dir.empty()) tries.push_back((fs::path(o_.write_dir) / "install").string());
@@ -1377,7 +1378,8 @@ void Launcher::find_mw1() {
 
 std::string Launcher::files_out() {
   if (kit_files_ >= 0 && files_into_.empty()) return kit_found_ ? kit_found_->into : "";
-  return (fs::path(files_into_.empty() ? files_wd() : files_into_) / "install").make_preferred().string();
+  const std::string into = !files_into_.empty() ? files_into_ : !files_pm_ && !o_.game_folder.empty() ? o_.game_folder : files_wd();
+  return (fs::path(into) / "install").make_preferred().string();
 }
 
 // "Use these game files?": what was found, and where it goes (its own line, CHANGE FOLDER beside INSTALL).
@@ -1946,7 +1948,7 @@ void Launcher::start_game(bool pm) {
   // program's instead (watch_game), which stays for an AppImage.
   // A game the launcher installed runs from its own folder: nothing to wait for (sdl_games.h).
   watch_mount_ = sdlfe::games::in_own_mount(args.front());
-  SDL_SetEnvironmentVariable(SDL_GetEnvironment(), "MW3_LAUNCHER_WATCHES", watch_mount_ ? "1" : "", true);
+  sdlfe::games::tell_game_watched(watch_mount_);
   game_ = SDL_CreateProcessWithProperties(props);
   SDL_DestroyProperties(props);
   if (!game_) {
@@ -3235,12 +3237,15 @@ void Launcher::use_install(const std::string& dir, const std::string& version, c
   // GAME FILES moved to a copy used where it is: the launcher's own earlier
   // copy (<write dir>/install) is no longer pointed at, so it goes (a disc
   // or archive install replaces it in place, setup::swap_in_folder).
-  const fs::path own = fs::path(o_.write_dir) / "install";
+  // L/install the same (2026-11-28), by the same mark.
   std::error_code ec;
-  if (!o_.write_dir.empty() && !before.empty() && fs::equivalent(before, own, ec) && !fs::equivalent(dir, own, ec) &&
-      fs::exists(own / "mw3-install.txt", ec)) {
-    std::printf("mw3: launcher: the earlier copy in %s is no longer used: removed\n", own.string().c_str());
-    fs::remove_all(own, ec);
+  for (const std::string& base : {o_.write_dir, o_.game_folder}) {
+    if (base.empty()) continue;
+    const fs::path own = fs::path(base) / "install";
+    if (!before.empty() && fs::equivalent(before, own, ec) && !fs::equivalent(dir, own, ec) && fs::exists(own / "mw3-install.txt", ec)) {
+      std::printf("mw3: launcher: the earlier copy in %s is no longer used: removed\n", own.string().c_str());
+      fs::remove_all(own, ec);
+    }
   }
   notes_refresh();
   if (from_files_) {  // GAME FILES: back to the games, the new files in use

@@ -16,6 +16,15 @@ reminder.
   game's folder. If the installed copy is removed or moved later, the game
   says so ("MechWarrior 3's game files are gone from ...") and asks for
   them again, instead of failing to start.
+- **The game files live beside the game.** A disc, image or download is
+  copied into the game's own folder (`MechWarrior 3\install`, beside the
+  program), not your user folder. Game files an earlier version copied
+  into your user folder move there once, on the first start of 1.8.3: a
+  quick rename on the same disk; on another disk a checked copy, and only
+  when there is room (otherwise they are read where they are). A copy you
+  installed yourself is never moved, and nothing moves while the game uses
+  another copy you picked. Your settings, pilots, saves and mods
+  stay in your user folder.
 
 ## Fixed
 
@@ -44,6 +53,11 @@ reminder.
 - **The SETUP reminder in the corner has no ×.** It could not be clicked in
   the game; every click is the game's, and the reminder fades away on its
   own.
+- **A crash in a game started from the launcher shows its box again.**
+  Since 1.3.0 the launcher told every game it started that the launcher
+  would show the crash box, but showed one only for a game inside its own
+  AppImage, so a crash elsewhere showed no box at all. The game shows its
+  own again.
 - **Linux folder copies (an unpacked AppImage) can't update from inside the
   game yet:** UPDATE NOW says the update could not be unpacked, and nothing
   changes. Download the new AppImage instead.

@@ -91,6 +91,9 @@ bool kit_setup(const std::string& bin, const std::vector<std::string>& args, int
 
 // Whether `bin` is inside the AppImage this program runs from ($APPDIR), so goes away with it.
 bool in_own_mount(const std::string& bin);
+// The game this program starts next shows no crash box of its own when `watching` (MW3_LAUNCHER_WATCHES=1: the
+// launcher shows it); else the variable is gone from this program's environment, so the game shows its own.
+void tell_game_watched(bool watching);
 
 // Ours (2026-11-24, docs/launcher.md, Copies installed without the launcher): a game of ours installed by its own
 // Setup, disk image or AppImage is found and linked, and a player can link one by hand (a panel's gear).
