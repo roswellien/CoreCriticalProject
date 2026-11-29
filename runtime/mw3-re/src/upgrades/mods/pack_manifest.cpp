@@ -337,6 +337,14 @@ PackManifest read_pack_manifest(const std::string &folder_name,
     if (!content_io::read_text(folder / "pack.json", kManifestLimit, &text, &why, options.budget)) {
         problem(pack, "manifest-invalid",
                 "The manifest is missing, not a regular file, unreadable or exceeds four MiB.");
+        // No pack.json at all: not an installed pack for contract 2's selection
+        // rule. A present but unreadable manifest stays installed: the problem
+        // above already says why, and it is not also reported as unknown.
+        std::error_code manifest_error;
+        const auto manifest_status = fs::symlink_status(folder / "pack.json", manifest_error);
+        if (manifest_status.type() == fs::file_type::not_found ||
+            manifest_error == std::errc::no_such_file_or_directory)
+            pack.installed = false;
         return pack;
     }
     // check_pack.py reads utf-8 (not utf-8-sig), so json.loads rejects a BOM.
@@ -373,6 +381,12 @@ PackManifest read_pack_manifest(const std::string &folder_name,
         problem(pack, "manifest-invalid", "The manifest repeats an object key.");
         return pack;
     }
+    // An explicit schema 1 or 2 manifest is a legacy pack: not an installed pack
+    // for contract 2's selection rule, while its own problems are still reported.
+    if (document.is_object() && document.contains("schema_version") &&
+        document["schema_version"].is_number_integer() &&
+        (document["schema_version"] == 1 || document["schema_version"] == 2))
+        pack.installed = false;
     if (!fields(pack, document,
                 {"schema_version", "game_id", "id", "name", "version", "author", "homepage",
                  "description", "category", "min_engine_version", "dependencies", "conflicts",

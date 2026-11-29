@@ -1,8 +1,10 @@
 # Schema 3 pack visuals
 
-The native frontend accepts `--pack-library <folder>` and repeated
-`--pack-visuals <pack-id>` selections, highest priority first. A library alone
-does not enable visuals. Registration happens after session mods are mounted,
+The native frontend accepts `--pack-library <folder>` and reads that library's
+`visuals.txt` once at start. Each `pack=<pack-id>` line selects a pack, highest
+priority first. `--pack-visuals` is no longer an argument. Without a pack library,
+the file is not looked for. A missing or empty file enables no pack visuals.
+Registration happens after session mods are mounted,
 before native definitions and the renderer load. With the plain SDL backend,
 pack visuals are skipped with one backend diagnostic. Explicit Core Critical
 arguments still undergo the existing backend requirements.
@@ -51,10 +53,25 @@ and negative identities; new skins append in pack priority and manifest order. E
 precedence for their model/LOD. `--cc-model-skin` and `--cc-skin-bindings` keep
 their retail indices, separate from negative catalogue identities.
 
-A repeated pack id retains its first place. An installed pack without a visuals
+A repeated pack id retains its first place. The file accepts UTF-8, one leading
+byte order mark, LF or CRLF line endings, and a last line without an ending.
+Empty lines, spaces-and-tabs-only lines, and lines starting with `#` are skipped.
+Other lines must be exactly `pack=<pack-id>`; ids start with a lowercase letter
+or digit and contain only lowercase letters, digits, `_` and `-`, up to 40
+characters. Invalid lines, including invalid UTF-8, produce
+`pack-visuals-line-invalid` warnings with their one-based line numbers and are
+skipped. No whitespace is trimmed from a selection.
+
+Reads are bounded to 1 MiB and 65,536 lines. A link, non-regular file, unreadable
+file or exceeded bound produces one `pack-visuals-line-invalid` warning without
+a line number and counts as an empty file. A missing file produces no problem.
+
+An installed pack without a visuals
 section does nothing. Named visual selection logs an unusable pack's own manifest problem once, with
 the problem code first. A name that is not an installed pack logs
-`pack-visuals-unknown`. Known file/path failures also start with their contract
+`pack-visuals-unknown` once per id. A folder without `pack.json`, or with a schema
+1 or 2 manifest, is unknown for this selection; a broken schema 3 pack keeps its
+own problem without an additional unknown warning. Known file/path failures also start with their contract
 codes; this loader does not infer `visual-target-unknown` from mounting decisions.
 
 Diagnostics use the runtime's leveled logging (`frontend/sdl/log.h`). Refused or
@@ -69,7 +86,24 @@ develop's `MW3_LOG` messages, levels, output streams and repeat counting.
 not requested tick names. A missing mount is logged and the binding is skipped.
 Model `options` are read and logged as ignored. Environment, UI, music and
 cinematic bindings are recognised but skipped with one diagnostic per kind and
-pack. Content reporting is unchanged.
+pack.
+
+The content report uses the same reader. When the file is present, unlisted
+packs retain their source validity but their visuals are reported unused. Listed
+visuals follow the same gameplay requirement and first-wins keys: model target
+and LOD, skin target and name, and target and kind for environment, music and
+cinematic bindings. Only a binding that is itself used can shadow a later one.
+UI bindings combine per image, so they do not lose as whole bindings. Independent
+target and dependency problems remain reportable when visuals are off. File
+problems appear at the report's top level with `file: visuals.txt` and a line
+where applicable.
+
+A missing file deliberately leaves the report as a plain inventory, with no
+cross-pack priority. An empty or unreadable file reports all pack visuals off,
+matching a start. Gameplay ticks remain separate: visual-only dependencies count
+as on when listed; gameplay packs count as on when ticked for an entry or owning
+a campaign entry, whether listed or not. The report remains version 1.0; no HUD
+report 1.3 implementation is added here.
 
 Schema 3 paths come only from validated visual references into the manifest's
 file table. Payload reads walk ancestors without following links and require a

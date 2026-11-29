@@ -311,11 +311,44 @@ bool admit_pack_visual(const PackVisualBinding &binding, PackVisualBudget &budge
 std::vector<PackVisualBinding>
 select_pack_visuals(const std::string &library, const std::vector<std::string> &ids,
                     const std::vector<std::string> &mounted_mod_roots,
-                    std::vector<std::string> &log) {
+                    std::vector<std::string> &log,
+                    const std::map<std::string, int> &selection_lines) {
     std::vector<PackVisualBinding> result;
-    if (ids.empty())
+    if (library.empty() || ids.empty())
         return result;
     std::set<std::string> seen;
+    const auto unknown_pack = [&](const std::string &id) {
+        std::string location;
+        const auto line = selection_lines.find(id);
+        if (line != selection_lines.end())
+            location = " (visuals.txt:" + std::to_string(line->second) + ")";
+        log.push_back("pack-visuals-unknown: Pack visuals " + id +
+                      ": not an installed pack" + location);
+    };
+    // The selection ids are compared exactly, character for character, with the
+    // library's actual folder names: Windows' case-insensitive path resolution
+    // must not let a differently spelled folder match.
+    std::set<std::string> folder_names;
+    {
+        std::error_code error;
+        size_t entries = 0;
+        for (fs::directory_iterator it(fs::u8path(absolute_name(library)), error), end;
+             !error && it != end; it.increment(error)) {
+            if (++entries > mech3::content_io::kDirectoryLimit) {
+                log.push_back("mod-unreadable: Pack visuals: the pack library exceeds 65536 "
+                              "entries; no pack visuals selected");
+                return result;
+            }
+            std::string name;
+            if (mech3::content_io::utf8(it->path().filename(), &name))
+                folder_names.insert(name);
+        }
+        if (error) {
+            log.push_back("mod-unreadable: Pack visuals: the pack library cannot be inspected; "
+                          "no pack visuals selected");
+            return result;
+        }
+    }
     for (const auto &id : ids) {
         if (!seen.insert(id).second)
             continue;
@@ -327,8 +360,8 @@ select_pack_visuals(const std::string &library, const std::vector<std::string> &
             log.push_back("path-unsafe: Pack visuals: invalid pack id; selection skipped");
             continue;
         }
-        if (library.empty()) {
-            log.push_back("pack-visuals-unknown: Pack visuals " + id + ": missing --pack-library");
+        if (!folder_names.count(id)) {
+            unknown_pack(id);
             continue;
         }
         try {
@@ -338,13 +371,18 @@ select_pack_visuals(const std::string &library, const std::vector<std::string> &
             if (status.type() == fs::file_type::not_found ||
                 (!status_error && !fs::is_directory(status) &&
                  !mech3::content_io::is_link(folder))) {
-                log.push_back("pack-visuals-unknown: Pack visuals " + id +
-                              ": not an installed pack");
+                unknown_pack(id);
                 continue;
             }
             DirectoryGuard guard(folder);
             const auto pack = mech3::read_pack_manifest(mech3::content_io::utf8(folder));
             guard.verify();
+            if (!pack.installed) {
+                // No pack.json, or an explicit schema 1 or 2 manifest: not an
+                // installed pack for the selection rule.
+                unknown_pack(id);
+                continue;
+            }
             auto files = std::make_shared<PackFileSet>();
             if (!pack.usable()) {
                 // Name the source's own problem once, including repeated selections.

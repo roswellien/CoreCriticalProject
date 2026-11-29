@@ -49,7 +49,8 @@ struct PackVisualBudget {
 std::vector<PackVisualBinding>
 select_pack_visuals(const std::string &library, const std::vector<std::string> &ids,
                     const std::vector<std::string> &mounted_mod_roots,
-                    std::vector<std::string> &log);
+                    std::vector<std::string> &log,
+                    const std::map<std::string, int> &selection_lines = {});
 bool admit_pack_visual(const PackVisualBinding &binding, PackVisualBudget &budget,
                        std::vector<std::string> &log);
 void log_pack_visuals(const std::vector<std::string> &log);
@@ -62,7 +63,8 @@ std::unique_ptr<std::istream> open_pack_visual_payload(const PackFileSet &files,
 template <typename Assets>
 void register_pack_visuals(const std::string &library, const std::vector<std::string> &ids,
                            const std::vector<std::string> &mounted_mod_roots, Assets &assets,
-                           std::vector<std::string> &log, bool supported_backend = true) {
+                           std::vector<std::string> &log, bool supported_backend = true,
+                           const std::map<std::string, int> &selection_lines = {}) {
     const bool stale =
         std::any_of(configured_skin_catalog()->begin(), configured_skin_catalog()->end(),
                     [](const auto &skin) { return bool(skin.pack_files); });
@@ -84,7 +86,7 @@ void register_pack_visuals(const std::string &library, const std::vector<std::st
     for (const auto &model : assets.models)
         owners.emplace(std::make_pair(model.chassis, model.lod), "explicit --cc-model");
     PackVisualBudget budget;
-    for (auto binding : select_pack_visuals(library, ids, mounted_mod_roots, log)) {
+    for (auto binding : select_pack_visuals(library, ids, mounted_mod_roots, log, selection_lines)) {
         auto &visual = binding.visual;
         const auto model = visual.target.substr(std::string("mech-model:").size());
         const auto lod = std::to_string(visual.lod);

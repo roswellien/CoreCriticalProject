@@ -379,6 +379,7 @@ add_library(mw3core STATIC
   src/upgrades/mods/campaign_entries.cpp
   src/upgrades/mods/content_report.cpp
   src/upgrades/mods/pack_manifest.cpp
+  src/upgrades/mods/pack_visuals_selection.cpp
   src/platform/prepared_pack_visuals.cpp
   src/upgrades/mods/entry_pilot_copy.cpp
   src/upgrades/mods/entry_run.cpp

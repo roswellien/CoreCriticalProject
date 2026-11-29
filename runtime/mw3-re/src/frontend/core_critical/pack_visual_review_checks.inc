@@ -56,7 +56,7 @@ const auto run_review_case = [&](int finding) {
                      prepared_fixture::mesh(2, 0xffffffff, {0, 0, 1}, false, false, false,
                                             "missing_part", "panel"));
         sdlfe::CoreCriticalAssets options;
-        register_pack_visuals(directory.string(), {"skeleton"}, {}, options, messages);
+        register_selected_pack_visuals(directory.string(), {"skeleton"}, {}, options, messages);
         cc_mw3_re::PreparedModels loaded(options, options.materials);
         prepared_fixture::DonorTree tree("", false);
         tree.asset->name = "mech_authored.flt";
@@ -89,7 +89,7 @@ const auto run_review_case = [&](int finding) {
             review_store(donor_doc, "donor-" + path, "model.mesh",
                          prepared_fixture::build_valid_v4_mesh());
             sdlfe::CoreCriticalAssets donor_options;
-            register_pack_visuals(directory.string(), {"donor-" + path}, {}, donor_options,
+            register_selected_pack_visuals(directory.string(), {"donor-" + path}, {}, donor_options,
                                   messages);
             cc_mw3_re::PreparedModels donor_models(donor_options);
             prepared_fixture::DonorTree donor_tree("", true);
@@ -118,11 +118,11 @@ const auto run_review_case = [&](int finding) {
     if (finding == 2) {
         write_pack("origin", Json::array({bare_review_model}));
         sdlfe::CoreCriticalAssets pack;
-        register_pack_visuals(directory.string(), {"origin"}, {}, pack, messages);
+        register_selected_pack_visuals(directory.string(), {"origin"}, {}, pack, messages);
         sdlfe::CoreCriticalAssets explicit_options;
         explicit_options.models.push_back({"authored", "0", review_path("origin", "model.mesh"),
                                            review_path("origin", "model.tex")});
-        register_pack_visuals("", {}, {}, explicit_options, messages);
+        register_selected_pack_visuals("", {}, {}, explicit_options, messages);
         std::ofstream(directory / "origin/model.mesh", std::ios::binary)
             << std::string(mesh_bytes.size(), '?');
         review_error(explicit_options, "Prepared visuals: unsupported mesh format");
@@ -154,7 +154,7 @@ const auto run_review_case = [&](int finding) {
                     {"authored", "0", fault == "empty-material" ? "" : "absent.sfm"});
                 expected = "A prepared surface-material selection has no matching model/LOD";
             }
-            register_pack_visuals(directory.string(), {"explicit-errors"}, {}, options, messages);
+            register_selected_pack_visuals(directory.string(), {"explicit-errors"}, {}, options, messages);
             if (fault == "lost-normal" || fault == "lost-material")
                 std::ofstream(directory / "explicit-errors/model.mesh", std::ios::binary)
                     << std::string(mesh_bytes.size(), '?');
@@ -185,7 +185,7 @@ const auto run_review_case = [&](int finding) {
     if (finding == 4) {
         write_pack("once", Json::array({model}));
         sdlfe::CoreCriticalAssets once;
-        register_pack_visuals(directory.string(), {"once"}, {}, once, messages);
+        register_selected_pack_visuals(directory.string(), {"once"}, {}, once, messages);
         const auto once_source = once.models.front().pack_source;
         once_source->files->on_open_for_test = [&](const std::string &path) {
             if (path == review_path("once", "model.tex"))
@@ -204,7 +204,7 @@ const auto run_review_case = [&](int finding) {
         document["visuals"][0]["files"]["materials"] = "sub/model.sfm";
         std::ofstream(directory / "sidecar/pack.json") << document.dump();
         sdlfe::CoreCriticalAssets options;
-        register_pack_visuals(directory.string(), {"sidecar"}, {}, options, messages);
+        register_selected_pack_visuals(directory.string(), {"sidecar"}, {}, options, messages);
         fs::rename(directory / "sidecar/sub", directory / "sidecar/original");
         fs::create_directory(directory / "outside-sidecar");
         std::ofstream(directory / "outside-sidecar/model.sfm") << "x";
@@ -223,7 +223,7 @@ const auto run_review_case = [&](int finding) {
     if (finding == 5) {
         write_pack("backend", Json::array({bare_review_model, skin}));
         sdlfe::CoreCriticalAssets options;
-        register_pack_visuals(directory.string(), {"backend"}, {}, options, messages, false);
+        register_selected_pack_visuals(directory.string(), {"backend"}, {}, options, messages, false);
         require(options.empty() && platform::prepared::configured_skin_catalog()->empty() &&
                     messages.size() == 1 && messages.front().find("backend") != std::string::npos,
                 "Unsupported backend admitted pack visuals and would stop SDL startup");
@@ -238,7 +238,7 @@ const auto run_review_case = [&](int finding) {
         require(writer != INVALID_HANDLE_VALUE, "Cannot create ancestor writer fixture");
 #endif
         sdlfe::CoreCriticalAssets options;
-        register_pack_visuals(directory.string(), {"sharing"}, {}, options, messages);
+        register_selected_pack_visuals(directory.string(), {"sharing"}, {}, options, messages);
 #if defined(_WIN32)
         CloseHandle(writer);
 #endif
@@ -292,7 +292,7 @@ const auto run_review_case = [&](int finding) {
         last["name"] = "Last";
         write_pack("order-a", Json::array({last}));
         sdlfe::CoreCriticalAssets options;
-        register_pack_visuals(directory.string(), {"order-z", "order-a"}, {}, options, messages);
+        register_selected_pack_visuals(directory.string(), {"order-z", "order-a"}, {}, options, messages);
         const auto &catalog = *platform::prepared::configured_skin_catalog();
         require(catalog.size() == 14 && catalog.front().id == "zz:explicit" &&
                     catalog.back().name == "Last",
@@ -314,7 +314,7 @@ const auto run_review_case = [&](int finding) {
         first.push_back(tail);
         write_pack("priority-lower", first);
         sdlfe::CoreCriticalAssets options;
-        register_pack_visuals(directory.string(), {"priority-first", "priority-lower"}, {}, options,
+        register_selected_pack_visuals(directory.string(), {"priority-first", "priority-lower"}, {}, options,
                               messages);
         require(options.models.size() == 351 && options.models.back().chassis == "tail",
                 "Losing bindings exhausted the winning binding budget");
@@ -323,7 +323,7 @@ const auto run_review_case = [&](int finding) {
         write_pack("material-override", Json::array({model}));
         sdlfe::CoreCriticalAssets options;
         options.materials.push_back({"authored", "0", ""});
-        register_pack_visuals(directory.string(), {"material-override"}, {}, options, messages);
+        register_selected_pack_visuals(directory.string(), {"material-override"}, {}, options, messages);
         bool thrown = false;
         capture_visual_stderr([&] {
             try {
@@ -337,7 +337,7 @@ const auto run_review_case = [&](int finding) {
         std::ofstream(fs::u8path(material_path), std::ios::binary) << materials;
         sdlfe::CoreCriticalAssets valid_override;
         valid_override.materials.push_back({"authored", "0", material_path});
-        register_pack_visuals(directory.string(), {"material-override"}, {}, valid_override,
+        register_selected_pack_visuals(directory.string(), {"material-override"}, {}, valid_override,
                               messages);
         require(valid_override.materials.size() == 1 &&
                     valid_override.materials.front().path == material_path &&
@@ -355,7 +355,7 @@ const auto run_review_case = [&](int finding) {
         review_store(other_document, "skin-second", "other.tex", prepared_fixture::textures());
         sdlfe::CoreCriticalAssets skins;
         messages.clear();
-        register_pack_visuals(directory.string(), {"skin-first", "skin-second"}, {}, skins,
+        register_selected_pack_visuals(directory.string(), {"skin-first", "skin-second"}, {}, skins,
                               messages);
         require(platform::prepared::configured_skin_catalog()->size() == 1 &&
                     platform::prepared::configured_skin_catalog()->front().textures[0] ==
@@ -368,7 +368,7 @@ const auto run_review_case = [&](int finding) {
                                              review_path("skin-second", "other.tex")};
         platform::prepared::configured_skin_catalog() =
             std::make_shared<const platform::prepared::SkinCatalog>(explicit_catalog);
-        register_pack_visuals(directory.string(), {"skin-first"}, {}, skins, messages);
+        register_selected_pack_visuals(directory.string(), {"skin-first"}, {}, skins, messages);
         require(platform::prepared::configured_skin_catalog()->size() == 1 &&
                     platform::prepared::configured_skin_catalog()->front().textures ==
                         explicit_catalog.front().textures,
@@ -386,7 +386,7 @@ const auto run_review_case = [&](int finding) {
         write_pack("binding-overflow", Json::array({extra}));
         sdlfe::CoreCriticalAssets count;
         messages.clear();
-        register_pack_visuals(directory.string(), {"binding-limit", "binding-overflow"}, {}, count,
+        register_selected_pack_visuals(directory.string(), {"binding-limit", "binding-overflow"}, {}, count,
                               messages);
         require(count.models.size() == 512 &&
                     log_count(messages, "512-binding limit exceeded") == 1,
@@ -400,7 +400,7 @@ const auto run_review_case = [&](int finding) {
         write_pack("skin-limit", rows);
         sdlfe::CoreCriticalAssets skin_count;
         messages.clear();
-        register_pack_visuals(directory.string(), {"skin-limit"}, {}, skin_count, messages);
+        register_selected_pack_visuals(directory.string(), {"skin-limit"}, {}, skin_count, messages);
         require(platform::prepared::configured_skin_catalog()->size() == 128 &&
                     log_count(messages, "128-skin catalogue limit exceeded") == 1,
                 "128-skin limit did not fail visibly");
@@ -419,7 +419,7 @@ const auto run_review_case = [&](int finding) {
         std::ofstream(directory / "byte-limit/pack.json") << large_document.dump();
         sdlfe::CoreCriticalAssets byte_count;
         messages.clear();
-        register_pack_visuals(directory.string(), {"byte-limit"}, {}, byte_count, messages);
+        register_selected_pack_visuals(directory.string(), {"byte-limit"}, {}, byte_count, messages);
         require(byte_count.models.size() == 127 &&
                     log_count(messages, "64 GiB selected byte limit exceeded") == 2,
                 "64 GiB limit did not fail visibly");
@@ -435,7 +435,7 @@ const auto run_review_case = [&](int finding) {
         std::ofstream(directory / "byte-limit/pack.json") << large_document.dump();
         sdlfe::CoreCriticalAssets byte_winners;
         messages.clear();
-        register_pack_visuals(directory.string(), {"byte-winners", "byte-limit"}, {}, byte_winners,
+        register_selected_pack_visuals(directory.string(), {"byte-winners", "byte-limit"}, {}, byte_winners,
                               messages);
         require(byte_winners.models.size() == 130 &&
                     byte_winners.models.back().chassis == "byte-tail" &&
@@ -443,7 +443,7 @@ const auto run_review_case = [&](int finding) {
                 "Losing byte-heavy bindings exhausted the winning byte budget");
         write_pack("file-link", Json::array({bare_review_model}));
         sdlfe::CoreCriticalAssets file_link;
-        register_pack_visuals(directory.string(), {"file-link"}, {}, file_link, messages);
+        register_selected_pack_visuals(directory.string(), {"file-link"}, {}, file_link, messages);
 #if defined(_WIN32)
         make_visual_test_file_reparse(directory / "file-link/model.mesh");
 #else

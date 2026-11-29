@@ -944,3 +944,92 @@ TEST(content_report_command_validates_arguments_and_exit_codes) {
         EXPECT(!result.error.empty());
     }
 }
+
+Json selection_report(const Library &test) {
+  const auto report = Json::parse(test.report());
+  const fs::path schema_path = fs::path(MW3_SOURCE_DIR).parent_path().parent_path() / "docs/packs/schemas/content-report-v1.schema.json";
+  const auto schema = Json::parse(read(schema_path));
+  shape(report, schema, schema);
+  EXPECT(report["report_version"] == "1.0");
+  return report;
+}
+
+TEST(content_report_visuals_file_selection_order_and_schema) {
+  const struct Row {
+    const char *text;
+    bool a_visual;
+    bool b_visual;
+  } rows[] = {
+      {nullptr, true, true},
+      {"", false, false},
+      {"pack=b\n", false, true},
+      {"pack=a\npack=b\n", true, false},
+      {"pack=b\npack=a\n", false, true},
+  };
+  for (const auto &row : rows) {
+    Library test;
+    test.pack("a", {{"visuals", Json::array({skin()})}}, {{"stripe.txt", "texture"}});
+    test.pack("b", {{"visuals", Json::array({skin()})}}, {{"stripe.txt", "texture"}});
+    if (row.text != nullptr) {
+      put(test.library / "visuals.txt", row.text);
+    }
+    const auto report = selection_report(test);
+    EXPECT(source(report, "a")["used"] == true);
+    EXPECT(source(report, "b")["used"] == true);
+    EXPECT(source(report, "a")["adds"]["skins"][0]["used"] == row.a_visual);
+    EXPECT(source(report, "b")["adds"]["skins"][0]["used"] == row.b_visual);
+    EXPECT(source(report, "a")["problems"].empty());
+    EXPECT(source(report, "b")["problems"].empty());
+    EXPECT(report["problems"].empty());
+    EXPECT(report["sources"][0]["id"] == "a");
+    EXPECT(!report.contains("hud"));
+  }
+}
+
+TEST(content_report_visuals_file_problems_and_unreadable_schema) {
+  Library test;
+  test.pack("a", {{"visuals", Json::array({skin()})}}, {{"stripe.txt", "texture"}});
+  test.pack("b", {{"visuals", Json::array({skin()})}}, {{"stripe.txt", "texture"}});
+  put(test.library / "visuals.txt", "#comment\npack=Bad Id\npack=ghost\npack=ghost\npack=a");
+  {
+    const auto report = selection_report(test);
+    EXPECT(report["problems"].size() == 2);
+    EXPECT(report["problems"][0]["code"] == "pack-visuals-line-invalid");
+    EXPECT(report["problems"][0]["file"] == "visuals.txt");
+    EXPECT(report["problems"][0]["severity"] == "warning");
+    EXPECT(report["problems"][0]["line"] == 2);
+    EXPECT(report["problems"][1]["code"] == "pack-visuals-unknown");
+    EXPECT(report["problems"][1]["file"] == "visuals.txt");
+    EXPECT(report["problems"][1]["severity"] == "warning");
+    EXPECT(report["problems"][1]["line"] == 3);
+    for (const auto &problem : report["problems"]) {
+      EXPECT(problem["message"].get<std::string>().find(test.root.generic_string()) ==
+             std::string::npos);
+      EXPECT(problem["file"].get<std::string>().find(test.root.generic_string()) ==
+             std::string::npos);
+    }
+    EXPECT(source(report, "a")["used"] == true);
+    EXPECT(source(report, "b")["used"] == true);
+    EXPECT(source(report, "a")["adds"]["skins"][0]["used"] == true);
+    EXPECT(source(report, "b")["adds"]["skins"][0]["used"] == false);
+  }
+  const fs::path state = test.library / "visuals.txt";
+  const auto check_unreadable = [&]() {
+    const auto report = selection_report(test);
+    EXPECT(report["problems"].size() == 1);
+    EXPECT(report["problems"][0]["code"] == "pack-visuals-line-invalid");
+    EXPECT(report["problems"][0]["file"] == "visuals.txt");
+    EXPECT(report["problems"][0]["severity"] == "warning");
+    EXPECT(!report["problems"][0].contains("line"));
+    EXPECT(source(report, "a")["used"] == true);
+    EXPECT(source(report, "b")["used"] == true);
+    EXPECT(source(report, "a")["adds"]["skins"][0]["used"] == false);
+    EXPECT(source(report, "b")["adds"]["skins"][0]["used"] == false);
+  };
+  fs::remove(state);
+  fs::create_directory(state);
+  check_unreadable();
+  fs::remove(state);
+  put(state, std::string(1024 * 1024 + 1, 'x'));
+  check_unreadable();
+}

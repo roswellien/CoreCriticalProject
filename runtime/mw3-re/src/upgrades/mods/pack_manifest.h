@@ -37,6 +37,11 @@ struct PackVisual {
 
 struct PackManifest {
     std::string id, name, version, gameplay_root;
+    // Contract 2's installed classification: false only when there is no
+    // pack.json or the manifest explicitly declares schema 1 or 2. A broken
+    // schema 3 manifest keeps true, so its own problems are reported and it is
+    // not also reported as pack-visuals-unknown.
+    bool installed = true;
     // Validated declared sizes let payload consumers avoid another path-based stat.
     std::map<std::string, std::uint64_t> file_bytes;
     std::vector<PackDependency> dependencies;
