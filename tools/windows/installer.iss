@@ -499,8 +499,11 @@ begin
   if CurPageID <> wpSelectDir then exit;
   Dir := RemoveBackslashUnlessRoot(WizardDirValue());
   if (CompareText(Dir, OldDir) = 0) or (CompareText(Dir, OwnPrev) = 0) or MarkedForUs(Dir) or not HoldsAnything(Dir) then exit;
-  MsgBox(Dir + ' already holds files that are not this game''s (perhaps the original MechWarrior 3). Pick another folder, or an empty one; ' +
-         ExpandConstant('{autopf}\BattleTech\') + GameName + ' is the usual one.', mbError, MB_OK);
+  { Logged, and a box a silent run (/SUPPRESSMSGBOXES) answers itself: a plain MsgBox waited for ever under /VERYSILENT
+    with /DIR at such a folder (bt dev 2, case 7a). Result False ends that run with an error. }
+  Say('refused: ' + Dir + ' already holds files that are not this game''s');
+  SuppressibleMsgBox(Dir + ' already holds files that are not this game''s (perhaps the original MechWarrior 3). Pick another folder, or an empty one; ' +
+                     ExpandConstant('{autopf}\BattleTech\') + GameName + ' is the usual one.', mbError, MB_OK, IDOK);
   Result := False;
 end;
 
