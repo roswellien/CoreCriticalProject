@@ -343,6 +343,39 @@ bool link_at(const fs::path& p) {
 #endif
 }
 
+// Whether `inner` is `outer` or inside it: by the file system's identity at each level up (any spelling, case or
+// link), and by the names of the canonical paths, case-insensitive on Windows and the Mac, where they don't exist.
+bool holds(const fs::path& outer, const fs::path& inner) {
+  std::error_code ec;
+  if (fs::exists(outer, ec))
+    for (fs::path p = inner; !p.empty(); p = p.parent_path()) {
+      std::error_code e;
+      if (fs::exists(p, e) && fs::equivalent(p, outer, e)) return true;
+      if (p == p.parent_path()) break;
+    }
+  const auto norm = [](const fs::path& x) {
+    std::error_code e;
+    fs::path c = fs::weakly_canonical(x, e);
+    if (e) c = fs::absolute(x, e);
+    c = c.lexically_normal();
+    return c.filename().empty() && c.has_relative_path() ? c.parent_path() : c;
+  };
+  const auto same_name = [](std::string a, std::string b) {
+#if defined(_WIN32) || defined(__APPLE__)
+    for (std::string* t : {&a, &b})
+      for (char& ch : *t) ch = (ch >= 'A' && ch <= 'Z') ? static_cast<char>(ch - 'A' + 'a') : ch;
+#endif
+    return a == b;
+  };
+  const fs::path o = norm(outer), i = norm(inner);
+  auto ii = i.begin();
+  for (auto oi = o.begin(); oi != o.end(); ++oi, ++ii)
+    if (ii == i.end() || !same_name(oi->string(), ii->string())) return false;
+  return true;
+}
+// One folder, or one holding the other (review, 2026-11-29): never moved into, nor cleared against, itself.
+bool same_or_nested(const fs::path& a, const fs::path& b) { return holds(a, b) || holds(b, a); }
+
 // What a move left behind: its copy checked whole into `to` (the kit's copy, verify, then remove), the source not all
 // removed (a file held open, or no right to delete it). Recorded in the user folder and retried at each start; only a
 // file whose copy at `to` is the same (relative path, size and SHA-256) goes, then the folders left empty; anything
@@ -352,6 +385,9 @@ bool clear_left(const fs::path& left, const fs::path& to, std::string* kept) {
   std::error_code ec;
   if (!fs::exists(fs::symlink_status(left, ec))) return true;
   if (link_at(left)) return *kept = left.string() + " (a link)", false;
+  // Every file would match itself: the game files gone (review, 2026-11-29).
+  if (!fs::is_directory(to, ec)) return *kept = "its files (the copy's folder " + to.string() + " is not there)", false;
+  if (same_or_nested(left, to)) return *kept = "its files (the same folder as the copy's, " + to.string() + ", or one holds the other)", false;
   std::vector<fs::path> dirs;
   bool all = true;
   for (fs::recursive_directory_iterator it(left, ec), end; !ec && it != end; it.increment(ec)) {
@@ -404,6 +440,11 @@ std::vector<fs::path> retry_left(const std::string& write_dir, const std::vector
     if (text.find(left.string() + "\t") != std::string::npos) continue;  // once
     if (!trusted(left, to)) {
       log->push_back("a left-behind line not for this game's places, dropped (nothing removed): " + left.string() + " -> " + to.string());
+      continue;
+    }
+    if (same_or_nested(left, to)) {  // never clearable: said and dropped (clear_left refuses it too)
+      log->push_back("a left-behind line whose two folders are one, or one holds the other, dropped (nothing removed): " +
+                     left.string() + " -> " + to.string());
       continue;
     }
     std::string kept;
@@ -459,6 +500,17 @@ GameFolderSettle mw3_settle_game_folder(const std::string& write_dir, const std:
     std::error_code e;
     if (m.moved && fs::exists(fs::symlink_status(f, e))) left.push_back({f, t});
   };
+  // The kit refuses one folder into itself and `from` inside a non-empty `to`, not an empty `to` inside `from` (filled,
+  // then `from` removed with it): any overlap refused here (review, 2026-11-29).
+  const auto move = [](const fs::path& f, const fs::path& t, const std::function<bool(const std::string&)>& own,
+                       const std::string& remembered) {
+    if (same_or_nested(f, t)) {
+      rekit::InstallMove r;
+      r.why = f.string() + " and " + t.string() + " are one folder, or one holds the other: nothing moved";
+      return r;
+    }
+    return rekit::move_user_install(f.string(), t.string(), own, remembered);
+  };
   const auto owned = [](const std::string& d) {
     std::error_code e;
     return fs::is_regular_file(fs::path(d) / "mw3-install.txt", e) || fs::is_regular_file(fs::path(d) / rekit::kFilesManifest, e);
@@ -467,7 +519,7 @@ GameFolderSettle mw3_settle_game_folder(const std::string& write_dir, const std:
   bool in_l = !cfg_install.empty() && fs::equivalent(cfg_install, to, ec);
   if (fs::exists(from, ec) || fs::exists(to / rekit::kMovePartMark, ec)) {
     // Moved only while mw3.cfg names it (or nothing): a copy the player chose since stays theirs.
-    const rekit::InstallMove m = rekit::move_user_install(from.string(), to.string(), owned, cfg_install);
+    const rekit::InstallMove m = move(from, to, owned, cfg_install);
     out.log.push_back(m.why);
     note_left(m, from, to);
     if (m.moved && save_install(write_dir, fs::path(to).make_preferred().string())) {
@@ -485,7 +537,7 @@ GameFolderSettle mw3_settle_game_folder(const std::string& write_dir, const std:
   if (!in_l && !ci.empty() && ci.filename() == "install" && left_game_folder(ci.parent_path(), l.folder, "mw3")) {
     const fs::path x = ci.parent_path();
     out.log.push_back("the game files are in an earlier game folder of ours: " + x.string());
-    const rekit::InstallMove m = rekit::move_user_install(ci.string(), to.string(), owned, cfg_install);
+    const rekit::InstallMove m = move(ci, to, owned, cfg_install);
     out.log.push_back("from " + x.string() + ": " + m.why);
     note_left(m, ci, to);
     if (m.moved) {
@@ -495,7 +547,7 @@ GameFolderSettle mw3_settle_game_folder(const std::string& write_dir, const std:
       }
       const fs::path xv = x / "video", lv = fs::path(l.folder) / "video";
       if (fs::exists(xv, ec) && !fs::is_empty(xv, ec)) {
-        const rekit::InstallMove mv = rekit::move_user_install(xv.string(), lv.string(), [](const std::string&) { return true; }, "");
+        const rekit::InstallMove mv = move(xv, lv, [](const std::string&) { return true; }, "");
         out.log.push_back("video from " + x.string() + ": " + mv.why);
         note_left(mv, xv, lv);
       }
@@ -510,7 +562,7 @@ GameFolderSettle mw3_settle_game_folder(const std::string& write_dir, const std:
   if (in_l) {
     const fs::path mf = fs::path(write_dir) / "video", mt = fs::path(l.folder) / "video";
     if (fs::exists(mf, ec) || fs::exists(mt / rekit::kMovePartMark, ec)) {
-      const rekit::InstallMove mm = rekit::move_user_install(mf.string(), mt.string(), [](const std::string&) { return true; }, "");
+      const rekit::InstallMove mm = move(mf, mt, [](const std::string&) { return true; }, "");
       out.log.push_back("video: " + mm.why);
       note_left(mm, mf, mt);
     }

@@ -178,6 +178,21 @@ For every kind, the data moves the same way:
      a stranger file and a same-size different one kept, cleared; then
      untrusted lines naming folders that hold exactly L's files). Breaks: the
      trusted-line check off; SHA-256 reduced to size; the retry off.
+   - **Never a folder into itself (review, 2026-11-29).** Were `<left>` and
+     `<to>` one folder (a portable copy whose user folder is L, or the same
+     folder spelled another way on a file system that ignores case), every
+     file would match itself and the game files would go. A line whose two
+     folders are one, or one inside the other, is dropped, nothing removed,
+     and the clear refuses it too; so does every move of the settle step
+     (the kit refuses one folder into itself and `from` inside a non-empty
+     `to`, but would fill an empty `to` inside `from` and then remove `from`
+     with it). Checked by the file system's identity at each level up, and by
+     the canonical paths' names, case-insensitive on Windows and the Mac.
+     Test: `sdl_game_folder_never_clears_or_moves_a_folder_into_itself` (the
+     same folder, two spellings, L inside the user folder's `install/` for
+     the record and for the move). Breaks: the clear's refusal off (three
+     cases fail); the move guard off (the move case); the spelling handling
+     off (the two spellings).
 9. **A second user of an all-users install (2026-11-29, checked).** The
    first user's start filled L's `install/` and `video/`. The second user's
    has nothing to move, reads L's copy in place (the game folder's own comes

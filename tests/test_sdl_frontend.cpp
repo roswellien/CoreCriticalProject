@@ -9003,6 +9003,67 @@ TEST(sdl_game_folder_second_user_reads_l_in_place) {
   fs::remove_all(dir, ec);
 }
 
+// Never a folder into itself (review, 2026-11-29): a record line or a move whose two ends are one folder (a portable
+// copy, its user folder L; or the same folder spelled another way) or one inside the other removes nothing. Each start
+// on its own layout; the game files stay whole.
+TEST(sdl_game_folder_never_clears_or_moves_a_folder_into_itself) {
+  namespace fs = std::filesystem;
+  const fs::path dir = fs::path(MW3_TEST_TMP) / "game_folder_into_itself";
+  std::error_code ec;
+  fs::remove_all(dir, ec);
+  auto put = [](const fs::path& p, const std::string& t) { fs::create_directories(p.parent_path()), std::ofstream(p, std::ios::binary) << t; };
+  auto text = [](const fs::path& p) {
+    std::ifstream f(p, std::ios::binary);
+    return std::string((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+  };
+  ProcessEnvVar kind("MW3_INSTALL_KIND", "folder");
+  const auto make_l = [&](const fs::path& l, bool files) {
+    put(l / "mw3", "program");
+    put(l / "rebuild-files.sha256", rekit::sha256_path_hex(l / "mw3") + "  mw3\n");
+    put(l / "rebuild-game-folder.txt", "game=mw3\n"), fs::create_directories(l / "install");
+    if (files) put(l / "install" / "mw3-install.txt", "ours\n"), put(l / "install" / "zbd" / "c1" / "gamez.zbd", "z");
+  };
+  const auto settle = [&](const char* tag, const fs::path& wd, const fs::path& cfg, const fs::path& l) {
+    const sdlfe::GameFolderSettle g = sdlfe::mw3_settle_game_folder(wd.string(), cfg.string(), l.string());
+    for (const std::string& line : g.log) std::printf("  %s: %s\n", tag, line.c_str());
+  };
+  // A: a portable copy, its user folder L: "L/install -> L/install" in the record.
+  const fs::path la = dir / "a" / "BattleTech" / "MechWarrior 3";
+  make_l(la, true);
+  sdlfe::save_install(la.string(), (la / "install").string());
+  put(la / "install-left-behind.txt", (la / "install").string() + "\t" + (la / "install").string() + "\n");
+  settle("same", la, la / "install", la);
+  EXPECT(text(la / "install" / "zbd" / "c1" / "gamez.zbd") == "z" && text(la / "install" / "mw3-install.txt") == "ours\n");
+  EXPECT(!fs::exists(la / "install-left-behind.txt"));  // never clearable: dropped
+  // B: the same folder spelled another way (a file system that ignores case: the Mac's, Windows').
+  put(dir / "case" / "Aa", "");
+  if (fs::exists(dir / "case" / "aA", ec)) {
+    const fs::path lb = dir / "b" / "BattleTech" / "MechWarrior 3", wb = dir / "b" / "battletech" / "mechwarrior 3";
+    make_l(lb, true);
+    sdlfe::save_install(wb.string(), (wb / "install").string());
+    put(wb / "install-left-behind.txt", (wb / "install").string() + "\t" + (lb / "install").string() + "\n");
+    settle("two spellings", wb, wb / "install", lb);
+    EXPECT(text(lb / "install" / "zbd" / "c1" / "gamez.zbd") == "z" && text(lb / "install" / "mw3-install.txt") == "ours\n");
+  }
+  // C: L inside the user folder's install/, the same file in both: the record's line removes neither.
+  const fs::path wc = dir / "c" / "user", lc = wc / "install" / "BattleTech" / "MechWarrior 3";
+  put(wc / "install" / "mw3-install.txt", "ours\n"), put(wc / "install" / "zbd" / "c1" / "gamez.zbd", "z");
+  make_l(lc, true);
+  sdlfe::save_install(wc.string(), (wc / "install").string());
+  put(wc / "install-left-behind.txt", (wc / "install").string() + "\t" + (lc / "install").string() + "\n");
+  settle("nested", wc, wc / "install", lc);
+  EXPECT(text(wc / "install" / "zbd" / "c1" / "gamez.zbd") == "z" && text(lc / "install" / "zbd" / "c1" / "gamez.zbd") == "z" &&
+         text(lc / "mw3") == "program");
+  // D: the same with L's install/ empty: the move would fill it and then remove its source, L with it.
+  const fs::path wd = dir / "d" / "user", ld = wd / "install" / "BattleTech" / "MechWarrior 3";
+  put(wd / "install" / "mw3-install.txt", "ours\n"), put(wd / "install" / "zbd" / "c1" / "gamez.zbd", "z");
+  make_l(ld, false);
+  sdlfe::save_install(wd.string(), (wd / "install").string());
+  settle("nested move", wd, wd / "install", ld);
+  EXPECT(text(wd / "install" / "zbd" / "c1" / "gamez.zbd") == "z" && text(ld / "mw3") == "program" && fs::is_empty(ld / "install"));
+  fs::remove_all(dir, ec);
+}
+
 TEST(sdl_game_folder_takes_the_user_folders_install) {  // and its movies and music (upgrade-audit.md)
   namespace fs = std::filesystem;
   const std::string dir = std::string(MW3_TEST_TMP) + "/game_folder_settle";
