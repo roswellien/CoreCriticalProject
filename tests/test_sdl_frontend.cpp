@@ -8646,6 +8646,22 @@ TEST(sdl_indeo_codec_is_a_checked_private_copy) {
   EXPECT(got == wd + "/codec/Ir50_32.dll" && why.empty() && text == "another country's");
   // None in the install, or no user folder: nothing.
   EXPECT(sdlfe::safe_codec(wd, wd, {shared}, &why).empty() && sdlfe::safe_codec(own, "", {shared}, &why).empty());
+  auto u8p = [](const std::string& x) { return fs::u8path(x); };
+  // A user folder and an install named outside ASCII (a player Jörg; UTF-8 throughout, never the ANSI code page): the
+  // codec is found, copied, checked and its path given back in UTF-8 as it is on disk.
+  const std::string named = dir + "/J\xc3\xb6rg \xc3\x9cmlaut \xe6\x97\xa5\xe6\x9c\xac";
+  const std::string named_install = named + "/MechWarrior 3", named_wd = named + "/AppData/BattleTech/MechWarrior 3";
+  for (const std::string& d : {named_install, named_wd})
+    fs::create_directories(u8p(d), ec);
+  fs::copy_file(shipped, u8p(named_install) / "Ir50_32.dll", ec);
+  got = sdlfe::safe_codec(named_install, named_wd, {shared}, &why);
+  std::printf("  named: %s\n", got.c_str());
+  EXPECT(got == named_wd + "/codec/Ir50_32.dll" && why.empty() &&
+         fs::is_regular_file(u8p(got), ec));
+  // Planted there, inside an all-users family folder named outside ASCII: refused all the same.
+  std::ofstream(u8p(named_install) / "Ir50_32.dll", std::ios::trunc) << "planted";
+  got = sdlfe::safe_codec(named_install, named_wd, {named}, &why);
+  EXPECT(got.empty() && why.find(named_install) != std::string::npos);
   fs::remove_all(dir, ec);
 }
 

@@ -29,6 +29,7 @@
 #include <fcntl.h>
 #include <io.h>
 #include <psapi.h>
+#include <shellapi.h>
 
 #include <cmath>
 #include <cstdio>
@@ -49,9 +50,24 @@ using DriverProcFn = LRESULT(WINAPI*)(DWORD_PTR, HDRVR, UINT, LPARAM, LPARAM);
 DriverProcFn g_proc = nullptr;
 HDRVR const kDriver = reinterpret_cast<HDRVR>(1);  // the codec only hands it back to DefDriverProc
 
+// Paths are UTF-8 here, as mw3 sends them, and reach Windows through the wide calls, never the ANSI ones
+// (2026-11-28: a user folder C:\\Users\\Jörg\\...; the manifest covers the narrow calls only from Windows 10 1903).
+std::wstring wide(const std::string& utf8) {
+  std::wstring w(static_cast<size_t>(MultiByteToWideChar(CP_UTF8, 0, utf8.data(), static_cast<int>(utf8.size()), nullptr, 0)), L'\0');
+  if (!w.empty()) MultiByteToWideChar(CP_UTF8, 0, utf8.data(), static_cast<int>(utf8.size()), w.data(), static_cast<int>(w.size()));
+  return w;
+}
+std::string utf8(const wchar_t* w) {
+  const int n = WideCharToMultiByte(CP_UTF8, 0, w, -1, nullptr, 0, nullptr, nullptr);
+  std::string s(n > 0 ? static_cast<size_t>(n - 1) : 0, '\0');
+  if (n > 1) WideCharToMultiByte(CP_UTF8, 0, w, -1, s.data(), n, nullptr, nullptr);
+  return s;
+}
+std::FILE* open_file(const std::string& path, const wchar_t* mode) { return _wfopen(wide(path).c_str(), mode); }
+
 // The codec loaded, DRV_LOAD and DRV_ENABLE sent; the error text when not.
 bool load_codec(const char* dll, std::string* why) {
-  HMODULE m = LoadLibraryA(dll);
+  HMODULE m = LoadLibraryW(wide(dll).c_str());
   if (!m) {
     *why = std::string("LoadLibrary ") + dll + " failed, error " + std::to_string(GetLastError());
     return false;
@@ -146,7 +162,7 @@ LRESULT decompress(Stream& s, DWORD flags, const std::vector<uint8_t>& out) {
 }
 
 bool open_stream(Stream& s, const char* path, DWORD type) {
-  if (AVIStreamOpenFromFileA(&s.avi, path, type, 0, OF_READ, nullptr) != 0) return false;
+  if (AVIStreamOpenFromFileW(&s.avi, wide(path).c_str(), type, 0, OF_READ, nullptr) != 0) return false;
   AVIStreamInfoA(s.avi, &s.info, sizeof s.info);
   LONG size = 0;
   AVIStreamReadFormat(s.avi, 0, nullptr, &size);
@@ -251,7 +267,7 @@ void write_bmp(const std::string& path, const std::vector<uint8_t>& image, int w
   f.bfOffBits = sizeof f + sizeof b;
   f.bfSize = f.bfOffBits + row * h;
   b.biSize = sizeof b, b.biWidth = w, b.biHeight = -h, b.biPlanes = 1, b.biBitCount = 24;
-  std::FILE* out = std::fopen(path.c_str(), "wb");
+  std::FILE* out = open_file(path, L"wb");
   if (!out) return;
   std::fwrite(&f, sizeof f, 1, out);
   std::fwrite(&b, sizeof b, 1, out);
@@ -291,7 +307,7 @@ void list_modules() {
 // over the three channels widened to 8 bits, and the largest difference.
 void compare(const std::vector<uint8_t>& a, const std::string& ref_path, int w, int h) {
   std::vector<uint8_t> ref;
-  if (std::FILE* f = std::fopen(ref_path.c_str(), "rb")) {
+  if (std::FILE* f = open_file(ref_path, L"rb")) {
     uint8_t buf[1 << 16];
     for (size_t n; (n = std::fread(buf, 1, sizeof buf, f)) > 0;) ref.insert(ref.end(), buf, buf + n);
     std::fclose(f);
@@ -379,7 +395,7 @@ int check(const char* dll, const char* avi, int want, const std::string& out, co
                   frames ? ms / frames : 0.0, failed);
       if (!kept.empty()) {
         write_bmp(out + ".bmp", kept, in->biWidth, in->biHeight);
-        if (std::FILE* raw = std::fopen((out + ".565").c_str(), "wb")) std::fwrite(kept.data(), 1, kept.size(), raw), std::fclose(raw);
+        if (std::FILE* raw = open_file(out + ".565", L"wb")) std::fwrite(kept.data(), 1, kept.size(), raw), std::fclose(raw);
         std::printf("frame %d written to %s.bmp and %s.565\n", want, out.c_str(), out.c_str());
         if (ref) compare(kept, ref, in->biWidth, in->biHeight);
       }
@@ -393,7 +409,19 @@ int check(const char* dll, const char* avi, int want, const std::string& out, co
 
 }  // namespace
 
-int main(int argc, char** argv) {
+int main(int, char**) {
+  // The arguments in UTF-8 from the wide command line, not the C runtime's ANSI argv.
+  std::vector<std::string> args;
+  int wargc = 0;
+  if (wchar_t** wargv = CommandLineToArgvW(GetCommandLineW(), &wargc)) {
+    for (int i = 0; i < wargc; ++i) args.push_back(utf8(wargv[i]));
+    LocalFree(wargv);
+  }
+  std::vector<char*> ptrs;
+  for (std::string& a : args) ptrs.push_back(a.data());
+  ptrs.push_back(nullptr);
+  const int argc = static_cast<int>(args.size());
+  char** argv = ptrs.data();
   if (argc >= 3 && std::strcmp(argv[1], "--serve") == 0) return serve(argv[2]);
   // A GUI program (no console window when mw3 starts it): --check, run from
   // a console, writes to that console, each line as it goes (a crash keeps

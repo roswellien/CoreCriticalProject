@@ -104,6 +104,30 @@ bool read_in_place(const std::string& install) {
   return !install.empty() && fs::is_directory(install, ec) && !fs::exists(fs::path(install) / "mw3-install.txt", ec);
 }
 
+namespace {
+// UTF-8 names as paths and back, never through the ANSI code page (2026-11-28): the codec's path is built from the
+// user folder (C:\\Users\\Jörg\\...) and handed to the helper, so it holds whatever the manifest does.
+#if __cplusplus >= 202002L
+fs::path u8_path(const std::string& s) { return fs::path(std::u8string(s.begin(), s.end())); }
+#else
+fs::path u8_path(const std::string& s) { return fs::u8path(s); }
+#endif
+std::string u8_string(const fs::path& p) {
+  const auto s = p.u8string();  // std::string before C++20, std::u8string from it
+  return std::string(s.begin(), s.end());
+}
+// A file's SHA-256 opened by its path (wide on Windows), "" when it cannot be read.
+std::string sha256_of(const fs::path& p) {
+  std::ifstream f(p, std::ios::binary);
+  if (!f) return {};
+  rekit::Sha256 h;
+  std::vector<char> buf(1 << 20);
+  while (f.read(buf.data(), static_cast<std::streamsize>(buf.size())) || f.gcount() > 0)
+    h.add(reinterpret_cast<const uint8_t*>(buf.data()), static_cast<size_t>(f.gcount()));
+  return f.bad() ? std::string() : h.hex();
+}
+}  // namespace
+
 std::string safe_codec(const std::string& install, const std::string& write_dir, const std::vector<std::string>& shared_roots,
                        std::string* why) {
   std::string ignored;
@@ -111,31 +135,31 @@ std::string safe_codec(const std::string& install, const std::string& write_dir,
   w.clear();
   std::error_code ec;
   fs::path src;
-  for (const auto& e : fs::directory_iterator(install, ec)) {  // any case, as the disc has it
-    std::string n = e.path().filename().string();
+  for (const auto& e : fs::directory_iterator(u8_path(install), ec)) {  // any case, as the disc has it
+    std::string n = u8_string(e.path().filename());
     for (char& c : n) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
     if (n == "ir50_32.dll") src = e.path();
   }
   if (src.empty() || write_dir.empty()) return {};
-  const fs::path dir = fs::path(write_dir) / "codec", copy = dir / "Ir50_32.dll";
+  const fs::path dir = u8_path(write_dir) / "codec", copy = dir / "Ir50_32.dll";
   fs::create_directories(dir, ec);
   if (!fs::copy_file(src, copy, fs::copy_options::overwrite_existing, ec) || ec)
-    return w = "the Indeo codec could not be copied into " + dir.string() + " (" + ec.message() + ")", std::string();
-  if (rekit::sha256_file_hex(copy.string()) == kIndeoSha256) return copy.string();
-  const fs::path in = fs::weakly_canonical(install, ec);
+    return w = "the Indeo codec could not be copied into " + u8_string(fs::path(dir).make_preferred()) + " (" + ec.message() + ")", std::string();
+  if (sha256_of(copy) == kIndeoSha256) return u8_string(copy);
+  const fs::path in = fs::weakly_canonical(u8_path(install), ec);
   for (const std::string& root : shared_roots) {
     if (root.empty()) continue;
-    const fs::path r = fs::weakly_canonical(root, ec);
+    const fs::path r = fs::weakly_canonical(u8_path(root), ec);
     const fs::path rel = in.lexically_relative(r);
     if (!rel.empty() && *rel.begin() != "..") {
       fs::remove(copy, ec);
-      return w = "the Indeo codec in " + fs::path(install).make_preferred().string() +
+      return w = "the Indeo codec in " + u8_string(u8_path(install).make_preferred()) +
                  " is not the one MechWarrior 3 shipped, and that folder is shared by every user of this computer: it is not "
                  "loaded, so the movies play from their converted copies or not at all",
              std::string();
     }
   }
-  return copy.string();  // another build in a player's own copy (a disc of another country, perhaps), as before
+  return u8_string(copy);  // another build in a player's own copy (a disc of another country, perhaps), as before
 }
 
 std::vector<std::string> shared_family_roots() {

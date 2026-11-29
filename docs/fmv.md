@@ -398,7 +398,13 @@ anywhere. Another build loads from a player's own copy as before (a disc of
 another country may carry one), but never from an all-users family folder,
 which every user of the computer can write: there it is refused, the log
 says so (`movies: the Indeo codec in ... is not the one MechWarrior 3
-shipped`), and the movies play from their converted copies. On macOS there is
+shipped`), and the movies play from their converted copies. Names outside
+ASCII (a user folder `C:\Users\Jörg\...`) stay UTF-8 the whole way:
+`safe_codec` builds its paths with u8 conversions, mw3 starts the helper
+through SDL (CreateProcessW), and the helper reads its command line wide
+(CommandLineToArgvW) and opens with LoadLibraryW and
+AVIStreamOpenFromFileW, never the ANSI calls, so it does not lean on the
+UTF-8 manifest (which Windows before 10 1903 ignores). On macOS there is
 no 32-bit x86 to run the codec, so the movies stay the importer's (FFmpeg
 from Homebrew, for developers).
 
