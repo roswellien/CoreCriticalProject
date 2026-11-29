@@ -352,7 +352,7 @@ TEST(controls_input_file_format) {
                               "#comment\nCC_MW3_INPUT_V1"})
     EXPECT(rejects([&] { read_fixture(invalid); }));
   for (const auto* row : {
-           "#comment", "KEY 1 4", "MOUSE", "MOUSE 1", "MOUSE 0 4", "MOUSE 167 4", "MOUSE -1 4",
+           "#comment", "KEY 1 4", "MOUSE", "MOUSE 1", "MOUSE 0 4", "MOUSE 171 4", "MOUSE -1 4",
            "MOUSE +1 4", "MOUSE 4294967296 4", "MOUSE 1x 4", "MOUSE 1 3", "MOUSE 1 8",
            "MOUSE 1 5x", "MOUSE 1 4 extra", "MOUSE 1\n4", "MOUSE 1 4\nMOUSE 2 4",
            "COMBO 0 1 2 M:1 M:2", "COMBO 167 1 2 M:1 M:2", "COMBO 1 2 2 M:1 M:2",
@@ -371,6 +371,73 @@ TEST(controls_input_file_format) {
   }
   EXPECT(read_fixture(rows).binding_count() == 64);
   EXPECT(rejects([&] { read_fixture(rows + "COMBO 2 0 2 M:4 M:5"); }));
+}
+
+// #693: KEY, JOY and MOUSE rows for the lancemate select commands 167-170.
+TEST(controls_input_lancemate_rows) {
+  using Config = sdlfe::InputBindingConfig;
+  auto key_is = [](const Config& config, size_t index, size_t k, unsigned scan, unsigned mods) {
+    const Config::LancemateKeys keys = config.lancemate_keys(index);
+    return k < keys.count && keys.keys[k].scan == scan && keys.keys[k].mods == mods;
+  };
+  // No file rows, or an old file: each lancemate keeps its default 1 to 4.
+  for (const Config& config : {Config{}, read_fixture(kInputHeader + "MOUSE 37 6")}) {
+    for (size_t i = 0; i < Config::kLancemates; ++i) {
+      EXPECT(config.lancemate_keys(i).count == 1 && key_is(config, i, 0, 0x02 + i, 0));
+      EXPECT(config.lancemate_joystick_button(i) == 0);
+    }
+    for (int cmd = 167; cmd <= 170; ++cmd) EXPECT(!config.has_command_binding(cmd));
+  }
+  const auto config = read_fixture(kInputHeader +
+                                   "KEY 167 0 K:3B\nKEY 167 4 K:0x02\nKEY 168 NONE\n"
+                                   "JOY 169 3\nMOUSE 170 6\nMOUSE 27 6\n");
+  EXPECT(config.lancemate_keys(0).count == 2 && key_is(config, 0, 0, 0x3b, 0) && key_is(config, 0, 1, 0x02, 4));
+  EXPECT(config.lancemate_keys(1).count == 0);                // KEY NONE: no default
+  EXPECT(key_is(config, 2, 0, 0x04, 0) && key_is(config, 3, 0, 0x05, 0));  // defaults kept
+  EXPECT(config.lancemate_joystick_button(2) == 3);
+  EXPECT(config.mouse_wheel_mask() == 1);  // the lancemate's wheel and THROTTLE1's share button 6
+  EXPECT(config.binding_count() == 5);     // NONE is not a binding
+  for (int cmd : {167, 169, 170}) EXPECT(config.has_command_binding(cmd));
+  EXPECT(!config.has_command_binding(168));
+  for (const auto* row : {
+           "KEY 166 0 K:02", "JOY 166 3", "KEY 171 0 K:02", "COMBO 167 0 2 M:1 K:02",
+           "KEY 167", "KEY 167 8 K:02", "KEY 167 0 K:0", "KEY 167 0 K:0x100", "KEY 167 0 M:4",
+           "KEY 167 0 K:0x43", "KEY 167 0 K:0x44", "KEY 167 0 K:0x57", "KEY 167 0 K:02 extra",
+           "KEY 167 0 K:02\nKEY 167 0 K:03\nKEY 167 0 K:04", "KEY 167 NONE\nKEY 167 0 K:02",
+           "KEY 167 0 K:02\nKEY 167 NONE", "KEY 167 NONE\nKEY 167 NONE", "JOY 167 0", "JOY 167 16",
+           "JOY 167 3\nJOY 167 4", "MOUSE 167 3", "MOUSE 167 6\nMOUSE 168 6", "TAP 167 1"})
+    EXPECT(rejects([&] { read_fixture(kInputHeader + row); }));
+}
+
+TEST(controls_input_lancemate_presses) {
+  using State = sdlfe::InputBindingState;
+  const auto config = read_fixture(kInputHeader + "KEY 167 4 K:3B\nMOUSE 168 5\nMOUSE 27 5\nJOY 169 3\n");
+  State state;
+  State::KeyPresses presses{};
+  // Bit m is a press made with modifiers m; Shift alone is 4.
+  presses[0x3b] = 1u << 0;  // F1 with no modifier: not Shift+F1
+  presses[0x04] = 1u << 4;  // Shift+3: not plain 3
+  state.evaluate_lancemate_keys(config, presses, true);
+  EXPECT(!state.lancemate_key_pressed(167) && !state.lancemate_key_pressed(169));
+  presses[0x3b] |= 1u << 4;  // Shift+F1
+  presses[0x05] = 1u << 0;   // plain 4: lancemate 4's default
+  state.evaluate_lancemate_keys(config, presses, true);
+  EXPECT(state.lancemate_key_pressed(167) && state.lancemate_key_pressed(170));
+  state.evaluate_lancemate_keys(config, presses, false);
+  EXPECT(!state.lancemate_key_pressed(167));
+  EXPECT(!state.lancemate_key_pressed(166) && !state.lancemate_key_pressed(171));
+
+  // Mouse button 5 picks lancemate 2 and is THROTTLE1's too; joystick button 3 lancemate 3.
+  State::Keys keys{};
+  State::Buttons buttons{};
+  State::JoyButtons joy{};
+  buttons[5] = true;
+  joy[3] = true;
+  state.evaluate(config, keys, buttons, false, true, joy);
+  EXPECT(state.extended_command_pressed(168) && state.extended_command_pressed(27));
+  EXPECT(state.extended_command_pressed(169));
+  state.evaluate(config, keys, buttons, false, true, joy);  // held: no new press
+  EXPECT(!state.extended_command_pressed(168) && !state.extended_command_pressed(169));
 }
 
 TEST(controls_input_chords_share_one_snapshot) {
