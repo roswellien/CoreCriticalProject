@@ -272,6 +272,7 @@ void check_files(PackManifest &pack, const fs::path &folder, const Json &table,
         }
         if (executables.count(lower(content_io::utf8(fs::u8path(it.key()).extension()))))
             problem(pack, "payload-executable", "A declared file is a program, script or library.");
+        pack.file_bytes.emplace(it.key(), entry["bytes"].get<uint64_t>());
         if (!on_disk.count(it.key())) {
             problem(pack, "file-missing", "A declared pack file is missing or unreadable.");
             continue;
