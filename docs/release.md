@@ -224,7 +224,11 @@ without its `pm-` (`Mech3-PM-v1.4.3-win64.zip`, `Mech3-PM-Setup-v1.4.3.exe`), an
 (`PM-Rebuild-pm-v1.4.3-…`): one old_names.txt line per kind of file (a line may end with the suffix it is for), the
 longest matching new prefix taken, so `Mech3- MW3-alone-` never copies a `Mech3-PM-` file. Its old-name Mac image is
 its own flat build too (pm's `make_app.sh`). The names it updates from: `sdlfe::kReleaseFiles`, checked against the
-packaging scripts by `sdl_pm_update_files_are_what_packaging_makes` (on pm).
+packaging scripts by `sdl_pm_update_files_are_what_packaging_makes` (on pm). The MechWarrior 1 Remake alone the same
+from mw1-v1.2.2: `Mech1-Remake-v1.2.2-win64.zip`, `Mech1-Remake-Setup-v1.2.2.exe`, `-mac.dmg` and `-x86_64.AppImage`,
+its old names `MW1-Remake-<tag>-…` and `MW1-Remake-Setup-<tag>.exe`, its old-name Mac image its own flat build
+(`mw1/tools/package/make_app.sh`); its names are `mw1::kReleaseFiles`, checked by `mw1_update_files_are_what_packaging_makes`
+(on mech1-remake-re). Its own release folder takes `old_names.py` from here, as the combined build does.
 
 The combined and MechWarrior 3 alone Windows installers share 1.0's AppId, so either
 upgrades an existing install in place (MW3 alone removes a combined install's

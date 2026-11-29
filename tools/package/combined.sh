@@ -9,7 +9,7 @@
 #                                               copies under the names released copies ask for: old_names.txt)
 #   Mech3-PM-<pm v>-...                         mw3pm alone (branch pm's own package; and PM-Rebuild-<pm tag>-...,
 #                                               mw3pm-<pm tag>-win64.zip, its old names: old_names.txt)
-#   MW1-Remake-<mw1 v>-...                      mw1 and its data (branch mw1's mw1/tools/package), with --mw1
+#   Mech1-Remake-<v>-...                        mw1 and its data (branch mw1's mw1/tools/package), with --mw1
 # Then tools/package/sums.py writes their SHA256SUMS (and again over every platform's files once collected).
 #
 #   tools/package/combined.sh mac   <main ref> <pm ref> [--deps] [--mw1 <mw1 ref>]  (on the Mac; --deps for a release)
@@ -74,7 +74,8 @@ if [ "$PLATFORM" = mac ]; then
     MW1_ARGS=()
     [[ " ${EXTRA[*]-} " == *" --deps "* ]] && MW1_ARGS=(--deps "$ROOT/build-deps/mac/prefix")
     (cd "$W/mw1" && mw1/tools/package/make_app.sh ${MW1_ARGS[@]+"${MW1_ARGS[@]}"})
-    cp "$W"/mw1/build-mw1-mac/dist/MW1-Remake-*-mac.dmg "$OUT/"
+    cp "$W"/mw1/build-mw1-mac/dist/Mech1-Remake-*-mac.dmg "$OUT/"
+    cp "$W"/mw1/build-mw1-mac/dist/MW1-Remake-*-mac.dmg "$OUT/"  # its own flat image for released updaters (old_names.py)
   fi
 else
   (cd "$W/pm" && tools/linux/make-appimage.sh ${EXTRA[@]+"${EXTRA[@]}"})
@@ -85,7 +86,7 @@ else
   cp "$W"/main/build-linux-pkg/dist/MW3-Rebuild-*-x86_64.AppImage "$OUT/"
   if [ -n "$MW1_REF" ]; then
     (cd "$W/mw1" && mw1/tools/package/make_appimage.sh "${EXTRA[0]}" "${EXTRA[1]}")
-    cp "$W"/mw1/build-mw1-linux/dist/MW1-Remake-*-x86_64.AppImage "$OUT/"
+    cp "$W"/mw1/build-mw1-linux/dist/Mech1-Remake-*-x86_64.AppImage "$OUT/"
   fi
 fi
 python3 -I tools/package/old_names.py "$OUT"
