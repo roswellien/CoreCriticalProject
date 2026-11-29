@@ -58,6 +58,10 @@ struct Options {
   // display-side choice like wide_menus: mw3.cfg's rawmouse=0, --no-raw-mouse
   // (input.md section 14).
   bool raw_mouse = kRawMouseDefault;
+  // Ours (issue #10, 2026-11-28; the Upgrades page's PRECISE MOUSE, input.md section 15): the mouse moves the aim
+  // exactly as far as it is moved, its motion unrounded and the torso's and the free look's mouse input unsmoothed.
+  // Off by default (the original's feel); mw3.cfg's precisemouse=1, --precise-mouse. Read with `fixed` only.
+  bool precise_mouse = false;
   // Ours (W56, 2026-11-03), with `fixed`: a stick's throttle lever covers
   // reverse too (mech3::lever_throttle); mw3.cfg's throttle_reverse=0 keeps
   // the original's stop at the bottom.
@@ -88,6 +92,9 @@ inline bool all() {
   const Options& o = options();
   return o.fixed && o.water && o.mfb_regroup && o.improved_ai && o.artemis && o.small_fixes;
 }
+
+// PRECISE MOUSE in play: on, and never on the probes' original path.
+inline bool precise_mouse_on() { return options().fixed && options().precise_mouse; }
 
 // A per-frame step's share of this frame: 1 in the exe, dt * 30 with the fix
 // (exactly 1 at dt = 1/30).

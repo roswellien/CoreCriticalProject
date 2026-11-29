@@ -1318,6 +1318,90 @@ TEST(sdl_issue15_mission_mouse_line_counts_slow_motion) {
   if (sw > 0 && sh > 0) zin::mouse_set_screen(sw, sh);
 }
 
+// Issue #10, PRECISE MOUSE (2026-11-28; input.md section 15): a slow diagonal, 0.3 px right and 0.1 px down an
+// event on a 1280-wide window (0.15 and 0.05 counts a read, sensitivity 0.5). On, every read moves the aim along the
+// diagonal (3 to 1) and the reads add up to the whole motion; the pointer (view 2's place) moves each read. Off, the
+// original's: the same whole counts, the scaled motion and place from them (whole-pixel steps, one axis at a time).
+TEST(sdl_issue10_precise_mouse_slow_diagonal) {
+  struct Run {
+    std::vector<int32_t> dx, dy;
+    std::vector<float> fdx, fdy, fx;
+    bool original = true;  // fdx, fdy, fx as the original makes them from the whole counts
+  };
+  auto run = [](bool precise, bool fixed) {
+    Run r;
+    sdlfe::SdlInput in;
+    sdlfe::SdlPump pump(&in, nullptr);
+    bool mission = false;
+    in.windowed = [] { return false; };
+    in.in_mission = [&] { return mission; };
+    in.window_size = [](int* w, int* h) { *w = 1280, *h = 960; };
+    in.set_cooperative_level(platform::Input::kMouse, 5);
+    EXPECT(in.open(platform::Input::kMouse) && in.acquire(platform::Input::kMouse) == 0);
+    const zfix::Options fix_was = zfix::options();
+    zfix::options().fixed = fixed, zfix::options().precise_mouse = precise;
+    zin::State& z = zin::state();
+    platform::Input* const di_was = z.di;
+    const bool open_was = z.mouse_open;
+    const uint32_t acq_was = z.mouse_acquired;
+    const float ax = z.accel_x, ay = z.accel_y;
+    const int32_t sw = z.width, sh = z.height;
+    z.di = &in, z.mouse_open = true, z.mouse_acquired = 1, z.accel_x = z.accel_y = 0.5f, z.frac_x = z.frac_y = 0.0f;
+    zin::mouse_set_screen(640, 480);
+    zin::mouse_centre();
+    platform::MouseState ms;
+    in.mouse_state(&ms);
+    mission = true;
+    zin::mouse_read(false);
+    for (int i = 0; i < 400; ++i) {
+      SDL_Event e{};
+      e.type = SDL_EVENT_MOUSE_MOTION;
+      e.motion.xrel = 0.3f, e.motion.yrel = 0.1f;
+      pump.handle(e);
+      zin::mouse_read(false);
+      const zin::MouseInfo& m = z.mouse;
+      r.dx.push_back(m.dx), r.dy.push_back(m.dy), r.fdx.push_back(m.fdx), r.fdy.push_back(m.fdy), r.fx.push_back(m.fx);
+      r.original = r.original && m.fdx == static_cast<float>(m.dx) * z.scale_x &&
+                   m.fdy == static_cast<float>(m.dy) * z.scale_y &&
+                   m.fx == static_cast<float>(m.x - z.centre_x) * z.scale_x;
+    }
+    mission = false;
+    in.mouse_state(&ms);
+    z.di = di_was, z.mouse_open = open_was, z.mouse_acquired = acq_was, z.accel_x = ax, z.accel_y = ay;
+    z.frac_x = z.frac_y = 0.0f, z.pos_frac_x = z.pos_frac_y = 0.0f, z.exact = false;
+    if (sw > 0 && sh > 0) zin::mouse_set_screen(sw, sh);
+    zfix::options() = fix_was;
+    return r;
+  };
+  const Run on = run(true, true), off = run(false, true), probe = run(true, false), plain = run(false, false);
+  const float sx = 1.0f / 320, sy = 1.0f / 240;  // mouse_set_screen(640, 480)'s scales
+  double sum_x = 0, sum_y = 0;
+  bool diagonal = true, pointer_moves = true;
+  for (size_t i = 0; i < on.fdx.size(); ++i) {
+    sum_x += on.fdx[i] / sx, sum_y += on.fdy[i] / sy;
+    diagonal = diagonal && std::fabs(on.fdx[i] / sx - 0.075f) < 1e-4f && std::fabs(on.fdy[i] / sy - 0.025f) < 1e-4f;
+    if (i > 0) pointer_moves = pointer_moves && on.fx[i] > on.fx[i - 1];
+  }
+  size_t off_still = 0, off_one_axis = 0;
+  for (size_t i = 0; i < off.fdx.size(); ++i) {
+    off_still += off.fdx[i] == 0 && off.fdy[i] == 0;
+    off_one_axis += (off.fdx[i] == 0) != (off.fdy[i] == 0);
+  }
+  std::printf("  precise: every read along the diagonal %d, sums %.2f, %.2f px; pointer moves each read %d\n", diagonal,
+              sum_x, sum_y, pointer_moves);
+  std::printf("  off: %zu of 400 reads still, %zu on one axis; original %d; probe original %d\n", off_still, off_one_axis,
+              off.original, probe.original);
+  EXPECT(diagonal && pointer_moves);
+  EXPECT(std::fabs(sum_x - 30.0) < 0.05 && std::fabs(sum_y - 10.0) < 0.05);  // 400 x 0.3 x 640/1280 x 0.5
+  EXPECT(on.dx == off.dx && on.dy == off.dy);  // the whole counts the original reads, untouched
+  EXPECT(!on.original && off.original && probe.original);
+  EXPECT(probe.dx == plain.dx && probe.fdx == plain.fdx && probe.fx == plain.fx);  // the probes: the switch unread
+  EXPECT(off_still > 200 && off_one_axis > 0);
+  int32_t off_x = 0;
+  for (const int32_t d : off.dx) off_x += d;
+  EXPECT(std::abs(off_x - 30) <= 1);  // the same distance, in whole steps
+}
+
 // Issue #15, RAW MOUSE (2026-11-21; input.md section 14): on, a held
 // mouse asks SDL for the counts (the system scale hint "0"), off for the
 // system's speed ("1"), switched at once. With a raw source (the Mac's

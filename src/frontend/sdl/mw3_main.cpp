@@ -200,6 +200,7 @@ struct Args {
   std::string cfg_joystick, cfg_joystick_axes;  // mw3.cfg's joystick=, joystick_axes= (ours, W54: sdl_input.h)
   int raw_mouse = -1, cfg_raw_mouse = -1;   // --raw-mouse / --no-raw-mouse, mw3.cfg's rawmouse= (rawmouse_mac= on the Mac; ours, issue #15)
   int wide_menus = -1, cfg_wide_menus = -1;  // --wide-menus / --no-wide-menus, mw3.cfg's widemenus= (ours)
+  int precise_mouse = -1, cfg_precise_mouse = -1;  // --precise-mouse / --no-precise-mouse, mw3.cfg's precisemouse= (ours)
   int cfg_rumble = -1;  // mw3.cfg's rumble= (ours, issue #22: upgrades/settings/rumble.h)
   bool debug_camera = false;  // --debug-camera (ours, docs/editor.md S4): the game editor anywhere; developers only
   std::vector<std::string> assets;
@@ -496,6 +497,8 @@ bool parse(int argc, char** argv, Args& a) {
     else if (s == "--other-write-dir" && next(1)) a.other_write_dir = argv[++i];
     else if (s == "--other-install" && next(1)) a.other_install = argv[++i];
     else if (s == "--wide-menus") a.wide_menus = 1;
+    else if (s == "--precise-mouse") a.precise_mouse = 1;
+    else if (s == "--no-precise-mouse") a.precise_mouse = 0;
     else if (s == "--debug-camera") a.debug_camera = true;
     else if (s == "--no-wide-menus") a.wide_menus = 0;
     else if (s == "--raw-mouse") a.raw_mouse = 1;
@@ -556,6 +559,8 @@ void read_config(const std::string& dir, Args& a) {
     }
     else if (line == "widemenus=0") a.cfg_wide_menus = 0;
     else if (line == "widemenus=1") a.cfg_wide_menus = 1;
+    else if (line == "precisemouse=0") a.cfg_precise_mouse = 0;
+    else if (line == "precisemouse=1") a.cfg_precise_mouse = 1;
     else if (zfix::raw_mouse_of_line(line) >= 0) a.cfg_raw_mouse = zfix::raw_mouse_of_line(line);  // the Mac's own key
     else if (upgrades::rumble::of_line(line) >= 0) a.cfg_rumble = upgrades::rumble::of_line(line);
     else if (line == "throttle_reverse=0") a.cfg_throttle_reverse = 0;
@@ -1089,6 +1094,8 @@ int program(int argc, char** argv) {
   // The menus' 16:9 (a display choice, kept by --original): the command
   // line's, else mw3.cfg's widemenus=, else on.
   zfix::options().wide_menus = a.wide_menus >= 0 ? a.wide_menus != 0 : a.cfg_wide_menus != 0;
+  // PRECISE MOUSE (issue #10, the Upgrades page): the command line's, else mw3.cfg's precisemouse=, else off.
+  zfix::options().precise_mouse = a.precise_mouse >= 0 ? a.precise_mouse != 0 : a.cfg_precise_mouse == 1;
   zfix::options().raw_mouse = a.raw_mouse >= 0 ? a.raw_mouse != 0
                              : a.cfg_raw_mouse >= 0 ? a.cfg_raw_mouse != 0
                                                     : zfix::kRawMouseDefault;  // the same (issue #15)

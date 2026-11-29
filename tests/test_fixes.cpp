@@ -2496,3 +2496,78 @@ TEST(menu_sounds_holds_are_counted_between_screens) {
   zfix::options() = fix_was;
   st.sets = sets_was, st.open = open_was, st.archives_on = archives_was;
 }
+
+// PRECISE MOUSE (issue #10, the Upgrades page; input.md section 15): the mouse's twist, pitch and free look are taken
+// as the mouse gives them, not eased toward it at 6/s, so the aim goes exactly as far as the mouse. Off, and on the
+// probes' path (`fixed` off), the original's easing; a stick's twist and a held twist key are eased with it on.
+namespace {
+zin::MouseInfo g_precise_mouse;
+platform::JoyState g_precise_joy;
+zin::JoyAxis g_precise_axes[6];
+bool g_precise_key = false;
+struct PreciseAim {
+  float twist, pitch, look_yaw, look_pitch;
+};
+PreciseAim precise_aim(bool precise, bool fixed, bool stick, int32_t view) {
+  const zfix::Options fix_was = zfix::options();
+  const mech3::AxisTable axes_was = mech3::axis_table();
+  zfix::options().fixed = fixed, zfix::options().precise_mouse = precise;
+  static mech3::Mech m;
+  static mech3::PlayerControls c;
+  m = mech3::Mech{};
+  c = mech3::PlayerControls{};
+  c.owner = &m;
+  m.controls = &c;
+  c.view = view;
+  mech3::AxisTable& t = mech3::axis_table();
+  if (stick) t.axes[1] = {6, -1.0f, 0, 0}, t.axes[2] = {2, 1.0f, 0, 0};
+  else t.axes[1] = {9, 1.0f, 0, 0}, t.axes[2] = {10, 1.0f, 0, 0};
+  for (zin::JoyAxis& a : g_precise_axes) a.scale = 0.001f, a.centre = 0;
+  g_precise_joy = platform::JoyState{};
+  g_precise_joy.rz = 500, g_precise_joy.y = 300;  // twist -0.5, pitch 0.3
+  g_precise_mouse = zin::MouseInfo{};
+  g_precise_mouse.fdx = 0.01f, g_precise_mouse.fdy = 0.02f;  // this frame's motion, scaled
+  auto& k = mech3::controls_calls();
+  k.command = [](int cmd) { return g_precise_key && cmd == 8 ? 2u : 0u; };  // CMD twist left
+  k.joy_present = [] { return true; };
+  k.joy_state = [] { return static_cast<const void*>(&g_precise_joy); };
+  k.joy_config = [] { return static_cast<const void*>(g_precise_axes); };
+  k.mouse_info = [] { return static_cast<const void*>(&g_precise_mouse); };
+  k.mouse_set = [](float, float) {};
+  c.update(1.0f / 30);
+  const PreciseAim r{c.twist, c.pitch, c.axis_30, c.axis_2c};
+  k = mech3::ControlsCalls{};
+  t = axes_was;
+  zfix::options() = fix_was;
+  return r;
+}
+}  // namespace
+
+TEST(fix_precise_mouse_aim_unsmoothed) {
+  const float tw = 0.01f * 30 * -0.26f, p = 0.02f * 30 * -0.16f;  // the rates read_axes makes (0x00427870)
+  const float ease = 6.0f / 30;                                    // one frame of the 6/s easing from 0
+  for (const int32_t view : {0, 3}) {
+    const PreciseAim on = precise_aim(true, true, false, view), off = precise_aim(false, true, false, view);
+    const PreciseAim probe = precise_aim(true, false, false, view);
+    std::printf("  view %d: twist on %.4f off %.4f probe %.4f; pitch on %.4f off %.4f\n", view, on.twist, off.twist,
+                probe.twist, on.pitch, off.pitch);
+    EXPECT(std::fabs(on.twist - tw) < 1e-6f && std::fabs(on.pitch - p) < 1e-6f);               // straight in
+    EXPECT(std::fabs(off.twist - tw * ease) < 1e-6f && std::fabs(off.pitch - p * ease) < 1e-6f);  // the original's
+    EXPECT(probe.twist == off.twist && probe.pitch == off.pitch);                                // never on the probes
+  }
+  const PreciseAim look_on = precise_aim(true, true, false, 1), look_off = precise_aim(false, true, false, 1);
+  std::printf("  view 1: look on %.4f, %.4f; off %.4f, %.4f\n", look_on.look_yaw, look_on.look_pitch, look_off.look_yaw,
+              look_off.look_pitch);
+  EXPECT(std::fabs(look_on.look_yaw - tw * 1.5f) < 1e-6f && std::fabs(look_on.look_pitch - p * 1.5f) < 1e-6f);
+  EXPECT(std::fabs(look_off.look_yaw - tw * 1.5f * ease) < 1e-6f);
+  // A stick's twist and pitch with the switch on: eased as ever (positions, -0.5 and 0.3).
+  const PreciseAim stick_on = precise_aim(true, true, true, 0), stick_off = precise_aim(false, true, true, 0);
+  std::printf("  stick: twist on %.4f off %.4f\n", stick_on.twist, stick_off.twist);
+  EXPECT(std::fabs(stick_on.twist - -0.5f * ease) < 1e-6f && stick_on.twist == stick_off.twist);
+  EXPECT(stick_on.pitch == stick_off.pitch);
+  // A held twist key over the mouse, with the switch on: eased to the key's 1.5.
+  g_precise_key = true;
+  const PreciseAim key_on = precise_aim(true, true, false, 0);
+  g_precise_key = false;
+  EXPECT(std::fabs(key_on.twist - 1.5f * ease) < 1e-6f && std::fabs(key_on.pitch - p) < 1e-6f);
+}

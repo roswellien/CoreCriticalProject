@@ -132,6 +132,9 @@ struct State {
   uint32_t no_clamp = 0;               // 0x0063d214 (nothing sets it)
   float accel_x = 1.3f, accel_y = 1.3f;  // 0x005ece48, 4c
   float frac_x = 0, frac_y = 0;        // ours: mouse_integrate's cut-off fractions, carried (FIX (A))
+  float exact_x = 0, exact_y = 0;      // ours (PRECISE MOUSE): this read's motion unrounded, from the host (mouse_exact)
+  bool exact = false;                  // ours: the host gave it, and PRECISE MOUSE is on
+  float pos_frac_x = 0, pos_frac_y = 0;  // ours: the position's part past its whole pixel (PRECISE MOUSE)
   double moved = 0;                    // ours: |dx| + |dy| after the sensitivity, summed (sdl_input's mission line)
   uint32_t mode = 5;                   // 0x005ece50 the mouse's cooperative level
   int32_t mouse_result = 1;            // 0x005ece54

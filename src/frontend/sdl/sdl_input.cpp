@@ -350,7 +350,7 @@ int32_t SdlInput::unacquire(Device d) {
   acquired_[d] = false;
   if (d == kMouse) refresh();
   if (d == kKeyboard) keys_.clear();  // a lost device's buffer is gone
-  if (d == kMouse) dx_ = dy_ = dz_ = 0;
+  if (d == kMouse) dx_ = dy_ = dz_ = 0, carry_x_ = carry_y_ = 0;
   return 0;
 }
 
@@ -579,13 +579,18 @@ void SdlInput::release_chord(SDL_Scancode s, bool down) {
     released_ = true;
     std::fill(std::begin(buttons_), std::end(buttons_), 0);
     std::fill(std::begin(latched_), std::end(latched_), 0);
-    dx_ = dy_ = dz_ = 0;
+    dx_ = dy_ = dz_ = 0, carry_x_ = carry_y_ = 0;
     refresh();
   }
   chord_armed_ = false;
 }
 
 void SdlInput::set_cooperative_level(Device d, uint32_t flags) { coop_[d] = flags; }
+
+bool SdlInput::mouse_exact(float* x, float* y) {
+  *x = exact_x_, *y = exact_y_;
+  return true;
+}
 
 int32_t SdlInput::mouse_state(platform::MouseState* out) {
   refresh();
@@ -595,16 +600,19 @@ int32_t SdlInput::mouse_state(platform::MouseState* out) {
   if (muted()) {  // let go in a mission: no motion, no buttons
     *out = platform::MouseState{};
     dx_ = dy_ = dz_ = 0, held_x_ = held_y_ = 0;
+    carry_x_ = carry_y_ = exact_x_ = exact_y_ = 0;
     return 0;
   }
   if (raw_source()) take_raw(rx, ry, raw);
   else held_x_ = held_y_ = 0, raw_silent_ = false;
   if (absolute_ && absolute_cursor && cursor_moved_) {  // the menus in a window: zInput's mouse at the cursor
     absolute_cursor(mouse_x, mouse_y);
-    dx_ = dy_ = 0;
+    dx_ = dy_ = 0, carry_x_ = carry_y_ = 0;
   }
+  exact_x_ = dx_ - carry_x_, exact_y_ = dy_ - carry_y_;  // ours (PRECISE MOUSE): this read's own motion, unrounded
   out->x = static_cast<int32_t>(dx_), out->y = static_cast<int32_t>(dy_), out->z = static_cast<int32_t>(dz_);
   dx_ -= out->x, dy_ -= out->y, dz_ -= out->z;  // the fractions carry over
+  carry_x_ = dx_, carry_y_ = dy_;
   if (mission_) {
     stats_.counts += std::abs(out->x) + std::abs(out->y);
     stats_.accel_x = zin::state().accel_x, stats_.accel_y = zin::state().accel_y;

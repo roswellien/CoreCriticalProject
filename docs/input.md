@@ -705,6 +705,52 @@ fails, and with the row on the page again). Not
 checked with a hand on a mouse: GCMouse's counts and their sign on the
 Mac, and the feel on Windows against the original.
 
+## 15. PRECISE MOUSE (issue #10, 2026-11-28)
+
+#10's player found the mouse aim stepped and lagging. Two things stand between
+the hand and the aim, both the original's:
+
+- zInput's read (0x0051b910) cuts each read's motion, after MOUSE SENSITIVITY,
+  to whole 640-wide pixels; section 14's FIX (A) carries the fraction, so
+  slow motion moves, but a frame still moves by 0 or 1 pixel on each axis: a
+  slow diagonal comes through as steps, one axis at a time.
+- The controls (0x00426780) ease twist, pitch and the free look toward the
+  rates read_axes makes from that motion (0x00427870), at 6/s with a 0.05
+  snap, so a stroke's aim trails and overshoots the hand.
+
+PRECISE MOUSE (ours; the Upgrades page's seventh row, off by default;
+mw3.cfg `precisemouse=0/1`, `--precise-mouse`, `--no-precise-mouse`;
+`zfix::options().precise_mouse`, read through `zfix::precise_mouse_on()`, so
+never with `fixed` off, on the probes' path; local like WIDE MENUS, not one
+of the five switches the network host sends) takes both away:
+
+- The host gives the read's motion before its whole-count cut
+  (`platform::Input::mouse_exact`; `SdlInput` keeps the fraction it carries
+  apart, so a read's own motion is told from the carry). `mouse_integrate`
+  then makes the scaled motion (`fdx`, `fdy`) from it and moves a position
+  that keeps its fraction past the whole pixel (`pos_frac_x`, `pos_frac_y`;
+  `mouse_set`, `mouse_from_cursor` and `mouse_centre` clear it), the pointer's
+  `fx`, `fy` from that. The whole counts `dx`, `dy` stay the original's.
+- With twist and pitch both on the mouse in views 0, 1 and 3, the controls
+  take the rates straight (`pitch`, `twist`, the free look's axes), no
+  easing. A held twist or pitch key, a stick, and view 2 (the pointer) are
+  eased as before. Zoom's 0.3x turn (mech_part_update's slow_turn) and the
+  per-view factors (-0.26, -0.16, 1.5 in view 1) stay.
+
+Tests: `sdl_issue10_precise_mouse_slow_diagonal` (SdlInput to zInput, 400
+reads of 0.3 by 0.1 px on a 1280-wide window: on, every read along the
+diagonal, the reads summing to the whole motion, the pointer moving each
+read; off, the original's floats from the whole counts, the same counts on
+and off; the probes' path the same as off), `fix_precise_mouse_aim_unsmoothed`
+(views 0 and 3 the rates straight, view 1 the free look; off and on the
+probes' path one frame of easing; a stick's twist and a held twist key eased
+with the switch on), `options_mouse_sensitivity_slider_headless` (the row
+off at first, under WIDE MENUS, taken and saved by ACCEPT as
+`precisemouse=1`), `options_our_records_take_the_dialogs_font` (its record
+and box). Breaks, each caught: no exact motion from the host, the pointer
+from whole pixels, the switch read on the probes, a held key unsmoothed, a
+stick unsmoothed, the free look still eased.
+
 ## Open
 
 - The controls screen (0x0042be10 ..), which uses read_key and the wait

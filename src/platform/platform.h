@@ -135,6 +135,9 @@ class Input {
   // first, removed; *count becomes the number given.
   virtual int32_t keyboard_data(KeyEvent* out, uint32_t* count) = 0;
   virtual int32_t mouse_state(MouseState* out) = 0;    // GetDeviceState(0x10)
+  // Ours (PRECISE MOUSE, zfix precise_mouse): the last mouse_state's motion with its fractions, which its whole counts
+  // round off and carry; false when the host has none (the original's path).
+  virtual bool mouse_exact(float* x, float* y) { (void)x, (void)y; return false; }
   virtual int32_t joystick_state(JoyState* out) = 0;   // Poll, then GetDeviceState(0x110)
 
   // SetCooperativeLevel's DISCL_ flags (1 exclusive, 2 non-exclusive, 4

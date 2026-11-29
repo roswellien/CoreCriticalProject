@@ -3,6 +3,8 @@
 #pragma STDC FP_CONTRACT OFF
 #include "gamez/zinput/zinput.h"
 
+#include <algorithm>
+#include <cmath>
 #include <cstdlib>
 
 namespace zin {
@@ -49,6 +51,7 @@ void mouse_set(float fx, float fy) {
   if (!(fy >= -1.0f)) fy = -1.0f;
   s.mouse.fy = fy;
   s.mouse.fx = fx;
+  s.pos_frac_x = s.pos_frac_y = 0.0f;  // ours (PRECISE MOUSE)
   s.mouse.x = static_cast<int32_t>(static_cast<float>(s.centre_x) * fx) + s.centre_x;
   s.mouse.y = static_cast<int32_t>(static_cast<float>(s.centre_y) * fy) + s.centre_y;
   mouse_to_cursor();
@@ -59,6 +62,7 @@ void mouse_set(float fx, float fy) {
 void mouse_from_cursor(int32_t x, int32_t y) {
   State& s = state();
   g_host->screen_to_client(&x, &y);
+  s.pos_frac_x = s.pos_frac_y = 0.0f;  // ours (PRECISE MOUSE)
   s.mouse.x = x;
   s.mouse.y = y;
   s.mouse.fx = static_cast<float>(x - s.centre_x) * s.scale_x;
@@ -70,6 +74,7 @@ void mouse_centre() {
   State& s = state();
   s.mouse.x = s.centre_x;
   s.mouse.y = s.centre_y;
+  s.pos_frac_x = s.pos_frac_y = 0.0f;  // ours (PRECISE MOUSE)
   s.mouse.fx = 0.0f;
   s.mouse.fy = 0.0f;
   mouse_to_cursor();
@@ -173,6 +178,8 @@ int32_t mouse_read(bool callbacks) {
   s.mouse.dx = s.mouse_read.x;
   s.mouse.dy = s.mouse_read.y;
   s.mouse.dz = s.mouse_read.z;
+  // Ours (PRECISE MOUSE, issue #10; docs/input.md section 15): the host's motion before its whole-count cut.
+  s.exact = zfix::precise_mouse_on() && s.di->mouse_exact(&s.exact_x, &s.exact_y);
   mouse_integrate();
   s.mouse.left = mouse_button(1);
   s.mouse.right = mouse_button(2);
@@ -199,9 +206,23 @@ void mouse_integrate() {
   s.frac_x = carry ? fx - static_cast<float>(m.dx) : 0.0f;
   s.frac_y = carry ? fy - static_cast<float>(m.dy) : 0.0f;
   s.moved += std::abs(m.dx) + std::abs(m.dy);  // ours: for the log's mouse line
+  // Ours (PRECISE MOUSE): the position moves by the unrounded motion, its fraction kept past the whole pixel.
+  const bool exact = s.exact && zfix::precise_mouse_on();
+  const float ex = s.exact_x * s.accel_x, ey = s.exact_y * s.accel_y;
+  float nx = static_cast<float>(m.x) + s.pos_frac_x + ex, ny = static_cast<float>(m.y) + s.pos_frac_y + ey;
   m.x += m.dx;
   m.y += m.dy;
   m.z += m.dz;
+  if (exact) {
+    if (s.no_clamp == 0) {
+      nx = std::clamp(nx, 0.0f, static_cast<float>(s.width - 1));
+      ny = std::clamp(ny, 0.0f, static_cast<float>(s.height - 1));
+    }
+    m.x = static_cast<int32_t>(std::floor(nx)), m.y = static_cast<int32_t>(std::floor(ny));
+    s.pos_frac_x = nx - static_cast<float>(m.x), s.pos_frac_y = ny - static_cast<float>(m.y);
+  } else {
+    s.pos_frac_x = s.pos_frac_y = 0.0f;
+  }
   if (s.no_clamp == 0) {
     if (m.x < 0) m.x = 0;
     if (m.x >= s.width) m.x = s.width - 1;
@@ -209,6 +230,11 @@ void mouse_integrate() {
     if (m.y >= s.height) m.y = s.height - 1;
   }
   scale_all(s);
+  if (exact) {  // the scaled motion and place from the unrounded ones (the torso's rates, the pointer)
+    m.fdx = ex * s.scale_x, m.fdy = ey * s.scale_y;
+    m.fx = (nx - static_cast<float>(s.centre_x)) * s.scale_x;
+    m.fy = (ny - static_cast<float>(s.centre_y)) * s.scale_y;
+  }
 }
 
 // Mech3.exe 1.2 @ 0x0051ba60
@@ -227,6 +253,7 @@ void mouse_reset() {
   s.mouse_prev = s.mouse_cur;
   s.mouse.dx = 0;
   s.mouse.dy = 0;
+  s.exact_x = s.exact_y = 0.0f;  // ours (PRECISE MOUSE): no motion either
   s.mouse.left = s.mouse.right = s.mouse.middle = 0;
   mouse_integrate();
 }

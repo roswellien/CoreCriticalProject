@@ -494,10 +494,17 @@ int PlayerControls::update(float dt) {
     }
     set_turn(tn);
     if (!jump_held || jump_in < 0.0f || jump_in > 0.0f) set_jump(jump_in);
-    approach(pitch, p, dt);
-    approach(twist, tw, dt);
-    approach(axis_2c, lp, dt);
-    approach(axis_30, ly, dt);
+    // Ours (PRECISE MOUSE, issue #10; input.md section 15): the mouse's rates in views 0, 1 and 3 taken as they are,
+    // not eased at 6/s, so the aim goes exactly as far as the mouse; a held key, a stick and the pointer still eased.
+    const AxisBinding* ax = axis_table().axes;
+    const bool exact =
+        zfix::precise_mouse_on() && ax[1].source >= 9 && ax[2].source >= 9 && (view == 0 || view == 1 || view == 3);
+    if (exact && !held(kPitchUp) && !held(kPitchDown)) pitch = p;
+    else approach(pitch, p, dt);
+    if (exact && !held(kTwistLeft) && !held(kTwistRight)) twist = tw;
+    else approach(twist, tw, dt);
+    if (exact) axis_2c = lp, axis_30 = ly;
+    else approach(axis_2c, lp, dt), approach(axis_30, ly, dt);
     jj_strafe = strafe;
     jj_forward = ahead;
   }

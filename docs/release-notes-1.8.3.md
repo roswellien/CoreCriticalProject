@@ -26,6 +26,12 @@ reminder.
   another copy you picked. Your settings, pilots, saves and mods
   stay in your user folder.
 
+- **PRECISE MOUSE, a new row on the UPGRADES page (off to start).** The
+  mouse moves the aim exactly as far as you move it: no rounding to whole
+  pixels, no smoothing. Off, the mouse aims as it always has. A stick and
+  the keys are not changed. It is your own setting in a network game, not
+  the host's.
+
 ## Fixed
 
 - **MechWarrior 3 on its own starts the game, not the launcher.** Its
