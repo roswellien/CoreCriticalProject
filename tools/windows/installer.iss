@@ -475,6 +475,25 @@ begin
     if TrimText(Lines[I]) = 'game=' + GameKey then Result := True;
 end;
 
+{ Dir holds nothing but our mark (no file or folder besides it). }
+function OnlyMarkLeft(const Dir: String): Boolean;
+var
+  F: TFindRec;
+begin
+  Result := True;
+  if FindFirst(AddBackslash(Dir) + '*', F) then
+    try
+      repeat
+        if (F.Name <> '.') and (F.Name <> '..') and (CompareText(F.Name, Mark) <> 0) then begin
+          Result := False;
+          break;
+        end;
+      until not FindNext(F);
+    finally
+      FindClose(F);
+    end;
+end;
+
 function HoldsAnything(const Dir: String): Boolean;
 var
   F: TFindRec;
@@ -674,7 +693,9 @@ begin
   DeleteFile(AddBackslash(Dir) + 'unins000.exe');
   DeleteFile(AddBackslash(Dir) + 'unins000.dat');
   DeleteFile(AddBackslash(Dir) + 'unins000.msg');
-  if not HoldsAnything(Dir) or (MarkedForUs(Dir) and DeleteFile(AddBackslash(Dir) + Mark)) then RemoveDir(Dir);
+  { The mark goes only with the folder: one still holding anything keeps it (the game's start and TidyOldDefault find
+    the folder by it; bt dev 2, cases 6 and 9). }
+  if not HoldsAnything(Dir) or (OnlyMarkLeft(Dir) and MarkedForUs(Dir) and DeleteFile(AddBackslash(Dir) + Mark)) then RemoveDir(Dir);
   RepointPins(Dir + '\mw3.exe', ExpandConstant('{app}\mw3.exe'));
   if DirExists(Dir) then Say(IntToStr(Gone) + ' files of the earlier copy removed from ' + Dir + '; it still holds files that were not the program''s: left there')
   else Say(IntToStr(Gone) + ' files of the earlier copy removed; ' + Dir + ' is gone');
