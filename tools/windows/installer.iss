@@ -730,15 +730,30 @@ begin
   end;
 end;
 
-{ Removes Rel from Dir when its sum is Sum; then the folders it leaves empty. True when removed. }
-function RemoveIfOurs(const Dir, Rel, Sum: String): Boolean;
+{ Rel in Dir when its sum is Sum: 1 removed (then the folders it leaves empty), 2 ours but not removable (no rights),
+  0 not ours, not there, or reached through a link (never followed). }
+function RemoveIfOurs(const Dir, Rel, Sum: String): Integer;
 var
-  Up: String;
+  Path, Up: String;
 begin
-  Result := False;
-  if not FileExists(AddBackslash(Dir) + Rel) or (SumOf(AddBackslash(Dir) + Rel) <> Lowercase(Sum)) then exit;
-  Result := DeleteFile(AddBackslash(Dir) + Rel);
-  Up := ExtractFileDir(AddBackslash(Dir) + Rel);
+  Result := 0;
+  Path := AddBackslash(Dir) + Rel;
+  if not FileExists(Path) or IsLinkOrJunction(Path) then exit;
+  Up := ExtractFileDir(Path);
+  while Length(Up) > Length(Dir) do begin
+    if IsLinkOrJunction(Up) then begin
+      Say(Rel + ': reached through a link, not followed');
+      exit;
+    end;
+    Up := ExtractFileDir(Up);
+  end;
+  if SumOf(Path) <> Lowercase(Sum) then exit;
+  if not DeleteFile(Path) then begin
+    Result := 2;
+    exit;
+  end;
+  Result := 1;
+  Up := ExtractFileDir(Path);
   while (Length(Up) > Length(Dir)) and RemoveDir(Up) do Up := ExtractFileDir(Up);
 end;
 
@@ -746,12 +761,13 @@ procedure ClearOldInstall(const Dir: String; Proven: Boolean);
 var
   Text, Rel, Sum, Kept: String;
   Lines, Done: TStringList;
-  I, Gone, Stayed: Integer;
+  I, Gone, Stayed, Refused: Integer;
   ByTable: Boolean;
 begin
   if not IsOldInstall(Dir, Proven) then exit;
   Gone := 0;
   Stayed := 0;
+  Refused := 0;
   Kept := '';
   ByTable := not ReadUtf8File(AddBackslash(Dir) + 'rebuild-files.sha256', Text);
   if ByTable then begin
@@ -776,9 +792,15 @@ begin
         continue;
       end;
       if Done.IndexOf(Lowercase(Rel)) >= 0 then continue;
-      if RemoveIfOurs(Dir, Rel, Sum) then begin
-        Gone := Gone + 1;
-        Done.Add(Lowercase(Rel));
+      case RemoveIfOurs(Dir, Rel, Sum) of
+        1: begin
+             Gone := Gone + 1;
+             Done.Add(Lowercase(Rel));
+           end;
+        2: begin
+             Refused := Refused + 1;
+             Done.Add(Lowercase(Rel));
+           end;
       end;
     end;
     { What we shipped that is still there (changed since): said. The table lists a name once per sum, so a file is
@@ -800,6 +822,11 @@ begin
   finally
     Lines.Free;
     Done.Free;
+  end;
+  if Refused > 0 then begin
+    { The record, unins000.* and the mark stay, so the game's start finds the folder and tries again. }
+    Note('The earlier MechWarrior 3 folder ' + Dir + ' can''t be cleared without an administrator; the game will try again at its next start.');
+    exit;
   end;
   if not ByTable then DeleteFile(AddBackslash(Dir) + 'rebuild-files.sha256');
   DeleteFile(AddBackslash(Dir) + 'unins000.exe');
