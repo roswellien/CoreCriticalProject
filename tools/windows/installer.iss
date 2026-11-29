@@ -487,6 +487,26 @@ begin
   Result := SaveStringsToUTF8FileWithoutBOM(AddBackslash(Dir) + Mark, Lines, False);
 end;
 
+{ A path from rebuild-files.sha256 that stays inside its folder: relative ('/' made '\'), no drive, UNC or leading
+  separator, no ':' anywhere (a drive or an alternate stream), no '..' segment. The list is in a folder others may have
+  written (an all-users copy), so a crafted line never reaches outside it; a refused one is logged as skipped. }
+function SafeRel(var Rel: String): Boolean;
+var
+  Rest, Part: String;
+  I: Integer;
+begin
+  StringChangeEx(Rel, '/', '\', True);
+  Result := (Rel <> '') and (Rel[1] <> '\') and (Pos(':', Rel) = 0);
+  Rest := Rel + '\';
+  while Result and (Rest <> '') do begin
+    I := Pos('\', Rest);
+    Part := Trim(Copy(Rest, 1, I - 1));
+    Rest := Copy(Rest, I + 1, MaxInt);
+    if Part = '..' then Result := False;
+  end;
+  if not Result then Say('skipped a line of rebuild-files.sha256 that leaves its folder: ' + Rel);
+end;
+
 { This game's own earlier copy in an old default, once this install is in elsewhere (an update's /DIR, or a Setup run
   by hand): the files its rebuild-files.sha256 names and its old uninstaller's files go, then the folders they leave
   empty. Nothing else: the game files in install\, anything the player put there. }
@@ -507,8 +527,8 @@ begin
     Lines.Text := UTF8Decode(Raw);
     for I := 0 to Lines.Count - 1 do begin
       Rel := Trim(Copy(Lines[I], 66, MaxInt));  { "<64 hex>  <path>" }
-      StringChangeEx(Rel, '/', '\', True);
-      if (Rel = '') or (Pos('..', Rel) > 0) or (Pos(':', Rel) > 0) or (Rel[1] = '\') then continue;
+      if Rel = '' then continue;
+      if not SafeRel(Rel) then continue;
       if DeleteFile(AddBackslash(Dir) + Rel) then Gone := Gone + 1;
       Up := ExtractFileDir(AddBackslash(Dir) + Rel);
       while (Length(Up) > Length(Dir)) and RemoveDir(Up) do Up := ExtractFileDir(Up);
