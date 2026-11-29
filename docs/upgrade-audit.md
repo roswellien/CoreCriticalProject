@@ -154,6 +154,37 @@ For every kind, the data moves the same way:
      Files and the user's Programs folder, a pilot planted; music kept; L's
      own `install/`; a program still there; another game's mark). Breaks:
      the folder never taken; the program check off.
+   - **The Setup keeps X's mark while X holds anything** (`OnlyMarkLeft`, bt
+     dev 2's cases 6 and 9): `RemoveOwnOld` deleted the mark from a folder it
+     then couldn't remove, and neither the start nor `TidyOldDefault` would
+     touch an unmarked folder.
+8. **A move whose source could not all be removed (2026-11-29, fixed).**
+   - On Windows a file held open, or one the user has no right to delete:
+     the checked copy is in L, the kit says moved, and `install=` names L's
+     copy at once (never the half-removed one). Before, nothing tried again:
+     the leftover stayed for good beside the copy in L.
+   - **Fix:** each such move is recorded in the user folder
+     (`install-left-behind.txt`, `<left>\t<to>`) and retried at every start.
+     A file goes only when its copy at `<to>` is the same (path, size and
+     SHA-256); then the folders left empty, never a link nor through one.
+     Anything else stays, said, and keeps the line. An earlier game folder
+     goes once its leftovers have.
+   - The record is a file anyone can edit, so no path in it is trusted: a
+     line is acted on only for the user folder's `install/` or `video/`, or
+     one inside an earlier game folder `left_game_folder` accepts, into L's of
+     the same name. Any other line is said and dropped, nothing removed.
+   - Test: `sdl_game_folder_retries_what_a_move_left_behind` (an immutable
+     file stands in on the Mac; four starts: held, still held, released with
+     a stranger file and a same-size different one kept, cleared; then
+     untrusted lines naming folders that hold exactly L's files). Breaks: the
+     trusted-line check off; SHA-256 reduced to size; the retry off.
+9. **A second user of an all-users install (2026-11-29, checked).** The
+   first user's start filled L's `install/` and `video/`. The second user's
+   has nothing to move, reads L's copy in place (the game folder's own comes
+   first in the find), its converted movies from L, and imports nothing nor
+   writes `install=` (`sdl_game_folder_second_user_reads_l_in_place`). An
+   all-users Setup over an `install\` that already exists gives it
+   `BUILTIN\Users (M)`, inherited by its files (bt dev 2, on the PC).
 
 ## 4. Tests
 

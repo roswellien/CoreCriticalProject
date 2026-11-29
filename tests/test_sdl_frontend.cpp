@@ -7463,12 +7463,26 @@ TEST(sdl_program_mouse_settings_stay_across_starts) {
   fs::remove_all(dir, ec);
 }
 
-// In an AppImage the launcher waits for the game: its end would unmount what
-// the game is running from (docs/linux.md, Packaging).
+// In an AppImage the launcher waits for the game: its end would unmount what the game is running from (docs/linux.md,
+// Packaging). Only its own AppImage's mount counts (own_appimage: /proc/self/exe inside $APPDIR, 2026-11-28), so on
+// Linux the stand-in mount is the build folder, which holds the launcher and the stand-in game; elsewhere an APPIMAGE
+// in the environment is never this program's, and the launcher closes at the game's first frame as usual. The image's
+// folder is the test's own: the search reads the folder an AppImage is in, and at "/" it read the whole root (on the
+// Mac /home is the automounter's; a stuck one hung the status, 2026-11-29).
 TEST(sdl_program_launcher_waits_for_the_game_in_an_appimage) {
-  const LauncherRun r = run_launcher_with("launcher_game_image", "READY\nsleep 2", nullptr, {{"APPIMAGE", "/x.AppImage"}});
+  const std::string image_dir = std::string(MW3_TEST_TMP) + "/launcher_game_image_dir";
+  std::error_code ec;
+  std::filesystem::create_directories(image_dir, ec);
+  const std::string mount = std::filesystem::path(MW3_LAUNCHER_BIN).parent_path().string();
+  const LauncherRun r = run_launcher_with("launcher_game_image", "READY\nsleep 2", nullptr,
+                                          {{"APPIMAGE", image_dir + "/x.AppImage"}, {"APPDIR", mount}});
+#if defined(__linux__)
   EXPECT(r.exited && !r.game_alive && r.game_finished);
   EXPECT(has(r.log, "the game's first frame") && has(r.log, "MechWarrior 3 exited (0)"));
+#else
+  EXPECT(r.exited && r.game_alive && r.game_finished);  // closed while the game ran on
+  EXPECT(has(r.log, "the game's first frame") && !has(r.log, "MechWarrior 3 exited ("));
+#endif
 }
 
 // The data folder elsewhere (docs/program.md): the three programs' starts with
@@ -8895,6 +8909,97 @@ TEST(sdl_game_folder_takes_an_earlier_game_folders_install) {
     const sdlfe::GameFolderSettle g = settle(o, what);
     EXPECT(g.install.empty() && text(o.x / "install" / "zbd" / "c1" / "gamez.zbd") == "z" && fs::is_empty(o.l / "install"));
   }
+  fs::remove_all(dir, ec);
+}
+
+#if defined(__APPLE__)
+// A move whose checked copy is in L but whose source could not all be removed (on Windows a file held open, or no
+// right to delete; here an immutable file stands in): install= names L's copy at once, the leftover is recorded in the
+// user folder and retried at each start, only files whose checked copy is in L removed; the earlier game folder goes
+// once its leftovers do. A file of someone else's in the leftover stays, and the record with it.
+TEST(sdl_game_folder_retries_what_a_move_left_behind) {
+  namespace fs = std::filesystem;
+  const fs::path dir = fs::path(MW3_TEST_TMP) / "game_folder_left_behind";
+  std::error_code ec;
+  fs::remove_all(dir, ec);
+  auto put = [](const fs::path& p, const std::string& t) { fs::create_directories(p.parent_path()), std::ofstream(p, std::ios::binary) << t; };
+  auto text = [](const fs::path& p) {
+    std::ifstream f(p, std::ios::binary);
+    return std::string((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+  };
+  ProcessEnvVar kind("MW3_INSTALL_KIND", "folder");
+  const fs::path top = dir / "Program Files", x = top / "MechWarrior 3 Rebuild", l = top / "BattleTech" / "MechWarrior 3",
+                 wd = dir / "user", held = x / "install" / "zbd" / "c1" / "gamez.zbd";
+  put(x / "rebuild-game-folder.txt", "game=mw3\n");
+  put(x / "install" / "mw3-install.txt", "ours\n"), put(held, "z"), put(x / "install" / "Mech3.exe.dat", "e");
+  put(l / "mw3", "program");
+  put(l / "rebuild-files.sha256", rekit::sha256_path_hex(l / "mw3") + "  mw3\n");
+  put(l / "rebuild-game-folder.txt", "game=mw3\n"), fs::create_directories(l / "install");
+  put(wd / "pilots" / "Deathstalker.mw3", "pilot");
+  sdlfe::save_install(wd.string(), (x / "install").string());
+  EXPECT(::chflags(held.c_str(), UF_IMMUTABLE) == 0);
+  auto settle = [&](const char* tag) {
+    const sdlfe::GameFolderSettle g = sdlfe::mw3_settle_game_folder(wd.string(), text(wd / "mw3.cfg").find("install=" + (x / "install").string()) !=
+                                                                                         std::string::npos ? (x / "install").string() : (l / "install").string(),
+                                                                    l.string());
+    for (const std::string& line : g.log) std::printf("  %s: %s\n", tag, line.c_str());
+    return g;
+  };
+  settle("held");
+  EXPECT(text(l / "install" / "zbd" / "c1" / "gamez.zbd") == "z" &&
+         text(wd / "mw3.cfg").find("install=" + (l / "install").make_preferred().string()) != std::string::npos);
+  EXPECT(fs::exists(held) && fs::exists(wd / "install-left-behind.txt") && fs::exists(x / "rebuild-game-folder.txt"));
+  settle("still held");  // tried again, still there: the record stays
+  EXPECT(fs::exists(held) && fs::exists(wd / "install-left-behind.txt"));
+  // Released (the file closed): removed at the next start, the earlier game folder with it, the record gone.
+  ::chflags(held.c_str(), 0);
+  put(x / "install" / "zbd" / "c1" / "mine.txt", "someone's");  // nothing of L's: kept
+  put(x / "install" / "zbd" / "c1" / "same.txt", "AB"), put(l / "install" / "zbd" / "c1" / "same.txt", "CD");  // L's differs
+  settle("released");
+  EXPECT(!fs::exists(held) && text(x / "install" / "zbd" / "c1" / "mine.txt") == "someone's" &&
+         text(x / "install" / "zbd" / "c1" / "same.txt") == "AB" && fs::exists(wd / "install-left-behind.txt") && fs::exists(x));
+  fs::remove(x / "install" / "zbd" / "c1" / "mine.txt"), fs::remove(x / "install" / "zbd" / "c1" / "same.txt");
+  settle("cleared");
+  EXPECT(!fs::exists(x) && !fs::exists(wd / "install-left-behind.txt") && text(wd / "pilots" / "Deathstalker.mw3") == "pilot");
+  // A record line for any other place (the record is a file anyone can edit), even one holding exactly L's files:
+  // dropped, nothing removed. Also one into another folder than L's.
+  const fs::path elsewhere = dir / "Documents" / "install", other_x = dir / "Somewhere" / "MechWarrior 3 Rebuild" / "install";
+  put(elsewhere / "zbd" / "c1" / "gamez.zbd", "z"), put(elsewhere / "mw3-install.txt", "ours\n");
+  put(other_x / "zbd" / "c1" / "gamez.zbd", "z"), put(other_x.parent_path() / "rebuild-game-folder.txt", "game=mw3\n");
+  put(wd / "install-left-behind.txt", elsewhere.string() + "\t" + (l / "install").string() + "\n" + other_x.string() + "\t" +
+                                          (dir / "Documents").string() + "\n" + (wd / "pilots").string() + "\t" + (l / "install").string() + "\n");
+  settle("untrusted");
+  EXPECT(text(elsewhere / "zbd" / "c1" / "gamez.zbd") == "z" && text(other_x / "zbd" / "c1" / "gamez.zbd") == "z" &&
+         text(wd / "pilots" / "Deathstalker.mw3") == "pilot" && !fs::exists(wd / "install-left-behind.txt"));
+  ::chflags(held.c_str(), 0);
+  fs::remove_all(dir, ec);
+}
+#endif
+
+// A second user of an all-users install (docs/upgrade-audit.md): the first user's start filled L's install/ and video/;
+// the second user's has nothing of its own to move, reads L's copy in place (the game folder's own, ahead of anything
+// else) and its converted movies, and nothing is imported or written to mw3.cfg.
+TEST(sdl_game_folder_second_user_reads_l_in_place) {
+  namespace fs = std::filesystem;
+  const fs::path dir = fs::path(MW3_TEST_TMP) / "game_folder_second_user";
+  std::error_code ec;
+  fs::remove_all(dir, ec);
+  auto put = [](const fs::path& p, const std::string& t) { fs::create_directories(p.parent_path()), std::ofstream(p, std::ios::binary) << t; };
+  ProcessEnvVar kind("MW3_INSTALL_KIND", "folder");
+  const fs::path l = dir / "Program Files" / "BattleTech" / "MechWarrior 3", wd2 = dir / "user2";
+  put(l / "mw3", "program");
+  put(l / "rebuild-files.sha256", rekit::sha256_path_hex(l / "mw3") + "  mw3\n");
+  put(l / "rebuild-game-folder.txt", "game=mw3\n");
+  put(l / "install" / "mw3-install.txt", "ours\n"), put(l / "install" / "zbd" / "c1" / "gamez.zbd", "z");
+  put(l / "install" / "video" / "intro.avi", "the original's movie"), put(l / "video" / "intro.fmv", "converted");
+  fs::create_directories(wd2);
+  const sdlfe::GameFolderSettle g = sdlfe::mw3_settle_game_folder(wd2.string(), "", (l / "mw3").string());
+  for (const std::string& line : g.log) std::printf("  user 2: %s\n", line.c_str());
+  EXPECT(g.install.empty() && !fs::exists(wd2 / "install") && !fs::exists(wd2 / "video") && !fs::exists(wd2 / "mw3.cfg"));
+  const std::string own = sdlfe::own_game_files("mw3", (l / "mw3").string());
+  EXPECT(fs::path(own) == (l / "install").make_preferred());
+  const std::string media = sdlfe::media_dir(own, wd2.string());
+  EXPECT(fs::path(media) == l && sdlfe::movies_missing(own, media) == 0);
   fs::remove_all(dir, ec);
 }
 

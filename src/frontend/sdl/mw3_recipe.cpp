@@ -7,14 +7,23 @@
 #include <cctype>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <stdexcept>
 #include <utility>
+
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 
 #include "frontend/sdl/launcher_notes.h"
 #include "frontend/sdl/movie_import.h"
 #include "frontend/sdl/sdl_install.h"
 #include "frontend/sdl/sdl_update.h"
 #include "rekit/game_folder.h"
+#include "rekit/hash.h"
 #include "rekit/manifest.h"
 #include "gamez/zutil/zutl_path.h"
 #include "mech3/game_setup.h"
@@ -322,6 +331,95 @@ bool left_game_folder(const fs::path& x, const std::string& l, const char* key) 
   }
   return !ec;
 }
+// A symbolic link, or on Windows any reparse point (a junction MinGW takes for a plain folder): never removed through.
+bool link_at(const fs::path& p) {
+  std::error_code ec;
+  if (fs::is_symlink(fs::symlink_status(p, ec))) return true;
+#if defined(_WIN32)
+  const DWORD a = GetFileAttributesW(p.wstring().c_str());
+  return a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+#else
+  return false;
+#endif
+}
+
+// What a move left behind: its copy checked whole into `to` (the kit's copy, verify, then remove), the source not all
+// removed (a file held open, or no right to delete it). Recorded in the user folder and retried at each start; only a
+// file whose copy at `to` is the same (relative path, size and SHA-256) goes, then the folders left empty; anything
+// else stays, said. Never a link, nor through one.
+constexpr const char* kLeftBehind = "install-left-behind.txt";
+bool clear_left(const fs::path& left, const fs::path& to, std::string* kept) {
+  std::error_code ec;
+  if (!fs::exists(fs::symlink_status(left, ec))) return true;
+  if (link_at(left)) return *kept = left.string() + " (a link)", false;
+  std::vector<fs::path> dirs;
+  bool all = true;
+  for (fs::recursive_directory_iterator it(left, ec), end; !ec && it != end; it.increment(ec)) {
+    const fs::path p = it->path(), rel = p.lexically_relative(left);
+    std::error_code e;
+    if (link_at(p)) {
+      it.disable_recursion_pending();
+      if (kept->empty()) *kept = p.string();
+      all = false;
+    } else if (it->is_directory(e)) {
+      dirs.push_back(p);
+    } else if (fs::is_regular_file(to / rel, e) && fs::file_size(to / rel, e) == fs::file_size(p, e) && !e &&
+               !rekit::sha256_path_hex(p).empty() && rekit::sha256_path_hex(p) == rekit::sha256_path_hex(to / rel)) {
+      fs::permissions(p, fs::perms::owner_write, fs::perm_options::add, e);
+      if (!fs::remove(p, e)) {
+        if (kept->empty()) *kept = p.string();
+        all = false;
+      }
+    } else {
+      if (kept->empty()) *kept = p.string();
+      all = false;
+    }
+  }
+  if (ec) return *kept = left.string() + " (" + ec.message() + ")", false;
+  for (auto d = dirs.rbegin(); d != dirs.rend(); ++d) fs::remove(*d, ec);  // deepest first; only empty ones go
+  fs::remove(left, ec);
+  return all && !fs::exists(left, ec);
+}
+
+// Moves' leftovers (`add`, and the record's "<left>\t<to>" lines) retried: those cleared dropped and returned, the rest
+// kept in the record for the next start.
+// The record is a file anyone can edit: a line is acted on only when `trusted` takes it (the caller's own places);
+// any other is said and dropped, nothing deleted.
+std::vector<fs::path> retry_left(const std::string& write_dir, const std::vector<std::pair<fs::path, fs::path>>& add,
+                                 const std::function<bool(const fs::path&, const fs::path&)>& trusted, std::vector<std::string>* log) {
+  std::vector<fs::path> cleared;
+  const fs::path rec = fs::path(write_dir) / kLeftBehind;
+  std::vector<std::pair<fs::path, fs::path>> lines = add;
+  {
+    std::ifstream in(rec);
+    for (std::string line; std::getline(in, line);) {
+      if (!line.empty() && line.back() == '\r') line.pop_back();
+      if (const size_t tab = line.find('\t'); tab != std::string::npos && tab > 0)
+        lines.push_back({zutl::path_from_config(line.substr(0, tab)), zutl::path_from_config(line.substr(tab + 1))});
+    }
+  }
+  std::string text;
+  std::error_code ec;
+  for (const auto& [left, to] : lines) {
+    if (text.find(left.string() + "\t") != std::string::npos) continue;  // once
+    if (!trusted(left, to)) {
+      log->push_back("a left-behind line not for this game's places, dropped (nothing removed): " + left.string() + " -> " + to.string());
+      continue;
+    }
+    std::string kept;
+    if (clear_left(left, to, &kept)) {
+      log->push_back("left behind by a move, now removed: " + left.string());
+      cleared.push_back(left);
+      continue;
+    }
+    log->push_back("left behind by a move: " + left.string() + " still holds " + kept + ": tried again at the next start");
+    text += left.string() + "\t" + to.string() + "\n";
+  }
+  if (text.empty()) fs::remove(rec, ec);
+  else std::ofstream(rec, std::ios::binary) << text;
+  return cleared;
+}
+
 // The left folder's empty folders removed, then its mark and the folder itself when nothing else is left; anything
 // else keeps it (and its mark). An all-users one may refuse a user: its Setup clears it at the next run.
 void tidy_left_folder(const fs::path& x, std::vector<std::string>* log) {
@@ -356,6 +454,11 @@ GameFolderSettle mw3_settle_game_folder(const std::string& write_dir, const std:
       out.log.push_back("game folder not marked: " + error);
   }
   const fs::path from = fs::path(write_dir) / "install", to = fs::path(l.folder) / "install";
+  std::vector<std::pair<fs::path, fs::path>> left;  // moved, checked, but the source not all removed
+  const auto note_left = [&](const rekit::InstallMove& m, const fs::path& f, const fs::path& t) {
+    std::error_code e;
+    if (m.moved && fs::exists(fs::symlink_status(f, e))) left.push_back({f, t});
+  };
   const auto owned = [](const std::string& d) {
     std::error_code e;
     return fs::is_regular_file(fs::path(d) / "mw3-install.txt", e) || fs::is_regular_file(fs::path(d) / rekit::kFilesManifest, e);
@@ -366,6 +469,7 @@ GameFolderSettle mw3_settle_game_folder(const std::string& write_dir, const std:
     // Moved only while mw3.cfg names it (or nothing): a copy the player chose since stays theirs.
     const rekit::InstallMove m = rekit::move_user_install(from.string(), to.string(), owned, cfg_install);
     out.log.push_back(m.why);
+    note_left(m, from, to);
     if (m.moved && save_install(write_dir, fs::path(to).make_preferred().string())) {
       out.install = fs::path(to).make_preferred().string();
       out.log.push_back("install " + out.install + " saved to mw3.cfg");
@@ -383,16 +487,19 @@ GameFolderSettle mw3_settle_game_folder(const std::string& write_dir, const std:
     out.log.push_back("the game files are in an earlier game folder of ours: " + x.string());
     const rekit::InstallMove m = rekit::move_user_install(ci.string(), to.string(), owned, cfg_install);
     out.log.push_back("from " + x.string() + ": " + m.why);
+    note_left(m, ci, to);
     if (m.moved) {
       if (save_install(write_dir, fs::path(to).make_preferred().string())) {
         out.install = fs::path(to).make_preferred().string();
         out.log.push_back("install " + out.install + " saved to mw3.cfg");
       }
       const fs::path xv = x / "video", lv = fs::path(l.folder) / "video";
-      if (fs::exists(xv, ec) && !fs::is_empty(xv, ec))
-        out.log.push_back("video from " + x.string() + ": " +
-                          rekit::move_user_install(xv.string(), lv.string(), [](const std::string&) { return true; }, "").why);
-      tidy_left_folder(x, &out.log);
+      if (fs::exists(xv, ec) && !fs::is_empty(xv, ec)) {
+        const rekit::InstallMove mv = rekit::move_user_install(xv.string(), lv.string(), [](const std::string&) { return true; }, "");
+        out.log.push_back("video from " + x.string() + ": " + mv.why);
+        note_left(mv, xv, lv);
+      }
+      if (left.empty()) tidy_left_folder(x, &out.log);  // else once the leftovers are cleared
       in_l = true;
     }
   }
@@ -405,8 +512,20 @@ GameFolderSettle mw3_settle_game_folder(const std::string& write_dir, const std:
     if (fs::exists(mf, ec) || fs::exists(mt / rekit::kMovePartMark, ec)) {
       const rekit::InstallMove mm = rekit::move_user_install(mf.string(), mt.string(), [](const std::string&) { return true; }, "");
       out.log.push_back("video: " + mm.why);
+      note_left(mm, mf, mt);
     }
   }
+  // Leftovers of this start's moves and earlier ones' retried; an earlier game folder they leave empty goes with them.
+  // Only this game's places: the user folder's install/ or video/, or one inside an earlier game folder of ours, into
+  // L's of the same name.
+  const auto same = [](const fs::path& a, const fs::path& b) { return a.lexically_normal() == b.lexically_normal(); };
+  const auto trusted = [&](const fs::path& lf, const fs::path& lt) {
+    const fs::path name = lf.lexically_normal().filename();
+    if ((name != "install" && name != "video") || !same(lt, fs::path(l.folder) / name)) return false;
+    return same(lf, fs::path(write_dir) / name) || left_game_folder(lf.lexically_normal().parent_path(), l.folder, "mw3");
+  };
+  for (const fs::path& gone : retry_left(write_dir, left, trusted, &out.log))
+    if (left_game_folder(gone.parent_path(), l.folder, "mw3")) tidy_left_folder(gone.parent_path(), &out.log);
   return out;
 }
 
