@@ -1,6 +1,8 @@
 #include "frontend/sdl/sdl_install.h"
 #include "frontend/sdl/system_pickers.h"
 #include "gamez/zutil/zutl_path.h"
+#include "rekit/family_root.h"
+#include "rekit/hash.h"
 #include "rekit/search.h"
 
 #include <sstream>
@@ -100,6 +102,47 @@ std::string media_dir(const std::string& install, const std::string& write_dir) 
 bool read_in_place(const std::string& install) {
   std::error_code ec;
   return !install.empty() && fs::is_directory(install, ec) && !fs::exists(fs::path(install) / "mw3-install.txt", ec);
+}
+
+std::string safe_codec(const std::string& install, const std::string& write_dir, const std::vector<std::string>& shared_roots,
+                       std::string* why) {
+  std::string ignored;
+  std::string& w = why ? *why : ignored;
+  w.clear();
+  std::error_code ec;
+  fs::path src;
+  for (const auto& e : fs::directory_iterator(install, ec)) {  // any case, as the disc has it
+    std::string n = e.path().filename().string();
+    for (char& c : n) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    if (n == "ir50_32.dll") src = e.path();
+  }
+  if (src.empty() || write_dir.empty()) return {};
+  const fs::path dir = fs::path(write_dir) / "codec", copy = dir / "Ir50_32.dll";
+  fs::create_directories(dir, ec);
+  if (!fs::copy_file(src, copy, fs::copy_options::overwrite_existing, ec) || ec)
+    return w = "the Indeo codec could not be copied into " + dir.string() + " (" + ec.message() + ")", std::string();
+  if (rekit::sha256_file_hex(copy.string()) == kIndeoSha256) return copy.string();
+  const fs::path in = fs::weakly_canonical(install, ec);
+  for (const std::string& root : shared_roots) {
+    if (root.empty()) continue;
+    const fs::path r = fs::weakly_canonical(root, ec);
+    const fs::path rel = in.lexically_relative(r);
+    if (!rel.empty() && *rel.begin() != "..") {
+      fs::remove(copy, ec);
+      return w = "the Indeo codec in " + fs::path(install).make_preferred().string() +
+                 " is not the one MechWarrior 3 shipped, and that folder is shared by every user of this computer: it is not "
+                 "loaded, so the movies play from their converted copies or not at all",
+             std::string();
+    }
+  }
+  return copy.string();  // another build in a player's own copy (a disc of another country, perhaps), as before
+}
+
+std::vector<std::string> shared_family_roots() {
+  std::vector<std::string> roots = {rekit::default_family_root(true)};
+  rekit::FamilyRoot r;
+  if (rekit::read_family_root(&r) && r.scope == "all") roots.push_back(r.root);
+  return roots;
 }
 
 std::string own_game_files(const std::string& key, const std::string& from) {

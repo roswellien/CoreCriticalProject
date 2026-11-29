@@ -766,17 +766,6 @@ std::string flat(const std::string& s) {
   return out;
 }
 
-// The install's Indeo 5 codec, any case.
-std::string codec_path(const std::string& install) {
-  std::error_code ec;
-  for (const auto& e : std::filesystem::directory_iterator(install, ec)) {
-    std::string n = e.path().filename().string();
-    for (char& c : n) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-    if (n == "ir50_32.dll") return e.path().string();
-  }
-  return {};
-}
-
 }  // namespace
 
 namespace {
@@ -1239,7 +1228,11 @@ int program(int argc, char** argv) {
   // 5 codec in the 32-bit helper (ours, FIX (A): sdl_vfw.h); the importer's
   // files only when it is missing or fails.
   std::unique_ptr<sdlfe::SdlVfwHelper> vfw;
-  const std::string helper = vfw_helper_path(a.vfw_helper), codec = codec_path(a.install);
+  // The codec through safe_codec (2026-11-28): a private copy, and an unknown build never from a folder every user writes.
+  const std::string helper = vfw_helper_path(a.vfw_helper);
+  std::string codec_why;
+  const std::string codec = helper.empty() ? std::string() : sdlfe::safe_codec(a.install, a.write_dir, sdlfe::shared_family_roots(), &codec_why);
+  if (!codec_why.empty()) std::printf("mw3: movies: %s\n", codec_why.c_str());
   if (!helper.empty() && !codec.empty()) {
     vfw = std::make_unique<sdlfe::SdlVfwHelper>(helper, codec);
     const bool up = vfw->ready();

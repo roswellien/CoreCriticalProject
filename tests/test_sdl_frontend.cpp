@@ -8615,6 +8615,40 @@ TEST(sdl_program_launcher_says_the_picker_is_opening_before_it_asks) {
   std::filesystem::remove_all(dir, ec);
 }
 
+// The movies' Indeo codec loaded safely (2026-11-28; Windows' helper loads it): a private copy in the user folder is
+// what is loaded; the build MW3 shipped from anywhere; another build from a player's own copy, but never from an
+// all-users family folder every user can write (refused, said, no copy left).
+TEST(sdl_indeo_codec_is_a_checked_private_copy) {
+  namespace fs = std::filesystem;
+  const std::string dir = std::string(MW3_TEST_TMP) + "/indeo_codec";
+  std::error_code ec;
+  fs::remove_all(dir, ec);
+  const std::string shared = dir + "/Program Files/BattleTech", wd = dir + "/user";
+  const std::string family = shared + "/MechWarrior 3/install", own = dir + "/MicroProse/MechWarrior 3";
+  for (const std::string& d : {family, own, wd}) fs::create_directories(d, ec);
+  const std::string shipped = std::string(MW3_GAME_DIR) + "/Ir50_32.dll";
+  if (!fs::exists(shipped, ec)) return;
+  std::string why;
+  // The shipped build, in the shared family folder (named in lower case there): its private copy.
+  fs::copy_file(shipped, family + "/ir50_32.dll", ec);
+  std::string got = sdlfe::safe_codec(family, wd, {shared}, &why);
+  EXPECT(got == wd + "/codec/Ir50_32.dll" && why.empty() && rekit::sha256_file_hex(got) == sdlfe::kIndeoSha256);
+  // Another build there: refused, said, the copy gone.
+  std::ofstream(family + "/ir50_32.dll", std::ios::trunc) << "planted";
+  got = sdlfe::safe_codec(family, wd, {shared}, &why);
+  std::printf("  planted: %s\n", why.c_str());
+  EXPECT(got.empty() && why.find("is not the one MechWarrior 3 shipped") != std::string::npos && !fs::exists(wd + "/codec/Ir50_32.dll", ec));
+  // Another build in a player's own copy (outside every shared folder): loaded from its private copy, as before.
+  std::ofstream(own + "/Ir50_32.dll") << "another country's";
+  got = sdlfe::safe_codec(own, wd, {shared}, &why);
+  std::ifstream f(got);
+  const std::string text((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+  EXPECT(got == wd + "/codec/Ir50_32.dll" && why.empty() && text == "another country's");
+  // None in the install, or no user folder: nothing.
+  EXPECT(sdlfe::safe_codec(wd, wd, {shared}, &why).empty() && sdlfe::safe_codec(own, "", {shared}, &why).empty());
+  fs::remove_all(dir, ec);
+}
+
 // One variable set for a test's spawned programs, put back as it was after.
 struct ProcessEnvVar {
   std::string name, old;

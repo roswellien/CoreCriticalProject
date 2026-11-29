@@ -56,6 +56,16 @@ std::string own_game_files(const std::string& key, const std::string& from = {})
 // is read where it is), except one a rebuild's own copying made (its mw3-install.txt): that one is copied into the
 // game's folder as before (issue #10, 2026-11-23).
 bool read_in_place(const std::string& install);
+// The Indeo 5 codec the movies' 32-bit helper loads (Windows; ours, FIX (A): sdl_vfw.h), made safe to load
+// (2026-11-28): the install's Ir50_32.dll copied into this user's own folder (<write_dir>/codec), the copy hashed and
+// loaded, so the file checked is the file loaded. The build MechWarrior 3 shipped (kIndeoSha256) always; another only
+// when the install is in none of `shared_roots` (the all-users family folders, which every user can write): there it
+// is refused and `why` says so. "" when there is none, none may be loaded, or the copy fails.
+inline constexpr const char* kIndeoSha256 = "56760e0ea8c8709f4a0c34bee7289a87188aedd8bddfd05f8f62bee2f3f91238";
+std::string safe_codec(const std::string& install, const std::string& write_dir, const std::vector<std::string>& shared_roots,
+                       std::string* why);
+// The all-users family folders: the platform's default and the recorded root when its scope is all users.
+std::vector<std::string> shared_family_roots();
 
 // mw3.cfg's install= line set to `install` (added, or replacing the old one),
 // the other lines kept; false when the file cannot be written.
