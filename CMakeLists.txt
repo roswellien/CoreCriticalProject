@@ -53,6 +53,26 @@ endif()
 file(CONFIGURE OUTPUT ${CMAKE_BINARY_DIR}/games_catalog.cpp
      CONTENT "// Written by CMake from src/upgrades/update/games.json: do not edit.\nnamespace upgrades::update {\nextern const char kBuiltinCatalog[];\nconst char kBuiltinCatalog[] = R\"mw3catalog(@MW3_CATALOG_TEXT@)mw3catalog\";\n}  // namespace upgrades::update\n"
      @ONLY)
+# The known-files table (ours, 2026-11-29; tools/package/known_files.py): the files releases before
+# rebuild-files.sha256 shipped, by name and sum, built into mw3 for the old installs at its start
+# (mw3_old_installs.cpp). Raw literals of 12000 bytes at most, one after another (MSVC: 16380 a literal).
+set(MW3_KNOWN_FILES ${CMAKE_CURRENT_SOURCE_DIR}/tools/package/known-files.txt)
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${MW3_KNOWN_FILES})
+file(READ ${MW3_KNOWN_FILES} MW3_KF_TEXT)
+if(MW3_KF_TEXT MATCHES "\\)mw3kf\"")
+  message(FATAL_ERROR "known-files.txt holds the literal's end")
+endif()
+string(LENGTH "${MW3_KF_TEXT}" MW3_KF_SIZE)
+set(MW3_KF_PARTS "")
+set(MW3_KF_AT 0)
+while(MW3_KF_AT LESS MW3_KF_SIZE)
+  string(SUBSTRING "${MW3_KF_TEXT}" ${MW3_KF_AT} 12000 MW3_KF_PART)
+  string(APPEND MW3_KF_PARTS "R\"mw3kf(${MW3_KF_PART})mw3kf\"\n")
+  math(EXPR MW3_KF_AT "${MW3_KF_AT} + 12000")
+endwhile()
+file(CONFIGURE OUTPUT ${CMAKE_BINARY_DIR}/known_files.cpp
+     CONTENT "// Written by CMake from tools/package/known-files.txt: do not edit.\nnamespace sdlfe {\nextern const char kMw3KnownFiles[];\nconst char kMw3KnownFiles[] =\n@MW3_KF_PARTS@;\n}  // namespace sdlfe\n"
+     @ONLY)
 # The update check and the games catalog (ours, src/upgrades/update; launcher split b6): no game code, so the launcher
 # links it alone; mw3core links it for the mods' needs (mod_needs.cpp).
 add_library(mw3update STATIC
@@ -869,6 +889,7 @@ if(SDL3_FOUND)
                 src/frontend/sdl/gdi_font_size.cpp
                 src/frontend/sdl/text_fit.cpp src/frontend/sdl/launcher_notes.cpp src/frontend/sdl/movie_import.cpp
                 src/frontend/sdl/mw3_recipe.cpp
+                src/frontend/sdl/mw3_old_installs.cpp ${CMAKE_BINARY_DIR}/known_files.cpp
                 src/frontend/sdl/vulkan_check.cpp)
     target_link_libraries(mw3text PUBLIC mw3sdl SDL3_ttf::SDL3_ttf)
     if(NOT MW3_PACKAGE)

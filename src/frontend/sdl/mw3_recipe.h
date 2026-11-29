@@ -55,12 +55,17 @@ std::string mw3_default_out(const std::string& write_dir, const std::string& pro
 // folder's install/ moves into L/install once when it is MechWarrior 3's own copy (mw3-install.txt or the kit's
 // manifest; never a player's copy, rekit::move_user_install); mw3.cfg's install= then names the new place when it
 // named the old one (`install` the new place, else ""). `log` lines for the run's log.
+// `waiting`: the moves' leftovers still there after this start's retry (tried again at each start).
 struct GameFolderSettle {
   std::string folder;
   std::string install;
   std::vector<std::string> log;
+  std::vector<std::string> waiting;
 };
 GameFolderSettle mw3_settle_game_folder(const std::string& write_dir, const std::string& cfg_install, const std::string& program = {});
+// The words for the menu's corner (MenuHooks::start_note) about `waiting`: each said once (kept in the user folder's
+// install-left-said.txt), then retried quietly; one no longer waiting leaves the file, which goes when empty. "" none.
+std::string mw3_settle_note(const std::string& write_dir, const std::vector<std::string>& waiting);
 
 // Where a disc's music is written by an install: "" (none) when the user folder's music/ already holds tracks (the
 // player's own rips, read before L's; docs/upgrade-audit.md), else <media>/music.

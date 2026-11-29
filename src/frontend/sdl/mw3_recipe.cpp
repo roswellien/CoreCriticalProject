@@ -579,7 +579,37 @@ GameFolderSettle mw3_settle_game_folder(const std::string& write_dir, const std:
   };
   for (const fs::path& gone : retry_left(write_dir, left, trusted, &out.log))
     if (left_game_folder(gone.parent_path(), l.folder, "mw3")) tidy_left_folder(gone.parent_path(), &out.log);
+  std::ifstream rec(fs::path(write_dir) / kLeftBehind);
+  for (std::string line; std::getline(rec, line);) {
+    if (!line.empty() && line.back() == '\r') line.pop_back();
+    if (const size_t tab = line.find('\t'); tab != std::string::npos && tab > 0) out.waiting.push_back(line.substr(0, tab));
+  }
   return out;
+}
+
+std::string mw3_settle_note(const std::string& write_dir, const std::vector<std::string>& waiting) {
+  if (write_dir.empty()) return {};
+  const fs::path said = fs::path(write_dir) / "install-left-said.txt";
+  std::vector<std::string> before;
+  {
+    std::ifstream in(said);
+    for (std::string line; std::getline(in, line);) {
+      if (!line.empty() && line.back() == '\r') line.pop_back();
+      if (!line.empty()) before.push_back(line);
+    }
+  }
+  std::string words, text, was;
+  for (const std::string& b : before) was += b + "\n";
+  for (const std::string& w : waiting) {
+    text += w + "\n";
+    if (std::find(before.begin(), before.end(), w) != before.end()) continue;
+    words += (words.empty() ? "" : " ") + std::string("Some of MechWarrior 3's earlier files in ") + w +
+             " could not be removed yet; they will be tried again at the next start.";
+  }
+  std::error_code ec;
+  if (text.empty()) fs::remove(said, ec);
+  else if (text != was) std::ofstream(said, std::ios::binary) << text;
+  return words;
 }
 
 std::string disc_music_dir(const std::string& media, const std::string& write_dir) {

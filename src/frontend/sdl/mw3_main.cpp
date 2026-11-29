@@ -91,6 +91,7 @@
 #include "frontend/sdl/sdl_games.h"
 #include "frontend/sdl/sdl_install.h"
 #include "frontend/sdl/movie_import.h"
+#include "frontend/sdl/mw3_old_installs.h"
 #include "frontend/sdl/mw3_recipe.h"
 #include "rekit/sdl/setup_serve.h"
 #include "rekit/status.h"
@@ -196,6 +197,7 @@ struct Args {
   SDL_Window* launcher_window = nullptr;  // the launcher's, for the game to take (one window; ours)
   std::string install, write_dir, mission, variant, dialog_file, dialog_name, shot, movie;
   std::string cfg_install;  // mw3.cfg's install= (the command line's wins)
+  std::string start_note;   // ours: the menu corner's one-time words (the settle step's leftovers, old installs)
   std::string cfg_mw1_game;  // mw3.cfg's mw1_game= (ours: the launcher's MechWarrior 1989 folder)
   std::string cfg_joystick, cfg_joystick_axes;  // mw3.cfg's joystick=, joystick_axes= (ours, W54: sdl_input.h)
   int raw_mouse = -1, cfg_raw_mouse = -1;   // --raw-mouse / --no-raw-mouse, mw3.cfg's rawmouse= (rawmouse_mac= on the Mac; ours, issue #15)
@@ -622,7 +624,27 @@ void settle_game_folder(Args& a) {
   const sdlfe::GameFolderSettle g = sdlfe::mw3_settle_game_folder(a.write_dir, a.cfg_install);
   for (const std::string& line : g.log) std::printf("mw3: %s\n", line.c_str());
   if (!g.install.empty()) a.cfg_install = g.install;
+  a.start_note = sdlfe::mw3_settle_note(a.write_dir, g.waiting);
 }
+
+#if defined(MW3_PACKAGE_BUILD)
+// Old installs no uninstaller points to (ours, 2026-11-29; mw3_old_installs.h), after the settle step has taken an
+// earlier folder's install/: a player's package build only. What stayed or waits joins the corner's words, after the
+// settle step's.
+void clear_old_installs(Args& a) {
+  if (a.write_dir.empty() || a.hidden) return;
+  rekit::OldInstallGame game;
+  std::string why;
+  if (!sdlfe::mw3_old_install_game(sdlfe::mw3_old_install_places(), a.write_dir, &game, &why)) {
+    std::printf("mw3: old installs: the known-files table refused (%s): none looked for\n", why.c_str());
+    return;
+  }
+  const char* base = SDL_GetBasePath();
+  const sdlfe::OldInstallsStart r = sdlfe::mw3_clear_old_installs(game, base ? base : "", a.write_dir);
+  for (const std::string& line : r.log) std::printf("mw3: %s\n", line.c_str());
+  if (!r.note.empty()) a.start_note += (a.start_note.empty() ? "" : " ") + r.note;
+}
+#endif
 
 // --install-from (ours, disc_install.h): the disc's files into a folder of
 // our own, no Windows installer run, the patch with it when given (then not
@@ -997,6 +1019,9 @@ int program(int argc, char** argv) {
     return 0;  // started again from its game folder
   }
   settle_game_folder(a);
+#if defined(MW3_PACKAGE_BUILD)
+  clear_old_installs(a);
+#endif
   // Ours (docs/mods-campaigns-plan.md): a plain start mounts no mods, the main menu plays the original;
   // mw3.cfg's mod= lines are only moved to the campaign entries (entries_migrate), mods mount for --entry
   // (and --mod NAME, for checks and modders).
@@ -1509,6 +1534,7 @@ rekit::sdl::MenuHooks menu_hooks(const Args& a, mech3::Mech3App& app, mech3::Gam
     h.update.allow_file = true, h.update.no_restart = true;
   }
   h.quit = [&pump] { pump.post_quit(); };  // as the window's close button: the game's own way out
+  h.start_note = a.start_note;  // ours: said once in the corner, before the SETUP hint
   // Checks (RE_KIT_TEST) open no page or folder in the player's browser or file manager: the address is logged only.
   h.open_url = [](const std::string& url) {
     if (SDL_getenv("RE_KIT_TEST")) {

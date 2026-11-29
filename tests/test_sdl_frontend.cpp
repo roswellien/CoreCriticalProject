@@ -81,6 +81,7 @@ int unsetenv(const char* name) { return _putenv_s(name, ""); }
 #include "frontend/sdl/sdl_input.h"
 #include "mech3/controls_cfg.h"
 #include "frontend/sdl/sdl_install.h"
+#include "frontend/sdl/mw3_old_installs.h"
 #include "frontend/sdl/mw3_recipe.h"
 #include "frontend/sdl/launcher_own.h"
 #include "mech3/game_setup.h"
@@ -9013,8 +9014,13 @@ TEST(sdl_game_folder_retries_what_a_move_left_behind) {
   EXPECT(text(l / "install" / "zbd" / "c1" / "gamez.zbd") == "z" &&
          text(wd / "mw3.cfg").find("install=" + (l / "install").make_preferred().string()) != std::string::npos);
   EXPECT(fs::exists(held) && fs::exists(wd / "install-left-behind.txt") && fs::exists(x / "rebuild-game-folder.txt"));
-  settle("still held");  // tried again, still there: the record stays
+  // Said once in the corner (MenuHooks::start_note), then retried quietly.
+  EXPECT(first.waiting.size() == 1 && first.waiting[0] == (x / "install").string());
+  const std::string said = sdlfe::mw3_settle_note(wd.string(), first.waiting);
+  EXPECT(said.find((x / "install").string()) != std::string::npos && said.find("tried again at the next start") != std::string::npos);
+  const sdlfe::GameFolderSettle again = settle("still held");  // tried again, still there: the record stays
   EXPECT(fs::exists(held) && fs::exists(wd / "install-left-behind.txt"));
+  EXPECT(again.waiting == first.waiting && sdlfe::mw3_settle_note(wd.string(), again.waiting).empty());
   // Released (the file closed): removed at the next start, the earlier game folder with it, the record gone.
   ::chflags(held.c_str(), 0);
   put(x / "install" / "zbd" / "c1" / "mine.txt", "someone's");  // nothing of L's: kept
@@ -9023,8 +9029,10 @@ TEST(sdl_game_folder_retries_what_a_move_left_behind) {
   EXPECT(!fs::exists(held) && text(x / "install" / "zbd" / "c1" / "mine.txt") == "someone's" &&
          text(x / "install" / "zbd" / "c1" / "same.txt") == "AB" && fs::exists(wd / "install-left-behind.txt") && fs::exists(x));
   fs::remove(x / "install" / "zbd" / "c1" / "mine.txt"), fs::remove(x / "install" / "zbd" / "c1" / "same.txt");
-  settle("cleared");
+  const sdlfe::GameFolderSettle cleared = settle("cleared");
   EXPECT(!fs::exists(x) && !fs::exists(wd / "install-left-behind.txt") && text(wd / "pilots" / "Deathstalker.mw3") == "pilot");
+  EXPECT(cleared.waiting.empty() && sdlfe::mw3_settle_note(wd.string(), cleared.waiting).empty() &&
+         !fs::exists(wd / "install-left-said.txt"));
   // A record line for any other place (the record is a file anyone can edit), even one holding exactly L's files:
   // dropped, nothing removed. Also one into another folder than L's.
   const fs::path elsewhere = dir / "Documents" / "install", other_x = dir / "Somewhere" / "MechWarrior 3 Rebuild" / "install";
@@ -9039,6 +9047,73 @@ TEST(sdl_game_folder_retries_what_a_move_left_behind) {
   fs::remove_all(dir, ec);
 }
 #endif
+
+// Old installs no uninstaller points to (ours, 2026-11-29; mw3_old_installs.h): under a check the machine's folders
+// come only from MW3_OLD_INSTALLS_ROOT (none without it); the built-in table is tools/package/known-files.txt and the
+// kit takes it; at a start an earlier Setup's folder loses only what is ours, a registered one, the launcher's (no
+// unins000.*) and this install's own stay, and what stayed is said once.
+TEST(sdl_old_installs_at_the_start) {
+  namespace fs = std::filesystem;
+  const fs::path dir = fs::path(MW3_TEST_TMP) / "old_installs";
+  std::error_code ec;
+  fs::remove_all(dir, ec);
+  auto put = [](const fs::path& p, const std::string& t) { fs::create_directories(p.parent_path()), std::ofstream(p, std::ios::binary) << t; };
+  auto text = [](const fs::path& p) {
+    std::ifstream f(p, std::ios::binary);
+    return std::string((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+  };
+  EXPECT(std::getenv("RE_KIT_TEST") != nullptr);
+  unsetenv("MW3_OLD_INSTALLS_ROOT");
+  {
+    const sdlfe::OldInstallPlaces none = sdlfe::mw3_old_install_places();
+    EXPECT(none.programs.empty() && none.roots.empty());  // a check never looks at the machine's own folders
+  }
+  const fs::path root = dir / "machine", wd = dir / "user", own = dir / "own" / "MechWarrior 3";
+  ProcessEnvVar stand_in("MW3_OLD_INSTALLS_ROOT", root.string().c_str());
+  const sdlfe::OldInstallPlaces places = sdlfe::mw3_old_install_places();
+  EXPECT(places.programs == (std::vector<std::string>{(root / "pf64").string(), (root / "pf32").string(), (root / "userpf").string()}));
+  EXPECT(places.roots == (std::vector<std::string>{(root / "pf64" / "BattleTech").string(), (root / "userpf" / "BattleTech").string()}));
+  // The table built in is the file beside known_files.py, and the kit takes it whole.
+  EXPECT(std::string(sdlfe::mw3_known_files_text()) == text(fs::path(MW3_ASSETS_FOR_TESTS).parent_path() / "tools" / "package" / "known-files.txt"));
+  rekit::OldInstallGame game;
+  std::string why;
+  EXPECT(sdlfe::mw3_old_install_game(places, wd.string(), &game, &why));
+  EXPECT(why.empty() && game.known_files.size() > 300 && game.key == "mw3" && game.app_ids.size() == 2 && game.folders.size() == 5);
+  EXPECT(game.players == (std::vector<std::string>{"music", "video"}) && game.user_folder == wd.string());
+  // An earlier Setup's folders: one whole, one with a file changed and a save, one registered, the launcher's.
+  auto setup_folder = [&](const fs::path& d, bool unins) {
+    put(d / "mw3.exe", "program"), put(d / "data" / "a.txt", "alpha");
+    put(d / "rebuild-files.sha256", rekit::sha256_path_hex(d / "mw3.exe") + "  mw3.exe\n" + rekit::sha256_path_hex(d / "data" / "a.txt") + "  data/a.txt\n");
+    put(d / "rebuild-game-folder.txt", "game=mw3\n");
+    if (unins) put(d / "unins000.dat", "dat"), put(d / "unins000.exe", "exe");
+  };
+  const fs::path whole = root / "pf64" / "MechWarrior 3 Rebuild", changed = root / "pf32" / "MechWarrior 3 Rebuild",
+                 registered = root / "userpf" / "MechWarrior 3 Rebuild", launcher = root / "userpf" / "BattleTech" / "MechWarrior 3";
+  setup_folder(whole, true), setup_folder(changed, true), setup_folder(registered, true), setup_folder(launcher, false);
+  setup_folder(own, true);
+  // One this user can't write (an all-users folder): left whole, said once, retried quietly after.
+  const fs::path locked = root / "pf64" / "BattleTech" / "MechWarrior 3";
+  setup_folder(locked, true);
+  fs::permissions(locked / "data", fs::perms::owner_write, fs::perm_options::remove);
+  fs::permissions(locked, fs::perms::owner_write, fs::perm_options::remove);
+  put(changed / "data" / "a.txt", "alpha, edited"), put(changed / "music" / "track02.ogg", "rip");
+  game.registered = [&] { return std::vector<fs::path>{registered}; };
+  const sdlfe::OldInstallsStart first = sdlfe::mw3_clear_old_installs(game, own.string(), wd.string());
+  for (const std::string& line : first.log) std::printf("  %s\n", line.c_str());
+  EXPECT(!fs::exists(whole));
+  EXPECT(text(changed / "data" / "a.txt") == "alpha, edited" && text(changed / "music" / "track02.ogg") == "rip" &&
+         !fs::exists(changed / "mw3.exe") && !fs::exists(changed / "unins000.exe"));
+  EXPECT(fs::exists(registered / "mw3.exe") && fs::exists(launcher / "mw3.exe") && fs::exists(own / "mw3.exe") && fs::exists(own / "unins000.exe"));
+  EXPECT(first.note.find(changed.string()) != std::string::npos && first.note.find(whole.string()) == std::string::npos);
+  EXPECT(fs::exists(locked / "mw3.exe") && fs::exists(locked / "unins000.exe") && first.note.find(locked.string()) != std::string::npos);
+  const sdlfe::OldInstallsStart second = sdlfe::mw3_clear_old_installs(game, own.string(), wd.string());
+  for (const std::string& line : second.log) std::printf("  again: %s\n", line.c_str());
+  EXPECT(second.note.empty() && fs::exists(registered / "mw3.exe") && fs::exists(locked / "mw3.exe"));
+  EXPECT(fs::exists(wd / rekit::kOldInstallsSaid));
+  fs::permissions(locked, fs::perms::owner_write, fs::perm_options::add);
+  fs::permissions(locked / "data", fs::perms::owner_write, fs::perm_options::add);
+  fs::remove_all(dir, ec);
+}
 
 // A second user of an all-users install (docs/upgrade-audit.md): the first user's start filled L's install/ and video/;
 // the second user's has nothing of its own to move, reads L's copy in place (the game folder's own, ahead of anything
