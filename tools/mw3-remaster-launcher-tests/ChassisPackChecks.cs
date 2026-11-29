@@ -9,7 +9,7 @@ static class ChassisPackChecks
 {
     public static void Install(string archive, string output)
     {
-        var manager = new PackManager(output);
+        var manager = new PackManager(output, entryTicks: new PackEntryTicks(output, gameIsRunning: () => false));
         var installed = manager.InstallPack(archive);
         var rows = ChassisPack.Read(installed.DirectoryPath, installed);
         if (rows.Count == 0 || manager.InspectConflicts().Count != 0)
@@ -47,7 +47,7 @@ static class ChassisPackChecks
                 foreach(var (name,bytes) in resources)
                 {using var stream=zip.CreateEntry(name).Open(); stream.Write(bytes);}
             }
-            var manager=new PackManager(root); var installed=manager.InstallPack(archive);
+            var manager=new PackManager(root, entryTicks: new PackEntryTicks(root, gameIsRunning: () => false)); var installed=manager.InstallPack(archive);
             if(ChassisPack.Read(installed.DirectoryPath,installed).Single().Id!="community.test:mech")
                 throw new Exception("Chassis identity lost.");
             var old=JsonNode.Parse("""{"content_capabilities":{"prepared-mechs":[1]}}""")!.AsObject();

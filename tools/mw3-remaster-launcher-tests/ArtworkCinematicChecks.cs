@@ -35,7 +35,7 @@ static class ArtworkCinematicChecks
         try
         {
             const string host = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-            var manager = new PackManager(root);
+            var manager = new PackManager(root, entryTicks: new PackEntryTicks(root, gameIsRunning: () => false));
             string Archive(string id, string profile, string registry, Dictionary<string, byte[]> resources, Dictionary<string,string> formats)
             {
                 var files = resources.ToDictionary(p => p.Key, p => new { bytes = p.Value.Length,
