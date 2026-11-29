@@ -57,6 +57,7 @@
 #include "gamez/zinput/zinput.h"
 #include "mech3/controls_cfg.h"
 #include "mech3/mech_control.h"
+#include "mech3/mech_build.h"
 #include "platform/platform.h"
 #include "mech3/mech_fieldbase.h"
 #include "mech3/mech_pocket.h"
@@ -2277,6 +2278,67 @@ TEST(fix_pocket_commander_freed_once) {
   const bool yes = p && p->release();  // 0x0041520b: then the mech deletes its controls
   EXPECT(yes && inst == prev && prev->owner == &m && !pocket_globals().active);
   if (yes) delete p;  // once (ASan: the exe's way frees it twice)
+  m.controls = nullptr;
+  inst = saved;
+  delete prev;
+  pocket_calls() = PocketCalls{};
+}
+
+// #693 (FIX (bug), fixes.md): in the lance command panel the lancemate select
+// commands 167-170 pick lancemates 1-4; the throttle presets and the weapon
+// groups do nothing there, and a weapon group key doesn't reach the mech.
+// With fixes off the presets pick, as in the original.
+TEST(fix_pocket_lancemate_select_commands) {
+  using namespace mech3;
+  struct Hooks : MechBuildHooks {
+    void controls_command(MechControls*, int32_t) override {}
+    Handle view() override { return &tag; }
+    Handle view_target(Handle) override { return &tag; }
+    void view_target_command(Handle, int32_t cmd) override { reached.push_back(cmd); }
+    std::vector<int32_t> reached;
+    int tag = 0;
+  } hooks;
+  static std::vector<int32_t> picked, keys;
+  picked.clear();
+  keys.clear();
+  pocket_calls() = PocketCalls{};
+  pocket_calls().view_state = [](PocketControls&, int32_t) {};
+  pocket_calls().panel_pick = [](PocketControls&, int32_t unit) { return picked.push_back(unit), true; };
+  pocket_calls().player_keys = [](PocketControls&, int32_t cmd) { keys.push_back(cmd); };
+  Mech m;
+  auto* prev = new PlayerControls();
+  prev->construct(1);
+  prev->owner = &m;
+  m.controls = prev;
+  PlayerControls*& inst = player_controls_instance();
+  PlayerControls* const saved = inst;
+  inst = prev;
+  MechControls* c = lance_dispatch(prev, 2);
+  PocketControls* p = c ? c->pocket() : nullptr;
+  EXPECT(p != nullptr);
+  if (p) {
+    for (int32_t cmd : {167, 168, 169, 170, 0x1b, 0x1c, 0x1e, 0x23, 0x2c, 0x30}) p->command(cmd);
+    EXPECT((picked == std::vector<int32_t>{1, 2, 3, 4}) && keys.empty());
+    set_mech_build_hooks(&hooks);
+    player_command(0x2c);  // WEPGRP_1 in the panel: not to the mech
+    player_command(0x31);  // Shift+F1 still is
+    EXPECT((hooks.reached == std::vector<int32_t>{0x31}));
+    zfix::set_all(false);
+    picked.clear();
+    p->command(0x1b);
+    p->command(167);  // the original passes it to the player's keys, which ignore it
+    EXPECT((picked == std::vector<int32_t>{1}) && (keys == std::vector<int32_t>{167}));
+    hooks.reached.clear();
+    player_command(0x2c);
+    EXPECT((hooks.reached == std::vector<int32_t>{0x2c}));
+    zfix::set_all(true);
+    set_mech_build_hooks(nullptr);
+    c = p->leave(true);
+  }
+  // Outside the panel the select commands do nothing to the player's controls.
+  const float throttle = prev->throttle_target;
+  prev->command(167);
+  EXPECT(prev->throttle_target == throttle);
   m.controls = nullptr;
   inst = saved;
   delete prev;
