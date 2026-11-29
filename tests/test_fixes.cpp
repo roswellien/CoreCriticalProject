@@ -145,7 +145,6 @@ TEST(small_fixes_list_matches_its_gates) {
       {"A mech re-placed where it stands keeps to its ground.", {{"mech3/mech_place.cpp", 1}}},
       {"Torso auto return keeps the torso within its twist.", {{"mech3/mech_part_update.cpp", 1}}},
       {"Pause, salvage and briefing buttons have sounds.", {{"upgrades/sounds/menu_sounds.cpp", 3}}},
-      {"The mouse wheel scrolls the menus' lists.", {{"mech3/menu_widgets.cpp", 1}}},  // list_wheel_on
       {"A mission's last animation can be waited for.", {{"gamez/zeffect/zeff_anim_init.cpp", 1}}},
       {"An animation whose object is missing waits its turn.", {{"gamez/zeffect/zeff_anim_init.cpp", 1}}},
       {"Leaving c4b mission 5's or 6's area fails it.", {{"mech3/zrdraiv.cpp", 1}}},

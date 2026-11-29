@@ -1261,7 +1261,9 @@ void FileList::hide() {
   if (roll_image) roll_image->hide();
 }
 
-bool list_wheel_on() { return platform::list_wheel() || zfix::options().small_fixes; }
+// Ours, always on (2026-11-28, issue #20; upgrades-sort.md, (a)): a menu convenience, like the HUD's and the text's,
+// on no Upgrades switch (was under SMALL FIXES, 2026-11-25); `fixed` is off only on the probes' original path.
+bool list_wheel_on() { return platform::list_wheel() || zfix::options().fixed; }
 
 // Mech3.exe 1.2 @ 0x0048c910: the arrows light under the cursor and repeat
 // while the left button is held on them (after repeat_delay, then every

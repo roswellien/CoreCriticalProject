@@ -56,6 +56,9 @@ reminder.
   before moves itself into Applications/BattleTech/MechWarrior 3 the next
   time you start it, and starts again from there; its game files go beside
   it.
+- **The mouse wheel scrolls the menus' lists with SMALL FIXES off too.** It
+  is a convenience, not a change to how the game plays, so it no longer
+  sits under a switch.
 - **The SETUP reminder in the corner has no ×.** It could not be clicked in
   the game; every click is the game's, and the reminder fades away on its
   own.

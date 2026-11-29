@@ -29090,10 +29090,11 @@ TEST(message_box_over_a_gpu_frame_keeps_it_after_an_empty_lock) {
 // and OK on the throttle binds it stop-to-full as the defaults do, whatever
 // the lever's place at OK (the lever map then gives reverse); a slider scaled
 // from DirectInput's 0..65535.
-// Issue #20 (2026-11-25): under SMALL FIXES the mouse wheel over a menu's list does what its arrows do
-// (platform/list_wheel.h). The campaign's pilot list, padded with blank rows so it can scroll: down a notch a frame
-// to its foot and no further, then up to its head; with SMALL FIXES off a notch does nothing. Then the controls
-// screen: a notch down over its lists steps to the next command, a notch up back, and nothing with SMALL FIXES off.
+// Issue #20 (2026-11-25; always on since 2026-11-28, no switch): the mouse wheel over a menu's list does what its
+// arrows do (platform/list_wheel.h). The campaign's pilot list, padded with blank rows so it can scroll: down a notch a
+// frame to its foot and no further, then up to its head; with every Upgrades switch off a notch still moves it.
+// Then the controls screen: a notch down over its lists steps to the next command, a notch up back, and with the
+// switches off a notch down still steps.
 TEST(issue20_mouse_wheel_scrolls_the_menus_lists_headless) {
   if (!have_game()) return;
   W40Setup w("wheel_write");
@@ -29135,14 +29136,14 @@ TEST(issue20_mouse_wheel_scrolls_the_menus_lists_headless) {
         return false;
       }
       head = l.top;
-      zfix::options().small_fixes = false;  // off: a notch is nothing
+      zfix::options().small_fixes = zfix::options().water = zfix::options().mfb_regroup = zfix::options().improved_ai = zfix::options().artemis = false;  // every Upgrades switch off: the wheel still works
       l.top = 0, l.layout();
       mi->z -= 1;
       stage = 3;
     } else if (stage == 3 && p) {
       mech3::FileList& l = p->pilots;
       off_top = l.top;
-      zfix::options().small_fixes = true;
+      zfix::options().small_fixes = zfix::options().water = zfix::options().mfb_regroup = zfix::options().improved_ai = zfix::options().artemis = true;
       while (l.item_count() > real) {
         std::free(l.items.back()->text);
         delete l.items.back();
@@ -29175,12 +29176,12 @@ TEST(issue20_mouse_wheel_scrolls_the_menus_lists_headless) {
       stage = 8;
     } else if (stage == 8 && c) {
       cmd_up = c->commands.first;
-      zfix::options().small_fixes = false;
+      zfix::options().small_fixes = zfix::options().water = zfix::options().mfb_regroup = zfix::options().improved_ai = zfix::options().artemis = false;
       mi->z -= 1;
       stage = 9;
     } else if (stage == 9 && c) {
       cmd_off = c->commands.first;
-      zfix::options().small_fixes = true;
+      zfix::options().small_fixes = zfix::options().water = zfix::options().mfb_regroup = zfix::options().improved_ai = zfix::options().artemis = true;
       return true;
     }
     return ++wait > 600;
@@ -29190,8 +29191,8 @@ TEST(issue20_mouse_wheel_scrolls_the_menus_lists_headless) {
   EXPECT(stage == 9);
   EXPECT(over);
   EXPECT(foot > 0 && moves == 2 * foot && head == 0);  // down to the foot and no further, then all the way back
-  EXPECT(off_top == 0);
-  EXPECT(cmd0 >= 0 && cmd_down == cmd0 + 1 && cmd_up == cmd0 && cmd_off == cmd0);
+  EXPECT(off_top == 1);  // a notch down from the head with the switches off
+  EXPECT(cmd0 >= 0 && cmd_down == cmd0 + 1 && cmd_up == cmd0 && cmd_off == cmd0 + 1);
 }
 
 TEST(controls_axis_popup_binds_a_slider_to_the_throttle_headless) {
