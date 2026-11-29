@@ -248,6 +248,19 @@ begin
   Result := True;
 end;
 
+{ S without spaces, tabs and line ends at either end, by index: Inno's Trim takes text through the ANSI code page, so a
+  path's letters outside it became '?' (bt dev 2, case 3c). Use it, never Trim, on anything that can hold a path. }
+function TrimText(const S: String): String;
+var
+  A, B: Integer;
+begin
+  A := 1;
+  B := Length(S);
+  while (A <= B) and ((S[A] = ' ') or (S[A] = #9) or (S[A] = #13) or (S[A] = #10)) do A := A + 1;
+  while (B >= A) and ((S[B] = ' ') or (S[B] = #9) or (S[B] = #13) or (S[B] = #10)) do B := B - 1;
+  Result := Copy(S, A, B - A + 1);
+end;
+
 { Whether Dir is a whole folder path Windows takes: a drive's (X:\...) or a share's (\\server\share...), no control
   character and none of < > " | ? *, and no colon past the drive's. }
 function UsableFolderPath(const Dir: String): Boolean;
@@ -412,8 +425,8 @@ begin
   try
     Lines.Text := Text;
     for I := 0 to Lines.Count - 1 do begin
-      if Pos('root=', Lines[I]) = 1 then Root := Trim(Copy(Lines[I], 6, MaxInt));
-      if Pos('scope=', Lines[I]) = 1 then Scope := Trim(Copy(Lines[I], 7, MaxInt));
+      if Pos('root=', Lines[I]) = 1 then Root := TrimText(Copy(Lines[I], 6, MaxInt));
+      if Pos('scope=', Lines[I]) = 1 then Scope := TrimText(Copy(Lines[I], 7, MaxInt));
     end;
   finally
     Lines.Free;
@@ -459,7 +472,7 @@ begin
   Result := False;
   if not LoadStringsFromFile(AddBackslash(Dir) + Mark, Lines) then exit;
   for I := 0 to GetArrayLength(Lines) - 1 do
-    if Trim(Lines[I]) = 'game=' + GameKey then Result := True;
+    if TrimText(Lines[I]) = 'game=' + GameKey then Result := True;
 end;
 
 function HoldsAnything(const Dir: String): Boolean;
@@ -644,7 +657,7 @@ begin
   try
     Lines.Text := Text;
     for I := 0 to Lines.Count - 1 do begin
-      Rel := Trim(Copy(Lines[I], 66, MaxInt));  { "<64 hex>  <path>" }
+      Rel := TrimText(Copy(Lines[I], 66, MaxInt));  { "<64 hex>  <path>" }
       if Rel = '' then continue;
       if not SafeRel(Rel) then continue;
       if DeleteFile(AddBackslash(Dir) + Rel) then Gone := Gone + 1;
