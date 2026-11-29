@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """The test ledger: a test that passed is not run again on the same code.
 
-    tools/test_ledger.py run <test binary> [--tests a,b,...] [--programs bin,...] [--data path,...] [--force]
-                             [--mem-gb N] [--secs N]
+    tools/test_ledger.py run <test binary> [--tests a,b,...] [--programs bin,...] [--data path,...]
+                             [--force --reason TEXT] [--mem-gb N] [--secs N]
     tools/test_ledger.py status <test binary> [--tests a,b,...] [--programs bin,...] [--data path,...]
     tools/test_ledger.py selftest
 
@@ -12,7 +12,11 @@ every source, header and library the test binary (and each program it starts,
 the compilers' dependency lists, `ninja -t deps`), plus the build commands and
 the compiler's version. The build folder's generated files and the binaries
 themselves are left out (the version define and `git describe` change them every
-commit; the define is taken out of the commands too). Paths inside the source
+commit; the define is taken out of the commands too). A file CMake writes while
+configuring (games.json and sources.json built into the launcher as text) is
+the exception: no build step makes it, so Ninja lists nothing it is made from,
+and it is hashed itself, by its path in the build folder. Windows' version
+resources (.rc, .manifest) stay out: CMake stamps git's describe into them. Paths inside the source
 tree are taken relative to it, so every worktree and checkout of the same code
 shares a fingerprint. The data the tests read while running is part of it too:
 every file under the source tree's assets/ (when there is one) and under each
@@ -22,10 +26,11 @@ every file under the source tree's assets/ (when there is one) and under each
 last result on this fingerprint is a pass, runs the rest in one process through
 MW3_TEST under tests/differential/run_capped.py, and adds one line to the ledger
 for each `ok` or `FAIL` the binary prints. A test that failed, or never ran on
-this code, runs. --force runs them all and marks its lines "forced".
+this code, runs. --force runs them all and marks its lines "forced", with the
+--reason it requires.
 
 The ledger is one JSON line a result: test, repo, fingerprint, result, time,
-commit, binary, and "forced" when forced. It is $MW3_TEST_LEDGER, else this
+commit, binary, and "forced" and "reason" when forced. It is $MW3_TEST_LEDGER, else this
 machine's shared one (KEEP_LEDGER below) when that folder exists, else
 test-ledger.jsonl in the build folder. docs/building.md, The test ledger.
 """
@@ -52,6 +57,8 @@ TOOL_ROOT = Path(__file__).resolve().parent.parent
 SYSTEM_PREFIXES = ('/Applications/Xcode.app/', '/Library/Developer/', '/usr/include/', '/usr/lib/',
                    '/System/Library/')
 VERSION_DEFINE = re.compile(r'-DMW3_VERSION=(\\"[^ ]*\\"|"[^"]*"|\S+)')
+# Written by CMake with the version in them (tools/windows/version.rc.in): left out like the version define.
+VERSIONED = ('.rc', '.manifest')
 RESULT_LINE = re.compile(r'^(ok|FAIL)\s+(\S+)\s*$')
 TEST_MACRO = re.compile(r'^TEST\((\w+)\)', re.M)
 
@@ -92,8 +99,19 @@ def ninja(build, *args):
     return r.stdout
 
 
+def ninja_outputs(build):
+    """Every file a Ninja build step makes, by absolute path."""
+    out = set()
+    for line in ninja(build, '-t', 'targets', 'all').splitlines():
+        t = line.rsplit(': ', 1)[0].strip()
+        if t:
+            out.add(os.path.realpath(t if os.path.isabs(t) else str(build / t)))
+    return out
+
+
 def target_files(build, target):
-    """Every file `target` is made from, by absolute path, the build folder's own left out."""
+    """Every file `target` is made from, by absolute path: the build folder's own left out, except the ones CMake wrote
+    while configuring (no build step makes them)."""
     inputs = [l.strip() for l in ninja(build, '-t', 'inputs', target).splitlines() if l.strip() and l.strip() != '.']
     if not inputs:
         die(f'ninja knows no inputs of {target}')
@@ -102,7 +120,7 @@ def target_files(build, target):
     for i in inputs:
         if i in objects:
             continue
-        files.add(os.path.normpath(i if os.path.isabs(i) else str(build / i)))
+        files.add(os.path.realpath(i if os.path.isabs(i) else str(build / i)))
     for chunk in range(0, len(objects), 400):
         cur = None
         for line in ninja(build, '-t', 'deps', *objects[chunk:chunk + 400]).splitlines():
@@ -114,9 +132,13 @@ def target_files(build, target):
                     die(f'{line.split(":")[0]} has stale dependency lists: build {target} first')
                 continue
             p = line.strip()
-            files.add(os.path.normpath(p if os.path.isabs(p) else str(build / p)))
+            # Resolved: a build reached through a link (/var is /private/var on a Mac) is still recognized as the
+            # build folder, and every worktree's paths come out alike.
+            files.add(os.path.realpath(p if os.path.isabs(p) else str(build / p)))
     b = str(build.resolve()) + os.sep
-    return sorted(f for f in files if not f.startswith(b) and not f.startswith(SYSTEM_PREFIXES))
+    made = ninja_outputs(build)
+    return sorted(f for f in files if not f.startswith(SYSTEM_PREFIXES) and
+                  (not f.startswith(b) or (f not in made and not f.endswith(('.o', '.obj', '.res') + VERSIONED))))
 
 
 def target_commands(build, target, source, binary_dir):
@@ -163,8 +185,10 @@ def fingerprint(build, source, targets, data=()):
         h.update(f'data {rel}\t{hashlib.sha256(Path(f).read_bytes()).hexdigest()}\n'.encode())
     for t in targets:
         h.update(b'target ' + t.encode() + b'\n')
+        b = str(build.resolve()) + os.sep
         for f in target_files(build, t):
-            rel = os.path.relpath(f, source) if f.startswith(str(source) + os.sep) else f
+            rel = ('<build>/' + os.path.relpath(f, b) if f.startswith(b) else
+                   os.path.relpath(f, source) if f.startswith(str(source) + os.sep) else f)
             try:
                 data = Path(f).read_bytes()
             except OSError:
@@ -269,6 +293,8 @@ def cmd_status(args):
 
 
 def cmd_run(args):
+    if args.force and not (args.reason or '').strip():
+        die('--force needs --reason "why these run again on code they passed on" (it goes in the ledger)')
     binary, build, source, targets, fp, names, requested = prepare(args)
     path = ledger_path(build)
     last = last_results(read_ledger(path), fp)
@@ -285,8 +311,10 @@ def cmd_run(args):
     env = dict(os.environ)
     env.pop('MW3_TEST', None)
     env.pop('MW3_SKIP', None)
+    env.pop('REKIT_TEST', None)
     if set(to_run) != set(names):
         env['MW3_TEST'] = ','.join(to_run)
+        env['REKIT_TEST'] = env['MW3_TEST']  # the setup kit's rekit_tests read this name (same substring rule, no skip)
         # MW3_TEST matches by substring: the binary's other tests holding a requested name are skipped, unless
         # one of them is itself inside a requested name (MW3_SKIP is by substring too).
         extra = [n for n in names if n not in to_run and any(t in n for t in to_run)]
@@ -294,7 +322,7 @@ def cmd_run(args):
         if skip:
             env['MW3_SKIP'] = ','.join(skip)
     if args.force:
-        print(f'test_ledger: --force: {len(to_run)} run whatever the ledger says; logged as forced')
+        print(f'test_ledger: --force: {len(to_run)} run whatever the ledger says; logged as forced: {args.reason}')
     capped = source / 'tests' / 'differential' / 'run_capped.py'
     if not capped.is_file():
         capped = TOOL_ROOT / 'tests' / 'differential' / 'run_capped.py'
@@ -317,6 +345,7 @@ def cmd_run(args):
                'binary': binary.name}
         if args.force:
             row['forced'] = True
+            row['reason'] = args.reason
         rows.append(row)
     append_ledger(path, rows)
     missing = [t for t in to_run if t not in seen]
@@ -368,10 +397,18 @@ def selftest():
         src, build, ledger = tmp / 'src', tmp / 'src' / 'build', tmp / 'ledger.jsonl'
         src.mkdir()
         (src / 'CMakeLists.txt').write_text('cmake_minimum_required(VERSION 3.20)\nproject(ledgerself CXX)\n'
-                                            'add_executable(selftests main.cpp)\n'
+                                            'set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS '
+                                            '${CMAKE_CURRENT_SOURCE_DIR}/table.json)\n'
+                                            'file(READ ${CMAKE_CURRENT_SOURCE_DIR}/table.json T)\n'
+                                            'string(REPLACE "\\"" "" T "${T}")\n'
+                                            'string(STRIP "${T}" T)\n'
+                                            'file(CONFIGURE OUTPUT ${CMAKE_BINARY_DIR}/table.cpp '
+                                            'CONTENT "extern const char kTable[]; const char kTable[] = \\"@T@\\";\\n" @ONLY)\n'
+                                            'add_executable(selftests main.cpp ${CMAKE_BINARY_DIR}/table.cpp)\n'
                                             'target_compile_definitions(selftests PRIVATE MW3_VERSION="v0-1-gabc")\n')
         (src / 'main.cpp').write_text(SELF_MAIN)
         (src / 'value.h').write_text('constexpr int kValue = 1;  // a\n')
+        (src / 'table.json').write_text('{a: 1}\n')
         (src / 'assets' / 'ui').mkdir(parents=True)
         (src / 'assets' / 'ui' / 'menu.rml').write_text('<rml>a</rml>\n')
         (src / 'data').mkdir()
@@ -435,8 +472,17 @@ def selftest():
         (src / 'value.h').write_text('constexpr int kValue = 1;  // b\n')
         build_it()
         code, out = run('--tests', 'beta', '--force')
-        check('--force runs a passed test and marks it forced', code == 0 and len(lines()) == 9 and
-              lines()[-1].get('forced') is True, out)
+        check('--force without --reason is refused, nothing run', code == 2 and len(lines()) == 8 and
+              '--reason' in out, out)
+        code, out = run('--tests', 'beta', '--force', '--reason', 'selftest: the reason')
+        check('--force runs a passed test and marks it forced, with its reason', code == 0 and len(lines()) == 9 and
+              lines()[-1].get('forced') is True and lines()[-1].get('reason') == 'selftest: the reason', out)
+        n = len(lines())
+        (src / 'table.json').write_text('{a: 2}\n')
+        build_it()
+        code, out = run()
+        check('a change in a file CMake builds in while configuring reruns all three', code == 0 and
+              len(lines()) == n + 3, out)
         n = len(lines())
         (src / 'assets' / 'ui' / 'menu.rml').write_text('<rml>b</rml>\n')
         code, out = run()
@@ -471,7 +517,8 @@ def main():
         p.add_argument('--data', help='files or folders the tests read, comma-separated (assets/ is always in)')
         p.add_argument('--repo', help='the repo name for the ledger (default: the remote main HEAD is nearest)')
         if name == 'run':
-            p.add_argument('--force', action='store_true', help='run passed tests too (logged as forced)')
+            p.add_argument('--force', action='store_true', help='run passed tests too (logged as forced; needs --reason)')
+            p.add_argument('--reason', help='why --force runs them again (required with it; written to the ledger)')
             p.add_argument('--mem-gb', type=float, default=8)
             p.add_argument('--secs', type=float, default=1800)
     sub.add_parser('selftest')
