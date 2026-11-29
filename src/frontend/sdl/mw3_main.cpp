@@ -869,7 +869,9 @@ int print_status(Args& a) {
 // (mw3_recipe.h) answers it as JSON lines on stdout, no window. The user folder is the start's; the copy a look finds
 // in place, or an install puts there, is saved as mw3.cfg's install=. Exit as the setup screen's.
 int serve_setup_ask(Args& a) {
-  if (a.write_dir.empty() && !sdlfe::data_folder_at_start(&a.write_dir, false)) {
+  // Ours (2026-11-29): a data folder that comes back empty (the system names none: XDG_DATA_HOME set but empty on
+  // Linux) is refused too; served, the install went to ".new" in the working folder and failed at its end.
+  if ((a.write_dir.empty() && !sdlfe::data_folder_at_start(&a.write_dir, false)) || a.write_dir.empty()) {
     rekit::SetupMessage m;
     m.done = true, m.summary = "The data folder cannot be used.";
     std::printf("%s\n", rekit::setup_message_json(m).c_str());

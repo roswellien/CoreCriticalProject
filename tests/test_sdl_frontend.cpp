@@ -6134,6 +6134,12 @@ TEST(sdl_program_status_and_setup_answer_the_launcher) {
   };
   rekit::SetupMessage m = ask({"--describe"}, "describe");
   EXPECT(code == rekit::kSetupReady && m.ok && m.title == "MechWarrior 3" && m.into == into && m.pick_words.find("Mech3.exe") != std::string::npos);
+  // No data folder at all (the system names none: XDG_DATA_HOME set but empty on Linux; 2026-11-29): refused, never
+  // served with an empty folder (the install would go to ".new" in the working folder).
+  setenv("MW3_USUAL_FOLDER", "", 1);
+  m = said(run({"--setup", "--describe"}, dir + "/no_data_folder.log", &code));
+  unsetenv("MW3_USUAL_FOLDER");
+  EXPECT(code == rekit::kSetupFailed && m.done && !m.ok && m.summary == "The data folder cannot be used.");
   // A verb this game does not know (a newer launcher's): the kit's refusal, never the find screen (2026-11-28).
   m = ask({"--a-later-verb"}, "later_verb");
   EXPECT(code == rekit::kSetupFailed && m.done && !m.ok && m.summary == "not a setup this game answers");
