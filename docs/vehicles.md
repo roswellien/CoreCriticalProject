@@ -1134,10 +1134,28 @@ BrainHooks (`bases_alive`, `mfb_ask`, `has_mcb`, `dock_point`,
   pushes the follow over the old state. With the bases staying after a
   repair, each further order repairs him again. The port answers a refit
   to a pilot whose current order is a repair state with 1 and nothing
-  pushed. Test `mission_c4m1_alan_powers_up_after_the_field_bases_headless`
+  pushed, the dock asked for him again (0x47a780): a new MFB call since
+  his first order makes the player its requester, and the contact would
+  wait for the player. Test `mission_c4m1_alan_powers_up_after_the_field_bases_headless`
   (c4m1, Alan: a second refit at deploy, repair and close, and FOLLOW at
   the repair; the exe's path on c2m1 with Dominic, where c4m1's bases jam
   without W8: the close's order taken and the mate down for good).
+- **The player on the dock point** (2026-11-29, a play report on c4m1).
+  The walk's steering (0x4ceb50) pushes the carrot back to 30 m (kKeepNear)
+  short of any contact ahead of the pilot within 10 m of his line
+  (0x4ce780..0x4ce9f0, the same for every walking AI). Phases 3-5 end only
+  when the carrot reaches the dock point, and they have no timeout, so with
+  the player standing on the point (just repaired there and calling the
+  bases again, M M picks the point nearest him) the mate stands about 29 m
+  out, powered up, in phase 4, for as long as the player stays; he walks in
+  once the point clears. Kept as the exe's. Ours, under SMALL FIXES
+  (`upgrades/lance/repair_wait`): held 5 s in phases 3-5 (less than 2 m of
+  progress) with the player within 30 m of the point, the HUD's message line
+  says "<name>: waiting for the field base point to clear", once per repair
+  order. Test `mission_c4m1_lancemate_waits_for_the_field_base_point_to_clear_headless`
+  (on the point, said once; the exe's path on c2m1, the same wait and
+  nothing said; 30 m off, taken in; a new call between two F10s, the second
+  taking him in once the player steps off).
 
 The repair itself is the dock's (Mech::repair at the repair state's end):
 the lancemate is repaired as the player would be, from the player's store.

@@ -81,6 +81,7 @@ class BrainHooks : public zgame::Unported {
   virtual bool dock_point(float out[3]);
   virtual bool dock_drive() { return unported("[0x0060b4d0]", {}) & 0xff; }
   virtual bool dock_contact() { return unported("[0x0060b4cc]", {}) & 0xff; }
+  virtual void hud_line(const char* text) { (void)text; }  // ours (upgrades/lance/repair_wait): the HUD's message line
   virtual void mech_power(zgame::Handle mech, int32_t down) { unported("0x0041cc30", {mech, down}); }
   // The game time [0x0060991c].
   virtual float now();

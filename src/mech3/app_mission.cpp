@@ -1041,6 +1041,9 @@ struct WiredBrainHooks : ai::BrainHooks {
   bool dock_point(float out[3]) override { return program_mcb_point(out); }
   bool dock_drive() override { return program_dock_drive(); }
   bool dock_contact() override { return program_dock_contact(); }
+  void hud_line(const char* text) override {  // ours, as the dock's lines (0x0040fe20, 4 s)
+    if (message_panel()) message_panel_add_for(4.0f, "%s", text ? text : "");
+  }
   void mech_power(Handle m, int32_t down) override { mech3::mech_power(mech(m), down); }
 };
 WiredBrainHooks g_brain_hooks;

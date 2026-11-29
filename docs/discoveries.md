@@ -4172,6 +4172,12 @@ The screen after the pilot for INSTANT ACTION, 0x00488bc0 (details:
   says "lead the way" but leaves him standing, because the order under
   it is the old repair. (The rebuild keeps the repair he already has.)
   (docs/vehicles.md, The AI at the dock)
+- **A lancemate sent to repair waits about 30 m out while you stand on the
+  field base point; step off it and he walks in.** Every AI pilot keeps about
+  30 m behind a mech standing in his way, and the walk onto the field base
+  point has no time limit, so he stands there without a word for as long as
+  you stay. (The rebuild has him say so, under SMALL FIXES.)
+  (docs/vehicles.md, The AI at the dock)
 
 - **How a field base repair runs.** Once you ask for a repair, the bases
   first drive to their places; then the dock waits until you are within

@@ -140,6 +140,7 @@ void RepairState::run(float dt) {
   h.position(v, pos);  // the context (0x004cecf0)
   h.forward(v, &fwd[0], &fwd[2]);
   bool timed_out = false;
+  if (phase >= 3 && phase <= 5) upgrades::repair_wait_frame(wait, v, pos, dock, dt);  // ours (Small fixes)
   switch (phase) {
     case 1:
     case 2: {
@@ -218,9 +219,13 @@ bool refit_order(Brain& b) {
   const int32_t up = h.bases_alive();
   RepairBehaviour temp;  // 0x004d08d0, on the stack
   if (up <= 0) return false;
-  // FIX (bug): a pilot already under a repair keeps it (confirm_refit). The exe pushes another, which walks
-  // while he is still powered down on the dock and never powers him up (vehicles.md, The AI at the dock).
-  if (zfix::options().fixed && !b.orders.empty() && dynamic_cast<const RepairState*>(b.current().state.get())) return true;
+  // FIX (bug): a pilot already under a repair keeps it (confirm_refit), the dock asked again for him (an M-M
+  // since may have made the player its requester). The exe pushes another, which walks while he is still
+  // powered down on the dock and never powers him up (vehicles.md, The AI at the dock).
+  if (zfix::options().fixed && !b.orders.empty() && dynamic_cast<const RepairState*>(b.current().state.get())) {
+    h.mfb_ask(b.controls ? b.controls->vehicle() : 0);  // refused while the dock is busy with him: he is its mech
+    return true;
+  }
   if (!h.mfb_ask(b.controls ? b.controls->vehicle() : 0)) return false;  // ECX [0x0060b544], EDX the vehicle
   if (!repair_possible(&b.current())) return false;
   b.push_behaviour(&temp);  // 0x004e88c0
