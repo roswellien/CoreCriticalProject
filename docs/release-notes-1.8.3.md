@@ -26,11 +26,21 @@ reminder.
   BattleTech launcher is its own download, and installs and starts
   MechWarrior 3 too.
 - **The Windows Setup of MechWarrior 3 on its own has its own place.** It
-  installs as "MechWarrior 3" (in Settings, Apps) to Program
-  Files\MechWarrior 3, and no longer installs over the BattleTech launcher
-  or the other way round. A MechWarrior 3 installed on its own before 1.8.3
-  is replaced in its own folder: one copy, its Start menu entry starting the
-  game, a desktop icon only if it had one.
+  installs as "MechWarrior 3" (in Settings, Apps), and no longer installs
+  over the BattleTech launcher or the other way round. A first install goes
+  to the BattleTech folder, where the launcher and the other games go:
+  `BattleTech\MechWarrior 3` in your own Programs folder (or in Program
+  Files, installed for all users), or beside the games already installed
+  wherever you put them. Game files copied from your disc or download go in
+  that folder's `install` folder. The Setup never installs into a folder
+  holding other files, such as the original MechWarrior 3's.
+- **A MechWarrior 3 installed on its own before 1.8.3** stays one copy,
+  installed for all users as it was. In the old default folder (Program
+  Files\MechWarrior 3 Rebuild), the Setup run by hand moves it into
+  BattleTech\MechWarrior 3 and makes its Start menu entry, desktop icon
+  (only if it had one) and taskbar pin start the game there. In a folder
+  you picked, it is updated where it is. Updated from inside the game, it
+  is updated where it is and moves at its next update.
 - **The SETUP reminder in the corner has no ×.** It could not be clicked in
   the game; every click is the game's, and the reminder fades away on its
   own.
@@ -40,8 +50,8 @@ reminder.
 
 ## If you installed MechWarrior 3 on its own before 1.8.3
 
-Download 1.8.3 by hand once: its Windows Setup replaces the old copy in
-place, and on the Mac and Linux it replaces the app or AppImage. Copies
+Download 1.8.3 by hand once: its Windows Setup replaces the old copy (in
+the BattleTech folder when it was in the old default), and on the Mac and Linux it replaces the app or AppImage. Copies
 before 1.8.3 open the old launcher, whose update offers the BattleTech
 launcher instead; taking that is fine too (it keeps your pilots and
 settings, and installs MechWarrior 3 for you).

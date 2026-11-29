@@ -2,11 +2,12 @@
 ; (jrsoftware.org, free), built by tools\windows\package.cmd from the
 ; package folder it has just made:
 ;   iscc /DAppVersion=<git describe> /DDist=<the package folder> /O<out dir> tools\windows\installer.iss
-; It installs to Program Files\MechWarrior 3 Rebuild (MechWarrior 3 alone: Program Files\MechWarrior 3) with a Start-menu
-; shortcut (a desktop one ticked by default) and an uninstaller. The game
-; writes nothing there: the player's settings, saves, imported movies, music
-; and a disc install live in %APPDATA%\BattleTech\MechWarrior 3, which the
-; uninstaller leaves alone. No file of the original game is in the installer.
+; It installs to Program Files\MechWarrior 3 Rebuild with a Start-menu shortcut (a desktop one ticked by default) and an
+; uninstaller. MechWarrior 3 alone installs into the family folder (the kit's DESIGN.md, Where a game lives):
+; <family root>\MechWarrior 3, by default %LOCALAPPDATA%\Programs\BattleTech\MechWarrior 3 (only for me) or
+; %ProgramFiles%\BattleTech\MechWarrior 3 (all users); the game files it copies go in that folder's install\. The
+; player's settings, saves and mods live in %APPDATA%\BattleTech\MechWarrior 3, which the uninstaller leaves alone. No
+; file of the original game is in the installer.
 
 #ifndef AppVersion
   #define AppVersion "dev"
@@ -46,6 +47,7 @@
 #define AloneAppIdSetting "{{" + AloneAppId + "}"
 #define SharedAppIdSetting "{{" + SharedAppId + "}"
 #define SharedKeyName "{" + SharedAppId + "}_is1"
+#define AloneKeyName "{" + AloneAppId + "}_is1"
 
 [Setup]
 ; The same AppId every version: a new installer upgrades the old install in place. MechWarrior 3 alone has its own
@@ -56,6 +58,8 @@ AppId={#AloneAppIdSetting}
 AppName=MechWarrior 3
 AppVerName=MechWarrior 3 {#AppVersion}
 DefaultDirName={code:AloneDir}
+; The folder [Code] gives, never Inno's own memory of the last one: an old default moves (AloneDir).
+UsePreviousAppDir=no
 DefaultGroupName=MechWarrior 3
 UninstallDisplayName=MechWarrior 3
   #define Program "mw3.exe"
@@ -75,10 +79,17 @@ AppComments=A rebuild of MechWarrior 3's program; it needs your own copy of the 
 ; offering the folder already installed to.
 DisableDirPage=no
 DisableProgramGroupPage=yes
+#ifdef Alone
+; Only for me by default (the user's own Programs folder), all users an option; an install of this AppId keeps its
+; own mode (UsePreviousPrivileges), and an earlier one under the launcher's AppId too ([Code], InitializeSetup).
+PrivilegesRequired=lowest
+PrivilegesRequiredOverridesAllowed=dialog commandline
+#else
 ; Program Files needs administrator rights; a player without them can pick
 ; "only for me" (the user's own Programs folder) in the first dialog.
 PrivilegesRequired=admin
 PrivilegesRequiredOverridesAllowed=dialog
+#endif
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 SetupIconFile=mw3.ico
@@ -101,6 +112,13 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{
 
 [Files]
 Source: "{#Dist}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+
+#ifdef Alone
+[Dirs]
+; The game files' folder. For all users every user's game copies into it, so every user may write it; the game
+; loads no code from it (DESIGN.md, The family folder). Kept on uninstall: the player's copied game files.
+Name: "{app}\install"; Permissions: users-modify; Flags: uninsneveruninstall; Check: IsAdminInstallMode
+#endif
 
 #ifdef Alone
 [InstallDelete]
@@ -157,34 +175,118 @@ Filename: "{app}\{#Program}"; Description: "{cm:LaunchProgram,{#Shortcut}}"; Fla
 Type: dirifempty; Name: "{app}"
 
 [Messages]
+#ifdef Alone
+UninstalledAll=%1 was removed from your computer.%n%nYour settings, pilots and saved games are kept in %APPDATA%\BattleTech\MechWarrior 3, and the game files copied from your disc or download in the install folder beside where the game was. Delete those folders to remove them too.
+#else
 UninstalledAll=%1 was removed from your computer.%n%nYour settings, pilots and saved games, and any MechWarrior 3 installed from your disc, are kept in %APPDATA%\BattleTech\MechWarrior 3. Delete that folder to remove them too.
+#endif
 
 #ifdef Alone
 [Code]
-// An earlier MechWarrior 3 alone (1.8.2 and before) was registered under the launcher's AppId. Its folder holds mw3.exe
-// and no mw3pm.exe (the launcher's own install has no mw3.exe; the old combined package had mw3pm.exe). This Setup
-// installs into that folder and runs its uninstaller first, so one copy stays and the in-game update's restart of the
-// old path starts the new mw3.exe (2026-11-28).
+// The family folder (the kit's DESIGN.md, Where a game lives, 2026-11-28). An earlier MechWarrior 3 alone (1.8.2 and
+// before) was registered under the launcher's AppId, for all users, in Program Files\MechWarrior 3 Rebuild (its old
+// default). Its folder holds mw3.exe and no mw3pm.exe (the launcher's own install has no mw3.exe; the old combined
+// package had mw3pm.exe). One copy and one registration stay:
+// - run silently with no /DIR (an earlier kit's in-game update, which restarts the old path): installed in place;
+// - in a folder the player picked: installed in place;
+// - in the old default, run by the player: installed into the family folder, then its uninstaller removes its own
+//   files there (the folder goes only when empty), and the shortcuts and pins it took are made again.
+// Its scope is kept: found for all users in an only-for-me run, this Setup starts itself again with /ALLUSERS.
 const
   OldKey = 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{#SharedKeyName}';
+  OldDefaultName = 'MechWarrior 3 Rebuild';
+  GameName = 'MechWarrior 3';
+  GameKey = 'mw3';
+  Mark = 'rebuild-game-folder.txt';
+  MarkWords = '# A game''s folder, made by a rebuild''s launcher or the game''s setup: its program and its game files.';
+  RootRecord = '{userappdata}\BattleTech\battletech-root.txt';
 var
   OldDir, OldUninstaller, OldTasks: String;
+  OldRoot: Integer;
+  OldInPlace: Boolean;  { decided when the install starts: the folder picked is the earlier copy's }
+  OwnPrev: String;      { this AppId's own earlier folder (its mode is this run's: UsePreviousPrivileges) }
+  Notes: String;
 
-function InitializeSetup(): Boolean;
+procedure Say(const S: String);
+begin
+  Log('MechWarrior 3 Setup: ' + S);
+end;
+
+procedure Note(const S: String);
+begin
+  Say(S);
+  if Notes <> '' then Notes := Notes + #13#10#13#10;
+  Notes := Notes + S;
+end;
+
+function ReadOld(Root: Integer): Boolean;
 var
   Loc, Un: String;
 begin
-  Result := True;
-  if RegQueryStringValue(HKA, OldKey, 'InstallLocation', Loc) and RegQueryStringValue(HKA, OldKey, 'UninstallString', Un) then begin
-    Loc := RemoveBackslashUnlessRoot(Loc);
-    if FileExists(AddBackslash(Loc) + 'mw3.exe') and not FileExists(AddBackslash(Loc) + 'mw3pm.exe') then begin
-      OldDir := Loc;
-      OldUninstaller := RemoveQuotes(Un);
-      if not RegQueryStringValue(HKA, OldKey, 'Inno Setup: Selected Tasks', OldTasks) then OldTasks := '';
-      Log('An earlier MechWarrior 3 alone in ' + OldDir + ': replaced in place.');
-    end else
-      Log('The launcher''s earlier registration (' + Loc + ') is not MechWarrior 3 alone: left alone.');
+  Result := False;
+  if not (RegQueryStringValue(Root, OldKey, 'InstallLocation', Loc) and RegQueryStringValue(Root, OldKey, 'UninstallString', Un)) then exit;
+  Loc := RemoveBackslashUnlessRoot(Loc);
+  if not FileExists(AddBackslash(Loc) + 'mw3.exe') or FileExists(AddBackslash(Loc) + 'mw3pm.exe') then begin
+    Say('the launcher''s earlier registration (' + Loc + ') is not MechWarrior 3 alone: left alone');
+    exit;
   end;
+  OldDir := Loc;
+  OldRoot := Root;
+  OldUninstaller := RemoveQuotes(Un);
+  if not RegQueryStringValue(Root, OldKey, 'Inno Setup: Selected Tasks', OldTasks) then OldTasks := '';
+  Result := True;
+end;
+
+{ An earlier Setup's default folder: MechWarrior 3 Rebuild under Program Files, Program Files (x86) or the user's
+  Programs folder (the kit's UpdateSource::old_defaults reads the same three). }
+function IsOldDefault(const Dir: String): Boolean;
+var
+  Up: String;
+begin
+  Up := ExtractFileDir(Dir);
+  Result := (Dir <> '') and (CompareText(ExtractFileName(Dir), OldDefaultName) = 0) and
+            ((CompareText(Up, ExpandConstant('{commonpf64}')) = 0) or (CompareText(Up, ExpandConstant('{commonpf32}')) = 0) or
+             (CompareText(Up, ExpandConstant('{userpf}')) = 0));
+end;
+
+function OldIsDefault(): Boolean;
+begin
+  Result := IsOldDefault(OldDir);
+end;
+
+function Quoted(const S: String): String;
+begin
+  if Pos(' ', S) > 0 then Result := '"' + S + '"' else Result := S;
+end;
+
+function InitializeSetup(): Boolean;
+var
+  I, Code: Integer;
+  Params: String;
+begin
+  Result := True;
+  if not RegQueryStringValue(HKA, 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{#AloneKeyName}', 'Inno Setup: App Path', OwnPrev) then
+    OwnPrev := '';
+  OwnPrev := RemoveBackslashUnlessRoot(OwnPrev);
+  if OwnPrev <> '' then Say('this game''s earlier folder: ' + OwnPrev);
+  if not ReadOld(HKLM64) then if not ReadOld(HKLM32) then if not ReadOld(HKCU) then begin
+    Say('no earlier MechWarrior 3 alone');
+    exit;
+  end;
+  Say('an earlier MechWarrior 3 alone in ' + OldDir);
+  if IsAdminInstallMode or (OldRoot = HKCU) then exit;
+  { Installed for all users, run only for me: the same Setup again for all users (one prompt), never a second copy. }
+  Params := '/ALLUSERS';
+  for I := 1 to ParamCount do Params := Params + ' ' + Quoted(ParamStr(I));
+  if not WizardSilent then
+    MsgBox('MechWarrior 3 is installed for all users of this computer. This Setup updates it there, so Windows asks for permission next.', mbInformation, MB_OK);
+  Say('the earlier copy is for all users: this Setup again with ' + Params);
+  if not ShellExec('runas', ExpandConstant('{srcexe}'), Params, '', SW_SHOWNORMAL, ewNoWait, Code) then begin
+    if not WizardSilent then
+      MsgBox('MechWarrior 3 was not updated: it is installed for all users, which needs administrator rights (' + SysErrorMessage(Code) + ').', mbError, MB_OK);
+    Say('not started for all users: ' + SysErrorMessage(Code));
+  end;
+  Result := False;
 end;
 
 function KeepDesktopIcon(): Boolean;
@@ -192,29 +294,306 @@ begin
   Result := (OldDir = '') or (Pos('desktopicon', Lowercase(OldTasks)) > 0);
 end;
 
-function AloneDir(Param: String): String;
+{ The recorded family folder, or '' (none, unreadable, or the other install mode's: an only-for-me install never
+  defaults into an all-users folder, nor an all-users one into a user's). }
+function RecordedRoot(): String;
+var
+  Raw: AnsiString;
+  Lines: TStringList;
+  I: Integer;
+  Root, Scope: String;
 begin
-  if OldDir <> '' then Result := OldDir else Result := ExpandConstant('{autopf}\MechWarrior 3');
+  Result := '';
+  if not LoadStringFromFile(ExpandConstant(RootRecord), Raw) then exit;
+  Lines := TStringList.Create;
+  try
+    Lines.Text := UTF8Decode(Raw);
+    for I := 0 to Lines.Count - 1 do begin
+      if Pos('root=', Lines[I]) = 1 then Root := Trim(Copy(Lines[I], 6, MaxInt));
+      if Pos('scope=', Lines[I]) = 1 then Scope := Trim(Copy(Lines[I], 7, MaxInt));
+    end;
+  finally
+    Lines.Free;
+  end;
+  if Root = '' then exit;
+  if ((Scope = 'all') and not IsAdminInstallMode) or ((Scope = 'user') and IsAdminInstallMode) then begin
+    Say('the recorded family folder ' + Root + ' is for ' + Scope + ' users: not this install mode''s');
+    exit;
+  end;
+  Result := RemoveBackslash(Root);
 end;
 
-// Inno's uninstaller starts a copy of itself and returns at once, so the wait is for its registration and its
-// unins*.exe to be gone.
-function PrepareToInstall(var NeedsRestart: Boolean): String;
+function AloneDir(Param: String): String;
+var
+  Root: String;
+begin
+  if (OwnPrev <> '') and (WizardSilent or not IsOldDefault(OwnPrev)) then begin
+    Result := OwnPrev;
+    exit;
+  end;
+  if (OwnPrev = '') and (OldDir <> '') and (WizardSilent or not OldIsDefault()) then begin
+    Result := OldDir;
+    if WizardSilent then Say('run silently over the earlier copy: installed in place, ' + OldDir)
+    else Say('the earlier copy''s folder was the player''s choice: installed in place, ' + OldDir);
+    exit;
+  end;
+  Root := RecordedRoot();
+  if Root = '' then Root := ExpandConstant('{autopf}\BattleTech') else Say('the recorded family folder: ' + Root);
+  Result := AddBackslash(Root) + GameName;
+  if OwnPrev <> '' then Say('this game''s earlier folder is an old default, ' + OwnPrev + ': it moves to ' + Result)
+  else if OldDir <> '' then Say('the earlier copy is in its old default, ' + OldDir + ': it moves to ' + Result);
+end;
+
+function MarkedForUs(const Dir: String): Boolean;
+var
+  Lines: TArrayOfString;
+  I: Integer;
+begin
+  Result := False;
+  if not LoadStringsFromFile(AddBackslash(Dir) + Mark, Lines) then exit;
+  for I := 0 to GetArrayLength(Lines) - 1 do
+    if Trim(Lines[I]) = 'game=' + GameKey then Result := True;
+end;
+
+function HoldsAnything(const Dir: String): Boolean;
+var
+  F: TFindRec;
+begin
+  Result := False;
+  if not FindFirst(AddBackslash(Dir) + '*', F) then exit;
+  try
+    repeat
+      if (F.Name <> '.') and (F.Name <> '..') then Result := True;
+    until Result or not FindNext(F);
+  finally
+    FindClose(F);
+  end;
+end;
+
+{ Never into a folder holding someone else's files: the original game's own folder is often called MechWarrior 3. }
+function NextButtonClick(CurPageID: Integer): Boolean;
+var
+  Dir: String;
+begin
+  Result := True;
+  if CurPageID <> wpSelectDir then exit;
+  Dir := RemoveBackslashUnlessRoot(WizardDirValue());
+  if (CompareText(Dir, OldDir) = 0) or (CompareText(Dir, OwnPrev) = 0) or MarkedForUs(Dir) or not HoldsAnything(Dir) then exit;
+  MsgBox(Dir + ' already holds files that are not this game''s (perhaps the original MechWarrior 3). Pick another folder, or an empty one; ' +
+         ExpandConstant('{autopf}\BattleTech\') + GameName + ' is the usual one.', mbError, MB_OK);
+  Result := False;
+end;
+
+procedure RunOldUninstaller();
 var
   Code, I: Integer;
 begin
-  Result := '';
-  if (OldDir = '') or not FileExists(OldUninstaller) then exit;
   Exec(OldUninstaller, '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART', '', SW_HIDE, ewWaitUntilTerminated, Code);
+  { Inno's uninstaller goes on from a copy of itself: waited for until its registration and unins*.exe are gone. }
   for I := 1 to 240 do begin
-    if not RegKeyExists(HKA, OldKey) and not FileExists(OldUninstaller) then break;
+    if not RegKeyExists(OldRoot, OldKey) and not FileExists(OldUninstaller) then break;
     Sleep(250);
   end;
-  if RegKeyExists(HKA, OldKey) then
+end;
+
+// In place, the earlier copy goes first (its folder is this install's); a move removes it once this one is in.
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+begin
+  Result := '';
+  OldInPlace := (OldDir <> '') and (CompareText(RemoveBackslashUnlessRoot(WizardDirValue()), OldDir) = 0);
+  if not OldInPlace or not FileExists(OldUninstaller) then exit;
+  RunOldUninstaller();
+  if RegKeyExists(OldRoot, OldKey) then
     Result := 'The earlier MechWarrior 3 Rebuild could not be removed. Uninstall it in Settings, Apps, then run this Setup again.'
   else begin
     Sleep(1000);
-    Log('The earlier MechWarrior 3 alone was removed.');
+    Say('the earlier MechWarrior 3 alone was removed (installed in place)');
   end;
+end;
+
+{ A shortcut pointed elsewhere only when it goes exactly to From. }
+procedure Repoint(const Lnk, From, To_: String);
+var
+  Shell, S: Variant;
+begin
+  if not FileExists(Lnk) then exit;
+  try
+    Shell := CreateOleObject('WScript.Shell');
+    S := Shell.CreateShortcut(Lnk);
+    if CompareText(S.TargetPath, From) <> 0 then exit;
+    S.TargetPath := To_;
+    S.WorkingDirectory := ExtractFileDir(To_);
+    S.Save;
+    Say('shortcut ' + Lnk + ' now goes to ' + To_);
+  except
+    Say('shortcut ' + Lnk + ' could not be changed: ' + GetExceptionMessage);
+  end;
+end;
+
+procedure RepointPins(const From, To_: String);
+var
+  Dir: String;
+  F: TFindRec;
+begin
+  Dir := ExpandConstant('{userappdata}\Microsoft\Internet Explorer\Quick Launch\User Pinned\TaskBar');
+  if FindFirst(Dir + '\*.lnk', F) then begin
+    try
+      repeat
+        Repoint(Dir + '\' + F.Name, From, To_);
+      until not FindNext(F);
+    finally
+      FindClose(F);
+    end;
+  end;
+end;
+
+{ The earlier copy in its old default, removed once this install is in: its own uninstaller (its own files only), then
+  the shortcuts of the same names it took made again and the taskbar pins to it pointed here. }
+procedure MoveFromOld();
+var
+  App, Exe: String;
+begin
+  App := RemoveBackslash(ExpandConstant('{app}'));
+  Exe := App + '\mw3.exe';
+  if not FileExists(OldUninstaller) then begin
+    Note('The earlier MechWarrior 3 in ' + OldDir + ' has no uninstaller; it was left there.');
+    exit;
+  end;
+  Say('removing the earlier copy from its old default: ' + OldUninstaller);
+  RunOldUninstaller();
+  if RegKeyExists(OldRoot, OldKey) then begin
+    Note('The earlier MechWarrior 3 in ' + OldDir + ' could not be removed; remove it in Settings > Apps.');
+    exit;
+  end;
+  if DirExists(OldDir) then Say(OldDir + ' still holds files that were not the program''s: left there');
+  if not FileExists(ExpandConstant('{autoprograms}\{#Shortcut}.lnk')) then
+    CreateShellLink(ExpandConstant('{autoprograms}\{#Shortcut}.lnk'), '{#ShortcutComment}', Exe, '', App, '', 0, SW_SHOWNORMAL);
+  if not FileExists(ExpandConstant('{autoprograms}\MechWarrior 3 Rebuild - Read me.lnk')) then
+    CreateShellLink(ExpandConstant('{autoprograms}\MechWarrior 3 Rebuild - Read me.lnk'), '', App + '\README.txt', '', App, '', 0, SW_SHOWNORMAL);
+  if WizardIsTaskSelected('desktopicon') and not FileExists(ExpandConstant('{autodesktop}\{#Shortcut}.lnk')) then
+    CreateShellLink(ExpandConstant('{autodesktop}\{#Shortcut}.lnk'), '{#ShortcutComment}', Exe, '', App, '', 0, SW_SHOWNORMAL);
+  RepointPins(OldDir + '\mw3.exe', Exe);
+  RepointPins(OldDir + '\mw3launcher.exe', Exe);
+  Say('the earlier copy moved: ' + OldDir + ' -> ' + App);
+end;
+
+function MarkFolder(const Dir: String): Boolean;
+var
+  Lines: TArrayOfString;
+begin
+  SetArrayLength(Lines, 2);
+  Lines[0] := MarkWords;
+  Lines[1] := 'game=' + GameKey;
+  Result := SaveStringsToUTF8FileWithoutBOM(AddBackslash(Dir) + Mark, Lines, False);
+end;
+
+{ This game's own earlier copy in an old default, once this install is in elsewhere (an update's /DIR, or a Setup run
+  by hand): the files its rebuild-files.sha256 names and its old uninstaller's files go, then the folders they leave
+  empty. Nothing else: the game files in install\, anything the player put there. }
+procedure RemoveOwnOld(const Dir: String);
+var
+  Raw: AnsiString;
+  Lines: TStringList;
+  I, Gone: Integer;
+  Rel, Up: String;
+begin
+  if not LoadStringFromFile(AddBackslash(Dir) + 'rebuild-files.sha256', Raw) then begin
+    Note('The earlier MechWarrior 3 in ' + Dir + ' has no list of its files; it was left there. Delete that folder''s program files by hand.');
+    exit;
+  end;
+  Gone := 0;
+  Lines := TStringList.Create;
+  try
+    Lines.Text := UTF8Decode(Raw);
+    for I := 0 to Lines.Count - 1 do begin
+      Rel := Trim(Copy(Lines[I], 66, MaxInt));  { "<64 hex>  <path>" }
+      StringChangeEx(Rel, '/', '\', True);
+      if (Rel = '') or (Pos('..', Rel) > 0) or (Pos(':', Rel) > 0) or (Rel[1] = '\') then continue;
+      if DeleteFile(AddBackslash(Dir) + Rel) then Gone := Gone + 1;
+      Up := ExtractFileDir(AddBackslash(Dir) + Rel);
+      while (Length(Up) > Length(Dir)) and RemoveDir(Up) do Up := ExtractFileDir(Up);
+    end;
+  finally
+    Lines.Free;
+  end;
+  DeleteFile(AddBackslash(Dir) + 'rebuild-files.sha256');
+  DeleteFile(AddBackslash(Dir) + 'unins000.exe');
+  DeleteFile(AddBackslash(Dir) + 'unins000.dat');
+  DeleteFile(AddBackslash(Dir) + 'unins000.msg');
+  if not HoldsAnything(Dir) or (MarkedForUs(Dir) and DeleteFile(AddBackslash(Dir) + Mark)) then RemoveDir(Dir);
+  RepointPins(Dir + '\mw3.exe', ExpandConstant('{app}\mw3.exe'));
+  if DirExists(Dir) then Say(IntToStr(Gone) + ' files of the earlier copy removed from ' + Dir + '; it still holds files that were not the program''s: left there')
+  else Say(IntToStr(Gone) + ' files of the earlier copy removed; ' + Dir + ' is gone');
+end;
+
+procedure WriteMark();
+begin
+  if MarkFolder(ExpandConstant('{app}')) then Say('the game folder marked: ' + ExpandConstant('{app}'))
+  else Say('the game folder could not be marked: ' + ExpandConstant('{app}'));
+end;
+
+procedure RestoreMark(const Dir: String);
+begin
+  MarkFolder(Dir);
+end;
+
+{ The folder above this game's is the family's from now on: the default for every game and the launcher. Not for a
+  copy left in place in its old default (Program Files would become the family folder). }
+procedure WriteRoot();
+var
+  Lines: TArrayOfString;
+  Path, Tmp, Scope: String;
+begin
+  if IsOldDefault(RemoveBackslash(ExpandConstant('{app}'))) then begin
+    Say('installed in place in the old default: the family folder not recorded');
+    exit;
+  end;
+  Path := ExpandConstant(RootRecord);
+  Tmp := Path + '.tmp';
+  if IsAdminInstallMode then Scope := 'all' else Scope := 'user';
+  SetArrayLength(Lines, 4);
+  Lines[0] := 'root=' + ExtractFileDir(RemoveBackslash(ExpandConstant('{app}')));
+  Lines[1] := 'scope=' + Scope;
+  Lines[2] := 'by=mw3';
+  Lines[3] := 'at=' + GetDateTimeString('yyyy/mm/dd', '-', ':');
+  ForceDirectories(ExtractFileDir(Path));
+  if SaveStringsToUTF8FileWithoutBOM(Tmp, Lines, False) and (not FileExists(Path) or DeleteFile(Path)) and RenameFile(Tmp, Path) then
+    Say('the family folder recorded: ' + Lines[0] + ' (' + Scope + ')')
+  else
+    Say('the family folder could not be recorded in ' + Path);
+end;
+
+procedure CurStepChanged(CurStep: TSetupStep);
+begin
+  if CurStep <> ssPostInstall then exit;
+  if not FileExists(ExpandConstant('{app}\mw3.exe')) then begin
+    Say('this install has no mw3.exe in ' + ExpandConstant('{app}') + ': nothing more done');
+    exit;
+  end;
+  WriteMark();
+  WriteRoot();
+  if (OldDir <> '') and not OldInPlace then MoveFromOld();
+  if (OwnPrev <> '') and IsOldDefault(OwnPrev) and (CompareText(OwnPrev, RemoveBackslash(ExpandConstant('{app}'))) <> 0) then
+    RemoveOwnOld(OwnPrev);
+end;
+
+procedure CurPageChanged(CurPageID: Integer);
+begin
+  if (CurPageID = wpFinished) and (Notes <> '') then
+    WizardForm.FinishedLabel.Caption := WizardForm.FinishedLabel.Caption + #13#10#13#10 + Notes;
+end;
+
+{ The folder left with only its mark (no game files copied into it): removed with it. }
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+var
+  App: String;
+begin
+  if CurUninstallStep <> usPostUninstall then exit;
+  App := RemoveBackslash(ExpandConstant('{app}'));
+  if not DirExists(App) or not FileExists(AddBackslash(App) + Mark) then exit;
+  { Anything besides the mark (the copied game files in install\): the folder and its mark stay, still this game's. }
+  if not DeleteFile(AddBackslash(App) + Mark) then exit;
+  if RemoveDir(App) then exit;
+  RestoreMark(App);
 end;
 #endif

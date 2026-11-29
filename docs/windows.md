@@ -111,7 +111,33 @@ leaves `%APPDATA%\BattleTech\MechWarrior 3` (settings, pilots, saves, the
 imported movies and music, a disc install) and says so. The same AppId
 every version: a new installer upgrades in place. Without Inno Setup
 `package.cmd` still makes the folder and zip and says no installer was
-made. Inno Setup without administrator rights, through scoop (its extras
+made.
+
+MechWarrior 3 alone's Setup (`/DStem=Mech3`, 2026-11-28, the kit's DESIGN.md,
+Where a game lives) installs into the family folder instead:
+`<root>\MechWarrior 3`, the root being `battletech-root.txt`'s when it is this
+install mode's, else `{autopf}\BattleTech` (only for me by default:
+`PrivilegesRequired=lowest`; all users an option). It writes the folder's mark
+(`rebuild-game-folder.txt`, `game=mw3`), makes `install\` writable by every
+user for an all-users install, and records the folder above as the family
+root (`by=mw3`). The folder page refuses a folder holding anything that is
+not this game's. An earlier MechWarrior 3 alone (the launcher's AppId, all
+users) keeps its scope (found from an only-for-me run, the Setup starts
+again with `/ALLUSERS`). It is installed in place when the Setup runs
+silently with no `/DIR` (an earlier kit's update, which restarts the old
+path) or when it is in a folder the player picked. In its old default,
+`Program Files\MechWarrior 3 Rebuild` (or Program Files (x86), or the user's
+Programs, as the kit's `old_defaults` counts them), it moves: this install
+goes in first, then the old uninstaller removes its own files, the shortcuts
+it took are made again and exact-target taskbar pins are repointed. A copy of
+this AppId left in an old default that way (installed in place by an earlier
+kit's update) moves at its next update, whose Setup gets `/DIR=<family
+root>\MechWarrior 3`: its own uninstaller is now this install's, so the old
+folder loses only the files its `rebuild-files.sha256` names and its old
+`unins000.*`, then the folders left empty; `install\` and anything else stay. The uninstaller
+removes the mark and the folder only when nothing else is left in it.
+
+Inno Setup without administrator rights, through scoop (its extras
 bucket unpacks it into the user's folder, `iscc` on the PATH):
 
     scoop bucket add extras
