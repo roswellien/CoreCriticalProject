@@ -487,8 +487,19 @@ begin
   Result := SaveStringsToUTF8FileWithoutBOM(AddBackslash(Dir) + Mark, Lines, False);
 end;
 
+{ A segment Windows reads as the folder itself or its parent: made only of dots, spaces and tabs (".", "..", "...",
+  ". .", "..<tab>": Win32 drops a segment's trailing dots and spaces), or empty. }
+function DotsOnly(const Part: String): Boolean;
+var
+  I: Integer;
+begin
+  Result := True;
+  for I := 1 to Length(Part) do
+    if (Part[I] <> '.') and (Part[I] <> ' ') and (Part[I] <> #9) then Result := False;
+end;
+
 { A path from rebuild-files.sha256 that stays inside its folder: relative ('/' made '\'), no drive, UNC or leading
-  separator, no ':' anywhere (a drive or an alternate stream), no '..' segment. The list is in a folder others may have
+  separator, no ':' anywhere (a drive or an alternate stream), no segment of dots alone (DotsOnly). The list is in a folder others may have
   written (an all-users copy), so a crafted line never reaches outside it; a refused one is logged as skipped. }
 function SafeRel(var Rel: String): Boolean;
 var
@@ -500,9 +511,9 @@ begin
   Rest := Rel + '\';
   while Result and (Rest <> '') do begin
     I := Pos('\', Rest);
-    Part := Trim(Copy(Rest, 1, I - 1));
+    Part := Copy(Rest, 1, I - 1);
     Rest := Copy(Rest, I + 1, MaxInt);
-    if Part = '..' then Result := False;
+    if DotsOnly(Part) then Result := False;
   end;
   if not Result then Say('skipped a line of rebuild-files.sha256 that leaves its folder: ' + Rel);
 end;
