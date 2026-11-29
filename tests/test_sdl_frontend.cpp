@@ -6138,8 +6138,11 @@ TEST(sdl_program_status_and_setup_answer_the_launcher) {
   // served with an empty folder (the install would go to ".new" in the working folder).
   setenv("MW3_USUAL_FOLDER", "", 1);
   m = said(run({"--setup", "--describe"}, dir + "/no_data_folder.log", &code));
-  unsetenv("MW3_USUAL_FOLDER");
   EXPECT(code == rekit::kSetupFailed && m.done && !m.ok && m.summary == "The data folder cannot be used.");
+  // A plain start the same: said, and no game played with nothing saved (2026-11-29).
+  const std::string no_folder = run({"--hidden", "--nosound", "--frames", "1"}, dir + "/no_data_folder_start.log", &code);
+  unsetenv("MW3_USUAL_FOLDER");
+  EXPECT(code == 1 && no_folder.find("gives the game no folder for its settings and saves") != std::string::npos);
   // A verb this game does not know (a newer launcher's): the kit's refusal, never the find screen (2026-11-28).
   m = ask({"--a-later-verb"}, "later_verb");
   EXPECT(code == rekit::kSetupFailed && m.done && !m.ok && m.summary == "not a setup this game answers");

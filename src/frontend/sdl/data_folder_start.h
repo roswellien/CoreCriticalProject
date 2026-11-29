@@ -53,9 +53,19 @@ inline bool names_usable(const std::string& data, bool ask) {
 
 // `dir` set to the folder to use. A pointer's folder that cannot be used is said
 // and asked about again (a drive to connect), and never replaced by a fresh
-// folder: false when the player quits, or at once when `ask` is false.
+// folder: false when the player quits, or at once when `ask` is false. No
+// folder at all (the system names none) is said, and false.
 inline bool data_folder_at_start(std::string* dir, bool ask, bool* pointer = nullptr, const char* game = "MechWarrior 3") {
   const std::string usual = usual_folder(game);
+  if (usual.empty()) {
+    // Ours (2026-11-29): the system names no folder (XDG_DATA_HOME set but empty, no HOME); played on, nothing would
+    // be saved and the player would not know why.
+    const char* text = "This computer gives the game no folder for its settings and saves (HOME or XDG_DATA_HOME). "
+                       "Set one and start again.";
+    std::fprintf(stderr, "mw3: %s\n", text);
+    if (ask) SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "MechWarrior 3", text, nullptr);
+    return false;
+  }
   for (;;) {
     const mech3::data_folder::Resolved r = mech3::data_folder::resolve(usual);
     if (pointer) *pointer = r.pointer;
