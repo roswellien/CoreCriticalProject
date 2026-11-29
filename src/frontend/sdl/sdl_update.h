@@ -99,6 +99,12 @@ std::string update_file(rekit::InstallKind kind);
 // covers: the Mac app's Contents/Resources (the app's signature seals the rest), the AppImage's mounted folder
 // ($APPDIR), else the program's own folder. "" when unknown.
 std::string program_dir();
+// Linux: the AppImage this program runs from, $APPIMAGE only when the program itself (`self_exe`, /proc/self/exe) is
+// inside its mount ($APPDIR); "" otherwise, so a copy started by the launcher's AppImage, which inherits both
+// variables, is never taken for one (2026-11-28; the kit's self_path, the same rule). The install kind, the in-game
+// UPDATE's target, program_dir and in_own_mount all ask it.
+std::string own_appimage(const std::string& self_exe, const char* appimage, const char* appdir);
+std::string own_appimage();
 
 // A program run to its end, its arguments as an array: its exit code (-1 not
 // started or past `seconds`), its output and errors in `said`.

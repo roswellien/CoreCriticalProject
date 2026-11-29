@@ -398,8 +398,7 @@ std::string running_package() {
 #elif defined(_WIN32)
   return {};
 #else
-  const char* a = std::getenv("APPIMAGE");
-  return a ? a : std::string();
+  return own_appimage();  // never an APPIMAGE inherited from the launcher's AppImage
 #endif
 }
 
@@ -454,12 +453,29 @@ std::string update_file(rekit::InstallKind kind) {
 #endif
 }
 
+std::string own_appimage(const std::string& self_exe, const char* appimage, const char* appdir) {
+  if (!appimage || !*appimage || !appdir || !*appdir || self_exe.empty()) return {};
+  std::string mount = appdir;
+  while (mount.size() > 1 && mount.back() == '/') mount.pop_back();
+  return self_exe.rfind(mount + "/", 0) == 0 ? std::string(appimage) : std::string();
+}
+
+std::string own_appimage() {
+#if defined(_WIN32) || defined(__APPLE__)
+  return {};
+#else
+  std::error_code ec;
+  const fs::path self = fs::read_symlink("/proc/self/exe", ec);
+  return ec ? std::string() : own_appimage(self.string(), std::getenv("APPIMAGE"), std::getenv("APPDIR"));
+#endif
+}
+
 std::string program_dir() {
 #if defined(__APPLE__)
   const std::string app = running_package();
   if (!app.empty()) return (fs::path(app) / "Contents" / "Resources").string();  // the signature seals the rest
 #elif !defined(_WIN32)
-  if (const char* d = std::getenv("APPDIR"); d && std::getenv("APPIMAGE")) return d;
+  if (!own_appimage().empty()) return std::getenv("APPDIR");  // its own mount, never one it inherited
 #endif
   const char* base = SDL_GetBasePath();
   return base ? std::string(base) : std::string();

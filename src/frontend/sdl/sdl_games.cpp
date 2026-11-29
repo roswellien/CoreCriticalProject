@@ -596,10 +596,9 @@ bool kit_setup(const std::string& bin, const std::vector<std::string>& args, int
 }
 
 bool in_own_mount(const std::string& bin) {
-  const char* appdir = std::getenv("APPDIR");
-  if (!std::getenv("APPIMAGE")) return false;
-  if (!appdir || !*appdir) return true;  // an AppImage that does not say where it is mounted: as before, watched
-  const std::string base = appdir;
+  // Only this program's own AppImage (own_appimage): an APPDIR inherited from the launcher's is not this one's mount.
+  if (own_appimage().empty()) return false;
+  const std::string base = std::getenv("APPDIR");
   return bin.rfind(base, 0) == 0;
 }
 

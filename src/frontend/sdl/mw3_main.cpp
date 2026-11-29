@@ -488,6 +488,9 @@ bool parse(int argc, char** argv, Args& a) {
         i += with;
         if (next(2) && std::strcmp(argv[i + 1], "--folder") == 0) a.setup_ask.push_back(argv[i + 1]), a.setup_ask.push_back(argv[i + 2]), i += 2;
       }
+      // Any other first word the kit takes for a verb (a newer launcher's, e.g. --shared) is the kit's to refuse
+      // ("not a setup this game answers"), never this game's find screen opening (2026-11-28).
+      else if (!with && rekit::sdl::serves_setup({verb})) a.setup_ask.push_back(verb), ++i;
     }
     else if (s == "--ready-file" && next(1)) a.ready_file = argv[++i];
     else if (s == "--other-write-dir" && next(1)) a.other_write_dir = argv[++i];

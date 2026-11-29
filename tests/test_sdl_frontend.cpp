@@ -6048,6 +6048,9 @@ TEST(sdl_program_status_and_setup_answer_the_launcher) {
   };
   rekit::SetupMessage m = ask({"--describe"}, "describe");
   EXPECT(code == rekit::kSetupReady && m.ok && m.title == "MechWarrior 3" && m.into == into && m.pick_words.find("Mech3.exe") != std::string::npos);
+  // A verb this game does not know (a newer launcher's): the kit's refusal, never the find screen (2026-11-28).
+  m = ask({"--a-later-verb"}, "later_verb");
+  EXPECT(code == rekit::kSetupFailed && m.done && !m.ok && m.summary == "not a setup this game answers");
   m = ask({"--search"}, "search");  // the start's places: the development copy here
   EXPECT(code == rekit::kSetupReady && m.ok && fs::equivalent(m.path, game, ec));
   // A player's installed copy (2026-11-28): read where it is, set up by the look itself (the kit's contract).
@@ -8622,6 +8625,29 @@ struct ProcessEnvVar {
   }
   ~ProcessEnvVar() { had ? (void)setenv(name.c_str(), old.c_str(), 1) : (void)unsetenv(name.c_str()); }
 };
+
+// An AppImage's variables inherited (2026-11-28): the launcher's AppImage starts a copy of MW3 from a tarball, which
+// gets its APPIMAGE and APPDIR. That copy is no AppImage: not its install kind, its in-game UPDATE's target, its
+// program_dir or its mount (own_appimage, as the kit's self_path). Only a program inside $APPDIR runs from $APPIMAGE.
+TEST(sdl_own_appimage_never_an_inherited_one) {
+  const char* launcher = "/home/p/Applications/BattleTech-x86_64.AppImage";
+  // A tarball copy started by the launcher's AppImage: not one.
+  EXPECT(sdlfe::own_appimage("/home/p/Games/MechWarrior 3/mw3", launcher, "/tmp/.mount_BattlaBc12").empty());
+  // MW3's own AppImage: its program inside its mount.
+  EXPECT(sdlfe::own_appimage("/tmp/.mount_Mech3xY9/usr/bin/mw3", "/home/p/Mech3-x86_64.AppImage", "/tmp/.mount_Mech3xY9") ==
+         "/home/p/Mech3-x86_64.AppImage");
+  EXPECT(sdlfe::own_appimage("/tmp/.mount_Mech3xY9/usr/bin/mw3", "/home/p/Mech3-x86_64.AppImage", "/tmp/.mount_Mech3xY9/") ==
+         "/home/p/Mech3-x86_64.AppImage");
+  // A mount whose name only begins like the program's folder: not its own.
+  EXPECT(sdlfe::own_appimage("/tmp/.mount_Mech3xY9/usr/bin/mw3", launcher, "/tmp/.mount_Mech3").empty());
+  // Half the variables, or none: not one.
+  EXPECT(sdlfe::own_appimage("/tmp/.mount_Mech3xY9/usr/bin/mw3", nullptr, "/tmp/.mount_Mech3xY9").empty());
+  EXPECT(sdlfe::own_appimage("/tmp/.mount_Mech3xY9/usr/bin/mw3", launcher, nullptr).empty());
+  // This test program, with the launcher's variables inherited: none of its own (on Linux through /proc/self/exe).
+  ProcessEnvVar ai("APPIMAGE", launcher), ad("APPDIR", "/tmp/.mount_BattlaBc12");
+  EXPECT(sdlfe::own_appimage().empty());
+}
+
 
 // 2026-11-28 (was 11-21's copy first): an installed copy the search finds (here a folder dropped beside the program)
 // is played where it is, nothing copied or written into it; mw3launcher's MECHWARRIOR 3 takes it the same way. An
