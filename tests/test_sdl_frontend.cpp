@@ -5219,6 +5219,7 @@ TEST(sdl_lobby_host_alone_starts_a_game) {
 // machine decides hits on its own mech: B's own health falls, and A's view
 // of B (its states' damaged parts) agrees with it.
 TEST(sdl_network_damage_point_blank) {
+  const int failures_before = check::failures;
   const std::string install = MW3_GAME_DIR;
   std::error_code ec;
   if (!std::filesystem::exists(install + "/zbd/mechlib.zbd", ec)) return;
@@ -5294,6 +5295,31 @@ TEST(sdl_network_damage_point_blank) {
   EXPECT(b_own >= 0 && b_own < 0.95f);                 // A's shots hit B on B's machine
   EXPECT(a_sees_b >= 0 && std::fabs(a_sees_b - b_own) < 0.02f);  // and A's view of B carries it
   EXPECT(a_own > 0.999f);                              // B never fired
+  // A failure says what each machine saw (2026-11-29: one under a loaded night's suites left nothing to read): its
+  // network lines (the join, the players in), and its soak lines every 10 s of the clock, the last with 2 s left and
+  // the game's end: shots, positions, health.
+  if (check::failures > failures_before)
+    for (const char* who : {"a", "b"}) {
+      const std::string text = read(dir + "/" + who + ".log");
+      std::vector<std::string> said;
+      std::string last_live;
+      bool first = true;
+      for (size_t at = 0; at < text.size();) {
+        const size_t end = std::min(text.find('\n', at), text.size());
+        const std::string line = text.substr(at, end - at);
+        at = end + 1;
+        float clock = -1;
+        const bool soak = std::sscanf(line.c_str(), "mw3: soak %*lld rss %*zu clock %f", &clock) == 1;
+        if (soak && clock >= 2.0f) last_live = line;
+        if (line.find("mw3: network:") == 0 || line.find("mw3: soak game over") == 0 ||
+            (soak && (first || (clock >= 0 && std::fmod(clock, 10.0f) < 0.25f))))
+          said.push_back(line);
+        if (soak) first = false;
+      }
+      if (!last_live.empty()) said.push_back("(the last with 2 s left) " + last_live);
+      std::printf("  %s.log:\n", who);
+      for (size_t i = 0; i < said.size() && i < 40; ++i) std::printf("    %s\n", said[i].substr(0, 240).c_str());
+    }
 }
 #endif
 
