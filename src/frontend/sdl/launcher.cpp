@@ -3019,7 +3019,7 @@ void Launcher::use_pm(const std::string& dir, const std::string& summary) {
 
 // GAME FILES' line: the install in use and what it lacks.
 std::string Launcher::in_use() const {
-  std::string s = "Using MechWarrior 3 " + install_.version + " at " + install_.dir;
+  std::string s = "Using MechWarrior 3 " + install_.version + " at " + fs::path(install_.dir).make_preferred().string();
   if (lacks_movies_ && lacks_music_) s += ". No movies or music.";
   else if (lacks_movies_) s += ". No movies.";
   else if (lacks_music_) s += ". No music.";

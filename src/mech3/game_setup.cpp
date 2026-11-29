@@ -124,7 +124,7 @@ Result install_from_disc(const std::string& source, const std::string& out_dir, 
           return true;
         }, &why))
       r.warnings.push_back("The record of the files (for CHECK MY FILES) could not be written: " + why + ".");
-    r.summary = version_words(r.version, pirates_moon) + " is installed in " + out_dir + " (" +
+    r.summary = version_words(r.version, pirates_moon) + " is installed in " + fs::path(out_dir).make_preferred().string() + " (" +
                 std::to_string(d.files) + " files" + (pirates_moon ? "" : " and " + std::to_string(d.movies) + " movies") +
                 ", " + mb(d.bytes) + ").";
     if (d.music)
@@ -302,11 +302,11 @@ Result install_from_source(const source::Found& found, const std::string& out_di
     r.detail = found.detail;
     for (const std::string& l : s.log) r.detail += l + "\n";
     r.files = s.files, r.bytes = s.bytes;
-    if (r.ok) r.summary = version_words(r.version, pm) + " is installed in " + out_dir + " (" + std::to_string(s.files) +
+    if (r.ok) r.summary = version_words(r.version, pm) + " is installed in " + fs::path(out_dir).make_preferred().string() + " (" + std::to_string(s.files) +
                           " files, " + mb(s.bytes) + "), copied from " + fs::path(found.path).filename().string() + ".";
     if (r.ok && is_compact) {
       r.music_tracks = compact_music;
-      r.summary = version_words(r.version, pm) + " is installed in " + out_dir + " from " + compact::words(cm) + ", every file checked." +
+      r.summary = version_words(r.version, pm) + " is installed in " + fs::path(out_dir).make_preferred().string() + " from " + compact::words(cm) + ", every file checked." +
                   (compact_music ? " Its music was added too." : "") + " The movies are converted at the first start.";
     }
     p(Progress{"Done", 1, ""});
@@ -322,7 +322,7 @@ Result install_from_source(const source::Found& found, const std::string& out_di
   if (r.ok) {
     if (!music_dir.empty()) r.music_tracks = move_files_in(s.music_dir, music_dir);
     if (r.music_tracks < s.music && !music_dir.empty()) r.warnings.push_back("Some of the music could not be copied.");
-    r.summary = version_words(r.version, pm) + " is installed in " + out_dir + " (" + std::to_string(r.files) + " files" +
+    r.summary = version_words(r.version, pm) + " is installed in " + fs::path(out_dir).make_preferred().string() + " (" + std::to_string(r.files) + " files" +
                 (pm ? "" : " and " + std::to_string(r.movies) + " movies") + "), from " + fs::path(found.path).filename().string() + ".";
     if (r.music_tracks)
       r.summary += r.music_tracks == 1 ? " The disc's music track was added too."
@@ -748,7 +748,7 @@ Result start_check(const std::string& dir, const std::string& write_dir, bool pi
     return r;
   }
   r.ok = true;
-  r.summary = "Found " + name + " at " + dir + ".";
+  r.summary = "Found " + name + " at " + fs::path(dir).make_preferred().string() + ".";  // native separators
   std::string core;
   for (const char* f : {"zbd/interp.zbd", "zbd/mechlib.zbd", "zbd/motion.zbd"})
     if (size_of(f) <= 0) core += std::string(core.empty() ? "" : ", ") + "zbd\\" + (f + 4);
@@ -844,7 +844,7 @@ Result check_install(const std::string& dir, const std::string& write_dir, bool 
   const std::string overlay = write_dir.empty() ? std::string() : write_dir + "/patch12";
   r.version = version_of(dir, fs::is_directory(overlay, ec) ? overlay : std::string());
   r.ok = true;
-  r.summary = "Found " + version_words(r.version) + " at " + dir + ".";
+  r.summary = "Found " + version_words(r.version) + " at " + fs::path(dir).make_preferred().string() + ".";
   if (r.version == "1.0" || r.version == "1.0 with 1.2 files")
     r.warnings.push_back("Applying the official 1.2 patch is recommended.");
   if (zutl::any_case(dir, "video").empty())

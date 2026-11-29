@@ -238,11 +238,12 @@ std::string game_words(const std::string& v, bool pirates_moon) {
 }
 
 std::string found_words(const std::string& version, const std::string& dir, bool pirates_moon) {
-  return "Found " + game_words(pirates_moon ? std::string() : version, pirates_moon) + " at " + dir + ".";
+  // Paths as the player's system writes them (native separators, 2026-11-28).
+  return "Found " + game_words(pirates_moon ? std::string() : version, pirates_moon) + " at " + fs::path(dir).make_preferred().string() + ".";
 }
 
 std::string start_found_words(const std::string& dir, bool pirates_moon) {
-  return "Found " + (pirates_moon ? game_words("", true) : std::string("MechWarrior 3")) + " at " + dir + ".";
+  return "Found " + (pirates_moon ? game_words("", true) : std::string("MechWarrior 3")) + " at " + fs::path(dir).make_preferred().string() + ".";
 }
 
 }  // namespace sdlfe::own
