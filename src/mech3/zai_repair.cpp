@@ -218,6 +218,9 @@ bool refit_order(Brain& b) {
   const int32_t up = h.bases_alive();
   RepairBehaviour temp;  // 0x004d08d0, on the stack
   if (up <= 0) return false;
+  // FIX (bug): a pilot already under a repair keeps it (confirm_refit). The exe pushes another, which walks
+  // while he is still powered down on the dock and never powers him up (vehicles.md, The AI at the dock).
+  if (zfix::options().fixed && !b.orders.empty() && dynamic_cast<const RepairState*>(b.current().state.get())) return true;
   if (!h.mfb_ask(b.controls ? b.controls->vehicle() : 0)) return false;  // ECX [0x0060b544], EDX the vehicle
   if (!repair_possible(&b.current())) return false;
   b.push_behaviour(&temp);  // 0x004e88c0
