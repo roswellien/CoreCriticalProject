@@ -62,4 +62,8 @@ struct GameFolderSettle {
 };
 GameFolderSettle mw3_settle_game_folder(const std::string& write_dir, const std::string& cfg_install, const std::string& program = {});
 
+// Where a disc's music is written by an install: "" (none) when the user folder's music/ already holds tracks (the
+// player's own rips, read before L's; docs/upgrade-audit.md), else <media>/music.
+std::string disc_music_dir(const std::string& media, const std::string& write_dir);
+
 }  // namespace sdlfe

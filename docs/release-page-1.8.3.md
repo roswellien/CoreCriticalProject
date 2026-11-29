@@ -26,5 +26,9 @@ and mods.
 
 **Installed MechWarrior 3 on its own before 1.8.3?** Download 1.8.3 by hand once; it replaces the old copy in place.
 
+**Unpacked an earlier version yourself?** You can delete that folder: your pilots and settings are in
+`%APPDATA%\BattleTech\MechWarrior 3` (Mac `~/Library/Application Support/BattleTech/MechWarrior 3`, Linux
+`~/.local/share/BattleTech/MechWarrior 3`) and stay there.
+
 Full notes: [release-notes-1.8.3.md](https://github.com/telltaleatheist/mech3-re/blob/v1.8.3/docs/release-notes-1.8.3.md).
 `SHA256SUMS` and `SHA256SUMS.sig` are under Assets.

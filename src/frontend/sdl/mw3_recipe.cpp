@@ -183,7 +183,7 @@ rekit::sdl::Game mw3_recipe(const RecipePlaces& at) {
     return pm ? src::game_words(f) : std::string();
   };
   g.install = [write_dir](const rekit::Found& k, const std::string& out, const std::string& media, const rekit::sdl::ProgressFn& p) {
-    return from(mech3::setup::install_from_source(ours(k), out, "", (fs::path(media) / "music").string(), write_dir, to_ours(p)));
+    return from(mech3::setup::install_from_source(ours(k), out, "", disc_music_dir(media, write_dir), write_dir, to_ours(p)));
   };
   // A player's installed copy is read where it is (read_in_place): never written, its movies converted into the user
   // folder (media_dir) and the 1.2 patch built in. A disc, an image or anything in an archive is copied.
@@ -324,18 +324,23 @@ GameFolderSettle mw3_settle_game_folder(const std::string& write_dir, const std:
     }
     in_l = in_l || m.moved;
   }
-  // The game's files in L: its converted movies and music are looked for there now (media_dir), so the user folder's
-  // follow them, by the same move (a rename, or copied, checked and then removed), only into a missing or empty
-  // folder; else both stay and are read where they are (docs/upgrade-audit.md, gap 1: every movie made again, and
-  // the old ones left behind).
-  if (in_l)
-    for (const char* media : {"video", "music"}) {
-      const fs::path mf = fs::path(write_dir) / media, mt = fs::path(l.folder) / media;
-      if (!fs::exists(mf, ec) && !fs::exists(mt / rekit::kMovePartMark, ec)) continue;
+  // The game's files in L: its converted movies are looked for there now (media_dir), so the user folder's follow
+  // them, by the same move (a rename, or copied, checked and then removed), only into a missing or empty folder; else
+  // both stay and are read where they are (docs/upgrade-audit.md, gap 1: every movie made again, the old ones left
+  // behind). The user folder's music/ never moves: it is where players put their own rips (read before L's).
+  if (in_l) {
+    const fs::path mf = fs::path(write_dir) / "video", mt = fs::path(l.folder) / "video";
+    if (fs::exists(mf, ec) || fs::exists(mt / rekit::kMovePartMark, ec)) {
       const rekit::InstallMove mm = rekit::move_user_install(mf.string(), mt.string(), [](const std::string&) { return true; }, "");
-      out.log.push_back(std::string(media) + ": " + mm.why);
+      out.log.push_back("video: " + mm.why);
     }
+  }
   return out;
+}
+
+std::string disc_music_dir(const std::string& media, const std::string& write_dir) {
+  if (!write_dir.empty() && have_music({(fs::path(write_dir) / "music").string()})) return {};
+  return (fs::path(media.empty() ? write_dir : media) / "music").string();
 }
 
 }  // namespace sdlfe

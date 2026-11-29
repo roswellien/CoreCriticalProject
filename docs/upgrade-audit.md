@@ -72,10 +72,20 @@ For every kind, the data moves the same way:
    - `movies_missing` and the importer look only in `L/video`, so every movie
      is converted again (a few minutes). The user folder's `video/`, a few
      hundred MB, is left behind.
-   - `music/` is the same for ADD FROM MY DISC.
-   - **Fix:** the same start moves `video/` and `music/` into L with the same
-     move (rename, or copy-check-remove), only into a missing or empty
-     folder. Otherwise both stay, read where they are. Each step is logged.
+   - **Fix:** the same start moves `video/` (our conversion output) into L
+     with the same move (rename, or copy-check-remove), only into a missing or
+     empty folder. Otherwise both stay, read where they are. Each step is
+     logged.
+   - **`music/` never moves.** The notes and issue replies (mw3-re #21) tell
+     players to drop their own rips in the user folder's `music/`, so it can
+     hold their files.
+     - In play, tracks are found in both places, the user folder's first on a
+       clash (the write dir before the mounts).
+     - A disc install or ADD FROM MY DISC writes `L/music` only while no
+       music is found anywhere, the user folder's included
+       (`disc_music_dir`; `have_music` for ADD FROM MY DISC).
+   - Test: `sdl_game_folder_takes_the_user_folders_install`. Breaks: music
+     moved again; the disc guard removed.
 2. **All-users Setup: `video/` and `music/` in L can't be written by a
    player.**
    - Only `{app}\install` was users-modify.
@@ -92,11 +102,35 @@ For every kind, the data moves the same way:
    else, or a second AppImage they downloaded. The notes say so: "If you
    unpacked an earlier version yourself, you can delete that folder; your
    pilots and settings are in <user folder> and stay there."
-5. **For the launcher (the hub), not this repo:**
+5. **Removals of L.**
+   - **Every Setup released, MW3 and PM:** `[UninstallDelete]` holds only
+     `dirifempty {app}`, and Inno removes only the files it installed. So
+     `install/`, `video/` and `music/` that the game wrote survive an
+     uninstall, per-user and all-users alike (all-users also marks the three
+     `uninsneveruninstall`).
+     - `[InstallDelete]` names only shipped programs and shortcuts (`mw3pm.exe`,
+       `mw1.exe`, `mw1data`, the old `.lnk` files).
+   - **The folder update (`swap_in`):** moves the `stay` entries (`install`,
+     `music`, `video`, the marks) into the new copy before the old one goes
+     aside, and refuses a folder holding files it doesn't know.
+   - **The Mac:** an update replaces only the `.app`, and the first-run move is
+     a rename. Nothing removes L.
+   - **The launcher's UNINSTALL of a copy it installed, an open gap:**
+     `sdlfe::games::uninstall` renames `games/<key>` aside and runs
+     `remove_all` on it. That folder is the copy's L, so from 1.8.3 it holds
+     `install/`, `video/` and possibly the player's `music/`.
+     - A plain UNINSTALL ("your game files are kept") would delete them.
+     - What it needs: before the removal, `install/` (unless the player chose
+       "with its game files"), `music/` always and `video/` move back into a
+       folder that stays.
+     - It's in the code being reworked for the launcher's `games/<key>` → L
+       move, so it belongs to that item.
+6. **For the launcher (the hub), not this repo:**
    - The kit's design says the launcher moves its 2.x `games/<key>` copies
-     into the family folder. This repo's launcher code has no such move.
-   - A player who then installs MechWarrior 3's own package has two program
-     copies. Their data is shared and safe.
+     into the family folder. The move is in progress, under the same save
+     rules (2026-11-28).
+   - Until then, a player who also installs MechWarrior 3's own package has
+     two program copies. Their data is shared and safe.
 
 ## 4. Tests
 

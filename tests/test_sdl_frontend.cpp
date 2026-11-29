@@ -8843,8 +8843,9 @@ TEST(sdl_game_folder_takes_the_user_folders_install) {  // and its movies and mu
     put(wd / "install" / "zbd" / "c1" / "gamez.zbd", "z");
   };
   ProcessEnvVar kind("MW3_INSTALL_KIND", "folder");
-  // A folder package: marked, the copy moved, mw3.cfg following; the movies an earlier version converted and the
-  // disc's music follow the game's files (media_dir is L now), never converted again (docs/upgrade-audit.md, gap 1).
+  // A folder package: marked, the copy moved, mw3.cfg following; the movies an earlier version converted follow the
+  // game's files (media_dir is L now), never converted again (docs/upgrade-audit.md, gap 1). The user folder's music/
+  // stays: players put their own rips there, and it is read before L's.
   fs::path l = fs::path(dir) / "a" / "MechWarrior 3", wd = fs::path(dir) / "a" / "user";
   package(l), user_copy(wd);
   put(wd / "install" / "video" / "intro.avi", "the original's movie");
@@ -8856,8 +8857,8 @@ TEST(sdl_game_folder_takes_the_user_folders_install) {  // and its movies and mu
   for (const std::string& line : g.log) std::printf("  a: %s\n", line.c_str());
   EXPECT(g.folder == l.string() && text(l / "rebuild-game-folder.txt").find("game=mw3\n") != std::string::npos);
   EXPECT(text(l / "install" / "zbd" / "c1" / "gamez.zbd") == "z" && !fs::exists(wd / "install"));
-  EXPECT(text(l / "video" / "intro.fmv") == "converted" && text(l / "music" / "track02.ogg") == "music" &&
-         !fs::exists(wd / "video") && !fs::exists(wd / "music"));
+  EXPECT(text(l / "video" / "intro.fmv") == "converted" && !fs::exists(wd / "video"));
+  EXPECT(text(wd / "music" / "track02.ogg") == "music" && !fs::exists(l / "music"));
   EXPECT(sdlfe::media_dir((l / "install").string(), wd.string()) == l.string() &&
          sdlfe::movies_missing((l / "install").string(), sdlfe::media_dir((l / "install").string(), wd.string())) == 0);
   EXPECT(text(wd / "pilots" / "Deathstalker.mw3") == "pilot");  // the user folder's own stay
@@ -8872,6 +8873,22 @@ TEST(sdl_game_folder_takes_the_user_folders_install) {  // and its movies and mu
     for (const std::string& line : g2.log) std::printf("  a2: %s\n", line.c_str());
     EXPECT(text(l2 / "video" / "intro.fmv") == "converted" && !fs::exists(wd2 / "video"));
     EXPECT(text(wd2 / "music" / "track02.ogg") == "mine" && text(l2 / "music" / "track03.ogg") == "L's");
+    // L's video already holding movies: the user folder's stay, nothing removed on either side.
+    put(wd2 / "video" / "c1.fmv", "the user folder's");
+    sdlfe::mw3_settle_game_folder(wd2.string(), (l2 / "install").string(), l2.string());
+    EXPECT(text(wd2 / "video" / "c1.fmv") == "the user folder's" && text(l2 / "video" / "intro.fmv") == "converted");
+    // Both read in play, the user folder's first on a clash (the player's own); the music a disc install writes goes
+    // to L only while the user folder has none.
+    put(l2 / "music" / "track02.ogg", "L's 2");
+    const zutl::Mounts kept = zutl::mounts();
+    zutl::mounts() = zutl::Mounts{};
+    zutl::mount((l2 / "install").string()), zutl::mount(l2.string()), zutl::set_write_dir(wd2.string());
+    std::printf("  a2: track02 %s, track03 %s\n", zutl::find("music/track02.ogg").c_str(), zutl::find("music/track03.ogg").c_str());
+    EXPECT(text(zutl::find("music/track02.ogg")) == "mine" && text(zutl::find("music/track03.ogg")) == "L's");
+    EXPECT(sdlfe::disc_music_dir(l2.string(), wd2.string()).empty());
+    fs::remove_all(wd2 / "music");
+    EXPECT(sdlfe::disc_music_dir(l2.string(), wd2.string()) == (l2 / "music").string());
+    zutl::mounts() = kept;
   }
   EXPECT(g.install == (l / "install").make_preferred().string() && text(wd / "mw3.cfg").find("install=" + g.install) != std::string::npos);
   EXPECT(sdlfe::mw3_default_out(wd.string(), l.string()) == (l / "install").make_preferred().string());

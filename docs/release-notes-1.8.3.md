@@ -85,6 +85,15 @@ before 1.8.3 open the old launcher, whose update offers the BattleTech
 launcher instead; taking that is fine too (it keeps your pilots and
 settings, and installs MechWarrior 3 for you).
 
+If you unpacked an earlier version yourself (a zip, or an app or AppImage you
+put somewhere of your own), you can delete that folder: your pilots and
+settings are in your MechWarrior 3 user folder (Windows
+`%APPDATA%\BattleTech\MechWarrior 3`, Mac `~/Library/Application
+Support/BattleTech/MechWarrior 3`, Linux `~/.local/share/BattleTech/MechWarrior
+3`) and stay there. Movies an earlier version converted move into the game's
+folder once, so they aren't converted again; music you put in the user
+folder's `music` stays there and still plays.
+
 ## Versions
 
 - MechWarrior 3: 1.8.3. Your pilots, saves, settings, mods and game files are
