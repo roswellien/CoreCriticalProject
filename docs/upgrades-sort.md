@@ -97,7 +97,11 @@ is always on, as its twin in zwep_beam.cpp (frame rate to time).
 
 The mouse wheel in the menus' lists (issue #20, 2026-11-25, item 24 here until 2026-11-28) left the list: always on,
 no switch, a menu convenience as the HUD and text rows are (`mech3::list_wheel_on` reads `fixed`, off only on the
-probes' original path; `platform/list_wheel.h`; MW1's Remake has it always on, its FIXES 102).
+probes' original path; `platform/list_wheel.h`; MW1's Remake has it always on, its FIXES 102). A notch goes to a list
+only when the list's own hit test (`hit`) finds this frame's mouse on it, besides `inside`: the salvage screen's refill
+(0x0047dcf0) leaves and re-enters both lists by hand after every move, so `inside` stays set on the one the pointer
+is not over (harmless in the original, whose uses of `inside` test the cursor too); test
+`salvage_wheel_scrolls_only_the_list_under_the_pointer_headless` (2026-11-29).
 
 ## The answers (2026-11-10)
 

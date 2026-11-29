@@ -20654,6 +20654,16 @@ struct BoxHost : ztwod::Host {
   void video_flip(const ztwod::Rect*, const ztwod::Rect*, int32_t, int32_t) override { e->video_flip(0, 0, 0, 0); }
   uint32_t show_cursor(uint32_t on) override { return e->video_show_cursor(on); }
 };
+// The menus' mouse as the program's host gives it (zInput's), the pointer where the test puts it.
+struct PointerHost : BoxHost {
+  int32_t x = 0, y = 0;
+  ztwod::MouseState mouse() override {
+    ztwod::MouseState m{};
+    std::memcpy(&m, zin::mouse_info(), sizeof m);
+    m.x = x, m.y = y;
+    return m;
+  }
+};
 }  // namespace
 
 TEST(playtest_delete_pilot_through_the_games_message_box_headless) {
@@ -29314,9 +29324,11 @@ TEST(issue20_mouse_wheel_scrolls_the_menus_lists_headless) {
   int stage = 0, wait = 0, notch = 0, real = 0, notches = 0, moves = 0;
   bool over = false, placed = false;
   int32_t last_top = 0, foot = -1, head = -1, off_top = -1, cmd0 = -1, cmd_down = -1, cmd_up = -1, cmd_off = -1;
+  PointerHost pointer;
   w40_run(w.dir, nullptr, nullptr, [&](mech3::GameEngine& engine, mech3::Mech3App& app) {
     zin::MouseInfo* mi = zin::mouse_info();
     if (!mi) return true;
+    if (!pointer.e) pointer.e = &engine, ztwod::set_host(&pointer);
     zgame::State* now = app.current();
     auto* ps = dynamic_cast<mech3::PilotState*>(now);
     mech3::PilotScreen* p = ps ? ps->screen : nullptr;
@@ -29332,7 +29344,7 @@ TEST(issue20_mouse_wheel_scrolls_the_menus_lists_headless) {
       while (l.item_count() < static_cast<int32_t>(l.rows.size()) + 4) l.add_item("", -1);
       l.layout();
       notches = l.item_count() + 3;
-      l.on_enter();  // the pointer over it, as Window::update says it (headless rows have no width to hit)
+      pointer.x = l.rect.left, pointer.y = l.rect.top;  // over it (headless rows have no width: the rect's left edge)
       stage = 2, wait = 0;
     } else if (stage == 2 && p) {
       mech3::FileList& l = p->pilots;
@@ -29363,6 +29375,7 @@ TEST(issue20_mouse_wheel_scrolls_the_menus_lists_headless) {
         l.items.pop_back();
       }
       l.top = 0, l.layout();
+      pointer.x = pointer.y = 0;
       p->on_button(0x17, 0, 0);  // CANCEL
       stage = 4;
     } else if (stage == 4 && at_main_menu(app)) {
@@ -29406,6 +29419,104 @@ TEST(issue20_mouse_wheel_scrolls_the_menus_lists_headless) {
   EXPECT(foot > 0 && moves == 2 * foot && head == 0);  // down to the foot and no further, then all the way back
   EXPECT(off_top == 1);  // a notch down from the head with the switches off
   EXPECT(cmd0 >= 0 && cmd_down == cmd0 + 1 && cmd_up == cmd0 && cmd_off == cmd0 + 1);
+}
+
+// A play report (2026-11-29): on the salvage screen a notch sometimes scrolled both lists. Each move's refill
+// (0x0047dcf0) leaves and re-enters both lists by hand, so `inside` is set on the one the pointer is not over (the
+// original's own uses of it test the cursor too). A move with the pointer over the MFB stockpile, then a notch;
+// over the mission's salvage; a move with the pointer in the gap between them, then a notch: only the list under
+// the pointer moves, none in the gap.
+TEST(salvage_wheel_scrolls_only_the_list_under_the_pointer_headless) {
+  if (!have_game()) return;
+  W40Setup w("salvage_wheel_write");
+  zfix::set_all(true);
+  mech3::Pilot pilot("Wheel");
+  mech3::CampaignGame game(&pilot, 2, 1);
+  pilot.current = &game;
+  for (int32_t wpn = 0; wpn < 0x25; ++wpn) game.store.add_weapon(wpn, 1), game.store3c.add_weapon(wpn, 1);
+  mech3::Pilot* was_pilot = mech3::current_pilot();
+  mech3::current_pilot() = &pilot;
+  PointerHost pointer;
+  mech3::SalvageScreen* sv = nullptr;
+  int stage = 0, wait = 0;
+  int32_t p0 = 0, m0 = 0;
+  int moved[3][2] = {{-1, -1}, {-1, -1}, {-1, -1}};  // over the stockpile, over the salvage, in the gap: player, mission
+  bool filled = false, moves[2] = {false, false};
+  auto move_one = [&](mech3::SalvageList& l) {  // a row with an item, across (0x0047e490), then the refill
+    for (int32_t i = 1; i < l.item_count(); ++i)
+      if (l.items[static_cast<size_t>(i)]->value) {
+        l.select(i);
+        return true;
+      }
+    return false;
+  };
+  auto over = [&](mech3::SalvageList& l) { pointer.x = l.rect.left, pointer.y = l.rect.top + 40; };  // headless rows have no width
+  w40_run(w.dir, nullptr, nullptr, [&](mech3::GameEngine& engine, mech3::Mech3App& app) {
+    zin::MouseInfo* mi = zin::mouse_info();
+    if (!mi) return true;
+    if (stage == 0 && at_main_menu(app)) {
+      pointer.e = &engine, ztwod::set_host(&pointer);
+      app.push(&mech3::states().briefing_salvage, 0);
+      stage = 1;
+      return false;
+    }
+    if (stage == 0) return ++wait > 600;
+    sv = dynamic_cast<mech3::SalvageScreen*>(engine.screen_of(mech3::states().briefing_salvage.screen_));
+    if (!sv) return ++wait > 600;
+    auto first = [&] { p0 = sv->player.top, m0 = sv->mission.top; };
+    auto took = [&](int k) { moved[k][0] = sv->player.top - p0, moved[k][1] = sv->mission.top - m0; };
+    switch (stage) {
+      case 1:
+        filled = sv->player.item_count() > static_cast<int32_t>(sv->player.rows.size()) + 2 &&
+                 sv->mission.item_count() > static_cast<int32_t>(sv->mission.rows.size()) + 2;
+        over(sv->player);
+        stage = 2, wait = 0;
+        return false;
+      case 2:  // a move with the pointer over the stockpile, then a notch down
+        if (++wait < 3) return false;
+        moves[0] = move_one(sv->player);
+        first();
+        mi->z -= 1;
+        stage = 3;
+        return false;
+      case 3:
+        took(0);
+        over(sv->mission);
+        stage = 4, wait = 0;
+        return false;
+      case 4:
+        if (++wait < 3) return false;
+        first();
+        mi->z -= 1;
+        stage = 5;
+        return false;
+      case 5:
+        took(1);
+        pointer.x = (sv->player.rect.left + sv->mission.rect.left) / 2, pointer.y = sv->player.rect.top + 40;
+        stage = 6, wait = 0;
+        return false;
+      case 6:  // a move with the pointer in the gap, then a notch
+        if (++wait < 3) return false;
+        moves[1] = move_one(sv->mission);
+        first();
+        mi->z -= 1;
+        stage = 7;
+        return false;
+      case 7:
+        took(2);
+        sv->on_button(mech3::SalvageScreen::kAccept, 0, 0);
+        return true;
+      default: return true;
+    }
+  });
+  mech3::current_pilot() = was_pilot;
+  pilot.current = nullptr;
+  std::printf("  filled %d, moves %d %d; stockpile (player, mission) %d %d; salvage %d %d; gap %d %d\n", filled, moves[0], moves[1],
+              moved[0][0], moved[0][1], moved[1][0], moved[1][1], moved[2][0], moved[2][1]);
+  EXPECT(filled && moves[0] && moves[1]);
+  EXPECT(moved[0][0] == 1 && moved[0][1] == 0);
+  EXPECT(moved[1][0] == 0 && moved[1][1] == 1);
+  EXPECT(moved[2][0] == 0 && moved[2][1] == 0);
 }
 
 TEST(controls_axis_popup_binds_a_slider_to_the_throttle_headless) {
