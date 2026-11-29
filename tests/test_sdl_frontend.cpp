@@ -9051,6 +9051,33 @@ TEST(sdl_program_launcher_game_files_repicks) {
   EXPECT(seen(after, "screen main:"));
 }
 
+// The launcher's earlier copy that is a link (2026-11-28 review): its mark is the target's, so nothing is removed through
+// it; the target survives and the log says "left: it is a link".
+TEST(sdl_program_launcher_never_removes_through_a_link) {
+  auto seen = [](const std::string& log, const std::string& line) { return log.find(line) != std::string::npos; };
+  auto linked_copy = [](const std::string& d) {
+    std::error_code ec;
+    std::filesystem::create_directories(d + "/elsewhere/video", ec);
+    std::filesystem::create_directories(d + "/wd", ec);
+    std::filesystem::create_directory_symlink(std::string(MW3_GAME_DIR) + "/zbd", d + "/elsewhere/zbd", ec);
+    std::ofstream(d + "/elsewhere/mw3-install.txt") << "test\n";
+    std::ofstream(d + "/elsewhere/video/intro.avi") << "x";
+    std::filesystem::create_directory_symlink(d + "/elsewhere", d + "/wd/install", ec);
+    std::ofstream(d + "/wd/mw3.cfg") << "install=" << d << "/wd/install\n";
+  };
+  const auto repick = std::vector<std::pair<std::string, std::string>>{{"MW3_FIND_INSTALL", "1"},
+                                                                     {"MW3_LAUNCHER_FRAMES", "1800"},
+                                                                     {"MW3_LAUNCHER_NAV", "next,next,press,next,press"},
+                                                                     {"MW3_LAUNCHER_PICK", MW3_GAME_DIR}};
+  const LauncherRun r = run_launcher_with("launcher_files_link", "READY", nullptr, repick, linked_copy, false);
+  const std::string dir = std::string(MW3_TEST_TMP) + "/launcher_files_link";
+  std::printf("a linked earlier copy: left %d, target whole %d, link kept %d\n", seen(r.log, "is no longer used: left: it is a link"),
+              std::filesystem::exists(dir + "/elsewhere/video/intro.avi"), std::filesystem::is_symlink(dir + "/wd/install"));
+  EXPECT(r.exited && seen(r.log, "is no longer used: left: it is a link") && !seen(r.log, "is no longer used: removed"));
+  EXPECT(std::filesystem::exists(dir + "/elsewhere/mw3-install.txt") && std::filesystem::exists(dir + "/elsewhere/video/intro.avi"));
+  EXPECT(std::filesystem::exists(std::string(MW3_GAME_DIR) + "/zbd/reader.zbd"));
+}
+
 // The game's own status before its first frame (its first start's movie
 // import, sdl_child.h set_ready_status): on the launcher's status line in
 // place of the wait's "not shown a picture yet".

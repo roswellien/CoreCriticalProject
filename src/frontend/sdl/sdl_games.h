@@ -6,6 +6,7 @@
 // launcher's record (rebuild-game.txt), and the games folder only holds what the launcher put there.
 #include <cstdint>
 #include <functional>
+#include <filesystem>
 #include <string>
 #include <vector>
 
@@ -88,6 +89,10 @@ const char* kit_id(upgrades::update::Game g);
 bool kit_setup(const std::string& bin, const std::vector<std::string>& args, int seconds,
                const std::function<bool(const rekit::SetupMessage&)>& progress, rekit::SetupMessage* out,
                const std::function<void(const rekit::SetupMessage&)>& each = nullptr);
+
+// A symbolic link, or on Windows any reparse point (a junction, which MinGW's std::filesystem takes for a plain folder):
+// never removed through, nor its mark read through (the kit's own test, rekit's is_link; the kit is frozen).
+bool is_link(const std::filesystem::path& p);
 
 // Whether `bin` is inside the AppImage this program runs from ($APPDIR), so goes away with it.
 bool in_own_mount(const std::string& bin);

@@ -1098,7 +1098,7 @@ void Launcher::uninstall_go(bool files) {
       f(own::Progress{"Removing the game files", 0.5, ""});
       std::error_code ec;
       const fs::path old = fs::path(fdir).parent_path() / ".install.removing";
-      if (!fs::is_regular_file(fs::path(fdir) / "mw3-install.txt", ec) || fs::exists(old, ec))  // asked again at the removal
+      if (sdlfe::games::is_link(fdir) || !fs::is_regular_file(fs::path(fdir) / "mw3-install.txt", ec) || fs::exists(old, ec))  // asked again at the removal
         return res.summary = "The game was removed; its game files were left alone: " + fdir, res;
       fs::rename(fdir, old, ec);
       if (!ec) fs::remove_all(old, ec);
@@ -3003,8 +3003,12 @@ void Launcher::use_pm(const std::string& dir, const std::string& summary) {
   std::error_code ec;
   if (!pm_wd().empty() && !before.empty() && fs::equivalent(before, own, ec) && !fs::equivalent(dir, own, ec) &&
       fs::exists(own / "mw3-install.txt", ec)) {
-    std::printf("mw3: launcher: the earlier Pirate's Moon copy in %s is no longer used: removed\n", own.string().c_str());
-    fs::remove_all(own, ec);
+    if (sdlfe::games::is_link(own)) {  // its mark is the target's: never removed through
+      std::printf("mw3: launcher: the earlier Pirate's Moon copy in %s is no longer used: left: it is a link\n", own.string().c_str());
+    } else {
+      std::printf("mw3: launcher: the earlier Pirate's Moon copy in %s is no longer used: removed\n", own.string().c_str());
+      fs::remove_all(own, ec);
+    }
   }
   pm_refresh();
   if (o_.pm) {  // mw3pm's own start: on into the game with these files
@@ -3243,6 +3247,10 @@ void Launcher::use_install(const std::string& dir, const std::string& version, c
     if (base.empty()) continue;
     const fs::path own = fs::path(base) / "install";
     if (!before.empty() && fs::equivalent(before, own, ec) && !fs::equivalent(dir, own, ec) && fs::exists(own / "mw3-install.txt", ec)) {
+      if (sdlfe::games::is_link(own)) {  // its mark is the target's: never removed through
+        std::printf("mw3: launcher: the earlier copy in %s is no longer used: left: it is a link\n", own.string().c_str());
+        continue;
+      }
       std::printf("mw3: launcher: the earlier copy in %s is no longer used: removed\n", own.string().c_str());
       fs::remove_all(own, ec);
     }
