@@ -412,6 +412,29 @@ floats keep the six decimals `%f` gives.
   map keeps a copy.
 - A file named like one of reader.zbd's (`keys\detail.zrd`) loads the
   archive's file instead: nothing in it is KEYS or AXES, so nothing changes.
+- **A command name the game doesn't know** (a newer launcher's
+  `CMD_LANCE_SELECT1`) is added to the name map as command 0, and its keys
+  are bound to command 0, taking them from the commands that had them. FIX
+  (bug, #693): with fixes on the row is skipped and the name not added.
+
+### The lancemate select commands (ours, #693)
+
+Four commands past the original's 167, ids 167 to 170, "Select lancemate
+1" to "4" (`CMD_LANCE_SELECT1..4` in the launcher). In the lance command
+panel (the lance order 2, F11) each picks its lancemate. With fixes on, the
+throttle presets (0x1b..0x23) and the weapon groups (0x2c..0x30) do nothing
+there; the original picked with the presets 0x1b..0x1e, so moving them lost
+the picks. Outside the panel the four do nothing.
+
+They have no slot in the saved command map, which stays 167 commands (668
+bytes, shared with the launcher and the original exe), and no row on the
+game's own controls screen or in its `.zrd` files: their keys come only from
+the launcher's input bindings file (`--cc-input`) as `KEY <cmd> <mods>
+K:<scan>` (up to two), `KEY <cmd> NONE`, `JOY <cmd> <button>` and `MOUSE
+<cmd> <4-7>` rows, and are set on the launcher's controls screen. A command
+with no KEY row keeps its default key, 1 to 4, so they work with no file.
+The keys are read whenever the window has keyboard focus, the mouse captured
+or not, with their modifiers matched exactly.
 
 - **A saved stick axis with no stick walks the mech.** With no stick, 0x00480570
   sets `ready` only for a file exactly like the defaults (`t.stock`), which lets
