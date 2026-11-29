@@ -903,9 +903,9 @@ end;
 
 procedure TidyOldDefaults();
 begin
-  TidyOldDefault(ExpandConstant('{commonpf64}\') + OldDefaultName, False);
-  TidyOldDefault(ExpandConstant('{commonpf32}\') + OldDefaultName, False);
-  TidyOldDefault(ExpandConstant('{userpf}\') + OldDefaultName, False);
+  TidyOldDefault(ExpandConstant('{commonpf64}\') + OldDefaultName);
+  TidyOldDefault(ExpandConstant('{commonpf32}\') + OldDefaultName);
+  TidyOldDefault(ExpandConstant('{userpf}\') + OldDefaultName);
 end;
 
 procedure CurStepChanged(CurStep: TSetupStep);
