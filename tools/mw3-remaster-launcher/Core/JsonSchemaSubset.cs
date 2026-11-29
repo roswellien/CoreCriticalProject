@@ -92,6 +92,8 @@ namespace MW3RemasterLauncher.Core
 
         private static int CompareIntegerToDouble(BigInteger integer, double number)
         {
+            // JSON exponent tokens such as 1e400 become infinity in GetDouble.
+            // Compare before constructing BigInteger, which cannot represent infinity.
             if (double.IsPositiveInfinity(number)) return -1;
             if (double.IsNegativeInfinity(number)) return 1;
             var wholePart = new BigInteger(number);

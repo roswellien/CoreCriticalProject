@@ -62,6 +62,13 @@ namespace MW3RemasterLauncherTests
                 using var schema = PackCheck.LoadSchemaDocument();
                 Assert(schema.RootElement.GetProperty("properties").GetProperty("schema_version")
                     .GetProperty("const").GetInt32() == 3, "Embedded schema is not version 3.");
+                var kindTable = (System.Collections.IDictionary)typeof(PackCheck).GetField("VisualKinds",
+                    System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic)!.GetValue(null)!;
+                var schemaKinds = schema.RootElement.GetProperty("$defs").GetProperty("visual")
+                    .GetProperty("properties").GetProperty("kind").GetProperty("enum")
+                    .EnumerateArray().Select(kind => kind.GetString()!).OrderBy(kind => kind);
+                Assert(schemaKinds.SequenceEqual(kindTable.Keys.Cast<string>().OrderBy(kind => kind)),
+                    "Embedded visual kinds and the launcher's kind table disagree.");
                 File.WriteAllText(Path.Combine(temporary.FullName, "pack.json"),
                     """{"schema_version":3,"game_id":"mw3","id":"embedded-test","name":"Embedded test","version":"1.0.0","files":{}}""");
                 Assert(PackCheck.CheckPack(temporary.FullName).Count == 0,
@@ -96,6 +103,8 @@ namespace MW3RemasterLauncherTests
             Check("[[9007199254740993],[9007199254740992.0]]", """{"uniqueItems":true}""");
             Check("-1", """{"minimum":0}""", "minimum");
             Check("2", """{"maximum":1}""", "maximum");
+            Check("1e400", """{"maximum":1}""", "maximum");
+            Check("-1e400", """{"minimum":0}""", "minimum");
             Check("{}", """{"required":["name"]}""", "required");
             Check("{\"typo\":1}", """{"additionalProperties":false}""", "additionalProperties");
             Check("{\"value\":1}", """{"additionalProperties":{"type":"string"}}""", "type");
@@ -105,6 +114,9 @@ namespace MW3RemasterLauncherTests
             Check("1", """{"$ref":"#/$defs/text","$defs":{"text":{"type":"string"}}}""", "type");
             Assert(!PackCheck.TargetIsWellFormed("game:mw3\n"), "Target grammar accepted a trailing newline.");
             Assert(!PackCheck.PathIsSafe("a/CON.txt"), "Path grammar accepted a device name.");
+            var deviceNames = (System.Text.RegularExpressions.Regex)typeof(PackCheck).GetField("WindowsDeviceName",
+                System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic)!.GetValue(null)!;
+            Assert(!deviceNames.IsMatch("CON\n"), "Device matcher depends on prior control-character validation.");
             Assert(PackCheck.PathIsSafe(new string('a', 239) + "\U0001F600"), "Path length counted UTF-16 units.");
             using var unsupported = JsonDocument.Parse("""{"not_a_keyword":true}""");
             using var item = JsonDocument.Parse("1");
@@ -156,7 +168,7 @@ namespace MW3RemasterLauncherTests
                         "Truncated schema 3 manifest did not report its problem code.");
                 }
                 Assert(rejectedTruncated, "Truncated schema 3 manifest was accepted.");
-                File.WriteAllText(path, "{");
+                File.WriteAllText(path, "{\"schema_version\":1,");
                 try { PackStorage.ReadManifest(path); }
                 catch (JsonException) { return; }
                 throw new Exception("Legacy JSON syntax exception changed.");
@@ -217,6 +229,14 @@ namespace MW3RemasterLauncherTests
                 foreach (var kind in new[] { "ui", "music", "cinematic" })
                     Check(new[] { Visual(kind, "game:mw3", "registry") });
 
+                // Exercise schema/table drift without changing the shipped schema.
+                var kindTable = (System.Collections.IDictionary)typeof(PackCheck).GetField("VisualKinds",
+                    System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic)!.GetValue(null)!;
+                var savedRule = kindTable["ui"];
+                kindTable.Remove("ui");
+                try { Check(new[] { Visual("ui", "game:mw3", "registry") }, "manifest-invalid"); }
+                finally { kindTable.Add("ui", savedRule); }
+
                 Check(new[] { Visual("skin", "world:c1", "textures") }, "visual-kind-target-mismatch");
                 Check(new[] { Visual("skin", "world:INVALID", "textures") }, "visual-target-invalid");
                 Check(new[] { Visual("model", "mech-model:thor", "textures") }, "visual-role-missing");
@@ -255,9 +275,66 @@ namespace MW3RemasterLauncherTests
             finally { temporary.Delete(recursive: true); }
         }
 
+        private static void CheckInstallDiagnostics()
+        {
+            var temporary = Directory.CreateTempSubdirectory("MW3InstallDiagnostics-");
+            var failures = new List<string>();
+            try
+            {
+                foreach (var kind in new[] { "duplicate-case", "unix-link", "windows-link", "directory-link",
+                    "file-parent", "file-parent-reversed", "unsupported-manifest-compression", "truncated-header", "NaN", "Infinity", "-Infinity" })
+                {
+                    var archivePath = Path.Combine(temporary.FullName, kind + ".mw3pack");
+                    var library = Path.Combine(temporary.FullName, kind);
+                    using (var zip = ZipFile.Open(archivePath, ZipArchiveMode.Create))
+                    {
+                        var manifest = """{"schema_version":3,"game_id":"mw3","id":"diagnostic","name":"Diagnostic","version":"1.0.0","files":{}}""";
+                        if (kind == "truncated-header") manifest = "{\"schema_version\":";
+                        if (kind is "NaN" or "Infinity" or "-Infinity")
+                            manifest = manifest[..^1] + ",\"visuals\":[{\"options\":{\"number\":" + kind + "}}]}";
+                        using (var writer = new StreamWriter(zip.CreateEntry("pack.json").Open())) writer.Write(manifest);
+                        if (kind == "duplicate-case") zip.CreateEntry("PACK.JSON");
+                        if (kind is "unix-link" or "directory-link")
+                            zip.CreateEntry(kind == "directory-link" ? "linked/" : "linked").ExternalAttributes = 0xA000 << 16;
+                        if (kind == "windows-link") zip.CreateEntry("linked").ExternalAttributes = (int)FileAttributes.ReparsePoint;
+                        if (kind == "file-parent") { zip.CreateEntry("parent"); zip.CreateEntry("parent/child"); }
+                        if (kind == "file-parent-reversed") { zip.CreateEntry("parent/child"); zip.CreateEntry("PARENT"); }
+                    }
+                    if (kind == "unsupported-manifest-compression")
+                    {
+                        var bytes = File.ReadAllBytes(archivePath);
+                        for (var index = 0; index < bytes.Length - 12; index++)
+                        {
+                            var signature = System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(bytes.AsSpan(index));
+                            if (signature == 0x04034b50) bytes[index + 8] = 99;
+                            if (signature == 0x02014b50) bytes[index + 10] = 99;
+                        }
+                        File.WriteAllBytes(archivePath, bytes);
+                    }
+                    var expected = kind is "unsupported-manifest-compression" or "truncated-header" or "NaN" or "Infinity" or "-Infinity"
+                        ? "manifest-invalid:" : "path-unsafe:";
+                    try
+                    {
+                        PackStorage.Install(library, archivePath);
+                        failures.Add(kind + " was accepted");
+                    }
+                    catch (Exception error)
+                    {
+                        if (!error.Message.StartsWith(expected, StringComparison.Ordinal))
+                            failures.Add(kind + ": " + error.Message);
+                        else Console.WriteLine("PASS install diagnostic: " + kind);
+                    }
+                    Assert(!Directory.GetDirectories(library).Any(), "Rejected archive left a library directory: " + kind);
+                }
+                Assert(failures.Count == 0, "Install diagnostics failed:\n" + string.Join("\n", failures));
+            }
+            finally { temporary.Delete(recursive: true); }
+        }
+
         public static void Run()
         {
             Console.WriteLine("Running schema 3 pack contract and lifecycle checks...");
+            CheckInstallDiagnostics();
             var repoRoot = FindRepositoryRoot();
             var fixturesDir = Path.Combine(repoRoot, "tests", "fixtures", "packs");
             var expectedJsonPath = Path.Combine(fixturesDir, "expected.json");
@@ -332,7 +409,7 @@ namespace MW3RemasterLauncherTests
             Directory.CreateDirectory(testTempDir);
             try
             {
-                var packManager = new PackManager(testTempDir);
+                var packManager = new PackManager(testTempDir, entryTicks: new PackEntryTicks(testTempDir, gameIsRunning: () => false));
                 var installedValidPacks = new List<PackManifest>();
 
                 // Install valid packs
@@ -357,7 +434,7 @@ namespace MW3RemasterLauncherTests
                         $"Pack '{installed.Id}' RuntimeLabel '{installed.RuntimeLabel}' does not start with ProvidesSummary '{installed.ProvidesSummary}'");
 
                     installedValidPacks.Add(installed);
-                    var reloaded = new PackManager(testTempDir);
+                    var reloaded = new PackManager(testTempDir, entryTicks: new PackEntryTicks(testTempDir, gameIsRunning: () => false));
                     reloaded.RefreshPacks();
                     Assert(reloaded.DiscoveryErrors.Count == 0 && reloaded.Packs.Any(pack => pack.Id == installed.Id),
                         $"Installed pack '{installed.Id}' was not rediscovered.");
@@ -448,7 +525,7 @@ namespace MW3RemasterLauncherTests
                 Directory.CreateDirectory(visualsOnlyTempDir);
                 try
                 {
-                    var visualsManager = new PackManager(visualsOnlyTempDir);
+                    var visualsManager = new PackManager(visualsOnlyTempDir, entryTicks: new PackEntryTicks(visualsOnlyTempDir, gameIsRunning: () => false));
                     var visualsArchive = Path.Combine(visualsOnlyTempDir, "visuals-only.mw3pack");
                     CreateArchiveFromDirectory(Path.Combine(fixturesDir, "valid", "visuals-only"), visualsArchive);
                     visualsManager.InstallPack(visualsArchive);

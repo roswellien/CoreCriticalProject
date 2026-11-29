@@ -18,7 +18,7 @@ archive holds once extracted.
   valid.
 - `example-content-report.json`: a contract 3 report at version 1.0, valid against
   `docs/packs/schemas/content-report-v1.schema.json`.
-- `example-content-report-hud.json`: the same report at version 1.2, with the two HUD
+- `example-content-report-hud.json`: the same report at version 1.3, with the two HUD
   example packs and the `hud` object. It is a separate file because the launcher's tests
   read the version 1.0 example and count its sources.
 
@@ -78,5 +78,6 @@ Then run the check:
 python tools/check.py --only pack-contracts
 ```
 
-A new rule gets a folder under `broken/` and a line in `expected.json`, except the typed
-HUD cases deferred at the shared C# test boundary described above.
+A new pack check rule in a contract gets a new folder under `broken/` and a line in
+`expected.json`, except the typed HUD cases deferred at the shared C# test boundary
+described above.

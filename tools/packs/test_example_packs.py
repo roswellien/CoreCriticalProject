@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import shutil
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -81,11 +82,11 @@ class ExamplePacks(unittest.TestCase):
         self.assertEqual(json_schema_subset.find_violations(report, schema), [])
 
     def test_example_hud_content_report_matches_its_schema(self) -> None:
-        # The version 1.2 example is a separate file so readers written against the
+        # The version 1.3 example is a separate file so readers written against the
         # version 1.0 example, such as the launcher's tests, keep their fixed input.
         schema = read_json(SCHEMAS / "content-report-v1.schema.json")
         report = read_json(EXAMPLES / "example-content-report-hud.json")
-        self.assertEqual(report["report_version"], "1.2")
+        self.assertEqual(report["report_version"], "1.3")
         self.assertEqual(json_schema_subset.find_violations(report, schema), [])
 
     def test_content_report_schema_rejects_an_unknown_severity(self) -> None:
@@ -347,6 +348,80 @@ class SchemaSubset(unittest.TestCase):
             with self.subTest(path=path):
                 self.assertFalse(check_pack.path_is_safe(path))
         self.assertTrue(check_pack.path_is_safe("mod/zbd/dfn_example.zrd"))
+
+
+class UniqueItems(unittest.TestCase):
+    """The uniqueItems keyword: which items count as equal, and the cost on a long array.
+
+    Two items are equal exactly when _same_json_value says so, which is what the
+    check has always used: the top-level comparison is type-strict (true is not 1,
+    1 is not 1.0), while inside a container Python's == applies (so [1] equals
+    [1.0]). The tests pin those rules so the faster lookup cannot change them.
+    """
+
+    def violations_for(self, items: list) -> list[str]:
+        schema = {"type": "array", "uniqueItems": True}
+        violations = json_schema_subset.find_violations(items, schema)
+        return [violation.message for violation in violations]
+
+    def test_which_items_repeat_an_earlier_one(self) -> None:
+        # Each row: the array, and the indexes reported as repeating an earlier item.
+        cases = [
+            (["a", "b", "a"], [2]),
+            ([1, 2, 1, 2], [2, 3]),
+            ([1.5, 1.5], [1]),
+            ([None, None], [1]),
+            ([[1, 2], [1, 2]], [1]),
+            # Object member order does not matter, and neither does nesting depth.
+            ([{"a": 1, "b": 2}, {"b": 2, "a": 1}], [1]),
+            ([{"a": [1, {"b": 2}]}, {"a": [1, {"b": 2}]}], [1]),
+            # Inside a container, 1 == 1.0 and true == 1, as Python's == says.
+            ([[1], [1.0]], [1]),
+            ([{"a": 1}, {"a": 1.0}], [1]),
+            ([[True], [1]], [1]),
+            # At the top level the comparison is type-strict, so these are not repeats.
+            ([1, 1.0, True], []),
+            (["1", 1], []),
+            ([[1], [2]], []),
+            ([{"a": 1}, {"a": 2}], []),
+        ]
+        for items, expected_indexes in cases:
+            with self.subTest(items=items):
+                expected = [f"item {index} repeats an earlier item" for index in expected_indexes]
+                self.assertEqual(self.violations_for(items), expected)
+
+    def test_a_long_array_of_distinct_strings_validates_quickly(self) -> None:
+        # A content report's ticked_for list can hold 50,000 entries; comparing
+        # every pair at that size takes minutes, one pass a fraction of a second.
+        items = [f"entry-{number}" for number in range(50_000)]
+        items.append("entry-0")  # one repeat at the very end, found in the same pass
+        started = time.monotonic()
+        messages = self.violations_for(items)
+        elapsed = time.monotonic() - started
+        self.assertEqual(messages, ["item 50000 repeats an earlier item"])
+        # The bound is generous so a slow machine cannot fail the test, but the
+        # pairwise code needs minutes here, so it still catches a quadratic check.
+        self.assertLess(elapsed, 5.0)
+
+    def test_a_value_that_cannot_be_hashed_still_gets_the_pairwise_check(self) -> None:
+        # find_violations can be handed values json never produces; an unhashable
+        # one falls back to comparing every pair instead of raising.
+        self.assertEqual(self.violations_for([{1}, {1}]), ["item 1 repeats an earlier item"])
+
+    def test_deeply_nested_items_still_get_the_pairwise_check(self) -> None:
+        # Building a key for a value nested hundreds deep runs out of stack. The
+        # check must fall back, not raise: the pairwise comparison handles this depth.
+        for opening, closing in (("[", "]"), ('{"a":', "}")):
+            with self.subTest(opening=opening):
+                text = opening * 500 + "0" + closing * 500
+                items = [json.loads(text), json.loads(text)]
+                self.assertEqual(self.violations_for(items), ["item 1 repeats an earlier item"])
+
+    def test_negative_zero_repeats_zero(self) -> None:
+        # -0.0 and 0.0 are equal numbers of one type, so the second is a repeat. A key
+        # that told them apart would lose this.
+        self.assertEqual(self.violations_for([0.0, -0.0]), ["item 1 repeats an earlier item"])
+        self.assertEqual(self.violations_for([[0.0], [-0.0]]), ["item 1 repeats an earlier item"])
 
 
 if __name__ == "__main__":

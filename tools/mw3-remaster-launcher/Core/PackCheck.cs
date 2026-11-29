@@ -35,7 +35,7 @@ namespace MW3RemasterLauncher.Core
 
         // Reserved Windows device names that cannot be files regardless of extension.
         private static readonly Regex WindowsDeviceName = new(
-            @"^(CON|CONIN\$|CONOUT\$|PRN|AUX|NUL|COM[0-9]|LPT[0-9])$",
+            @"\A(CON|CONIN\$|CONOUT\$|PRN|AUX|NUL|COM[0-9]|LPT[0-9])\z",
             RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
 
         public const int MaxPathLength = 240;
@@ -270,7 +270,12 @@ namespace MW3RemasterLauncher.Core
                 {
                     var target = visual.TryGetProperty("target", out var t) ? t.GetString() ?? "" : "";
                     var kind = visual.GetProperty("kind").GetString()!;
-                    var kindRule = VisualKinds[kind];
+                    if (!VisualKinds.TryGetValue(kind, out var kindRule))
+                    {
+                        problems.Add(new PackProblem("manifest-invalid", $"visual {index}: unknown kind {kind}"));
+                        index++;
+                        continue;
+                    }
                     bool targetIsWellFormed = TargetIsWellFormed(target);
                     if (!targetIsWellFormed)
                     {
