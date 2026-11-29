@@ -396,10 +396,11 @@ in the command's report. Only live status can call it `resolved` after draw look
 
 The selected pack order is [contract 2](#2-installed-layout)'s `visuals.txt`.
 `pack_order` holds the usable packs listed there, in file order. A pack that is not
-listed is not selected, and when the file is absent `pack_order` is empty, as no pack
-visual is on at such a start. A start reads the same file, so report and launch agree
-on the order. They must also receive the same mode, entry and effective legacy input
-list. Like every pack visual, HUD selection is separate from gameplay ticks and is
+listed is not selected. When the file is there, a start reads the same file, so report
+and launch agree on the order. When it is absent there is no selected order: the
+report is the plain inventory described under [Rules](#rules-2), it omits `context`,
+and `resolution` is `unavailable`. Report and launch must also receive the same mode,
+entry and effective legacy input list. Like every pack visual, HUD selection is separate from gameplay ticks and is
 decided at start. A visual-only HUD pack requires the pack library too. How mode and
 entry reach the report belongs to the later report/launch tasks.
 Optional `context.legacy_inputs` lists the effective standalone legacy inputs in order,
@@ -431,8 +432,9 @@ Do not invent keys for legacy draws outside this catalogue. Each row has:
   `winner`. The row's state is `legacy`. These two winner fields are mutually exclusive.
   Omit both for native fallback or native absence.
 
-If `needs_gameplay: true` and this pack's gameplay is not ticked for `context.entry`,
-`selected` must be false. A valid candidate then has `reason: not-selected`, even if its
+If `needs_gameplay: true` and this pack's gameplay payload would not be mounted for
+`context.entry` (the pack is not ticked for that entry and does not own it as a
+campaign entry), `selected` must be false. A valid candidate then has `reason: not-selected`, even if its
 pack is in `pack_order`. It cannot win or charge image bytes. A shared image can still
 be charged through a different eligible binding. `used` follows the `needs_gameplay`
 rule under [Rules](#rules-2), which asks about any entry, not only `context.entry`.
@@ -458,7 +460,9 @@ A problem has a `code` from [Problem codes](#problem-codes), a `severity` (`erro
 item or source is left out with nothing in its place; `warning`: nothing usable is left
 out: the item or source is used, a base model or texture is used in its place, or a
 state file or a line in it is skipped), a plain-sentence `message`, and where they
-apply a `file` and a `line`.
+apply a `file` and a `line`. For named HUD artwork the item is the record: an error
+leaves that record out, and its artwork name then falls through to a later pack or
+the native image.
 
 ### Rules
 

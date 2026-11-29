@@ -160,7 +160,8 @@
       "mode": "core-critical",
       "pack_order": [
         "example-hud-named",
-        "example-hud-legacy"
+        "example-hud-legacy",
+        "example-both"
       ],
       "entry": "ia",
       "game_mode": "single"
