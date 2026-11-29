@@ -12,12 +12,14 @@ This folder is the starting point for anyone working on that system.
 - [Make a pack that adds a mech](guides/add-a-mech.md): a step-by-step guide for modders.
 - [Modular HUD design](hud-design.md): proposed named artwork, layout and data-only elements.
 
-Status on 2026-11-28: contracts 1, 3 and 4 are at version 1.2 and contract 2 at
-version 1.1, with schema files, example packs and a pack check for contract 1 and
-contract 4's kind table. Also built: the pack builder, schema 3 install and uninstall
-from a file in the launcher, the runtime reading gameplay payloads from the pack library,
-and pack skins keyed by model name. "What exists today" below describes the systems
-before that work and is kept as the starting point it was written from.
+Status on 2026-11-29: contracts 1, 3 and 4 are at version 1.3 and contract 2 at
+version 1.1. Named HUD artwork has schemas and authored examples only. The runtime,
+launcher and pack checker do not implement the typed HUD profile yet. The example
+tests read its schemas directly. Also built: the base pack check and visual kind table,
+the pack builder, schema 3 install and uninstall from a file, runtime gameplay payload
+discovery, visual declaration discovery, the runtime binding HD models and skins from
+the packs listed in `visuals.txt`, content report 1.0 and skins keyed by model name.
+"What exists today" below is kept as the starting point it was written from.
 
 ## Decisions
 

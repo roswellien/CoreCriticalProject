@@ -40,10 +40,30 @@ class ExamplePacks(unittest.TestCase):
         self.assertEqual(broken_folders, sorted(self.expected["broken"]))
 
     def test_valid_packs_have_no_problems(self) -> None:
+        manifest_schema = read_json(SCHEMAS / "pack-manifest-v3.schema.json")
+        hud_binding_schema = {
+            "$ref": "#/$defs/hud_visual",
+            "$defs": manifest_schema["$defs"],
+        }
+        hud_registry_schema = read_json(SCHEMAS / "hud-artwork-v1.schema.json")
         for name in self.expected["valid"]:
             with self.subTest(pack=name):
-                problems = check_pack.check_pack(EXAMPLES / "valid" / name)
+                folder = EXAMPLES / "valid" / name
+                problems = check_pack.check_pack(folder)
                 self.assertEqual([problem.line() for problem in problems], [])
+                # Profile dispatch belongs to task 3. Check the shared HUD examples
+                # against their schemas here without changing pack checker behavior.
+                manifest = read_json(folder / "pack.json")
+                for binding in manifest.get("visuals", []):
+                    if "hud_profile" not in binding.get("options", {}):
+                        continue
+                    self.assertEqual(
+                        json_schema_subset.find_violations(binding, hud_binding_schema), []
+                    )
+                    registry = read_json(folder / binding["files"]["registry"])
+                    self.assertEqual(
+                        json_schema_subset.find_violations(registry, hud_registry_schema), []
+                    )
 
     def test_each_broken_pack_breaks_only_its_own_rule(self) -> None:
         for name, entry in self.expected["broken"].items():
@@ -59,6 +79,14 @@ class ExamplePacks(unittest.TestCase):
     def test_example_content_report_matches_its_schema(self) -> None:
         schema = read_json(SCHEMAS / "content-report-v1.schema.json")
         report = read_json(EXAMPLES / "example-content-report.json")
+        self.assertEqual(json_schema_subset.find_violations(report, schema), [])
+
+    def test_example_hud_content_report_matches_its_schema(self) -> None:
+        # The version 1.3 example is a separate file so readers written against the
+        # version 1.0 example, such as the launcher's tests, keep their fixed input.
+        schema = read_json(SCHEMAS / "content-report-v1.schema.json")
+        report = read_json(EXAMPLES / "example-content-report-hud.json")
+        self.assertEqual(report["report_version"], "1.3")
         self.assertEqual(json_schema_subset.find_violations(report, schema), [])
 
     def test_content_report_schema_rejects_an_unknown_severity(self) -> None:

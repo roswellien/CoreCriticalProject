@@ -2,6 +2,8 @@
   "valid": [
     "gameplay-and-visuals",
     "gameplay-only",
+    "hud-legacy",
+    "hud-named-artwork",
     "visuals-only"
   ],
   "broken": {
