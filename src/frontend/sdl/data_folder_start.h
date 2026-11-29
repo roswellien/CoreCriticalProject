@@ -4,23 +4,34 @@
 // launcher_folder.h, on the kit).
 #include <SDL3/SDL.h>
 
+#include <cctype>
 #include <cstdio>
 #include <cstdlib>
 #include <string>
 
 #include "gamez/zutil/zutl_path.h"
 #include "mech3/data_folder.h"
+#include "rekit/family_root.h"
 
 namespace sdlfe {
 
-// The usual place; MW3_USUAL_FOLDER names another (checks). The family's folder, BattleTech/<Game> (
-// 2026-11-22: no longer MicroProse), a player's earlier one moved across once (data_folder::family_move): in a
-// package only, so a development build never moves its developer's own folders.
-inline std::string usual_folder(const char* game = "MechWarrior 3") {
-  if (const char* env = std::getenv("MW3_USUAL_FOLDER")) return env;
+// The usual place; MW3_USUAL_FOLDER names another (checks; set but empty: as the system naming none). The family's
+// folder, BattleTech/<Game> (2026-11-22: no longer MicroProse), a player's earlier one moved across once
+// (data_folder::family_move): in a package only, so a development build never moves its developer's own folders.
+// When SDL names none (XDG_DATA_HOME set but empty, no HOME), the platform's default is made and used, `why` saying
+// so (2026-11-29: rekit::fallback_data_folder); "" when that cannot be made or written either, `why` saying why.
+inline std::string usual_folder(const char* game = "MechWarrior 3", std::string* why = nullptr) {
+  const char* env = std::getenv("MW3_USUAL_FOLDER");
+  if (env && *env) return env;
   std::string dir;
-  if (char* p = SDL_GetPrefPath("BattleTech", game)) dir = p, SDL_free(p);
+  if (!env)
+    if (char* p = SDL_GetPrefPath("BattleTech", game)) dir = p, SDL_free(p);
   while (dir.size() > 1 && (dir.back() == '/' || dir.back() == '\\')) dir.pop_back();
+  if (dir.empty()) {
+    std::string said;
+    dir = rekit::fallback_data_folder(game, "", &said);  // beside the program: portable mode's, not decided here
+    if (why) *why = said;
+  }
 #if defined(MW3_PACKAGE_BUILD)
   if (dir.empty()) return dir;
   const std::string used = mech3::data_folder::family_move(dir);
@@ -56,14 +67,17 @@ inline bool names_usable(const std::string& data, bool ask) {
 // folder: false when the player quits, or at once when `ask` is false. No
 // folder at all (the system names none) is said, and false.
 inline bool data_folder_at_start(std::string* dir, bool ask, bool* pointer = nullptr, const char* game = "MechWarrior 3") {
-  const std::string usual = usual_folder(game);
+  std::string why;
+  const std::string usual = usual_folder(game, &why);
+  if (!usual.empty() && !why.empty()) std::fprintf(stderr, "mw3: %s\n", why.c_str());
   if (usual.empty()) {
-    // Ours (2026-11-29): the system names no folder (XDG_DATA_HOME set but empty, no HOME); played on, nothing would
-    // be saved and the player would not know why.
-    const char* text = "This computer gives the game no folder for its settings and saves (HOME or XDG_DATA_HOME). "
-                       "Set one and start again.";
-    std::fprintf(stderr, "mw3: %s\n", text);
-    if (ask) SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "MechWarrior 3", text, nullptr);
+    // Ours (2026-11-29): no folder for the settings and saves, not even the platform's default; played on, nothing
+    // would be saved and the player would not know why.
+    std::string text = why.empty() ? "the system names no folder for the game's settings and saves" : why;
+    text[0] = static_cast<char>(std::toupper(static_cast<unsigned char>(text[0])));
+    text += ". Make that folder one you can write to, or set HOME, and start again.";
+    std::fprintf(stderr, "mw3: %s\n", text.c_str());
+    if (ask) SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "MechWarrior 3", text.c_str(), nullptr);
     return false;
   }
   for (;;) {
