@@ -14,8 +14,14 @@
 namespace mw34::tiled {
 
 inline constexpr std::size_t tile_size = 16;
-inline constexpr std::size_t max_width = 5120;
-inline constexpr std::size_t max_height = 2160;
+// Largest raster (render target, in pixels) a tiled view may cover. The raster is the
+// window size times the supersampling grid, so it is larger than any monitor: 3440x1440
+// with 2x1 SSAA is 6880x1440, and 5120x2160 with 2x2 SSAA is 10240x4320. 16384 is the
+// usual GPU image limit, which already bounds the raster. These only stop absurd input;
+// the memory a view may use is bounded separately by ViewBudget, and a view that does
+// not fit there is shaded with every light instead of losing its lights.
+inline constexpr std::size_t max_width = 16384;
+inline constexpr std::size_t max_height = 16384;
 inline constexpr std::size_t capacity = 64;
 inline constexpr std::size_t words_per_tile = 65;
 inline constexpr std::size_t max_views = 64;
@@ -72,7 +78,7 @@ inline View make_view(const std::array<float, 12> &camera, const std::array<floa
     throw std::invalid_argument("depth bounds must be finite");
   }
   if (width == 0 || height == 0 || width > max_width || height > max_height) {
-    throw std::invalid_argument("width/height out of bounds");
+    throw std::invalid_argument("raster width/height out of bounds");
   }
   if (near_z <= 0.0f || far_z <= near_z) {
     throw std::invalid_argument("invalid depth bounds");
@@ -360,6 +366,8 @@ inline View draw_view(const Mat34 &camera, const std::array<float, 6> &p, unsign
 // apply), with a bounded warning (once per renderer), and the game never ends over
 // it. This is deliberate: a malformed projection is broken input and no lighting can
 // be exact from it (every-light shading would still place lights through it).
+// A raster larger than max_width x max_height takes the same path, so the warning
+// names the reason and the raster size as well as the projection.
 // Returns whether `view` was built; otherwise `draw_view_index` = `no_effect_lights`.
 inline bool try_draw_view_or_no_effect_lights(View &view, unsigned &draw_view_index,
                                               unsigned no_effect_lights, bool &fallback_reported,
@@ -375,9 +383,10 @@ inline bool try_draw_view_or_no_effect_lights(View &view, unsigned &draw_view_in
     draw_view_index = no_effect_lights;
     if (!fallback_reported) {
       MW3_LOG(W,
-                   "Tiled lights: warning: a draw's projection is unusable (%s; near %g ax %g "
-                   "ay %g); it gets no effect lights (logged once)\n",
-                   error.what(), double(p[0]), double(p[1]), double(p[2]));
+                   "Tiled lights: warning: a draw's light view is unusable (%s; raster %ux%u, "
+                   "near %g ax %g ay %g); it gets no effect lights (logged once)\n",
+                   error.what(), raster_width, raster_height, double(p[0]), double(p[1]),
+                   double(p[2]));
       fallback_reported = true;
     }
     return false;
