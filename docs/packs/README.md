@@ -10,8 +10,8 @@ This folder is the starting point for anyone working on that system.
 - [Workstreams](workstreams.md): who owns which folders, what depends on what, and the
   rules for changing a contract.
 
-Status on 2026-11-28: contracts 1, 2 and 4 are at version 1.1 and contract 3 at
-version 1.2, with schema files, example packs and a pack check for contract 1 and
+Status on 2026-11-28: contracts 1, 3 and 4 are at version 1.2 and contract 2 at
+version 1.1, with schema files, example packs and a pack check for contract 1 and
 contract 4's kind table. Also built: the pack builder, schema 3 install and uninstall
 from a file in the launcher, the runtime reading gameplay payloads from the pack library,
 and pack skins keyed by model name. "What exists today" below describes the systems
@@ -34,6 +34,8 @@ The owner made these on 2026-11-27. Treat them as settled.
    and custom campaigns. Never the game's own campaign, unless the player ticks it there.
 5. **Where a player turns a pack on or off:** in the launcher and on the in-game MODS
    screen. Both read and write the runtime's own tick files, so they cannot disagree.
+   Which packs' visuals are on is a separate list the launcher writes (`visuals.txt`,
+   contract 2), and the MODS screen does not change it yet.
 6. **A new mech always has an original-format base model**, borrowed from a stock mech or
    shipped by the pack. The HD model sits on top. A mech with only an HD model is not
    allowed, because it would vanish for players with HD visuals off and would break

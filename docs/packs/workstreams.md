@@ -70,6 +70,8 @@ built against, by their number in [contracts.md](contracts.md).
   - install, update and uninstall of schema 3 packs;
   - pack toggles per entry, written to the runtime's tick files, with the default ticks
     of contract 2;
+  - writing `visuals.txt` in the pack library, the list of packs whose visuals are on
+    (contract 2);
   - the pack list drawn from the runtime's content report;
   - third-party feed addresses (contract 5);
   - the fixed chassis lists and the per-pack flag building removed, once stream C lands.
