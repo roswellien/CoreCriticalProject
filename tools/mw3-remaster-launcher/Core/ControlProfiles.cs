@@ -373,21 +373,18 @@ public sealed class ControlProfiles
         SharesWithLancemates(IsLancemate(first) ? second.Command : first.Command);
 
     /// <summary>The first action other than <paramref name="actionName"/> whose key <paramref name="key"/> clashes with it.</summary>
-    public static ControlAction? KeyClash(ControlProfile profile, string actionName, int key)
-    {
-        if (key == 0) return null;
-        var action = AllBindings(profile).First(item => item.Action.Name == actionName).Action;
-        return AllBindings(profile).FirstOrDefault(item => item.Action.Name != actionName &&
-            (item.Binding.Primary == key || item.Binding.Secondary == key) && !MayShareInput(action, item.Action)).Action;
-    }
+    public static ControlAction? KeyClash(ControlProfile profile, string actionName, int key) =>
+        key == 0 ? null : Clash(profile, actionName, binding => binding.Primary == key || binding.Secondary == key);
 
     /// <summary>As <see cref="KeyClash"/>, for a mouse button.</summary>
-    public static ControlAction? MouseClash(ControlProfile profile, string actionName, int mouse)
+    public static ControlAction? MouseClash(ControlProfile profile, string actionName, int mouse) =>
+        mouse == 0 ? null : Clash(profile, actionName, binding => binding.Mouse == mouse);
+
+    private static ControlAction? Clash(ControlProfile profile, string actionName, Func<ControlBinding, bool> usesInput)
     {
-        if (mouse == 0) return null;
         var action = AllBindings(profile).First(item => item.Action.Name == actionName).Action;
         return AllBindings(profile).FirstOrDefault(item => item.Action.Name != actionName &&
-            item.Binding.Mouse == mouse && !MayShareInput(action, item.Action)).Action;
+            usesInput(item.Binding) && !MayShareInput(action, item.Action)).Action;
     }
 
     public static IReadOnlyList<string> Conflicts(ControlProfile profile)

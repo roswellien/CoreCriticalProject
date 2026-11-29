@@ -644,7 +644,7 @@ default keys.
 | Fix | Game | Why |
 |---|---|---|
 | The lance command panel's lancemate picks, PocketControls 0x0046a860 | MW3 | the picks are the throttle presets' keys: moving the presets loses them; the lancemate select commands pick instead, and the presets and weapon groups do nothing in the panel |
-| A controls file's unknown command name, 0x0040db30 | MW3 | the name becomes command 0 and takes its keys from the commands that had them |
+| A controls file's unknown command name, 0x004120a0 | MW3 | the name becomes command 0 and takes its keys from the commands that had them |
 
 ### Copy-protection traps, FIX (trap) (5)
 
