@@ -116,12 +116,12 @@ Source: "{#Dist}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs creat
 #ifdef Alone
 [Dirs]
 ; The game files' folder. For all users every user's game copies into it, so every user may write it; the game
-; loads no code from it (DESIGN.md, The family folder). Kept on uninstall: the player's copied game files.
-Name: "{app}\install"; Permissions: users-modify; Flags: uninsneveruninstall; Check: IsAdminInstallMode
-; The converted movies and a disc's music beside them (media_dir): every user's start writes them there too
-; (docs/upgrade-audit.md, gap 2).
-Name: "{app}\video"; Permissions: users-modify; Flags: uninsneveruninstall; Check: IsAdminInstallMode
-Name: "{app}\music"; Permissions: users-modify; Flags: uninsneveruninstall; Check: IsAdminInstallMode
+; loads no code from it (DESIGN.md, The family folder). The converted movies and a disc's music beside it
+; (media_dir) the same (docs/upgrade-audit.md, gap 2). Uninstall removes each only when empty: what the game wrote
+; there (the player's copied game files, movies, music) keeps it, and an empty one is not left behind.
+Name: "{app}\install"; Permissions: users-modify; Check: IsAdminInstallMode
+Name: "{app}\video"; Permissions: users-modify; Check: IsAdminInstallMode
+Name: "{app}\music"; Permissions: users-modify; Check: IsAdminInstallMode
 #endif
 
 #ifdef Alone

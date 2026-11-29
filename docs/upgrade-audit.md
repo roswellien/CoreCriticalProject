@@ -90,7 +90,7 @@ For every kind, the data moves the same way:
    player.**
    - Only `{app}\install` was users-modify.
    - **Fix:** `{app}\music` and `{app}\video` get the same `[Dirs]` entry
-     (users-modify, kept on uninstall).
+     (users-modify; removed by uninstall only when empty).
 3. **Update backups missed the controls.**
    - The update backs up `pilots`, `settings.reg`, `mw3.cfg` and `keys`, but
      not `configs/`.
@@ -106,8 +106,9 @@ For every kind, the data moves the same way:
    - **Every Setup released, MW3 and PM:** `[UninstallDelete]` holds only
      `dirifempty {app}`, and Inno removes only the files it installed. So
      `install/`, `video/` and `music/` that the game wrote survive an
-     uninstall, per-user and all-users alike (all-users also marks the three
-     `uninsneveruninstall`).
+     uninstall, per-user and all-users alike. All-users makes the three in
+     `[Dirs]` (users-modify), which uninstall removes only when empty: none
+     is left behind empty, none is taken while it holds files.
      - `[InstallDelete]` names only shipped programs and shortcuts (`mw3pm.exe`,
        `mw1.exe`, `mw1data`, the old `.lnk` files).
    - **The folder update (`swap_in`):** moves the `stay` entries (`install`,
