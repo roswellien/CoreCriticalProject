@@ -59,6 +59,12 @@ class OldNamesCheck(unittest.TestCase):
             self.assertIn('no file named Mech3-PM-Setup-v*.exe', said)
         with tempfile.TemporaryDirectory() as d:
             folder = Path(d)
+            release(folder, [n for n in WINDOWS if n != 'Mech3-Setup-v1.9.0.exe'])  # MW3's zip, not its Setup
+            ok, said = check(folder)
+            self.assertFalse(ok)
+            self.assertIn('no file named Mech3-Setup-v*.exe', said)
+        with tempfile.TemporaryDirectory() as d:
+            folder = Path(d)
             release(folder, ['Mech3-v1.9.0-win64.zip', 'Mech3-PM-v1.5.0-win64.zip'])  # no Setup at all
             ok, said = check(folder)
             self.assertFalse(ok)
@@ -70,8 +76,19 @@ class OldNamesCheck(unittest.TestCase):
             release(folder, ['Mech1-Remake-v1.3.0-win64.zip', 'Mech1-Remake-Setup-v1.3.0.exe'])
             ok, said = check(folder)
             self.assertTrue(ok, said)
-            self.assertIn('skipped Mech3- MW3-alone-: no Mech3 file here', said)
+            self.assertIn('skipped Mech3-Setup-v MW3-alone-Setup-v .exe: no Mech3 file here', said)
             self.assertIn('no Mech3-PM file here', said)
+
+    def test_each_kind_of_mech3_file_takes_its_own_line(self):
+        with tempfile.TemporaryDirectory() as d:
+            folder = Path(d)
+            names = ['Mech3-v1.9.0-win64.zip', 'Mech3-Setup-v1.9.0.exe', 'Mech3-v1.9.0-x86_64.AppImage',
+                     'Mech3-PM-v1.5.0-win64.zip', 'Mech3-PM-Setup-v1.5.0.exe']
+            release(folder, names)
+            made = sorted(p.name for p in folder.iterdir() if p.name not in names and p.name != 'SHA256SUMS')
+            self.assertEqual(made, ['MW3-alone-Setup-v1.9.0.exe', 'MW3-alone-v1.9.0-win64.zip',
+                                    'MW3-alone-v1.9.0-x86_64.AppImage', 'PM-Rebuild-Setup-pm-v1.5.0.exe',
+                                    'mw3pm-pm-v1.5.0-win64.zip'])
 
     def test_the_command_line_check(self):
         with tempfile.TemporaryDirectory() as d:

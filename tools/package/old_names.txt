@@ -4,7 +4,12 @@
 # ride on every release until the download counts show those copies are no longer fetched; then delete the line.
 # A third word, when there is one, is the suffix the line is for (one per kind of file when the old names differ by
 # kind); a file takes the line with the longest new prefix it matches (old_names.py).
-Mech3- MW3-alone-
+# MechWarrior 3 alone, one line per kind (2026-11-29), so a folder holding one kind of Mech3 file and missing another
+# of the same platform (the zip without its Setup) is caught.
+Mech3-v MW3-alone-v -win64.zip
+Mech3-Setup-v MW3-alone-Setup-v .exe
+Mech3-v MW3-alone-v -mac.dmg
+Mech3-v MW3-alone-v -x86_64.AppImage
 # Pirate's Moon alone, from pm-v1.4.3: its old names carry the whole tag (pm-v1.4.3), the new ones only v1.4.3.
 Mech3-PM-v mw3pm-pm-v -win64.zip
 Mech3-PM-Setup-v PM-Rebuild-Setup-pm-v .exe
