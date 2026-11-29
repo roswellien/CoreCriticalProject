@@ -701,11 +701,30 @@ begin
   if IsWin64 and RegQueryStringValue(HKLM64, Key, 'InstallLocation', Loc) and (CompareText(RemoveBackslash(Loc), Dir) = 0) then Result := True;
 end;
 
+// Where earlier Setups' folders are looked for: Program Files (64- and 32-bit) or the user's Programs ('pf64', 'pf32',
+// 'userpf'). A Setup twin (a stand-in AppId) looks only under /DOldInstallsRoot=<scratch>\<kind>, and nowhere
+// without it, so a check never touches a real install; '' is none.
+function OldParent(const Kind: String): String;
+begin
+#if AloneAppId == "8C7000EA-0732-4C93-ACD2-A39F84FC8CCD"
+  if Kind = 'pf64' then Result := ExpandConstant('{commonpf64}')
+  else if Kind = 'pf32' then Result := ExpandConstant('{commonpf32}')
+  else Result := ExpandConstant('{userpf}');
+#else
+  #ifdef OldInstallsRoot
+  Result := '{#OldInstallsRoot}\' + Kind;
+  #else
+  Result := '';
+  #endif
+#endif
+end;
+
 // Proven: the folder this AppId's own registration named before this install (its Setup's, uninstaller or not).
 function IsOldInstall(const Dir: String; Proven: Boolean): Boolean;
 begin
   Result := DirExists(Dir) and (CompareText(Dir, RemoveBackslash(ExpandConstant('{app}'))) <> 0) and
             not IsRegisteredAt(Dir, '{#AloneKeyName}') and not IsRegisteredAt(Dir, '{#SharedKeyName}') and
+            not IsRegisteredAt(Dir, '{8C7000EA-0732-4C93-ACD2-A39F84FC8CCD}_is1') and not IsRegisteredAt(Dir, '{920C98A6-550D-41A3-839E-540B93B8F40D}_is1') and
             not IsLinkOrJunction(Dir) and
             (Proven or FileExists(AddBackslash(Dir) + 'unins000.dat') or FileExists(AddBackslash(Dir) + 'unins000.exe'));
 end;
@@ -845,14 +864,34 @@ begin
     Note('The earlier MechWarrior 3 folder ' + Dir + ' was cleared; what is left in it is yours and stayed.');
 end;
 
+// An earlier Setup's default folder, by OldParent (IsOldDefault's three places, or a twin's stand-ins).
+function IsOldPlace(const Dir: String): Boolean;
+var
+  K: Integer;
+  P: String;
+begin
+  Result := False;
+  if CompareText(ExtractFileName(Dir), OldDefaultName) <> 0 then exit;
+  for K := 0 to 2 do begin
+    case K of 0: P := OldParent('pf64'); 1: P := OldParent('pf32'); else P := OldParent('userpf'); end;
+    if (P <> '') and (CompareText(ExtractFileDir(Dir), P) = 0) then Result := True;
+  end;
+end;
+
 // The folders an earlier Setup of ours used, both scopes: the old default and the family's.
 procedure ClearOldInstalls();
+var
+  P: String;
+  K: Integer;
 begin
-  ClearOldInstall(ExpandConstant('{commonpf64}\') + OldDefaultName, False);
-  ClearOldInstall(ExpandConstant('{commonpf32}\') + OldDefaultName, False);
-  ClearOldInstall(ExpandConstant('{userpf}\') + OldDefaultName, False);
-  ClearOldInstall(ExpandConstant('{commonpf64}\BattleTech\') + GameName, False);
-  ClearOldInstall(ExpandConstant('{userpf}\BattleTech\') + GameName, False);
+  for K := 0 to 2 do begin
+    case K of 0: P := OldParent('pf64'); 1: P := OldParent('pf32'); else P := OldParent('userpf'); end;
+    if P <> '' then ClearOldInstall(P + '\' + OldDefaultName, False);
+  end;
+  P := OldParent('pf64');
+  if P <> '' then ClearOldInstall(P + '\BattleTech\' + GameName, False);
+  P := OldParent('userpf');
+  if P <> '' then ClearOldInstall(P + '\BattleTech\' + GameName, False);
 end;
 
 procedure WriteMark();
@@ -945,7 +984,7 @@ begin
   WriteMark();
   WriteRoot();
   if (OldDir <> '') and not OldInPlace then MoveFromOld();
-  if (OwnPrev <> '') and IsOldDefault(OwnPrev) then ClearOldInstall(OwnPrev, True);
+  if (OwnPrev <> '') and IsOldPlace(OwnPrev) then ClearOldInstall(OwnPrev, True);
   ClearOldInstalls();
   TidyOldDefaults();
 end;
