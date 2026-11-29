@@ -155,14 +155,20 @@ def _schema_problems(manifest: Any) -> list[Problem]:
     # Typed bindings have their own closed schema and diagnostic precedence. Let
     # that check report them even when they also fail the legacy binding schema.
     visuals = manifest.get("visuals", []) if isinstance(manifest, dict) else []
-    typed_prefixes = tuple(
-        f"/visuals/{index}/"
+    typed_binding_paths = tuple(
+        f"/visuals/{index}"
         for index, visual in enumerate(visuals if isinstance(visuals, list) else [])
         if _is_typed_hud(visual)
     )
     problems = []
     for violation in json_schema_subset.find_violations(manifest, schema):
-        if violation.path.startswith(typed_prefixes):
+        # A violation on the binding itself (a missing field) has the binding's own
+        # path; one inside it has that path and a slash before the rest.
+        is_inside_typed_binding = any(
+            violation.path == binding_path or violation.path.startswith(binding_path + "/")
+            for binding_path in typed_binding_paths
+        )
+        if is_inside_typed_binding:
             continue
         where = violation.path or "/"
         is_unknown_field = violation.keyword == "additionalProperties"
@@ -327,20 +333,26 @@ def _hud_binding_problems(visual: dict[str, Any], index: int) -> list[Problem]:
     return []
 
 
-def _hud_image_bytes(pack_folder: Path, image: str) -> int | None:
-    """Validate only the header and file size; pixels are already hashed in chunks."""
-    path = pack_folder / image
+def _refuse_links(pack_folder: Path, relative_path: str, what: str) -> None:
+    """Raise ValueError when a HUD file is reached through a link or leaves the pack."""
+    path = pack_folder / relative_path
     # Check every component as well as containment: a link inside the pack must
-    # not turn an otherwise portable image path into a different filesystem root.
+    # not turn an otherwise portable path into a different filesystem root.
     for component in (path, *path.parents):
         if component == pack_folder:
             break
         # Path.is_junction was added after the project's Python 3.11 minimum.
         is_junction = getattr(component, "is_junction", lambda: False)
         if component.is_symlink() or is_junction():
-            raise ValueError("replace the image link with a regular file inside the pack")
+            raise ValueError(f"replace the {what} link with a regular file inside the pack")
     if not path.resolve().is_relative_to(pack_folder.resolve()):
-        raise ValueError("keep the image inside the pack")
+        raise ValueError(f"keep the {what} inside the pack")
+
+
+def _hud_image_bytes(pack_folder: Path, image: str) -> int | None:
+    """Validate only the header and file size; pixels are already hashed in chunks."""
+    path = pack_folder / image
+    _refuse_links(pack_folder, image, "image")
     try:
         metadata = path.stat()
     except FileNotFoundError:
@@ -377,6 +389,12 @@ def _hud_registry_problems(
     where = f"visual {index}, {registry_path}"
     if registry_path not in file_table or not path_is_safe(registry_path) or not path.is_file():
         return []
+    try:
+        _refuse_links(pack_folder, registry_path, "registry")
+    except ValueError as error:
+        # The contract names no separate code for a linked registry; it is a registry
+        # the check must not read, so it is reported as an invalid one.
+        return [Problem("hud-registry-invalid", f"{where}: {error}")]
     limit_message = f"{where}: reduce the registry to at most {MAX_HUD_REGISTRY_BYTES} bytes"
     try:
         if path.stat().st_size > MAX_HUD_REGISTRY_BYTES:
@@ -392,10 +410,15 @@ def _hud_registry_problems(
         )
     except (OSError, ValueError, RecursionError) as error:
         return [Problem("hud-registry-invalid", f"{where}: supply valid UTF-8 JSON ({error})")]
-    if isinstance(registry, dict) and (
-        type(registry.get("schema_version")) is not int
+    # Only a version or profile that is present and different is "unsupported". A
+    # registry that leaves one out has a bad shape, which the schema check reports.
+    states_version_and_profile = (
+        isinstance(registry, dict) and "schema_version" in registry and "profile" in registry
+    )
+    if states_version_and_profile and (
+        type(registry["schema_version"]) is not int
         or registry["schema_version"] != 1
-        or registry.get("profile") != HUD_PROFILE
+        or registry["profile"] != HUD_PROFILE
     ):
         message = f"{where}: use schema_version 1 and profile {HUD_PROFILE}"
         return [Problem("hud-registry-unsupported", message)]

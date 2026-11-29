@@ -80,6 +80,46 @@ class HudArtwork(unittest.TestCase):
         self.save()
         self.assertEqual(self.codes(), ["hud-binding-invalid"])
 
+    def test_missing_binding_field_is_a_typed_binding_fault(self) -> None:
+        original = copy.deepcopy(self.manifest["visuals"][1])
+        for missing_field in ("target", "kind", "files"):
+            with self.subTest(missing_field=missing_field):
+                binding = copy.deepcopy(original)
+                del binding[missing_field]
+                self.manifest["visuals"][1] = binding
+                self.save()
+                self.assertEqual(self.codes(), ["hud-binding-invalid"])
+                binding["options"] = {"hud_profile": "future-hud"}
+                self.save()
+                self.assertEqual(self.codes(), ["hud-profile-unsupported"])
+
+    def test_needs_gameplay_keeps_its_existing_meaning(self) -> None:
+        self.manifest["visuals"][1]["needs_gameplay"] = True
+        self.save()
+        self.assertEqual(self.codes(), ["visual-needs-gameplay"])
+        self.manifest["visuals"][1]["needs_gameplay"] = "yes"
+        self.save()
+        self.assertEqual(self.codes(), ["hud-binding-invalid"])
+
+    def test_registry_that_is_not_an_object_or_lacks_its_version_is_invalid(self) -> None:
+        for raw_registry in (b"[]", b"null", b'"text"', b"123", b"{}",
+                             b'{"profile": "modular-hud-v1", "artwork": []}',
+                             b'{"schema_version": 1, "artwork": []}'):
+            with self.subTest(raw_registry=raw_registry):
+                self.save(raw_registry)
+                self.assertEqual(self.codes(), ["hud-registry-invalid"])
+
+    def test_registry_reached_through_a_link_is_refused(self) -> None:
+        # Patched so the case also runs on Windows without symlink privileges.
+        linked = self.folder / "ui/hud.json"
+        with patch.object(Path, "is_symlink", lambda path: path == linked):
+            self.assertEqual(self.codes(), ["hud-registry-invalid"])
+
+    def test_duplicate_profile_with_the_same_registry_path(self) -> None:
+        self.manifest["visuals"].append(copy.deepcopy(self.manifest["visuals"][1]))
+        self.save()
+        self.assertEqual(self.codes(), ["visual-duplicate-binding"])
+
     def test_duplicate_profile_ignores_registry_path(self) -> None:
         duplicate = copy.deepcopy(self.manifest["visuals"][1])
         duplicate["files"]["registry"] = "ui/other.json"
