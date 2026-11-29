@@ -9,6 +9,7 @@ This folder is the starting point for anyone working on that system.
 - [Contracts](contracts.md): the five written agreements every part is built against.
 - [Workstreams](workstreams.md): who owns which folders, what depends on what, and the
   rules for changing a contract.
+- [Make a pack that adds a mech](guides/add-a-mech.md): a step-by-step guide for modders.
 - [Modular HUD design](hud-design.md): proposed named artwork, layout and data-only elements.
 
 Status on 2026-11-28: contracts 1, 3 and 4 are at version 1.2 and contract 2 at
