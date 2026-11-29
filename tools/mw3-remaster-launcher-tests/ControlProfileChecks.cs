@@ -444,6 +444,34 @@ static class ControlProfileChecks
         bad = ControlProfiles.Clone(loaded, "Bad");
         bad.LancemateBindings!.Remove("CMD_LANCE_SELECT4");
         Invalid(() => ControlProfiles.Validate(new() { Profiles = new() { bad } }));
+        CheckLancemateClashes();
+    }
+
+    // A lancemate may share an input with a throttle preset or a weapon group (the lance panel ignores those)
+    // and with nothing else; two lancemates clash; a permitted pair never hides a real clash.
+    private static void CheckLancemateClashes()
+    {
+        var profile = Mw3DefaultControls.Create(); // THROTTLE1-4 and the lancemates on 1-4
+        Check(ControlProfiles.Conflicts(profile).Count == 0 && ControlPresets.Mw5() is var mw5 &&
+            ControlProfiles.Conflicts(mw5).Count == 0, "Lancemates on the presets' or weapon groups' keys reported as clashes");
+        Check(ControlProfiles.KeyClash(profile, "CMD_LANCE_SELECT1", 0x0a) == null, "Lancemate refused THROTTLE9's key");
+        Check(ControlProfiles.KeyClash(profile, "CMD_LANCE_SELECT1", 0x03)?.Name == "CMD_LANCE_SELECT2",
+            "Two lancemates may share a key");
+        var trigger = profile.Bindings["CMD_TRIGGER1"].Primary;
+        Check(ControlProfiles.KeyClash(profile, "CMD_LANCE_SELECT1", trigger)?.Name == "CMD_TRIGGER1",
+            "A lancemate took the fire key");
+        Check(ControlProfiles.KeyClash(profile, "CMD_TRIGGER1", 0x02)?.Name is "CMD_THROTTLE1" or "CMD_LANCE_SELECT1",
+            "The fire button took lancemate 1's key");
+        Check(ControlProfiles.KeyClash(profile, "CMD_THROTTLE5", 0x02)?.Name == "CMD_THROTTLE1",
+            "Two original commands may share a key");
+        // 1 on THROTTLE1, lancemate 1 and the fire button: reported, though the first two may share.
+        profile.Bindings["CMD_TRIGGER1"].Primary = 0x02;
+        Check(ControlProfiles.Conflicts(profile).Count == 1 && ControlProfiles.Conflicts(profile)[0].Contains("Select lancemate 1"),
+            "A permitted pair hid a clash");
+        profile.Bindings["CMD_TRIGGER1"].Primary = trigger;
+        profile.Bindings["CMD_WEPGRP_1"].Mouse = 5;
+        Check(ControlProfiles.MouseClash(profile, "CMD_LANCE_SELECT2", 5) == null &&
+            ControlProfiles.MouseClash(profile, "CMD_TRIGGER1", 5)?.Name == "CMD_WEPGRP_1", "Mouse sharing rules wrong");
     }
 
     private static ControlComboInput KeyInput(int scan) => new(ControlComboInputKind.Key, scan);

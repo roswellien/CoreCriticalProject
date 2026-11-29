@@ -27,6 +27,8 @@ public partial class ControlsWindow : Window
     private CaptureMode captureMode = CaptureMode.None;
     private string? captureAction;
     private int nativeVirtualKey, nativeScan;
+    // #693: whether the bundled MW3-RE runtime reads the lancemate select keys (input bindings v2).
+    private readonly bool runtimeReadsLancemateKeys = BundledRuntimeReadsLancemateKeys();
     private enum JoystickChoiceKind { Automatic, None, Device, Unavailable }
     private sealed record JoystickChoiceItem(string Label, string InstanceGuid, string ProductName,
         JoystickChoiceKind Kind);
@@ -300,6 +302,7 @@ public partial class ControlsWindow : Window
     private void Edit(ControlProfile p, string? id)
     {
         CancelCapture(); working = ControlProfiles.Clone(p, p.Name); working.Id = id ?? p.Id; savedId = id;
+        ControlProfiles.EnsureLancemateBindings(working);
         ProfileEditor.IsEnabled = true; SaveButton.IsEnabled = UseButton.IsEnabled = true;
         initializing = true; ProfileName.Text = p.Name; Search.Text = ""; Mw2JumpJets.IsChecked = working.Mw2JumpJets; initializing = false;
         dirty = id == null; RefreshRows();
@@ -338,14 +341,31 @@ public partial class ControlsWindow : Window
         if (combos.Count == 1) return ComboEditorWindow.FormatCombo(combos[0]);
         return combos.Count + " combos: " + string.Join(", ", combos.Select(ComboEditorWindow.FormatCombo));
     }
+    private static bool BundledRuntimeReadsLancemateKeys()
+    {
+        try
+        {
+            var root = new NativeGameRunner(AppContext.BaseDirectory).FindRuntimeRoot();
+            return root != null && Mw3ReRuntimeContract.ReadStructure(root).SupportsInputKeyRows;
+        }
+        catch (Exception) { return false; } // an unreadable runtime is reported at launch
+    }
+    // A lancemate row has no combos: the column shows its joystick button (copied from the throttle preset)
+    // and whether the runtime reads its keys.
+    private string LancemateExtras(ControlBinding b)
+    {
+        var joystick = b.Joystick > 0 ? $"Joystick button {b.Joystick}" : "None";
+        return runtimeReadsLancemateKeys ? joystick : joystick + " (needs a newer MW3-RE runtime)";
+    }
     private void RefreshRows()
     {
         if (working == null) return;
         var selected = (Bindings.SelectedItem as BindingRow)?.Action;
         var filter = Search.Text.Trim();
-        var rows = ControlProfiles.Actions.Select(a => {
-            var b = working.Bindings[a.Name];
-            return new BindingRow(a.Name, a.Label, a.Group, ControlKeys.Label(b.Primary), ControlKeys.Label(b.Secondary), ControlKeys.MouseLabel(b.Mouse), FormatCombos(b));
+        var rows = ControlProfiles.AllBindings(working).Select(item => {
+            var (a, b) = item;
+            var extras = ControlProfiles.IsLancemate(a) ? LancemateExtras(b) : FormatCombos(b);
+            return new BindingRow(a.Name, a.Label, a.Group, ControlKeys.Label(b.Primary), ControlKeys.Label(b.Secondary), ControlKeys.MouseLabel(b.Mouse), extras);
         }).Where(r => filter.Length == 0 || (r.Label + " " + r.Group).Contains(filter, StringComparison.CurrentCultureIgnoreCase)).OrderBy(r => r.Group).ThenBy(r => r.Label).ToArray();
         var view = new ListCollectionView(rows);
         view.GroupDescriptions.Add(new PropertyGroupDescription(nameof(BindingRow.Group)));
@@ -399,9 +419,12 @@ public partial class ControlsWindow : Window
     private void ChangeKey(bool secondary, int key)
     {
         if (working == null || Bindings.SelectedItem is not BindingRow row) return;
-        var conflict = working.Bindings.FirstOrDefault(x => x.Key != row.Action && key != 0 && (x.Value.Primary == key || x.Value.Secondary == key));
-        if (conflict.Key != null) throw new InvalidOperationException(ControlKeys.Label(key) + " is already assigned to " + ControlProfiles.Actions.First(a => a.Name == conflict.Key).Label + ". Clear that assignment first.");
-        var b = working.Bindings[row.Action];
+        // A lancemate key may share a throttle preset's or weapon group's (the lance panel ignores those).
+        var conflict = ControlProfiles.KeyClash(working, row.Action, key);
+        if (conflict != null) throw new InvalidOperationException(ControlKeys.Label(key) + " is already assigned to " + conflict.Label + ". Clear that assignment first.");
+        if (key != 0 && ControlProfiles.LancemateActions.Any(a => a.Name == row.Action) && ControlKeys.IsReservedScan(key & 255))
+            throw new InvalidOperationException(ControlKeys.Label(key) + " is reserved for capture, replay and photo mode.");
+        var b = ControlProfiles.BindingOf(working, row.Action);
         if (key != 0 && (secondary ? b.Primary : b.Secondary) == key) throw new InvalidOperationException("That key is already assigned to this action.");
         if (secondary) b.Secondary = key; else b.Primary = key;
         dirty = true; CancelCapture(); RefreshRows(); Status.Text = "Binding changed. Save the layout to keep it.";
@@ -435,12 +458,17 @@ public partial class ControlsWindow : Window
     private bool TryAssignMouse(string actionName, int value)
     {
         if (working == null) return false;
-        if (value != 0 && working.Bindings.Any(b => b.Key != actionName && b.Value.Mouse == value))
+        if (value is >= 1 and <= 3 && ControlProfiles.LancemateActions.Any(a => a.Name == actionName))
+        {
+            Status.Text = "A lancemate can use mouse buttons 4 and 5 or the wheel; the binding was left unchanged.";
+            return false;
+        }
+        if (ControlProfiles.MouseClash(working, actionName, value) != null)
         {
             Status.Text = ControlKeys.MouseLabel(value) + " is already assigned to another action. Clear it there first; the binding was left unchanged.";
             return false;
         }
-        working.Bindings[actionName].Mouse = value;
+        ControlProfiles.BindingOf(working, actionName).Mouse = value;
         dirty = true; RefreshRows();
         Status.Text = "Mouse binding changed. Save the layout to keep it.";
         return true;
@@ -456,8 +484,10 @@ public partial class ControlsWindow : Window
         CancelCapture();
         if (working == null || Bindings.SelectedItem is not BindingRow row) return;
         var menu = new ContextMenu();
+        var lancemate = ControlProfiles.LancemateActions.Any(a => a.Name == row.Action);
         for (var n = 0; n <= 7; n++)
         {
+            if (lancemate && n is >= 1 and <= 3) continue; // the runtime reads buttons 4-7 for a lancemate
             int value = n;
             var item = new MenuItem { Header = ControlKeys.MouseLabel(value) };
             item.Click += (_, _) => TryAssignMouse(row.Action, value);
@@ -469,13 +499,24 @@ public partial class ControlsWindow : Window
     {
         CancelCapture();
         if (working == null || Bindings.SelectedItem is not BindingRow row) return;
-        working.Bindings[row.Action].Mouse = 0; dirty = true; RefreshRows();
+        ControlProfiles.BindingOf(working, row.Action).Mouse = 0; dirty = true; RefreshRows();
         Status.Text = "Mouse binding cleared. Save the layout to keep it.";
     }
     private void EditCombos(object sender, RoutedEventArgs e)
     {
         if (working == null || Bindings.SelectedItem is not BindingRow row) return;
         CancelCapture();
+        if (ControlProfiles.LancemateActions.Any(a => a.Name == row.Action))
+        {
+            // No combos for a lancemate; its joystick button (copied from the throttle preset) can be cleared here.
+            var lancemate = ControlProfiles.BindingOf(working, row.Action);
+            if (lancemate.Joystick == 0) { Status.Text = "Lancemate select keys take no combos."; return; }
+            if (MessageBox.Show(this, $"Clear joystick button {lancemate.Joystick} from {row.Label}?", "Lancemate joystick button",
+                    MessageBoxButton.YesNo) != MessageBoxResult.Yes) return;
+            lancemate.Joystick = 0; dirty = true; RefreshRows();
+            Status.Text = "Joystick button cleared. Save the layout to keep it.";
+            return;
+        }
         var editor = new ComboEditorWindow(working, row.Action) { Owner = this };
         var before = System.Text.Json.JsonSerializer.Serialize(working.Bindings[row.Action].Combos);
         if (editor.ShowDialog() == true && System.Text.Json.JsonSerializer.Serialize(working.Bindings[row.Action].Combos) != before)

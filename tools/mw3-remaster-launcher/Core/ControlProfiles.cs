@@ -352,13 +352,58 @@ public sealed class ControlProfiles
         })
     };
 
+    /// <summary>Every action a layout binds, the original 105 then the lancemates (when present).</summary>
+    public static IEnumerable<(ControlAction Action, ControlBinding Binding)> AllBindings(ControlProfile profile) =>
+        Actions.Select(action => (action, profile.Bindings[action.Name])).Concat(
+            profile.LancemateBindings == null ? [] : LancemateActions.Select(action => (action, profile.LancemateBindings[action.Name])));
+
+    /// <summary>The binding of an original or a lancemate action, by name.</summary>
+    public static ControlBinding BindingOf(ControlProfile profile, string actionName) =>
+        profile.Bindings.TryGetValue(actionName, out var binding) ? binding : profile.LancemateBindings![actionName];
+
+    public static bool IsLancemate(ControlAction action) => action.Command >= LancemateActions[0].Command;
+
+    /// <summary>
+    /// Whether two actions may share an input (#693): a lancemate with a command the lance command panel
+    /// ignores (<see cref="SharesWithLancemates"/>), since the panel takes only the lancemate's; anything
+    /// else sharing one is a clash, two lancemates included.
+    /// </summary>
+    public static bool MayShareInput(ControlAction first, ControlAction second) =>
+        IsLancemate(first) != IsLancemate(second) &&
+        SharesWithLancemates(IsLancemate(first) ? second.Command : first.Command);
+
+    /// <summary>The first action other than <paramref name="actionName"/> whose key <paramref name="key"/> clashes with it.</summary>
+    public static ControlAction? KeyClash(ControlProfile profile, string actionName, int key)
+    {
+        if (key == 0) return null;
+        var action = AllBindings(profile).First(item => item.Action.Name == actionName).Action;
+        return AllBindings(profile).FirstOrDefault(item => item.Action.Name != actionName &&
+            (item.Binding.Primary == key || item.Binding.Secondary == key) && !MayShareInput(action, item.Action)).Action;
+    }
+
+    /// <summary>As <see cref="KeyClash"/>, for a mouse button.</summary>
+    public static ControlAction? MouseClash(ControlProfile profile, string actionName, int mouse)
+    {
+        if (mouse == 0) return null;
+        var action = AllBindings(profile).First(item => item.Action.Name == actionName).Action;
+        return AllBindings(profile).FirstOrDefault(item => item.Action.Name != actionName &&
+            item.Binding.Mouse == mouse && !MayShareInput(action, item.Action)).Action;
+    }
+
     public static IReadOnlyList<string> Conflicts(ControlProfile profile)
     {
-        var bindings = Actions.SelectMany(action => ConflictInputs(profile.Bindings[action.Name])
-            .Select(input => (input.Identity, input.Label, Action: action.Label)));
+        var bindings = AllBindings(profile).SelectMany(item => ConflictInputs(item.Binding)
+            .Select(input => (input.Identity, input.Label, item.Action)));
+        // A group is a conflict when any two of its actions may not share; a permitted pair (a lancemate and
+        // a throttle preset) never hides another action clashing with either of them.
+        // One action with the same input twice (a repeated combo) is a conflict too, as before.
+        static bool Clash(ControlAction first, ControlAction second) =>
+            first == second || !MayShareInput(first, second);
         return bindings.GroupBy(binding => binding.Identity, StringComparer.Ordinal)
-            .Where(group => group.Count() > 1)
-            .Select(group => $"{group.First().Label}: " + string.Join(", ", group.Select(binding => binding.Action)))
+            .Select(group => group.ToArray())
+            .Where(group => Enumerable.Range(0, group.Length).Any(i => Enumerable.Range(i + 1, group.Length - i - 1)
+                .Any(j => Clash(group[i].Action, group[j].Action))))
+            .Select(group => $"{group[0].Label}: " + string.Join(", ", group.Select(binding => binding.Action.Label)))
             .ToArray();
     }
 
