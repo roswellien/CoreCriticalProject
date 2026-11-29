@@ -49,22 +49,96 @@ deliver all three:
 
 | Wanted | What this note gives | Gap for the later contracts to settle |
 | --- | --- | --- |
-| New reticles | Replacement artwork per `aim.state`, tint, size and hide. The aim point cannot move. | A reticle that shows whether the target is in range needs an in-range value. Packs cannot compare two numbers, so the runtime must supply it. |
-| Weapon groups | `weapons[]` rows in native group order with a `mark` field. | No field says which group a weapon is in. |
+| New reticles | Replacement artwork per `aim.state`, tint, size and hide. The aim point cannot move. `aim.state` already tells a pack whether the aim point is in range. | No value says whether the selected target is in range while the crosshair is off it, and none says it per weapon. Packs cannot compare two numbers, so the runtime must supply these. |
+| Weapon groups | `weapons[]` rows in native group order with a `mark` field. | No field says which group a weapon is in. In single fire, only the current weapon is marked, so the rest of the bracketed group cannot be told apart. |
 | Weapon ranges | Nothing. `weapons[]` has no range field. | A per-weapon range field. |
 
-The native HUD already reads two of these: `weapon_group` gives a weapon's group and
-`group_range` gives the current group's longest range (both in [hud.h][hud-h] and
-[app_hud.cpp][app-hud]; from reading, not run). Whether a weapon's own range counts
-as information the original game already shows the player, and so may be used by a
-visual-only pack, is not established here. The element contract must settle that
-with evidence before any of the three fields is admitted.
+What the source shows (from reading, not run):
+
+- `weapon_group` gives a weapon's group ([hud.h][hud-h], [app_hud.cpp][app-hud]).
+- `group_range` calls `group_max_range` in `weapon_planner.cpp`. It gives the current
+  group's longest range in group fire only. In chain and single fire it gives the
+  current weapon's range.
+- `HudReticle::aim_state` already compares the aim distance with that range. It
+  shows the "cannot" image when the aim point is out of range and the "over" image
+  only when it is in range. So an in-range reticle at the aim point needs no new
+  value. `aim_state` also compares the selected contact's distance with the range,
+  but uses that only to decide lock, never as a state it draws.
+- The in-mission weapons panel never prints a weapon's range.
+
+So the note's rule in sections 4 and 5, read strictly, blocks per-weapon range, a
+group number for weapons outside the current group, and a selected-target-in-range
+value. The element contract needs an owner decision before it admits them:
+
+- **Policy.** Whether fixed facts about the player's own loadout (a weapon's range,
+  its group) are allowed in a visual-only pack, while hidden live state (enemy data,
+  lock countdown) stays out.
+- **Evidence.** Whether the Mech Lab already shows the player each weapon's range
+  and group before launch. That code was not read for this note.
+- **Details.** Whether range means the fixed figure or the live one (beams halve
+  their range underwater, `WeaponType::half_range`), and whether in-range compares
+  against the displayed rounded target range or the exact distance.
 
 **Order.** Adding elements is wanted as much as rearranging, so the element work
-(tasks 15 and 16) moves ahead of the complex pieces (tasks 11 to 14). It needs the
-value snapshots and the two added layers, not the radar, target panel or MFD work.
-The task numbers in section 9 are kept as written; the order is 1 to 10, then 15
-and 16, then 11 to 14, then 17 and 18.
+(tasks 15 and 16) moves ahead of the complex pieces (tasks 11 to 14). The task
+numbers in section 9 are kept as written; the order is 1 to 10, then the static
+work below, then 15 and 16, then 11 to 14, then 17 and 18.
+
+One piece of the complex work must come first. The two reviewers disagreed on
+whether elements can precede tasks 11 to 14; the source supports the stricter
+reading. `GpuHud::finish` drops every recorded drawing command for a frame once
+anything has written to the CPU canvas, and falls back to uploading that canvas.
+Section 3 records that damage static writes to the CPU canvas. If so, added elements
+(and the piece transforms of task 10) would vanish whenever static plays. Whether
+static reaches that path was read, not run; the first task of this step is to
+confirm it in a native run. If confirmed, static must stop forcing the whole-frame
+fallback before task 10 or task 16 can be accepted.
+
+Two more limits of the earlier element work, both to be written into the element
+contract:
+
+- `under-hud` cannot mean "before the first native HUD pass" as section 4 says.
+  `Hud::draw3d` draws the transparent panels and the MFD and target views before the
+  2D pass, and anything in the GPU HUD draws over them.
+- Until tasks 11 to 14 land, the radar, target panel, MFD, objectives and messages
+  cannot be hidden. A pack can add a readout beside them but not replace them.
+
+**Corrections from review, 2026-11-28.** These apply to later sections, which are
+otherwise left as first written:
+
+- **Contract split and section 8.** Section 8 proposes one `modular-hud-v1` registry
+  holding artwork, pieces and elements, and rejects unknown fields. The first
+  contract must not adopt that text whole. It must say how the registry grows: a
+  reader of the artwork-only version meets `pieces` and `elements` later, so either
+  the registry's `schema_version` rises with each step or the profile name does.
+  Task 1 decides which. Task 4's "whole records" means artwork records only.
+- **`ui` bindings per pack.** Neither the pack check nor the runtime limits how many
+  `ui` bindings one pack holds, and the content report names every one
+  `game:mw3/ui`. Task 1 must say whether one pack may carry a menu registry and a
+  HUD registry together, and how the report tells them apart.
+- **First usable result.** Task 6 gives a result a developer can show with runtime
+  arguments. A modder needs task 8 as well, to make the image files without the
+  private component list today's tool reads. A launcher user needs task 7: the
+  launcher passes `--pack-library` only when a gameplay pack is installed, so a
+  HUD-only pack is not reached from the launcher before then.
+- **Ownership.** Tasks 4 and 6 change `runtime/mw3-re/src/upgrades/mods/`, which
+  `workstreams.md` gives to stream B. Decision 10 extended C to the HUD adapter and
+  renderer seams only. Task 2 must either give those two tasks to B or record B's
+  agreement to C's edits there.
+- **`aim.state` snapshot.** Section 4 takes the value snapshot after
+  `program_hud_update`. `Hud::update` resets `reticle.state` to 5 (unset) before it
+  returns, so a snapshot taken then never sees the state. Calling
+  `HudReticle::aim_state` again to recover it would change lock state and play
+  sounds. The state must be copied inside `Hud::update`, before the reset.
+- **Report names.** `hud/element/<pack-id>/<local-id>` can reach 85 characters. The
+  content report caps a name at 80. The element contract must shorten the form or
+  raise the cap.
+- **Texture lifetime.** Section 2's list of places that forget a name must include
+  `texture_free`, as section 8 already says. `HudPanel::set_size` allocates textures
+  without going through `made`.
+- **State lights.** Replacement artwork for the shared status lights must keep the
+  state bands distinguishable. The recolor rule in section 3 covers palettes but
+  not replaced pixels.
 
 ## Evidence used
 
@@ -849,8 +923,10 @@ specified, without creating a second copy of gameplay ticks. None is changed her
 
 ## 9. Tasks in dependency order
 
-Each numbered item is one proposed PR. Contract work comes first, after owner
-agreement. All fixtures use authored images and values. Private original comparisons
+Each numbered item is one proposed PR. The numbers are in the dependency order as
+first written. The agreed order, and corrections to tasks 1, 2, 4 and 6, are in
+[Owner direction](#owner-direction-2026-11-28); read that first. Contract work comes
+first. All fixtures use authored images and values. Private original comparisons
 remain local. Checks named here must be run by the implementation tasks; none ran
 for this note.
 
@@ -858,8 +934,8 @@ The current [workstreams](workstreams.md) do not assign `src/upgrades/hud/`, SDL
 renderer seams, mirrored HUD seams or `tools/vulkan-hud/` to a stream. Agree narrow
 ownership extensions before implementation: C owns the HUD adapter, those runtime
 seams and their existing tests; E owns the HUD exporter alongside Mod Tools. Keep
-the runtime seam and loader changes in separate PRs as listed. Until that division
-is agreed, the list is a proposal, not a claim that C may edit any runtime folder.
+the runtime seam and loader changes in separate PRs as listed. The owner agreed this
+division on 2026-11-28; task 2 records it in `workstreams.md`.
 
 1. **A: agree the named-artwork contract and shared examples.** Amend contracts 1-4
    as needed, schemas and example packs only. Define names, profile support, limits,
