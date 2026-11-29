@@ -738,9 +738,22 @@ void check_tiled_gpu() {
       std::vector<tiled::View>{tiled::make_view(identity, {32, -32, 32, 24}, 1, 100, 5120, 2160)},
       lights);
   // The 3440x1440 2x1 SSAA raster from #708, culled on the GPU and compared tile by tile.
-  verify(
-      std::vector<tiled::View>{tiled::make_view(identity, {32, -32, 32, 24}, 1, 100, 6880, 1440)},
-      lights);
+  // The lights sit far to the right (x = 100 to 214 at depth 1 lands near pixel columns
+  // 3200 to 6900), so tiles past the old 5120 limit hold real lists, not only empty ones.
+  {
+    effects::Uniform wide_lights{};
+    wide_lights.params[0] = 4;
+    wide_lights.lights[0] = {{200, 0, 1, .5f}, {200, 0, 1, 0}, {1, 1, 1, 1}};
+    wide_lights.lights[1] = {{100, -30, 1, .5f}, {100, -30, 1, 0}, {1, 1, 1, 1}};
+    wide_lights.lights[2] = {{-4, 0, 8, .8f}, {-4, 0, 8, 0}, {1, 1, 1, 1}};
+    wide_lights.lights[3] = {{170, -10, 1, .2f}, {214, -40, 1, 1}, {1, 1, 1, 1}};
+    const auto supersampled_coverage = verify(
+        std::vector<tiled::View>{
+            tiled::make_view(identity, {32, -32, 32, 24}, 1, 100, 6880, 1440)},
+        wide_lights);
+    require(supersampled_coverage[0] > 0 && supersampled_coverage[1] > 0,
+            "Supersampled ultrawide view did not exercise populated and empty light lists");
+  }
   auto rejects = [&](const auto &cameras, const auto &fx) {
     bool failed = false;
     try {
