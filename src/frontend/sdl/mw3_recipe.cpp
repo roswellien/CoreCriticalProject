@@ -100,6 +100,17 @@ std::vector<std::string> mw3_lacks(const std::string& install, const std::string
   return lacks_words(install, version, lacks(install, write_dir), write_dir);
 }
 
+std::string mw3_install_gone(const std::string& cfg_install, const std::string& write_dir) {
+  if (cfg_install.empty()) return {};
+  std::error_code ec;
+  const std::string shown = fs::path(cfg_install).make_preferred().string();
+  if (!fs::is_directory(cfg_install, ec)) return "MechWarrior 3's game files are gone from " + shown + ".";
+  if (!read_in_place(cfg_install)) return {};
+  const mech3::setup::Result r = mech3::setup::check_install(cfg_install, write_dir);
+  if (r.ok) return {};
+  return "MechWarrior 3's game files in " + shown + " are no longer complete" + (r.summary.empty() ? "." : ": " + r.summary);
+}
+
 StatusFind mw3_status_find(const RecipePlaces& at) {
   StatusFind out;
   // The launcher's order (its find_install before b2): the game's own folder's copy (the card INSTALL's folder, then

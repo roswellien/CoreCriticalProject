@@ -1,7 +1,21 @@
 # MechWarrior 3 Rebuild 1.8.3 (2026-11-28)
 
 MechWarrior 3 on its own now starts the game itself, not the launcher, and
-has its own Windows install. One small fix to the setup menu's reminder.
+has its own Windows install. A copy of MechWarrior 3 already installed on
+your computer is now played where it is. One small fix to the setup menu's
+reminder.
+
+## Changed
+
+- **Your installed MechWarrior 3 is played where it is, so keep it
+  installed.** The rebuild no longer copies an installed copy before it
+  plays: it reads the game files where they are and never writes into
+  them (the movies it converts and the 1.2 patch live in the rebuild's own
+  folders). If you want to remove the original afterwards, give the setup
+  your disc, a disc image or a download instead: those are copied into the
+  game's folder. If the installed copy is removed or moved later, the game
+  says so ("MechWarrior 3's game files are gone from ...") and asks for
+  them again, instead of failing to start.
 
 ## Fixed
 

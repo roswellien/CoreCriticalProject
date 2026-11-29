@@ -842,6 +842,9 @@ int print_status(Args& a) {
         break;
       }
   }
+  // mw3.cfg's copy uninstalled or moved since (2026-11-28): said, for the launcher's panel.
+  if (a.install.empty() && st.state != rekit::Status::kReady)
+    if (const std::string g = sdlfe::mw3_install_gone(a.cfg_install, a.write_dir); !g.empty()) st.note = g;
   st.user = a.write_dir;
   st.play = rekit::kPlayOptions;  // --windowed, --window, --nosound, --hidden, --write-dir, --ready-file: mw3's own
   std::fflush(stdout);
@@ -1101,6 +1104,7 @@ int program(int argc, char** argv) {
   bool setup_only = a.setup || !a.launcher_shot.empty();  // a shot of the find screen: drawn once, then quit
   std::string look_first;  // a find to copy in (below)
   bool offer_download = false;  // no install found at a player's start: the find screen may offer the download
+  std::string gone;             // with it: mw3.cfg's copy gone or no longer whole (mw3_install_gone)
   if (!a.ready_file.empty()) sdlfe::set_ready_file(a.ready_file);
   mech3::mods_other_game() = {a.other_write_dir, a.other_install};  // W15: a mod for the other game goes there
   // Shift held at the start (ours, 2026-11-21): the find screen, to choose other game files without a terminal.
@@ -1115,7 +1119,13 @@ int program(int argc, char** argv) {
     // rebuild's copy found while the game's own folder is set, issue #10): the find screen offers to copy it in.
     // Others, a player's installed copy among them, go straight in where they are (2026-11-28).
     const sdlfe::StatusFind f = sdlfe::mw3_status_find(recipe_places(a));
-    if (f.ok && f.offered) {
+    // mw3.cfg's copy, a player's read in place, uninstalled or moved since (2026-11-28): said in plain words on the
+    // find screen, never a missing file mid-load; another whole copy (the game's own folder's) is taken instead.
+    if (const std::string g = sdlfe::mw3_install_gone(a.cfg_install, a.write_dir);
+        !g.empty() && (!f.ok || same_folder(f.dir, a.cfg_install))) {
+      setup_only = offer_download = true, gone = g;
+      std::printf("mw3: %s The find screen.\n", g.c_str());
+    } else if (f.ok && f.offered) {
       setup_only = true, look_first = f.dir;
       std::printf("mw3: found %s: the find screen offers to copy it in\n", f.dir.c_str());
     } else if (!f.dir.empty()) {
@@ -1130,7 +1140,7 @@ int program(int argc, char** argv) {
     lo.setup_only = setup_only;
     lo.shot = a.launcher_shot, lo.screen = a.launcher_screen;
     lo.look_first = look_first;
-    lo.offer_download = offer_download;
+    lo.offer_download = offer_download, lo.gone = gone;
     lo.choose_again = choose_again;
     lo.write_dir_fixed = write_dir_given;
     lo.write_dir = a.write_dir, lo.cfg_install = a.cfg_install, lo.cfg_mw1_game = a.cfg_mw1_game;

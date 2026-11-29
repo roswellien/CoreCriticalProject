@@ -38,5 +38,9 @@ struct StatusFind {
   std::string dir, version, summary;  // dir and summary also when only an incomplete copy was found
 };
 StatusFind mw3_status_find(const RecipePlaces& places);
+// A player's copy read in place (read_in_place) that mw3.cfg's install= names, since uninstalled or moved: the plain
+// words for it ("MechWarrior 3's game files are gone from <it>.", or "... in <it> are no longer complete: <why>"),
+// "" when it is whole, unnamed, or a rebuild's own copy (whose incomplete state the game's own box says, as before).
+std::string mw3_install_gone(const std::string& cfg_install, const std::string& write_dir);
 
 }  // namespace sdlfe

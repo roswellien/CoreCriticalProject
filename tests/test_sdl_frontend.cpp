@@ -8612,11 +8612,24 @@ TEST(sdl_program_launcher_says_the_picker_is_opening_before_it_asks) {
   std::filesystem::remove_all(dir, ec);
 }
 
+// One variable set for a test's spawned programs, put back as it was after.
+struct ProcessEnvVar {
+  std::string name, old;
+  bool had = false;
+  ProcessEnvVar(const char* n, const char* v) : name(n) {
+    if (const char* o = std::getenv(n)) had = true, old = o;
+    setenv(n, v, 1);
+  }
+  ~ProcessEnvVar() { had ? (void)setenv(name.c_str(), old.c_str(), 1) : (void)unsetenv(name.c_str()); }
+};
+
 // 2026-11-28 (was 11-21's copy first): an installed copy the search finds (here a folder dropped beside the program)
 // is played where it is, nothing copied or written into it; mw3launcher's MECHWARRIOR 3 takes it the same way. An
 // older rebuild's own copy (its mw3-install.txt) is still offered to be copied into <write dir>/install first; once
 // copied, a plain start goes straight in, and its plate, clicked, picks other files instead.
 TEST(sdl_program_a_found_install_is_read_in_place) {
+  // A player's start (no --hidden): its find screen drawn offscreen, never a window on the desktop.
+  ProcessEnvVar no_window("SDL_VIDEO_DRIVER", "dummy");
   namespace fs = std::filesystem;
   const std::string dir = std::string(MW3_TEST_TMP) + "/found_copy";
   std::error_code ec;
@@ -8705,9 +8718,74 @@ TEST(sdl_program_a_found_install_is_read_in_place) {
   fs::remove_all(dir, ec);
 }
 
+// A player's copy read in place, then uninstalled or moved (2026-11-28): mw3.cfg's install= names nothing, or a
+// folder no longer whole. A plain start says so in plain words on the find screen (its search, then the picker),
+// never starts the game on it; --status carries the same words for the launcher. A rebuild's own copy left
+// incomplete is the game's own box's, as before.
+TEST(sdl_program_a_copy_read_in_place_gone_opens_the_find_screen) {
+  // A player's start (no --hidden): its find screen drawn offscreen, never a window on the desktop.
+  ProcessEnvVar no_window("SDL_VIDEO_DRIVER", "dummy");
+  namespace fs = std::filesystem;
+  const std::string dir = std::string(MW3_TEST_TMP) + "/copy_gone";
+  std::error_code ec;
+  fs::remove_all(dir, ec);
+  const std::string copy = dir + "/My MW3 Copy";
+  for (const char* d : {"/bin", "/wd", "/My MW3 Copy/video"}) fs::create_directories(dir + d, ec);
+  fs::create_directory_symlink(std::string(MW3_GAME_DIR) + "/zbd", copy + "/zbd", ec);
+  fs::copy_file(std::string(MW3_GAME_DIR) + "/Mech3Msg.dll", copy + "/Mech3Msg.dll", ec);
+  auto run = [&](const std::vector<std::string>& args, const std::string& log, int* code) {
+    int status = 0;
+    *code = waited(spawn_mw3(args, log), &status, 300) && WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+    std::ifstream f(log);
+    return std::string((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+  };
+  const std::vector<std::string> args = {"--write-dir", dir + "/wd", "--window", "640x480", "--nosound", "--no-import"};
+  setenv("MW3_FIND_INSTALL", "1", 1);
+  setenv("MW3_SEARCH_PROGRAM_DIR", (dir + "/bin/").c_str(), 1);
+  setenv("MW3_START_ONLY", "1", 1);
+  setenv("MW3_LAUNCHER_FRAMES", "600", 1);
+  setenv("MW3_ORIGINAL_CATALOG", "", 1);  // the download not asked: the search, then the picker
+  setenv("MW3_LAUNCHER_PICKER", "cancel", 1);
+  EXPECT(sdlfe::save_install(dir + "/wd", copy));
+  int code = -1;
+  const std::string set = run(args, dir + "/set.log", &code);  // set up: played where it is
+  EXPECT(code == 0 && set.find("mw3: start only: install " + copy) != std::string::npos);
+  const std::string shown = fs::path(copy).make_preferred().string();
+  // Gone: the plain words, the find screen, nothing started.
+  fs::remove_all(copy, ec);
+  const std::string gone = "MechWarrior 3's game files are gone from " + shown + ".";
+  const std::string a = run(args, dir + "/gone.log", &code);
+  std::printf("  gone: said %d, on the find screen %d, started %d\n", a.find("mw3: " + gone + " The find screen.") != std::string::npos,
+              a.find("mw3: launcher: status " + gone + " Find it, or pick another copy.") != std::string::npos,
+              a.find("start only: install") != std::string::npos);
+  EXPECT(code == 0 && a.find("mw3: " + gone + " The find screen.") != std::string::npos);
+  EXPECT(a.find("mw3: launcher: status " + gone + " Find it, or pick another copy.") != std::string::npos &&
+         a.find("start only: install") == std::string::npos);
+  rekit::Status st;
+  const std::string sa = run({"--status", "--write-dir", dir + "/wd"}, dir + "/status.log", &code);
+  EXPECT(code == 0 && rekit::parse_status(sa, &st) && st.state != rekit::Status::kReady && st.note == gone);
+  // Partly gone (its zbd removed): "no longer complete", the same screen.
+  fs::create_directories(copy + "/video", ec);
+  fs::copy_file(std::string(MW3_GAME_DIR) + "/Mech3Msg.dll", copy + "/Mech3Msg.dll", ec);
+  const std::string b = run(args, dir + "/partly.log", &code);
+  const std::string partly = "mw3: MechWarrior 3's game files in " + shown + " are no longer complete";
+  std::printf("  partly: said %d, started %d\n", b.find(partly) != std::string::npos, b.find("start only: install") != std::string::npos);
+  EXPECT(code == 0 && b.find(partly) != std::string::npos && b.find("start only: install") == std::string::npos);
+  // A rebuild's own copy left incomplete: not these words (the game's own box, as before).
+  std::ofstream(copy + "/mw3-install.txt") << "x";
+  const std::string c = run(args, dir + "/own.log", &code);
+  EXPECT(c.find("no longer complete") == std::string::npos && c.find("are gone from") == std::string::npos);
+  for (const char* v : {"MW3_FIND_INSTALL", "MW3_SEARCH_PROGRAM_DIR", "MW3_START_ONLY", "MW3_LAUNCHER_FRAMES", "MW3_ORIGINAL_CATALOG",
+                        "MW3_LAUNCHER_PICKER"})
+    unsetenv(v);
+  if (!check::failures) fs::remove_all(dir, ec);
+}
+
 // Shift held at a plain start (2026-11-21): the find screen with the files in use said and PLAY to go on
 // with them; FIND THE GAME opens the picker (the copy in use is no answer), and the pick is played where it is.
 TEST(sdl_program_shift_at_start_chooses_the_files_again) {
+  // A player's start (no --hidden): its find screen drawn offscreen, never a window on the desktop.
+  ProcessEnvVar no_window("SDL_VIDEO_DRIVER", "dummy");
   namespace fs = std::filesystem;
   const std::string dir = std::string(MW3_TEST_TMP) + "/shift_start";
   std::error_code ec;

@@ -182,10 +182,11 @@ constexpr int kDiscFilesCount = 3;
 
 // The find screen's words (2026-11-02): what the game needs, and that
 // nothing of the player's is changed.
+// MechWarrior 3's since 2026-11-28: an installed copy played where it is; no "we" in public words (2026-11-27).
 const char* const kFindWords =
-    "MechWarrior 3 needs your own copy of the game. Show us your disc, a disc image or download (.iso, .cue, .zip), "
-    "or a folder where it's installed. We copy what the game needs into your user folder; your disc and any "
-    "installed copy are left untouched.";
+    "MechWarrior 3 needs your own copy of the game: your disc, a disc image or download (.iso, .cue, .zip), or the "
+    "folder where it's installed. An installed copy is played where it is and never changed; a disc, image or "
+    "download is copied into the game's folder.";
 const char* const kFindWordsPm =
     "Pirate's Moon needs your own copy of the game. Show us its disc, a disc image or download (.iso, .cue, .zip), "
     "or a folder where it's installed. We copy what the game needs into its own user folder; your disc and any "
@@ -3453,18 +3454,23 @@ void Launcher::search() {
 #endif
   if (catalog_asked_ || !offer_.empty()) {  // a player's own start (o_.offer_download): the question, not the picker
     none_here_ = true;
-    status_ = offer_.empty() ? std::string("No copy of ") + (files_pm_ ? "Pirate's Moon" : "MechWarrior 3") + " was found on this computer."
-                             : download_question();
-    status_good_ = true;
+    status_ = !offer_.empty()    ? download_question()
+              : !o_.gone.empty() ? o_.gone + " Find it, or pick another copy."
+                                 : std::string("No copy of ") + (files_pm_ ? "Pirate's Moon" : "MechWarrior 3") + " was found on this computer.";
+    status_good_ = o_.gone.empty();
     std::printf("mw3: launcher: original: no copy found on this computer\n");
+    if (!o_.gone.empty()) std::printf("mw3: launcher: status %s\n", status_.c_str());
     screen_ = kSetupScreen;
     layout();
     if (!offer_.empty() && SDL_getenv("MW3_LAUNCHER_DOWNLOAD")) auto_ok_ = true, activate(kGetOriginal);  // checks: DOWNLOAD (and the notes' OK) pressed
     return;
   }
-  status_ = std::string(files_pm_ ? "Pirate's Moon was not" : "Not") +
-            " found on this computer or in a disc drive. Pick it: a disc image, a download, or Mech3.exe.";
-  status_good_ = true;
+  // A copy gone since (o_.gone): its words and the way on, short enough for the two lines above the buttons.
+  status_ = !o_.gone.empty() ? o_.gone + " Find it, or pick another copy."
+                             : std::string(files_pm_ ? "Pirate's Moon was not" : "Not") +
+                                   " found on this computer or in a disc drive. Pick it: a disc image, a download, or Mech3.exe.";
+  status_good_ = o_.gone.empty();
+  if (!o_.gone.empty()) std::printf("mw3: launcher: status %s\n", status_.c_str());
   screen_ = kSetupScreen;
   layout();
   ask_file(kPoint, kGameFiles, kGameFilesCount);  // the one picker (an installed copy by any of its files)
@@ -3528,8 +3534,9 @@ std::string Launcher::download_question() const {
   const rekit::OriginalSource& o = offer_.front();
   char mb[32];
   std::snprintf(mb, sizeof mb, "%.0f MB", static_cast<double>(o.size) / 1e6);
-  return std::string("No copy of ") + (files_pm_ ? "Pirate's Moon" : "MechWarrior 3") +
-         " was found on this computer. Download the original game files" + (o.note.empty() ? "" : " from " + o.note) + " (" + mb + ")?";
+  return (o_.gone.empty() ? std::string("No copy of ") + (files_pm_ ? "Pirate's Moon" : "MechWarrior 3") + " was found on this computer."
+                          : o_.gone) +
+         " Download the original game files" + (o.note.empty() ? "" : " from " + o.note) + " (" + mb + ")?";
 }
 
 // DOWNLOAD THE GAME FILES: each source in turn (re-setup-kit's fetch_original: HTTPS, its size and SHA-256 checked),
