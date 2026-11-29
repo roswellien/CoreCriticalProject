@@ -490,7 +490,9 @@ def check_pack(pack_folder: Path) -> list[Problem]:
             object_pairs_hook=_reject_duplicate_keys,
             parse_constant=_reject_non_json_constant,
         )
-    except (ValueError, UnicodeDecodeError) as error:
+    except (OSError, ValueError, RecursionError) as error:
+        # json.loads raises RecursionError, which is not a ValueError, on a manifest
+        # nested too deeply to parse. An unreadable file is an OSError.
         return [Problem("manifest-invalid", str(error))]
 
     problems = _schema_problems(manifest)

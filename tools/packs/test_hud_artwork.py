@@ -115,6 +115,19 @@ class HudArtwork(unittest.TestCase):
         with patch.object(Path, "is_symlink", lambda path: path == linked):
             self.assertEqual(self.codes(), ["hud-registry-invalid"])
 
+    def test_manifest_nested_too_deeply_is_reported_not_raised(self) -> None:
+        depth = 100_000
+        (self.folder / "pack.json").write_text("[" * depth + "]" * depth, encoding="utf-8")
+        self.assertEqual(self.codes(), ["manifest-invalid"])
+
+    def test_image_in_a_folder_with_a_dot_in_its_name_is_valid(self) -> None:
+        (self.folder / "ui/v1.2").mkdir()
+        shutil.copy(self.folder / "ui/heat-meter.rgba", self.folder / "ui/v1.2/heat.rgba")
+        self.registry["artwork"][1]["image"] = "ui/v1.2/heat.rgba"
+        self.manifest["files"]["ui/v1.2/heat.rgba"] = {"format": "MW3H-v1"}
+        self.save()
+        self.assertEqual(self.codes(), [])
+
     def test_duplicate_profile_with_the_same_registry_path(self) -> None:
         self.manifest["visuals"].append(copy.deepcopy(self.manifest["visuals"][1]))
         self.save()
