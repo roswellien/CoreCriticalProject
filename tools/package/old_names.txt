@@ -10,8 +10,8 @@ Mech3-PM-v mw3pm-pm-v -win64.zip
 Mech3-PM-Setup-v PM-Rebuild-Setup-pm-v .exe
 Mech3-PM-v PM-Rebuild-pm-v -mac.dmg
 Mech3-PM-v PM-Rebuild-pm-v -x86_64.AppImage
-# MechWarrior 1 Remake alone, from mw1-v1.2.2 (its own repo's release folder too): Mech1-Remake-v1.2.2-..., released
-# copies ask for MW1-Remake-mw1-v1.2.2-... (the Mac one its own flat image, made by mw1/tools/package/make_app.sh).
+# MechWarrior 1 Remake alone, from mw1-v1.2.1 (its own repo's release folder too): Mech1-Remake-v1.2.1-..., released
+# copies ask for MW1-Remake-mw1-v1.2.1-... (the Mac one its own flat image, made by mw1/tools/package/make_app.sh).
 Mech1-Remake-v MW1-Remake-mw1-v -win64.zip
 Mech1-Remake-Setup-v MW1-Remake-Setup-mw1-v .exe
 Mech1-Remake-v MW1-Remake-mw1-v -mac.dmg
