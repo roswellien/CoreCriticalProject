@@ -68,6 +68,7 @@ static class ControlProfileChecks
             Check(mw5.Bindings.Values.Sum(binding => binding.Combos?.Count ?? 0) == 4,
                 "Unexpected MW5-style directional combos.");
             CheckLegacyMigration(Path.Combine(root, "migration"));
+            CheckLancemateBindings(Path.Combine(root, "lancemates"));
             CheckComboValidation();
             CheckProfileBudget(Path.Combine(root, "full"));
             mw5.Name = "Edited MW5"; mw5.Bindings["CMD_THROTTLE_UP"].Primary = 0;
@@ -233,13 +234,19 @@ static class ControlProfileChecks
                 profile => profile.Bindings["CMD_FREELOOK"].Primary = 0x20,
                 profile => profile.Bindings["CMD_RETICULE_ZOOM"].Mouse = 0,
                 profile => profile.Bindings["CMD_JJ_LEFT"].Combos = [Chord(KeyInput(0x1e), KeyInput(0x39))],
-                profile => profile.Mw2JumpJets = false
+                profile => profile.Mw2JumpJets = false,
+                profile => // #693: a lancemate key moved
+                {
+                    ControlProfiles.EnsureLancemateBindings(profile);
+                    profile.LancemateBindings!["CMD_LANCE_SELECT1"].Primary = 0x3b;
+                }
             })
             {
                 var edited = LegacyMw5(version);
                 change(edited);
                 doc.Profiles[0] = edited;
                 store.Save(doc);
+                ControlProfiles.EnsureLancemateBindings(edited); // as loading fills it in
                 var before = File.ReadAllBytes(path);
                 Check(JsonSerializer.Serialize(store.Load().Profiles[0]) == JsonSerializer.Serialize(edited) &&
                     File.ReadAllBytes(path).SequenceEqual(before), "MW5 migration overwrote an authored change.");
@@ -368,6 +375,75 @@ static class ControlProfileChecks
         Check(store.LoadForLaunch().Profiles.Count == 24, "An exact 1 MiB layout library was rejected.");
         File.AppendAllText(path, " ");
         Invalid(() => store.LoadForLaunch());
+    }
+
+    // #693: the lancemate select commands' bindings, stored apart from the original 105.
+    private static void CheckLancemateBindings(string root)
+    {
+        static bool IsDefault(ControlProfile profile) => profile.LancemateBindings is { Count: 4 } lancemates &&
+            ControlProfiles.LancemateActions.Select((action, index) => (action, index)).All(item =>
+                lancemates[item.action.Name] is { Secondary: 0, Mouse: 0, Joystick: 0 } binding &&
+                binding.Primary == ControlProfiles.DefaultLancemateKey(item.index));
+        Check(ControlProfiles.LancemateActions.Select(a => a.Command).SequenceEqual(new[] { 167, 168, 169, 170 }) &&
+            ControlProfiles.LancemateActions[0].Label == "Select lancemate 1" &&
+            ControlProfiles.LancemateActions.All(a => a.Group == "Systems & commands"), "Lancemate actions changed");
+        Check(IsDefault(Mw3DefaultControls.Create()) && IsDefault(ControlPresets.Mw5()), "Presets lost their lancemate keys");
+        Check(!ControlProfiles.HasCustomLancemateKeys(Mw3DefaultControls.Create()), "Default lancemate keys counted as custom");
+
+        // A layout saved before the lancemate commands: defaults, with THROTTLE1-4's extended buttons copied.
+        var old = ControlProfiles.Clone(Mw3DefaultControls.Create(), "Before #693");
+        old.LancemateBindings = null;
+        old.Bindings["CMD_THROTTLE1"].Joystick = 3;
+        old.Bindings["CMD_THROTTLE2"].Mouse = 5;
+        old.Bindings["CMD_THROTTLE3"].Mouse = 2; // a retail button: not copied
+        old.Bindings["CMD_THROTTLE4"].Primary = 0;
+        old.Bindings["CMD_TRIGGER1"].Primary = 5; // lancemate 4's default key, on a command the panel uses
+        System.IO.Directory.CreateDirectory(Path.Combine(root, "controls/mw3"));
+        var store = new ControlProfiles(root);
+        store.Save(new() { Profiles = new() { old }, ActiveId = old.Id });
+        var savedText = File.ReadAllText(Path.Combine(root, "controls/mw3/profiles.json"));
+        Check(!savedText.Contains("LancemateBindings"), "An absent lancemate section was written");
+        var loaded = store.Load().Profiles.Single(p => p.Id == old.Id);
+        var lancemates = loaded.LancemateBindings!;
+        Check(lancemates["CMD_LANCE_SELECT1"] is { Primary: 2, Joystick: 3, Mouse: 0 } &&
+            lancemates["CMD_LANCE_SELECT2"] is { Primary: 3, Mouse: 5 } &&
+            lancemates["CMD_LANCE_SELECT3"] is { Primary: 4, Mouse: 0 } &&
+            lancemates["CMD_LANCE_SELECT4"] is { Primary: 0 }, "Old layout's lancemate migration wrong");
+        Check(loaded.Bindings["CMD_THROTTLE1"].Joystick == 3 && loaded.Bindings["CMD_THROTTLE2"].Mouse == 5,
+            "Migration took the throttle's buttons away");
+        Check(ControlProfiles.HasCustomLancemateKeys(loaded), "Copied buttons not counted as custom");
+
+        // Saved: the original 105 unchanged, the four in their own section.
+        var doc = store.Load();
+        store.Save(doc);
+        var json = JsonNode.Parse(File.ReadAllText(Path.Combine(root, "controls/mw3/profiles.json")))!;
+        var savedProfile = json["Profiles"]!.AsArray().Single(p => (string?)p!["Id"] == old.Id)!;
+        Check(savedProfile["Bindings"]!.AsObject().Count == 105 && savedProfile["LancemateBindings"]!.AsObject().Count == 4,
+            "Saved layout mixed the lancemate bindings into the original ones");
+        // An older launcher's copy of the file ignores what it doesn't know; ours does too.
+        savedProfile.AsObject().Add("SomeFutureSection", 1);
+        File.WriteAllText(Path.Combine(root, "controls/mw3/profiles.json"), json.ToJsonString());
+        Check(new ControlProfiles(root).Load().Profiles.Any(p => p.Id == old.Id), "Unknown profile property not ignored");
+
+        var clone = ControlProfiles.Clone(loaded, "Copy");
+        clone.LancemateBindings!["CMD_LANCE_SELECT1"].Primary = 0x3b;
+        Check(loaded.LancemateBindings!["CMD_LANCE_SELECT1"].Primary == 2, "Clone shares lancemate bindings");
+
+        // An unmodified legacy MW5 layout migrates; one with edited lancemate keys is the player's.
+        var mw5 = ControlPresets.Mw5();
+        Check(ControlPresets.IsUnmodifiedLegacyMw5(mw5) == false, "Current MW5 taken for legacy");
+        var bad = ControlProfiles.Clone(loaded, "Bad");
+        bad.LancemateBindings!["CMD_LANCE_SELECT2"].Primary = 2; // lancemate 1's key
+        Invalid(() => ControlProfiles.Validate(new() { Profiles = new() { bad } }));
+        bad = ControlProfiles.Clone(loaded, "Bad");
+        bad.LancemateBindings!["CMD_LANCE_SELECT1"].Mouse = 2;
+        Invalid(() => ControlProfiles.Validate(new() { Profiles = new() { bad } }));
+        bad = ControlProfiles.Clone(loaded, "Bad");
+        bad.LancemateBindings!["CMD_LANCE_SELECT1"].Primary = 0x57; // F11, the game's own
+        Invalid(() => ControlProfiles.Validate(new() { Profiles = new() { bad } }));
+        bad = ControlProfiles.Clone(loaded, "Bad");
+        bad.LancemateBindings!.Remove("CMD_LANCE_SELECT4");
+        Invalid(() => ControlProfiles.Validate(new() { Profiles = new() { bad } }));
     }
 
     private static ControlComboInput KeyInput(int scan) => new(ControlComboInputKind.Key, scan);
