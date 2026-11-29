@@ -946,90 +946,301 @@ TEST(content_report_command_validates_arguments_and_exit_codes) {
 }
 
 Json selection_report(const Library &test) {
-  const auto report = Json::parse(test.report());
-  const fs::path schema_path = fs::path(MW3_SOURCE_DIR).parent_path().parent_path() / "docs/packs/schemas/content-report-v1.schema.json";
-  const auto schema = Json::parse(read(schema_path));
-  shape(report, schema, schema);
-  EXPECT(report["report_version"] == "1.0");
-  return report;
+    const auto report = Json::parse(test.report());
+    const fs::path schema_path = fs::path(MW3_SOURCE_DIR).parent_path().parent_path() /
+                                 "docs/packs/schemas/content-report-v1.schema.json";
+    const auto schema = Json::parse(read(schema_path));
+    shape(report, schema, schema);
+    EXPECT(report["report_version"] == "1.0");
+    return report;
 }
 
 TEST(content_report_visuals_file_selection_order_and_schema) {
-  const struct Row {
-    const char *text;
-    bool a_visual;
-    bool b_visual;
-  } rows[] = {
-      {nullptr, true, true},
-      {"", false, false},
-      {"pack=b\n", false, true},
-      {"pack=a\npack=b\n", true, false},
-      {"pack=b\npack=a\n", false, true},
-  };
-  for (const auto &row : rows) {
-    Library test;
-    test.pack("a", {{"visuals", Json::array({skin()})}}, {{"stripe.txt", "texture"}});
-    test.pack("b", {{"visuals", Json::array({skin()})}}, {{"stripe.txt", "texture"}});
-    if (row.text != nullptr) {
-      put(test.library / "visuals.txt", row.text);
+    const struct Row {
+        const char *text;
+        bool a_visual;
+        bool b_visual;
+    } rows[] = {
+            {nullptr, true, true},
+            {"", false, false},
+            {"pack=b\n", false, true},
+            {"pack=a\npack=b\n", true, false},
+            {"pack=b\npack=a\n", false, true},
+    };
+    for (const auto &row : rows) {
+        Library test;
+        test.pack("a", {{"visuals", Json::array({skin()})}}, {{"stripe.txt", "texture"}});
+        test.pack("b", {{"visuals", Json::array({skin()})}}, {{"stripe.txt", "texture"}});
+        if (row.text != nullptr) {
+            put(test.library / "visuals.txt", row.text);
+        }
+        const auto report = selection_report(test);
+        EXPECT(source(report, "a")["used"] == true);
+        EXPECT(source(report, "b")["used"] == true);
+        EXPECT(source(report, "a")["adds"]["skins"][0]["used"] == row.a_visual);
+        EXPECT(source(report, "b")["adds"]["skins"][0]["used"] == row.b_visual);
+        EXPECT(source(report, "a")["problems"].empty());
+        EXPECT(source(report, "b")["problems"].empty());
+        EXPECT(report["problems"].empty());
+        EXPECT(report["sources"][0]["id"] == "a");
+        EXPECT(!report.contains("hud"));
     }
-    const auto report = selection_report(test);
-    EXPECT(source(report, "a")["used"] == true);
-    EXPECT(source(report, "b")["used"] == true);
-    EXPECT(source(report, "a")["adds"]["skins"][0]["used"] == row.a_visual);
-    EXPECT(source(report, "b")["adds"]["skins"][0]["used"] == row.b_visual);
-    EXPECT(source(report, "a")["problems"].empty());
-    EXPECT(source(report, "b")["problems"].empty());
-    EXPECT(report["problems"].empty());
-    EXPECT(report["sources"][0]["id"] == "a");
-    EXPECT(!report.contains("hud"));
-  }
 }
 
 TEST(content_report_visuals_file_problems_and_unreadable_schema) {
-  Library test;
-  test.pack("a", {{"visuals", Json::array({skin()})}}, {{"stripe.txt", "texture"}});
-  test.pack("b", {{"visuals", Json::array({skin()})}}, {{"stripe.txt", "texture"}});
-  put(test.library / "visuals.txt", "#comment\npack=Bad Id\npack=ghost\npack=ghost\npack=a");
-  {
-    const auto report = selection_report(test);
-    EXPECT(report["problems"].size() == 2);
-    EXPECT(report["problems"][0]["code"] == "pack-visuals-line-invalid");
-    EXPECT(report["problems"][0]["file"] == "visuals.txt");
-    EXPECT(report["problems"][0]["severity"] == "warning");
-    EXPECT(report["problems"][0]["line"] == 2);
-    EXPECT(report["problems"][1]["code"] == "pack-visuals-unknown");
-    EXPECT(report["problems"][1]["file"] == "visuals.txt");
-    EXPECT(report["problems"][1]["severity"] == "warning");
-    EXPECT(report["problems"][1]["line"] == 3);
-    for (const auto &problem : report["problems"]) {
-      EXPECT(problem["message"].get<std::string>().find(test.root.generic_string()) ==
-             std::string::npos);
-      EXPECT(problem["file"].get<std::string>().find(test.root.generic_string()) ==
-             std::string::npos);
+    Library test;
+    test.pack("a", {{"visuals", Json::array({skin()})}}, {{"stripe.txt", "texture"}});
+    test.pack("b", {{"visuals", Json::array({skin()})}}, {{"stripe.txt", "texture"}});
+    put(test.library / "visuals.txt", "#comment\npack=Bad Id\npack=ghost\npack=ghost\npack=a");
+    {
+        const auto report = selection_report(test);
+        EXPECT(report["problems"].size() == 2);
+        EXPECT(report["problems"][0]["code"] == "pack-visuals-line-invalid");
+        EXPECT(report["problems"][0]["file"] == "visuals.txt");
+        EXPECT(report["problems"][0]["severity"] == "warning");
+        EXPECT(report["problems"][0]["line"] == 2);
+        EXPECT(report["problems"][1]["code"] == "pack-visuals-unknown");
+        EXPECT(report["problems"][1]["file"] == "visuals.txt");
+        EXPECT(report["problems"][1]["severity"] == "warning");
+        EXPECT(report["problems"][1]["line"] == 3);
+        for (const auto &problem : report["problems"]) {
+            EXPECT(problem["message"].get<std::string>().find(test.root.generic_string()) ==
+                          std::string::npos);
+            EXPECT(problem["file"].get<std::string>().find(test.root.generic_string()) ==
+                          std::string::npos);
+        }
+        EXPECT(source(report, "a")["used"] == true);
+        EXPECT(source(report, "b")["used"] == true);
+        EXPECT(source(report, "a")["adds"]["skins"][0]["used"] == true);
+        EXPECT(source(report, "b")["adds"]["skins"][0]["used"] == false);
     }
-    EXPECT(source(report, "a")["used"] == true);
-    EXPECT(source(report, "b")["used"] == true);
-    EXPECT(source(report, "a")["adds"]["skins"][0]["used"] == true);
-    EXPECT(source(report, "b")["adds"]["skins"][0]["used"] == false);
-  }
-  const fs::path state = test.library / "visuals.txt";
-  const auto check_unreadable = [&]() {
+    const fs::path state = test.library / "visuals.txt";
+    const auto check_unreadable = [&]() {
+        const auto report = selection_report(test);
+        EXPECT(report["problems"].size() == 1);
+        EXPECT(report["problems"][0]["code"] == "pack-visuals-line-invalid");
+        EXPECT(report["problems"][0]["file"] == "visuals.txt");
+        EXPECT(report["problems"][0]["severity"] == "warning");
+        EXPECT(!report["problems"][0].contains("line"));
+        EXPECT(source(report, "a")["used"] == true);
+        EXPECT(source(report, "b")["used"] == true);
+        EXPECT(source(report, "a")["adds"]["skins"][0]["used"] == false);
+        EXPECT(source(report, "b")["adds"]["skins"][0]["used"] == false);
+    };
+    fs::remove(state);
+    fs::create_directory(state);
+    check_unreadable();
+    fs::remove(state);
+    put(state, std::string(1024 * 1024 + 1, 'x'));
+    check_unreadable();
+}
+
+TEST(content_report_visuals_file_binding_keys) {
+    const struct Row {
+        const char *kind;
+        const char *target;
+        int second_lod;
+        bool duplicate_in_first;
+        bool second_used;
+    } rows[] = {
+        {"environment", "world:c1", 0, true, false},
+        {"music", "game:mw3", 0, true, false},
+        {"cinematic", "game:mw3", 0, true, false},
+        {"model", "mech-model:thor", 1, false, true},
+        {"model", "mech-model:thor", 0, false, false},
+        {"ui", "game:mw3", 0, false, true},
+    };
+    for (const auto &row : rows) {
+        Library test;
+        Json visual = {{"kind", row.kind}, {"target", row.target},
+                       {"files", {{"registry", "registry.json"}}}};
+        if (std::string(row.kind) == "model") {
+            visual["lod"] = 0;
+            visual["files"] = {{"mesh", "registry.json"}, {"textures", "registry.json"}};
+        }
+        auto first = Json::array({visual});
+        if (row.duplicate_in_first)
+            first.push_back(visual);
+        test.pack("first", {{"visuals", first}}, {{"registry.json", "{}"}});
+        if (std::string(row.kind) == "model")
+            visual["lod"] = row.second_lod;
+        test.pack("second", {{"visuals", Json::array({visual})}}, {{"registry.json", "{}"}});
+        put(test.library / "visuals.txt", "pack=first\npack=second\n");
+        const auto report = selection_report(test);
+        for (const auto &id : {"first", "second"}) {
+            const auto &pack = source(report, id);
+            EXPECT(pack["used"] == true);
+            EXPECT(pack["problems"].empty());
+            EXPECT(pack["adds"]["visuals"].size() == 1);
+            EXPECT(pack["adds"]["visuals"][0]["used"] ==
+                   (std::string(id) == "first" || row.second_used));
+        }
+    }
+}
+
+TEST(content_report_visuals_file_ineligible_earlier_falls_through) {
+    for (const std::string reason : {"unusable", "limited", "unknown", "needs-gameplay",
+                                     "dependency"}) {
+        Library test;
+        auto earlier_visual = skin();
+        if (reason == "unknown")
+            earlier_visual["target"] = "mech-model:unknown";
+        if (reason == "needs-gameplay")
+            earlier_visual["needs_gameplay"] = true;
+        Json manifest = {{"visuals", Json::array({earlier_visual})}};
+        std::map<std::string, std::string> files = {{"stripe.txt", "texture"}};
+        if (reason == "unusable")
+            manifest["gameplay"] = {{"root", "missing"}};
+        if (reason == "needs-gameplay") {
+            manifest["gameplay"] = {{"root", "mod"}};
+            files["mod/mod.txt"] = "name=Unticked\n";
+        }
+        if (reason == "dependency")
+            manifest["dependencies"] = Json::array({{{"id", "absent"}}});
+        if (reason == "limited") {
+            // Each distinct missing world consumes real metadata steps. Only
+            // the earlier pack exhausts its source budget; the skin stays cheap.
+            for (int index = 0; index < 511; ++index)
+                manifest["visuals"].push_back(
+                    {{"kind", "environment"}, {"target", "world:missing" + std::to_string(index)},
+                     {"files", {{"registry", "stripe.txt"}}}});
+            for (int index = 0; index < 300; ++index)
+                put(test.install / "zbd" / ("unused" + std::to_string(index)), "metadata");
+        }
+        test.pack("earlier", manifest, files);
+        test.pack("later", {{"visuals", Json::array({skin()})}}, {{"stripe.txt", "texture"}});
+        put(test.library / "visuals.txt", "pack=earlier\npack=later\n");
+        const auto report = selection_report(test);
+        const auto &earlier = source(report, "earlier");
+        EXPECT(source(report, "later")["used"] == true);
+        EXPECT(source(report, "later")["adds"]["skins"][0]["used"] == true);
+        EXPECT(earlier["used"] == (reason == "unknown" || reason == "needs-gameplay"));
+        if (reason == "limited") {
+            EXPECT(has_code(earlier, "mod-report-limit"));
+            EXPECT(earlier["adds"].empty());
+        } else {
+            EXPECT(earlier["adds"]["skins"][0]["used"] == false);
+            if (reason == "unknown")
+                EXPECT(has_code(earlier, "visual-target-unknown"));
+            if (reason == "dependency")
+                EXPECT(has_code(earlier, "pack-dependency-missing"));
+        }
+    }
+}
+
+TEST(content_report_visuals_file_gameplay_and_dependency_eligibility) {
+    const struct Row {
+        bool listed;
+        bool ticked;
+    } rows[] = {{true, true}, {true, false}, {false, true}};
+    for (const auto &row : rows) {
+        Library test;
+        auto visual = skin();
+        visual["needs_gameplay"] = true;
+        test.pack("gated", {{"gameplay", {{"root", "mod"}}},
+                            {"visuals", Json::array({visual})}},
+                  {{"mod/mod.txt", "name=Gated\n"}, {"stripe.txt", "texture"}});
+        put(test.library / "visuals.txt", row.listed ? "pack=gated\n" : "");
+        if (row.ticked)
+            put(test.write / "campaigns/ia/mods.txt", "mod=gated\n");
+        const auto report = selection_report(test);
+        const auto &gated = source(report, "gated");
+        EXPECT(gated["used"] == true);
+        EXPECT(gated["problems"].empty());
+        EXPECT(gated["adds"]["skins"][0]["used"] == (row.listed && row.ticked));
+    }
+    for (const std::string provider : {"unlisted-visual", "listed-visual", "unlisted-gameplay"}) {
+        Library test;
+        Json manifest = {{"visuals", Json::array({skin()})}};
+        std::map<std::string, std::string> files = {{"stripe.txt", "texture"}};
+        if (provider == "unlisted-gameplay") {
+            manifest["gameplay"] = {{"root", "mod"}};
+            files["mod/mod.txt"] = "name=Provider\n";
+            put(test.write / "campaigns/ia/mods.txt", "mod=provider\n");
+        }
+        test.pack("provider", manifest, files);
+        test.pack("dependent", {{"dependencies", Json::array({{{"id", "provider"}}})},
+                                 {"visuals", Json::array({skin()})}},
+                  {{"stripe.txt", "texture"}});
+        put(test.library / "visuals.txt", provider == "listed-visual" ? "pack=provider\n" : "");
+        const auto report = selection_report(test);
+        const auto &dependent = source(report, "dependent");
+        const bool available = provider != "unlisted-visual";
+        EXPECT(dependent["used"] == available);
+        EXPECT(has_code(dependent, "pack-dependency-missing") == !available);
+        EXPECT(dependent["adds"]["skins"][0]["used"] == false);
+    }
+    Library test;
+    test.pack("unknown", {{"visuals", Json::array({skin("mech-model:missing")})}},
+              {{"stripe.txt", "texture"}});
+    put(test.library / "visuals.txt", "");
     const auto report = selection_report(test);
-    EXPECT(report["problems"].size() == 1);
-    EXPECT(report["problems"][0]["code"] == "pack-visuals-line-invalid");
-    EXPECT(report["problems"][0]["file"] == "visuals.txt");
-    EXPECT(report["problems"][0]["severity"] == "warning");
-    EXPECT(!report["problems"][0].contains("line"));
-    EXPECT(source(report, "a")["used"] == true);
-    EXPECT(source(report, "b")["used"] == true);
-    EXPECT(source(report, "a")["adds"]["skins"][0]["used"] == false);
-    EXPECT(source(report, "b")["adds"]["skins"][0]["used"] == false);
-  };
-  fs::remove(state);
-  fs::create_directory(state);
-  check_unreadable();
-  fs::remove(state);
-  put(state, std::string(1024 * 1024 + 1, 'x'));
-  check_unreadable();
+    EXPECT(source(report, "unknown")["used"] == true);
+    EXPECT(has_code(source(report, "unknown"), "visual-target-unknown"));
+    EXPECT(source(report, "unknown")["adds"]["skins"][0]["used"] == false);
+}
+
+TEST(content_report_visuals_file_installed_classification) {
+    for (const int schema : {0, 1, 2, 3}) {
+        Library test;
+        test.pack("listed", {{"visuals", Json::array({skin()})}}, {{"stripe.txt", "texture"}});
+        const auto path = test.library / "listed/pack.json";
+        if (schema == 0)
+            fs::remove(path);
+        else if (schema <= 2) {
+            auto manifest = Json::parse(read(path));
+            manifest["schema_version"] = schema;
+            put(path, manifest.dump());
+        } else
+            put(path, "{");
+        put(test.library / "visuals.txt", "#first\npack=listed\npack=listed\n");
+        const auto report = selection_report(test);
+        EXPECT(has_code(report, "pack-visuals-unknown") == (schema <= 2));
+        EXPECT(report["problems"].size() == (schema <= 2 ? 1 : 0));
+        if (schema <= 2 && !report["problems"].empty()) {
+            EXPECT(report["problems"][0]["file"] == "visuals.txt");
+            EXPECT(report["problems"][0]["line"] == 2);
+        } else if (schema == 3)
+            EXPECT(has_code(source(report, "listed"), "manifest-invalid"));
+    }
+}
+
+TEST(content_report_visuals_file_incomplete_library_walk) {
+    for (const bool linked : {true, false}) {
+        Library test;
+        // Both would produce warnings if the refused/truncated selection were read.
+        put(test.library / "visuals.txt", "pack=absent\npack=Bad Id\n");
+        const auto target = test.root / "target";
+        if (linked) {
+            fs::rename(test.library, target);
+#if defined(_WIN32)
+            const std::string command = "mklink /J \"" + test.library.string() + "\" \"" +
+                                        target.string() + "\" >nul";
+            const bool created = std::system(command.c_str()) == 0;
+            EXPECT(created);
+            if (!created)
+                return;
+#else
+            fs::create_directory_symlink(target, test.library);
+#endif
+        } else {
+            for (int index = 0; index < 65536; ++index)
+                put(test.library / ("entry" + std::to_string(index)), "");
+        }
+        struct Unlink {
+            fs::path path;
+            bool linked;
+            ~Unlink() {
+                if (linked) {
+                    std::error_code error;
+                    fs::remove(path, error);
+                }
+            }
+        } cleanup{test.library, linked};
+        const auto report = selection_report(test);
+        EXPECT(has_code(report, "mod-unreadable"));
+        EXPECT(!has_code(report, "pack-visuals-unknown"));
+        EXPECT(!has_code(report, "pack-visuals-line-invalid"));
+        EXPECT(report["problems"].size() == 1);
+    }
 }

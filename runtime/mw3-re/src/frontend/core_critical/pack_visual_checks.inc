@@ -152,17 +152,17 @@ mech3::PackVisualsSelection read_visual_selection(const fs::path& library) {
 
 // One expected reader issue: fixed file name, expected line, non-empty code,
 // expected severity, and no absolute temp-root leak in the message.
-void require_visual_selection_problem(const mech3::PackVisualsSelection& sel, int line,
+void require_visual_selection_problem(const mech3::PackVisualsSelection& selection, int line,
                              const fs::path& root,
                              const char* what) {
-    require(sel.problems.size() == 1, what);
-    const mech3::ContentProblem& p = sel.problems.front();
-    require(p.line == line, what);
-    require(p.file == "visuals.txt", what);
-    require(p.code == "pack-visuals-line-invalid", what);
-    require(p.severity == "warning" && !p.message.empty(), what);
-    require(p.message.find(root.string()) == std::string::npos, what);
-    require(p.message.find(root.generic_string()) == std::string::npos, what);
+    require(selection.problems.size() == 1, what);
+    const mech3::ContentProblem& problem = selection.problems.front();
+    require(problem.line == line, what);
+    require(problem.file == "visuals.txt", what);
+    require(problem.code == "pack-visuals-line-invalid", what);
+    require(problem.severity == "warning" && !problem.message.empty(), what);
+    require(problem.message.find(root.string()) == std::string::npos, what);
+    require(problem.message.find(root.generic_string()) == std::string::npos, what);
 }
 
 // Fresh owned temp root per check; cleanup is error_code-only so the
@@ -237,11 +237,11 @@ void register_selected_pack_visuals(const std::string& library,
 
     const mech3::PackVisualsSelection selection =
         mech3::read_pack_visuals_selection(library);
-    for (const mech3::ContentProblem& p : selection.problems) {
-        std::string where = p.file;
-        if (p.line > 0)
-            where += ":" + std::to_string(p.line);
-        log.push_back(p.code + ": Pack visuals: " + p.message + " (" + where + ")");
+    for (const mech3::ContentProblem& problem : selection.problems) {
+        std::string where = problem.file;
+        if (problem.line > 0)
+            where += ":" + std::to_string(problem.line);
+        log.push_back(problem.code + ": Pack visuals: " + problem.message + " (" + where + ")");
     }
     platform::prepared::register_pack_visuals(library, selection.ids, mounts,
                                               assets, log, supported, selection.first_lines);
@@ -252,24 +252,56 @@ void register_selected_pack_visuals(const std::string& library,
 // the authored pack fixture of check_pack_visuals) so every case starts from
 // a clean library directory; each fixture is removed before the next case.
 void check_pack_visuals_selection_file() {
-    VisualSelectionDirectory tmp;
+    VisualSelectionDirectory temporary;
     std::error_code ec;
-    const fs::path library = tmp.root / "library";
+    const fs::path library = temporary.root / "library";
     fs::create_directories(library, ec);
     require(!ec, "pvs: create library dir");
     const fs::path visuals = library / "visuals.txt";
-    const std::string lib_arg = library.string();
+
+    for (const std::string bytes : {std::string("\xef\xbb\xbf"),
+                                   std::string("#\xc3\xa9 \xe2\x82\xac \xf0\x9f\x98\x80\n")}) {
+        write_visual_selection_bytes(visuals, bytes);
+        const auto selection = read_visual_selection(library);
+        require(selection.present && selection.ids.empty() && selection.first_lines.empty() &&
+                    selection.problems.empty(),
+                "BOM-only file or valid multi-byte UTF-8 comment was not skipped cleanly");
+        remove_visual_selection_file(visuals);
+    }
+
+    const auto linked_library = temporary.root / "linked-library";
+#if defined(_WIN32)
+    make_visual_test_junction(linked_library, library);
+#else
+    fs::create_directory_symlink(library, linked_library);
+#endif
+    for (const std::string bytes : {"pack=unvisited\n", "pack=Bad Id\n"}) {
+        write_visual_selection_bytes(visuals, bytes);
+        const auto selection = read_visual_selection(linked_library);
+        require(selection.present && selection.ids.empty() && selection.first_lines.empty(),
+                "Reader followed a linked library root");
+        require_visual_selection_problem(selection, 0, temporary.root,
+                                         "Linked library must be refused before parsing lines");
+        std::vector<std::string> messages;
+        const auto bindings = platform::prepared::select_pack_visuals(
+            linked_library.string(), {"unvisited"}, {}, messages);
+        require(bindings.empty() && messages.size() == 1 &&
+                    messages.front().rfind("mod-unreadable:", 0) == 0,
+                "Start followed a linked library or classified its unvisited ids");
+        remove_visual_selection_file(visuals);
+    }
+    fs::remove(linked_library);
 
     // -- missing vs empty are distinct outcomes ------------------------------
     {
-        mech3::PackVisualsSelection sel = read_visual_selection(library);
-        require(!sel.present, "pvs: missing visuals.txt => not present");
-        require(sel.ids.empty() && sel.first_lines.empty() && sel.problems.empty(),
+        mech3::PackVisualsSelection selection = read_visual_selection(library);
+        require(!selection.present, "pvs: missing visuals.txt => not present");
+        require(selection.ids.empty() && selection.first_lines.empty() && selection.problems.empty(),
                 "pvs: missing => zero issues");
         write_visual_selection_bytes(visuals, "");
-        sel = read_visual_selection(library);
-        require(sel.present, "pvs: empty file => present");
-        require(sel.ids.empty() && sel.first_lines.empty() && sel.problems.empty(),
+        selection = read_visual_selection(library);
+        require(selection.present, "pvs: empty file => present");
+        require(selection.ids.empty() && selection.first_lines.empty() && selection.problems.empty(),
                 "pvs: empty file => zero ids, zero issues");
         remove_visual_selection_file(visuals);
     }
@@ -283,12 +315,12 @@ void check_pack_visuals_selection_file() {
             "pack=first\n"
             "pack=second";  // last row has no final LF and dedupes onto line 3
         write_visual_selection_bytes(visuals, content);
-        const mech3::PackVisualsSelection sel = read_visual_selection(library);
-        require(sel.present && sel.problems.empty(), "pvs: combined content is clean");
-        require(sel.ids.size() == 2 && sel.ids[0] == "second" && sel.ids[1] == "first",
+        const mech3::PackVisualsSelection selection = read_visual_selection(library);
+        require(selection.present && selection.problems.empty(), "pvs: combined content is clean");
+        require(selection.ids.size() == 2 && selection.ids[0] == "second" && selection.ids[1] == "first",
                 "pvs: dedupe keeps first order");
-        require(sel.first_lines.size() == 2, "pvs: two first_lines entries");
-        require(sel.first_lines.at("second") == 3 && sel.first_lines.at("first") == 4,
+        require(selection.first_lines.size() == 2, "pvs: two first_lines entries");
+        require(selection.first_lines.at("second") == 3 && selection.first_lines.at("first") == 4,
                 "pvs: first lines are 3 and 4");
         remove_visual_selection_file(visuals);
     }
@@ -297,20 +329,20 @@ void check_pack_visuals_selection_file() {
     {
         const std::string id40 = "9" + std::string(38, '_') + "-";  // exactly 40 chars
         write_visual_selection_bytes(visuals, "pack=123\npack=" + id40);  // LF only, no final LF
-        mech3::PackVisualsSelection sel = read_visual_selection(library);
-        require(sel.present && sel.problems.empty(), "pvs: numeric + 40-char ids clean");
-        require(sel.ids.size() == 2 && sel.ids[0] == "123" && sel.ids[1] == id40,
+        mech3::PackVisualsSelection selection = read_visual_selection(library);
+        require(selection.present && selection.problems.empty(), "pvs: numeric + 40-char ids clean");
+        require(selection.ids.size() == 2 && selection.ids[0] == "123" && selection.ids[1] == id40,
                 "pvs: numeric and 40-char ids returned");
-        require(sel.first_lines.at("123") == 1 && sel.first_lines.at(id40) == 2,
+        require(selection.first_lines.at("123") == 1 && selection.first_lines.at(id40) == 2,
                 "pvs: lines 1 and 2");
         remove_visual_selection_file(visuals);
 
         write_visual_selection_bytes(visuals, "pack=alpha\npack=beta\n");  // LF only, final LF
-        sel = read_visual_selection(library);
-        require(sel.present && sel.problems.empty(), "pvs: LF-only file clean");
-        require(sel.ids.size() == 2 && sel.ids[0] == "alpha" && sel.ids[1] == "beta",
+        selection = read_visual_selection(library);
+        require(selection.present && selection.problems.empty(), "pvs: LF-only file clean");
+        require(selection.ids.size() == 2 && selection.ids[0] == "alpha" && selection.ids[1] == "beta",
                 "pvs: LF-only ids");
-        require(sel.first_lines.at("alpha") == 1 && sel.first_lines.at("beta") == 2,
+        require(selection.first_lines.at("alpha") == 1 && selection.first_lines.at("beta") == 2,
                 "pvs: LF-only lines");
         remove_visual_selection_file(visuals);
     }
@@ -318,10 +350,10 @@ void check_pack_visuals_selection_file() {
     // -- only one BOM is stripped, even at file start ------------------------
     {
         write_visual_selection_bytes(visuals, std::string("\xEF\xBB\xBF\xEF\xBB\xBF" "pack=ok"));
-        const mech3::PackVisualsSelection sel = read_visual_selection(library);
-        require(sel.present, "pvs: double BOM at start => present");
-        require_visual_selection_problem(sel, 1, tmp.root, "pvs: double BOM at start");
-        require(sel.ids.empty(), "pvs: second BOM leaves row malformed");
+        const mech3::PackVisualsSelection selection = read_visual_selection(library);
+        require(selection.present, "pvs: double BOM at start => present");
+        require_visual_selection_problem(selection, 1, temporary.root, "pvs: double BOM at start");
+        require(selection.ids.empty(), "pvs: second BOM leaves row malformed");
         remove_visual_selection_file(visuals);
     }
 
@@ -365,11 +397,11 @@ void check_pack_visuals_selection_file() {
         };
         for (const Row& row : rows) {
             write_visual_selection_bytes(visuals, prefix + row.bytes + suffix);
-            const mech3::PackVisualsSelection sel = read_visual_selection(library);
-            require(sel.present, row.name);
-            require_visual_selection_problem(sel, 3, tmp.root, row.name);
-            require(sel.ids.size() == 1 && sel.ids[0] == "after", row.name);
-            require(sel.first_lines.size() == 1 && sel.first_lines.at("after") == 4,
+            const mech3::PackVisualsSelection selection = read_visual_selection(library);
+            require(selection.present, row.name);
+            require_visual_selection_problem(selection, 3, temporary.root, row.name);
+            require(selection.ids.size() == 1 && selection.ids[0] == "after", row.name);
+            require(selection.first_lines.size() == 1 && selection.first_lines.at("after") == 4,
                     row.name);
             remove_visual_selection_file(visuals);
         }
@@ -377,7 +409,7 @@ void check_pack_visuals_selection_file() {
 
     write_visual_selection_bytes(visuals, "pack=terminal\r");
     const auto terminal_cr = read_visual_selection(library);
-    require_visual_selection_problem(terminal_cr, 1, tmp.root, "Terminal CR was trimmed");
+    require_visual_selection_problem(terminal_cr, 1, temporary.root, "Terminal CR was trimmed");
     require(terminal_cr.ids.empty(), "Terminal CR enabled a pack");
     remove_visual_selection_file(visuals);
     const auto no_library = mech3::read_pack_visuals_selection("");
@@ -387,33 +419,33 @@ void check_pack_visuals_selection_file() {
     // -- line and byte limits --------------------------------------------------
     {
         write_visual_selection_bytes(visuals, std::string(65536, '\n'));
-        mech3::PackVisualsSelection sel = read_visual_selection(library);
-        require(sel.present && sel.problems.empty() && sel.ids.empty(),
+        mech3::PackVisualsSelection selection = read_visual_selection(library);
+        require(selection.present && selection.problems.empty() && selection.ids.empty(),
                 "pvs: 65536 blank LF lines accepted");
         remove_visual_selection_file(visuals);
 
         write_visual_selection_bytes(visuals, "pack=kept\n" + std::string(65536, '\n'));  // 65537 lines
-        sel = read_visual_selection(library);
-        require(sel.present, "pvs: over line limit => present");
-        require_visual_selection_problem(sel, 0, tmp.root, "pvs: 65537 lines");
-        require(sel.ids.empty() && sel.first_lines.empty(),
+        selection = read_visual_selection(library);
+        require(selection.present, "pvs: over line limit => present");
+        require_visual_selection_problem(selection, 0, temporary.root, "pvs: 65537 lines");
+        require(selection.ids.empty() && selection.first_lines.empty(),
                 "pvs: line-limit failure clears all ids/first_lines");
         remove_visual_selection_file(visuals);
 
         std::string exact = "pack=ab\n#";  // pad with a comment to exactly 1 MiB
         exact.append(1048576 - exact.size(), 'x');
         write_visual_selection_bytes(visuals, exact);
-        sel = read_visual_selection(library);
-        require(sel.present && sel.problems.empty(), "pvs: exactly 1 MiB accepted");
-        require(sel.ids.size() == 1 && sel.ids[0] == "ab" && sel.first_lines.at("ab") == 1,
+        selection = read_visual_selection(library);
+        require(selection.present && selection.problems.empty(), "pvs: exactly 1 MiB accepted");
+        require(selection.ids.size() == 1 && selection.ids[0] == "ab" && selection.first_lines.at("ab") == 1,
                 "pvs: exactly 1 MiB still parses pack rows");
         remove_visual_selection_file(visuals);
 
         write_visual_selection_bytes(visuals, exact + "x");  // 1 MiB + 1 byte
-        sel = read_visual_selection(library);
-        require(sel.present, "pvs: over byte cap => present");
-        require_visual_selection_problem(sel, 0, tmp.root, "pvs: 1 MiB + 1 byte");
-        require(sel.ids.empty() && sel.first_lines.empty(),
+        selection = read_visual_selection(library);
+        require(selection.present, "pvs: over byte cap => present");
+        require_visual_selection_problem(selection, 0, temporary.root, "pvs: 1 MiB + 1 byte");
+        require(selection.ids.empty() && selection.first_lines.empty(),
                 "pvs: byte-limit failure leaves no partial ids");
         remove_visual_selection_file(visuals);
     }
@@ -422,19 +454,17 @@ void check_pack_visuals_selection_file() {
     {
         fs::create_directory(visuals, ec);
         require(!ec, "pvs: create directory fixture");
-        const mech3::PackVisualsSelection sel = read_visual_selection(library);
-        require(sel.present, "pvs: directory => present (unreadable)");
-        require(sel.ids.empty() && sel.first_lines.empty(), "pvs: directory => no ids");
-        require_visual_selection_problem(sel, 0, tmp.root, "pvs: directory fixture");
+        const mech3::PackVisualsSelection selection = read_visual_selection(library);
+        require(selection.present, "pvs: directory => present (unreadable)");
+        require(selection.ids.empty() && selection.first_lines.empty(), "pvs: directory => no ids");
+        require_visual_selection_problem(selection, 0, temporary.root, "pvs: directory fixture");
         remove_visual_selection_file(visuals);
     }
 
     // -- file link / reparse point: mandatory, never skipped -------------------
-    // (The optional Windows share-read-denied handle fixture asserts the same
-    // refusal, so it is intentionally not duplicated here.)
     {
         write_visual_selection_bytes(visuals, "pack=real\n");
-        const fs::path outside_target = tmp.root / "outside_target.txt";
+        const fs::path outside_target = temporary.root / "outside_target.txt";
         write_visual_selection_bytes(outside_target, "pack=real\n");
 #ifdef _WIN32
         make_visual_test_file_reparse(visuals);  // regular file -> NTFS reparse point
@@ -444,10 +474,10 @@ void check_pack_visuals_selection_file() {
         fs::create_symlink(outside_target, visuals, ec);
         require(!ec, "pvs: create symlink fixture");
 #endif
-        const mech3::PackVisualsSelection sel = read_visual_selection(library);
-        require(sel.present, "pvs: link => present (refused)");
-        require(sel.ids.empty() && sel.first_lines.empty(), "pvs: link => no ids");
-        require_visual_selection_problem(sel, 0, tmp.root, "pvs: link fixture");
+        const mech3::PackVisualsSelection selection = read_visual_selection(library);
+        require(selection.present, "pvs: link => present (refused)");
+        require(selection.ids.empty() && selection.first_lines.empty(), "pvs: link => no ids");
+        require_visual_selection_problem(selection, 0, temporary.root, "pvs: link fixture");
         remove_visual_selection_file(visuals);  // drops the link/reparse point itself
         fs::remove(outside_target, ec);
     }
@@ -455,11 +485,11 @@ void check_pack_visuals_selection_file() {
     // -- well-formed but unknown ids: reader performs no install lookup --------
     {
         write_visual_selection_bytes(visuals, "pack=ghost\npack=real\n");
-        const mech3::PackVisualsSelection sel = read_visual_selection(library);
-        require(sel.present && sel.problems.empty(), "pvs: unknown ids are clean");
-        require(sel.ids.size() == 2 && sel.ids[0] == "ghost" && sel.ids[1] == "real",
+        const mech3::PackVisualsSelection selection = read_visual_selection(library);
+        require(selection.present && selection.problems.empty(), "pvs: unknown ids are clean");
+        require(selection.ids.size() == 2 && selection.ids[0] == "ghost" && selection.ids[1] == "real",
                 "pvs: reader returns well-formed ids without classification");
-        require(sel.first_lines.at("ghost") == 1 && sel.first_lines.at("real") == 2,
+        require(selection.first_lines.at("ghost") == 1 && selection.first_lines.at("real") == 2,
                 "pvs: unknown id lines");
         remove_visual_selection_file(visuals);
     }
@@ -547,7 +577,7 @@ static void check_pack_visuals(const std::string &rework_case = "") {
     std::vector<std::string> log;
     sdlfe::CoreCriticalAssets pack_options;
     register_selected_pack_visuals(directory.string(), {}, {}, pack_options, log);
-    require(pack_options.empty() && log.empty(), "Library alone enabled visuals");
+    require(pack_options.empty() && log.empty(), "Empty selection enabled visuals");
     register_selected_pack_visuals("", {}, {}, pack_options, log);
     require(pack_options.empty() && log.empty(), "Plain start changed prepared state");
 

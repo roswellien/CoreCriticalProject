@@ -4,7 +4,6 @@
 
 #include <cstdint>
 #include <filesystem>
-#include <regex>
 
 namespace mech3 {
 namespace {
@@ -13,7 +12,6 @@ namespace fs = std::filesystem;
 // The file is bounded to one MiB (content_io::kTextLimit, enforced by read_text)
 // and to this many lines; past the bound it counts as unreadable.
 constexpr size_t kLineLimit = 65536;
-const std::regex kPackLine("pack=[a-z0-9][a-z0-9_-]{0,39}");
 
 // Strict UTF-8 for one line: no malformed continuation byte, no overlong form,
 // no surrogate and nothing past U+10FFFF. Every line is checked before it is
@@ -77,7 +75,13 @@ PackVisualsSelection read_pack_visuals_selection(const std::string &library) {
     PackVisualsSelection selection;
     if (library.empty())
         return selection;  // no library: the file is not looked for
-    const fs::path path = fs::u8path(library) / "visuals.txt";
+    const fs::path root = fs::u8path(library);
+    if (content_io::is_link(root)) {
+        selection.present = true;
+        selection.problems.push_back(file_problem());
+        return selection;
+    }
+    const fs::path path = root / "visuals.txt";
     std::error_code status_error;
     const auto status = fs::symlink_status(path, status_error);
     const bool missing = status.type() == fs::file_type::not_found ||
@@ -120,7 +124,8 @@ PackVisualsSelection read_pack_visuals_selection(const std::string &library) {
         else if (line.empty() || line.find_first_not_of(" \t") == std::string::npos ||
                  line[0] == '#')
             ;  // blank (spaces and tabs only) or a comment: skipped
-        else if (std::regex_match(line, kPackLine)) {
+        else if (line.compare(0, 5, "pack=") == 0 &&
+                 content_io::pack_id_valid(line.substr(5))) {
             const std::string id = line.substr(5);
             if (selection.first_lines.emplace(id, line_number).second)
                 selection.ids.push_back(id);  // the first position and line win

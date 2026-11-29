@@ -131,6 +131,54 @@ const auto contract_regression = [&] {
     check_pack_visuals_selection_file();
     write_pack("order-first", Json::array({model}));
     write_pack("order-second", Json::array({model}));
+    for (const bool bom_only : {false, true}) {
+        fs::remove(directory / "visuals.txt");
+        if (bom_only)
+            write_visual_selection_bytes(directory / "visuals.txt", "\xef\xbb\xbf");
+        const auto selection = mech3::read_pack_visuals_selection(directory.string());
+        require(selection.present == bom_only && selection.ids.empty() &&
+                    selection.problems.empty(),
+                "Missing or BOM-only start selection was not empty");
+        sdlfe::CoreCriticalAssets assets;
+        std::vector<std::string> warnings;
+        platform::prepared::register_pack_visuals(directory.string(), selection.ids, {}, assets,
+                                                 warnings, true, selection.first_lines);
+        require(assets.empty() && warnings.empty(), "Missing or BOM-only file enabled visuals");
+    }
+    write_pack("Alpha", Json::array({model}));
+    bool case_preserved = false;
+    for (const auto &entry : fs::directory_iterator(directory))
+        case_preserved |= entry.path().filename() == "Alpha";
+    if (case_preserved) {
+        write_visual_selection_bytes(directory / "visuals.txt", "pack=alpha\n");
+        const auto selection = mech3::read_pack_visuals_selection(directory.string());
+        sdlfe::CoreCriticalAssets assets;
+        std::vector<std::string> warnings;
+        platform::prepared::register_pack_visuals(directory.string(), selection.ids, {}, assets,
+                                                 warnings, true, selection.first_lines);
+        require(assets.empty() && warnings.size() == 1 &&
+                    warnings.front().rfind("pack-visuals-unknown:", 0) == 0 &&
+                    warnings.front().find("(visuals.txt:1)") != std::string::npos,
+                "Selection matched a folder with different case");
+    } else
+        std::puts("SKIP pack_visuals case: filesystem did not preserve Alpha");
+#if defined(_WIN32)
+    const std::string invalid_library(40000, 'x');
+#else
+    const std::string invalid_library;
+#endif
+    std::error_code absolute_error;
+    (void)fs::absolute(fs::u8path(invalid_library), absolute_error);
+    if (!invalid_library.empty() && absolute_error) {
+        std::vector<std::string> warnings;
+        const auto bindings = platform::prepared::select_pack_visuals(
+            invalid_library, {"order-first"}, {}, warnings);
+        require(bindings.empty() && warnings == std::vector<std::string>{
+                    "mod-unreadable: Pack visuals: the pack library cannot be inspected; "
+                    "no pack visuals selected"},
+                "Absolute path failure escaped or leaked its path");
+    } else
+        std::puts("SKIP pack_visuals absolute: no unprivileged failure fixture on this host");
     auto gameplay_only = write_pack("gameplay-only", Json::array());
     gameplay_only.erase("visuals");
     std::ofstream(directory / "gameplay-only/pack.json") << gameplay_only.dump();

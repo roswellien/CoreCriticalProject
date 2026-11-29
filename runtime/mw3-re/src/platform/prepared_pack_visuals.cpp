@@ -20,15 +20,6 @@ namespace {
 namespace fs = std::filesystem;
 constexpr uint64_t payload_limit = 512ULL * 1024 * 1024;
 constexpr uint64_t session_limit = 64ULL * 1024 * 1024 * 1024;
-std::string absolute_name(const std::string &path) {
-    return mech3::content_io::utf8(fs::absolute(fs::u8path(path)).lexically_normal());
-}
-
-bool pack_id_valid(const std::string &id) {
-    return !id.empty() && id.size() <= 40 && id.front() != '_' && id.front() != '-' &&
-           id.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789_-") == std::string::npos;
-}
-
 // Directory handles are shared with writers and renames. Relative single-component
 // opens bypass reparse processing; identity rechecks reject observed namespace swaps.
 // These handles pin objects, not names, and never claim to prevent concurrent writes.
@@ -329,10 +320,17 @@ select_pack_visuals(const std::string &library, const std::vector<std::string> &
     // library's actual folder names: Windows' case-insensitive path resolution
     // must not let a differently spelled folder match.
     std::set<std::string> folder_names;
-    {
+    fs::path library_path;
+    try {
         std::error_code error;
+        library_path = fs::absolute(fs::u8path(library), error).lexically_normal();
+        if (error || mech3::content_io::is_link(library_path)) {
+            log.push_back("mod-unreadable: Pack visuals: the pack library cannot be inspected; "
+                          "no pack visuals selected");
+            return result;
+        }
         size_t entries = 0;
-        for (fs::directory_iterator it(fs::u8path(absolute_name(library)), error), end;
+        for (fs::directory_iterator it(library_path, error), end;
              !error && it != end; it.increment(error)) {
             if (++entries > mech3::content_io::kDirectoryLimit) {
                 log.push_back("mod-unreadable: Pack visuals: the pack library exceeds 65536 "
@@ -348,6 +346,10 @@ select_pack_visuals(const std::string &library, const std::vector<std::string> &
                           "no pack visuals selected");
             return result;
         }
+    } catch (const std::exception &) {
+        log.push_back("mod-unreadable: Pack visuals: the pack library cannot be inspected; "
+                      "no pack visuals selected");
+        return result;
     }
     for (const auto &id : ids) {
         if (!seen.insert(id).second)
@@ -356,7 +358,7 @@ select_pack_visuals(const std::string &library, const std::vector<std::string> &
             log.push_back("Pack visuals: pack count exceeds 128; remaining packs skipped");
             break;
         }
-        if (!pack_id_valid(id)) {
+        if (!mech3::content_io::pack_id_valid(id)) {
             log.push_back("path-unsafe: Pack visuals: invalid pack id; selection skipped");
             continue;
         }
@@ -365,7 +367,7 @@ select_pack_visuals(const std::string &library, const std::vector<std::string> &
             continue;
         }
         try {
-            const auto folder = fs::u8path(absolute_name(library)) / fs::u8path(id);
+            const auto folder = library_path / fs::u8path(id);
             std::error_code status_error;
             const auto status = fs::symlink_status(folder, status_error);
             if (status.type() == fs::file_type::not_found ||

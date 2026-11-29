@@ -97,6 +97,7 @@ void reject_source_limit(Source &source, const std::string &message) {
     source.campaign_cache.clear();
     source.budget.metadata_results.clear();
     source.item_index.clear();
+    source.visual_records.clear();
     source.models.clear();
     source.worlds.clear();
     source.missions.clear();
@@ -217,18 +218,25 @@ const ModCampaign &report_campaign(Source &source, const std::string &file) {
     return source.campaign_cache.emplace(key, std::move(campaign)).first->second;
 }
 
-std::vector<fs::path> report_folders(const fs::path &root, bool required, Json &problems) {
+std::vector<fs::path> report_folders(const fs::path &root, bool required, Json &problems,
+                                  bool *complete = nullptr) {
+    if (complete)
+        *complete = true;
     std::vector<fs::path> folders;
     std::error_code error;
     if (!required && !fs::exists(root, error) && !error)
         return folders;
     if (content_io::is_link(root)) {
+        if (complete)
+            *complete = false;
         problems.push_back(issue("mod-unreadable", "error", "A content directory is a link."));
         return folders;
     }
     size_t count = 0;
     for (fs::directory_iterator it(root, error), end; !error && it != end; it.increment(error)) {
         if (++count > content_io::kDirectoryLimit) {
+            if (complete)
+                *complete = false;
             problems.push_back(
                 issue("mod-unreadable", "error", "A content directory exceeds 65536 entries."));
             break;
@@ -237,6 +245,8 @@ std::vector<fs::path> report_folders(const fs::path &root, bool required, Json &
             folders.push_back(it->path());
     }
     if (error) {
+        if (complete)
+            *complete = false;
         if (required)
             throw std::runtime_error("the content report pack library is missing or unreadable");
         problems.push_back(issue("mod-unreadable", "error", "A content directory cannot be read."));
@@ -459,11 +469,18 @@ std::string content_report(const std::string &install, const std::string &write_
     if (!fs::is_directory(fs::u8path(install), ec) || ec)
         throw std::runtime_error("the content report install folder is missing or unreadable");
     Json global_problems = Json::array();
-    const auto folders = report_folders(fs::u8path(library), true, global_problems);
+    bool library_complete = false;
+    const auto folders =
+        report_folders(fs::u8path(library), true, global_problems, &library_complete);
     // Contract 2's visuals.txt, read once; a start reads the same file. Its own
     // problems belong to no source, so they go to the top level with file and
     // line where they apply.
-    const PackVisualsSelection selection = read_pack_visuals_selection(library);
+    PackVisualsSelection selection;
+    // An incomplete inventory cannot classify selected ids. Do not follow a
+    // refused root or turn a partial folder list into unknown-pack warnings.
+    selection.present = true;
+    if (library_complete)
+        selection = read_pack_visuals_selection(library);
     for (const auto &problem : selection.problems)
         global_problems.push_back(
             issue(problem.code, problem.severity, problem.message, problem.file, problem.line));
@@ -575,7 +592,7 @@ std::string content_report(const std::string &install, const std::string &write_
                 const auto line = selection.first_lines.find(id);
                 global_problems.push_back(issue(
                     "pack-visuals-unknown", "warning",
-                    "The visuals selection lists " + id + " which is not an installed pack",
+                    "The visuals selection lists " + id + " which is not an installed pack.",
                     "visuals.txt", line == selection.first_lines.end() ? 0 : line->second));
             }
         }
@@ -861,6 +878,7 @@ std::string content_report(const std::string &install, const std::string &write_
                 break;
             } catch (const std::exception &) {
                 source.value["used"] = false;
+                source.visual_records.clear();
                 mod_problem(source, "mod-unreadable",
                             "A visual target lookup is unreadable or exceeds its directory limit.",
                             true);
@@ -918,17 +936,24 @@ std::string content_report(const std::string &install, const std::string &write_
             if (found == pack_by_folder.end())
                 continue;  // not installed: reported at the top level
             auto &source = sources[found->second];
+            if (source.limited || !source.value["used"].get<bool>())
+                continue;
+            std::set<std::string> pack_won;
             for (const auto &record : source.visual_records) {
                 if (record.binding.empty() || !record.used)
                     continue;
-                if (!won.insert(record.binding).second) {
+                if (won.count(record.binding)) {
                     // add_item may have merged items; item_index still maps the
                     // record's key to its (one) item before the sort below.
                     const auto index = source.item_index[record.category].find(record.item);
                     if (index != source.item_index[record.category].end())
                         source.value["adds"][record.category][index->second]["used"] = false;
-                }
+                } else
+                    pack_won.insert(record.binding);
             }
+            // A merged item may have several records in this pack. Only an
+            // earlier pack can shadow it, never another record of its own.
+            won.insert(pack_won.begin(), pack_won.end());
         }
     }
     for (auto &source : sources) {

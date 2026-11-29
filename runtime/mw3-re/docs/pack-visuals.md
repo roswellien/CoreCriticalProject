@@ -66,6 +66,12 @@ Reads are bounded to 1 MiB and 65,536 lines. A link, non-regular file, unreadabl
 file or exceeded bound produces one `pack-visuals-line-invalid` warning without
 a line number and counts as an empty file. A missing file produces no problem.
 
+At start only, at most 128 distinct listed ids are considered, including unknown
+or unusable packs; remaining ids are skipped with a warning. The content report
+has no 128-pack selection limit. A linked library root is refused without reading
+`visuals.txt`. If the report's library walk is refused or exceeds 65,536 entries,
+it does not read the selection or classify ids against the incomplete inventory.
+
 An installed pack without a visuals
 section does nothing. Named visual selection logs an unusable pack's own manifest problem once, with
 the problem code first. A name that is not an installed pack logs
