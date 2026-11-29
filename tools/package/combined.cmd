@@ -1,9 +1,8 @@
 @echo off
-rem A release's packages on Windows (docs/release.md): MechWarrior 3 and the launcher from a vX.Y.Z tag on main,
-rem Pirate's Moon from a pm-vX.Y.Z tag on pm, MechWarrior 1 Remake from an mw1-vX.Y.Z tag on mw1, each built in a
-rem clean worktree of its own; then, in build-pkg\dist\windows\:
-rem   MW3-Rebuild-Setup-<v>.exe and MW3-Rebuild-<v>-win64.zip   the launcher alone (the updater takes the Setup); it
-rem                                                              downloads each game (launcher.md, Games on demand)
+rem A release's packages on Windows (docs/release.md): MechWarrior 3 from a vX.Y.Z tag on main, Pirate's Moon from a
+rem pm-vX.Y.Z tag on pm, MechWarrior 1 Remake from an mw1-vX.Y.Z tag on mw1, each built in a clean worktree of its own;
+rem then, in build-pkg\dist\windows\ (no launcher, 2026-11-29: only the hub's release carries launchers, and launchers
+rem in MW3 1.8.x look for updates here too):
 rem   Mech3-Setup-<v>.exe and Mech3-<v>-win64.zip               mw3: MechWarrior 3's own download (and byte copies
 rem                                                             under the old names: old_names.txt)
 rem   Mech3-PM-Setup-<pm v>.exe and Mech3-PM-<pm v>-win64.zip   mw3pm alone (branch pm's own package; byte copies
@@ -42,21 +41,14 @@ if not "%~3"=="" (
   copy /y "%W%\mw1\build-mw1-win\dist\Mech1-Remake-Setup-*.exe" "%OUT%\" >nul || exit /b 1
 )
 
-rem MechWarrior 3 alone, then the launcher alone from the same build.
+rem MechWarrior 3 alone.
 pushd "%W%\main" || exit /b 1
 set MW3_PKG_STEM=Mech3
 call tools\windows\package.cmd || (popd & exit /b 1)
 set MW3_PKG_STEM=
-set MW3_PKG_KEEP_BUILD=1
-set MW3_PKG_LAUNCHER_ONLY=1
-call tools\windows\package.cmd || (popd & exit /b 1)
-set MW3_PKG_KEEP_BUILD=
-set MW3_PKG_LAUNCHER_ONLY=
 popd
 copy /y "%W%\main\build-win\dist\Mech3-Setup-*.exe" "%OUT%\" >nul || exit /b 1
 copy /y "%W%\main\build-win\dist\Mech3-*-win64.zip" "%OUT%\" >nul || exit /b 1
-copy /y "%W%\main\build-win\dist\MW3-Rebuild-Setup-*.exe" "%OUT%\" >nul || exit /b 1
-copy /y "%W%\main\build-win\dist\MW3-Rebuild-*-win64.zip" "%OUT%\" >nul || exit /b 1
 python tools\package\old_names.py "%OUT%" || exit /b 1
 python tools\package\sums.py "%OUT%" || exit /b 1
 python tools\package\old_names.py --check "%OUT%" || exit /b 1

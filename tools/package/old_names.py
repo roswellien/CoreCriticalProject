@@ -65,6 +65,11 @@ def check(folder):
                 h, n = line.split('  ', 1)
                 sums[n] = h
     bad = []
+    # No launcher here (2026-11-29): only the hub's release carries launchers; launchers in MW3 1.8.x look for updates
+    # on this repo too, so one in its release could be taken for theirs.
+    for p in sorted(folder.iterdir()):
+        if p.name.startswith(('BattleTech-Launcher-', 'MW3-Rebuild-')):
+            bad.append(f'{p.name} is a launcher: launchers belong to the hub\'s release only')
     lines = pairs(pathlib.Path(__file__).with_name('old_names.txt'))
     for ln in lines:
         new, old, suffix = ln

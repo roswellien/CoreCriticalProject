@@ -198,6 +198,14 @@ launcher), `usr/bin/mw1data/` in the AppImage. MW1's version is its own
 branch) go beside `mw1.exe`, in the .app's Resources and in the AppImage's
 `usr/share/doc/mw3`; a build without them warns, and is not for release.
 
+**No launcher here (2026-11-29).** The launcher is the hub's (mw3-re) and
+only the hub's release carries it, with its `MW3-Rebuild-*` copies.
+Launchers inside MechWarrior 3 1.8.x look for updates on this repo as well,
+so a launcher on a release here could be taken for theirs: `combined.sh` and
+`combined.cmd` build no launcher, and `old_names.py --check` fails a release
+folder holding any `BattleTech-Launcher-*` or `MW3-Rebuild-*` file. The
+table's combined column is history (1.1.0 to 1.8.2).
+
 | Platform | Combined (the updater's) | MechWarrior 3 alone | Pirate's Moon alone |
 |---|---|---|---|
 | Windows | `MW3-Rebuild-Setup-<v>.exe`, `MW3-Rebuild-<v>-win64.zip` | `Mech3-Setup-<v>.exe`, `Mech3-<v>-win64.zip` | `Mech3-PM-Setup-<pm v>.exe`, `Mech3-PM-<pm v>-win64.zip` |

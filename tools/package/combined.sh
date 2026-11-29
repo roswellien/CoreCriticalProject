@@ -1,10 +1,8 @@
 #!/bin/bash
-# A release's packages for this platform (docs/release.md): MechWarrior 3 and the launcher from a vX.Y.Z tag on
-# main, Pirate's Moon from a pm-vX.Y.Z tag on pm, MechWarrior 1 Remake from an mw1-vX.Y.Z tag on mw1, each built in a
-# clean worktree of its own, all in build-pkg/dist/<platform>/:
-#   MW3-Rebuild-<v>-mac.dmg / -x86_64.AppImage   the launcher alone (what the launcher's updater takes); it downloads
-#                                               each game from the game's own release (2026-11-22;
-#                                               docs/launcher.md, Games on demand)
+# A release's packages for this platform (docs/release.md): MechWarrior 3 from a vX.Y.Z tag on main, Pirate's Moon
+# from a pm-vX.Y.Z tag on pm, MechWarrior 1 Remake from an mw1-vX.Y.Z tag on mw1, each built in a clean worktree of its
+# own, all in build-pkg/dist/<platform>/. No launcher (2026-11-29): only the hub's release carries launchers (and their
+# MW3-Rebuild-* copies), and launchers in MW3 1.8.x look for updates here too, so one here could be taken for one.
 #   Mech3-<v>-...                               mw3: MechWarrior 3's own download (and MW3-alone-<v>-..., byte
 #                                               copies under the names released copies ask for: old_names.txt)
 #   Mech3-PM-<pm v>-...                         mw3pm alone (branch pm's own package; and PM-Rebuild-<pm tag>-...,
@@ -64,12 +62,10 @@ if [ "$PLATFORM" = mac ]; then
   (cd "$W/pm" && tools/macos/make_app.sh ${EXTRA[@]+"${EXTRA[@]}"})
   cp "$W"/pm/build-mac/dist/Mech3-PM-*-mac.dmg "$OUT/"
   cp "$W"/pm/build-mac/dist/PM-Rebuild-*-mac.dmg "$OUT/"  # its own flat image for released updaters (old_names.py)
-  # MechWarrior 3 alone, then the launcher alone from the same build.
+  # MechWarrior 3 alone.
   (cd "$W/main" && MW3_PKG_STEM=Mech3 tools/macos/make_app.sh ${EXTRA[@]+"${EXTRA[@]}"})
   cp "$W"/main/build-mac/dist/Mech3-*-mac.dmg "$OUT/"
   cp "$W"/main/build-mac/dist/MW3-alone-*-mac.dmg "$OUT/"  # its own flat image for released updaters (old_names.py)
-  (cd "$W/main" && MW3_PKG_KEEP_BUILD=1 MW3_PKG_LAUNCHER_ONLY=1 tools/macos/make_app.sh ${EXTRA[@]+"${EXTRA[@]}"})
-  cp "$W"/main/build-mac/dist/MW3-Rebuild-*-mac.dmg "$OUT/"
   if [ -n "$MW1_REF" ]; then  # its own script (on mw1, beside pm's untouched ones), with the release's libraries
     MW1_ARGS=()
     [[ " ${EXTRA[*]-} " == *" --deps "* ]] && MW1_ARGS=(--deps "$ROOT/build-deps/mac/prefix")
@@ -82,8 +78,6 @@ else
   cp "$W"/pm/build-linux-pkg/dist/Mech3-PM-*-x86_64.AppImage "$OUT/"
   (cd "$W/main" && MW3_PKG_STEM=Mech3 tools/linux/make-appimage.sh ${EXTRA[@]+"${EXTRA[@]}"})
   cp "$W"/main/build-linux-pkg/dist/Mech3-*-x86_64.AppImage "$OUT/"
-  (cd "$W/main" && MW3_PKG_KEEP_BUILD=1 MW3_PKG_LAUNCHER_ONLY=1 tools/linux/make-appimage.sh ${EXTRA[@]+"${EXTRA[@]}"})
-  cp "$W"/main/build-linux-pkg/dist/MW3-Rebuild-*-x86_64.AppImage "$OUT/"
   if [ -n "$MW1_REF" ]; then
     (cd "$W/mw1" && mw1/tools/package/make_appimage.sh "${EXTRA[0]}" "${EXTRA[1]}")
     cp "$W"/mw1/build-mw1-linux/dist/Mech1-Remake-*-x86_64.AppImage "$OUT/"
