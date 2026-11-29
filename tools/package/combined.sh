@@ -7,7 +7,8 @@
 #                                               docs/launcher.md, Games on demand)
 #   Mech3-<v>-...                               mw3: MechWarrior 3's own download (and MW3-alone-<v>-..., byte
 #                                               copies under the names released copies ask for: old_names.txt)
-#   PM-Rebuild-<pm v>-...                       mw3pm alone (branch pm's own package)
+#   Mech3-PM-<pm v>-...                         mw3pm alone (branch pm's own package; and PM-Rebuild-<pm tag>-...,
+#                                               mw3pm-<pm tag>-win64.zip, its old names: old_names.txt)
 #   MW1-Remake-<mw1 v>-...                      mw1 and its data (branch mw1's mw1/tools/package), with --mw1
 # Then tools/package/sums.py writes their SHA256SUMS (and again over every platform's files once collected).
 #
@@ -61,7 +62,8 @@ rm -rf "$OUT" && mkdir -p "$OUT"
 if [ "$PLATFORM" = mac ]; then
   # Pirate's Moon alone (pm's own script).
   (cd "$W/pm" && tools/macos/make_app.sh ${EXTRA[@]+"${EXTRA[@]}"})
-  cp "$W"/pm/build-mac/dist/PM-Rebuild-*-mac.dmg "$OUT/"
+  cp "$W"/pm/build-mac/dist/Mech3-PM-*-mac.dmg "$OUT/"
+  cp "$W"/pm/build-mac/dist/PM-Rebuild-*-mac.dmg "$OUT/"  # its own flat image for released updaters (old_names.py)
   # MechWarrior 3 alone, then the launcher alone from the same build.
   (cd "$W/main" && MW3_PKG_STEM=Mech3 tools/macos/make_app.sh ${EXTRA[@]+"${EXTRA[@]}"})
   cp "$W"/main/build-mac/dist/Mech3-*-mac.dmg "$OUT/"
@@ -76,7 +78,7 @@ if [ "$PLATFORM" = mac ]; then
   fi
 else
   (cd "$W/pm" && tools/linux/make-appimage.sh ${EXTRA[@]+"${EXTRA[@]}"})
-  cp "$W"/pm/build-linux-pkg/dist/PM-Rebuild-*-x86_64.AppImage "$OUT/"
+  cp "$W"/pm/build-linux-pkg/dist/Mech3-PM-*-x86_64.AppImage "$OUT/"
   (cd "$W/main" && MW3_PKG_STEM=Mech3 tools/linux/make-appimage.sh ${EXTRA[@]+"${EXTRA[@]}"})
   cp "$W"/main/build-linux-pkg/dist/Mech3-*-x86_64.AppImage "$OUT/"
   (cd "$W/main" && MW3_PKG_KEEP_BUILD=1 MW3_PKG_LAUNCHER_ONLY=1 tools/linux/make-appimage.sh ${EXTRA[@]+"${EXTRA[@]}"})

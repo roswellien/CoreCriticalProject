@@ -4,6 +4,10 @@ A Mac disk image is the exception (2026-11-28): the new one holds the game's fol
 take, so its old name is its own flat image of the same signed app (tools/macos/make_app.sh), never copied here; the
 check asks only that it is there and listed.
 
+Each file takes the line with the longest new prefix it starts with (and the suffix it ends with, when the line has one),
+so "Mech3- MW3-alone-" never copies a "Mech3-PM-" file. A line with a suffix is for that kind of file: the check asks
+for it only in a folder holding such a file (each platform's folder holds its own).
+
     python3 -I tools/package/old_names.py <folder>          make the copies
     python3 -I tools/package/old_names.py --check <folder>  after sums.py: every new name has its old-name copy, the
                                                             same bytes, both listed in SHA256SUMS (exit 1 otherwise)
@@ -23,14 +27,28 @@ def digest(p):
 
 
 def pairs(list_file):
+    """(new prefix, old prefix, suffix or '') per line."""
     out = []
     for line in list_file.read_text(encoding='utf-8').splitlines():
         line = line.strip()
         if not line or line.startswith('#'):
             continue
-        new, old = line.split()
-        out.append((new, old))
+        parts = line.split()
+        if len(parts) not in (2, 3):
+            sys.exit(f'old_names.txt: "{line}" is not <new prefix> <old prefix> [suffix]')
+        out.append((parts[0], parts[1], parts[2] if len(parts) == 3 else ''))
     return out
+
+
+def line_of(name, lines):
+    """The line a file name takes: the longest new prefix it starts with, its suffix too; None for no line."""
+    fits = [ln for ln in lines if name.startswith(ln[0]) and name.endswith(ln[2])]
+    return max(fits, key=lambda ln: (len(ln[0]), len(ln[2])), default=None)
+
+
+def files_of(folder, ln, lines):
+    """The folder's files that take this line."""
+    return sorted(p for p in folder.iterdir() if p.is_file() and line_of(p.name, lines) == ln)
 
 
 def own_image(name):
@@ -47,10 +65,13 @@ def check(folder):
                 h, n = line.split('  ', 1)
                 sums[n] = h
     bad = []
-    for new, old in pairs(pathlib.Path(__file__).with_name('old_names.txt')):
-        found = sorted(p for p in folder.iterdir() if p.is_file() and p.name.startswith(new))
-        if not found:
-            bad.append(f'no file named {new}*')
+    lines = pairs(pathlib.Path(__file__).with_name('old_names.txt'))
+    for ln in lines:
+        new, old, suffix = ln
+        found = files_of(folder, ln, lines)
+        kind_here = not suffix or any(p.is_file() and p.name.endswith(suffix) for p in folder.iterdir())
+        if not found and kind_here:
+            bad.append(f'no file named {new}*{suffix}')
         for f in found:
             copy = folder / (old + f.name[len(new):])
             h = digest(f)
@@ -76,8 +97,10 @@ def main():
         sys.exit(__doc__)
     folder = pathlib.Path(sys.argv[1])
     made = 0
-    for new, old in pairs(pathlib.Path(__file__).with_name('old_names.txt')):
-        for f in sorted(p for p in folder.iterdir() if p.is_file() and p.name.startswith(new)):
+    lines = pairs(pathlib.Path(__file__).with_name('old_names.txt'))
+    for ln in lines:
+        new, old, _ = ln
+        for f in files_of(folder, ln, lines):
             copy = folder / (old + f.name[len(new):])
             if own_image(f.name):  # built by make_app.sh as its own flat image; never replaced by the new one's bytes
                 if not copy.is_file():

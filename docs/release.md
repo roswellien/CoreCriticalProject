@@ -200,9 +200,9 @@ branch) go beside `mw1.exe`, in the .app's Resources and in the AppImage's
 
 | Platform | Combined (the updater's) | MechWarrior 3 alone | Pirate's Moon alone |
 |---|---|---|---|
-| Windows | `MW3-Rebuild-Setup-<v>.exe`, `MW3-Rebuild-<v>-win64.zip` | `Mech3-Setup-<v>.exe`, `Mech3-<v>-win64.zip` | `PM-Rebuild-Setup-<pm v>.exe`, `mw3pm-<pm v>-win64.zip` |
-| Mac | `MW3-Rebuild-<v>-mac.dmg` | `Mech3-<v>-mac.dmg` | `PM-Rebuild-<pm v>-mac.dmg` |
-| Linux | `MW3-Rebuild-<v>-x86_64.AppImage` | `Mech3-<v>-x86_64.AppImage` | `PM-Rebuild-<pm v>-x86_64.AppImage` |
+| Windows | `MW3-Rebuild-Setup-<v>.exe`, `MW3-Rebuild-<v>-win64.zip` | `Mech3-Setup-<v>.exe`, `Mech3-<v>-win64.zip` | `Mech3-PM-Setup-<pm v>.exe`, `Mech3-PM-<pm v>-win64.zip` |
+| Mac | `MW3-Rebuild-<v>-mac.dmg` | `Mech3-<v>-mac.dmg` | `Mech3-PM-<pm v>-mac.dmg` |
+| Linux | `MW3-Rebuild-<v>-x86_64.AppImage` | `Mech3-<v>-x86_64.AppImage` | `Mech3-PM-<pm v>-x86_64.AppImage` |
 
 **Old names (2026-11-28).** MechWarrior 3 alone was `MW3-alone-*` up to
 1.8.2, and every released copy asks its update for that exact name. So each
@@ -218,7 +218,13 @@ signed app; `old_names.py` keeps it (no copy) and the check asks only that it
 is there and listed. The line goes when the download counts show the old names
 are no longer fetched. From 1.8.3 a copy reads its file name from the signed
 catalog's `files` first (the setup kit's DESIGN.md, Release file names), so a
-later rename needs no copies.
+later rename needs no copies. Pirate's Moon alone did the same at pm-v1.4.3: `<pm v>` in its new names is the tag
+without its `pm-` (`Mech3-PM-v1.4.3-win64.zip`, `Mech3-PM-Setup-v1.4.3.exe`), and its old names are
+`mw3pm-<tag>-win64.zip`, `PM-Rebuild-Setup-<tag>.exe` and `PM-Rebuild-<tag>-mac.dmg` / `-x86_64.AppImage`
+(`PM-Rebuild-pm-v1.4.3-…`): one old_names.txt line per kind of file (a line may end with the suffix it is for), the
+longest matching new prefix taken, so `Mech3- MW3-alone-` never copies a `Mech3-PM-` file. Its old-name Mac image is
+its own flat build too (pm's `make_app.sh`). The names it updates from: `sdlfe::kReleaseFiles`, checked against the
+packaging scripts by `sdl_pm_update_files_are_what_packaging_makes` (on pm).
 
 The combined and MechWarrior 3 alone Windows installers share 1.0's AppId, so either
 upgrades an existing install in place (MW3 alone removes a combined install's

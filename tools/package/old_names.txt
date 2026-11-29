@@ -2,4 +2,11 @@
 # in a release folder whose name starts with the new prefix gets a byte copy under the old prefix, listed in
 # SHA256SUMS like the rest. Released kits before 1.8.3 ask for the old exact names (rekit release_file_name), so these
 # ride on every release until the download counts show those copies are no longer fetched; then delete the line.
+# A third word, when there is one, is the suffix the line is for (one per kind of file when the old names differ by
+# kind); a file takes the line with the longest new prefix it matches (old_names.py).
 Mech3- MW3-alone-
+# Pirate's Moon alone, from pm-v1.4.3: its old names carry the whole tag (pm-v1.4.3), the new ones only v1.4.3.
+Mech3-PM-v mw3pm-pm-v -win64.zip
+Mech3-PM-Setup-v PM-Rebuild-Setup-pm-v .exe
+Mech3-PM-v PM-Rebuild-pm-v -mac.dmg
+Mech3-PM-v PM-Rebuild-pm-v -x86_64.AppImage

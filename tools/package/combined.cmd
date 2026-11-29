@@ -6,7 +6,8 @@ rem   MW3-Rebuild-Setup-<v>.exe and MW3-Rebuild-<v>-win64.zip   the launcher alo
 rem                                                              downloads each game (launcher.md, Games on demand)
 rem   Mech3-Setup-<v>.exe and Mech3-<v>-win64.zip               mw3: MechWarrior 3's own download (and byte copies
 rem                                                             under the old names: old_names.txt)
-rem   PM-Rebuild-Setup-<pm v>.exe and mw3pm-<pm v>-win64.zip     mw3pm alone (branch pm's own package)
+rem   Mech3-PM-Setup-<pm v>.exe and Mech3-PM-<pm v>-win64.zip   mw3pm alone (branch pm's own package; byte copies
+rem                                                             under its old names: old_names.txt)
 rem   MW1-Remake-<mw1 v>-win64.zip                               mw1 and mw1data\ (mw1\tools\package on mw1), with a third ref
 rem   MW1-Remake-Setup-<mw1 v>.exe                               its installer, when that ref's script makes one (from 1.1.0)
 rem and their SHA256SUMS (tools\package\sums.py; again over every platform's files once collected).
@@ -29,8 +30,8 @@ rem Pirate's Moon alone (pm's own script), which also leaves mw3pm.exe built.
 pushd "%W%\pm" || exit /b 1
 call tools\windows\package.cmd || (popd & exit /b 1)
 popd
-copy /y "%W%\pm\build-win\dist\PM-Rebuild-Setup-*.exe" "%OUT%\" >nul || exit /b 1
-copy /y "%W%\pm\build-win\dist\mw3pm-*-win64.zip" "%OUT%\" >nul || exit /b 1
+copy /y "%W%\pm\build-win\dist\Mech3-PM-Setup-*.exe" "%OUT%\" >nul || exit /b 1
+copy /y "%W%\pm\build-win\dist\Mech3-PM-*-win64.zip" "%OUT%\" >nul || exit /b 1
 
 rem MechWarrior 1 Remake alone, when asked for (its own script on mw1, beside pm's untouched ones).
 if not "%~3"=="" (
