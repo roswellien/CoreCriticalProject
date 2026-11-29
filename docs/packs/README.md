@@ -11,8 +11,8 @@ This folder is the starting point for anyone working on that system.
   rules for changing a contract.
 - [Modular HUD design](hud-design.md): proposed named artwork, layout and data-only elements.
 
-Status on 2026-11-28: contracts 1, 3 and 4 are at version 1.1 and contract 2 at
-version 1.0, with schema files, example packs and a pack check for contract 1 and
+Status on 2026-11-28: contracts 1, 3 and 4 are at version 1.2 and contract 2 at
+version 1.1, with schema files, example packs and a pack check for contract 1 and
 contract 4's kind table. Also built: the pack builder, schema 3 install and uninstall
 from a file in the launcher, the runtime reading gameplay payloads from the pack library,
 and pack skins keyed by model name. "What exists today" below describes the systems
@@ -35,6 +35,8 @@ The owner made these on 2026-11-27. Treat them as settled.
    and custom campaigns. Never the game's own campaign, unless the player ticks it there.
 5. **Where a player turns a pack on or off:** in the launcher and on the in-game MODS
    screen. Both read and write the runtime's own tick files, so they cannot disagree.
+   Which packs' visuals are on is a separate list the launcher writes (`visuals.txt`,
+   contract 2), and the MODS screen does not change it yet.
 6. **A new mech always has an original-format base model**, borrowed from a stock mech or
    shipped by the pack. The HD model sits on top. A mech with only an HD model is not
    allowed, because it would vanish for players with HD visuals off and would break
@@ -147,7 +149,8 @@ It is done when all of these hold, on a normal install with HD visuals on:
 4. A second pack that adds a different mech can be on at the same time (gap 1).
 5. A skin from the pack is listed for the mech and is drawn (gap 2).
 6. The game's own campaign started from the main menu is unchanged.
-7. Turning the pack off in the launcher shows it off on the in-game MODS screen, and the
-   other way round.
+7. Changing the pack's gameplay ticks in the launcher shows on the in-game MODS
+   screen, and the other way round. Which packs' visuals are on is set in the launcher
+   only.
 8. Uninstalling the pack leaves a saved pilot loadable, with a plain message about the
    missing mech.
