@@ -1492,7 +1492,7 @@ rekit::sdl::MenuHooks menu_hooks(const Args& a, mech3::Mech3App& app, mech3::Gam
                        "https://git.owenmorgan.com/telltaleatheist/mw3-re/raw/branch/main/catalog/games.json"};
   h.update.keys = {"4e2d26a76ab9f92876ca86aa915b9d61de1ed93b854610be07c70179136bfced"};
   if (!a.write_dir.empty())
-    for (const char* p : {"pilots", "settings.reg", "mw3.cfg", "keys"})
+    for (const char* p : {"pilots", "settings.reg", "mw3.cfg", "keys", "configs"})  // configs: saved controls
       h.update.keep.push_back((std::filesystem::path(a.write_dir) / p).string());
   h.update.restart_args = sdlfe::restart_args(g_start_args, sdlfe::RestartTo{});
   if (world && *world) {

@@ -310,18 +310,31 @@ GameFolderSettle mw3_settle_game_folder(const std::string& write_dir, const std:
   }
   const fs::path from = fs::path(write_dir) / "install", to = fs::path(l.folder) / "install";
   // Nothing to move, unless a stopped move's mark in L/install is left to clear (the kit finishes it).
-  if (!fs::exists(from, ec) && !fs::exists(to / rekit::kMovePartMark, ec)) return out;
-  // Moved only while mw3.cfg names it (or nothing): a copy the player chose since stays theirs.
-  const rekit::InstallMove m = rekit::move_user_install(from.string(), to.string(), [](const std::string& d) {
-    std::error_code e;
-    return fs::is_regular_file(fs::path(d) / "mw3-install.txt", e) || fs::is_regular_file(fs::path(d) / rekit::kFilesManifest, e);
-  }, cfg_install);
-  out.log.push_back(m.why);
-  if (!m.moved) return out;
-  if (save_install(write_dir, fs::path(to).make_preferred().string())) {
-    out.install = fs::path(to).make_preferred().string();
-    out.log.push_back("install " + out.install + " saved to mw3.cfg");
+  bool in_l = !cfg_install.empty() && fs::equivalent(cfg_install, to, ec);
+  if (fs::exists(from, ec) || fs::exists(to / rekit::kMovePartMark, ec)) {
+    // Moved only while mw3.cfg names it (or nothing): a copy the player chose since stays theirs.
+    const rekit::InstallMove m = rekit::move_user_install(from.string(), to.string(), [](const std::string& d) {
+      std::error_code e;
+      return fs::is_regular_file(fs::path(d) / "mw3-install.txt", e) || fs::is_regular_file(fs::path(d) / rekit::kFilesManifest, e);
+    }, cfg_install);
+    out.log.push_back(m.why);
+    if (m.moved && save_install(write_dir, fs::path(to).make_preferred().string())) {
+      out.install = fs::path(to).make_preferred().string();
+      out.log.push_back("install " + out.install + " saved to mw3.cfg");
+    }
+    in_l = in_l || m.moved;
   }
+  // The game's files in L: its converted movies and music are looked for there now (media_dir), so the user folder's
+  // follow them, by the same move (a rename, or copied, checked and then removed), only into a missing or empty
+  // folder; else both stay and are read where they are (docs/upgrade-audit.md, gap 1: every movie made again, and
+  // the old ones left behind).
+  if (in_l)
+    for (const char* media : {"video", "music"}) {
+      const fs::path mf = fs::path(write_dir) / media, mt = fs::path(l.folder) / media;
+      if (!fs::exists(mf, ec) && !fs::exists(mt / rekit::kMovePartMark, ec)) continue;
+      const rekit::InstallMove mm = rekit::move_user_install(mf.string(), mt.string(), [](const std::string&) { return true; }, "");
+      out.log.push_back(std::string(media) + ": " + mm.why);
+    }
   return out;
 }
 

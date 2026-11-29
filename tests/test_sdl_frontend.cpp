@@ -8824,7 +8824,7 @@ TEST(sdl_launcher_watch_reaches_the_game_only_when_watching) {
   else SDL_UnsetEnvironmentVariable(SDL_GetEnvironment(), "MW3_LAUNCHER_WATCHES");
 }
 
-TEST(sdl_game_folder_takes_the_user_folders_install) {
+TEST(sdl_game_folder_takes_the_user_folders_install) {  // and its movies and music (upgrade-audit.md)
   namespace fs = std::filesystem;
   const std::string dir = std::string(MW3_TEST_TMP) + "/game_folder_settle";
   std::error_code ec;
@@ -8843,14 +8843,36 @@ TEST(sdl_game_folder_takes_the_user_folders_install) {
     put(wd / "install" / "zbd" / "c1" / "gamez.zbd", "z");
   };
   ProcessEnvVar kind("MW3_INSTALL_KIND", "folder");
-  // A folder package: marked, the copy moved, mw3.cfg following.
+  // A folder package: marked, the copy moved, mw3.cfg following; the movies an earlier version converted and the
+  // disc's music follow the game's files (media_dir is L now), never converted again (docs/upgrade-audit.md, gap 1).
   fs::path l = fs::path(dir) / "a" / "MechWarrior 3", wd = fs::path(dir) / "a" / "user";
   package(l), user_copy(wd);
+  put(wd / "install" / "video" / "intro.avi", "the original's movie");
+  put(wd / "video" / "intro.fmv", "converted"), put(wd / "music" / "track02.ogg", "music");
+  put(wd / "pilots" / "Deathstalker.mw3", "pilot");
+  EXPECT(sdlfe::movies_missing((wd / "install").string(), wd.string()) == 0);
   sdlfe::save_install(wd.string(), (wd / "install").string());
   sdlfe::GameFolderSettle g = sdlfe::mw3_settle_game_folder(wd.string(), (wd / "install").string(), l.string());
   for (const std::string& line : g.log) std::printf("  a: %s\n", line.c_str());
   EXPECT(g.folder == l.string() && text(l / "rebuild-game-folder.txt").find("game=mw3\n") != std::string::npos);
   EXPECT(text(l / "install" / "zbd" / "c1" / "gamez.zbd") == "z" && !fs::exists(wd / "install"));
+  EXPECT(text(l / "video" / "intro.fmv") == "converted" && text(l / "music" / "track02.ogg") == "music" &&
+         !fs::exists(wd / "video") && !fs::exists(wd / "music"));
+  EXPECT(sdlfe::media_dir((l / "install").string(), wd.string()) == l.string() &&
+         sdlfe::movies_missing((l / "install").string(), sdlfe::media_dir((l / "install").string(), wd.string())) == 0);
+  EXPECT(text(wd / "pilots" / "Deathstalker.mw3") == "pilot");  // the user folder's own stay
+  // The game's files already in L (an earlier start), the movies still in the user folder: they follow now. L's own
+  // movies already there: both stay, read where they are, nothing removed.
+  {
+    const fs::path l2 = fs::path(dir) / "a2" / "MechWarrior 3", wd2 = fs::path(dir) / "a2" / "user";
+    package(l2), put(l2 / "rebuild-game-folder.txt", "game=mw3\n"), put(l2 / "install" / "mw3-install.txt", "ours\n");
+    put(wd2 / "video" / "intro.fmv", "converted"), put(wd2 / "music" / "track02.ogg", "mine"), put(l2 / "music" / "track03.ogg", "L's");
+    sdlfe::save_install(wd2.string(), (l2 / "install").string());
+    const sdlfe::GameFolderSettle g2 = sdlfe::mw3_settle_game_folder(wd2.string(), (l2 / "install").string(), l2.string());
+    for (const std::string& line : g2.log) std::printf("  a2: %s\n", line.c_str());
+    EXPECT(text(l2 / "video" / "intro.fmv") == "converted" && !fs::exists(wd2 / "video"));
+    EXPECT(text(wd2 / "music" / "track02.ogg") == "mine" && text(l2 / "music" / "track03.ogg") == "L's");
+  }
   EXPECT(g.install == (l / "install").make_preferred().string() && text(wd / "mw3.cfg").find("install=" + g.install) != std::string::npos);
   EXPECT(sdlfe::mw3_default_out(wd.string(), l.string()) == (l / "install").make_preferred().string());
   // Again: nothing more.
