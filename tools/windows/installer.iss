@@ -387,9 +387,14 @@ begin
   end;
   Say('an earlier MechWarrior 3 alone in ' + OldDir);
   if IsAdminInstallMode or (OldRoot = HKCU) then exit;
-  { Installed for all users, run only for me: the same Setup again for all users (one prompt), never a second copy. }
-  Params := '/ALLUSERS';
-  for I := 1 to ParamCount do Params := Params + ' ' + Quoted(ParamStr(I));
+  { Installed for all users, run only for me: the same Setup again for all users (one prompt), never a second copy.
+    Its own scope switches are left out and /ALLUSERS goes last: Inno takes the last one, so a run with /CURRENTUSER
+    (the kit's update of a per-user copy) would start a per-user child that asks again, a prompt each time. }
+  Params := '';
+  for I := 1 to ParamCount do
+    if (CompareText(ParamStr(I), '/CURRENTUSER') <> 0) and (CompareText(ParamStr(I), '/ALLUSERS') <> 0) then
+      Params := Params + Quoted(ParamStr(I)) + ' ';
+  Params := Params + '/ALLUSERS';
   if not WizardSilent then
     MsgBox('MechWarrior 3 is installed for all users of this computer. This Setup updates it there, so Windows asks for permission next.', mbInformation, MB_OK);
   Say('the earlier copy is for all users: this Setup again with ' + Params);
