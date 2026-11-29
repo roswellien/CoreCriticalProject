@@ -133,6 +133,28 @@ For every kind, the data moves the same way:
    - Until then, a player who also installs MechWarrior 3's own package has
      two program copies. Their data is shared and safe.
 
+7. **The game's files left in an old default (found 2026-11-29, fixed).**
+   - The path: an older kit's silent update installs the new Setup in place in
+     the old default; the game's start moves its user folder's `install/` into
+     that folder (its L then); the next update moves the program into the
+     family folder. The old uninstaller removes only its own files, so
+     `install/` (hundreds of MB), `video/` and the mark stayed in
+     `Program Files\MechWarrior 3 Rebuild`, read there for good.
+   - **Fix, the game:** when `install=` names `X/install`, X carries this
+     game's mark, X isn't L and holds no program or uninstaller of ours, the
+     start moves `X/install` and `X/video` into L by the kit's move (a checked
+     copy into the Setup's `install\`, which keeps its rights), only into a
+     missing or empty folder: L's `install/` holding files of its own keeps
+     both, logged. `X/music` never moves. X's empty folders go, then its mark
+     and X once nothing else is left.
+   - **Fix, the Setup:** every run tidies the three old defaults the same way
+     (`TidyOldDefaults`): a user can't remove an all-users folder, the next
+     Setup run can.
+   - Test: `sdl_game_folder_takes_an_earlier_game_folders_install` (Program
+     Files and the user's Programs folder, a pilot planted; music kept; L's
+     own `install/`; a program still there; another game's mark). Breaks:
+     the folder never taken; the program check off.
+
 ## 4. Tests
 
 Here (Mac, Linux):

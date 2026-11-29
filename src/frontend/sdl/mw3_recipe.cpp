@@ -2,8 +2,11 @@
 
 #include <SDL3/SDL_filesystem.h>
 
+#include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <filesystem>
+#include <fstream>
 #include <stdexcept>
 #include <utility>
 
@@ -294,6 +297,50 @@ std::string mw3_default_out(const std::string& write_dir, const std::string& pro
   return write_dir.empty() ? std::string() : (fs::path(write_dir) / "install").make_preferred().string();
 }
 
+namespace {
+// An earlier game folder of ours that the program has left (docs/upgrade-audit.md, gap 6): a folder, not a link, not
+// `l`, carrying this game's mark (game=<key>), and no program in it (an .exe, .app or AppImage, an uninstaller, or a
+// rebuild's program without an extension): a copy still installed there is never touched.
+bool left_game_folder(const fs::path& x, const std::string& l, const char* key) {
+  std::error_code ec;
+  if (x.empty() || fs::is_symlink(fs::symlink_status(x, ec)) || !fs::is_directory(x, ec)) return false;
+  if (fs::exists(l, ec) && fs::equivalent(x, l, ec)) return false;
+  bool marked = false;
+  std::ifstream in(x / rekit::kGameFolderMark);
+  for (std::string line; std::getline(in, line);) {
+    if (!line.empty() && line.back() == '\r') line.pop_back();
+    if (line == std::string("game=") + key) marked = true;
+  }
+  if (!marked) return false;
+  for (fs::directory_iterator it(x, ec), end; !ec && it != end; it.increment(ec)) {
+    std::string n = it->path().filename().string(), ext = it->path().extension().string();
+    std::transform(n.begin(), n.end(), n.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    if (ext == ".exe" || ext == ".app" || ext == ".appimage" || n.rfind("unins", 0) == 0 || n == "mw3" || n == "mw3pm" ||
+        n == "mw3launcher" || n == "mw1")
+      return false;
+  }
+  return !ec;
+}
+// The left folder's empty folders removed, then its mark and the folder itself when nothing else is left; anything
+// else keeps it (and its mark). An all-users one may refuse a user: its Setup clears it at the next run.
+void tidy_left_folder(const fs::path& x, std::vector<std::string>* log) {
+  std::error_code ec;
+  std::vector<fs::path> entries;
+  for (fs::directory_iterator it(x, ec), end; !ec && it != end; it.increment(ec)) entries.push_back(it->path());
+  std::string kept;
+  for (const fs::path& e : entries) {
+    std::error_code e2;
+    if (e.filename() == rekit::kGameFolderMark) continue;
+    if (!fs::is_symlink(fs::symlink_status(e, e2)) && fs::is_directory(e, e2) && fs::is_empty(e, e2) && fs::remove(e, e2)) continue;
+    if (kept.empty()) kept = e.filename().string();
+  }
+  if (!kept.empty()) return log->push_back("the earlier game folder " + x.string() + " still holds " + kept + ": left there");
+  if (fs::remove(x / rekit::kGameFolderMark, ec) && fs::remove(x, ec)) return log->push_back("the earlier game folder removed: " + x.string());
+  log->push_back("the earlier game folder " + x.string() + " is empty but could not be removed (" + ec.message() + "): its Setup clears it");
+}
+}  // namespace
+
 GameFolderSettle mw3_settle_game_folder(const std::string& write_dir, const std::string& cfg_install, const std::string& program) {
   GameFolderSettle out;
   const rekit::GameLocation l = mw3_game_location(program);
@@ -309,20 +356,45 @@ GameFolderSettle mw3_settle_game_folder(const std::string& write_dir, const std:
       out.log.push_back("game folder not marked: " + error);
   }
   const fs::path from = fs::path(write_dir) / "install", to = fs::path(l.folder) / "install";
+  const auto owned = [](const std::string& d) {
+    std::error_code e;
+    return fs::is_regular_file(fs::path(d) / "mw3-install.txt", e) || fs::is_regular_file(fs::path(d) / rekit::kFilesManifest, e);
+  };
   // Nothing to move, unless a stopped move's mark in L/install is left to clear (the kit finishes it).
   bool in_l = !cfg_install.empty() && fs::equivalent(cfg_install, to, ec);
   if (fs::exists(from, ec) || fs::exists(to / rekit::kMovePartMark, ec)) {
     // Moved only while mw3.cfg names it (or nothing): a copy the player chose since stays theirs.
-    const rekit::InstallMove m = rekit::move_user_install(from.string(), to.string(), [](const std::string& d) {
-      std::error_code e;
-      return fs::is_regular_file(fs::path(d) / "mw3-install.txt", e) || fs::is_regular_file(fs::path(d) / rekit::kFilesManifest, e);
-    }, cfg_install);
+    const rekit::InstallMove m = rekit::move_user_install(from.string(), to.string(), owned, cfg_install);
     out.log.push_back(m.why);
     if (m.moved && save_install(write_dir, fs::path(to).make_preferred().string())) {
       out.install = fs::path(to).make_preferred().string();
       out.log.push_back("install " + out.install + " saved to mw3.cfg");
     }
     in_l = in_l || m.moved;
+  }
+  // The game's files in an earlier game folder X of ours (install= names X/install: an older update installed the
+  // program in place in its old default, the next one moved the program here; docs/upgrade-audit.md, gap 6): its
+  // install/ and video/ follow into L by the same move, only into a missing or empty folder (L/install holding files of
+  // its own keeps both, logged); its music/ never moves; X goes only once nothing else is left.
+  fs::path ci = cfg_install.empty() ? fs::path() : fs::path(cfg_install).lexically_normal();
+  if (!ci.empty() && ci.filename().empty()) ci = ci.parent_path();
+  if (!in_l && !ci.empty() && ci.filename() == "install" && left_game_folder(ci.parent_path(), l.folder, "mw3")) {
+    const fs::path x = ci.parent_path();
+    out.log.push_back("the game files are in an earlier game folder of ours: " + x.string());
+    const rekit::InstallMove m = rekit::move_user_install(ci.string(), to.string(), owned, cfg_install);
+    out.log.push_back("from " + x.string() + ": " + m.why);
+    if (m.moved) {
+      if (save_install(write_dir, fs::path(to).make_preferred().string())) {
+        out.install = fs::path(to).make_preferred().string();
+        out.log.push_back("install " + out.install + " saved to mw3.cfg");
+      }
+      const fs::path xv = x / "video", lv = fs::path(l.folder) / "video";
+      if (fs::exists(xv, ec) && !fs::is_empty(xv, ec))
+        out.log.push_back("video from " + x.string() + ": " +
+                          rekit::move_user_install(xv.string(), lv.string(), [](const std::string&) { return true; }, "").why);
+      tidy_left_folder(x, &out.log);
+      in_l = true;
+    }
   }
   // The game's files in L: its converted movies are looked for there now (media_dir), so the user folder's follow
   // them, by the same move (a rename, or copied, checked and then removed), only into a missing or empty folder; else

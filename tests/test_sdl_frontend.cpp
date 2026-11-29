@@ -8824,6 +8824,80 @@ TEST(sdl_launcher_watch_reaches_the_game_only_when_watching) {
   else SDL_UnsetEnvironmentVariable(SDL_GetEnvironment(), "MW3_LAUNCHER_WATCHES");
 }
 
+// The game's files left in an earlier game folder X of ours (docs/upgrade-audit.md, gap 6): an older update installed
+// the program in place in its old default (Program Files, or the user's Programs folder), the game moved its files
+// there, the next update moved the program into the family folder. They follow into L's (Setup-made, empty) install/,
+// the movies too, music/ never; X goes once empty. Not: L's install/ holding its own, a program still in X, another
+// game's mark.
+TEST(sdl_game_folder_takes_an_earlier_game_folders_install) {
+  namespace fs = std::filesystem;
+  const fs::path dir = fs::path(MW3_TEST_TMP) / "game_folder_earlier";
+  std::error_code ec;
+  fs::remove_all(dir, ec);
+  auto put = [](const fs::path& p, const std::string& t) { fs::create_directories(p.parent_path()), std::ofstream(p, std::ios::binary) << t; };
+  auto text = [](const fs::path& p) {
+    std::ifstream f(p, std::ios::binary);
+    return std::string((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+  };
+  ProcessEnvVar kind("MW3_INSTALL_KIND", "folder");
+  // X in the old default under `programs`, L in the family folder beside it, the user folder with a pilot and
+  // install= naming X's copy.
+  struct Layout { fs::path x, l, wd; };
+  auto layout = [&](const std::string& name, const char* programs, const char* key) {
+    const fs::path top = dir / name / programs;
+    Layout o{top / "MechWarrior 3 Rebuild", top / "BattleTech" / "MechWarrior 3", dir / name / "user"};
+    put(o.x / "rebuild-game-folder.txt", std::string("# ours\ngame=") + key + "\n");
+    put(o.x / "install" / "mw3-install.txt", "ours\n"), put(o.x / "install" / "zbd" / "c1" / "gamez.zbd", "z");
+    put(o.x / "video" / "intro.fmv", "converted"), fs::create_directories(o.x / "music");
+    put(o.l / "mw3", "program");
+    put(o.l / "rebuild-files.sha256", rekit::sha256_file_hex((o.l / "mw3").string()) + "  mw3\n");
+    put(o.l / "rebuild-game-folder.txt", "game=mw3\n");
+    fs::create_directories(o.l / "install"), fs::create_directories(o.l / "video");  // the Setup's [Dirs]
+    put(o.wd / "pilots" / "Deathstalker.mw3", "pilot");
+    sdlfe::save_install(o.wd.string(), (o.x / "install").string());
+    return o;
+  };
+  auto settle = [&](const Layout& o, const char* tag) {
+    const sdlfe::GameFolderSettle g = sdlfe::mw3_settle_game_folder(o.wd.string(), (o.x / "install").string(), o.l.string());
+    for (const std::string& line : g.log) std::printf("  %s: %s\n", tag, line.c_str());
+    return g;
+  };
+  for (const char* programs : {"Program Files", "Local/Programs"}) {
+    const Layout o = layout(std::string("a-") + (programs[0] == 'P' ? "pf" : "local"), programs, "mw3");
+    const sdlfe::GameFolderSettle g = settle(o, programs);
+    EXPECT(text(o.l / "install" / "zbd" / "c1" / "gamez.zbd") == "z" && text(o.l / "video" / "intro.fmv") == "converted");
+    EXPECT(!fs::exists(o.x) && g.install == (o.l / "install").make_preferred().string() &&
+           text(o.wd / "mw3.cfg").find("install=" + g.install) != std::string::npos);
+    EXPECT(text(o.wd / "pilots" / "Deathstalker.mw3") == "pilot");
+    EXPECT(settle(o, "again").install.empty());  // nothing more
+  }
+  // X's music holding tracks: never moved, X and its mark stay with it.
+  {
+    const Layout o = layout("b", "Program Files", "mw3");
+    put(o.x / "music" / "track02.ogg", "disc");
+    settle(o, "b");
+    EXPECT(text(o.l / "install" / "zbd" / "c1" / "gamez.zbd") == "z" && text(o.x / "music" / "track02.ogg") == "disc" &&
+           fs::exists(o.x / "rebuild-game-folder.txt") && !fs::exists(o.x / "install") && !fs::exists(o.x / "video"));
+  }
+  // L's install/ holding files of its own: no merge, both kept, install= unchanged.
+  {
+    const Layout o = layout("c", "Program Files", "mw3");
+    put(o.l / "install" / "mw3-install.txt", "L's own\n");
+    const sdlfe::GameFolderSettle g = settle(o, "c");
+    EXPECT(g.install.empty() && text(o.x / "install" / "zbd" / "c1" / "gamez.zbd") == "z" &&
+           text(o.l / "install" / "mw3-install.txt") == "L's own\n" &&
+           text(o.wd / "mw3.cfg").find("install=" + (o.x / "install").string()) != std::string::npos);
+  }
+  // A program still in X (a copy installed there), or another game's mark: nothing touched.
+  for (const char* what : {"program", "mark"}) {
+    const Layout o = layout(std::string("d-") + what, "Program Files", what[0] == 'm' ? "pm" : "mw3");
+    if (what[0] == 'p') put(o.x / "mw3.exe", "an installed copy");
+    const sdlfe::GameFolderSettle g = settle(o, what);
+    EXPECT(g.install.empty() && text(o.x / "install" / "zbd" / "c1" / "gamez.zbd") == "z" && fs::is_empty(o.l / "install"));
+  }
+  fs::remove_all(dir, ec);
+}
+
 TEST(sdl_game_folder_takes_the_user_folders_install) {  // and its movies and music (upgrade-audit.md)
   namespace fs = std::filesystem;
   const std::string dir = std::string(MW3_TEST_TMP) + "/game_folder_settle";
