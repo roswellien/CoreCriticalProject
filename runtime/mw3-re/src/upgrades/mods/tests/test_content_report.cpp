@@ -1078,7 +1078,7 @@ TEST(content_report_visuals_file_binding_keys) {
     }
 }
 
-TEST(content_report_visuals_file_ineligible_earlier_falls_through) {
+TEST(content_report_visuals_file_source_eligibility) {
     for (const std::string reason : {"unusable", "limited", "unknown", "needs-gameplay",
                                      "dependency"}) {
         Library test;
@@ -1098,8 +1098,10 @@ TEST(content_report_visuals_file_ineligible_earlier_falls_through) {
         if (reason == "dependency")
             manifest["dependencies"] = Json::array({{{"id", "absent"}}});
         if (reason == "limited") {
-            // Each distinct missing world consumes real metadata steps. Only
-            // the earlier pack exhausts its source budget; the skin stays cheap.
+            // The missing dependency disables this source before the metadata
+            // pre-pass, so the visual loop records the skin before the missing
+            // worlds exhaust its budget. An enabled source's loop is cache-only.
+            manifest["dependencies"] = Json::array({{{"id", "absent"}}});
             for (int index = 0; index < 511; ++index)
                 manifest["visuals"].push_back(
                     {{"kind", "environment"}, {"target", "world:missing" + std::to_string(index)},
@@ -1114,6 +1116,8 @@ TEST(content_report_visuals_file_ineligible_earlier_falls_through) {
         const auto &earlier = source(report, "earlier");
         EXPECT(source(report, "later")["used"] == true);
         EXPECT(source(report, "later")["adds"]["skins"][0]["used"] == true);
+        // The unknown row checks target eligibility on distinct keys; only
+        // the other rows exercise fall-through on the shared thor/Stripe key.
         EXPECT(earlier["used"] == (reason == "unknown" || reason == "needs-gameplay"));
         if (reason == "limited") {
             EXPECT(has_code(earlier, "mod-report-limit"));
@@ -1208,8 +1212,15 @@ TEST(content_report_visuals_file_installed_classification) {
 TEST(content_report_visuals_file_incomplete_library_walk) {
     for (const bool linked : {true, false}) {
         Library test;
-        // Both would produce warnings if the refused/truncated selection were read.
-        put(test.library / "visuals.txt", "pack=absent\npack=Bad Id\n");
+        test.pack("aaa-provider", {{"visuals", Json::array({skin()})}},
+                  {{"stripe.txt", "texture"}});
+        test.pack("aab-dependent", {{"visuals", Json::array({skin()})},
+                                    {"dependencies", Json::array({{{"id", "aaa-provider"}}})}},
+                  {{"stripe.txt", "texture"}});
+        // Listed, valid packs expose retained partial inventories, including
+        // a dependent that must not be diagnosed against an empty selection.
+        put(test.library / "visuals.txt",
+            "pack=aaa-provider\npack=aab-dependent\npack=absent\npack=Bad Id\n");
         const auto target = test.root / "target";
         if (linked) {
             fs::rename(test.library, target);
@@ -1237,10 +1248,33 @@ TEST(content_report_visuals_file_incomplete_library_walk) {
                 }
             }
         } cleanup{test.library, linked};
-        const auto report = selection_report(test);
-        EXPECT(has_code(report, "mod-unreadable"));
-        EXPECT(!has_code(report, "pack-visuals-unknown"));
-        EXPECT(!has_code(report, "pack-visuals-line-invalid"));
-        EXPECT(report["problems"].size() == 1);
+        std::vector<std::string> suffixes = {""};
+        if (linked) {
+            suffixes.push_back("/");
+            suffixes.push_back("/.");
+#if defined(_WIN32)
+            suffixes.push_back("\\");
+#endif
+        }
+        for (const auto &suffix : suffixes) {
+            const auto report = Json::parse(mech3::content_report(
+                test.install.generic_string(), test.write.generic_string(),
+                test.library.generic_string() + suffix, "test-1.0"));
+            EXPECT(has_code(report, "mod-unreadable"));
+            EXPECT(!has_code(report, "pack-visuals-unknown"));
+            EXPECT(!has_code(report, "pack-visuals-line-invalid"));
+            EXPECT(report["problems"].size() == 1);
+            EXPECT(report["sources"].empty());
+            for (const auto &partial : report["sources"])
+                EXPECT(!has_code(partial, "pack-dependency-missing"));
+            if (linked && !report["problems"].empty()) {
+                const auto &problem = report["problems"][0];
+                EXPECT(problem["message"] ==
+                       "the pack library cannot be inspected; no pack visuals selected");
+                EXPECT(problem["severity"] == "error");
+                EXPECT(!problem.contains("file"));
+                EXPECT(!problem.contains("line"));
+            }
+        }
     }
 }

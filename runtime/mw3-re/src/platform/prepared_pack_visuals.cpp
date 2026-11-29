@@ -324,6 +324,8 @@ select_pack_visuals(const std::string &library, const std::vector<std::string> &
     try {
         std::error_code error;
         library_path = fs::absolute(fs::u8path(library), error).lexically_normal();
+        while (library_path.has_relative_path() && library_path.filename().empty())
+            library_path = library_path.parent_path();
         if (error || mech3::content_io::is_link(library_path)) {
             log.push_back("mod-unreadable: Pack visuals: the pack library cannot be inspected; "
                           "no pack visuals selected");

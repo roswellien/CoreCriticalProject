@@ -68,9 +68,14 @@ a line number and counts as an empty file. A missing file produces no problem.
 
 At start only, at most 128 distinct listed ids are considered, including unknown
 or unusable packs; remaining ids are skipped with a warning. The content report
-has no 128-pack selection limit. A linked library root is refused without reading
-`visuals.txt`. If the report's library walk is refused or exceeds 65,536 entries,
-it does not read the selection or classify ids against the incomplete inventory.
+has no 128-pack selection limit. A linked library root, including a path ending
+in a separator or `/.`, is refused without reading `visuals.txt`. Start logs one
+`mod-unreadable: Pack visuals: the pack library cannot be inspected; no pack visuals selected`.
+The report uses the same `mod-unreadable` message with error severity and no file
+or line; neither blames `visuals.txt`. A linked ancestor of the library remains
+allowed. If the report's library walk is refused or exceeds 65,536 entries, it
+discards the pack inventory, matching start's empty selection, and does not read
+the selection, classify ids or resolve dependencies from a partial inventory.
 
 An installed pack without a visuals
 section does nothing. Named visual selection logs an unusable pack's own manifest problem once, with

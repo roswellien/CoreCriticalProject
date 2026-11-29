@@ -75,10 +75,14 @@ PackVisualsSelection read_pack_visuals_selection(const std::string &library) {
     PackVisualsSelection selection;
     if (library.empty())
         return selection;  // no library: the file is not looked for
-    const fs::path root = fs::u8path(library);
+    fs::path root = fs::u8path(library).lexically_normal();
+    while (root.has_relative_path() && root.filename().empty())
+        root = root.parent_path();
     if (content_io::is_link(root)) {
         selection.present = true;
-        selection.problems.push_back(file_problem());
+        selection.problems.push_back(
+            {"mod-unreadable", "error",
+             "the pack library cannot be inspected; no pack visuals selected", "", 0});
         return selection;
     }
     const fs::path path = root / "visuals.txt";

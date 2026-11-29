@@ -241,7 +241,8 @@ void register_selected_pack_visuals(const std::string& library,
         std::string where = problem.file;
         if (problem.line > 0)
             where += ":" + std::to_string(problem.line);
-        log.push_back(problem.code + ": Pack visuals: " + problem.message + " (" + where + ")");
+        log.push_back(problem.code + ": Pack visuals: " + problem.message +
+                      (where.empty() ? std::string() : " (" + where + ")"));
     }
     platform::prepared::register_pack_visuals(library, selection.ids, mounts,
                                               assets, log, supported, selection.first_lines);
@@ -275,20 +276,51 @@ void check_pack_visuals_selection_file() {
 #else
     fs::create_directory_symlink(library, linked_library);
 #endif
-    for (const std::string bytes : {"pack=unvisited\n", "pack=Bad Id\n"}) {
-        write_visual_selection_bytes(visuals, bytes);
-        const auto selection = read_visual_selection(linked_library);
-        require(selection.present && selection.ids.empty() && selection.first_lines.empty(),
-                "Reader followed a linked library root");
-        require_visual_selection_problem(selection, 0, temporary.root,
-                                         "Linked library must be refused before parsing lines");
-        std::vector<std::string> messages;
-        const auto bindings = platform::prepared::select_pack_visuals(
-            linked_library.string(), {"unvisited"}, {}, messages);
-        require(bindings.empty() && messages.size() == 1 &&
-                    messages.front().rfind("mod-unreadable:", 0) == 0,
-                "Start followed a linked library or classified its unvisited ids");
-        remove_visual_selection_file(visuals);
+    std::vector<std::string> suffixes = {"", "/", "/."};
+#if defined(_WIN32)
+    suffixes.push_back("\\");
+#endif
+    const std::string library_message =
+        "the pack library cannot be inspected; no pack visuals selected";
+    const std::string library_log = "mod-unreadable: Pack visuals: " + library_message;
+    for (const std::string bytes : {"pack=unvisited\n", "pack=Bad Id\n", ""}) {
+        if (!bytes.empty())
+            write_visual_selection_bytes(visuals, bytes);
+        for (const auto &suffix : suffixes) {
+            const auto library_arg = linked_library.string() + suffix;
+            const auto selection = read_visual_selection(library_arg);
+            require(selection.present && selection.ids.empty() && selection.first_lines.empty(),
+                    "Reader followed a linked library root");
+            require(selection.problems.size() == 1,
+                    "Linked library must produce exactly one problem");
+            const auto &problem = selection.problems.front();
+            require(problem.code == "mod-unreadable" && problem.severity == "error" &&
+                        problem.file.empty() && problem.line == 0 &&
+                        problem.message == library_message,
+                    "Linked library was blamed on visuals.txt or changed its fixed diagnostic");
+            std::vector<std::string> messages;
+            const auto bindings = platform::prepared::select_pack_visuals(
+                library_arg, {"unvisited"}, {}, messages);
+            require(bindings.empty() && messages == std::vector<std::string>{library_log},
+                    "Start scan followed a linked library or changed its fixed diagnostic");
+            // Exercise the real start's reader/log/registration order too: empty
+            // ids must neither duplicate the root problem nor blame visuals.txt.
+            messages.clear();
+            for (const auto &entry : selection.problems) {
+                std::string where = entry.file;
+                if (entry.line > 0)
+                    where += ":" + std::to_string(entry.line);
+                messages.push_back(entry.code + ": Pack visuals: " + entry.message +
+                                   (where.empty() ? "" : " (" + where + ")"));
+            }
+            sdlfe::CoreCriticalAssets assets;
+            platform::prepared::register_pack_visuals(
+                library_arg, selection.ids, {}, assets, messages, true, selection.first_lines);
+            require(assets.empty() && messages == std::vector<std::string>{library_log},
+                    "Start must log the linked library once, without a file problem");
+        }
+        if (!bytes.empty())
+            remove_visual_selection_file(visuals);
     }
     fs::remove(linked_library);
 
@@ -820,8 +852,10 @@ static void check_pack_visuals(const std::string &rework_case = "") {
                           log);
     // Remove the self-referential alias before any assertion can unwind cleanup.
     fs::remove(directory / "alias-library");
-    require(linked_library.models.empty() && log_count(log, "link") >= 1,
-            "Library ancestor junction was followed");
+    require(linked_library.empty() && log == std::vector<std::string>{
+                "mod-unreadable: Pack visuals: the pack library cannot be inspected; "
+                "no pack visuals selected"},
+            "Linked library root was followed or changed its fixed diagnostic");
 #endif
 
     // Existing PR 653 fixtures exercise full Mech Lab definitions for variants

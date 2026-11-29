@@ -226,19 +226,32 @@ std::vector<fs::path> report_folders(const fs::path &root, bool required, Json &
     std::error_code error;
     if (!required && !fs::exists(root, error) && !error)
         return folders;
-    if (content_io::is_link(root)) {
+    fs::path normalized_root = root.lexically_normal();
+    while (normalized_root.has_relative_path() && normalized_root.filename().empty())
+        normalized_root = normalized_root.parent_path();
+    if (content_io::is_link(normalized_root)) {
         if (complete)
             *complete = false;
-        problems.push_back(issue("mod-unreadable", "error", "A content directory is a link."));
+        problems.push_back(issue(
+            "mod-unreadable", "error",
+            complete ? "the pack library cannot be inspected; no pack visuals selected"
+                     : "A content directory is a link."));
         return folders;
     }
     size_t count = 0;
-    for (fs::directory_iterator it(root, error), end; !error && it != end; it.increment(error)) {
+    for (fs::directory_iterator it(normalized_root, error), end; !error && it != end;
+         it.increment(error)) {
         if (++count > content_io::kDirectoryLimit) {
             if (complete)
                 *complete = false;
             problems.push_back(
                 issue("mod-unreadable", "error", "A content directory exceeds 65536 entries."));
+            // Only the pack library walk asks whether it was complete. A game
+            // start selects no pack visuals from an over-full library, so the
+            // report drops the partial pack list to match. The player's mods
+            // and entries walks keep what they found, as before.
+            if (complete)
+                folders.clear();
             break;
         }
         if (content_io::is_link(it->path()) || it->is_directory(error))
