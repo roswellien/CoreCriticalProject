@@ -26,7 +26,8 @@ implement its profile dispatch, registry checks, resolution or report fields. Th
 tests validate the new binding subschema and registry schema directly. They do not make
 the checker inspect registries or load images. Both report readers check only the first
 version number and validate against the shared report schema. Built with this branch's
-schema, they accept report 1.2 but ignore `hud` and `binding` in their displayed details.
+schema, they accept report 1.2 but ignore `hud`, `binding`, `ui_profile` and `ui_kind` in
+their displayed details.
 An older shipped reader with the old schema rejects those unknown fields, but accepts
 1.2 when it contains no unknown fields. Neither reader enforces the minor-version rule
 in contract 3 yet. HUD plan task 7 must update the launcher reader; task 8's authoring
@@ -316,7 +317,9 @@ HUD selection is separate from gameplay ticks and changes at the next mission st
 A visual-only HUD pack requires the pack library too. Argument and settings plumbing
 belongs to the later report/launch tasks, not to the installed layout contract.
 Optional `context.legacy_inputs` lists the effective standalone legacy inputs in order,
-each with `location`. Omission means none. These are not pack-library sources.
+each with `location`, at most 64. Omission means none. These are not pack-library
+sources. The runtime has no such cap on its inputs today; the report task must say what
+is reported when there are more.
 
 Inventory `artwork` lists the catalogue keys found in named records, sorted by key.
 Live status also adds a row for any catalogue key dressed solely by a legacy match,

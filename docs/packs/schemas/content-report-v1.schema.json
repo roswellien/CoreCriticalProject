@@ -231,6 +231,7 @@
             },
             "legacy_inputs": {
               "type": "array",
+              "maxItems": 64,
               "items": {
                 "type": "object",
                 "additionalProperties": false,
@@ -395,7 +396,8 @@
               },
               "legacy_input_winner": {
                 "type": "integer",
-                "minimum": 0
+                "minimum": 0,
+                "maximum": 63
               }
             }
           }
