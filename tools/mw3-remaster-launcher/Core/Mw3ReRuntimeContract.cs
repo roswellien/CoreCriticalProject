@@ -30,6 +30,9 @@ public sealed class Mw3ReRuntimeContract
         versions.Contains(1);
     public bool SupportsInputBindings => Capabilities.TryGetValue("input-bindings", out var versions) &&
         versions.Contains(1);
+    /// <summary>The runtime takes the lancemate select commands' KEY, JOY and MOUSE rows (#693).</summary>
+    public bool SupportsInputKeyRows => Capabilities.TryGetValue("input-bindings", out var versions) &&
+        versions.Contains(2);
     public bool SupportsVsync => Capabilities.TryGetValue("vsync", out var versions) &&
         versions.Contains(1);
     /// <summary>The runtime takes <c>--hd-movie NAME PATH</c> (#559).</summary>
