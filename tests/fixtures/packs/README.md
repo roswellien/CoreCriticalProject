@@ -49,4 +49,5 @@ Then run the check:
 python tools/check.py --only pack-contracts
 ```
 
-A new rule in a contract gets a new folder under `broken/` and a line in `expected.json`.
+A new pack check rule in a contract gets a new folder under `broken/` and a line in
+`expected.json`.

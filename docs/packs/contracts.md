@@ -31,30 +31,30 @@ everything is implemented. What is built today is the status in [README.md](READ
 Every rule below has a code. The pack checker, the runtime's content report and the
 launcher use the same codes, so a pack author sees the same word everywhere.
 
-| Code | Rule broken | Found by |
-| --- | --- | --- |
-| `manifest-invalid` | `pack.json` is missing, unreadable, repeats a key, or a field has the wrong form | Pack check |
-| `manifest-unknown-field` | `pack.json` has a field the schema does not name | Pack check |
-| `file-undeclared` | A file in the pack is not in `files` | Pack check |
-| `file-missing` | An entry in `files` is not in the pack | Pack check |
-| `file-hash-mismatch` | A file's size or SHA-256 differs from its entry | Pack check |
-| `path-unsafe` | A path could leave the pack folder or is not portable | Pack check |
-| `payload-executable` | The pack holds a program, script or library | Pack check |
-| `gameplay-root-invalid` | `gameplay.root` has no `mod.txt` listed in `files` | Pack check |
-| `visual-target-invalid` | A visual's `target` does not follow the target grammar | Pack check |
-| `visual-file-undeclared` | A visual names a file that is not in `files` | Pack check |
-| `visual-needs-gameplay` | A visual says it needs the pack's gameplay payload and there is none | Pack check |
-| `visual-kind-target-mismatch` | A visual's `kind` is not allowed for its target's kind | Pack check |
-| `visual-role-missing` | A role the kind requires is absent from the visual's `files` | Pack check |
-| `visual-role-unknown` | A role the kind's row in contract 4 does not list | Pack check |
-| `visual-field-missing` | A `model` without `lod`, or a `skin` without `name` | Pack check |
-| `visual-duplicate-binding` | Two bindings in one pack share a target, kind and `lod` (models), or a target and `name` (skins) | Pack check |
-| `visual-target-unknown` | Nothing enabled provides the visual's target | Runtime |
-| `pack-id-clash` | A pack's `id` is also a folder in the player's `mods\` | Runtime |
-| `pack-dependency-missing` | A pack this one depends on is absent, off or too old | Runtime |
-| `pack-visuals-unknown` | `visuals.txt` lists a pack that is not installed | Runtime |
-| `pack-visuals-line-invalid` | A line of `visuals.txt` is not `pack=<pack id>`, or the file cannot be read | Runtime |
-| `visual-skeleton-mismatch` | An HD model refers to a part that is missing from the base model, or is there more than once | Runtime |
+| Code | Rule broken | Severity | Found by |
+| --- | --- | --- | --- |
+| `manifest-invalid` | `pack.json` is missing, unreadable, repeats a key, or a field has the wrong form | error | Pack check |
+| `manifest-unknown-field` | `pack.json` has a field the schema does not name | error | Pack check |
+| `file-undeclared` | A file in the pack is not in `files` | error | Pack check |
+| `file-missing` | An entry in `files` is not in the pack | error | Pack check |
+| `file-hash-mismatch` | A file's size or SHA-256 differs from its entry | error | Pack check |
+| `path-unsafe` | A path could leave the pack folder or is not portable | error | Pack check |
+| `payload-executable` | The pack holds a program, script or library | error | Pack check |
+| `gameplay-root-invalid` | `gameplay.root` has no `mod.txt` listed in `files` | error | Pack check |
+| `visual-target-invalid` | A visual's `target` does not follow the target grammar | error | Pack check |
+| `visual-file-undeclared` | A visual names a file that is not in `files` | error | Pack check |
+| `visual-needs-gameplay` | A visual says it needs the pack's gameplay payload and there is none | error | Pack check |
+| `visual-kind-target-mismatch` | A visual's `kind` is not allowed for its target's kind | error | Pack check |
+| `visual-role-missing` | A role the kind requires is absent from the visual's `files` | error | Pack check |
+| `visual-role-unknown` | A role the kind's row in contract 4 does not list | error | Pack check |
+| `visual-field-missing` | A `model` without `lod`, or a `skin` without `name` | error | Pack check |
+| `visual-duplicate-binding` | Two bindings in one pack share a target, kind and `lod` (models), or a target and `name` (skins) | error | Pack check |
+| `visual-target-unknown` | Nothing enabled provides the visual's target | error | Runtime |
+| `pack-id-clash` | A pack's `id` is also a folder in the player's `mods\` | error | Runtime |
+| `pack-dependency-missing` | A pack this one depends on is absent, off or too old | error | Runtime |
+| `pack-visuals-unknown` | `visuals.txt` lists a pack that is not installed | warning | Runtime |
+| `pack-visuals-line-invalid` | A line of `visuals.txt` that is not blank or a comment is not `pack=<pack id>`, or the file cannot be read | warning | Runtime |
+| `visual-skeleton-mismatch` | An HD model refers to a part that is missing from the base model, or is there more than once | warning | Runtime |
 
 A new pack check rule gets a new code here, a broken example pack named for it, and a
 line in the examples' `expected.json`. A new runtime rule gets its code here only.
@@ -176,31 +176,56 @@ runtime's existing ones: `mw3` (the game's campaign), `ia` (Instant Action), `mp
   - Listing an installed pack that an error leaves out adds no further problem; the
     pack's own problem already says why.
   - An id that is not an installed pack is reported as `pack-visuals-unknown`: in the
-    log at start, and in the content report's top-level `problems`. It is a warning,
-    since it leaves no source out, and is reported once for each id however often it is
-    listed. It never stops the game. A folder in the pack library with no readable
-    schema 3 `pack.json` is not an installed pack for this rule.
+    log at start, and in the content report's top-level `problems`, with `file` set to
+    `visuals.txt` and `line` set to the id's first line. It is a warning, since it
+    leaves no source out, and is reported once for each id however often it is listed.
+    It never stops the game. A folder with no `pack.json`, or with a schema 1 or 2
+    `pack.json`, is not an installed pack for this rule. A folder the runtime already
+    reports as a broken schema 3 pack, such as one whose `pack.json` cannot be read or
+    is invalid, comes under the rule above and is not also reported as
+    `pack-visuals-unknown`.
 - **The runtime reads the file once at start**, from the folder given by
   `--pack-library`. It uses the valid visuals of each usable pack listed, in that
   order. A pack that is not listed has its visuals off.
-- **File form.** UTF-8 text, one entry a line. A blank line, or a line starting with
-  `#`, is skipped. Any other line that is not `pack=<pack id>` with a non-empty id is
-  reported as `pack-visuals-line-invalid`, a warning, with the file and line, and is
-  skipped. The pack id is compared exactly, character for character, with the folder
-  names in the pack library.
+- **File form.** The file is UTF-8 text. The launcher writes it with no byte order
+  mark and with `\n` line endings. The runtime accepts `\n` or `\r\n`, a last line
+  with or without a line ending, and skips one byte order mark at the start of the
+  file.
+  - A line that is empty or holds only spaces and tabs is skipped. A line whose first
+    character is `#` is skipped.
+  - Every other line must be exactly `pack=<pack id>`, with nothing before `pack=`, no
+    spaces around `=` and nothing after the id, where the id has contract 1's `id`
+    form. Any other line, including one that is not valid UTF-8, is reported as
+    `pack-visuals-line-invalid` and skipped: a warning, in the log at start and in the
+    content report's top-level `problems`, with `file` set to `visuals.txt` and `line`
+    set to the line's number counting from 1. So `pack=Bad Id` is an invalid line, not
+    an unknown pack.
+  - An id that has the right form is compared exactly, character for character, with
+    the folder names in the pack library.
 - **This is about a schema 3 pack's `visuals` only.** Gameplay stays in the tick files.
   The arguments the launcher passes today for schema 1 and 2 packs (`--cc-model` and the
   like) are not affected. A visual with `needs_gameplay` is used in a run only when its
   pack is listed in the file and its gameplay payload is mounted for that run.
 - **No file means no pack visual.** A missing file is not a problem: a start with only
   `--pack-library` and no `visuals.txt` draws nothing from a pack's `visuals`, so a
-  plain start is unchanged. An empty file also means none is on. A file that cannot be
-  read is reported as `pack-visuals-line-invalid` with no line number and counts as an
-  empty file. Without `--pack-library` the file is not looked for.
+  plain start is unchanged. An empty file also means none is on. A file that is there
+  but cannot be read is reported as `pack-visuals-line-invalid`, a warning, in the log
+  at start and in the content report's top-level `problems`, with `file` set to
+  `visuals.txt` and no `line`. It then counts as an empty file, for a start and for
+  the content report alike. Without `--pack-library` the file is not looked for.
 - **The launcher writes the file the way it writes a tick file:** a new file beside it,
-  renamed over the old one, and only while no game process is running. It keeps no
-  second copy of this state: the file is the record of which packs' visuals are on.
-  When a pack is uninstalled the launcher removes its line.
+  renamed over the old one, and only while no game process is running, saying so when
+  one is. It keeps no second copy of this state: the file is the record of which packs'
+  visuals are on.
+  - It lists only schema 3 packs that have a `visuals` section.
+  - It writes the whole file again from its pack order each time something changes. It
+    does not keep comments or lines it does not know.
+  - When no pack's visuals are on it writes an empty file and does not delete the file,
+    so the content report matches a start.
+  - At install, a schema 3 pack with a `visuals` section gets a line at the end of the
+    file, so its visuals are on without a further step and it does not outrank what
+    the player already ordered. A pack that is being updated keeps its line and its
+    place, or stays unlisted if it was.
 - **Visuals are decided at start.** The runtime does not write the file in this version
   and the in-game MODS screen changes tick files only, so a change to which packs'
   visuals are on shows from the next start, and a pack ticked on the MODS screen but
@@ -210,8 +235,9 @@ runtime's existing ones: `mw3` (the game's campaign), `ia` (Instant Action), `mp
   listed. A pack with a `gameplay` section counts as on by its gameplay (mounted in a
   run; in the content report, ticked for at least one entry or owning a campaign
   entry), whether or not it is listed.
-- **Uninstall** removes the pack's folder and its line from every `mods.txt`. Saves are
-  left alone; the runtime already names a missing mech or weapon.
+- **Uninstall** removes the pack's folder, its line from every `mods.txt` and its line
+  from `visuals.txt`. Saves are left alone; the runtime already names a missing mech
+  or weapon.
 
 ### Settled questions
 
@@ -263,8 +289,9 @@ example packs.
 - `problems`: those that belong to no one source.
 
 A problem has a `code` from [Problem codes](#problem-codes), a `severity` (`error`: the
-item or source is left out with nothing in its place; `warning`: it is used, or a base
-model or texture is used in its place), a plain-sentence `message`, and where they apply
+item or source is left out with nothing in its place; `warning`: nothing usable is left
+out: the item or source is used, a base model or texture is used in its place, or a
+line of a state file is skipped), a plain-sentence `message`, and where they apply
 a `file` and a `line`.
 
 ### Rules
@@ -273,13 +300,18 @@ a `file` and a `line`.
   pack contains or whether the game will accept it.
 - **A broken pack never stops the game.** It is left out and named.
 - **The report reads the same `visuals.txt` as a start does.** When the file is there
-  (even empty), a visual is reported with `used: false` when its pack is not listed, or
-  when it loses to an earlier listed pack that binds the same thing; problems found in
-  the file are in the top-level `problems`.
-- **`needs_gameplay` in the report.** A visual with `needs_gameplay` is used when both
-  hold: its pack counts as listed, and its pack is ticked for at least one entry or owns
-  a campaign entry. The second part is the report's form of contract 2's "its gameplay
-  payload is mounted for that run", since the report mounts nothing.
+  (also when empty or unreadable), a pack that is not listed keeps its own `used` as it
+  would be, each of its visuals is reported with `used: false`, and no problem is added
+  for being unlisted. A listed pack's visual is reported with `used: false` when it
+  loses to an earlier listed pack's binding of the same thing that is itself used
+  ([contract 4](#4-visual-binding-rules)). Problems found in the file are in the
+  top-level `problems`.
+- **`needs_gameplay` in the report.** A visual with `needs_gameplay: true` is used only
+  when both hold, as well as every other rule (target, dependency, first wins): its
+  pack counts as listed, and its pack is ticked for at least one entry or owns a
+  campaign entry. When they do not hold it is reported with `used: false` and no
+  problem. The second part is the report's form of contract 2's "its gameplay payload
+  is mounted for that run", since the report mounts nothing.
 - **When the file is not there, the report is a plain inventory.** Every usable pack
   counts as listed, and no visual loses to another pack, since there is no order. This
   is what the report did before the file existed, and it differs on purpose from a
@@ -290,8 +322,8 @@ a `file` and a `line`.
 - **Versioning.** A reader refuses a `report_version` whose first number it does not
   know. Within a known first number an unknown field is an error, so a field is added
   only together with a rise in the second number.
-- **No absolute paths of the player's machine** in `message`. `location` is the one
-  place a path appears.
+- **No absolute paths of the player's machine** in `message` or `file`. `location` is
+  the one place a path appears.
 
 ### Settled questions
 

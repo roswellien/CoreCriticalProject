@@ -148,7 +148,8 @@ It is done when all of these hold, on a normal install with HD visuals on:
 4. A second pack that adds a different mech can be on at the same time (gap 1).
 5. A skin from the pack is listed for the mech and is drawn (gap 2).
 6. The game's own campaign started from the main menu is unchanged.
-7. Turning the pack off in the launcher shows it off on the in-game MODS screen, and the
-   other way round.
+7. Changing the pack's gameplay ticks in the launcher shows on the in-game MODS
+   screen, and the other way round. Which packs' visuals are on is set in the launcher
+   only.
 8. Uninstalling the pack leaves a saved pilot loadable, with a plain message about the
    missing mech.
