@@ -33,6 +33,9 @@ switch ($Game) {
   'pm'  { $OldName = "Pirate's Moon Rebuild"; $Family = "BattleTech\Pirate's Moon"; $Program = 'mw3pm.exe'; $Key = 'pm'; $Players = 'install' }
   'mw1' { $OldName = 'MechWarrior 1 Remake'; $Family = ''; $Program = 'mw1.exe'; $Key = 'mw1'; $Players = 'install' }
 }
+foreach ($g in @($AppId, $SharedAppId) | Where-Object { $_ }) {
+  foreach ($k in "HKLM:\$Uninstall\{$g}_is1", "HKCU:\$Uninstall\{$g}_is1") { if (Test-Path $k) { throw "a stand-in registration is left from an earlier run: $k" } }
+}
 $Old = Join-Path $Work 'old'
 $Logs = Join-Path $Work 'logs'
 New-Item -ItemType Directory -Force $Logs | Out-Null
@@ -185,11 +188,19 @@ function Run-Setup([string]$exe, [string]$app, [string]$log, [bool]$basic) {
   }
   Start-Sleep -Seconds 1
 }
+# The twin's own uninstaller, by its registration (a fixture's unins000.exe is a stand-in file, not a program).
 function Uninstall-Twin([string]$app) {
-  $un = Join-Path $app 'unins000.exe'
-  if (Test-Path -LiteralPath $un) {
-    Start-Process -FilePath $un -ArgumentList '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART' -Wait
-    for ($i = 0; $i -lt 120 -and (Test-Path -LiteralPath $un); $i++) { Start-Sleep -Milliseconds 500 }
+  foreach ($k in "HKLM:\$Uninstall\{$AppId}_is1", "HKCU:\$Uninstall\{$AppId}_is1") {
+    if (-not (Test-Path $k)) { continue }
+    $un = (Get-ItemProperty $k).UninstallString
+    if (-not $un) { continue }
+    $exe = $un.Trim('"')
+    if (Test-Path -LiteralPath $exe) {
+      try {
+        Start-Process -FilePath $exe -ArgumentList '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART' -Wait
+        for ($i = 0; $i -lt 120 -and (Test-Path $k); $i++) { Start-Sleep -Milliseconds 500 }
+      } catch { Say "  the twin's uninstaller failed: $_" }
+    }
   }
   foreach ($g in @($AppId, $SharedAppId) | Where-Object { $_ }) {
     foreach ($k in "HKLM:\$Uninstall\{$g}_is1", "HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\{$g}_is1", "HKCU:\$Uninstall\{$g}_is1") {
