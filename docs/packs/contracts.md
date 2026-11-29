@@ -9,17 +9,22 @@ changes: [Changing a contract](workstreams.md#changing-a-contract).
 
 | Contract | Version | Fixes | Relied on by |
 | --- | --- | --- | --- |
-| [1. Pack manifest](#1-pack-manifest) | 1.1 | The fields of `pack.json` | Everyone |
-| [2. Installed layout](#2-installed-layout) | 1.0 | Where payloads sit on disk and how ticks are stored | Runtime, launcher |
-| [3. Runtime content report](#3-runtime-content-report) | 1.1 | What the runtime says it found | Launcher, Mod Studio |
-| [4. Visual binding rules](#4-visual-binding-rules) | 1.1 | How visuals find the thing they dress | Runtime, mod tools, pack authors |
-| [5. Feed format](#5-feed-format) | 0 (draft) | The catalogue a launcher downloads | Launcher, pack publishers |
+| [1. Pack manifest](#1-pack-manifest) | 1.2 | The fields of `pack.json` | Everyone |
+| [2. Installed layout](#2-installed-layout) | 1.1 | Paths and ticks | Runtime, launcher |
+| [3. Runtime content report](#3-runtime-content-report) | 1.2 | Inventory | Launcher, Mod Studio |
+| [4. Visual binding rules](#4-visual-binding-rules) | 1.2 | Visual keys | Runtime, tools, authors |
+| [5. Feed format](#5-feed-format) | 0 (draft) | Feed catalogue | Launcher, publishers |
 
 A version of 1.x means the contract is fixed enough to build against. It does not mean
-everything is implemented. On 2026-11-27 the pack check covers contract 1 and contract 4's
-kind table, the launcher installs and uninstalls schema 3 packs from a file, and the
-runtime reads gameplay payloads from the pack library. The content report (contract 3)
-and the runtime reading `visuals` itself are not built.
+everything is implemented. On 2026-11-28 the pack check covers the base manifest and
+contract 4's kind table. The launcher installs and uninstalls schema 3 packs from a file.
+The runtime reads gameplay payloads and visual declarations from the pack library. Its
+content report emits version 1.0 and checks visual target availability.
+
+Named HUD artwork is a contract only. The runtime, launcher and pack checker do not
+implement its profile dispatch, registry checks, resolution or report fields. The example
+tests validate the new binding subschema and registry schema directly. They do not make
+the checker inspect registries or load images. No live native behavior changes here.
 
 **Shared material**
 
@@ -36,7 +41,7 @@ launcher use the same codes, so a pack author sees the same word everywhere.
 
 | Code | Rule broken | Found by |
 | --- | --- | --- |
-| `manifest-invalid` | `pack.json` is missing, unreadable, repeats a key, or a field has the wrong form | Pack check |
+| `manifest-invalid` | Missing, unreadable, repeated keys or malformed fields | Pack check |
 | `manifest-unknown-field` | `pack.json` has a field the schema does not name | Pack check |
 | `file-undeclared` | A file in the pack is not in `files` | Pack check |
 | `file-missing` | An entry in `files` is not in the pack | Pack check |
@@ -46,19 +51,45 @@ launcher use the same codes, so a pack author sees the same word everywhere.
 | `gameplay-root-invalid` | `gameplay.root` has no `mod.txt` listed in `files` | Pack check |
 | `visual-target-invalid` | A visual's `target` does not follow the target grammar | Pack check |
 | `visual-file-undeclared` | A visual names a file that is not in `files` | Pack check |
-| `visual-needs-gameplay` | A visual says it needs the pack's gameplay payload and there is none | Pack check |
-| `visual-kind-target-mismatch` | A visual's `kind` is not allowed for its target's kind | Pack check |
-| `visual-role-missing` | A role the kind requires is absent from the visual's `files` | Pack check |
+| `visual-needs-gameplay` | Required gameplay payload is absent | Pack check |
+| `visual-kind-target-mismatch` | Kind is not allowed for this target | Pack check |
+| `visual-role-missing` | A required file role is absent | Pack check |
 | `visual-role-unknown` | A role the kind's row in contract 4 does not list | Pack check |
 | `visual-field-missing` | A `model` without `lod`, or a `skin` without `name` | Pack check |
-| `visual-duplicate-binding` | Two bindings in one pack share a target, kind and `lod` (models), or a target and `name` (skins) | Pack check |
+| `visual-duplicate-binding` | A binding key repeats; see contract 4 | Pack check; HUD later |
 | `visual-target-unknown` | Nothing enabled provides the visual's target | Runtime |
 | `pack-id-clash` | A pack's `id` is also a folder in the player's `mods\` | Runtime |
 | `pack-dependency-missing` | A pack this one depends on is absent, off or too old | Runtime |
+| `hud-binding-invalid` | A typed HUD binding fails its closed binding schema | Typed check, later |
+| `hud-profile-unsupported` | Unsupported HUD profile | Typed check, later |
+| `hud-registry-unsupported` | Unsupported registry version or profile | Typed check, later |
+| `hud-registry-invalid` | Bad JSON, fields, types or record count | Typed check, later |
+| `hud-name-unknown` | An artwork name is outside the catalogue | Typed check, later |
+| `hud-artwork-duplicate` | A pack defines one artwork name more than once | Typed check, later |
+| `hud-resource-invalid` | Bad image path, declaration, link, format or decode | Typed check later |
+| `hud-limit-exceeded` | Registry or decoded image bytes exceed a limit | Typed check, later |
+| `hud-shadowed` | An earlier valid named record wins this name | Resolver, later |
+| `hud-redundant` | A named record wins a legacy match in the same pack | Draw lookup, later |
+| `hud-slot-unavailable` | Native image is absent; draw nothing | Draw lookup, later |
+| `hud-mode-original` | Selected HUD records are inactive in original mode | Resolver, later |
+| `hud-state-bands-indistinct` | Shared status light artwork obscures state bands | Author review |
 
 A new rule gets a new code here, a broken example pack named for it, and a line in the
 examples' `expected.json`. "Pack check" codes are all errors. The runtime adds its
 existing mod warnings under codes starting `mod-`.
+
+"Typed check, later" means task 3's checker and the later runtime loader, not today's
+pack check. The four resolver/draw codes are warnings and leave the record available;
+they explain why it did not draw. The other HUD codes are errors. A bad binding or
+registry excludes that binding. A bad image or unknown name excludes its record.
+Duplicate artwork names exclude the registry. A repeated typed HUD binding uses
+`visual-duplicate-binding` and excludes those bindings. File table failures
+still use contract 1's existing codes and exclude the pack. Manual review finds
+`hud-state-bands-indistinct`; a tool cannot judge whether state bands look distinct.
+Check profile support before the rest of the binding schema, then registry version and
+profile before registry shape and names. This gives unsupported versions their own code.
+The shared fixture limit and missing broken HUD cases are explained in the
+[fixture README](../../tests/fixtures/packs/README.md).
 
 ## 1. Pack manifest
 
@@ -94,6 +125,22 @@ This contract defines schema version 3:
 
 Schema 2's `native_payload` is not part of schema 3. Its registries become `visuals`
 bindings.
+
+### Typed HUD binding
+
+A named artwork binding has `kind: ui`, `target: game:mw3` and
+`files: {"registry": "ui/hud.json"}`. The path is an example, relative to the pack root.
+Its required `options` is exactly `{"hud_profile": "modular-hud-v1"}`. No other option
+is allowed. `needs_gameplay` remains an optional boolean with its existing meaning.
+`lod` and `name` are not allowed on this binding. No layout or element option exists.
+
+Validate the base manifest, then each binding that has `options.hud_profile` against
+`#/$defs/hud_visual` in the manifest schema. That definition closes the binding and its
+options. The base `visual` definition stays open inside legacy options. Existing
+validators do not dispatch the extra profile check yet. An unsupported profile is an
+error, never an untyped legacy binding. A release must advertise profile support and
+the pack must set `min_engine_version` to its first supporting release. That release
+number is not assigned here. Runtime profile checks are required even with that field.
 
 ### Rules
 
@@ -164,6 +211,10 @@ runtime's existing ones: `mw3` (the game's campaign), `ia` (Instant Action), `mp
   file, so it never outranks what the player already ordered. A pack that is being
   updated keeps the ticks it had.
 - **A visual-only pack has no ticks.** It is on or off as a whole, in the launcher.
+- **HUD selection has one order.** Report and launch receive the same HUD mode, ordered
+  pack ids, entry id and single/network mode. This is read-only selection context,
+  separate from gameplay ticks. It changes at the next mission start. A visual-only HUD
+  pack requires the pack library too. The argument and settings plumbing are later work.
 - **Uninstall** removes the pack's folder and its line from every `mods.txt`. Saves are
   left alone; the runtime already names a missing mech or weapon.
 
@@ -184,7 +235,14 @@ mw3 --content-report --install <game folder> --write-dir <folder> --pack-library
 It mounts nothing and starts no game. The document's form is
 [schemas/content-report-v1.schema.json](schemas/content-report-v1.schema.json), and
 [an example](../../tests/fixtures/packs/example-content-report.json) sits with the
-example packs.
+example packs, with
+[a version 1.2 example](../../tests/fixtures/packs/example-content-report-hud.json) that
+carries the `hud` object.
+
+Version 1.2 adds the optional `hud` object below and binding identities on visual items.
+Reports 1.0 and 1.1 remain valid without these fields. A reader that cannot understand
+1.2 must refuse it visibly. A reader of 1.2 still accepts the older forms. These fields
+are not emitted by today's runtime.
 
 ### What it holds
 
@@ -212,6 +270,49 @@ example packs.
   - `ticked_for`: the entries it is on for;
   - `problems`.
 - `problems`: those that belong to no one source.
+
+For report 1.2, every UI binding has a distinct item name `game:mw3/ui/<index>`.
+`index` is its zero-based position in the manifest's `visuals` array, from 0 to 511.
+The name is at most 15 characters. This also distinguishes repeated legacy bindings.
+Reports 1.0 and 1.1 keep their old `game:mw3/ui` names. Do not truncate a registry path
+to make a name. Other kinds keep their existing names.
+
+Each named record also has an `adds.visuals` item named `hud/artwork/<public name>`,
+with `kind: ui`, `target: game:mw3` and `binding` naming its UI binding item. This name
+is at most 76 characters, under the existing 80-character cap. `used` still means
+available, not selected or drawn. A shadowed or inactive record can be available.
+
+### HUD selection and winners
+
+`hud` has `resolution` and `artwork`. Optional `context` has `mode` (`original` or
+`core-critical`), `pack_order` (at most 512 unique pack ids, first wins), `entry` and `game_mode`
+(`single` or `network`). Context must match the launch selection. It does not mount
+content, change ticks or run game updates. Without context, `resolution` is
+`unavailable`. With original mode it is `original`. With pack mode it is `pending-draw`
+in the command's report. Only live status can call it `resolved` after draw lookup.
+
+`artwork` lists the named keys found, sorted by key. Each row has:
+
+- `key`: the public name; `name`: `hud/artwork/<key>`.
+- `state`: `inventory`, `original`, `pending-draw`, `named`, `legacy`, `native` or
+  `unavailable`. The first three describe inventory, bypass and pending draw lookup.
+  The last four are live draw results. `unavailable` means the native image is absent.
+- `candidates`: records with `pack_id`, `binding`, `valid`, `reason`, and optional
+  `selected`. Reasons are `available`, `invalid`, `not-selected`, `shadowed` or
+  `original`. With context, selected candidates come first in pack order; others follow
+  by pack id. Without context all follow pack id and omit `selected`.
+- Optional `named_winner`: `pack_id` and `binding` of the first selected record that
+  passes registry checks. It is provisional until image decode and native lookup.
+- Optional `winner`: `pack_id`, `binding` and `match` (`named` or `legacy`) from the
+  actual draw. No winner is reported for native fallback or native absence.
+
+No-context and original rows omit both winners. Pending rows omit `winner`. Live status
+updates the provisional choice after a bad image falls through. `candidates` is the
+named fallback order, not a claim that hash matches are known. The inventory includes
+legacy binding items; legacy identity matches stay pending until a draw can supply
+pixels. A legacy winner's binding identifies that legacy item. Never invent a
+name-to-hash table. Emit problems for rejected, shadowed, redundant and absent records.
+The example report illustrates a pending named choice, not a live rendering result.
 
 A problem has a `code` from [Problem codes](#problem-codes), a `severity` (`error`: the
 item or source is left out; `warning`: it is used), a plain-sentence `message`, and where
@@ -243,10 +344,17 @@ they apply a `file` and a `line`.
   meshes or textures. A file that fails to decode is found when it is first needed, falls
   back to the base model or texture, and is named in the log with the same problem form.
 
+The new profile adds bounded registry JSON reads to this command. It reads at most
+1 MiB per HUD registry and checks names and declared resources. It does not hash or
+decode images. An image that later fails to decode falls through to the next candidate
+and is reported as `hud-resource-invalid`. An installed pack is not proof of a draw.
+
 ## 4. Visual binding rules
 
 The evidence for how binding works today is in the README, under
-[Can an HD model attach to a mech a mod added?](README.md#can-an-hd-model-attach-to-a-mech-a-mod-added)
+[Can an HD model attach to a mech a mod added?][model-bindings].
+
+[model-bindings]: README.md#can-an-hd-model-attach-to-a-mech-a-mod-added
 
 ### Targets
 
@@ -254,9 +362,9 @@ Every visual names what it dresses as `<target kind>:<name>`.
 
 | Target | Names | Example |
 | --- | --- | --- |
-| `mech-model:<model>` | A mech's base model: what a `mech=` line gives as `model=`, or a stock mech's name | `mech-model:thor` |
+| `mech-model:<model>` | Base model from `mech= model=`, or stock model | `mech-model:thor` |
 | `world:<folder>` | A world folder, the game's or a `world=` line's | `world:c1` |
-| `mission:<world>/<n>` | One mission of a world, as a campaign's `mission=` line names it | `mission:c1/2` |
+| `mission:<world>/<n>` | Campaign `mission=` name | `mission:c1/2` |
 | `game:mw3` | The game as a whole | `game:mw3` |
 
 A name is lowercase letters, digits, `_` and `-`, at most 32 characters.
@@ -274,7 +382,7 @@ A name is lowercase letters, digits, `_` and `-`, at most 32 characters.
   one of each.
 - A `skin` has a `name`, shown in the Mech Lab.
 - `registry` is the existing registry file for that kind of payload. Those four kinds
-  keep their present inner format; giving each typed fields is later work in workstream C.
+  keep their present inner format unless a binding selects the typed HUD profile below.
 
 The pack check enforces the target grammar and this whole table, so a pack author finds
 a malformed binding at build time, not in the game: a kind used with a target kind the
@@ -283,6 +391,12 @@ visual's `files` is `visual-role-missing`; a role the table does not list for th
 is `visual-role-unknown`; a `model` without `lod` or a `skin` without `name` is
 `visual-field-missing`; and two bindings in one pack for the same target, kind and `lod`
 (models) or the same target and `name` (skins) are `visual-duplicate-binding`.
+
+One pack may hold several `ui` bindings, including a legacy menu registry and a named
+HUD registry. It may hold at most one binding with `hud_profile: modular-hud-v1`.
+Repeating that profile is `visual-duplicate-binding`, regardless of the registry paths.
+Legacy untyped UI bindings retain their existing meaning and multiplicity. Their
+registries need no migration. This new duplicate rule does not reject an old pack.
 
 ### Rules
 
@@ -308,6 +422,180 @@ is `visual-role-unknown`; a `model` without `lod` or a `skin` without `name` is
 - **Within one pack, one binding per key.** A pack holds at most one model per target
   and `lod`, and at most one skin per target and `name`; the pack check reports a repeat
   as `visual-duplicate-binding`.
+
+### Named HUD registry
+
+The registry follows [hud-artwork-v1.schema.json](schemas/hud-artwork-v1.schema.json).
+It is UTF-8 JSON, at most 1,048,576 bytes. Its only fields are `schema_version: 1`,
+`profile: modular-hud-v1` and `artwork`. `artwork` is an array of 1 to 256 records.
+Each record has exactly `name` and `image`, both strings. `name` is from the catalogue
+below. `image` is a pack-root path ending in lowercase `.rgba`, at most 240 characters.
+There are only 98 distinct names in this version. A name must occur at most once per
+pack, even if records point to different images. Array order does not set priority.
+
+Reject repeated JSON keys and non-JSON numbers, as for the manifest. Unknown fields
+are errors at every level. `pieces` and `elements` are reserved and rejected, even
+when empty. They are not usable features. Duplicate names, registry byte limits and
+resource checks are later typed checker work; JSON Schema does not check them all.
+
+Keep the profile name `modular-hud-v1` when the registry grows. A later contract for
+layout or elements must raise the registry's `schema_version` and publish a new schema.
+A version 1 reader rejects a newer version with `hud-registry-unsupported`. A supported
+version with unknown fields is `hud-registry-invalid`. Later readers must retain the
+version 1 path and its artwork-only meaning. They must not migrate or reinterpret old
+registries. A profile/version mismatch is also `hud-registry-unsupported`.
+
+The registry and all referenced images must be in the manifest file table. Contract 1's
+path, link, data-only, size and SHA-256 rules apply at install. No registry creates a
+new filesystem root. Each image's file table entry must declare `format: MW3H-v1`.
+The named filename needs no original image identity and no hash in its name.
+
+MW3H-v1 is the existing prepared HUD format. It has a 28-byte header: the four bytes
+`MW3H`, then little-endian unsigned 32-bit width and height, then four little-endian
+IEEE 754 binary32 values `u0`, `v0`, `u1`, `v1`. It has no numeric version word.
+Exactly `width * height * 4` bytes of straight RGBA8 pixels follow in row order.
+The loader premultiplies RGB by alpha once. Width and height are each 1 to 8192.
+UVs must be finite, with `0 <= u0 < u1 <= 1` and `0 <= v0 < v1 <= 1`. No trailing
+bytes are allowed. A file is at most 268,435,484 bytes, including the header.
+
+Decoded image bytes across all selected HUD packs, named and legacy together, are
+at most 536,870,912. Charge each distinct pack/path once, including losing candidates.
+Visit packs in selection order, named records by public name, then legacy records by
+identity. Exclude a record that would exceed the ceiling with `hud-limit-exceeded`.
+Do not charge an invalid record or a resource already charged. Keep native logical
+dimensions, positions and source crops. UVs and texture density never change gameplay
+or layout. Image validation must finish before a record can win a draw.
+
+### Combining named and legacy artwork
+
+Resolve each artwork name separately. The first valid record in selected pack order
+wins. Validate before claiming a name; invalid records fall through to the next pack,
+then native artwork. Reuse the existing legacy `prepared-ui-v1` registry meaning,
+MW3H-v1 bytes and repeated `--cc-hud-artwork` inputs. Old hash packs remain valid.
+
+For each native draw, walk selected packs in order. Within each pack, try its valid
+named record first, then its matching legacy hash record. Stop at the first match.
+A later named record never outranks an earlier legacy match. A named win over a
+matching legacy record in the same pack emits `hud-redundant`. A legacy miss after
+base pixels change remains a miss; it is not converted to a name. Report actual
+legacy matches only after native lookup, not from inventory guesses.
+
+Original HUD mode bypasses named and legacy replacement lookup, regardless of selected
+packs. Report their inactivity with `hud-mode-original`. Preserve native calls, pixels
+and absence. A known name whose native lookup returns no image must stay absent, even
+when a pack supplies it; report `hud-slot-unavailable`. Do not create a new indicator.
+
+`status/light/*` is shared by radar, weapons and equipment. `damage/*`, including the
+backgrounds, is shared by MFD and TARGET. A replacement dresses every native use of
+that lookup name. This version has no per-consumer variant. Shared status light
+replacements must keep green, yellow and red state bands distinguishable. A tool
+cannot judge this visual rule; the author and reviewer must check it.
+
+### Named artwork catalogue
+
+Only these 98 public names are allowed. Names are case sensitive. There are no wildcards.
+A name is at most 64 ASCII characters. The right column is the native lookup name.
+
+| Public name | Native lookup name |
+| --- | --- |
+| `compass/tape` | `hud_compass` |
+| `compass/frame` | `hud_compass_frame` |
+| `speed/frame` | `hud_speed_frame` |
+| `coolant/frame` | `hud_coolant_frame` |
+| `jump-fuel/frame` | `hud_fuel_frame` |
+| `heat/bar` | `hud_heat_bar` |
+| `heat/meter` | `hud_heat_meter` |
+| `heat/arrow` | `lab_toggler_green` |
+| `reticle/on` | `ret_on` |
+| `reticle/off` | `ret_off` |
+| `reticle/over` | `ret_over` |
+| `reticle/cant` | `ret_cant` |
+| `zoom/off` | `hud_zoomoff` |
+| `zoom/on` | `hud_zoomon` |
+| `zoom/over` | `hud_zoomover` |
+| `zoom/cant` | `hud_zoomcant` |
+| `status/light/green` | `hud_light_green` |
+| `status/light/yellow` | `hud_light_yellow` |
+| `status/light/red` | `hud_light_red` |
+| `weapons/select` | `hud_weapon_select` |
+| `weapons/chain` | `hud_weapon_chain` |
+| `damage/background/blue` | `dmg_bg_blue` |
+| `damage/background/red` | `dmg_bg_red` |
+| `damage/background/green` | `dmg_bg_grn` |
+| `damage/head/blue` | `dmg_head_blue` |
+| `damage/head/green` | `dmg_head_grn` |
+| `damage/head/yellow` | `dmg_head_yel` |
+| `damage/head/red` | `dmg_head_red` |
+| `damage/head/black` | `dmg_head_blk` |
+| `damage/ltorso/blue` | `dmg_ltorso_blue` |
+| `damage/ltorso/green` | `dmg_ltorso_grn` |
+| `damage/ltorso/yellow` | `dmg_ltorso_yel` |
+| `damage/ltorso/red` | `dmg_ltorso_red` |
+| `damage/ltorso/black` | `dmg_ltorso_blk` |
+| `damage/rtorso/blue` | `dmg_rtorso_blue` |
+| `damage/rtorso/green` | `dmg_rtorso_grn` |
+| `damage/rtorso/yellow` | `dmg_rtorso_yel` |
+| `damage/rtorso/red` | `dmg_rtorso_red` |
+| `damage/rtorso/black` | `dmg_rtorso_blk` |
+| `damage/ctorso/blue` | `dmg_ctorso_blue` |
+| `damage/ctorso/green` | `dmg_ctorso_grn` |
+| `damage/ctorso/yellow` | `dmg_ctorso_yel` |
+| `damage/ctorso/red` | `dmg_ctorso_red` |
+| `damage/ctorso/black` | `dmg_ctorso_blk` |
+| `damage/larm/blue` | `dmg_larm_blue` |
+| `damage/larm/green` | `dmg_larm_grn` |
+| `damage/larm/yellow` | `dmg_larm_yel` |
+| `damage/larm/red` | `dmg_larm_red` |
+| `damage/larm/black` | `dmg_larm_blk` |
+| `damage/rarm/blue` | `dmg_rarm_blue` |
+| `damage/rarm/green` | `dmg_rarm_grn` |
+| `damage/rarm/yellow` | `dmg_rarm_yel` |
+| `damage/rarm/red` | `dmg_rarm_red` |
+| `damage/rarm/black` | `dmg_rarm_blk` |
+| `damage/lleg/blue` | `dmg_lleg_blue` |
+| `damage/lleg/green` | `dmg_lleg_grn` |
+| `damage/lleg/yellow` | `dmg_lleg_yel` |
+| `damage/lleg/red` | `dmg_lleg_red` |
+| `damage/lleg/black` | `dmg_lleg_blk` |
+| `damage/rleg/blue` | `dmg_rleg_blue` |
+| `damage/rleg/green` | `dmg_rleg_grn` |
+| `damage/rleg/yellow` | `dmg_rleg_yel` |
+| `damage/rleg/red` | `dmg_rleg_red` |
+| `damage/rleg/black` | `dmg_rleg_blk` |
+| `target/arrow/ally/left` | `hud_allyarrow_left` |
+| `target/arrow/ally/right` | `hud_allyarrow_right` |
+| `target/arrow/ally/up` | `hud_allyarrow_up` |
+| `target/arrow/ally/down` | `hud_allyarrow_down` |
+| `target/arrow/enemy/left` | `hud_enarrow_left` |
+| `target/arrow/enemy/right` | `hud_enarrow_right` |
+| `target/arrow/enemy/up` | `hud_enarrow_up` |
+| `target/arrow/enemy/down` | `hud_enarrow_down` |
+| `target/arrow/other/left` | `hud_othererrow_left` |
+| `target/arrow/other/right` | `hud_othererrow_right` |
+| `target/arrow/other/up` | `hud_othererrow_up` |
+| `target/arrow/other/down` | `hud_othererrow_down` |
+| `radar/blip/mech/ally` | `hud_mech_ally_sm` |
+| `radar/blip/mech/enemy` | `hud_mech_enemy_sm` |
+| `radar/blip/mech/other` | `hud_mech_other_sm` |
+| `radar/blip/vehicle/ally` | `hud_veh_ally_sm` |
+| `radar/blip/vehicle/enemy` | `hud_veh_enemy_sm` |
+| `radar/blip/vehicle/other` | `hud_veh_other_sm` |
+| `radar/blip/turret/ally` | `hud_turret_ally_sm` |
+| `radar/blip/turret/enemy` | `hud_turret_enemy_sm` |
+| `radar/blip/turret/other` | `hud_turret_other_sm` |
+| `radar/blip/target/ally` | `hud_target_ally_sm` |
+| `radar/blip/target/enemy` | `hud_target_enemy_sm` |
+| `radar/blip/target/other` | `hud_target_other_sm` |
+| `waypoint/icon` | `hud_waypoint_icon` |
+| `waypoint/dock-icon` | `hud_mfbwaypoint_icon` |
+| `waypoint/arrow/left` | `hud_navarrow_left` |
+| `waypoint/arrow/right` | `hud_navarrow_right` |
+| `waypoint/arrow/up` | `hud_navarrow_up` |
+| `waypoint/arrow/down` | `hud_navarrow_down` |
+| `waypoint/dock-arrow/left` | `hud_mfbarrow_left` |
+| `waypoint/dock-arrow/right` | `hud_mfbarrow_right` |
+| `waypoint/dock-arrow/up` | `hud_mfbarrow_up` |
+| `waypoint/dock-arrow/down` | `hud_mfbarrow_down` |
 
 ## 5. Feed format
 
