@@ -393,7 +393,12 @@ why of each):
 5. Every file in one folder, checked against its platform's sums, then
    `MW3_SIGNING_KEY=<key file> python3 -I tools/package/sums.py <folder>`
    (SHA256SUMS and SHA256SUMS.sig).
-6. Tags pushed; the hub's release published first, then each game's own.
+6. Tags pushed; each game's own release published first, its files live
+   (the catalog may only name files that are there). Then the signed catalog
+   (`publish_catalog`, a new revision), and its `games.json` copied into the
+   hub's `src/upgrades/update/games.json` before the hub's tag; then the hub's
+   build and release last (2026-11-29, the release gate's order; it was hub
+   first).
 7. Every asset downloaded again and checked; the previous launcher's update
    check finds the new release; the download page shows it.
 8. Replies and announcements wait for the project owner.
