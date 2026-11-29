@@ -58,13 +58,20 @@ struct JoyAxis {                       // 0x118 bytes, six at 0x0063c6fc (X, Y, 
   char name[0x104] = {};               // +0x14 the object's name; empty: the stick has no such axis
 };
 
+// Ours (#693): commands past the saved map's last one (0xa6), such as the
+// lancemate select keys (167-170). They have callbacks but no slot in
+// `bindings`: the saved map stays the original's 167 commands (668 bytes),
+// which the launcher and the original exe share and the settings store drops
+// at any other size. Their keys come from the input bindings file only.
+inline constexpr int32_t kExtraCommands = 4;
+
 // The command map (0x3f5c bytes, constructor 0x0051bb30).
 struct CmdMap {
   uint8_t owned = 0;                   // +0x00 a pushed copy, deleted when popped
   int32_t count = 0;                   // +0x04 commands (0xa7 in MW3; 0 is none)
   uint32_t* bindings = nullptr;        // +0x08 per command: key1 bits 0-10, key2 11-21, joystick button 22-25, mouse button 26-27
   std::vector<uint32_t> own_bindings;  // +0x0c a copy's, or the map's own while the store is not ported
-  std::vector<CommandCallback> callbacks;  // +0x10
+  std::vector<CommandCallback> callbacks;  // +0x10, count + kExtraCommands entries (ours)
   std::vector<std::string> names;      // +0x14 0x50 bytes each
   // +0x18 key1 -> command [0x7de], +0x1f90 key2 -> command [0x7de], +0x3f08
   // joystick button -> command [16], +0x3f48 mouse button -> command [4]: one

@@ -2,12 +2,14 @@
 // differential test cannot reach (the original crashes or hangs there).
 #include <cstdio>
 #include <cstring>
+#include <algorithm>
 #include <array>
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
 #include <sstream>
 #include <string>
+#include <vector>
 
 #include "check.h"
 #include "frontend/sdl/input_bindings.h"
@@ -60,7 +62,8 @@ class SettingsMapHost final : public zin::Host {
 };
 
 constexpr int kZoomLock = 0x15, kNextWeapon = 0x25, kPreviousWeapon = 0x26;
-std::array<int, 167> calls{};
+constexpr int kLanceSelect1 = 167;  // the first command past the saved map (#693)
+std::array<int, 167 + zin::kExtraCommands> calls{};
 void count_command(int32_t cmd) { ++calls[cmd]; }
 
 class ScopedInput final : public platform::Input {
@@ -104,13 +107,14 @@ class ScopedInput final : public platform::Input {
   int32_t joystick_state(platform::JoyState*) override { return 0; }
   bool command_has_extended_binding(int32_t cmd) const override { return cmd == 0x3d && extended_fire; }
   bool extended_command_pressed(int32_t cmd) const override {
-    return weapon_edges && (cmd == kNextWeapon || cmd == kPreviousWeapon);
+    return (weapon_edges && (cmd == kNextWeapon || cmd == kPreviousWeapon)) ||
+           (lancemate_edge && cmd == kLanceSelect1);
   }
   uint32_t command_state(int32_t cmd) override { return cmd == kNextWeapon ? overlay : 0; }
   bool key_suppressed(uint32_t scan) const override { return suppress && scan == 0x11; }
   bool mouse_suppressed(int32_t id) const override { return suppress && id == 3; }
 
-  bool extended_fire = false, weapon_edges = false, suppress = false;
+  bool extended_fire = false, weapon_edges = false, lancemate_edge = false, suppress = false;
   bool saw_text = false, saw_enabled = false;
   uint32_t overlay = 0;
   platform::MouseState mouse{}, snapshot_mouse{};
@@ -458,7 +462,8 @@ TEST(controls_input_callback_registration_and_dispatch) {
     zin::poll(true);
     EXPECT(zin::command(kZoomLock) == zin::kReleased);
   }
-  EXPECT(zin::set_callback(-1, count_command) == 0 && zin::set_callback(167, count_command) == 0);
+  EXPECT(zin::set_callback(-1, count_command) == 0);
+  EXPECT(zin::set_callback(167 + zin::kExtraCommands, count_command) == 0);
   EXPECT(zin::set_callback(kNextWeapon, count_command) && zin::set_callback(kPreviousWeapon, count_command));
   input.weapon_edges = true;
   zin::poll(false);
@@ -485,6 +490,43 @@ TEST(controls_input_callback_registration_and_dispatch) {
   zin::set_callback(kNextWeapon, [](int32_t) { zin::pop_map(); });
   zin::poll(true);
   EXPECT(zin::current_map() == zin::state().base.get() && calls[kPreviousWeapon] == 1);
+}
+
+// #693: the commands past the saved map take a callback (only with fixes on),
+// fire it from the input bindings file's press, and never touch `bindings`.
+TEST(controls_input_extra_commands_have_callbacks_but_no_saved_keys) {
+  ScopedInput input;
+  const std::vector<uint32_t> saved(zin::state().map->bindings, zin::state().map->bindings + 167);
+  zfix::set_all(false);
+  EXPECT(zin::set_callback(kLanceSelect1, count_command) == 0);
+  zfix::set_all(true);
+  EXPECT(zin::set_callback(kLanceSelect1, count_command) == 1);
+  input.lancemate_edge = true;
+  zin::poll(true);
+  EXPECT(calls[kLanceSelect1] == 1);
+  zin::bind(kLanceSelect1, "CMD_LANCE_SELECT1", 0x02, 0, 1, 1);  // ignored: no saved slot
+  EXPECT(std::equal(saved.begin(), saved.end(), zin::state().map->bindings));
+  zin::push_map(nullptr);  // a pushed copy keeps the callback
+  zin::poll(true);
+  EXPECT(calls[kLanceSelect1] == 2);
+  zin::pop_map();
+  zin::map_reset(true);
+  zin::poll(true);
+  EXPECT(calls[kLanceSelect1] == 2);
+}
+
+TEST(controls_cfg_skips_an_unknown_command_name) {
+  for (bool fixed : {true, false}) {
+    fresh();
+    mech3::controls_set_defaults();
+    zfix::set_all(fixed);
+    write("keys\\unknown.zrd", "( KEYS ( 3 (CMD_THROTTLE1 keya(0x02)) (CMD_LANCE_SELECT1 keya(0x02)) ) )\n");
+    mech3::controls_load("keys\\unknown.zrd");
+    // The original binds the unknown name's 1 to command 0, which takes it
+    // from THROTTLE1; fixed, the row is skipped and THROTTLE1 keeps 1.
+    EXPECT(zin::key1_of(0x1b) == (fixed ? 0x02u : 0u));
+    zfix::set_all(true);
+  }
 }
 
 TEST(controls_input_suppresses_only_constituent_sources) {
