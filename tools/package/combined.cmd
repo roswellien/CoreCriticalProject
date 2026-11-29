@@ -49,6 +49,8 @@ set MW3_PKG_STEM=
 popd
 copy /y "%W%\main\build-win\dist\Mech3-Setup-*.exe" "%OUT%\" >nul || exit /b 1
 copy /y "%W%\main\build-win\dist\Mech3-*-win64.zip" "%OUT%\" >nul || exit /b 1
+rem Every program in the Windows zips carries the UTF-8 code page in its manifest (tools\package\code_page.py).
+python tools\package\code_page.py "%OUT%" || exit /b 1
 python tools\package\old_names.py "%OUT%" || exit /b 1
 python tools\package\sums.py "%OUT%" || exit /b 1
 python tools\package\old_names.py --check "%OUT%" || exit /b 1
