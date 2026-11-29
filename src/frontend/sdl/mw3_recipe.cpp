@@ -496,9 +496,14 @@ GameFolderSettle mw3_settle_game_folder(const std::string& write_dir, const std:
   }
   const fs::path from = fs::path(write_dir) / "install", to = fs::path(l.folder) / "install";
   std::vector<std::pair<fs::path, fs::path>> left;  // moved, checked, but the source not all removed
+  // Recorded, and said as retried: the kit's "delete ... by hand" is the game's to do now (bt dev 2, case 11h).
   const auto note_left = [&](const rekit::InstallMove& m, const fs::path& f, const fs::path& t) {
     std::error_code e;
-    if (m.moved && fs::exists(fs::symlink_status(f, e))) left.push_back({f, t});
+    if (!m.moved || !fs::exists(fs::symlink_status(f, e))) return m.why;
+    left.push_back({f, t});
+    const std::string hand = ", but the old copy could not be removed: delete " + f.string() + " by hand";
+    const size_t at = m.why.find(hand);
+    return (at == std::string::npos ? m.why : m.why.substr(0, at)) + ", but the old copy could not all be removed: tried again at each start";
   };
   // The kit refuses one folder into itself and `from` inside a non-empty `to`, not an empty `to` inside `from` (filled,
   // then `from` removed with it): any overlap refused here (review, 2026-11-29).
@@ -520,8 +525,7 @@ GameFolderSettle mw3_settle_game_folder(const std::string& write_dir, const std:
   if (fs::exists(from, ec) || fs::exists(to / rekit::kMovePartMark, ec)) {
     // Moved only while mw3.cfg names it (or nothing): a copy the player chose since stays theirs.
     const rekit::InstallMove m = move(from, to, owned, cfg_install);
-    out.log.push_back(m.why);
-    note_left(m, from, to);
+    out.log.push_back(note_left(m, from, to));
     if (m.moved && save_install(write_dir, fs::path(to).make_preferred().string())) {
       out.install = fs::path(to).make_preferred().string();
       out.log.push_back("install " + out.install + " saved to mw3.cfg");
@@ -538,8 +542,7 @@ GameFolderSettle mw3_settle_game_folder(const std::string& write_dir, const std:
     const fs::path x = ci.parent_path();
     out.log.push_back("the game files are in an earlier game folder of ours: " + x.string());
     const rekit::InstallMove m = move(ci, to, owned, cfg_install);
-    out.log.push_back("from " + x.string() + ": " + m.why);
-    note_left(m, ci, to);
+    out.log.push_back("from " + x.string() + ": " + note_left(m, ci, to));
     if (m.moved) {
       if (save_install(write_dir, fs::path(to).make_preferred().string())) {
         out.install = fs::path(to).make_preferred().string();
@@ -548,8 +551,7 @@ GameFolderSettle mw3_settle_game_folder(const std::string& write_dir, const std:
       const fs::path xv = x / "video", lv = fs::path(l.folder) / "video";
       if (fs::exists(xv, ec) && !fs::is_empty(xv, ec)) {
         const rekit::InstallMove mv = move(xv, lv, [](const std::string&) { return true; }, "");
-        out.log.push_back("video from " + x.string() + ": " + mv.why);
-        note_left(mv, xv, lv);
+        out.log.push_back("video from " + x.string() + ": " + note_left(mv, xv, lv));
       }
       if (left.empty()) tidy_left_folder(x, &out.log);  // else once the leftovers are cleared
       in_l = true;
@@ -563,8 +565,7 @@ GameFolderSettle mw3_settle_game_folder(const std::string& write_dir, const std:
     const fs::path mf = fs::path(write_dir) / "video", mt = fs::path(l.folder) / "video";
     if (fs::exists(mf, ec) || fs::exists(mt / rekit::kMovePartMark, ec)) {
       const rekit::InstallMove mm = move(mf, mt, [](const std::string&) { return true; }, "");
-      out.log.push_back("video: " + mm.why);
-      note_left(mm, mf, mt);
+      out.log.push_back("video: " + note_left(mm, mf, mt));
     }
   }
   // Leftovers of this start's moves and earlier ones' retried; an earlier game folder they leave empty goes with them.

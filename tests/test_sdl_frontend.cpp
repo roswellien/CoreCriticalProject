@@ -8945,7 +8945,11 @@ TEST(sdl_game_folder_retries_what_a_move_left_behind) {
     for (const std::string& line : g.log) std::printf("  %s: %s\n", tag, line.c_str());
     return g;
   };
-  settle("held");
+  const sdlfe::GameFolderSettle first = settle("held");
+  bool by_hand = false, retried = false;
+  for (const std::string& line : first.log)
+    by_hand = by_hand || line.find("by hand") != std::string::npos, retried = retried || line.find("tried again at each start") != std::string::npos;
+  EXPECT(!by_hand && retried);  // one word for it: the game tries again, not the player by hand
   EXPECT(text(l / "install" / "zbd" / "c1" / "gamez.zbd") == "z" &&
          text(wd / "mw3.cfg").find("install=" + (l / "install").make_preferred().string()) != std::string::npos);
   EXPECT(fs::exists(held) && fs::exists(wd / "install-left-behind.txt") && fs::exists(x / "rebuild-game-folder.txt"));
