@@ -473,6 +473,9 @@ class Launcher {
   int frames_ = 0;                    // frames shown, and their draw and present times (the log)
   bool vsync_ = false;
   int quit_after_ = SDL_getenv("MW3_LAUNCHER_FRAMES") ? std::atoi(SDL_getenv("MW3_LAUNCHER_FRAMES")) : 0;
+  // checks: MW3_LAUNCHER_FRAMES_HOLD=checks holds that quit while the launcher's own check, the games check or the work
+  // they started still runs (a loaded machine answered after the frames ran out); unset, the frames end it as before.
+  const bool hold_checks_ = SDL_getenv("MW3_LAUNCHER_FRAMES_HOLD") && std::strcmp(SDL_getenv("MW3_LAUNCHER_FRAMES_HOLD"), "checks") == 0;
   double draw_ms_ = 0, present_ms_ = 0;
   Install install_;
   std::string pm_dir_;  // Pirate's Moon's folder, kept as pm_install= in mw3.cfg
@@ -4438,7 +4441,8 @@ LauncherChoice Launcher::run() {
     }
     mouse_steps();
     ++frames_, draw_ms_ += ms(ta, tb), present_ms_ += ms(tb, tc);
-    if (quit_after_ > 0 && frames_ >= quit_after_) done_ = true;  // MW3_LAUNCHER_FRAMES (checks)
+    if (quit_after_ > 0 && frames_ >= quit_after_ && !(hold_checks_ && (self_check_ || games_check_ || work_)))
+      done_ = true;  // MW3_LAUNCHER_FRAMES (checks), held by MW3_LAUNCHER_FRAMES_HOLD=checks
     // No vsync: the rest of a 60th of a second, to the nanosecond. With it, never faster than a little over the display:
     // macOS does not hold a present back for a window not on screen (behind a fullscreen game), and at some 950 frames a
     // second its drawables piled up to tens of gigabytes (2026-11-25, docs/launcher.md, Pacing).

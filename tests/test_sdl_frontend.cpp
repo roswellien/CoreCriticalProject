@@ -7689,6 +7689,7 @@ TEST(sdl_program_launcher_rechecks_while_open) {
     std::vector<std::thread> feeds;
     std::vector<std::pair<std::string, std::string>> env = {{"MW3_GAMES_API", "file://" + d + "/api/{repo}.json"}, {"MW3_GAMES_DIR", d + "/games"},
                                                             {"MW3_UPDATE_API", "file://" + d + "/api/launcher.json"}, {"MW3_LAUNCHER_FRAMES", "400"},
+                                                            {"MW3_LAUNCHER_FRAMES_HOLD", "checks"},  // the answers read below
                                                             {"MW3_LAUNCHER_NAV", "next,prev,prev,press"}, {"MW3_LAUNCHER_NAV_LATE", d + "/go"}};
     if (c.all) env.push_back({"MW3_LAUNCHER_UPDATE_ALL", "1"});
     const LauncherRun r = run_launcher_with(
@@ -9907,6 +9908,7 @@ TEST(sdl_program_launcher_checks_for_updates) {
   std::ofstream(dir / "older.json") << "[" << older << "]";
   std::ofstream(dir / "broken.json") << "<html>API rate limit exceeded</html>";
   setenv("MW3_LAUNCHER_FRAMES", "240", 1);
+  setenv("MW3_LAUNCHER_FRAMES_HOLD", "checks", 1);  // the answers read below, however long a loaded machine takes
   setenv("MW3_LAUNCHER_NAV", "next,prev,prev,press", 1);  // MECHWARRIOR 3, then back round: QUIT, UPDATES
   unsetenv("MW3_PM_BIN");
   // `name`: one list, or two as the backup's and GitHub's ("older|newer"; "missing" answers nothing).
@@ -9962,7 +9964,7 @@ TEST(sdl_program_launcher_checks_for_updates) {
   EXPECT(run("newer|missing").rfind("MechWarrior 3 Rebuild 98.1.0 is out (this is ", 0) == 0);  // GitHub down
   EXPECT(run("missing|older").rfind("This is the newest MechWarrior 3 Rebuild (", 0) == 0);  // the backup down
   EXPECT(run("missing|broken").find("Could not check for updates") == 0);
-  for (const char* k : {"MW3_LAUNCHER_FRAMES", "MW3_LAUNCHER_NAV", "MW3_UPDATE_API", "MW3_LAUNCHER_UPDATE_GO"}) unsetenv(k);
+  for (const char* k : {"MW3_LAUNCHER_FRAMES", "MW3_LAUNCHER_FRAMES_HOLD", "MW3_LAUNCHER_NAV", "MW3_UPDATE_API", "MW3_LAUNCHER_UPDATE_GO"}) unsetenv(k);
   fs::remove_all(dir, ec);
 }
 
@@ -10014,13 +10016,14 @@ TEST(sdl_program_launcher_offers_its_own_update_at_start) {
     if (list == "-") unsetenv("MW3_UPDATE_API");
     else setenv("MW3_UPDATE_API", ("file://" + (dir / (list + ".json")).string()).c_str(), 1);
     setenv("MW3_LAUNCHER_FRAMES", "400", 1);
+    setenv("MW3_LAUNCHER_FRAMES_HOLD", "checks", 1);  // the check's answer read below, however long a loaded machine takes
     if (steps.empty()) unsetenv("MW3_LAUNCHER_NAV"), unsetenv("MW3_LAUNCHER_NAV_LATE");
     else setenv("MW3_LAUNCHER_NAV", steps.c_str(), 1), setenv("MW3_LAUNCHER_NAV_LATE", "1", 1);
     const std::string log = (dir / (name + ".log")).string();
     const pid_t pid = spawn_launcher({"--write-dir", (dir / "wd").string(), "--window", "640x480", "--hidden", "--nosound"}, log);
     int status = 0;
     EXPECT(pid > 0 && waited(pid, &status) && WIFEXITED(status) && WEXITSTATUS(status) == 0);
-    for (const char* k : {"MW3_UPDATE_API", "MW3_LAUNCHER_FRAMES", "MW3_LAUNCHER_NAV", "MW3_LAUNCHER_NAV_LATE"}) unsetenv(k);
+    for (const char* k : {"MW3_UPDATE_API", "MW3_LAUNCHER_FRAMES", "MW3_LAUNCHER_FRAMES_HOLD", "MW3_LAUNCHER_NAV", "MW3_LAUNCHER_NAV_LATE"}) unsetenv(k);
     return slurp(log);
   };
   // Newer: the footer is the button, in the main screen's list after QUIT; the keys reach it.

@@ -1247,6 +1247,16 @@ program files are replaced.
    never opening anything by itself, pressed: the UPDATE screen and its notes,
    nothing downloaded; the same version and a failed check: the footer kept,
    the verdict in the log; a hidden run: nothing asked).
+   `MW3_LAUNCHER_FRAMES_HOLD=checks` (checks, 2026-11-28; the hub's launcher
+   reads the same name): once `MW3_LAUNCHER_FRAMES` is reached, the run does
+   not end while the launcher's own update check, the games check or the work
+   they started (a download, its question) still runs; unset, the frames end
+   it as before. A loaded machine answered after the frames ran out (the
+   "newer" sitting of `sdl_program_launcher_checks_for_updates` failed under
+   120 busy loops), so the tests that read a check's answer set it
+   (`..._checks_for_updates`, `..._offers_its_own_update_at_start`,
+   `..._rechecks_while_open`); `..._quits_without_waiting_on_the_network`
+   relies on the plain quit and does not.
    **CHECK FOR UPDATES (2026-11-24: for a launcher left open for days; was UPDATES):** asks again for the launcher
    and for every game, in place (`recheck`, collected by `recheck_done`; the main screen stays). Games with a newer
    release get their UPDATE beside PLAY and are named on the status line ("Ready to update: Pirate's Moon 1.2.5.");
