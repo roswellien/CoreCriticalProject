@@ -217,6 +217,19 @@ function Clear-Fixtures() {
   foreach ($d in 'outside', 'linktarget', 'jtarget') { $p = Join-Path $Work $d; if (Test-Path $p) { Remove-Item -LiteralPath $p -Recurse -Force } }
 }
 
+# install\ named in a record (never removed), and a folder with a record and mark but no unins000.* (the launcher's,
+# or a zip copy that has run: untouched).
+function Guard-Fixtures([string]$inst, [string]$launcher) {
+  Put (Join-Path $inst 'install\x.zbd') 'game file'
+  $sum = Sha (Join-Path $inst 'install\x.zbd')
+  Fixture $inst @{ 'a.txt' = 'alpha' } -extraRecord @("$sum  install/x.zbd")
+  Fixture $launcher @{ 'a.txt' = 'alpha' } -unins $false
+}
+function Guard-Checks([string]$setupName, [string]$inst, [string]$launcher, [string]$L) {
+  Check $setupName 'install\ in the record: never removed, said' ((Has "$inst\install\x.zbd") -and -not (Has "$inst\a.txt") -and ($L -match "in the player's folders"))
+  Check $setupName "the launcher's folder (no unins000.*): untouched" ((Has "$launcher\a.txt") -and (Has "$launcher\rebuild-files.sha256"))
+}
+
 function Run-Table([string]$setupName, [string]$exe) {
   Say "== $Game, $setupName"
   # Run A: the clean folder, the mixed one, the record-less one, install\, the launcher's folder.
@@ -234,15 +247,7 @@ function Run-Table([string]$setupName, [string]$exe) {
   Fixture $table @{} -record 'none' -mark $false
   Put (Join-Path $table 't1.txt') $TableFiles['t1.txt']; Put (Join-Path $table 'sub\t2.txt') 'table two, changed'
   Remove-Item -LiteralPath (Join-Path $table 'unins000.dat')
-  if ($Family) {
-    $inst = Place 'pf64' $Family
-    $instSum = 'x'
-    New-Item -ItemType Directory -Force (Join-Path $inst 'install') | Out-Null
-    Put (Join-Path $inst 'install\x.zbd') 'game file'; $instSum = Sha (Join-Path $inst 'install\x.zbd')
-    Fixture $inst @{ 'a.txt' = 'alpha' } -extraRecord @("$instSum  install/x.zbd")
-    $launcher = Place 'userpf' $Family
-    Fixture $launcher @{ 'a.txt' = 'alpha' } -unins $false
-  }
+  if ($Family) { $inst = Place 'pf64' $Family; $launcher = Place 'userpf' $Family; Guard-Fixtures $inst $launcher }
   $app = Join-Path $Work "app-$($setupName -replace ' ', '-')-a"; $log = Join-Path $Logs "$($setupName -replace ' ', '-')-a.log"
   Run-Setup $exe $app $log $false
   $L = Get-Content -LiteralPath $log -Raw
@@ -253,11 +258,17 @@ function Run-Table([string]$setupName, [string]$exe) {
   Check $setupName 'a link inside: not followed' ((Has "$Work\linktarget\c.txt") -and ($L -match 'reached through a link'))
   Check $setupName 'the record and unins000.* gone with the rest' (-not (Has "$mixed\rebuild-files.sha256") -and -not (Has "$mixed\unins000.exe"))
   Check $setupName 'no record: the table''s sums (a match gone, a changed one stays), said' (-not (Has "$table\t1.txt") -and (Has "$table\sub\t2.txt") -and ($L -match 'by name and sum, no record'))
-  if ($Family) {
-    Check $setupName 'install\ in the record: never removed, said' ((Has "$inst\install\x.zbd") -and -not (Has "$inst\a.txt") -and ($L -match "in the player's folders"))
-    Check $setupName "the launcher's folder (no unins000.*): untouched" ((Has "$launcher\a.txt") -and (Has "$launcher\rebuild-files.sha256"))
-  }
+  if ($Family) { Guard-Checks $setupName $inst $launcher $L }
   Uninstall-Twin $app; Put-Back
+  if (-not $Family) {
+    # Run D (no family folders): the same two rows in the earlier default's places.
+    Clear-Fixtures
+    $inst = Place 'pf64' $OldName; $launcher = Place 'pf32' $OldName; Guard-Fixtures $inst $launcher
+    $app = Join-Path $Work "app-$($setupName -replace ' ', '-')-d"; $log = Join-Path $Logs "$($setupName -replace ' ', '-')-d.log"
+    Run-Setup $exe $app $log $false
+    Guard-Checks $setupName $inst $launcher (Get-Content -LiteralPath $log -Raw)
+    Uninstall-Twin $app; Put-Back
+  }
   # Run B: a registered InstallLocation, the folder a junction, the previous registration's folder, this install's own.
   Clear-Fixtures
   $reg = Place 'pf64' $OldName; Fixture $reg @{ 'a.txt' = 'alpha' }
