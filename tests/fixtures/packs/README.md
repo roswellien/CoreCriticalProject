@@ -25,6 +25,9 @@ archive holds once extracted.
 `hud-legacy` carries the old `prepared-ui-v1` registry meaning on an untyped schema 3
 UI binding. `hud-named-artwork` has an untyped legacy menu binding and a typed HUD
 binding together. Its registry replaces `compass/frame` and `heat/meter` by name.
+Keep these fixture folder names as source-case labels, like `visuals-only`; they are
+not installed pack-library entries. Installation copies each source under its pack id.
+The HUD report example uses those installed id folders and the exact manifest names.
 These are contract examples. The runtime, launcher and pack checker do not yet load
 the typed HUD profile. The Python example tests validate its binding and registry
 schemas directly. This does not test image loading or profile dispatch.
@@ -75,4 +78,5 @@ Then run the check:
 python tools/check.py --only pack-contracts
 ```
 
-A new rule in a contract gets a new folder under `broken/` and a line in `expected.json`.
+A new rule gets a folder under `broken/` and a line in `expected.json`, except the typed
+HUD cases deferred at the shared C# test boundary described above.

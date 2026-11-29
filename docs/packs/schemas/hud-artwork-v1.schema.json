@@ -20,7 +20,7 @@
     "artwork": {
       "type": "array",
       "minItems": 1,
-      "maxItems": 256,
+      "maxItems": 98,
       "items": {
         "type": "object",
         "additionalProperties": false,
@@ -36,8 +36,8 @@
             "type": "string",
             "minLength": 6,
             "maxLength": 240,
-            "pattern": "^[^\\\\\\x00-\\x1f<>:\"|?*]+[.]rgba$",
-            "description": "Pack-root path ending in .rgba. Contract 1 also applies, including declaration and link checks."
+            "pattern": "^(?:(?!(?:[Cc][Oo][Nn](?:[Ii][Nn]\\$|[Oo][Uu][Tt]\\$)?|[Pp][Rr][Nn]|[Aa][Uu][Xx]|[Nn][Uu][Ll]|[Cc][Oo][Mm][0-9]|[Ll][Pp][Tt][0-9])(?:[.]|/|$))[^/\\\\\\x00-\\x1f\\x7f<>:\"|?*]*[^/\\\\\\x00-\\x1f\\x7f<>:\"|?*. ]/)*(?!(?:[Cc][Oo][Nn](?:[Ii][Nn]\\$|[Oo][Uu][Tt]\\$)?|[Pp][Rr][Nn]|[Aa][Uu][Xx]|[Nn][Uu][Ll]|[Cc][Oo][Mm][0-9]|[Ll][Pp][Tt][0-9])(?:[.]|/|$))[^/\\\\\\x00-\\x1f\\x7f<>:\"|?*]+[.]rgba(?![\\s\\S])",
+            "description": "Pack-root .rgba path. The typed checker must also enforce contract 1 filesystem rules."
           }
         }
       }

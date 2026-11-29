@@ -12,7 +12,7 @@ This folder is the starting point for anyone working on that system.
 - [Modular HUD design](hud-design.md): proposed named artwork, layout and data-only elements.
 
 Status on 2026-11-28: contracts 1, 3 and 4 are at version 1.2 and contract 2 at
-version 1.1. Named HUD artwork has schemas and authored examples only. The runtime,
+version 1.0. Named HUD artwork has schemas and authored examples only. The runtime,
 launcher and pack checker do not implement the typed HUD profile yet. The example
 tests read its schemas directly. Also built: the base pack check and visual kind table,
 the pack builder, schema 3 install and uninstall from a file, runtime gameplay payload

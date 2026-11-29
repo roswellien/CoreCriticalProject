@@ -64,10 +64,10 @@
     },
     {
       "id": "example-hud-legacy",
-      "name": "Example HUD artwork",
+      "name": "Example: legacy hash HUD artwork",
       "version": "1.0.0",
       "origin": "pack",
-      "location": "packs/hud-legacy",
+      "location": "packs/example-hud-legacy",
       "used": true,
       "counts_for_multiplayer": false,
       "adds": {
@@ -76,7 +76,9 @@
             "name": "game:mw3/ui/0",
             "kind": "ui",
             "target": "game:mw3",
-            "used": true
+            "used": true,
+            "ui_profile": "prepared-ui-v1",
+            "ui_kind": "hud"
           }
         ]
       },
@@ -85,10 +87,10 @@
     },
     {
       "id": "example-hud-named",
-      "name": "Example HUD artwork",
+      "name": "Example: named HUD artwork",
       "version": "1.0.0",
       "origin": "pack",
-      "location": "packs/hud-named-artwork",
+      "location": "packs/example-hud-named",
       "used": true,
       "counts_for_multiplayer": false,
       "adds": {
@@ -97,13 +99,17 @@
             "name": "game:mw3/ui/0",
             "kind": "ui",
             "target": "game:mw3",
-            "used": true
+            "used": true,
+            "ui_profile": "prepared-ui-v1",
+            "ui_kind": "menu"
           },
           {
             "name": "game:mw3/ui/1",
             "kind": "ui",
             "target": "game:mw3",
-            "used": true
+            "used": true,
+            "ui_profile": "modular-hud-v1",
+            "ui_kind": "hud"
           },
           {
             "name": "hud/artwork/compass/frame",

@@ -10,7 +10,7 @@ changes: [Changing a contract](workstreams.md#changing-a-contract).
 | Contract | Version | Fixes | Relied on by |
 | --- | --- | --- | --- |
 | [1. Pack manifest](#1-pack-manifest) | 1.2 | The fields of `pack.json` | Everyone |
-| [2. Installed layout](#2-installed-layout) | 1.1 | Paths and ticks | Runtime, launcher |
+| [2. Installed layout](#2-installed-layout) | 1.0 | Paths and ticks | Runtime, launcher |
 | [3. Runtime content report](#3-runtime-content-report) | 1.2 | Inventory | Launcher, Mod Studio |
 | [4. Visual binding rules](#4-visual-binding-rules) | 1.2 | Visual keys | Runtime, tools, authors |
 | [5. Feed format](#5-feed-format) | 0 (draft) | Feed catalogue | Launcher, publishers |
@@ -24,7 +24,14 @@ content report emits version 1.0 and checks visual target availability.
 Named HUD artwork is a contract only. The runtime, launcher and pack checker do not
 implement its profile dispatch, registry checks, resolution or report fields. The example
 tests validate the new binding subschema and registry schema directly. They do not make
-the checker inspect registries or load images. No live native behavior changes here.
+the checker inspect registries or load images. Both report readers check only the first
+version number and validate against the shared report schema. Built with this branch's
+schema, they accept report 1.2 but ignore `hud` and `binding` in their displayed details.
+An older shipped reader with the old schema rejects those unknown fields, but accepts
+1.2 when it contains no unknown fields. Neither reader enforces the minor-version rule
+in contract 3 yet. HUD plan task 7 must update the launcher reader; task 8's authoring
+work must update the Mod Tools reader before either advertises report 1.2 support.
+No live native behavior changes here.
 
 **Shared material**
 
@@ -66,7 +73,7 @@ launcher use the same codes, so a pack author sees the same word everywhere.
 | `hud-registry-invalid` | Bad JSON, fields, types or record count | Typed check, later |
 | `hud-name-unknown` | An artwork name is outside the catalogue | Typed check, later |
 | `hud-artwork-duplicate` | A pack defines one artwork name more than once | Typed check, later |
-| `hud-resource-invalid` | Bad image path, declaration, link, format or decode | Typed check later |
+| `hud-resource-invalid` | Bad image path, file entry, link, format or decode | Typed check, later |
 | `hud-limit-exceeded` | Registry or decoded image bytes exceed a limit | Typed check, later |
 | `hud-shadowed` | An earlier valid named record wins this name | Resolver, later |
 | `hud-redundant` | A named record wins a legacy match in the same pack | Draw lookup, later |
@@ -75,16 +82,20 @@ launcher use the same codes, so a pack author sees the same word everywhere.
 | `hud-state-bands-indistinct` | Shared status light artwork obscures state bands | Author review |
 
 A new rule gets a new code here, a broken example pack named for it, and a line in the
-examples' `expected.json`. "Pack check" codes are all errors. The runtime adds its
-existing mod warnings under codes starting `mod-`.
+examples' `expected.json`, except for the typed HUD codes and typed duplicate-binding
+case deferred at the shared C# test boundary in the
+[fixture README](../../tests/fixtures/packs/README.md). "Pack check" codes are all errors.
+The runtime adds its existing mod warnings under codes starting `mod-`.
 
 "Typed check, later" means task 3's checker and the later runtime loader, not today's
 pack check. The four resolver/draw codes are warnings and leave the record available;
-they explain why it did not draw. The other HUD codes are errors. A bad binding or
-registry excludes that binding. A bad image or unknown name excludes its record.
-Duplicate artwork names exclude the registry. A repeated typed HUD binding uses
-`visual-duplicate-binding` and excludes those bindings. File table failures
-still use contract 1's existing codes and exclude the pack. Manual review finds
+they explain why it did not draw. The other HUD codes are errors. Every install-time
+error rejects the pack. At runtime, a manifest error,
+including an invalid or unsupported typed binding, excludes the whole pack. Repeating
+the typed HUD profile is `visual-duplicate-binding` and excludes the whole pack, not
+just either binding. A bad registry or repeated artwork name excludes that registry's
+binding. A bad image or unknown artwork name excludes its record. File table failures
+use contract 1's existing codes and exclude the pack. Manual review finds
 `hud-state-bands-indistinct`; a tool cannot judge whether state bands look distinct.
 Check profile support before the rest of the binding schema, then registry version and
 profile before registry shape and names. This gives unsupported versions their own code.
@@ -128,6 +139,10 @@ bindings.
 
 ### Typed HUD binding
 
+No production validator enforces these typed-profile rules yet; the base schema still
+accepts these bindings as legacy. The following are contract requirements, including
+contract 4's HUD rules. The example tests check schema fragments, not profile dispatch.
+
 A named artwork binding has `kind: ui`, `target: game:mw3` and
 `files: {"registry": "ui/hud.json"}`. The path is an example, relative to the pack root.
 Its required `options` is exactly `{"hud_profile": "modular-hud-v1"}`. No other option
@@ -136,9 +151,9 @@ is allowed. `needs_gameplay` remains an optional boolean with its existing meani
 
 Validate the base manifest, then each binding that has `options.hud_profile` against
 `#/$defs/hud_visual` in the manifest schema. That definition closes the binding and its
-options. The base `visual` definition stays open inside legacy options. Existing
-validators do not dispatch the extra profile check yet. An unsupported profile is an
-error, never an untyped legacy binding. A release must advertise profile support and
+options. The base `visual` definition stays open inside legacy options. A conforming
+profile validator must reject an unsupported profile with `hud-profile-unsupported`,
+never reinterpret it as legacy. A release must advertise profile support and
 the pack must set `min_engine_version` to its first supporting release. That release
 number is not assigned here. Runtime profile checks are required even with that field.
 
@@ -211,10 +226,6 @@ runtime's existing ones: `mw3` (the game's campaign), `ia` (Instant Action), `mp
   file, so it never outranks what the player already ordered. A pack that is being
   updated keeps the ticks it had.
 - **A visual-only pack has no ticks.** It is on or off as a whole, in the launcher.
-- **HUD selection has one order.** Report and launch receive the same HUD mode, ordered
-  pack ids, entry id and single/network mode. This is read-only selection context,
-  separate from gameplay ticks. It changes at the next mission start. A visual-only HUD
-  pack requires the pack library too. The argument and settings plumbing are later work.
 - **Uninstall** removes the pack's folder and its line from every `mods.txt`. Saves are
   left alone; the runtime already names a missing mech or weapon.
 
@@ -239,10 +250,10 @@ example packs, with
 [a version 1.2 example](../../tests/fixtures/packs/example-content-report-hud.json) that
 carries the `hud` object.
 
-Version 1.2 adds the optional `hud` object below and binding identities on visual items.
-Reports 1.0 and 1.1 remain valid without these fields. A reader that cannot understand
-1.2 must refuse it visibly. A reader of 1.2 still accepts the older forms. These fields
-are not emitted by today's runtime.
+Report 1.2 adds the optional `hud` object and binding details below. Report 1.0 remains
+valid without them. The written contract's earlier version 1.1 clarified campaign names;
+it did not define a report 1.1 document form. Today's runtime emits report 1.0, not these
+HUD fields. Reader behavior and the remaining reader work are stated in the status above.
 
 ### What it holds
 
@@ -274,12 +285,21 @@ are not emitted by today's runtime.
 For report 1.2, every UI binding has a distinct item name `game:mw3/ui/<index>`.
 `index` is its zero-based position in the manifest's `visuals` array, from 0 to 511.
 The name is at most 15 characters. This also distinguishes repeated legacy bindings.
-Reports 1.0 and 1.1 keep their old `game:mw3/ui` names. Do not truncate a registry path
-to make a name. Other kinds keep their existing names.
+Report 1.0 keeps its old `game:mw3/ui` names. Do not truncate a registry path to make
+a name. Other kinds keep their existing names.
+
+Every UI binding inventory item must include `ui_profile` and `ui_kind`. A typed binding
+uses `ui_profile: modular-hud-v1`, `ui_kind: hud`, even if its registry is invalid or
+has no valid records. Recognized legacy registries use `ui_profile: prepared-ui-v1`
+and `ui_kind` from their registry (`hud` or `menu`). An unreadable registry or unsupported
+legacy profile/version must use `unknown` for both fields. A recognized legacy profile
+with an unknown kind keeps `prepared-ui-v1` and uses `ui_kind: unknown`. These fields
+describe the binding, not a draw result; do not infer them from artwork items.
 
 Each named record also has an `adds.visuals` item named `hud/artwork/<public name>`,
 with `kind: ui`, `target: game:mw3` and `binding` naming its UI binding item. This name
-is at most 76 characters, under the existing 80-character cap. `used` still means
+is at most 76 characters, under the existing 80-character cap. `binding` is allowed
+only on `adds.visuals` items and must use the same index form. `used` still means
 available, not selected or drawn. A shadowed or inactive record can be available.
 
 ### HUD selection and winners
@@ -291,7 +311,17 @@ content, change ticks or run game updates. Without context, `resolution` is
 `unavailable`. With original mode it is `original`. With pack mode it is `pending-draw`
 in the command's report. Only live status can call it `resolved` after draw lookup.
 
-`artwork` lists the named keys found, sorted by key. Each row has:
+Report and launch must receive the same context and effective legacy input list.
+HUD selection is separate from gameplay ticks and changes at the next mission start.
+A visual-only HUD pack requires the pack library too. Argument and settings plumbing
+belongs to the later report/launch tasks, not to the installed layout contract.
+Optional `context.legacy_inputs` lists the effective standalone legacy inputs in order,
+each with `location`. Omission means none. These are not pack-library sources.
+
+Inventory `artwork` lists the catalogue keys found in named records, sorted by key.
+Live status also adds a row for any catalogue key dressed solely by a legacy match,
+with `candidates: []` if no named records exist. It must report that legacy winner.
+Do not invent keys for legacy draws outside this catalogue. Each row has:
 
 - `key`: the public name; `name`: `hud/artwork/<key>`.
 - `state`: `inventory`, `original`, `pending-draw`, `named`, `legacy`, `native` or
@@ -299,19 +329,39 @@ in the command's report. Only live status can call it `resolved` after draw look
   The last four are live draw results. `unavailable` means the native image is absent.
 - `candidates`: records with `pack_id`, `binding`, `valid`, `reason`, and optional
   `selected`. Reasons are `available`, `invalid`, `not-selected`, `shadowed` or
-  `original`. With context, selected candidates come first in pack order; others follow
-  by pack id. Without context all follow pack id and omit `selected`.
+  `original`. With context, `selected` is true exactly when the pack is in `pack_order`
+  and the binding's gameplay requirement is met. It does not depend on mode or validity.
+  Selected candidates come first in pack order; others follow by pack id. Without
+  context all follow pack id and omit `selected`. `valid` covers checks already made;
+  before a draw it does not assert successful image decode.
 - Optional `named_winner`: `pack_id` and `binding` of the first selected record that
   passes registry checks. It is provisional until image decode and native lookup.
-- Optional `winner`: `pack_id`, `binding` and `match` (`named` or `legacy`) from the
-  actual draw. No winner is reported for native fallback or native absence.
+- Optional `winner`: `pack_id`, `binding` and `match` (`named` or `legacy`) from an
+  actual pack-library draw. For a standalone legacy input winner instead, set
+  `legacy_input_winner` to its zero-based index in `context.legacy_inputs` and omit
+  `winner`. The row's state is `legacy`. These two winner fields are mutually exclusive.
+  Omit both for native fallback or native absence.
 
-No-context and original rows omit both winners. Pending rows omit `winner`. Live status
+If `needs_gameplay: true` and this pack's gameplay is not ticked for `context.entry`,
+`selected` must be false. A valid candidate then has `reason: not-selected`, even if its
+pack is in `pack_order`. It cannot win or charge image bytes. A shared image can still
+be charged through a different eligible binding. `used` retains availability meaning.
+
+Choose `reason` by this precedence: `invalid` for a failed known check; otherwise
+`not-selected` when context makes `selected` false; otherwise `original` in original
+mode; otherwise `shadowed` if an earlier valid selected named record wins; otherwise
+`available`. Without context use only `invalid` or `available`. Thus original mode
+never hides an error or turns an unselected or unticked candidate into a selected one.
+It makes every included row's state `original`, independently of candidate reasons.
+
+No-context and original rows omit all winner fields, including `named_winner`.
+Pending rows omit `winner` and `legacy_input_winner`. Live status
 updates the provisional choice after a bad image falls through. `candidates` is the
 named fallback order, not a claim that hash matches are known. The inventory includes
 legacy binding items; legacy identity matches stay pending until a draw can supply
-pixels. A legacy winner's binding identifies that legacy item. Never invent a
-name-to-hash table. Emit problems for rejected, shadowed, redundant and absent records.
+pixels. A pack-library legacy winner's binding identifies that legacy item; a standalone
+winner uses its input index instead. Never invent a name-to-hash table. Emit problems
+for rejected, shadowed, redundant and absent records.
 The example report illustrates a pending named choice, not a live rendering result.
 
 A problem has a `code` from [Problem codes](#problem-codes), a `severity` (`error`: the
@@ -325,9 +375,13 @@ they apply a `file` and a `line`.
 - **A broken pack never stops the game.** It is left out and named.
 - **Stable order.** `sources` are sorted by `origin`, then `id`; items by `name`. The
   same files give the same document.
-- **Versioning.** A reader refuses a `report_version` whose first number it does not
-  know. Within a known first number an unknown field is an error, so a field is added
-  only together with a rise in the second number.
+- **Versioning.** A reader must reject an unknown first number. Within a known first
+  number it must reject a second number higher than the highest report document version
+  it implements, even when no new field is present. This limit must be explicit in the
+  reader, independent of the shared schema file. It must accept older defined forms
+  that pass validation. An unknown field remains an error in any accepted version.
+  New fields require a rise in the second number and matching semantic reader support;
+  merely updating the shared schema does not establish that support.
 - **No absolute paths of the player's machine** in `message`. `location` is the one
   place a path appears.
 
@@ -427,7 +481,7 @@ registries need no migration. This new duplicate rule does not reject an old pac
 
 The registry follows [hud-artwork-v1.schema.json](schemas/hud-artwork-v1.schema.json).
 It is UTF-8 JSON, at most 1,048,576 bytes. Its only fields are `schema_version: 1`,
-`profile: modular-hud-v1` and `artwork`. `artwork` is an array of 1 to 256 records.
+`profile: modular-hud-v1` and `artwork`. `artwork` is an array of 1 to 98 records.
 Each record has exactly `name` and `image`, both strings. `name` is from the catalogue
 below. `image` is a pack-root path ending in lowercase `.rgba`, at most 240 characters.
 There are only 98 distinct names in this version. A name must occur at most once per
@@ -436,7 +490,13 @@ pack, even if records point to different images. Array order does not set priori
 Reject repeated JSON keys and non-JSON numbers, as for the manifest. Unknown fields
 are errors at every level. `pieces` and `elements` are reserved and rejected, even
 when empty. They are not usable features. Duplicate names, registry byte limits and
-resource checks are later typed checker work; JSON Schema does not check them all.
+resource checks are required of the typed checker; JSON Schema does not check them all.
+The image pattern rejects absolute paths, empty or dot path parts, trailing dots/spaces,
+Windows device names, backslashes, forbidden punctuation, ASCII controls and DEL. The filename
+must have a nonempty stem before `.rgba`. The typed checker must still enforce the full
+contract 1 path policy, file declaration, regular-file and link checks, containment,
+size/hash/format checks, duplicate names and image decoding. A pattern proves none of
+those filesystem or cross-record facts.
 
 Keep the profile name `modular-hud-v1` when the registry grows. A later contract for
 layout or elements must raise the registry's `schema_version` and publish a new schema.
@@ -458,30 +518,59 @@ The loader premultiplies RGB by alpha once. Width and height are each 1 to 8192.
 UVs must be finite, with `0 <= u0 < u1 <= 1` and `0 <= v0 < v1 <= 1`. No trailing
 bytes are allowed. A file is at most 268,435,484 bytes, including the header.
 
-Decoded image bytes across all selected HUD packs, named and legacy together, are
-at most 536,870,912. Charge each distinct pack/path once, including losing candidates.
-Visit packs in selection order, named records by public name, then legacy records by
-identity. Exclude a record that would exceed the ceiling with `hud-limit-exceeded`.
-Do not charge an invalid record or a resource already charged. Keep native logical
-dimensions, positions and source crops. UVs and texture density never change gameplay
-or layout. Image validation must finish before a record can win a draw.
+Decoded HUD image bytes must total at most 536,870,912. Count standalone legacy HUD
+inputs and eligible pack-library named and legacy HUD records together. Legacy `menu`
+registries in the pack library and menu backgrounds are outside this HUD total. A
+standalone legacy directory is a HUD input regardless of any registry's `kind`; that
+flag loads sprite files, not registry semantics. In original mode do not decode or
+charge any HUD image; the total is zero. Menu-only work is outside that rule.
+
+Visit standalone legacy inputs first in their effective order, identities ascending
+within each input. Then visit packs in `context.pack_order`. Finish each pack before
+starting the next: visit its named records by public name, then its legacy `hud`
+bindings by ascending manifest visual index, identities ascending within each binding.
+This is pack-by-pack order, not all named records followed by all legacy records.
+Skip an unselected or gameplay-ineligible binding before reading its images.
+
+Charge each distinct source/path once, including losing candidates. A source is either
+a standalone input index or a pack id. Do not charge an invalid record or a resource
+already charged. If a record would exceed the total, exclude only that record with
+`hud-limit-exceeded`, leave the running total unchanged and continue to later records.
+A smaller later record may fit. In `core-critical` mode, keep each standalone legacy
+directory's existing input validation. Original mode skips that loader entirely.
+The combined ceiling is a new resolver rule, not today's loader behavior.
+
+Keep native logical dimensions, positions and source crops. UVs and texture density
+must not change gameplay or layout. Image validation must finish before a record can
+win a draw.
 
 ### Combining named and legacy artwork
 
-Resolve each artwork name separately. The first valid record in selected pack order
-wins. Validate before claiming a name; invalid records fall through to the next pack,
-then native artwork. Reuse the existing legacy `prepared-ui-v1` registry meaning,
+Resolve each artwork name separately. After the standalone input prefix below, the first
+valid pack-library record in selected pack order wins. Validate before claiming a name;
+invalid records fall through to the next pack, then native artwork. Reuse the existing
+legacy `prepared-ui-v1` registry meaning,
 MW3H-v1 bytes and repeated `--cc-hud-artwork` inputs. Old hash packs remain valid.
 
-For each native draw, walk selected packs in order. Within each pack, try its valid
-named record first, then its matching legacy hash record. Stop at the first match.
+For each native draw, first try standalone legacy inputs in effective order. Repeated
+`--cc-hud-artwork` inputs keep command-line occurrence order and first identity wins.
+When such arguments are present they replace saved `cc_hud_artwork` inputs; otherwise
+saved inputs keep configuration-file order. These legacy matches outrank all
+pack-library matches. Today only that standalone legacy path exists; pack-library HUD
+resolution is later work. Do not reorder or deduplicate the standalone input list.
+
+After that prefix, walk selected eligible packs in order. Within each pack, try its
+valid named record first, then matching legacy `hud` bindings by ascending manifest
+visual index. Legacy `menu` bindings do not participate in mission HUD matching.
+Stop at the first valid match.
 A later named record never outranks an earlier legacy match. A named win over a
 matching legacy record in the same pack emits `hud-redundant`. A legacy miss after
 base pixels change remains a miss; it is not converted to a name. Report actual
 legacy matches only after native lookup, not from inventory guesses.
 
 Original HUD mode bypasses named and legacy replacement lookup, regardless of selected
-packs. Report their inactivity with `hud-mode-original`. Preserve native calls, pixels
+packs. Report valid eligible selected records as inactive with `hud-mode-original`;
+candidate reason precedence remains as defined in contract 3. Preserve native calls, pixels
 and absence. A known name whose native lookup returns no image must stay absent, even
 when a pack supplies it; report `hud-slot-unavailable`. Do not create a new indicator.
 
@@ -495,6 +584,8 @@ cannot judge this visual rule; the author and reviewer must check it.
 
 Only these 98 public names are allowed. Names are case sensitive. There are no wildcards.
 A name is at most 64 ASCII characters. The right column is the native lookup name.
+Mission-map bitmaps are outside this catalogue because their data-selected images and
+metres-per-pixel calibration must stay together, beyond this named HUD artwork contract.
 
 | Public name | Native lookup name |
 | --- | --- |
