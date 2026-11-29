@@ -46,6 +46,10 @@ Every release's full notes are on the [Releases](../../releases) page, and
 [CHANGES.md](CHANGES.md) lists everything the rebuild changes from the
 original.
 
+**1.8.4 (2026-11-29)** (the full notes are in
+[docs/release-notes-1.8.4.md](docs/release-notes-1.8.4.md)): all-users
+installs: the first setup works for every account.
+
 **1.8.3 (2026-11-28)** (the full notes are in
 [docs/release-notes-1.8.3.md](docs/release-notes-1.8.3.md)): MechWarrior 3 on
 its own starts the game, not the launcher, and its Windows Setup has its own

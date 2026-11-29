@@ -47,7 +47,7 @@ bool read_all(const fs::path& p, std::vector<uint8_t>* out) {
 
 bool swap_in_folder(const std::string& tmp, const std::string& out, std::error_code& ec) {
   // Only our own earlier install (its marker) or an empty folder is replaced: --install-to may name any folder.
-  return rekit::swap_in_folder(tmp, out, kMarker, ec);
+  return rekit::put_in_folder(tmp, out, kMarker, ec);  // filled in place when `tmp` is stage_folder(out)'s inside it
 }
 
 DiscInstall install_from_disc(const std::string& source, const std::string& out_dir, const std::string& patch,
@@ -99,7 +99,7 @@ DiscInstall install_from_disc(const std::string& source, const std::string& out_
     for (const platform::CueTrack& t : tracks)
       if (t.audio) total += 10u << 20;  // about the share of a track; the copy reports its own fraction
 
-  const fs::path out(out_dir), tmp(out_dir + ".new");
+  const fs::path out(out_dir), tmp(rekit::stage_folder(out_dir));  // inside an install folder that is there (rekit/files.h)
   std::error_code ec;
   if (fs::exists(out, ec) && !fs::exists(out / kMarker, ec) && !fs::is_empty(out, ec))
     return fail(DiscInstall::kFolderInUse, out_dir + " is not empty and not an earlier disc install: name another folder");
@@ -244,7 +244,7 @@ DiscInstall install_from_disc(const std::string& source, const std::string& out_
 
   // A cue sheet's CD audio as the music (platform/cue_audio.h), into
   // music_dir.new first: a cancel there leaves the music as it was.
-  const std::string music_tmp = music_dir + ".new";
+  const std::string music_tmp = music_dir.empty() ? std::string() : rekit::stage_folder(music_dir);  // inside music\ when there
   if (!disc.cue.empty() && !music_dir.empty()) {
     fs::remove_all(music_tmp, ec);
     std::string err;

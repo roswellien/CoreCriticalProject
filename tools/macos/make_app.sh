@@ -328,6 +328,9 @@ for p in mw3 mw3import mw3pm mw1; do
   if [ "$p" != "$MAIN" ] && [ -f "$APP/Contents/MacOS/$p" ]; then ENTS+=(--entitlements-for "Contents/MacOS/$p" tools/macos/mw3.entitlements); fi
 done
 "$SIGNER" app "$APP" "${ENTS[@]}"
+# Notarized and stapled before any image is made of it, so the folder image's app carries its ticket too
+# (2026-11-29: it shipped unstapled when the app was stapled only after the first image's notarization).
+"$SIGNER" notarize "$APP"
 # The package carries both programs, the launcher as the app's executable; MechWarrior 3 alone, mw3 and no launcher.
 PROGRAMS="mw3launcher mw3"
 if [ -n "$ALONE" ]; then

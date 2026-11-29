@@ -10,6 +10,7 @@
 #include <string>
 #include <vector>
 
+#include "rekit/files.h"
 #include "check.h"
 #include "mech3/source_archive.h"
 #include "mech3/source_map.h"
@@ -476,6 +477,66 @@ TEST(setup_install_leaves_nothing_when_it_stops) {
   mech3::source::space_spare() = keep;
   std::printf("  no room: %s\n", c.summary.c_str());
   EXPECT(!c.ok && c.summary.find("free space") != std::string::npos && calls == 0 && nothing(tmp + "/c"));
+}
+
+// An all-users Setup's folders (2026-11-29): install\ and music\ there, made with their own rights, in an {app} no
+// player may write. The game is put together inside them and put in place there (rekit/files.h, A folder filled in
+// place): both folders kept (their mode here, the ACL on Windows), nothing made beside them; again over our own copy.
+TEST(setup_install_fills_a_setups_folders_in_place) {
+  if (!have_games()) return;
+  namespace su = mech3::setup;
+  namespace fs = std::filesystem;
+  TestDisc disc;
+  if (!disc.make()) return;
+  const fs::path tmp = fs::path(MW3_TEST_TMP) / "setup_fill", app = tmp / "app";
+  std::error_code ec;
+  fs::remove_all(tmp, ec);
+  const fs::perms own = fs::perms::owner_all | fs::perms::group_read | fs::perms::group_exec;
+  for (const char* d : {"install", "music"}) {
+    fs::create_directories(app / d);
+    fs::permissions(app / d, own);
+  }
+  const mech3::source::Found f = mech3::source::map_source(temp_file("fill.zip", write_archive("zip", redump(disc.iso, "MW3"))));
+  for (int round = 0; round < 2; ++round) {
+#if !defined(_WIN32)
+    fs::permissions(app, fs::perms::owner_read | fs::perms::owner_exec);  // {app}: nothing may be made there
+#endif
+    const su::Result r = su::install_from_source(f, (app / "install").string(), "", (app / "music").string(),
+                                                 (tmp / "write").string(), nullptr);
+#if !defined(_WIN32)
+    fs::permissions(app, fs::perms::owner_all);
+#endif
+    std::printf("  round %d: %s\n", round, r.summary.c_str());
+    EXPECT(r.ok && fs::exists(app / "install" / "zbd" / "reader.zbd") && fs::exists(app / "install" / "mw3-install.txt"));
+    std::vector<std::string> names;
+    for (const auto& e : fs::directory_iterator(app)) names.push_back(e.path().filename().string());
+    std::sort(names.begin(), names.end());
+    EXPECT(names == (std::vector<std::string>{"install", "music"}));  // no .new, .old or setup-staging beside them
+    for (const char* k : {rekit::kFillStage, rekit::kFillOld, rekit::kFillMark})
+      EXPECT(!fs::exists(app / "install" / k) && !fs::exists(app / "music" / k));
+#if !defined(_WIN32)
+    EXPECT((fs::status(app / "install").permissions() & fs::perms::all) == own);
+    EXPECT((fs::status(app / "music").permissions() & fs::perms::all) == own);
+#endif
+  }
+  // An installed copy on disk copied in (game_setup's own stage, not the disc's): into another Setup's install\.
+  const fs::path app2 = tmp / "app2";
+  fs::create_directories(app2 / "install");
+  fs::permissions(app2 / "install", own);
+  const mech3::source::Found copy = mech3::source::map_source((app / "install").string());
+#if !defined(_WIN32)
+  fs::permissions(app2, fs::perms::owner_read | fs::perms::owner_exec);
+#endif
+  const su::Result c = su::install_from_source(copy, (app2 / "install").string(), "", "", (tmp / "write").string(), nullptr);
+#if !defined(_WIN32)
+  fs::permissions(app2, fs::perms::owner_all);
+#endif
+  std::printf("  copied: %s\n", c.summary.c_str());
+  EXPECT(c.ok && fs::exists(app2 / "install" / "zbd" / "reader.zbd") && !fs::exists(app2 / "install" / rekit::kFillStage));
+  EXPECT(!fs::exists(app2 / "install.new") && std::distance(fs::directory_iterator(app2), fs::directory_iterator()) == 1);
+#if !defined(_WIN32)
+  EXPECT((fs::status(app2 / "install").permissions() & fs::perms::all) == own);
+#endif
 }
 
 // Pirate's Moon from its disc (docs/launcher.md, Pirate's Moon): the image's

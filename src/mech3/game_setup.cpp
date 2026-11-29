@@ -209,11 +209,14 @@ Result install_from_source(const source::Found& found, const std::string& out_di
   if (copy_folder && fs::equivalent(found.path, out, ec)) return check_install(found.path, write_dir, pm);
   if (found.on_disk && !copy_folder) return install_from_disc(found.path, out_dir, patch_for, music_dir, progress, "", pm);
 
+  // Put together inside an install folder that is there (an all-users Setup's install\, the only part of {app} every
+  // user may write: its rights kept), else beside it (rekit/files.h, A folder filled in place). A stopped run's stage
+  // is cleared first, a stopped put in place finished.
+  const std::string tmp = rekit::stage_folder(out_dir);
   if (fs::exists(out, ec) && !fs::exists(out / "mw3-install.txt", ec) && !fs::is_empty(out, ec)) {
     r.summary = "The folder " + out_dir + " already has other files in it. Choose an empty folder.";
     return r;
   }
-  const std::string tmp = out_dir + ".new";
   fs::remove_all(tmp, ec);
   fs::remove_all(staging, ec);
   // The read: most of the time for a disc image, all of it for a copy.
@@ -388,7 +391,7 @@ Result add_movies(const std::string& source, const std::string& video_dir, const
     r.summary = "That has no VIDEO folder with the movies, so it is not the MechWarrior 3 disc.";
     return r;
   }
-  const fs::path tmp = video_dir + ".new";
+  const fs::path tmp = rekit::stage_folder(video_dir);  // inside video\ when it is there (a Setup's: its rights)
   std::error_code ec;
   fs::remove_all(tmp, ec);
   fs::create_directories(tmp, ec);
@@ -484,7 +487,8 @@ Result add_from_disc(const std::string& pick, const std::string& video_dir, cons
                      const ProgressFn& progress) {
   const ProgressFn p = forward_only(progress);
   if (video_dir.empty() && music_dir.empty()) return {};
-  const fs::path staging = fs::path(video_dir.empty() ? music_dir : video_dir).parent_path() / "setup-staging";
+  // Inside the folder it fills when that is there: its parent may be an all-users Setup's {app}, which no user writes.
+  const fs::path staging = rekit::stage_folder(video_dir.empty() ? music_dir : video_dir);
   std::error_code ec;
   DiscPick d;
   Result a;
@@ -546,7 +550,7 @@ Result add_music(const std::string& cue, const std::string& music_dir, const Pro
                 "the audio, such as a .cue with its .bin files, has the music.)";
     return r;
   }
-  const std::string tmp = music_dir + ".new";
+  const std::string tmp = rekit::stage_folder(music_dir);  // inside music\ when it is there (a Setup's: its rights)
   std::error_code ec;
   fs::remove_all(tmp, ec);
   const int32_t n = platform::write_cue_audio(cue, tmp, nullptr, &err, [&](uint64_t got, uint64_t all) {
@@ -580,7 +584,7 @@ Result add_pm_from_disc(const std::string& pick, const std::string& music_dir, c
                         const ProgressFn& progress) {
   const ProgressFn p = forward_only(progress);
   if (music_dir.empty() && write_dir.empty()) return {};
-  const fs::path staging = (music_dir.empty() ? fs::path(write_dir) : fs::path(music_dir).parent_path()) / "setup-staging";
+  const fs::path staging = music_dir.empty() ? fs::path(write_dir) / "setup-staging" : fs::path(rekit::stage_folder(music_dir));
   std::error_code ec;
   DiscPick d;
   Result a;
@@ -836,6 +840,11 @@ Result check_install(const std::string& dir, const std::string& write_dir, bool 
   Result r;
   r.install_dir = dir, r.pirates_moon = pirates_moon;
   std::error_code ec;
+  rekit::finish_fill(dir);  // a put in place stopped part way (its stage was whole): finished
+  if (rekit::filling(dir)) {
+    r.summary = "The game's files in " + dir + " were being put in place and could not be finished: set the game up again.";
+    return r;
+  }
   if (zutl::any_case(dir, "zbd/reader.zbd").empty()) {
     r.summary = std::string("No ") + (pirates_moon ? "Pirate's Moon" : "MechWarrior 3") + " was found in " + dir + ": it has no zbd folder with the game's data.";
     return r;
