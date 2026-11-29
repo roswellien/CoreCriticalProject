@@ -2,7 +2,7 @@
 """The test ledger: a test that passed is not run again on the same code.
 
     tools/test_ledger.py run <test binary> [--tests a,b,...] [--programs bin,...] [--data path,...]
-                             [--force --reason TEXT] [--mem-gb N] [--secs N]
+                             [--force] [--reason TEXT] [--mem-gb N] [--secs N]
     tools/test_ledger.py status <test binary> [--tests a,b,...] [--programs bin,...] [--data path,...]
     tools/test_ledger.py selftest
 
@@ -27,10 +27,14 @@ last result on this fingerprint is a pass, runs the rest in one process through
 MW3_TEST under tests/differential/run_capped.py, and adds one line to the ledger
 for each `ok` or `FAIL` the binary prints. A test that failed, or never ran on
 this code, runs. --force runs them all and marks its lines "forced", with the
---reason it requires.
+--reason it requires. Two runs need a --reason too, logged on their lines: one
+without --tests (a whole binary) and one the ledger estimates at 30 minutes or
+more (the sum of each test's last recorded time, from any code; a test with
+no time recorded counts as none). docs/testing.md, The test ledger.
 
 The ledger is one JSON line a result: test, repo, fingerprint, result, time,
-commit, binary, and "forced" and "reason" when forced. It is $MW3_TEST_LEDGER, else this
+commit, binary, secs (the time since the line before it), "reason" when one
+was given, and "forced" when forced. It is $MW3_TEST_LEDGER, else this
 machine's shared one (KEEP_LEDGER below) when that folder exists, else
 test-ledger.jsonl in the build folder. docs/building.md, The test ledger.
 """
@@ -44,6 +48,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 try:
@@ -245,6 +250,18 @@ def append_ledger(path, rows):
             fcntl.flock(f, fcntl.LOCK_UN)
 
 
+LONG_RUN_SECS = 30 * 60
+
+
+def estimate_secs(rows, binary, repo, tests):
+    """The sum of each test's last recorded time in this binary and repo, on any code (none recorded: 0)."""
+    last = {}
+    for r in rows:
+        if r.get('binary') == binary and r.get('repo') == repo and 'secs' in r:
+            last[r['test']] = r['secs']
+    return sum(last.get(t, 0) for t in tests)
+
+
 def last_results(rows, fp):
     """test -> its last row on this fingerprint."""
     last = {}
@@ -293,11 +310,17 @@ def cmd_status(args):
 
 
 def cmd_run(args):
-    if args.force and not (args.reason or '').strip():
+    reason = (args.reason or '').strip()
+    if args.force and not reason:
         die('--force needs --reason "why these run again on code they passed on" (it goes in the ledger)')
+    if not args.tests and not reason:
+        die('no --tests: a whole binary runs only with --reason "why all of it" (it goes in the ledger); '
+            'pick --tests by what changed')
     binary, build, source, targets, fp, names, requested = prepare(args)
     path = ledger_path(build)
-    last = last_results(read_ledger(path), fp)
+    rows_before = read_ledger(path)
+    last = last_results(rows_before, fp)
+    repo = repo_name(source, args.repo)
     to_run = []
     for t in requested:
         r = last.get(t)
@@ -308,6 +331,10 @@ def cmd_run(args):
     if not to_run:
         print(f'test_ledger: all {len(requested)} passed on this code (fingerprint {fp}); nothing run')
         return 0
+    est = estimate_secs(rows_before, binary.name, repo, to_run)
+    if est >= LONG_RUN_SECS and not reason:
+        die(f'{len(to_run)} to run, about {est / 60:.0f} min from their last times: a run of 30 min or more needs '
+            '--reason "why" (it goes in the ledger)')
     env = dict(os.environ)
     env.pop('MW3_TEST', None)
     env.pop('MW3_SKIP', None)
@@ -329,23 +356,27 @@ def cmd_run(args):
     cmd = [sys.executable, str(capped), '--mem-gb', str(args.mem_gb), '--secs', str(args.secs), '--', str(binary)]
     proc = subprocess.Popen(cmd, env=env, cwd=str(source), stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                             text=True, errors='replace', bufsize=1)
-    seen = {}
+    seen, secs = {}, {}
+    mark = time.monotonic()
     for line in proc.stdout:
         sys.stdout.write(line)
         m = RESULT_LINE.match(line.rstrip('\n'))
         if m:
+            now_m = time.monotonic()
             seen[m.group(2)] = m.group(1)
+            secs[m.group(2)] = round(now_m - mark, 2)  # a binary that buffers its output puts the time on its first lines
+            mark = now_m
     code = proc.wait()
     now = datetime.datetime.now().astimezone().isoformat(timespec='seconds')
     commit = git(source, 'rev-parse', '--short=12', 'HEAD')
-    repo = repo_name(source, args.repo)
     rows = []
     for t, result in seen.items():
         row = {'test': t, 'repo': repo, 'fingerprint': fp, 'result': result, 'time': now, 'commit': commit,
-               'binary': binary.name}
+               'binary': binary.name, 'secs': secs[t]}
+        if reason:
+            row['reason'] = reason
         if args.force:
             row['forced'] = True
-            row['reason'] = args.reason
         rows.append(row)
     append_ledger(path, rows)
     missing = [t for t in to_run if t not in seen]
@@ -426,6 +457,8 @@ def selftest():
                 die('selftest: build failed: ' + r.stdout[-400:])
 
         def run(*extra):
+            if '--tests' not in extra and '--reason' not in extra:
+                extra = (*extra, '--reason', 'selftest: all three')
             r = subprocess.run(me + ['run', str(bin_), *extra], env=env, **quiet)
             return r.returncode, r.stdout + r.stderr
 
@@ -495,6 +528,22 @@ def selftest():
         (src / 'data' / 'table.json').write_text('{"a": 2}\n')
         code, out = run('--data', 'data')
         check('a change in a --data file reruns them', code == 0 and len(lines()) == n + 9, out)
+        r = subprocess.run(me + ['run', str(bin_)], env=env, **quiet)
+        check('a whole binary without --reason is refused, nothing run', r.returncode == 2 and
+              '--reason' in r.stderr and len(lines()) == n + 9, r.stdout + r.stderr)
+        check('a run records each test\'s time and its reason', all(isinstance(x.get('secs'), (int, float))
+              for x in lines()) and lines()[-1].get('reason') == 'selftest: all three', '')
+        (src / 'data' / 'table.json').write_text('{"a": 3}\n')
+        append_ledger(ledger, [{'test': 'alpha', 'repo': lines()[-1]['repo'], 'binary': 'selftests',
+                                'fingerprint': 'old', 'result': 'ok', 'time': 't', 'secs': 1900}])
+        code, out = run('--data', 'data', '--tests', 'alpha,beta')
+        check('a run estimated at 30 min or more without --reason is refused', code == 2 and
+              'needs --reason' in out and len(lines()) == n + 10, out)
+        code, out = run('--data', 'data', '--tests', 'beta')
+        check('the same code, only the short test: runs', code == 0 and len(lines()) == n + 11, out)
+        code, out = run('--data', 'data', '--tests', 'alpha', '--reason', 'selftest: the long one')
+        check('the long one with --reason runs, the reason on its line', code == 0 and len(lines()) == n + 12 and
+              lines()[-1].get('reason') == 'selftest: the long one', out)
         r = subprocess.run(me + ['status', str(bin_)], env=env, **quiet)
         check('status names what passed on this code', 'alpha: passed on this code' in r.stdout and
               'beta: passed on this code' in r.stdout, r.stdout + r.stderr)
@@ -518,7 +567,8 @@ def main():
         p.add_argument('--repo', help='the repo name for the ledger (default: the remote main HEAD is nearest)')
         if name == 'run':
             p.add_argument('--force', action='store_true', help='run passed tests too (logged as forced; needs --reason)')
-            p.add_argument('--reason', help='why --force runs them again (required with it; written to the ledger)')
+            p.add_argument('--reason', help='why: required with --force, without --tests, and for a run estimated at '
+                                            '30 min or more; written to the ledger')
             p.add_argument('--mem-gb', type=float, default=8)
             p.add_argument('--secs', type=float, default=1800)
     sub.add_parser('selftest')
