@@ -21,7 +21,7 @@ everything is implemented. What is built today is the status in [README.md](READ
 **Shared material**
 
 - Schema files: [schemas/](schemas/).
-- Example packs, one valid of each shape and one broken per rule:
+- Example packs, one valid of each shape and one broken per pack check rule:
   [tests/fixtures/packs/](../../tests/fixtures/packs/README.md).
 - The check: `python tools/check.py --only pack-contracts`. To check one pack folder:
   `python tools/packs/check_pack.py <folder>`.
@@ -204,8 +204,8 @@ runtime's existing ones: `mw3` (the game's campaign), `ia` (Instant Action), `mp
     the folder names in the pack library.
 - **This is about a schema 3 pack's `visuals` only.** Gameplay stays in the tick files.
   The arguments the launcher passes today for schema 1 and 2 packs (`--cc-model` and the
-  like) are not affected. A visual with `needs_gameplay` is used in a run only when its
-  pack is listed in the file and its gameplay payload is mounted for that run.
+  like) are not affected. A visual with `needs_gameplay: true` is used in a run only when
+  its pack is listed in the file and its gameplay payload is mounted for that run.
 - **No file means no pack visual.** A missing file is not a problem: a start with only
   `--pack-library` and no `visuals.txt` draws nothing from a pack's `visuals`, so a
   plain start is unchanged. An empty file also means none is on. A file that is there
@@ -225,19 +225,20 @@ runtime's existing ones: `mw3` (the game's campaign), `ia` (Instant Action), `mp
   - At install, a schema 3 pack with a `visuals` section gets a line at the end of the
     file, so its visuals are on without a further step and it does not outrank what
     the player already ordered. A pack that is being updated keeps its line and its
-    place, or stays unlisted if it was.
+    place if it still has a `visuals` section and loses its line if it no longer has
+    one. A pack that was not listed stays unlisted.
 - **Visuals are decided at start.** The runtime does not write the file in this version
   and the in-game MODS screen changes tick files only, so a change to which packs'
   visuals are on shows from the next start, and a pack ticked on the MODS screen but
   not listed runs its gameplay without its visuals. A later contract change may let
   the MODS screen write this file; that is why it is a file and not an argument.
-- **For `pack-dependency-missing`:** a visual-only pack counts as on only when it is
-  listed. A pack with a `gameplay` section counts as on by its gameplay (mounted in a
-  run; in the content report, ticked for at least one entry or owning a campaign
-  entry), whether or not it is listed.
+- **For `pack-dependency-missing`:** a usable visual-only pack counts as on only when it
+  is listed. A usable pack with a `gameplay` section counts as on by its gameplay
+  (mounted in a run; in the content report, ticked for at least one entry or owning a
+  campaign entry), whether or not it is listed.
 - **Uninstall** removes the pack's folder, its line from every `mods.txt` and its line
-  from `visuals.txt`. Saves are left alone; the runtime already names a missing mech
-  or weapon.
+  from `visuals.txt`, when that file exists, leaving an empty file if no line remains.
+  Saves are left alone; the runtime already names a missing mech or weapon.
 
 ### Settled questions
 
@@ -291,8 +292,8 @@ example packs.
 A problem has a `code` from [Problem codes](#problem-codes), a `severity` (`error`: the
 item or source is left out with nothing in its place; `warning`: nothing usable is left
 out: the item or source is used, a base model or texture is used in its place, or a
-line of a state file is skipped), a plain-sentence `message`, and where they apply
-a `file` and a `line`.
+state file or a line in it is skipped), a plain-sentence `message`, and where they
+apply a `file` and a `line`.
 
 ### Rules
 
@@ -302,16 +303,18 @@ a `file` and a `line`.
 - **The report reads the same `visuals.txt` as a start does.** When the file is there
   (also when empty or unreadable), a pack that is not listed keeps its own `used` as it
   would be, each of its visuals is reported with `used: false`, and no problem is added
-  for being unlisted. A listed pack's visual is reported with `used: false` when it
+  for being unlisted. A visual that is off, here or under the `needs_gameplay` rule, is
+  still checked: a problem with its target or dependency is reported as it would be
+  were it on. A listed pack's visual is reported with `used: false` when it
   loses to an earlier listed pack's binding of the same thing that is itself used
   ([contract 4](#4-visual-binding-rules)). Problems found in the file are in the
   top-level `problems`.
 - **`needs_gameplay` in the report.** A visual with `needs_gameplay: true` is used only
   when both hold, as well as every other rule (target, dependency, first wins): its
   pack counts as listed, and its pack is ticked for at least one entry or owns a
-  campaign entry. When they do not hold it is reported with `used: false` and no
-  problem. The second part is the report's form of contract 2's "its gameplay payload
-  is mounted for that run", since the report mounts nothing.
+  campaign entry. When they do not hold it is reported with `used: false`, and that
+  alone adds no problem. The second part is the report's form of contract 2's "its
+  gameplay payload is mounted for that run", since the report mounts nothing.
 - **When the file is not there, the report is a plain inventory.** Every usable pack
   counts as listed, and no visual loses to another pack, since there is no order. This
   is what the report did before the file existed, and it differs on purpose from a

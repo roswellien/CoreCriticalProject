@@ -33,8 +33,8 @@ built against, by their number in [contracts.md](contracts.md).
   example packs in `tests/fixtures/packs/` (no original game files in them), and the
   pack check in `tools/packs/`.
 - **Delivers:** each contract's open questions closed, a schema file per contract, and a
-  small set of example packs: one valid pack of each kind, and one broken pack per rule a
-  contract states.
+  small set of example packs: one valid pack of each kind, and one broken pack per pack
+  check rule a contract states.
 - **Depends on:** nothing. It goes first.
 
 ### B. Runtime: gameplay delivery
