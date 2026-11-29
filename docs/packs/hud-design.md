@@ -2,7 +2,8 @@
 
 Design for issue 686, 2026-11-28. This is a proposal for the owner to agree before a
 contract PR. It changes no contract, schema or runtime behavior. The ten decisions in
-[the pack README](README.md#decisions) stand.
+[the pack README](README.md#decisions) stand. The owner's answers so far are in
+[Owner direction](#owner-direction-2026-11-28).
 
 Recommend named artwork first, then visual layout, then a small set of data-only
 elements. Keep `ui` and `game:mw3`. Give `ui` a typed HUD profile. Keep old hash-named
@@ -26,6 +27,44 @@ Terms used below:
 - Premultiplied alpha means RGB color has already been multiplied by that opacity.
 - An enum is a fixed set of named states. RNG state controls the sequence of random numbers.
 - FP state is the processor's floating-point rounding and exception state.
+
+## Owner direction, 2026-11-28
+
+The owner read this note and answered on 2026-11-28. Where this section and a later
+section disagree, this section wins.
+
+**Agreed.** Decisions 1, 2, 9 and 10 in [section 10](#10-decisions-for-the-owner):
+named artwork is the first slice, `ui` gains a typed HUD profile, the launcher shows
+the resolved per-piece list, and C and E take the narrow folder extensions.
+
+**Contract in three steps, not one.** The first contract PR covers named artwork only.
+The layout contract is written once named artwork works in a live native run. The
+element contract follows the layout contract. Sections 3 to 5 stay a proposal until
+then, and decisions 3 to 8 stay open.
+
+**What the owner wants modders to be able to make.** All three stages are wanted:
+reskins, new layouts and new readouts. The owner named weapon ranges, weapon groups
+and new reticles as examples of readouts. This note, as first written, does not
+deliver all three:
+
+| Wanted | What this note gives | Gap for the later contracts to settle |
+| --- | --- | --- |
+| New reticles | Replacement artwork per `aim.state`, tint, size and hide. The aim point cannot move. | A reticle that shows whether the target is in range needs an in-range value. Packs cannot compare two numbers, so the runtime must supply it. |
+| Weapon groups | `weapons[]` rows in native group order with a `mark` field. | No field says which group a weapon is in. |
+| Weapon ranges | Nothing. `weapons[]` has no range field. | A per-weapon range field. |
+
+The native HUD already reads two of these: `weapon_group` gives a weapon's group and
+`group_range` gives the current group's longest range (both in [hud.h][hud-h] and
+[app_hud.cpp][app-hud]; from reading, not run). Whether a weapon's own range counts
+as information the original game already shows the player, and so may be used by a
+visual-only pack, is not established here. The element contract must settle that
+with evidence before any of the three fields is admitted.
+
+**Order.** Adding elements is wanted as much as rearranging, so the element work
+(tasks 15 and 16) moves ahead of the complex pieces (tasks 11 to 14). It needs the
+value snapshots and the two added layers, not the radar, target panel or MFD work.
+The task numbers in section 9 are kept as written; the order is 1 to 10, then 15
+and 16, then 11 to 14, then 17 and 18.
 
 ## Evidence used
 
@@ -822,10 +861,12 @@ seams and their existing tests; E owns the HUD exporter alongside Mod Tools. Kee
 the runtime seam and loader changes in separate PRs as listed. Until that division
 is agreed, the list is a proposal, not a claim that C may edit any runtime folder.
 
-1. **A: agree the HUD contract and shared examples.** Amend contracts 1-4 as needed,
-   schemas and example packs only. Define names, profile support, limits,
-   conflict/context report fields and all problem codes. Include a valid named-art
-   pack, mixed layout/element pack, legacy pack and a broken case per rule. Check schema
+1. **A: agree the named-artwork contract and shared examples.** Amend contracts 1-4
+   as needed, schemas and example packs only. Define names, profile support, limits,
+   conflict/context report fields and the problem codes for named artwork. Layout and
+   elements get their own contract PRs later (see Owner direction): the layout
+   contract before task 9 and the element contract before task 15. Include a valid
+   named-art pack, a legacy pack and a broken case per rule. Check schema
    acceptance/rejection against those examples; keep old pack examples valid. Obtain
    affected-stream review under the existing contract-change rule.
 2. **A: record HUD ownership.** Amend `workstreams.md` with the narrow folder and test
@@ -894,6 +935,9 @@ is agreed, the list is a proposal, not a claim that C may edit any runtime folde
     original comparisons. Record remaining platform/fidelity limits before release.
 
 ## 10. Decisions for the owner
+
+The owner agreed decisions 1, 2, 9 and 10 on 2026-11-28. Decisions 3 to 8 stay open
+until the layout and element contracts are written.
 
 1. **Should named artwork be the first usable slice?** Recommend yes, through task 6.
    It removes the pixel-hash authoring dependency with few original-game seams.
