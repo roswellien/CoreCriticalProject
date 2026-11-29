@@ -669,14 +669,14 @@ begin
   if not Result then Say('skipped a line of rebuild-files.sha256 that leaves its folder: ' + Rel);
 end;
 
-{ Old installs no uninstaller points to (re-setup-kit docs/plan-old-installs.md; the kit's clear_old_installs at the
-  game's start is the same rule). A folder is cleared only when it is not this install's, not a registered
-  InstallLocation of either AppId, a real folder (never a link or junction), and holds Inno's unins000.dat or .exe: a
-  zip copy, our mark alone or the player's folder never qualifies. Only what we shipped there goes, each file only while
-  its SHA-256 is the one we shipped: the lines of its rebuild-files.sha256, else (a Setup from before the record, MW3
-  before 1.8.0) the known-files table (tools/package/known-files.txt: every name and sum any earlier zip held). Never a
-  file in install\, music\ or video\ (the player's game files, rips and movies). A changed or unknown file stays and is
-  said on the finish page; a folder cleared whole is said in the log only. }
+// Old installs no uninstaller points to (re-setup-kit docs/plan-old-installs.md; the kit's clear_old_installs at the
+// game's start is the same rule). A folder is cleared only when it is not this install's, not a registered
+// InstallLocation of either AppId, a real folder (never a link or junction), and holds Inno's unins000.dat or .exe: a
+// zip copy, our mark alone or the player's folder never qualifies. Only what we shipped there goes, each file only while
+// its SHA-256 is the one we shipped: the lines of its rebuild-files.sha256, else (a Setup from before the record, MW3
+// before 1.8.0) the known-files table (tools/package/known-files.txt: every name and sum any earlier zip held). Never a
+// file in install\, music\ or video\ (the player's game files, rips and movies). A changed or unknown file stays and is
+// said on the finish page; a folder cleared whole is said in the log only.
 function IsLinkOrJunction(const Dir: String): Boolean;
 var
   F: TFindRec;
@@ -684,7 +684,7 @@ begin
   Result := True;
   if not FindFirst(RemoveBackslash(Dir), F) then exit;
   try
-    Result := (F.Attributes and $400) <> 0;  { FILE_ATTRIBUTE_REPARSE_POINT }
+    Result := (F.Attributes and $400) <> 0;  // FILE_ATTRIBUTE_REPARSE_POINT
   finally
     FindClose(F);
   end;
@@ -701,7 +701,7 @@ begin
   if IsWin64 and RegQueryStringValue(HKLM64, Key, 'InstallLocation', Loc) and (CompareText(RemoveBackslash(Loc), Dir) = 0) then Result := True;
 end;
 
-{ Proven: the folder this AppId's own registration named before this install (its Setup's, uninstaller or not). }
+// Proven: the folder this AppId's own registration named before this install (its Setup's, uninstaller or not).
 function IsOldInstall(const Dir: String; Proven: Boolean): Boolean;
 begin
   Result := DirExists(Dir) and (CompareText(Dir, RemoveBackslash(ExpandConstant('{app}'))) <> 0) and
@@ -710,7 +710,7 @@ begin
             (Proven or FileExists(AddBackslash(Dir) + 'unins000.dat') or FileExists(AddBackslash(Dir) + 'unins000.exe'));
 end;
 
-{ install\, music\, video\: never followed. }
+// install\, music\, video\: never followed.
 function PlayersPart(const Rel: String): Boolean;
 var
   First: String;
@@ -730,8 +730,8 @@ begin
   end;
 end;
 
-{ Rel in Dir when its sum is Sum: 1 removed (then the folders it leaves empty), 2 ours but not removable (no rights),
-  0 not ours, not there, or reached through a link (never followed). }
+// Rel in Dir when its sum is Sum: 1 removed (then the folders it leaves empty), 2 ours but not removable (no rights),
+// 0 not ours, not there, or reached through a link (never followed).
 function RemoveIfOurs(const Dir, Rel, Sum: String): Integer;
 var
   Path, Up: String;
@@ -784,7 +784,7 @@ begin
     for I := 0 to Lines.Count - 1 do begin
       if (Length(Lines[I]) < 67) or (Lines[I][1] = '#') then continue;
       Sum := Copy(Lines[I], 1, 64);
-      Rel := TrimText(Copy(Lines[I], 66, MaxInt));  { "<64 hex>  <path>" }
+      Rel := TrimText(Copy(Lines[I], 66, MaxInt));  // "<64 hex>  <path>"
       if (Rel <> '') and (Rel[1] = '*') then Rel := Copy(Rel, 2, MaxInt);
       if (Rel = '') or not SafeRel(Rel) then continue;
       if PlayersPart(Rel) then begin
@@ -803,8 +803,8 @@ begin
            end;
       end;
     end;
-    { What we shipped that is still there (changed since): said. The table lists a name once per sum, so a file is
-      kept only when none of its sums matched. }
+    // What we shipped that is still there (changed since): said. The table lists a name once per sum, so a file is
+    // kept only when none of its sums matched.
     for I := 0 to Lines.Count - 1 do begin
       if (Length(Lines[I]) < 67) or (Lines[I][1] = '#') then continue;
       Rel := TrimText(Copy(Lines[I], 66, MaxInt));
@@ -824,7 +824,7 @@ begin
     Done.Free;
   end;
   if Refused > 0 then begin
-    { The record, unins000.* and the mark stay, so the game's start finds the folder and tries again. }
+    // The record, unins000.* and the mark stay, so the game's start finds the folder and tries again.
     Note('The earlier MechWarrior 3 folder ' + Dir + ' can''t be cleared without an administrator; the game will try again at its next start.');
     exit;
   end;
@@ -832,8 +832,8 @@ begin
   DeleteFile(AddBackslash(Dir) + 'unins000.exe');
   DeleteFile(AddBackslash(Dir) + 'unins000.dat');
   DeleteFile(AddBackslash(Dir) + 'unins000.msg');
-  { The mark goes only with the folder: one still holding anything keeps it (the game's start and TidyOldDefault find
-    the folder by it; bt dev 2, cases 6 and 9). }
+  // The mark goes only with the folder: one still holding anything keeps it (the game's start and TidyOldDefault find
+  // the folder by it; bt dev 2, cases 6 and 9).
   if not HoldsAnything(Dir) or (OnlyMarkLeft(Dir) and MarkedForUs(Dir) and DeleteFile(AddBackslash(Dir) + Mark)) then RemoveDir(Dir);
   RepointPins(Dir + '\mw3.exe', ExpandConstant('{app}\mw3.exe'));
   if ByTable then Say(Dir + ': by name and sum, no record');
@@ -845,7 +845,7 @@ begin
     Note('The earlier MechWarrior 3 folder ' + Dir + ' was cleared; what is left in it is yours and stayed.');
 end;
 
-{ The folders an earlier Setup of ours used, both scopes: the old default and the family's. }
+// The folders an earlier Setup of ours used, both scopes: the old default and the family's.
 procedure ClearOldInstalls();
 begin
   ClearOldInstall(ExpandConstant('{commonpf64}\') + OldDefaultName, False);
