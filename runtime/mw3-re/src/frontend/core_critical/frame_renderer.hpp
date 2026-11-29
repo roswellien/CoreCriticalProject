@@ -10,6 +10,8 @@
 #include "renderer/original_rigid_capture.hpp"
 #include "renderer/preload_budget.hpp"
 #include "renderer/renderer_bridge_config.hpp"
+#include "renderer/texture_source.hpp"
+#include "renderer/texture_staging.hpp"
 #include "producer_view_test_hook.hpp"
 
 namespace mw34::vkscene {
@@ -78,6 +80,8 @@ struct NamedTextureTestState {
   unsigned width{}, height{}, source_width{}, source_height{};
   bool generated_rgba{};
   std::vector<std::uint32_t> pixels;
+  // The 16-bit format the frontend tagged the texels with (#518).
+  mw34::texture_staging::Pack16 pack16{};
 };
 NamedTextureTestState named_texture_state(VulkanFrameRenderer &renderer,
                                           int32_t handle);
@@ -147,6 +151,14 @@ bool has_texture_receipt(VulkanFrameRenderer &renderer, int32_t handle,
                          bool sharp = false);
 bool is_texture_gpu_resident(VulkanFrameRenderer &renderer, int32_t handle,
                              bool sharp = false);
+// Texture memory lines printed after mission preloads so far (#518).
+std::size_t texture_memory_log_count(VulkanFrameRenderer &renderer);
+// The source the renderer recorded for a texture's GPU copy (#518).
+mw34::vkscene::TextureSource texture_source(VulkanFrameRenderer &renderer, int32_t handle,
+                                            bool sharp = false);
+// The storage format of a texture's GPU copy (#518).
+mw34::texture_staging::Pack16 texture_format(VulkanFrameRenderer &renderer, int32_t handle,
+                                             bool sharp = false);
 bool has_partial_texture_cache_entry(VulkanFrameRenderer &renderer,
                                      int32_t handle, bool sharp = false);
 bool is_model_geometry_gpu_uploaded(VulkanFrameRenderer &renderer,
@@ -155,6 +167,19 @@ bool has_partial_model_buffer_entry(VulkanFrameRenderer &renderer,
                                     std::uint64_t geometry_key);
 // #496: "video memory full" lines logged so far, and render() calls so far.
 std::size_t video_memory_full_log_count(VulkanFrameRenderer &renderer);
+// #521: memory tables printed this session, and heaps whose reported use fits
+// their size (of how many heaps).
+std::size_t memory_table_log_count(VulkanFrameRenderer &renderer);
+std::size_t memory_report_heaps_within_size(VulkanFrameRenderer &renderer, std::size_t &heaps);
+// #521: the session object the current backend reports into, and whether it
+// has printed the renderer header block.
+const void *health_session_of(VulkanFrameRenderer &renderer);
+bool renderer_header_printed(VulkanFrameRenderer &renderer);
+// #521 device fault report: whether this renderer's device is the one a lost
+// device reports from, and whether VK_EXT_device_fault is on for it.
+bool is_device_fault_owner(VulkanFrameRenderer &renderer);
+bool device_fault_enabled(VulkanFrameRenderer &renderer);
+bool any_device_fault_owner();
 std::uint64_t scene_render_frame(VulkanFrameRenderer &renderer);
 void free_unused_model_buffers(VulkanFrameRenderer &renderer, std::uint64_t min_age_frames);
 void free_unused_textures(VulkanFrameRenderer &renderer, std::uint64_t min_age_frames);
