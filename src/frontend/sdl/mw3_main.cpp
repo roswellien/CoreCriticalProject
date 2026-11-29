@@ -1908,14 +1908,18 @@ int run(const Args& a, platform::VideoForWindows* vfw) {
           return zin::command(cmd) | (s_fire && cmd == 0x3d ? 1u : 0u);
         };
       // --net-drive SEED (ours, the soak test's): the pilot's commands a pattern
-      // from the first Core frame on (app_mech.h).
+      // from the first Core frame on (app_mech.h), timed by the mission's clock
+      // (2026-11-29: by the wall's, a loaded machine fired fewer game seconds).
       static double s_drive_from = -1;
+      static float s_drive_clock = 0;
       static uint32_t s_drive_seed = 0;
       if (a.net_drive >= 0) {
         s_drive_seed = static_cast<uint32_t>(a.net_drive);
         mech3::controls_calls().command = [](int cmd) {
           if (s_drive_from < 0) return zin::command(cmd);
-          return zin::command(cmd) | mech3::program_net_drive(cmd, SDL_GetTicks() / 1000.0 - s_drive_from, s_drive_seed);
+          const float c = mech3::missions().clock;
+          return zin::command(cmd) |
+                 mech3::program_net_drive(cmd, mech3::missions().clock_down ? s_drive_clock - c : c - s_drive_clock, s_drive_seed);
         };
       }
       bool net_core = false, net_over = false;
@@ -1929,6 +1933,7 @@ int run(const Args& a, platform::VideoForWindows* vfw) {
           net_core = true;
           s_drive_from = SDL_GetTicks() / 1000.0;
           if (a.net_minutes > 0) mech3::missions().clock = a.net_minutes * 60.0f, mech3::missions().clock_down = 1;
+          s_drive_clock = mech3::missions().clock;
         }
         // --net-drive: a kill staged on the pilot every two minutes, from a
         // minute in, staggered by the seed (the scores' traffic, the respawn).
