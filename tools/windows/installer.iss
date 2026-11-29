@@ -701,12 +701,13 @@ begin
   if IsWin64 and RegQueryStringValue(HKLM64, Key, 'InstallLocation', Loc) and (CompareText(RemoveBackslash(Loc), Dir) = 0) then Result := True;
 end;
 
-function IsOldInstall(const Dir: String): Boolean;
+{ Proven: the folder this AppId's own registration named before this install (its Setup's, uninstaller or not). }
+function IsOldInstall(const Dir: String; Proven: Boolean): Boolean;
 begin
   Result := DirExists(Dir) and (CompareText(Dir, RemoveBackslash(ExpandConstant('{app}'))) <> 0) and
             not IsRegisteredAt(Dir, '{#AloneKeyName}') and not IsRegisteredAt(Dir, '{#SharedKeyName}') and
             not IsLinkOrJunction(Dir) and
-            (FileExists(AddBackslash(Dir) + 'unins000.dat') or FileExists(AddBackslash(Dir) + 'unins000.exe'));
+            (Proven or FileExists(AddBackslash(Dir) + 'unins000.dat') or FileExists(AddBackslash(Dir) + 'unins000.exe'));
 end;
 
 { install\, music\, video\: never followed. }
@@ -741,14 +742,14 @@ begin
   while (Length(Up) > Length(Dir)) and RemoveDir(Up) do Up := ExtractFileDir(Up);
 end;
 
-procedure ClearOldInstall(const Dir: String);
+procedure ClearOldInstall(const Dir: String; Proven: Boolean);
 var
   Text, Rel, Sum, Kept: String;
   Lines, Done: TStringList;
   I, Gone, Stayed: Integer;
   ByTable: Boolean;
 begin
-  if not IsOldInstall(Dir) then exit;
+  if not IsOldInstall(Dir, Proven) then exit;
   Gone := 0;
   Stayed := 0;
   Kept := '';
@@ -820,11 +821,11 @@ end;
 { The folders an earlier Setup of ours used, both scopes: the old default and the family's. }
 procedure ClearOldInstalls();
 begin
-  ClearOldInstall(ExpandConstant('{commonpf64}\') + OldDefaultName);
-  ClearOldInstall(ExpandConstant('{commonpf32}\') + OldDefaultName);
-  ClearOldInstall(ExpandConstant('{userpf}\') + OldDefaultName);
-  ClearOldInstall(ExpandConstant('{commonpf64}\BattleTech\') + GameName);
-  ClearOldInstall(ExpandConstant('{userpf}\BattleTech\') + GameName);
+  ClearOldInstall(ExpandConstant('{commonpf64}\') + OldDefaultName, False);
+  ClearOldInstall(ExpandConstant('{commonpf32}\') + OldDefaultName, False);
+  ClearOldInstall(ExpandConstant('{userpf}\') + OldDefaultName, False);
+  ClearOldInstall(ExpandConstant('{commonpf64}\BattleTech\') + GameName, False);
+  ClearOldInstall(ExpandConstant('{userpf}\BattleTech\') + GameName, False);
 end;
 
 procedure WriteMark();
@@ -902,9 +903,9 @@ end;
 
 procedure TidyOldDefaults();
 begin
-  TidyOldDefault(ExpandConstant('{commonpf64}\') + OldDefaultName);
-  TidyOldDefault(ExpandConstant('{commonpf32}\') + OldDefaultName);
-  TidyOldDefault(ExpandConstant('{userpf}\') + OldDefaultName);
+  TidyOldDefault(ExpandConstant('{commonpf64}\') + OldDefaultName, False);
+  TidyOldDefault(ExpandConstant('{commonpf32}\') + OldDefaultName, False);
+  TidyOldDefault(ExpandConstant('{userpf}\') + OldDefaultName, False);
 end;
 
 procedure CurStepChanged(CurStep: TSetupStep);
@@ -917,7 +918,7 @@ begin
   WriteMark();
   WriteRoot();
   if (OldDir <> '') and not OldInPlace then MoveFromOld();
-  if (OwnPrev <> '') and IsOldDefault(OwnPrev) then ClearOldInstall(OwnPrev);
+  if (OwnPrev <> '') and IsOldDefault(OwnPrev) then ClearOldInstall(OwnPrev, True);
   ClearOldInstalls();
   TidyOldDefaults();
 end;
