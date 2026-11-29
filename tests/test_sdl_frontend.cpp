@@ -17,6 +17,7 @@
 #include <thread>
 #if !defined(_WIN32)
 #include <fcntl.h>
+#include <atomic>
 #include <spawn.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
@@ -9965,6 +9966,53 @@ TEST(sdl_program_launcher_checks_for_updates) {
   EXPECT(run("missing|older").rfind("This is the newest MechWarrior 3 Rebuild (", 0) == 0);  // the backup down
   EXPECT(run("missing|broken").find("Could not check for updates") == 0);
   for (const char* k : {"MW3_LAUNCHER_FRAMES", "MW3_LAUNCHER_FRAMES_HOLD", "MW3_LAUNCHER_NAV", "MW3_UPDATE_API", "MW3_LAUNCHER_UPDATE_GO"}) unsetenv(k);
+  fs::remove_all(dir, ec);
+}
+
+// MW3_LAUNCHER_FRAMES_HOLD=checks (2026-11-28): a check that answers after the frames run out. The update list is a
+// FIFO written 5 s after the start, the run 60 frames: held, the run waits and logs the verdict; unset, it quits
+// first with none (the "older" intermittent on a loaded machine). POSIX only (mkfifo), as this section is.
+TEST(sdl_program_launcher_frames_hold_waits_for_a_late_check) {
+  namespace fs = std::filesystem;
+  std::error_code ec;
+  const fs::path dir = fs::path(MW3_TEST_TMP) / "launcher_frames_hold";
+  fs::remove_all(dir, ec);
+  fs::create_directories(dir / "wd", ec);
+  std::ofstream(dir / "wd" / "mw3.cfg") << "install=" << MW3_GAME_DIR << "\n";
+  const fs::path fifo = dir / "list.json";
+  auto run = [&](bool hold) {
+    fs::remove(fifo, ec);
+    EXPECT(mkfifo(fifo.c_str(), 0600) == 0);
+    std::atomic<bool> stop{false};
+    std::thread late([&] {  // the answer, 5 s on, only to a reader still there (never blocks on one gone)
+      for (int i = 0; i < 100 && !stop; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(50));
+      const int fd = open(fifo.c_str(), O_WRONLY | O_NONBLOCK);
+      if (fd >= 0) (void)!write(fd, "[]", 2), close(fd);
+    });
+    setenv("MW3_UPDATE_API", ("file://" + fifo.string()).c_str(), 1);
+    setenv("MW3_LAUNCHER_FRAMES", "60", 1);
+    if (hold) setenv("MW3_LAUNCHER_FRAMES_HOLD", "checks", 1);
+    else unsetenv("MW3_LAUNCHER_FRAMES_HOLD");
+    const std::string log = (dir / (hold ? "held.log" : "unheld.log")).string();
+    const auto t0 = std::chrono::steady_clock::now();
+    const pid_t pid = spawn_launcher({"--write-dir", (dir / "wd").string(), "--window", "640x480", "--hidden", "--nosound"}, log);
+    int status = 0;
+    EXPECT(pid > 0 && waited(pid, &status, 60) && WIFEXITED(status));
+    const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    stop = true;
+    late.join();
+    { const int fd = open(fifo.c_str(), O_RDONLY | O_NONBLOCK); if (fd >= 0) close(fd); }  // a check thread's open let go
+    std::ifstream f(log);
+    const std::string text((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+    const bool verdict = text.find("update check at the start: ") != std::string::npos;
+    std::printf("  %s: %.1f s, verdict %s\n", hold ? "held" : "unheld", secs, verdict ? "logged" : "none");
+    return std::make_pair(verdict, secs);
+  };
+  const auto held = run(true);
+  EXPECT(held.first && held.second >= 4.5);  // waited for the answer
+  const auto unheld = run(false);
+  EXPECT(!unheld.first && unheld.second < 4.5);  // the plain quit, before it
+  for (const char* k : {"MW3_UPDATE_API", "MW3_LAUNCHER_FRAMES", "MW3_LAUNCHER_FRAMES_HOLD"}) unsetenv(k);
   fs::remove_all(dir, ec);
 }
 
