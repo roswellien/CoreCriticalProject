@@ -40,7 +40,8 @@ the resolved per-piece list, and C and E take the narrow folder extensions.
 **Contract in three steps, not one.** The first contract PR covers named artwork only.
 The layout contract is written once named artwork works in a live native run. The
 element contract follows the layout contract. Sections 3 to 5 stay a proposal until
-then, and decisions 3 to 8 stay open.
+then, and decisions 3 to 8 stay open, except as the loadout policy below narrows
+decision 4.
 
 **What the owner wants modders to be able to make.** All three stages are wanted:
 reskins, new layouts and new readouts. The owner named weapon ranges, weapon groups
@@ -68,11 +69,14 @@ What the source shows (from reading, not run):
 
 So the note's rule in sections 4 and 5, read strictly, blocks per-weapon range, a
 group number for weapons outside the current group, and a selected-target-in-range
-value. The element contract needs an owner decision before it admits them:
+value. The owner settled the policy on 2026-11-28; two points remain for the
+element contract:
 
-- **Policy.** Whether fixed facts about the player's own loadout (a weapon's range,
-  its group) are allowed in a visual-only pack, while hidden live state (enemy data,
-  lock countdown) stays out.
+- **Policy (agreed).** A visual-only pack may show fixed facts about the player's
+  own loadout: each weapon's range and which group it is in. Hidden live state
+  (enemy data, lock countdown, anything in section 4's rejected list) stays out.
+  This widens the rule in sections 4 and 5 and answers decision 4 for these facts
+  only. Such a pack still does not count toward the multiplayer match.
 - **Evidence.** Whether the Mech Lab already shows the player each weapon's range
   and group before launch. That code was not read for this note.
 - **Details.** Whether range means the fixed figure or the live one (beams halve
