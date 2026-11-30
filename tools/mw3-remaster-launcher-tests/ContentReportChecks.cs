@@ -194,6 +194,22 @@ public static class ContentReportChecks
         var legacyDetails = Parse(legacySkinReport).Sources[0].Details;
         Assert(legacyDetails.Contains("skins: Vintage (Alt)") && !legacyDetails.Contains("(LOD"),
             "A legacy skin without lod must retain its original label.");
+        // Contract 4 permits 32 model-name characters and 40 pack-id characters.
+        // Parsing runs CheckDisplaySafety before the message reaches Details.
+        foreach (var lod in new[] { 0, 1 })
+        {
+            var model = new string('m', 32);
+            var pack = new string('p', 40);
+            var message = $"Model {model} uses LOD {lod} from pack {pack} for missing LOD {1 - lod}.";
+            var fallback = JsonNode.Parse(skinLodExample)!.AsObject();
+            fallback["sources"]![0]!["problems"] = new JsonArray(new JsonObject
+            {
+                ["code"] = "visual-skin-lod-fallback", ["severity"] = "warning",
+                ["message"] = message, ["file"] = "pack.json"
+            });
+            Assert(Parse(fallback).Sources[0].Details.Contains(message),
+                "The longest valid fallback message must pass display safety unchanged.");
+        }
         foreach (var select in new Func<JsonObject, JsonObject>[]
         {
             root => root,

@@ -983,14 +983,10 @@ std::string content_report(const std::string &install, const std::string &write_
                 continue;
             const int missing = winners[0] ? 1 : 0;
             auto &owner = *winners[1 - missing];
-            // This message is built from inventory identities, not filesystem errors.
-            // The generic mod filter would erase the required colon in a target.
-            owner.value["problems"].push_back(
-                {{"code", "visual-skin-lod-fallback"},
-                 {"severity", "warning"},
-                 {"message", bounded(skin_lod_fallback_message(
-                                 key.first, key.second, missing, owner.folder_id), 400)},
-                 {"file", "pack.json"}});
+            const auto model = key.first.substr(std::string("mech-model:").size());
+            owner.value["problems"].push_back(issue(
+                "visual-skin-lod-fallback", "warning",
+                skin_lod_fallback_message(model, missing, owner.folder_id), "pack.json"));
         }
     }
     for (auto &source : sources) {
@@ -1015,7 +1011,7 @@ std::string content_report(const std::string &install, const std::string &write_
                std::make_pair(b.value["origin"], b.value["id"]);
     });
     Json document = {
-        {"report_version", "1.0"},
+        {"report_version", "1.4"},
         {"game_id", "mw3"},
         {"runtime_version", bounded(runtime_version.empty() ? "unknown" : runtime_version, 40)},
         {"sources", Json::array()},

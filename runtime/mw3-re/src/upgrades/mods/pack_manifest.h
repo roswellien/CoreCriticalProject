@@ -54,7 +54,7 @@ struct PackManifest {
 bool pack_relative_path_valid(const std::string &path);
 
 // Contract 4: registration and the selected report describe the same fallback.
-std::string skin_lod_fallback_message(const std::string &target, const std::string &name,
+std::string skin_lod_fallback_message(const std::string &model,
                                       int missing_lod, const std::string &pack);
 
 // Count directories as well as files, so empty directory trees cannot evade the

@@ -176,7 +176,7 @@ void register_pack_visuals(const std::string &library, const std::vector<std::st
                 skin.textures[slot] = skin.textures[source];
                 skin.pack_files[slot] = skin.pack_files[source];
                 log.push_back("visual-skin-lod-fallback: " + mech3::skin_lod_fallback_message(
-                    "mech-model:" + skin.chassis, skin.name, slot, packs[source]));
+                    skin.chassis, slot, packs[source]));
                 break;
             }
         }

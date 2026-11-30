@@ -362,10 +362,10 @@ void check_files(PackManifest &pack, const fs::path &folder, const Json &table,
 }
 } // namespace
 
-std::string skin_lod_fallback_message(const std::string &target, const std::string &name,
+std::string skin_lod_fallback_message(const std::string &model,
                                       int missing_lod, const std::string &pack) {
-    return target + " skin '" + name + "': missing LOD " + std::to_string(missing_lod) +
-           "; using LOD " + std::to_string(1 - missing_lod) + " from pack " + pack + ".";
+    return "Model " + model + " uses LOD " + std::to_string(1 - missing_lod) +
+           " from pack " + pack + " for missing LOD " + std::to_string(missing_lod) + ".";
 }
 
 bool pack_relative_path_valid(const std::string &path) {

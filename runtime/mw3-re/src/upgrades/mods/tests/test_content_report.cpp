@@ -176,7 +176,7 @@ TEST(content_report_inventory_ticks_order_shape_and_read_only) {
     const auto previous_library = mech3::mods_pack_library();
     const std::string bytes = test.report();
     const auto report = Json::parse(bytes);
-    EXPECT(report["report_version"] == "1.0");
+    EXPECT(report["report_version"] == "1.4");
     EXPECT(report["sources"].size() == 4);
     EXPECT(source(report, "gameplay")["adds"]["mechs"][0]["name"] == "testmech");
     EXPECT(source(report, "gameplay")["adds"]["weapons"][0]["name"] == "testgun");
@@ -313,10 +313,10 @@ TEST(content_report_all_contract_examples_remain_reportable) {
                 } else if (code == "hud-artwork-duplicate" || code == "hud-name-unknown" ||
                            code == "hud-registry-invalid" || code == "hud-registry-unsupported" ||
                            code == "hud-resource-invalid") {
-                    // Report 1.0 does not invoke the separate HUD registry reader.
+                    // The runtime does not invoke the separate HUD registry reader.
                     // Registry/record checks belong to its tests until task 6 wires
                     // contextual HUD reporting; typed manifest faults above still apply.
-                    EXPECT(report["report_version"] == "1.0");
+                    EXPECT(report["report_version"] == "1.4");
                     EXPECT(!report.contains("hud"));
                     EXPECT(!has_code(report["sources"][0], code));
                     EXPECT(report["sources"][0]["used"] == true);
@@ -931,7 +931,7 @@ TEST(content_report_command_validates_arguments_and_exit_codes) {
     auto result = report_command(test.root, valid);
     EXPECT(result.status == 0);
     EXPECT(result.error.empty());
-    EXPECT(Json::parse(result.output)["report_version"] == "1.0");
+    EXPECT(Json::parse(result.output)["report_version"] == "1.4");
     result = report_command(test.root, {"mw3", "--version"});
     EXPECT(result.status == -1);
     EXPECT(result.output.empty() && result.error.empty());
@@ -962,7 +962,7 @@ Json selection_report(const Library &test) {
                                  "docs/packs/schemas/content-report-v1.schema.json";
     const auto schema = Json::parse(read(schema_path));
     shape(report, schema, schema);
-    EXPECT(report["report_version"] == "1.0");
+    EXPECT(report["report_version"] == "1.4");
     return report;
 }
 
@@ -1297,7 +1297,7 @@ TEST(content_report_typed_hud_fault_excludes_pack_without_new_report_fields) {
                         {"options", {{"hud_profile", "future-hud"}}}};
     test.pack("hud", {{"visuals", {typed}}}, {{"ui/hud.json", "not JSON"}});
     auto report = Json::parse(test.report());
-    EXPECT(report["report_version"] == "1.0");
+    EXPECT(report["report_version"] == "1.4");
     EXPECT(!report.contains("hud"));
     EXPECT(source(report, "hud")["used"] == false);
     EXPECT(source(report, "hud")["problems"].size() == 1);
@@ -1306,7 +1306,7 @@ TEST(content_report_typed_hud_fault_excludes_pack_without_new_report_fields) {
     supported["options"]["hud_profile"] = "modular-hud-v1";
     test.pack("hud", {{"visuals", {supported}}}, {{"ui/hud.json", "not JSON"}});
     report = Json::parse(test.report());
-    EXPECT(report["report_version"] == "1.0");
+    EXPECT(report["report_version"] == "1.4");
     EXPECT(!report.contains("hud"));
     EXPECT(source(report, "hud")["used"] == true);
     EXPECT(source(report, "hud")["problems"].empty());
@@ -1418,44 +1418,62 @@ TEST(content_report_skin_lod_priority) {
 }
 
 TEST(content_report_skin_lod_fallback_scope) {
-    for (int lod = 0; lod != 2; ++lod) {
-        Library test;
-        auto visual = skin();
-        visual["lod"] = lod;
-        test.pack("owner", {{"visuals", Json::array({visual})}}, {{"stripe.txt", "authored"}});
-        auto ineligible = visual;
-        ineligible["name"] = "Gated";
-        ineligible["needs_gameplay"] = true;
-        test.pack("gated", {{"visuals", Json::array({ineligible})},
-                            {"gameplay", {{"root", "mod"}}}},
-                  {{"stripe.txt", "authored"}, {"mod/mod.txt", "name=Gated\n"}});
-        auto unknown = visual;
-        unknown["target"] = "mech-model:unknown";
-        test.pack("unknown", {{"visuals", Json::array({unknown})}}, {{"stripe.txt", "authored"}});
-        for (const std::string selection : {"absent", "", "pack=gated\npack=unknown\n",
-                                            "pack=owner\npack=gated\npack=unknown\n"}) {
-            if (selection != "absent")
-                put(test.library / "visuals.txt", selection);
-            const auto report = selection_report(test);
-            const auto &owner = source(report, "owner");
-            const bool used = selection == "absent" || selection.find("pack=owner") != std::string::npos;
-            const bool fallback = selection != "absent" && used;
-            EXPECT(owner["adds"]["skins"].size() == 1); // Never invent the fallback slot.
-            EXPECT(owner["adds"]["skins"][0]["name"] == "Stripe/lod/" + std::to_string(lod));
-            EXPECT(owner["adds"]["skins"][0]["used"] == used);
-            EXPECT(has_code(owner, "visual-skin-lod-fallback") == fallback);
-            if (fallback)
-                EXPECT(owner["problems"].size() == 1);
-            if (fallback && !owner["problems"].empty()) {
-                const auto &problem = owner["problems"][0];
-                EXPECT(problem["severity"] == "warning");
-                EXPECT(problem["file"] == "pack.json");
-                EXPECT(problem["message"] == "mech-model:thor skin 'Stripe': missing LOD " +
-                       std::to_string(1 - lod) + "; using LOD " + std::to_string(lod) +
-                       " from pack owner.");
+    for (const bool longest : {false, true}) {
+        // Maximum identities must survive safe_message intact. Arbitrary skin text
+        // belongs only in the inventory, never in the fallback warning.
+        const std::string model = longest ? std::string(32, 'm') : "thor";
+        const std::string pack_id = longest ? std::string(40, 'p') : "owner";
+        const std::string skin_name = longest ? std::string(64, 's') : "Stripe";
+        for (int lod = 0; lod != 2; ++lod) {
+            Library test;
+            if (longest) {
+                put(test.write / "mods/model-provider/mod.txt",
+                    "name=Model Provider\nmech=longmodel tech=sphere mass=50 class=medium model=" +
+                        model + "\n");
+                put(test.write / "campaigns/ia/mods.txt", "mod=model-provider\n");
             }
-            EXPECT(!has_code(source(report, "gated"), "visual-skin-lod-fallback"));
-            EXPECT(!has_code(source(report, "unknown"), "visual-skin-lod-fallback"));
+            auto visual = skin("mech-model:" + model);
+            visual["name"] = skin_name;
+            visual["lod"] = lod;
+            test.pack(pack_id, {{"visuals", Json::array({visual})}}, {{"stripe.txt", "authored"}});
+            auto ineligible = visual;
+            ineligible["name"] = "Gated";
+            ineligible["needs_gameplay"] = true;
+            test.pack("gated", {{"visuals", Json::array({ineligible})},
+                                {"gameplay", {{"root", "mod"}}}},
+                      {{"stripe.txt", "authored"}, {"mod/mod.txt", "name=Gated\n"}});
+            auto unknown = visual;
+            unknown["target"] = "mech-model:unknown";
+            test.pack("unknown", {{"visuals", Json::array({unknown})}}, {{"stripe.txt", "authored"}});
+            for (const std::string selection : {
+                     std::string("absent"), std::string(),
+                     std::string("pack=gated\npack=unknown\n"),
+                     "pack=" + pack_id + "\npack=gated\npack=unknown\n"}) {
+                if (selection != "absent")
+                    put(test.library / "visuals.txt", selection);
+                const auto report = selection_report(test);
+                const auto &owner = source(report, pack_id);
+                const bool used = selection == "absent" ||
+                                  selection.find("pack=" + pack_id) != std::string::npos;
+                const bool fallback = selection != "absent" && used;
+                EXPECT(owner["adds"]["skins"].size() == 1); // Never invent the fallback slot.
+                EXPECT(owner["adds"]["skins"][0]["name"] ==
+                       skin_name + "/lod/" + std::to_string(lod));
+                EXPECT(owner["adds"]["skins"][0]["used"] == used);
+                EXPECT(has_code(owner, "visual-skin-lod-fallback") == fallback);
+                if (fallback)
+                    EXPECT(owner["problems"].size() == 1);
+                if (fallback && !owner["problems"].empty()) {
+                    const auto &problem = owner["problems"][0];
+                    EXPECT(problem["severity"] == "warning");
+                    EXPECT(problem["file"] == "pack.json");
+                    EXPECT(problem["message"] == "Model " + model + " uses LOD " +
+                           std::to_string(lod) + " from pack " + pack_id + " for missing LOD " +
+                           std::to_string(1 - lod) + ".");
+                }
+                EXPECT(!has_code(source(report, "gated"), "visual-skin-lod-fallback"));
+                EXPECT(!has_code(source(report, "unknown"), "visual-skin-lod-fallback"));
+            }
         }
     }
 }
