@@ -67,8 +67,8 @@ Measured in headless Chrome on an Apple M1 Ultra, with MW3 1.2.
 | The same, with the WebGL2 renderer | 7.4 ms average with Asyncify, still 60 fps; 637 textures (15.4 MB with their mip levels) |
 | What a c1m1 frame asks of the 3D | about 1,000 draw calls and 4,000 vertices; 636 textures (10.6 MB) at load |
 | Game files read for the menus | 8 files, 130 MB |
-| Game files read for the menus and c1m1 | 25 files, 192 MB of the 406 MB without video |
-| Memory in the mission | 69 MB of wasm heap; about 196 MB of JS heap (the game files read, held whole) |
+| Game files read for the menus and c1m1 | 25 files, 192 MB of the 406 MB without video, held whole; 45 MB read in pieces since (The file layer) |
+| Memory in the mission | 69 MB of wasm heap and about 196 MB of JS heap with files held whole; 100 MB and 12 MB read in pieces |
 
 The menu, the pilot screen and the mission's HUD all draw correctly. The
 mission prints the same warnings the native build prints (the HUD images the
@@ -85,7 +85,7 @@ resume at the three places where the original also waits:
 1. The pump's wait (`WaitMessage`, when the app is inactive).
 2. Each present. A Flip waits for the display as well; here it waits for the
    browser's next frame (`requestAnimationFrame`).
-3. A game file's first use (below).
+3. A read from a game file that the cache doesn't hold (The file layer).
 
 All three are FIX (A), in the web front end only. Two toolchain options do
 the pausing:
@@ -124,26 +124,59 @@ service-worker workaround. The single-thread build avoids the question.
 
 ## The file layer
 
-The game's reads all go through the port's path layer (zutl: `find`,
-`any_case` and `open`, which every reader uses). One FIX (A) hook there,
-`zutl::on_found`, names each file the moment it is found, before it is
-opened. It is unset in every other build. In the browser it:
+The page lays out the player's folder at `/mw3` at the start, every file
+empty but reporting its real size. The game's listings, existence checks and
+size checks see the real tree without reading anything.
 
-- checks whether the file's bytes are still with the player's folder;
-- if they are, pauses the game while the page fetches them and puts them in
-  the build's memory file system.
+The game reads its files through `std::FILE` (`fopen`, `fseek`, `fread`),
+and so do libc++'s file streams and SDL's. The browser build links `fopen`
+to its own (`-Wl,--wrap=fopen`, `src/frontend/web/web_files.cpp`, FIX (A)).
+A game file under `/mw3` opened for reading becomes a stream whose reads come
+from a block cache:
+- The cache holds 64 KB blocks, 32 MB in all, the least recently used let go
+  first.
+- A miss reads the missing blocks from the player's file, up to 1 MB at a
+  time. The page reads the range and the game waits for it through Asyncify,
+  as at the other yields.
+- A read of 256 KB or more (a whole image, a sound) goes straight to the
+  game's buffer and isn't kept.
+- Anything else (the saves, a write) is `fopen`'s own.
 
-The page lays out the folder's tree at the start with every file empty, so
-the game's listings and existence checks see the real tree without reading
-anything. In the test, any open of a file whose bytes hadn't come yet counted
-as a miss: there were none, on the menus or the mission.
+The archives are read as the game asks: soundsH.zbd (89 MB) for the sounds
+it plays, rimage.zbd for the images on screen, rmechtex.zbd for the mechs in
+the mission. A game file opened any other way would get no bytes, so the page
+reports any open past `fopen` as a miss: there were none on the menus or in
+c1m1.
 
-Found paths can arrive with `./` in them (`zbd/./interp.zbd`), so the web
-front end normalizes them first.
+The first test instead held each file whole once found (the hook
+`zutl::on_found`, set in the browser build only; it now only traces finds
+with `?trace=1`). The change, for the menus and c1m1:
 
-This test holds each file whole once it is read. soundsH.zbd alone is 89 MB,
-read for a handful of sounds. The real build should read ranges instead: the
-measurements below show that a 64 KB slice of a file in place costs 0.5 ms.
+| | Whole files | Ranges |
+|---|---|---|
+| Read from the player's files | 192 MB (25 files) | 45 MB (594 reads) |
+| JS heap | 196 MB | 12 MB |
+| wasm heap | 69 MB | 100 MB (the 32 MB cache in it) |
+| Page open to the mission's first frame | 4.9 s | 5.2 s |
+| The game's own time per frame | 7.4 ms | 8.2 ms |
+
+About 112 MB in all instead of 265 MB. Over a campaign the whole-file way
+would keep growing with every new file read; the cache stays at its budget.
+The time read from the test server is local; reads from a folder in place
+measured 0.5 ms per 64 KB slice (below).
+
+`tests/web/test_files_ranged.py` reads six game files through `fopen` in a
+shuffled order of mixed pieces (`?filecheck=`): single bytes, pieces across
+blocks, pieces past the direct size, the end of the file. soundsH.zbd is
+larger than the cache, so blocks are let go and read again. Each file's
+CRC32 matches the file's own, and every read's count and position are
+right. Breaks, each restored from a saved copy:
+
+| Break | Caught |
+|---|---|
+| Cached bytes copied from one byte late | All six files' CRC32s wrong |
+| `SEEK_CUR` taken as `SEEK_SET` (`ftell` wrong) | All six files, sizes read as 0 |
+| A direct read leaving the position where it was | The three files with pieces of 256 KB or more: wrong positions and CRC32s |
 
 ## Where the player's files live: the two routes
 
@@ -285,7 +318,7 @@ renderer's line depends on when that backend reaches a release.
 | Piece | Sittings | What it takes |
 |---|---|---|
 | WebGL2 Render3D, to a correct c1m1 | done | `web_render3d.cpp`; c1m1 frame for frame against the native build (Rendering) |
-| Range reads | 2 | Files read in pieces as the game asks, not held whole; or whole files let go once a mission has loaded. Brings the JS heap down from the 196 MB measured |
+| Range reads | done | `web_files.cpp`: game files read in pieces through a 32 MB cache (The file layer) |
 | Sound and music | 1–2 | The SDL sound output (it already builds for the browser) behind the first click's audio unlock; the music tracks from the player's folder |
 | Pointer lock and gamepads | 1–2 | SDL's relative mouse as the browser's pointer lock in a mission, let go on the menus; gamepads through SDL's joystick layer (the browser's Gamepad API) |
 | Saves | 2 | The write folder kept in the browser's private storage, asked to persist, written through as the game saves; export and import of the saves as one file |
@@ -294,7 +327,7 @@ renderer's line depends on when that backend reaches a release.
 | The campaign run through | 1–2 | A whole campaign in the browser: a pilot made, missions won and lost, the between-mission screens, movies skipped cleanly, saves across a reload; the idle yield on spinning passes |
 
 Total to a playable campaign trial: **14 to 19 sittings**, of which the
-renderer's 4 to 5 are done (in about one sitting), leaving 10 to 14.
+renderer's 4 to 5 and the range reads' 2 are done, leaving 8 to 12.
 
 ## Changes to shared code
 

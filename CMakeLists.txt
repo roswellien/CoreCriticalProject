@@ -780,6 +780,7 @@ if(EMSCRIPTEN)
   add_executable(mw3web
     src/frontend/web/web_main.cpp
     src/frontend/web/web_render3d.cpp
+    src/frontend/web/web_files.cpp
     src/frontend/sdl/sdl_input.cpp
     src/frontend/sdl/sdl_platform.cpp
     src/frontend/sdl/sdl_twod_host.cpp
@@ -791,7 +792,7 @@ if(EMSCRIPTEN)
   target_link_libraries(mw3web PRIVATE mw3core)
   # The native builds' main thread has megabytes of stack; the game's frames need it.
   target_link_options(mw3web PRIVATE --use-port=sdl3 --use-port=sdl3_ttf -s${MW3_WEB_ASYNC} -sSTACK_SIZE=8MB
-                      -sASYNCIFY_STACK_SIZE=1MB -sMIN_WEBGL_VERSION=2 -sMAX_WEBGL_VERSION=2 -sALLOW_MEMORY_GROWTH -sMAXIMUM_MEMORY=4GB -sFORCE_FILESYSTEM
+                      -sASYNCIFY_STACK_SIZE=1MB -sMIN_WEBGL_VERSION=2 -sMAX_WEBGL_VERSION=2 -Wl,--wrap=fopen -sALLOW_MEMORY_GROWTH -sMAXIMUM_MEMORY=4GB -sFORCE_FILESYSTEM
                       -sEXPORTED_RUNTIME_METHODS=FS,UTF8ToString,stringToNewUTF8,HEAPU8,addRunDependency,removeRunDependency)
   set_target_properties(mw3web PROPERTIES OUTPUT_NAME mw3 SUFFIX ".js" RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/web")
   foreach(f index.html mw3-page.js read-test.html)

@@ -10,10 +10,13 @@ go to files in --out.
   serve.py --page <built page dir> --game <MW3 folder> --out <dir> [--port 8770] [--skip video] [--files <dir>]
 
 --files serves a folder at /files/ (a renderer recording, docs/web-trial.md);
-a POST to /file/<name> writes <name> into --out (the replay's frames).
+a POST to /file/<name> writes <name> into --out (the replay's frames). A GET
+with a Range header (bytes=a-b) gets those bytes, as the page reads the game's
+files in pieces.
 """
 import argparse
 import http.server
+import re
 import json
 import os
 import sys
@@ -72,6 +75,27 @@ def main():
                 self.send_header("Content-Length", str(len(listing)))
                 self.end_headers()
                 self.wfile.write(listing)
+                return
+            m = re.fullmatch(r"bytes=(\d+)-(\d*)", self.headers.get("Range", "").strip())
+            full = self.translate_path(self.path)
+            if m and os.path.isfile(full):
+                size = os.path.getsize(full)
+                first = int(m.group(1))
+                last = min(int(m.group(2)) if m.group(2) else size - 1, size - 1)
+                if first > last:
+                    self.send_response(416)
+                    self.send_header("Content-Range", f"bytes */{size}")
+                    self.end_headers()
+                    return
+                with open(full, "rb") as f:
+                    f.seek(first)
+                    body = f.read(last - first + 1)
+                self.send_response(206)
+                self.send_header("Content-Type", "application/octet-stream")
+                self.send_header("Content-Range", f"bytes {first}-{last}/{size}")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
                 return
             super().do_GET()
 

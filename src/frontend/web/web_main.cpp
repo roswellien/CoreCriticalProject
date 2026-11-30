@@ -3,7 +3,7 @@
 // without the launcher, network, editor, mods screens or movies, and runs the
 // original's main loop (App::run 0x0058fd70) as written. The browser gets the
 // thread back only where the loop waits: the pump's wait, each present (a
-// Flip waits for the display too) and a game file's first use. Those three
+// Flip waits for the display too) and a game file's read (web_files.cpp). Those three
 // are the FIX (A) here; Asyncify lets C++ stop there and resume.
 //
 // The drawing is WebGL2 (web_render3d.h); the 2D frames go through it as on
@@ -13,6 +13,7 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <algorithm>
 #include <cstring>
 #include <filesystem>
 #include <set>
@@ -22,6 +23,7 @@
 #include "frontend/sdl/sdl_input.h"
 #include "frontend/sdl/sdl_platform.h"
 #include "frontend/sdl/sdl_twod_host.h"
+#include "frontend/web/web_files.h"
 #include "frontend/web/web_render3d.h"
 #include "gamez/zinput/zinput.h"
 #include "gamez/ztwod/twod_host.h"
@@ -36,8 +38,6 @@
 
 // The page's side (web/mw3.js): whether a file still has to come from the
 // player's folder, and the fetch itself, awaited.
-EM_JS(int, web_file_pending, (const char* path), { return Module.mw3Pending(UTF8ToString(path)) ? 1 : 0; });
-EM_ASYNC_JS(int, web_file_fetch, (const char* path), { return await Module.mw3Fetch(UTF8ToString(path)); });
 EM_ASYNC_JS(void, web_next_frame, (), { await new Promise((r) => requestAnimationFrame(() => r())); });
 EM_JS(int, web_query_int, (const char* key, int fallback), {
   const v = new URLSearchParams(location.search).get(UTF8ToString(key));
@@ -63,11 +63,9 @@ namespace {
 
 constexpr int kW = 640, kH = 480;
 
-// FIX (A): a found file under the install is fetched on its first use.
-void fetch_found(const std::string& p) {
+// ?trace=1: each game file the game looks for and finds (its bytes come on reading, web_files.cpp).
+void trace_found(const std::string& p) {
   if (web_query_int("trace", 0)) std::printf("mw3: found %s\n", p.c_str());
-  const std::string n = std::filesystem::path(p).lexically_normal().string();  // "zbd/./interp.zbd" comes too
-  if (n.rfind("/mw3/", 0) == 0 && web_file_pending(n.c_str())) web_file_fetch(n.c_str());
 }
 
 // The game's window: the canvas (its title the page's).
@@ -153,6 +151,72 @@ int replay_shots(webfe::WebRender3D& render, const char* url) {
   return ok ? 0 : 1;
 }
 
+uint32_t crc32(const uint8_t* p, size_t n) {
+  static uint32_t table[256];
+  if (!table[1])
+    for (uint32_t i = 0; i < 256; ++i) {
+      uint32_t c = i;
+      for (int k = 0; k < 8; ++k) c = c & 1 ? 0xedb88320u ^ (c >> 1) : c >> 1;
+      table[i] = c;
+    }
+  uint32_t c = 0xffffffffu;
+  for (size_t i = 0; i < n; ++i) c = table[(c ^ p[i]) & 0xff] ^ (c >> 8);
+  return c ^ 0xffffffffu;
+}
+
+// ?filecheck=a,b: each game file read through fopen (web_files.cpp) in a shuffled order of pieces of
+// mixed sizes, with seeks, and its CRC32 reported, for tests/web/test_files_ranged.py to compare.
+int file_check() {
+  char* list = web_query_text("filecheck");
+  std::string out = "{\"files\":{";
+  static const long kSizes[] = {1, 7, 4096, 65535, 65537, 13, 300000, 131072, 2, 1048577};
+  uint32_t seed = 12345;
+  auto next = [&seed] { return seed = seed * 1664525u + 1013904223u; };
+  bool first = true;
+  for (char* t = std::strtok(list, ","); t; t = std::strtok(nullptr, ",")) {
+    const std::string path = std::string("/mw3/") + t;
+    std::FILE* f = std::fopen(path.c_str(), "rb");
+    std::string entry = "{\"error\":\"not opened\"}";
+    if (f) {
+      std::fseek(f, 0, SEEK_END);
+      const long size = std::ftell(f);
+      std::vector<uint8_t> buf(static_cast<size_t>(std::max(size, 0L)));
+      std::vector<std::pair<long, long>> pieces;
+      for (long at = 0, i = 0; at < size; ++i) {
+        const long n = std::min(kSizes[i % 10], size - at);
+        pieces.push_back({at, n});
+        at += n;
+      }
+      for (size_t i = pieces.size(); i > 1; --i) std::swap(pieces[i - 1], pieces[next() % i]);
+      long bad = 0;
+      for (const auto& [at, n] : pieces) {
+        if (std::fseek(f, at, SEEK_SET) != 0 || std::fread(buf.data() + at, 1, static_cast<size_t>(n), f) != static_cast<size_t>(n))
+          ++bad;
+        else if (std::ftell(f) != at + n)
+          ++bad;
+      }
+      uint8_t past;  // at the end: nothing more, and EOF set
+      std::fseek(f, 0, SEEK_END);
+      const bool end_ok = std::fread(&past, 1, 1, f) == 0 && std::feof(f);
+      std::fclose(f);
+      char e[160];
+      std::snprintf(e, sizeof e, "{\"size\":%ld,\"crc\":%u,\"pieces\":%zu,\"bad\":%ld,\"end_ok\":%s}", size,
+                    crc32(buf.data(), buf.size()), pieces.size(), bad, end_ok ? "true" : "false");
+      entry = e;
+    }
+    out += (first ? "\"" : ",\"") + std::string(t) + "\":" + entry;
+    first = false;
+  }
+  std::free(list);
+  const webfe::FileStats& st = webfe::file_stats();
+  char tail[200];
+  std::snprintf(tail, sizeof tail, "},\"cached_reads\":%llu,\"cache_mb\":%.1f}", static_cast<unsigned long long>(st.reads),
+                st.cached_bytes / 1048576.0);
+  out += tail;
+  web_report(out.c_str());
+  return 0;
+}
+
 const char* state_name(mech3::Mech3App& app) {
   const zgame::State* s = app.current();
   auto& st = mech3::states();
@@ -166,7 +230,7 @@ const char* state_name(mech3::Mech3App& app) {
 }  // namespace
 
 int main() {
-  zutl::on_found() = fetch_found;
+  zutl::on_found() = trace_found;
   char* replay = web_query_text("replay");  // ?replay=<recording url>&shots=a,b: the renderer comparison
   if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_EVENTS)) {
     std::printf("mw3: SDL_Init: %s\n", SDL_GetError());
@@ -186,6 +250,10 @@ int main() {
   render.after_present = [&work] { work.wait(); };
 
   if (replay[0]) return replay_shots(render, replay);
+  char* check = web_query_text("filecheck");  // ?filecheck=a,b: the range layer's test
+  const bool checking = check[0] != 0;
+  std::free(check);
+  if (checking) return file_check();
 
   // The player's folder is at /mw3 (the page made its tree; files arrive on use), the saves at /save.
   zutl::mount("/mw3");
@@ -296,13 +364,16 @@ int main() {
       std::printf("mw3: running\n");
       result = app.run(pump);
     }
-    char line[512];
+    char line[768];
     std::snprintf(line, sizeof line,
                   "{\"result\":%d,\"passes\":%d,\"ms\":%.0f,\"core_ms\":%.0f,\"state\":\"%s\",\"frames\":%d,\"frames2d\":%d,"
-                  "\"draws\":%llu,\"vertices\":%llu,\"textures\":%d,\"texture_mb\":%.1f,\"work_avg_ms\":%.2f,\"work_max_ms\":%.1f}",
+                  "\"draws\":%llu,\"vertices\":%llu,\"textures\":%d,\"texture_mb\":%.1f,\"work_avg_ms\":%.2f,\"work_max_ms\":%.1f,"
+                  "\"game_files\":%d,\"cached_reads\":%llu,\"cache_mb\":%.1f}",
                   result, passes, emscripten_get_now() - t0, core_at ? core_at - t0 : 0.0, last, render.frames, screen.frames,
                   static_cast<unsigned long long>(render.draws), static_cast<unsigned long long>(render.vertices_in),
-                  render.textures_made, render.texture_bytes / 1048576.0, work.frames ? work.ms / work.frames : 0.0, work.max);
+                  render.textures_made, render.texture_bytes / 1048576.0, work.frames ? work.ms / work.frames : 0.0, work.max,
+                  webfe::file_stats().files, static_cast<unsigned long long>(webfe::file_stats().reads),
+                  webfe::file_stats().cached_bytes / 1048576.0);
     std::printf("mw3: done %s\n", line);
     web_report(line);
     ztwod::set_host(nullptr);
