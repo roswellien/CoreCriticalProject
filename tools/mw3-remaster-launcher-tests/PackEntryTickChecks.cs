@@ -234,7 +234,7 @@ public static class PackEntryTickChecks
         Console.WriteLine("PASS: a blocked default is warned about while other entries remain usable.");
     }
 
-    private static void CreateJunction(string path, string target)
+    internal static void CreateJunction(string path, string target)
     {
         // Junctions exercise Windows reparse points without requiring symlink privileges.
         var command = new System.Diagnostics.ProcessStartInfo

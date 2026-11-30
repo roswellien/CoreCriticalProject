@@ -47,9 +47,13 @@ namespace MW3RemasterLauncher.Core
         /// Collects all schema violations in the given JSON value.
         /// </summary>
         public static List<SchemaViolation> FindViolations(JsonElement value, JsonElement schema)
+            => FindViolations(value, schema, schema);
+
+        internal static List<SchemaViolation> FindViolations(JsonElement value, JsonElement schema,
+            JsonElement rootSchema)
         {
             var violations = new List<SchemaViolation>();
-            Check(value, schema, schema, "", violations);
+            Check(value, schema, rootSchema, "", violations);
             return violations;
         }
 
