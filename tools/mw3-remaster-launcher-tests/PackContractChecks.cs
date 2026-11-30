@@ -376,6 +376,13 @@ namespace MW3RemasterLauncherTests
                         $"Fixture '{name}' expected only '{expectedCode}', got: " +
                         string.Join("; ", problems.Select(problem => problem.Line)));
                 }
+                else if (foundBy == "typed-pack-check")
+                {
+                    // The launcher's own check does not enforce the typed HUD rules yet.
+                    Assert(problems.All(problem => problem.Code == expectedCode),
+                        $"Fixture '{name}' expected no problems or only '{expectedCode}', got: " +
+                        string.Join("; ", problems.Select(problem => problem.Line)));
+                }
                 else if (foundBy == "runtime")
                 {
                     // Runtime-only problems are well-formed packs that pass pack-check

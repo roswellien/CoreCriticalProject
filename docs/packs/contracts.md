@@ -18,13 +18,13 @@ changes: [Changing a contract](workstreams.md#changing-a-contract).
 A version of 1.x means the contract is fixed enough to build against. It does not mean
 everything is implemented. What is built today is the status in [README.md](README.md).
 
-Named HUD artwork is a contract only. The runtime, launcher and pack checker do not
-implement its profile dispatch, registry checks, resolution or report fields. The example
-tests validate the new binding subschema and registry schema directly. They do not make
-the checker inspect registries or load images. The runtime's content report emits
-version 1.0. Both report readers check only the first version number and validate
-against the shared report schema. Built with this schema, they accept report 1.3 but
-ignore `hud`, `binding`, `ui_profile` and `ui_kind` in their displayed details.
+The Python pack check enforces typed HUD bindings, registry checks, catalogue names,
+MW3H-v1 resources and byte limits. The runtime does not load the typed profile, and the
+launcher's install check does not enforce these rules yet. Nothing draws named artwork.
+The example tests also validate the binding and registry schemas directly. The runtime's
+content report emits version 1.0. Both report readers check only the first version number
+and validate against the shared report schema. Built with this schema, they accept report
+1.3 but ignore `hud`, `binding`, `ui_profile` and `ui_kind` in their displayed details.
 An older shipped reader with the old schema rejects those unknown fields, but accepts
 1.3 when it contains no unknown fields. Neither reader enforces the minor-version rule
 in contract 3 yet. HUD plan task 7 must update the launcher reader; task 8's authoring
@@ -61,21 +61,21 @@ launcher use the same codes, so a pack author sees the same word everywhere.
 | `visual-role-missing` | A role the kind requires is absent from the visual's `files` | error | Pack check |
 | `visual-role-unknown` | A role the kind's row in contract 4 does not list | error | Pack check |
 | `visual-field-missing` | A `model` without `lod`, or a `skin` without `name` | error | Pack check |
-| `visual-duplicate-binding` | Two bindings in one pack share a target, kind and `lod` (models), a target and `name` (skins), or the typed HUD profile | error | Pack check; typed HUD check, later |
+| `visual-duplicate-binding` | Two bindings in one pack share a target, kind and `lod` (models), a target and `name` (skins), or the typed HUD profile | error | Pack check |
 | `visual-target-unknown` | Nothing enabled provides the visual's target | error | Runtime |
 | `pack-id-clash` | A pack's `id` is also a folder in the player's `mods\` | error | Runtime |
 | `pack-dependency-missing` | A pack this one depends on is absent, off or too old | error | Runtime |
 | `pack-visuals-unknown` | `visuals.txt` lists a pack that is not installed | warning | Runtime |
 | `pack-visuals-line-invalid` | A line of `visuals.txt` that is not blank or a comment is not `pack=<pack id>`, or the file cannot be read | warning | Runtime |
 | `visual-skeleton-mismatch` | An HD model refers to a part that is missing from the base model, or is there more than once | warning | Runtime |
-| `hud-binding-invalid` | A typed HUD binding fails its closed binding schema | error | Typed check, later |
-| `hud-profile-unsupported` | Unsupported HUD profile | error | Typed check, later |
-| `hud-registry-unsupported` | Unsupported registry version or profile | error | Typed check, later |
-| `hud-registry-invalid` | Bad JSON, fields, types or record count | error | Typed check, later |
-| `hud-name-unknown` | An artwork name is outside the catalogue | error | Typed check, later |
-| `hud-artwork-duplicate` | A pack defines one artwork name more than once | error | Typed check, later |
-| `hud-resource-invalid` | Bad image path, file entry, link, format or decode | error | Typed check, later |
-| `hud-limit-exceeded` | Registry or decoded image bytes exceed a limit | error | Typed check, later |
+| `hud-binding-invalid` | A typed HUD binding fails its closed binding schema | error | Pack check |
+| `hud-profile-unsupported` | Unsupported HUD profile | error | Pack check |
+| `hud-registry-unsupported` | Unsupported registry version or profile | error | Pack check |
+| `hud-registry-invalid` | Bad JSON, fields, types or record count | error | Pack check |
+| `hud-name-unknown` | An artwork name is outside the catalogue | error | Pack check |
+| `hud-artwork-duplicate` | A pack defines one artwork name more than once | error | Pack check |
+| `hud-resource-invalid` | Bad image path, file entry, link, format or decode | error | Pack check |
+| `hud-limit-exceeded` | Registry or decoded image bytes exceed a limit | error | Pack check |
 | `hud-shadowed` | An earlier valid named record wins this name | warning | Resolver, later |
 | `hud-redundant` | A named record wins a legacy match in the same pack | warning | Draw lookup, later |
 | `hud-slot-unavailable` | Native image is absent; draw nothing | warning | Draw lookup, later |
@@ -83,17 +83,16 @@ launcher use the same codes, so a pack author sees the same word everywhere.
 | `hud-state-bands-indistinct` | Shared status light artwork obscures state bands | error | Author review |
 
 A new pack check rule gets a new code here, a broken example pack named for it, and a
-line in the examples' `expected.json`, except for the typed HUD codes and typed
-duplicate-binding case deferred at the shared C# test boundary in the
-[fixture README](../../tests/fixtures/packs/README.md). A new runtime rule gets its code
-here only. "Pack check" codes are all errors. The runtime adds its existing mod warnings
-under codes starting `mod-`.
+line in the examples' `expected.json`. The HUD byte limits use temporary unit-test packs
+instead of large fixtures, as the [fixture README](../../tests/fixtures/packs/README.md)
+explains. A new runtime rule gets its code here only. "Pack check" codes are all errors.
+The runtime adds its existing mod warnings under codes starting `mod-`.
 
-"Typed check, later" means task 3's checker and the later runtime loader, not today's
-pack check. The four resolver/draw codes are warnings and leave the record available;
-they explain why it did not draw. The other HUD codes are errors. Every install-time
-error rejects the pack. At runtime, a manifest error,
-including an invalid or unsupported typed binding, excludes the whole pack. Repeating
+The Python pack check enforces the typed HUD error rules. The launcher's install check
+and the runtime loader still need them. The four resolver/draw codes are warnings and
+leave the record available; they explain why it did not draw. The other HUD codes are
+errors. Every install-time error rejects the pack. At runtime, a manifest error, including
+an invalid or unsupported typed binding, excludes the whole pack. Repeating
 the typed HUD profile is `visual-duplicate-binding` and excludes the whole pack, not
 just either binding. A bad registry or repeated artwork name excludes that registry's
 binding. A bad image or unknown artwork name excludes its record. File table failures
@@ -101,7 +100,7 @@ use contract 1's existing codes and exclude the pack. Manual review finds
 `hud-state-bands-indistinct`; a tool cannot judge whether state bands look distinct.
 Check profile support before the rest of the binding schema, then registry version and
 profile before registry shape and names. This gives unsupported versions their own code.
-The shared fixture limit and missing broken HUD cases are explained in the
+The shared fixtures and temporary limit tests are explained in the
 [fixture README](../../tests/fixtures/packs/README.md).
 
 ## 1. Pack manifest
@@ -141,9 +140,10 @@ bindings.
 
 ### Typed HUD binding
 
-No production validator enforces these typed-profile rules yet; the base schema still
-accepts these bindings as legacy. The following are contract requirements, including
-contract 4's HUD rules. The example tests check schema fragments, not profile dispatch.
+The Python pack check enforces these typed-profile rules and contract 4's HUD rules.
+The base schema still accepts these bindings as legacy; the checker also applies the
+closed binding schema below. The launcher does not enforce the typed rules yet, and the
+runtime does not load this profile or draw named artwork.
 
 A named artwork binding has `kind: ui`, `target: game:mw3` and
 `files: {"registry": "ui/hud.json"}`. The path is an example, relative to the pack root.

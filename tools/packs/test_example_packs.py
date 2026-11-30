@@ -51,8 +51,8 @@ class ExamplePacks(unittest.TestCase):
                 folder = EXAMPLES / "valid" / name
                 problems = check_pack.check_pack(folder)
                 self.assertEqual([problem.line() for problem in problems], [])
-                # Profile dispatch belongs to task 3. Check the shared HUD examples
-                # against their schemas here without changing pack checker behavior.
+                # Keep the shared schemas and valid examples checked directly as
+                # well as through the checker's typed HUD profile dispatch.
                 manifest = read_json(folder / "pack.json")
                 for binding in manifest.get("visuals", []):
                     if "hud_profile" not in binding.get("options", {}):
@@ -72,7 +72,7 @@ class ExamplePacks(unittest.TestCase):
                 found_codes = [problem.code for problem in problems]
                 # A runtime-only fault must look valid here; otherwise the example
                 # would be testing a pack rule under the runtime rule's name.
-                found_by_pack_check = entry["found_by"] == "pack-check"
+                found_by_pack_check = entry["found_by"] in ("pack-check", "typed-pack-check")
                 expected_codes = [entry["code"]] if found_by_pack_check else []
                 self.assertEqual(found_codes, expected_codes)
 

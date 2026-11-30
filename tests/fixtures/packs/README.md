@@ -14,8 +14,9 @@ archive holds once extracted.
   `manifest-invalid-nan` — and breaks that rule only.
 - `expected.json`: which packs are valid, and for each broken pack its code and who finds
   it. `pack-check` means `tools/packs/check_pack.py` finds it from the pack alone.
-  `runtime` means only the runtime can find it, so the pack checker must call that pack
-  valid.
+  `typed-pack-check` means the Python check enforces a typed HUD rule that the
+  launcher's install check does not enforce yet. `runtime` means only the runtime can
+  find it, so the pack checker must call that pack valid.
 - `example-content-report.json`: a contract 3 report at version 1.0, valid against
   `docs/packs/schemas/content-report-v1.schema.json`.
 - `example-content-report-hud.json`: the same report at version 1.3, with the two HUD
@@ -28,9 +29,11 @@ binding together. Its registry replaces `compass/frame` and `heat/meter` by name
 Keep these fixture folder names as source-case labels, like `visuals-only`; they are
 not installed pack-library entries. Installation copies each source under its pack id.
 The HUD report example uses those installed id folders and the exact manifest names.
-These are contract examples. The runtime, launcher and pack checker do not yet load
-the typed HUD profile. The Python example tests validate its binding and registry
-schemas directly. This does not test image loading or profile dispatch.
+The Python pack check dispatches the typed HUD profile and validates its bindings,
+registries, catalogue names, MW3H-v1 headers, file sizes and byte limits. The Python
+example tests also validate the binding and registry schemas directly. The runtime does
+not load the typed profile, the launcher's install check does not enforce these rules
+yet, and nothing draws named artwork.
 These unpublished fixtures omit `min_engine_version`. This contract assigns no supporting
 release number. Published named HUD packs must set it once that release is assigned.
 
@@ -40,16 +43,17 @@ The legacy identity is computed from the first tile's authored RGB565 pixels and
 dimensions. No original image is needed. Like `visuals-only`, every payload is listed
 with its real byte size and SHA-256. The new files declare `format: MW3H-v1`.
 
-`expected.json` is also read by the launcher's C# contract tests. Those tests allow
-only `pack-check` and `runtime` for `found_by` and require every valid/broken folder
-to be listed. There is no schema-only exclusion mechanism. Do not mark a schema-only
-failure as a current checker failure or mislabel it as runtime-only. Issue 704 leaves
-new broken HUD packs out until the shared tests can represent them without C# edits.
-Existing broken examples remain unchanged. Later typed checker work must add the
-missing one-rule cases when that shared test boundary is extended.
+`expected.json` is also read by the launcher's C# contract tests. For `typed-pack-check`
+examples, those tests allow no problems or only the expected code, because the launcher
+does not enforce the typed HUD rules yet. Every new typed broken example passes the
+existing untyped checks. Existing broken examples keep their original expectations.
 
 ## Limits of these examples
 
+- `hud-limit-exceeded` has no broken fixture: a registry over the real limit would
+  require more than 1 MiB. `tools/packs/test_hud_artwork.py` builds temporary packs and
+  patches the registry and decoded-image limits. It checks both limits, inclusive
+  boundaries, one charge per image path, name order and later smaller records fitting.
 - The visual files (`.bwmesh`, `.bwtex`) are short text placeholders, not real prepared
   files. They give the manifest something to list and hash. A test that needs the
   renderer to load a model must supply a real one.
@@ -79,5 +83,5 @@ python tools/check.py --only pack-contracts
 ```
 
 A new pack check rule in a contract gets a new folder under `broken/` and a line in
-`expected.json`, except the typed HUD cases deferred at the shared C# test boundary
-described above.
+`expected.json`. The HUD byte-limit cases use the temporary unit-test packs described
+above.

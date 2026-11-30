@@ -151,7 +151,7 @@
       }
     },
     "hud_visual": {
-      "description": "Closed HUD binding. Profile dispatch is later checker work.",
+      "description": "Closed HUD binding. The Python pack check dispatches and validates this profile.",
       "type": "object",
       "additionalProperties": false,
       "required": [
