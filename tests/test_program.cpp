@@ -88,6 +88,7 @@
 #include "mech3/mech_salvage.h"
 #include "mech3/zai_node.h"
 #include "mech3/zai_repair.h"
+#include "upgrades/lance/order_log.h"
 #include "upgrades/lance/repair_wait.h"
 #include "mech3/zai_target.h"
 #include "mech3/zrdraiv.h"
@@ -18163,6 +18164,128 @@ TEST(mission_c1m4_lance_orders_reach_dominic_and_he_answers_headless) {
     EXPECT(lines(steps[4]) == "disregard_order");
     EXPECT(lines(steps[5]) == "confirm_refit" || lines(steps[5]) == "disregard_order");
   }
+  zrdr::close_archives(true);
+  mech3::reset_states();
+  reset_process_state();
+  mech3::options() = mech3::Options{};
+}
+
+// The lance orders in the log (ours, upgrades/lance/order_log): each the player's key gives, through the program's
+// own hooks, one line naming Dominic, the order, and taken or why not; a key no lancemate hears says so.
+TEST(mission_c1m4_lance_orders_in_the_log_headless) {
+  if (!have_game()) return;
+  SavedMounts keep;
+  zutl::mounts() = zutl::Mounts{};
+  zutl::mount(MW3_GAME_DIR);
+  zutl::set_write_dir(temp_dir("mission_lance_log_write"));
+  mech3::reset_states();
+  reset_process_state();
+  mech3::missions() = mech3::Missions{};
+  mech3::mech_types_forget();
+  mech3::player_controls_instance() = nullptr;
+  mech3::options() = mech3::Options{};
+  struct NoInput : platform::Input {
+    bool open(Device d) override { return d == kKeyboard; }
+    void close(Device) override {}
+    int32_t acquire(Device) override { return 0; }
+    int32_t unacquire(Device) override { return 0; }
+    int32_t keyboard_data(platform::KeyEvent*, uint32_t* count) override { return *count = 0, 0; }
+    int32_t mouse_state(platform::MouseState*) override { return kNotAcquired; }
+    int32_t joystick_state(platform::JoyState*) override { return kNotAcquired; }
+  } input;
+  FakeWindow window;
+  FakeAlert alert;
+  FakeClock clock;
+  FakeScreen screen;
+  platform::SilentSoundOutput sound;
+  mech3::MountFiles files;
+  mech3::Platform p;
+  p.window = &window, p.alert = &alert, p.clock = &clock, p.movie_clock = &fast_movie_clock(), p.screen = &screen, p.sound = &sound, p.files = &files;
+  p.input = &input;
+  upgrades::lance_order_lines().clear();
+  std::vector<std::string> lines;
+  bool found = false;
+  {
+    mech3::GameEngine engine(p, "mech3.exe -nofmv");
+    engine.quiet = true;
+    mech3::Mech3App app(&engine);
+    mech3::set_app(&app);
+    EXPECT(app.init_instance());
+    mech3::GameEngine::Launch l;
+    l.number = 4;
+    engine.set_launch(l);
+    app.post_intro_ = &mech3::states().load;
+    app.lobby_flow_ = 1;
+    zgame::Handle dv = 0, ev = 0, pv = 0;
+    mech3::ai::AiTarget* pt = nullptr;
+    int frames = 0;
+    static mech3::ai::Contact on_dominic, on_enemy;
+    auto order = [&](uint32_t cmd, bool select, bool on_target) {
+      on_dominic = mech3::ai::Contact{}, on_enemy = mech3::ai::Contact{};
+      on_dominic.owner = on_enemy.owner = pv;
+      on_dominic.seen = on_dominic.entity = dv;
+      on_enemy.seen = on_enemy.entity = ev;
+      pt->saved_target = select ? &on_dominic : nullptr;
+      pt->ally_target = nullptr;
+      pt->target = on_target ? &on_enemy : nullptr;
+      mech3::player_command(cmd);
+      pt->saved_target = pt->target = nullptr;
+    };
+    engine.on_present = [&](int) {
+      if (app.current() != &mech3::states().core) return;
+      ++frames;
+      if (frames == 3) {
+        int32_t made = 0;
+        const mech3::AiMechMade* ai = mech3::mission_ai_mechs(&made);
+        void *dominic = nullptr, *enemy = nullptr;
+        for (int32_t i = 0; i < made; ++i) {
+          const std::string n = ai[i].name ? ai[i].name : "";
+          if (n == "Dominic_Paine") dominic = ai[i].mech;
+          else if (!enemy && n.rfind("blackhawk", 0) == 0) enemy = ai[i].mech;
+        }
+        void* player = mech3::mech_mission_player();
+        if (!dominic || !enemy || !player) return;
+        dv = engine.handle_of(dominic), ev = engine.handle_of(enemy), pv = engine.handle_of(player);
+        pt = mech3::ai::brain_hooks().targetable(pv);
+        found = pt != nullptr;
+        if (mech3::ai::Valve* w = mech3::ai::valve_find("dominic_wakes")) w->set(1);
+      } else if (frames == 60 && pt) {
+        upgrades::lance_order_lines().clear();
+        order(0x52, false, false);  // F8, no lancemate selected
+        order(0x52, true, false);   // F8 follow me
+        order(0x55, true, true);    // F7 defend my target, on an enemy
+        order(0x54, true, false);   // F6 attack my target, with no target
+        order(0x54, true, true);    // F6 on the enemy
+        order(0x56, true, false);   // F10 repair in MFB: the bases not called yet (the play report's case)
+        mech3::program_mcb_command(mech3::mech_mission_player());  // M: the nearest dock point picked
+      } else if (frames == 61 && pt) {
+        mech3::program_mcb_command(mech3::mech_mission_player());  // M again: the bases called
+      } else if (frames == 62 && pt) {
+        order(0x56, true, false);  // F10 again: taken
+        lines = upgrades::lance_order_lines();
+      }
+    };
+    CountingPump pump;
+    pump.limit = 3000;
+    pump.stop = [&] { return frames > 62 || (frames > 3 && !found); };
+    app.run(pump);
+    mech3::missions().cleanup(false);
+    app.stop_game();
+    app.exit_instance();
+    mech3::set_app(nullptr);
+  }
+  for (const std::string& s : lines) std::printf("  %s\n", s.c_str());
+  EXPECT(found);
+  EXPECT(lines == (std::vector<std::string>{
+                      "lance order: follow me (0): no one heard it: no lancemate selected",
+                      "lance order: Dominic Paine: follow me (0): taken",
+                      "lance order: Dominic Paine: defend my target (11): refused: the target is not an ally",
+                      "lance order: attack my target (10): no one heard it: no target",
+                      "lance order: Dominic Paine: attack my target (10): taken",
+                      "lance order: Dominic Paine: repair in MFB (12): refused: the field bases are not called (M)",
+                      "lance order: Dominic Paine: repair in MFB (12): taken",
+                  }));
+  upgrades::lance_order_lines().clear();
   zrdr::close_archives(true);
   mech3::reset_states();
   reset_process_state();
