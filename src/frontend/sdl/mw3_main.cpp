@@ -941,6 +941,7 @@ int program(int argc, char** argv) {
   g_start_args.assign(argv + 1, argv + argc);
   if (sdlfe::crash_box_main(argc, argv)) return 0;
   sdlfe::raise_open_file_limit();
+  sdlfe::portable_at_start();  // first: every folder and family lookup follows it (rekit/portable.h)
   // In order with the log on stderr. Windows' CRT has no line buffering (and takes size 0 as
   // an invalid argument): unbuffered there.
 #if defined(_WIN32)
@@ -1026,6 +1027,8 @@ int program(int argc, char** argv) {
 #if defined(MW3_PACKAGE_BUILD)
   clear_old_installs(a);
 #endif
+  if (const std::string& n = sdlfe::portable_start_note(); !n.empty() && !write_dir_given)  // portable: once, in the corner
+    std::printf("mw3: portable: %s\n", n.c_str()), a.start_note += (a.start_note.empty() ? "" : " ") + n;
   // Ours (docs/mods-campaigns-plan.md): a plain start mounts no mods, the main menu plays the original;
   // mw3.cfg's mod= lines are only moved to the campaign entries (entries_migrate), mods mount for --entry
   // (and --mod NAME, for checks and modders).

@@ -88,6 +88,18 @@ build/mw3 [install-dir] [options] [-nofmv] [-seasick] [-cdN]
   neither copied nor removed. Before Windows 10 1903 a destination's name must be
   plain ASCII (below, Names on Windows).
   `MW3_USUAL_FOLDER`, `MW3_LAUNCHER_MOVE_TO`, `MW3_LAUNCHER_MOVE_OLD`: for checks.
+- **Portable** (ours, 2026-11-30, for the tranche after 1.8.5; the kit's `rekit/portable.h` and
+  `docs/plan-portable.md`): on Windows a copy with `portable.txt` beside its program keeps its files in
+  `<program folder>\user-data` (`usual_folder`; `portable_at_start` is the first call in `program()` and
+  in mw3import, so the family record, old installs and `family_move` follow it), with no data-folder
+  pointer. Its first start copies in, never moves, the player's `pilots`, `configs` (saved
+  controls), `keys` and `settings.reg` from the usual folder, or from the folder MY DATA FOLDER's
+  pointer there names (read only). `mw3.cfg` stays out: it holds paths. It's done once (the kit's
+  `portable-copied.txt`) and said once in the menu corner and the log. A copy whose folder can't
+  be written uses the usual folder, and says why in the corner once for that copy
+  (`portable-unwritable-said.txt` in the usual folder names it) and in the log each start. Mac and
+  Linux ignore the file. Test: `mw3_portable_start_copies_the_saves_in_once` (the kit's test build
+  reads the mark on the Mac). Breaks: the portable usual folder, the pointer, the once-mark: caught.
 - **Names on Windows** (2026-11-06, a player's request to install anywhere):
   the code keeps names in UTF-8, as SDL gives them, and `fs::path`, `fopen` and
   the C runtime's `argv` read narrow strings in the ANSI code page. So every
