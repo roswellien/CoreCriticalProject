@@ -1,0 +1,59 @@
+/* The weapons.json check (weapon-check.js). Uses the site's tokens; index.html defines the same ones for use offline. */
+.wcheck { --wc-bad: #ff8f7a; --wc-good: #8fd694; margin: 24px 0 40px; }
+.wcheck .wc-slots { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
+@media (max-width: 760px) { .wcheck .wc-slots { grid-template-columns: 1fr; } }
+.wcheck .wc-slot { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 10px;
+                   display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+.wcheck .wc-input { position: absolute; width: 1px; height: 1px; opacity: 0; pointer-events: none; }
+.wcheck .wc-drop { display: flex; flex-direction: column; gap: 2px; padding: 14px 12px; border: 1.5px dashed var(--line);
+                   border-radius: 8px; cursor: pointer; text-align: center; transition: border-color .15s, background .15s; }
+.wcheck .wc-drop:hover, .wcheck .wc-over .wc-drop, .wcheck .wc-input:focus-visible + .wc-drop {
+  border-color: var(--accent); background: var(--panel2); }
+.wcheck .wc-has .wc-drop { border-style: solid; border-color: var(--accent); }
+.wcheck .wc-name { font-family: "Saira Condensed", "Arial Narrow", system-ui, sans-serif; font-weight: 700;
+                   font-size: 20px; letter-spacing: .04em; color: #fff; text-transform: none; }
+.wcheck .wc-what { color: var(--muted); font-size: 14px; }
+.wcheck .wc-status { margin-top: 6px; font-size: 14px; overflow-wrap: anywhere; }
+.wcheck .wc-has .wc-status { color: var(--accent2); }
+.wcheck .wc-bar { display: flex; gap: 6px; justify-content: center; }
+.wcheck .wc-btn { background: var(--panel2); color: var(--text); border: 1px solid var(--line); border-radius: 6px;
+                  padding: 4px 10px; font: inherit; font-size: 13px; cursor: pointer; }
+.wcheck .wc-btn:hover { border-color: var(--accent); }
+.wcheck .wc-paste { width: 100%; min-height: 140px; resize: vertical; background: var(--code); color: var(--text);
+                    border: 1px solid var(--line); border-radius: 6px; padding: 8px;
+                    font: 13px/1.4 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+.wcheck .wc-results { margin-top: 20px; }
+.wcheck .wc-hint, .wcheck .wc-private { color: var(--muted); }
+.wcheck .wc-private { font-size: 14px; margin-top: 18px; }
+.wcheck .wc-summary { display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px 14px; padding: 12px 16px;
+                      border-radius: 10px; border: 1px solid var(--line); background: var(--panel); }
+.wcheck .wc-summary strong { font-size: 22px; letter-spacing: .05em; }
+.wcheck .wc-summary span { color: var(--muted); }
+.wcheck .wc-bad strong { color: var(--wc-bad); }
+.wcheck .wc-good strong { color: var(--wc-good); }
+.wcheck .wc-early { margin-top: 14px; padding: 14px 16px; border-radius: 10px; background: var(--panel2);
+                    border: 1px solid var(--wc-bad); border-left-width: 5px; }
+.wcheck .wc-early h3 { margin: 0 0 6px; font-size: 22px; color: var(--wc-bad); }
+.wcheck .wc-early p { margin: 6px 0; }
+.wcheck .wc-group h3 { margin: 22px 0 8px; font-size: 18px; color: var(--accent); }
+.wcheck .wc-list, .wcheck .wc-notes { list-style: none; margin: 0; padding: 0; }
+.wcheck .wc-p { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 10px 14px;
+                margin-bottom: 8px; }
+.wcheck .wc-head { display: flex; flex-wrap: wrap; gap: 4px 10px; align-items: center; font-size: 14px; }
+.wcheck .wc-badge { font-size: 12px; font-weight: 700; text-transform: uppercase; letter-spacing: .06em; padding: 1px 7px;
+                    border-radius: 4px; background: var(--wc-bad); color: #1a0c08; }
+.wcheck .wc-note .wc-badge { background: var(--line); color: var(--text); }
+.wcheck .wc-where { color: var(--muted); }
+.wcheck .wc-weapon { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; color: var(--accent2); }
+.wcheck .wc-text { margin: 6px 0 0; }
+.wcheck .wc-show summary { cursor: pointer; color: var(--link); font-size: 14px; margin-top: 6px; }
+.wcheck .wc-context { margin: 8px 0 0; padding: 8px 0; background: var(--code); border: 1px solid var(--line);
+                      border-radius: 6px; overflow-x: auto; font: 13px/1.45 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+.wcheck .wc-context > span { display: block; padding: 0 12px 0 0; white-space: pre; }
+.wcheck .wc-context .wc-here { background: rgba(255, 143, 122, .16); }
+.wcheck .wc-ln { display: inline-block; min-width: 5ch; padding: 0 10px; margin-right: 8px; text-align: right;
+                 color: var(--muted); border-right: 1px solid var(--line); user-select: none; }
+.wcheck .wc-names { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 14px; overflow-wrap: anywhere; }
+.wcheck .wc-notes { margin-top: 18px; color: var(--muted); font-size: 14px; }
+.wcheck .wc-notes li { padding-left: 14px; position: relative; margin: 4px 0; }
+.wcheck .wc-notes li::before { content: "·"; position: absolute; left: 2px; }

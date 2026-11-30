@@ -105,6 +105,21 @@ original `zbd/reader.zbd`:
 Copy a similar weapon's list and change what you want: `DAMAGE`, `MASS` (tons and slots, for `clan` and `sphere`), and so on. It reuses that weapon's model and sounds. Keep whole numbers and decimals as the
 original has them, as the game tells them apart. Leave out `DESC` and the HUD shows your weapon's name as you spelled it; or give a `DESC` your DLL knows. Then add its row, and try it with `proxy_install.py check`.
 
+### Checking weapons.json
+
+`check_weapons.py` reads the `weapons.json` you edited, before `rezbd`, and lists every problem with its line and what it means in the
+game. Add your rows and the `Mech3Msg.dll` you play with to check those too:
+
+    python tools/weapon-patch/check_weapons.py weapons.json --rows weapon-rows.txt --msg-dll Mech3Msg.dll
+
+Valid JSON isn't enough. A pasted line with one `]` too many closes the weapons list (`BALLISTICS`) early: every weapon after it
+lands outside the list, the game never reads them, and their rows show 0 tons in the lab. The check says where the list closes and
+which weapons fell out. It also checks that each entry is a name and its list of fields, that no weapon or field is there twice, the
+rows' own rules (above), and every `DESC` and `MILITARY_NAME` against the DLL.
+
+`web/` is the same check as a page that runs in the browser and sends nothing anywhere: open `web/index.html`. `proxy_install.py check
+<game folder> rows.txt --weapons weapons.json` runs it in place of reading `zbd/reader.zbd`, then checks the names against your exe.
+
 ### Picking a message id
 
 The name is yours to add: put a message in your own edited `Mech3Msg.dll`, at an id its message
@@ -187,6 +202,10 @@ As of 2026-11-05:
     python tools/weapon-patch/test_weapon_patch.py
     python tools/weapon-patch/test_proxy.py
     python tools/weapon-patch/test_new_weapon.py
+    python tools/weapon-patch/test_weapon_check.py
+
+`test_weapon_check.py` needs Node and no game files: it runs `check_weapons.py` and the page's `web/weapon-check.js` on the same
+made-up files, wants the same output from both, and switches off each of their checks in turn to show the cases catch it.
 
 Run from the top of this repository, with the official 1.2 install at `game/mw3-1.2/` (`Mech3.exe`, `Mech3Msg.dll`, `IFORCE2.dll`,
 `zbd/reader.zbd`). They use `tests/differential/original.py`, the repository's emulator harness; `test_proxy.py` also needs mingw and takes about

@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Weapons.json Check</title>
+<!-- The page by itself, for use offline: open this file in a browser. The site shows the same tool through
+     site/page-weapons-check.php. Nothing is uploaded or kept. -->
+<style>
+  :root { --bg: #0b0c0f; --panel: #15171c; --panel2: #1b1e24; --line: #2b2f38; --text: #dde1e8;
+          --muted: #8d95a3; --accent: #e8a531; --accent2: #f5c25e; --link: #8cc1ff; --code: #0f1115; }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text); font: 16px/1.6 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+  a { color: var(--link); }
+  .wrap { max-width: 980px; margin: 0 auto; padding: 0 16px; }
+  .display { font-family: "Saira Condensed", "Arial Narrow", system-ui, sans-serif; font-weight: 700; text-transform: uppercase; letter-spacing: .06em; }
+  h1 { margin: 32px 0 4px; font-size: 34px; }
+  code { background: var(--code); padding: 1px 5px; border-radius: 4px; }
+</style>
+<link rel="stylesheet" href="weapon-check.css">
+</head>
+<body>
+<main class="wrap">
+  <h1 class="display">Weapons.json check</h1>
+  <p>For MechWarrior 3 1.2 modders. Give it the <code>weapons.json</code> you made with mech3ax's <code>unzbd</code>, and it
+    says what's wrong, on which line, and what it does in the game. Add your <code>weapon-rows.txt</code> and the
+    <code>Mech3Msg.dll</code> you play with to check your mech-lab rows too.</p>
+  <div id="weapon-check"><p>This check needs JavaScript.</p></div>
+</main>
+<script src="weapon-check.js"></script>
+</body>
+</html>

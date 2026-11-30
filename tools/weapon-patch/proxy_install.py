@@ -4,11 +4,12 @@
     proxy_install.py build [--out IFORCE2.dll]
     proxy_install.py install <game folder> <IFORCE2.dll built> <rows.txt>
     proxy_install.py restore <game folder>
-    proxy_install.py check <game folder> <rows.txt>
+    proxy_install.py check <game folder> <rows.txt> [--weapons weapons.json]
 
 install renames the game's IFORCE2.dll to IFORCE2o.dll, and copies in the stand-in and the rows as
 weapon-rows.txt. It refuses if either new name exists. restore removes only a file that carries the stand-in's
-marker, and puts the original back. check tries a row file against that folder's reader.zbd, Mech3Msg.dll and exe. Mech3.exe is never touched. Standard library only, plus mingw to build.
+marker, and puts the original back. check tries a row file against that folder's reader.zbd, Mech3Msg.dll and exe; with
+--weapons, against a weapons.json from unzbd instead of reader.zbd, with check_weapons.py's structure checks too. Mech3.exe is never touched. Standard library only, plus mingw to build.
 """
 import argparse
 import struct
@@ -77,14 +78,37 @@ def check_rows(game, rows_text):
         if not reader.is_file() or not dll.is_file():
             raise pw.Refused(f'{game} lacks zbd/reader.zbd or Mech3Msg.dll, needed to check the rows')
         pw.check_data(rows, reader.read_bytes(), dll.read_bytes())
-        exe = next((game / n for n in ('Mech3.exe', 'Mech3fixup.exe') if (game / n).is_file()), None)
-        if exe and exe.stat().st_size == pw.EXE_SIZE:  # the game's weapon names; else the stand-in checks them at load
-            seen = pw.old_names(exe.read_bytes())
-            for row in rows:
-                if row['name'].lower() in seen:
-                    raise pw.Refused(f'{row["name"]}: the table already has that name')
-                seen.add(row['name'].lower())
+        check_names(game, rows)
     return rows
+
+
+def check_names(game, rows):
+    """No row takes a name the game's table has, or one an earlier row took (read from the folder's exe)."""
+    exe = next((game / n for n in ('Mech3.exe', 'Mech3fixup.exe') if (game / n).is_file()), None)
+    if exe and exe.stat().st_size == pw.EXE_SIZE:  # the game's weapon names; else the stand-in checks them at load
+        seen = pw.old_names(exe.read_bytes())
+        for row in rows:
+            if row['name'].lower() in seen:
+                raise pw.Refused(f'{row["name"]}: the table already has that name')
+            seen.add(row['name'].lower())
+
+
+def check_json(game, weapons_text, rows_text):
+    """check_rows with a weapons.json from unzbd in place of reader.zbd: every problem check_weapons.py finds (the
+    page's checks, with line numbers), then the names against the exe. Returns the rows and the problems' lines."""
+    import check_weapons as cw
+    dll = game / 'Mech3Msg.dll'
+    problems, _ = cw.check(weapons_text, rows_text, dll.read_bytes() if dll.is_file() else None)
+    lines = [f'{p["severity"]} {p["code"]} {p["file"]}' + (f' line {p["line"]}' if p['line'] else '') + f': {p["text"]}'
+             for p in problems]
+    if not dll.is_file():
+        lines.append(f'note: no {dll}, so the labels, DESCs and MILITARY_NAMEs were not checked')
+    errors = sum(p['severity'] == 'error' for p in problems)
+    if errors:
+        raise pw.Refused('\n'.join(lines + [f'{errors} problem{"s" if errors > 1 else ""} (above)']))
+    rows = pw.parse_rows(rows_text)
+    check_names(game, rows)
+    return rows, lines
 
 
 def install(game, dll, rows):
@@ -145,6 +169,7 @@ def main(argv=None):
     p = sub.add_parser('check')
     p.add_argument('game', type=Path)
     p.add_argument('rows', type=Path)
+    p.add_argument('--weapons', type=Path, help='a weapons.json from unzbd, checked in place of zbd/reader.zbd')
     args = parser.parse_args(argv)
     try:
         if args.command == 'build':
@@ -153,6 +178,12 @@ def main(argv=None):
         elif args.command == 'install':
             install(args.game, args.dll, args.rows)
             print(f'installed in {args.game}; {RENAMED} is the original')
+        elif args.command == 'check' and args.weapons:
+            import check_weapons as cw
+            rows, lines = check_json(args.game, cw.read_text(args.weapons), cw.read_text(args.rows))
+            for line in lines:
+                print(line)
+            print(f'{args.rows}: good, {OLD_ROWS + len(rows)} weapons')
         elif args.command == 'check':
             rows = check_rows(args.game, args.rows.read_text())
             print(f'{args.rows}: good, {OLD_ROWS + len(rows)} weapons')
