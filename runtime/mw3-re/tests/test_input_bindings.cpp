@@ -55,6 +55,34 @@ platform::MouseState poll(SdlInput& input, bool text = false, bool commands = tr
   EXPECT(input.mouse_state(&mouse) == 0);
   return mouse;
 }
+
+// A controller profile naming this virtual pad, so SdlInput takes it over any
+// real device plugged in; its South button sends south_command (0 none).
+std::string virtual_pad_profile(SDL_JoystickID id, SDL_Gamepad* pad, const char* name,
+                                int south_command) {
+  std::string identity;
+  constexpr char hex[] = "0123456789ABCDEF";
+  for (uint8_t byte : SDL_GetGamepadGUIDForID(id).data) {
+    identity.push_back(hex[byte >> 4]);
+    identity.push_back(hex[byte & 15]);
+  }
+  const char* serial = SDL_GetGamepadSerial(pad);
+  const char* path = SDL_GetGamepadPath(pad);
+  const std::string serial_text = serial ? serial : "";
+  const std::string path_text = path ? path : "";
+  identity += ":" + (serial_text.empty() ? path_text : serial_text);
+  if (serial_text.empty() && path_text.empty()) identity += ":session:" + std::to_string(id);
+  platform::integrity::Sha256 digest;
+  digest.update(identity.data(), identity.size());
+  const auto profile = fs::path(MW3_TEST_TMP) / name;
+  std::ofstream file(profile);
+  file << "CC_MW3_CONTROLLER_V1\n" << digest.hex() << '\n';
+  for (int i = 0; i < 6; ++i) file << (i < 4 ? "-32768" : "0") << " 0 32767 0 1 0\n";
+  for (int i = 0; i < 26; ++i) file << (i == SDL_GAMEPAD_BUTTON_SOUTH ? south_command : 0) << ' ';
+  file << "\n0 0\n1 0 2 3\n-1 1 1 1\n0.25\n";
+  EXPECT(file.good());
+  return profile.generic_string();
+}
 }  // namespace
 
 TEST(extended_sdl_buttons_snapshot_and_legacy_latches) {
@@ -334,33 +362,9 @@ TEST(extended_sdl_merges_virtual_controller_and_mouse_actions) {
     SDL_QuitSubSystem(SDL_INIT_GAMEPAD);
     return;
   }
-  std::string identity;
-  constexpr char hex[] = "0123456789ABCDEF";
-  for (uint8_t byte : SDL_GetGamepadGUIDForID(id).data) {
-    identity.push_back(hex[byte >> 4]);
-    identity.push_back(hex[byte & 15]);
-  }
-  const char* serial = SDL_GetGamepadSerial(pad);
-  const char* path = SDL_GetGamepadPath(pad);
-  const std::string serial_text = serial ? serial : "";
-  const std::string path_text = path ? path : "";
-  identity += ":" + (serial_text.empty() ? path_text : serial_text);
-  if (serial_text.empty() && path_text.empty()) identity += ":session:" + std::to_string(id);
-  platform::integrity::Sha256 digest;
-  digest.update(identity.data(), identity.size());
-  const auto profile = fs::path(MW3_TEST_TMP) / "extended-controller.txt";
-  {
-    std::ofstream file(profile);
-    file << "CC_MW3_CONTROLLER_V1\n" << digest.hex() << '\n';
-    for (int i = 0; i < 6; ++i)
-      file << (i < 4 ? "-32768" : "0") << " 0 32767 0 1 0\n";
-    for (int i = 0; i < 26; ++i) file << (i == SDL_GAMEPAD_BUTTON_SOUTH ? 61 : 0) << ' ';
-    file << "\n0 0\n1 0 2 3\n-1 1 1 1\n0.25\n";
-    EXPECT(file.good());
-  }
   SdlInput input;
   input.joystick_disabled = true;  // require the virtual profile's identity to match
-  input.controller_profile_path = profile.generic_string();
+  input.controller_profile_path = virtual_pad_profile(id, pad, "extended-controller.txt", 61);
   input.set_input_bindings(fixture("extended-controller-mouse.txt", "CC_MW3_INPUT_V1\nMOUSE 61 5\n"));
   acquire(input, Input::kJoystick);
   acquire(input, Input::kMouse);
@@ -375,6 +379,86 @@ TEST(extended_sdl_merges_virtual_controller_and_mouse_actions) {
   input.close(Input::kJoystick);
   poll(input);
   EXPECT(input.command_state(61) == zin::kPressed);
+  SDL_CloseGamepad(pad);
+  SDL_DetachVirtualJoystick(id);
+  SDL_QuitSubSystem(SDL_INIT_GAMEPAD);
+}
+
+// #693: a lancemate's joystick button, through the host in the game's order
+// (begin_poll reads the previous joystick read, then the game reads afresh),
+// on a gamepad: after loading, text entry or a focus loss, a button held
+// across picks nothing until let go and pressed again, and then it picks.
+TEST(extended_sdl_lancemate_joystick_button_needs_a_release_after_a_reset) {
+  EXPECT(SDL_InitSubSystem(SDL_INIT_GAMEPAD));
+  SDL_VirtualJoystickDesc desc;
+  SDL_INIT_INTERFACE(&desc);
+  desc.type = SDL_JOYSTICK_TYPE_GAMEPAD;
+  desc.naxes = SDL_GAMEPAD_AXIS_COUNT;
+  desc.nbuttons = SDL_GAMEPAD_BUTTON_COUNT;
+  desc.name = "mw3 lancemate joystick test pad";
+  const auto id = SDL_AttachVirtualJoystick(&desc);
+  SDL_Gamepad* pad = SDL_OpenGamepad(id);
+  EXPECT(pad != nullptr);
+  if (!pad) {
+    if (id) SDL_DetachVirtualJoystick(id);
+    SDL_QuitSubSystem(SDL_INIT_GAMEPAD);
+    return;
+  }
+  SdlInput input;
+  input.joystick_disabled = true;  // the virtual pad, not a real device plugged in
+  input.controller_profile_path = virtual_pad_profile(id, pad, "lancemate-pad.txt", 0);
+  // The pad's South button is DirectInput button 1.
+  input.set_input_bindings(fixture("lancemate-joy.txt", "CC_MW3_INPUT_V1\nJOY 169 1\n"));
+  input.in_mission = [] { return true; };
+  input.windowed = [] { return true; };
+  acquire(input, Input::kJoystick);
+  acquire(input, Input::kMouse);
+  acquire(input, Input::kKeyboard);
+  platform::JoyState joy{};
+  auto south = [&](bool down) {
+    EXPECT(SDL_SetJoystickVirtualButton(SDL_GetGamepadJoystick(pad), SDL_GAMEPAD_BUTTON_SOUTH, down));
+  };
+  auto step = [&](bool text = false) {
+    poll(input, text);
+    const bool picked = input.extended_command_pressed(169);
+    input.joystick_state(&joy);
+    return picked;
+  };
+  // A press and a release, then a new press, pick once each.
+  auto press_again_picks = [&] {
+    south(false);
+    EXPECT(!step());  // the read sees it up
+    south(true);
+    EXPECT(!step());  // the stale read still has it up
+    EXPECT(step());
+    EXPECT(!step());  // held: no new pick
+  };
+  step();
+  press_again_picks();
+
+  // Loading with the button held: nothing until a new press.
+  input.discard_loading_input();
+  EXPECT(!step() && !step());
+  press_again_picks();
+
+  // Text entry (the chat) with the button held, closed with it still held.
+  EXPECT(!step(true) && !step(true));
+  EXPECT(!step() && !step());
+  press_again_picks();
+
+  // Let go while unfocused and pressed again before the focus is back.
+  SDL_Event focus{};
+  focus.type = SDL_EVENT_WINDOW_FOCUS_LOST;
+  input.on_event(focus);
+  south(false);
+  input.joystick_state(&joy);
+  south(true);
+  input.joystick_state(&joy);
+  focus.type = SDL_EVENT_WINDOW_FOCUS_GAINED;
+  input.on_event(focus);
+  EXPECT(!step() && !step());
+  press_again_picks();
+
   SDL_CloseGamepad(pad);
   SDL_DetachVirtualJoystick(id);
   SDL_QuitSubSystem(SDL_INIT_GAMEPAD);

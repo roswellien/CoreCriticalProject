@@ -437,6 +437,9 @@ void SdlInput::begin_poll(bool text_entry, bool commands_enabled) {
   const bool mouse_ready = ready && acquired_[kMouse];
   const bool keyboard_ready = ready && acquired_[kKeyboard];
   input_poll_eligible_ = (mouse_ready || keyboard_ready) && commands_enabled && !text_entry;
+  // evaluate() drops its edges while commands are off (text entry, a map
+  // disabled); a button held through that needs a release once they're back.
+  if (!input_poll_eligible_) lancemate_joy_gate_.block_all();
   if (mouse_ready) route_wheel(input_poll_eligible_);
   InputBindingState::Buttons buttons{};
   if (mouse_ready) {
@@ -860,7 +863,12 @@ int32_t SdlInput::joystick_state(platform::JoyState* out) {
     }
     const int nb = SDL_GetNumJoystickButtons(joy_);
     for (int i = 0; i < 128 && i < nb; ++i) out->buttons[i] = SDL_GetJoystickButton(joy_, i) ? 0x80 : 0;
-    // A fresh read: a button seen up may pick a lancemate again (#693).
+  }
+  // A fresh read, gamepad or stick: a button seen up may pick a lancemate
+  // again (#693). Only while focused: a button let go unfocused (a full
+  // screen focus loss FocusWatch found, polls still running) and pressed
+  // again before the focus is back would otherwise pick on return.
+  if (focused_) {
     InputBindingState::JoyButtons down{};
     for (size_t b = 1; b < down.size(); ++b) down[b] = (out->buttons[b - 1] & 0x80) != 0;
     lancemate_joy_gate_.observe(down);
