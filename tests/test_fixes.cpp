@@ -39,6 +39,7 @@
 #include "gamez/zutil/ztimer.h"
 #include "gamez/zvideo/zvid_dd.h"
 #include "mech3/hud.h"
+#include "upgrades/lance/repair_wait.h"
 #include "upgrades/settings/upgrades.h"
 #include "upgrades/sounds/menu_sounds.h"
 #include "mech3/mech_config.h"
@@ -127,6 +128,16 @@ TEST(fix_smoke_drag_per_second) {
 // 2026-11-10): each of the page's lines has its gates here, by file, and every
 // `options().small_fixes` in src is some line's. A line with no gate fails, and
 // so does a gate with no line (list it, or make the fix always on).
+// The field-base wait line's name: the shown pilot name as it is (McAllister keeps its capital), else the
+// object name capitalized word by word.
+TEST(repair_wait_names_the_pilot_as_shown) {
+  EXPECT(upgrades::repair_wait_name("Alan Mattila", "Alan_Mattila") == "Alan Mattila");
+  EXPECT(upgrades::repair_wait_name("Ian McAllister", "ian_mcallister") == "Ian McAllister");
+  EXPECT(upgrades::repair_wait_name(nullptr, "epona_rhi") == "Epona Rhi");
+  EXPECT(upgrades::repair_wait_name("", "Alan_Mattila") == "Alan Mattila");
+  EXPECT(upgrades::repair_wait_name(nullptr, nullptr) == "Lancemate");
+}
+
 TEST(small_fixes_list_matches_its_gates) {
   struct Gate { const char* file; int count; };
   struct Line { const char* text; std::vector<Gate> gates; };
@@ -152,6 +163,7 @@ TEST(small_fixes_list_matches_its_gates) {
       {"The Sunder Alternate B loads all 360 LRM 20 missiles.", {{"mech3/mech_reader.cpp", 1}}},
       {"The Strider has its recoil slide (a number typed as text).", {{"mech3/mech_reader.cpp", 1}}},
       {"The Vulture's DESERT camo has its cockpit canopy.", {{"mech3/mech_skin.cpp", 1}}},
+      {"A lancemate waiting for the field base point says so.", {{"upgrades/lance/repair_wait.cpp", 1}}},
   };
   // The page's list and the table, line for line.
   const std::vector<const char*>& list = upgrades::small_fixes_list();

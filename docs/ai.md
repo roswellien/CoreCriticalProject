@@ -2679,6 +2679,23 @@ of the player), F9 (stop), F6 (confirm_order, following the enemy), F7
 on an enemy (disregard_order), F10 (disregard or confirm_refit). Break:
 the stand-in back fails 6 checks. `radio_calls()` records each line.
 
+**The orders in the log** (ours, 2026-11-29; `upgrades/lance/order_log`):
+the dispatcher's `give` hands each answer to `BrainHooks::
+lance_order_answered`, and an order that reaches no brain (none selected,
+the mate without a contact on the player, no target) to
+`lance_order_unheard`; both do nothing in the base hooks (the probes stay
+quiet), and the program's print `mw3: lance order: <name>: <order> (<n>):
+taken` or `refused: <why>`. The why is read after the answer, nothing
+changed: the contact and its net (attack_target), ally_of's sides, the
+formation net, and for the refit 0x004ea260's tests in its order (no base
+up, then 0x0047a780's: no mcbwaynet, the bases busy (0x0045b740) or not
+driving, i.e. not called with M; `program_mfb_refused`), else no point.
+`mission_c1m4_lance_orders_in_the_log_headless`: F8 unselected, F8, F7 on
+an enemy (not an ally), F6 with no target, F6, F10 before M (not called),
+F10 while the bases repair the player (busy), and after the repair with
+M, M again (taken). Breaks: the answer's call dropped (no lines); the
+not-called test dropped, or the busy one (F10 says no field base point).
+
 **A dead pilot's triggers** (0x4d8a00 -> 0x49e540 -> 0x49e4e0, ported:
 `player_takes_triggers`): when an AI pilot dies, its vlist entries that
 watch a region (+0x14) are appended (0x49e4c0 -> 0x4d9480) to the

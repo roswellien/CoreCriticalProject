@@ -74,6 +74,7 @@ const std::vector<const char*>& small_fixes_list() {
       "The Sunder Alternate B loads all 360 LRM 20 missiles.",
       "The Strider has its recoil slide (a number typed as text).",
       "The Vulture's DESERT camo has its cockpit canopy.",
+      "A lancemate waiting for the field base point says so.",
   };
   return l;
 }

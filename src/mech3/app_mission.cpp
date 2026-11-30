@@ -121,6 +121,7 @@
 #include "mech3/zainetedit.h"
 #include "mech3/zrdrvalve.h"
 #include "platform/render3d.h"
+#include "upgrades/lance/order_log.h"
 #include "upgrades/mods/save_mods.h"
 
 namespace mech3 {
@@ -1041,7 +1042,16 @@ struct WiredBrainHooks : ai::BrainHooks {
   bool dock_point(float out[3]) override { return program_mcb_point(out); }
   bool dock_drive() override { return program_dock_drive(); }
   bool dock_contact() override { return program_dock_contact(); }
+  void hud_line(const char* text) override {  // ours, as the dock's lines (0x0040fe20, 4 s)
+    if (message_panel()) message_panel_add_for(4.0f, "%s", text ? text : "");
+  }
   void mech_power(Handle m, int32_t down) override { mech3::mech_power(mech(m), down); }
+  // Ours: the lance orders in the log (upgrades/lance/order_log).
+  void lance_order_answered(ai::Brain& b, int32_t order, ai::Contact* c, int32_t answer) override {
+    upgrades::lance_order_answered(b, order, c, answer);
+  }
+  void lance_order_unheard(int32_t order, const char* why) override { upgrades::lance_order_unheard(order, why); }
+  const char* mfb_refused(Handle v) override { return program_mfb_refused(mech(v)); }
 };
 WiredBrainHooks g_brain_hooks;
 

@@ -87,6 +87,9 @@
 #include "mech3/mech_objective.h"
 #include "mech3/mech_salvage.h"
 #include "mech3/zai_node.h"
+#include "mech3/zai_repair.h"
+#include "upgrades/lance/order_log.h"
+#include "upgrades/lance/repair_wait.h"
 #include "mech3/zai_target.h"
 #include "mech3/zrdraiv.h"
 #include "mech3/zai_valve.h"
@@ -9584,6 +9587,7 @@ struct ParkRun {
   int bases = 0, repairs = 0, parked = 0, idle_after = 0;
   bool dominic = false, refit_taken = false, dominic_repaired = false, player_again = false;
   bool called_again = false, dismissed = false;
+  int dominic_up_after = -1, repairs_while_down = 0;  // frames from his repair to his power-up; repairs meanwhile
   std::vector<int> fronts;
 };
 ParkRun c2m1_park_run(bool bugs) {
@@ -9688,9 +9692,18 @@ ParkRun c2m1_park_run(bool bugs) {
             const mech3::MechWear w = mech3::program_mech_wear(dominic);
             std::printf("  Dominic after the dock: armour %.2f internals %.2f\n", w.armor, w.internal);
             out.dominic_repaired = w.armor == 1.0f && w.internal == 1.0f;
+            phase = 21, at_phase = frames;
+          }
+          break;
+        case 21:  // Dominic powers up again (his order's 30 s at most), the player still away
+          if (!mech3::mech_powered_down(dominic)) {
+            out.dominic_up_after = frames - at_phase;
             put(player, point[0], point[2]);  // the player back on the dock, powered down
             mech3::mech_power(player, 1);
             phase = 3, at_phase = frames;
+          } else if (frames > at_phase + 2400) {
+            out.repairs_while_down = repair_fronts - 2;
+            phase = 9;
           }
           break;
         case 3:  // parked again: the player up and off, then M, M (a new call here)
@@ -9741,6 +9754,377 @@ ParkRun c2m1_park_run(bool bugs) {
 }
 }  // namespace
 
+
+// Probe (2026-11-29, a play report on c4m1): Alan sent to the field bases after the player's own repair,
+// the bases called again at the same point when he is refused, then sent again; the dock's states, the
+// repairs and Alan's power logged for 80 s after his first repair.
+namespace {
+struct AlanRun {
+  int first = -1, second = -1, repairs = 0;
+  bool down_at_end = false, repairing_at_end = false;
+  size_t orders_at_end = 0;
+  float to_player_at_order = 0, to_player_at_end = 0;
+};
+// The mate sent to the bases, then `order` (12 a second refit, 8 FOLLOW on his contact on the player, as
+// 0x00469400 gives it) when the dock is at `second_at` for him.
+AlanRun c4m1_alan_run(bool bugs, int second_at, int index, int op, const char* mate, int order) {
+  AlanRun out;
+  SavedMounts keep;
+  zutl::mounts() = zutl::Mounts{};
+  zutl::mount(MW3_GAME_DIR);
+  zutl::set_write_dir(temp_dir("mission_alan_write"));
+  mech3::reset_states();
+  reset_process_state();
+  mech3::missions() = mech3::Missions{};
+  mech3::mech_types_forget();
+  mech3::player_controls_instance() = nullptr;
+  mech3::options() = mech3::Options{};
+  const bool bugs_was = zfix::all();
+  zfix::set_all(bugs);
+  FakeWindow window;
+  FakeAlert alert;
+  FastClock clock;
+  FakeScreen screen;
+  platform::SilentSoundOutput sound;
+  mech3::MountFiles files;
+  mech3::Platform p;
+  p.window = &window, p.alert = &alert, p.clock = &clock, p.movie_clock = &fast_movie_clock(), p.screen = &screen, p.sound = &sound, p.files = &files;
+  {
+    mech3::GameEngine engine(p, "mech3.exe -nofmv");
+    engine.quiet = true;
+    mech3::Mech3App app(&engine);
+    mech3::set_app(&app);
+    EXPECT(app.init_instance());
+    mech3::GameEngine::Launch l;
+    l.index = index, l.op = op, l.number = 1;
+    engine.set_launch(l);
+    app.post_intro_ = &mech3::states().load;
+    mech3::Pilot pilot("Repair");
+    mech3::Game game(&pilot);
+    pilot.current = &game;
+    for (int32_t w = 0; w < 0x25; ++w) game.store.add_ammo(w, 1)->count = 1000;
+    for (int32_t kind = 1; kind <= 2; ++kind)
+      for (int32_t tech = 0; tech <= 2; ++tech) game.store.add_equipment(kind, tech, 1)->count = 40;
+    mech3::Pilot* was_pilot = mech3::current_pilot();
+    mech3::current_pilot() = &pilot;
+    int frames = 0, phase = 0, at_phase = 0, repairs = 0, alan_repair_at = -1;
+    void* alan = nullptr;
+    mech3::ai::Brain* brain = nullptr;
+    float point[3] = {};
+    int last_front = -2, last_down = -1;
+    bool bases = false;
+    auto put = [&](void* m, float x, float z) {
+      const float at[3] = {x, ground_under(x, point[1] + 100.0f, z), z};
+      mech3::move_mech(m, at, 0.0f);
+    };
+    auto to_player = [&] {
+      float a[3], b[3];
+      mech3::mech_world_position(alan, a);
+      mech3::mech_world_position(mech3::mech_mission_player(), b);
+      return std::sqrt((a[0] - b[0]) * (a[0] - b[0]) + (a[2] - b[2]) * (a[2] - b[2]));
+    };
+    engine.on_present = [&](int) {
+      if (app.current() != &mech3::states().core) return;
+      void* player = mech3::mech_mission_player();
+      const mech3::DockSummary d = mech3::program_dock_summary();
+      if (phase == 4 && frames == at_phase + 2999) {
+        out.to_player_at_end = to_player();
+        out.orders_at_end = brain->orders.size();
+        for (const mech3::ai::Order& o : brain->orders)
+          out.repairing_at_end = out.repairing_at_end || dynamic_cast<const mech3::ai::RepairState*>(o.state.get());
+      }
+      if (d.front != last_front) {
+        std::printf("  frame %d: dock %d (requester %s)\n", frames, d.front,
+                    !d.requester ? "none" : d.requester == alan ? "Alan" : d.requester == player ? "player" : "other");
+        last_front = d.front;
+        if (d.front == 4) ++repairs;
+      }
+      if (alan) {
+        const int down = mech3::mech_powered_down(alan) ? 1 : 0;
+        if (down != last_down) {
+          float at[3];
+          mech3::mech_world_position(alan, at);
+          std::printf("  frame %d: Alan %s, %.1f m from the dock point, orders %zu\n", frames, down ? "down" : "up",
+                      std::sqrt((at[0] - point[0]) * (at[0] - point[0]) + (at[2] - point[2]) * (at[2] - point[2])),
+                      brain ? brain->orders.size() : 0);
+          last_down = down;
+        }
+      }
+      ++frames;
+      if (alan && frames % 600 == 0)
+        std::printf("  frame %d: dock %d, Alan %s, orders %zu\n", frames, d.front, mech3::mech_powered_down(alan) ? "down" : "up",
+                    brain ? brain->orders.size() : 0);
+      if (frames == 3) {
+        mech3::program_mech_set_invincible(player, true);
+        bases = mech3::program_bases_alive() > 0;
+        int32_t made = 0;
+        const mech3::AiMechMade* ai = mech3::mission_ai_mechs(&made);
+        for (int32_t i = 0; i < made; ++i) {
+          std::printf("  ai %s\n", ai[i].name ? ai[i].name : "?");
+          if (ai[i].name && std::string(ai[i].name).rfind(mate, 0) == 0) {
+            alan = ai[i].mech;
+            brain = static_cast<mech3::AiControls*>(ai[i].controls)->brain.get();
+          }
+        }
+        if (alan) mech3::program_mech_set_invincible(alan, true);
+      }
+      if (!bases || !alan) return;
+      if (frames == 5 || frames == 6) mech3::program_mcb_command(player);
+      if (frames == 7) {
+        const char* name = nullptr;
+        mech3::program_dock_point(&name, point);
+        put(player, point[0], point[2]);
+      }
+      switch (phase) {
+        case 0:  // the bases at their places waiting, the player 80 m off: Alan worn and sent
+          if (d.front == 2) {
+            put(player, point[0] + 80.0f, point[2]);
+            mech3::program_mech_wear_down(alan, 0.25f, 0.5f);
+            out.first = brain->lance_order(12, nullptr);
+            std::printf("  frame %d: Alan's refit %d\n", frames, out.first);
+            phase = out.first == 1 ? 1 : 9, at_phase = frames;
+          }
+          break;
+        case 1:  // the second order while the dock is at second_at for him
+          if (d.front == second_at && repairs == (second_at >= 4 ? 1 : 0) && frames > at_phase + 5) {
+            out.to_player_at_order = to_player();
+            out.second = brain->lance_order(order, order == 8 ? mech3::ai::brain_hooks().targetable(brain->controls->vehicle())->player_contact : nullptr);
+            std::printf("  frame %d: Alan's order %d answers %d (dock %d)\n", frames, order, out.second, d.front);
+            phase = 4, at_phase = frames;
+          } else if (frames > at_phase + 6000) {
+            phase = 9;
+          }
+          break;
+        case 4:
+          if (frames > at_phase + 3000) phase = 9;
+          break;
+        default: break;
+      }
+    };
+    CountingPump pump;
+    pump.limit = 20000;
+    pump.stop = [&] { return phase == 9 || frames > 18000 || (frames > 10 && (!bases || !alan)); };
+    app.run(pump);
+    out.repairs = repairs;
+    out.down_at_end = last_down == 1;
+    std::printf("  frame %d: repairs %d, Alan %s at the end, orders %zu (a repair among them %d), to the player %.0f m -> %.0f m\n",
+                frames, repairs, out.down_at_end ? "down" : "up", out.orders_at_end, out.repairing_at_end,
+                out.to_player_at_order, out.to_player_at_end);
+    EXPECT(bases && alan);
+    mech3::current_pilot() = was_pilot;
+    pilot.current = nullptr;
+    mech3::missions().cleanup(false);
+    app.stop_game();
+    app.exit_instance();
+    mech3::set_app(nullptr);
+  }
+  zfix::set_all(bugs_was);
+  zrdr::close_archives(true);
+  mech3::reset_states();
+  reset_process_state();
+  mech3::options() = mech3::Options{};
+  return out;
+}
+}  // namespace
+
+// A play report on c4m1 (2026-11-29): the player repaired at the bases and, still on the field base point, called
+// them again (M, M) and sent Alan (F10). The exe's steering keeps his carrot 30 m behind a mech on the point
+// (0x004ce860), so he stands about 29 m out in his walk in (phases 3-5) until it clears (vehicles.md, The AI at
+// the dock). The player `off` m from the point first; `again`: a cancel and a new call (M, M, M) and a second
+// F10 while he waits, the player stepping off after it.
+namespace {
+struct FreezeRun {
+  int first = -1, second = -1;
+  bool held = false;          // at the end: in phases 3-5, 20-35 m from the point
+  int alan_repairs = 0;       // the dock's repair begun with him the requester
+  bool up_at_end = false;
+  std::vector<std::string> said;
+};
+FreezeRun freeze_run(bool bugs, bool c2, int off, bool again) {
+  FreezeRun out;
+  SavedMounts keep;
+  zutl::mounts() = zutl::Mounts{};
+  zutl::mount(MW3_GAME_DIR);
+  zutl::set_write_dir(temp_dir("mission_freeze_write"));
+  mech3::reset_states();
+  reset_process_state();
+  mech3::missions() = mech3::Missions{};
+  mech3::mech_types_forget();
+  mech3::player_controls_instance() = nullptr;
+  mech3::options() = mech3::Options{};
+  const bool bugs_was = zfix::all();
+  zfix::set_all(bugs);
+  upgrades::repair_wait_said().clear();
+  FakeWindow window;
+  FakeAlert alert;
+  FastClock clock;
+  FakeScreen screen;
+  platform::SilentSoundOutput sound;
+  mech3::MountFiles files;
+  mech3::Platform p;
+  p.window = &window, p.alert = &alert, p.clock = &clock, p.movie_clock = &fast_movie_clock(), p.screen = &screen, p.sound = &sound, p.files = &files;
+  {
+    mech3::GameEngine engine(p, "mech3.exe -nofmv");
+    engine.quiet = true;
+    mech3::Mech3App app(&engine);
+    mech3::set_app(&app);
+    EXPECT(app.init_instance());
+    mech3::GameEngine::Launch l;
+    l.index = c2 ? 1 : 3, l.op = c2 ? 2 : 4, l.number = 1;  // c4m1's bases jam without bugs (W8): c2m1's Dominic
+    const char* mate = c2 ? "Dominic" : "Alan";
+    engine.set_launch(l);
+    app.post_intro_ = &mech3::states().load;
+    mech3::Pilot pilot("Repair");
+    mech3::Game game(&pilot);
+    pilot.current = &game;
+    for (int32_t w = 0; w < 0x25; ++w) game.store.add_ammo(w, 1)->count = 1000;
+    for (int32_t kind = 1; kind <= 2; ++kind)
+      for (int32_t tech = 0; tech <= 2; ++tech) game.store.add_equipment(kind, tech, 1)->count = 40;
+    mech3::Pilot* was_pilot = mech3::current_pilot();
+    mech3::current_pilot() = &pilot;
+    int frames = 0, phase = 0, at_phase = 0, last_front = -2;
+    void* alan = nullptr;
+    mech3::ai::Brain* brain = nullptr;
+    float point[3] = {};
+    bool bases = false;
+    auto put = [&](void* m, float x, float z) {
+      const float at[3] = {x, ground_under(x, point[1] + 100.0f, z), z};
+      mech3::move_mech(m, at, 0.0f);
+    };
+    engine.on_present = [&](int) {
+      if (app.current() != &mech3::states().core) return;
+      void* player = mech3::mech_mission_player();
+      const mech3::DockSummary d = mech3::program_dock_summary();
+      ++frames;
+      if (phase >= 3 && d.front != last_front && d.front == 4 && d.requester == alan) ++out.alan_repairs;
+      last_front = d.front;
+      if (frames == 3) {
+        mech3::program_mech_set_invincible(player, true);
+        bases = mech3::program_bases_alive() > 0;
+        int32_t made = 0;
+        const mech3::AiMechMade* ai = mech3::mission_ai_mechs(&made);
+        for (int32_t i = 0; i < made; ++i)
+          if (ai[i].name && std::string(ai[i].name).rfind(mate, 0) == 0)
+            alan = ai[i].mech, brain = static_cast<mech3::AiControls*>(ai[i].controls)->brain.get();
+        if (alan) mech3::program_mech_set_invincible(alan, true);
+      }
+      if (!bases || !alan) return;
+      if (frames == 5 || frames == 6) mech3::program_mcb_command(player);
+      if (frames == 7) {
+        const char* name = nullptr;
+        mech3::program_dock_point(&name, point);
+        put(player, point[0], point[2]);
+      }
+      auto f10 = [&] {
+        mech3::program_mech_wear_down(alan, 0.25f, 0.5f);
+        return brain->lance_order(12, nullptr);
+      };
+      switch (phase) {
+        case 0:  // the player's own repair
+          if (d.front == 2) mech3::mech_power(player, 1), phase = 1, at_phase = frames;
+          break;
+        case 1:  // done (parked with bugs, idle without): the player up, still on the point
+          if ((d.front == 7 || d.front == 0) && frames > at_phase + 30) mech3::mech_power(player, 0), phase = 2, at_phase = frames;
+          break;
+        case 2:  // M, M at the same point, then F10
+          if (frames == at_phase + 60 && off) put(player, point[0] + static_cast<float>(off), point[2]);
+          if (frames == at_phase + 90 || frames == at_phase + 100) mech3::program_mcb_command(player);
+          if (frames == at_phase + 105) out.first = f10(), phase = 3, at_phase = frames;
+          break;
+        case 3:
+          if (again) {  // the cancel and a new call (the player its requester), F10, then the player off the point
+            if (frames == at_phase + 1200 || frames == at_phase + 1290 || frames == at_phase + 1300) mech3::program_mcb_command(player);
+            if (frames == at_phase + 1305) out.second = f10();
+            if (frames == at_phase + 1400) put(player, point[0] + 40.0f, point[2]);
+          }
+          if (frames > at_phase + (again ? 4500 : 3000)) {  // c4m1 ends at about frame 7400
+            float at[3];
+            mech3::mech_world_position(alan, at);
+            const float dist = std::sqrt((at[0] - point[0]) * (at[0] - point[0]) + (at[2] - point[2]) * (at[2] - point[2]));
+            const auto* rs = brain->orders.empty() ? nullptr : dynamic_cast<const mech3::ai::RepairState*>(brain->current().state.get());
+            out.held = rs && rs->phase >= 3 && rs->phase <= 5 && dist > 20.0f && dist < 35.0f;
+            out.up_at_end = !mech3::mech_powered_down(alan);
+            std::printf("  end: %s phase %d, %.1f m off the point, %s\n", mate, rs ? rs->phase : -1, dist, out.up_at_end ? "up" : "down");
+            phase = 9;
+          }
+          break;
+        default: break;
+      }
+    };
+    CountingPump pump;
+    pump.limit = 40000;
+    pump.stop = [&] { return phase == 9 || frames > 18000 || (frames > 10 && (!bases || !alan)); };
+    app.run(pump);
+    if (phase != 9) std::printf("  stopped at frame %d, phase %d, passes %d\n", frames, phase, pump.passes);
+    EXPECT(bases && alan && phase == 9);
+    mech3::current_pilot() = was_pilot;
+    pilot.current = nullptr;
+    mech3::missions().cleanup(false);
+    app.stop_game();
+    app.exit_instance();
+    mech3::set_app(nullptr);
+  }
+  out.said = upgrades::repair_wait_said();
+  zfix::set_all(bugs_was);
+  zrdr::close_archives(true);
+  mech3::reset_states();
+  reset_process_state();
+  mech3::options() = mech3::Options{};
+  return out;
+}
+}  // namespace
+
+TEST(mission_c4m1_lancemate_waits_for_the_field_base_point_to_clear_headless) {
+  if (!have_game()) return;
+  auto show = [](const char* row, const FreezeRun& r) {
+    std::printf(" %s: F10 %d then %d, held %d, his repairs %d, up %d, said %zu%s%s\n", row, r.first, r.second, r.held ? 1 : 0,
+                r.alan_repairs, r.up_at_end ? 1 : 0, r.said.size(), r.said.empty() ? "" : ": ", r.said.empty() ? "" : r.said[0].c_str());
+  };
+  // On the point: he waits 30 m out, and says so once (Small fixes).
+  const FreezeRun on = freeze_run(true, false, 0, false);
+  show("on the point", on);
+  EXPECT(on.first == 1 && on.held && on.alan_repairs == 0 && on.up_at_end);
+  EXPECT(on.said.size() == 1 && on.said[0] == "Alan Mattila: waiting for the field base point to clear");  // his shown name
+  // The exe's path, the same wait, nothing said.
+  const FreezeRun exe = freeze_run(false, true, 0, false);
+  show("on the point, fixes off (c2m1)", exe);
+  EXPECT(exe.first == 1 && exe.held && exe.alan_repairs == 0 && exe.said.empty());
+  // Off the point: he walks in and is repaired, nothing said.
+  const FreezeRun clear = freeze_run(true, false, 30, false);
+  show("30 m off the point", clear);
+  EXPECT(clear.first == 1 && !clear.held && clear.alan_repairs == 1 && clear.up_at_end && clear.said.empty());
+  // A new call between his two F10s made the player the requester: the second F10 (he keeps his repair, FIX (bug))
+  // asks the dock for him again, so once the player steps off he is taken in, repaired and up. Said once.
+  const FreezeRun twice = freeze_run(true, false, 0, true);
+  show("a new call between two F10s", twice);
+  EXPECT(twice.first == 1 && twice.second == 1 && !twice.held && twice.alan_repairs == 1 && twice.up_at_end);
+  EXPECT(twice.said.size() == 1);
+}
+
+TEST(mission_c4m1_alan_powers_up_after_the_field_bases_headless) {
+  if (!have_game()) return;
+  for (const bool bugs : {true, false}) {
+    for (const int at : {3, 4, 5}) {
+      std::printf(" bugs %d, a second refit at dock %d\n", bugs, at);
+      // c4m1's bases jam at their places without bugs (W8): the exe's path on c2m1, with Dominic.
+      const AlanRun r = bugs ? c4m1_alan_run(true, at, 3, 4, "Alan", 12) : c4m1_alan_run(false, at, 1, 2, "Dominic", 12);
+      EXPECT(r.first == 1 && r.repairs == 1);
+      if (bugs) {  // FIX (bug): the order stands, nothing pushed; up after the close
+        EXPECT(r.second == 1 && !r.down_at_end && !r.repairing_at_end && r.orders_at_end == 2);
+      } else if (at == 5) {  // the exe: taken during the close, and he stays down for good under it
+        EXPECT(r.second == 1 && r.down_at_end && r.repairing_at_end && r.orders_at_end == 4);
+      } else {  // the exe: refused while the dock is busy
+        EXPECT(r.second == 0 && !r.down_at_end && r.orders_at_end == 2);
+      }
+    }
+    // F11's FOLLOW while he is down on the dock being repaired: the stop pops the repair (powered up by its end,
+    // the repair aborted) and he follows the player 80 m off.
+    std::printf(" bugs %d, FOLLOW at dock 4\n", bugs);
+    const AlanRun f = bugs ? c4m1_alan_run(true, 4, 3, 4, "Alan", 8) : c4m1_alan_run(false, 4, 1, 2, "Dominic", 8);
+    EXPECT(f.second == 1 && f.repairs == 1 && !f.down_at_end && !f.repairing_at_end && f.orders_at_end == 3);
+    EXPECT(f.to_player_at_end < f.to_player_at_order - 20.0f);
+  }
+}
 
 // Playtest W35 (c3m1, Op 3 Mission 1, "Escort Mobile Field Base, OP:
 // Charlie"): "I'm repairing at the MFBs right now but they aren't repairing
@@ -10061,6 +10445,7 @@ TEST(mission_c2m1_field_bases_stay_after_a_repair_headless) {
   if (!have_game()) return;
   for (const bool bugs : {true, false}) {
     const ParkRun r = c2m1_park_run(bugs);
+    std::printf("  Dominic up %d frames after his repair (-1: still down 80 s on), repairs meanwhile %d\n", r.dominic_up_after, r.repairs_while_down);
     std::printf("  bugs %d: bases %d, Dominic %d; repairs %d, parked %d, idle after the first %d; refit taken %d, "
                 "Dominic repaired %d, the player again %d, M-M again %d, dismissed %d; fronts",
                 bugs, r.bases, r.dominic, r.repairs, r.parked, r.idle_after, r.refit_taken, r.dominic_repaired, r.player_again,
@@ -17785,6 +18170,159 @@ TEST(mission_c1m4_lance_orders_reach_dominic_and_he_answers_headless) {
   mech3::options() = mech3::Options{};
 }
 
+// The lance orders in the log (ours, upgrades/lance/order_log): each the player's key gives, through the program's
+// own hooks, one line naming Dominic, the order, and taken or why not; a key no lancemate hears says so. F10 before
+// the bases are called, while they repair the player, and after with the bases called again.
+TEST(mission_c1m4_lance_orders_in_the_log_headless) {
+  if (!have_game()) return;
+  SavedMounts keep;
+  zutl::mounts() = zutl::Mounts{};
+  zutl::mount(MW3_GAME_DIR);
+  zutl::set_write_dir(temp_dir("mission_lance_log_write"));
+  mech3::reset_states();
+  reset_process_state();
+  mech3::missions() = mech3::Missions{};
+  mech3::mech_types_forget();
+  mech3::player_controls_instance() = nullptr;
+  mech3::options() = mech3::Options{};
+  struct NoInput : platform::Input {
+    bool open(Device d) override { return d == kKeyboard; }
+    void close(Device) override {}
+    int32_t acquire(Device) override { return 0; }
+    int32_t unacquire(Device) override { return 0; }
+    int32_t keyboard_data(platform::KeyEvent*, uint32_t* count) override { return *count = 0, 0; }
+    int32_t mouse_state(platform::MouseState*) override { return kNotAcquired; }
+    int32_t joystick_state(platform::JoyState*) override { return kNotAcquired; }
+  } input;
+  FakeWindow window;
+  FakeAlert alert;
+  FakeClock clock;
+  FakeScreen screen;
+  platform::SilentSoundOutput sound;
+  mech3::MountFiles files;
+  mech3::Platform p;
+  p.window = &window, p.alert = &alert, p.clock = &clock, p.movie_clock = &fast_movie_clock(), p.screen = &screen, p.sound = &sound, p.files = &files;
+  p.input = &input;
+  upgrades::lance_order_lines().clear();
+  std::vector<std::string> lines;
+  bool found = false, on_point = false, busy_done = false, done = false, have_point = false;
+  int after = 0;
+  float dock_at[3] = {};
+  {
+    mech3::GameEngine engine(p, "mech3.exe -nofmv");
+    engine.quiet = true;
+    mech3::Mech3App app(&engine);
+    mech3::set_app(&app);
+    EXPECT(app.init_instance());
+    mech3::GameEngine::Launch l;
+    l.number = 4;
+    engine.set_launch(l);
+    app.post_intro_ = &mech3::states().load;
+    app.lobby_flow_ = 1;
+    zgame::Handle dv = 0, ev = 0, pv = 0;
+    mech3::ai::AiTarget* pt = nullptr;
+    int frames = 0;
+    static mech3::ai::Contact on_dominic, on_enemy;
+    auto order = [&](uint32_t cmd, bool select, bool on_target) {
+      on_dominic = mech3::ai::Contact{}, on_enemy = mech3::ai::Contact{};
+      on_dominic.owner = on_enemy.owner = pv;
+      on_dominic.seen = on_dominic.entity = dv;
+      on_enemy.seen = on_enemy.entity = ev;
+      pt->saved_target = select ? &on_dominic : nullptr;
+      pt->ally_target = nullptr;
+      pt->target = on_target ? &on_enemy : nullptr;
+      mech3::player_command(cmd);
+      pt->saved_target = pt->target = nullptr;
+    };
+    engine.on_present = [&](int) {
+      if (app.current() != &mech3::states().core) return;
+      ++frames;
+      if (frames == 3) {
+        int32_t made = 0;
+        const mech3::AiMechMade* ai = mech3::mission_ai_mechs(&made);
+        void *dominic = nullptr, *enemy = nullptr;
+        for (int32_t i = 0; i < made; ++i) {
+          const std::string n = ai[i].name ? ai[i].name : "";
+          if (n == "Dominic_Paine") dominic = ai[i].mech;
+          else if (!enemy && n.rfind("blackhawk", 0) == 0) enemy = ai[i].mech;
+        }
+        void* player = mech3::mech_mission_player();
+        if (!dominic || !enemy || !player) return;
+        dv = engine.handle_of(dominic), ev = engine.handle_of(enemy), pv = engine.handle_of(player);
+        pt = mech3::ai::brain_hooks().targetable(pv);
+        found = pt != nullptr;
+        if (mech3::ai::Valve* w = mech3::ai::valve_find("dominic_wakes")) w->set(1);
+      } else if (frames == 60 && pt) {
+        upgrades::lance_order_lines().clear();
+        order(0x52, false, false);  // F8, no lancemate selected
+        order(0x52, true, false);   // F8 follow me
+        order(0x55, true, true);    // F7 defend my target, on an enemy
+        order(0x54, true, false);   // F6 attack my target, with no target
+        order(0x54, true, true);    // F6 on the enemy
+        order(0x56, true, false);   // F10 repair in MFB: the bases not called yet (the play report's case)
+        mech3::program_mcb_command(mech3::mech_mission_player());  // M: the nearest dock point picked
+        const char* label = nullptr;
+        have_point = mech3::program_dock_point(&label, dock_at);
+      } else if (frames == 61 && pt) {
+        mech3::program_mcb_command(mech3::mech_mission_player());  // M again: the bases called for the player
+        const char* label = nullptr;
+        if (!have_point) have_point = mech3::program_dock_point(&label, dock_at);
+      } else if (frames > 61 && pt && !done) {
+        // The player's own repair (W12's way): onto the dock point, powered down, at the contact; F10 during it.
+        void* player = mech3::mech_mission_player();
+        const mech3::DockSummary d = mech3::program_dock_summary();
+        if (d.front == 2 && !on_point && have_point) {
+          const float at[3] = {dock_at[0], ground_under(dock_at[0], dock_at[1] + 100.0f, dock_at[2]), dock_at[2]};
+          mech3::move_mech(player, at, 0.0f);
+          mech3::mech_power(player, 1);
+          on_point = true;
+        }
+        if (d.front == 4 && d.busy && !busy_done) {
+          order(0x56, true, false);  // F10 mid-repair of the player: busy (the play report's first case)
+          busy_done = true;
+        }
+        if (busy_done && !after && (d.front == 0 || d.front == 7)) {  // the repair over: powered up, M, M, F10
+          mech3::mech_power(player, 0);
+          after = frames;
+        }
+        if (after && frames == after + 1) mech3::program_mcb_command(player);
+        if (after && frames == after + 2) mech3::program_mcb_command(player);
+        if (after && frames == after + 3) {
+          order(0x56, true, false);  // F10 with the bases called again: taken
+          lines = upgrades::lance_order_lines();
+          done = true;
+        }
+      }
+    };
+    CountingPump pump;
+    pump.limit = 12000;
+    pump.stop = [&] { return done || frames > 8000 || (frames > 3 && !found); };
+    app.run(pump);
+    mech3::missions().cleanup(false);
+    app.stop_game();
+    app.exit_instance();
+    mech3::set_app(nullptr);
+  }
+  for (const std::string& s : lines) std::printf("  %s\n", s.c_str());
+  EXPECT(found);
+  EXPECT(lines == (std::vector<std::string>{
+                      "lance order: follow me (0): no one heard it: no lancemate selected",
+                      "lance order: Dominic Paine: follow me (0): taken",
+                      "lance order: Dominic Paine: defend my target (11): refused: the target is not an ally",
+                      "lance order: attack my target (10): no one heard it: no target",
+                      "lance order: Dominic Paine: attack my target (10): taken",
+                      "lance order: Dominic Paine: repair in MFB (12): refused: the field bases are not called (M)",
+                      "lance order: Dominic Paine: repair in MFB (12): refused: the field bases are busy",
+                      "lance order: Dominic Paine: repair in MFB (12): taken",
+                  }));
+  EXPECT(on_point && busy_done && done);
+  upgrades::lance_order_lines().clear();
+  zrdr::close_archives(true);
+  mech3::reset_states();
+  reset_process_state();
+  mech3::options() = mech3::Options{};
+}
+
 TEST(mission_c1m4_dominic_takes_the_order_and_the_lance_turns_headless) {
   if (!have_game()) return;
   SavedMounts keep;
@@ -20444,6 +20982,16 @@ struct BoxHost : ztwod::Host {
   void video_unlock() override {}
   void video_flip(const ztwod::Rect*, const ztwod::Rect*, int32_t, int32_t) override { e->video_flip(0, 0, 0, 0); }
   uint32_t show_cursor(uint32_t on) override { return e->video_show_cursor(on); }
+};
+// The menus' mouse as the program's host gives it (zInput's), the pointer where the test puts it.
+struct PointerHost : BoxHost {
+  int32_t x = 0, y = 0;
+  ztwod::MouseState mouse() override {
+    ztwod::MouseState m{};
+    std::memcpy(&m, zin::mouse_info(), sizeof m);
+    m.x = x, m.y = y;
+    return m;
+  }
 };
 }  // namespace
 
@@ -29105,9 +29653,11 @@ TEST(issue20_mouse_wheel_scrolls_the_menus_lists_headless) {
   int stage = 0, wait = 0, notch = 0, real = 0, notches = 0, moves = 0;
   bool over = false, placed = false;
   int32_t last_top = 0, foot = -1, head = -1, off_top = -1, cmd0 = -1, cmd_down = -1, cmd_up = -1, cmd_off = -1;
+  PointerHost pointer;
   w40_run(w.dir, nullptr, nullptr, [&](mech3::GameEngine& engine, mech3::Mech3App& app) {
     zin::MouseInfo* mi = zin::mouse_info();
     if (!mi) return true;
+    if (!pointer.e) pointer.e = &engine, ztwod::set_host(&pointer);
     zgame::State* now = app.current();
     auto* ps = dynamic_cast<mech3::PilotState*>(now);
     mech3::PilotScreen* p = ps ? ps->screen : nullptr;
@@ -29123,7 +29673,7 @@ TEST(issue20_mouse_wheel_scrolls_the_menus_lists_headless) {
       while (l.item_count() < static_cast<int32_t>(l.rows.size()) + 4) l.add_item("", -1);
       l.layout();
       notches = l.item_count() + 3;
-      l.on_enter();  // the pointer over it, as Window::update says it (headless rows have no width to hit)
+      pointer.x = l.rect.left, pointer.y = l.rect.top;  // over it (headless rows have no width: the rect's left edge)
       stage = 2, wait = 0;
     } else if (stage == 2 && p) {
       mech3::FileList& l = p->pilots;
@@ -29154,6 +29704,7 @@ TEST(issue20_mouse_wheel_scrolls_the_menus_lists_headless) {
         l.items.pop_back();
       }
       l.top = 0, l.layout();
+      pointer.x = pointer.y = 0;
       p->on_button(0x17, 0, 0);  // CANCEL
       stage = 4;
     } else if (stage == 4 && at_main_menu(app)) {
@@ -29197,6 +29748,104 @@ TEST(issue20_mouse_wheel_scrolls_the_menus_lists_headless) {
   EXPECT(foot > 0 && moves == 2 * foot && head == 0);  // down to the foot and no further, then all the way back
   EXPECT(off_top == 1);  // a notch down from the head with the switches off
   EXPECT(cmd0 >= 0 && cmd_down == cmd0 + 1 && cmd_up == cmd0 && cmd_off == cmd0 + 1);
+}
+
+// A play report (2026-11-29): on the salvage screen a notch sometimes scrolled both lists. Each move's refill
+// (0x0047dcf0) leaves and re-enters both lists by hand, so `inside` is set on the one the pointer is not over (the
+// original's own uses of it test the cursor too). A move with the pointer over the MFB stockpile, then a notch;
+// over the mission's salvage; a move with the pointer in the gap between them, then a notch: only the list under
+// the pointer moves, none in the gap.
+TEST(salvage_wheel_scrolls_only_the_list_under_the_pointer_headless) {
+  if (!have_game()) return;
+  W40Setup w("salvage_wheel_write");
+  zfix::set_all(true);
+  mech3::Pilot pilot("Wheel");
+  mech3::CampaignGame game(&pilot, 2, 1);
+  pilot.current = &game;
+  for (int32_t wpn = 0; wpn < 0x25; ++wpn) game.store.add_weapon(wpn, 1), game.store3c.add_weapon(wpn, 1);
+  mech3::Pilot* was_pilot = mech3::current_pilot();
+  mech3::current_pilot() = &pilot;
+  PointerHost pointer;
+  mech3::SalvageScreen* sv = nullptr;
+  int stage = 0, wait = 0;
+  int32_t p0 = 0, m0 = 0;
+  int moved[3][2] = {{-1, -1}, {-1, -1}, {-1, -1}};  // over the stockpile, over the salvage, in the gap: player, mission
+  bool filled = false, moves[2] = {false, false};
+  auto move_one = [&](mech3::SalvageList& l) {  // a row with an item, across (0x0047e490), then the refill
+    for (int32_t i = 1; i < l.item_count(); ++i)
+      if (l.items[static_cast<size_t>(i)]->value) {
+        l.select(i);
+        return true;
+      }
+    return false;
+  };
+  auto over = [&](mech3::SalvageList& l) { pointer.x = l.rect.left, pointer.y = l.rect.top + 40; };  // headless rows have no width
+  w40_run(w.dir, nullptr, nullptr, [&](mech3::GameEngine& engine, mech3::Mech3App& app) {
+    zin::MouseInfo* mi = zin::mouse_info();
+    if (!mi) return true;
+    if (stage == 0 && at_main_menu(app)) {
+      pointer.e = &engine, ztwod::set_host(&pointer);
+      app.push(&mech3::states().briefing_salvage, 0);
+      stage = 1;
+      return false;
+    }
+    if (stage == 0) return ++wait > 600;
+    sv = dynamic_cast<mech3::SalvageScreen*>(engine.screen_of(mech3::states().briefing_salvage.screen_));
+    if (!sv) return ++wait > 600;
+    auto first = [&] { p0 = sv->player.top, m0 = sv->mission.top; };
+    auto took = [&](int k) { moved[k][0] = sv->player.top - p0, moved[k][1] = sv->mission.top - m0; };
+    switch (stage) {
+      case 1:
+        filled = sv->player.item_count() > static_cast<int32_t>(sv->player.rows.size()) + 2 &&
+                 sv->mission.item_count() > static_cast<int32_t>(sv->mission.rows.size()) + 2;
+        over(sv->player);
+        stage = 2, wait = 0;
+        return false;
+      case 2:  // a move with the pointer over the stockpile, then a notch down
+        if (++wait < 3) return false;
+        moves[0] = move_one(sv->player);
+        first();
+        mi->z -= 1;
+        stage = 3;
+        return false;
+      case 3:
+        took(0);
+        over(sv->mission);
+        stage = 4, wait = 0;
+        return false;
+      case 4:
+        if (++wait < 3) return false;
+        first();
+        mi->z -= 1;
+        stage = 5;
+        return false;
+      case 5:
+        took(1);
+        pointer.x = (sv->player.rect.left + sv->mission.rect.left) / 2, pointer.y = sv->player.rect.top + 40;
+        stage = 6, wait = 0;
+        return false;
+      case 6:  // a move with the pointer in the gap, then a notch
+        if (++wait < 3) return false;
+        moves[1] = move_one(sv->mission);
+        first();
+        mi->z -= 1;
+        stage = 7;
+        return false;
+      case 7:
+        took(2);
+        sv->on_button(mech3::SalvageScreen::kAccept, 0, 0);
+        return true;
+      default: return true;
+    }
+  });
+  mech3::current_pilot() = was_pilot;
+  pilot.current = nullptr;
+  std::printf("  filled %d, moves %d %d; stockpile (player, mission) %d %d; salvage %d %d; gap %d %d\n", filled, moves[0], moves[1],
+              moved[0][0], moved[0][1], moved[1][0], moved[1][1], moved[2][0], moved[2][1]);
+  EXPECT(filled && moves[0] && moves[1]);
+  EXPECT(moved[0][0] == 1 && moved[0][1] == 0);
+  EXPECT(moved[1][0] == 0 && moved[1][1] == 1);
+  EXPECT(moved[2][0] == 0 && moved[2][1] == 0);
 }
 
 TEST(controls_axis_popup_binds_a_slider_to_the_throttle_headless) {

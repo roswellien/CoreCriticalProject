@@ -4162,6 +4162,23 @@ The screen after the pilot for INSTANT ACTION, 0x00488bc0 (details:
   mission. (The rebuild waits for a real point instead.) (issue #10;
   docs/vehicles.md, The mcbwaynet)
 
+- **Don't send a lancemate to repair twice.** A lancemate you send to
+  the field bases walks to a point 40 m out, then onto the dock point,
+  powers down and waits for the bases. In the original, a second repair
+  order while he is powered down there (while the bases are closing up
+  after his repair) is taken: it starts his walk again from the
+  beginning, but a powered-down mech cannot walk, so he never powers up
+  again for the rest of the mission. A FOLLOW or FORM ON ME after that
+  says "lead the way" but leaves him standing, because the order under
+  it is the old repair. (The rebuild keeps the repair he already has.)
+  (docs/vehicles.md, The AI at the dock)
+- **A lancemate sent to repair waits about 30 m out while you stand on the
+  field base point; step off it and he walks in.** Every AI pilot keeps about
+  30 m behind a mech standing in his way, and the walk onto the field base
+  point has no time limit, so he stands there without a word for as long as
+  you stay. (The rebuild has him say so, under SMALL FIXES.)
+  (docs/vehicles.md, The AI at the dock)
+
 - **How a field base repair runs.** Once you ask for a repair, the bases
   first drive to their places; then the dock waits until you are within
   12 m of its point and powered down. The bases then back out about 15 m

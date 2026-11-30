@@ -1343,12 +1343,15 @@ void FileList::update(float dt) {
     down->refresh();
     down->update(dt);
   }
-  // Ours (platform/list_wheel.h): the wheel over the list presses its arrow, shown and enabled.
+  // Ours (platform/list_wheel.h): the wheel over the list presses its arrow, shown and enabled. Over it by the
+  // list's own test on this frame's mouse, not `inside` alone: a screen that re-enters its lists by hand (the
+  // salvage screen's refill, 0x0047dcf0) leaves `inside` set on one the pointer is not over.
   if (list_wheel_on())
     if (const zin::MouseInfo* m = zin::mouse_info()) {
       const int32_t n = platform::list_wheel_notch(m->z, wheel_z, wheel_read);
       auto* a = n > 0 ? up : n < 0 ? down : nullptr;
-      if (a && inside && !(a->flags & ztwod::kHidden) && a->enabled) a->on_left_up();
+      const auto* w = a && inside ? dynamic_cast<const ztwod::Window*>(owner) : nullptr;
+      if (w && hit(w->m.x, w->m.y) && !(a->flags & ztwod::kHidden) && a->enabled) a->on_left_up();
     }
 }
 
