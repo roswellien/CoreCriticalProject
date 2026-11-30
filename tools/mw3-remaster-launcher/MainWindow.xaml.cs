@@ -241,7 +241,8 @@ namespace MW3RemasterLauncher
             BtnInstallPack.IsEnabled = BtnInspectConflicts.IsEnabled = game.Playable && !_nativeSessionActive && !_assetInstallActive;
             TxtEnvironmentMigration.Visibility = Visibility.Collapsed;
             TxtPackLibraryStatus.Text = game.Playable
-                ? $"{game.Name} packs, highest priority first. Install {game.PackExtension} files or drag them into this window."
+                ? $"{game.Name} packs, highest priority first. Install {game.PackExtension} " +
+                    "files or drag them into this window."
                 : $"{game.Name} support is planned. Its {game.PackExtension} content and {game.UpdateExtension} updates will have their own library. Installation is not available yet.";
         }
 
@@ -260,11 +261,13 @@ namespace MW3RemasterLauncher
             var view = System.Windows.Data.CollectionViewSource.GetDefaultView(PackContentRow.Build(manager.Packs, report));
             // Category grouping would pull a lower-priority visual ahead of another category.
             if (!manager.Packs.Any(pack => pack.SchemaVersion == 3))
-                view.GroupDescriptions.Add(new System.Windows.Data.PropertyGroupDescription(nameof(PackContentRow.Category)));
+                view.GroupDescriptions.Add(new System.Windows.Data.PropertyGroupDescription(
+                    nameof(PackContentRow.Category)));
             ListPacks.ItemsSource = view;
             TxtContentReportStatus.Text = manager.ContentReportState.Status;
             if (report?.ProblemsText.Length > 0) TxtContentReportStatus.Text += "\n" + report.ProblemsText;
-            if (manager.VisualsStatus.Length > 0) TxtContentReportStatus.Text += "\n" + manager.VisualsStatus;
+            if (manager.VisualsStatus.Length > 0)
+                TxtContentReportStatus.Text += "\n" + manager.VisualsStatus;
         }
 
         private async void RefreshContentReport_Click(object sender, RoutedEventArgs e)
@@ -563,14 +566,20 @@ namespace MW3RemasterLauncher
         private void BtnPackEntries_Click(object sender, RoutedEventArgs e)
         {
             if (sender is Button button && button.Tag is PackManifest pack)
+            {
                 new PackEntriesWindow(_libraryPackMgr ?? _packMgr, pack) { Owner = this }.ShowDialog();
+                UpdateSummaryDisplay();
+            }
         }
 
         private void PackVisualsCheckbox_Click(object sender, RoutedEventArgs e)
         {
             if (sender is not CheckBox checkbox || checkbox.Tag is not PackManifest pack) return;
             string? error = null;
-            try { (_libraryPackMgr ?? _packMgr).SetVisualsEnabled(pack, checkbox.IsChecked == true); }
+            try
+            {
+                (_libraryPackMgr ?? _packMgr).SetVisualsEnabled(pack, checkbox.IsChecked == true);
+            }
             catch (Exception failure) { error = failure.Message; }
             DisplayPackRows();
             UpdateSummaryDisplay();
@@ -589,9 +598,11 @@ namespace MW3RemasterLauncher
             _settingsMgr.Save();
         }
 
-        private void BtnMoveUp_Click(object sender, RoutedEventArgs e) => ChangePackPriority(sender, -1);
+        private void BtnMoveUp_Click(object sender, RoutedEventArgs e) =>
+            ChangePackPriority(sender, -1);
 
-        private void BtnMoveDown_Click(object sender, RoutedEventArgs e) => ChangePackPriority(sender, 1);
+        private void BtnMoveDown_Click(object sender, RoutedEventArgs e) =>
+            ChangePackPriority(sender, 1);
 
         private void UninstallPackAndRefresh(PackManifest pack)
         {

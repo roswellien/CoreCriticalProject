@@ -476,15 +476,35 @@ public sealed class PackEntryTicks
             {
                 // Deleting the payload would strand ticks which cannot safely be restored
                 // while the game reads them. Finish registration and surface a recovery step.
-                warnings.Add(new("Pack installation",
-                    "The pack remains installed with its gameplay ticks as written and visuals off. " +
-                    "Close the game, then turn visuals on."));
+                var missing = new List<string>();
+                foreach (var entry in entries)
+                {
+                    try
+                    {
+                        if (!TryTickPath(entry.Id, out var path, out _) ||
+                            !ContainsTick(ReadBytes(path), pack.Id)) missing.Add(entry.Id);
+                    }
+                    catch (Exception error) when (IsDiscoveryFailure(error))
+                    {
+                        missing.Add(entry.Id);
+                    }
+                }
+                var message = "The pack remains installed with its gameplay ticks as written";
+                message += pack.HasVisuals
+                    ? " and visuals off. Close the game, then turn visuals on."
+                    : ". Close the game before changing gameplay ticks.";
+                message += missing.Count > 0
+                    ? " Default gameplay entries left unticked or unreadable: " +
+                        string.Join(", ", missing) + ". After closing the game, tick them in " +
+                        "Gameplay entries."
+                    : " No default gameplay entries were left unticked.";
+                warnings.Add(new("Pack installation", message));
                 return warnings;
             }
-            if (GameIsRunning) return KeepInstalled();
             // A global failure (for example, the game starting) still rolls back the install.
             // Ordinary per-entry I/O failures above only skip that entry with a warning.
             var failures = new List<Exception> { failure };
+            var unrestoredTicks = false;
             foreach (var original in originals.AsEnumerable().Reverse())
             {
                 try
@@ -499,6 +519,7 @@ public sealed class PackEntryTicks
                 catch (Exception restoreFailure)
                 {
                     if (GameIsRunning) return KeepInstalled();
+                    unrestoredTicks = true;
                     failures.Add(restoreFailure);
                 }
             }
@@ -514,7 +535,7 @@ public sealed class PackEntryTicks
                 }
                 catch (Exception restoreFailure)
                 {
-                    if (GameIsRunning) return KeepInstalled();
+                    if (unrestoredTicks && GameIsRunning) return KeepInstalled();
                     failures.Add(restoreFailure);
                 }
             }
@@ -528,12 +549,15 @@ public sealed class PackEntryTicks
                 }
                 catch (Exception restoreFailure)
                 {
-                    if (GameIsRunning) return KeepInstalled();
+                    if (unrestoredTicks && GameIsRunning) return KeepInstalled();
                     failures.Add(restoreFailure);
                 }
             }
             if (failures.Count > 1)
-                throw new AggregateException("Default gameplay ticks failed; some tick files could not be restored.", failures);
+                throw new AggregateException(
+                    "Default gameplay ticks failed; some installation cleanup " +
+                        "could not be completed.",
+                    failures);
             throw;
         }
     }

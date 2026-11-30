@@ -248,7 +248,8 @@ namespace MW3RemasterLauncher.Core
                         return;
                     }
                     var sourceWarnings = new List<PackEntryWarning>();
-                    var skipped = EntryTicks.InstallDefaults(pack, InstalledGameplayPacks(sourceWarnings),
+                    var skipped = EntryTicks.InstallDefaults(pack,
+                        InstalledGameplayPacks(sourceWarnings),
                         () => UpdateInstalledVisuals(pack, replacing));
                     // One entry may fail discovery and tick editing for different reasons.
                     // Show it once after install while keeping every explanation.
@@ -267,7 +268,8 @@ namespace MW3RemasterLauncher.Core
             var enabled = ids.ToHashSet(StringComparer.Ordinal);
             var byId = ordered.Where(pack => pack.HasVisuals && enabled.Contains(pack.Id))
                 .ToDictionary(pack => pack.Id, StringComparer.Ordinal);
-            var selected = new Queue<PackManifest>(ids.Where(byId.ContainsKey).Select(id => byId[id]));
+            var selected = new Queue<PackManifest>(
+                ids.Where(byId.ContainsKey).Select(id => byId[id]));
             for (var index = 0; index < ordered.Count; index++)
             {
                 if (ordered[index].HasVisuals && enabled.Contains(ordered[index].Id))
@@ -364,7 +366,8 @@ namespace MW3RemasterLauncher.Core
             if (!installed.Any(item => item.Id == pack.Id && item.HasVisuals))
                 throw new InvalidOperationException("This installed pack has no visuals section.");
             var selected = Visuals.Read(installed).ToList();
-            if (enabled && !selected.Contains(pack.Id, StringComparer.Ordinal)) selected.Add(pack.Id);
+            if (enabled && !selected.Contains(pack.Id, StringComparer.Ordinal))
+                selected.Add(pack.Id);
             if (!enabled) selected.RemoveAll(id => id == pack.Id);
             WriteVisualsSelection(installed, selected);
             RefreshVisualsSelection();
@@ -405,12 +408,19 @@ namespace MW3RemasterLauncher.Core
         public IReadOnlyList<PackEntryTick> ReadEntryTicks(PackManifest pack)
         {
             EntryWarnings.Clear();
+            return ReadEntryTicks(pack, EntryWarnings);
+        }
+
+        private IReadOnlyList<PackEntryTick> ReadEntryTicks(PackManifest pack,
+            ICollection<PackEntryWarning> warnings)
+        {
             if (ContentReportState.Report is { } report)
-                return EntryTicks.ReadReported(pack, report, EntryWarnings);
+                return EntryTicks.ReadReported(pack, report, warnings);
             // Temporary compatibility fallback until all supported runtimes implement contract 3.
-            EntryWarnings.Add(new("Gameplay entries", "Using temporary local discovery; the list may be incomplete. " +
-                ContentReportState.Status));
-            return EntryTicks.Read(pack, InstalledGameplayPacks(EntryWarnings), EntryWarnings);
+            warnings.Add(new("Gameplay entries",
+                "Using temporary local discovery; the list may be incomplete. " +
+                    ContentReportState.Status));
+            return EntryTicks.Read(pack, InstalledGameplayPacks(warnings), warnings);
         }
 
         private PackManifest RegisterInstalled(PackManifest manifest, string archivePath, bool autoDeleteSource)
@@ -471,14 +481,14 @@ namespace MW3RemasterLauncher.Core
                 var previous = PackStorage.Resolve(_modsRoot, ".rollback-" + pack.Id);
                 if (Directory.Exists(previous)) PackStorage.DeleteOwnedTree(previous);
                 if (Directory.Exists(target)) PackStorage.DeleteOwnedTree(target);
+                _packs.Remove(pack);
+                for (int i = 0; i < _packs.Count; i++) _packs[i].Priority = i;
                 // Skipped tick cleanup retains the prior selection. A stale visual line is a
                 // safe unknown-pack warning, while rewriting after a failed tick step is not.
                 if (installed != null && enabled != null && EntryWarnings.Count == 0)
                     WriteVisualsSelection(installed, enabled);
             }
 
-            _packs.Remove(pack);
-            for (int i = 0; i < _packs.Count; i++) _packs[i].Priority = i;
             _ = RefreshContentReportAsync();
             return true;
         }
@@ -550,7 +560,8 @@ namespace MW3RemasterLauncher.Core
                     .Select(item => item.Id).ToList();
                 reordered.RemoveAt(from);
                 reordered.Insert(to, pack);
-                var priority = reordered.Where(item => item.HasVisuals && selected.Contains(item.Id))
+                var priority = reordered.Where(item =>
+                    item.HasVisuals && selected.Contains(item.Id))
                     .Select(item => item.Id).ToList();
                 if (!priority.SequenceEqual(before))
                 {
@@ -576,11 +587,13 @@ namespace MW3RemasterLauncher.Core
             _ = RefreshContentReportAsync();
         }
 
-        /// <summary>Schema 3 activation lives in visuals.txt and the runtime's entry ticks.</summary>
+        /// <summary>Schema 3 activation lives in visuals.txt and the runtime's entry
+        /// ticks.</summary>
         public bool IsPackActive(PackManifest pack)
         {
             if (pack.SchemaVersion != 3) return pack.IsEnabled;
-            return pack.VisualsEnabled || (pack.HasGameplay && ReadEntryTicks(pack).Any(tick => tick.IsTicked));
+            return pack.VisualsEnabled || (pack.HasGameplay &&
+                ReadEntryTicks(pack, new List<PackEntryWarning>()).Any(tick => tick.IsTicked));
         }
 
         /// <summary>Report duplicate relative paths; do not copy or merge their contents.</summary>
@@ -668,7 +681,8 @@ namespace MW3RemasterLauncher.Core
         /// <summary>Snapshot enabled IDs in precedence order for settings persistence.</summary>
         public List<string> GetActivePackIds()
         {
-            return _packs.Where(p => p.SchemaVersion != 3 && p.IsEnabled).Select(p => p.Id).ToList();
+            return _packs.Where(p => p.SchemaVersion != 3 && p.IsEnabled)
+                .Select(p => p.Id).ToList();
         }
 
         /// <summary>Snapshot enabled local directories without validating or composing their payloads.</summary>

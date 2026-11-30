@@ -582,6 +582,37 @@ public static class ContentReportChecks
         Assert(((TextBlock)window.FindName("TxtSummaryPacks")).Text == "1 of 3 Packs Active",
             "Dashboard counted disabled visual-only packs as active.");
 
+        manager.ConfigureContentReport(_ => new TaskCompletionSource<ContentReportResult>().Task);
+        Exception dialogFailure = null;
+        var editedDialog = false;
+        var editDialog = window.Dispatcher.InvokeAsync(() =>
+        {
+            var dialog = Application.Current.Windows.OfType<PackEntriesWindow>().Single();
+            try
+            {
+                dialog.UpdateLayout();
+                var ticked = Descendants<CheckBox>(dialog).Where(box => box.IsChecked == true)
+                    .ToArray();
+                Assert(ticked.Length > 0, "Gameplay entries dialog had no ticked defaults.");
+                foreach (var checkbox in ticked)
+                {
+                    checkbox.IsChecked = false;
+                    checkbox.RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
+                }
+                editedDialog = true;
+            }
+            catch (Exception error) { dialogFailure = error; }
+            finally { dialog.Close(); }
+        }, DispatcherPriority.ApplicationIdle);
+        var gameplay = manager.Packs.Single(pack => pack.Id == "gameplay");
+        typeof(MainWindow).GetMethod("BtnPackEntries_Click", flags)!.Invoke(window,
+            [new Button { Tag = gameplay }, new RoutedEventArgs()]);
+        await editDialog.Task;
+        if (dialogFailure != null) throw dialogFailure;
+        Assert(editedDialog && !manager.IsPackActive(gameplay) &&
+            ((TextBlock)window.FindName("TxtSummaryPacks")).Text == "0 of 3 Packs Active",
+            "Dashboard did not refresh after gameplay entries dialog closed.");
+
         manager.InstallPack(PackVisualsListChecks.Archive(root, "rollback",
             gameplay: true, visuals: false));
         var updated = manager.InstallPack(PackVisualsListChecks.Archive(root, "rollback",

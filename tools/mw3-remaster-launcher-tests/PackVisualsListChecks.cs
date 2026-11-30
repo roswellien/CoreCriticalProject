@@ -14,7 +14,9 @@ public static class PackVisualsListChecks
         "install", "update", "drop", "unlisted", "uninstall", "ordering", "rollback", "failure",
         "arguments", "folder", "gameplay-install", "uninstall-absent", "uninstall-link",
         "uninstall-locked", "uninstall-start", "uninstall-tick-locked", "persistent-start",
-        "rollback-start",
+        "rollback-start", "zero-tick-start", "cleanup-start", "cleanup-directory-start",
+        "gameplay-retained-start",
+        "visual-retained-start", "uninstall-deleted-start", "active-warnings",
         "move-disabled-up", "move-disabled-down", "move-gameplay-up", "move-gameplay-down",
         "move-legacy-up", "move-legacy-down", "move-middle", "move-running", "move-running-gate",
         "move-absent",
@@ -656,6 +658,134 @@ public static class PackVisualsListChecks
         Assert(!Directory.GetFiles(library, "*.new").Any(), "retained install left temp selection");
     }
 
+    private static void ZeroTickStart(string root)
+    {
+        var target = Path.Combine(root, "mods/first");
+        var manager = Manager(root, () => Directory.Exists(target));
+        try
+        {
+            manager.InstallPack(Archive(root, "first", gameplay: true));
+            throw new Exception("Install before any tick edit was retained.");
+        }
+        catch (InvalidOperationException error)
+        {
+            Assert(error.Message.Contains("Close the game"), "original refusal was lost");
+        }
+        Assert(!Directory.Exists(target) && manager.Packs.Count == 0,
+            "zero-tick failure retained a pack");
+        Assert(!Directory.Exists(manager.EntryTicks.WriteDirectory) &&
+            !File.Exists(manager.Visuals.FilePath), "zero-tick failure wrote selection state");
+    }
+
+    private static void CleanupStart(string root, bool duringDirectoryCleanup)
+    {
+        var sawDefaults = false;
+        var running = false;
+        var write = NativeGameRunner.StandardWriteDirectory(root);
+        var paths = new[] { "ia", "mp" }.Select(id =>
+            Path.Combine(write, "campaigns", id, "mods.txt")).ToArray();
+        var markers = paths.Select(path => Path.Combine(Path.GetDirectoryName(path)!,
+            "mw3-campaign.txt")).ToArray();
+        var manager = Manager(root, () =>
+        {
+            sawDefaults |= paths.All(File.Exists);
+            running |= sawDefaults && paths.All(path => !File.Exists(path)) &&
+                (!duringDirectoryCleanup || markers.All(path => !File.Exists(path)));
+            return running;
+        });
+        Directory.CreateDirectory(manager.Visuals.FilePath);
+        Exception? failure = null;
+        try { manager.InstallPack(Archive(root, "first", gameplay: true)); }
+        catch (Exception error) { failure = error; }
+        var errors = failure is AggregateException aggregate
+            ? aggregate.Flatten().InnerExceptions.ToArray() : new[] { failure };
+        Assert(running && sawDefaults, "cleanup fixture missed its game-start boundary");
+        Assert(errors.Any(error => error is InvalidDataException &&
+            error.Message.Contains("visuals.txt path is a folder")),
+            "cleanup game-start masked the original visuals failure");
+        Assert(!Directory.Exists(Path.Combine(manager.ModsRoot, "first")) &&
+            manager.Packs.Count == 0 && paths.All(path => !File.Exists(path)),
+            "clean tick rollback retained payload or changed restored ticks");
+    }
+
+    private static void PartialDefaultsStart(string root, bool visuals)
+    {
+        var ia = Path.Combine(NativeGameRunner.StandardWriteDirectory(root),
+            "campaigns/ia/mods.txt");
+        var manager = Manager(root, () => File.Exists(ia));
+        var pack = manager.InstallPack(Archive(root, "first", gameplay: true, visuals: visuals));
+        Assert(Directory.Exists(pack.DirectoryPath) && manager.Packs.Contains(pack),
+            "partial defaults lost their referenced pack payload");
+        var ticks = manager.EntryTicks.Read(pack, manager.Packs);
+        Assert(ticks.Single(tick => tick.Entry.Id == "ia").IsTicked &&
+            !ticks.Single(tick => tick.Entry.Id == "mp").IsTicked,
+            "partial defaults fixture did not leave Multiplayer unticked");
+        var warning = pack.DefaultTickWarnings.Single(item =>
+            item.EntryId == "Pack installation").Reason;
+        Assert(warning.Contains("mp") && warning.Contains("unticked") &&
+            warning.Contains("After closing the game, tick them"),
+            "partial defaults warning omitted the missing gameplay entry or recovery");
+        Assert(visuals ? warning.Contains("Close the game, then turn visuals on") :
+            !warning.Contains("visual", StringComparison.OrdinalIgnoreCase),
+            "retained install recovery described a visuals section the pack does not have");
+        Assert(!File.Exists(manager.Visuals.FilePath), "partial defaults enabled visuals");
+    }
+
+    private static void UninstallDeletedStart(string root)
+    {
+        var armed = false;
+        var target = Path.Combine(root, "mods/first");
+        var manager = Manager(root, () => armed && !Directory.Exists(target));
+        var first = manager.InstallPack(Archive(root, "first"));
+        var second = manager.InstallPack(Archive(root, "second"));
+        var before = File.ReadAllBytes(manager.Visuals.FilePath);
+        armed = true;
+        try
+        {
+            manager.UninstallPack(first);
+            throw new Exception("Uninstall accepted a game starting after deletion.");
+        }
+        catch (InvalidOperationException error)
+        {
+            Assert(error.Message.Contains("Close the game"), "visuals refusal was lost");
+        }
+        Assert(!Directory.Exists(target) && !manager.Packs.Contains(first) &&
+            manager.Packs.SequenceEqual([second]) && second.Priority == 0,
+            "deleted pack stayed in memory or surviving priorities were stale");
+        Assert(File.ReadAllBytes(manager.Visuals.FilePath).SequenceEqual(before),
+            "blocked post-delete write changed visuals");
+    }
+
+    private static void ActiveWarnings(string root)
+    {
+        var manager = Manager(root);
+        var pack = manager.InstallPack(Archive(root, "first", gameplay: true, visuals: false));
+        var warning = new PackEntryWarning("ia", "Uninstall skipped this entry.");
+        manager.EntryWarnings.Add(warning);
+        void Check(bool expected)
+        {
+            Assert(manager.IsPackActive(pack) == expected &&
+                manager.Packs.Count(manager.IsPackActive) == (expected ? 1 : 0),
+                "active check changed its tick semantics");
+            Assert(manager.EntryWarnings.SequenceEqual([warning]),
+                "active check changed uninstall's warnings");
+        }
+        Check(true);
+        var document = JsonNode.Parse(File.ReadAllText(Path.Combine(
+            PackContractChecks.FindRepositoryRoot(),
+            "tests/fixtures/packs/example-content-report.json")))!.AsObject();
+        document["sources"]![0]!["id"] = "first";
+        foreach (var ticked in new[] { true, false })
+        {
+            document["sources"]![0]!["ticked_for"] = ticked ? new JsonArray("ia") : new JsonArray();
+            var report = ContentReport.Parse(document.ToJsonString());
+            manager.ConfigureContentReport(_ =>
+                Task.FromResult(new ContentReportResult(report, "")));
+            manager.RefreshContentReportAsync().GetAwaiter().GetResult();
+            Check(ticked);
+        }
+    }
+
     private static void UninstallTickFailure(string root)
     {
         var manager = Manager(root);
@@ -777,6 +907,23 @@ public static class PackVisualsListChecks
                         break;
                     case "rollback-start":
                         PersistentStart(temporary.FullName, true);
+                        break;
+                    case "zero-tick-start":
+                        ZeroTickStart(temporary.FullName);
+                        break;
+                    case "cleanup-start":
+                    case "cleanup-directory-start":
+                        CleanupStart(temporary.FullName, group == "cleanup-directory-start");
+                        break;
+                    case "gameplay-retained-start":
+                    case "visual-retained-start":
+                        PartialDefaultsStart(temporary.FullName, group == "visual-retained-start");
+                        break;
+                    case "uninstall-deleted-start":
+                        UninstallDeletedStart(temporary.FullName);
+                        break;
+                    case "active-warnings":
+                        ActiveWarnings(temporary.FullName);
                         break;
                     case "uninstall-tick-locked":
                         UninstallTickFailure(temporary.FullName);
