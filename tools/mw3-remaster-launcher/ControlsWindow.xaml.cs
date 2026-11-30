@@ -397,7 +397,7 @@ public partial class ControlsWindow : Window
             RequireClosedForImport();
             var original = store.ImportOriginal(RegistryCandidates());
             if (MessageBox.Show(this, "Reset this layout's bindings to your original game controls? Save afterward to keep the reset.", "Reset layout", MessageBoxButton.YesNo) != MessageBoxResult.Yes) return;
-            working.Bindings = original.Bindings; working.Description = ""; LayoutDescription.Text = "";
+            working.Bindings = original.Bindings; working.LancemateBindings = original.LancemateBindings; working.Description = ""; LayoutDescription.Text = "";
             working.Mw2JumpJets = original.Mw2JumpJets;
             initializing = true; Mw2JumpJets.IsChecked = working.Mw2JumpJets; initializing = false;
             dirty = true; RefreshRows(); Status.Text = "Original bindings copied into this layout. Save to keep the reset.";

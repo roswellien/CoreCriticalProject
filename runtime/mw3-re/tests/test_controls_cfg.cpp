@@ -431,6 +431,7 @@ TEST(controls_input_lancemate_presses) {
   State::Keys keys{};
   State::Buttons buttons{};
   State::JoyButtons joy{};
+  state.evaluate(config, keys, buttons, false, true, joy);  // the joystick's first look: all up
   buttons[5] = true;
   joy[3] = true;
   state.evaluate(config, keys, buttons, false, true, joy);
@@ -438,6 +439,69 @@ TEST(controls_input_lancemate_presses) {
   EXPECT(state.extended_command_pressed(169));
   state.evaluate(config, keys, buttons, false, true, joy);  // held: no new press
   EXPECT(!state.extended_command_pressed(168) && !state.extended_command_pressed(169));
+}
+
+// Review fixes for #714: a reset, a chord and a suppressing chord each leave a
+// lancemate with no press it wasn't given.
+TEST(controls_input_lancemate_presses_respect_resets_and_chords) {
+  using State = sdlfe::InputBindingState;
+  State::Keys keys{};
+  State::Buttons buttons{};
+  State::JoyButtons joy{};
+
+  // A joystick button held when focus was lost: after the reset the host's
+  // last read may still say it is down. That is no new press.
+  {
+    const auto config = read_fixture(kInputHeader + "JOY 169 3\n");
+    State state;
+    state.evaluate(config, keys, buttons, false, true, joy);
+    joy[3] = true;
+    state.evaluate(config, keys, buttons, false, true, joy);
+    EXPECT(state.extended_command_pressed(169));
+    state.reset_transients();  // focus lost or loading
+    state.evaluate(config, keys, buttons, false, true, joy);  // stale: still down
+    EXPECT(!state.extended_command_pressed(169));
+    joy[3] = false;
+    state.evaluate(config, keys, buttons, false, true, joy);
+    joy[3] = true;
+    state.evaluate(config, keys, buttons, false, true, joy);  // a real press again
+    EXPECT(state.extended_command_pressed(169));
+    joy[3] = false;
+  }
+
+  // Mouse 5 held through a suppressing chord's release: no pick.
+  {
+    const auto config = read_fixture(kInputHeader + "COMBO 13 1 2 K:11 M:5\nMOUSE 168 5\n");
+    State state;
+    keys[0x11] = buttons[5] = true;
+    state.evaluate(config, keys, buttons, false, true, joy);
+    EXPECT(!state.extended_command_pressed(168));
+    keys[0x11] = false;  // W let go, Mouse 5 still held
+    state.evaluate(config, keys, buttons, false, true, joy);
+    EXPECT(!state.extended_command_pressed(168));
+    buttons[5] = false;
+    state.evaluate(config, keys, buttons, false, true, joy);
+    buttons[5] = true;  // a new click picks
+    state.evaluate(config, keys, buttons, false, true, joy);
+    EXPECT(state.extended_command_pressed(168));
+    buttons[5] = false;
+  }
+
+  // A suppressing chord on W and 1 takes 1's press from lancemate 1 too.
+  {
+    const auto config = read_fixture(kInputHeader + "COMBO 13 1 2 K:11 K:02\n");
+    State state;
+    State::KeyPresses presses{};
+    presses[0x02] = 1u << 0;
+    keys[0x11] = keys[0x02] = true;
+    state.evaluate(config, keys, buttons, false, true, joy);
+    state.evaluate_lancemate_keys(config, presses, true);
+    EXPECT(!state.lancemate_key_pressed(167));
+    keys[0x11] = false;  // 1 alone: no chord, the pick goes through
+    state.evaluate(config, keys, buttons, false, true, joy);
+    state.evaluate_lancemate_keys(config, presses, true);
+    EXPECT(state.lancemate_key_pressed(167));
+  }
 }
 
 TEST(controls_input_chords_share_one_snapshot) {

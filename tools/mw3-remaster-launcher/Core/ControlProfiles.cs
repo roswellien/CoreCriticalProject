@@ -284,7 +284,7 @@ public sealed class ControlProfiles
         if (lancemates == null) return;
         if (lancemates.Count != LancemateActions.Count || LancemateActions.Any(action => !lancemates.ContainsKey(action.Name)))
             throw new InvalidDataException("Invalid or incomplete lancemate controls.");
-        static bool IsKey(int key) => key == 0 || (key <= 0x7ff && (key & 255) != 0 && !ControlKeys.IsReservedScan(key & 255));
+        static bool IsKey(int key) => key == 0 || (key > 0 && key <= 0x7ff && (key & 255) != 0 && !ControlKeys.IsReservedScan(key & 255));
         var inputs = new HashSet<string>(StringComparer.Ordinal);
         foreach (var binding in lancemates.Values)
         {

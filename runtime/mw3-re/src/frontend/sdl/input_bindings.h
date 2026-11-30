@@ -275,7 +275,9 @@ class InputBindingState {
       for (size_t k = 0; k < keys.count; ++k) {
         const InputBindingConfig::LancemateKey& key = keys.keys[k];
         const bool pressed_with_these_mods = (presses[key.scan] >> key.mods & 1u) != 0;
-        if (pressed_with_these_mods) lancemate_key_pressed_[index] = true;
+        // A suppressing chord that holds this key takes the press, as it does
+        // from the key's original commands.
+        if (pressed_with_these_mods && !key_suppressed_[key.scan]) lancemate_key_pressed_[index] = true;
       }
     }
   }
@@ -328,15 +330,23 @@ class InputBindingState {
     for (unsigned id = 4; id <= 7; ++id) {
       const unsigned lancemate = config.lancemate_mouse_[id];
       if (!lancemate) continue;
-      const bool active = mouse_down_[id] && !mouse_suppressed_[id];
-      record(InputBindingConfig::kFirstLancemate + lancemate - 1, active, lancemate_mouse_was_down_[id]);
+      // As the original commands' buttons above: held through a chord's
+      // release is no new physical press.
+      if (mouse_suppressed_[id]) lancemate_mouse_was_down_[id] = mouse_down_[id];
+      else record(InputBindingConfig::kFirstLancemate + lancemate - 1, mouse_down_[id],
+                  lancemate_mouse_was_down_[id]);
     }
     for (size_t index = 0; index < InputBindingConfig::kLancemates; ++index) {
       const unsigned button = config.lancemate_joy_[index];
       if (!button) continue;
       const auto cmd = static_cast<unsigned>(InputBindingConfig::kFirstLancemate + index);
-      record(cmd, joy[button], lancemate_joy_was_down_[index]);
+      // The first poll after a reset (focus lost, loading) sees the joystick
+      // as the host last read it, which may be stale: it only learns which
+      // buttons are down, so a button held across the reset is no new press.
+      if (!lancemate_joy_primed_) lancemate_joy_was_down_[index] = joy[button];
+      else record(cmd, joy[button], lancemate_joy_was_down_[index]);
     }
+    lancemate_joy_primed_ = true;
     for (size_t cmd = 1; cmd < actions.size(); ++cmd) {
       const bool held = actions[cmd] == zin::kHeld || actions[cmd] == zin::kPressed;
       if (down[cmd]) actions[cmd] = held ? zin::kHeld : zin::kPressed;
@@ -350,6 +360,7 @@ class InputBindingState {
   std::array<bool, 8> mouse_down_{}, mouse_was_down_{}, mouse_suppressed_{};
   std::array<bool, 8> lancemate_mouse_was_down_{};
   std::array<bool, InputBindingConfig::kLancemates> lancemate_joy_was_down_{}, lancemate_key_pressed_{};
+  bool lancemate_joy_primed_ = false;  // cleared by reset_transients
   Keys key_suppressed_{};
   std::array<bool, InputBindingConfig::kCommandCount> extended_pressed_{};
 };

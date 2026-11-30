@@ -444,6 +444,10 @@ static class ControlProfileChecks
         bad = ControlProfiles.Clone(loaded, "Bad");
         bad.LancemateBindings!.Remove("CMD_LANCE_SELECT4");
         Invalid(() => ControlProfiles.Validate(new() { Profiles = new() { bad } }));
+        // A negative key would be written masked: -2045 as K:03, lancemate 2's default key.
+        bad = ControlProfiles.Clone(loaded, "Bad");
+        bad.LancemateBindings!["CMD_LANCE_SELECT1"].Primary = -2045;
+        Invalid(() => ControlProfiles.Validate(new() { Profiles = new() { bad } }));
         CheckLancemateClashes();
     }
 

@@ -253,6 +253,15 @@ internal static class NativeControlChecks
         Check(v1Rows.Contains("MOUSE ", StringComparison.Ordinal) && !v1Rows.Contains("KEY ", StringComparison.Ordinal),
             "v1 runtime lost extended rows or got lancemate rows");
         Check(Rows(Prepare(mw5, v2)).EndsWith("KEY 167 0 K:3B\n", StringComparison.Ordinal), "v2 runtime missing lancemate rows");
+
+        // With a controller profile on, the profile owns the gamepad's buttons: no lancemate JOY row.
+        var controllers = new ControllerProfiles(root);
+        controllers.Save(new ControllerProfile { Enabled = true, DeviceKey = new string('a', 64) });
+        var controllerRows = Rows(Prepare(profile, v2));
+        Check(!controllerRows.Contains("JOY 169", StringComparison.Ordinal) &&
+            controllerRows.Contains("MOUSE 170 5", StringComparison.Ordinal),
+            $"Lancemate joystick row written with a controller profile on:\n{controllerRows}");
+        controllers.Save(new ControllerProfile());
     }
 
     private static void CheckExtendedBindings(string root, string game)

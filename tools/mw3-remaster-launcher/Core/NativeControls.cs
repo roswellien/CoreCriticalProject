@@ -167,7 +167,7 @@ public static class NativeControls
             log("Applied launcher key and mouse bindings to MW3-RE's per-profile controls files.");
         }
 
-        var inputPath = ExportInputBindings(writeDirectory, profile, runtime, out var bindingCount);
+        var inputPath = ExportInputBindings(writeDirectory, profile, runtime, controllerProfile.Enabled, out var bindingCount);
         var jumpJetsState = jumpJets.HasValue ? (jumpJets.Value ? "enabled" : "disabled") : "use game setting";
         log($"Applied {bindingCount} extended MW3-RE input binding(s). MW2JJets: {jumpJetsState}.");
         PrepareJoystickSelection(writeDirectory, settings, log);
@@ -175,7 +175,7 @@ public static class NativeControls
     }
 
     private static string? ExportInputBindings(string writeDirectory, ControlProfile? profile,
-        Mw3ReRuntimeContract? runtime, out int count)
+        Mw3ReRuntimeContract? runtime, bool controllerProfileOn, out int count)
     {
         var path = Path.GetFullPath(Path.Combine(writeDirectory, "mw3-input.txt"));
         count = 0;
@@ -215,7 +215,7 @@ public static class NativeControls
                 count++;
             }
         }
-        if (lancemateRows) count += AppendLancemateRows(text, profile.LancemateBindings!);
+        if (lancemateRows) count += AppendLancemateRows(text, profile.LancemateBindings!, controllerProfileOn);
         ControlProfiles.AtomicWrite(path, text.ToString());
         return path;
     }
@@ -223,7 +223,11 @@ public static class NativeControls
     // KEY <cmd> <mods> K:<scan> for a lancemate whose keys aren't its default (KEY <cmd> NONE when it has
     // none), JOY <cmd> <button> and MOUSE <cmd> <4-7>. A launcher key is the scan code in bits 0-7 and the
     // modifiers in bits 8-10 (Alt, Ctrl, Shift), as the runtime's KEY row takes them.
-    private static int AppendLancemateRows(StringBuilder text, IReadOnlyDictionary<string, ControlBinding> lancemates)
+    // With a controller profile on, the profile owns the gamepad's buttons (ControllerPreset clears the original
+    // commands' joystick buttons for the same reason), so no lancemate JOY row is written: one button would
+    // otherwise do the profile's action and pick a lancemate in the panel.
+    private static int AppendLancemateRows(StringBuilder text, IReadOnlyDictionary<string, ControlBinding> lancemates,
+        bool controllerProfileOn)
     {
         var rows = 0;
         foreach (var (action, index) in ControlProfiles.LancemateActions.Select((action, index) => (action, index)))
@@ -243,7 +247,7 @@ public static class NativeControls
                     rows++;
                 }
             }
-            if (binding.Joystick > 0)
+            if (binding.Joystick > 0 && !controllerProfileOn)
             {
                 text.Append(CultureInfo.InvariantCulture, $"JOY {action.Command} {binding.Joystick}\n");
                 rows++;
