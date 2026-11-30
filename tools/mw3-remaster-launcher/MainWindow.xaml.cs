@@ -241,13 +241,15 @@ namespace MW3RemasterLauncher
             BtnInstallPack.IsEnabled = BtnInspectConflicts.IsEnabled = game.Playable && !_nativeSessionActive && !_assetInstallActive;
             TxtEnvironmentMigration.Visibility = Visibility.Collapsed;
             TxtPackLibraryStatus.Text = game.Playable
-                ? $"{game.Name} packs, grouped by type. Install {game.PackExtension} files or drag them into this window."
+                ? $"{game.Name} packs, highest priority first. Install {game.PackExtension} " +
+                    "files or drag them into this window."
                 : $"{game.Name} support is planned. Its {game.PackExtension} content and {game.UpdateExtension} updates will have their own library. Installation is not available yet.";
         }
 
         private void DisplayPackRows()
         {
             var manager = _libraryPackMgr ?? _packMgr;
+            manager.RefreshVisualsSelection();
             var report = manager.ContentReportState.Report;
             var game = GameCatalog.Get(manager.GameId);
             if (!game.Playable)
@@ -257,10 +259,15 @@ namespace MW3RemasterLauncher
             else
                 TxtPackEmpty.Text = "No content reported or installed packs. Choose Install New Pack to add one.";
             var view = System.Windows.Data.CollectionViewSource.GetDefaultView(PackContentRow.Build(manager.Packs, report));
-            view.GroupDescriptions.Add(new System.Windows.Data.PropertyGroupDescription(nameof(PackContentRow.Category)));
+            // Category grouping would pull a lower-priority visual ahead of another category.
+            if (!manager.Packs.Any(pack => pack.SchemaVersion == 3))
+                view.GroupDescriptions.Add(new System.Windows.Data.PropertyGroupDescription(
+                    nameof(PackContentRow.Category)));
             ListPacks.ItemsSource = view;
             TxtContentReportStatus.Text = manager.ContentReportState.Status;
             if (report?.ProblemsText.Length > 0) TxtContentReportStatus.Text += "\n" + report.ProblemsText;
+            if (manager.VisualsStatus.Length > 0)
+                TxtContentReportStatus.Text += "\n" + manager.VisualsStatus;
         }
 
         private async void RefreshContentReport_Click(object sender, RoutedEventArgs e)
@@ -371,7 +378,7 @@ namespace MW3RemasterLauncher
                 TxtSummaryAA.Text = $"{s.AntiAliasing.ToUpperInvariant()} AA, {s.AnisotropicFiltering}x AF";
                 TxtSummaryDrawDist.Text = $"{s.DrawDistance}m scenery distance";
 
-                var activeCount = _packMgr.Packs.Count(p => p.IsEnabled);
+                var activeCount = _packMgr.Packs.Count(_packMgr.IsPackActive);
                 TxtSummaryPacks.Text = $"{activeCount} of {_packMgr.Packs.Count} Packs Active";
                 UpdateInputSummary(s);
             }
@@ -559,29 +566,54 @@ namespace MW3RemasterLauncher
         private void BtnPackEntries_Click(object sender, RoutedEventArgs e)
         {
             if (sender is Button button && button.Tag is PackManifest pack)
+            {
                 new PackEntriesWindow(_libraryPackMgr ?? _packMgr, pack) { Owner = this }.ShowDialog();
-        }
-
-        private void BtnMoveUp_Click(object sender, RoutedEventArgs e)
-        {
-            if (sender is Button btn && btn.Tag is PackManifest pack)
-            {
-                _packMgr.MovePriority(pack, -1);
-                DisplayPackRows();
-                _settingsMgr.Current.ActivePacks = _packMgr.GetActivePackIds();
-                _settingsMgr.Save();
+                UpdateSummaryDisplay();
             }
         }
 
-        private void BtnMoveDown_Click(object sender, RoutedEventArgs e)
+        private void PackVisualsCheckbox_Click(object sender, RoutedEventArgs e)
         {
-            if (sender is Button btn && btn.Tag is PackManifest pack)
+            if (sender is not CheckBox checkbox || checkbox.Tag is not PackManifest pack) return;
+            string? error = null;
+            try
             {
-                _packMgr.MovePriority(pack, 1);
-                DisplayPackRows();
-                _settingsMgr.Current.ActivePacks = _packMgr.GetActivePackIds();
-                _settingsMgr.Save();
+                (_libraryPackMgr ?? _packMgr).SetVisualsEnabled(pack, checkbox.IsChecked == true);
             }
+            catch (Exception failure) { error = failure.Message; }
+            DisplayPackRows();
+            UpdateSummaryDisplay();
+            if (error != null) TxtContentReportStatus.Text += "\n" + error;
+        }
+
+        private void ChangePackPriority(object sender, int direction)
+        {
+            if (sender is not Button button || button.Tag is not PackManifest pack) return;
+            string? error = null;
+            try { (_libraryPackMgr ?? _packMgr).MovePriority(pack, direction); }
+            catch (Exception failure) { error = failure.Message; }
+            DisplayPackRows();
+            if (error != null) TxtContentReportStatus.Text += "\n" + error;
+            _settingsMgr.Current.ActivePacks = _packMgr.GetActivePackIds();
+            _settingsMgr.Save();
+        }
+
+        private void BtnMoveUp_Click(object sender, RoutedEventArgs e) =>
+            ChangePackPriority(sender, -1);
+
+        private void BtnMoveDown_Click(object sender, RoutedEventArgs e) =>
+            ChangePackPriority(sender, 1);
+
+        private void UninstallPackAndRefresh(PackManifest pack)
+        {
+            _packMgr.UninstallPack(pack);
+            DisplayPackRows();
+        }
+
+        private void RollbackPackAndRefresh(PackManifest pack)
+        {
+            _packMgr.RollbackPack(pack);
+            DisplayPackRows();
         }
 
         private void BtnUninstallPack_Click(object sender, RoutedEventArgs e)
@@ -596,7 +628,7 @@ namespace MW3RemasterLauncher
                     {
                         if (Process.GetProcessesByName("entry_commandline").Length > 0)
                             throw new InvalidOperationException("Close MW3-RE before removing content packs.");
-                        _packMgr.UninstallPack(pack);
+                        UninstallPackAndRefresh(pack);
                         if (_packMgr.EntryWarnings.Count > 0)
                             MessageBox.Show(this, "Pack uninstalled. Some tick files were left unchanged:\n\n" +
                                 string.Join("\n", _packMgr.EntryWarnings), "Gameplay ticks need attention",
@@ -714,7 +746,7 @@ namespace MW3RemasterLauncher
                 {
                     if (Process.GetProcessesByName("entry_commandline").Length > 0)
                         throw new InvalidOperationException("Close MW3-RE before changing installed versions.");
-                    _packMgr.RollbackPack(pack);
+                    RollbackPackAndRefresh(pack);
                     UpdateSummaryDisplay();
                 }
                 catch (Exception ex) { MessageBox.Show(ex.Message, "Cannot restore previous pack", MessageBoxButton.OK, MessageBoxImage.Information); }

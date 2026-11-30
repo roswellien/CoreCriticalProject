@@ -27,6 +27,8 @@ namespace MW3RemasterLauncher.Core
         private readonly string _modsRoot;
         private readonly string _dataRoot;
         public PackEntryTicks EntryTicks { get; }
+        public PackVisualsList Visuals { get; }
+        public string VisualsStatus { get; private set; } = "";
         public string GameId { get; }
         private readonly ObservableCollection<PackManifest> _packs = new();
 
@@ -122,6 +124,7 @@ namespace MW3RemasterLauncher.Core
             EntryTicks = entryTicks ?? new PackEntryTicks(basePath);
             GameId = GameCatalog.Get(gameId).Id;
             _modsRoot = Path.GetFullPath(Path.Combine(GameCatalog.PackBase(basePath, GameId), "mods"));
+            Visuals = new PackVisualsList(_modsRoot, EntryTicks);
             PackStorage.EnsureNoLinks(_modsRoot);
             if (!Directory.Exists(_modsRoot))
             {
@@ -186,7 +189,7 @@ namespace MW3RemasterLauncher.Core
 
                 foreach (var p in discovered)
                 {
-                    p.IsEnabled = activeOrder.Contains(p.Id);
+                    p.IsEnabled = p.SchemaVersion != 3 && activeOrder.Contains(p.Id);
                 }
             }
             else
@@ -198,6 +201,8 @@ namespace MW3RemasterLauncher.Core
                 foreach (var p in discovered) p.IsEnabled = false;
             }
 
+            if (GameId == GameCatalog.Mw3)
+                discovered = OrderVisualSlots(discovered, ReadVisualsSelection(discovered));
             for (int i = 0; i < discovered.Count; i++)
             {
                 discovered[i].Priority = i;
@@ -237,9 +242,15 @@ namespace MW3RemasterLauncher.Core
             return PackStorage.Install(_modsRoot, archivePath, GameId, progress,
                 activated: (pack, replacing) =>
                 {
-                    if (replacing || !pack.HasGameplay) return;
+                    if (replacing || !pack.HasGameplay)
+                    {
+                        UpdateInstalledVisuals(pack, replacing);
+                        return;
+                    }
                     var sourceWarnings = new List<PackEntryWarning>();
-                    var skipped = EntryTicks.InstallDefaults(pack, InstalledGameplayPacks(sourceWarnings));
+                    var skipped = EntryTicks.InstallDefaults(pack,
+                        InstalledGameplayPacks(sourceWarnings),
+                        () => UpdateInstalledVisuals(pack, replacing));
                     // One entry may fail discovery and tick editing for different reasons.
                     // Show it once after install while keeping every explanation.
                     pack.DefaultTickWarnings = sourceWarnings.Concat(skipped)
@@ -248,6 +259,119 @@ namespace MW3RemasterLauncher.Core
                             string.Join(" ", entry.Select(warning => warning.Reason).Distinct())))
                         .ToArray();
                 });
+        }
+
+        private static List<PackManifest> OrderVisualSlots(IEnumerable<PackManifest> packs,
+            IReadOnlyList<string> ids)
+        {
+            var ordered = packs.ToList();
+            var enabled = ids.ToHashSet(StringComparer.Ordinal);
+            var byId = ordered.Where(pack => pack.HasVisuals && enabled.Contains(pack.Id))
+                .ToDictionary(pack => pack.Id, StringComparer.Ordinal);
+            var selected = new Queue<PackManifest>(
+                ids.Where(byId.ContainsKey).Select(id => byId[id]));
+            for (var index = 0; index < ordered.Count; index++)
+            {
+                if (ordered[index].HasVisuals && enabled.Contains(ordered[index].Id))
+                    ordered[index] = selected.Dequeue();
+            }
+            return ordered;
+        }
+
+        private void ApplyPackOrder(IReadOnlyList<PackManifest> ordered)
+        {
+            for (var index = 0; index < ordered.Count; index++)
+            {
+                var current = _packs.IndexOf(ordered[index]);
+                if (current != index) _packs.Move(current, index);
+                ordered[index].Priority = index;
+            }
+        }
+
+        private void WriteVisualsSelection(IEnumerable<PackManifest> installed,
+            IReadOnlyList<string> ids)
+        {
+            var byId = installed.ToDictionary(pack => pack.Id, StringComparer.Ordinal);
+            Visuals.Write(ids.Where(byId.ContainsKey).Select(id => byId[id]), ids);
+        }
+
+        private IReadOnlyList<string> ReadVisualsSelection(IEnumerable<PackManifest> packs)
+        {
+            var installed = packs.ToList();
+            IReadOnlyList<string> ids;
+            try
+            {
+                ids = Visuals.Read(installed);
+                VisualsStatus = "";
+            }
+            catch (Exception error) when (PackEntryTicks.IsDiscoveryFailure(error))
+            {
+                ids = [];
+                VisualsStatus = "Cannot read pack visuals: " + error.Message;
+            }
+            var enabled = ids.ToHashSet(StringComparer.Ordinal);
+            foreach (var pack in installed) pack.VisualsEnabled = enabled.Contains(pack.Id);
+            return ids;
+        }
+
+        public void RefreshVisualsSelection()
+        {
+            if (GameId != GameCatalog.Mw3) return;
+            ApplyPackOrder(OrderVisualSlots(_packs, ReadVisualsSelection(_packs)));
+        }
+
+        // Installation runs before the observable collection is updated. Read the activated
+        // directories rather than a potentially stale UI collection, ignoring broken siblings.
+        private List<PackManifest> InstalledVisualPacks()
+        {
+            var installed = new List<PackManifest>();
+            foreach (var directory in Directory.GetDirectories(_modsRoot))
+            {
+                if (Path.GetFileName(directory).StartsWith('.')) continue;
+                try
+                {
+                    var pack = PackStorage.ReadManifest(Path.Combine(directory, "pack.json"));
+                    GameCatalog.RequirePackTarget(pack.GameId, GameId);
+                    if (pack.Id != Path.GetFileName(directory)) continue;
+                    pack.DirectoryPath = directory;
+                    installed.Add(pack);
+                }
+                catch (Exception error) when (PackEntryTicks.IsDiscoveryFailure(error)) { }
+            }
+            return installed;
+        }
+
+        private void UpdateInstalledVisuals(PackManifest pack, bool replacing)
+        {
+            if (GameId != GameCatalog.Mw3 || (!pack.HasVisuals && !Visuals.Exists)) return;
+            var installed = InstalledVisualPacks();
+            var enabled = Visuals.Read(installed).ToList();
+            if (!replacing && pack.HasVisuals)
+            {
+                // A formerly unknown line must not let a fresh install outrank existing choices.
+                enabled.RemoveAll(id => id == pack.Id);
+                enabled.Add(pack.Id);
+            }
+            WriteVisualsSelection(installed, enabled);
+        }
+
+        public void SetVisualsEnabled(PackManifest pack, bool enabled)
+        {
+            if (GameId != GameCatalog.Mw3 || !_packs.Contains(pack) || !pack.HasVisuals)
+                throw new InvalidOperationException("This installed pack has no visuals section.");
+            Visuals.RequireGameClosed();
+            using var gate = GameUpdateGate.Acquire(_dataRoot);
+            using var storageLock = PackStorage.Lock(_modsRoot);
+            var installed = InstalledVisualPacks();
+            if (!installed.Any(item => item.Id == pack.Id && item.HasVisuals))
+                throw new InvalidOperationException("This installed pack has no visuals section.");
+            var selected = Visuals.Read(installed).ToList();
+            if (enabled && !selected.Contains(pack.Id, StringComparer.Ordinal))
+                selected.Add(pack.Id);
+            if (!enabled) selected.RemoveAll(id => id == pack.Id);
+            WriteVisualsSelection(installed, selected);
+            RefreshVisualsSelection();
+            _ = RefreshContentReportAsync();
         }
 
         private IEnumerable<PackManifest> InstalledGameplayPacks(ICollection<PackEntryWarning> warnings)
@@ -284,12 +408,19 @@ namespace MW3RemasterLauncher.Core
         public IReadOnlyList<PackEntryTick> ReadEntryTicks(PackManifest pack)
         {
             EntryWarnings.Clear();
+            return ReadEntryTicks(pack, EntryWarnings);
+        }
+
+        private IReadOnlyList<PackEntryTick> ReadEntryTicks(PackManifest pack,
+            ICollection<PackEntryWarning> warnings)
+        {
             if (ContentReportState.Report is { } report)
-                return EntryTicks.ReadReported(pack, report, EntryWarnings);
+                return EntryTicks.ReadReported(pack, report, warnings);
             // Temporary compatibility fallback until all supported runtimes implement contract 3.
-            EntryWarnings.Add(new("Gameplay entries", "Using temporary local discovery; the list may be incomplete. " +
-                ContentReportState.Status));
-            return EntryTicks.Read(pack, InstalledGameplayPacks(EntryWarnings), EntryWarnings);
+            warnings.Add(new("Gameplay entries",
+                "Using temporary local discovery; the list may be incomplete. " +
+                    ContentReportState.Status));
+            return EntryTicks.Read(pack, InstalledGameplayPacks(warnings), warnings);
         }
 
         private PackManifest RegisterInstalled(PackManifest manifest, string archivePath, bool autoDeleteSource)
@@ -304,7 +435,10 @@ namespace MW3RemasterLauncher.Core
                 var index = _packs.IndexOf(existing);
                 _packs[index] = manifest;
             }
+            else if (manifest.SchemaVersion == 3) _packs.Add(manifest);
             else _packs.Insert(0, manifest);
+            if (manifest.SchemaVersion == 3) manifest.IsEnabled = false;
+            RefreshVisualsSelection();
             for (int i = 0; i < _packs.Count; i++) _packs[i].Priority = i;
 
             if (autoDeleteSource && Path.GetDirectoryName(archivePath) == _modsRoot)
@@ -332,6 +466,14 @@ namespace MW3RemasterLauncher.Core
                 throw new InvalidDataException("Cannot uninstall content outside its owned pack directory.");
             using (var storageLock = PackStorage.Lock(_modsRoot))
             {
+                List<PackManifest>? installed = null;
+                List<string>? enabled = null;
+                if (GameId == GameCatalog.Mw3 && Visuals.Exists)
+                {
+                    // Refuse unsafe paths before deleting anything; publish only after removal.
+                    installed = InstalledVisualPacks();
+                    enabled = Visuals.Read(installed).Where(id => id != pack.Id).ToList();
+                }
                 // Only a gameplay pack ever owned tick lines. For any other pack a mod= line with
                 // its ID is a player mod of the same name, which uninstall must leave alone.
                 if (GameId == GameCatalog.Mw3 && pack.HasGameplay)
@@ -339,10 +481,14 @@ namespace MW3RemasterLauncher.Core
                 var previous = PackStorage.Resolve(_modsRoot, ".rollback-" + pack.Id);
                 if (Directory.Exists(previous)) PackStorage.DeleteOwnedTree(previous);
                 if (Directory.Exists(target)) PackStorage.DeleteOwnedTree(target);
+                _packs.Remove(pack);
+                for (int i = 0; i < _packs.Count; i++) _packs[i].Priority = i;
+                // Skipped tick cleanup retains the prior selection. A stale visual line is a
+                // safe unknown-pack warning, while rewriting after a failed tick step is not.
+                if (installed != null && enabled != null && EntryWarnings.Count == 0)
+                    WriteVisualsSelection(installed, enabled);
             }
 
-            _packs.Remove(pack);
-            for (int i = 0; i < _packs.Count; i++) _packs[i].Priority = i;
             _ = RefreshContentReportAsync();
             return true;
         }
@@ -363,34 +509,99 @@ namespace MW3RemasterLauncher.Core
             // Keep the previous directory until it has been activated; a failed move restores it.
             var swap = PackStorage.Resolve(_modsRoot, ".staging-" + Guid.NewGuid().ToString("N"));
             Directory.Move(target, swap);
-            try { Directory.Move(previous, target); }
+            try
+            {
+                Directory.Move(previous, target);
+                try { UpdateInstalledVisuals(restored, replacing: true); }
+                catch
+                {
+                    Directory.Move(target, previous);
+                    throw;
+                }
+            }
             catch { Directory.Move(swap, target); throw; }
             Directory.Move(swap, previous);
             restored.DirectoryPath = target;
             restored.IsEnabled = pack.IsEnabled;
             restored.Priority = pack.Priority;
             _packs[_packs.IndexOf(pack)] = restored;
+            RefreshVisualsSelection();
             _ = RefreshContentReportAsync();
         }
 
         /// <summary>Move a discovered pack by an index offset and renumber display priorities.</summary>
         public void MovePriority(PackManifest pack, int direction)
         {
-            int oldIndex = _packs.IndexOf(pack);
-            if (oldIndex < 0) return;
+            if (!_packs.Contains(pack)) return;
+            if (GameId != GameCatalog.Mw3)
+            {
+                var oldIndex = _packs.IndexOf(pack);
+                var newIndex = oldIndex + direction;
+                if (newIndex < 0 || newIndex >= _packs.Count) return;
+                _packs.Move(oldIndex, newIndex);
+                for (var index = 0; index < _packs.Count; index++) _packs[index].Priority = index;
+                _ = RefreshContentReportAsync();
+                return;
+            }
 
-            int newIndex = oldIndex + direction;
-            if (newIndex < 0 || newIndex >= _packs.Count) return;
+            bool ApplyPriorityMove(bool writeSelection)
+            {
+                using var storageLock = PackStorage.Lock(_modsRoot);
+                var installed = InstalledVisualPacks();
+                var enabled = Visuals.Read(installed);
+                // External edits take effect before interpreting a move. Keep the old collection
+                // untouched until a required write succeeds, so refusals cannot half-apply it.
+                var reordered = OrderVisualSlots(_packs, enabled);
+                var from = reordered.IndexOf(pack);
+                var to = from + direction;
+                if (to < 0 || to >= reordered.Count) return true;
+                var selected = enabled.ToHashSet(StringComparer.Ordinal);
+                var before = reordered.Where(item => item.HasVisuals && selected.Contains(item.Id))
+                    .Select(item => item.Id).ToList();
+                reordered.RemoveAt(from);
+                reordered.Insert(to, pack);
+                var priority = reordered.Where(item =>
+                    item.HasVisuals && selected.Contains(item.Id))
+                    .Select(item => item.Id).ToList();
+                if (!priority.SequenceEqual(before))
+                {
+                    if (!writeSelection) return false;
+                    // Preserve slots for installed siblings absent from this UI snapshot.
+                    var participating = priority.ToHashSet(StringComparer.Ordinal);
+                    var replacements = new Queue<string>(priority);
+                    var updated = enabled.Select(id => participating.Contains(id)
+                        ? replacements.Dequeue() : id).ToList();
+                    WriteVisualsSelection(installed, updated);
+                }
+                ApplyPackOrder(reordered);
+                ReadVisualsSelection(_packs);
+                return true;
+            }
+            // A session holds this gate for its lifetime. Acquire it only for an actual write,
+            // before reacquiring storage, and read the file again after the lock transition.
+            if (!ApplyPriorityMove(writeSelection: false))
+            {
+                using var gate = GameUpdateGate.Acquire(_dataRoot);
+                ApplyPriorityMove(writeSelection: true);
+            }
+            _ = RefreshContentReportAsync();
+        }
 
-            _packs.Move(oldIndex, newIndex);
-            for (int i = 0; i < _packs.Count; i++) _packs[i].Priority = i;
+        /// <summary>Schema 3 activation lives in visuals.txt and the runtime's entry
+        /// ticks.</summary>
+        public bool IsPackActive(PackManifest pack)
+        {
+            if (pack.SchemaVersion != 3) return pack.IsEnabled;
+            return pack.VisualsEnabled || (pack.HasGameplay &&
+                ReadEntryTicks(pack, new List<PackEntryWarning>()).Any(tick => tick.IsTicked));
         }
 
         /// <summary>Report duplicate relative paths; do not copy or merge their contents.</summary>
         public List<PackConflict> InspectConflicts()
         {
             var conflicts = new List<PackConflict>();
-            var activePacks = _packs.Where(p => p.IsEnabled).ToList();
+            RefreshVisualsSelection();
+            var activePacks = _packs.Where(IsPackActive).ToList();
             var claimedFiles = new Dictionary<string, PackManifest>(StringComparer.OrdinalIgnoreCase);
 
             foreach (var pack in activePacks)
@@ -470,7 +681,8 @@ namespace MW3RemasterLauncher.Core
         /// <summary>Snapshot enabled IDs in precedence order for settings persistence.</summary>
         public List<string> GetActivePackIds()
         {
-            return _packs.Where(p => p.IsEnabled).Select(p => p.Id).ToList();
+            return _packs.Where(p => p.SchemaVersion != 3 && p.IsEnabled)
+                .Select(p => p.Id).ToList();
         }
 
         /// <summary>Snapshot enabled local directories without validating or composing their payloads.</summary>

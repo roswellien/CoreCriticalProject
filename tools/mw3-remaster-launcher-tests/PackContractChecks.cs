@@ -403,6 +403,7 @@ namespace MW3RemasterLauncherTests
             CheckVisualKindRules();
             CheckLegacyManifestBehavior();
             HudArtworkChecks.Run();
+            PackVisualsListChecks.Run();
 
             // 3. Test pack installation, UI display, staging cleanup, and uninstallation
             Console.WriteLine("Testing schema 3 pack installation, staging cleanup, and uninstallation...");
@@ -512,8 +513,8 @@ namespace MW3RemasterLauncherTests
 
                 // 6. Test --pack-library argument passing logic
                 // Case A: With at least one schema 3 gameplay pack installed (we have 'gameplay-and-visuals' or 'gameplay-only' installed)
-                bool hasGameplayInstalled = NativeGameRunner.HasInstalledGameplayPack(testTempDir, out var packLibraryFolder);
-                Assert(hasGameplayInstalled, "HasInstalledGameplayPack returned false when schema 3 gameplay pack was installed");
+                bool hasGameplayInstalled = NativeGameRunner.HasInstalledRuntimePack(testTempDir, out var packLibraryFolder);
+                Assert(hasGameplayInstalled, "HasInstalledRuntimePack returned false when schema 3 gameplay pack was installed");
                 Assert(string.Equals(Path.GetFullPath(packLibraryFolder), Path.GetFullPath(packManager.ModsRoot), StringComparison.OrdinalIgnoreCase),
                     $"packLibraryFolder '{packLibraryFolder}' does not match mods root '{packManager.ModsRoot}'");
 
@@ -529,14 +530,18 @@ namespace MW3RemasterLauncherTests
                     var visualsManager = new PackManager(visualsOnlyTempDir, entryTicks: new PackEntryTicks(visualsOnlyTempDir, gameIsRunning: () => false));
                     var visualsArchive = Path.Combine(visualsOnlyTempDir, "visuals-only.mw3pack");
                     CreateArchiveFromDirectory(Path.Combine(fixturesDir, "valid", "visuals-only"), visualsArchive);
-                    visualsManager.InstallPack(visualsArchive);
+                    var visualsInstalled = visualsManager.InstallPack(visualsArchive);
 
                     var legacyFolder = Path.Combine(visualsManager.ModsRoot, "legacy");
                     Directory.CreateDirectory(legacyFolder);
                     File.WriteAllText(Path.Combine(legacyFolder, "pack.json"),
                         """{"schema_version":1,"id":"legacy","gameplay":{"root":"gameplay"}}""");
-                    Assert(NativeGameRunner.PackLibraryArguments(visualsOnlyTempDir).Count == 0,
-                        "Visual-only and legacy packs added --pack-library to native arguments.");
+                    Assert(NativeGameRunner.PackLibraryArguments(visualsOnlyTempDir).SequenceEqual(
+                        new[] { "--pack-library", visualsManager.ModsRoot }),
+                        "A visual-only pack did not add --pack-library to native arguments.");
+                    bool hasVisualsOnly = NativeGameRunner.HasInstalledRuntimePack(visualsOnlyTempDir, out _);
+                    Assert(hasVisualsOnly, "HasInstalledRuntimePack returned false for a visual-only pack.");
+                    visualsManager.UninstallPack(visualsInstalled);
                     // Staging, rollback and mismatched identities must not count as installations.
                     foreach (var folder in new[] { ".staging-test", ".rollback-test", "wrong-id" })
                     {
@@ -548,10 +553,6 @@ namespace MW3RemasterLauncherTests
                     Assert(NativeGameRunner.PackLibraryArguments(visualsOnlyTempDir).Count == 0,
                         "A staging, rollback or mismatched folder enabled --pack-library.");
 
-                    bool hasGameplayVisualsOnly = NativeGameRunner.HasInstalledGameplayPack(visualsOnlyTempDir, out _);
-                    Assert(!hasGameplayVisualsOnly,
-                        "HasInstalledGameplayPack returned true when only a visuals-only pack was installed; must be false!");
-
                     // Empty library
                     var emptyTempDir = Path.Combine(Path.GetTempPath(), "MW3EmptyLibraryChecks-" + Guid.NewGuid().ToString("N"));
                     Directory.CreateDirectory(emptyTempDir);
@@ -559,9 +560,9 @@ namespace MW3RemasterLauncherTests
                     {
                         Assert(NativeGameRunner.PackLibraryArguments(emptyTempDir).Count == 0,
                             "An empty library added --pack-library to native arguments.");
-                        bool hasGameplayEmpty = NativeGameRunner.HasInstalledGameplayPack(emptyTempDir, out _);
+                        bool hasGameplayEmpty = NativeGameRunner.HasInstalledRuntimePack(emptyTempDir, out _);
                         Assert(!hasGameplayEmpty,
-                            "HasInstalledGameplayPack returned true for empty library; must be false!");
+                            "HasInstalledRuntimePack returned true for empty library; must be false!");
                     }
                     finally
                     {

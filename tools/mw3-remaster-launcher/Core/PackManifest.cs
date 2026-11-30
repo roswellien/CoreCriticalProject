@@ -119,6 +119,12 @@ namespace MW3RemasterLauncher.Core
         [JsonIgnore]
         public bool HasGameplay => SchemaVersion == 3 && Gameplay != null;
 
+        [JsonIgnore]
+        public bool HasVisuals => SchemaVersion == 3 && Visuals != null;
+
+        [JsonIgnore]
+        public bool VisualsEnabled { get; internal set; }
+
         // Transient installation diagnostics; tick choices remain only in the runtime's files.
         [JsonIgnore]
         public IReadOnlyList<PackEntryWarning> DefaultTickWarnings { get; internal set; } = [];
