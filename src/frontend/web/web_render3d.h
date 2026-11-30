@@ -27,7 +27,7 @@ class WebRender3D : public platform::Render3D {
   void release_texture(int32_t handle) override;
   void update_texture(int32_t handle, int width, int height, const uint8_t* rgba) override;
   void set_viewport(int x, int y, int width, int height) override { vx_ = x, vy_ = y, vw_ = width, vh_ = height; }
-  void viewport(int* x, int* y, int* w, int* h) const override { *x = vx_, *y = vy_, *w = vw_, *h = vh_; }
+  bool viewport(int* x, int* y, int* w, int* h) const override { return *x = vx_, *y = vy_, *w = vw_, *h = vh_, true; }
   void flush() override {
     if (!runs_.empty()) end_scene();
   }

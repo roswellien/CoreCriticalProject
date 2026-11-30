@@ -31,7 +31,7 @@ class RecordingRender3D : public Render3D {
   void set_mip_bias(float bias) override;
   void update_texture(int32_t handle, int width, int height, const uint8_t* rgba) override;
   void set_viewport(int x, int y, int width, int height) override;
-  void viewport(int* x, int* y, int* w, int* h) const override { inner_->viewport(x, y, w, h); }
+  bool viewport(int* x, int* y, int* width, int* height) const override { return inner_->viewport(x, y, width, height); }
   void flush() override;
   void clear(bool color, uint8_t r, uint8_t g, uint8_t b) override;
   void clear_depth_rect(int left, int top, int right, int bottom) override;
