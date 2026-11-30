@@ -159,7 +159,8 @@ public static class ContentReportChecks
                     $"Report 1.4 lost skin LOD {lod} for {source.Id}.");
         }
         // Punctuation in authored names must not turn an LOD label into a path.
-        foreach (var name in new[] { "Desert (Alt)", "Foo.", "Stripe!", "Stripe+", "Stripe " })
+        foreach (var name in new[] { "Desert (Alt)", "Foo.", "Stripe!", "Stripe+", "Stripe ",
+            "Tiger/Stripe", "Tiger / ", "Tiger /\u00a0", "Tiger /\u3000" })
         {
             var namedReport = JsonNode.Parse(skinLodExample)!.AsObject();
             foreach (var item in namedReport["sources"]![0]!["adds"]!["skins"]!.AsArray())
@@ -172,6 +173,14 @@ public static class ContentReportChecks
                 !line.Contains("NOT USED")) &&
                 lines.Any(line => line.StartsWith($"skins: {name} (LOD 1)") &&
                 line.Contains("NOT USED")), "Skin LOD names or per-item usage lost: " + name);
+        }
+        foreach (var name in new[] { @"C:\Tiger", "/Tiger", @"\\server\x", "Tiger\u0001",
+            "Tiger\u007f", "Tiger\u0085", "C:Tiger", "a C:/Tiger", @"a \\server\x",
+            "a FiLe:/Tiger", "a (/Tiger", "a /Tiger" })
+        {
+            var unsafeReport = JsonNode.Parse(skinLodExample)!.AsObject();
+            unsafeReport["sources"]![0]!["adds"]!["skins"]![0]!["name"] = name;
+            Refuse(unsafeReport, name.Any(char.IsControl) ? "control character" : "absolute path");
         }
         foreach (var invalidLod in new[] { "-1", "2", "true", "\"0\"", "null", "0.0" })
         {
@@ -205,7 +214,7 @@ public static class ContentReportChecks
             fallback["sources"]![0]!["problems"] = new JsonArray(new JsonObject
             {
                 ["code"] = "visual-skin-lod-fallback", ["severity"] = "warning",
-                ["message"] = message, ["file"] = "pack.json"
+                ["message"] = message, ["file"] = "skins/stripe.txt"
             });
             Assert(Parse(fallback).Sources[0].Details.Contains(message),
                 "The longest valid fallback message must pass display safety unchanged.");
@@ -245,15 +254,15 @@ public static class ContentReportChecks
         foreach (var kind in new[] { "mechs", "weapons", "skins", "maps", "missions", "campaigns", "visuals" })
             Assert(details.Contains(kind + ":"), "Missing content kind: " + kind);
         cases["sources"]![0]!["adds"]!["skins"] = new JsonArray(
-            new JsonObject { ["name"] = "Stripe/lod/0", ["title"] = "Stripe", ["kind"] = "skin",
+            new JsonObject { ["name"] = "Stripe", ["lod"] = 0, ["kind"] = "skin",
                 ["target"] = "mech-model:thor", ["used"] = false },
-            new JsonObject { ["name"] = "Stripe/lod/1", ["title"] = "Stripe", ["kind"] = "skin",
+            new JsonObject { ["name"] = "Stripe", ["lod"] = 1, ["kind"] = "skin",
                 ["target"] = "mech-model:thor", ["used"] = true });
         details = Parse(cases).Sources[0].Details;
         Assert(details.Contains("skins: Stripe (LOD 0) \u2192 mech-model:thor (skin) \u2014 NOT USED") &&
             details.Contains("skins: Stripe (LOD 1) \u2192 mech-model:thor (skin)") &&
             !details.Contains("Stripe/lod/"),
-            "Per-LOD skins retain titles, targets and used states.");
+            "Per-LOD skins retain names, targets and used states.");
         cases["problems"]!.AsArray().Add(new JsonObject
         { ["code"] = "library-unreadable", ["severity"] = "error", ["message"] = "Cannot read the library." });
         Assert(Parse(cases).ProblemsText.Contains("error [library-unreadable]"), "Global problem hidden.");

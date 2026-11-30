@@ -1383,8 +1383,13 @@ TEST(content_report_skin_lod_inventory_and_pair) {
             EXPECT(items.size() == 2);
             for (int lod = 0; lod != 2 && lod < items.size(); ++lod) {
                 const std::string name = std::string(id) == "pair" ? "Stripe" : "Legacy";
-                EXPECT(items[lod]["name"] == name + "/lod/" + std::to_string(lod));
-                EXPECT(items[lod]["title"] == name);
+                EXPECT(items[lod]["name"] == name);
+                EXPECT(items[lod].contains("lod"));
+                if (!items[lod].contains("lod"))
+                    continue;
+                EXPECT(items[lod]["lod"].is_number_integer());
+                EXPECT(items[lod]["lod"] == lod);
+                EXPECT(!items[lod].contains("title"));
                 EXPECT(items[lod]["kind"] == "skin");
                 EXPECT(items[lod]["target"] == "mech-model:thor");
                 EXPECT(items[lod]["used"] == true);
@@ -1394,26 +1399,98 @@ TEST(content_report_skin_lod_inventory_and_pair) {
     }
 }
 
-TEST(content_report_skin_lod_priority) {
-    Library test;
-    auto close = skin();
-    close["lod"] = 0;
-    test.pack("early", {{"visuals", Json::array({close})}}, {{"stripe.txt", "early"}});
-    test.pack("later", {{"visuals", Json::array({skin()})}}, {{"stripe.txt", "later"}});
-    for (const bool close_first : {true, false}) {
-        put(test.library / "visuals.txt", close_first ? "pack=early\npack=later\n" :
-                                                     "pack=later\npack=early\n");
-        const auto report = selection_report(test);
-        const auto &early = source(report, "early"), &later = source(report, "later");
-        EXPECT(early["adds"]["skins"].size() == 1);
-        EXPECT(early["adds"]["skins"][0]["used"] == close_first);
-        EXPECT(later["adds"]["skins"].size() == 2);
-        if (later["adds"]["skins"].size() == 2) {
-            EXPECT(later["adds"]["skins"][0]["used"] == !close_first);
-            EXPECT(later["adds"]["skins"][1]["used"] == true);
+TEST(content_report_skin_names_display_safety) {
+    const std::vector<std::pair<std::string, bool>> names = {
+        {R"(C:\Tiger)", false}, {"/Tiger", false}, {R"(\\server\x)", false},
+        {"Tiger\x01", false}, {"Tiger\x7f", false}, {"Tiger\xc2\x85", false},
+        {"C:Tiger", false}, {"a C:/Tiger", false}, {R"(a \\server\x)", false},
+        {"a FiLe:/Tiger", false}, {"a (/Tiger", false}, {"a /Tiger", false},
+        {"Desert (Alt)", true}, {"Foo.", true}, {"Stripe!", true}, {"Stripe ", true},
+        {"Stripe+", true}, {"Tiger/Stripe", true}, {"Tiger / ", true},
+        {"Tiger /\xc2\xa0", true}, {"Tiger /\xe3\x80\x80", true}};
+    for (const auto &[name, safe] : names) {
+        for (const bool explicit_pair : {false, true}) {
+            Library test;
+            auto visual = skin();
+            visual["name"] = name;
+            visual["files"]["textures"] = "skins/close.txt";
+            Json visuals = Json::array({{{"kind", "environment"}, {"target", "world:c1"},
+                                        {"files", {{"registry", "environment.txt"}}}}, visual});
+            if (explicit_pair) {
+                // Even a rejected earlier row counts in the manifest array index.
+                visuals[0] = Json::object();
+                visuals[1]["lod"] = 0;
+                visual["lod"] = 1;
+                visual["files"]["textures"] = "skins/distant.txt";
+                visuals.push_back(visual);
+            }
+            test.pack("names", {{"visuals", visuals}},
+                      {{"skins/close.txt", "close"}, {"skins/distant.txt", "distant"},
+                       {"environment.txt", "authored"}});
+            for (const bool selected : {false, true}) {
+                if (selected)
+                    put(test.library / "visuals.txt", "pack=names\n");
+                const auto report = selection_report(test);
+                const auto &owner = source(report, "names");
+                const auto &items = owner["adds"]["skins"];
+                EXPECT(items.size() == 2);
+                for (const auto &item : items) {
+                    const int lod = item["lod"].get<int>();
+                    const std::string label = safe ? name :
+                        "Skin " + std::to_string(explicit_pair ? 1 + lod : 1);
+                    EXPECT(item["name"] == label);
+                    EXPECT(!item.contains("title"));
+                    EXPECT(item["used"] == !explicit_pair);
+                }
+                size_t warnings = 0;
+                std::set<std::string> files;
+                for (const auto &problem : owner["problems"]) {
+                    if (problem["code"] != "visual-skin-name-replaced")
+                        continue;
+                    ++warnings;
+                    EXPECT(problem["severity"] == "warning");
+                    EXPECT(problem["message"].get<std::string>().find(name) == std::string::npos);
+                    files.insert(problem["file"].get<std::string>());
+                }
+                EXPECT(warnings == (safe ? 0 : explicit_pair ? 2 : 1));
+                if (!safe) {
+                    EXPECT(files.count("skins/close.txt") == 1);
+                    EXPECT(files.count("skins/distant.txt") == (explicit_pair ? 1 : 0));
+                }
+                EXPECT(!has_code(owner, "visual-skin-lod-fallback"));
+            }
         }
-        EXPECT(!has_code(early, "visual-skin-lod-fallback"));
-        EXPECT(!has_code(later, "visual-skin-lod-fallback"));
+    }
+}
+
+TEST(content_report_skin_lod_priority) {
+    for (const std::string name : {"Stripe", "/Tiger"}) {
+        Library test;
+        auto legacy = skin();
+        legacy["name"] = name;
+        auto close = legacy;
+        close["lod"] = 0;
+        // Different binding indices give unsafe names different labels across packs.
+        test.pack("early", {{"visuals", Json::array({skin("mech-model:other"), close})}},
+                  {{"stripe.txt", "early"}});
+        test.pack("later", {{"visuals", Json::array({legacy})}}, {{"stripe.txt", "later"}});
+        for (const bool close_first : {true, false}) {
+            put(test.library / "visuals.txt", close_first ? "pack=early\npack=later\n" :
+                                                         "pack=later\npack=early\n");
+            const auto report = selection_report(test);
+            const auto &early = source(report, "early"), &later = source(report, "later");
+            EXPECT(early["adds"]["skins"].size() == 3);
+            for (const auto &item : early["adds"]["skins"])
+                if (item["target"] == "mech-model:thor")
+                    EXPECT(item["used"] == close_first);
+            EXPECT(later["adds"]["skins"].size() == 2);
+            if (later["adds"]["skins"].size() == 2) {
+                EXPECT(later["adds"]["skins"][0]["used"] == !close_first);
+                EXPECT(later["adds"]["skins"][1]["used"] == true);
+            }
+            EXPECT(!has_code(early, "visual-skin-lod-fallback"));
+            EXPECT(!has_code(later, "visual-skin-lod-fallback"));
+        }
     }
 }
 
@@ -1435,16 +1512,18 @@ TEST(content_report_skin_lod_fallback_scope) {
             auto visual = skin("mech-model:" + model);
             visual["name"] = skin_name;
             visual["lod"] = lod;
-            test.pack(pack_id, {{"visuals", Json::array({visual})}}, {{"stripe.txt", "authored"}});
+            const std::string textures = "skins/lod" + std::to_string(lod) + "/stripe.txt";
+            visual["files"]["textures"] = textures;
+            test.pack(pack_id, {{"visuals", Json::array({visual})}}, {{textures, "authored"}});
             auto ineligible = visual;
             ineligible["name"] = "Gated";
             ineligible["needs_gameplay"] = true;
             test.pack("gated", {{"visuals", Json::array({ineligible})},
                                 {"gameplay", {{"root", "mod"}}}},
-                      {{"stripe.txt", "authored"}, {"mod/mod.txt", "name=Gated\n"}});
+                      {{textures, "authored"}, {"mod/mod.txt", "name=Gated\n"}});
             auto unknown = visual;
             unknown["target"] = "mech-model:unknown";
-            test.pack("unknown", {{"visuals", Json::array({unknown})}}, {{"stripe.txt", "authored"}});
+            test.pack("unknown", {{"visuals", Json::array({unknown})}}, {{textures, "authored"}});
             for (const std::string selection : {
                      std::string("absent"), std::string(),
                      std::string("pack=gated\npack=unknown\n"),
@@ -1458,7 +1537,9 @@ TEST(content_report_skin_lod_fallback_scope) {
                 const bool fallback = selection != "absent" && used;
                 EXPECT(owner["adds"]["skins"].size() == 1); // Never invent the fallback slot.
                 EXPECT(owner["adds"]["skins"][0]["name"] ==
-                       skin_name + "/lod/" + std::to_string(lod));
+                       skin_name);
+                EXPECT(owner["adds"]["skins"][0]["lod"] == lod);
+                EXPECT(!owner["adds"]["skins"][0].contains("title"));
                 EXPECT(owner["adds"]["skins"][0]["used"] == used);
                 EXPECT(has_code(owner, "visual-skin-lod-fallback") == fallback);
                 if (fallback)
@@ -1466,7 +1547,7 @@ TEST(content_report_skin_lod_fallback_scope) {
                 if (fallback && !owner["problems"].empty()) {
                     const auto &problem = owner["problems"][0];
                     EXPECT(problem["severity"] == "warning");
-                    EXPECT(problem["file"] == "pack.json");
+                    EXPECT(problem["file"] == textures);
                     EXPECT(problem["message"] == "Model " + model + " uses LOD " +
                            std::to_string(lod) + " from pack " + pack_id + " for missing LOD " +
                            std::to_string(1 - lod) + ".");

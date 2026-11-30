@@ -8,6 +8,7 @@
 #include <fstream>
 #include <map>
 #include <optional>
+#include <regex>
 #include <set>
 #include <stdexcept>
 #include <tuple>
@@ -54,6 +55,49 @@ std::string safe_message(const std::string &message) {
     return bounded(message.empty() ? "A mod entry could not be used." : message, 400);
 }
 
+bool display_safe_skin_name(const std::string &name) {
+    // Keep in step with ContentReport.cs CheckDisplaySafety (Windows path rules
+    // even on other hosts). Resolution still uses the unchanged authored name.
+    const auto ascii_letter = [](unsigned char c) {
+        return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
+    };
+    if (!name.empty() && (name[0] == '/' || name[0] == '\\' ||
+        (name.size() >= 2 && ascii_letter(name[0]) && name[1] == ':')))
+        return false;
+    static const std::regex paths(R"([a-zA-Z]:[\\/]|\\\\|file:[\\/]+)",
+                                  std::regex::icase);
+    if (std::regex_search(name, paths))
+        return false;
+    // Decode UTF-8 so Char.IsControl and the regex's Unicode \S agree with .NET.
+    // Manifest strings have already passed JSON's UTF-8 validation.
+    for (size_t i = 0; i < name.size();) {
+        const size_t start = i;
+        const auto lead = static_cast<unsigned char>(name[i++]);
+        unsigned int codepoint = lead;
+        if (lead >= 0xc0) {
+            const int count = lead < 0xe0 ? 1 : lead < 0xf0 ? 2 : 3;
+            codepoint = lead & (0x7f >> (count + 1));
+            for (int j = 0; j < count; ++j)
+                codepoint = (codepoint << 6) | (static_cast<unsigned char>(name[i++]) & 0x3f);
+        }
+        if (codepoint <= 0x1f || (codepoint >= 0x7f && codepoint <= 0x9f))
+            return false;
+        if (start == 0 || name[start - 1] != '/')
+            continue;
+        const auto before_slash = start >= 2 ? static_cast<unsigned char>(name[start - 2]) : 0;
+        const bool allowed_prefix = start >= 2 &&
+            (ascii_letter(before_slash) || (before_slash >= '0' && before_slash <= '9') ||
+             before_slash == '_' || before_slash == ':' || before_slash == '/' ||
+             before_slash == '\\' || before_slash == '-');
+        const bool whitespace = codepoint == ' ' || codepoint == 0xa0 || codepoint == 0x1680 ||
+            (codepoint >= 0x2000 && codepoint <= 0x200a) || codepoint == 0x2028 ||
+            codepoint == 0x2029 || codepoint == 0x202f || codepoint == 0x205f || codepoint == 0x3000;
+        if (!allowed_prefix && !whitespace)
+            return false;
+    }
+    return true;
+}
+
 Json issue(const std::string &code, const std::string &severity, const std::string &message,
            const std::string &file = "", int line = 0) {
     Json value = {{"code", code}, {"severity", severity}, {"message", safe_message(message)}};
@@ -74,7 +118,7 @@ struct Source {
     content_io::Budget budget;
     std::map<std::string, ModCampaign> campaign_cache;
     size_t mission_rows = 0;
-    using ItemKey = std::tuple<std::string, std::string, std::string, std::string>;
+    using ItemKey = std::tuple<std::string, std::string, std::string, std::string, int>;
     std::map<std::string, std::map<ItemKey, size_t>> item_index;
     // Contract 2's visuals.txt selection and contract 4's first-wins bookkeeping.
     bool selected = true;   // file present: the pack is listed (inventory default: yes)
@@ -84,6 +128,7 @@ struct Source {
         ItemKey item;        // identity of the (possibly merged) report item
         std::string binding; // first-wins key; empty for ui, which combines per image
         bool used;
+        std::string textures;
     };
     std::vector<VisualRecord> visual_records;
     std::set<std::string> models, worlds, missions;
@@ -121,11 +166,11 @@ Json source_value(const std::string &id, const std::string &origin, const std::s
 
 Json &add_item(Source &source, const char *category, const std::string &name,
                const std::string &title, bool used = true, const std::string &kind = "",
-               const std::string &target = "") {
+               const std::string &target = "", int lod = -1) {
     auto &items = source.value["adds"][category];
     if (items.is_null())
         items = Json::array();
-    const Source::ItemKey key{name, title, kind, target};
+    const Source::ItemKey key{name, title, kind, target, lod};
     auto &index = source.item_index[category];
     if (const auto found = index.find(key); found != index.end()) {
         auto &item = items[found->second];
@@ -141,6 +186,8 @@ Json &add_item(Source &source, const char *category, const std::string &name,
         item["kind"] = bounded(kind, 40);
     if (!target.empty())
         item["target"] = bounded(target, 80);
+    if (lod >= 0)
+        item["lod"] = lod;
     index.emplace(key, items.size());
     items.push_back(std::move(item));
     return items.back();
@@ -909,26 +956,41 @@ std::string content_report(const std::string &install, const std::string &write_
                 !(source.selected &&
                   (source.owns_entry || !source.value["ticked_for"].empty())))
                 used = false;
-            const auto record_item = [&](const std::string &name, const std::string &title,
-                                         const std::string &binding) {
+            std::string report_name = visual.name;
+            const auto texture_file = visual.files.find("textures");
+            const std::string textures = texture_file != visual.files.end() &&
+                pack_relative_path_valid(texture_file->second) ? texture_file->second : "";
+            if (visual.kind == "skin" && !display_safe_skin_name(visual.name)) {
+                report_name = "Skin " + std::to_string(visual.manifest_index);
+                source.value["problems"].push_back(issue(
+                    "visual-skin-name-replaced", "warning",
+                    "A skin name was replaced with a safe display label.", textures));
+            }
+            const auto record_item = [&](const std::string &name, const std::string &binding,
+                                         int lod = -1) {
                 const char *category = visual.kind == "skin" ? "skins" : "visuals";
-                add_item(source, category, name, title, used, visual.kind, visual.target);
+                auto &item = add_item(source, category, name, "", used, visual.kind, visual.target, lod);
+                // Index by authored identity, so a replacement cannot merge with
+                // another skin actually named "Skin <index>" or change priority.
+                if (visual.kind == "skin")
+                    item["name"] = bounded(report_name.empty() ? "invalid-entry" : report_name, 80);
                 source.visual_records.push_back(
-                    {category, Source::ItemKey{name, title, visual.kind, visual.target},
-                     binding, used});
+                    {category, Source::ItemKey{name, "", visual.kind, visual.target, lod},
+                     binding, used, textures});
             };
             if (visual.kind == "skin") {
                 for (int lod = 0; lod != 2; ++lod) {
                     if (visual.lod == -1 || visual.lod == lod) {
-                        const auto name = visual.name + "/lod/" + std::to_string(lod);
-                        record_item(name, visual.name, visual.target + "/skin/" + name);
+                        const auto binding = visual.target + "/skin/" + visual.name + "/lod/" +
+                                             std::to_string(lod);
+                        record_item(visual.name, binding, lod);
                     }
                 }
             } else {
                 const auto name = visual.target + "/" + visual.kind +
                                   (visual.kind == "model" ? "/" + std::to_string(visual.lod) : "");
                 // UI combines per image, so it has no first-wins binding key.
-                record_item(name, "", visual.kind == "ui" ? "" : name);
+                record_item(name, visual.kind == "ui" ? "" : name);
             }
             if (source.value["used"].get<bool>() && !known)
                 source.value["problems"].push_back(issue(
@@ -947,7 +1009,11 @@ std::string content_report(const std::string &install, const std::string &write_
             if (sources[i].value["origin"] == "pack" && !sources[i].folder_id.empty())
                 pack_by_folder[sources[i].folder_id] = i;
         std::set<std::string> won;
-        std::map<std::pair<std::string, std::string>, std::array<Source *, 2>> skin_winners;
+        struct SkinWinner {
+            Source *source = nullptr;
+            std::string textures;
+        };
+        std::map<std::pair<std::string, std::string>, std::array<SkinWinner, 2>> skin_winners;
         for (const auto &id : selection.ids) {
             const auto found = pack_by_folder.find(id);
             if (found == pack_by_folder.end())
@@ -968,9 +1034,8 @@ std::string content_report(const std::string &install, const std::string &write_
                 } else {
                     pack_won.insert(record.binding);
                     if (record.category == "skins") {
-                        const auto &[name, title, kind, target] = record.item;
-                        const int lod = name.back() == '0' ? 0 : 1;
-                        skin_winners[{target, title}][lod] = &source;
+                        const auto &[name, title, kind, target, lod] = record.item;
+                        skin_winners[{target, name}][lod] = {&source, record.textures};
                     }
                 }
             }
@@ -979,14 +1044,15 @@ std::string content_report(const std::string &install, const std::string &write_
             won.insert(pack_won.begin(), pack_won.end());
         }
         for (const auto &[key, winners] : skin_winners) {
-            if (bool(winners[0]) == bool(winners[1]))
+            if (bool(winners[0].source) == bool(winners[1].source))
                 continue;
-            const int missing = winners[0] ? 1 : 0;
-            auto &owner = *winners[1 - missing];
+            const int missing = winners[0].source ? 1 : 0;
+            const auto &winner = winners[1 - missing];
+            auto &owner = *winner.source;
             const auto model = key.first.substr(std::string("mech-model:").size());
             owner.value["problems"].push_back(issue(
                 "visual-skin-lod-fallback", "warning",
-                skin_lod_fallback_message(model, missing, owner.folder_id), "pack.json"));
+                skin_lod_fallback_message(model, missing, owner.folder_id), winner.textures));
         }
     }
     for (auto &source : sources) {
