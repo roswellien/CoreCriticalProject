@@ -224,26 +224,42 @@ its renderer and plays the same stream into both renderers:
   renderer in a hidden window and saves the chosen frames as BMPs.
 - The browser build's `?replay=<url>&shots=<presents>` plays it into WebGL2
   and posts the same frames back to the test server.
-- `tests/web/test_render_match.py` does all three for c1m1: a native run with
-  a fixed 33 ms frame clock and seed 1, presents 150–155, at 1280 × 960.
-  Then it compares the frames with `tools/web_trial/compare_frames.py`. A
-  frame passes when the mean difference is under 1.5 levels of 255 and at
-  most 0.5% of pixels are more than 48 levels off.
+- `tests/web/test_render_match.py` does all three for each case below. Every
+  native run has a fixed 33 ms frame clock and seed 1, and the replays run
+  at 1280 × 960. The recordings are made in the test's scratch folder and
+  never kept. Then it compares the frames with
+  `tools/web_trial/compare_frames.py`. A frame passes when the mean
+  difference is under 1.5 levels of 255 and at most 0.5% of pixels are more
+  than 48 levels off.
 
-Result on the Mac (Metal) against headless Chrome (WebGL2): all six
-frames pass, at a mean difference of 0.001 levels. The worst single pixel is
-71 levels off: a texel edge filtered a little differently.
-
-Breaks, each restored from a saved copy, and each fails every frame:
-
-| Break | Mean difference | Pixels far off |
+| Case | The native run | What it shows |
 |---|---|---|
-| The fog mix inverted | 111 | 62% |
-| The depth test flipped (LEQUAL) | 115 | 66% |
-| Plain filtering in place of the 2D layer's sharp sampling | 0.9 | 1.3% |
+| c1m1 | c1m1, presents 150–152 | The cockpit, sky, water, the town, the HUD |
+| fade | c1m1, presents 10–50 | The mission's fade in: the still drawn once, then darkened by blended quads over the kept back buffer |
+| lasers | c2m1, a Shadow Cat put 40 m ahead (`--mech-ahead`), the large lasers firing | The beams, the hit's flare, the shot's light on the cockpit, the mechs' shadows (9 multiply draws a frame) |
+| missiles | c1m1, a mech 60 m ahead, the LRMs firing | The missiles, their flares and smoke trails |
+| night | c3m1 | Night, in heavy dark fog |
+| red | c4m1 | c4's red sky and volcanic ground |
 
-The last break changes only the HUD, and it is caught by the share of
-pixels far off, not by the mean.
+Result on the Mac (Metal) against headless Chrome (WebGL2): all 15 frames
+of the six cases pass. Most frames differ by a mean of 0.001 levels or less.
+The worst single pixel is 123 levels off, on one laser frame: a texel edge
+filtered a little differently. The fade's frames are identical.
+
+Breaks, each restored from a saved copy, and each fails every frame of its
+case:
+
+| Break | Case | Mean difference | Pixels far off |
+|---|---|---|---|
+| The fog mix inverted | c1m1 | 111 | 62% |
+| The depth test flipped (LEQUAL) | c1m1 | 115 | 66% |
+| Plain filtering in place of the 2D layer's sharp sampling | c1m1 | 0.9 | 1.3% |
+| The shadows' multiply drawn as an alpha blend | lasers | 28 | 14% |
+| The back buffer cleared at every scene (not kept) | fade | 13 to 86 | 0 to 59% |
+
+The sharp-sampling break changes only the HUD, so the share of pixels far
+off catches it, not the mean. The fade's first frame is dark enough that
+only the mean catches the cleared buffer there.
 
 ## Sound, input, saves
 
@@ -304,9 +320,9 @@ the Windows cross-compile still compile the changed files:
 
 ## Not checked
 
-- Missions other than c1m1 in the browser, and the effects c1m1's first
-  seconds don't show (shadows, explosions, the fades), are not yet compared.
-  The recorder takes any presents, so more cases are more recordings.
+- Scenes the six cases don't reach (the menus' 3D, a mech's death,
+  explosions close up, the other worlds' missions, hold/restore). The
+  recorder takes any presents, so each is another case.
 - Sound, the movies, lasting saves.
 - A whole campaign run: the menus through the pilot screen, and a direct
   start into c1m1, were run. The pilot screen's ACCEPT needs a pilot name,

@@ -124,6 +124,7 @@ struct WebAlert : platform::Alert {
 // A recording played into this renderer, the frames asked for read back and sent as BMPs (mw3r3dreplay's).
 int replay_shots(webfe::WebRender3D& render, const char* url) {
   char* list = web_query_text("shots");
+  char* prefix = web_query_text("name");  // the frames posted as <name>-<present>.bmp
   std::set<int> wanted;
   for (char* t = std::strtok(list, ","); t; t = std::strtok(nullptr, ",")) wanted.insert(std::atoi(t));
   std::free(list);
@@ -140,10 +141,11 @@ int replay_shots(webfe::WebRender3D& render, const char* url) {
     if (!render.read_back(&px, &w, &h)) return;
     for (uint32_t& p : px) p |= 0xff000000u;
     SDL_Surface* s = SDL_CreateSurfaceFrom(w, h, SDL_PIXELFORMAT_ARGB8888, px.data(), w * 4);
-    const std::string name = std::to_string(i) + ".bmp", path = "/" + name;
+    const std::string name = std::string(prefix) + (prefix[0] ? "-" : "") + std::to_string(i) + ".bmp", path = "/" + name;
     if (s && SDL_SaveBMP(s, path.c_str())) web_post_file(path.c_str(), name.c_str()), ++saved;
     SDL_DestroySurface(s);
   }, &why);
+  std::free(prefix);
   const std::string line = std::string("{\"replay\":") + (ok ? "true" : "false") + ",\"saved\":" + std::to_string(saved) +
                            ",\"why\":\"" + why + "\"}";
   std::printf("mw3: %s\n", line.c_str());
