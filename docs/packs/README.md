@@ -12,8 +12,8 @@ This folder is the starting point for anyone working on that system.
 - [Make a pack that adds a mech](guides/add-a-mech.md): a step-by-step guide for modders.
 - [Modular HUD design](hud-design.md): proposed named artwork, layout and data-only elements.
 
-Status on 2026-11-29: contracts 1, 3 and 4 are at version 1.3 and contract 2 at
-version 1.1. The Python pack check and the launcher's install check enforce typed HUD
+Status on 2026-11-30: contract 1 is at version 1.3, contracts 3 and 4 at 1.4 and
+contract 2 at version 1.1. The Python pack check and the launcher's install check enforce typed HUD
 bindings, registry schemas, catalogue names, MW3H-v1 resources and byte limits, with
 authored examples and temporary limit tests. The runtime can read and resolve named HUD
 records, and the GPU HUD can look up and draw named artwork when given the resolved

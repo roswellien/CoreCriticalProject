@@ -636,13 +636,17 @@ registries need no migration. This new duplicate rule does not reject an old pac
   its skins. The condition that a mech must have exactly eight original skins is removed.
 - **A chosen pack skin is identified by its model and authored `name`.** Sharing a skin
   list does not share a choice: each mech slot holds its own, and a slot without a choice
-  uses its model's default look. Wherever a choice is kept or sent (the Mech Lab, saves,
-  mission spawning and multiplayer), it is the pair of the model's plain name and the
-  skin's authored `name`, never a row number, a catalogue position, a pack id or the
-  report's `Skin <n>` label. Pack order and the pack that supplies each LOD may change
-  without changing the choice. When no listed pack binds that pair, the slot draws its
-  model's default look and keeps the choice, so the skin returns when its pack does.
-  Stock skins keep their original numbering, so existing saves read unchanged.
+  uses its model's default look: the look it has when no pack skin is chosen. Wherever a
+  choice is kept or sent (the Mech Lab, saves, mission spawning and multiplayer), it is
+  the pair of the model's plain name and the skin's authored `name`, never a row number,
+  a catalogue position, a pack id or the report's `Skin <n>` label. The authored `name`
+  is kept and compared exactly, byte for byte, with no case folding or replacement.
+  Pack order and the pack that supplies each LOD may change without changing the choice.
+  When no binding that is itself used resolves that pair, the slot draws its model's
+  default look and keeps the choice, so the skin returns when its pack does. Each
+  multiplayer peer resolves the pair against its own listed packs. Stock skins keep
+  their original numbering, so saves that chose one read unchanged; a save made before
+  this rule that holds a pack skin's row number reads as no choice.
 - **A mech that wants its own look has its own base model.** A variant that only changes
   numbers borrows a stock model and is drawn as that stock mech.
 - **The HD model follows the base model's skeleton.** Each part name the HD model refers
