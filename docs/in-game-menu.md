@@ -161,6 +161,16 @@ the kit's DESIGN.md, Updates). MechWarrior 3 fills `MenuHooks::update`:
   catalog lists the homes (GitHub, then the mirror) and the count address. The
   count goes out as the kit sends it (`game=mw3`), so the hub's tally counts it with
   the launcher's updates.
+- **Counts** (the kit's docs/counts.md): `counts_url` is the site's
+  `https://reverse-engineered.com/launcher/hit`, used only when the start's check
+  read no catalog naming `counts`; `counts_on` is mw3.cfg's `send_counts=` (on
+  unless `0`). The start check sends a fresh setup's install and an update made
+  by hand once each, and the menu's or the launcher's update from its note.
+  MechWarrior 3's own find screen notes a fresh setup (`rekit::note_first_setup`)
+  when it ends with game files and mw3.cfg named none, and so does a first start
+  that takes a copy found at once; the served setup (`--setup <ask>`) is noted
+  by the kit. A stand-in world (`MW3_UPDATE_WORLD`) never counts at the site:
+  `MW3_COUNTS_TO` (a stand-in server) or no address.
 - **What is kept:** `pilots`, `settings.reg`, `mw3.cfg` and `keys/` in the write
   dir, backed up before an update.
 - **The restart:** this start's own arguments again (`sdlfe::restart_args`).

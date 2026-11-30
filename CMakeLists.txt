@@ -1042,6 +1042,9 @@ if(SDL3_FOUND)
       tests/test_net_upnp.cpp
     )
     target_link_libraries(mw3sdltests PRIVATE mw3text mw3sdl mw3core SDL3::SDL3 rekit_test_build)  # the kit's test build (rekit/test_build.h)
+    if(WIN32)
+      target_link_libraries(mw3sdltests PRIVATE ws2_32)  # the kit's count_server.h (the counts' stand-in server)
+    endif()
     # The kit's test keys (signed catalogs in the original files' check; Monocypher is in rekit).
     target_include_directories(mw3sdltests PRIVATE extern/re-setup-kit/tests extern/re-setup-kit/third_party)
     target_compile_definitions(mw3sdltests PRIVATE MW3_GAME_DIR="${MW3_GAME_DIR}"

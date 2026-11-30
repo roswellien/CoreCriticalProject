@@ -94,6 +94,7 @@
 #include "frontend/sdl/mw3_old_installs.h"
 #include "frontend/sdl/mw3_recipe.h"
 #include "rekit/sdl/setup_serve.h"
+#include "rekit/update.h"  // note_first_setup
 #include "rekit/status.h"
 #if defined(_WIN32)
 #include <io.h>
@@ -201,6 +202,7 @@ struct Args {
   std::string cfg_mw1_game;  // mw3.cfg's mw1_game= (ours: the launcher's MechWarrior 1989 folder)
   std::string cfg_joystick, cfg_joystick_axes;  // mw3.cfg's joystick=, joystick_axes= (ours, W54: sdl_input.h)
   int raw_mouse = -1, cfg_raw_mouse = -1;   // --raw-mouse / --no-raw-mouse, mw3.cfg's rawmouse= (rawmouse_mac= on the Mac; ours, issue #15)
+  bool send_counts = true;  // mw3.cfg's send_counts= (ours): the install and update counts (docs/in-game-menu.md, Counts)
   int wide_menus = -1, cfg_wide_menus = -1;  // --wide-menus / --no-wide-menus, mw3.cfg's widemenus= (ours)
   int precise_mouse = -1, cfg_precise_mouse = -1;  // --precise-mouse / --no-precise-mouse, mw3.cfg's precisemouse= (ours)
   int cfg_rumble = -1;  // mw3.cfg's rumble= (ours, issue #22: upgrades/settings/rumble.h)
@@ -567,6 +569,8 @@ void read_config(const std::string& dir, Args& a) {
     else if (upgrades::rumble::of_line(line) >= 0) a.cfg_rumble = upgrades::rumble::of_line(line);
     else if (line == "throttle_reverse=0") a.cfg_throttle_reverse = 0;
     else if (line == "throttle_reverse=1") a.cfg_throttle_reverse = 1;
+    else if (line == "send_counts=0") a.send_counts = false;
+    else if (line == "send_counts=1") a.send_counts = true;
   }
 }
 
@@ -1175,6 +1179,8 @@ int program(int argc, char** argv) {
       std::printf("mw3: found %s: the find screen offers to copy it in\n", f.dir.c_str());
     } else if (!f.dir.empty()) {
       find_install(a);  // the same find: taken, saved as find_install does
+      // A first start's copy, taken at once: a fresh setup, counted once by the start check (docs/in-game-menu.md, Counts).
+      if (a.cfg_install.empty() && !a.install.empty()) rekit::note_first_setup(a.write_dir);
     } else {
       setup_only = offer_download = true;
       std::printf("mw3: no install found: the find screen\n");
@@ -1197,6 +1203,9 @@ int program(int argc, char** argv) {
     lo.no_import = a.no_import;
     lo.window_from(a.window_given, a.win_w, a.win_h);
     const sdlfe::LauncherChoice c = sdlfe::run_launcher(lo);
+    // The find screen ended with game files where mw3.cfg named none: a fresh setup (docs/in-game-menu.md, Counts).
+    if (c.kind == sdlfe::LauncherChoice::kPlay && !c.install.empty() && a.cfg_install.empty() && !choose_again)
+      rekit::note_first_setup(a.write_dir);
     if (a.setup) {  // ready (the install chosen, saved) or cancelled; nothing played
       const bool ready = c.kind == sdlfe::LauncherChoice::kPlay && !c.install.empty();
       if (ready && !a.write_dir.empty()) sdlfe::save_install(a.write_dir, c.install);
@@ -1518,6 +1527,10 @@ rekit::sdl::MenuHooks menu_hooks(const Args& a, mech3::Mech3App& app, mech3::Gam
                        "https://raw.githubusercontent.com/telltaleatheist/mw3-re/main/catalog/games.json",
                        "https://git.owenmorgan.com/telltaleatheist/mw3-re/raw/branch/main/catalog/games.json"};
   h.update.keys = {"4e2d26a76ab9f92876ca86aa915b9d61de1ed93b854610be07c70179136bfced"};
+  // Counts (the kit's docs/counts.md): an install and an update, once each, to the signed catalog's "counts" (this
+  // address when the start's check read none); mw3.cfg's send_counts=0 sends nothing.
+  h.update.counts_url = "https://reverse-engineered.com/launcher/hit";
+  h.update.counts_on = [on = a.send_counts] { return on; };
   if (!a.write_dir.empty())
     for (const char* p : {"pilots", "settings.reg", "mw3.cfg", "keys", "configs"})  // configs: saved controls
       h.update.keep.push_back((std::filesystem::path(a.write_dir) / p).string());
@@ -1532,6 +1545,9 @@ rekit::sdl::MenuHooks menu_hooks(const Args& a, mech3::Mech3App& app, mech3::Gam
     h.update.temp = (w / "temp").string();
     h.update.target = (w / "install").string(), h.update.marker = "mw3";
     h.update.allow_file = true, h.update.no_restart = true;
+    // A stand-in world never counts at the site: MW3_COUNTS_TO (a stand-in server) or no address.
+    const char* counts_to = SDL_getenv("MW3_COUNTS_TO");
+    h.update.counts_url = counts_to ? counts_to : "";
   }
   h.quit = [&pump] { pump.post_quit(); };  // as the window's close button: the game's own way out
   h.start_note = a.start_note;  // ours: said once in the corner, before the SETUP hint

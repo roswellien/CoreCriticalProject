@@ -745,6 +745,17 @@ finds it. Uninstalling the rebuild keeps
 them; deleting one starts that game over. GAME FILES on a game's gear page in
 the launcher, then MY DATA FOLDER, moves a game's folder to another drive.
 
+## What the game sends
+
+Once when it is first set up and once after each update, the game sends one
+message to the rebuild's website (reverse-engineered.com) so I can count
+installs and updates: the game (`mw3`), the old and new version numbers, what
+did it (the game, the launcher, or you installing a newer version yourself)
+and where the download came from (GitHub, the mirror, or none). Nothing else:
+no name, account, computer id or folder. A message that can't get through is
+dropped and never holds the game. To turn it off, add the line
+`send_counts=0` to `mw3.cfg` in the folder above.
+
 ## Known issues
 
 - **macOS: window tools can delay the mouse button by about a second.**

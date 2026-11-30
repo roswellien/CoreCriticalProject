@@ -32,6 +32,13 @@ cleared, and the SETUP reminder at every start.
 
 ## New
 
+- **The game counts its installs and updates.** When it is set up for the
+  first time, or updated (from the menu, by the launcher, or by installing
+  a newer version yourself), it sends one message to the rebuild's website
+  with only the game's name, the old and new version numbers, what did the
+  update and where the download came from. Nothing about you or your
+  computer is sent. To turn it off, add the line `send_counts=0` to
+  `mw3.cfg` in your saves folder.
 - **Windows: old copies an earlier Setup left behind are cleared.** A
   MechWarrior 3 folder from an earlier Setup that no uninstaller points to
   any more is tidied at the game's start and by the new Setup: only the

@@ -18,6 +18,8 @@ themselves.
 - **The SETUP reminder shows at every start,** and a game started from the launcher shows UPDATE AVAILABLE when the
   launcher knows of a newer version.
 - **The log records each order you give your lance,** and why one was refused.
+- **The game counts its installs and updates** (the game, the versions, nothing about you); `send_counts=0` in
+  `mw3.cfg` turns it off.
 
 Installing over an earlier version keeps your pilots, saves, settings and mods.
 

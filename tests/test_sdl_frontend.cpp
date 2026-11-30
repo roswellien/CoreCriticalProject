@@ -69,6 +69,8 @@ int unsetenv(const char* name) { return _putenv_s(name, ""); }
 #include "frontend/sdl/sdl_fit.h"
 #include "frontend/sdl/font_search.h"
 #include "frontend/sdl/launcher.h"
+#include "count_server.h"  // the kit's stand-in counts server
+#include "rekit/update.h"
 #include "rekit/hash.h"
 #include "test_keys.h"
 #include "frontend/sdl/movie_import.h"
@@ -5888,7 +5890,7 @@ TEST(sdl_program_plain_start_goes_straight_in_or_to_setup) {
   const std::string dir = std::string(MW3_TEST_TMP) + "/plain_start";
   std::error_code ec;
   std::filesystem::remove_all(dir, ec);
-  for (const char* d : {"/wd", "/wd2", "/wd3", "/wd4", "/disc"}) std::filesystem::create_directories(dir + d, ec);
+  for (const char* d : {"/wd", "/wd2", "/wd3", "/wd4", "/wd5", "/disc"}) std::filesystem::create_directories(dir + d, ec);
   auto run = [&](const std::vector<std::string>& args, const std::string& log, bool launcher = false) {
     const pid_t pid = launcher ? spawn_launcher(args, log) : spawn_mw3(args, log);
     int status = 0;
@@ -5902,6 +5904,9 @@ TEST(sdl_program_plain_start_goes_straight_in_or_to_setup) {
   const std::string a = run({"--write-dir", dir + "/wd", "--window", "640x480", "--nosound"}, dir + "/a.log");
   EXPECT(a.find("mw3: start only: install ") != std::string::npos && a.find("(none yet)") == std::string::npos &&
          a.find("launcher:") == std::string::npos);
+  // A first start's copy taken at once is a fresh setup, noted for the start check's count (the kit's docs/counts.md).
+  const std::string note = std::string("/") + rekit::kFirstSetupName;
+  EXPECT(std::filesystem::exists(dir + "/wd" + note));
   // The launcher's main screen is mw3launcher's (quit after 20 frames), and
   // mw3 knows no --launcher any more.
   const std::string b = run({"--write-dir", dir + "/wd2", "--window", "640x480", "--nosound"}, dir + "/b.log", true);
@@ -5914,6 +5919,7 @@ TEST(sdl_program_plain_start_goes_straight_in_or_to_setup) {
   unsetenv("MW3_ORIGINAL_CATALOG");
   EXPECT(c.find("no install found: the find screen") != std::string::npos && c.find("start only") == std::string::npos);
   EXPECT(c.find("original: not asked (MW3_ORIGINAL_CATALOG)") != std::string::npos);
+  EXPECT(!std::filesystem::exists(dir + "/wd3" + note));  // quit with no files: nothing set up
   // None, and a disc's files picked: looked at, installed, on into the game.
   const std::string patch = std::string(MW3_GAME_DIR) + "/../patch-1.2/MechWarrior-3_Patch_Win_EN_Patch-12-US";
   if (std::filesystem::exists(patch + "/data1.cab")) {
@@ -5927,6 +5933,18 @@ TEST(sdl_program_plain_start_goes_straight_in_or_to_setup) {
     EXPECT(d.find("no install found: the find screen") != std::string::npos && d.find("is installed in") != std::string::npos &&
            d.find("mw3: start only: install " + dir + "/wd4/install") != std::string::npos &&
            std::filesystem::exists(dir + "/wd4/install/mw3-install.txt"));
+    EXPECT(std::filesystem::exists(dir + "/wd4" + note));  // the find screen's pick: a fresh setup
+    // The next start, mw3.cfg naming the pick now: nothing noted.
+    std::filesystem::remove(dir + "/wd4" + note, ec);
+    const std::string d2 = run({"--write-dir", dir + "/wd4", "--window", "640x480", "--nosound"}, dir + "/d2.log");
+    EXPECT(d2.find("mw3: start only: install " + dir + "/wd4/install") != std::string::npos && !std::filesystem::exists(dir + "/wd4" + note));
+    // mw3.cfg's copy gone: the find screen again and the pick installed, but mw3.cfg named one before: nothing noted.
+    std::ofstream(dir + "/wd5/mw3.cfg") << "install=" << dir << "/gone\n";
+    setenv("MW3_LAUNCHER_PICK", (dir + "/disc").c_str(), 1);
+    const std::string e = run({"--write-dir", dir + "/wd5", "--window", "640x480", "--nosound"}, dir + "/e.log");
+    unsetenv("MW3_LAUNCHER_PICK");
+    EXPECT(e.find("The find screen.") != std::string::npos && e.find("mw3: start only: install " + dir + "/wd5/install") != std::string::npos &&
+           !std::filesystem::exists(dir + "/wd5" + note));
     std::ifstream cfg(dir + "/wd4/mw3.cfg");
     const std::string text((std::istreambuf_iterator<char>(cfg)), std::istreambuf_iterator<char>());
     EXPECT(text.find("install=" + dir + "/wd4/install") != std::string::npos);
@@ -12472,6 +12490,46 @@ TEST(sdl_menu_in_game_update_prompt_when_started_alone) {
   EXPECT(ingame::read(dir + "/world/install/mw3") == "the installed program" && !fs::exists(wd + "/Backups"));
   EXPECT(fs::file_size(dir + "/prompt.bmp", ec) > 1000000 && fs::file_size(dir + "/close.bmp", ec) > 1000000);
   ingame::keep_shots(dir);
+  fs::remove_all(dir, ec);
+}
+
+// Counts (the kit's docs/counts.md; docs/in-game-menu.md, Counts): a fresh setup's install sent once by the start check,
+// to a stand-in server (MW3_COUNTS_TO; a stand-in world never counts at the site), with every field; a second start
+// sends nothing; mw3.cfg's send_counts=0 sends nothing and says so.
+TEST(sdl_program_counts_install_once_and_the_switch) {
+  if (!have_fonts()) return;
+  namespace fs = std::filesystem;
+  const std::string dir = std::string(MW3_TEST_TMP) + "/sdl_program_counts", wd = dir + "/wd", off = dir + "/wd-off";
+  std::error_code ec;
+  fs::remove_all(dir, ec);
+  fs::create_directories(wd), fs::create_directories(off);
+  const std::string key = ingame::make_update_world(dir + "/world");
+  count_server::Server site(count_server::Server::kAnswer);
+  std::ofstream(off + "/mw3.cfg") << "send_counts=0\n";
+  auto start = [&](const std::string& w, const std::string& name) {
+    int code = 0;
+    const std::string log = ingame::run(
+        dir + "/" + name + ".log", {"--write-dir", w, "--frames", "120", "-nofmv", "--hidden", "--nosound"},
+        {{"RE_KIT_TEST", ingame::kUnset}, {"RE_LAUNCHER", ingame::kUnset}, {"MW3_UPDATE_WORLD", dir + "/world"}, {"MW3_UPDATE_KEY", key},
+         {"MW3_INSTALL_KIND", "folder"}, {"MW3_COUNTS_TO", site.url()}, {"REKIT_LOCAL_HTTP", "1"}},
+        &code);
+    EXPECT(code == 0);
+    return log;
+  };
+  rekit::note_first_setup(wd);
+  start(wd, "first");
+  const std::string version = rekit::read_update_prefs(wd).last_version;
+  auto asked = site.asked();
+  std::printf("  version %s, %zu request(s)%s%s\n", version.c_str(), asked.size(), asked.empty() ? "" : ": ", asked.empty() ? "" : asked[0].c_str());
+  EXPECT(!version.empty() && !fs::exists(wd + "/" + rekit::kFirstSetupName));
+  EXPECT(asked.size() == 1 && !asked.empty() &&
+         asked[0] == "GET /launcher/hit?kind=install&game=mw3&from=&to=" + version + "&launcher=game&via=game&src=none HTTP/1.1");
+  start(wd, "second");
+  EXPECT(site.asked().size() == 1);
+  rekit::note_first_setup(off);
+  const std::string said = start(off, "off");
+  EXPECT(site.asked().size() == 1 && ingame::in(said, "rekit: count: the install not sent (the counts are off)"));
+  EXPECT(rekit::read_update_prefs(off).last_version == version);
   fs::remove_all(dir, ec);
 }
 
