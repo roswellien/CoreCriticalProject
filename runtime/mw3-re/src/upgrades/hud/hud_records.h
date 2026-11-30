@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <map>
 #include <optional>
 #include <set>
 #include <string>
@@ -13,6 +14,11 @@ constexpr std::uint64_t kHudDecodedLimit = 536870912;
 constexpr size_t kHudRegistryLimit = 1048576;
 
 const std::vector<std::string> &hud_artwork_catalogue();
+// The fixed public-name to native-lookup-name table (contract 4's "Named
+// artwork catalogue"): all 98 literal pairs, no guessed or hash-derived names.
+// The known archive-spelling exceptions (grn/yel/blk, hud_othererrow_*, the
+// radar _sm suffix) stay inside the native column, not the public names.
+const std::map<std::string, std::string> &hud_artwork_native_names();
 bool is_named_hud_binding(const PackVisual &visual);
 
 struct HudRecord {

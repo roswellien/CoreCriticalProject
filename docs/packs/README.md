@@ -16,7 +16,9 @@ Status on 2026-11-29: contracts 1, 3 and 4 are at version 1.3 and contract 2 at
 version 1.1. The Python pack check and the launcher's install check enforce typed HUD
 bindings, registry schemas, catalogue names, MW3H-v1 resources and byte limits, with
 authored examples and temporary limit tests. The runtime can read and resolve named HUD
-records. Nothing loads them at start, reports them or draws them yet. Also built: the base
+records, and the GPU HUD can look up and draw named artwork when given the resolved
+winners. Nothing selects packs or supplies those winners at start yet, so nothing is
+drawn from packs at startup, and the contextual report is pending. Also built: the base
 pack check and visual kind table, the pack builder, schema 3 install and uninstall from a
 file, runtime gameplay payload discovery, visual declaration discovery, the runtime
 binding HD models and skins from

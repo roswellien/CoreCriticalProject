@@ -2,6 +2,7 @@
 #include "gamez/ztwod/twod_host.h"
 
 #include <cstring>
+#include <set>
 
 #include <cstdio>
 #include <cstdlib>
@@ -18,13 +19,46 @@
 namespace ztwod {
 
 namespace {
+std::set<Host*>& live_hosts() {
+  // Every constructor initializes this before its host finishes construction,
+  // so the registry outlives all hosts, including the default host at shutdown.
+  static std::set<Host*> hosts;
+  return hosts;
+}
 Host g_default;
 Host* g_host = &g_default;
 inline Handle ptr(const void* p) { return static_cast<Handle>(reinterpret_cast<uintptr_t>(p)); }
 }  // namespace
 
+Host::Host() { live_hosts().insert(this); }
+Host::Host(const Host& other) : zgame::Unported(other), image_names_(other.image_names_) {
+  live_hosts().insert(this);
+}
+Host::~Host() { live_hosts().erase(this); }
+void Host::forget_image_name_in_all_hosts(const zimg::Texture* image) {
+  // Texture allocation, host selection and these side tables share the native
+  // UI thread. Raw frees can therefore clear inactive owners without switching hosts.
+  for (Host* owner : live_hosts()) owner->forget_image_name(image);
+}
+
 Host& host() { return *g_host; }
 void set_host(Host* h) { g_host = h ? h : &g_default; }
+
+// The named-artwork side table (see twod_host.h): pointer-keyed lifetime
+// metadata only, kept outside the zimg::Texture layout.
+const std::string* Host::image_name(const zimg::Texture* image) const {
+  if (!image) return nullptr;
+  const auto found = image_names_.find(image);
+  return found == image_names_.end() ? nullptr : &found->second;
+}
+void Host::remember_image_name(const zimg::Texture* image, const char* name) {
+  if (!image || !name || !*name) return;
+  image_names_[image] = name;
+}
+void Host::forget_image_name(const zimg::Texture* image) {
+  if (!image) return;
+  image_names_.erase(image);
+}
 
 zimg::Texture* Host::image_get(const char* name) {
   unported("0x005179d0", {name});
@@ -39,7 +73,11 @@ Handle Host::font_find(const char* name) { return unported("0x00517680", {name})
 NamedFont Host::font_fields(Handle) { return NamedFont{}; }
 void Host::font_addref(Handle font) { unported("0x005172e0", {font}); }
 void Host::font_release(Handle font) { unported("0x00517300", {font}); }
-void Host::texture_free(zimg::Texture* t) { zimg::free_texture(t); }
+void Host::texture_free(zimg::Texture* t) {
+  // A host owns its labels even when it is not the currently selected host.
+  forget_image_name(t);
+  zimg::free_texture(t);
+}
 void Host::font_measure(const char* text, Handle font, int32_t* w, int32_t* h) {
   unported("0x0051a0d0", {text, font});
   *w = 0;
