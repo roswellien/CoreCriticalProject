@@ -975,12 +975,12 @@ std::string content_report(const std::string &install, const std::string &write_
                     do {
                         label = "Skin " + std::to_string(++next);
                     } while (authored_skin_names[visual.target].count(label));
+                    source.value["problems"].push_back(issue(
+                        "visual-skin-name-replaced", "warning",
+                        "Model " + target + " shows a skin from pack " + source.pack.id +
+                            " as " + label + ".", textures));
                 }
                 report_name = label;
-                source.value["problems"].push_back(issue(
-                    "visual-skin-name-replaced", "warning",
-                    "Model " + target + " shows a skin from pack " + source.pack.id +
-                        " as " + report_name + ".", textures));
             }
             const auto record_item = [&](const std::string &name, const std::string &binding,
                                          int lod = -1) {

@@ -1454,10 +1454,10 @@ TEST(content_report_skin_names_display_safety) {
                            "Model thor shows a skin from pack names as Skin 1.");
                     files.insert(problem["file"].get<std::string>());
                 }
-                EXPECT(warnings == (safe ? 0 : explicit_pair ? 2 : 1));
+                EXPECT(warnings == (safe ? 0 : 1));
                 if (!safe) {
                     EXPECT(files.count("skins/close.txt") == 1);
-                    EXPECT(files.count("skins/distant.txt") == (explicit_pair ? 1 : 0));
+                    EXPECT(files.count("skins/distant.txt") == 0);
                 }
                 EXPECT(!has_code(owner, "visual-skin-lod-fallback"));
             }
@@ -1465,7 +1465,8 @@ TEST(content_report_skin_names_display_safety) {
     }
 
     // Contract 3's worked example, plus independent target/source numbering and
-    // order that differs from lexical name order. Repeated pairs share a label.
+    // order that differs from lexical name order. Repeated pairs share one
+    // label and one warning, with the first binding's textures path.
     Library test;
     std::map<std::string, std::string> fixture_files;
     const auto binding = [&](const std::string &name, int lod = -1,
@@ -1485,14 +1486,16 @@ TEST(content_report_skin_names_display_safety) {
         binding("/Tiger", -1, "mech-model:madcat"),
         binding("/Desert", -1, "mech-model:madcat")});
     const auto reset_visuals = Json::array({binding("/Tiger")});
+    const auto reverse_visuals = Json::array({binding("/Tiger", 1), binding("/Tiger", 0)});
     const auto order_visuals = Json::array({binding("/Zulu", 0), binding("/Alpha"),
                                           binding("/Zulu", 1), binding("Skin 2")});
     test.pack("worked", {{"visuals", worked_visuals}}, fixture_files);
     test.pack("reset", {{"visuals", reset_visuals}}, fixture_files);
+    test.pack("reverse", {{"visuals", reverse_visuals}}, fixture_files);
     test.pack("order", {{"visuals", order_visuals}}, fixture_files);
     for (const bool selected : {false, true}) {
         if (selected)
-            put(test.library / "visuals.txt", "pack=worked\npack=reset\npack=order\n");
+            put(test.library / "visuals.txt", "pack=worked\npack=reset\npack=reverse\npack=order\n");
         const auto report = selection_report(test);
         const auto &worked = source(report, "worked");
         std::map<std::pair<std::string, std::string>, size_t> counts;
@@ -1506,7 +1509,7 @@ TEST(content_report_skin_names_display_safety) {
         for (const std::string name : {"Skin 1", "Skin 2"})
             EXPECT((counts[{"mech-model:madcat", name}] == 2));
         const std::map<std::string, std::string> expected_labels = {
-            {"thor/Tiger0.txt", "Skin 2"}, {"thor/Tiger1.txt", "Skin 2"},
+            {"thor/Tiger0.txt", "Skin 2"},
             {"thor/Desert-1.txt", "Skin 3"}, {"madcat/Tiger-1.txt", "Skin 1"},
             {"madcat/Desert-1.txt", "Skin 2"}};
         EXPECT(worked["problems"].size() == expected_labels.size());
@@ -1525,10 +1528,15 @@ TEST(content_report_skin_names_display_safety) {
         EXPECT(reset["adds"]["skins"].size() == 2);
         for (const auto &item : reset["adds"]["skins"])
             EXPECT(item["name"] == "Skin 1");
+        const auto &reverse = source(report, "reverse");
+        EXPECT(reverse["problems"].size() == 1);
+        if (!reverse["problems"].empty()) {
+            EXPECT(reverse["problems"][0]["code"] == "visual-skin-name-replaced");
+            EXPECT(reverse["problems"][0]["file"] == "thor/Tiger1.txt");
+        }
         const auto &order = source(report, "order");
         const std::map<std::string, std::string> ordered_labels = {
-            {"thor/Zulu0.txt", "Skin 1"}, {"thor/Alpha-1.txt", "Skin 3"},
-            {"thor/Zulu1.txt", "Skin 1"}};
+            {"thor/Zulu0.txt", "Skin 1"}, {"thor/Alpha-1.txt", "Skin 3"}};
         EXPECT(order["problems"].size() == ordered_labels.size());
         for (const auto &problem : order["problems"]) {
             const auto label = ordered_labels.find(problem.value("file", ""));
