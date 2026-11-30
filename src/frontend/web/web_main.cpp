@@ -17,6 +17,8 @@
 #include <cmath>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <set>
 #include <string>
 #include <vector>
@@ -28,6 +30,8 @@
 #include "frontend/web/web_files.h"
 #include "frontend/web/web_input.h"
 #include "mech3/game_editor.h"
+#include "platform/reg_file.h"
+#include "rekit/zip.h"
 #include "frontend/web/web_music.h"
 #include "frontend/web/web_render3d.h"
 #include "gamez/zinput/zinput.h"
@@ -315,6 +319,48 @@ int music_check(const char* path) {
   return 0;
 }
 
+// ?savecheck=write|read (tests/web/test_saves_web.py): the saves folder written through each way the game writes
+// (fopen, a C++ stream, the registry's file, a rename, a delete), or listed with each file's CRC-32, to check
+// what a closed and reopened page kept.
+int save_check(const std::string& what) {
+  namespace fs = std::filesystem;
+  std::error_code ec;
+  std::string out;
+  if (what == "write") {
+    fs::create_directories("/save/pilots/games", ec);
+    fs::create_directories("/save/keys", ec);
+    if (std::FILE* f = std::fopen("/save/pilots/Bob.mw3", "wb")) std::fputs("bob's pilot", f), std::fclose(f);
+    std::ofstream("/save/pilots/games/Bob0101.mw3", std::ios::binary) << "bob's c1m1";
+    {
+      platform::RegFile reg("/save/settings.reg");
+      reg.open("Software\\MicroProse\\MechWarrior 3", true, true);
+      reg.write(true, "SaveCheck", 1, "web", 4);
+      reg.close(true);
+    }
+    std::ofstream("/save/keys/default.tmp", std::ios::binary) << "keys";
+    fs::rename("/save/keys/default.tmp", "/save/keys/default.cfg", ec);
+    std::ofstream("/save/pilots/Old.mw3", std::ios::binary) << "deleted";
+    fs::remove("/save/pilots/Old.mw3", ec);
+    out = "{\"wrote\":true}";
+  } else {
+    out = "{\"files\":{";
+    bool first = true;
+    for (auto it = fs::recursive_directory_iterator("/save", ec); !ec && it != fs::recursive_directory_iterator();
+         it.increment(ec)) {
+      if (!it->is_regular_file(ec)) continue;
+      std::ifstream f(it->path(), std::ios::binary);
+      const std::string bytes((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+      char crc[16];
+      std::snprintf(crc, sizeof crc, "%u", rekit::zip_crc(reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size()));
+      out += std::string(first ? "" : ",") + "\"" + fs::relative(it->path(), "/save").generic_string() + "\":" + crc;
+      first = false;
+    }
+    out += "}}";
+  }
+  web_report(out.c_str());
+  return 0;
+}
+
 // ?padcheck=1: each browser pad (the page's made-up ones under ?pads=) read as the game reads a joystick, as
 // tests/test_sdl_frontend.cpp's virtual gamepad: at rest, then (Module.mw3PadPress) the right trigger, the left
 // stick right, the right stick up, A, Start and the d-pad down-left.
@@ -412,6 +458,13 @@ int main() {
   std::free(check);
   if (checking) return file_check();
   if (web_query_int("padcheck", 0)) return pad_check();
+  char* save_what = web_query_text("savecheck");  // ?savecheck=write|read: the saves' test
+  if (save_what[0]) {
+    const int r = save_check(save_what);
+    std::free(save_what);
+    return r;
+  }
+  std::free(save_what);
   char* track = web_query_text("musiccheck");  // ?musiccheck=music/trackNN.ext: the music's test
   if (track[0]) {
     zutl::mount("/mw3");
@@ -453,10 +506,12 @@ int main() {
   sdlfe::SdlSoundOutput sound;  // through Web Audio, heard once the player has clicked or pressed a key
   webfe::WebMusicOutput music;
   mech3::MountFiles files;
+  // The registry's keys as a file in the write folder, as natively (docs/settings.md); kept with the saves.
+  platform::RegFile settings("/save/settings.reg");
 
   mech3::Platform p;
   p.window = &window, p.alert = &alert, p.clock = &clock, p.input = &input, p.sound = &sound;
-  p.music = &music, p.files = &files, p.render = &render, p.screen = &screen;
+  p.music = &music, p.files = &files, p.render = &render, p.screen = &screen, p.settings = &settings;
   p.window_width = kW, p.window_height = kH;
   p.ram_mb = 2048;
 

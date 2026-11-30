@@ -407,11 +407,60 @@ Some browser shortcuts can't be taken over by a page.
 
 ## Saves
 
-- **Saves** went to `/save` in memory for the test and were lost when the
-  page closed. Every write goes to one folder (`zutl::set_write_dir`), so a
-  lasting save store (that folder kept in the browser's private storage,
-  asked to persist, with an export) can be added without touching the
-  game's code. This was not part of the test.
+Every write goes to one folder (`zutl::set_write_dir`), `/save` in the
+browser: pilots, saved games, `settings.reg` (the registry's keys, as
+natively; the web build now keeps them there too), `mw3.cfg`, `keys`. The
+game's code is unchanged.
+
+- **Kept** (the page's `saves`): `/save` is Emscripten's IDBFS, the
+  browser's IndexedDB for this site. It is read back before the game starts,
+  and stored a quarter second after any change under it: a file closed after
+  writing, a rename, a delete, a new folder. The page watches the file
+  system's own calls, so the game's `fopen`, C++ streams and
+  `std::filesystem` are all caught. It is also stored when the page is hidden
+  or closed. The page asks the browser to keep the storage (persist). If the
+  browser declines, the page says it may be cleared when space runs short.
+  If there is no storage at all (some private windows), it says the saves
+  won't last.
+- **Export and import** (`src/upgrades/saves/save_archive`, plain C++ over a
+  folder; the page's two buttons):
+  - Export: a ZIP of the folder, with a mark first, and without the logs and
+    the kit's `Backups`.
+  - Import: reads an export, or the same files zipped again by the player's
+    own tools (deflated, or inside one folder). Every entry is read and
+    checked before anything is written. It refuses a name that would land
+    outside the folder, too many or too large entries, a bad CRC, or no
+    pilot, `settings.reg` or `mw3.cfg` in it. Files that would be replaced
+    are backed up first (`rekit::back_up`, "before import"). Nothing is
+    deleted. The page then restarts the game so it reads them.
+
+Tests:
+
+- `tests/test_save_archive.cpp` (mw3tests, native): a round trip; an import
+  over existing saves, deflated and inside a folder, backing up the one it
+  replaces and keeping the rest; six refusals (a name up and out, absolute,
+  a drive, no saves, a bad CRC, not a ZIP), each leaving the folder
+  unchanged.
+- `tests/web/test_saves_web.py`: three loads of the page on one headless
+  Chrome profile, each a new browser process, the last simply ended:
+  1. `?savecheck=write` writes through `fopen`, a C++ stream, `RegFile`, a
+     rename and a delete;
+  2. `?savecheck=read` finds the same bytes, and nothing deleted. The page
+     says the saves are kept. The export is the expected ZIP. A Python-made
+     deflated import in a folder is taken with one backup, and one with
+     `../` is refused;
+  3. the import was kept, with its backup.
+
+| Break | Caught |
+|---|---|
+| The page not watching changes | Nothing kept across the closed page |
+| The stored saves not read back at start | The same |
+| Any name taken | Every refusal case |
+| No backup before replacing | The backup check |
+
+Not checked: a real Escape-and-close by hand, storage over quota, Safari's
+seven-day clearing of a site's storage after no visit (the export is the
+answer there), two tabs of the game at once (the last to store wins).
 
 ## What's left, and how long
 
@@ -425,14 +474,14 @@ renderer's line depends on when that backend reaches a release.
 | Range reads | done | `web_files.cpp`: game files read in pieces through a 32 MB cache (The file layer) |
 | Sound and music | done | The native mixer through Web Audio; a music player decoding the player's tracks in the page (Sound) |
 | Pointer lock and gamepads | done | The browser's pointer lock as a native window's held mouse; the standard pads as natively (Input) |
-| Saves | 2 | The write folder kept in the browser's private storage, asked to persist, written through as the game saves; export and import of the saves as one file |
+| Saves | done | The write folder in IndexedDB, stored on every change; export and import as one ZIP (Saves) |
 | The page, with both storage routes | 2–3 | Folder access with its handle remembered (Chrome, Edge), the copy into private storage without video (Firefox, Safari), progress, the install checked as the native build checks it, the plain-words errors; JSPI where the browser has it, else Asyncify |
 | Hosting on a static host | 1 | A build that writes the page's files, compressed, with cache headers; published by the repo's CI to a static host, nothing processed on our servers |
 | The campaign run through | 1–2 | A whole campaign in the browser: a pilot made, missions won and lost, the between-mission screens, movies skipped cleanly, saves across a reload; the idle yield on spinning passes |
 
 Total to a playable campaign trial: **14 to 19 sittings**, of which the
-renderer's 4 to 5, the range reads' 2, sound's 1 to 2 and input's 1 to 2
-are done, leaving 5 to 8.
+renderer's 4 to 5, the range reads' 2, sound's 1 to 2, input's 1 to 2 and
+saves' 2 are done, leaving 3 to 6.
 
 ## Changes to shared code
 
@@ -461,7 +510,7 @@ the Windows cross-compile still compile the changed files:
 - Scenes the six cases don't reach (the menus' 3D, a mech's death,
   explosions close up, the other worlds' missions, hold/restore). The
   recorder takes any presents, so each is another case.
-- The movies, lasting saves. Sound in a whole mission is checked only for
+- The movies. Sound in a whole mission is checked only for
   running at speed, not by its samples (the checks play single sounds and a
   test tone).
 - A whole campaign run: the menus through the pilot screen, and a direct

@@ -262,12 +262,139 @@ function padPress(i) {
   p.timestamp++;
 }
 
+// The saves (docs/web-trial.md, Saves): /save kept in the browser's storage (IndexedDB through Emscripten's
+// IDBFS), read back before the game starts and saved shortly after every change to it, whatever made the change
+// (the game's fopen, C++ streams, std::filesystem), and when the page is hidden or closed.
+const saves = {
+  kept: false, syncs: 0, pending: false, busy: false, error: "", persisted: null,
+  load(done) {
+    const FS = Module.FS;
+    FS.mkdirTree("/save");
+    try {
+      FS.mount(Module.IDBFS || IDBFS, {}, "/save");
+    } catch (e) {
+      this.error = "no browser storage: " + e;
+      done();
+      return;
+    }
+    FS.syncfs(true, (err) => {
+      if (err) this.error = "the saves could not be read: " + err;
+      else this.kept = true;
+      this.watch();
+      done();
+    });
+    if (navigator.storage && navigator.storage.persist) {
+      navigator.storage.persist().then((p) => { this.persisted = p; }, () => {});
+    }
+  },
+  // Every change under /save marks the saves to be stored.
+  watch() {
+    const FS = Module.FS;
+    const under = (p) => typeof p === "string" && (normal(p) === "/save" || normal(p).startsWith("/save/"));
+    const wrap = (name, test) => {
+      const f = FS[name];
+      FS[name] = function () {
+        const r = f.apply(this, arguments);
+        if (test.apply(null, arguments)) saves.changed();
+        return r;
+      };
+    };
+    wrap("close", (s) => s && s.path && under(s.path) && (s.flags & 3) !== 0);  // opened to write
+    for (const n of ["rename", "unlink", "rmdir", "mkdir", "truncate", "symlink"]) wrap(n, (a, b) => under(a) || under(b));
+  },
+  changed() {
+    this.pending = true;
+    clearTimeout(this.timer);
+    this.timer = setTimeout(() => this.store(), 250);
+  },
+  store() {
+    if (!this.kept || !this.pending) return;
+    if (this.busy) { this.again = true; return; }
+    this.busy = true;
+    this.pending = false;
+    Module.FS.syncfs(false, (err) => {
+      this.busy = false;
+      if (err) { this.error = "the saves could not be stored: " + err; this.pending = true; }
+      else this.syncs++;
+      if (this.again) { this.again = false; this.pending = true; this.store(); }
+    });
+  },
+  // The page's buttons: a ZIP of the saves to keep, and one put back (the game restarts to read it).
+  exportZip() {
+    const n = Module._web_export_saves();
+    const said = Module.UTF8ToString(Module._web_saves_said());
+    if (n < 0) throw new Error(said);
+    const at = Module._web_export_data();
+    return Module.HEAPU8.slice(at, at + n);
+  },
+  importZip(bytes) {
+    const path = "/tmp/saves-import.zip";
+    Module.FS.mkdirTree("/tmp");
+    Module.FS.writeFile(path, bytes);
+    const r = JSON.parse(Module.UTF8ToString(Module._web_import_saves()));  // web_saves.cpp reads this path
+    Module.FS.unlink(path);
+    return r;
+  },
+  // Resolved once what is there now is stored.
+  flushed() {
+    return new Promise((ok) => {
+      const check = () => (this.pending || this.busy ? setTimeout(check, 50) : ok());
+      this.store();
+      check();
+    });
+  },
+};
+for (const ev of ["pagehide", "visibilitychange"]) {
+  addEventListener(ev, () => { if (ev === "pagehide" || document.visibilityState === "hidden") saves.store(); });
+}
+
+function wireSaveButtons() {
+  const out = document.getElementById("export-saves"), into = document.getElementById("import-saves");
+  const pick = document.getElementById("import-file"), note = document.getElementById("saves-note");
+  if (!out || !into || !pick) return;
+  out.onclick = () => {
+    try {
+      const zip = saves.exportZip();
+      const a = document.createElement("a");
+      a.href = URL.createObjectURL(new Blob([zip], { type: "application/zip" }));
+      a.download = `mw3-saves-${new Date().toISOString().slice(0, 10)}.zip`;
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(a.href), 10000);
+    } catch (e) {
+      note.textContent = "Export failed: " + e.message;
+    }
+  };
+  into.onclick = () => pick.click();
+  pick.onchange = async () => {
+    const f = pick.files[0];
+    pick.value = "";
+    if (!f) return;
+    const r = saves.importZip(new Uint8Array(await f.arrayBuffer()));
+    if (!r.ok) { note.textContent = "Import refused: " + r.error + ". Nothing was changed."; return; }
+    note.textContent = `Imported ${r.files} files` + (r.replaced ? `; the ${r.replaced} replaced were backed up first` : "") +
+      ". The game restarts to read them.";
+    await saves.flushed();
+    setTimeout(() => location.reload(), 1500);
+  };
+  const show = () => {
+    note.textContent = saves.kept
+      ? "Saves are kept in this browser." + (saves.persisted === false ? " The browser may clear them when short of space: export a copy." : "")
+      : "Saves will not last: " + (saves.error || "this browser does not keep them") + ". Export a copy before you leave.";
+  };
+  setTimeout(show, 1000);
+}
+addEventListener("DOMContentLoaded", wireSaveButtons);
+
 var Module = {
   canvas: document.getElementById("canvas"),
   print: (t) => { say(t); },
   printErr: (t) => { say("err: " + t); },
   setStatus: (t) => { document.getElementById("status").textContent = t || "Running"; },
   preRun: [
+    () => {
+      Module.addRunDependency("saves");
+      saves.load(() => Module.removeRunDependency("saves"));
+    },
     () => {
       Module.addRunDependency("manifest");
       source.manifest().then((list) => {
@@ -281,7 +408,6 @@ var Module = {
           trial.sizes.set(path, size);
           total += size;
         }
-        FS.mkdirTree("/save");
         say(`trial: tree of ${list.length} files, ${(total / 1048576).toFixed(1)} MB, made`);
         // A game file opened past fopen (its bytes never come): reported, not fatal.
         const open = FS.open;
@@ -310,6 +436,7 @@ var Module = {
     }
   },
   mw3Music: music,
+  mw3Saves: saves,
   mw3PadPress: padPress,
   mw3InputStatus: () => JSON.parse(Module.UTF8ToString(Module._web_input_status())),
   mw3AudioCalls: () => tap.calls,

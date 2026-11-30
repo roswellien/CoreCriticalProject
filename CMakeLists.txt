@@ -406,6 +406,7 @@ add_library(mw3core STATIC
   src/upgrades/settings/upgrades.cpp
   src/upgrades/settings/rumble.cpp
   src/upgrades/settings/reset.cpp
+  src/upgrades/saves/save_archive.cpp
   src/upgrades/valve_map/valve_map.cpp
   src/upgrades/mods/mod_report.cpp
   src/upgrades/mods/found_worlds.cpp
@@ -738,6 +739,7 @@ add_executable(mw3tests
   tests/test_mods.cpp
   tests/test_mod_install.cpp
   tests/test_import_folder.cpp
+  tests/test_save_archive.cpp
   tests/test_found_worlds.cpp
   tests/test_mod_export_world.cpp
   tests/test_entry_archives.cpp
@@ -782,6 +784,7 @@ if(EMSCRIPTEN)
     src/frontend/web/web_render3d.cpp
     src/frontend/web/web_files.cpp
     src/frontend/web/web_input.cpp
+    src/frontend/web/web_saves.cpp
     src/frontend/web/web_music.cpp
     src/frontend/sdl/sdl_input.cpp
     src/frontend/sdl/sdl_platform.cpp
@@ -795,8 +798,8 @@ if(EMSCRIPTEN)
   target_link_libraries(mw3web PRIVATE mw3core)
   # The native builds' main thread has megabytes of stack; the game's frames need it.
   target_link_options(mw3web PRIVATE --use-port=sdl3 --use-port=sdl3_ttf -s${MW3_WEB_ASYNC} -sSTACK_SIZE=8MB
-                      -sASYNCIFY_STACK_SIZE=1MB -sMIN_WEBGL_VERSION=2 -sMAX_WEBGL_VERSION=2 -Wl,--wrap=fopen -sALLOW_MEMORY_GROWTH -sMAXIMUM_MEMORY=4GB -sFORCE_FILESYSTEM
-                      -sEXPORTED_RUNTIME_METHODS=FS,UTF8ToString,stringToNewUTF8,HEAPU8,addRunDependency,removeRunDependency)
+                      -sASYNCIFY_STACK_SIZE=1MB -sMIN_WEBGL_VERSION=2 -sMAX_WEBGL_VERSION=2 -Wl,--wrap=fopen -lidbfs.js -sALLOW_MEMORY_GROWTH -sMAXIMUM_MEMORY=4GB -sFORCE_FILESYSTEM
+                      -sEXPORTED_RUNTIME_METHODS=FS,IDBFS,UTF8ToString,stringToNewUTF8,HEAPU8,addRunDependency,removeRunDependency)
   set_target_properties(mw3web PROPERTIES OUTPUT_NAME mw3 SUFFIX ".js" RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/web")
   foreach(f index.html mw3-page.js read-test.html)
     configure_file(src/frontend/web/page/${f} "${CMAKE_BINARY_DIR}/web/${f}" COPYONLY)

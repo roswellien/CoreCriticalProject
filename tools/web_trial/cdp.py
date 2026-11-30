@@ -31,12 +31,14 @@ class Chrome:
 
     def __enter__(self):
         os.makedirs(self.profile, exist_ok=True)
+        port_file = os.path.join(self.profile, "DevToolsActivePort")
+        if os.path.exists(port_file):  # a profile used before (the saves test's next load): the old port's
+            os.remove(port_file)
         self.proc = subprocess.Popen(
             [self.chrome, "--headless=new", "--mute-audio", "--remote-debugging-port=0", f"--user-data-dir={self.profile}",
              f"--window-size={self.size[0]},{self.size[1]}", "--no-first-run", "--no-default-browser-check",
              "--autoplay-policy=no-user-gesture-required", "about:blank"],
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        port_file = os.path.join(self.profile, "DevToolsActivePort")
         for _ in range(200):
             if os.path.exists(port_file) and open(port_file).read().strip():
                 break

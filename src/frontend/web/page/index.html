@@ -8,12 +8,19 @@
   :root { color-scheme: dark; }
   body { margin: 0; background: #000; color: #ccc; font: 14px system-ui, sans-serif; }
   canvas { display: block; margin: 0; width: 1280px; height: 960px; }
-  #status { text-align: center; padding: 8px; }
+  #status, #saves { text-align: center; padding: 8px; }
+  #saves button { font: inherit; margin: 0 6px; }
 </style>
 </head>
 <body>
 <canvas id="canvas" width="640" height="480" oncontextmenu="event.preventDefault()"></canvas>
 <div id="status">Loading</div>
+<div id="saves">
+  <button id="export-saves">Export saves</button>
+  <button id="import-saves">Import saves</button>
+  <input id="import-file" type="file" accept=".zip,application/zip" hidden>
+  <div id="saves-note"></div>
+</div>
 <script src="mw3-page.js"></script>
 <script src="mw3.js"></script>
 </body>
