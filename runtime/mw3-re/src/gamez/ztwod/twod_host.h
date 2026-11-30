@@ -56,6 +56,10 @@ struct TextMetrics {
 
 class Host : public zgame::Unported {
  public:
+  Host();
+  Host(const Host& other);
+  Host& operator=(const Host&) = default;
+  ~Host() override;
   // Optional output-density text artwork. An empty result uses the native image.
   virtual std::shared_ptr<const platform::HudImage> hud_text_image(const zimg::Texture*, float, uint16_t) { return {}; }
   // True when the image holds text the host drew (DrawTextA into an image DC).
@@ -72,6 +76,7 @@ class Host : public zgame::Unported {
   const std::string* image_name(const zimg::Texture* image) const;
   void remember_image_name(const zimg::Texture* image, const char* name);
   void forget_image_name(const zimg::Texture* image);
+  static void forget_image_name_in_all_hosts(const zimg::Texture* image);
   // zImage.
   virtual zimg::Texture* image_get(const char* name);                 // 0x005179d0: cached, by name
   virtual zimg::Texture* image_release(zimg::Texture* image);         // 0x00517b10: returns 0

@@ -1415,7 +1415,8 @@ void stage_b_primitive_checks(const std::filesystem::path& directory) {
     const int32_t tint_scalar_rect[4] = {2, 5, 7, 7};  // count = 5 -> scalar tints (5>>1)+1 = 3 pairs = 6 px
 
     auto run_effects = [&](std::vector<uint16_t>& buf) {
-      zrndr::target2d() = {reinterpret_cast<uint8_t*>(buf.data()), uint32_t(width), uint32_t(height),
+      zrndr::target2d() = {reinterpret_cast<uint8_t*>(buf.data()), uint32_t(width),
+                           uint32_t(height),
                            uint32_t(pitch_bytes), 6};
       zrndr::set_finish_target(buf.data(), width, height, pitch_bytes);
       zrndr::ripple_state().scratch.assign(size_t(width) * height, 0x7befu);
@@ -1479,7 +1480,8 @@ void stage_b_primitive_checks(const std::filesystem::path& directory) {
 
     auto run_cursor_sequence = [&](std::vector<uint16_t>& buf, sdlfe::GpuHud* hud,
                                    int output_height) {
-      zrndr::target2d() = {reinterpret_cast<uint8_t*>(buf.data()), uint32_t(width), uint32_t(height),
+      zrndr::target2d() = {reinterpret_cast<uint8_t*>(buf.data()), uint32_t(width),
+                           uint32_t(height),
                            uint32_t(pitch_bytes), 6};
       if (hud) hud->begin(buf.data(), width, height, pitch_bytes, output_height);
       ztwod::Cursor cursor(nullptr, 1);
@@ -1992,7 +1994,8 @@ void part1_live_menu_checks(const std::filesystem::path& directory) {
     const int32_t tint_rect[4] = {1, 8, 9, 11};
 
     auto run_primitive_case = [&](int kind, std::vector<uint16_t>& buf) {
-      zrndr::target2d() = {reinterpret_cast<uint8_t*>(buf.data()), uint32_t(width), uint32_t(height),
+      zrndr::target2d() = {reinterpret_cast<uint8_t*>(buf.data()), uint32_t(width),
+                           uint32_t(height),
                            uint32_t(pitch_bytes), 6};
       zrndr::set_finish_target(buf.data(), width, height, pitch_bytes);
       // Quadrant background blits covering the 16x12 canvas.
@@ -2995,12 +2998,107 @@ void named_artwork_checks(const std::filesystem::path& directory) {
       natives.insert(native_name);
     }
     require(natives.size() == native.size(), "Native lookup names are not unique");
-    require(native.at("damage/background/green") == "dmg_bg_grn", "grn suffix moved");
-    require(native.at("damage/head/yellow") == "dmg_head_yel", "yel suffix moved");
-    require(native.at("damage/head/black") == "dmg_head_blk", "blk suffix moved");
-    require(native.at("target/arrow/other/left") == "hud_othererrow_left",
-            "othererrow spelling moved");
-    require(native.at("radar/blip/mech/ally") == "hud_mech_ally_sm", "radar _sm suffix moved");
+    const std::map<std::string, std::string> expected_native_names{
+        {"compass/tape", "hud_compass"},
+        {"compass/frame", "hud_compass_frame"},
+        {"speed/frame", "hud_speed_frame"},
+        {"coolant/frame", "hud_coolant_frame"},
+        {"jump-fuel/frame", "hud_fuel_frame"},
+        {"heat/bar", "hud_heat_bar"},
+        {"heat/meter", "hud_heat_meter"},
+        {"heat/arrow", "lab_toggler_green"},
+        {"reticle/on", "ret_on"},
+        {"reticle/off", "ret_off"},
+        {"reticle/over", "ret_over"},
+        {"reticle/cant", "ret_cant"},
+        {"zoom/off", "hud_zoomoff"},
+        {"zoom/on", "hud_zoomon"},
+        {"zoom/over", "hud_zoomover"},
+        {"zoom/cant", "hud_zoomcant"},
+        {"status/light/green", "hud_light_green"},
+        {"status/light/yellow", "hud_light_yellow"},
+        {"status/light/red", "hud_light_red"},
+        {"weapons/select", "hud_weapon_select"},
+        {"weapons/chain", "hud_weapon_chain"},
+        {"damage/background/blue", "dmg_bg_blue"},
+        {"damage/background/red", "dmg_bg_red"},
+        {"damage/background/green", "dmg_bg_grn"},
+        {"damage/head/blue", "dmg_head_blue"},
+        {"damage/head/green", "dmg_head_grn"},
+        {"damage/head/yellow", "dmg_head_yel"},
+        {"damage/head/red", "dmg_head_red"},
+        {"damage/head/black", "dmg_head_blk"},
+        {"damage/ltorso/blue", "dmg_ltorso_blue"},
+        {"damage/ltorso/green", "dmg_ltorso_grn"},
+        {"damage/ltorso/yellow", "dmg_ltorso_yel"},
+        {"damage/ltorso/red", "dmg_ltorso_red"},
+        {"damage/ltorso/black", "dmg_ltorso_blk"},
+        {"damage/rtorso/blue", "dmg_rtorso_blue"},
+        {"damage/rtorso/green", "dmg_rtorso_grn"},
+        {"damage/rtorso/yellow", "dmg_rtorso_yel"},
+        {"damage/rtorso/red", "dmg_rtorso_red"},
+        {"damage/rtorso/black", "dmg_rtorso_blk"},
+        {"damage/ctorso/blue", "dmg_ctorso_blue"},
+        {"damage/ctorso/green", "dmg_ctorso_grn"},
+        {"damage/ctorso/yellow", "dmg_ctorso_yel"},
+        {"damage/ctorso/red", "dmg_ctorso_red"},
+        {"damage/ctorso/black", "dmg_ctorso_blk"},
+        {"damage/larm/blue", "dmg_larm_blue"},
+        {"damage/larm/green", "dmg_larm_grn"},
+        {"damage/larm/yellow", "dmg_larm_yel"},
+        {"damage/larm/red", "dmg_larm_red"},
+        {"damage/larm/black", "dmg_larm_blk"},
+        {"damage/rarm/blue", "dmg_rarm_blue"},
+        {"damage/rarm/green", "dmg_rarm_grn"},
+        {"damage/rarm/yellow", "dmg_rarm_yel"},
+        {"damage/rarm/red", "dmg_rarm_red"},
+        {"damage/rarm/black", "dmg_rarm_blk"},
+        {"damage/lleg/blue", "dmg_lleg_blue"},
+        {"damage/lleg/green", "dmg_lleg_grn"},
+        {"damage/lleg/yellow", "dmg_lleg_yel"},
+        {"damage/lleg/red", "dmg_lleg_red"},
+        {"damage/lleg/black", "dmg_lleg_blk"},
+        {"damage/rleg/blue", "dmg_rleg_blue"},
+        {"damage/rleg/green", "dmg_rleg_grn"},
+        {"damage/rleg/yellow", "dmg_rleg_yel"},
+        {"damage/rleg/red", "dmg_rleg_red"},
+        {"damage/rleg/black", "dmg_rleg_blk"},
+        {"target/arrow/ally/left", "hud_allyarrow_left"},
+        {"target/arrow/ally/right", "hud_allyarrow_right"},
+        {"target/arrow/ally/up", "hud_allyarrow_up"},
+        {"target/arrow/ally/down", "hud_allyarrow_down"},
+        {"target/arrow/enemy/left", "hud_enarrow_left"},
+        {"target/arrow/enemy/right", "hud_enarrow_right"},
+        {"target/arrow/enemy/up", "hud_enarrow_up"},
+        {"target/arrow/enemy/down", "hud_enarrow_down"},
+        {"target/arrow/other/left", "hud_othererrow_left"},
+        {"target/arrow/other/right", "hud_othererrow_right"},
+        {"target/arrow/other/up", "hud_othererrow_up"},
+        {"target/arrow/other/down", "hud_othererrow_down"},
+        {"radar/blip/mech/ally", "hud_mech_ally_sm"},
+        {"radar/blip/mech/enemy", "hud_mech_enemy_sm"},
+        {"radar/blip/mech/other", "hud_mech_other_sm"},
+        {"radar/blip/vehicle/ally", "hud_veh_ally_sm"},
+        {"radar/blip/vehicle/enemy", "hud_veh_enemy_sm"},
+        {"radar/blip/vehicle/other", "hud_veh_other_sm"},
+        {"radar/blip/turret/ally", "hud_turret_ally_sm"},
+        {"radar/blip/turret/enemy", "hud_turret_enemy_sm"},
+        {"radar/blip/turret/other", "hud_turret_other_sm"},
+        {"radar/blip/target/ally", "hud_target_ally_sm"},
+        {"radar/blip/target/enemy", "hud_target_enemy_sm"},
+        {"radar/blip/target/other", "hud_target_other_sm"},
+        {"waypoint/icon", "hud_waypoint_icon"},
+        {"waypoint/dock-icon", "hud_mfbwaypoint_icon"},
+        {"waypoint/arrow/left", "hud_navarrow_left"},
+        {"waypoint/arrow/right", "hud_navarrow_right"},
+        {"waypoint/arrow/up", "hud_navarrow_up"},
+        {"waypoint/arrow/down", "hud_navarrow_down"},
+        {"waypoint/dock-arrow/left", "hud_mfbarrow_left"},
+        {"waypoint/dock-arrow/right", "hud_mfbarrow_right"},
+        {"waypoint/dock-arrow/up", "hud_mfbarrow_up"},
+        {"waypoint/dock-arrow/down", "hud_mfbarrow_down"},
+    };
+    require(native == expected_native_names, "Native lookup pairs differ from contract 4");
   }
 
   sdlfe::SdlTwodHost host(nullptr, nullptr, nullptr);
@@ -3026,6 +3124,7 @@ void named_artwork_checks(const std::filesystem::path& directory) {
     sdlfe::HudNamedCandidate candidate;
     candidate.key = key;
     candidate.path = path;
+    candidate.image_path = std::filesystem::path(path).filename().generic_string();
     candidate.binding = binding;
     candidate.valid = valid;
     pack.named.push_back(std::move(candidate));
@@ -3108,6 +3207,21 @@ void named_artwork_checks(const std::filesystem::path& directory) {
     host.made(&src.tex);
     require(host.image_name(&src.tex) == nullptr,
             "made() did not clear a stale name at a reused address");
+    host.remember_image_name(&src.tex, "hud_compass");
+    require(host.image_name(&src.tex) && *host.image_name(&src.tex) == "hud_compass",
+            "A deterministic reused address did not acquire its different lookup name");
+    host.forget_image_name(&src.tex);
+
+    auto* grabbed = host.image_new(2, 1);
+    host.remember_image_name(grabbed, "ret_on");
+    zrndr::target2d() = {reinterpret_cast<uint8_t*>(shadow.data()), uint32_t(kW), uint32_t(kH),
+                         uint32_t(kPitch), 6};
+    ztwod::Rect grab_rect{0, 0, 2, 1};
+    require(host.screen_grab_rect(0, &grab_rect, grabbed) == grabbed,
+            "screen_grab_rect did not reuse the supplied named image");
+    require(host.image_name(grabbed) == nullptr,
+            "screen_grab_rect into a named image did not clear its name");
+    host.free_image(grabbed);
 
     zimg::Texture* made_tex = host.image_new(2, 2);
     require(made_tex && host.image_name(made_tex) == nullptr, "image_new acquired a stale name");
@@ -3136,6 +3250,14 @@ void named_artwork_checks(const std::filesystem::path& directory) {
     inactive_host.texture_free(texture);
     require(inactive_host.image_name(texture) == nullptr,
             "Base texture_free left a name in the non-active owning host");
+    texture = host.image_new(1, 1);
+    inactive_host.remember_image_name(texture, "ret_on");
+    host.remember_image_name(texture, "hud_compass");
+    ztwod::Host copied_host(inactive_host);
+    zimg::free_texture(texture);
+    require(inactive_host.image_name(texture) == nullptr &&
+                copied_host.image_name(texture) == nullptr && host.image_name(texture) == nullptr,
+            "Raw free left a name in a live inactive or copied host");
   }
 
   // --- An authored tiny zbd (no game assets): image_get remembers, the cached
@@ -3144,22 +3266,26 @@ void named_artwork_checks(const std::filesystem::path& directory) {
   {
     const auto zbd_dir = directory / "zbd";
     std::filesystem::create_directories(zbd_dir);
-    std::vector<uint8_t> zbd(0x18 + 0x28, 0);
-    const uint32_t has_entries = 1, texture_count = 1;
+    constexpr uint32_t texture_count = 2;
+    std::vector<uint8_t> zbd(0x18 + texture_count * 0x28, 0);
+    const uint32_t has_entries = 1;
     std::memcpy(zbd.data() + 4, &has_entries, 4);
     std::memcpy(zbd.data() + 12, &texture_count, 4);
-    const char* entry_name = "ret_on";
-    std::memcpy(zbd.data() + 0x18, entry_name, std::strlen(entry_name));
-    const uint32_t offset = 0x18 + 0x28, no_palette = 0xffffffffu;
-    std::memcpy(zbd.data() + 0x18 + 32, &offset, 4);
-    std::memcpy(zbd.data() + 0x18 + 36, &no_palette, 4);
-    const uint16_t w = 2, h = 1;
-    const uint16_t pixels[2] = {0xf800, 0x07e0};
-    zbd.resize(offset + 16 + sizeof pixels, 0);
-    zbd[offset] = zimg::kTwoBytes;
-    std::memcpy(zbd.data() + offset + 4, &w, 2);
-    std::memcpy(zbd.data() + offset + 6, &h, 2);
-    std::memcpy(zbd.data() + offset + 16, pixels, sizeof pixels);
+    for (uint32_t index = 0; index < texture_count; ++index) {
+      const char* entry_name = index == 0 ? "ret_on" : "hud_compass";
+      const size_t entry = 0x18 + index * 0x28;
+      std::memcpy(zbd.data() + entry, entry_name, std::strlen(entry_name));
+      const uint32_t offset = uint32_t(zbd.size()), no_palette = 0xffffffffu;
+      std::memcpy(zbd.data() + entry + 32, &offset, 4);
+      std::memcpy(zbd.data() + entry + 36, &no_palette, 4);
+      const uint16_t w = 2, h = 1;
+      const uint16_t pixels[2] = {0xf800, 0x07e0};
+      zbd.resize(offset + 16 + sizeof pixels, 0);
+      zbd[offset] = zimg::kTwoBytes;
+      std::memcpy(zbd.data() + offset + 4, &w, 2);
+      std::memcpy(zbd.data() + offset + 6, &h, 2);
+      std::memcpy(zbd.data() + offset + 16, pixels, sizeof pixels);
+    }
     {
       std::ofstream out(zbd_dir / "rtestimg.zbd", std::ios::binary);
       out.write(reinterpret_cast<const char*>(zbd.data()), zbd.size());
@@ -3186,6 +3312,13 @@ void named_artwork_checks(const std::filesystem::path& directory) {
     host.image_release(first);  // refs 0: freed, name cleared
     require(host.image_name(last) == nullptr, "Last image_release did not clear the name");
 
+    // The allocator may reuse the released address; neither outcome may retain
+    // ret_on. made() above also tests reuse at one guaranteed identical address.
+    zimg::Texture* different = host.image_get("hud_compass");
+    const bool different_name_correct = different && host.image_name(different) &&
+                                        *host.image_name(different) == "hud_compass";
+    host.image_release(different);
+
     zimg::Texture* reloaded = host.image_get("ret_on");
     require(reloaded != nullptr && host.image_name(reloaded) &&
                 *host.image_name(reloaded) == "ret_on",
@@ -3201,6 +3334,10 @@ void named_artwork_checks(const std::filesystem::path& directory) {
 
     zimg::free_all(0);
     zimg::state().dir = saved_dir;
+    // Close the archive before this intentional-failure regression can throw;
+    // Windows cannot remove an open fixture during the outer failure cleanup.
+    require(different_name_correct,
+            "A different name loaded after release retained the prior name");
   }
 
   // --- Retagging: a different known name uses its key; no name uses native.
@@ -3529,6 +3666,141 @@ void named_artwork_checks(const std::filesystem::path& directory) {
     require(hud.decoded_bytes() == 0, "A key outside the catalogue was decoded");
   }
 
+  // An earlier installed entry can charge a path before a later named decode.
+  // The installed folder is an opening location, never part of charge identity.
+  {
+    const auto other_folder = directory / "other-install";
+    std::filesystem::create_directories(other_folder);
+    write_mw3h(other_folder / "shared.rgba", 2, 1, 0, 0, 1, 1,
+               {0, 0, 255, 255, 255, 255, 0, 255});
+    NamedSource src;
+    sdlfe::HudLegacyBindingInput legacy;
+    legacy.artwork.emplace(src.identity() + 1, legacy_image(kPxBlue, kPxYellow));
+    legacy.image_paths.emplace(src.identity() + 1, "ui/shared.rgba");
+    sdlfe::HudSelectedPackInput earlier, later;
+    earlier.source = later.source = "shared-pack";
+    earlier.legacy.push_back(legacy);
+    add_named(later, "reticle/on", (other_folder / "shared.rgba").string(), 0, true);
+    later.named.back().image_path = "ui/shared.rgba";
+    sdlfe::HudArtworkSelection selection;
+    selection.decoded_limit_bytes = 8;
+    selection.packs = {earlier, later};
+    Recorder recorder;
+    sdlfe::GpuHud hud(recorder, options, selection);
+    require(hud.decoded_bytes() == 8, "Earlier legacy and later named path charged twice");
+    host.remember_image_name(&src.tex, "ret_on");
+    begin_mission(hud);
+    zrndr::blit16(&src.tex, 0, 0, 0, nullptr);
+    require(hud.finish() &&
+                drawn_pixels(recorder, 0) == std::vector<uint32_t>({kPxBlue, kPxYellow}),
+            "An already charged legacy path did not decode as a later named record");
+    host.forget_image_name(&src.tex);
+  }
+
+  // Admission follows public-name order even when the caller supplies the reverse.
+  {
+    write_mw3h(pack_dir / "order.rgba", 2, 2, 0, 0, 1, 1,
+               {0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255, 255});
+    sdlfe::HudSelectedPackInput pack;
+    pack.source = "named-order";
+    add_named(pack, "reticle/on", (pack_dir / "order.rgba").string(), 0, true);
+    pack.named.back().image_path = "ui/reticle.rgba";
+    add_named(pack, "compass/tape", (pack_dir / "order.rgba").string(), 1, true);
+    pack.named.back().image_path = "ui/compass.rgba";
+    sdlfe::HudArtworkSelection selection;
+    selection.decoded_limit_bytes = 16;
+    selection.packs.push_back(pack);
+    Recorder recorder;
+    sdlfe::GpuHud hud(recorder, options, selection);
+    NamedSource src;
+    host.remember_image_name(&src.tex, "hud_compass");
+    begin_mission(hud);
+    zrndr::blit16(&src.tex, 0, 0, 0, nullptr);
+    require(hud.finish() && drawn_pixels(recorder, 0) == std::vector<uint32_t>(4, kPxBlue),
+            "Named admission did not sort by public name");
+    require(hud.decoded_bytes() == 16, "Named ordering bypassed the limit");
+    host.forget_image_name(&src.tex);
+  }
+
+  // Reverse manifest order tests charging with one image fitting, and lookup
+  // precedence independently when both same-pack bindings fit the budget.
+  for (uint64_t limit : {8ULL, 16ULL}) {
+    NamedSource src;
+    sdlfe::HudLegacyBindingInput high, low;
+    high.binding = 5;
+    low.binding = 2;
+    high.artwork.emplace(src.identity(), legacy_image(kPxRed, kPxRed));
+    low.artwork.emplace(src.identity(), legacy_image(kPxBlue, kPxWhite));
+    high.image_paths.emplace(src.identity(), "ui/high.rgba");
+    low.image_paths.emplace(src.identity(), "ui/low.rgba");
+    sdlfe::HudSelectedPackInput pack;
+    pack.source = "legacy-order";
+    pack.legacy = {high, low};
+    sdlfe::HudArtworkSelection selection;
+    selection.decoded_limit_bytes = limit;
+    selection.packs.push_back(pack);
+    Recorder recorder;
+    sdlfe::GpuHud hud(recorder, options, selection);
+    require(hud.decoded_bytes() == limit, "Legacy binding charges bypassed the limit");
+    begin_mission(hud);
+    zrndr::blit16(&src.tex, 0, 0, 0, nullptr);
+    require(hud.finish() &&
+                drawn_pixels(recorder, 0) == std::vector<uint32_t>({kPxBlue, kPxWhite}),
+            limit == 8 ? "Legacy admission did not sort by binding index"
+                       : "Legacy lookup did not preserve first-binding precedence");
+  }
+
+  // Each malformed value has ample budget, so only validation can exclude it.
+  for (int fault = 0; fault < 5; ++fault) {
+    NamedSource src;
+    auto bad = legacy_image(kPxBlue, kPxWhite);
+    if (fault == 0) bad->pixels.pop_back();
+    if (fault == 1) bad->u0 = bad->u1;
+    if (fault == 2) bad->u0 = std::numeric_limits<float>::quiet_NaN();
+    if (fault == 3) bad->u0 = -0.1f;
+    if (fault == 4) bad->u1 = 1.1f;
+    sdlfe::HudLegacyBindingInput legacy;
+    legacy.artwork.emplace(src.identity(), bad);
+    legacy.image_paths.emplace(src.identity(), "ui/malformed.rgba");
+    sdlfe::HudSelectedPackInput pack;
+    pack.source = "malformed-with-headroom";
+    pack.legacy.push_back(legacy);
+    sdlfe::HudArtworkSelection selection;
+    selection.decoded_limit_bytes = 64;
+    selection.packs.push_back(pack);
+    Recorder recorder;
+    sdlfe::GpuHud hud(recorder, options, selection);
+    require(hud.decoded_bytes() == 0, "Malformed legacy value consumed budget with headroom");
+    begin_mission(hud);
+    zrndr::blit16(&src.tex, 0, 0, 0, nullptr);
+    require(hud.finish() &&
+                drawn_pixels(recorder, 0) == std::vector<uint32_t>({kPxRed, kPxGreen}),
+            "Malformed legacy value won a draw with budget headroom");
+  }
+
+  // Exclusions emit one useful line, with the relative label rather than an
+  // installed filesystem location, for both exhausted budgets and bad files.
+  for (bool missing : {false, true}) {
+    sdlfe::HudSelectedPackInput pack;
+    pack.source = "diagnostics";
+    const auto file = pack_dir / (missing ? "missing.rgba" : "ret_on.rgba");
+    add_named(pack, "reticle/on", file.string(), 0, true);
+    pack.named.back().image_path = "ui/excluded.rgba";
+    sdlfe::HudArtworkSelection selection;
+    selection.decoded_limit_bytes = missing ? 64 : 0;
+    selection.packs.push_back(pack);
+    StderrCapture capture(directory / "named-exclusion.log");
+    Recorder recorder;
+    sdlfe::GpuHud hud(recorder, options, selection);
+    const auto log = capture.text();
+    require(std::count(log.begin(), log.end(), '\n') == 1 &&
+                log.find("GPU HUD: image ui/excluded.rgba from diagnostics") == 0 &&
+                log.find("excluded") != std::string::npos &&
+                log.find(file.string()) == std::string::npos,
+            "Named exclusion did not emit one relative-path diagnostic");
+    require(hud.decoded_bytes() == 0, "An excluded named record consumed budget");
+  }
+
   // --- Shared decode budget: oversized first excluded, later smaller fits;
   //     shadowed records charged; a failed file charges zero; the same
   //     pack+path named/legacy charges once; legacy same identity from
@@ -3628,7 +3900,7 @@ void named_artwork_checks(const std::filesystem::path& directory) {
       sdlfe::HudLegacyBindingInput legacy;
       legacy.binding = 7;
       legacy.artwork.emplace(identity, legacy_image(kPxYellow, kPxWhite));
-      legacy.image_paths.emplace(identity, (dir_c / "mid.rgba").string());
+      legacy.image_paths.emplace(identity, "mid.rgba");
       pack.legacy.push_back(legacy);
       selection.packs.push_back(pack);
       Recorder recorder;
@@ -3704,7 +3976,7 @@ void named_artwork_checks(const std::filesystem::path& directory) {
     uint64_t bytes = 0;
     const auto all_excluded = platform::load_hud_artwork(root, &bytes, 2);
     require(all_excluded.empty() && bytes == 0,
-            "A directory whose records are all over the combined budget did not return an empty map");
+            "A directory whose records exceed the combined budget did not return an empty map");
     bytes = 0;
     const auto fits_later = platform::load_hud_artwork(root, &bytes, 8);
     require(fits_later.size() == 1 && fits_later.count(2) == 1 && bytes == 4,
@@ -3723,13 +3995,38 @@ void named_artwork_checks(const std::filesystem::path& directory) {
     selection.decoded_limit_bytes = 8;
     Recorder recorder;
     sdlfe::GpuHud hud(recorder, budget_options, selection);
-    require(hud.decoded_bytes() == 4, "GpuHud did not charge the standalone root against its limit");
+    require(hud.decoded_bytes() == 4,
+            "GpuHud did not charge the standalone root against its limit");
 
-    sdlfe::HudArtworkSelection clamped;
-    clamped.decoded_limit_bytes = platform::kHudDecodeLimitBytes * 2;  // clamped back down
-    Recorder recorder2;
-    sdlfe::GpuHud hud2(recorder2, budget_options, clamped);
-    require(hud2.decoded_bytes() == 20, "A selection limit above the ceiling was not clamped");
+    bytes = platform::kHudDecodeLimitBytes - 4;
+    const auto clamped = platform::load_hud_artwork(root, &bytes,
+                                                    platform::kHudDecodeLimitBytes * 2);
+    require(clamped.size() == 1 && clamped.count(2) == 1 &&
+                bytes == platform::kHudDecodeLimitBytes,
+            "Standalone loader did not clamp the combined ceiling at 512 MiB");
+  }
+
+  // Reuse one allocation for two distinct legacy charge paths. Only 256 MiB
+  // of pixels is allocated, but their charges fill the actual 512 MiB ceiling.
+  // This exercises the GpuHud clamp independently of the standalone loader.
+  {
+    auto large = std::make_shared<platform::HudImage>();
+    large->width = large->height = 8192;
+    large->pixels.resize(size_t(8192) * 8192);
+    sdlfe::HudLegacyBindingInput legacy;
+    legacy.artwork = {{1, large}, {2, large}, {3, legacy_image(kPxRed, kPxGreen)}};
+    legacy.image_paths = {{1, "ui/large-a.rgba"}, {2, "ui/large-b.rgba"},
+                          {3, "ui/overflow.rgba"}};
+    sdlfe::HudSelectedPackInput pack;
+    pack.source = "clamp";
+    pack.legacy.push_back(legacy);
+    sdlfe::HudArtworkSelection selection;
+    selection.packs.push_back(pack);
+    selection.decoded_limit_bytes = platform::kHudDecodeLimitBytes * 2;
+    Recorder recorder;
+    sdlfe::GpuHud hud(recorder, options, selection);
+    require(hud.decoded_bytes() == platform::kHudDecodeLimitBytes,
+            "GpuHud did not clamp the combined ceiling at 512 MiB");
   }
 
   // A directory can contain records which fit individually but not together.

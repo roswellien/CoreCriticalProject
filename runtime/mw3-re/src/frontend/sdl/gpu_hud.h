@@ -3,6 +3,7 @@
 #include <map>
 #include <set>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "gamez/zrender/zrndr_blit.h"
@@ -34,7 +35,8 @@ struct HudOptions {
 // images; nothing reads visuals.txt or supplies it at startup yet.
 struct HudNamedCandidate {
   std::string key;     // public catalogue name (contract 4's catalogue)
-  std::string path;    // image file to decode; decoded once per source + path
+  std::string path;    // filesystem path, used only to open the image
+  std::string image_path;  // pack-relative path, shared with legacy charge labels
   size_t binding = 0;  // the binding's manifest visual index
   bool valid = false;  // registry-level validation already passed
 };
@@ -49,8 +51,8 @@ struct HudLegacyBindingInput {
 };
 struct HudSelectedPackInput {
   std::string source;  // pack id / source identity
-  std::vector<HudNamedCandidate> named;       // ordered named candidates
-  std::vector<HudLegacyBindingInput> legacy;  // ordered legacy bindings
+  std::vector<HudNamedCandidate> named;       // named candidates (charged by public name)
+  std::vector<HudLegacyBindingInput> legacy;  // legacy bindings (ascending binding index)
 };
 struct HudArtworkSelection {
   std::vector<HudSelectedPackInput> packs;  // selected packs, in order
@@ -181,7 +183,7 @@ class GpuHud final : public zrndr::DrawObserver {
   };
   // The processed selection input: named candidates with their decoded image
   // (null: invalid or undecodable, falls through) and budget-filtered legacy
-  // bindings, both in the pack's declared order.
+  // bindings, sorted by public name and binding index respectively.
   struct NamedReady {
     std::string key;
     size_t binding = 0;
@@ -198,10 +200,12 @@ class GpuHud final : public zrndr::DrawObserver {
     std::vector<LegacyReady> legacy;
   };
   std::vector<PackReady> packs_ready_;
-  std::map<std::string, std::shared_ptr<const platform::HudImage>> named_cache_;
+  using ImageKey = std::pair<std::string, std::string>;
+  std::map<ImageKey, std::shared_ptr<const platform::HudImage>> named_cache_;
+  bool has_pack_legacy_ = false;
   // Pack/source + image path accepted into the combined byte charge, shared
   // by named and legacy records (one charge per distinct path, losers too).
-  std::set<std::string> charged_paths_;
+  std::set<ImageKey> charged_paths_;
   std::map<std::string, std::string> native_to_key_;
   uint64_t decoded_bytes_ = 0;
   uint64_t decode_limit_ = platform::kHudDecodeLimitBytes;
@@ -225,7 +229,7 @@ class GpuHud final : public zrndr::DrawObserver {
   // Decodes one pack/source+image path once (failures cached too) against the
   // remaining combined decode budget.
   std::shared_ptr<const platform::HudImage> decode_named(const std::string& source,
-                                                         const std::string& path);
+                                                       const HudNamedCandidate& candidate);
   // Charges one already-decoded image against the combined budget, keyed by
   // pack/source + image path and shared with the named records: an already
   // charged path is accepted without charging again, a malformed value is

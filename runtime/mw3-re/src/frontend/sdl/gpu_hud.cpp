@@ -106,7 +106,10 @@ GpuHud::GpuHud(FrameRenderer& renderer, const HudOptions& options,
   for (const auto& pack : selection.packs) {
     PackReady ready;
     ready.source = pack.source;
-    for (const auto& candidate : pack.named) {
+    auto named_candidates = pack.named;
+    std::stable_sort(named_candidates.begin(), named_candidates.end(),
+                     [](const auto& left, const auto& right) { return left.key < right.key; });
+    for (const auto& candidate : named_candidates) {
       NamedReady named;
       named.key = candidate.key;
       named.binding = candidate.binding;
@@ -114,10 +117,15 @@ GpuHud::GpuHud(FrameRenderer& renderer, const HudOptions& options,
       // a name: others are never decoded; undecodable ones fall through at
       // draw time.
       if (candidate.valid && catalogue.count(candidate.key))
-        named.image = decode_named(pack.source, candidate.path);
+        named.image = decode_named(pack.source, candidate);
       ready.named.push_back(std::move(named));
     }
-    for (const auto& binding : pack.legacy) {
+    auto legacy_bindings = pack.legacy;
+    std::stable_sort(legacy_bindings.begin(), legacy_bindings.end(),
+                     [](const auto& left, const auto& right) {
+                       return left.binding < right.binding;
+                     });
+    for (const auto& binding : legacy_bindings) {
       LegacyReady legacy;
       legacy.binding = binding.binding;
       legacy.source = pack.source;
@@ -129,30 +137,41 @@ GpuHud::GpuHud(FrameRenderer& renderer, const HudOptions& options,
         if (charge_image_path(pack.source, path->second, image))
           legacy.artwork.emplace(identity, image);
       }
+      has_pack_legacy_ = has_pack_legacy_ || !legacy.artwork.empty();
       ready.legacy.push_back(std::move(legacy));
     }
     packs_ready_.push_back(std::move(ready));
   }
 }
-std::shared_ptr<const platform::HudImage> GpuHud::decode_named(const std::string& source,
-                                                                const std::string& path) {
-  // Each distinct pack/source+image path is decoded once, failed paths
-  // included: the cached null makes an undecodable record fall through without
-  // a retry (and without charging bytes).
-  const std::string id = source + '\n' + path;
+std::shared_ptr<const platform::HudImage> GpuHud::decode_named(
+    const std::string& source, const HudNamedCandidate& candidate) {
+  // Filesystem locations can differ for entries sharing a manifest pack id.
+  // Charge/cache identity is always the pack id and its relative image path.
+  const ImageKey id{source, candidate.image_path};
   const auto found = named_cache_.find(id);
   if (found != named_cache_.end()) return found->second;
   std::shared_ptr<const platform::HudImage> image;
-  if (decoded_bytes_ < decode_limit_) {
-    try {
-      image = platform::load_hud_image(path, decode_limit_ - decoded_bytes_);
+  try {
+    if (candidate.image_path.empty())
+      throw std::runtime_error("Missing pack-relative image path");
+    const bool charged = charged_paths_.count(id) != 0;
+    const uint64_t remaining = decoded_bytes_ < decode_limit_ ? decode_limit_ - decoded_bytes_ : 0;
+    // Earlier legacy entries reserve this resource too. It still needs decoding,
+    // but its successful decode must not consume the same charge a second time.
+    image = platform::load_hud_image(candidate.path,
+                                     charged ? platform::kHudDecodeLimitBytes : remaining);
+    if (!charged) {
+      charged_paths_.insert(id);
       decoded_bytes_ += uint64_t(image->width) * image->height * 4;
-      charged_paths_.insert(id);  // the path is charged; legacy shares it
-    } catch (const std::exception&) {
-      image = nullptr;  // undecodable or over the remaining budget: falls through
     }
+  } catch (const std::exception&) {
+    image.reset();
+    std::fprintf(stderr,
+                 "GPU HUD: image %s from %s is undecodable or exceeds the combined decoded "
+                 "byte limit; excluded\n",
+                 candidate.image_path.c_str(), source.c_str());
   }
-  named_cache_.emplace(id, image);
+  named_cache_.emplace(id, image);  // failures are cached too, without a charge
   return image;
 }
 bool GpuHud::charge_image_path(const std::string& source, const std::string& path,
@@ -167,7 +186,7 @@ bool GpuHud::charge_image_path(const std::string& source, const std::string& pat
       !std::isfinite(image->v1) || image->u0 < 0 || image->v0 < 0 || image->u0 >= image->u1 ||
       image->v0 >= image->v1 || image->u1 > 1 || image->v1 > 1)
     return false;  // malformed already-decoded value: never accepted
-  const std::string id = source + '\n' + path;
+  const ImageKey id{source, path};
   if (charged_paths_.count(id)) return true;  // already charged once
   const uint64_t bytes = uint64_t(image->width) * image->height * 4;
   if (decoded_bytes_ > decode_limit_ || bytes > decode_limit_ - decoded_bytes_) {
@@ -208,7 +227,8 @@ std::shared_ptr<const platform::HudImage> GpuHud::lookup_pack_artwork(const zimg
     // record in the same pack is hud-redundant, recorded with its evidence).
     if (!key.empty()) {
       for (const auto& candidate : pack.named) {
-        if (candidate.key != key || !candidate.image) continue;  // invalid/undecodable: fall through
+        // Invalid or undecodable candidates fall through.
+        if (candidate.key != key || !candidate.image) continue;
         for (const auto& legacy : pack.legacy)
           if (legacy.artwork.count(identity))
             record_redundant(key, pack.source, candidate.binding, legacy.binding);
@@ -969,7 +989,7 @@ void GpuHud::image(const zimg::Texture* source, int32_t x, int32_t y, uint16_t k
   const bool mission = !menu_mode_;
   const bool check_artwork = mission && !artwork_.empty();
   const bool pack_lookup = mission && !packs_ready_.empty();
-  const bool want_identity = check_artwork || pack_lookup;
+  const bool want_identity = check_artwork || (mission && has_pack_legacy_);
   std::vector<uint16_t> normalized;
   if (want_identity) normalized.resize(size_t(source->width) * source->height);
   uint64_t hash = 0xcbf29ce484222325ULL;
@@ -1034,6 +1054,9 @@ void GpuHud::image(const zimg::Texture* source, int32_t x, int32_t y, uint16_t k
         image->pixels[into] = converted;
       }
     }
+  const uint64_t identity = want_identity
+                                ? platform::hud_identity(source->width, source->height, normalized)
+                                : 0;
   std::shared_ptr<const platform::HudImage> selected;
   const auto enhanced = (!menu_mode_ && options_.text)
                             ? ztwod::host().hud_text_image(source, density_, key)
@@ -1043,9 +1066,7 @@ void GpuHud::image(const zimg::Texture* source, int32_t x, int32_t y, uint16_t k
     ++text_hits_;
     ++frame_stats_.text_hits;
   } else if (check_artwork) {
-    if (auto found =
-            artwork_.find(platform::hud_identity(source->width, source->height, normalized));
-        found != artwork_.end()) {
+    if (auto found = artwork_.find(identity); found != artwork_.end()) {
       selected = found->second;
       ++hits_;
     }
@@ -1057,8 +1078,7 @@ void GpuHud::image(const zimg::Texture* source, int32_t x, int32_t y, uint16_t k
   // The returned shared_ptr is copied, never cached into sources_ (that cache
   // is the native image only), so repeated draws in one frame reuse it.
   if (!selected && pack_lookup) {
-    if (auto pack_image = lookup_pack_artwork(
-            source, platform::hud_identity(source->width, source->height, normalized)))
+    if (auto pack_image = lookup_pack_artwork(source, identity))
       selected = std::move(pack_image);
   }
   if (!selected) {

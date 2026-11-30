@@ -24,7 +24,8 @@ constexpr uint64_t kHudDecodeLimitBytes = 512ULL * 1024 * 1024;
 // byte count within `remaining_bytes`. RGB is premultiplied by alpha once,
 // before any GPU filtering. Throws std::runtime_error on any fault or when the
 // image does not fit the remaining decode budget.
-std::shared_ptr<HudImage> load_hud_image(const std::filesystem::path& file, uint64_t remaining_bytes);
+std::shared_ptr<HudImage> load_hud_image(const std::filesystem::path& file,
+                                          uint64_t remaining_bytes);
 // Loads every MW3H-v1 sprite of a standalone legacy directory (or its
 // ui/sprites subfolder), in identity-ascending order, first identity wins.
 // With `combined_bytes` null (the menu loaders) the behavior is the legacy

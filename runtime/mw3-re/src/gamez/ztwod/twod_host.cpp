@@ -2,6 +2,7 @@
 #include "gamez/ztwod/twod_host.h"
 
 #include <cstring>
+#include <set>
 
 #include <cstdio>
 #include <cstdlib>
@@ -18,10 +19,27 @@
 namespace ztwod {
 
 namespace {
+std::set<Host*>& live_hosts() {
+  // Every constructor initializes this before its host finishes construction,
+  // so the registry outlives all hosts, including the default host at shutdown.
+  static std::set<Host*> hosts;
+  return hosts;
+}
 Host g_default;
 Host* g_host = &g_default;
 inline Handle ptr(const void* p) { return static_cast<Handle>(reinterpret_cast<uintptr_t>(p)); }
 }  // namespace
+
+Host::Host() { live_hosts().insert(this); }
+Host::Host(const Host& other) : zgame::Unported(other), image_names_(other.image_names_) {
+  live_hosts().insert(this);
+}
+Host::~Host() { live_hosts().erase(this); }
+void Host::forget_image_name_in_all_hosts(const zimg::Texture* image) {
+  // Texture allocation, host selection and these side tables share the native
+  // UI thread. Raw frees can therefore clear inactive owners without switching hosts.
+  for (Host* owner : live_hosts()) owner->forget_image_name(image);
+}
 
 Host& host() { return *g_host; }
 void set_host(Host* h) { g_host = h ? h : &g_default; }

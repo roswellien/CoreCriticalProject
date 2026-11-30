@@ -68,7 +68,8 @@ uint64_t hud_identity(unsigned width, unsigned height, const uint16_t* pixels, s
   for (size_t i = 0; i < count; ++i) fold(hash, pixels[i], 2);
   return hash;
 }
-std::shared_ptr<HudImage> load_hud_image(const std::filesystem::path& file, uint64_t remaining_bytes) {
+std::shared_ptr<HudImage> load_hud_image(const std::filesystem::path& file,
+                                          uint64_t remaining_bytes) {
   std::ifstream input(file, std::ios::binary);
   uint8_t header[28]{};
   if (!input.read(reinterpret_cast<char*>(header), sizeof header))
