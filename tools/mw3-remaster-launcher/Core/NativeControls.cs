@@ -183,7 +183,7 @@ public static class NativeControls
         // and only when they differ from the runtime's own defaults. An older runtime keeps its throttle-preset
         // picks; the controls screen says so.
         var lancemateRows = profile != null && runtime?.SupportsInputKeyRows == true &&
-            ControlProfiles.HasCustomLancemateKeys(profile);
+            ControlProfiles.HasCustomLancemateKeys(profile, ignoreJoystick: controllerProfileOn);
         if (profile == null || !(ControlProfiles.UsesExtendedInputBindings(profile) || lancemateRows))
         {
             PackStorage.EnsureNoLinks(path);

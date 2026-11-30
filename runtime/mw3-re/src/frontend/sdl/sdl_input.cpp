@@ -448,9 +448,11 @@ void SdlInput::begin_poll(bool text_entry, bool commands_enabled) {
   // The game's joystick buttons as its last read saw them (DirectInput's
   // numbering, 1 to 15), for a lancemate's JOY row.
   InputBindingState::JoyButtons joy{};
-  if (joy_ && acquired_[kJoystick])
+  const bool joystick_live = joy_ && acquired_[kJoystick];
+  if (joystick_live)
     for (size_t b = 1; b < joy.size(); ++b) joy[b] = (last_.buttons[b - 1] & 0x80) != 0;
-  input_state_.evaluate(input_config_, keys, buttons, text_entry, input_poll_eligible_, joy);
+  input_state_.evaluate(input_config_, keys, buttons, text_entry, input_poll_eligible_, joy,
+                        joystick_live);
   // #693: the lancemate keys need keyboard focus only, not the mouse: a player
   // who let the mouse go in a window still picks lancemates, as the throttle
   // presets' keys did.

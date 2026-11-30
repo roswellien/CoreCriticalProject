@@ -277,13 +277,15 @@ class InputBindingState {
         const bool pressed_with_these_mods = (presses[key.scan] >> key.mods & 1u) != 0;
         // A suppressing chord that holds this key takes the press, as it does
         // from the key's original commands.
-        if (pressed_with_these_mods && !key_suppressed_[key.scan]) lancemate_key_pressed_[index] = true;
+        const bool taken_by_chord = key_suppressed_[key.scan];
+        if (pressed_with_these_mods && !taken_by_chord) lancemate_key_pressed_[index] = true;
       }
     }
   }
 
   void evaluate(const InputBindingConfig& config, const Keys& keys, const Buttons& buttons,
-                bool text_entry, bool commands_enabled, const JoyButtons& joy = {}) {
+                bool text_entry, bool commands_enabled, const JoyButtons& joy = {},
+                bool joystick_live = true) {
     if (text_entry || !commands_enabled) {
       reset_transients();
       return;
@@ -346,7 +348,10 @@ class InputBindingState {
       if (!lancemate_joy_primed_) lancemate_joy_was_down_[index] = joy[button];
       else record(cmd, joy[button], lancemate_joy_was_down_[index]);
     }
-    lancemate_joy_primed_ = true;
+    // Primed only from a joystick that is plugged in and acquired: while it is
+    // out or not acquired the host's last read isn't refreshed, so the first
+    // live poll after (a replug, an acquire) must only learn the buttons again.
+    lancemate_joy_primed_ = joystick_live;
     for (size_t cmd = 1; cmd < actions.size(); ++cmd) {
       const bool held = actions[cmd] == zin::kHeld || actions[cmd] == zin::kPressed;
       if (down[cmd]) actions[cmd] = held ? zin::kHeld : zin::kPressed;

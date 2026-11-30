@@ -261,6 +261,11 @@ internal static class NativeControlChecks
         Check(!controllerRows.Contains("JOY 169", StringComparison.Ordinal) &&
             controllerRows.Contains("MOUSE 170 5", StringComparison.Ordinal),
             $"Lancemate joystick row written with a controller profile on:\n{controllerRows}");
+        // A layout whose only custom lancemate binding is a joystick button writes no file at all then.
+        var joystickOnly = Mw3DefaultControls.Create();
+        joystickOnly.LancemateBindings!["CMD_LANCE_SELECT3"].Joystick = 3;
+        Check(Prepare(joystickOnly, v2) == null && !File.Exists(Path.Combine(write, "mw3-input.txt")),
+            "A joystick-only lancemate layout wrote an input bindings file with a controller profile on");
         controllers.Save(new ControllerProfile());
     }
 

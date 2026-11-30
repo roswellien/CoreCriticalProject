@@ -195,12 +195,14 @@ public sealed class ControlProfiles
 
     /// <summary>
     /// Whether any lancemate binding differs from the runtime's own default (its key 1 to 4 and nothing
-    /// else), so the input bindings file must carry them. A cleared key counts.
+    /// else), so the input bindings file must carry them. A cleared key counts. With
+    /// <paramref name="ignoreJoystick"/> (a controller profile on, so no lancemate JOY row is written) a joystick
+    /// button alone doesn't count.
     /// </summary>
-    public static bool HasCustomLancemateKeys(ControlProfile profile) =>
+    public static bool HasCustomLancemateKeys(ControlProfile profile, bool ignoreJoystick = false) =>
         profile.LancemateBindings != null && LancemateActions.Select((action, index) => (action, index)).Any(item =>
             !profile.LancemateBindings.TryGetValue(item.action.Name, out var binding) || binding.Primary != DefaultLancemateKey(item.index) ||
-            binding.Secondary != 0 || binding.Mouse != 0 || binding.Joystick != 0);
+            binding.Secondary != 0 || binding.Mouse != 0 || (binding.Joystick != 0 && !ignoreJoystick));
 
     /// <summary>Whether the layout's lancemate bindings are what loading it fresh would give it.</summary>
     internal static bool LancematesAsMigrated(ControlProfile profile)

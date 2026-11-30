@@ -466,7 +466,15 @@ TEST(controls_input_lancemate_presses_respect_resets_and_chords) {
     joy[3] = true;
     state.evaluate(config, keys, buttons, false, true, joy);  // a real press again
     EXPECT(state.extended_command_pressed(169));
+    // Unplugged with button 3 down, let go, plugged back: the host's last read
+    // still says down on the first live poll. That is no new press either.
+    State::JoyButtons unplugged{};
+    state.evaluate(config, keys, buttons, false, true, unplugged, false);
+    state.evaluate(config, keys, buttons, false, true, joy);  // stale: still down
+    EXPECT(!state.extended_command_pressed(169));
     joy[3] = false;
+    state.evaluate(config, keys, buttons, false, true, joy);
+    EXPECT(!state.extended_command_pressed(169));
   }
 
   // Mouse 5 held through a suppressing chord's release: no pick.
