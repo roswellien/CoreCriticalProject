@@ -19,8 +19,8 @@ A version of 1.x means the contract is fixed enough to build against. It does no
 everything is implemented. What is built today is the status in [README.md](README.md).
 
 The Python pack check and the launcher's install check enforce typed HUD bindings,
-registry checks, catalogue names, MW3H-v1 resources and byte limits. The runtime does
-not load the typed profile. Nothing draws named artwork.
+registry checks, catalogue names, MW3H-v1 resources and byte limits. The runtime can read
+and resolve named HUD records. Nothing loads them at start, reports them or draws them yet.
 The example tests also validate the binding and registry schemas directly. The runtime's
 content report emits version 1.0. Both report readers check only the first version number
 and validate against the shared report schema. Built with this schema, they accept report
@@ -89,7 +89,8 @@ explains. A new runtime rule gets its code here only. "Pack check" codes are all
 The runtime adds its existing mod warnings under codes starting `mod-`.
 
 The Python pack check and the launcher's install check enforce the typed HUD error
-rules. The runtime loader still needs them. The four resolver/draw codes are warnings and
+rules. The runtime can read and resolve named HUD records. Nothing loads them at start,
+reports them or draws them yet. The four resolver/draw codes are warnings and
 leave the record available; they explain why it did not draw. The other HUD codes are
 errors. Every install-time error rejects the pack. At runtime, a manifest error, including
 an invalid or unsupported typed binding, excludes the whole pack. Repeating
@@ -142,8 +143,8 @@ bindings.
 
 The Python pack check and the launcher's install check enforce these typed-profile
 rules and contract 4's HUD rules. The base schema still accepts these bindings as legacy;
-the checks also apply the closed binding schema below. The runtime does not load this
-profile or draw named artwork.
+the checks also apply the closed binding schema below. The runtime can read and resolve
+named HUD records. Nothing loads them at start, reports them or draws them yet.
 
 A named artwork binding has `kind: ui`, `target: game:mw3` and
 `files: {"registry": "ui/hud.json"}`. The path is an example, relative to the pack root.

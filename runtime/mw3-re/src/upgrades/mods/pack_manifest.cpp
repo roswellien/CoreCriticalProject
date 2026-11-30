@@ -99,11 +99,53 @@ void read_visuals(PackManifest &pack, const Json &document) {
     if (!document.contains("visuals") || !array_field(pack, document, "visuals", 512, 1))
         return;
     std::set<std::string> bindings;
+    bool seen_hud_profile = false;
     const Json empty_files = Json::object();
     const Json &declared = document.contains("files") && document["files"].is_object()
                                ? document["files"]
                                : empty_files;
     for (const auto &value : document["visuals"]) {
+        // The option selects the closed typed schema even on a non-UI binding.
+        // Profile support precedes shape, and failed typed bindings never fall back
+        // to the open legacy options path (contract 1, Typed HUD binding).
+        const bool typed_hud = value.is_object() && value.contains("options") &&
+                               value["options"].is_object() &&
+                               value["options"].contains("hud_profile");
+        if (typed_hud) {
+            if (value["options"]["hud_profile"] != "modular-hud-v1") {
+                problem(pack, "hud-profile-unsupported", "The HUD profile is unsupported.");
+                continue;
+            }
+            const bool duplicate = seen_hud_profile;
+            seen_hud_profile = true;
+            const std::set<std::string> allowed = {"target", "kind", "files", "options",
+                                                   "needs_gameplay"};
+            bool valid = true;
+            for (auto it = value.begin(); it != value.end(); ++it)
+                valid = valid && allowed.count(it.key());
+            valid = valid && value.contains("target") && value["target"] == "game:mw3" &&
+                    value.contains("kind") && value["kind"] == "ui" &&
+                    value["options"].size() == 1 && value.contains("files") &&
+                    value["files"].is_object() && value["files"].size() == 1 &&
+                    value["files"].contains("registry") &&
+                    value["files"]["registry"].is_string();
+            if (valid) {
+                const auto path = value["files"]["registry"].get<std::string>();
+                const auto length = std::count_if(path.begin(), path.end(),
+                    [](unsigned char c) { return (c & 0xc0) != 0x80; });
+                valid = !path.empty() && length <= 240;
+            }
+            valid = valid && (!value.contains("needs_gameplay") ||
+                              value["needs_gameplay"].is_boolean());
+            if (!valid) {
+                problem(pack, "hud-binding-invalid", "The HUD binding has an invalid field or shape.");
+                continue;
+            }
+            if (duplicate) {
+                problem(pack, "visual-duplicate-binding", "The typed HUD profile is repeated.");
+                continue;
+            }
+        }
         if (!fields(pack, value,
                     {"target", "kind", "files", "lod", "name", "needs_gameplay", "options"},
                     {"target", "kind", "files"}))
@@ -273,6 +315,8 @@ void check_files(PackManifest &pack, const fs::path &folder, const Json &table,
         if (executables.count(lower(content_io::utf8(fs::u8path(it.key()).extension()))))
             problem(pack, "payload-executable", "A declared file is a program, script or library.");
         pack.file_bytes.emplace(it.key(), entry["bytes"].get<uint64_t>());
+        if (entry.contains("format") && entry["format"].is_string())
+            pack.file_formats.emplace(it.key(), entry["format"].get<std::string>());
         if (!on_disk.count(it.key())) {
             problem(pack, "file-missing", "A declared pack file is missing or unreadable.");
             continue;

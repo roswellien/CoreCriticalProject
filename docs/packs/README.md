@@ -15,8 +15,8 @@ This folder is the starting point for anyone working on that system.
 Status on 2026-11-29: contracts 1, 3 and 4 are at version 1.3 and contract 2 at
 version 1.1. The Python pack check and the launcher's install check enforce typed HUD
 bindings, registry schemas, catalogue names, MW3H-v1 resources and byte limits, with
-authored examples and temporary limit tests. The runtime does not load the typed profile,
-and nothing draws named artwork. Also built: the base
+authored examples and temporary limit tests. The runtime can read and resolve named HUD
+records. Nothing loads them at start, reports them or draws them yet. Also built: the base
 pack check and visual kind table, the pack builder, schema 3 install and uninstall from a
 file, runtime gameplay payload discovery, visual declaration discovery, the runtime
 binding HD models and skins from
