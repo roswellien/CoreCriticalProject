@@ -114,6 +114,10 @@
     "visual-target-unknown": {
       "code": "visual-target-unknown",
       "found_by": "runtime"
+    },
+    "visual-duplicate-binding-skin-lod": {
+      "code": "visual-duplicate-binding",
+      "found_by": "pack-check"
     }
   }
 }

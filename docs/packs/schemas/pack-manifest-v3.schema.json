@@ -114,7 +114,7 @@
         },
         "kind": { "enum": ["model", "skin", "environment", "ui", "music", "cinematic"] },
         "lod": {
-          "description": "For a model: 0 is the close version, 1 the distant one.",
+          "description": "For a model or skin: 0 is close, 1 distant. Required for models; optional for skins, where omission serves both LODs.",
           "enum": [0, 1]
         },
         "name": {
