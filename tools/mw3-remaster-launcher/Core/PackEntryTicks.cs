@@ -472,6 +472,16 @@ public sealed class PackEntryTicks
         }
         catch (Exception failure)
         {
+            IReadOnlyList<PackEntryWarning> KeepInstalled()
+            {
+                // Deleting the payload would strand ticks which cannot safely be restored
+                // while the game reads them. Finish registration and surface a recovery step.
+                warnings.Add(new("Pack installation",
+                    "The pack remains installed with its gameplay ticks as written and visuals off. " +
+                    "Close the game, then turn visuals on."));
+                return warnings;
+            }
+            if (GameIsRunning) return KeepInstalled();
             // A global failure (for example, the game starting) still rolls back the install.
             // Ordinary per-entry I/O failures above only skip that entry with a warning.
             var failures = new List<Exception> { failure };
@@ -486,7 +496,11 @@ public sealed class PackEntryTicks
                     if (original.Existed) Replace(original.Path, original.Bytes);
                     else File.Delete(original.Path);
                 }
-                catch (Exception restoreFailure) { failures.Add(restoreFailure); }
+                catch (Exception restoreFailure)
+                {
+                    if (GameIsRunning) return KeepInstalled();
+                    failures.Add(restoreFailure);
+                }
             }
             // The journal records successful creations, including a partially written
             // marker. Nonrecursive deletion preserves any unrelated content added later.
@@ -498,7 +512,11 @@ public sealed class PackEntryTicks
                     PackStorage.EnsureNoLinks(marker);
                     File.Delete(marker);
                 }
-                catch (Exception restoreFailure) { failures.Add(restoreFailure); }
+                catch (Exception restoreFailure)
+                {
+                    if (GameIsRunning) return KeepInstalled();
+                    failures.Add(restoreFailure);
+                }
             }
             foreach (var directory in createdDirectories.AsEnumerable().Reverse())
             {
@@ -508,7 +526,11 @@ public sealed class PackEntryTicks
                     PackStorage.EnsureNoLinks(directory);
                     Directory.Delete(directory, recursive: false);
                 }
-                catch (Exception restoreFailure) { failures.Add(restoreFailure); }
+                catch (Exception restoreFailure)
+                {
+                    if (GameIsRunning) return KeepInstalled();
+                    failures.Add(restoreFailure);
+                }
             }
             if (failures.Count > 1)
                 throw new AggregateException("Default gameplay ticks failed; some tick files could not be restored.", failures);

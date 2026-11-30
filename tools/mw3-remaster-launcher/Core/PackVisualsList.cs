@@ -32,10 +32,15 @@ public sealed class PackVisualsList(string libraryRoot, PackEntryTicks entryTick
 
     public bool Exists
     {
-        get { CheckPath(); return File.Exists(FilePath); }
+        get
+        {
+            CheckPath();
+            return File.Exists(FilePath);
+        }
     }
 
-    /// <summary>Read exact pack= lines in file order, retaining only installed visual packs.</summary>
+    /// <summary>Read exact pack= lines in file order, retaining only installed visual
+    /// packs.</summary>
     public IReadOnlyList<string> Read(IEnumerable<PackManifest> installed)
     {
         CheckPath();
@@ -53,11 +58,18 @@ public sealed class PackVisualsList(string libraryRoot, PackEntryTicks entryTick
                 count += read;
             }
             if (count > TextLimit)
-                throw new InvalidDataException("The visuals.txt file exceeds the runtime's size limit.");
+                throw new InvalidDataException(
+                    "The visuals.txt file exceeds the runtime's size limit.");
             Array.Resize(ref bytes, count);
         }
-        catch (FileNotFoundException) { return []; }
-        catch (DirectoryNotFoundException) { return []; }
+        catch (FileNotFoundException)
+        {
+            return [];
+        }
+        catch (DirectoryNotFoundException)
+        {
+            return [];
+        }
 
         var available = installed.Where(pack => pack.HasVisuals).Select(pack => pack.Id)
             .ToHashSet(StringComparer.Ordinal);
@@ -68,11 +80,13 @@ public sealed class PackVisualsList(string libraryRoot, PackEntryTicks entryTick
         while (start < bytes.Length)
         {
             if (++lineNumber > LineLimit)
-                throw new InvalidDataException("The visuals.txt file exceeds the runtime's line limit.");
+                throw new InvalidDataException(
+                    "The visuals.txt file exceeds the runtime's line limit.");
             var newline = Array.IndexOf(bytes, (byte)'\n', start);
             var end = newline < 0 ? bytes.Length : newline;
             if (newline >= 0 && end > start && bytes[end - 1] == '\r') end--;
-            // Valid pack IDs are ASCII, so matching this exact grammar also rejects malformed UTF-8.
+            // Valid pack IDs are ASCII, so matching this exact grammar also rejects malformed
+            // UTF-8.
             var line = Encoding.UTF8.GetString(bytes, start, end - start);
             if (line.StartsWith("pack=", StringComparison.Ordinal))
             {
@@ -85,20 +99,23 @@ public sealed class PackVisualsList(string libraryRoot, PackEntryTicks entryTick
         return selected;
     }
 
-    /// <summary>Replace the entire selection, first pack in packOrder having highest priority.</summary>
+    /// <summary>Replace the entire selection, first pack in packOrder having highest
+    /// priority.</summary>
     public void Write(IEnumerable<PackManifest> packOrder, IEnumerable<string> enabledIds)
     {
         RequireGameClosed();
         CheckPath();
         var enabled = enabledIds.ToHashSet(StringComparer.Ordinal);
         var ids = packOrder.Where(pack => pack.HasVisuals && enabled.Contains(pack.Id))
-            .Select(pack => pack.Id).Where(id => PackId.IsMatch(id)).Distinct(StringComparer.Ordinal);
+            .Select(pack => pack.Id).Where(id => PackId.IsMatch(id)).Distinct(
+                StringComparer.Ordinal);
         var bytes = Encoding.UTF8.GetBytes(string.Concat(ids.Select(id => "pack=" + id + "\n")));
         var temporary = FilePath + ".launcher-" + Guid.NewGuid().ToString("N") + ".new";
         try
         {
             Directory.CreateDirectory(Path.GetDirectoryName(FilePath)!);
-            using (var stream = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            using (var stream = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write,
+                FileShare.None))
             {
                 stream.Write(bytes);
                 stream.Flush(flushToDisk: true);
@@ -107,6 +124,9 @@ public sealed class PackVisualsList(string libraryRoot, PackEntryTicks entryTick
             CheckPath();
             File.Move(temporary, FilePath, overwrite: true);
         }
-        finally { if (File.Exists(temporary)) File.Delete(temporary); }
+        finally
+        {
+            if (File.Exists(temporary)) File.Delete(temporary);
+        }
     }
 }

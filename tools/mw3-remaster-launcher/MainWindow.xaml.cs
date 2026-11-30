@@ -375,7 +375,7 @@ namespace MW3RemasterLauncher
                 TxtSummaryAA.Text = $"{s.AntiAliasing.ToUpperInvariant()} AA, {s.AnisotropicFiltering}x AF";
                 TxtSummaryDrawDist.Text = $"{s.DrawDistance}m scenery distance";
 
-                var activeCount = _packMgr.Packs.Count(p => p.IsEnabled);
+                var activeCount = _packMgr.Packs.Count(_packMgr.IsPackActive);
                 TxtSummaryPacks.Text = $"{activeCount} of {_packMgr.Packs.Count} Packs Active";
                 UpdateInputSummary(s);
             }
@@ -573,6 +573,7 @@ namespace MW3RemasterLauncher
             try { (_libraryPackMgr ?? _packMgr).SetVisualsEnabled(pack, checkbox.IsChecked == true); }
             catch (Exception failure) { error = failure.Message; }
             DisplayPackRows();
+            UpdateSummaryDisplay();
             if (error != null) TxtContentReportStatus.Text += "\n" + error;
         }
 
@@ -592,6 +593,18 @@ namespace MW3RemasterLauncher
 
         private void BtnMoveDown_Click(object sender, RoutedEventArgs e) => ChangePackPriority(sender, 1);
 
+        private void UninstallPackAndRefresh(PackManifest pack)
+        {
+            _packMgr.UninstallPack(pack);
+            DisplayPackRows();
+        }
+
+        private void RollbackPackAndRefresh(PackManifest pack)
+        {
+            _packMgr.RollbackPack(pack);
+            DisplayPackRows();
+        }
+
         private void BtnUninstallPack_Click(object sender, RoutedEventArgs e)
         {
             if (sender is Button btn && btn.Tag is PackManifest pack)
@@ -604,7 +617,7 @@ namespace MW3RemasterLauncher
                     {
                         if (Process.GetProcessesByName("entry_commandline").Length > 0)
                             throw new InvalidOperationException("Close MW3-RE before removing content packs.");
-                        _packMgr.UninstallPack(pack);
+                        UninstallPackAndRefresh(pack);
                         if (_packMgr.EntryWarnings.Count > 0)
                             MessageBox.Show(this, "Pack uninstalled. Some tick files were left unchanged:\n\n" +
                                 string.Join("\n", _packMgr.EntryWarnings), "Gameplay ticks need attention",
@@ -722,7 +735,7 @@ namespace MW3RemasterLauncher
                 {
                     if (Process.GetProcessesByName("entry_commandline").Length > 0)
                         throw new InvalidOperationException("Close MW3-RE before changing installed versions.");
-                    _packMgr.RollbackPack(pack);
+                    RollbackPackAndRefresh(pack);
                     UpdateSummaryDisplay();
                 }
                 catch (Exception ex) { MessageBox.Show(ex.Message, "Cannot restore previous pack", MessageBoxButton.OK, MessageBoxImage.Information); }
