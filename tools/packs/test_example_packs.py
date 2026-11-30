@@ -132,6 +132,13 @@ class ExamplePacks(unittest.TestCase):
                 self.assertEqual([v.keyword for v in violations],
                                  ["enum" if type(lod) is int else "type"])
 
+        for kind in ["mechs", "weapons", "maps", "missions", "campaigns", "visuals"]:
+            with self.subTest(kind=kind):
+                report = read_json(EXAMPLES / "example-content-report-skin-lod.json")
+                report["sources"][0]["adds"][kind] = [{"name": "fixture", "lod": 0}]
+                violations = json_schema_subset.find_violations(report, schema)
+                self.assertEqual([v.keyword for v in violations], ["additionalProperties"])
+
 
 def base_manifest(visuals: list[dict]) -> dict:
     """A minimal valid manifest holding the given visuals; the test fills in files."""

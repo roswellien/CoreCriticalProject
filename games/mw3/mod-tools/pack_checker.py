@@ -514,6 +514,11 @@ def parse_report(text: str) -> dict[str, Any]:
             f"{violation.path or '/'}: {violation.message}" for violation in violations
         )
         raise ReportUnreadableError(f"it breaks the report schema: {details}")
+    # Validate file paths separately from the free-text message sanitization.
+    for problems in [report["problems"], *(source["problems"] for source in report["sources"])]:
+        for problem in problems:
+            if "file" in problem and not check_pack.path_is_safe(problem["file"]):
+                raise ReportUnreadableError("it contains an unsafe file path")
     return report
 
 
@@ -570,20 +575,10 @@ def _printable_message(message: str) -> str:
     return _ABSOLUTE_PATH_PATTERN.sub("(a path was removed)", message)
 
 
-def _printable_file(file: str) -> str:
-    """A problem's file to print: each absolute path in it becomes its last component."""
-
-    def last_component(match: re.Match[str]) -> str:
-        parts = [part for part in re.split(r"[\\/]+", match.group(0)) if part]
-        return parts[-1] if parts else "(a path was removed)"
-
-    return _ABSOLUTE_PATH_PATTERN.sub(last_component, file)
-
-
 def _problem_line(problem: dict[str, Any]) -> str:
     text = f"{problem['severity']} {problem['code']}: {_printable_message(problem['message'])}"
     if problem.get("file"):
-        where = _printable_file(problem["file"])
+        where = problem["file"]
         if problem.get("line") is not None:
             where += f", line {problem['line']}"
         text += f" ({where})"

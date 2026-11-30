@@ -386,15 +386,27 @@ Names remain 1 to 64 characters. Each item's `used` means that LOD wins under
 contract 4, independently of the other LOD.
 A fallback does not invent another authored inventory item.
 Reports 1.0 to 1.3 keep one item per skin binding, without `lod`.
-Only skin items carry `lod`; the shared schema's item definition cannot express
-this restriction in the validators' supported subset. Other kinds keep their names.
+Only skin items carry `lod`; the schema uses a separate `skin_items` definition
+for `adds.skins` and refuses `lod` on other kinds. Other kinds keep their names.
 
 In every report version, a skin name that fails the launcher's display-safety rules
 (for example, `C:\Tiger` or `/Tiger`) must be written with a safe replacement name.
-Use `Skin <index>`, where `index` is the binding's zero-based position in `visuals`;
-both LOD items of that binding use the same replacement. Emit a warning
-`visual-skin-name-replaced` on the source, with `file` set to the binding's
-pack-relative `textures` path and a display-safe message that omits the unsafe name.
+Within each source, walk its skin bindings in `visuals` order. Each distinct
+(`target`, unsafe authored `name`) pair gets the next `Skin <n>` label for that
+target, starting at 1. Skip any `n` for which `Skin <n>` is an authored skin name
+on that same target anywhere in the source, including later bindings. Every binding
+with that pair uses the same label, whether it has no `lod`, `lod: 0` or `lod: 1`.
+For example, a source's bindings on `mech-model:thor`, in order, are `/Tiger` with
+`lod: 0`, `/Tiger` with `lod: 1`, authored `Skin 1` with no `lod`, and `/Desert`
+with no `lod`. Both `/Tiger` bindings get `Skin 2` (skip the reserved `Skin 1`);
+both inventory items from `/Desert` get `Skin 3`. Authored `Skin 1` stays unchanged.
+Another target or source starts its own numbering and authored-name reservations.
+
+Emit a warning `visual-skin-name-replaced` on the source, with `file` set to the
+binding's pack-relative `textures` path. Its display-safe message must use the plain
+model name (without `mech-model:`), pack id and replacement label, with fixed prose
+and no `:`, `/`, `\` or unsafe authored text. For example:
+`Model thor shows a skin from pack desert as Skin 1.`
 This changes only the report label, never the authored name used for skin resolution.
 Schema 3 install support shipped in
 [launcher 1.0.62-preview](../mechlab/2026-11-28.md), so contract 1 keeps accepting
@@ -533,8 +545,16 @@ the native image.
   that pass validation. An unknown field remains an error in any accepted version.
   New fields require a rise in the second number and matching semantic reader support;
   merely updating the shared schema does not establish that support.
-- **No absolute paths of the player's machine** in `message` or `file`. `location` is
-  the one place a path appears.
+- **Display and path safety.** `location` is the only field that may contain an
+  absolute path of the player's machine. Free-text fields, including `message`,
+  keep their existing display-safety checks. A problem's optional `file` is a
+  pack-relative path, checked with contract 1's portable path rules instead of the
+  free-text absolute-path regex. Readers refuse rooted paths, drive or UNC prefixes,
+  backslashes, and empty, `.` or `..` parts; the remaining contract 1 restrictions
+  (length, trailing dots or spaces, control and reserved characters, and Windows
+  device names) apply too. Valid paths such as `skins (v2)/stripe.bwtex`,
+  `visuals/é/x.bwtex` and `a+b/c.bwtex` are kept as written. The runtime ships bundled
+  with the launcher, so no released launcher reads a report from a newer runtime.
 
 ### Settled questions
 

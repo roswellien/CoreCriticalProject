@@ -47,7 +47,7 @@
           "properties": {
             "mechs": { "$ref": "#/$defs/items" },
             "weapons": { "$ref": "#/$defs/items" },
-            "skins": { "$ref": "#/$defs/items" },
+            "skins": { "$ref": "#/$defs/skin_items" },
             "maps": { "$ref": "#/$defs/items" },
             "missions": { "$ref": "#/$defs/items" },
             "campaigns": { "$ref": "#/$defs/items" },
@@ -72,6 +72,30 @@
         "properties": {
           "name": {
             "description": "The stable name: what a save, a tick file or another pack refers to.",
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 80
+          },
+          "title": { "type": "string", "maxLength": 80 },
+          "target": {
+            "description": "For skins and visuals: the contract 4 target dressed.",
+            "type": "string",
+            "maxLength": 80
+          },
+          "kind": { "type": "string", "maxLength": 40 },
+          "used": { "type": "boolean" }
+        }
+      }
+    },
+    "skin_items": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name"],
+        "properties": {
+          "name": {
+            "description": "The authored skin name, or its safe replacement label.",
             "type": "string",
             "minLength": 1,
             "maxLength": 80

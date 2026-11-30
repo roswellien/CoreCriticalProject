@@ -180,6 +180,14 @@ public static class ContentReportChecks
                 JsonNode.Parse(invalidLod);
             Refuse(invalidSkinReport, invalidLod is "-1" or "2" ? "enum" : "type");
         }
+        foreach (var kind in new[]
+            { "mechs", "weapons", "maps", "missions", "campaigns", "visuals" })
+        {
+            var invalidKindReport = Example();
+            invalidKindReport["sources"]![0]!["adds"]![kind] = new JsonArray(
+                new JsonObject { ["name"] = "fixture", ["lod"] = 0 });
+            Refuse(invalidKindReport, "additionalProperties");
+        }
         var legacySkinReport = Example();
         legacySkinReport["sources"]![0]!["adds"]!["skins"] = new JsonArray(
             new JsonObject { ["name"] = "Vintage (Alt)", ["kind"] = "skin" });
@@ -224,6 +232,35 @@ public static class ContentReportChecks
         { ["code"] = "library-unreadable", ["severity"] = "error", ["message"] = "Cannot read the library." });
         Assert(Parse(cases).ProblemsText.Contains("error [library-unreadable]"), "Global problem hidden.");
 
+        foreach (var global in new[] { false, true })
+        {
+            foreach (var path in new[] { "skins (v2)/stripe.bwtex", "visuals/é/x.bwtex",
+                "visuals/Ã©/x.bwtex", "a+b/c.bwtex", "skins (/stripe.bwtex" })
+            {
+                var pathDocument = Example();
+                var problem = new JsonObject { ["code"] = "visual-skin-lod-fallback",
+                    ["severity"] = "warning", ["message"] = "Model thor uses a base texture.",
+                    ["file"] = path };
+                var problems = global ? pathDocument["problems"]!.AsArray()
+                    : pathDocument["sources"]![0]!["problems"]!.AsArray();
+                problems.Add(problem);
+                var parsed = Parse(pathDocument);
+                var text = global ? parsed.ProblemsText : parsed.Sources[0].Details;
+                Assert(text.Contains("(" + path + ")"), "Pack-relative file changed: " + path);
+            }
+            foreach (var path in new[] { "/x", @"C:\x", "C:/x", @"\\server\x", "../x",
+                "a/../x", @"a\x", "", "a//x", "./x", "a/./x", "a/", "C:x",
+                "a./x", "a /x", "a\n/x", "a?/x", "CON/x" })
+            {
+                var pathDocument = Example();
+                var problems = global ? pathDocument["problems"]!.AsArray()
+                    : pathDocument["sources"]![0]!["problems"]!.AsArray();
+                problems.Add(new JsonObject { ["code"] = "visual-skin-lod-fallback",
+                    ["severity"] = "warning", ["message"] = "Model thor uses a base texture.",
+                    ["file"] = path });
+                Refuse(pathDocument, "unsafe file path");
+            }
+        }
         foreach (var path in new[] { @"C:\private\player\pack.json", "C:/private/player/pack.json", "/home/player/pack.json", @"\\server\player\pack.json" })
         {
             var privateDocument = Example();
@@ -235,7 +272,7 @@ public static class ContentReportChecks
             Refuse(privateDocument, "absolute path");
             privateDocument = Example();
             privateDocument["sources"]![1]!["problems"]![0]!["file"] = path;
-            Refuse(privateDocument, "absolute path");
+            Refuse(privateDocument, "unsafe file path");
         }
     }
 

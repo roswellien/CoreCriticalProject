@@ -349,9 +349,8 @@ class PackCheckerTests(unittest.TestCase):
     def test_a_problem_with_an_absolute_path_prints_no_path_of_the_players_machine(self) -> None:
         # Contract 3 keeps an absolute path of the player's machine out of a
         # report's message; whatever the runtime put there, the checker prints
-        # "(a path was removed)" for a message and only the last component for a
-        # file — in every form: a drive letter with either slash, two leading
-        # backslashes, and a leading slash.
+        # "(a path was removed)" for a message — in every form: a drive letter
+        # with either slash, two leading backslashes, and a leading slash.
         pack = copy_pack(EXAMPLES / "valid" / "gameplay-only", self.root / "gameplay-only")
         absolute_paths = [
             r"C:\Users\player\packs\example-gameplay\mod.txt",
@@ -366,7 +365,7 @@ class PackCheckerTests(unittest.TestCase):
                     "code": "mod-needs-missing",
                     "severity": "warning",
                     "message": f"It failed at {path} just now.",
-                    "file": path,
+                    "file": "mod.txt",
                 }
             )
         report = make_report("example-gameplay")
@@ -381,6 +380,38 @@ class PackCheckerTests(unittest.TestCase):
         self.assertEqual(output.count("(a path was removed)"), len(absolute_paths))
         self.assertEqual(output.count("(mod.txt)"), len(absolute_paths))
         self.assertIn("0 errors, 4 warnings", output)
+
+    def test_report_problem_files_are_portable_pack_paths(self) -> None:
+        pack = copy_pack(EXAMPLES / "valid" / "gameplay-only", self.root / "gameplay-only")
+        paths = [
+            ("skins (v2)/stripe.bwtex", True), ("visuals/é/x.bwtex", True),
+            ("visuals/Ã©/x.bwtex", True), ("a+b/c.bwtex", True),
+            ("skins (/stripe.bwtex", True),
+            ("/x", False), (r"C:\x", False), ("C:/x", False), (r"\\server\x", False),
+            ("../x", False), ("a/../x", False), (r"a\x", False), ("", False),
+            ("a//x", False), ("./x", False), ("a/./x", False), ("a/", False),
+            ("C:x", False), ("a./x", False), ("a /x", False), ("a\n/x", False),
+            ("a?/x", False), ("CON/x", False),
+        ]
+        for global_problem in [False, True]:
+            for path, accepted in paths:
+                with self.subTest(path=path, global_problem=global_problem):
+                    report = make_report("example-gameplay")
+                    source = report["sources"][0]
+                    problems = report["problems"] if global_problem else source["problems"]
+                    problems.append({
+                        "code": "visual-skin-lod-fallback", "severity": "warning",
+                        "message": "Model thor uses a base texture.", "file": path,
+                    })
+                    runtime = FakeRuntime(output=json.dumps(report))
+                    exit_code, output = self.run_checker(self.runtime_arguments(pack), runtime)
+                    self.assertEqual(exit_code, 0 if accepted else 2)
+                    if accepted:
+                        self.assertIn(f"({path})", output)
+                    else:
+                        self.assertIn("the runtime's report could not be read", output)
+                        self.assertIn("unsafe file path", output)
+                        self.assertNotIn("0 errors", output)
 
     def test_warnings_alone_exit_zero_and_are_counted(self) -> None:
         pack = copy_pack(EXAMPLES / "valid" / "gameplay-only", self.root / "gameplay-only")
@@ -1253,7 +1284,9 @@ class PrintablePaths(unittest.TestCase):
         )
         for path in paths:
             with self.subTest(path=path):
-                self.assertEqual(pack_checker._printable_file(path), path)
+                problem = {"severity": "warning", "code": "pack-invalid",
+                           "message": "Missing entry.", "file": path}
+                self.assertTrue(pack_checker._problem_line(problem).endswith(f"({path})"))
                 message = f"Missing entry in {path}"
                 self.assertEqual(pack_checker._printable_message(message), message)
 
@@ -1266,9 +1299,6 @@ class PrintablePaths(unittest.TestCase):
             with self.subTest(path=path):
                 printed = pack_checker._printable_message(f"Cannot read {path} here")
                 self.assertEqual(printed, "Cannot read (a path was removed) here")
-
-    def test_an_absolute_file_keeps_only_its_last_part(self) -> None:
-        self.assertEqual(pack_checker._printable_file("/home/someone/pack/mod.txt"), "mod.txt")
 
 
 class CorruptArchive(unittest.TestCase):
