@@ -120,6 +120,34 @@ class HudArtwork(unittest.TestCase):
         (self.folder / "pack.json").write_text("[" * depth + "]" * depth, encoding="utf-8")
         self.assertEqual(self.codes(), ["manifest-invalid"])
 
+    def test_manifest_too_deep_for_the_schema_walk_is_reported_not_raised(self) -> None:
+        # Stands in for a manifest that parses but exhausts the stack in the schema walk.
+        with patch.object(check_pack, "_schema_problems", side_effect=RecursionError("too deep")):
+            self.assertEqual(self.codes(), ["manifest-invalid"])
+
+    def test_unreadable_manifest_is_reported_not_raised(self) -> None:
+        with patch.object(Path, "read_text", side_effect=PermissionError("denied")):
+            self.assertEqual(self.codes(), ["manifest-invalid"])
+
+    def test_registry_whose_folder_cannot_be_examined_is_invalid(self) -> None:
+        with patch.object(Path, "is_symlink", side_effect=PermissionError("denied")):
+            self.assertEqual(self.codes(), ["hud-registry-invalid"])
+
+    def test_one_unsupported_registry_field_alone_is_unsupported(self) -> None:
+        for raw_registry in (b'{"schema_version": 2, "artwork": []}',
+                             b'{"profile": "future-hud", "artwork": []}'):
+            with self.subTest(raw_registry=raw_registry):
+                self.save(raw_registry)
+                self.assertEqual(self.codes(), ["hud-registry-unsupported"])
+
+    def test_unknown_field_named_like_a_typed_binding_path_is_reported(self) -> None:
+        for field_name in ("visuals/1", "visuals/1/extra"):
+            with self.subTest(field_name=field_name):
+                self.manifest[field_name] = True
+                self.save()
+                self.assertEqual(self.codes(), ["manifest-unknown-field"])
+                del self.manifest[field_name]
+
     def test_image_in_a_folder_with_a_dot_in_its_name_is_valid(self) -> None:
         (self.folder / "ui/v1.2").mkdir()
         shutil.copy(self.folder / "ui/heat-meter.rgba", self.folder / "ui/v1.2/heat.rgba")

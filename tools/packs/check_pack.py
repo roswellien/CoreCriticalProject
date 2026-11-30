@@ -160,6 +160,13 @@ def _schema_problems(manifest: Any) -> list[Problem]:
         for index, visual in enumerate(visuals if isinstance(visuals, list) else [])
         if _is_typed_hud(visual)
     )
+    # Violation paths join names with a slash and do not escape one inside a name, so
+    # an unknown top-level field named "visuals/1" has the same path as the binding
+    # visuals[1]. Skip nothing in that case, or the unknown field would go unreported;
+    # the manifest is rejected either way.
+    top_level_names = manifest if isinstance(manifest, dict) else {}
+    if any(name.startswith("visuals/") for name in top_level_names):
+        typed_binding_paths = ()
     problems = []
     for violation in json_schema_subset.find_violations(manifest, schema):
         # A violation on the binding itself (a missing field) has the binding's own
@@ -391,9 +398,10 @@ def _hud_registry_problems(
         return []
     try:
         _refuse_links(pack_folder, registry_path, "registry")
-    except ValueError as error:
+    except (OSError, ValueError) as error:
         # The contract names no separate code for a linked registry; it is a registry
-        # the check must not read, so it is reported as an invalid one.
+        # the check must not read, so it is reported as an invalid one. An OSError
+        # here means a folder on the way to the registry could not be examined.
         return [Problem("hud-registry-invalid", f"{where}: {error}")]
     limit_message = f"{where}: reduce the registry to at most {MAX_HUD_REGISTRY_BYTES} bytes"
     try:
@@ -410,16 +418,20 @@ def _hud_registry_problems(
         )
     except (OSError, ValueError, RecursionError) as error:
         return [Problem("hud-registry-invalid", f"{where}: supply valid UTF-8 JSON ({error})")]
-    # Only a version or profile that is present and different is "unsupported". A
-    # registry that leaves one out has a bad shape, which the schema check reports.
-    states_version_and_profile = (
-        isinstance(registry, dict) and "schema_version" in registry and "profile" in registry
-    )
-    if states_version_and_profile and (
-        type(registry["schema_version"]) is not int
-        or registry["schema_version"] != 1
-        or registry["profile"] != HUD_PROFILE
-    ):
+    # Only a version or profile that is present and different is "unsupported", and
+    # each is judged on its own: a later registry version may rename the other field.
+    # A registry that leaves one out and states nothing unsupported has a bad shape,
+    # which the schema check reports.
+    states_other_version = False
+    states_other_profile = False
+    if isinstance(registry, dict):
+        if "schema_version" in registry:
+            version = registry["schema_version"]
+            # bool is a subclass of int, so compare the exact type: true is not version 1.
+            states_other_version = type(version) is not int or version != 1
+        if "profile" in registry:
+            states_other_profile = registry["profile"] != HUD_PROFILE
+    if states_other_version or states_other_profile:
         message = f"{where}: use schema_version 1 and profile {HUD_PROFILE}"
         return [Problem("hud-registry-unsupported", message)]
     schema = json.loads(HUD_SCHEMA_PATH.read_text(encoding="utf-8"))
@@ -495,7 +507,12 @@ def check_pack(pack_folder: Path) -> list[Problem]:
         # nested too deeply to parse. An unreadable file is an OSError.
         return [Problem("manifest-invalid", str(error))]
 
-    problems = _schema_problems(manifest)
+    try:
+        problems = _schema_problems(manifest)
+    except RecursionError as error:
+        # A manifest can be shallow enough to parse and still too deep for the schema
+        # walk, which uses a few more stack frames per level than the parser does.
+        return [Problem("manifest-invalid", str(error))]
     if problems:
         # The later checks read fields the schema has just said are wrong or missing.
         return problems
