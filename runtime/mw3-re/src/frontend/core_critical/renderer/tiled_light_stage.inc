@@ -16,10 +16,11 @@ namespace mw34::tiled {
 inline constexpr std::size_t tile_size = 16;
 // Largest raster (render target, in pixels) a tiled view may cover. The raster is the
 // window size times the supersampling grid, so it is larger than any monitor: 3440x1440
-// with 2x1 SSAA is 6880x1440, and 5120x2160 with 2x2 SSAA is 10240x4320. 16384 is the
-// usual GPU image limit, which already bounds the raster. These only stop absurd input;
-// the memory a view may use is bounded separately by ViewBudget, and a view that does
-// not fit there is shaded with every light instead of losing its lights.
+// with 2x1 SSAA is 6880x1440. The largest raster the renderer makes is the 7680x4320
+// output limit (checked in vk_scene.hpp) with 2x2 SSAA, which is 15360x8640, so 16384
+// per side leaves room for every real raster. These only stop absurd input; the memory
+// a view may use is bounded separately by ViewBudget, and a view that does not fit
+// there is shaded with every light instead of losing its lights.
 inline constexpr std::size_t max_width = 16384;
 inline constexpr std::size_t max_height = 16384;
 inline constexpr std::size_t capacity = 64;
