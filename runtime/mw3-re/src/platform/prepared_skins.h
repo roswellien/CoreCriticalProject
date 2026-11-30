@@ -22,7 +22,9 @@ struct PackFileSet;
 struct SkinCatalogRecord {
     std::string id, name, chassis;
     std::array<std::string, 2> textures;
-    std::shared_ptr<const PackFileSet> pack_files; // Absent for BWSKIN1/explicit catalogues.
+    // Winners can come from different packs; each LOD retains its own admitted files.
+    // Both are absent for BWSKIN1/explicit catalogues.
+    std::array<std::shared_ptr<const PackFileSet>, 2> pack_files;
 };
 using SkinCatalog = std::vector<SkinCatalogRecord>;
 

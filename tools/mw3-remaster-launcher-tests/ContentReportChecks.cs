@@ -228,6 +228,16 @@ public static class ContentReportChecks
         details = Parse(cases).Sources[0].Details;
         foreach (var kind in new[] { "mechs", "weapons", "skins", "maps", "missions", "campaigns", "visuals" })
             Assert(details.Contains(kind + ":"), "Missing content kind: " + kind);
+        cases["sources"]![0]!["adds"]!["skins"] = new JsonArray(
+            new JsonObject { ["name"] = "Stripe/lod/0", ["title"] = "Stripe", ["kind"] = "skin",
+                ["target"] = "mech-model:thor", ["used"] = false },
+            new JsonObject { ["name"] = "Stripe/lod/1", ["title"] = "Stripe", ["kind"] = "skin",
+                ["target"] = "mech-model:thor", ["used"] = true });
+        details = Parse(cases).Sources[0].Details;
+        Assert(details.Contains("skins: Stripe (LOD 0) \u2192 mech-model:thor (skin) \u2014 NOT USED") &&
+            details.Contains("skins: Stripe (LOD 1) \u2192 mech-model:thor (skin)") &&
+            !details.Contains("Stripe/lod/"),
+            "Per-LOD skins retain titles, targets and used states.");
         cases["problems"]!.AsArray().Add(new JsonObject
         { ["code"] = "library-unreadable", ["severity"] = "error", ["message"] = "Cannot read the library." });
         Assert(Parse(cases).ProblemsText.Contains("error [library-unreadable]"), "Global problem hidden.");

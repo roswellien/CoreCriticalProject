@@ -1,6 +1,7 @@
 #include "upgrades/mods/content_report.h"
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <cstdio>
 #include <filesystem>
@@ -908,25 +909,27 @@ std::string content_report(const std::string &install, const std::string &write_
                 !(source.selected &&
                   (source.owns_entry || !source.value["ticked_for"].empty())))
                 used = false;
-            const std::string name =
-                visual.kind == "skin"
-                    ? visual.name
-                    : visual.target + "/" + visual.kind +
-                          (visual.kind == "model" ? "/" + std::to_string(visual.lod) : "");
-            const char *category = visual.kind == "skin" ? "skins" : "visuals";
-            add_item(source, category, name, "", used, visual.kind, visual.target);
-            // The first-wins key: models target/kind/lod, skins target/name,
-            // other kinds target/kind; ui combines per image, so it has no key.
-            std::string binding;
-            if (visual.kind == "model")
-                binding = visual.target + "/model/" + std::to_string(visual.lod);
-            else if (visual.kind == "skin")
-                binding = visual.target + "/skin/" + visual.name;
-            else if (visual.kind != "ui")
-                binding = visual.target + "/" + visual.kind;
-            source.visual_records.push_back(
-                {category, Source::ItemKey{name, "", visual.kind, visual.target},
-                 std::move(binding), used});
+            const auto record_item = [&](const std::string &name, const std::string &title,
+                                         const std::string &binding) {
+                const char *category = visual.kind == "skin" ? "skins" : "visuals";
+                add_item(source, category, name, title, used, visual.kind, visual.target);
+                source.visual_records.push_back(
+                    {category, Source::ItemKey{name, title, visual.kind, visual.target},
+                     binding, used});
+            };
+            if (visual.kind == "skin") {
+                for (int lod = 0; lod != 2; ++lod) {
+                    if (visual.lod == -1 || visual.lod == lod) {
+                        const auto name = visual.name + "/lod/" + std::to_string(lod);
+                        record_item(name, visual.name, visual.target + "/skin/" + name);
+                    }
+                }
+            } else {
+                const auto name = visual.target + "/" + visual.kind +
+                                  (visual.kind == "model" ? "/" + std::to_string(visual.lod) : "");
+                // UI combines per image, so it has no first-wins binding key.
+                record_item(name, "", visual.kind == "ui" ? "" : name);
+            }
             if (source.value["used"].get<bool>() && !known)
                 source.value["problems"].push_back(issue(
                     "visual-target-unknown", "error",
@@ -944,6 +947,7 @@ std::string content_report(const std::string &install, const std::string &write_
             if (sources[i].value["origin"] == "pack" && !sources[i].folder_id.empty())
                 pack_by_folder[sources[i].folder_id] = i;
         std::set<std::string> won;
+        std::map<std::pair<std::string, std::string>, std::array<Source *, 2>> skin_winners;
         for (const auto &id : selection.ids) {
             const auto found = pack_by_folder.find(id);
             if (found == pack_by_folder.end())
@@ -961,12 +965,32 @@ std::string content_report(const std::string &install, const std::string &write_
                     const auto index = source.item_index[record.category].find(record.item);
                     if (index != source.item_index[record.category].end())
                         source.value["adds"][record.category][index->second]["used"] = false;
-                } else
+                } else {
                     pack_won.insert(record.binding);
+                    if (record.category == "skins") {
+                        const auto &[name, title, kind, target] = record.item;
+                        const int lod = name.back() == '0' ? 0 : 1;
+                        skin_winners[{target, title}][lod] = &source;
+                    }
+                }
             }
             // A merged item may have several records in this pack. Only an
             // earlier pack can shadow it, never another record of its own.
             won.insert(pack_won.begin(), pack_won.end());
+        }
+        for (const auto &[key, winners] : skin_winners) {
+            if (bool(winners[0]) == bool(winners[1]))
+                continue;
+            const int missing = winners[0] ? 1 : 0;
+            auto &owner = *winners[1 - missing];
+            // This message is built from inventory identities, not filesystem errors.
+            // The generic mod filter would erase the required colon in a target.
+            owner.value["problems"].push_back(
+                {{"code", "visual-skin-lod-fallback"},
+                 {"severity", "warning"},
+                 {"message", bounded(skin_lod_fallback_message(
+                                 key.first, key.second, missing, owner.folder_id), 400)},
+                 {"file", "pack.json"}});
         }
     }
     for (auto &source : sources) {

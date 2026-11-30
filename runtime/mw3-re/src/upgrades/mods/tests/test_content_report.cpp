@@ -1311,3 +1311,151 @@ TEST(content_report_typed_hud_fault_excludes_pack_without_new_report_fields) {
     EXPECT(source(report, "hud")["used"] == true);
     EXPECT(source(report, "hud")["problems"].empty());
 }
+
+TEST(pack_manifest_skin_lod_pairs_and_legacy) {
+    Library test;
+    auto close = skin(), distant_skin = skin();
+    close["lod"] = 0;
+    distant_skin["lod"] = 1;
+    auto other_name = close, other_target = distant_skin;
+    other_name["name"] = "Other";
+    other_target["target"] = "mech-model:other";
+    for (const auto &visuals : {Json::array({close, distant_skin, other_name, other_target}),
+                                Json::array({distant_skin, close}), Json::array({skin()})}) {
+        test.pack("valid", {{"visuals", visuals}}, {{"stripe.txt", "authored"}});
+        const auto pack = mech3::read_pack_manifest((test.library / "valid").generic_string());
+        EXPECT(pack.usable());
+        EXPECT(pack.visuals.size() == visuals.size());
+        if (!pack.visuals.empty())
+            EXPECT(pack.visuals[0].lod == (visuals[0].contains("lod") ?
+                                          visuals[0]["lod"].get<int>() : -1));
+    }
+}
+
+TEST(pack_manifest_skin_lod_overlap_refusals) {
+    Library test;
+    auto close = skin(), distant_skin = skin();
+    close["lod"] = 0;
+    distant_skin["lod"] = 1;
+    for (const auto &visuals : {Json::array({skin(), close}), Json::array({close, skin()}),
+                                Json::array({distant_skin, skin()}), Json::array({skin(), distant_skin}),
+                                Json::array({skin(), skin()}), Json::array({close, close}),
+                                Json::array({distant_skin, distant_skin}), Json::array({close, distant_skin, skin()})}) {
+        test.pack("overlap", {{"visuals", visuals}}, {{"stripe.txt", "authored"}});
+        const auto pack = mech3::read_pack_manifest((test.library / "overlap").generic_string());
+        EXPECT(!pack.usable());
+        EXPECT(std::count_if(pack.problems.begin(), pack.problems.end(), [](const auto &problem) {
+            return problem.code == "visual-duplicate-binding";
+        }) == 1); // A no-LOD overlap is one authored-binding error, even across both slots.
+    }
+}
+
+TEST(pack_manifest_skin_lod_integer_only) {
+    Library test;
+    for (const auto &lod : Json::array({0.0, 1.0, true, false, nullptr, "0", "1", -1, 2})) {
+        auto visual = skin();
+        visual["lod"] = lod;
+        test.pack("invalid", {{"visuals", Json::array({visual})}}, {{"stripe.txt", "authored"}});
+        const auto pack = mech3::read_pack_manifest((test.library / "invalid").generic_string());
+        EXPECT(!pack.usable());
+        EXPECT(std::any_of(pack.problems.begin(), pack.problems.end(), [](const auto &problem) {
+            return problem.code == "manifest-invalid";
+        }));
+    }
+}
+
+TEST(content_report_skin_lod_inventory_and_pair) {
+    Library test;
+    auto close = skin(), distant_skin = skin();
+    close["lod"] = 0;
+    distant_skin["lod"] = 1;
+    test.pack("pair", {{"visuals", Json::array({distant_skin, close})}}, {{"stripe.txt", "authored"}});
+    auto legacy = skin();
+    legacy["name"] = "Legacy";
+    test.pack("legacy", {{"visuals", Json::array({legacy})}}, {{"stripe.txt", "authored"}});
+    for (const bool selected : {false, true}) {
+        if (selected)
+            put(test.library / "visuals.txt", "pack=pair\npack=legacy\n");
+        const auto report = selection_report(test);
+        for (const auto *id : {"pair", "legacy"}) {
+            const auto &owner = source(report, id);
+            const auto &items = owner["adds"]["skins"];
+            EXPECT(items.size() == 2);
+            for (int lod = 0; lod != 2 && lod < items.size(); ++lod) {
+                const std::string name = std::string(id) == "pair" ? "Stripe" : "Legacy";
+                EXPECT(items[lod]["name"] == name + "/lod/" + std::to_string(lod));
+                EXPECT(items[lod]["title"] == name);
+                EXPECT(items[lod]["kind"] == "skin");
+                EXPECT(items[lod]["target"] == "mech-model:thor");
+                EXPECT(items[lod]["used"] == true);
+            }
+            EXPECT(!has_code(owner, "visual-skin-lod-fallback"));
+        }
+    }
+}
+
+TEST(content_report_skin_lod_priority) {
+    Library test;
+    auto close = skin();
+    close["lod"] = 0;
+    test.pack("early", {{"visuals", Json::array({close})}}, {{"stripe.txt", "early"}});
+    test.pack("later", {{"visuals", Json::array({skin()})}}, {{"stripe.txt", "later"}});
+    for (const bool close_first : {true, false}) {
+        put(test.library / "visuals.txt", close_first ? "pack=early\npack=later\n" :
+                                                     "pack=later\npack=early\n");
+        const auto report = selection_report(test);
+        const auto &early = source(report, "early"), &later = source(report, "later");
+        EXPECT(early["adds"]["skins"].size() == 1);
+        EXPECT(early["adds"]["skins"][0]["used"] == close_first);
+        EXPECT(later["adds"]["skins"].size() == 2);
+        if (later["adds"]["skins"].size() == 2) {
+            EXPECT(later["adds"]["skins"][0]["used"] == !close_first);
+            EXPECT(later["adds"]["skins"][1]["used"] == true);
+        }
+        EXPECT(!has_code(early, "visual-skin-lod-fallback"));
+        EXPECT(!has_code(later, "visual-skin-lod-fallback"));
+    }
+}
+
+TEST(content_report_skin_lod_fallback_scope) {
+    for (int lod = 0; lod != 2; ++lod) {
+        Library test;
+        auto visual = skin();
+        visual["lod"] = lod;
+        test.pack("owner", {{"visuals", Json::array({visual})}}, {{"stripe.txt", "authored"}});
+        auto ineligible = visual;
+        ineligible["name"] = "Gated";
+        ineligible["needs_gameplay"] = true;
+        test.pack("gated", {{"visuals", Json::array({ineligible})},
+                            {"gameplay", {{"root", "mod"}}}},
+                  {{"stripe.txt", "authored"}, {"mod/mod.txt", "name=Gated\n"}});
+        auto unknown = visual;
+        unknown["target"] = "mech-model:unknown";
+        test.pack("unknown", {{"visuals", Json::array({unknown})}}, {{"stripe.txt", "authored"}});
+        for (const std::string selection : {"absent", "", "pack=gated\npack=unknown\n",
+                                            "pack=owner\npack=gated\npack=unknown\n"}) {
+            if (selection != "absent")
+                put(test.library / "visuals.txt", selection);
+            const auto report = selection_report(test);
+            const auto &owner = source(report, "owner");
+            const bool used = selection == "absent" || selection.find("pack=owner") != std::string::npos;
+            const bool fallback = selection != "absent" && used;
+            EXPECT(owner["adds"]["skins"].size() == 1); // Never invent the fallback slot.
+            EXPECT(owner["adds"]["skins"][0]["name"] == "Stripe/lod/" + std::to_string(lod));
+            EXPECT(owner["adds"]["skins"][0]["used"] == used);
+            EXPECT(has_code(owner, "visual-skin-lod-fallback") == fallback);
+            if (fallback)
+                EXPECT(owner["problems"].size() == 1);
+            if (fallback && !owner["problems"].empty()) {
+                const auto &problem = owner["problems"][0];
+                EXPECT(problem["severity"] == "warning");
+                EXPECT(problem["file"] == "pack.json");
+                EXPECT(problem["message"] == "mech-model:thor skin 'Stripe': missing LOD " +
+                       std::to_string(1 - lod) + "; using LOD " + std::to_string(lod) +
+                       " from pack owner.");
+            }
+            EXPECT(!has_code(source(report, "gated"), "visual-skin-lod-fallback"));
+            EXPECT(!has_code(source(report, "unknown"), "visual-skin-lod-fallback"));
+        }
+    }
+}

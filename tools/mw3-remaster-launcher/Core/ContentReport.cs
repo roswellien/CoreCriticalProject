@@ -160,7 +160,6 @@ public sealed class ContentSource(JsonElement document)
                     if (item.TryGetProperty("kind", out var itemKind)) text += " (" + itemKind.GetString() + ")";
                     if (item.TryGetProperty("used", out var used) && !used.GetBoolean()) text += " — NOT USED";
                     lines.Add(text);
-                    var name = item.GetProperty("name").GetString()!;
                     if (kind.Name == "campaigns" && !OwnsCampaignEntry(name))
                         lines.Add("Report problem: campaign entry '" + name + "' does not belong to source '" +
                             Id + "' and is not offered as a gameplay entry.");
