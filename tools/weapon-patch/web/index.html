@@ -15,6 +15,7 @@
   .wrap { max-width: 980px; margin: 0 auto; padding: 0 16px; }
   .display { font-family: "Saira Condensed", "Arial Narrow", system-ui, sans-serif; font-weight: 700; text-transform: uppercase; letter-spacing: .06em; }
   h1 { margin: 32px 0 4px; font-size: 34px; }
+  h2 { margin: 40px 0 4px; font-size: 26px; }
   code { background: var(--code); padding: 1px 5px; border-radius: 4px; }
 </style>
 <link rel="stylesheet" href="weapon-check.css">
@@ -27,7 +28,14 @@
     <code>Mech3Msg.dll</code> you play with to check your mech-lab rows too, and <code>sounds.zrd.json</code> from the
     same <code>reader.zbd</code> to check the sound names.</p>
   <div id="weapon-check"><p>This check needs JavaScript.</p></div>
+  <h2 class="display" id="world">World files (gamez)</h2>
+  <p>Give it the zip <code>unzbd</code> writes for a world's <code>gamez.zbd</code> (or the five <code>.json</code> files in
+    it), and it checks what rezbd doesn't: every index points at something that exists, each parent and child list
+    agrees, and the chain of free node slots never reaches a node in use (nodes added past the end of the list crash the
+    game when that happens).</p>
+  <div id="gamez-check"><p>This check needs JavaScript.</p></div>
 </main>
 <script src="weapon-check.js"></script>
+<script src="gamez-check.js"></script>
 </body>
 </html>

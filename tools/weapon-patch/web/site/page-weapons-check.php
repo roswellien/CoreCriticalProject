@@ -2,8 +2,8 @@
 /**
  * Template Name: Weapons Check
  *
- * The MechWarrior 3 weapons.json check: the tool is assets/js/weapon-check.js with assets/css/weapon-check.css, both
- * enqueued for this template only (functions.php). It reads the files in the browser; nothing is uploaded or kept.
+ * The MechWarrior 3 weapons.json and world (gamez) checks: the tools are assets/js/weapon-check.js and
+ * assets/js/gamez-check.js with assets/css/weapon-check.css, enqueued for this template only (functions.php). It reads the files in the browser; nothing is uploaded or kept.
  * Source: mech3-re, tools/weapon-patch/web/.
  */
 get_header();
@@ -31,6 +31,11 @@ get_header();
   endwhile;
   ?>
   <div id="weapon-check"><p>This check needs JavaScript.</p></div>
+  <h2 class="display" id="world">World files (gamez)</h2>
+  <p>Give it the zip unzbd writes for a world's gamez.zbd (or the five .json files in it), and it checks what rezbd
+    doesn't: every index points at something that exists, each parent and child list agrees, and the chain of free node
+    slots never reaches a node in use (nodes added past the end of the list crash the game when that happens).</p>
+  <div id="gamez-check"><p>This check needs JavaScript.</p></div>
 </main>
 <?php
 get_footer();

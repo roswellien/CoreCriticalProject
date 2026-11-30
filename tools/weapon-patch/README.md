@@ -130,6 +130,27 @@ the ported readers. Animation, model and effect names aren't checked yet: they l
 `web/` is the same check as a page that runs in the browser and sends nothing anywhere: open `web/index.html`. `proxy_install.py check
 <game folder> rows.txt --weapons weapons.json` runs it in place of reading `zbd/reader.zbd`, then checks the names against your exe.
 
+### Checking a world (gamez)
+
+`check_gamez.py` reads the zip `unzbd` writes for a world's `gamez.zbd` (or a folder of its five `.json` files), before `rezbd`,
+and checks what `rezbd` doesn't:
+
+    python tools/weapon-patch/check_gamez.py gamez.zip
+
+- every index points at something that exists: a material's texture, a polygon's material and points, a node's model, every
+  node a node names (parents, children, the world's lights and partitions, the camera's world and window);
+- each link between nodes is written in both of them, and every child of the world is in its child list or a partition (the
+  game draws the world by going down those, so a node neither reaches isn't drawn);
+- the chain of free node slots, from `node_last_free` in `metadata.json` through each free (`Empty`) node's `parent_indices`,
+  never reaches a node in use. Nodes added past the end of the list need it: the game hands free slots out without looking,
+  so one it reaches is wiped in play and the world crashes. Point the last free node's `parent_indices` at the new length of
+  the list (`docs/gamez.md`, Adding nodes);
+- decimals where the game needs whole numbers, names longer than the file keeps (`rezbd` cuts them without a word), more
+  materials, models or nodes than `metadata.json`'s arrays hold, and as many vertex colors as points.
+
+The page has it too (`web/gamez-check.js`, below the weapons check). It runs in a Web Worker: a whole world takes about half a
+second there.
+
 ### Picking a message id
 
 The name is yours to add: put a message in your own edited `Mech3Msg.dll`, at an id its message
@@ -213,10 +234,13 @@ As of 2026-11-05:
     python tools/weapon-patch/test_proxy.py
     python tools/weapon-patch/test_new_weapon.py
     python tools/weapon-patch/test_weapon_check.py
+    python tools/weapon-patch/test_gamez_check.py
 
 `test_weapon_check.py` needs Node and no game files: it runs `check_weapons.py` and the page's `web/weapon-check.js` on the same
 made-up files, wants the same output from both, and switches off each of their checks in turn to show the cases catch it. It
 also holds the field table to the modding reference and to the readers in `src/` (zwep_init.cpp, weapon.cpp).
+`test_gamez_check.py` does the same for `check_gamez.py` and `web/gamez-check.js` on made-up worlds, checks the page's zip reader
+against Python's, and holds the whole-number keys to the game's JSON readers (gamez_json.cpp, cls_mechlib_json.cpp).
 
 Run from the top of this repository, with the official 1.2 install at `game/mw3-1.2/` (`Mech3.exe`, `Mech3Msg.dll`, `IFORCE2.dll`,
 `zbd/reader.zbd`). They use `tests/differential/original.py`, the repository's emulator harness; `test_proxy.py` also needs mingw and takes about

@@ -57,3 +57,8 @@
 .wcheck .wc-notes { margin-top: 18px; color: var(--muted); font-size: 14px; }
 .wcheck .wc-notes li { padding-left: 14px; position: relative; margin: 4px 0; }
 .wcheck .wc-notes li::before { content: "·"; position: absolute; left: 2px; }
+.wcheck .gc-slots { display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; }
+.wcheck .gc-chips { display: flex; flex-wrap: wrap; justify-content: center; gap: 6px; margin: 0; }
+.wcheck .gc-chip { font: 13px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; padding: 1px 8px; border-radius: 4px;
+                   border: 1px solid var(--line); color: var(--muted); }
+.wcheck .gc-chip.gc-on { border-color: var(--accent); color: var(--accent2); }
