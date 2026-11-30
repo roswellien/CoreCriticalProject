@@ -45,7 +45,7 @@ class SdlRender3D : public platform::Render3D {
   // Saves the next presented frame as a BMP instead of showing it.
   void capture_next(const char* bmp_path) { capture_path_ = bmp_path; }
   // Draws what is collected so far (outside a scene), so a 2D layer goes on top.
-  void flush() {
+  void flush() override {
     if (!runs_.empty()) end_scene();
   }
   bool viewport(int* x, int* y, int* w, int* h) const override { return *x = vx_, *y = vy_, *w = vw_, *h = vh_, true; }

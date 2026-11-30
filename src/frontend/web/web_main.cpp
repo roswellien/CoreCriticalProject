@@ -6,9 +6,8 @@
 // Flip waits for the display too) and a game file's first use. Those three
 // are the FIX (A) here; Asyncify lets C++ stop there and resume.
 //
-// The 3D is a stub that counts what it is given (the GPU path waits for SDL's
-// WebGPU backend); the 2D frames (the menus, the HUD) are shown through SDL's
-// renderer.
+// The drawing is WebGL2 (web_render3d.h); the 2D frames go through it as on
+// the native builds (SdlScreen2D).
 #include <SDL3/SDL.h>
 #include <emscripten.h>
 
@@ -16,12 +15,14 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <set>
 #include <string>
 #include <vector>
 
 #include "frontend/sdl/sdl_input.h"
 #include "frontend/sdl/sdl_platform.h"
 #include "frontend/sdl/sdl_twod_host.h"
+#include "frontend/web/web_render3d.h"
 #include "gamez/zinput/zinput.h"
 #include "gamez/ztwod/twod_host.h"
 #include "gamez/zutil/zutl_path.h"
@@ -30,7 +31,7 @@
 #include "mech3/app_states.h"
 #include "mech3/mission.h"
 #include "mech3/options.h"
-#include "platform/render3d.h"
+#include "platform/render_record.h"
 #include "platform/silent_sound.h"
 
 // The page's side (web/mw3.js): whether a file still has to come from the
@@ -47,6 +48,16 @@ EM_JS(char*, web_query_text, (const char* key), {
   return stringToNewUTF8(v);
 });
 EM_JS(void, web_report, (const char* what), { Module.mw3Report && Module.mw3Report(UTF8ToString(what)); });
+// The renderer comparison's (docs/web-trial.md): a recording fetched in, a frame's BMP sent out.
+EM_ASYNC_JS(int, web_fetch_to, (const char* url, const char* path), {
+  const r = await fetch(UTF8ToString(url));
+  if (!r.ok) return 0;
+  FS.writeFile(UTF8ToString(path), new Uint8Array(await r.arrayBuffer()));
+  return 1;
+});
+EM_ASYNC_JS(void, web_post_file, (const char* path, const char* name), {
+  await fetch("/file/" + UTF8ToString(name), { method: "POST", body: FS.readFile(UTF8ToString(path)) });
+});
 
 namespace {
 
@@ -59,130 +70,36 @@ void fetch_found(const std::string& p) {
   if (n.rfind("/mw3/", 0) == 0 && web_file_pending(n.c_str())) web_file_fetch(n.c_str());
 }
 
-struct View {
-  SDL_Window* window = nullptr;
-  SDL_Renderer* renderer = nullptr;
-  SDL_Texture* frame = nullptr;    // the last 2D frame (16-bit)
-  SDL_Texture* overlay = nullptr;  // the 2D layer over a 3D frame (keyed)
-  bool frame_565 = true, has_overlay = false;
-  std::vector<uint32_t> argb;
-  int presents = 0;
-  double resumed = 0, work_ms = 0, work_max = 0;  // the game's time between frames (not the wait)
-  int work_frames = 0;
-  uint8_t clear_rgb[3] = {0, 0, 0};
-
-  void show(bool frame_too) {
-    SDL_SetRenderDrawColor(renderer, clear_rgb[0], clear_rgb[1], clear_rgb[2], 255);
-    SDL_RenderClear(renderer);
-    if (frame_too && frame) SDL_RenderTexture(renderer, frame, nullptr, nullptr);
-    if (!frame_too && has_overlay) SDL_RenderTexture(renderer, overlay, nullptr, nullptr);
-    SDL_RenderPresent(renderer);
-    ++presents;
-    const double before = emscripten_get_now();
-    if (resumed > 0) {
-      const double work = before - resumed;
-      work_ms += work;
-      if (work > work_max) work_max = work;
-      ++work_frames;
-    }
-    web_next_frame();  // FIX (A): Flip's wait, the browser's frame
-    resumed = emscripten_get_now();
-  }
-  int frame_w = 0, frame_h = 0;
-  void upload_16(SDL_Texture** tex, const uint16_t* px, int w, int h, int pitch, bool rgb565) {
-    if (!*tex || frame_565 != rgb565 || frame_w != w || frame_h != h) {
-      if (*tex) SDL_DestroyTexture(*tex);
-      std::printf("mw3: 2D frame %d x %d (pitch %d, %s)\n", w, h, pitch, rgb565 ? "565" : "555");
-      frame_w = w, frame_h = h;
-      *tex = SDL_CreateTexture(renderer, rgb565 ? SDL_PIXELFORMAT_RGB565 : SDL_PIXELFORMAT_XRGB1555, SDL_TEXTUREACCESS_STREAMING, w, h);
-      frame_565 = rgb565;
-    }
-    SDL_UpdateTexture(*tex, nullptr, px, pitch);
-  }
-};
-
+// The game's window: the canvas (its title the page's).
 class WebWindow : public platform::Window {
  public:
-  explicit WebWindow(View* v) : v_(v) {}
+  explicit WebWindow(SDL_Window* w) : w_(w) {}
   uint32_t create(const std::string& title, int, int) override {
-    SDL_SetWindowTitle(v_->window, title.c_str());
+    SDL_SetWindowTitle(w_, title.c_str());
     return sdlfe::SdlWindow::kHwnd;
   }
-  void set_title(const std::string& title) override { SDL_SetWindowTitle(v_->window, title.c_str()); }
+  void set_title(const std::string& title) override { SDL_SetWindowTitle(w_, title.c_str()); }
   void show() override {}
   void client_size(int* w, int* h) override { *w = kW, *h = kH; }
 
  private:
-  View* v_;
+  SDL_Window* w_;
 };
 
-class WebScreen2D : public platform::Screen2D {
- public:
-  explicit WebScreen2D(View* v) : v_(v) {}
-  void present_16(const uint16_t* px, int w, int h, int pitch, bool rgb565) override {
-    v_->upload_16(&v_->frame, px, w, h, pitch, rgb565);
-    v_->show(true);
-  }
-  void overlay_16(const uint16_t* px, int w, int h, int pitch, bool rgb565, uint16_t key, const uint8_t*,
-                  const uint16_t*) override {
-    v_->argb.resize(static_cast<size_t>(w) * h);
-    for (int y = 0; y < h; ++y) {
-      const uint16_t* row = reinterpret_cast<const uint16_t*>(reinterpret_cast<const uint8_t*>(px) + y * pitch);
-      for (int x = 0; x < w; ++x) {
-        const uint16_t p = row[x];
-        uint32_t r, g, b;
-        if (rgb565) r = (p >> 11) & 31, g = (p >> 5) & 63, b = p & 31, r = r * 255 / 31, g = g * 255 / 63, b = b * 255 / 31;
-        else r = (p >> 10) & 31, g = (p >> 5) & 31, b = p & 31, r = r * 255 / 31, g = g * 255 / 31, b = b * 255 / 31;
-        v_->argb[static_cast<size_t>(y) * w + x] = p == key ? 0u : 0xff000000u | r << 16 | g << 8 | b;
-      }
+// The game's time between frames, not the wait for the browser's (the trial's report).
+struct FrameWork {
+  double resumed = 0, ms = 0, max = 0;
+  int frames = 0;
+  void reset() { ms = max = 0, frames = 0; }
+  void wait() {
+    const double before = emscripten_get_now();
+    if (resumed > 0) {
+      const double work = before - resumed;
+      ms += work, max = std::max(max, work), ++frames;
     }
-    if (!v_->overlay) {
-      v_->overlay = SDL_CreateTexture(v_->renderer, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STREAMING, w, h);
-      SDL_SetTextureBlendMode(v_->overlay, SDL_BLENDMODE_BLEND);
-    }
-    SDL_UpdateTexture(v_->overlay, nullptr, v_->argb.data(), w * 4);
-    v_->has_overlay = true;
+    web_next_frame();  // FIX (A): Flip's wait, the browser's frame
+    resumed = emscripten_get_now();
   }
-
- private:
-  View* v_;
-};
-
-// The 3D stub: what the game asks of Direct3D, counted.
-class WebRender3D : public platform::Render3D {
- public:
-  explicit WebRender3D(View* v) : v_(v) {}
-  const char* driver_name() const override { return "Web (stub)"; }
-  int32_t create_texture(int w, int h, const uint8_t*, uint8_t) override {
-    texture_bytes += static_cast<uint64_t>(w) * h * 4;
-    ++textures;
-    return next_++;
-  }
-  void release_texture(int32_t) override {}
-  void update_texture(int32_t, int, int, const uint8_t*) override {}
-  void set_viewport(int, int, int, int) override {}
-  void clear(bool color, uint8_t r, uint8_t g, uint8_t b) override {
-    if (color) v_->clear_rgb[0] = r, v_->clear_rgb[1] = g, v_->clear_rgb[2] = b;
-  }
-  void begin_scene() override {}
-  void end_scene() override {}
-  void draw(platform::Primitive, const platform::TLVertex*, int count, const platform::DrawState&) override {
-    ++draws;
-    vertices += static_cast<uint64_t>(count);
-  }
-  void set_fog_color(uint8_t, uint8_t, uint8_t) override {}
-  void present() override {
-    ++frames;
-    v_->show(false);
-    v_->has_overlay = false;
-  }
-
-  uint64_t draws = 0, vertices = 0, texture_bytes = 0;
-  int textures = 0, frames = 0;
-
- private:
-  View* v_;
-  int32_t next_ = 1;
 };
 
 class WebClock : public sdlfe::SdlClock {
@@ -204,6 +121,36 @@ struct WebAlert : platform::Alert {
   }
 };
 
+// A recording played into this renderer, the frames asked for read back and sent as BMPs (mw3r3dreplay's).
+int replay_shots(webfe::WebRender3D& render, const char* url) {
+  char* list = web_query_text("shots");
+  std::set<int> wanted;
+  for (char* t = std::strtok(list, ","); t; t = std::strtok(nullptr, ",")) wanted.insert(std::atoi(t));
+  std::free(list);
+  if (!web_fetch_to(url, "/replay.r3d")) {
+    web_report("{\"error\":\"no recording\"}");
+    return 1;
+  }
+  int saved = 0;
+  std::string why;
+  const bool ok = platform::replay_render3d("/replay.r3d", render, [&](int i) {
+    if (!wanted.count(i)) return;
+    std::vector<uint32_t> px;
+    int w = 0, h = 0;
+    if (!render.read_back(&px, &w, &h)) return;
+    for (uint32_t& p : px) p |= 0xff000000u;
+    SDL_Surface* s = SDL_CreateSurfaceFrom(w, h, SDL_PIXELFORMAT_ARGB8888, px.data(), w * 4);
+    const std::string name = std::to_string(i) + ".bmp", path = "/" + name;
+    if (s && SDL_SaveBMP(s, path.c_str())) web_post_file(path.c_str(), name.c_str()), ++saved;
+    SDL_DestroySurface(s);
+  }, &why);
+  const std::string line = std::string("{\"replay\":") + (ok ? "true" : "false") + ",\"saved\":" + std::to_string(saved) +
+                           ",\"why\":\"" + why + "\"}";
+  std::printf("mw3: %s\n", line.c_str());
+  web_report(line.c_str());
+  return ok ? 0 : 1;
+}
+
 const char* state_name(mech3::Mech3App& app) {
   const zgame::State* s = app.current();
   auto& st = mech3::states();
@@ -218,17 +165,25 @@ const char* state_name(mech3::Mech3App& app) {
 
 int main() {
   zutl::on_found() = fetch_found;
+  char* replay = web_query_text("replay");  // ?replay=<recording url>&shots=a,b: the renderer comparison
   if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_EVENTS)) {
     std::printf("mw3: SDL_Init: %s\n", SDL_GetError());
     return 1;
   }
-  View view;
-  if (!SDL_CreateWindowAndRenderer("MechWarrior 3", kW, kH, 0, &view.window, &view.renderer)) {
+  // The native builds' default window, 1280 x 960: the frame drawn at that size, shown as the page scales it.
+  SDL_Window* sdl_window = SDL_CreateWindow("MechWarrior 3", 2 * kW, 2 * kH, SDL_WINDOW_OPENGL);
+  if (!sdl_window) {
     std::printf("mw3: window: %s\n", SDL_GetError());
     return 1;
   }
-  std::printf("mw3: renderer %s\n", SDL_GetRendererName(view.renderer));
-  SDL_SetRenderLogicalPresentation(view.renderer, kW, kH, SDL_LOGICAL_PRESENTATION_LETTERBOX);
+  sdlfe::FrameShape shape;
+  webfe::WebRender3D render(sdl_window);
+  if (!render.ok()) return 1;
+  render.set_shape(&shape);
+  FrameWork work;
+  render.after_present = [&work] { work.wait(); };
+
+  if (replay[0]) return replay_shots(render, replay);
 
   // The player's folder is at /mw3 (the page made its tree; files arrive on use), the saves at /save.
   zutl::mount("/mw3");
@@ -239,17 +194,15 @@ int main() {
     return 1;
   }
 
-  WebWindow window(&view);
+  WebWindow window(sdl_window);
   sdlfe::SdlInput input;
-  sdlfe::FrameShape shape;
-  input.window = view.window;
+  input.window = sdl_window;
   input.shape = &shape;
   sdlfe::SdlZinHost zin_host(&input);
   zin::set_host(&zin_host);
   WebClock clock;
   WebAlert alert;
-  WebScreen2D screen(&view);
-  WebRender3D render(&view);
+  sdlfe::SdlScreen2D screen(&render);
   platform::SilentSoundOutput sound;
   sound.clock = &clock;
   platform::SilentMusicOutput music;
@@ -307,7 +260,7 @@ int main() {
         std::printf("mw3: state %s at %.0f ms, pass %d\n", now, emscripten_get_now() - t0, passes);
         if (!core_at && std::strcmp(now, "core") == 0) {
           core_at = emscripten_get_now();
-          view.work_ms = view.work_max = 0, view.work_frames = 0;
+          work.reset();
         }
         last = now;
       }
@@ -343,17 +296,18 @@ int main() {
     }
     char line[512];
     std::snprintf(line, sizeof line,
-                  "{\"result\":%d,\"passes\":%d,\"ms\":%.0f,\"core_ms\":%.0f,\"state\":\"%s\",\"frames3d\":%d,\"presents\":%d,"
+                  "{\"result\":%d,\"passes\":%d,\"ms\":%.0f,\"core_ms\":%.0f,\"state\":\"%s\",\"frames\":%d,\"frames2d\":%d,"
                   "\"draws\":%llu,\"vertices\":%llu,\"textures\":%d,\"texture_mb\":%.1f,\"work_avg_ms\":%.2f,\"work_max_ms\":%.1f}",
-                  result, passes, emscripten_get_now() - t0, core_at ? core_at - t0 : 0.0, last, render.frames, view.presents,
-                  static_cast<unsigned long long>(render.draws), static_cast<unsigned long long>(render.vertices), render.textures,
-                  render.texture_bytes / 1048576.0, view.work_frames ? view.work_ms / view.work_frames : 0.0, view.work_max);
+                  result, passes, emscripten_get_now() - t0, core_at ? core_at - t0 : 0.0, last, render.frames, screen.frames,
+                  static_cast<unsigned long long>(render.draws), static_cast<unsigned long long>(render.vertices_in),
+                  render.textures_made, render.texture_bytes / 1048576.0, work.frames ? work.ms / work.frames : 0.0, work.max);
     std::printf("mw3: done %s\n", line);
     web_report(line);
     ztwod::set_host(nullptr);
     mech3::set_app(nullptr);
   }
   std::free(mission);
+  std::free(replay);
   zin::set_host(nullptr);
   return result;
 }

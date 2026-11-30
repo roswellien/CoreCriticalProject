@@ -106,6 +106,7 @@ add_library(mw3core STATIC
   src/gamez/zutil/zutl_reg.cpp
   src/platform/reg_file.cpp
   src/platform/mipmaps.cpp
+  src/platform/render_record.cpp
   src/mech3/data_folder.cpp
   src/mech3/data_version.cpp
   src/mech3/patch12.cpp
@@ -778,6 +779,7 @@ if(EMSCRIPTEN)
   set(MW3_WEB_ASYNC "ASYNCIFY" CACHE STRING "How the main loop gives the browser its turn: ASYNCIFY or JSPI")
   add_executable(mw3web
     src/frontend/web/web_main.cpp
+    src/frontend/web/web_render3d.cpp
     src/frontend/sdl/sdl_input.cpp
     src/frontend/sdl/sdl_platform.cpp
     src/frontend/sdl/sdl_twod_host.cpp
@@ -789,7 +791,7 @@ if(EMSCRIPTEN)
   target_link_libraries(mw3web PRIVATE mw3core)
   # The native builds' main thread has megabytes of stack; the game's frames need it.
   target_link_options(mw3web PRIVATE --use-port=sdl3 --use-port=sdl3_ttf -s${MW3_WEB_ASYNC} -sSTACK_SIZE=8MB
-                      -sASYNCIFY_STACK_SIZE=1MB -sALLOW_MEMORY_GROWTH -sMAXIMUM_MEMORY=4GB -sFORCE_FILESYSTEM
+                      -sASYNCIFY_STACK_SIZE=1MB -sMIN_WEBGL_VERSION=2 -sMAX_WEBGL_VERSION=2 -sALLOW_MEMORY_GROWTH -sMAXIMUM_MEMORY=4GB -sFORCE_FILESYSTEM
                       -sEXPORTED_RUNTIME_METHODS=FS,UTF8ToString,stringToNewUTF8,HEAPU8,addRunDependency,removeRunDependency)
   set_target_properties(mw3web PROPERTIES OUTPUT_NAME mw3 SUFFIX ".js" RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/web")
   foreach(f index.html mw3-page.js read-test.html)
@@ -1153,6 +1155,9 @@ if(SDL3_FOUND)
   else()
     message(STATUS "FFmpeg's libraries not found: mw3import is not built (brew install ffmpeg; Windows: docs/windows.md)")
   endif()
+  # A renderer recording played into the SDL GPU renderer (docs/web-trial.md, The renderers compared).
+  add_executable(mw3r3dreplay tools/r3dreplay/r3dreplay.cpp)
+  target_link_libraries(mw3r3dreplay PRIVATE mw3core mw3sdl SDL3::SDL3)
   # Plays one game sound through zSound and SDL audio (docs/sound.md).
   add_executable(mw3soundcheck tools/soundcheck/soundcheck.cpp)
   target_link_libraries(mw3soundcheck PRIVATE mw3core mw3sdl SDL3::SDL3)

@@ -104,6 +104,10 @@ class Render3D {
     draw(type, v.data(), count, state);
   }
   virtual void set_fog_color(uint8_t r, uint8_t g, uint8_t b) = 0;  // FOGCOLOR (0x0057bcf0)
+  // Ours: the viewport last set, and the draws so far sent on (a 2D layer laid over them); for the
+  // front ends' Screen2D, which draws through any renderer.
+  virtual void viewport(int* x, int* y, int* w, int* h) const { *x = 0, *y = 0, *w = 640, *h = 480; }
+  virtual void flush() {}
   virtual void present() = 0;      // Flip, or the windowed Blt (0x0057a850 / 0x00577130)
   // FIX (A): the back buffer read back (DirectDraw's Lock read it in the exe;
   // a GPU frame has to be downloaded): 0xAARRGGBB, top row first, at the

@@ -7,7 +7,10 @@ only: it stands for the player's own folder) and its file list at
 /game-manifest.json. The page's log lines and its result arrive by POST and
 go to files in --out.
 
-  serve.py --page <built page dir> --game <MW3 folder> --out <dir> [--port 8770] [--skip video]
+  serve.py --page <built page dir> --game <MW3 folder> --out <dir> [--port 8770] [--skip video] [--files <dir>]
+
+--files serves a folder at /files/ (a renderer recording, docs/web-trial.md);
+a POST to /file/<name> writes <name> into --out (the replay's frames).
 """
 import argparse
 import http.server
@@ -37,8 +40,10 @@ def main():
     ap.add_argument("--out", required=True)
     ap.add_argument("--port", type=int, default=8770)
     ap.add_argument("--skip", action="append", default=[], help="a top folder left out (video)")
+    ap.add_argument("--files", default=None, help="a folder served at /files/")
     a = ap.parse_args()
     page, game, out = (os.path.realpath(p) for p in (a.page, a.game, a.out))
+    files = os.path.realpath(a.files) if a.files else None
     os.makedirs(out, exist_ok=True)
     listing = json.dumps(manifest(game, {s.lower() for s in a.skip})).encode()
 
@@ -51,7 +56,12 @@ def main():
 
         def translate_path(self, path):
             p = urllib.parse.unquote(urllib.parse.urlsplit(path).path)
-            base, rel = (game, p[len("/game/"):]) if p.startswith("/game/") else (page, p.lstrip("/"))
+            if p.startswith("/game/"):
+                base, rel = game, p[len("/game/"):]
+            elif p.startswith("/files/") and files:
+                base, rel = files, p[len("/files/"):]
+            else:
+                base, rel = page, p.lstrip("/")
             full = os.path.realpath(os.path.join(base, rel))
             return full if full == base or full.startswith(base + os.sep) else os.path.join(page, "-")
 
@@ -68,6 +78,9 @@ def main():
         def do_POST(self):
             body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
             name = {"/log": "page.log", "/result": "result.json"}.get(self.path)
+            if self.path.startswith("/file/"):
+                n = os.path.basename(urllib.parse.unquote(self.path[len("/file/"):]))
+                name = n if n and not n.startswith(".") and n not in ("page.log", "result.json") else None
             if name:
                 with open(os.path.join(out, name), "ab" if name == "page.log" else "wb") as f:
                     f.write(body)

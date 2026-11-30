@@ -69,7 +69,7 @@ class SdlWindow : public platform::Window {
 // texture drawn over the whole window by Render3D.
 class SdlScreen2D : public platform::Screen2D {
  public:
-  explicit SdlScreen2D(SdlRender3D* render) : render_(render) {}
+  explicit SdlScreen2D(platform::Render3D* render) : render_(render) {}  // the SDL renderer or the browser's
   void present_16(const uint16_t* pixels, int width, int height, int pitch, bool rgb565) override;
   // A 16-bit pixel (565, else 555) as the layer's RGBA8, opaque.
   static uint32_t rgba(uint16_t pixel, bool rgb565);
@@ -83,7 +83,7 @@ class SdlScreen2D : public platform::Screen2D {
   void upload(const uint16_t* pixels, int width, int height, int pitch, bool rgb565, bool keyed, uint16_t key,
               const uint8_t* alpha = nullptr, const uint16_t* colour = nullptr);
   void draw_layer(int width, int height, bool blend);
-  SdlRender3D* render_;
+  platform::Render3D* render_;
   int32_t texture_ = -1;
   int tw_ = 0, th_ = 0;
   std::vector<uint8_t> rgba_;

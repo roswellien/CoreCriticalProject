@@ -7,9 +7,10 @@ static host could serve it.
 
 The answer is yes. A browser build of the port starts, runs the main menu and
 the campaign's pilot screen, and loads and plays a mission (c1m1) at the
-display's frame rate in headless Chrome. The 3D drawing is a stub in this
-test (it counts what the game draws), so the missing pieces are the 3D
-renderer, sound, the movies and lasting saves. Each is covered below.
+display's frame rate in headless Chrome. The first test stubbed the 3D
+drawing; the WebGL2 renderer has since replaced the stub and draws c1m1 the
+same as the native build (Rendering, below). Sound, the movies and lasting
+saves are still missing. Each is covered below.
 
 ## What was built
 
@@ -18,6 +19,11 @@ renderer, sound, the movies and lasting saves. Each is covered below.
   input, clock, sound, the 2D host, the engine and the app) without the
   launcher, network, editor, mods screens or movies, and runs the original's
   main loop (`App::run`, 0x0058fd70) as written.
+- `src/frontend/web/web_render3d.cpp` (ours): the WebGL2 `platform::Render3D`
+  (Rendering, below). The 2D frames go through the native builds'
+  `SdlScreen2D`, over this renderer.
+- `src/platform/render_record.cpp`, `tools/r3dreplay/` and
+  `tests/web/test_render_match.py`: the renderers compared (below).
 - `src/frontend/web/page/`: the page (`index.html`, `mw3-page.js`) and a
   storage measurement page (`read-test.html`).
 - `tools/web_trial/serve.py`: a test server for this machine only (127.0.0.1).
@@ -40,6 +46,10 @@ python3 tools/web_trial/serve.py --page build-web/web --game <MW3 folder> --out 
 #   ?frames=N      stop after N frames of the mission
 #   ?briefing=1    click CAMPAIGN, a pilot and ACCEPT, as --briefing does
 #   ?trace=1       log every game file found
+#   ?replay=<url>&shots=0,1  a renderer recording played, frames posted back (below)
+
+# The renderers compared (needs build/mw3 and build/mw3r3dreplay too):
+python3 tests/web/test_render_match.py --native build --web build-web --game <MW3 folder> --work <scratch dir>
 ```
 
 ## Results
@@ -54,6 +64,7 @@ Measured in headless Chrome on an Apple M1 Ultra, with MW3 1.2.
 | Mission load (c1m1, Load state to Core) | 0.7 s |
 | Frame rate in the mission | 60 fps (the display's) |
 | The game's own time per frame (3D stubbed) | 7.9 ms average with Asyncify, 7.3 ms with JSPI; one 0.4 s first frame |
+| The same, with the WebGL2 renderer | 7.4 ms average with Asyncify, still 60 fps; 637 textures (15.4 MB with their mip levels) |
 | What a c1m1 frame asks of the 3D | about 1,000 draw calls and 4,000 vertices; 636 textures (10.6 MB) at load |
 | Game files read for the menus | 8 files, 130 MB |
 | Game files read for the menus and c1m1 | 25 files, 192 MB of the 406 MB without video |
@@ -170,18 +181,69 @@ ran without movies (`-nofmv`, and a direct mission start). For the trial:
 
 ## Rendering
 
-The 2D frames (menus, the HUD over a mission) are drawn through SDL's
-renderer on WebGL. The 3D is the missing piece. The native renderer uses
-SDL's GPU API with DXIL, SPIR-V and Metal shaders. SDL's WebGPU backend for
-that API exists in SDL's development branch, but not in a release, nor in the
-SDL that Emscripten ships (3.4.2). It would also need the shaders in WGSL.
+The native renderer uses SDL's GPU API with DXIL, SPIR-V and Metal shaders.
+SDL's WebGPU backend for that API exists in SDL's development branch, but not
+in a release, nor in the SDL that Emscripten ships (3.4.2). So the browser
+build has its own implementation of the port's `platform::Render3D`
+interface: `src/frontend/web/web_render3d.cpp`, on WebGL2, which every
+current browser has, Safari included. The game library is unchanged.
 
-The other way is a WebGL2 implementation of the port's `platform::Render3D`
-interface. The interface is small (textures, transformed and lit vertices
-drawn with a state, clears, fog color, present) and is already what the
-counting stub implements. A c1m1 frame is about 1,000 draws of 4,000
-vertices, well within WebGL2. This way works in every current browser, Safari
-included, and doesn't wait on SDL.
+It follows `sdl_render3d.cpp` step for step:
+- **Shaders.** The same shader math in GLSL ES 3.00. The vertices come in
+  pre-transformed, in screen pixels (Direct3D's TL vertices). Clip w = 1/rhw
+  keeps the textures perspective-correct, and z = (2·sz − 1)·w puts sz itself
+  in GL's depth buffer. Depth is reversed as in the original: cleared to 0,
+  GEQUAL, nearer is larger.
+- **The same states.** The blends (alpha, and the shadow multiply ZERO /
+  SRCCOLOR), fog mixed by the specular alpha, alpha modulate, no culling,
+  clamp or wrap per texture.
+- **The same mip levels**, from `platform::mip_chain`, filtered between
+  levels, anisotropy 8 where the browser offers it.
+- **The same sharp sampling** for the 2D layer.
+- **The back buffer** is kept across a frame's scenes and 2D layers, held
+  and restored for the fades, read back for shots, and fitted into the
+  canvas at present. Fans, strips and points become triangles as in the
+  native renderer; runs of draws with one state go out as one draw.
+
+Two virtuals moved into `platform::Render3D` for this (`viewport()` and
+`flush()`, which SdlRender3D already had) so that `SdlScreen2D` draws the 2D
+frames through either renderer. Wireframe, a debug mode, draws each
+triangle's edges as lines, since WebGL has no line fill.
+
+### The renderers compared
+
+A live run can't be compared across two builds: the frame timing differs, so
+the game state does too. Instead, the comparison records what the game hands
+its renderer and plays the same stream into both renderers:
+
+- `MW3_R3D_RECORD=<file>:<from>:<to>` on the native program writes presents
+  [from, to) of every `Render3D` call, textures included
+  (`platform::RecordingRender3D`, `src/platform/render_record.h`). It first
+  writes the textures alive at `from`, the viewport, fog color and level bias.
+- `mw3r3dreplay <file> <out> <w> <h> <presents>` plays it into the SDL GPU
+  renderer in a hidden window and saves the chosen frames as BMPs.
+- The browser build's `?replay=<url>&shots=<presents>` plays it into WebGL2
+  and posts the same frames back to the test server.
+- `tests/web/test_render_match.py` does all three for c1m1: a native run with
+  a fixed 33 ms frame clock and seed 1, presents 150–155, at 1280 × 960.
+  Then it compares the frames with `tools/web_trial/compare_frames.py`. A
+  frame passes when the mean difference is under 1.5 levels of 255 and at
+  most 0.5% of pixels are more than 48 levels off.
+
+Result on the Mac (Metal) against headless Chrome (WebGL2): all six
+frames pass, at a mean difference of 0.001 levels. The worst single pixel is
+71 levels off: a texel edge filtered a little differently.
+
+Breaks, each restored from a saved copy, and each fails every frame:
+
+| Break | Mean difference | Pixels far off |
+|---|---|---|
+| The fog mix inverted | 111 | 62% |
+| The depth test flipped (LEQUAL) | 115 | 66% |
+| Plain filtering in place of the 2D layer's sharp sampling | 0.9 | 1.3% |
+
+The last break changes only the HUD, and it is caught by the share of
+pixels far off, not by the mean.
 
 ## Sound, input, saves
 
@@ -206,7 +268,7 @@ renderer's line depends on when that backend reaches a release.
 
 | Piece | Sittings | What it takes |
 |---|---|---|
-| WebGL2 Render3D, to a correct c1m1 | 4–5 | The native renderer's states (reversed depth, the blends and shadow multiply, fog, flat shading, alpha modulate, the sharp 2D layer, read-back for shots) as GLSL ES shaders over `platform::Render3D`; then c1m1 shot for shot against the native build |
+| WebGL2 Render3D, to a correct c1m1 | done | `web_render3d.cpp`; c1m1 frame for frame against the native build (Rendering) |
 | Range reads | 2 | Files read in pieces as the game asks, not held whole; or whole files let go once a mission has loaded. Brings the JS heap down from the 196 MB measured |
 | Sound and music | 1–2 | The SDL sound output (it already builds for the browser) behind the first click's audio unlock; the music tracks from the player's folder |
 | Pointer lock and gamepads | 1–2 | SDL's relative mouse as the browser's pointer lock in a mission, let go on the menus; gamepads through SDL's joystick layer (the browser's Gamepad API) |
@@ -215,8 +277,8 @@ renderer's line depends on when that backend reaches a release.
 | Hosting on a static host | 1 | A build that writes the page's files, compressed, with cache headers; published by the repo's CI to a static host, nothing processed on our servers |
 | The campaign run through | 1–2 | A whole campaign in the browser: a pilot made, missions won and lost, the between-mission screens, movies skipped cleanly, saves across a reload; the idle yield on spinning passes |
 
-Total to a playable campaign trial: **14 to 19 sittings**. The renderer is
-the largest piece and the one that most decides the total.
+Total to a playable campaign trial: **14 to 19 sittings**, of which the
+renderer's 4 to 5 are done (in about one sitting), leaving 10 to 14.
 
 ## Changes to shared code
 
@@ -232,10 +294,20 @@ the Windows cross-compile still compile the changed files:
 - `zimg_texture.cpp`, `cls_mechlib_json.cpp`, `veh_basic_controls.cpp`: the
   missing `<cstdlib>` includes, which the native standard libraries had been
   pulling in indirectly.
+- `platform::Render3D` gained `viewport()` and `flush()` (SdlRender3D's own,
+  now overrides), and `SdlScreen2D` takes any `Render3D`. Native behavior is
+  unchanged. Checked by the SdlScreen2D tests (`sdl_layer_*`,
+  `sdl_layers_keep_the_3d_viewport`), the renderer's shot test and a c1m1
+  run with the pause overlay (`sdl_program_frames_end_a_paused_mission`).
+- `mw3_main.cpp`: `MW3_R3D_RECORD` wraps the renderer in the recorder; unset,
+  nothing changes.
 
 ## Not checked
 
-- Any 3D drawing (stubbed), sound, the movies, lasting saves.
+- Missions other than c1m1 in the browser, and the effects c1m1's first
+  seconds don't show (shadows, explosions, the fades), are not yet compared.
+  The recorder takes any presents, so more cases are more recordings.
+- Sound, the movies, lasting saves.
 - A whole campaign run: the menus through the pilot screen, and a direct
   start into c1m1, were run. The pilot screen's ACCEPT needs a pilot name,
   which the scripted clicks don't type.

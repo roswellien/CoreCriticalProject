@@ -169,6 +169,7 @@ extern "C" const char mw3_version_tag[] = "MW3-PROGRAM-VERSION:" MW3_VERSION;
 #include "mech3/turret.h"
 #include "platform/pointer_hands_off.h"
 #include "platform/reg_file.h"
+#include "platform/render_record.h"
 #include "platform/silent_sound.h"
 
 namespace {
@@ -1755,7 +1756,20 @@ int run(const Args& a, platform::VideoForWindows* vfw) {
   sound_clock.c = &movie_clock;
   const bool stepped = !a.movie.empty() && a.nosound;
   sdlfe::SdlAlert alert(window.sdl(), a.hidden);
-  sdlfe::SdlScreen2D screen(window.render());
+  // MW3_R3D_RECORD=<file>:<from>:<to> (ours, checks): presents [from, to) of what the game hands the renderer,
+  // written for replay into another (platform/render_record.h; the browser's renderer compared, docs/web-trial.md).
+  std::unique_ptr<platform::RecordingRender3D> r3d_record;
+  if (const char* rec = std::getenv("MW3_R3D_RECORD")) {
+    const std::string spec = rec;
+    const size_t c1 = spec.rfind(':', spec.rfind(':') - 1), c2 = spec.rfind(':');
+    if (c1 != std::string::npos && c2 != std::string::npos && c1 < c2) {
+      r3d_record = std::make_unique<platform::RecordingRender3D>(window.render(), spec.substr(0, c1),
+                                                                 std::atoi(spec.c_str() + c1 + 1), std::atoi(spec.c_str() + c2 + 1));
+      std::printf("mw3: recording the renderer's calls to %s\n", spec.substr(0, c1).c_str());
+    }
+  }
+  platform::Render3D* const render3d = r3d_record ? static_cast<platform::Render3D*>(r3d_record.get()) : window.render();
+  sdlfe::SdlScreen2D screen(render3d);
   std::unique_ptr<platform::SoundOutput> sound;
   if (a.nosound) {
     auto silent = std::make_unique<platform::SilentSoundOutput>();
@@ -1771,7 +1785,7 @@ int run(const Args& a, platform::VideoForWindows* vfw) {
   mech3::Platform p;
   p.window = &window, p.alert = &alert, p.clock = &clock, p.input = &input, p.force = &force, p.vfw = vfw, p.sound = sound.get();
   if (stepped) p.movie_clock = &movie_clock;
-  p.music = music.get(), p.files = &files, p.render = window.render(), p.screen = &screen;
+  p.music = music.get(), p.files = &files, p.render = render3d, p.screen = &screen;
   p.window_width = a.win_w, p.window_height = a.win_h;
   // The registry's keys as a file in the write dir (docs/settings.md).
   platform::RegFile settings(a.write_dir.empty() ? std::string() : a.write_dir + "/settings.reg");
