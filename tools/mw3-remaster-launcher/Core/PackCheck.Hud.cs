@@ -77,8 +77,9 @@ public static partial class PackCheck
     // can redirect a portable spelling outside the pack or to a different in-pack file.
     private static void RefuseHudLinks(string packFolder, string relativePath, string what)
     {
-        // Path.GetDirectoryName never returns a trailing separator, so a root that keeps
-        // one would never match and the walk would go on above the pack folder.
+        // Path.GetDirectoryName drops a trailing separator (except on a drive root, which
+        // the trim also leaves alone), so a root that keeps one would never match and the
+        // walk would go on above the pack folder.
         var root = Path.TrimEndingDirectorySeparator(Path.GetFullPath(packFolder));
         var path = Path.GetFullPath(Path.Combine(root, relativePath));
         var prefix = Path.EndsInDirectorySeparator(root) ? root :
@@ -174,7 +175,9 @@ public static partial class PackCheck
             var piece = new byte[65536];
             while (registryBytes.Length <= registryLimit)
             {
-                int pieceLength = stream.Read(piece, 0, piece.Length);
+                long bytesUntilOnePastLimit = registryLimit + 1 - registryBytes.Length;
+                int request = (int)Math.Min(piece.Length, bytesUntilOnePastLimit);
+                int pieceLength = stream.Read(piece, 0, request);
                 if (pieceLength == 0) break;
                 registryBytes.Write(piece, 0, pieceLength);
             }

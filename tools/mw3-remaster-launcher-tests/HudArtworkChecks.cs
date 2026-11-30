@@ -550,7 +550,10 @@ internal static class HudArtworkChecks
     private static void PackBelowJunctionWithTrailingSeparator()
     {
         using var pack = new Fixture();
-        var junction = Path.Combine(Path.GetDirectoryName(pack.Folder)!, "junction");
+        // The junction lives in its own folder: one inside its own target would be a
+        // cycle on disk if this test were stopped before the cleanup below.
+        var junctionHome = Directory.CreateTempSubdirectory("MW3HudJunction-");
+        var junction = Path.Combine(junctionHome.FullName, "junction");
         PackEntryTickChecks.CreateJunction(junction, Path.GetDirectoryName(pack.Folder)!);
         try
         {
@@ -560,7 +563,22 @@ internal static class HudArtworkChecks
             pack.Expect("pack below a junction, trailing separator", Array.Empty<string>(),
                 folder: throughJunction + Path.DirectorySeparatorChar);
         }
-        finally { Directory.Delete(junction); }
+        finally
+        {
+            // Remove the junction itself first; a recursive delete must not follow it.
+            Directory.Delete(junction);
+            junctionHome.Delete();
+        }
+    }
+
+    // The registry is read in 64 KiB pieces, so one larger than a piece must still be
+    // read whole. JSON allows trailing white space, which makes a large valid registry.
+    private static void RegistryLargerThanOneReadPiece()
+    {
+        using var pack = new Fixture();
+        var padded = pack.Registry.ToJsonString() + new string(' ', 200_000);
+        pack.Save(Encoding.UTF8.GetBytes(padded));
+        pack.Expect("registry larger than one read piece", Array.Empty<string>());
     }
 
     private static void UnsupportedProfileDoesNotCountAsTheOneHudBinding()
@@ -603,6 +621,7 @@ internal static class HudArtworkChecks
         HeaderReadAndCatalogue();
         Links();
         PackBelowJunctionWithTrailingSeparator();
+        RegistryLargerThanOneReadPiece();
         UnsupportedProfileDoesNotCountAsTheOneHudBinding();
         UnreadableFiles();
         Console.WriteLine(
