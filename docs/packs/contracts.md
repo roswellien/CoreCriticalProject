@@ -20,7 +20,9 @@ everything is implemented. What is built today is the status in [README.md](READ
 
 The Python pack check and the launcher's install check enforce typed HUD bindings,
 registry checks, catalogue names, MW3H-v1 resources and byte limits. The runtime can read
-and resolve named HUD records. Nothing loads them at start, reports them or draws them yet.
+and resolve named HUD records, and the GPU HUD can look up and draw named artwork when
+given the resolved winners. Nothing selects packs or supplies those winners at start yet,
+so nothing is drawn from packs at startup, and the contextual report is pending.
 The example tests also validate the binding and registry schemas directly. The runtime's
 content report emits version 1.0. Both report readers check only the first version number
 and validate against the shared report schema. Built with this schema, they accept report
@@ -89,8 +91,10 @@ explains. A new runtime rule gets its code here only. "Pack check" codes are all
 The runtime adds its existing mod warnings under codes starting `mod-`.
 
 The Python pack check and the launcher's install check enforce the typed HUD error
-rules. The runtime can read and resolve named HUD records. Nothing loads them at start,
-reports them or draws them yet. The four resolver/draw codes are warnings and
+rules. The runtime can read and resolve named HUD records, and the GPU HUD can look up
+and draw named artwork when given the resolved winners. Nothing selects packs or supplies
+those winners at start yet, so nothing is drawn from packs at startup, and the contextual
+report is pending. The four resolver/draw codes are warnings and
 leave the record available; they explain why it did not draw. The other HUD codes are
 errors. Every install-time error rejects the pack. At runtime, a manifest error, including
 an invalid or unsupported typed binding, excludes the whole pack. Repeating
@@ -144,7 +148,9 @@ bindings.
 The Python pack check and the launcher's install check enforce these typed-profile
 rules and contract 4's HUD rules. The base schema still accepts these bindings as legacy;
 the checks also apply the closed binding schema below. The runtime can read and resolve
-named HUD records. Nothing loads them at start, reports them or draws them yet.
+named HUD records, and the GPU HUD can look up and draw named artwork when given the
+resolved winners. Nothing selects packs or supplies those winners at start yet, so nothing
+is drawn from packs at startup, and the contextual report is pending.
 
 A named artwork binding has `kind: ui`, `target: game:mw3` and
 `files: {"registry": "ui/hud.json"}`. The path is an example, relative to the pack root.
@@ -684,8 +690,10 @@ For each native draw, first try standalone legacy inputs in effective order. Rep
 `--cc-hud-artwork` inputs keep command-line occurrence order and first identity wins.
 When such arguments are present they replace saved `cc_hud_artwork` inputs; otherwise
 saved inputs keep configuration-file order. These legacy matches outrank all
-pack-library matches. Today only that standalone legacy path exists; pack-library HUD
-resolution is later work. Do not reorder or deduplicate the standalone input list.
+pack-library matches. Today only that standalone legacy path draws: the GPU HUD can
+look up pack-library named/legacy records when given resolved winners, but nothing
+supplies them at start, so no pack artwork is drawn yet. Do not reorder or deduplicate
+the standalone input list.
 
 After that prefix, walk selected eligible packs in order. Within each pack, try its
 valid named record first, then matching legacy `hud` bindings by ascending manifest

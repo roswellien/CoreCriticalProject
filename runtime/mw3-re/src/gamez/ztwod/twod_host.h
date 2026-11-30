@@ -1,7 +1,9 @@
 #pragma once
 #include <cstdarg>
 #include <cstdint>
+#include <map>
 #include <memory>
+#include <string>
 
 #include "gamez/zgame/unported.h"
 
@@ -59,6 +61,17 @@ class Host : public zgame::Unported {
   // True when the image holds text the host drew (DrawTextA into an image DC).
   // The HD menu path samples such images sharply when it cannot re-rasterise them.
   virtual bool is_text_image(const zimg::Texture*) { return false; }
+  // Ours (named HUD artwork seam): a host-owned side table from a live texture
+  // pointer to the name it was image_get'd under. The pointer only indexes a
+  // lifetime record; its numeric address is never a public identity, and no
+  // Texture or HUD layout changes. Generated images (HudPanel::set_size,
+  // FontText, Object2D/cursor buffers) never pass image_get, so they never
+  // acquire a name; text or generated writes into an image clear any name it
+  // had, and every free path (image_release, free_image, texture_free, raw
+  // zimg frees) clears it, so a reused address starts unnamed.
+  const std::string* image_name(const zimg::Texture* image) const;
+  void remember_image_name(const zimg::Texture* image, const char* name);
+  void forget_image_name(const zimg::Texture* image);
   // zImage.
   virtual zimg::Texture* image_get(const char* name);                 // 0x005179d0: cached, by name
   virtual zimg::Texture* image_release(zimg::Texture* image);         // 0x00517b10: returns 0
@@ -160,6 +173,9 @@ class Host : public zgame::Unported {
   virtual void SetBkColor(Handle dc, uint32_t color);
   virtual void SetBkMode(Handle dc, int32_t mode);
   virtual uint32_t GetLastError();
+
+ private:
+  std::map<const zimg::Texture*, std::string> image_names_;
 };
 
 Host& host();
