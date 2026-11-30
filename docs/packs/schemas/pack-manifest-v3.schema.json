@@ -151,7 +151,7 @@
       }
     },
     "hud_visual": {
-      "description": "Closed HUD binding. The Python pack check dispatches and validates this profile.",
+      "description": "Closed HUD binding. Python and launcher pack checks validate this profile.",
       "type": "object",
       "additionalProperties": false,
       "required": [

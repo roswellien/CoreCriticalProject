@@ -72,7 +72,7 @@ class ExamplePacks(unittest.TestCase):
                 found_codes = [problem.code for problem in problems]
                 # A runtime-only fault must look valid here; otherwise the example
                 # would be testing a pack rule under the runtime rule's name.
-                found_by_pack_check = entry["found_by"] in ("pack-check", "typed-pack-check")
+                found_by_pack_check = entry["found_by"] == "pack-check"
                 expected_codes = [entry["code"]] if found_by_pack_check else []
                 self.assertEqual(found_codes, expected_codes)
 

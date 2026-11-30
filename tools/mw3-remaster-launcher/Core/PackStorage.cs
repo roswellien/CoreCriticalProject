@@ -180,6 +180,10 @@ public static class PackStorage
                 }
                 var problems = PackCheck.CheckManifest(root);
                 if (problems.Count > 0) throw new InvalidDataException(problems[0].Line);
+                // Typed fields may deliberately fail the legacy schema. Report their
+                // profile/closed-schema code before strongly typed deserialization.
+                problems = PackCheck.CheckHudBindings(root);
+                if (problems.Count > 0) throw new InvalidDataException(problems[0].Line);
             }
             else ValidateUniqueProperties(root);
         }

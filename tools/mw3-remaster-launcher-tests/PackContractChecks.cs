@@ -371,16 +371,9 @@ namespace MW3RemasterLauncherTests
                 if (foundBy == "pack-check")
                 {
                     var actualCodes = problems.Select(problem => problem.Code)
-                        .Distinct(StringComparer.Ordinal).ToArray();
+                        .ToArray();
                     Assert(actualCodes.SequenceEqual(new[] { expectedCode }),
                         $"Fixture '{name}' expected only '{expectedCode}', got: " +
-                        string.Join("; ", problems.Select(problem => problem.Line)));
-                }
-                else if (foundBy == "typed-pack-check")
-                {
-                    // The launcher's own check does not enforce the typed HUD rules yet.
-                    Assert(problems.All(problem => problem.Code == expectedCode),
-                        $"Fixture '{name}' expected no problems or only '{expectedCode}', got: " +
                         string.Join("; ", problems.Select(problem => problem.Line)));
                 }
                 else if (foundBy == "runtime")
@@ -409,6 +402,7 @@ namespace MW3RemasterLauncherTests
             CheckSchemaSubset();
             CheckVisualKindRules();
             CheckLegacyManifestBehavior();
+            HudArtworkChecks.Run();
 
             // 3. Test pack installation, UI display, staging cleanup, and uninstallation
             Console.WriteLine("Testing schema 3 pack installation, staging cleanup, and uninstallation...");
