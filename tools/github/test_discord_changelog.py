@@ -219,6 +219,78 @@ class ChangelogTests(unittest.TestCase):
                 send.assert_not_called()
                 self.assertIn("Dry run", output.getvalue())
 
+    def test_queue_accepts_exactly_one_owner_payload_for_today(self):
+        def record(day=DAY, author=dc.QUEUE_OWNER_ID, value=None):
+            if value is None:
+                value = {"version": "1.0.62-preview", "updates": ["Fixed X"], "known_issues": []}
+            return {
+                "user": {"id": author}, "author_association": "OWNER",
+                "body": f"<!-- corecritical-discord-nightly:{day} -->\n" + json.dumps(value),
+            }
+
+        today = record()
+        result = dc.staged_inputs([record("2026-11-25"), today, record(author=123)], DAY)
+        self.assertEqual(result["version"], "1.0.62-preview")
+        self.assertTrue(result["live"])
+        self.assertIsNone(dc.staged_inputs([record(value={"skip": True})], DAY))
+        for comments in (
+            [], [today, today], [record(author=123)], [record("2026-11-25")],
+            [record(value={"skip": 1})], [record(value={"version": "1.0.62-preview"})],
+            [record(value={"version": "invalid", "updates": ["x"], "known_issues": []})],
+            [record("2026-11-25")] * 99 + [today],
+        ):
+            with self.subTest(count=len(comments)), self.assertRaises(dc.ChangelogError):
+                dc.staged_inputs(comments, DAY)
+
+    def test_collect_dry_validates_without_webhook_or_reservation(self):
+        env = {
+            "GITHUB_EVENT_NAME": "schedule", "GITHUB_REPOSITORY": dc.REPO,
+            "GITHUB_REF": dc.REF, "GITHUB_RUN_ATTEMPT": "1",
+        }
+        response = {**grouped(updates=["Fixed X"]), "live": True}
+        with (
+            patch.dict(dc.os.environ, env, clear=True),
+            patch.object(dc, "today_mountain", return_value=DAY),
+            patch.object(dc, "collect_nightly", return_value=response),
+            patch.object(dc, "check_webhook") as webhook,
+            patch.object(dc, "reservations") as reservation,
+            patch.object(dc, "action_output") as output,
+        ):
+            dc.main(["sender", "collect"])
+            webhook.assert_not_called()
+            reservation.assert_not_called()
+            self.assertEqual(output.call_args_list[0].args, ("ready", "true"))
+            self.assertEqual(json.loads(output.call_args_list[1].args[1]), response)
+
+    def test_nightly_context_requires_activation_and_first_run(self):
+        env = {
+            "GITHUB_EVENT_NAME": "schedule", "GITHUB_REPOSITORY": dc.REPO,
+            "GITHUB_REF": dc.REF, "GITHUB_RUN_ATTEMPT": "1", "NIGHTLY_LIVE": "true",
+        }
+        dc.check_live_context({"live": True}, env)
+        for wrong in ({"NIGHTLY_LIVE": ""}, {"GITHUB_RUN_ATTEMPT": "2"}, {"GITHUB_EVENT_NAME": "push"}):
+            with self.assertRaises(dc.ChangelogError):
+                dc.check_live_context({"live": True}, {**env, **wrong})
+
+    def test_scheduled_recovery_skips_existing_reservation(self):
+        data = {**grouped(updates=["Fixed X"]), "live": True}
+        env = {
+            "GITHUB_EVENT_NAME": "schedule", "GITHUB_REPOSITORY": dc.REPO, "GITHUB_REF": dc.REF,
+            "GITHUB_RUN_ATTEMPT": "1", "NIGHTLY_LIVE": "true", "NIGHTLY_INPUTS": json.dumps(data),
+        }
+        with (
+            patch.dict(dc.os.environ, env, clear=True),
+            patch.object(dc, "today_mountain", return_value=DAY),
+            patch.object(dc, "reservations", return_value=[42]),
+            patch.object(dc, "check_webhook") as check_webhook,
+            patch.object(dc, "send_once") as send,
+            patch.object(dc, "action_output") as output,
+        ):
+            dc.main(["sender", "reserve"])
+            check_webhook.assert_not_called()
+            send.assert_not_called()
+            output.assert_called_once_with("send", "false")
+
     def test_mountain_date_in_winter_and_summer(self):
         datetime = dt.datetime
         for month, date in ((1, "2026-01-14"), (7, "2026-07-14")):
