@@ -1,18 +1,19 @@
 # The Setups' old-installs pass (installer.iss ClearOldInstall; re-setup-kit docs/plan-old-installs.md, section 7) run
-# against the plan's table on a Windows machine, headless: MechWarrior 3 alone, Pirate's Moon or the MW1 Remake, each a
+# against the plan's table on a Windows machine, headless: MechWarrior 3 alone, Pirate's Moon, the MW1 Remake or the
+# MW1 Rebuild (mech1-re, -Game mw1r), each a
 # Setup twin (a stand-in AppId) built here with /DOldInstallsRoot=<Work>\old, so every candidate folder is a fixture
 # under Work and no real install, registration or Program Files folder is looked at. The real installs' registrations
 # and folders, the shortcuts and the family folder's record are compared before and after (and the shortcuts and the
 # record put back after each run).
 #
-#   old_install_cases.ps1 -Work <empty scratch folder> -Game mw3|pm|mw1 -Iss <installer.iss in a checkout>
+#   old_install_cases.ps1 -Work <empty scratch folder> -Game mw3|pm|mw1|mw1r -Iss <installer.iss in a checkout>
 #                         -AppId <stand-in> [-SharedAppId <stand-in, mw3>] [-Breaks]
 # -Breaks also builds three broken Setups (the sums ignored, the Setup proof ignored, the install\ guard dropped) and
 # expects each to fail the rows that catch it. Run it in an administrator shell; the unwritable row runs the Setup
 # for the current user under a basic-user token (runas /trustlevel).
 param(
   [Parameter(Mandatory = $true)][string]$Work,
-  [Parameter(Mandatory = $true)][ValidateSet('mw3', 'pm', 'mw1')][string]$Game,
+  [Parameter(Mandatory = $true)][ValidateSet('mw3', 'pm', 'mw1', 'mw1r')][string]$Game,
   [Parameter(Mandatory = $true)][string]$Iss,
   [Parameter(Mandatory = $true)][string]$AppId,
   [string]$SharedAppId = '',
@@ -21,7 +22,8 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 $Uninstall = 'SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall'
-$Real = @('8C7000EA-0732-4C93-ACD2-A39F84FC8CCD', '920C98A6-550D-41A3-839E-540B93B8F40D', '797310CA-3FB8-4FBB-8D21-47E588714765', 'C33F5AC5-1EFA-4952-81EA-A76A9A48AF28')
+$Real = @('8C7000EA-0732-4C93-ACD2-A39F84FC8CCD', '920C98A6-550D-41A3-839E-540B93B8F40D', '797310CA-3FB8-4FBB-8D21-47E588714765', 'C33F5AC5-1EFA-4952-81EA-A76A9A48AF28',
+          '56BFB0C4-541E-42DD-909E-874C8EDA0D47')
 if ($Game -eq 'mw3' -and -not $SharedAppId) { throw 'mw3 takes -SharedAppId (a stand-in), else the Setup reads the real shared key' }
 if ($Real -contains $AppId -or $Real -contains $SharedAppId) { throw 'a real AppId: these cases take stand-ins only' }
 if (-not $Work.StartsWith('E:\claude-files\scratch\', 'OrdinalIgnoreCase')) { throw 'Work goes under E:\claude-files\scratch' }
@@ -32,6 +34,7 @@ switch ($Game) {
   'mw3' { $OldName = 'MechWarrior 3 Rebuild'; $Family = 'BattleTech\MechWarrior 3'; $Program = 'mw3.exe'; $Key = 'mw3'; $Players = 'install' }
   'pm'  { $OldName = "Pirate's Moon Rebuild"; $Family = "BattleTech\Pirate's Moon"; $Program = 'mw3pm.exe'; $Key = 'pm'; $Players = 'install' }
   'mw1' { $OldName = 'MechWarrior 1 Remake'; $Family = ''; $Program = 'mw1.exe'; $Key = 'mw1'; $Players = 'install' }
+  'mw1r' { $OldName = 'MechWarrior 1 Rebuild'; $Family = 'BattleTech\MechWarrior 1 Rebuild'; $Program = 'mw1r.exe'; $Key = 'mw1r'; $Players = 'install' }
 }
 foreach ($g in @($AppId, $SharedAppId) | Where-Object { $_ }) {
   foreach ($k in "HKLM:\$Uninstall\{$g}_is1", "HKCU:\$Uninstall\{$g}_is1") { if (Test-Path $k) { throw "a stand-in registration is left from an earlier run: $k" } }
@@ -56,7 +59,7 @@ function Real-State() {
     }
   }
   foreach ($base in $env:ProgramFiles, ${env:ProgramFiles(x86)}, (Join-Path $env:LOCALAPPDATA 'Programs')) {
-    foreach ($n in 'MechWarrior 3 Rebuild', "Pirate's Moon Rebuild", 'MechWarrior 1 Remake', 'BattleTech') {
+    foreach ($n in 'MechWarrior 3 Rebuild', "Pirate's Moon Rebuild", 'MechWarrior 1 Remake', 'MechWarrior 1 Rebuild', 'BattleTech') {
       $d = Join-Path $base $n
       if (Test-Path -LiteralPath $d) { $lines += Get-ChildItem -LiteralPath $d -Recurse -Force -File -ErrorAction SilentlyContinue | ForEach-Object { "$($_.FullName) $($_.Length) $($_.LastWriteTimeUtc.Ticks)" } }
     }
@@ -108,7 +111,7 @@ foreach ($n in $TableFiles.Keys) {
   $tmp = Join-Path $Work 'tmp-sum.txt'; [IO.File]::WriteAllText($tmp, $TableFiles[$n]); $TableLines += "$(Sha $tmp)  $n"; Remove-Item $tmp
 }
 $Dir = Split-Path -Parent (Resolve-Path $Iss)
-$Table = if ($Game -eq 'mw1') { Join-Path $Dir 'known-files.txt' } else { Join-Path $Dir '..\package\known-files.txt' }
+$Table = if ($Game -in 'mw1', 'mw1r') { Join-Path $Dir 'known-files.txt' } else { Join-Path $Dir '..\package\known-files.txt' }
 Add-Content -LiteralPath $Table -Value $TableLines
 $Stub = Join-Path $Work 'stub'
 Put (Join-Path $Stub $Program) 'stub'
@@ -117,6 +120,8 @@ switch ($Game) {
   'mw3' { $Defines += '/DStem=Mech3', "/DAloneAppId=$AppId", "/DSharedAppId=$SharedAppId" }
   'pm'  { $Defines += "/DPmAppId=$AppId" }
   'mw1' { $Defines += "/DMw1AppId=$AppId" }
+  # mech1-re's Setup takes its stand-in names with the AppId (build_package.py setup_stand_ins), all three or none.
+  'mw1r' { $s8 = $AppId.Substring(0, 8); $Defines += "/DAppGuid=$AppId", "/DAppTitle=MechWarrior 1 Rebuild stand-in $s8", "/DRootRecordName=battletech-root-stand-in-$s8.txt" }
 }
 $Text = [IO.File]::ReadAllText((Resolve-Path $Iss))
 $BreakEdits = [ordered]@{
