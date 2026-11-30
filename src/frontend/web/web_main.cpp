@@ -30,6 +30,7 @@
 #include "frontend/web/web_files.h"
 #include "frontend/web/web_input.h"
 #include "mech3/game_editor.h"
+#include "mech3/game_setup.h"
 #include "platform/reg_file.h"
 #include "rekit/zip.h"
 #include "frontend/web/web_music.h"
@@ -57,6 +58,13 @@ EM_JS(int, web_query_int, (const char* key, int fallback), {
 EM_JS(char*, web_query_text, (const char* key), {
   const v = new URLSearchParams(location.search).get(UTF8ToString(key)) || "";
   return stringToNewUTF8(v);
+});
+// A problem with the game's folder, on the page (fatal: the game does not start).
+EM_JS(void, web_problem, (const char* what, int fatal), {
+  const t = UTF8ToString(what);
+  const s = document.getElementById("problem");
+  if (s) s.hidden = false, s.textContent += (s.textContent ? " " : "") + (fatal ? "" : "Note: ") + t;
+  Module.print("mw3: " + (fatal ? "cannot start: " : "warning: ") + t);
 });
 EM_JS(void, web_report, (const char* what), { Module.mw3Report && Module.mw3Report(UTF8ToString(what)); });
 // The sound check's (docs/web-trial.md, Sound): the page's tap on what reaches Web Audio.
@@ -508,6 +516,19 @@ int main() {
   mech3::MountFiles files;
   // The registry's keys as a file in the write folder, as natively (docs/settings.md); kept with the saves.
   platform::RegFile settings("/save/settings.reg");
+
+  // As the launcher's PLAY (game_setup.h, start_check): a folder the game cannot start from said plainly, the
+  // missions that will not load said and played past.
+  const mech3::setup::Result found = mech3::setup::start_check("/mw3", "/save", false);
+  for (const std::string& w : found.warnings) web_problem(w.c_str(), 0);
+  if (!found.ok) {
+    std::string said = found.summary;
+    const size_t at = said.find(" /mw3 has ");
+    if (at != std::string::npos) said.replace(at, 10, " the folder has ");
+    web_problem(said.c_str(), 1);
+    web_report(("{\"problem\":\"" + said + "\"}").c_str());
+    return 1;
+  }
 
   mech3::Platform p;
   p.window = &window, p.alert = &alert, p.clock = &clock, p.input = &input, p.sound = &sound;

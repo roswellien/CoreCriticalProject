@@ -196,21 +196,9 @@ function say(line) {
   trial.lines.push(`${(performance.now() - trial.started).toFixed(0)} ${line}`);
 }
 
-// The source: where a game file's bytes come from.
-const source = {
-  async manifest() {
-    const r = await fetch("/game-manifest.json");
-    return r.json();
-  },
-  // Bytes [offset, offset + length) of a game file (an HTTP range from the test server).
-  async readRange(rel, offset, length) {
-    const r = await fetch("/game/" + rel.split("/").map(encodeURIComponent).join("/"),
-                          { headers: { Range: `bytes=${offset}-${offset + length - 1}` } });
-    if (r.status !== 206 && r.status !== 200) throw new Error(`${rel}: ${r.status}`);
-    const data = new Uint8Array(await r.arrayBuffer());
-    return r.status === 206 ? data : data.subarray(offset, offset + length);
-  },
-};
+// The source: where a game file's bytes come from (game-folder.js: the player's folder, its copy, or the
+// test server), set once the player has given it.
+let source = null;
 
 // ?pads=xbox,ds4 (the input test only): made-up gamepads as Chrome describes real ones, in place of the
 // browser's, for web_main's ?padcheck=. Module.mw3PadPress(i) moves pad i as the native gamepad test does.
@@ -397,7 +385,11 @@ var Module = {
     },
     () => {
       Module.addRunDependency("manifest");
-      source.manifest().then((list) => {
+      gameFolder.choose().then((s) => {
+        source = s;
+        say(`trial: game files from ${s.route} (${s.name})`);
+        return s.manifest();
+      }).then((list) => {
         const FS = Module.FS;
         let total = 0;
         for (const [rel, size] of list) {
@@ -417,6 +409,11 @@ var Module = {
           return open.apply(this, arguments);
         };
         Module.removeRunDependency("manifest");
+      }).catch((e) => {
+        say("trial: the game files could not be read: " + (e.message || e));
+        document.getElementById("status").textContent = "The game files could not be read: " + (e.message || e);
+        flushLines();
+        post("/result", JSON.stringify({ abort: "game files: " + (e.message || e) }));
       });
     },
   ],
@@ -461,6 +458,7 @@ var Module = {
     r.mb_read = +(trial.bytes / 1048576).toFixed(1);
     r.read_ms = Math.round(trial.readMs);
     r.misses = trial.misses;
+    r.source = source ? source.route : null;
     r.page_ms = Math.round(performance.now() - trial.started);
     if (performance.memory) r.js_heap_mb = +(performance.memory.usedJSHeapSize / 1048576).toFixed(1);
     r.wasm_heap_mb = +(Module.HEAPU8.length / 1048576).toFixed(1);

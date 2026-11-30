@@ -201,6 +201,79 @@ disk's speed instead.
 - In place, nothing is stored; the price is the permission prompt on later
   visits.
 
+### The game folder in the page (`page/game-folder.js`)
+
+Built as above. The game asks one source for a listing and byte ranges
+(`source.manifest()`, `source.readRange()`), and the page picks the source
+before the game starts:
+
+- **In place** (Chrome, Edge; the browser has `showDirectoryPicker`): the
+  player picks the folder. Its handle is kept in IndexedDB. On the next
+  visit the page offers "Continue with ...", and the browser asks once
+  before the game reads it. If the player picks the folder above the game,
+  the game is found one level down.
+- **A copy** (Firefox, Safari): the player picks the folder through
+  `<input webkitdirectory>`. Its files, without `video`, go into OPFS
+  (`mw3-game/`), with progress shown in MB. `copy-complete.json` is written
+  last, so a copy without it is treated as unfinished and made again. If
+  the copy fails, nothing is kept and the page says the browser may be
+  short of space. Writing uses `createWritable`, or a worker's sync access
+  handle where a browser lacks it (older Safari).
+- **A month unused:** each start of the copy records the time
+  (`localStorage`). The first visit after 30 days drops the copy before
+  anything else, and says so. The saves are kept.
+- **"Remove game files (keep my saves)":** two clicks within five seconds.
+  It drops the copy and forgets the folder, then the page starts over. The
+  saves are in their own storage (Saves) and stay.
+- **What counts as the game:** `zbd/reader.zbd` and `Mech3Msg.dll`, in any
+  case, which is what the native start check needs. `web_main` then runs
+  that check (`setup::start_check`, the launcher's PLAY check) on what was
+  found. A folder the game cannot start from is refused in the launcher's
+  words, on the page. Missions that won't load are noted, and the game
+  still starts.
+- The local test server stays a source: a page served with its game
+  listing uses it, unless `?source=folder`.
+
+`tests/web/test_game_folder_web.py`: one headless Chrome profile, a new
+browser process per step, the page served as a static host would serve it.
+Each step checks the game files by the build's `?filecheck=` (CRC32 through
+`fopen`).
+
+1. Saves written.
+2. The copy: the panel, the files read, everything but the movies and
+   the mark, and the copy's 425,937,369 bytes equal to the folder's
+   without `video`.
+3. The copy used again without asking.
+4. In place, the folder above the game picked: the game found and read.
+5. "Continue" with the remembered folder.
+6. The remove button: no copy, the folder forgotten, the saves kept.
+7. The copy through the worker's sync handle.
+8. The last use set back 31 days: dropped and said, the saves kept.
+9. The copy from the picker's files, 159 of them, the game one level down
+   with its movies and a stray file beside it.
+10. A folder with an empty `zbd/reader.zbd`: the game doesn't start, and
+    the page says why.
+
+Headless Chrome has no folder picker, and DevTools can't give the folder
+input a directory: it hands over no files. So step 4 picks a folder handle
+from OPFS, the same kind the picker returns, and step 9 hands the input's
+handler `File`s with their folder paths, made in the page. The buttons are
+pressed with trusted clicks. In this test the copy of 406 MB took 2 to 3 s.
+
+| Break | Caught |
+|---|---|
+| The movies copied | Step 2's listing and bytes, step 7 |
+| Never dropped after a month | Step 8 |
+| The remove keeps the copy | Step 6 |
+| The folder not remembered | Step 5 |
+| The remove deletes the saves too | Steps 6 and 8's saves |
+| A parent folder not looked into | Step 9 |
+| The start check's refusal ignored | Step 10 |
+
+Not checked: the real pickers by hand (Chrome's `showDirectoryPicker`, a
+Firefox or Safari folder input), the permission prompt on a later visit,
+Safari at all, a disk that fills mid-copy, and the copy from a slow disk.
+
 ## Movies
 
 The cutscenes are Indeo 5 AVIs, and browsers have no Indeo decoder. The test
@@ -475,13 +548,15 @@ renderer's line depends on when that backend reaches a release.
 | Sound and music | done | The native mixer through Web Audio; a music player decoding the player's tracks in the page (Sound) |
 | Pointer lock and gamepads | done | The browser's pointer lock as a native window's held mouse; the standard pads as natively (Input) |
 | Saves | done | The write folder in IndexedDB, stored on every change; export and import as one ZIP (Saves) |
-| The page, with both storage routes | 2–3 | Folder access with its handle remembered (Chrome, Edge), the copy into private storage without video (Firefox, Safari), progress, the install checked as the native build checks it, the plain-words errors; JSPI where the browser has it, else Asyncify |
+| The page, with both storage routes | done | Folder access remembered (Chrome, Edge), the copy without the movies (Firefox, Safari), dropped after a month unused, a remove button that keeps the saves, the native start check (The game folder in the page) |
+| JSPI where the browser has it | 1 | A second build with JSPI for browsers that have it, Asyncify for the rest, chosen by the page |
 | Hosting on a static host | 1 | A build that writes the page's files, compressed, with cache headers; published by the repo's CI to a static host, nothing processed on our servers |
 | The campaign run through | 1–2 | A whole campaign in the browser: a pilot made, missions won and lost, the between-mission screens, movies skipped cleanly, saves across a reload; the idle yield on spinning passes |
 
-Total to a playable campaign trial: **14 to 19 sittings**, of which the
-renderer's 4 to 5, the range reads' 2, sound's 1 to 2, input's 1 to 2 and
-saves' 2 are done, leaving 3 to 6.
+Total to a playable campaign trial: **15 to 19 sittings**, of which the
+renderer's 4 to 5, the range reads' 2, sound's 1 to 2, input's 1 to 2,
+saves' 2 and the page's 2 are done, leaving 3 to 4: JSPI, hosting and the
+campaign run.
 
 ## Changes to shared code
 

@@ -9,18 +9,32 @@
   body { margin: 0; background: #000; color: #ccc; font: 14px system-ui, sans-serif; }
   canvas { display: block; margin: 0; width: 1280px; height: 960px; }
   #status, #saves { text-align: center; padding: 8px; }
-  #saves button { font: inherit; margin: 0 6px; }
+  #saves button, #folder button { font: inherit; margin: 0 6px; }
+  #folder { text-align: center; padding: 16px; max-width: 760px; margin: 0 auto; }
+  #folder p { margin: 0 0 12px; }
+  #problem { text-align: center; padding: 16px; color: #f88; }
 </style>
 </head>
 <body>
+<div id="problem" hidden></div>
+<div id="folder" hidden>
+  <p id="folder-say"></p>
+  <button id="folder-continue" hidden>Continue</button>
+  <button id="folder-pick" hidden>Pick the folder</button>
+  <button id="folder-copy" hidden>Pick the folder to copy</button>
+  <input id="folder-input" type="file" webkitdirectory hidden>
+  <p id="folder-progress"></p>
+</div>
 <canvas id="canvas" width="640" height="480" oncontextmenu="event.preventDefault()"></canvas>
 <div id="status">Loading</div>
 <div id="saves">
   <button id="export-saves">Export saves</button>
   <button id="import-saves">Import saves</button>
   <input id="import-file" type="file" accept=".zip,application/zip" hidden>
+  <button id="remove-game">Remove game files (keep my saves)</button>
   <div id="saves-note"></div>
 </div>
+<script src="game-folder.js"></script>
 <script src="mw3-page.js"></script>
 <script src="mw3.js"></script>
 </body>
