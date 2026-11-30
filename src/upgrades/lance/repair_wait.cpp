@@ -14,7 +14,20 @@ std::vector<std::string>& repair_wait_said() {
   return said;
 }
 
-void repair_wait_frame(RepairWait& w, zgame::Handle v, const float pos[3], const float dock[3], float dt) {
+std::string repair_wait_name(const char* pilot, const char* object) {
+  if (pilot && *pilot) return pilot;
+  if (!object || !*object) return "Lancemate";
+  std::string name = object;
+  bool start = true;
+  for (char& c : name) {
+    if (c == '_') c = ' ';
+    if (start && c >= 'a' && c <= 'z') c = static_cast<char>(c - 'a' + 'A');
+    start = c == ' ';
+  }
+  return name;
+}
+
+void repair_wait_frame(RepairWait& w, zgame::Handle v, const char* pilot, const float pos[3], const float dock[3], float dt) {
   if (!zfix::options().small_fixes || w.said || !dock) return;
   const float mx = pos[0] - w.mark[0], mz = pos[2] - w.mark[2];
   if (w.held == 0 || mx * mx + mz * mz > 4.0f) {  // moving: the count starts again from here
@@ -31,11 +44,9 @@ void repair_wait_frame(RepairWait& w, zgame::Handle v, const float pos[3], const
   h.position(me, p);
   const float dx = p[0] - dock[0], dz = p[2] - dock[2];
   if (dx * dx + dz * dz > 30.0f * 30.0f) return;
-  mech3::ai::Pilot pilot;
-  h.pilot_of(v, &pilot);
-  std::string name = pilot.name ? pilot.name : "Lancemate";  // the mech's name, Alan_Mattila
-  for (char& c : name)
-    if (c == '_') c = ' ';
+  mech3::ai::Pilot made;
+  if (!pilot || !*pilot) h.pilot_of(v, &made);  // the mech's object name, Alan_Mattila
+  const std::string name = repair_wait_name(pilot, made.name);
   char line[128];
   std::snprintf(line, sizeof line, "%s: waiting for the field base point to clear", name.c_str());
   h.hud_line(line);

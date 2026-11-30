@@ -10083,7 +10083,7 @@ TEST(mission_c4m1_lancemate_waits_for_the_field_base_point_to_clear_headless) {
   const FreezeRun on = freeze_run(true, false, 0, false);
   show("on the point", on);
   EXPECT(on.first == 1 && on.held && on.alan_repairs == 0 && on.up_at_end);
-  EXPECT(on.said.size() == 1 && on.said[0].find(": waiting for the field base point to clear") != std::string::npos);
+  EXPECT(on.said.size() == 1 && on.said[0] == "Alan Mattila: waiting for the field base point to clear");  // his shown name
   // The exe's path, the same wait, nothing said.
   const FreezeRun exe = freeze_run(false, true, 0, false);
   show("on the point, fixes off (c2m1)", exe);

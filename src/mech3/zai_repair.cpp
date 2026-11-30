@@ -140,7 +140,7 @@ void RepairState::run(float dt) {
   h.position(v, pos);  // the context (0x004cecf0)
   h.forward(v, &fwd[0], &fwd[2]);
   bool timed_out = false;
-  if (phase >= 3 && phase <= 5) upgrades::repair_wait_frame(wait, v, pos, dock, dt);  // ours (Small fixes)
+  if (phase >= 3 && phase <= 5) upgrades::repair_wait_frame(wait, v, b.params.pilot, pos, dock, dt);  // ours (Small fixes)
   switch (phase) {
     case 1:
     case 2: {
