@@ -9087,7 +9087,9 @@ TEST(sdl_old_installs_at_the_start) {
   EXPECT(places.programs == (std::vector<std::string>{(root / "pf64").string(), (root / "pf32").string(), (root / "userpf").string()}));
   EXPECT(places.roots == (std::vector<std::string>{(root / "pf64" / "BattleTech").string(), (root / "userpf" / "BattleTech").string()}));
   // The table built in is the file beside known_files.py, and the kit takes it whole.
-  EXPECT(std::string(sdlfe::mw3_known_files_text()) == text(fs::path(MW3_ASSETS_FOR_TESTS).parent_path() / "tools" / "package" / "known-files.txt"));
+  std::string table_file = text(fs::path(MW3_ASSETS_FOR_TESTS).parent_path() / "tools" / "package" / "known-files.txt");
+  table_file.erase(std::remove(table_file.begin(), table_file.end(), '\r'), table_file.end());  // a CRLF checkout (core.autocrlf): the built-in text is LF
+  EXPECT(std::string(sdlfe::mw3_known_files_text()) == table_file);
   rekit::OldInstallGame game;
   std::string why;
   EXPECT(sdlfe::mw3_old_install_game(places, wd.string(), &game, &why));
