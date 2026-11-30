@@ -201,7 +201,9 @@ class GpuHud final : public zrndr::DrawObserver {
   };
   std::vector<PackReady> packs_ready_;
   using ImageKey = std::pair<std::string, std::string>;
-  std::map<ImageKey, std::shared_ptr<const platform::HudImage>> named_cache_;
+  // Charge key plus the filesystem path actually opened.
+  using NamedCacheKey = std::pair<ImageKey, std::string>;
+  std::map<NamedCacheKey, std::shared_ptr<const platform::HudImage>> named_cache_;
   bool has_pack_legacy_ = false;
   // Pack/source + image path accepted into the combined byte charge, shared
   // by named and legacy records (one charge per distinct path, losers too).

@@ -3697,6 +3697,91 @@ void named_artwork_checks(const std::filesystem::path& directory) {
     host.forget_image_name(&src.tex);
   }
 
+  // Two installed entries share a pack id and relative path but open different
+  // files. The decode cache must not reuse the first file's result (a failure
+  // or other pixels) for the second; the charge is still shared.
+  for (bool first_missing : {true, false}) {
+    const auto folder_a = directory / "install-a";
+    const auto folder_b = directory / "install-b";
+    std::filesystem::create_directories(folder_a);
+    std::filesystem::create_directories(folder_b);
+    std::filesystem::remove(folder_a / "shared.rgba");
+    if (!first_missing)
+      write_mw3h(folder_a / "shared.rgba", 2, 1, 0, 0, 1, 1, {255, 0, 0, 255, 255, 0, 0, 255});
+    write_mw3h(folder_b / "shared.rgba", 2, 1, 0, 0, 1, 1, {0, 0, 255, 255, 0, 0, 255, 255});
+    sdlfe::HudSelectedPackInput first, second;
+    first.source = second.source = "same-id";
+    add_named(first, "compass/tape", (folder_a / "shared.rgba").string(), 0, true);
+    first.named.back().image_path = "ui/shared.rgba";
+    add_named(second, "reticle/on", (folder_b / "shared.rgba").string(), 0, true);
+    second.named.back().image_path = "ui/shared.rgba";
+    sdlfe::HudArtworkSelection selection;
+    selection.decoded_limit_bytes = 8;
+    selection.packs = {first, second};
+    Recorder recorder;
+    sdlfe::GpuHud hud(recorder, options, selection);
+    NamedSource src;
+    host.remember_image_name(&src.tex, "ret_on");
+    begin_mission(hud);
+    zrndr::blit16(&src.tex, 0, 0, 0, nullptr);
+    require(hud.finish() && drawn_pixels(recorder, 0) == std::vector<uint32_t>(2, kPxBlue),
+            first_missing ? "A failed decode in one folder hid another folder's file"
+                          : "A decode in one folder was reused for another folder's file");
+    require(hud.decoded_bytes() == 8, "Two folders under one pack id were charged twice");
+    host.forget_image_name(&src.tex);
+  }
+
+  // An already charged path opened from another folder is still capped by the
+  // selection's limit, not by the global ceiling.
+  {
+    const auto big_folder = directory / "install-big";
+    std::filesystem::create_directories(big_folder);
+    write_mw3h(big_folder / "shared.rgba", 2, 2, 0, 0, 1, 1,
+               {0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255, 255});
+    NamedSource src;
+    sdlfe::HudLegacyBindingInput legacy;
+    legacy.artwork.emplace(src.identity() + 1, legacy_image(kPxBlue, kPxYellow));
+    legacy.image_paths.emplace(src.identity() + 1, "ui/shared.rgba");
+    sdlfe::HudSelectedPackInput earlier, later;
+    earlier.source = later.source = "capped-pack";
+    earlier.legacy.push_back(legacy);
+    add_named(later, "reticle/on", (big_folder / "shared.rgba").string(), 0, true);
+    later.named.back().image_path = "ui/shared.rgba";
+    sdlfe::HudArtworkSelection selection;
+    selection.decoded_limit_bytes = 8;
+    selection.packs = {earlier, later};
+    Recorder recorder;
+    sdlfe::GpuHud hud(recorder, options, selection);
+    host.remember_image_name(&src.tex, "ret_on");
+    begin_mission(hud);
+    zrndr::blit16(&src.tex, 0, 0, 0, nullptr);
+    require(hud.finish() &&
+                drawn_pixels(recorder, 0) == std::vector<uint32_t>({kPxRed, kPxGreen}),
+            "An already charged path decoded a file above the selection limit");
+    host.forget_image_name(&src.tex);
+  }
+
+  // Legacy images without a path label are rejected, not merged into one charge.
+  {
+    NamedSource src;
+    sdlfe::HudLegacyBindingInput legacy;
+    legacy.artwork.emplace(src.identity(), legacy_image(kPxBlue, kPxWhite));
+    legacy.image_paths.emplace(src.identity(), "");
+    sdlfe::HudSelectedPackInput pack;
+    pack.source = "unlabeled";
+    pack.legacy.push_back(legacy);
+    sdlfe::HudArtworkSelection selection;
+    selection.packs.push_back(pack);
+    Recorder recorder;
+    sdlfe::GpuHud hud(recorder, options, selection);
+    require(hud.decoded_bytes() == 0, "An unlabeled legacy image was charged");
+    begin_mission(hud);
+    zrndr::blit16(&src.tex, 0, 0, 0, nullptr);
+    require(hud.finish() &&
+                drawn_pixels(recorder, 0) == std::vector<uint32_t>({kPxRed, kPxGreen}),
+            "An unlabeled legacy image won a draw");
+  }
+
   // Admission follows public-name order even when the caller supplies the reverse.
   {
     write_mw3h(pack_dir / "order.rgba", 2, 2, 0, 0, 1, 1,

@@ -146,9 +146,12 @@ GpuHud::GpuHud(FrameRenderer& renderer, const HudOptions& options,
 std::shared_ptr<const platform::HudImage> GpuHud::decode_named(
     const std::string& source, const HudNamedCandidate& candidate) {
   // Filesystem locations can differ for entries sharing a manifest pack id.
-  // Charge/cache identity is always the pack id and its relative image path.
+  // Charge identity is the pack id and its relative image path, but the decode
+  // cache also needs the file actually opened: two installed folders can hold
+  // different files under the same relative path.
   const ImageKey id{source, candidate.image_path};
-  const auto found = named_cache_.find(id);
+  const NamedCacheKey cache_key{id, candidate.path};
+  const auto found = named_cache_.find(cache_key);
   if (found != named_cache_.end()) return found->second;
   std::shared_ptr<const platform::HudImage> image;
   try {
@@ -158,8 +161,9 @@ std::shared_ptr<const platform::HudImage> GpuHud::decode_named(
     const uint64_t remaining = decoded_bytes_ < decode_limit_ ? decode_limit_ - decoded_bytes_ : 0;
     // Earlier legacy entries reserve this resource too. It still needs decoding,
     // but its successful decode must not consume the same charge a second time.
-    image = platform::load_hud_image(candidate.path,
-                                     charged ? platform::kHudDecodeLimitBytes : remaining);
+    // A file opened from another installed folder may be larger than the one
+    // charged, so it is still capped by the selection's limit.
+    image = platform::load_hud_image(candidate.path, charged ? decode_limit_ : remaining);
     if (!charged) {
       charged_paths_.insert(id);
       decoded_bytes_ += uint64_t(image->width) * image->height * 4;
@@ -171,7 +175,7 @@ std::shared_ptr<const platform::HudImage> GpuHud::decode_named(
                  "byte limit; excluded\n",
                  candidate.image_path.c_str(), source.c_str());
   }
-  named_cache_.emplace(id, image);  // failures are cached too, without a charge
+  named_cache_.emplace(cache_key, image);  // failures are cached too, without a charge
   return image;
 }
 bool GpuHud::charge_image_path(const std::string& source, const std::string& path,
@@ -186,6 +190,9 @@ bool GpuHud::charge_image_path(const std::string& source, const std::string& pat
       !std::isfinite(image->v1) || image->u0 < 0 || image->v0 < 0 || image->u0 >= image->u1 ||
       image->v0 >= image->v1 || image->u1 > 1 || image->v1 > 1)
     return false;  // malformed already-decoded value: never accepted
+  // An empty label would merge every unlabeled image in the pack into one
+  // charge, so it is rejected like a named record without a path.
+  if (path.empty()) return false;
   const ImageKey id{source, path};
   if (charged_paths_.count(id)) return true;  // already charged once
   const uint64_t bytes = uint64_t(image->width) * image->height * 4;
