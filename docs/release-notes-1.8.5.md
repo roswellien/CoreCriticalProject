@@ -6,14 +6,14 @@ cleared, and the SETUP reminder at every start.
 ## Fixed
 
 - **A lancemate sent to the field bases a second time powers up again.**
-  Ordering a lancemate to repair while he was already on his way, or being
-  repaired, left him powered down on the dock for the rest of the mission,
-  and FOLLOW didn't wake him. He now finishes the one repair and powers up.
-  A second repair order after the bases have been called again asks them
-  for him once more. This is part of bug fixes.
+  Ordering a lancemate to repair while it was already on its way, or being
+  repaired, left the lancemate powered down on the dock for the rest of the
+  mission, and FOLLOW didn't wake it. It now finishes the one repair and
+  powers up. A second repair order after the bases have been called again
+  asks them for it once more. This is part of bug fixes.
 - **A lancemate waiting for the field base point says so.** When you stand
   on the field base point, a lancemate sent to repair stops about 30 meters
-  out until it clears, as in the original, with nothing to say why. After a
+  out until the point clears, as in the original, with nothing to say why. After a
   few seconds the message line now says "<name>: waiting for the field base
   point to clear", once per order, with the pilot's name as the game shows
   it. This is part of SMALL FIXES.
