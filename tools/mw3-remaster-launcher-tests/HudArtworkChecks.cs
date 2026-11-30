@@ -80,18 +80,18 @@ internal static class HudArtworkChecks
             Manifest.ToJsonString());
 
         public List<PackProblem> Problems(long registryLimit = 1_048_576,
-            long decodedLimit = 536_870_912)
+            long decodedLimit = 536_870_912, string folder = null)
         {
             var check = typeof(PackCheck).GetMethod("CheckPack", BindingFlags.NonPublic |
                 BindingFlags.Static, new[] { typeof(string), typeof(long), typeof(long) })!;
             return (List<PackProblem>)check.Invoke(null,
-                new object[] { Folder, registryLimit, decodedLimit })!;
+                new object[] { folder ?? Folder, registryLimit, decodedLimit })!;
         }
 
         public void Expect(string label, string[] codes, long registryLimit = 1_048_576,
-            long decodedLimit = 536_870_912)
+            long decodedLimit = 536_870_912, string folder = null)
         {
-            var problems = Problems(registryLimit, decodedLimit);
+            var problems = Problems(registryLimit, decodedLimit, folder);
             Require(problems.Select(problem => problem.Code).SequenceEqual(codes),
                 $"HUD {label}: expected [{string.Join(", ", codes)}], got " +
                 string.Join("; ", problems.Select(problem => problem.Line)));
@@ -545,6 +545,36 @@ internal static class HudArtworkChecks
         }
     }
 
+    // The link walk must stop at the pack folder however the folder path is spelled.
+    // A pack that sits below a junction is not itself a linked HUD file.
+    private static void PackBelowJunctionWithTrailingSeparator()
+    {
+        using var pack = new Fixture();
+        var junction = Path.Combine(Path.GetDirectoryName(pack.Folder)!, "junction");
+        PackEntryTickChecks.CreateJunction(junction, Path.GetDirectoryName(pack.Folder)!);
+        try
+        {
+            var throughJunction = Path.Combine(junction, "pack");
+            pack.Expect("pack below a junction", Array.Empty<string>(),
+                folder: throughJunction);
+            pack.Expect("pack below a junction, trailing separator", Array.Empty<string>(),
+                folder: throughJunction + Path.DirectorySeparatorChar);
+        }
+        finally { Directory.Delete(junction); }
+    }
+
+    private static void UnsupportedProfileDoesNotCountAsTheOneHudBinding()
+    {
+        using var pack = new Fixture();
+        var unsupported = pack.Binding.DeepClone().AsObject();
+        unsupported["options"]!["hud_profile"] = "future-hud";
+        // Put the unsupported binding first: it must not make the valid one a duplicate.
+        pack.Manifest["visuals"]!.AsArray().Insert(1, unsupported);
+        pack.Save();
+        pack.Expect("unsupported profile before a valid one",
+            new[] { "hud-profile-unsupported" });
+    }
+
     private static void UnreadableFiles()
     {
         foreach (var path in new[] { "pack.json", "ui/hud.json", "ui/compass-frame.rgba" })
@@ -572,6 +602,8 @@ internal static class HudArtworkChecks
         Limits();
         HeaderReadAndCatalogue();
         Links();
+        PackBelowJunctionWithTrailingSeparator();
+        UnsupportedProfileDoesNotCountAsTheOneHudBinding();
         UnreadableFiles();
         Console.WriteLine(
             "Typed HUD binding, registry, MW3H, limits and installation checks passed.");

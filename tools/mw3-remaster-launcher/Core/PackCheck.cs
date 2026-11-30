@@ -139,18 +139,6 @@ namespace MW3RemasterLauncher.Core
         internal static List<PackProblem> CheckPack(string packFolder, long registryLimit,
             long decodedLimit)
         {
-            try { return CheckPackCore(packFolder, registryLimit, decodedLimit); }
-            // Only filesystem failures are a fact about the pack. Any other exception is
-            // a defect in this check and must stay visible instead of reading as a bad pack.
-            catch (Exception error) when (error is IOException or UnauthorizedAccessException)
-            {
-                return new List<PackProblem> { new("file-missing", $"Cannot read the pack: {error.Message}") };
-            }
-        }
-
-        private static List<PackProblem> CheckPackCore(string packFolder, long registryLimit,
-            long decodedLimit)
-        {
             var manifestPath = Path.Combine(packFolder, ManifestName);
             if (!File.Exists(manifestPath))
             {

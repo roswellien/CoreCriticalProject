@@ -32,7 +32,11 @@ public static partial class PackCheck
     internal static List<PackProblem> CheckHudBindings(JsonElement manifest)
     {
         var problems = new List<PackProblem>();
-        if (manifest.TryGetProperty("visuals", out var visuals))
+        // Callers run the manifest schema first, which rejects other shapes; the guard
+        // keeps this method from throwing if a caller ever does not.
+        if (manifest.ValueKind == JsonValueKind.Object &&
+            manifest.TryGetProperty("visuals", out var visuals) &&
+            visuals.ValueKind == JsonValueKind.Array)
         {
             int index = 0;
             foreach (var visual in visuals.EnumerateArray())
@@ -73,7 +77,9 @@ public static partial class PackCheck
     // can redirect a portable spelling outside the pack or to a different in-pack file.
     private static void RefuseHudLinks(string packFolder, string relativePath, string what)
     {
-        var root = Path.GetFullPath(packFolder);
+        // Path.GetDirectoryName never returns a trailing separator, so a root that keeps
+        // one would never match and the walk would go on above the pack folder.
+        var root = Path.TrimEndingDirectorySeparator(Path.GetFullPath(packFolder));
         var path = Path.GetFullPath(Path.Combine(root, relativePath));
         var prefix = Path.EndsInDirectorySeparator(root) ? root :
             root + Path.DirectorySeparatorChar;
@@ -137,6 +143,13 @@ public static partial class PackCheck
         return decodedBytes;
     }
 
+    // What a bad pack can make the HUD checks throw: filesystem failures, invalid UTF-8,
+    // invalid JSON, and the checks' own InvalidDataException. Anything else is a defect
+    // in the check and must stay visible instead of reading as a bad pack.
+    private static bool IsPackFault(Exception error) =>
+        error is IOException or UnauthorizedAccessException or InvalidDataException or
+            JsonException or DecoderFallbackException;
+
     private static List<PackProblem> HudRegistryProblems(string packFolder, JsonElement visual,
         int index, Dictionary<string, JsonElement> fileTable, long registryLimit, long decodedLimit)
     {
@@ -154,17 +167,26 @@ public static partial class PackCheck
             if (new FileInfo(path).Length > registryLimit)
                 return new() { new("hud-limit-exceeded", limitMessage) };
             using var stream = File.OpenRead(path);
-            // Read one extra byte so a file growing after the size check cannot evade the limit.
-            var raw = new byte[checked((int)registryLimit + 1)];
-            int count = stream.ReadAtLeast(raw, raw.Length, throwOnEndOfStream: false);
-            if (count > registryLimit)
+            // Read in small pieces and stop one byte past the limit: a file growing after
+            // the size check cannot evade the limit, and a small registry stays small in
+            // memory.
+            using var registryBytes = new MemoryStream();
+            var piece = new byte[65536];
+            while (registryBytes.Length <= registryLimit)
+            {
+                int pieceLength = stream.Read(piece, 0, piece.Length);
+                if (pieceLength == 0) break;
+                registryBytes.Write(piece, 0, pieceLength);
+            }
+            if (registryBytes.Length > registryLimit)
                 return new() { new("hud-limit-exceeded", limitMessage) };
-            var text = new UTF8Encoding(false, true).GetString(raw, 0, count);
+            var text = new UTF8Encoding(false, true).GetString(
+                registryBytes.GetBuffer(), 0, (int)registryBytes.Length);
             document = JsonDocument.Parse(text, new JsonDocumentOptions { MaxDepth = 1024 });
             try { PackStorage.ValidateUniqueProperties(document.RootElement); }
             catch { document.Dispose(); throw; }
         }
-        catch (Exception error)
+        catch (Exception error) when (IsPackFault(error))
         {
             return new() { new("hud-registry-invalid",
                 $"{where}: supply valid UTF-8 JSON and regular in-pack files ({error.Message})") };
@@ -239,7 +261,7 @@ public static partial class PackCheck
                     throw new InvalidDataException(
                         "Declare format MW3H-v1 in the image's files entry.");
             }
-            catch (Exception error)
+            catch (Exception error) when (IsPackFault(error))
             {
                 problems.Add(new("hud-resource-invalid", $"{recordWhere}: {error.Message}"));
                 continue;
