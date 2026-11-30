@@ -147,6 +147,8 @@ public sealed class ContentSource(JsonElement document)
                 {
                     itemCount++;
                     var text = kind.Name + ": " + item.GetProperty("name").GetString();
+                    if (kind.Name == "skins" && item.TryGetProperty("lod", out var lod))
+                        text += " (LOD " + lod.GetInt32() + ")";
                     if (item.TryGetProperty("title", out var title)) text += " — " + title.GetString();
                     if (item.TryGetProperty("target", out var target)) text += " → " + target.GetString();
                     if (item.TryGetProperty("kind", out var itemKind)) text += " (" + itemKind.GetString() + ")";

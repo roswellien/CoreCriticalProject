@@ -70,6 +70,7 @@ launcher use the same codes, so a pack author sees the same word everywhere.
 | `pack-visuals-unknown` | `visuals.txt` lists a pack that is not installed | warning | Runtime |
 | `pack-visuals-line-invalid` | A line of `visuals.txt` that is not blank or a comment is not `pack=<pack id>`, or the file cannot be read | warning | Runtime |
 | `visual-skin-lod-fallback` | A selected named skin has only one winning LOD; its file serves the other LOD too | warning | Runtime |
+| `visual-skin-name-replaced` | A skin's report name needs a safe replacement for display | warning | Runtime |
 | `visual-skeleton-mismatch` | An HD model refers to a part that is missing from the base model, or is there more than once | warning | Runtime |
 | `hud-binding-invalid` | A typed HUD binding fails its closed binding schema | error | Pack check |
 | `hud-profile-unsupported` | Unsupported HUD profile | error | Pack check |
@@ -377,14 +378,28 @@ The name is at most 15 characters. This also distinguishes repeated legacy bindi
 Report 1.0 keeps its old `game:mw3/ui` names. Do not truncate a registry path to make
 a name.
 
-For report 1.4, skin inventory items in `adds.skins` use `<name>/lod/0` and
-`<name>/lod/1`, with `title` holding the skin's authored name, and `target` and
-`kind: skin` identifying what they dress. Each authored LOD has one item; a no-`lod`
-binding has both. Names
-are at most 70 characters. `used` means that LOD wins under contract 4, independently
-of the other LOD. A fallback does not invent another authored inventory item.
-Reports 1.0 to 1.3 keep one item named `<name>` per skin binding.
-Other kinds keep their existing names.
+For report 1.4, skin inventory items in `adds.skins` keep the skin's authored `name`,
+as in reports 1.0 to 1.3, without a duplicate `title`. An integer `lod` (0 or 1)
+identifies each authored LOD; `target` and `kind: skin` identify what it dresses.
+A no-`lod` binding yields two items with the same `name`, one for each `lod`.
+Names remain 1 to 64 characters. Each item's `used` means that LOD wins under
+contract 4, independently of the other LOD.
+A fallback does not invent another authored inventory item.
+Reports 1.0 to 1.3 keep one item per skin binding, without `lod`.
+Only skin items carry `lod`; the shared schema's item definition cannot express
+this restriction in the validators' supported subset. Other kinds keep their names.
+
+In every report version, a skin name that fails the launcher's display-safety rules
+(for example, `C:\Tiger` or `/Tiger`) must be written with a safe replacement name.
+Use `Skin <index>`, where `index` is the binding's zero-based position in `visuals`;
+both LOD items of that binding use the same replacement. Emit a warning
+`visual-skin-name-replaced` on the source, with `file` set to the binding's
+pack-relative `textures` path and a display-safe message that omits the unsafe name.
+This changes only the report label, never the authored name used for skin resolution.
+Schema 3 install support shipped in
+[launcher 1.0.62-preview](../mechlab/2026-11-28.md), so contract 1 keeps accepting
+those names rather than rejecting packs already accepted by a release.
+The runtime replacement and warning remain issue 743 work.
 
 Every UI binding inventory item must include `ui_profile` and `ui_kind`. A typed binding
 uses `ui_profile: modular-hud-v1`, `ui_kind: hud`, even if its registry is invalid or
@@ -641,8 +656,9 @@ registries need no migration. This new duplicate rule does not reject an old pac
   log and on the owning source in the selected content report. Its message names
   the model by its plain name (for example, `thor`, without the `mech-model:` prefix
   or any colon), the missing and source LOD numbers, and the source pack id. It must
-  not quote the skin name: the problem's place in the report (its source and item)
-  identifies the skin, keeping arbitrary skin text out of the display-safe message.
+  not quote the skin name. The problem's `file` is the pack-relative path of the
+  winning LOD's `textures` file, identifying the binding while keeping arbitrary
+  skin text out of the display-safe message.
   For example: `Model thor uses LOD 0 from pack desert for missing LOD 1.`
   This distinct warning makes fallback visible without mislabeling a valid skin
   as a target or skeleton error.

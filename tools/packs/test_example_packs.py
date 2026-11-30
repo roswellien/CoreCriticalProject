@@ -114,13 +114,23 @@ class ExamplePacks(unittest.TestCase):
                     lods = [skin["lod"]] if "lod" in skin else [0, 1]
                     for lod in lods:
                         expected_items.append({
-                            "name": f"{skin['name']}/lod/{lod}",
-                            "title": skin["name"],
+                            "name": skin["name"],
+                            "lod": lod,
                             "target": skin["target"],
                             "kind": "skin",
                             "used": True,
                         })
                 self.assertEqual(source["adds"]["skins"], expected_items)
+
+    def test_skin_lod_report_rejects_invalid_lods(self) -> None:
+        schema = read_json(SCHEMAS / "content-report-v1.schema.json")
+        for lod in [-1, 2, True, "0", None, 0.0]:
+            with self.subTest(lod=lod):
+                report = read_json(EXAMPLES / "example-content-report-skin-lod.json")
+                report["sources"][0]["adds"]["skins"][0]["lod"] = lod
+                violations = json_schema_subset.find_violations(report, schema)
+                self.assertEqual([v.keyword for v in violations],
+                                 ["enum" if type(lod) is int else "type"])
 
 
 def base_manifest(visuals: list[dict]) -> dict:

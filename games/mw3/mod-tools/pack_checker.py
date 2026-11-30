@@ -536,6 +536,8 @@ def find_pack_source(report: dict[str, Any], pack_id: str) -> dict[str, Any] | N
 
 def _item_line(item: dict[str, Any]) -> str:
     text = item["name"]
+    if "lod" in item:
+        text += f" (LOD {item['lod']})"
     if item.get("title"):
         text += f" ({item['title']})"
     if item.get("target"):

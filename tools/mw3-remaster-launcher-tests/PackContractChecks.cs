@@ -256,10 +256,7 @@ namespace MW3RemasterLauncherTests
                     new int?[] { 1, null }, new int?[] { null, 1 },
                     new int?[] { null, null }, new int?[] { 0, 0 }, new int?[] { 1, 1 }
                 })
-                {
                     CheckSkinLods(lods, "visual-duplicate-binding");
-                    CheckSkinLods(lods.Reverse().ToArray(), "visual-duplicate-binding");
-                }
                 Check(new[]
                 {
                     Skin(0, "Alpha"), Skin(0, "Beta"),

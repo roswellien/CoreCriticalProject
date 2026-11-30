@@ -467,9 +467,26 @@ class PackCheckerTests(unittest.TestCase):
         exit_code, output = self.run_checker(self.runtime_arguments(pack), runtime)
 
         self.assertEqual(exit_code, 0)
-        self.assertIn("Example Stripe/lod/0", output)
-        self.assertIn("Example Stripe/lod/1", output)
+        self.assertIn("Example Stripe (LOD 0)", output)
+        self.assertIn("Example Stripe (LOD 1)", output)
         self.assertIn("0 errors, 0 warnings", output)
+
+        for name in ["Desert (Alt)", "Foo.", "Stripe!", "Stripe+", "Stripe "]:
+            with self.subTest(name=name):
+                for item in report["sources"][1]["adds"]["skins"]:
+                    item["name"] = name
+                    item["used"] = item["lod"] == 0
+                runtime = FakeRuntime(output=json.dumps(report))
+                exit_code, output = self.run_checker(self.runtime_arguments(pack), runtime)
+                self.assertEqual(exit_code, 0)
+                lines = output.splitlines()
+                self.assertTrue(any(f"{name} (LOD 0)" in line and "-- not used" not in line
+                                    for line in lines))
+                self.assertTrue(any(f"{name} (LOD 1)" in line and "-- not used" in line
+                                    for line in lines))
+
+        self.assertEqual(pack_checker._item_line({"name": "Vintage (Alt)", "kind": "skin"}),
+                         "Vintage (Alt), skin")
 
     def test_report_with_an_unknown_major_version_is_refused(self) -> None:
         pack = copy_pack(EXAMPLES / "valid" / "gameplay-only", self.root / "gameplay-only")

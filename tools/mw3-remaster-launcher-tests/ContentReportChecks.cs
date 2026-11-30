@@ -155,9 +155,37 @@ public static class ContentReportChecks
         foreach (var source in skinLodReport.Sources)
         {
             foreach (var lod in new[] { 0, 1 })
-                Assert(source.Details.Contains($"skins: Example Stripe/lod/{lod}"),
+                Assert(source.Details.Contains($"skins: Example Stripe (LOD {lod})"),
                     $"Report 1.4 lost skin LOD {lod} for {source.Id}.");
         }
+        // Punctuation in authored names must not turn an LOD label into a path.
+        foreach (var name in new[] { "Desert (Alt)", "Foo.", "Stripe!", "Stripe+", "Stripe " })
+        {
+            var namedReport = JsonNode.Parse(skinLodExample)!.AsObject();
+            foreach (var item in namedReport["sources"]![0]!["adds"]!["skins"]!.AsArray())
+            {
+                item!["name"] = name;
+                item["used"] = item["lod"]!.GetValue<int>() == 0;
+            }
+            var lines = Parse(namedReport).Sources[0].Details.Split('\n');
+            Assert(lines.Any(line => line.StartsWith($"skins: {name} (LOD 0)") &&
+                !line.Contains("NOT USED")) &&
+                lines.Any(line => line.StartsWith($"skins: {name} (LOD 1)") &&
+                line.Contains("NOT USED")), "Skin LOD names or per-item usage lost: " + name);
+        }
+        foreach (var invalidLod in new[] { "-1", "2", "true", "\"0\"", "null", "0.0" })
+        {
+            var invalidSkinReport = JsonNode.Parse(skinLodExample)!.AsObject();
+            invalidSkinReport["sources"]![0]!["adds"]!["skins"]![0]!["lod"] =
+                JsonNode.Parse(invalidLod);
+            Refuse(invalidSkinReport, invalidLod is "-1" or "2" ? "enum" : "type");
+        }
+        var legacySkinReport = Example();
+        legacySkinReport["sources"]![0]!["adds"]!["skins"] = new JsonArray(
+            new JsonObject { ["name"] = "Vintage (Alt)", ["kind"] = "skin" });
+        var legacyDetails = Parse(legacySkinReport).Sources[0].Details;
+        Assert(legacyDetails.Contains("skins: Vintage (Alt)") && !legacyDetails.Contains("(LOD"),
+            "A legacy skin without lod must retain its original label.");
         foreach (var select in new Func<JsonObject, JsonObject>[]
         {
             root => root,

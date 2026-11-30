@@ -14,15 +14,15 @@
       "adds": {
         "skins": [
           {
-            "name": "Example Stripe/lod/0",
-            "title": "Example Stripe",
+            "name": "Example Stripe",
+            "lod": 0,
             "target": "mech-model:thor",
             "kind": "skin",
             "used": true
           },
           {
-            "name": "Example Stripe/lod/1",
-            "title": "Example Stripe",
+            "name": "Example Stripe",
+            "lod": 1,
             "target": "mech-model:thor",
             "kind": "skin",
             "used": true
@@ -43,15 +43,15 @@
       "adds": {
         "skins": [
           {
-            "name": "Example Stripe/lod/0",
-            "title": "Example Stripe",
+            "name": "Example Stripe",
+            "lod": 0,
             "target": "mech-model:thor",
             "kind": "skin",
             "used": true
           },
           {
-            "name": "Example Stripe/lod/1",
-            "title": "Example Stripe",
+            "name": "Example Stripe",
+            "lod": 1,
             "target": "mech-model:thor",
             "kind": "skin",
             "used": true
