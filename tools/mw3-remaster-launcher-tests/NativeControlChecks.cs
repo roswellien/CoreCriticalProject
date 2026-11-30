@@ -1,5 +1,6 @@
 using System.Buffers.Binary;
 using System.IO;
+using System.Security.Cryptography;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using MW3RemasterLauncher.Core;
@@ -22,6 +23,7 @@ internal static class NativeControlChecks
             Check(!File.Exists(Path.Combine(root, "controls", "mw3", "profiles.json")),
                 "Reading launch controls seeded or changed the user's controls library.");
             CheckExtendedBindings(Path.Combine(root, "extended"), game);
+            CheckLancemateRows(Path.Combine(root, "lancemates"), game);
             CheckGameOptions(Path.Combine(root, "jump-jets"), game);
 
             var originalMap = "hex:" + string.Join(',', Enumerable.Repeat("00", 167 * sizeof(uint)));
@@ -179,6 +181,96 @@ internal static class NativeControlChecks
     }
 
     private const string RegistrySection = @"[HKEY_CURRENT_USER\SOFTWARE\MicroProse\MechWarrior 3\1.0]";
+
+    // An authored runtime folder whose descriptor advertises input-bindings at the given versions.
+    private static Mw3ReRuntimeContract AuthoredRuntime(string root, params int[] inputBindings)
+    {
+        Directory.CreateDirectory(Path.Combine(root, "bin"));
+        File.Copy(Path.Combine(AppContext.BaseDirectory, "LauncherChecks.exe"), Path.Combine(root, "bin", "mw3.exe"), true);
+        File.WriteAllText(Path.Combine(root, "profile.json"), "{\"authored\":true}");
+        var pins = new JsonObject();
+        foreach (var relative in new[] { "bin/mw3.exe", "profile.json" })
+        {
+            var bytes = File.ReadAllBytes(Path.Combine(root, relative));
+            pins[relative] = new JsonObject { ["bytes"] = bytes.Length, ["sha256"] = Convert.ToHexString(SHA256.HashData(bytes)) };
+        }
+        var versions = new JsonArray();
+        foreach (var version in inputBindings) versions.Add(version);
+        var descriptor = new JsonObject
+        {
+            ["schema_version"] = 2, ["engine"] = "mw3-re",
+            ["roles"] = new JsonObject { ["executable"] = "bin/mw3.exe", ["profile"] = "profile.json" },
+            ["dependencies"] = new JsonArray(),
+            ["files"] = pins,
+            ["provenance"] = new JsonObject { ["source_commit"] = new string('a', 40), ["build_id"] = "authored-build", ["builder"] = "fixture" },
+            ["capabilities"] = new JsonObject { ["input-bindings"] = versions }
+        };
+        File.WriteAllText(Path.Combine(root, "runtime.json"), GameRunner.SerializeLaunchProfile(descriptor));
+        return Mw3ReRuntimeContract.ReadStructure(root);
+    }
+
+    // #693: the lancemate select commands' rows, only for a runtime that reads them (input bindings v2) and
+    // only where they differ from its defaults; the original controls files never name them.
+    private static void CheckLancemateRows(string root, string game)
+    {
+        var write = Path.Combine(root, "write profile");
+        Directory.CreateDirectory(write);
+        var v2 = AuthoredRuntime(Path.Combine(root, "runtime v2"), 1, 2);
+        var v1 = AuthoredRuntime(Path.Combine(root, "runtime v1"), 1);
+        Check(v2.SupportsInputKeyRows && !v1.SupportsInputKeyRows && v1.SupportsInputBindings, "Input bindings v2 not read");
+        var store = new ControlProfiles(root);
+        var log = new List<string>();
+        string? Prepare(ControlProfile profile, Mw3ReRuntimeContract? runtime)
+        {
+            store.Save(new ControlDocument { Profiles = [profile], ActiveId = profile.Id });
+            return NativeControls.PrepareLaunch(root, write, game, new LauncherSettings(), log.Add, runtime);
+        }
+        string Rows(string? path) => path == null ? "" : File.ReadAllText(path)["CC_MW3_INPUT_V1\n".Length..];
+
+        var profile = Mw3DefaultControls.Create();
+        Check(Prepare(profile, v2) == null && !File.Exists(Path.Combine(write, "mw3-input.txt")),
+            "Default lancemate keys wrote an input bindings file");
+        var lancemates = profile.LancemateBindings!;
+        lancemates["CMD_LANCE_SELECT1"].Primary = 0x3b;                 // F1
+        lancemates["CMD_LANCE_SELECT1"].Secondary = 0x43b;              // Shift+F1
+        lancemates["CMD_LANCE_SELECT2"].Primary = 0;                    // cleared
+        lancemates["CMD_LANCE_SELECT3"].Joystick = 3;                   // default key kept
+        lancemates["CMD_LANCE_SELECT4"].Mouse = 5;
+        var expected = "KEY 167 0 K:3B\nKEY 167 4 K:3B\nKEY 168 NONE\nJOY 169 3\nMOUSE 170 5\n";
+        var rows = Rows(Prepare(profile, v2));
+        Check(rows == expected, $"Lancemate rows wrong:\n{rows}");
+        Check(log.Last(line => line.Contains("extended MW3-RE input")).Contains("Applied 5 extended"),
+            "Lancemate rows not counted");
+
+        // With a controller profile on, no joystick button picks a lancemate: the profile owns the buttons.
+        var controllers = new ControllerProfiles(root);
+        controllers.Save(new ControllerProfile { Enabled = true, DeviceKey = new string('a', 64) });
+        rows = Rows(Prepare(profile, v2));
+        Check(rows == expected.Replace("JOY 169 3\n", "", StringComparison.Ordinal),
+            $"Lancemate joystick row written with a controller profile on:\n{rows}");
+        Check(store.Load().Profiles.Single(p => p.Id == profile.Id).LancemateBindings!["CMD_LANCE_SELECT3"].Joystick == 3,
+            "Controller projection changed the saved layout");
+        controllers.Save(new ControllerProfile());
+
+        // A lancemate's default key in the second slot alone is still its default: no file.
+        var moved = Mw3DefaultControls.Create();
+        moved.LancemateBindings!["CMD_LANCE_SELECT1"].Secondary = moved.LancemateBindings["CMD_LANCE_SELECT1"].Primary;
+        moved.LancemateBindings["CMD_LANCE_SELECT1"].Primary = 0;
+        Check(!ControlProfiles.HasCustomLancemateKeys(moved) && Prepare(moved, v2) == null,
+            "A default key in the second slot wrote an input bindings file");
+        Check(Prepare(profile, v1) == null && Prepare(profile, null) == null &&
+            !File.Exists(Path.Combine(write, "mw3-input.txt")), "Lancemate rows sent to a runtime without v2");
+        var zrd = ControlProfiles.Preset(profile);
+        Check(!zrd.Contains("CMD_LANCE_SELECT", StringComparison.Ordinal), "The game's controls file names a lancemate command");
+
+        // A layout with extended mouse or combo bindings keeps them on v1, without lancemate rows.
+        var mw5 = ControlPresets.Mw5();
+        mw5.LancemateBindings!["CMD_LANCE_SELECT1"].Primary = 0x3b;
+        var v1Rows = Rows(Prepare(mw5, v1));
+        Check(v1Rows.Contains("MOUSE ", StringComparison.Ordinal) && !v1Rows.Contains("KEY ", StringComparison.Ordinal),
+            "v1 runtime lost extended rows or got lancemate rows");
+        Check(Rows(Prepare(mw5, v2)).EndsWith("KEY 167 0 K:3B\n", StringComparison.Ordinal), "v2 runtime missing lancemate rows");
+    }
 
     private static void CheckExtendedBindings(string root, string game)
     {

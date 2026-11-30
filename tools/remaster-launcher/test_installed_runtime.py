@@ -42,7 +42,11 @@ class InstalledPreparationTests(unittest.TestCase):
         import stage_mw3_re_runtime as producer
 
         repo_caps = producer._source_capabilities(Path(__file__).resolve().parents[2])
-        self.assertEqual(repo_caps, producer._DEFAULT_CAPABILITIES + (
+        # This repo reads the lancemate rows (#693): input bindings v2.
+        repo_defaults = tuple(
+            (name, (1, 2) if name == "input-bindings" else versions)
+            for name, versions in producer._DEFAULT_CAPABILITIES)
+        self.assertEqual(repo_caps, repo_defaults + (
             ("prepared-mechs", (1,)), ("mesh-payload", (1, 2, 3, 4, 5, 6, 7)),
             ("normal-map", (1, 2, 3)), ("surface-materials", (1,)),
             ("environment-resources", (1,)), ("c1-height-stream", (1,)), ("hd-movie", (1,)),
@@ -88,6 +92,12 @@ class InstalledPreparationTests(unittest.TestCase):
             (capable_source / "runtime/mw3-re/src/mech3/hd_movie_mf.cpp").write_text("// decoder\n", encoding="utf-8")
             self.assertEqual(producer._source_capabilities(capable_source),
                              producer._DEFAULT_CAPABILITIES + (("hd-movie", (1,)),))
+            # Input bindings v2 needs both the lancemate row parser and the SDL host's key read.
+            sdl = capable_source / "runtime/mw3-re/src/frontend/sdl"
+            (sdl / "input_bindings.h").write_text("void read_lancemate_binding(\n", encoding="utf-8")
+            self.assertIn(("input-bindings", (1,)), producer._source_capabilities(capable_source))
+            (sdl / "sdl_input.cpp").write_text("evaluate_lancemate_keys(\n", encoding="utf-8")
+            self.assertIn(("input-bindings", (1, 2)), producer._source_capabilities(capable_source))
 
     def test_sdl3_sound_recipe_pins_version_and_enables_selected_sdk(self):
         import stage_mw3_re_runtime as producer

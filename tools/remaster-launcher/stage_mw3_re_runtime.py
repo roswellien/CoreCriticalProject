@@ -585,7 +585,13 @@ def _source_capabilities(source):
             and _file_contains_bytes(main_source, b"--cc-input")
             and _file_contains_bytes(main_source, b"input.set_input_bindings(")
             and _file_contains_bytes(source / "runtime/mw3-re/src/platform/render3d.h", b"CC_MW3_HEADLIGHTS_V2")):
-        caps.append(("input-bindings", (1,)))
+        # v2 (#693): the lancemate select commands' KEY, JOY and MOUSE rows, which
+        # an older runtime refuses. Require both the parser and the SDL host's read.
+        sdl = source / "runtime/mw3-re/src/frontend/sdl"
+        reads_lancemate_rows = (
+            _file_contains_bytes(sdl / "input_bindings.h", b"void read_lancemate_binding(")
+            and _file_contains_bytes(sdl / "sdl_input.cpp", b"evaluate_lancemate_keys("))
+        caps.append(("input-bindings", (1, 2) if reads_lancemate_rows else (1,)))
     renderer_source = source / "runtime/mw3-re/src/frontend/core_critical/frame_renderer.cpp"
     if (_file_contains_bytes(main_source, b"--cc-vsync")
             and _file_contains_bytes(main_source, b"a.cc_assets.vsync =")
