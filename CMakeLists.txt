@@ -781,13 +781,15 @@ if(EMSCRIPTEN)
     src/frontend/web/web_main.cpp
     src/frontend/web/web_render3d.cpp
     src/frontend/web/web_files.cpp
+    src/frontend/web/web_music.cpp
     src/frontend/sdl/sdl_input.cpp
     src/frontend/sdl/sdl_platform.cpp
     src/frontend/sdl/sdl_twod_host.cpp
     src/frontend/sdl/font_search.cpp
     src/frontend/sdl/gdi_font_size.cpp
     src/frontend/sdl/held_keys.cpp
-    src/frontend/sdl/sdl_focus.cpp)
+    src/frontend/sdl/sdl_focus.cpp
+    src/frontend/sdl/sdl_sound.cpp)
   target_compile_options(mw3web PRIVATE --use-port=sdl3 --use-port=sdl3_ttf)
   target_link_libraries(mw3web PRIVATE mw3core)
   # The native builds' main thread has megabytes of stack; the game's frames need it.

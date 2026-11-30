@@ -10,7 +10,9 @@ go to files in --out.
   serve.py --page <built page dir> --game <MW3 folder> --out <dir> [--port 8770] [--skip video] [--files <dir>]
 
 --files serves a folder at /files/ (a renderer recording, docs/web-trial.md);
-a POST to /file/<name> writes <name> into --out (the replay's frames). A GET
+a POST to /file/<name> writes <name> into --out (the replay's frames).
+--extra REL=FILE (repeatable) adds FILE to the game folder as REL (a test's
+made-up music track), listed and served as if it were there. A GET
 with a Range header (bytes=a-b) gets those bytes, as the page reads the game's
 files in pieces.
 """
@@ -44,11 +46,17 @@ def main():
     ap.add_argument("--port", type=int, default=8770)
     ap.add_argument("--skip", action="append", default=[], help="a top folder left out (video)")
     ap.add_argument("--files", default=None, help="a folder served at /files/")
+    ap.add_argument("--extra", action="append", default=[], help="REL=FILE: a file added to the game folder")
     a = ap.parse_args()
     page, game, out = (os.path.realpath(p) for p in (a.page, a.game, a.out))
     files = os.path.realpath(a.files) if a.files else None
     os.makedirs(out, exist_ok=True)
-    listing = json.dumps(manifest(game, {s.lower() for s in a.skip})).encode()
+    extras = {}
+    for e in a.extra:
+        rel, _, path = e.partition("=")
+        extras[rel.strip("/")] = os.path.realpath(path)
+    listing = json.dumps(manifest(game, {s.lower() for s in a.skip}) +
+                         [[rel, os.path.getsize(p)] for rel, p in extras.items()]).encode()
 
     class Handler(http.server.SimpleHTTPRequestHandler):
         def end_headers(self):
@@ -59,6 +67,8 @@ def main():
 
         def translate_path(self, path):
             p = urllib.parse.unquote(urllib.parse.urlsplit(path).path)
+            if p.startswith("/game/") and p[len("/game/"):] in extras:
+                return extras[p[len("/game/"):]]
             if p.startswith("/game/"):
                 base, rel = game, p[len("/game/"):]
             elif p.startswith("/files/") and files:

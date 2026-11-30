@@ -294,11 +294,72 @@ The sharp-sampling break changes only the HUD, so the share of pixels far
 off catches it, not the mean. The fade's first frame is dark enough that
 only the mean catches the cleared buffer there.
 
-## Sound, input, saves
+## Sound
 
-- **Sound** was silent in the test. SDL's audio works in browsers through
-  Web Audio, which starts only after the player clicks or presses a key on
-  the page. Not tested.
+The game's sound effects go through the native builds' mixer
+(`SdlSoundOutput`, docs/sound.md section 7) unchanged. SDL's browser audio
+plays it through Web Audio: a ScriptProcessor whose callback pulls the
+mixer on the main thread while the game waits in Asyncify. A browser starts
+Web Audio only after the player clicks or presses a key on the page. Until
+then SDL feeds the mixer into silence from a timer, so the game runs as
+usual, and SDL resumes the context on the first click.
+
+Music has its own player (`src/frontend/web/web_music.cpp` and the page's
+`music`), because SDL3_sound, which decodes the tracks natively, has no
+browser build. The game asks for CD track N as natively. The page reads
+`music/trackNN.*` whole from the player's folder, the browser decodes it
+(OGG, FLAC, MP3 or WAV, whichever it can), and Web Audio plays it on SDL's
+context. The volume is auxSetVolume's two channels as one gain, as natively.
+Pause keeps the place. The end reaches the message pump as MCI's notify did.
+
+Both are checked by their samples, never by ear: the test's Chrome is
+headless and muted (`--mute-audio`), with autoplay allowed in place of the
+player's click. `tests/web/test_sound_web.py`:
+
+- **Sounds.** Three game sounds (`menu_select`; `arrow_rollover`, set at
+  VOLUME 0.7 in sounds.zrd; `com_success`, a one-second comm sound):
+  - played through the browser (`?soundcheck=`), with the page's tap on SDL's
+    ScriptProcessor keeping what reaches Web Audio;
+  - mixed natively with no device (`mw3soundcheck --mix-to`);
+  - compared once the native mix is resampled to the browser's 48 kHz, lined
+    up to an eighth of a sample, and both are filtered below 10 kHz. (The
+    sounds are 22 kHz recordings; above that are the mixer's stair-step
+    images, which SDL's resampler and the test's treat differently.)
+  - Result: length within 0.3 ms, level within 2.3%, correlation 0.999 or
+    better, and every 2048-frame buffer 0.9987 or better.
+- **Music.** A made-up one-second test tone (440 Hz left, 660 Hz right;
+  never a game track) served as `music/track02.wav`:
+  - played (`?musiccheck=`) at volume 0x8000, paused at 300 ms for 200 ms,
+    turned down to 0x4000 at 800 ms;
+  - the music's own tap shows 1,020 ms of tone with one 200 ms gap, 440.0 and
+    660.0 Hz, half level before the pause and a quarter at the end within
+    0.1%, and the end notice at 1.2 s.
+
+Breaks, each restored from a saved copy:
+
+| Break | Caught |
+|---|---|
+| The sound check's sound played at half its volume | All three sounds: level 0.32 |
+| The sound cut after 20 ms | The two longer than that |
+| The music's volume change ignored | Its last 200 ms at 4 times the level |
+| The music's end never posted | No end notice |
+| Resume starting the track from the top | 1,320 ms of tone, the end 300 ms late |
+
+One finding along the way. If a sound starts in Web Audio's very first
+buffer, while SDL is switching from its silence timer to Web Audio's own
+calls, its second buffer can come 7 samples late: a jump of 0.15 ms. It
+happened once in the first runs. Natively, SDL's own stream from 44.1 to
+48 kHz, pulled 2,048 frames at a time as the browser pulls it
+(`mw3soundcheck --stream-to`), holds a steady offset whatever the sound's
+start. In the game the device runs for seconds of menus before any sound, so
+it shouldn't arise. The check waits for Web Audio's own calls before
+playing, and its per-buffer test would fail such a jump (it scored 0.93).
+
+The game's own time per frame in c1m1 went from 8.2 to 9.1 ms with the
+sound working, still at 60 fps.
+
+## Input and saves
+
 - **Input**: the scripted clicks reached the menus through SDL's events.
   Holding the mouse in a mission (SDL's relative mode) needs the browser's
   pointer lock, which also starts only on a click. Some browser shortcuts
@@ -319,7 +380,7 @@ renderer's line depends on when that backend reaches a release.
 |---|---|---|
 | WebGL2 Render3D, to a correct c1m1 | done | `web_render3d.cpp`; c1m1 frame for frame against the native build (Rendering) |
 | Range reads | done | `web_files.cpp`: game files read in pieces through a 32 MB cache (The file layer) |
-| Sound and music | 1–2 | The SDL sound output (it already builds for the browser) behind the first click's audio unlock; the music tracks from the player's folder |
+| Sound and music | done | The native mixer through Web Audio; a music player decoding the player's tracks in the page (Sound) |
 | Pointer lock and gamepads | 1–2 | SDL's relative mouse as the browser's pointer lock in a mission, let go on the menus; gamepads through SDL's joystick layer (the browser's Gamepad API) |
 | Saves | 2 | The write folder kept in the browser's private storage, asked to persist, written through as the game saves; export and import of the saves as one file |
 | The page, with both storage routes | 2–3 | Folder access with its handle remembered (Chrome, Edge), the copy into private storage without video (Firefox, Safari), progress, the install checked as the native build checks it, the plain-words errors; JSPI where the browser has it, else Asyncify |
@@ -327,7 +388,8 @@ renderer's line depends on when that backend reaches a release.
 | The campaign run through | 1–2 | A whole campaign in the browser: a pilot made, missions won and lost, the between-mission screens, movies skipped cleanly, saves across a reload; the idle yield on spinning passes |
 
 Total to a playable campaign trial: **14 to 19 sittings**, of which the
-renderer's 4 to 5 and the range reads' 2 are done, leaving 8 to 12.
+renderer's 4 to 5, the range reads' 2 and sound's 1 to 2 are done, leaving
+6 to 10.
 
 ## Changes to shared code
 
@@ -356,7 +418,9 @@ the Windows cross-compile still compile the changed files:
 - Scenes the six cases don't reach (the menus' 3D, a mech's death,
   explosions close up, the other worlds' missions, hold/restore). The
   recorder takes any presents, so each is another case.
-- Sound, the movies, lasting saves.
+- The movies, lasting saves. Sound in a whole mission is checked only for
+  running at speed, not by its samples (the checks play single sounds and a
+  test tone).
 - A whole campaign run: the menus through the pilot screen, and a direct
   start into c1m1, were run. The pilot screen's ACCEPT needs a pilot name,
   which the scripted clicks don't type.

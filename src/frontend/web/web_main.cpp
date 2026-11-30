@@ -23,7 +23,9 @@
 #include "frontend/sdl/sdl_input.h"
 #include "frontend/sdl/sdl_platform.h"
 #include "frontend/sdl/sdl_twod_host.h"
+#include "frontend/sdl/sdl_sound.h"
 #include "frontend/web/web_files.h"
+#include "frontend/web/web_music.h"
 #include "frontend/web/web_render3d.h"
 #include "gamez/zinput/zinput.h"
 #include "gamez/ztwod/twod_host.h"
@@ -33,6 +35,8 @@
 #include "mech3/app_states.h"
 #include "mech3/mission.h"
 #include "mech3/options.h"
+#include "gamez/zreader/zreader.h"
+#include "gamez/zsound/zsnd.h"
 #include "platform/render_record.h"
 #include "platform/silent_sound.h"
 
@@ -48,6 +52,12 @@ EM_JS(char*, web_query_text, (const char* key), {
   return stringToNewUTF8(v);
 });
 EM_JS(void, web_report, (const char* what), { Module.mw3Report && Module.mw3Report(UTF8ToString(what)); });
+// The sound check's (docs/web-trial.md, Sound): the page's tap on what reaches Web Audio.
+EM_JS(void, web_tap, (int on), { Module.mw3Tap(!!on); });
+EM_JS(int, web_audio_calls, (), { return Module.mw3AudioCalls(); });
+EM_JS(void, web_music_tap, (), { Module.mw3Music.tapOn(); });
+EM_ASYNC_JS(int, web_music_tap_save, (const char* name), { return await Module.mw3MusicTapSave(UTF8ToString(name)); });
+EM_ASYNC_JS(int, web_tap_save, (const char* name), { return await Module.mw3TapSave(UTF8ToString(name)); });
 // The renderer comparison's (docs/web-trial.md): a recording fetched in, a frame's BMP sent out.
 EM_ASYNC_JS(int, web_fetch_to, (const char* url, const char* path), {
   const r = await fetch(UTF8ToString(url));
@@ -217,6 +227,72 @@ int file_check() {
   return 0;
 }
 
+// ?soundcheck=name[,set]: one game sound through zSound and the SDL mixer, as mw3soundcheck plays it,
+// with the page's tap on; its capture is posted as sound.wav for tests/web/test_sound_web.py.
+int sound_check(const char* what) {
+  std::string name = what, set = "MENU";
+  if (const size_t c = name.find(','); c != std::string::npos) set = name.substr(c + 1), name.resize(c);
+  static int32_t lod = 2;
+  zrdr::init();
+  if (!zrdr::open_archive("zbd\\reader.zbd", true)) return web_report("{\"error\":\"no reader.zbd\"}"), 1;
+  sdlfe::SdlSoundOutput out;
+  zsnd::hooks().output = &out;
+  zsnd::hooks().find_var = [](const char* n) -> void* { return std::strcmp(n, "SoundLOD") ? nullptr : &lod; };
+  zsnd::init(1);
+  if (!zsnd::load(1, "sounds.zrd", nullptr, 0)) return web_report("{\"error\":\"no sounds.zrd\"}"), 1;
+  zsnd::load_set(set.c_str());
+  zsnd::Object* s = zsnd::find(name.c_str());
+  if (!s) return web_report("{\"error\":\"no such sound\"}"), 1;
+  // Web Audio running and pulling (a few of its calls) before the sound starts: until then SDL feeds the
+  // stream from a timer, and the switch over can shift a sound playing through it (docs/web-trial.md, Sound).
+  for (int waited = 0; web_audio_calls() < 4 && waited < 3000; waited += 20) emscripten_sleep(20);
+  web_tap(1);
+  zsnd::VoiceBase* v = zsnd::play(s, 1.0f);
+  int ms = 0;
+  for (; v && ms < 5000 && zsnd::status(v) == 1; ms += 20) emscripten_sleep(20);
+  emscripten_sleep(400);  // its tail through SDL's stream and the ScriptProcessor's buffers
+  web_tap(0);
+  const int buffers = web_tap_save("sound.wav");
+  zsnd::close_device(nullptr);
+  zsnd::shutdown();
+  char line[160];
+  std::snprintf(line, sizeof line, "{\"sound\":\"%s\",\"played\":%s,\"sounded_ms\":%d,\"buffers\":%d}", name.c_str(),
+                v ? "true" : "false", ms, buffers);
+  web_report(line);
+  return 0;
+}
+
+// ?musiccheck=music/trackNN.ext: a track through WebMusicOutput at auxSetVolume 0x8000 (half), paused at
+// 300 ms for 200 ms, turned down to 0x4000 at 800 ms, until its end comes to the pump as MCI's notify did;
+// the music's tap posted as music.wav for tests/web/test_sound_web.py.
+int music_check(const char* path) {
+  webfe::WebMusicOutput m;
+  m.set_volume(0x8000, 0x8000);
+  web_music_tap();
+  emscripten_sleep(200);  // the tap's node running
+  const bool played = m.play(path);
+  const double t0 = emscripten_get_now();
+  bool ended = false, paused = false, resumed = false, lowered = false;
+  double ended_at = 0;
+  while (played && !ended && emscripten_get_now() - t0 < 6000) {
+    emscripten_sleep(10);
+    const double t = emscripten_get_now() - t0;
+    if (!paused && t >= 300) m.pause(), paused = true;
+    if (paused && !resumed && t >= 500) m.resume(), resumed = true;
+    if (!lowered && t >= 800) m.set_volume(0x4000, 0x4000), lowered = true;
+    SDL_Event e;
+    while (SDL_PollEvent(&e))
+      if (e.type == sdlfe::SdlPump::music_event()) ended = true, ended_at = emscripten_get_now() - t0;
+  }
+  emscripten_sleep(300);
+  const int buffers = web_music_tap_save("music.wav");
+  char line[200];
+  std::snprintf(line, sizeof line, "{\"music\":\"%s\",\"played\":%s,\"ended\":%s,\"ended_ms\":%.0f,\"buffers\":%d}", path,
+                played ? "true" : "false", ended ? "true" : "false", ended_at, buffers);
+  web_report(line);
+  return 0;
+}
+
 const char* state_name(mech3::Mech3App& app) {
   const zgame::State* s = app.current();
   auto& st = mech3::states();
@@ -254,6 +330,22 @@ int main() {
   const bool checking = check[0] != 0;
   std::free(check);
   if (checking) return file_check();
+  char* track = web_query_text("musiccheck");  // ?musiccheck=music/trackNN.ext: the music's test
+  if (track[0]) {
+    zutl::mount("/mw3");
+    const int r = music_check(track);
+    std::free(track);
+    return r;
+  }
+  std::free(track);
+  char* sound_name = web_query_text("soundcheck");  // ?soundcheck=name[,set]: the sound's test
+  if (sound_name[0]) {
+    zutl::mount("/mw3");
+    const int r = sound_check(sound_name);
+    std::free(sound_name);
+    return r;
+  }
+  std::free(sound_name);
 
   // The player's folder is at /mw3 (the page made its tree; files arrive on use), the saves at /save.
   zutl::mount("/mw3");
@@ -273,9 +365,8 @@ int main() {
   WebClock clock;
   WebAlert alert;
   sdlfe::SdlScreen2D screen(&render);
-  platform::SilentSoundOutput sound;
-  sound.clock = &clock;
-  platform::SilentMusicOutput music;
+  sdlfe::SdlSoundOutput sound;  // through Web Audio, heard once the player has clicked or pressed a key
+  webfe::WebMusicOutput music;
   mech3::MountFiles files;
 
   mech3::Platform p;

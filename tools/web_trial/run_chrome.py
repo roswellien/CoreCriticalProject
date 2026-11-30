@@ -6,6 +6,9 @@
 The page posts to the test server (serve.py), which writes result.json into
 the out dir; Chrome is stopped when it arrives or the time is up. Its profile
 is a fresh folder in the out dir, so nothing of the user's browser is touched.
+Its audio is muted (nothing reaches the speakers; sound is checked by its
+samples), and Web Audio may start without a click, standing in for the
+player's.
 Exit 0 when the result arrived.
 """
 import argparse
@@ -49,7 +52,8 @@ def main():
             pass
     profile = os.path.join(a.out, "profile")
     shutil.rmtree(profile, ignore_errors=True)
-    p = subprocess.Popen([chrome, "--headless=new", "--user-data-dir=" + profile, "--mute-audio", "--no-first-run",
+    p = subprocess.Popen([chrome, "--headless=new", "--user-data-dir=" + profile, "--mute-audio",
+                          "--autoplay-policy=no-user-gesture-required", "--no-first-run",
                           "--no-default-browser-check", "--disable-extensions", "--enable-unsafe-swiftshader",
                           "--window-size=1300,1000", a.url],
                          stdout=subprocess.DEVNULL, stderr=open(os.path.join(a.out, "chrome.err"), "w"))

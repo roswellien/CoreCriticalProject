@@ -36,6 +36,150 @@ function sized(node, size) {
   });
 }
 
+// The sound check's tap (docs/web-trial.md, Sound): SDL plays through a ScriptProcessor; each buffer it
+// fills is kept as it goes to Web Audio, while the tap is on. Checked by its samples, never by ear.
+const tap = { on: false, rate: 0, left: [], right: [], buffers: 0, calls: 0, callsBefore: -1, state: "" };
+(() => {
+  const AC = window.AudioContext || window.webkitAudioContext;
+  if (!AC || typeof ScriptProcessorNode === "undefined") return;
+  const handler = Object.getOwnPropertyDescriptor(ScriptProcessorNode.prototype, "onaudioprocess");
+  const make = AC.prototype.createScriptProcessor;
+  AC.prototype.createScriptProcessor = function (...args) {
+    const node = make.apply(this, args);
+    const ctx = this;
+    Object.defineProperty(node, "onaudioprocess", {
+      get() { return handler.get.call(node); },
+      set(fn) {
+        handler.set.call(node, fn && ((e) => {
+          fn(e);
+          tap.calls++;
+          if (!tap.on) return;
+          const b = e.outputBuffer;
+          tap.rate = ctx.sampleRate;
+          tap.left.push(new Float32Array(b.getChannelData(0)));
+          tap.right.push(new Float32Array(b.getChannelData(b.numberOfChannels > 1 ? 1 : 0)));
+          tap.buffers++;
+        }));
+      },
+    });
+    return node;
+  };
+})();
+
+// The music player (web_music.cpp): a track file read whole, decoded by the browser, played through Web
+// Audio on SDL's context. Pause keeps the place; a stopped or replaced track does not report an end.
+const music = {
+  ctx: null, gainNode: null, node: null, buffer: null, gen: 0, at: 0, startedAt: 0, paused: false, level: 1,
+  tapNode: null, left: [], right: [],
+  context() {
+    if (!this.ctx) {
+      this.ctx = (Module.SDL3 && Module.SDL3.audioContext) || new (window.AudioContext || window.webkitAudioContext)();
+      if (this.ctx.state === "suspended") {  // a context of its own (SDL's not made yet): it starts on the first click
+        const go = () => { this.ctx.resume(); };
+        for (const ev of ["pointerdown", "keydown", "touchend"]) document.addEventListener(ev, go, { once: true, capture: true });
+      }
+      this.gainNode = this.ctx.createGain();
+      this.gainNode.gain.value = this.level;
+      this.gainNode.connect(this.ctx.destination);
+    }
+    return this.ctx;
+  },
+  async bytes(path) {
+    if (trial.sizes.has(path)) return source.readRange(path.slice(5), 0, trial.sizes.get(path));
+    return Module.FS.readFile(path);  // one in the write folder
+  },
+  play(path) {
+    if (!trial.sizes.has(path) && !Module.FS.analyzePath(path).exists) return false;
+    this.stop();
+    const gen = ++this.gen;
+    const ctx = this.context();
+    this.bytes(path)
+      .then((b) => ctx.decodeAudioData(b.slice().buffer))
+      .then((buf) => {
+        if (gen !== this.gen) return;
+        this.buffer = buf;
+        this.at = 0;
+        if (!this.paused) this.start();
+      })
+      .catch((e) => { say(`trial: music ${path}: ${e.message || e}`); });
+    return true;
+  },
+  start() {
+    const ctx = this.ctx, gen = this.gen;
+    this.node = ctx.createBufferSource();
+    this.node.buffer = this.buffer;
+    this.node.connect(this.gainNode);
+    this.node.onended = () => {
+      if (gen !== this.gen || this.paused || !this.node) return;
+      this.node = null;
+      this.buffer = null;
+      Module._web_music_ended();
+    };
+    this.startedAt = ctx.currentTime - this.at;
+    this.node.start(0, this.at);
+  },
+  halt() {
+    if (!this.node) return;
+    this.node.onended = null;
+    this.node.stop();
+    this.node.disconnect();
+    this.node = null;
+  },
+  stop() {
+    this.gen++;
+    this.halt();
+    this.buffer = null;
+    this.paused = false;
+  },
+  pause(on) {
+    if (on && !this.paused) {
+      if (this.node) this.at = this.ctx.currentTime - this.startedAt;
+      this.halt();
+      this.paused = true;
+    } else if (!on && this.paused) {
+      this.paused = false;
+      if (this.buffer) this.start();
+    }
+  },
+  gain(g) {
+    this.level = g;
+    if (this.gainNode) this.gainNode.gain.value = g;
+  },
+  // The test's tap: the music's output after its gain, kept while the tap is on.
+  tapOn() {
+    const ctx = this.context();
+    if (this.tapNode) return;
+    this.tapNode = ctx.createScriptProcessor(2048, 2, 2);
+    this.tapNode.onaudioprocess = (e) => {
+      const b = e.inputBuffer;
+      this.left.push(new Float32Array(b.getChannelData(0)));
+      this.right.push(new Float32Array(b.getChannelData(b.numberOfChannels > 1 ? 1 : 0)));
+    };
+    const mute = ctx.createGain();
+    mute.gain.value = 0;  // it runs only when connected on; nothing more reaches the output
+    this.gainNode.connect(this.tapNode);
+    this.tapNode.connect(mute);
+    mute.connect(ctx.destination);
+  },
+};
+
+// Samples as a stereo float WAV.
+function floatWav(left, right, rate) {
+  const n = left.reduce((a, c) => a + c.length, 0);
+  const out = new DataView(new ArrayBuffer(44 + n * 8));
+  const text = (at, s) => { for (let i = 0; i < s.length; i++) out.setUint8(at + i, s.charCodeAt(i)); };
+  text(0, "RIFF"); out.setUint32(4, 36 + n * 8, true); text(8, "WAVEfmt "); out.setUint32(16, 16, true);
+  out.setUint16(20, 3, true); out.setUint16(22, 2, true); out.setUint32(24, rate, true);
+  out.setUint32(28, rate * 8, true); out.setUint16(32, 8, true); out.setUint16(34, 32, true);
+  text(36, "data"); out.setUint32(40, n * 8, true);
+  let at = 44;
+  left.forEach((l, k) => {
+    const r = right[k];
+    for (let i = 0; i < l.length; i++, at += 8) { out.setFloat32(at, l[i], true); out.setFloat32(at + 4, r[i], true); }
+  });
+  return out.buffer;
+}
+
 function post(path, body) {
   return fetch(path, { method: "POST", body, keepalive: true }).catch(() => {});
 }
@@ -115,6 +259,23 @@ var Module = {
       return -1;
     }
   },
+  mw3Music: music,
+  mw3AudioCalls: () => tap.calls,
+  mw3Tap: (on) => {
+    if (on && tap.callsBefore < 0) {
+      tap.callsBefore = tap.calls;
+      tap.state = Module.SDL3 && Module.SDL3.audioContext ? Module.SDL3.audioContext.state : "none";
+    }
+    tap.on = on;
+  },
+  mw3TapSave: async (name) => {
+    await fetch("/file/" + name, { method: "POST", body: floatWav(tap.left, tap.right, tap.rate) });
+    return tap.buffers;
+  },
+  mw3MusicTapSave: async (name) => {
+    await fetch("/file/" + name, { method: "POST", body: floatWav(music.left, music.right, music.ctx.sampleRate) });
+    return music.left.length;
+  },
   mw3Report: (json) => {
     const r = JSON.parse(json);
     r.range_reads = trial.ranges;
@@ -124,6 +285,12 @@ var Module = {
     r.page_ms = Math.round(performance.now() - trial.started);
     if (performance.memory) r.js_heap_mb = +(performance.memory.usedJSHeapSize / 1048576).toFixed(1);
     r.wasm_heap_mb = +(Module.HEAPU8.length / 1048576).toFixed(1);
+    if (tap.buffers) {
+      r.tap_buffers = tap.buffers;
+      r.tap_rate = tap.rate;
+      r.tap_calls_before = tap.callsBefore;  // Web Audio's calls before the sound: 0, the device starting with it
+      r.tap_context = tap.state;
+    }
     flushLines();
     post("/result", JSON.stringify(r));
   },
