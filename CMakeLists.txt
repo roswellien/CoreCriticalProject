@@ -761,7 +761,7 @@ add_executable(mw3tests
 if(WIN32)
   target_sources(mw3tests PRIVATE tools/windows/utf8.manifest)
 endif()
-target_link_libraries(mw3tests PRIVATE mw3core)
+target_link_libraries(mw3tests PRIVATE mw3core rekit_test_build)  # the kit's test build: never the real /Applications (rekit/test_build.h)
 # Tests that read the player's install skip themselves when it is not there.
 target_compile_definitions(mw3tests PRIVATE MW3_GAME_DIR="${MW3_GAME_DIR}"
                                           MW3_TEST_TMP_ROOT="${CMAKE_BINARY_DIR}"
@@ -1039,7 +1039,7 @@ if(SDL3_FOUND)
       tests/test_net_enet.cpp
       tests/test_net_upnp.cpp
     )
-    target_link_libraries(mw3sdltests PRIVATE mw3text mw3sdl mw3core SDL3::SDL3)
+    target_link_libraries(mw3sdltests PRIVATE mw3text mw3sdl mw3core SDL3::SDL3 rekit_test_build)  # the kit's test build (rekit/test_build.h)
     # The kit's test keys (signed catalogs in the original files' check; Monocypher is in rekit).
     target_include_directories(mw3sdltests PRIVATE extern/re-setup-kit/tests extern/re-setup-kit/third_party)
     target_compile_definitions(mw3sdltests PRIVATE MW3_GAME_DIR="${MW3_GAME_DIR}"
