@@ -61,6 +61,11 @@ class Render3D {
   // 0x0057baa0's reload: new pixels for a texture create_texture made, same size.
   virtual void update_texture(int32_t handle, int width, int height, const uint8_t* rgba) = 0;
   virtual void set_viewport(int x, int y, int width, int height) = 0;  // Viewport3::SetViewport2
+  // Ours: the viewport set_viewport last set, so a caller that changes it can put it back. False when unknown.
+  virtual bool viewport(int* x, int* y, int* width, int* height) const {
+    (void)x, (void)y, (void)width, (void)height;
+    return false;
+  }
   // The frame clear (0x005777f0): colour when asked, depth always to 0 (reversed).
   virtual void clear(bool color, uint8_t r, uint8_t g, uint8_t b) = 0;
   // The depth inside a rect (left, top, right, bottom: pixels, exclusive)

@@ -48,7 +48,7 @@ class SdlRender3D : public platform::Render3D {
   void flush() {
     if (!runs_.empty()) end_scene();
   }
-  void viewport(int* x, int* y, int* w, int* h) const { *x = vx_, *y = vy_, *w = vw_, *h = vh_; }
+  bool viewport(int* x, int* y, int* w, int* h) const override { return *x = vx_, *y = vy_, *w = vw_, *h = vh_, true; }
   void set_shape(const FrameShape* s) { shape_ = s; }
   // Ours: drawn on the swapchain after the game's frame is put there (the game
   // editor's ImGui, editor_imgui.h). Not in a capture: shots show the game alone.
