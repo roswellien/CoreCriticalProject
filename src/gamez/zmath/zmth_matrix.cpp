@@ -8,7 +8,7 @@
 extern "C" __declspec(dllimport) unsigned short __stdcall RtlCaptureStackBackTrace(unsigned long, unsigned long, void**,
                                                                                    unsigned long*);
 extern "C" const char __ImageBase;  // the linker's, the image's start
-#else
+#elif !defined(__EMSCRIPTEN__)  // the browser has no backtrace (docs/web-trial.md)
 #include <dlfcn.h>
 #include <execinfo.h>
 #endif
@@ -59,6 +59,8 @@ Mat34 g_scratch;
 void print_address(const void* a) {
 #if defined(_WIN32)
   std::fprintf(stderr, " mw3.exe+%#llx", static_cast<unsigned long long>(static_cast<const char*>(a) - &__ImageBase));
+#elif defined(__EMSCRIPTEN__)
+  std::fprintf(stderr, " %p", a);
 #else
   Dl_info d{};
   if (dladdr(a, &d) && d.dli_fbase)
@@ -75,6 +77,9 @@ void report(const char* what, int at) {
 #if defined(_WIN32)
   const int n = RtlCaptureStackBackTrace(1, 6, frames, nullptr);
   for (int i = 0; i < n; ++i) print_address(frames[i]);
+#elif defined(__EMSCRIPTEN__)
+  const int n = 0;
+  (void)frames;
 #else
   const int n = backtrace(frames, 6);
   for (int i = 1; i < n; ++i) print_address(frames[i]);

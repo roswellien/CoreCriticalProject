@@ -1,6 +1,7 @@
 #include "gamez/zimage/zimg_texture.h"
 
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <list>
 #include <string>

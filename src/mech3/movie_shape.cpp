@@ -243,6 +243,10 @@ void MovieShapeStore::open(const std::string& key, int32_t fps, Measure measure,
   load();
   ++plays_;
   if (shapes_.count(key) || scanning_ || stop_) return;
+#if defined(__EMSCRIPTEN__) && !defined(__EMSCRIPTEN_PTHREADS__)
+  (void)fps, (void)measure, (void)now;
+  return;  // a browser build without threads does not measure (docs/web-trial.md)
+#endif
   if (scan_.joinable()) scan_.join();  // finished: scanning_ is false
   shapes_[key] = Shape{};
   scanning_ = true;

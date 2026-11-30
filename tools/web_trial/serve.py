@@ -1,0 +1,87 @@
+#!/usr/bin/env python3
+"""The web trial's local test server (docs/web-trial.md).
+
+Serves the built page on 127.0.0.1 only, with the COOP/COEP headers a
+threaded build would need, the MW3 folder under /game/ (to this machine
+only: it stands for the player's own folder) and its file list at
+/game-manifest.json. The page's log lines and its result arrive by POST and
+go to files in --out.
+
+  serve.py --page <built page dir> --game <MW3 folder> --out <dir> [--port 8770] [--skip video]
+"""
+import argparse
+import http.server
+import json
+import os
+import sys
+import urllib.parse
+
+
+def manifest(game, skip):
+    out = []
+    for root, dirs, files in os.walk(game):
+        dirs.sort()
+        rel_root = os.path.relpath(root, game).replace(os.sep, "/")
+        if rel_root != "." and rel_root.split("/")[0].lower() in skip:
+            continue
+        for f in sorted(files):
+            rel = f if rel_root == "." else rel_root + "/" + f
+            out.append([rel, os.path.getsize(os.path.join(root, f))])
+    return out
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--page", required=True)
+    ap.add_argument("--game", required=True)
+    ap.add_argument("--out", required=True)
+    ap.add_argument("--port", type=int, default=8770)
+    ap.add_argument("--skip", action="append", default=[], help="a top folder left out (video)")
+    a = ap.parse_args()
+    page, game, out = (os.path.realpath(p) for p in (a.page, a.game, a.out))
+    os.makedirs(out, exist_ok=True)
+    listing = json.dumps(manifest(game, {s.lower() for s in a.skip})).encode()
+
+    class Handler(http.server.SimpleHTTPRequestHandler):
+        def end_headers(self):
+            self.send_header("Cross-Origin-Opener-Policy", "same-origin")
+            self.send_header("Cross-Origin-Embedder-Policy", "require-corp")
+            self.send_header("Cache-Control", "no-store")
+            super().end_headers()
+
+        def translate_path(self, path):
+            p = urllib.parse.unquote(urllib.parse.urlsplit(path).path)
+            base, rel = (game, p[len("/game/"):]) if p.startswith("/game/") else (page, p.lstrip("/"))
+            full = os.path.realpath(os.path.join(base, rel))
+            return full if full == base or full.startswith(base + os.sep) else os.path.join(page, "-")
+
+        def do_GET(self):
+            if self.path.split("?")[0] == "/game-manifest.json":
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(listing)))
+                self.end_headers()
+                self.wfile.write(listing)
+                return
+            super().do_GET()
+
+        def do_POST(self):
+            body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+            name = {"/log": "page.log", "/result": "result.json"}.get(self.path)
+            if name:
+                with open(os.path.join(out, name), "ab" if name == "page.log" else "wb") as f:
+                    f.write(body)
+            self.send_response(204)
+            self.end_headers()
+
+        def log_message(self, *args):
+            pass
+
+    http.server.SimpleHTTPRequestHandler.extensions_map[".wasm"] = "application/wasm"
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", a.port), Handler)
+    print(f"serving on http://127.0.0.1:{a.port}/ ({len(json.loads(listing))} game files)", flush=True)
+    srv.serve_forever()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

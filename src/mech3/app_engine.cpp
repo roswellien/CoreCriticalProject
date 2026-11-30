@@ -11,7 +11,7 @@
 #include "mech3/mods.h"
 #include "mech3/force_feedback.h"
 
-#if !defined(_WIN32)
+#if !defined(_WIN32) && !defined(__EMSCRIPTEN__)
 #include <execinfo.h>
 #endif
 #include "gamez/zfmv/fmv_script.h"
@@ -358,7 +358,7 @@ uint32_t GameEngine::unported(const char* key, std::initializer_list<Arg> args) 
   }
   // Ours, for finding a hook's caller: MW3_TRACE_UNPORTED=<key> prints where
   // each of its first eight reaches comes from.
-#if !defined(_WIN32)  // execinfo is POSIX
+#if !defined(_WIN32) && !defined(__EMSCRIPTEN__)  // execinfo is POSIX; the browser has none
   static const char* trace = std::getenv("MW3_TRACE_UNPORTED");
   if (trace && std::strcmp(trace, key) == 0 && n <= 8) {
     void* frames[16];

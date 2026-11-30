@@ -985,6 +985,47 @@ TEST(music_tracks_found_through_the_mounts) {
   zsnd_cd::set_backend(nullptr, nullptr, "music");
 }
 
+// The browser build's hook (docs/web-trial.md): each found file is named
+// before it is opened, by an exact name, by its letters and through zutl::open;
+// a file that is not there is not; unset, the finds are as before.
+namespace {
+std::vector<std::string>& found_names() {
+  static std::vector<std::string> v;
+  return v;
+}
+}  // namespace
+TEST(mounts_found_hook_names_each_found_file) {
+  SavedMounts keep;
+  struct RestoreHook {
+    zutl::FoundHook was = zutl::on_found();
+    ~RestoreHook() { zutl::on_found() = was; }
+  } restore;
+  const std::string d = temp_dir("found_hook");
+  touch(d + "/install/zbd/interp.zbd");
+  touch(d + "/install/Mech3Msg.dll");
+  zutl::mounts() = zutl::Mounts{};
+  zutl::mount(d + "/install");
+  found_names().clear();
+  zutl::on_found() = [](const std::string& p) { found_names().push_back(p); };
+  EXPECT(zutl::find("zbd\\interp.zbd") == d + "/install/zbd/interp.zbd");
+  EXPECT(found_names().size() == 1 && found_names().back() == d + "/install/zbd/interp.zbd");
+  const std::string by_letters = zutl::find("mech3msg.dll");  // its own case, or as asked on a disk that ignores case
+  EXPECT(!by_letters.empty());
+  EXPECT(!found_names().empty() && found_names().back() == by_letters);
+  const size_t before = found_names().size();
+  EXPECT(zutl::find("zbd\\none.zbd").empty());
+  EXPECT(found_names().size() == before);  // nothing found, nothing named
+  std::FILE* f = zutl::open("zbd\\interp.zbd", "rb");
+  EXPECT(f != nullptr);
+  if (f) std::fclose(f);
+  EXPECT(found_names().size() > before && found_names().back() == d + "/install/zbd/interp.zbd");
+  zutl::on_found() = nullptr;
+  found_names().clear();
+  EXPECT(zutl::find("zbd\\interp.zbd") == d + "/install/zbd/interp.zbd");
+  EXPECT(!zutl::any_case(d + "/install", "mech3msg.dll").empty());
+  EXPECT(found_names().empty());
+}
+
 namespace {
 // What the program gives the engine, without a window.
 struct FakeWindow : platform::Window {

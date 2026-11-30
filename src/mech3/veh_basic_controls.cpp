@@ -1,6 +1,7 @@
 #include "mech3/veh_basic_controls.h"
 
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <utility>
 

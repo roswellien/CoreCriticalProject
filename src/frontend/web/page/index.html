@@ -1,0 +1,20 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MW3 web trial</title>
+<style>
+  :root { color-scheme: dark; }
+  body { margin: 0; background: #000; color: #ccc; font: 14px system-ui, sans-serif; }
+  canvas { display: block; margin: 0; width: 640px; height: 480px; image-rendering: pixelated; }
+  #status { text-align: center; padding: 8px; }
+</style>
+</head>
+<body>
+<canvas id="canvas" width="640" height="480" oncontextmenu="event.preventDefault()"></canvas>
+<div id="status">Loading</div>
+<script src="mw3-page.js"></script>
+<script src="mw3.js"></script>
+</body>
+</html>

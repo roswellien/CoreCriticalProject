@@ -770,6 +770,33 @@ target_compile_definitions(mw3tests PRIVATE MW3_GAME_DIR="${MW3_GAME_DIR}"
                                           MW3_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
 add_test(NAME mw3tests COMMAND mw3tests)
 
+# The browser build (docs/web-trial.md), a feasibility test: Emscripten only
+# (emcmake cmake -B build-web), SDL3 and SDL3_ttf from Emscripten's ports.
+# MW3_WEB_ASYNC: ASYNCIFY runs in every browser; JSPI is smaller and faster
+# where the browser has it.
+if(EMSCRIPTEN)
+  set(MW3_WEB_ASYNC "ASYNCIFY" CACHE STRING "How the main loop gives the browser its turn: ASYNCIFY or JSPI")
+  add_executable(mw3web
+    src/frontend/web/web_main.cpp
+    src/frontend/sdl/sdl_input.cpp
+    src/frontend/sdl/sdl_platform.cpp
+    src/frontend/sdl/sdl_twod_host.cpp
+    src/frontend/sdl/font_search.cpp
+    src/frontend/sdl/gdi_font_size.cpp
+    src/frontend/sdl/held_keys.cpp
+    src/frontend/sdl/sdl_focus.cpp)
+  target_compile_options(mw3web PRIVATE --use-port=sdl3 --use-port=sdl3_ttf)
+  target_link_libraries(mw3web PRIVATE mw3core)
+  # The native builds' main thread has megabytes of stack; the game's frames need it.
+  target_link_options(mw3web PRIVATE --use-port=sdl3 --use-port=sdl3_ttf -s${MW3_WEB_ASYNC} -sSTACK_SIZE=8MB
+                      -sASYNCIFY_STACK_SIZE=1MB -sALLOW_MEMORY_GROWTH -sMAXIMUM_MEMORY=4GB -sFORCE_FILESYSTEM
+                      -sEXPORTED_RUNTIME_METHODS=FS,UTF8ToString,stringToNewUTF8,HEAPU8,addRunDependency,removeRunDependency)
+  set_target_properties(mw3web PROPERTIES OUTPUT_NAME mw3 SUFFIX ".js" RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/web")
+  foreach(f index.html mw3-page.js read-test.html)
+    configure_file(src/frontend/web/page/${f} "${CMAKE_BINARY_DIR}/web/${f}" COPYONLY)
+  endforeach()
+endif()
+
 # The SDL3 front end and the programs on it.
 find_package(SDL3 CONFIG QUIET)
 if(SDL3_FOUND)
