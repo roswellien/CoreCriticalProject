@@ -902,6 +902,14 @@ std::string content_report(const std::string &install, const std::string &write_
     for (auto &source : sources) {
         if (source.limited)
             continue;
+        // Reserve even later authored names before allocating replacement labels.
+        // Each target and source has its own counter; LOD never changes identity.
+        std::map<std::string, std::set<std::string>> authored_skin_names;
+        for (const auto &visual : source.pack.visuals)
+            if (visual.kind == "skin")
+                authored_skin_names[visual.target].insert(visual.name);
+        std::map<std::string, size_t> next_skin_label;
+        std::map<std::pair<std::string, std::string>, std::string> skin_labels;
         for (const auto &visual : source.pack.visuals) {
             const size_t colon = visual.target.find(':');
             const std::string kind = visual.target.substr(0, colon);
@@ -961,17 +969,25 @@ std::string content_report(const std::string &install, const std::string &write_
             const std::string textures = texture_file != visual.files.end() &&
                 pack_relative_path_valid(texture_file->second) ? texture_file->second : "";
             if (visual.kind == "skin" && !display_safe_skin_name(visual.name)) {
-                report_name = "Skin " + std::to_string(visual.manifest_index);
+                auto &label = skin_labels[{visual.target, visual.name}];
+                if (label.empty()) {
+                    auto &next = next_skin_label[visual.target];
+                    do {
+                        label = "Skin " + std::to_string(++next);
+                    } while (authored_skin_names[visual.target].count(label));
+                }
+                report_name = label;
                 source.value["problems"].push_back(issue(
                     "visual-skin-name-replaced", "warning",
-                    "A skin name was replaced with a safe display label.", textures));
+                    "Model " + target + " shows a skin from pack " + source.pack.id +
+                        " as " + report_name + ".", textures));
             }
             const auto record_item = [&](const std::string &name, const std::string &binding,
                                          int lod = -1) {
                 const char *category = visual.kind == "skin" ? "skins" : "visuals";
                 auto &item = add_item(source, category, name, "", used, visual.kind, visual.target, lod);
                 // Index by authored identity, so a replacement cannot merge with
-                // another skin actually named "Skin <index>" or change priority.
+                // another skin actually named "Skin <n>" or change priority.
                 if (visual.kind == "skin")
                     item["name"] = bounded(report_name.empty() ? "invalid-entry" : report_name, 80);
                 source.visual_records.push_back(

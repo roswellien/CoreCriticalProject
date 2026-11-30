@@ -104,8 +104,7 @@ void read_visuals(PackManifest &pack, const Json &document) {
     const Json &declared = document.contains("files") && document["files"].is_object()
                                ? document["files"]
                                : empty_files;
-    for (size_t visual_index = 0; visual_index < document["visuals"].size(); ++visual_index) {
-        const auto &value = document["visuals"][visual_index];
+    for (const auto &value : document["visuals"]) {
         // The option selects the closed typed schema even on a non-UI binding.
         // Profile support precedes shape, and failed typed bindings never fall back
         // to the open legacy options path (contract 1, Typed HUD binding).
@@ -163,7 +162,6 @@ void read_visuals(PackManifest &pack, const Json &document) {
         string_field(pack, value, "kind", 40, true);
         string_field(pack, value, "name", 64, true);
         PackVisual visual;
-        visual.manifest_index = visual_index;
         visual.target = string_value(value, "target");
         visual.kind = string_value(value, "kind");
         visual.name = string_value(value, "name");

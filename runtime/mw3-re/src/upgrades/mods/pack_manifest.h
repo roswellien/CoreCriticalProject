@@ -33,8 +33,6 @@ struct PackVisual {
     bool needs_gameplay = false;
     std::map<std::string, std::string> files;
     zutl_json::Value options;
-    // Original array position, including earlier rejected bindings, for report labels.
-    size_t manifest_index = 0;
 };
 
 struct PackManifest {
