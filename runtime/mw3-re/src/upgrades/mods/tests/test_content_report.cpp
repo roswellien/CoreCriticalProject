@@ -310,6 +310,17 @@ TEST(content_report_all_contract_examples_remain_reportable) {
                         size_mismatch = size_mismatch || fs::file_size(fixture.path() / it.key()) !=
                                                              it.value()["bytes"].get<uint64_t>();
                     EXPECT(has_code(report["sources"][0], code) == size_mismatch);
+                } else if (code == "hud-artwork-duplicate" || code == "hud-name-unknown" ||
+                           code == "hud-registry-invalid" || code == "hud-registry-unsupported" ||
+                           code == "hud-resource-invalid") {
+                    // Report 1.0 does not invoke the separate HUD registry reader.
+                    // Registry/record checks belong to its tests until task 6 wires
+                    // contextual HUD reporting; typed manifest faults above still apply.
+                    EXPECT(report["report_version"] == "1.0");
+                    EXPECT(!report.contains("hud"));
+                    EXPECT(!has_code(report["sources"][0], code));
+                    EXPECT(report["sources"][0]["used"] == true);
+                    EXPECT(report["sources"][0]["problems"].empty());
                 } else {
                     EXPECT(has_code(report["sources"][0], code));
                 }
@@ -1277,4 +1288,26 @@ TEST(content_report_visuals_file_incomplete_library_walk) {
             }
         }
     }
+}
+
+TEST(content_report_typed_hud_fault_excludes_pack_without_new_report_fields) {
+    Library test;
+    const Json typed = {{"kind", "ui"}, {"target", "game:mw3"},
+                        {"files", {{"registry", "ui/hud.json"}}},
+                        {"options", {{"hud_profile", "future-hud"}}}};
+    test.pack("hud", {{"visuals", {typed}}}, {{"ui/hud.json", "not JSON"}});
+    auto report = Json::parse(test.report());
+    EXPECT(report["report_version"] == "1.0");
+    EXPECT(!report.contains("hud"));
+    EXPECT(source(report, "hud")["used"] == false);
+    EXPECT(source(report, "hud")["problems"].size() == 1);
+    EXPECT(source(report, "hud")["problems"][0]["code"] == "hud-profile-unsupported");
+    auto supported = typed;
+    supported["options"]["hud_profile"] = "modular-hud-v1";
+    test.pack("hud", {{"visuals", {supported}}}, {{"ui/hud.json", "not JSON"}});
+    report = Json::parse(test.report());
+    EXPECT(report["report_version"] == "1.0");
+    EXPECT(!report.contains("hud"));
+    EXPECT(source(report, "hud")["used"] == true);
+    EXPECT(source(report, "hud")["problems"].empty());
 }

@@ -44,6 +44,7 @@ struct PackManifest {
     bool installed = true;
     // Validated declared sizes let payload consumers avoid another path-based stat.
     std::map<std::string, std::uint64_t> file_bytes;
+    std::map<std::string, std::string> file_formats;
     std::vector<PackDependency> dependencies;
     std::vector<PackVisual> visuals;
     std::vector<ContentProblem> problems;

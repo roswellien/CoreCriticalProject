@@ -31,7 +31,8 @@ The HUD report example uses those installed id folders and the exact manifest na
 The Python pack check and the launcher's install check dispatch the typed HUD profile
 and validate its bindings, registries, catalogue names, MW3H-v1 headers, file sizes and
 byte limits. The Python example tests also validate the binding and registry schemas
-directly. The runtime does not load the typed profile, and nothing draws named artwork.
+directly. The runtime can read and resolve named HUD records. Nothing loads them at start,
+reports them or draws them yet.
 These unpublished fixtures omit `min_engine_version`. This contract assigns no supporting
 release number. Published named HUD packs must set it once that release is assigned.
 
