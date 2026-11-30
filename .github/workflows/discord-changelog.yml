@@ -1,6 +1,11 @@
 name: Discord changelog
 
 on:
+  schedule:
+    - cron: '0 20 * * *'
+      timezone: America/Denver
+    - cron: '15 20 * * *'
+      timezone: America/Denver
   workflow_dispatch:
     inputs:
       date:
@@ -28,8 +33,31 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  collect:
+    if: >-
+      github.repository == 'roswellien/CoreCriticalProject' &&
+      github.ref == 'refs/heads/develop' && github.event_name == 'schedule' &&
+      github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      issues: read
+    outputs:
+      ready: ${{ steps.prepare.outputs.ready }}
+      inputs: ${{ steps.prepare.outputs.inputs }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Collect and dry-validate the curated nightly report
+        id: prepare
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 tools/github/discord_changelog.py collect
+
   dry-run:
-    if: github.repository == 'roswellien/CoreCriticalProject' && github.ref == 'refs/heads/develop' && inputs.live == false
+    if: github.repository == 'roswellien/CoreCriticalProject' && github.ref == 'refs/heads/develop' && github.event_name == 'workflow_dispatch' && inputs.live == false
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -40,10 +68,19 @@ jobs:
         run: python3 tools/github/discord_changelog.py dry
 
   post:
-    if: github.repository == 'roswellien/CoreCriticalProject' && github.ref == 'refs/heads/develop' && github.run_attempt == 1 && inputs.live == true
+    needs: collect
+    if: >-
+      ${{ !cancelled() && github.repository == 'roswellien/CoreCriticalProject' &&
+      github.ref == 'refs/heads/develop' && github.run_attempt == 1 &&
+      ((github.event_name == 'workflow_dispatch' && inputs.live == true) ||
+       (github.event_name == 'schedule' && needs.collect.result == 'success' &&
+        needs.collect.outputs.ready == 'true' && vars.CORECRITICAL_DISCORD_NIGHTLY_LIVE == 'true')) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     environment: discord-changelog
+    env:
+      NIGHTLY_INPUTS: ${{ needs.collect.outputs.inputs }}
+      NIGHTLY_LIVE: ${{ vars.CORECRITICAL_DISCORD_NIGHTLY_LIVE }}
     permissions:
       contents: read
       actions: read
@@ -59,6 +96,7 @@ jobs:
         run: python3 tools/github/discord_changelog.py reserve
       - name: Reserve date before attempting delivery
         id: reservation
+        if: steps.preflight.outputs.send == 'true'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: ${{ steps.preflight.outputs.name }}
@@ -66,6 +104,7 @@ jobs:
           retention-days: 7
           if-no-files-found: error
       - name: Post once and verify receipt
+        if: steps.preflight.outputs.send == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           DISCORD_CHANGELOG_WEBHOOK_URL: ${{ secrets.DISCORD_CHANGELOG_WEBHOOK_URL }}

@@ -99,11 +99,61 @@ void read_visuals(PackManifest &pack, const Json &document) {
     if (!document.contains("visuals") || !array_field(pack, document, "visuals", 512, 1))
         return;
     std::set<std::string> bindings;
+    bool seen_hud_profile = false;
     const Json empty_files = Json::object();
     const Json &declared = document.contains("files") && document["files"].is_object()
                                ? document["files"]
                                : empty_files;
     for (const auto &value : document["visuals"]) {
+        // The option selects the closed typed schema even on a non-UI binding.
+        // Profile support precedes shape, and failed typed bindings never fall back
+        // to the open legacy options path (contract 1, Typed HUD binding).
+        const bool typed_hud = value.is_object() && value.contains("options") &&
+                               value["options"].is_object() &&
+                               value["options"].contains("hud_profile");
+        if (typed_hud) {
+            if (value["options"]["hud_profile"] != "modular-hud-v1") {
+                problem(pack, "hud-profile-unsupported", "The HUD profile is unsupported.");
+                continue;
+            }
+            const bool duplicate = seen_hud_profile;
+            seen_hud_profile = true;
+            const std::set<std::string> allowed = {"target", "kind", "files", "options",
+                                                   "needs_gameplay"};
+            bool binding_shape_is_valid = true;
+            for (auto it = value.begin(); it != value.end(); ++it) {
+                if (!allowed.count(it.key()))
+                    binding_shape_is_valid = false;
+            }
+            const bool target_and_kind_are_valid = value.contains("target") &&
+                                                   value["target"] == "game:mw3" &&
+                                                   value.contains("kind") && value["kind"] == "ui";
+            const bool registry_role_is_valid =
+                value.contains("files") && value["files"].is_object() &&
+                value["files"].size() == 1 && value["files"].contains("registry") &&
+                value["files"]["registry"].is_string();
+            binding_shape_is_valid = binding_shape_is_valid && target_and_kind_are_valid &&
+                                     registry_role_is_valid && value["options"].size() == 1;
+            if (binding_shape_is_valid) {
+                const auto registry_path = value["files"]["registry"].get<std::string>();
+                const auto character_count = std::count_if(
+                    registry_path.begin(), registry_path.end(),
+                    [](unsigned char character) { return (character & 0xc0) != 0x80; });
+                binding_shape_is_valid = !registry_path.empty() && character_count <= 240;
+            }
+            const bool gameplay_flag_is_valid =
+                !value.contains("needs_gameplay") || value["needs_gameplay"].is_boolean();
+            binding_shape_is_valid = binding_shape_is_valid && gameplay_flag_is_valid;
+            if (!binding_shape_is_valid) {
+                problem(pack, "hud-binding-invalid",
+                        "The HUD binding has an invalid field or shape.");
+                continue;
+            }
+            if (duplicate) {
+                problem(pack, "visual-duplicate-binding", "The typed HUD profile is repeated.");
+                continue;
+            }
+        }
         if (!fields(pack, value,
                     {"target", "kind", "files", "lod", "name", "needs_gameplay", "options"},
                     {"target", "kind", "files"}))
@@ -272,6 +322,10 @@ void check_files(PackManifest &pack, const fs::path &folder, const Json &table,
         }
         if (executables.count(lower(content_io::utf8(fs::u8path(it.key()).extension()))))
             problem(pack, "payload-executable", "A declared file is a program, script or library.");
+        pack.file_bytes.emplace(it.key(), entry["bytes"].get<uint64_t>());
+        const bool format_is_declared = entry.contains("format") && entry["format"].is_string();
+        if (format_is_declared)
+            pack.file_formats.emplace(it.key(), entry["format"].get<std::string>());
         if (!on_disk.count(it.key())) {
             problem(pack, "file-missing", "A declared pack file is missing or unreadable.");
             continue;
@@ -336,6 +390,14 @@ PackManifest read_pack_manifest(const std::string &folder_name,
     if (!content_io::read_text(folder / "pack.json", kManifestLimit, &text, &why, options.budget)) {
         problem(pack, "manifest-invalid",
                 "The manifest is missing, not a regular file, unreadable or exceeds four MiB.");
+        // No pack.json at all: not an installed pack for contract 2's selection
+        // rule. A present but unreadable manifest stays installed: the problem
+        // above already says why, and it is not also reported as unknown.
+        std::error_code manifest_error;
+        const auto manifest_status = fs::symlink_status(folder / "pack.json", manifest_error);
+        if (manifest_status.type() == fs::file_type::not_found ||
+            manifest_error == std::errc::no_such_file_or_directory)
+            pack.installed = false;
         return pack;
     }
     // check_pack.py reads utf-8 (not utf-8-sig), so json.loads rejects a BOM.
@@ -372,6 +434,12 @@ PackManifest read_pack_manifest(const std::string &folder_name,
         problem(pack, "manifest-invalid", "The manifest repeats an object key.");
         return pack;
     }
+    // An explicit schema 1 or 2 manifest is a legacy pack: not an installed pack
+    // for contract 2's selection rule, while its own problems are still reported.
+    if (document.is_object() && document.contains("schema_version") &&
+        document["schema_version"].is_number_integer() &&
+        (document["schema_version"] == 1 || document["schema_version"] == 2))
+        pack.installed = false;
     if (!fields(pack, document,
                 {"schema_version", "game_id", "id", "name", "version", "author", "homepage",
                  "description", "category", "min_engine_version", "dependencies", "conflicts",

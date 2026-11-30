@@ -12,7 +12,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import re
+import stat
+import struct
 import sys
 from dataclasses import dataclass
 from pathlib import Path
@@ -23,6 +26,10 @@ import json_schema_subset
 REPO_ROOT = Path(__file__).resolve().parents[2]
 MANIFEST_SCHEMA_PATH = REPO_ROOT / "docs/packs/schemas/pack-manifest-v3.schema.json"
 MANIFEST_NAME = "pack.json"
+HUD_SCHEMA_PATH = REPO_ROOT / "docs/packs/schemas/hud-artwork-v1.schema.json"
+HUD_PROFILE = "modular-hud-v1"
+MAX_HUD_REGISTRY_BYTES = 1_048_576
+MAX_HUD_DECODED_BYTES = 536_870_912
 
 # Contract 1, "Data only": a pack never carries anything that can run.
 EXECUTABLE_SUFFIXES = {
@@ -145,8 +152,31 @@ def target_is_well_formed(target: str) -> bool:
 
 def _schema_problems(manifest: Any) -> list[Problem]:
     schema = json.loads(MANIFEST_SCHEMA_PATH.read_text(encoding="utf-8"))
+    # Typed bindings have their own closed schema and diagnostic precedence. Let
+    # that check report them even when they also fail the legacy binding schema.
+    visuals = manifest.get("visuals", []) if isinstance(manifest, dict) else []
+    typed_binding_paths = tuple(
+        f"/visuals/{index}"
+        for index, visual in enumerate(visuals if isinstance(visuals, list) else [])
+        if _is_typed_hud(visual)
+    )
+    # Violation paths join names with a slash and do not escape one inside a name, so
+    # an unknown top-level field named "visuals/1" has the same path as the binding
+    # visuals[1]. Skip nothing in that case, or the unknown field would go unreported;
+    # the manifest is rejected either way.
+    top_level_names = manifest if isinstance(manifest, dict) else {}
+    if any(name.startswith("visuals/") for name in top_level_names):
+        typed_binding_paths = ()
     problems = []
     for violation in json_schema_subset.find_violations(manifest, schema):
+        # A violation on the binding itself (a missing field) has the binding's own
+        # path; one inside it has that path and a slash before the rest.
+        is_inside_typed_binding = any(
+            violation.path == binding_path or violation.path.startswith(binding_path + "/")
+            for binding_path in typed_binding_paths
+        )
+        if is_inside_typed_binding:
+            continue
         where = violation.path or "/"
         is_unknown_field = violation.keyword == "additionalProperties"
         code = "manifest-unknown-field" if is_unknown_field else "manifest-invalid"
@@ -178,9 +208,15 @@ def _file_table_problems(pack_folder: Path, file_table: dict[str, Any]) -> list[
         if path not in on_disk:
             problems.append(Problem("file-missing", f"{path} is in files but not in the pack"))
             continue
-        content = (pack_folder / path).read_bytes()
-        size_matches = len(content) == entry.get("bytes")
-        hash_matches = hashlib.sha256(content).hexdigest() == entry.get("sha256")
+        # Hash in chunks: a prepared HUD image can be hundreds of MiB.
+        size = 0
+        digest = hashlib.sha256()
+        with (pack_folder / path).open("rb") as content:
+            for chunk in iter(lambda: content.read(64 * 1024), b""):
+                size += len(chunk)
+                digest.update(chunk)
+        size_matches = size == entry.get("bytes")
+        hash_matches = digest.hexdigest() == entry.get("sha256")
         if not (size_matches and hash_matches):
             problems.append(Problem("file-hash-mismatch", f"{path} differs from its files entry"))
     return problems
@@ -199,14 +235,31 @@ def _gameplay_problems(manifest: dict[str, Any], file_table: dict[str, Any]) -> 
     return []
 
 
-def _visual_problems(manifest: dict[str, Any], file_table: dict[str, Any]) -> list[Problem]:
+def _visual_problems(
+    pack_folder: Path, manifest: dict[str, Any], file_table: dict[str, Any]
+) -> list[Problem]:
     problems = []
     has_gameplay = "gameplay" in manifest
     # Contract 4: inside one pack a model is keyed by target and lod, a skin by
     # target and name; a second binding with the same key is a duplicate.
     seen_model_keys: set[tuple[str, Any]] = set()
     seen_skin_keys: set[tuple[str, Any]] = set()
+    seen_hud_profile = False
     for index, visual in enumerate(manifest.get("visuals", [])):
+        is_typed_hud = _is_typed_hud(visual)
+        if is_typed_hud:
+            binding_problems = _hud_binding_problems(visual, index)
+            supported = visual["options"]["hud_profile"] == HUD_PROFILE
+            duplicate = supported and seen_hud_profile
+            seen_hud_profile = seen_hud_profile or supported
+            if binding_problems:
+                problems.extend(binding_problems)
+                continue
+            if duplicate:
+                registry = visual["files"]["registry"]
+                message = f"visual {index}, {registry}: use only one {HUD_PROFILE} binding"
+                problems.append(Problem("visual-duplicate-binding", message))
+                continue
         target = visual["target"]
         kind = visual["kind"]
         # The schema's kind enum and VISUAL_KINDS name the same kinds (a test checks
@@ -255,6 +308,185 @@ def _visual_problems(manifest: dict[str, Any], file_table: dict[str, Any]) -> li
             if path not in file_table:
                 message = f"visual {index}, {role}: {path} is not listed in files"
                 problems.append(Problem("visual-file-undeclared", message))
+        if is_typed_hud:
+            # Only the first supported profile reaches registry checks, so its
+            # decoded-image budget is also the pack's named-image budget.
+            problems += _hud_registry_problems(pack_folder, visual, index, file_table)
+    return problems
+
+
+def _is_typed_hud(visual: Any) -> bool:
+    # Contract 1, "Typed HUD binding": the option alone selects the typed check, so a
+    # binding of another kind that carries it fails the closed schema instead of
+    # passing as a legacy binding.
+    has_options = isinstance(visual, dict) and isinstance(visual.get("options"), dict)
+    return has_options and "hud_profile" in visual["options"]
+
+
+def _hud_binding_problems(visual: dict[str, Any], index: int) -> list[Problem]:
+    files = visual.get("files")
+    registry = "(missing registry)"
+    if isinstance(files, dict):
+        registry = files.get("registry", registry)
+    where = f"visual {index}, {registry}"
+    if visual["options"]["hud_profile"] != HUD_PROFILE:
+        return [Problem("hud-profile-unsupported", f"{where}: use HUD profile {HUD_PROFILE}")]
+    manifest_schema = json.loads(MANIFEST_SCHEMA_PATH.read_text(encoding="utf-8"))
+    binding_schema = {"$ref": "#/$defs/hud_visual", "$defs": manifest_schema["$defs"]}
+    violations = json_schema_subset.find_violations(visual, binding_schema)
+    if violations:
+        detail = "; ".join(f"{item.path or '/'}: {item.message}" for item in violations)
+        return [Problem("hud-binding-invalid", f"{where}: fix the HUD binding ({detail})")]
+    return []
+
+
+def _refuse_links(pack_folder: Path, relative_path: str, what: str) -> None:
+    """Raise ValueError when a HUD file is reached through a link or leaves the pack."""
+    path = pack_folder / relative_path
+    # Check every component as well as containment: a link inside the pack must
+    # not turn an otherwise portable path into a different filesystem root.
+    for component in (path, *path.parents):
+        if component == pack_folder:
+            break
+        # Path.is_junction was added after the project's Python 3.11 minimum.
+        is_junction = getattr(component, "is_junction", lambda: False)
+        if component.is_symlink() or is_junction():
+            raise ValueError(f"replace the {what} link with a regular file inside the pack")
+    if not path.resolve().is_relative_to(pack_folder.resolve()):
+        raise ValueError(f"keep the {what} inside the pack")
+
+
+def _hud_image_bytes(pack_folder: Path, image: str) -> int | None:
+    """Validate only the header and file size; pixels are already hashed in chunks."""
+    path = pack_folder / image
+    _refuse_links(pack_folder, image, "image")
+    try:
+        metadata = path.stat()
+    except FileNotFoundError:
+        # Contract 1 already reports file-missing for a declared missing image.
+        return None
+    if not stat.S_ISREG(metadata.st_mode):
+        raise ValueError("replace the image with a regular file")
+    with path.open("rb") as stream:
+        header = stream.read(28)
+    if len(header) != 28:
+        raise ValueError("supply the complete 28-byte MW3H-v1 header")
+    magic, width, height, u0, v0, u1, v1 = struct.unpack("<4sII4f", header)
+    if magic != b"MW3H":
+        raise ValueError("supply an MW3H-v1 image beginning with MW3H")
+    if not (1 <= width <= 8192 and 1 <= height <= 8192):
+        raise ValueError("use image width and height from 1 to 8192")
+    if not (
+        all(math.isfinite(value) for value in (u0, v0, u1, v1))
+        and 0 <= u0 < u1 <= 1
+        and 0 <= v0 < v1 <= 1
+    ):
+        raise ValueError("use finite UVs with 0 <= u0 < u1 <= 1 and 0 <= v0 < v1 <= 1")
+    decoded_bytes = width * height * 4
+    if metadata.st_size != 28 + decoded_bytes:
+        raise ValueError("supply exactly width * height * 4 pixel bytes after the header")
+    return decoded_bytes
+
+
+def _hud_registry_problems(
+    pack_folder: Path, visual: dict[str, Any], index: int, file_table: dict[str, Any]
+) -> list[Problem]:
+    registry_path = visual["files"]["registry"]
+    path = pack_folder / registry_path
+    where = f"visual {index}, {registry_path}"
+    if registry_path not in file_table or not path_is_safe(registry_path) or not path.is_file():
+        return []
+    try:
+        _refuse_links(pack_folder, registry_path, "registry")
+    except (OSError, ValueError) as error:
+        # The contract names no separate code for a linked registry; it is a registry
+        # the check must not read, so it is reported as an invalid one. An OSError
+        # here means a folder on the way to the registry could not be examined.
+        return [Problem("hud-registry-invalid", f"{where}: {error}")]
+    limit_message = f"{where}: reduce the registry to at most {MAX_HUD_REGISTRY_BYTES} bytes"
+    try:
+        if path.stat().st_size > MAX_HUD_REGISTRY_BYTES:
+            return [Problem("hud-limit-exceeded", limit_message)]
+        with path.open("rb") as stream:
+            raw = stream.read(MAX_HUD_REGISTRY_BYTES + 1)
+        if len(raw) > MAX_HUD_REGISTRY_BYTES:
+            return [Problem("hud-limit-exceeded", limit_message)]
+        registry = json.loads(
+            raw.decode("utf-8"),
+            object_pairs_hook=_reject_duplicate_keys,
+            parse_constant=_reject_non_json_constant,
+        )
+    except (OSError, ValueError, RecursionError) as error:
+        return [Problem("hud-registry-invalid", f"{where}: supply valid UTF-8 JSON ({error})")]
+    # Only a version or profile that is present and different is "unsupported", and
+    # each is judged on its own: a later registry version may rename the other field.
+    # A registry that leaves one out and states nothing unsupported has a bad shape,
+    # which the schema check reports.
+    states_other_version = False
+    states_other_profile = False
+    if isinstance(registry, dict):
+        if "schema_version" in registry:
+            version = registry["schema_version"]
+            # bool is a subclass of int, so compare the exact type: true is not version 1.
+            states_other_version = type(version) is not int or version != 1
+        if "profile" in registry:
+            states_other_profile = registry["profile"] != HUD_PROFILE
+    if states_other_version or states_other_profile:
+        message = f"{where}: use schema_version 1 and profile {HUD_PROFILE}"
+        return [Problem("hud-registry-unsupported", message)]
+    schema = json.loads(HUD_SCHEMA_PATH.read_text(encoding="utf-8"))
+    names = set(schema["$defs"]["artwork_name"]["enum"])
+    image_schema = schema["properties"]["artwork"]["items"]["properties"]["image"]
+    # Name membership and image spelling are record errors, not registry errors.
+    # Keep their string types in the shape check, then use the original rules below.
+    schema["$defs"]["artwork_name"] = {"type": "string"}
+    schema["properties"]["artwork"]["items"]["properties"]["image"] = {"type": "string"}
+    violations = json_schema_subset.find_violations(registry, schema)
+    if violations:
+        detail = "; ".join(f"{item.path or '/'}: {item.message}" for item in violations)
+        return [Problem("hud-registry-invalid", f"{where}: fix the registry ({detail})")]
+    records = registry["artwork"]
+    seen_names = set()
+    for record in records:
+        name = record["name"]
+        if name in seen_names:
+            message = f"{where}, artwork {name!r}: keep only one record for this name"
+            return [Problem("hud-artwork-duplicate", message)]
+        seen_names.add(name)
+    problems = []
+    charged_images = set()
+    decoded_total = 0
+    for record in sorted(records, key=lambda item: item["name"]):
+        name, image = record["name"], record["image"]
+        record_where = f"{where}, artwork {name!r}, image {image!r}"
+        if name not in names:
+            message = f"{record_where}: choose a name from the HUD catalogue"
+            problems.append(Problem("hud-name-unknown", message))
+            continue
+        try:
+            if not path_is_safe(image) or json_schema_subset.find_violations(image, image_schema):
+                raise ValueError("use a safe pack-relative path ending in lowercase .rgba")
+            if image not in file_table:
+                raise ValueError("list the image in the manifest files table")
+            decoded_bytes = _hud_image_bytes(pack_folder, image)
+            if decoded_bytes is None:
+                continue
+            if file_table[image].get("format") != "MW3H-v1":
+                raise ValueError("declare format MW3H-v1 in the image's files entry")
+        except (OSError, ValueError) as error:
+            problems.append(Problem("hud-resource-invalid", f"{record_where}: {error}"))
+            continue
+        if image in charged_images:
+            continue
+        if decoded_total + decoded_bytes > MAX_HUD_DECODED_BYTES:
+            message = (
+                f"{record_where}: reduce decoded HUD images to at most "
+                f"{MAX_HUD_DECODED_BYTES} bytes"
+            )
+            problems.append(Problem("hud-limit-exceeded", message))
+            continue
+        charged_images.add(image)
+        decoded_total += decoded_bytes
     return problems
 
 
@@ -270,17 +502,24 @@ def check_pack(pack_folder: Path) -> list[Problem]:
             object_pairs_hook=_reject_duplicate_keys,
             parse_constant=_reject_non_json_constant,
         )
-    except (ValueError, UnicodeDecodeError) as error:
+    except (OSError, ValueError, RecursionError) as error:
+        # json.loads raises RecursionError, which is not a ValueError, on a manifest
+        # nested too deeply to parse. An unreadable file is an OSError.
         return [Problem("manifest-invalid", str(error))]
 
-    problems = _schema_problems(manifest)
+    try:
+        problems = _schema_problems(manifest)
+    except RecursionError as error:
+        # A manifest can be shallow enough to parse and still too deep for the schema
+        # walk, which uses a few more stack frames per level than the parser does.
+        return [Problem("manifest-invalid", str(error))]
     if problems:
         # The later checks read fields the schema has just said are wrong or missing.
         return problems
     file_table = manifest["files"]
     problems += _file_table_problems(pack_folder, file_table)
     problems += _gameplay_problems(manifest, file_table)
-    problems += _visual_problems(manifest, file_table)
+    problems += _visual_problems(pack_folder, manifest, file_table)
     return problems
 
 

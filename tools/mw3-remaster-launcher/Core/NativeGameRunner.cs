@@ -483,7 +483,7 @@ public sealed class NativeGameRunner
         var writeDirectory = StandardWriteDirectory(_dataRoot);
         log("Startup: Preparing controls...");
         var (inputBindings, headlightBindings) = PrepareLaunchControls(launchControls, _dataRoot,
-            writeDirectory, validation.GameDirectory, settings, controllerProfile, log);
+            writeDirectory, validation.GameDirectory, settings, controllerProfile, log, contract);
         var options = PlanningOptionsForSettings(settings, contract, drawDistance, models,
             environments, headlightBindings, uiPacks, skinPacks);
         var indeoCodec = GameInstallation.FindVerifiedIndeoCodec(validation.GameDirectory, _dataRoot);
@@ -630,7 +630,7 @@ public sealed class NativeGameRunner
         Mw3ReRuntimeContract contract, string dataRoot, string writeDirectory, string gameDirectory,
         LauncherSettings settings, ControllerProfile controllerProfile, Action<string> log) =>
         PrepareLaunchControls(ReadLaunchControls(contract, dataRoot, settings), dataRoot, writeDirectory,
-            gameDirectory, settings, controllerProfile, log);
+            gameDirectory, settings, controllerProfile, log, contract);
 
     private static (ControlProfile? Profile, HeadlightBinding? Headlights) ReadLaunchControls(
         Mw3ReRuntimeContract contract, string dataRoot, LauncherSettings settings)
@@ -649,10 +649,10 @@ public sealed class NativeGameRunner
     private static (string? InputBindingsPath, string? HeadlightBindingsPath) PrepareLaunchControls(
         (ControlProfile? Profile, HeadlightBinding? Headlights) bindings, string dataRoot,
         string writeDirectory, string gameDirectory, LauncherSettings settings,
-        ControllerProfile controllerProfile, Action<string> log)
+        ControllerProfile controllerProfile, Action<string> log, Mw3ReRuntimeContract contract)
     {
         var inputPath = NativeControls.PrepareLaunch(dataRoot, writeDirectory, gameDirectory,
-            settings, bindings.Profile, controllerProfile, log);
+            settings, bindings.Profile, controllerProfile, log, contract);
         var headlightPath = HeadlightBindings.WriteNativeBinding(writeDirectory, bindings.Headlights);
         return (inputPath, headlightPath);
     }

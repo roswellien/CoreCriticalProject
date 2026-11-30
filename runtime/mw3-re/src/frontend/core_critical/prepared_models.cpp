@@ -5,6 +5,7 @@
 #include "renderer/donor_retarget.hpp"
 #include "platform/sha256.hpp"
 #include "platform/prepared_skins.h"
+#include "platform/prepared_pack_visuals.h"
 #include "frontend/sdl/log.h"
 
 #include <algorithm>
@@ -302,6 +303,7 @@ PreparedModels::LoadedAssets PreparedModels::loaded_assets() const {
     LoadedAssets result;
     result.lods = models_.size();
     for (const auto& model : models_) {
+        result.pack_lods += !model.pack.empty();
         result.normals += !model.normals.images.empty();
         result.materials += bool(model.surface_materials);
         result.skins += model.skins.size();
@@ -335,15 +337,50 @@ PreparedModels::PreparedModels(const sdlfe::CoreCriticalAssets &options,
     for (const auto &binding : options.normals)
         if (!normals.emplace(std::make_pair(binding.chassis, binding.lod), binding.path).second)
             throw std::runtime_error("Duplicate prepared normal-map selection");
-    for (const auto &binding : options.models) {
+    // Only schema 3 resources use strict I/O. Keep open() and sha256_file()
+    // unchanged for explicit arguments, including their exact error messages.
+    bool optional_pack_failure = false;
+    std::shared_ptr<const platform::prepared::PackFileSet> active_files;
+    std::map<std::string, platform::prepared::PackPayload> snapshots;
+    const auto snapshot = [&](const std::string &path) -> platform::prepared::PackPayload & {
+        auto found = snapshots.find(path);
+        if (found == snapshots.end())
+            found = snapshots.emplace(path, platform::prepared::read_pack_payload(*active_files, path)).first;
+        return found->second;
+    };
+    const auto open_payload = [&](const std::string &path, bool from_pack)
+        -> std::shared_ptr<std::istream> {
+        optional_pack_failure = from_pack;
+        if (from_pack) {
+            auto input = snapshot(path).input;
+            input->clear();
+            input->seekg(0);
+            return input;
+        }
+        return std::make_shared<std::ifstream>(open(path));
+    };
+    const auto hash_payload = [&](const std::string &path, bool from_pack) {
+        optional_pack_failure = from_pack;
+        if (from_pack)
+            return snapshot(path).sha256;
+        return platform::integrity::sha256_file(std::filesystem::u8path(path));
+    };
+    const auto load_binding = [&](const auto &binding,
+                                  const platform::prepared::PackModelSource *source) {
+        optional_pack_failure = source != nullptr;
+        active_files = source ? source->files : nullptr;
+        const auto *model_characters = source ? "abcdefghijklmnopqrstuvwxyz0123456789_-"
+                                               : "abcdefghijklmnopqrstuvwxyz0123456789_";
         if (binding.chassis.empty() || binding.chassis.size() > 32 ||
-            binding.chassis.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789_") !=
+            binding.chassis.find_first_not_of(model_characters) !=
                 std::string::npos ||
             (binding.lod != "0" && binding.lod != "1"))
             throw std::runtime_error("--cc-model requires a lowercase chassis ID and LOD 0 or 1");
         Model model;
+        if (source) model.pack = source->pack;
         model.distance_lod = (binding.lod == "1");
         model.source_asset = "mech_" + binding.chassis + (binding.lod == "1" ? "_1.flt" : ".flt");
+        optional_pack_failure = false;
         for (const auto &skin : options.skins) {
             if (skin.chassis != binding.chassis || skin.lod != binding.lod)
                 continue;
@@ -351,44 +388,47 @@ PreparedModels::PreparedModels(const sdlfe::CoreCriticalAssets &options,
                 !model.skins.emplace(skin.index, PreparedSkinCache::normalize_key(skin.path)).second)
                 throw std::runtime_error("Invalid or duplicate prepared skin selection");
         }
+        optional_pack_failure = source != nullptr;
         platform::prepared::for_each_model_skin(
             *platform::prepared::configured_skin_catalog(), binding.chassis,
             [&](const auto &skin, int32_t prepared_index) {
-                if (!model.skins.emplace(
-                        prepared_index,
-                        PreparedSkinCache::normalize_key(
-                            skin.textures[model.distance_lod ? 1 : 0])).second)
+                const auto &path = skin.textures[model.distance_lod ? 1 : 0];
+                const auto key = skin.pack_files ? path : PreparedSkinCache::normalize_key(path);
+                if (!model.skins.emplace(prepared_index, key).second)
                     throw std::runtime_error("Prepared catalog skin overrides a selected skin index");
+                if (skin.pack_files)
+                    model.skin_sources.emplace(prepared_index, skin.pack_files);
             });
         if (!selected.insert(model.source_asset).second)
             throw std::runtime_error("Duplicate prepared model selection");
         const auto mat = surface_materials.find({binding.chassis, binding.lod});
         const auto source_sha = mat == surface_materials.end()
                                     ? std::string{}
-                                    : platform::integrity::sha256_file(
-                                          std::filesystem::u8path(binding.mesh));
-        auto geometry = open(binding.mesh), textures = open(binding.textures);
-        model.mesh = platform::prepared::read_mesh(geometry);
+                                    : hash_payload(binding.mesh, source != nullptr);
+        auto geometry = open_payload(binding.mesh, source != nullptr);
+        auto textures = open_payload(binding.textures, source != nullptr);
+        model.mesh = platform::prepared::read_mesh(*geometry);
         if (model.mesh.guard_fit && binding.chassis != "orion")
             throw std::runtime_error("Orion guard fit requires the stock Orion chassis");
-        model.textures = platform::prepared::read_textures(textures);
+        model.textures = platform::prepared::read_textures(*textures);
         platform::prepared::validate_bindings(model.mesh, model.textures);
         const auto normal = normals.find({binding.chassis, binding.lod});
         if (normal != normals.end()) {
-            auto input = open(normal->second);
-            model.normals = platform::prepared::read_normals(input, model.textures);
+            auto input = open_payload(normal->second, source && source->normals && *source->normals == normal->second);
+            model.normals = platform::prepared::read_normals(*input, model.textures);
             normals.erase(normal);
             MW3_LOG(I, "Prepared normals loaded: %s, %zu images\n",
                          model.source_asset.c_str(), model.normals.images.size());
         }
         if (mat != surface_materials.end()) {
-            const auto sidecar_bytes = std::filesystem::file_size(
-                std::filesystem::u8path(mat->second));
+            const bool from_pack = source && source->materials && *source->materials == mat->second;
+            optional_pack_failure = from_pack;
+            const auto sidecar_bytes = from_pack ? snapshot(mat->second).bytes
+                                                : std::filesystem::file_size(std::filesystem::u8path(mat->second));
             if (sidecar_bytes < 32 || sidecar_bytes > mw34::materials::max_surface_sidecar_bytes)
                 throw std::runtime_error("Prepared height sidecar byte budget exceeded");
-            const auto sidecar_sha = platform::integrity::sha256_file(
-                std::filesystem::u8path(mat->second));
-            auto input = open(mat->second);
+            const auto sidecar_sha = hash_payload(mat->second, from_pack);
+            auto input = open_payload(mat->second, from_pack);
             std::vector<std::string> batch_materials;
             batch_materials.reserve(model.mesh.batches.size());
             for (std::size_t b = 0; b < model.mesh.batches.size(); ++b) {
@@ -408,7 +448,7 @@ PreparedModels::PreparedModels(const sdlfe::CoreCriticalAssets &options,
                 binding.chassis + (binding.lod == "1" ? ":distance" : ":close");
             model.surface_materials = std::make_shared<mw34::materials::SurfaceMaterialPack>(
                 mw34::materials::read_surface_materials(
-                    input, expected_asset_id, uv_hash, batch_materials,
+                    *input, expected_asset_id, uv_hash, batch_materials,
                     sidecar_bytes,
                     mw34::materials::max_surface_sidecar_bytes, surface_budget_));
             model.height_bindings.resize(model.mesh.batches.size());
@@ -425,14 +465,15 @@ PreparedModels::PreparedModels(const sdlfe::CoreCriticalAssets &options,
                     model.surface_materials, b, source_sha, sidecar_sha, albedo, normal_image.width,
                     normal_image.height, normal_image.hash);
             }
-            if (platform::integrity::sha256_file(std::filesystem::u8path(binding.mesh)) !=
+            if (hash_payload(binding.mesh, source != nullptr) !=
                     source_sha ||
-                platform::integrity::sha256_file(std::filesystem::u8path(mat->second)) != sidecar_sha)
+                hash_payload(mat->second, from_pack) != sidecar_sha)
                 throw std::runtime_error("Prepared height source changed during admission");
             surface_materials.erase(mat);
             MW3_LOG(I, "Prepared surface materials loaded: %s, %zu records\n",
                          model.source_asset.c_str(), model.surface_materials->records.size());
         }
+        optional_pack_failure = source != nullptr;
         // Mesh colors are diagnostics from preparation. As in Core Critical's
         // existing adapter, a bound albedo supplies the final material color.
         for (auto &batch : model.mesh.batches)
@@ -457,15 +498,57 @@ PreparedModels::PreparedModels(const sdlfe::CoreCriticalAssets &options,
                      model.source_asset.c_str(), model.mesh.version, model.mesh.batches.size(),
                      model.textures.images.size());
         models_.push_back(std::move(model));
+    };
+    bool has_pack_models = false;
+    for (const auto &binding : options.models) {
+        const auto &source = binding.pack_source;
+        if (!source) {
+            load_binding(binding, nullptr);
+            continue;
+        }
+        has_pack_models = true;
+        try {
+            load_binding(binding, source.get());
+        } catch (const std::exception &error) {
+            // Explicit auxiliary selections remain fatal even on a pack model.
+            if (!optional_pack_failure)
+                throw;
+            // Leave explicit selections for the existing unmatched-selection checks.
+            if (source->normals) normals.erase({binding.chassis, binding.lod});
+            if (source->materials) surface_materials.erase({binding.chassis, binding.lod});
+            const auto *problem = dynamic_cast<const platform::prepared::PackVisualError *>(&error);
+            std::string prefix;
+            if (problem)
+                prefix = problem->code + ": ";
+            else if (dynamic_cast<const std::filesystem::filesystem_error *>(&error))
+                prefix = "file-missing: ";
+            sdlfe::log::line(sdlfe::log::Level::warn,
+                            "%sPack visuals %s: %s LOD %s skipped: %s; using base model\n",
+                            prefix.c_str(), source->pack.c_str(), binding.chassis.c_str(),
+                            binding.lod.c_str(), error.what());
+        }
     }
     if (!surface_materials.empty())
         throw std::runtime_error("A prepared surface-material selection has no matching model/LOD");
     if (!normals.empty())
         throw std::runtime_error("A prepared normal-map selection has no matching model/LOD");
-    if (options.lighting != "off" && models_.empty())
+    if (options.lighting != "off" && models_.empty() && !has_pack_models)
         throw std::runtime_error("Prepared lighting requires at least one --cc-model selection");
-    if (options.lighting == "normal" && options.normals.empty())
-        throw std::runtime_error("Normal lighting requires --cc-model-normals");
+    const bool has_explicit_models = std::any_of(options.models.begin(), options.models.end(),
+        [](const auto &binding) { return !binding.pack_source; });
+    const bool has_explicit_normals = std::any_of(options.normals.begin(), options.normals.end(),
+        [&](const auto &normal) {
+            return std::none_of(options.models.begin(), options.models.end(), [&](const auto &binding) {
+                return binding.pack_source && binding.chassis == normal.chassis && binding.lod == normal.lod &&
+                       binding.pack_source->normals && *binding.pack_source->normals == normal.path;
+            });
+        });
+    if (options.lighting == "normal") {
+        if ((has_explicit_models && !has_explicit_normals) || (!has_pack_models && options.normals.empty()))
+            throw std::runtime_error("Normal lighting requires --cc-model-normals");
+        if (!has_explicit_models && options.normals.empty())
+            MW3_LOG(I, "Pack visuals: no normal maps; using model vertex normals\n");
+    }
 }
 
 const platform::prepared::Image *PreparedModels::named_texture(const char *name) const {
@@ -482,10 +565,13 @@ PreparedModels::resolve_skin(const std::string &source_asset, int32_t index) con
     if (!model || index == 0)
         return {};
     const auto found = model->skins.find(index);
+    std::string problem_code;
     if (found != model->skins.end() && !model->failed_skins.count(index)) {
         try {
             const auto prior_evictions = skin_cache_.evictions();
-            auto textures = skin_cache_.resolve_normalized(found->second, model->mesh);
+            const auto source = model->skin_sources.find(index);
+            const auto *files = source == model->skin_sources.end() ? nullptr : source->second.get();
+            auto textures = skin_cache_.resolve_normalized(found->second, model->mesh, files);
             if (skin_cache_.evictions() > prior_evictions && !warned_skin_eviction_) {
                 MW3_LOG(I,
                              "Prepared skin cache eviction: %zu bytes decoded, budget %zu, %zu evictions\n",
@@ -496,13 +582,22 @@ PreparedModels::resolve_skin(const std::string &source_asset, int32_t index) con
             if (model->logged_skins.insert(index).second)
                 MW3_LOG(I, "Prepared skin selected: %s index %d\n", model->source_asset.c_str(), index);
             return textures;
-        } catch (const std::exception &) {
+        } catch (const std::exception &error) {
+            const auto *problem = dynamic_cast<const platform::prepared::PackVisualError *>(&error);
+            if (problem)
+                problem_code = problem->code;
             model->failed_skins.insert(index);
         }
     }
     if (!model->warned_skin_fallback) {
-        MW3_LOG(W, "Prepared skin fallback: %s index %d missing or invalid; using primary\n",
-                     model->source_asset.c_str(), index);
+        if (!problem_code.empty()) {
+            sdlfe::log::line(sdlfe::log::Level::warn,
+                            "%s: Prepared skin fallback: %s index %d missing or invalid; using primary\n",
+                            problem_code.c_str(), model->source_asset.c_str(), index);
+        } else {
+            MW3_LOG(W, "Prepared skin fallback: %s index %d missing or invalid; using primary\n",
+                         model->source_asset.c_str(), index);
+        }
         model->warned_skin_fallback = true;
     }
     return {};
@@ -512,7 +607,7 @@ const PreparedModels::Model *
 PreparedModels::model_for_asset(const std::string &source_asset) const {
     for (const auto &model : models_)
         if (model.source_asset == source_asset)
-            return &model;
+            return model.disabled ? nullptr : &model;
 
     const auto requested = mech_asset_key(source_asset);
     if (!requested)
@@ -520,6 +615,7 @@ PreparedModels::model_for_asset(const std::string &source_asset) const {
 
     const Model *closest = nullptr;
     for (const auto &model : models_) {
+        if (model.disabled) continue;
         const auto candidate = mech_asset_key(model.source_asset);
         if (!candidate || candidate->chassis != requested->chassis)
             continue;
@@ -578,7 +674,43 @@ PreparedModels::resources_for_assets(const std::vector<std::string> &source_asse
     return resources;
 }
 
+void PreparedModels::disable_pack_model(const Model &model, const std::exception &error) const {
+    if (model.disabled) return;
+    model.disabled = true;
+    // This model is disabled once; unrelated models must each report their own
+    // mismatch rather than consume one shared call site's repeat allowance.
+    sdlfe::log::line(sdlfe::log::Level::warn,
+                    "visual-skeleton-mismatch: warning: Pack visuals %s: %s disabled for session: %s; using base model\n",
+                    model.pack.c_str(), model.source_asset.c_str(), error.what());
+}
+
 PreparedModelDraw PreparedModels::draw(const platform::ModelDrawContext &context,
+                                      bool rigid_only, bool lab_preview) const {
+    const auto *node = static_cast<const Node *>(context.node);
+    const auto *model = node && node->source_asset ? model_for_asset(node->source_asset->name) : nullptr;
+    try { return draw_impl(context, rigid_only, lab_preview); }
+    catch (const std::exception &error) {
+        if (!model || model->pack.empty()) throw;
+        disable_pack_model(*model, error);
+        return {};
+    }
+}
+
+std::optional<Matrix> PreparedModels::donor_headlight_socket(
+    const platform::ModelDrawContext &context, const std::string &bone_name,
+    std::vector<std::uintptr_t> *ancestry) const {
+    const auto *node = static_cast<const Node *>(context.node);
+    const auto *model = node && node->source_asset ? model_for_asset(node->source_asset->name) : nullptr;
+    try { return donor_headlight_socket_impl(context, bone_name, ancestry); }
+    catch (const std::exception &error) {
+        if (!model || model->pack.empty()) throw;
+        disable_pack_model(*model, error);
+        if (ancestry) ancestry->clear();
+        return std::nullopt;
+    }
+}
+
+PreparedModelDraw PreparedModels::draw_impl(const platform::ModelDrawContext &context,
                                        bool rigid_only, bool lab_preview) const {
     sdlfe::CpuInterval interval(cpu_profile_ ? &cpu_statistics_.selection_ticks : nullptr);
     if (cpu_profile_)
@@ -775,7 +907,7 @@ bool PreparedModels::has_binding(const platform::ModelDrawContext &context) cons
 }
 
 std::optional<Matrix>
-PreparedModels::donor_headlight_socket(const platform::ModelDrawContext &context,
+PreparedModels::donor_headlight_socket_impl(const platform::ModelDrawContext &context,
                                        const std::string &bone_name,
                                        std::vector<std::uintptr_t> *ancestry) const {
     if (ancestry)

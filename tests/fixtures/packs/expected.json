@@ -2,6 +2,8 @@
   "valid": [
     "gameplay-and-visuals",
     "gameplay-only",
+    "hud-legacy",
+    "hud-named-artwork",
     "visuals-only"
   ],
   "broken": {
@@ -19,6 +21,38 @@
     },
     "gameplay-root-invalid": {
       "code": "gameplay-root-invalid",
+      "found_by": "pack-check"
+    },
+    "hud-artwork-duplicate": {
+      "code": "hud-artwork-duplicate",
+      "found_by": "pack-check"
+    },
+    "hud-binding-invalid": {
+      "code": "hud-binding-invalid",
+      "found_by": "pack-check"
+    },
+    "hud-name-unknown": {
+      "code": "hud-name-unknown",
+      "found_by": "pack-check"
+    },
+    "hud-profile-unsupported": {
+      "code": "hud-profile-unsupported",
+      "found_by": "pack-check"
+    },
+    "hud-registry-invalid": {
+      "code": "hud-registry-invalid",
+      "found_by": "pack-check"
+    },
+    "hud-registry-unsupported": {
+      "code": "hud-registry-unsupported",
+      "found_by": "pack-check"
+    },
+    "hud-resource-invalid": {
+      "code": "hud-resource-invalid",
+      "found_by": "pack-check"
+    },
+    "hud-resource-invalid-format": {
+      "code": "hud-resource-invalid",
       "found_by": "pack-check"
     },
     "manifest-invalid": {
@@ -42,6 +76,10 @@
       "found_by": "pack-check"
     },
     "visual-duplicate-binding": {
+      "code": "visual-duplicate-binding",
+      "found_by": "pack-check"
+    },
+    "visual-duplicate-binding-hud": {
       "code": "visual-duplicate-binding",
       "found_by": "pack-check"
     },

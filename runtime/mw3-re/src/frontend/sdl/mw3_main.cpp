@@ -63,9 +63,11 @@
 //   --verbose            list every unported function reached at exit
 #include "crt/msvc_rand.h"
 #include "upgrades/mods/content_report.h"
+#include "upgrades/mods/pack_visuals_selection.h"
 #include "light_invariance.h"
 #include "platform/prepared_visuals.h"
 #include "platform/prepared_skins.h"
+#include "platform/prepared_pack_visuals.h"
 #include "platform/derived_cache.hpp"
 #include "platform/loading.hpp"
 #include "frontend/sdl/sdl_loading.h"
@@ -239,7 +241,7 @@ struct Args {
   // Mods (ours, docs/modding.md): --mod NAME (repeatable, this run's list),
   // else mw3.cfg's mod= lines, in order; --no-mods none; --mods lists them.
   std::vector<std::string> mods, cfg_mods;
-  std::string pack_library;  // launcher-owned gameplay payloads, read as mods
+  std::string pack_library;  // launcher-owned gameplay payloads, read as mods; its visuals.txt selects pack visuals
   bool mods_given = false, no_mods = false, list_mods = false;
   // --entry ID (ours, upgrades/mods/campaign_entries.h): a MODS campaign entry's mods and pilots for this run.
   std::string entry;
@@ -379,7 +381,7 @@ void usage() {
       "    [--cc-vsync 0|1 (default 1)]\n"
       "    [--cc-controller FILE] (launcher-exported controller profile)\n"
       "    [--cc-input FILE] (launcher-exported extended mouse and combo bindings)\n"
-      "    [--pack-library DIR] (installed packs' read-only gameplay mods)\n"
+      "    [--pack-library DIR] (the library's visuals.txt selects the packs' visuals, first listed wins)\n"
       "    [--content-report --install DIR --write-dir DIR --pack-library DIR] (JSON inventory, then exit)\n"
       "    [--windowed] [--cc-vulkan | --cc-vulkan-wsi] [--cc-aa MODE] [--cc-af LEVEL] [--original] [--import | --no-import] [--no-launcher] [--debug-camera] [--wide-menus | --no-wide-menus] [--mod NAME]... [--no-mods] [--mods] [--entry ID [--entry-play | --entry-ia | --entry-mission WORLD N [--edit]]] [--entry-pilot NAME] [--open-mods [--mods-entry ID] | --open-ia] [--check-mod DIR] [--mod-report DIR] [--build-anim DIR] [--make-starter mech|weapon|translation|mission|salvage] [--reference FILE] [--editor-guide FILE] [--pick PATH] [--save-pick PATH] [--patch ZIP|DIR] [--vfw-helper EXE | --no-vfw-helper] [--hd-movie NAME PATH]... [--briefing c1m2] [--click N[:M]] [--click-at X,Y@N]... [--mouse-at X,Y@N[c]]... [--then ...] [--click-players X,Y@N/P]... [--click-sessions X,Y@N/S]... [--click-return X,Y@N]... [--walk] [--tap DIK@N[:M]]... [--frames N] [--frame-ms N] [--variable-step] [--step-log FILE] [--frame-times N] [--seed N] [--window WxH] [--nosound] [--hidden] [--verbose]\n"
       "    [--benchmark DEF.json --benchmark-scene ID --benchmark-out DIR]\n"
@@ -410,7 +412,7 @@ bool parse(int argc, char** argv, Args& a) {
     else if (s == "--write-dir" && next(1)) a.write_dir = argv[++i];
     else if (s == "--pack-library") {
       if (!next(1) || !argv[i + 1][0] || std::string(argv[i + 1]).rfind("--", 0) == 0) {
-        std::fprintf(stderr, "mw3: --pack-library requires a folder\n");
+        MW3_LOG(E, "mw3: --pack-library requires a folder\n");
         return false;
       }
       a.pack_library = argv[++i];
@@ -1539,6 +1541,27 @@ int program(int argc, char** argv) {
   if (!a.mods.empty())
     for (const std::string& line : mech3::mods_mount(a.write_dir, a.mods, {patch_dir, a.install}))
       std::printf("mw3: %s\n", line.c_str());
+  // Ours (#682, #710): populate existing prepared options before definitions
+  // load. The library's visuals.txt, read once here, selects the packs, first
+  // listed wins; registration still waits for actual mod mounts, as
+  // needs_gameplay compares mounted roots, not requested ticks.
+  std::vector<std::string> visual_log;
+  mech3::PackVisualsSelection selection;
+  if (!a.pack_library.empty()) {
+    selection = mech3::read_pack_visuals_selection(a.pack_library);
+    for (const auto& problem : selection.problems) {
+      std::string where = problem.file;
+      if (problem.line > 0)
+        where += ":" + std::to_string(problem.line);
+      visual_log.push_back(problem.code + ": Pack visuals: " + problem.message +
+                           (where.empty() ? std::string() : " (" + where + ")"));
+    }
+  }
+  platform::prepared::register_pack_visuals(a.pack_library, selection.ids,
+                                          zutl::mounts().mods, a.cc_assets, visual_log,
+                                          a.backend != sdlfe::RendererBackend::sdl,
+                                          selection.first_lines);
+  platform::prepared::log_pack_visuals(visual_log);
   if (!a.entry.empty()) {  // a saved game records its entry, bases and ticks (upgrades/mods/save_mods.h)
     const std::vector<mech3::CampaignEntry> all = mech3::campaign_entries(a.write_dir);
     if (const mech3::CampaignEntry* e = mech3::find_entry(all, a.entry)) mech3::save_entry_set(a.write_dir, *e);

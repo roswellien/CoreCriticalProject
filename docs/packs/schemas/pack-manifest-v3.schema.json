@@ -133,8 +133,57 @@
           "additionalProperties": { "$ref": "#/$defs/path" }
         },
         "options": {
-          "description": "Per-binding corrections and sockets, by name. See contract 4.",
+          "description": "Legacy options remain. Also check HUD bindings with #/$defs/hud_visual.",
           "type": "object"
+        }
+      }
+    },
+    "hud_options": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "hud_profile"
+      ],
+      "properties": {
+        "hud_profile": {
+          "const": "modular-hud-v1"
+        }
+      }
+    },
+    "hud_visual": {
+      "description": "Closed HUD binding. Python and launcher pack checks validate this profile.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "target",
+        "kind",
+        "files",
+        "options"
+      ],
+      "properties": {
+        "target": {
+          "const": "game:mw3"
+        },
+        "kind": {
+          "const": "ui"
+        },
+        "files": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "registry"
+          ],
+          "properties": {
+            "registry": {
+              "$ref": "#/$defs/path"
+            }
+          }
+        },
+        "needs_gameplay": {
+          "type": "boolean"
+        },
+        "options": {
+          "$ref": "#/$defs/hud_options"
         }
       }
     }

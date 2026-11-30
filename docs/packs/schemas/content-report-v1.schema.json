@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "content-report-v1.schema.json",
-  "title": "Runtime content report, version 1",
+  "title": "Runtime content report, version 1 (including 1.3 HUD fields)",
   "description": "Contract 3 in docs/packs/contracts.md: what `mw3 --content-report` prints.",
   "type": "object",
   "additionalProperties": false,
@@ -15,6 +15,7 @@
       "type": "array",
       "items": { "$ref": "#/$defs/source" }
     },
+    "hud": { "$ref": "#/$defs/hud" },
     "problems": {
       "description": "Problems that belong to no single source, such as an unreadable library folder.",
       "type": "array",
@@ -50,7 +51,7 @@
             "maps": { "$ref": "#/$defs/items" },
             "missions": { "$ref": "#/$defs/items" },
             "campaigns": { "$ref": "#/$defs/items" },
-            "visuals": { "$ref": "#/$defs/items" }
+            "visuals": { "$ref": "#/$defs/visual_items" }
           }
         },
         "ticked_for": {
@@ -93,13 +94,371 @@
       "properties": {
         "code": { "type": "string", "pattern": "^[a-z][a-z0-9-]{2,47}$" },
         "severity": {
-          "description": "error: the item or source is left out. warning: it is used.",
+          "description": "error: the item or source is left out with nothing in its place. warning: it is used, a base model or texture is used in its place, or a state file or a line in it is skipped.",
           "enum": ["error", "warning"]
         },
         "message": { "type": "string", "minLength": 1, "maxLength": 400 },
         "file": { "type": "string", "maxLength": 240 },
         "line": { "type": "integer", "minimum": 1 }
       }
+    },
+    "hud_source": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "pack_id",
+        "binding"
+      ],
+      "properties": {
+        "pack_id": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9_-]{0,39}$"
+        },
+        "binding": {
+          "$ref": "#/$defs/ui_binding_name"
+        }
+      }
+    },
+    "hud_winner": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "pack_id",
+        "binding",
+        "match"
+      ],
+      "properties": {
+        "pack_id": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9_-]{0,39}$"
+        },
+        "binding": {
+          "$ref": "#/$defs/ui_binding_name"
+        },
+        "match": {
+          "enum": [
+            "named",
+            "legacy"
+          ]
+        }
+      }
+    },
+    "hud_candidate": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "pack_id",
+        "binding",
+        "valid",
+        "reason"
+      ],
+      "properties": {
+        "pack_id": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9_-]{0,39}$"
+        },
+        "binding": {
+          "$ref": "#/$defs/ui_binding_name"
+        },
+        "valid": {
+          "type": "boolean"
+        },
+        "selected": {
+          "type": "boolean"
+        },
+        "reason": {
+          "enum": [
+            "available",
+            "invalid",
+            "not-selected",
+            "shadowed",
+            "original"
+          ]
+        }
+      }
+    },
+    "hud": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "resolution",
+        "artwork"
+      ],
+      "properties": {
+        "resolution": {
+          "enum": [
+            "unavailable",
+            "original",
+            "pending-draw",
+            "resolved"
+          ]
+        },
+        "context": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "mode",
+            "pack_order",
+            "entry",
+            "game_mode"
+          ],
+          "properties": {
+            "mode": {
+              "enum": [
+                "original",
+                "core-critical"
+              ]
+            },
+            "pack_order": {
+              "type": "array",
+              "maxItems": 512,
+              "uniqueItems": true,
+              "items": {
+                "type": "string",
+                "pattern": "^[a-z0-9][a-z0-9_-]{0,39}$"
+              }
+            },
+            "entry": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 80
+            },
+            "game_mode": {
+              "enum": [
+                "single",
+                "network"
+              ]
+            },
+            "legacy_inputs": {
+              "type": "array",
+              "maxItems": 64,
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "location"
+                ],
+                "properties": {
+                  "location": {
+                    "type": "string",
+                    "minLength": 1
+                  }
+                }
+              }
+            }
+          }
+        },
+        "artwork": {
+          "type": "array",
+          "maxItems": 98,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "key",
+              "name",
+              "state",
+              "candidates"
+            ],
+            "properties": {
+              "key": {
+                "type": "string",
+                "maxLength": 64,
+                "enum": [
+                  "compass/frame",
+                  "compass/tape",
+                  "coolant/frame",
+                  "damage/background/blue",
+                  "damage/background/green",
+                  "damage/background/red",
+                  "damage/ctorso/black",
+                  "damage/ctorso/blue",
+                  "damage/ctorso/green",
+                  "damage/ctorso/red",
+                  "damage/ctorso/yellow",
+                  "damage/head/black",
+                  "damage/head/blue",
+                  "damage/head/green",
+                  "damage/head/red",
+                  "damage/head/yellow",
+                  "damage/larm/black",
+                  "damage/larm/blue",
+                  "damage/larm/green",
+                  "damage/larm/red",
+                  "damage/larm/yellow",
+                  "damage/lleg/black",
+                  "damage/lleg/blue",
+                  "damage/lleg/green",
+                  "damage/lleg/red",
+                  "damage/lleg/yellow",
+                  "damage/ltorso/black",
+                  "damage/ltorso/blue",
+                  "damage/ltorso/green",
+                  "damage/ltorso/red",
+                  "damage/ltorso/yellow",
+                  "damage/rarm/black",
+                  "damage/rarm/blue",
+                  "damage/rarm/green",
+                  "damage/rarm/red",
+                  "damage/rarm/yellow",
+                  "damage/rleg/black",
+                  "damage/rleg/blue",
+                  "damage/rleg/green",
+                  "damage/rleg/red",
+                  "damage/rleg/yellow",
+                  "damage/rtorso/black",
+                  "damage/rtorso/blue",
+                  "damage/rtorso/green",
+                  "damage/rtorso/red",
+                  "damage/rtorso/yellow",
+                  "heat/arrow",
+                  "heat/bar",
+                  "heat/meter",
+                  "jump-fuel/frame",
+                  "radar/blip/mech/ally",
+                  "radar/blip/mech/enemy",
+                  "radar/blip/mech/other",
+                  "radar/blip/target/ally",
+                  "radar/blip/target/enemy",
+                  "radar/blip/target/other",
+                  "radar/blip/turret/ally",
+                  "radar/blip/turret/enemy",
+                  "radar/blip/turret/other",
+                  "radar/blip/vehicle/ally",
+                  "radar/blip/vehicle/enemy",
+                  "radar/blip/vehicle/other",
+                  "reticle/cant",
+                  "reticle/off",
+                  "reticle/on",
+                  "reticle/over",
+                  "speed/frame",
+                  "status/light/green",
+                  "status/light/red",
+                  "status/light/yellow",
+                  "target/arrow/ally/down",
+                  "target/arrow/ally/left",
+                  "target/arrow/ally/right",
+                  "target/arrow/ally/up",
+                  "target/arrow/enemy/down",
+                  "target/arrow/enemy/left",
+                  "target/arrow/enemy/right",
+                  "target/arrow/enemy/up",
+                  "target/arrow/other/down",
+                  "target/arrow/other/left",
+                  "target/arrow/other/right",
+                  "target/arrow/other/up",
+                  "waypoint/arrow/down",
+                  "waypoint/arrow/left",
+                  "waypoint/arrow/right",
+                  "waypoint/arrow/up",
+                  "waypoint/dock-arrow/down",
+                  "waypoint/dock-arrow/left",
+                  "waypoint/dock-arrow/right",
+                  "waypoint/dock-arrow/up",
+                  "waypoint/dock-icon",
+                  "waypoint/icon",
+                  "weapons/chain",
+                  "weapons/select",
+                  "zoom/cant",
+                  "zoom/off",
+                  "zoom/on",
+                  "zoom/over"
+                ]
+              },
+              "name": {
+                "type": "string",
+                "pattern": "^hud/artwork/[a-z0-9/-]+$",
+                "maxLength": 76
+              },
+              "state": {
+                "enum": [
+                  "inventory",
+                  "original",
+                  "pending-draw",
+                  "named",
+                  "legacy",
+                  "native",
+                  "unavailable"
+                ]
+              },
+              "candidates": {
+                "type": "array",
+                "maxItems": 512,
+                "items": {
+                  "$ref": "#/$defs/hud_candidate"
+                }
+              },
+              "named_winner": {
+                "$ref": "#/$defs/hud_source"
+              },
+              "winner": {
+                "$ref": "#/$defs/hud_winner"
+              },
+              "legacy_input_winner": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 63
+              }
+            }
+          }
+        }
+      }
+    },
+    "visual_items": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "name"
+        ],
+        "properties": {
+          "name": {
+            "description": "The stable name: what a save, a tick file or another pack refers to.",
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 80
+          },
+          "title": {
+            "type": "string",
+            "maxLength": 80
+          },
+          "target": {
+            "description": "For skins and visuals: the contract 4 target dressed.",
+            "type": "string",
+            "maxLength": 80
+          },
+          "kind": {
+            "type": "string",
+            "maxLength": 40
+          },
+          "used": {
+            "type": "boolean"
+          },
+          "binding": {
+            "$ref": "#/$defs/ui_binding_name"
+          },
+          "ui_profile": {
+            "enum": [
+              "modular-hud-v1",
+              "prepared-ui-v1",
+              "unknown"
+            ]
+          },
+          "ui_kind": {
+            "enum": [
+              "hud",
+              "menu",
+              "unknown"
+            ]
+          }
+        }
+      }
+    },
+    "ui_binding_name": {
+      "type": "string",
+      "maxLength": 15,
+      "pattern": "^game:mw3/ui/(?:0|[1-9][0-9]?|[1-4][0-9]{2}|50[0-9]|51[01])(?![\\s\\S])"
     }
   }
 }

@@ -32,6 +32,8 @@ public static class ControlPresets
             }];
         }
         profile.Mw2JumpJets = true;
+        // #693: select lancemate 1-4 on 1-4, sharing them with the weapon groups, which the panel ignores.
+        ControlProfiles.EnsureLancemateBindings(profile);
         return profile;
     }
 
@@ -94,6 +96,8 @@ public static class ControlPresets
     public static bool IsUnmodifiedLegacyMw5(ControlProfile profile)
     {
         if (profile.Id != Mw5Id || profile.Mw2JumpJets.HasValue) return false;
+        // A legacy layout's lancemate keys come from loading it (#693); edited ones make it the player's.
+        if (!ControlProfiles.LancematesAsMigrated(profile)) return false;
         return Matches(profile, LegacyMw5(1)) || Matches(profile, LegacyMw5(2)) || Matches(profile, LegacyMw5(3));
     }
 

@@ -9,6 +9,7 @@
 #include "mech3/mech.h"
 #include "mech3/mech_build.h"
 #include "mech3/mech_parts.h"
+#include "mech3/mech_pocket.h"
 #include "mech3/player_view.h"
 #include "platform/platform.h"
 
@@ -693,6 +694,12 @@ void register_player_commands() {
       0x42, 0x44, 0x36, 0x37, 0x38, 0x52, 0x51, 0x4f, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58, 0x62, 0x63,
       0x66, 0x67, 0x64, 0x65, 0x45, 0xa1, 0x73, 0x59, 0x5a, 0x5d, 0x5e, 0x5f, 0x60, 0x5c, 0x5b};
   for (const int32_t cmd : kCommands) mech_build_hooks().set_command_callback(cmd);
+  // Ours (#693): the lancemate select commands past the saved map, which the
+  // lance command panel picks with. Not with fixes off: the original has no
+  // such commands (and a probe forwards every registration to it).
+  if (zfix::options().fixed)
+    for (int32_t cmd = 167; cmd < 167 + zin::kExtraCommands; ++cmd)
+      mech_build_hooks().set_command_callback(cmd);
 }
 
 // Mech3.exe 1.2 @ 0x004274d0
@@ -721,6 +728,11 @@ void PlayerControls::command(int32_t cmd) {
 void player_command(int32_t cmd) {
   MechBuildHooks& h = mech_build_hooks();
   h.controls_command(g_player, cmd);  // the controls' vt+0x1c (0x004274d0)
+  // FIX (bug, #693): in the lance command panel the weapon group keys pick
+  // nothing (PocketControls::command), so the mech doesn't switch groups
+  // either: a layout with groups on 1-5 picks a lancemate cleanly.
+  const bool weapon_group = cmd >= 0x2c && cmd <= 0x30;
+  if (zfix::options().fixed && weapon_group && pocket_globals().active) return;
   if (const Handle view = h.view())
     if (const Handle target = h.view_target(view)) h.view_target_command(target, cmd);  // vt+0xfc
 }

@@ -208,7 +208,13 @@ zimg::Texture* SdlTwodHost::image_get(const char* name) {
     return nullptr;
   }
   images_[name] = {t, 1};
-  return made(t);
+  // First successful load: made() clears any stale metadata at this (possibly
+  // reused) address, then the requested lookup name is recorded in the host's
+  // side table. Cached gets above retain the name; only an actual free clears
+  // it. A miss returns null and records nothing.
+  t = made(t);
+  remember_image_name(t, name);
+  return t;
 }
 
 // 0x00517b10: a named image's count down, the image freed at 0 (0x00517760);
@@ -235,12 +241,13 @@ zimg::Texture* SdlTwodHost::image_release(zimg::Texture* image) {
 }
 
 void SdlTwodHost::free_image(zimg::Texture* image) {
-  texture_free(image);
+  texture_free(image);  // clears the image's name (and frees it)
   freed_.insert(image);
 }
 zimg::Texture* SdlTwodHost::made(zimg::Texture* image) {
   hud_text_sources_.erase(image);
-  freed_.erase(image);  // the address may come back for a new image
+  freed_.erase(image);           // the address may come back for a new image
+  forget_image_name(image);      // a reused address starts unnamed (made records nothing)
   return image;
 }
 
@@ -378,6 +385,20 @@ zimg::Texture* SdlTwodHost::screen_grab(int32_t buffer) {
 
 void SdlTwodHost::texture_free(zimg::Texture* t) {
   hud_text_sources_.erase(t);
+  // A texture freed directly (not through image_release) must not come back
+  // from the image cache: drop its images_ entry too, so a later image_get of
+  // the same name reloads instead of aliasing the reused address.
+  if (t) {
+    for (auto it = images_.begin(); it != images_.end();) {
+      if (it->second.image == t)
+        it = images_.erase(it);
+      else
+        ++it;
+    }
+  }
+  // Every texture-free path (image_release's last free, free_image, the
+  // HudPanel/FontText/cursor frees) lands here: the name goes with the texture.
+  forget_image_name(t);
   if (t && t == held_grab_) {  // the box gone: the kept frame let go
     held_grab_ = nullptr;
     if (engine_) engine_->drop_held();
@@ -668,6 +689,10 @@ int32_t SdlTwodHost::DrawTextA(Handle d, const char* text, int32_t length, ztwod
   }
   zimg::Texture* img = x->image;
   if (!img || !img->pixels) return total;
+  // Text written into an image reuses its pixels: if it was a named library
+  // image, the name no longer describes it, so clear it (generated/text images
+  // never acquire a name by accident).
+  if (image_name(img)) forget_image_name(img);
   uint16_t* px = static_cast<uint16_t*>(img->pixels);
   const auto pack = [](uint32_t c) {
     return zvid::pack_bytes(static_cast<uint8_t>(c), static_cast<uint8_t>(c >> 8), static_cast<uint8_t>(c >> 16));

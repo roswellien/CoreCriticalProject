@@ -32,10 +32,13 @@ void button(SdlInput& input, Uint8 id, bool down) {
   input.on_event(event);
 }
 
-void key(SdlInput& input, SDL_Scancode scan, bool down) {
+void key(SdlInput& input, SDL_Scancode scan, bool down, SDL_Keymod mod = SDL_KMOD_NONE,
+         bool repeat = false) {
   SDL_Event event{};
   event.type = down ? SDL_EVENT_KEY_DOWN : SDL_EVENT_KEY_UP;
   event.key.scancode = scan;
+  event.key.mod = mod;
+  event.key.repeat = repeat;
   input.on_event(event);
 }
 
@@ -51,6 +54,34 @@ platform::MouseState poll(SdlInput& input, bool text = false, bool commands = tr
   platform::MouseState mouse{};
   EXPECT(input.mouse_state(&mouse) == 0);
   return mouse;
+}
+
+// A controller profile naming this virtual pad, so SdlInput takes it over any
+// real device plugged in; its South button sends south_command (0 none).
+std::string virtual_pad_profile(SDL_JoystickID id, SDL_Gamepad* pad, const char* name,
+                                int south_command) {
+  std::string identity;
+  constexpr char hex[] = "0123456789ABCDEF";
+  for (uint8_t byte : SDL_GetGamepadGUIDForID(id).data) {
+    identity.push_back(hex[byte >> 4]);
+    identity.push_back(hex[byte & 15]);
+  }
+  const char* serial = SDL_GetGamepadSerial(pad);
+  const char* path = SDL_GetGamepadPath(pad);
+  const std::string serial_text = serial ? serial : "";
+  const std::string path_text = path ? path : "";
+  identity += ":" + (serial_text.empty() ? path_text : serial_text);
+  if (serial_text.empty() && path_text.empty()) identity += ":session:" + std::to_string(id);
+  platform::integrity::Sha256 digest;
+  digest.update(identity.data(), identity.size());
+  const auto profile = fs::path(MW3_TEST_TMP) / name;
+  std::ofstream file(profile);
+  file << "CC_MW3_CONTROLLER_V1\n" << digest.hex() << '\n';
+  for (int i = 0; i < 6; ++i) file << (i < 4 ? "-32768" : "0") << " 0 32767 0 1 0\n";
+  for (int i = 0; i < 26; ++i) file << (i == SDL_GAMEPAD_BUTTON_SOUTH ? south_command : 0) << ' ';
+  file << "\n0 0\n1 0 2 3\n-1 1 1 1\n0.25\n";
+  EXPECT(file.good());
+  return profile.generic_string();
 }
 }  // namespace
 
@@ -152,6 +183,101 @@ TEST(extended_sdl_wheel_routes_at_poll_boundary) {
   EXPECT(poll(input).z == 0 && input.mouse_suppressed(7) && input.extended_command_pressed(62));
 }
 
+// #693: the lancemate select keys need keyboard focus only (not the mouse), a
+// tap between two polls counts once, and focus loss drops a latched press.
+TEST(extended_sdl_lancemate_keys_need_only_keyboard_focus) {
+  SdlInput input;
+  input.set_input_bindings(fixture("lancemate-keys.txt", "CC_MW3_INPUT_V1\nKEY 167 0 K:3B\n"));
+  bool mission = true;
+  input.in_mission = [&] { return mission; };
+  input.windowed = [] { return true; };
+  acquire(input, Input::kMouse);
+  acquire(input, Input::kKeyboard);
+  poll(input);
+  auto tap = [&](SDL_Scancode scan) {
+    key(input, scan, true);
+    key(input, scan, false);
+  };
+
+  tap(SDL_SCANCODE_F1);  // pressed and let go between two polls
+  poll(input);
+  EXPECT(input.extended_command_pressed(167) && !input.extended_command_pressed(168));
+  poll(input);
+  EXPECT(!input.extended_command_pressed(167));
+  tap(SDL_SCANCODE_2);  // lancemate 2's default key; lancemate 1's 1 was replaced by F1
+  tap(SDL_SCANCODE_1);
+  poll(input);
+  EXPECT(input.extended_command_pressed(168) && !input.extended_command_pressed(167));
+
+  // The mouse let go in a window (Ctrl+Alt): the keys still pick.
+  key(input, SDL_SCANCODE_LCTRL, true);
+  key(input, SDL_SCANCODE_LALT, true);
+  key(input, SDL_SCANCODE_LALT, false);
+  key(input, SDL_SCANCODE_LCTRL, false);
+  EXPECT(input.released());
+  poll(input);
+  tap(SDL_SCANCODE_F1);
+  poll(input);
+  EXPECT(input.extended_command_pressed(167));
+
+  // A press latched before the focus went is dropped; without focus nothing counts.
+  tap(SDL_SCANCODE_F1);
+  SDL_Event focus{};
+  focus.type = SDL_EVENT_WINDOW_FOCUS_LOST;
+  input.on_event(focus);
+  poll(input);
+  EXPECT(!input.extended_command_pressed(167));
+  tap(SDL_SCANCODE_F1);
+  poll(input);
+  EXPECT(!input.extended_command_pressed(167));
+  // Text entry and commands off read nothing either.
+  focus.type = SDL_EVENT_WINDOW_FOCUS_GAINED;
+  input.on_event(focus);
+  tap(SDL_SCANCODE_F1);
+  poll(input, true);
+  EXPECT(!input.extended_command_pressed(167));
+  tap(SDL_SCANCODE_F1);
+  poll(input, false, false);
+  EXPECT(!input.extended_command_pressed(167));
+}
+
+// #693: each modifier reaches the lancemate keys as its own bit through
+// on_event (Alt 1, Ctrl 2, Shift 4), and an OS key repeat is no new press.
+TEST(extended_sdl_lancemate_keys_match_modifiers_and_skip_repeats) {
+  SdlInput input;
+  input.set_input_bindings(fixture("lancemate-mods.txt",
+                                   "CC_MW3_INPUT_V1\nKEY 167 1 K:3B\nKEY 168 2 K:3B\nKEY 169 4 K:3B\n"
+                                   "KEY 170 NONE\n"));
+  input.in_mission = [] { return true; };
+  input.windowed = [] { return true; };
+  acquire(input, Input::kMouse);
+  acquire(input, Input::kKeyboard);
+  poll(input);
+  const std::pair<SDL_Keymod, unsigned> cases[] = {
+      {SDL_KMOD_LALT, 167}, {SDL_KMOD_LCTRL, 168}, {SDL_KMOD_LSHIFT, 169}};
+  for (const auto& [mod, cmd] : cases) {
+    key(input, SDL_SCANCODE_F1, true, mod);
+    key(input, SDL_SCANCODE_F1, false, mod);
+    poll(input);
+    for (unsigned other = 167; other <= 170; ++other)
+      EXPECT(input.extended_command_pressed(other) == (other == cmd));
+  }
+  // Plain F1 picks no one, and lancemate 4 has no keys: its default 4 is cleared.
+  key(input, SDL_SCANCODE_F1, true);
+  key(input, SDL_SCANCODE_F1, false);
+  key(input, SDL_SCANCODE_4, true);
+  key(input, SDL_SCANCODE_4, false);
+  poll(input);
+  for (unsigned cmd = 167; cmd <= 170; ++cmd) EXPECT(!input.extended_command_pressed(cmd));
+  // Held with Alt: the first press picks, the OS's repeats don't.
+  key(input, SDL_SCANCODE_F1, true, SDL_KMOD_LALT);
+  poll(input);
+  EXPECT(input.extended_command_pressed(167));
+  key(input, SDL_SCANCODE_F1, true, SDL_KMOD_LALT, true);
+  poll(input);
+  EXPECT(!input.extended_command_pressed(167));
+}
+
 TEST(extended_sdl_focus_loading_mission_and_mute_clear_input) {
   SdlInput input;
   input.set_input_bindings(fixture("extended-reset.txt",
@@ -236,33 +362,9 @@ TEST(extended_sdl_merges_virtual_controller_and_mouse_actions) {
     SDL_QuitSubSystem(SDL_INIT_GAMEPAD);
     return;
   }
-  std::string identity;
-  constexpr char hex[] = "0123456789ABCDEF";
-  for (uint8_t byte : SDL_GetGamepadGUIDForID(id).data) {
-    identity.push_back(hex[byte >> 4]);
-    identity.push_back(hex[byte & 15]);
-  }
-  const char* serial = SDL_GetGamepadSerial(pad);
-  const char* path = SDL_GetGamepadPath(pad);
-  const std::string serial_text = serial ? serial : "";
-  const std::string path_text = path ? path : "";
-  identity += ":" + (serial_text.empty() ? path_text : serial_text);
-  if (serial_text.empty() && path_text.empty()) identity += ":session:" + std::to_string(id);
-  platform::integrity::Sha256 digest;
-  digest.update(identity.data(), identity.size());
-  const auto profile = fs::path(MW3_TEST_TMP) / "extended-controller.txt";
-  {
-    std::ofstream file(profile);
-    file << "CC_MW3_CONTROLLER_V1\n" << digest.hex() << '\n';
-    for (int i = 0; i < 6; ++i)
-      file << (i < 4 ? "-32768" : "0") << " 0 32767 0 1 0\n";
-    for (int i = 0; i < 26; ++i) file << (i == SDL_GAMEPAD_BUTTON_SOUTH ? 61 : 0) << ' ';
-    file << "\n0 0\n1 0 2 3\n-1 1 1 1\n0.25\n";
-    EXPECT(file.good());
-  }
   SdlInput input;
   input.joystick_disabled = true;  // require the virtual profile's identity to match
-  input.controller_profile_path = profile.generic_string();
+  input.controller_profile_path = virtual_pad_profile(id, pad, "extended-controller.txt", 61);
   input.set_input_bindings(fixture("extended-controller-mouse.txt", "CC_MW3_INPUT_V1\nMOUSE 61 5\n"));
   acquire(input, Input::kJoystick);
   acquire(input, Input::kMouse);
@@ -277,6 +379,86 @@ TEST(extended_sdl_merges_virtual_controller_and_mouse_actions) {
   input.close(Input::kJoystick);
   poll(input);
   EXPECT(input.command_state(61) == zin::kPressed);
+  SDL_CloseGamepad(pad);
+  SDL_DetachVirtualJoystick(id);
+  SDL_QuitSubSystem(SDL_INIT_GAMEPAD);
+}
+
+// #693: a lancemate's joystick button, through the host in the game's order
+// (begin_poll reads the previous joystick read, then the game reads afresh),
+// on a gamepad: after loading, text entry or a focus loss, a button held
+// across picks nothing until let go and pressed again, and then it picks.
+TEST(extended_sdl_lancemate_joystick_button_needs_a_release_after_a_reset) {
+  EXPECT(SDL_InitSubSystem(SDL_INIT_GAMEPAD));
+  SDL_VirtualJoystickDesc desc;
+  SDL_INIT_INTERFACE(&desc);
+  desc.type = SDL_JOYSTICK_TYPE_GAMEPAD;
+  desc.naxes = SDL_GAMEPAD_AXIS_COUNT;
+  desc.nbuttons = SDL_GAMEPAD_BUTTON_COUNT;
+  desc.name = "mw3 lancemate joystick test pad";
+  const auto id = SDL_AttachVirtualJoystick(&desc);
+  SDL_Gamepad* pad = SDL_OpenGamepad(id);
+  EXPECT(pad != nullptr);
+  if (!pad) {
+    if (id) SDL_DetachVirtualJoystick(id);
+    SDL_QuitSubSystem(SDL_INIT_GAMEPAD);
+    return;
+  }
+  SdlInput input;
+  input.joystick_disabled = true;  // the virtual pad, not a real device plugged in
+  input.controller_profile_path = virtual_pad_profile(id, pad, "lancemate-pad.txt", 0);
+  // The pad's South button is DirectInput button 1.
+  input.set_input_bindings(fixture("lancemate-joy.txt", "CC_MW3_INPUT_V1\nJOY 169 1\n"));
+  input.in_mission = [] { return true; };
+  input.windowed = [] { return true; };
+  acquire(input, Input::kJoystick);
+  acquire(input, Input::kMouse);
+  acquire(input, Input::kKeyboard);
+  platform::JoyState joy{};
+  auto south = [&](bool down) {
+    EXPECT(SDL_SetJoystickVirtualButton(SDL_GetGamepadJoystick(pad), SDL_GAMEPAD_BUTTON_SOUTH, down));
+  };
+  auto step = [&](bool text = false) {
+    poll(input, text);
+    const bool picked = input.extended_command_pressed(169);
+    input.joystick_state(&joy);
+    return picked;
+  };
+  // A press and a release, then a new press, pick once each.
+  auto press_again_picks = [&] {
+    south(false);
+    EXPECT(!step());  // the read sees it up
+    south(true);
+    EXPECT(!step());  // the stale read still has it up
+    EXPECT(step());
+    EXPECT(!step());  // held: no new pick
+  };
+  step();
+  press_again_picks();
+
+  // Loading with the button held: nothing until a new press.
+  input.discard_loading_input();
+  EXPECT(!step() && !step());
+  press_again_picks();
+
+  // Text entry (the chat) with the button held, closed with it still held.
+  EXPECT(!step(true) && !step(true));
+  EXPECT(!step() && !step());
+  press_again_picks();
+
+  // Let go while unfocused and pressed again before the focus is back.
+  SDL_Event focus{};
+  focus.type = SDL_EVENT_WINDOW_FOCUS_LOST;
+  input.on_event(focus);
+  south(false);
+  input.joystick_state(&joy);
+  south(true);
+  input.joystick_state(&joy);
+  focus.type = SDL_EVENT_WINDOW_FOCUS_GAINED;
+  input.on_event(focus);
+  EXPECT(!step() && !step());
+  press_again_picks();
+
   SDL_CloseGamepad(pad);
   SDL_DetachVirtualJoystick(id);
   SDL_QuitSubSystem(SDL_INIT_GAMEPAD);

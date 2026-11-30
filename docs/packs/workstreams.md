@@ -33,8 +33,8 @@ built against, by their number in [contracts.md](contracts.md).
   example packs in `tests/fixtures/packs/` (no original game files in them), and the
   pack check in `tools/packs/`.
 - **Delivers:** each contract's open questions closed, a schema file per contract, and a
-  small set of example packs: one valid pack of each kind, and one broken pack per rule a
-  contract states.
+  small set of example packs: one valid pack of each kind, and one broken pack per pack
+  check rule a contract states.
 - **Depends on:** nothing. It goes first.
 
 ### B. Runtime: gameplay delivery
@@ -51,7 +51,7 @@ built against, by their number in [contracts.md](contracts.md).
 
 - **Owns:** `runtime/mw3-re/src/frontend/core_critical/` and
   `runtime/mw3-re/src/platform/prepared_*`.
-- **Uses:** contracts 1, 3 and 4.
+- **Uses:** contracts 1, 2, 3 and 4.
 - **Delivers:**
   - the runtime reading a pack's `visuals` section itself, in place of flags worked out
     by the launcher;
@@ -70,6 +70,8 @@ built against, by their number in [contracts.md](contracts.md).
   - install, update and uninstall of schema 3 packs;
   - pack toggles per entry, written to the runtime's tick files, with the default ticks
     of contract 2;
+  - writing `visuals.txt` in the pack library, the list of packs whose visuals are on
+    (contract 2);
   - the pack list drawn from the runtime's content report;
   - third-party feed addresses (contract 5);
   - the fixed chassis lists and the per-pack flag building removed, once stream C lands.

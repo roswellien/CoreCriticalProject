@@ -47,9 +47,13 @@ namespace MW3RemasterLauncher.Core
         /// Collects all schema violations in the given JSON value.
         /// </summary>
         public static List<SchemaViolation> FindViolations(JsonElement value, JsonElement schema)
+            => FindViolations(value, schema, schema);
+
+        internal static List<SchemaViolation> FindViolations(JsonElement value, JsonElement schema,
+            JsonElement rootSchema)
         {
             var violations = new List<SchemaViolation>();
-            Check(value, schema, schema, "", violations);
+            Check(value, schema, rootSchema, "", violations);
             return violations;
         }
 
@@ -92,6 +96,8 @@ namespace MW3RemasterLauncher.Core
 
         private static int CompareIntegerToDouble(BigInteger integer, double number)
         {
+            // JSON exponent tokens such as 1e400 become infinity in GetDouble.
+            // Compare before constructing BigInteger, which cannot represent infinity.
             if (double.IsPositiveInfinity(number)) return -1;
             if (double.IsNegativeInfinity(number)) return 1;
             var wholePart = new BigInteger(number);

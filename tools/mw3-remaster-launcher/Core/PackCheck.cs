@@ -22,7 +22,7 @@ namespace MW3RemasterLauncher.Core
     /// Checks an unpacked content pack against Contracts 1 and 4 (docs/packs/contracts.md).
     /// Faithfully mirrors tools/packs/check_pack.py.
     /// </summary>
-    public static class PackCheck
+    public static partial class PackCheck
     {
         public const string ManifestName = "pack.json";
 
@@ -35,7 +35,7 @@ namespace MW3RemasterLauncher.Core
 
         // Reserved Windows device names that cannot be files regardless of extension.
         private static readonly Regex WindowsDeviceName = new(
-            @"^(CON|CONIN\$|CONOUT\$|PRN|AUX|NUL|COM[0-9]|LPT[0-9])$",
+            @"\A(CON|CONIN\$|CONOUT\$|PRN|AUX|NUL|COM[0-9]|LPT[0-9])\z",
             RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
 
         public const int MaxPathLength = 240;
@@ -132,7 +132,12 @@ namespace MW3RemasterLauncher.Core
         /// Runs Contract 1 and Contract 4 kind-table checks against an unpacked pack folder.
         /// Returns an empty list if the pack is completely valid.
         /// </summary>
-        public static List<PackProblem> CheckPack(string packFolder)
+        public static List<PackProblem> CheckPack(string packFolder) =>
+            CheckPack(packFolder, MaxHudRegistryBytes, MaxHudDecodedBytes);
+
+        // Per-call limits let tests exercise the real accounting without changing shared state.
+        internal static List<PackProblem> CheckPack(string packFolder, long registryLimit,
+            long decodedLimit)
         {
             var manifestPath = Path.Combine(packFolder, ManifestName);
             if (!File.Exists(manifestPath))
@@ -263,14 +268,43 @@ namespace MW3RemasterLauncher.Core
             bool hasGameplay = root.TryGetProperty("gameplay", out var gp) && gp.ValueKind == JsonValueKind.Object;
             var seenModelKeys = new HashSet<(string Target, int? Lod)>();
             var seenSkinKeys = new HashSet<(string Target, string? Name)>();
+            bool seenHudProfile = false;
             if (root.TryGetProperty("visuals", out var visualsElem) && visualsElem.ValueKind == JsonValueKind.Array)
             {
                 int index = 0;
                 foreach (var visual in visualsElem.EnumerateArray())
                 {
+                    bool typedHud = IsTypedHud(visual);
+                    if (typedHud)
+                    {
+                        var bindingProblems = HudBindingProblems(visual, index);
+                        bool supported = SupportsHudProfile(visual.GetProperty("options")
+                            .GetProperty("hud_profile"));
+                        bool duplicate = supported && seenHudProfile;
+                        seenHudProfile |= supported;
+                        if (bindingProblems.Count > 0)
+                        {
+                            problems.AddRange(bindingProblems);
+                            index++;
+                            continue;
+                        }
+                        if (duplicate)
+                        {
+                            var registry = visual.GetProperty("files").GetProperty("registry").GetString();
+                            problems.Add(new("visual-duplicate-binding",
+                                $"visual {index}, {registry}: use only one {HudProfile} binding"));
+                            index++;
+                            continue;
+                        }
+                    }
                     var target = visual.TryGetProperty("target", out var t) ? t.GetString() ?? "" : "";
                     var kind = visual.GetProperty("kind").GetString()!;
-                    var kindRule = VisualKinds[kind];
+                    if (!VisualKinds.TryGetValue(kind, out var kindRule))
+                    {
+                        problems.Add(new PackProblem("manifest-invalid", $"visual {index}: unknown kind {kind}"));
+                        index++;
+                        continue;
+                    }
                     bool targetIsWellFormed = TargetIsWellFormed(target);
                     if (!targetIsWellFormed)
                     {
@@ -351,6 +385,9 @@ namespace MW3RemasterLauncher.Core
                         }
                     }
 
+                    if (typedHud)
+                        problems.AddRange(HudRegistryProblems(packFolder, visual, index, fileTable,
+                            registryLimit, decodedLimit));
                     index++;
                 }
             }
@@ -361,7 +398,25 @@ namespace MW3RemasterLauncher.Core
         internal static List<PackProblem> CheckManifest(JsonElement manifest)
         {
             using var schema = LoadSchemaDocument();
+            var typedPaths = new List<string>();
+            if (manifest.ValueKind == JsonValueKind.Object &&
+                !manifest.EnumerateObject().Any(property =>
+                    property.Name.StartsWith("visuals/", StringComparison.Ordinal)) &&
+                manifest.TryGetProperty("visuals", out var visuals) &&
+                visuals.ValueKind == JsonValueKind.Array)
+            {
+                int index = 0;
+                foreach (var visual in visuals.EnumerateArray())
+                {
+                    if (IsTypedHud(visual)) typedPaths.Add($"/visuals/{index}");
+                    index++;
+                }
+            }
+            // Both folder checks and pre-extraction install checks use this filter. Paths
+            // do not escape slashes in field names, hence the top-level guard above.
             return JsonSchemaSubset.FindViolations(manifest, schema.RootElement)
+                .Where(violation => !typedPaths.Any(path => violation.Path == path ||
+                    violation.Path.StartsWith(path + "/", StringComparison.Ordinal)))
                 .Select(violation => new PackProblem(
                     violation.Keyword == "additionalProperties" ? "manifest-unknown-field" : "manifest-invalid",
                     $"{(violation.Path.Length == 0 ? "/" : violation.Path)}: {violation.Message}"))

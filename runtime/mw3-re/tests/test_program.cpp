@@ -16177,7 +16177,7 @@ TEST(mission_c2m1_lancemate_made_from_his_slot_headless) {
       if (seen.frames == 60) {
         mech3::player_command(0x4f);  // the command mode
       } else if (seen.frames == 62 && pocket) {
-        pocket->command(0x1b);  // the number key: lancemate 1
+        pocket->command(167);  // the lancemate 1 key (#693)
         mech3::PocketUnit u[4];
         const int32_t n = mech3::pocket_panel_units(*pocket, u, 4);
         for (int32_t q = 0; q < n; ++q) {
@@ -16447,7 +16447,7 @@ TEST(mission_c1m4_pocket_commander_sends_dominic_to_a_spot_headless) {
         pc = mech3::mech_controls(seen.player);
         seen.mode = pc && pc->pocket() && pc->pocket()->panel;
       } else if (seen.frames == 62 && pocket) {
-        pocket->command(0x1b);  // the number key: lancemate 1
+        pocket->command(167);  // the lancemate 1 key (#693)
         mech3::PocketUnit u[4];
         const int32_t n = mech3::pocket_panel_units(*pocket, u, 4);
         for (int32_t q = 0; q < n; ++q)
@@ -16663,7 +16663,7 @@ static void c1m4_map_spot_run(bool grid) {
       } else if (seen.frames == 60) {
         mech3::player_command(0x4f);  // the command mode
       } else if (seen.frames == 62 && pocket) {
-        pocket->command(0x1b);  // lancemate 1
+        pocket->command(167);  // lancemate 1 (#693)
       } else if (seen.frames == 64 && pocket) {
         // The cursor on the pixel, the trigger down for one frame.
         if (mech3::Hud* h = hud_of()) h->reticle.set_pos(seen.pixel[0], seen.pixel[1]);

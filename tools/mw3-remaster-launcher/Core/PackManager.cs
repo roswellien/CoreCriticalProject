@@ -61,10 +61,11 @@ namespace MW3RemasterLauncher.Core
             ContentReportResult result;
             try
             {
-                // Startup notification belongs inside the guard too: this method is awaited
-                // by async event handlers, so no synchronous adapter failure may escape it.
-                SuspendContentReport("Refreshing the report…");
+                // Cancel older work without discarding the report still being displayed.
+                // A completed failure replaces it with the visible unavailable reason below.
+                reportGeneration++;
                 generation = reportGeneration;
+                reportCancellation?.Cancel();
                 cancellation = new System.Threading.CancellationTokenSource();
                 reportCancellation = cancellation;
                 if (EntryTicks.GameIsRunning) result = new(null, "Close the game to refresh the report.");
@@ -104,7 +105,7 @@ namespace MW3RemasterLauncher.Core
                 {
                     // A display adapter must not break pack operations or async UI handlers.
                     // Keep the failure visible without exposing arbitrary exception paths.
-                    ContentReportState = new(null, "A content report subscriber failed.");
+                    ContentReportState = ContentReportState with { Reason = "A content report subscriber failed." };
                 }
             }
         }
@@ -239,7 +240,13 @@ namespace MW3RemasterLauncher.Core
                     if (replacing || !pack.HasGameplay) return;
                     var sourceWarnings = new List<PackEntryWarning>();
                     var skipped = EntryTicks.InstallDefaults(pack, InstalledGameplayPacks(sourceWarnings));
-                    pack.DefaultTickWarnings = sourceWarnings.Concat(skipped).ToArray();
+                    // One entry may fail discovery and tick editing for different reasons.
+                    // Show it once after install while keeping every explanation.
+                    pack.DefaultTickWarnings = sourceWarnings.Concat(skipped)
+                        .GroupBy(warning => warning.EntryId, StringComparer.OrdinalIgnoreCase)
+                        .Select(entry => new PackEntryWarning(entry.Key,
+                            string.Join(" ", entry.Select(warning => warning.Reason).Distinct())))
+                        .ToArray();
                 });
         }
 

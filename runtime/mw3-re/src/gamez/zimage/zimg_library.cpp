@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "crt/msvc_string.h"
+#include "gamez/ztwod/twod_host.h"  // ours: the named-artwork name hook below
 #include "gamez/zutil/zfix.h"
 #include "gamez/zutil/zutl_path.h"
 #include "platform/file_position.h"
@@ -394,6 +395,11 @@ void release_buffers(Texture& t) {
 // the renderer's and is not ported.
 void free_texture(Texture* t) {
   if (!t) return;
+  // Ours (named HUD artwork seam): raw frees (cache_release, entry_free, the
+  // loader's error paths) bypass ztwod::Host::texture_free, so the host's
+  // image-name side tables are cleared in every live host, including inactive
+  // owners. Metadata only: this changes no native free semantics or texture field.
+  ztwod::Host::forget_image_name_in_all_hosts(t);
   release_buffers(*t);
   std::free(t);
 }

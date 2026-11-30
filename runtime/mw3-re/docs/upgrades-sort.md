@@ -23,8 +23,8 @@ Rows that could sit on either side are listed under **For Owen** with the
 side this proposes. No code changes with this; Owen approves (or moves rows)
 before anything moves.
 
-478 rows: fixes.md's 473 table rows, its four data typos still to fix (Original bugs
-still to fix) and the Small Pulse Laser's flash. 436 always on, 5 in our own
+480 rows: fixes.md's 475 table rows, its four data typos still to fix (Original bugs
+still to fix) and the Small Pulse Laser's flash. 438 always on, 5 in our own
 tools, 8 under the four own switches, 20 under Small fixes, 4 left as the original, 5 not changes.
 Rows are MW3's unless marked PM (a row on both games is listed once, as MW3's).
 
@@ -632,6 +632,19 @@ Owen, 2026-11-10: all four multiplayer fixes always on (the latency's is in the 
 | The lock's stock loadout, 0x0049b360 (multiplayer-port.md piece 11b) | MW3 | every player is put back on the mech's first stock loadout, even one who chose another stock one |
 | AI backup node's state, 0x4cfad0 | MW3 | the exe's aim is a stack vector it never sets, so there is no original way to give back: the code is unconditional, always on (the lead, 2026-11-10: the list shows exactly what the switch turns off). No shipped net has a backup node |
 | LOCK_ON_LEAD, 0x583fb9 | MW3 | a typo: `[eax+0xc]` for `[eax+4]`; its code is unconditional (zwep_init.cpp, the count read as meant), so always on and off the Small fixes list (the lead, 2026-11-10) |
+
+### Controls that stop working without a word (2), #693
+
+Always on, `--original` included: a player who rebinds keys has no way to see
+that the original ties lancemate picks to the throttle presets, or that an
+unknown command name strips keys from others, so a switch would only bring
+the silent breakage back. Neither changes how the game plays with the
+default keys.
+
+| Fix | Game | Why |
+|---|---|---|
+| The lance command panel's lancemate picks, PocketControls 0x0046a860 | MW3 | the picks are the throttle presets' keys: moving the presets loses them; the lancemate select commands pick instead, and the presets and weapon groups do nothing in the panel |
+| A controls file's unknown command name, 0x004120a0 | MW3 | the name becomes command 0 and takes its keys from the commands that had them |
 
 ### Copy-protection traps, FIX (trap) (5)
 

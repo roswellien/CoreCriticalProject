@@ -1,3 +1,10 @@
+#if defined(_WIN32)
+#include <windows.h>
+#include <winioctl.h>
+// Win32 aliases must not rename platform::DrawState in the fixtures.
+#undef DrawState
+#endif
+
 #include "../../../tests/prepared_visual_fixture.h"
 #include "gamez/zclass/cls_util.h"
 #include "gamez/zclass/object3d.h"
@@ -2146,8 +2153,23 @@ void check_streamed_height_cache() {
             "Corrupt streamed image was published or leaked its reservation");
 }
 
+#include "pack_visual_checks.inc"
+
 int main() {
     try {
+        if (const char *name = std::getenv("MW3_TEST"); name && *name) {
+            const std::string selected(name);
+            if (selected == "pack_visuals") check_pack_visuals();
+            else if (selected == "pack_visuals_explicit") check_pack_visuals("explicit");
+            else if (selected == "pack_visuals_contract") check_pack_visuals("contract");
+            else if (selected == "pack_visuals_logs") check_pack_visuals("logs");
+            else if (selected == "pack_visuals_limits") check_pack_visuals("limits");
+            else if (selected.rfind("pack_visuals_review", 0) == 0)
+                check_pack_visuals(selected.substr(std::string("pack_visuals_").size()));
+            else require(false, "Unknown prepared staging MW3_TEST name");
+            return 0;
+        }
+        check_pack_visuals();
         checks();
         check_prepared_models_surface_materials();
         check_prepared_models_donor_toe_admission();

@@ -8,9 +8,9 @@ using System.Text.Json.Serialization.Metadata;
 
 namespace MW3RemasterLauncher.Core;
 
-public sealed record ControlAction(string Name, int Command)
+public sealed record ControlAction(string Name, int Command, string? DisplayLabel = null)
 {
-    public string Label => System.Globalization.CultureInfo.CurrentCulture.TextInfo.ToTitleCase(Name[4..]
+    public string Label => DisplayLabel ?? System.Globalization.CultureInfo.CurrentCulture.TextInfo.ToTitleCase(Name[4..]
         .Replace("THROTTLE_DN", "Throttle down").Replace("JJ_", "Jump jets ").Replace("CYCLE_CAM", "Cycle camera")
         .Replace("VMODE_TOGGLE", "Toggle view mode").Replace("TOGGLE_TMODE", "Toggle torso mode").Replace("WEPGRP", "Weapon group").Replace("WEP", "Weapon").Replace('_', ' ').ToLowerInvariant());
     public string Group => Name.Contains("TARGET") ? "Targeting" :
@@ -47,6 +47,13 @@ public sealed class ControlProfile
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public bool? Mw2JumpJets { get; set; }
     public Dictionary<string, ControlBinding> Bindings { get; set; } = new();
+    /// <summary>
+    /// The four lancemate select commands (#693), by action name, apart from <see cref="Bindings"/> so the
+    /// original 105 stay as an older launcher expects (it ignores this property). Null in a layout saved
+    /// before them; loading fills it in.
+    /// </summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public Dictionary<string, ControlBinding>? LancemateBindings { get; set; }
 }
 public sealed class ControlDocument
 {
@@ -60,6 +67,24 @@ public sealed class ControlDocument
 public sealed class ControlProfiles
 {
     public static IReadOnlyList<ControlAction> Actions { get; } = LoadActions();
+
+    /// <summary>
+    /// The lancemate select commands 167-170 (#693): past the original command map, so they live only in
+    /// <see cref="ControlProfile.LancemateBindings"/> and the runtime's input bindings file, never in the
+    /// game's own controls files.
+    /// </summary>
+    public static IReadOnlyList<ControlAction> LancemateActions { get; } = Enumerable.Range(1, 4)
+        .Select(n => new ControlAction($"CMD_LANCE_SELECT{n}", 166 + n, $"Select lancemate {n}")).ToArray();
+
+    /// <summary>Lancemate <paramref name="index"/>'s default key: 1 to 4 (DirectInput 0x02 to 0x05).</summary>
+    public static int DefaultLancemateKey(int index) => 0x02 + index;
+
+    /// <summary>
+    /// Commands the lance command panel ignores, so a lancemate key may share their input: the throttle
+    /// presets THROTTLE1-9 (0x1b-0x23) and the weapon groups WEPGRP_1-5 (0x2c-0x30).
+    /// </summary>
+    public static bool SharesWithLancemates(int command) => command is >= 0x1b and <= 0x23 or >= 0x2c and <= 0x30;
+
     private const int ProfileSizeLimit = 1024 * 1024;
     private const int MaxCombosPerAction = 8;
     private const int MaxCombosPerProfile = 64;
@@ -128,8 +153,85 @@ public sealed class ControlProfiles
     private ControlDocument ReadLaunchDocument()
     {
         var doc = File.Exists(Store) ? Read<ControlDocument>(Store, ProfileSizeLimit) : new ControlDocument();
+        foreach (var profile in doc.Profiles ?? []) if (profile != null) EnsureLancemateBindings(profile);
         Validate(doc);
         return doc;
+    }
+
+    /// <summary>
+    /// Give a layout saved before the lancemate select commands (#693) their bindings: the default keys 1 to
+    /// 4, and THROTTLE1-4's joystick button and extended mouse button (4-7) copied over, so a player who
+    /// picked lancemates with those keeps doing so (the throttle keeps them too). A default key that another
+    /// command besides the throttle presets and weapon groups already uses is left off: that lancemate
+    /// starts unbound rather than clashing.
+    /// </summary>
+    public static void EnsureLancemateBindings(ControlProfile profile) =>
+        profile.LancemateBindings ??= MigratedLancemateBindings(profile);
+
+    private static Dictionary<string, ControlBinding> MigratedLancemateBindings(ControlProfile profile)
+    {
+        var originals = profile.Bindings ?? new();
+        bool UsedByAnotherCommand(int key) => Actions.Any(action => !SharesWithLancemates(action.Command) &&
+            originals.TryGetValue(action.Name, out var binding) && binding != null &&
+            (binding.Primary == key || binding.Secondary == key));
+        var copiedJoystick = new HashSet<int>();
+        var copiedMouse = new HashSet<int>();
+        var result = new Dictionary<string, ControlBinding>();
+        for (var index = 0; index < LancemateActions.Count; index++)
+        {
+            originals.TryGetValue($"CMD_THROTTLE{index + 1}", out var throttle);
+            var key = DefaultLancemateKey(index);
+            var joystick = throttle?.Joystick ?? 0;
+            var mouse = throttle?.Mouse ?? 0;
+            result[LancemateActions[index].Name] = new ControlBinding
+            {
+                Primary = UsedByAnotherCommand(key) ? 0 : key,
+                Joystick = joystick is > 0 and <= 15 && copiedJoystick.Add(joystick) ? joystick : 0,
+                Mouse = mouse is >= 4 and <= 7 && copiedMouse.Add(mouse) ? mouse : 0
+            };
+        }
+        return result;
+    }
+
+    /// <summary>
+    /// Whether any lancemate binding differs from the runtime's own default (its key 1 to 4 and nothing
+    /// else), so the input bindings file must carry them. A cleared key counts.
+    /// </summary>
+    public static bool HasCustomLancemateKeys(ControlProfile profile) =>
+        profile.LancemateBindings != null && LancemateActions.Select((action, index) => (action, index)).Any(item =>
+            !profile.LancemateBindings.TryGetValue(item.action.Name, out var binding) ||
+            !HasOnlyDefaultLancemateKey(binding, item.index) || binding.Mouse != 0 || binding.Joystick != 0);
+
+    /// <summary>
+    /// The controls screen's "Reset to original": the layout takes the original controls' bindings, its
+    /// lancemates' included, and their jump jet setting, and loses its description; its name and id stay.
+    /// </summary>
+    public static void ResetToOriginal(ControlProfile working, ControlProfile original)
+    {
+        working.Bindings = original.Bindings;
+        working.LancemateBindings = original.LancemateBindings;
+        working.Mw2JumpJets = original.Mw2JumpJets;
+        working.Description = "";
+    }
+
+    /// <summary>
+    /// Whether a lancemate's keys are just its default, in either slot: the input bindings file then needs no
+    /// KEY row for it.
+    /// </summary>
+    internal static bool HasOnlyDefaultLancemateKey(ControlBinding binding, int index)
+    {
+        var keys = new[] { binding.Primary, binding.Secondary }.Where(key => key != 0).ToArray();
+        return keys.Length == 1 && keys[0] == DefaultLancemateKey(index);
+    }
+
+    /// <summary>Whether the layout's lancemate bindings are what loading it fresh would give it.</summary>
+    internal static bool LancematesAsMigrated(ControlProfile profile)
+    {
+        if (profile.LancemateBindings == null) return true;
+        var migrated = MigratedLancemateBindings(profile);
+        return migrated.All(pair => profile.LancemateBindings.TryGetValue(pair.Key, out var binding) &&
+            binding.Primary == pair.Value.Primary && binding.Secondary == pair.Value.Secondary &&
+            binding.Mouse == pair.Value.Mouse && binding.Joystick == pair.Value.Joystick);
     }
 
     private static bool MigrateLegacyMw5(ControlDocument doc)
@@ -189,9 +291,33 @@ public sealed class ControlProfiles
                         throw new InvalidDataException("A controls layout cannot contain duplicate combos.");
                 }
             }
+            ValidateLancemates(p);
         }
         if (doc.ActiveId != null && !doc.Profiles.Any(p => p.Id == doc.ActiveId))
             throw new InvalidDataException("The selected controls profile is missing.");
+    }
+
+    // The lancemate section, when present: the four actions; keys (scan 1-255 not reserved, modifiers in
+    // bits 8-10), mouse 4-7, joystick 1-15, no combos; no input on two lancemates. They may share inputs
+    // with the original commands (the clash rules decide which; see SharesWithLancemates).
+    private static void ValidateLancemates(ControlProfile profile)
+    {
+        var lancemates = profile.LancemateBindings;
+        if (lancemates == null) return;
+        if (lancemates.Count != LancemateActions.Count || LancemateActions.Any(action => !lancemates.ContainsKey(action.Name)))
+            throw new InvalidDataException("Invalid or incomplete lancemate controls.");
+        static bool IsKey(int key) => key == 0 || (key > 0 && key <= 0x7ff && (key & 255) != 0 && !ControlKeys.IsReservedScan(key & 255));
+        var inputs = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var binding in lancemates.Values)
+        {
+            if (binding == null || !IsKey(binding.Primary) || !IsKey(binding.Secondary) ||
+                binding.Mouse is not (0 or (>= 4 and <= 7)) || binding.Joystick is < 0 or > 15 || binding.Combos is { Count: > 0 })
+                throw new InvalidDataException("Invalid lancemate control binding.");
+            var used = new[] { $"key:{binding.Primary}", $"key:{binding.Secondary}", $"mouse:{binding.Mouse}", $"joy:{binding.Joystick}" }
+                .Where(input => !input.EndsWith(":0", StringComparison.Ordinal));
+            if (used.Any(input => !inputs.Add(input)))
+                throw new InvalidDataException("An input is assigned to more than one lancemate.");
+        }
     }
 
     public static void ValidateCombo(ControlCombo combo)
@@ -238,16 +364,65 @@ public sealed class ControlProfiles
                 Suppress = combo.Suppress,
                 Inputs = combo.Inputs.Select(input => input with { }).ToList()
             }).ToList()
+        }),
+        LancemateBindings = source.LancemateBindings?.ToDictionary(pair => pair.Key, pair => new ControlBinding
+        {
+            Primary = pair.Value.Primary,
+            Secondary = pair.Value.Secondary,
+            Mouse = pair.Value.Mouse,
+            Joystick = pair.Value.Joystick
         })
     };
 
+    /// <summary>Every action a layout binds, the original 105 then the lancemates (when present).</summary>
+    public static IEnumerable<(ControlAction Action, ControlBinding Binding)> AllBindings(ControlProfile profile) =>
+        Actions.Select(action => (action, profile.Bindings[action.Name])).Concat(
+            profile.LancemateBindings == null ? [] : LancemateActions.Select(action => (action, profile.LancemateBindings[action.Name])));
+
+    /// <summary>The binding of an original or a lancemate action, by name.</summary>
+    public static ControlBinding BindingOf(ControlProfile profile, string actionName) =>
+        profile.Bindings.TryGetValue(actionName, out var binding) ? binding : profile.LancemateBindings![actionName];
+
+    public static bool IsLancemate(ControlAction action) => action.Command >= LancemateActions[0].Command;
+
+    /// <summary>
+    /// Whether two actions may share an input (#693): a lancemate with a command the lance command panel
+    /// ignores (<see cref="SharesWithLancemates"/>), since the panel takes only the lancemate's; anything
+    /// else sharing one is a clash, two lancemates included.
+    /// </summary>
+    public static bool MayShareInput(ControlAction first, ControlAction second) =>
+        IsLancemate(first) != IsLancemate(second) &&
+        SharesWithLancemates(IsLancemate(first) ? second.Command : first.Command);
+
+    /// <summary>The first action other than <paramref name="actionName"/> whose key <paramref name="key"/> clashes with it.</summary>
+    public static ControlAction? KeyClash(ControlProfile profile, string actionName, int key) =>
+        key == 0 ? null : Clash(profile, actionName, binding => binding.Primary == key || binding.Secondary == key);
+
+    /// <summary>As <see cref="KeyClash"/>, for a mouse button.</summary>
+    public static ControlAction? MouseClash(ControlProfile profile, string actionName, int mouse) =>
+        mouse == 0 ? null : Clash(profile, actionName, binding => binding.Mouse == mouse);
+
+    private static ControlAction? Clash(ControlProfile profile, string actionName, Func<ControlBinding, bool> usesInput)
+    {
+        var action = AllBindings(profile).First(item => item.Action.Name == actionName).Action;
+        return AllBindings(profile).FirstOrDefault(item => item.Action.Name != actionName &&
+            usesInput(item.Binding) && !MayShareInput(action, item.Action)).Action;
+    }
+
     public static IReadOnlyList<string> Conflicts(ControlProfile profile)
     {
-        var bindings = Actions.SelectMany(action => ConflictInputs(profile.Bindings[action.Name])
-            .Select(input => (input.Identity, input.Label, Action: action.Label)));
+        var bindings = AllBindings(profile).SelectMany(item => ConflictInputs(item.Binding)
+            .Select(input => (input.Identity, input.Label, item.Action)));
+        // A group is a conflict when any two of its actions may not share; a permitted pair (a lancemate and
+        // a throttle preset) never hides another action clashing with either of them.
+        // One action with the same input twice (a repeated combo) is a conflict too, as before.
+        static bool Clash(ControlAction first, ControlAction second) =>
+            first == second || !MayShareInput(first, second);
         return bindings.GroupBy(binding => binding.Identity, StringComparer.Ordinal)
-            .Where(group => group.Count() > 1)
-            .Select(group => $"{group.First().Label}: " + string.Join(", ", group.Select(binding => binding.Action)))
+            .Select(group => group.ToArray())
+            .Where(group => Enumerable.Range(0, group.Length).Any(i => Enumerable.Range(i + 1, group.Length - i - 1)
+                .Any(j => Clash(group[i].Action, group[j].Action))))
+            .Select(group => $"{group[0].Label}: " + string.Join(", ", group.Select(binding => binding.Action.Label)))
             .ToArray();
     }
 
@@ -283,6 +458,8 @@ public sealed class ControlProfiles
             p.Bindings.Add(a.Name, new() { Primary = (int)(word & 0x7ff), Secondary = (int)((word >> 11) & 0x7ff),
                 Joystick = (int)((word >> 22) & 15), Mouse = (int)((word >> 26) & 3) });
         }
+        // The 668-byte map has no lancemate commands (#693): they get their defaults and THROTTLE1-4's buttons.
+        EnsureLancemateBindings(p);
         Validate(new() { Profiles = new() { p } }); return p;
     }
     public ControlProfile ImportCurrent(IEnumerable<string> candidates)

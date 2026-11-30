@@ -128,6 +128,7 @@ public static class Mw3DefaultControls
             p.Bindings.Add(b.Action, new ControlBinding {
                 Primary = b.Primary, Secondary = b.Secondary, Mouse = b.Mouse, Joystick = b.Joystick
             });
+        ControlProfiles.EnsureLancemateBindings(p); // #693: select lancemate 1-4 on 1-4
         return p;
     }
 }
