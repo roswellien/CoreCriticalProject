@@ -120,25 +120,33 @@ void read_visuals(PackManifest &pack, const Json &document) {
             seen_hud_profile = true;
             const std::set<std::string> allowed = {"target", "kind", "files", "options",
                                                    "needs_gameplay"};
-            bool valid = true;
-            for (auto it = value.begin(); it != value.end(); ++it)
-                valid = valid && allowed.count(it.key());
-            valid = valid && value.contains("target") && value["target"] == "game:mw3" &&
-                    value.contains("kind") && value["kind"] == "ui" &&
-                    value["options"].size() == 1 && value.contains("files") &&
-                    value["files"].is_object() && value["files"].size() == 1 &&
-                    value["files"].contains("registry") &&
-                    value["files"]["registry"].is_string();
-            if (valid) {
-                const auto path = value["files"]["registry"].get<std::string>();
-                const auto length = std::count_if(path.begin(), path.end(),
-                    [](unsigned char c) { return (c & 0xc0) != 0x80; });
-                valid = !path.empty() && length <= 240;
+            bool binding_shape_is_valid = true;
+            for (auto it = value.begin(); it != value.end(); ++it) {
+                if (!allowed.count(it.key()))
+                    binding_shape_is_valid = false;
             }
-            valid = valid && (!value.contains("needs_gameplay") ||
-                              value["needs_gameplay"].is_boolean());
-            if (!valid) {
-                problem(pack, "hud-binding-invalid", "The HUD binding has an invalid field or shape.");
+            const bool target_and_kind_are_valid = value.contains("target") &&
+                                                   value["target"] == "game:mw3" &&
+                                                   value.contains("kind") && value["kind"] == "ui";
+            const bool registry_role_is_valid =
+                value.contains("files") && value["files"].is_object() &&
+                value["files"].size() == 1 && value["files"].contains("registry") &&
+                value["files"]["registry"].is_string();
+            binding_shape_is_valid = binding_shape_is_valid && target_and_kind_are_valid &&
+                                     registry_role_is_valid && value["options"].size() == 1;
+            if (binding_shape_is_valid) {
+                const auto registry_path = value["files"]["registry"].get<std::string>();
+                const auto character_count = std::count_if(
+                    registry_path.begin(), registry_path.end(),
+                    [](unsigned char character) { return (character & 0xc0) != 0x80; });
+                binding_shape_is_valid = !registry_path.empty() && character_count <= 240;
+            }
+            const bool gameplay_flag_is_valid =
+                !value.contains("needs_gameplay") || value["needs_gameplay"].is_boolean();
+            binding_shape_is_valid = binding_shape_is_valid && gameplay_flag_is_valid;
+            if (!binding_shape_is_valid) {
+                problem(pack, "hud-binding-invalid",
+                        "The HUD binding has an invalid field or shape.");
                 continue;
             }
             if (duplicate) {
@@ -315,7 +323,8 @@ void check_files(PackManifest &pack, const fs::path &folder, const Json &table,
         if (executables.count(lower(content_io::utf8(fs::u8path(it.key()).extension()))))
             problem(pack, "payload-executable", "A declared file is a program, script or library.");
         pack.file_bytes.emplace(it.key(), entry["bytes"].get<uint64_t>());
-        if (entry.contains("format") && entry["format"].is_string())
+        const bool format_is_declared = entry.contains("format") && entry["format"].is_string();
+        if (format_is_declared)
             pack.file_formats.emplace(it.key(), entry["format"].get<std::string>());
         if (!on_disk.count(it.key())) {
             problem(pack, "file-missing", "A declared pack file is missing or unreadable.");
