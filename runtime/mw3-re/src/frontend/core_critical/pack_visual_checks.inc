@@ -1,6 +1,7 @@
 // Asset-free schema 3 registration checks beside the prepared draw checks.
 #include "../../../third_party/nlohmann-json/json.hpp"
 #include "platform/prepared_pack_visuals.h"
+#include "upgrades/mods/pack_visuals_selection.h"
 #include "platform/sha256.hpp"
 #include "frontend/sdl/log_lines.h"
 #if defined(_WIN32)
@@ -129,10 +130,407 @@ template <typename Action> static std::string capture_visual_warning(Action acti
     return output.console;
 }
 
+namespace fs = std::filesystem;
+
+namespace {
+
+// Writes exact bytes (binary, NUL-safe) so fixtures keep their precise layout.
+void write_visual_selection_bytes(const fs::path& path, const std::string& bytes) {
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    require(out.is_open(), "pvs: open fixture file for writing");
+    if (!bytes.empty()) {
+        out.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+    }
+    out.flush();
+    require(out.good(), "pvs: write fixture bytes");
+}
+
+// The single shared reader lookup, keyed by the library path.
+mech3::PackVisualsSelection read_visual_selection(const fs::path& library) {
+    return mech3::read_pack_visuals_selection(library.string());
+}
+
+// One expected reader issue: fixed file name, expected line, non-empty code,
+// expected severity, and no absolute temp-root leak in the message.
+void require_visual_selection_problem(const mech3::PackVisualsSelection& selection, int line,
+                             const fs::path& root,
+                             const char* what) {
+    require(selection.problems.size() == 1, what);
+    const mech3::ContentProblem& problem = selection.problems.front();
+    require(problem.line == line, what);
+    require(problem.file == "visuals.txt", what);
+    require(problem.code == "pack-visuals-line-invalid", what);
+    require(problem.severity == "warning" && !problem.message.empty(), what);
+    require(problem.message.find(root.string()) == std::string::npos, what);
+    require(problem.message.find(root.generic_string()) == std::string::npos, what);
+}
+
+// Fresh owned temp root per check; cleanup is error_code-only so the
+// destructor can never throw while unwinding.
+struct VisualSelectionDirectory {
+    fs::path root;
+
+    VisualSelectionDirectory() {
+        const long long stamp = static_cast<long long>(
+            std::chrono::steady_clock::now().time_since_epoch().count());
+        root = fs::temp_directory_path() /
+               ("cc_pvs_selection_" + std::to_string(stamp) + "_" +
+                std::to_string(reinterpret_cast<unsigned long long>(this)));
+        std::error_code ec;
+        fs::create_directories(root, ec);
+        require(!ec, "pvs: create temp root");
+    }
+    ~VisualSelectionDirectory() {
+        std::error_code ec;
+        fs::remove_all(root, ec);
+    }
+    VisualSelectionDirectory(const VisualSelectionDirectory&) = delete;
+    VisualSelectionDirectory& operator=(const VisualSelectionDirectory&) = delete;
+};
+
+void remove_visual_selection_file(const fs::path& visuals) {
+    std::error_code ec;
+    fs::remove(visuals, ec);  // also clears an empty directory fixture
+    require(!ec, "pvs: remove visuals.txt fixture");
+}
+
+}  // namespace
+
+// Same call shape as register_pack_visuals so existing call sites can be
+// renamed mechanically.  Each call rewrites library/visuals.txt from `ids`,
+// runs the shared reader exactly once, appends any reader problems to `log`
+// code-first with their line, and forwards the reader's id selection to the
+// prepared registration.  An empty library skips the write/read entirely and
+// registers with empty ids so a stale catalogue from an earlier call clears.
+template <typename AssetsT>
+void register_selected_pack_visuals(const std::string& library,
+                                    const std::vector<std::string>& ids,
+                                    const std::vector<std::string>& mounts,
+                                    AssetsT& assets,
+                                    std::vector<std::string>& log,
+                                    bool supported = true) {
+    if (library.empty()) {
+        platform::prepared::register_pack_visuals(
+            library, std::vector<std::string>{}, mounts, assets, log, supported);
+        return;
+    }
+    const fs::path library_path(library);
+    {
+        std::error_code ec;
+        fs::create_directories(library_path, ec);  // best effort; write reports real failures
+    }
+    std::string bytes;
+    for (const std::string& id : ids) {
+        bytes += "pack=";
+        bytes += id;
+        bytes += '\n';
+    }
+    const fs::path visuals = library_path / "visuals.txt";
+    std::ofstream out(visuals, std::ios::binary | std::ios::trunc);
+    require(out.is_open(), "register_selected_pack_visuals: open visuals.txt");
+    if (!bytes.empty()) {
+        out.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+    }
+    out.flush();
+    require(out.good(), "register_selected_pack_visuals: write visuals.txt");
+    out.close();
+
+    const mech3::PackVisualsSelection selection =
+        mech3::read_pack_visuals_selection(library);
+    for (const mech3::ContentProblem& problem : selection.problems) {
+        std::string where = problem.file;
+        if (problem.line > 0)
+            where += ":" + std::to_string(problem.line);
+        log.push_back(problem.code + ": Pack visuals: " + problem.message +
+                      (where.empty() ? std::string() : " (" + where + ")"));
+    }
+    platform::prepared::register_pack_visuals(library, selection.ids, mounts,
+                                              assets, log, supported, selection.first_lines);
+}
+
+// Table-driven regression for the visuals.txt reader contract, intended to be
+// called from the start of contract_regression.  Uses its own temp root (not
+// the authored pack fixture of check_pack_visuals) so every case starts from
+// a clean library directory; each fixture is removed before the next case.
+void check_pack_visuals_selection_file() {
+    VisualSelectionDirectory temporary;
+    std::error_code ec;
+    const fs::path library = temporary.root / "library";
+    fs::create_directories(library, ec);
+    require(!ec, "pvs: create library dir");
+    const fs::path visuals = library / "visuals.txt";
+
+    for (const std::string bytes : {std::string("\xef\xbb\xbf"),
+                                   std::string("#\xc3\xa9 \xe2\x82\xac \xf0\x9f\x98\x80\n")}) {
+        write_visual_selection_bytes(visuals, bytes);
+        const auto selection = read_visual_selection(library);
+        require(selection.present && selection.ids.empty() && selection.first_lines.empty() &&
+                    selection.problems.empty(),
+                "BOM-only file or valid multi-byte UTF-8 comment was not skipped cleanly");
+        remove_visual_selection_file(visuals);
+    }
+
+    const auto linked_library = temporary.root / "linked-library";
+#if defined(_WIN32)
+    make_visual_test_junction(linked_library, library);
+#else
+    fs::create_directory_symlink(library, linked_library);
+#endif
+    std::vector<std::string> suffixes = {"", "/", "/."};
+#if defined(_WIN32)
+    suffixes.push_back("\\");
+#endif
+    const std::string library_message =
+        "the pack library cannot be inspected; no pack visuals selected";
+    const std::string library_log = "mod-unreadable: Pack visuals: " + library_message;
+    for (const std::string bytes : {"pack=unvisited\n", "pack=Bad Id\n", ""}) {
+        if (!bytes.empty())
+            write_visual_selection_bytes(visuals, bytes);
+        for (const auto &suffix : suffixes) {
+            const auto library_arg = linked_library.string() + suffix;
+            const auto selection = read_visual_selection(library_arg);
+            require(selection.present && selection.ids.empty() && selection.first_lines.empty(),
+                    "Reader followed a linked library root");
+            require(selection.problems.size() == 1,
+                    "Linked library must produce exactly one problem");
+            const auto &problem = selection.problems.front();
+            require(problem.code == "mod-unreadable" && problem.severity == "error" &&
+                        problem.file.empty() && problem.line == 0 &&
+                        problem.message == library_message,
+                    "Linked library was blamed on visuals.txt or changed its fixed diagnostic");
+            std::vector<std::string> messages;
+            const auto bindings = platform::prepared::select_pack_visuals(
+                library_arg, {"unvisited"}, {}, messages);
+            require(bindings.empty() && messages == std::vector<std::string>{library_log},
+                    "Start scan followed a linked library or changed its fixed diagnostic");
+            // Exercise the real start's reader/log/registration order too: empty
+            // ids must neither duplicate the root problem nor blame visuals.txt.
+            messages.clear();
+            for (const auto &entry : selection.problems) {
+                std::string where = entry.file;
+                if (entry.line > 0)
+                    where += ":" + std::to_string(entry.line);
+                messages.push_back(entry.code + ": Pack visuals: " + entry.message +
+                                   (where.empty() ? "" : " (" + where + ")"));
+            }
+            sdlfe::CoreCriticalAssets assets;
+            platform::prepared::register_pack_visuals(
+                library_arg, selection.ids, {}, assets, messages, true, selection.first_lines);
+            require(assets.empty() && messages == std::vector<std::string>{library_log},
+                    "Start must log the linked library once, without a file problem");
+        }
+        if (!bytes.empty())
+            remove_visual_selection_file(visuals);
+    }
+    fs::remove(linked_library);
+
+    // -- missing vs empty are distinct outcomes ------------------------------
+    {
+        mech3::PackVisualsSelection selection = read_visual_selection(library);
+        require(!selection.present, "pvs: missing visuals.txt => not present");
+        require(selection.ids.empty() && selection.first_lines.empty() && selection.problems.empty(),
+                "pvs: missing => zero issues");
+        write_visual_selection_bytes(visuals, "");
+        selection = read_visual_selection(library);
+        require(selection.present, "pvs: empty file => present");
+        require(selection.ids.empty() && selection.first_lines.empty() && selection.problems.empty(),
+                "pvs: empty file => zero ids, zero issues");
+        remove_visual_selection_file(visuals);
+    }
+
+    // -- BOM + comment + blank + CRLF/LF mix + dedupe, no final LF -----------
+    {
+        const std::string content =
+            "\xEF\xBB\xBF" "#comment\r\n"
+            "  \t \r\n"
+            "pack=second\r\n"
+            "pack=first\n"
+            "pack=second";  // last row has no final LF and dedupes onto line 3
+        write_visual_selection_bytes(visuals, content);
+        const mech3::PackVisualsSelection selection = read_visual_selection(library);
+        require(selection.present && selection.problems.empty(), "pvs: combined content is clean");
+        require(selection.ids.size() == 2 && selection.ids[0] == "second" && selection.ids[1] == "first",
+                "pvs: dedupe keeps first order");
+        require(selection.first_lines.size() == 2, "pvs: two first_lines entries");
+        require(selection.first_lines.at("second") == 3 && selection.first_lines.at("first") == 4,
+                "pvs: first lines are 3 and 4");
+        remove_visual_selection_file(visuals);
+    }
+
+    // -- valid id shapes: numeric, 40 chars (incl _ and -), LF-only, no LF ---
+    {
+        const std::string id40 = "9" + std::string(38, '_') + "-";  // exactly 40 chars
+        write_visual_selection_bytes(visuals, "pack=123\npack=" + id40);  // LF only, no final LF
+        mech3::PackVisualsSelection selection = read_visual_selection(library);
+        require(selection.present && selection.problems.empty(), "pvs: numeric + 40-char ids clean");
+        require(selection.ids.size() == 2 && selection.ids[0] == "123" && selection.ids[1] == id40,
+                "pvs: numeric and 40-char ids returned");
+        require(selection.first_lines.at("123") == 1 && selection.first_lines.at(id40) == 2,
+                "pvs: lines 1 and 2");
+        remove_visual_selection_file(visuals);
+
+        write_visual_selection_bytes(visuals, "pack=alpha\npack=beta\n");  // LF only, final LF
+        selection = read_visual_selection(library);
+        require(selection.present && selection.problems.empty(), "pvs: LF-only file clean");
+        require(selection.ids.size() == 2 && selection.ids[0] == "alpha" && selection.ids[1] == "beta",
+                "pvs: LF-only ids");
+        require(selection.first_lines.at("alpha") == 1 && selection.first_lines.at("beta") == 2,
+                "pvs: LF-only lines");
+        remove_visual_selection_file(visuals);
+    }
+
+    // -- only one BOM is stripped, even at file start ------------------------
+    {
+        write_visual_selection_bytes(visuals, std::string("\xEF\xBB\xBF\xEF\xBB\xBF" "pack=ok"));
+        const mech3::PackVisualsSelection selection = read_visual_selection(library);
+        require(selection.present, "pvs: double BOM at start => present");
+        require_visual_selection_problem(selection, 1, temporary.root, "pvs: double BOM at start");
+        require(selection.ids.empty(), "pvs: second BOM leaves row malformed");
+        remove_visual_selection_file(visuals);
+    }
+
+    // -- malformed rows: one warning at line 3, valid line 4 survives --------
+    {
+        struct Row {
+            const char* name;
+            std::string bytes;
+        };
+        const std::string prefix = "#prefix\n\n";   // line 1 comment, line 2 blank
+        const std::string suffix = "\npack=after";  // line 4 valid, no final LF
+        const std::vector<Row> rows = {
+            {"leading whitespace", " pack=abc"},
+            {"indented #", "  # not a comment"},
+            {"wrong key", "pak=abc"},
+            {"space before =", "pack =abc"},
+            {"space after =", "pack= abc"},
+            {"empty id", "pack="},
+            {"uppercase key", "PACK=abc"},
+            {"uppercase id", "pack=ABC"},
+            {"embedded space", "pack=ab cd"},
+            {"trailing space", "pack=abc "},
+            {"trailing tab", "pack=abc\t"},
+            {"extra token", "pack=abc x=y"},
+            {"initial underscore", "pack=_abc"},
+            {"initial dash", "pack=-abc"},
+            {"41-char id", "pack=" + std::string(41, 'a')},
+            {"non-ASCII id", "pack=ab\xC3\xA9"},
+            {"lone CR mid-line", "pack=a\rb"},
+            {"lone CR before space", "pack=abc\r "},
+            {"missing pack= prefix", "abc"},
+            {"BOM mid-file", std::string("\xEF\xBB\xBF" "pack=ok")},
+            {"double BOM not at start", std::string("\xEF\xBB\xBF\xEF\xBB\xBF" "pack=ok")},
+            {"embedded NUL", std::string("pack=a\0b", 8)},  // raw bytes must survive
+            {"UTF-8 lone continuation", "pack=a\x80"},
+            {"UTF-8 overlong", "pack=\xC0\x80"},
+            {"UTF-8 truncated", "pack=a\xC3"},
+            {"UTF-8 surrogate", "pack=\xED\xA0\x80"},
+            {"UTF-8 beyond U+10FFFF", "pack=\xF4\x90\x80\x80"},
+            {"malformed UTF-8 in comment", "#\x80 comment"},
+        };
+        for (const Row& row : rows) {
+            write_visual_selection_bytes(visuals, prefix + row.bytes + suffix);
+            const mech3::PackVisualsSelection selection = read_visual_selection(library);
+            require(selection.present, row.name);
+            require_visual_selection_problem(selection, 3, temporary.root, row.name);
+            require(selection.ids.size() == 1 && selection.ids[0] == "after", row.name);
+            require(selection.first_lines.size() == 1 && selection.first_lines.at("after") == 4,
+                    row.name);
+            remove_visual_selection_file(visuals);
+        }
+    }
+
+    write_visual_selection_bytes(visuals, "pack=terminal\r");
+    const auto terminal_cr = read_visual_selection(library);
+    require_visual_selection_problem(terminal_cr, 1, temporary.root, "Terminal CR was trimmed");
+    require(terminal_cr.ids.empty(), "Terminal CR enabled a pack");
+    remove_visual_selection_file(visuals);
+    const auto no_library = mech3::read_pack_visuals_selection("");
+    require(!no_library.present && no_library.problems.empty() && no_library.ids.empty(),
+            "No library performed selection");
+
+    // -- line and byte limits --------------------------------------------------
+    {
+        write_visual_selection_bytes(visuals, std::string(65536, '\n'));
+        mech3::PackVisualsSelection selection = read_visual_selection(library);
+        require(selection.present && selection.problems.empty() && selection.ids.empty(),
+                "pvs: 65536 blank LF lines accepted");
+        remove_visual_selection_file(visuals);
+
+        write_visual_selection_bytes(visuals, "pack=kept\n" + std::string(65536, '\n'));  // 65537 lines
+        selection = read_visual_selection(library);
+        require(selection.present, "pvs: over line limit => present");
+        require_visual_selection_problem(selection, 0, temporary.root, "pvs: 65537 lines");
+        require(selection.ids.empty() && selection.first_lines.empty(),
+                "pvs: line-limit failure clears all ids/first_lines");
+        remove_visual_selection_file(visuals);
+
+        std::string exact = "pack=ab\n#";  // pad with a comment to exactly 1 MiB
+        exact.append(1048576 - exact.size(), 'x');
+        write_visual_selection_bytes(visuals, exact);
+        selection = read_visual_selection(library);
+        require(selection.present && selection.problems.empty(), "pvs: exactly 1 MiB accepted");
+        require(selection.ids.size() == 1 && selection.ids[0] == "ab" && selection.first_lines.at("ab") == 1,
+                "pvs: exactly 1 MiB still parses pack rows");
+        remove_visual_selection_file(visuals);
+
+        write_visual_selection_bytes(visuals, exact + "x");  // 1 MiB + 1 byte
+        selection = read_visual_selection(library);
+        require(selection.present, "pvs: over byte cap => present");
+        require_visual_selection_problem(selection, 0, temporary.root, "pvs: 1 MiB + 1 byte");
+        require(selection.ids.empty() && selection.first_lines.empty(),
+                "pvs: byte-limit failure leaves no partial ids");
+        remove_visual_selection_file(visuals);
+    }
+
+    // -- directory at visuals.txt: unreadable, one file-level issue -----------
+    {
+        fs::create_directory(visuals, ec);
+        require(!ec, "pvs: create directory fixture");
+        const mech3::PackVisualsSelection selection = read_visual_selection(library);
+        require(selection.present, "pvs: directory => present (unreadable)");
+        require(selection.ids.empty() && selection.first_lines.empty(), "pvs: directory => no ids");
+        require_visual_selection_problem(selection, 0, temporary.root, "pvs: directory fixture");
+        remove_visual_selection_file(visuals);
+    }
+
+    // -- file link / reparse point: mandatory, never skipped -------------------
+    {
+        write_visual_selection_bytes(visuals, "pack=real\n");
+        const fs::path outside_target = temporary.root / "outside_target.txt";
+        write_visual_selection_bytes(outside_target, "pack=real\n");
+#ifdef _WIN32
+        make_visual_test_file_reparse(visuals);  // regular file -> NTFS reparse point
+#else
+        fs::remove(visuals, ec);
+        require(!ec, "pvs: clear regular file before symlink");
+        fs::create_symlink(outside_target, visuals, ec);
+        require(!ec, "pvs: create symlink fixture");
+#endif
+        const mech3::PackVisualsSelection selection = read_visual_selection(library);
+        require(selection.present, "pvs: link => present (refused)");
+        require(selection.ids.empty() && selection.first_lines.empty(), "pvs: link => no ids");
+        require_visual_selection_problem(selection, 0, temporary.root, "pvs: link fixture");
+        remove_visual_selection_file(visuals);  // drops the link/reparse point itself
+        fs::remove(outside_target, ec);
+    }
+
+    // -- well-formed but unknown ids: reader performs no install lookup --------
+    {
+        write_visual_selection_bytes(visuals, "pack=ghost\npack=real\n");
+        const mech3::PackVisualsSelection selection = read_visual_selection(library);
+        require(selection.present && selection.problems.empty(), "pvs: unknown ids are clean");
+        require(selection.ids.size() == 2 && selection.ids[0] == "ghost" && selection.ids[1] == "real",
+                "pvs: reader returns well-formed ids without classification");
+        require(selection.first_lines.at("ghost") == 1 && selection.first_lines.at("real") == 2,
+                "pvs: unknown id lines");
+        remove_visual_selection_file(visuals);
+    }
+
+}
+
 static void check_pack_visuals(const std::string &rework_case = "") {
     using Json = nlohmann::json;
     namespace fs = std::filesystem;
-    using platform::prepared::register_pack_visuals;
     const auto directory =
         fs::temp_directory_path() /
         ("mw3_pack_visuals_" +
@@ -210,12 +608,12 @@ static void check_pack_visuals(const std::string &rework_case = "") {
     write_pack("second", Json::array({model}));
     std::vector<std::string> log;
     sdlfe::CoreCriticalAssets pack_options;
-    register_pack_visuals(directory.string(), {}, {}, pack_options, log);
-    require(pack_options.empty() && log.empty(), "Library alone enabled visuals");
-    register_pack_visuals("", {}, {}, pack_options, log);
+    register_selected_pack_visuals(directory.string(), {}, {}, pack_options, log);
+    require(pack_options.empty() && log.empty(), "Empty selection enabled visuals");
+    register_selected_pack_visuals("", {}, {}, pack_options, log);
     require(pack_options.empty() && log.empty(), "Plain start changed prepared state");
 
-    register_pack_visuals(directory.string(), {"first", "second", "second"}, {}, pack_options, log);
+    register_selected_pack_visuals(directory.string(), {"first", "second", "second"}, {}, pack_options, log);
     require(pack_options.models.size() == 1 && pack_options.normals.size() == 1 &&
                 pack_options.materials.size() == 1,
             "Pack did not register every model role");
@@ -245,7 +643,7 @@ static void check_pack_visuals(const std::string &rework_case = "") {
                 catalog->front().textures[0] == path("first", "skin.tex") &&
                 catalog->front().textures[1] == path("first", "skin.tex"),
             "Pack skins did not use the shared model-keyed catalogue");
-    register_pack_visuals("", {}, {}, explicit_options, log);
+    register_selected_pack_visuals("", {}, {}, explicit_options, log);
     auto explicit_catalog = *catalog;
     for (auto &record : explicit_catalog) record.pack_files.reset();
     platform::prepared::configured_skin_catalog() =
@@ -284,7 +682,7 @@ static void check_pack_visuals(const std::string &rework_case = "") {
 
     log.clear();
     auto explicit_wins = explicit_options;
-    register_pack_visuals(directory.string(), {"second"}, {}, explicit_wins, log);
+    register_selected_pack_visuals(directory.string(), {"second"}, {}, explicit_wins, log);
     require(explicit_wins.models.size() == 1 &&
                 explicit_wins.models.front().mesh == expected.mesh &&
                 log_count(log, "explicit --cc-model wins") == 1,
@@ -294,7 +692,7 @@ static void check_pack_visuals(const std::string &rework_case = "") {
     distance["files"].erase("materials");
     write_pack("distance", Json::array({distance}));
     sdlfe::CoreCriticalAssets per_lod;
-    register_pack_visuals(directory.string(), {"first", "distance"}, {}, per_lod, log);
+    register_selected_pack_visuals(directory.string(), {"first", "distance"}, {}, per_lod, log);
     require(per_lod.models.size() == 2, "Pack precedence incorrectly claimed the whole model");
     cc_mw3_re::PreparedModels both_lods(per_lod, per_lod.materials);
     require(both_lods.loaded_assets().lods == 2, "Distance model binding did not decode");
@@ -302,7 +700,7 @@ static void check_pack_visuals(const std::string &rework_case = "") {
     hyphen["target"] = "mech-model:custom-model";
     write_pack("hyphen", Json::array({hyphen}));
     sdlfe::CoreCriticalAssets hyphen_options;
-    register_pack_visuals(directory.string(), {"hyphen"}, {}, hyphen_options, log);
+    register_selected_pack_visuals(directory.string(), {"hyphen"}, {}, hyphen_options, log);
     cc_mw3_re::PreparedModels hyphen_model(hyphen_options, hyphen_options.materials);
     require(hyphen_model.loaded_assets().lods == 1, "Contract model name with hyphen was rejected");
     auto bare = distance;
@@ -310,7 +708,7 @@ static void check_pack_visuals(const std::string &rework_case = "") {
     write_pack("bare", Json::array({bare}));
     sdlfe::CoreCriticalAssets bare_options;
     bare_options.lighting = "normal";
-    register_pack_visuals(directory.string(), {"bare"}, {}, bare_options, log);
+    register_selected_pack_visuals(directory.string(), {"bare"}, {}, bare_options, log);
     cc_mw3_re::PreparedModels bare_model(bare_options, bare_options.materials);
     require(bare_model.loaded_assets().lods == 1,
             "A pack without optional normals stopped normal-lighting startup");
@@ -319,10 +717,10 @@ static void check_pack_visuals(const std::string &rework_case = "") {
     write_pack("gated", Json::array({model}));
     sdlfe::CoreCriticalAssets gated;
     log.clear();
-    register_pack_visuals(directory.string(), {"gated"}, {path("second", "gameplay")}, gated, log);
+    register_selected_pack_visuals(directory.string(), {"gated"}, {path("second", "gameplay")}, gated, log);
     require(gated.models.empty() && log_count(log, "needs_gameplay root is not mounted") == 1,
             "Unrelated mounted mod enabled needs_gameplay");
-    register_pack_visuals(directory.string(), {"gated"}, {path("gated", "gameplay")}, gated, log);
+    register_selected_pack_visuals(directory.string(), {"gated"}, {path("gated", "gameplay")}, gated, log);
     require(gated.models.size() == 1, "Mounted gameplay root did not enable its visual");
 
     const Json registry{{"registry", "registry.json"}};
@@ -333,14 +731,14 @@ static void check_pack_visuals(const std::string &rework_case = "") {
                             {{"kind", "cinematic"}, {"target", "game:mw3"}, {"files", registry}}}));
     sdlfe::CoreCriticalAssets deferred;
     log.clear();
-    register_pack_visuals(directory.string(), {"deferred"}, {}, deferred, log);
+    register_selected_pack_visuals(directory.string(), {"deferred"}, {}, deferred, log);
     require(deferred.models.empty() && log_count(log, "not handled here yet") == 4,
             "Deferred kinds were not recognised and logged");
     model.erase("needs_gameplay");
     model["options"] = {{"headlights", Json::object()}};
     write_pack("options", Json::array({model}));
     log.clear();
-    register_pack_visuals(directory.string(), {"options"}, {}, deferred, log);
+    register_selected_pack_visuals(directory.string(), {"options"}, {}, deferred, log);
     require(log_count(log, "options ignored") == 1, "Model options were silently ignored");
     model.erase("options");
 
@@ -350,7 +748,7 @@ static void check_pack_visuals(const std::string &rework_case = "") {
     std::ofstream(directory / "noisy/pack.json") << noisy.dump();
     sdlfe::CoreCriticalAssets noisy_options;
     log.clear();
-    register_pack_visuals(directory.string(), {"noisy"}, {}, noisy_options, log);
+    register_selected_pack_visuals(directory.string(), {"noisy"}, {}, noisy_options, log);
     require(noisy_options.empty() && log.size() == 1 &&
                 log_count(log, "further manifest problems") == 1,
             "An invalid manifest could flood startup diagnostics");
@@ -398,7 +796,7 @@ static void check_pack_visuals(const std::string &rework_case = "") {
         sdlfe::CoreCriticalAssets fallback;
         reset_catalog();
         log.clear();
-        register_pack_visuals(directory.string(), {"broken", "second"}, {}, fallback, log);
+        register_selected_pack_visuals(directory.string(), {"broken", "second"}, {}, fallback, log);
         require(fallback.models.size() == 1 &&
                     fallback.models.front().mesh == path("second", "model.mesh") &&
                     log_count(log, "broken") >= 1,
@@ -410,22 +808,22 @@ static void check_pack_visuals(const std::string &rework_case = "") {
     }
     sdlfe::CoreCriticalAssets missing_library;
     log.clear();
-    register_pack_visuals("", {"first"}, {}, missing_library, log);
-    require(missing_library.empty() && log_count(log, "missing --pack-library") == 1,
-            "Missing library did not fail visibly");
+    register_selected_pack_visuals("", {"first"}, {}, missing_library, log);
+    require(missing_library.empty() && log.empty(),
+            "No library enabled visuals or looked for selection state");
     std::vector<std::string> too_many;
     for (int index = 0; index < 129; ++index)
         too_many.push_back("missing" + std::to_string(index));
-    register_pack_visuals(directory.string(), too_many, {}, missing_library, log);
+    register_selected_pack_visuals(directory.string(), too_many, {}, missing_library, log);
     require(log_count(log, "pack count exceeds 128") == 1, "Requested pack count was unbounded");
     sdlfe::CoreCriticalAssets unsafe;
     log.clear();
-    register_pack_visuals(directory.string(), {"../first", "C:/first"}, {}, unsafe, log);
-    require(unsafe.models.empty() && log.size() == 2, "Unsafe CLI pack id was used");
+    register_selected_pack_visuals(directory.string(), {"../first", "C:/first"}, {}, unsafe, log);
+    require(unsafe.models.empty() && log.size() == 2, "Invalid selection lines enabled a pack");
 
     write_pack("corrupt", Json::array({model}));
     sdlfe::CoreCriticalAssets corrupt;
-    register_pack_visuals(directory.string(), {"corrupt"}, {}, corrupt, log);
+    register_selected_pack_visuals(directory.string(), {"corrupt"}, {}, corrupt, log);
     std::ofstream(directory / "corrupt/model.mesh", std::ios::binary)
         << std::string(mesh_bytes.size(), '?');
     cc_mw3_re::PreparedModels failed_model(corrupt, corrupt.materials);
@@ -437,25 +835,27 @@ static void check_pack_visuals(const std::string &rework_case = "") {
 #if defined(_WIN32)
     write_pack("late", Json::array({model}));
     sdlfe::CoreCriticalAssets late;
-    register_pack_visuals(directory.string(), {"late"}, {}, late, log);
+    register_selected_pack_visuals(directory.string(), {"late"}, {}, late, log);
     fs::rename(directory / "late", directory / "late-real");
     make_visual_test_junction(directory / "late", directory / "late-real");
     cc_mw3_re::PreparedModels linked_model(late, late.materials);
     require(linked_model.empty(), "A junction inserted after registration was followed");
     log.clear();
     sdlfe::CoreCriticalAssets linked_pack;
-    register_pack_visuals(directory.string(), {"late", "second"}, {}, linked_pack, log);
+    register_selected_pack_visuals(directory.string(), {"late", "second"}, {}, linked_pack, log);
     require(linked_pack.models.size() == 1 && log_count(log, "link") >= 1,
             "Pack root junction was followed or hid another pack");
     make_visual_test_junction(directory / "alias-library", directory);
     sdlfe::CoreCriticalAssets linked_library;
     log.clear();
-    register_pack_visuals((directory / "alias-library").string(), {"first"}, {}, linked_library,
+    register_selected_pack_visuals((directory / "alias-library").string(), {"first"}, {}, linked_library,
                           log);
     // Remove the self-referential alias before any assertion can unwind cleanup.
     fs::remove(directory / "alias-library");
-    require(linked_library.models.empty() && log_count(log, "link") >= 1,
-            "Library ancestor junction was followed");
+    require(linked_library.empty() && log == std::vector<std::string>{
+                "mod-unreadable: Pack visuals: the pack library cannot be inspected; "
+                "no pack visuals selected"},
+            "Linked library root was followed or changed its fixed diagnostic");
 #endif
 
     // Existing PR 653 fixtures exercise full Mech Lab definitions for variants

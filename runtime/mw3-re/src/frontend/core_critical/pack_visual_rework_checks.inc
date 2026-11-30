@@ -18,7 +18,7 @@ const auto explicit_regression = [&] {
     std::vector<std::string> messages;
     // Even a losing schema 3 candidate must not impose restrictions on the
     // explicit winner, including its catalogue and retail skin selections.
-    register_pack_visuals(directory.string(), {"legacy"}, {}, legacy, messages);
+    register_selected_pack_visuals(directory.string(), {"legacy"}, {}, legacy, messages);
     const auto load_legacy = [&] {
         cc_mw3_re::PreparedModels loaded(legacy, legacy.materials);
         const auto counts = loaded.loaded_assets();
@@ -113,7 +113,7 @@ const auto explicit_regression = [&] {
     sdlfe::CoreCriticalAssets mixed;
     const auto absent_normal = (directory / "explicit-absent.nrm").generic_string();
     mixed.normals.push_back({"authored", "0", absent_normal});
-    register_pack_visuals(directory.string(), {"mixed-origin"}, {}, mixed, messages);
+    register_selected_pack_visuals(directory.string(), {"mixed-origin"}, {}, mixed, messages);
     bool explicit_normal_failed = false;
     const auto mixed_log = capture_visual_stderr([&] {
         try {
@@ -128,8 +128,57 @@ const auto explicit_regression = [&] {
 };
 
 const auto contract_regression = [&] {
+    check_pack_visuals_selection_file();
     write_pack("order-first", Json::array({model}));
     write_pack("order-second", Json::array({model}));
+    for (const bool bom_only : {false, true}) {
+        fs::remove(directory / "visuals.txt");
+        if (bom_only)
+            write_visual_selection_bytes(directory / "visuals.txt", "\xef\xbb\xbf");
+        const auto selection = mech3::read_pack_visuals_selection(directory.string());
+        require(selection.present == bom_only && selection.ids.empty() &&
+                    selection.problems.empty(),
+                "Missing or BOM-only start selection was not empty");
+        sdlfe::CoreCriticalAssets assets;
+        std::vector<std::string> warnings;
+        platform::prepared::register_pack_visuals(directory.string(), selection.ids, {}, assets,
+                                                 warnings, true, selection.first_lines);
+        require(assets.empty() && warnings.empty(), "Missing or BOM-only file enabled visuals");
+    }
+    write_pack("Alpha", Json::array({model}));
+    bool case_preserved = false;
+    for (const auto &entry : fs::directory_iterator(directory))
+        case_preserved |= entry.path().filename() == "Alpha";
+    if (case_preserved) {
+        write_visual_selection_bytes(directory / "visuals.txt", "pack=alpha\n");
+        const auto selection = mech3::read_pack_visuals_selection(directory.string());
+        sdlfe::CoreCriticalAssets assets;
+        std::vector<std::string> warnings;
+        platform::prepared::register_pack_visuals(directory.string(), selection.ids, {}, assets,
+                                                 warnings, true, selection.first_lines);
+        require(assets.empty() && warnings.size() == 1 &&
+                    warnings.front().rfind("pack-visuals-unknown:", 0) == 0 &&
+                    warnings.front().find("(visuals.txt:1)") != std::string::npos,
+                "Selection matched a folder with different case");
+    } else
+        std::puts("SKIP pack_visuals case: filesystem did not preserve Alpha");
+#if defined(_WIN32)
+    const std::string invalid_library(40000, 'x');
+#else
+    const std::string invalid_library;
+#endif
+    std::error_code absolute_error;
+    (void)fs::absolute(fs::u8path(invalid_library), absolute_error);
+    if (!invalid_library.empty() && absolute_error) {
+        std::vector<std::string> warnings;
+        const auto bindings = platform::prepared::select_pack_visuals(
+            invalid_library, {"order-first"}, {}, warnings);
+        require(bindings.empty() && warnings == std::vector<std::string>{
+                    "mod-unreadable: Pack visuals: the pack library cannot be inspected; "
+                    "no pack visuals selected"},
+                "Absolute path failure escaped or leaked its path");
+    } else
+        std::puts("SKIP pack_visuals absolute: no unprivileged failure fixture on this host");
     auto gameplay_only = write_pack("gameplay-only", Json::array());
     gameplay_only.erase("visuals");
     std::ofstream(directory / "gameplay-only/pack.json") << gameplay_only.dump();
@@ -139,7 +188,7 @@ const auto contract_regression = [&] {
     std::ofstream(directory / "bad-contract/pack.json") << bad.dump();
     std::vector<std::string> messages;
     sdlfe::CoreCriticalAssets ordered;
-    register_pack_visuals(directory.string(), {"order-first", "order-second", "order-first"}, {},
+    register_selected_pack_visuals(directory.string(), {"order-first", "order-second", "order-first"}, {},
                           ordered, messages);
     require(ordered.models.size() == 1 &&
                 ordered.models.front().mesh ==
@@ -148,19 +197,65 @@ const auto contract_regression = [&] {
             "Repeated pack id did not retain its first place");
     messages.clear();
     sdlfe::CoreCriticalAssets none;
-    register_pack_visuals(directory.string(), {"gameplay-only"}, {}, none, messages);
+    register_selected_pack_visuals(directory.string(), {"gameplay-only"}, {}, none, messages);
     require(none.empty() && messages.empty(), "A pack without visuals produced a problem");
     messages.clear();
-    register_pack_visuals(directory.string(), {"bad-contract", "bad-contract"}, {}, none, messages);
+    register_selected_pack_visuals(directory.string(), {"bad-contract", "bad-contract"}, {}, none, messages);
     const bool one_problem =
         messages.size() == 1 && messages.front().rfind("manifest-unknown-field:", 0) == 0;
     messages.clear();
-    register_pack_visuals(directory.string(), {"absent-contract", "absent-contract"}, {}, none,
+    register_selected_pack_visuals(directory.string(), {"absent-contract", "absent-contract"}, {}, none,
                           messages);
     const bool unknown =
-        messages.size() == 1 && messages.front().rfind("pack-visuals-unknown:", 0) == 0;
+        messages.size() == 1 && messages.front().rfind("pack-visuals-unknown:", 0) == 0 &&
+        messages.front().find("(visuals.txt:1)") != std::string::npos;
     require(one_problem && unknown, "Contract 2: broken pack must log its own problem once; absent "
                                     "pack must use pack-visuals-unknown once");
+    for (const int schema : {0, 1, 2, 3, 4}) {
+        const std::string id = "classification-" + std::to_string(schema);
+        auto document = write_pack(id, Json::array({model}));
+        const auto manifest = directory / id / "pack.json";
+        if (schema == 0)
+            fs::remove(manifest);
+        else if (schema == 1 || schema == 2) {
+            document["schema_version"] = schema;
+            std::ofstream(manifest) << document.dump();
+        } else if (schema == 3)
+            std::ofstream(manifest) << "{";
+        else {
+            fs::remove(manifest);
+            fs::create_directory(manifest);
+        }
+        messages.clear();
+        sdlfe::CoreCriticalAssets classified;
+        register_selected_pack_visuals(directory.string(), {id, id, "order-second"}, {},
+                                       classified, messages);
+        require(classified.models.size() == 1,
+                "A non-installed or broken pack hid the next usable selection");
+        const bool legacy_or_absent = schema <= 2;
+        require(messages.size() == 1 &&
+                    log_count(messages, "pack-visuals-unknown:") == (legacy_or_absent ? 1 : 0) &&
+                    log_count(messages, "manifest-invalid:") == (legacy_or_absent ? 0 : 1),
+                "Installed classification duplicated or misclassified a warning");
+    }
+#if defined(_WIN32)
+    write_visual_selection_bytes(directory / "visuals.txt", "pack=order-first\n");
+    const auto selection = mech3::read_pack_visuals_selection(directory.string());
+    const auto held_directory = CreateFileW(directory.c_str(), FILE_LIST_DIRECTORY, 0, nullptr,
+                                           OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+    require(held_directory != INVALID_HANDLE_VALUE, "Cannot hold the library sharing fixture");
+    struct CloseDirectory {
+        HANDLE handle;
+        ~CloseDirectory() { CloseHandle(handle); }
+    } close_directory{held_directory};
+    messages.clear();
+    const auto unavailable = platform::prepared::select_pack_visuals(
+        directory.string(), selection.ids, {}, messages);
+    require(unavailable.empty() && messages.size() == 1 &&
+                log_count(messages, "mod-unreadable:") == 1 &&
+                log_count(messages, "pack-visuals-unknown:") == 0,
+            "An unreadable library was reported as an unknown pack");
+#endif
 };
 
 const auto log_regression = [&] {
@@ -198,7 +293,7 @@ const auto log_regression = [&] {
         }
         std::vector<std::string> messages;
         sdlfe::CoreCriticalAssets result;
-        register_pack_visuals(directory.string(), {"code-check"}, {}, result, messages);
+        register_selected_pack_visuals(directory.string(), {"code-check"}, {}, result, messages);
         require(result.empty() && messages.size() == 1 &&
                     messages.front().rfind(code + ":", 0) == 0,
                 "Refused pack diagnostic does not start with its manifest problem code");
@@ -207,7 +302,7 @@ const auto log_regression = [&] {
     write_pack("missing-material", Json::array({model}));
     std::vector<std::string> messages;
     sdlfe::CoreCriticalAssets missing_material;
-    register_pack_visuals(directory.string(), {"missing-material"}, {}, missing_material, messages);
+    register_selected_pack_visuals(directory.string(), {"missing-material"}, {}, missing_material, messages);
     fs::remove(directory / "missing-material/model.sfm");
     const auto material_log = capture_visual_stderr([&] {
         cc_mw3_re::PreparedModels loaded(missing_material, missing_material.materials);
@@ -232,7 +327,7 @@ const auto log_regression = [&] {
     std::ofstream(directory / "late-skin/pack.json") << document.dump();
     reset_catalog();
     sdlfe::CoreCriticalAssets late_skin;
-    register_pack_visuals(directory.string(), {"late-skin"}, {}, late_skin, messages);
+    register_selected_pack_visuals(directory.string(), {"late-skin"}, {}, late_skin, messages);
     fs::rename(directory / "late-skin/paint", directory / "late-skin/paint-real");
     make_visual_test_junction(directory / "late-skin/paint", directory / "late-skin/paint-real");
     const auto skin_log = capture_visual_stderr([&] {
@@ -274,7 +369,7 @@ const auto size_regression = [&] {
     std::ofstream(folder / "pack.json") << document.dump();
     std::vector<std::string> messages;
     sdlfe::CoreCriticalAssets selected;
-    register_pack_visuals(directory.string(), {"multi-gigabyte"}, {}, selected, messages);
+    register_selected_pack_visuals(directory.string(), {"multi-gigabyte"}, {}, selected, messages);
     require(selected.models.size() == 9 && messages.empty(),
             "Multi-gigabyte pack with 300 MiB textures was refused by selection limits");
 };
