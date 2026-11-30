@@ -14,6 +14,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <filesystem>
 #include <set>
@@ -25,6 +26,8 @@
 #include "frontend/sdl/sdl_twod_host.h"
 #include "frontend/sdl/sdl_sound.h"
 #include "frontend/web/web_files.h"
+#include "frontend/web/web_input.h"
+#include "mech3/game_editor.h"
 #include "frontend/web/web_music.h"
 #include "frontend/web/web_render3d.h"
 #include "gamez/zinput/zinput.h"
@@ -120,6 +123,25 @@ class WebPump : public sdlfe::SdlPump {
   using SdlPump::SdlPump;
   void wait(uint32_t ms) override { emscripten_sleep(ms ? ms : 1); }  // FIX (A): WaitMessage, the browser's turn
 };
+
+// The game's mouse reads counted, for the input test's status (web_input_status).
+struct CountingInput : sdlfe::SdlInput {
+  int64_t dx = 0, dy = 0;
+  int presses = 0;
+  uint8_t was = 0;
+  int32_t mouse_state(platform::MouseState* out) override {
+    const int32_t r = SdlInput::mouse_state(out);
+    if (r == 0) {
+      dx += out->x, dy += out->y;
+      if ((out->buttons[0] & 0x80) && !(was & 0x80)) ++presses;
+      was = out->buttons[0];
+    }
+    return r;
+  }
+};
+CountingInput* g_input = nullptr;
+webfe::PointerWatch* g_pointer = nullptr;
+const char* g_state = "";
 
 struct WebAlert : platform::Alert {
   void abort_message(const std::string& m) override { std::printf("mw3: abort: %s\n", m.c_str()); }
@@ -293,6 +315,65 @@ int music_check(const char* path) {
   return 0;
 }
 
+// ?padcheck=1: each browser pad (the page's made-up ones under ?pads=) read as the game reads a joystick, as
+// tests/test_sdl_frontend.cpp's virtual gamepad: at rest, then (Module.mw3PadPress) the right trigger, the left
+// stick right, the right stick up, A, Start and the d-pad down-left.
+EM_JS(void, web_pad_press, (int index), { Module.mw3PadPress(index); });
+int pad_check() {
+  int n = 0;
+  SDL_JoystickID* ids = SDL_GetJoysticks(&n);
+  std::string out = "{\"pads\":[";
+  for (int i = 0; i < n; ++i) {
+    sdlfe::SdlInput in;
+    in.joystick_want = SDL_GetJoystickNameForID(ids[i]) ? SDL_GetJoystickNameForID(ids[i]) : "";
+    const bool opened = in.open(platform::Input::kJoystick);
+    uint32_t flags = 1, axes = 0;
+    if (opened) in.joystick_caps(&flags, &axes);
+    for (uint32_t k = 0; opened && k < 6; ++k) {  // zInput's setup (joy_setup_as_zinput)
+      char name[64];
+      if (in.joystick_object_name(4 * k, name, sizeof name) != 0) continue;
+      in.joystick_set_range(4 * k, -1000, 1000);
+      in.joystick_set_deadzone(4 * k, k < 2 ? 1000 : k == 2 ? 0 : 2500);
+    }
+    in.set_cooperative_level(platform::Input::kJoystick, 9);
+    in.acquire(platform::Input::kJoystick);
+    platform::JoyState rest{}, held{};
+    SDL_UpdateJoysticks();
+    in.joystick_state(&rest);
+    web_pad_press(i);
+    SDL_UpdateJoysticks();
+    in.joystick_state(&held);
+    char line[400];
+    std::snprintf(line, sizeof line,
+                  "%s{\"name\":\"%s\",\"gamepad\":%s,\"axes\":%u,\"rest\":[%d,%d,%d,%d,%d,%d],"
+                  "\"x\":%d,\"z\":%d,\"ry\":%d,\"a\":%d,\"b\":%d,\"start\":%d,\"pov\":%u}",
+                  i ? "," : "", in.joystick_want.c_str(), SDL_IsGamepad(ids[i]) ? "true" : "false", axes, rest.x, rest.y,
+                  rest.z, rest.rx, rest.ry, rest.rz, held.x, held.z, held.ry, held.buttons[0], held.buttons[1],
+                  held.buttons[7], held.pov[0]);
+    out += line;
+    in.close(platform::Input::kJoystick);
+  }
+  SDL_free(ids);
+  out += "]}";
+  web_report(out.c_str());
+  return 0;
+}
+
+// The input test's view (tests/web/test_input_web.py): the game's state, the pointer lock, SDL's relative mode,
+// the mouse held, and what the game's mouse reads have added up.
+extern "C" EMSCRIPTEN_KEEPALIVE const char* web_input_status() {
+  static char line[300];
+  if (!g_input) return "{}";
+  std::snprintf(line, sizeof line,
+                "{\"state\":\"%s\",\"locked\":%s,\"relative\":%s,\"captured\":%s,\"dx\":%lld,\"dy\":%lld,"
+                "\"presses\":%d,\"let_go\":%d}",
+                g_state, webfe::pointer_locked() ? "true" : "false",
+                g_input->window && SDL_GetWindowRelativeMouseMode(g_input->window) ? "true" : "false",
+                g_input->captured() ? "true" : "false", static_cast<long long>(g_input->dx),
+                static_cast<long long>(g_input->dy), g_input->presses, g_pointer ? g_pointer->let_go_count() : 0);
+  return line;
+}
+
 const char* state_name(mech3::Mech3App& app) {
   const zgame::State* s = app.current();
   auto& st = mech3::states();
@@ -308,7 +389,7 @@ const char* state_name(mech3::Mech3App& app) {
 int main() {
   zutl::on_found() = trace_found;
   char* replay = web_query_text("replay");  // ?replay=<recording url>&shots=a,b: the renderer comparison
-  if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_EVENTS)) {
+  if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_EVENTS | SDL_INIT_JOYSTICK)) {
     std::printf("mw3: SDL_Init: %s\n", SDL_GetError());
     return 1;
   }
@@ -330,6 +411,7 @@ int main() {
   const bool checking = check[0] != 0;
   std::free(check);
   if (checking) return file_check();
+  if (web_query_int("padcheck", 0)) return pad_check();
   char* track = web_query_text("musiccheck");  // ?musiccheck=music/trackNN.ext: the music's test
   if (track[0]) {
     zutl::mount("/mw3");
@@ -357,9 +439,12 @@ int main() {
   }
 
   WebWindow window(sdl_window);
-  sdlfe::SdlInput input;
+  CountingInput input;
   input.window = sdl_window;
   input.shape = &shape;
+  webfe::install_input_rules(sdl_window);
+  webfe::PointerWatch pointer;
+  g_input = &input, g_pointer = &pointer;
   sdlfe::SdlZinHost zin_host(&input);
   zin::set_host(&zin_host);
   WebClock clock;
@@ -387,6 +472,14 @@ int main() {
     mech3::reset_states();
     mech3::Mech3App app(&engine);
     mech3::set_app(&app);
+    // FIX (A): the page is a window: the menus leave the mouse free, a mission's is held through the browser's
+    // pointer lock and let go when the browser takes it back (web_input.h), as natively in a window.
+    input.windowed = [] { return true; };
+    input.in_mission = [&app] { return app.current() == &mech3::states().core; };
+    input.pointer_free = [] { return mech3::editor_state().active != 0; };
+    input.absolute_cursor = [](float x, float y) {
+      zin::mouse_from_cursor(static_cast<int32_t>(std::lround(x)), static_cast<int32_t>(std::lround(y)));
+    };
     bool launch = false;
     if (mission[0]) {
       const std::string m = mission;
@@ -416,7 +509,9 @@ int main() {
     int click_step = 0;  // 0 move, 1 press, 2 release, per click
     pump.each_pass = [&] {
       ++passes;
+      pointer.pass(input);
       const char* now = state_name(app);
+      g_state = now;
       if (std::strcmp(now, last) != 0) {
         std::printf("mw3: state %s at %.0f ms, pass %d\n", now, emscripten_get_now() - t0, passes);
         if (!core_at && std::strcmp(now, "core") == 0) {
@@ -469,6 +564,7 @@ int main() {
     web_report(line);
     ztwod::set_host(nullptr);
     mech3::set_app(nullptr);
+    g_input = nullptr, g_pointer = nullptr;
   }
   std::free(mission);
   std::free(replay);

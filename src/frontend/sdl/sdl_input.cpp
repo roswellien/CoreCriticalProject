@@ -575,14 +575,18 @@ void SdlInput::release_chord(SDL_Scancode s, bool down) {
     return;
   }
   chord_held_ = static_cast<SDL_Keymod>(chord_held_ & ~m);
-  if (chord_armed_ && !chord_spoiled_ && win_ && mission_ && !released_) {
-    released_ = true;
-    std::fill(std::begin(buttons_), std::end(buttons_), 0);
-    std::fill(std::begin(latched_), std::end(latched_), 0);
-    dx_ = dy_ = dz_ = 0, carry_x_ = carry_y_ = 0;
-    refresh();
-  }
+  if (chord_armed_ && !chord_spoiled_) let_go();
   chord_armed_ = false;
+}
+
+// The chord's release: a held mission mouse in a window let go, until a click inside.
+void SdlInput::let_go() {
+  if (!win_ || !mission_ || released_) return;
+  released_ = true;
+  std::fill(std::begin(buttons_), std::end(buttons_), 0);
+  std::fill(std::begin(latched_), std::end(latched_), 0);
+  dx_ = dy_ = dz_ = 0, carry_x_ = carry_y_ = 0;
+  refresh();
 }
 
 void SdlInput::set_cooperative_level(Device d, uint32_t flags) { coop_[d] = flags; }

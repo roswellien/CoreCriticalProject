@@ -358,12 +358,55 @@ playing, and its per-buffer test would fail such a jump (it scored 0.93).
 The game's own time per frame in c1m1 went from 8.2 to 9.1 ms with the
 sound working, still at 60 fps.
 
-## Input and saves
+## Input
 
-- **Input**: the scripted clicks reached the menus through SDL's events.
-  Holding the mouse in a mission (SDL's relative mode) needs the browser's
-  pointer lock, which also starts only on a click. Some browser shortcuts
-  can't be taken over by a page. Not tested beyond the clicks.
+The page is a window, so the mouse works as in a native window
+(`sdl_input.h`, docs/input.md): free on the menus and held in a mission.
+Holding it is SDL's relative mode, which in a browser is the pointer lock.
+A browser grants the lock only on the player's click or key, and takes it
+back on Escape or when the player leaves the tab. `src/frontend/web/web_input.cpp`:
+
+- The click that takes the lock is not the game's, as natively the click
+  that brings the focus back. Before the lock the pointer moves nothing
+  (SDL's own rule for a relative-mode window).
+- The lock taken back by the browser lets go of the mouse, as the Ctrl+Alt
+  chord does natively (`SdlInput::let_go`, the chord's code moved into a
+  function, unchanged). A click inside takes it back, again not the game's.
+
+Gamepads come through SDL's joystick layer and the browser's Gamepad API.
+SDL turns a pad with the browser's standard layout into XInput's order, and
+its browser default mapping reads that order, so the game sees DirectInput's
+XInput pad as natively. One fix: Chrome names an Xbox pad "... (XInput
+STANDARD GAMEPAD)", SDL then takes it for a native XInput pad and starts its
+axis 2 at a released trigger's value. In the browser that axis is the right
+stick across, so it read full left until moved. The page shows SDL the name
+without the word. Every device reads as a gamepad in the browser (SDL's
+default), so a flight stick's axes may land elsewhere; not checked.
+
+`tests/web/test_input_web.py`:
+
+- Two made-up pads as Chrome describes them (an Xbox pad and a DualShock 4,
+  through the page's `?pads=`) read as the native virtual gamepad test's
+  does: five axes centred at rest; the right trigger, the left stick right,
+  the right stick up, A, Start and the d-pad down-left as X 1000, Z -1000,
+  RY -1000, buttons 0 and 7 and the hat at 22500.
+- The mouse in c1m1, through DevTools' trusted input in headless, muted
+  Chrome (`tools/web_trial/cdp.py`), counting the game's own mouse reads:
+  no motion before the lock; the click that takes it not fired; motion right
+  and down under it; the lock taken back (`exitPointerLock`, as Escape) lets
+  go, relative mode off, no motion; a click takes it back, not fired; a
+  click under the lock is one press.
+
+| Break | Caught |
+|---|---|
+| The click that takes the lock left to the game | It fires (one press) |
+| The lock's loss not letting go | Relative mode still on |
+| Chrome's "XInput" shown to SDL | The Xbox pad's right stick full left at rest |
+
+Some browser shortcuts can't be taken over by a page.
+
+## Saves
+
 - **Saves** went to `/save` in memory for the test and were lost when the
   page closed. Every write goes to one folder (`zutl::set_write_dir`), so a
   lasting save store (that folder kept in the browser's private storage,
@@ -381,15 +424,15 @@ renderer's line depends on when that backend reaches a release.
 | WebGL2 Render3D, to a correct c1m1 | done | `web_render3d.cpp`; c1m1 frame for frame against the native build (Rendering) |
 | Range reads | done | `web_files.cpp`: game files read in pieces through a 32 MB cache (The file layer) |
 | Sound and music | done | The native mixer through Web Audio; a music player decoding the player's tracks in the page (Sound) |
-| Pointer lock and gamepads | 1–2 | SDL's relative mouse as the browser's pointer lock in a mission, let go on the menus; gamepads through SDL's joystick layer (the browser's Gamepad API) |
+| Pointer lock and gamepads | done | The browser's pointer lock as a native window's held mouse; the standard pads as natively (Input) |
 | Saves | 2 | The write folder kept in the browser's private storage, asked to persist, written through as the game saves; export and import of the saves as one file |
 | The page, with both storage routes | 2–3 | Folder access with its handle remembered (Chrome, Edge), the copy into private storage without video (Firefox, Safari), progress, the install checked as the native build checks it, the plain-words errors; JSPI where the browser has it, else Asyncify |
 | Hosting on a static host | 1 | A build that writes the page's files, compressed, with cache headers; published by the repo's CI to a static host, nothing processed on our servers |
 | The campaign run through | 1–2 | A whole campaign in the browser: a pilot made, missions won and lost, the between-mission screens, movies skipped cleanly, saves across a reload; the idle yield on spinning passes |
 
 Total to a playable campaign trial: **14 to 19 sittings**, of which the
-renderer's 4 to 5, the range reads' 2 and sound's 1 to 2 are done, leaving
-6 to 10.
+renderer's 4 to 5, the range reads' 2, sound's 1 to 2 and input's 1 to 2
+are done, leaving 5 to 8.
 
 ## Changes to shared code
 

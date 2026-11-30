@@ -781,6 +781,7 @@ if(EMSCRIPTEN)
     src/frontend/web/web_main.cpp
     src/frontend/web/web_render3d.cpp
     src/frontend/web/web_files.cpp
+    src/frontend/web/web_input.cpp
     src/frontend/web/web_music.cpp
     src/frontend/sdl/sdl_input.cpp
     src/frontend/sdl/sdl_platform.cpp

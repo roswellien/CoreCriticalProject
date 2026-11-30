@@ -88,6 +88,8 @@ class SdlInput : public platform::Input {
   // scale is through the pillarboxed rect, else the window's whole width.
   const FrameShape* shape = nullptr;
   bool captured() const { return captured_; }
+  // A held mission mouse in a window let go, as the Ctrl+Alt chord does (the browser's lost pointer lock).
+  void let_go();
   bool fitted() const { return shape && shape->fit; }
 
   // FIX (A), ours (docs/input.md, the mouse in a window): in a window the

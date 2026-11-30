@@ -212,6 +212,56 @@ const source = {
   },
 };
 
+// ?pads=xbox,ds4 (the input test only): made-up gamepads as Chrome describes real ones, in place of the
+// browser's, for web_main's ?padcheck=. Module.mw3PadPress(i) moves pad i as the native gamepad test does.
+const fakePads = (() => {
+  const want = new URLSearchParams(location.search).get("pads");
+  if (!want) return null;
+  const kinds = {
+    xbox: { id: "Xbox 360 Controller (XInput STANDARD GAMEPAD)", mapping: "standard", axes: 4, buttons: 17 },
+    ds4: { id: "DUALSHOCK 4 Wireless Controller (STANDARD GAMEPAD Vendor: 054c Product: 09cc)", mapping: "standard", axes: 4, buttons: 18 },
+  };
+  const pads = want.split(",").map((k, index) => {
+    const d = kinds[k];
+    return {
+      id: d.id, index, connected: true, mapping: d.mapping, timestamp: 1,
+      axes: new Array(d.axes).fill(0),
+      buttons: Array.from({ length: d.buttons }, () => ({ pressed: false, touched: false, value: 0 })),
+    };
+  });
+  Object.defineProperty(navigator, "getGamepads", { configurable: true, value: () => pads });
+  return pads;
+})();
+// FIX (A): Chrome calls an Xbox pad "... (XInput STANDARD GAMEPAD)". SDL then takes it for a native XInput pad
+// and starts its axes 2 and 5 at a released trigger's value; in the browser's standard layout axis 2 is the right
+// stick across, so it read full left until moved. SDL is shown the id without the word; its browser default
+// mapping reads the standard layout either way.
+if (navigator.getGamepads) {
+  const realPads = navigator.getGamepads.bind(navigator);
+  const shown = new WeakMap();
+  const show = (p) => {
+    if (!p || !/xinput/i.test(p.id)) return p;
+    if (!shown.has(p)) {
+      const id = p.id.replace(/xinput\s*/i, "");
+      shown.set(p, new Proxy(p, { get: (t, k) => (k === "id" ? id : typeof t[k] === "function" ? t[k].bind(t) : t[k]) }));
+    }
+    return shown.get(p);
+  };
+  Object.defineProperty(navigator, "getGamepads", { configurable: true, value: () => Array.from(realPads(), show) });
+}
+
+function padPress(i) {
+  const p = fakePads[i];
+  const press = (b, v = 1) => { p.buttons[b] = { pressed: v > 0.5, touched: v > 0, value: v }; };
+  press(7);             // the right trigger, full
+  p.axes[0] = 1;        // the left stick right
+  p.axes[3] = -1;       // the right stick up
+  press(0);             // A
+  press(9);             // Start
+  press(13); press(14); // the d-pad down and left
+  p.timestamp++;
+}
+
 var Module = {
   canvas: document.getElementById("canvas"),
   print: (t) => { say(t); },
@@ -260,6 +310,8 @@ var Module = {
     }
   },
   mw3Music: music,
+  mw3PadPress: padPress,
+  mw3InputStatus: () => JSON.parse(Module.UTF8ToString(Module._web_input_status())),
   mw3AudioCalls: () => tap.calls,
   mw3Tap: (on) => {
     if (on && tap.callsBefore < 0) {
