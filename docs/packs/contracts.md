@@ -402,8 +402,9 @@ with no `lod`. Both `/Tiger` bindings get `Skin 2` (skip the reserved `Skin 1`);
 both inventory items from `/Desert` get `Skin 3`. Authored `Skin 1` stays unchanged.
 Another target or source starts its own numbering and authored-name reservations.
 
-Emit a warning `visual-skin-name-replaced` on the source, with `file` set to the
-binding's pack-relative `textures` path. Its display-safe message must use the plain
+Emit one warning `visual-skin-name-replaced` on the source per target and unsafe
+authored name, with `file` set to the pack-relative `textures` path of that pair's
+first binding in `visuals` order. Its display-safe message must use the plain
 model name (without `mech-model:`), pack id and replacement label, with fixed prose
 and no `:`, `/`, `\` or unsafe authored text. For example:
 `Model thor shows a skin from pack desert as Skin 1.`
