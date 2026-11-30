@@ -46,7 +46,7 @@ Every release's full notes are on the [Releases](../../releases) page, and
 [CHANGES.md](CHANGES.md) lists everything the rebuild changes from the
 original.
 
-**1.8.5 (2026-11-30)** (the full notes are in
+**1.8.5 (2026-12-01)** (the full notes are in
 [docs/release-notes-1.8.5.md](docs/release-notes-1.8.5.md)): a lancemate
 sent to the field bases twice powers up again, old copies left by earlier
 Setups are cleared, and the SETUP reminder shows at every start.
