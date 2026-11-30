@@ -203,6 +203,18 @@ public sealed class ControlProfiles
             !HasOnlyDefaultLancemateKey(binding, item.index) || binding.Mouse != 0 || binding.Joystick != 0);
 
     /// <summary>
+    /// The controls screen's "Reset to original": the layout takes the original controls' bindings, its
+    /// lancemates' included, and their jump jet setting, and loses its description; its name and id stay.
+    /// </summary>
+    public static void ResetToOriginal(ControlProfile working, ControlProfile original)
+    {
+        working.Bindings = original.Bindings;
+        working.LancemateBindings = original.LancemateBindings;
+        working.Mw2JumpJets = original.Mw2JumpJets;
+        working.Description = "";
+    }
+
+    /// <summary>
     /// Whether a lancemate's keys are just its default, in either slot: the input bindings file then needs no
     /// KEY row for it.
     /// </summary>

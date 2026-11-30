@@ -447,6 +447,16 @@ static class ControlProfileChecks
         bad = ControlProfiles.Clone(loaded, "Bad");
         bad.LancemateBindings!["CMD_LANCE_SELECT1"].Primary = -2045; // masks to key 2, lancemate 2's
         Invalid(() => ControlProfiles.Validate(new() { Profiles = new() { bad } }));
+
+        // Reset to original takes the original's lancemate keys too, not just its 105 bindings.
+        var edited = ControlPresets.Mw5();
+        edited.LancemateBindings!["CMD_LANCE_SELECT1"].Primary = 0x23; // H
+        edited.Description = "mine";
+        var original = Mw3DefaultControls.Create();
+        ControlProfiles.ResetToOriginal(edited, original);
+        Check(edited.LancemateBindings!["CMD_LANCE_SELECT1"].Primary == 2 && edited.Bindings == original.Bindings &&
+            edited.Description == "",
+            "Reset to original kept the layout's lancemate keys");
         CheckLancemateClashes();
     }
 

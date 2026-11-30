@@ -406,7 +406,8 @@ TEST(controls_input_lancemate_rows) {
            "KEY 167 0 K:02\nKEY 167 0 K:03\nKEY 167 0 K:04", "KEY 167 NONE\nKEY 167 0 K:02",
            "KEY 167 0 K:02\nKEY 167 NONE", "KEY 167 NONE\nKEY 167 NONE", "JOY 167 0", "JOY 167 16",
            "JOY 167 3\nJOY 167 4", "MOUSE 167 3", "MOUSE 167 6\nMOUSE 168 6", "TAP 167 1",
-           "JOY 167 3\nJOY 168 3", "KEY 167 0 K:3B\nKEY 167 0 K:3B", "KEY 167 0 K:3B\nKEY 168 0 K:3B"})
+           "JOY 167 3\nJOY 168 3", "KEY 167 0 K:3B\nKEY 167 0 K:3B", "KEY 167 0 K:3B\nKEY 168 0 K:3B",
+           "KEY 168 0 K:02"})  // key 1 is lancemate 1's default
     EXPECT(rejects([&] { read_fixture(kInputHeader + row); }));
 }
 
@@ -468,16 +469,64 @@ TEST(controls_input_lancemate_chords_and_resets) {
   EXPECT(!state.extended_command_pressed(168));
   buttons[5] = false;
 
-  // A joystick button still down after a reset (focus loss, loading) needs a new press.
-  joy[3] = true;
-  state.reset_transients();
-  state.evaluate(config, keys, buttons, false, true, joy);
-  EXPECT(!state.extended_command_pressed(169));
-  joy[3] = false;
-  state.evaluate(config, keys, buttons, false, true, joy);
-  joy[3] = true;
-  state.evaluate(config, keys, buttons, false, true, joy);
-  EXPECT(state.extended_command_pressed(169));
+}
+
+// #693: the host reads the joystick for the lancemates from the game's
+// previous read, so after a reset or an unplug that read may be stale. Each
+// poll here is the host's order: the stale read (apply), evaluate, then the
+// game's fresh read (observe).
+TEST(controls_input_lancemate_joystick_needs_a_fresh_release) {
+  using State = sdlfe::InputBindingState;
+  const auto config = read_fixture(kInputHeader + "JOY 169 3\n");
+  State::Keys keys{};
+  State::Buttons buttons{};
+  // fresh: the game's read after evaluate, 1 down, 0 up, -1 none (unplugged:
+  // the read returns centered without sampling the buttons).
+  auto run = [&](State& state, sdlfe::JoyReleaseGate& gate, bool stale, int fresh) {
+    State::JoyButtons joy{};
+    joy[3] = stale;
+    gate.apply(joy);
+    state.evaluate(config, keys, buttons, false, true, joy);
+    if (fresh >= 0) {
+      State::JoyButtons now{};
+      now[3] = fresh == 1;
+      gate.observe(now);
+    }
+    return state.extended_command_pressed(169);
+  };
+  // Up before loading, pressed during it and held after: no pick until let go.
+  {
+    State state;
+    sdlfe::JoyReleaseGate gate;
+    state.reset_transients();
+    gate.block_all();
+    EXPECT(!run(state, gate, false, 1));  // the stale read had it up
+    EXPECT(!run(state, gate, true, 1));   // still held
+    EXPECT(!run(state, gate, true, 0));   // let go
+    EXPECT(!run(state, gate, false, 1));
+    EXPECT(run(state, gate, true, 1));    // a new press
+  }
+  // Held, unplugged, plugged back in with it up: the stale "down" picks nothing.
+  {
+    State state;
+    sdlfe::JoyReleaseGate gate;
+    EXPECT(run(state, gate, true, 1));
+    gate.block_all();                      // unplugged
+    EXPECT(!run(state, gate, false, -1));  // a poll while unplugged
+    EXPECT(!run(state, gate, true, 0));    // back: the stale read says down
+    EXPECT(!run(state, gate, false, 1));
+    EXPECT(run(state, gate, true, 1));     // a real press
+  }
+  // Held, focus lost, let go while away: nothing on return.
+  {
+    State state;
+    sdlfe::JoyReleaseGate gate;
+    EXPECT(run(state, gate, true, 1));
+    state.reset_transients();
+    gate.block_all();
+    EXPECT(!run(state, gate, true, 0));
+    EXPECT(!run(state, gate, false, 0));
+  }
 }
 
 TEST(controls_input_chords_share_one_snapshot) {

@@ -402,6 +402,7 @@ void SdlInput::reset_extended_input() {
   lancemate_keys_eligible_ = false;
   lancemate_presses_.fill(0);
   input_state_.reset_transients();
+  lancemate_joy_gate_.block_all();
   wheel_pending_.fill(0);
   wheel_frac_up_ = wheel_frac_down_ = 0;
 }
@@ -450,6 +451,7 @@ void SdlInput::begin_poll(bool text_entry, bool commands_enabled) {
   InputBindingState::JoyButtons joy{};
   if (joy_ && acquired_[kJoystick])
     for (size_t b = 1; b < joy.size(); ++b) joy[b] = (last_.buttons[b - 1] & 0x80) != 0;
+  lancemate_joy_gate_.apply(joy);
   input_state_.evaluate(input_config_, keys, buttons, text_entry, input_poll_eligible_, joy);
   // #693: the lancemate keys need keyboard focus only, not the mouse: a player
   // who let the mouse go in a window still picks lancemates, as the throttle
@@ -858,6 +860,10 @@ int32_t SdlInput::joystick_state(platform::JoyState* out) {
     }
     const int nb = SDL_GetNumJoystickButtons(joy_);
     for (int i = 0; i < 128 && i < nb; ++i) out->buttons[i] = SDL_GetJoystickButton(joy_, i) ? 0x80 : 0;
+    // A fresh read: a button seen up may pick a lancemate again (#693).
+    InputBindingState::JoyButtons down{};
+    for (size_t b = 1; b < down.size(); ++b) down[b] = (out->buttons[b - 1] & 0x80) != 0;
+    lancemate_joy_gate_.observe(down);
   }
   last_ = *out;
   return acquired_[kJoystick] ? 0 : kNotAcquired;
@@ -981,6 +987,7 @@ void SdlInput::on_event(const SDL_Event& e) {
         if (pad_) SDL_CloseGamepad(pad_), pad_was_ = true;
         else SDL_CloseJoystick(joy_), pad_was_ = false;
         pad_ = nullptr, joy_ = nullptr, unplugged_ = true;
+        lancemate_joy_gate_.block_all();  // its last read is stale once it's back (#693)
         if (controller_config_) controller_state_.update(*controller_config_, ControllerSample{});
       }
       break;

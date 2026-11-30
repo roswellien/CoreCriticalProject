@@ -248,7 +248,8 @@ internal static class NativeControlChecks
         rows = Rows(Prepare(profile, v2));
         Check(rows == expected.Replace("JOY 169 3\n", "", StringComparison.Ordinal),
             $"Lancemate joystick row written with a controller profile on:\n{rows}");
-        Check(profile.LancemateBindings!["CMD_LANCE_SELECT3"].Joystick == 3, "Controller projection changed the saved layout");
+        Check(store.Load().Profiles.Single(p => p.Id == profile.Id).LancemateBindings!["CMD_LANCE_SELECT3"].Joystick == 3,
+            "Controller projection changed the saved layout");
         controllers.Save(new ControllerProfile());
 
         // A lancemate's default key in the second slot alone is still its default: no file.

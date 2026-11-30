@@ -221,6 +221,7 @@ class SdlInput : public platform::Input {
   uint8_t latched_[5] = {};  // a press not yet read (FIX (A): a click inside one frame)
   InputBindingConfig input_config_;
   InputBindingState input_state_;
+  JoyReleaseGate lancemate_joy_gate_;  // #693: stale joystick reads pick nothing
   bool input_poll_eligible_ = false;
   // The lancemate select keys (#693): read whenever the window has keyboard
   // focus, the mouse captured or not, as the game's own keys are; each press

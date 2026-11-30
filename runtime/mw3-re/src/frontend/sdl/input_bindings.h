@@ -66,6 +66,7 @@ class InputBindingConfig {
       if (!token(line).empty()) throw std::runtime_error("Unexpected MW3 input fields");
     }
     if (!header) throw std::runtime_error("Missing MW3 input header");
+    config.require_distinct_lancemate_keys();
     return config;
   }
 
@@ -186,6 +187,20 @@ class InputBindingConfig {
     combos_.push_back(combo);
   }
 
+  // One key picks one lancemate, as the launcher allows (and as MOUSE rows),
+  // counting the default 1 to 4 of a lancemate with no KEY row: a file giving
+  // lancemate 2 key 1 alone would have key 1 pick lancemates 1 and 2.
+  void require_distinct_lancemate_keys() const {
+    for (size_t a = 0; a < kLancemates; ++a)
+      for (size_t b = a; b < kLancemates; ++b) {
+        const LancemateKeys first = lancemate_keys(a), second = lancemate_keys(b);
+        for (size_t i = 0; i < first.count; ++i)
+          for (size_t j = a == b ? i + 1 : 0; j < second.count; ++j)
+            if (first.keys[i].scan == second.keys[j].scan && first.keys[i].mods == second.keys[j].mods)
+              throw std::runtime_error("Duplicate MW3 lancemate key");
+      }
+  }
+
   // KEY <cmd> <mods> K:<scan> | KEY <cmd> NONE, JOY <cmd> <button> and
   // MOUSE <cmd> <id> for a lancemate command (#693); COMBO is not taken.
   void read_lancemate_binding(std::string_view kind, size_t index, std::string_view& line) {
@@ -203,11 +218,6 @@ class InputBindingConfig {
       if (keys.count == kMaxLancemateKeys) throw std::runtime_error("Too many MW3 lancemate keys");
       const unsigned mods = number(token(line), 0, 7);
       const unsigned scan = key_scan(token(line));
-      // One key picks one lancemate, as the launcher allows (and as MOUSE rows).
-      for (const LancemateKeys& other : lancemate_keys_)
-        for (size_t k = 0; k < other.count; ++k)
-          if (other.keys[k].scan == scan && other.keys[k].mods == mods)
-            throw std::runtime_error("Duplicate MW3 lancemate key");
       keys.keys[keys.count++] = {scan, mods};
       lancemate_keys_given_[index] = true;
     } else if (kind == "JOY") {
@@ -254,13 +264,8 @@ class InputBindingState {
   // made with modifiers m, the 0 to 7 of LancemateKey::mods (Shift alone sets
   // bit 4), so a tap between two polls still counts once.
   using KeyPresses = std::array<uint8_t, 256>;
-  void reset_transients() {
-    *this = {};
-    // The joystick buttons come from the game's last joystick read, which a
-    // reset (focus loss, loading) doesn't refresh: count each as held, so a
-    // button still down from before needs a release and a new press to pick.
-    lancemate_joy_was_down_.fill(true);
-  }
+  // A stale joystick read after a reset is the host's JoyReleaseGate's (below).
+  void reset_transients() { *this = {}; }
   void enqueue_wheel(unsigned mouse_id, unsigned count = 1) {
     if (mouse_id == 6 || mouse_id == 7) wheel_[mouse_id - 6].enqueue(count);
   }
@@ -371,6 +376,27 @@ class InputBindingState {
   std::array<bool, InputBindingConfig::kLancemates> lancemate_joy_was_down_{}, lancemate_key_pressed_{};
   Keys key_suppressed_{};
   std::array<bool, InputBindingConfig::kCommandCount> extended_pressed_{};
+};
+
+// #693: which joystick buttons may count for a lancemate's JOY row. The host
+// reads them at the start of a poll from the game's previous joystick read, so
+// after a reset (focus loss, loading) or an unplug that read is stale: every
+// button is blocked until a fresh read (observe, after the game's read) sees
+// it up. A button held across, or pressed while away, then needs a release
+// and a new press to pick, whichever way the stale read had it.
+class JoyReleaseGate {
+ public:
+  void block_all() { blocked_.fill(true); }
+  void observe(const InputBindingState::JoyButtons& down) {
+    for (size_t b = 0; b < down.size(); ++b)
+      if (!down[b]) blocked_[b] = false;
+  }
+  void apply(InputBindingState::JoyButtons& down) const {
+    for (size_t b = 0; b < down.size(); ++b) down[b] = down[b] && !blocked_[b];
+  }
+
+ private:
+  InputBindingState::JoyButtons blocked_{};
 };
 
 }  // namespace sdlfe

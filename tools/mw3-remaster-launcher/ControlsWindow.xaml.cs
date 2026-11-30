@@ -31,6 +31,7 @@ public partial class ControlsWindow : Window
     // Read off the UI thread when the window opens (it hashes the whole runtime); until then the rows
     // carry no "needs a newer runtime" note.
     private bool runtimeReadsLancemateKeys = true;
+    private bool runtimeRowsStale, closed;
     private enum JoystickChoiceKind { Automatic, None, Device, Unavailable }
     private sealed record JoystickChoiceItem(string Label, string InstanceGuid, string ProductName,
         JoystickChoiceKind Kind);
@@ -50,6 +51,7 @@ public partial class ControlsWindow : Window
         Profiles.SelectedItem = document.Profiles.FirstOrDefault(p => p.Id == document.ActiveId) ?? document.Profiles.FirstOrDefault();
         _ = ReadRuntimeSupportAsync();
         Closing += (_, _) => CancelCapture();
+        Closed += (_, _) => closed = true;
         Deactivated += (_, _) => { if (captureMode != CaptureMode.None) { CancelCapture(); Status.Text = "Assignment canceled."; } };
         PreviewGotKeyboardFocus += (_, e) => { if (captureMode == CaptureMode.MouseBinding) { CancelCapture(); Status.Text = "Assignment canceled."; } };
     }
@@ -57,6 +59,13 @@ public partial class ControlsWindow : Window
     {
         captureMode = CaptureMode.None;
         captureAction = null;
+        // Rows the runtime check changed while a key was being assigned: redrawn once it's over (redrawing
+        // the grid during it would cancel the assignment).
+        if (runtimeRowsStale && !closed)
+        {
+            runtimeRowsStale = false;
+            Dispatcher.BeginInvoke(() => { if (!closed && captureMode == CaptureMode.None) RefreshRows(); });
+        }
     }
     private void OpenHeadlightBindings(object sender, RoutedEventArgs e)
     {
@@ -347,9 +356,10 @@ public partial class ControlsWindow : Window
     private async Task ReadRuntimeSupportAsync()
     {
         var reads = await Task.Run(BundledRuntimeReadsLancemateKeys); // resumes on the UI thread
-        if (reads == runtimeReadsLancemateKeys) return;
+        if (closed || reads == runtimeReadsLancemateKeys) return;
         runtimeReadsLancemateKeys = reads;
-        RefreshRows();
+        if (captureMode != CaptureMode.None) runtimeRowsStale = true;
+        else RefreshRows();
     }
     private static bool BundledRuntimeReadsLancemateKeys()
     {
@@ -407,8 +417,7 @@ public partial class ControlsWindow : Window
             RequireClosedForImport();
             var original = store.ImportOriginal(RegistryCandidates());
             if (MessageBox.Show(this, "Reset this layout's bindings to your original game controls? Save afterward to keep the reset.", "Reset layout", MessageBoxButton.YesNo) != MessageBoxResult.Yes) return;
-            working.Bindings = original.Bindings; working.LancemateBindings = original.LancemateBindings; working.Description = ""; LayoutDescription.Text = "";
-            working.Mw2JumpJets = original.Mw2JumpJets;
+            ControlProfiles.ResetToOriginal(working, original); LayoutDescription.Text = "";
             initializing = true; Mw2JumpJets.IsChecked = working.Mw2JumpJets; initializing = false;
             dirty = true; RefreshRows(); Status.Text = "Original bindings copied into this layout. Save to keep the reset.";
         }
