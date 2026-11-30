@@ -9,6 +9,74 @@
   var TECH = { none: 0, clan: 1, sphere: 2, both: 3 };
   var TECH_KEYS = [[1, 'clan'], [2, 'sphere']];
 
+  // What the game reads in each block of weapons.zrd, and how (zwep_init.cpp 0x583880, weapon.cpp 0x4af5a0): v, the
+  // read kind of each value (d a raw decimal, w a raw whole number, f/c any number, i a whole number, b a switch, or
+  // a name kind); guard, a short list is ignored rather than misread; safe, a name read so a number is ignored.
+  // check_weapons.py reads this block too; test_weapon_check.py holds it to the modding reference and the readers.
+  var FIELDS = /*FIELDS*/{
+   "names": {"text": "a name", "msg": "a message name", "snd": "a sound name", "anim": "an animation name",
+             "wep": "a weapon name", "mdl": "a model name", "eff": "an effect name"},
+   "soils": ["default", "water", "seafloor", "quicksand", "lava", "fire",
+             "dirt", "mud", "grass", "concrete", "snow", "mech", "silt", "noslip"],
+   "misnamed": {"BEAM": {"BOUNCE": "BOUNCES"}},
+   "contexts": {
+    "top": {
+     "VERSION": {"v": ["w"], "is": 2},
+     "LOCK_ON_WARNING": {"v": ["snd"]}, "NO_AMMO_WARNING": {"v": ["snd"]},
+     "TRIGGER_INACTIVE": {"v": ["snd"]}, "WEAPON_INACTIVE": {"v": ["snd"]},
+     "MAX_CRATER_RADIUS": {"v": ["f"]},
+     "BALLISTICS": {"records": true}
+    },
+    "weapon": {
+     "NAME": {"v": ["text"]}, "DESC": {"v": ["msg"]}, "MILITARY_NAME": {"v": ["msg"]},
+     "ACCELERATION": {"v": ["f"]}, "AMMO_LIMIT": {"v": ["f"]},
+     "BEAM": {"block": "BEAM"}, "CATCHES_FIRE": {"v": ["b"]}, "CRATER": {"block": "CRATER"},
+     "DAMAGE": {"v": ["f"]}, "DETONATION_DISTANCE": {"v": ["d"]}, "DETONATE_AT_RANGE": {"v": ["b"]},
+     "DETONATE_ON_WATER": {"v": ["b"]}, "DESTROY_ANIMATION": {"v": ["anim"]}, "RANDOM_DEVIATION": {"v": ["b"]},
+     "EXPIRES": {"v": ["b"]}, "FIRE_RATE": {"v": ["d"]}, "FIXED_ROTATE": {"v": ["b"]}, "GRAVITY": {"v": ["d"]},
+     "HIT_OWNER": {"v": ["b"]}, "IMPACT_PROXIMITY": {"v": ["d"]}, "IMPACT_TYPE": {"v": ["i"]},
+     "INSTANT": {"v": ["b"]}, "LOCK_ON": {"v": ["d"]}, "LOCK_ON_LEAD": {"v": ["d", "d"], "min": 1, "guard": true},
+     "MINE": {"v": ["b"]}, "MULTI_TARGET": {"v": ["b"]}, "QUICKSAND": {"block": "CRATER"}, "RANGE": {"v": ["d"]},
+     "RANGE_MINIMUM": {"v": ["d", "d"]}, "RELATIVE_SPEED": {"v": ["b"]}, "REMOTE_DETONATE": {"v": ["b"]},
+     "TETHER_GUIDED": {"v": ["b"]}, "TURN_RATE": {"v": ["f"]}, "TURN_SUSPEND_TIME": {"v": ["f"]},
+     "PITCH_RATE": {"v": ["f"]}, "VELOCITY": {"v": ["d"]}, "RELOAD": {"v": ["b"]},
+     "FIRE": {"block": "effect"}, "FLYOUT": {"block": "effect"}, "FLYOUT_HEALTH": {"v": ["w"]},
+     "SHOW_ON_RADAR": {"v": ["b"]}, "IMPACT": {"block": "IMPACT"},
+     "HEAT": {"v": ["d", "d"]}, "ZAPS_HUD": {"v": ["f", "f"], "min": 1}, "SALVO": {"block": "SALVO"},
+     "MASS": {"block": "MASS"}, "BURST": {"block": "BURST"}, "ISNARC": {"v": ["b"]},
+     "IMPACT_FORCE": {"v": ["f"]}, "RECOIL": {"v": ["f"]}, "U_FIRE_TIME": {"v": ["f"]},
+     "U_RECHARGE_TIME": {"v": ["f"]}, "U_DESIGNATE_AIRSTRIKE": {"v": ["wep"], "safe": true},
+     "U_LOOPED": {"v": ["snd"], "safe": true}, "U_RECHARGE_SND": {"v": ["snd"], "safe": true},
+     "NAMESOUND": {"v": ["snd"]}
+    },
+    "BEAM": {
+     "BOUNCES": {"v": ["b"]}, "TIMED_DAMAGE": {"v": ["b"]}, "ENERGY": {"v": ["f"]},
+     "TIME_TO_MAX_RANGE": {"v": ["f"]}, "DAMAGE_AT_MAX_RANGE": {"v": ["f"]},
+     "PULSE": {"v": ["d", "d", "d"], "guard": true}
+    },
+    "CRATER": {"points": {"v": ["c", "c"]}, "radius": {"v": ["c", "c"]}, "depth": {"v": ["c", "c"]}},
+    "SALVO": {"count": {"v": ["i"]}, "delta": {"v": ["f"]}, "radius": {"v": ["f"]}, "delay": {"v": ["f"]},
+              "truecount": {"v": ["i"]}},
+    "MASS": {"clan": {"v": ["c", "c"]}, "sphere": {"v": ["c", "c"]}, "ammo": {"v": ["i"]}},
+    "BURST": {"wep": {"v": ["wep"], "safe": true}, "count": {"v": ["i"]}, "radius": {"v": ["f"]}},
+    "IMPACT": {
+     "ANIMATION_ALWAYS": {"v": [], "min": 0},
+     "FREEZE": {"v": ["d", "d", "d", "d", "d", "d"], "guard": true},
+     "HEAT": {"v": ["d", "d", "d", "d", "d", "d"], "guard": true},
+     "DESIGNATE": {"v": ["d", "d", "d", "d", "d", "d"], "guard": true},
+     "KILL_ANIMATION": {"v": ["anim"]}, "DAMAGE_ANIMATION": {"v": ["anim"]},
+     "DAMAGE_ANIM_ON_HEALTH": {"pairs": ["d", "anim"], "max": 4}
+    },
+    "effect": {
+     "EFFECT": {"v": ["eff"], "guard": true}, "MODEL": {"v": ["mdl"], "guard": true},
+     "ANIMATION_ATTACHED": {"v": ["anim"], "guard": true}, "ANIMATION_MIN_RANGE": {"v": ["anim"], "guard": true},
+     "MODEL_ANIMATION": {"v": ["anim"], "guard": true}, "SURFACE_ANIMATION": {"v": ["anim"], "guard": true},
+     "ANIMATION": {"v": ["anim", "w"], "min": 1, "guard": true}, "RANDOM_ROTATE": {"v": ["w"]},
+     "SOUND": {"rep": "snd", "max": 4}, "BOUNCE_SOUND": {"rep": "snd", "max": 4}
+    }
+   }
+  }/*END*/;
+
   // ---- Python's repr and shlex, as patch_weapons.parse_rows uses them ----
 
   function pyRepr(s) {
@@ -208,6 +276,7 @@
         } else seen.set(key.value, key);
         continue;
       }
+      if (key.kind === 'str' && TOP_KEYS.indexOf(key.value) >= 0 && val !== null && val.kind === 'list') continue;  // check_fields'
       if (seen.has('BALLISTICS') && key.kind === 'str' && val !== null && isPairs(val)) { stray.push(key); continue; }
       late.push([key, val]);
     }
@@ -240,7 +309,8 @@
     }
     late.forEach(function (kv) {
       problem(out, 'S2', 'weapons.json', kv[0].line, null,  // rule:S2
-        describe(kv[0]) + ' is at the top level, where only VERSION and BALLISTICS belong. The game ignores it.');
+        describe(kv[0]) + ' is at the top level, where the game reads only VERSION, BALLISTICS and the warning ' +
+        'sounds. It ignores this.');
     });
     if (ballistics === null) {
       problem(out, 'S2', 'weapons.json', top.line, null,  // rule:S2
@@ -280,21 +350,316 @@
       if (firstSeen.has(name.value)) {
         problem(out, 'S6', 'weapons.json', name.line, name.value,  // rule:S6
           name.value + ' is in the weapons list twice (lines ' + firstSeen.get(name.value) + ' and ' + name.line + '). ' +
-          'Keep one: which copy the game uses isn\'t certain.');
+          'Keep one: the game reads the first copy for both.');
       } else firstSeen.set(name.value, name.line);
       var keys = new Map();
       for (var j = 0; j < fields.value.length; j += 2) {
         var f = fields.value[j];
         if (keys.has(f.value)) {
           problem(out, 'S7', 'weapons.json', f.line, name.value,  // rule:S7
-            name.value + ' has ' + f.value + ' twice (lines ' + keys.get(f.value) + ' and ' + f.line + '). The shipped file has ' +
-            'one such pair too, so it doesn\'t break the game, but check it\'s what you meant.', 'note');
+            name.value + ' has ' + f.value + ' twice (lines ' + keys.get(f.value) + ' and ' + f.line + '). The game reads ' +
+            'the first. The shipped file has one such pair too, so it doesn\'t break the game, but check it\'s what ' +
+            'you meant.', 'note');
         } else keys.set(f.value, f.line);
       }
       good.push([name, fields]);
       prev = name.value;
     });
     return { good: good, defs: defs, stray: stray };
+  }
+
+  // ---- the fields: what the game reads in each block, and how ----
+
+  var TOP_KEYS = Object.keys(FIELDS.contexts.top);
+
+  function isDecimal(node) { return node.kind === 'num' && /[.eE]/.test(node.value); }
+
+  function gameFind(node, key) {  // the reader's find (0x5569e0): depth first, in order; [string, item after or null]
+    var v = node.value;
+    for (var i = 0; i < v.length; i++) {
+      var item = v[i];
+      if (item.kind === 'list') {
+        var hit = gameFind(item, key);
+        if (hit) return hit;
+      } else if (item.kind === 'str' && item.value === key) return [item, i + 1 < v.length ? v[i + 1] : null];
+    }
+    return null;
+  }
+
+  function firstValue(found) {
+    if (!found || found[1] === null || found[1].kind !== 'list' || !found[1].value.length) return null;
+    return found[1].value[0];
+  }
+
+  function formProblem(kind, node, spec) {  // raw reads take the four bytes as they are: misread, not converted
+    if (kind === 'd') {
+      if (node.kind !== 'num') return describe(node) + ' is where a number goes, so the game reads nonsense here.';
+      if (!isDecimal(node) && parseInt(node.value, 10) !== 0) {
+        var gets = parseInt(node.value, 10) > 0 ? 'almost 0' : 'not a number at all';
+        return node.value + ' is a whole number where the game reads a decimal, so it reads it as ' + gets + '. ' +
+          'Write ' + node.value + '.0.';
+      }
+    } else if (kind === 'w') {
+      if (node.kind !== 'num') return describe(node) + ' is where a whole number goes, so the game reads nonsense here.';
+      if (isDecimal(node) && parseFloat(node.value) !== 0)
+        return node.value + ' is a decimal where the game reads a whole number, so it reads a huge wrong number.';
+    } else if (kind === 'i') {
+      if (isDecimal(node)) return node.value + ' is a decimal where the game takes a whole number, so it ignores it and keeps its default.';
+      if (node.kind !== 'num') return describe(node) + ' is where a whole number goes, so the game ignores it and keeps its default.';
+    } else if (kind === 'f' || kind === 'c') {
+      if (node.kind !== 'num') return describe(node) + ' is where a number goes, so the game ignores it and keeps its default.';
+    } else if (kind === 'b') {
+      if (node.kind === 'str' && ['true', 'on', 'false', 'off'].indexOf(node.value.toLowerCase()) >= 0) return null;
+      if (isDecimal(node)) return node.value + ' is a decimal where a switch goes (0 or 1), so the game ignores it.';
+      if (node.kind !== 'num') return describe(node) + ' is where a switch goes (0 or 1, true or false), so the game ignores it.';
+    } else if (node.kind !== 'str') {
+      var what = FIELDS.names[kind];
+      if (spec.safe) return describe(node) + ' is where ' + what + ' goes, so the game ignores it.';
+      return describe(node) + ' is where ' + what + ' goes; the game takes a number there for text, which can crash it.';
+    }
+    return null;
+  }
+
+  function checkValues(who, where, key, spec, values, out) {
+    var items = values.value, lead = where === null ? key : where + ': ' + key, text, i;
+    if (spec.rep || spec.pairs) {
+      if (spec.max !== undefined && items.length > spec.max) {
+        problem(out, 'F2', 'weapons.json', values.line, who,  // rule:F2
+          lead + ' has ' + items.length + ' entries and the game has room for ' + spec.max + '. The original ' +
+          'game writes the rest over the fields after them; this rebuild uses the first ' + spec.max + '.');
+      }
+      items.forEach(function (it) {
+        var pairs;
+        if (spec.rep) pairs = [[spec.rep, it]];
+        else if (it.kind !== 'list' || it.value.length < spec.pairs.length) {
+          problem(out, 'F1', 'weapons.json', it.line, who,  // rule:F1
+            where + ': each entry of ' + key + ' is a list of a decimal and an animation name, such as ' +
+            '[0.5, "name"]. The game reads nonsense from this one.');
+          return;
+        } else pairs = spec.pairs.map(function (k, j) { return [k, it.value[j]]; });
+        pairs.forEach(function (kn) {
+          var t = formProblem(kn[0], kn[1], spec);
+          if (t) problem(out, 'F1', 'weapons.json', kn[1].line, who, lead + ': ' + t);  // rule:F1
+        });
+      });
+      return;
+    }
+    var kinds = spec.v, need = spec.min !== undefined ? spec.min : kinds.length;
+    if (spec.guard && !items.length) return;  // an empty list where the game checks the count: the shipped file's none
+    if (items.length < need) {
+      var misread = !(spec.guard || spec.safe) && ['f', 'i', 'b', 'c'].indexOf(kinds[0]) < 0;
+      problem(out, 'F2', 'weapons.json', values.line, who,  // rule:F2
+        lead + ' needs ' + need + ' ' + plural(need, 'value', 'values') + ' and has ' + items.length + ', so the game ' +
+        (misread ? 'reads past the end of the list: nonsense.' : 'ignores it.'));
+      return;
+    }
+    for (i = 0; i < Math.min(kinds.length, items.length); i++) {
+      text = formProblem(kinds[i], items[i], spec);
+      if (text) problem(out, 'F1', 'weapons.json', items[i].line, who, lead + ': ' + text);  // rule:F1
+    }
+    if (spec.is !== undefined && items[0].kind === 'num' && !isDecimal(items[0]) && parseInt(items[0].value, 10) !== spec.is) {
+      problem(out, 'K4', 'weapons.json', items[0].line, who,  // rule:K4
+        key + ' must be ' + spec.is + ': the game refuses the whole file otherwise, and no weapon loads.');
+    }
+  }
+
+  function directPairs(block) {
+    var v = block.value, out = [];
+    for (var i = 0; i < v.length - 1; i += 2) if (v[i].kind === 'str' && v[i + 1].kind === 'list') out.push([v[i], v[i + 1]]);
+    return out;
+  }
+
+  function own(obj, key) { return Object.prototype.hasOwnProperty.call(obj, key); }
+
+  function checkBlock(who, ctx, where, block, out, names, above) {  // above: the blocks holding it, as [table, block]
+    above = above || [];
+    var table = FIELDS.contexts[ctx], inside = above.concat([[table, block]]);
+    var pairs = directPairs(block), direct = new Set(), here = new Set();
+    pairs.forEach(function (kv) { direct.add(kv[0]); here.add(kv[0].value); });
+    pairs.forEach(function (kv) {
+      var key = kv[0], values = kv[1], name = key.value;
+      if (ctx === 'IMPACT' && !own(table, name) && isPairs(values)) {  // a ground type's block
+        if (names.soils.indexOf(name) < 0) {
+          problem(out, 'K1', 'weapons.json', key.line, who,  // rule:K1
+            where + ' has a block for "' + name + '", which isn\'t a ground type the game knows (' +
+            names.soils.join(', ') + '), so it is never used: hits there use "default". Names must match exactly, ' +
+            'capitals too.');
+        }
+        checkBlock(who, 'effect', who + ': IMPACT "' + name + '"', values, out, names, inside);
+        return;
+      }
+      var spec = own(table, name) ? table[name] : null;
+      if (spec === null) {
+        var right = own(FIELDS.misnamed, ctx) && own(FIELDS.misnamed[ctx], name) ? FIELDS.misnamed[ctx][name] : null;
+        if (right && values.value.every(function (x) { return x.kind === 'num' && parseFloat(x.value) === 0; })) return;
+        if (above.some(function (tb) { return own(tb[0], name) && gameFind(tb[1], name)[0] === key; })) return;
+        if (name.indexOf('off') !== 0 && (ctx !== 'top' || who !== null)) {
+          problem(out, 'F3', 'weapons.json', key.line, who,  // rule:F3
+            where + ': the game never reads a field called ' + name + ' here, so it does nothing.' +
+            (right ? ' The field the game reads is ' + right + '.' :
+              ' Check the spelling (capitals count) and that it sits in the right block.'), 'note');
+        }
+        return;
+      }
+      var found = gameFind(block, name);
+      if (found[0] !== key) {
+        if (!direct.has(found[0])) {  // a copy at this level is S2's or S7's
+          problem(out, 'F4', 'weapons.json', key.line, who,  // rule:F4
+            where + ': the game doesn\'t read this ' + name + '. It looks through the blocks in order and finds the ' +
+            name + ' at line ' + found[0].line + ', inside an earlier block, first. Move this ' + name + ' above that block.');
+        }
+        return;
+      }
+      if (spec.block) { checkBlock(who, spec.block, where + ': ' + name, values, out, names, inside); return; }
+      if (spec.records) return;
+      checkValues(who, who !== null ? where : null, name, spec, values, out);
+      var kinds = spec.rep ? values.value.map(function () { return spec.rep; }) : spec.v || [];
+      for (var i = 0; i < Math.min(kinds.length, values.value.length); i++) {
+        var node = values.value[i];
+        if (kinds[i] === 'snd' && node.kind === 'str' && names.sounds !== null && !names.sounds.has(node.value)) {
+          problem(out, 'N1', 'weapons.json', node.line, who,  // rule:N1
+            where + ': ' + name + ' names the sound "' + node.value + '", which sounds.zrd doesn\'t have, so the ' +
+            'game plays nothing for it. Names must match exactly, capitals too.');
+        }
+      }
+    });
+    Object.keys(table).forEach(function (name) {
+      if (here.has(name) || table[name].records) return;
+      var found = gameFind(block, name);
+      if (!found) return;
+      var outer = null;
+      for (var i = 0; i < pairs.length && !outer; i++) {
+        var h = gameFind(pairs[i][1], name);
+        if (h && h[0] === found[0]) outer = pairs[i];
+      }
+      if (!outer) return;  // a loose string at this level: S2's, S5's
+      var soil = ctx === 'IMPACT' && !own(table, outer[0].value);
+      var inner = soil ? 'effect' : own(table, outer[0].value) ? table[outer[0].value].block : undefined;
+      var mine = inner !== undefined && own(FIELDS.contexts[inner], name);
+      var blockName = soil ? '"' + outer[0].value + '"' : outer[0].value;
+      problem(out, 'F5', 'weapons.json', found[0].line, who,  // rule:F5
+        where + ' has no ' + name + ' of its own, so the game takes the ' + name + ' inside ' + blockName + ' (line ' +
+        found[0].line + ') as its own' +
+        (mine ? ', as well as ' + blockName + '\'s. Give it its own ' + name + ', above ' + blockName + '.' :
+          ': it counts everywhere, not only in ' + blockName + '.'),
+        mine ? 'error' : 'note');
+    });
+    if (ctx === 'effect') {
+      var model = gameFind(block, 'MODEL');
+      if (gameFind(block, 'EFFECT') && model) {
+        problem(out, 'K5', 'weapons.json', model[0].line, who,  // rule:K5
+          where + ': the game reads MODEL only when a block has no EFFECT, so this MODEL is never shown.', 'note');
+      }
+    }
+  }
+
+  function soundNames(text, out) {  // each SETS entry's name and each SOUND_GROUPS group's, or null
+    var root;
+    try { root = parseJson(text); } catch (e) {
+      if (!(e instanceof JsonError)) throw e;
+      problem(out, 'N0', 'sounds.zrd.json', e.line, null,  // rule:N0
+        'sounds.zrd.json isn\'t valid JSON at line ' + e.line + ', column ' + e.column + ': ' + e.what + '. Its sound ' +
+        'names were not checked.');
+      return null;
+    }
+    var sets = root.kind === 'list' ? gameFind(root, 'SETS') : null;
+    if (!sets || sets[1] === null || sets[1].kind !== 'list') {
+      problem(out, 'N0', 'sounds.zrd.json', root.line, null,  // rule:N0
+        'sounds.zrd.json has no SETS list, so its sound names were not checked.');
+      return null;
+    }
+    var names = new Set(), lists = sets[1].value.filter(function (x, i) { return i % 2 === 1 && x.kind === 'list'; });
+    var groups = gameFind(root, 'SOUND_GROUPS');
+    if (groups && groups[1] !== null && groups[1].kind === 'list') lists.push(groups[1]);
+    lists.forEach(function (entries) {
+      entries.value.forEach(function (entry) {
+        if (entry.kind === 'list' && entry.value.length && entry.value[0].kind === 'str') names.add(entry.value[0].value);
+      });
+    });
+    return names;
+  }
+
+  function soilNames(text, out) {  // the game's own six ground types, then soils.zrd's first list, or null
+    var root;
+    try { root = parseJson(text); } catch (e) {
+      if (!(e instanceof JsonError)) throw e;
+      problem(out, 'N0', 'soils.zrd.json', e.line, null,  // rule:N0
+        'soils.zrd.json isn\'t valid JSON at line ' + e.line + ', column ' + e.column + ': ' + e.what + '. The stock ' +
+        'ground types were used instead.');
+      return null;
+    }
+    if (root.kind !== 'list' || !root.value.length || root.value[0].kind !== 'list') {
+      problem(out, 'N0', 'soils.zrd.json', root.line, null,  // rule:N0
+        'soils.zrd.json should be one list of ground type names. The stock ground types were used instead.');
+      return null;
+    }
+    var names = FIELDS.soils.slice(0, 6);
+    root.value[0].value.forEach(function (x) { if (x.kind === 'str' && names.indexOf(x.value) < 0) names.push(x.value); });
+    return names;
+  }
+
+  function checkFields(top, good, defs, out, names) {
+    checkBlock(null, 'top', 'The file', top, out, names);
+    var ballistics = gameFind(top, 'BALLISTICS');
+    if (ballistics[1] === null || ballistics[1].kind !== 'list') return;
+    var first = new Set();
+    good.forEach(function (nf) {
+      var name = nf[0], fields = nf[1], found = gameFind(ballistics[1], name.value);
+      if (found[0] !== name && !first.has(found[0].value)) {
+        problem(out, 'N2', 'weapons.json', name.line, name.value,  // rule:N2
+          name.value + ': the game looks each weapon up by its name through the whole weapons list, and finds "' +
+          name.value + '" first at line ' + found[0].line + ', inside an earlier weapon, so it reads the wrong fields ' +
+          'for ' + name.value + '. Move ' + name.value + ' above that weapon.');
+        return;
+      }
+      first.add(name.value);
+      if (found[0] !== name) return;  // the second copy of a weapon: S6
+      checkBlock(name.value, 'weapon', name.value, fields, out, names);
+      var burst = gameFind(fields, 'BURST');
+      [['BURST', burst && burst[1] !== null ? gameFind(burst[1], 'wep') : null],
+        ['U_DESIGNATE_AIRSTRIKE', gameFind(fields, 'U_DESIGNATE_AIRSTRIKE')]].forEach(function (kh) {
+        var node = firstValue(kh[1]);
+        if (node !== null && node.kind === 'str' && !defs.has(node.value)) {
+          problem(out, 'K2', 'weapons.json', node.line, name.value,  // rule:K2
+            name.value + ': ' + kh[0] + ' names the weapon "' + node.value + '", which isn\'t in the weapons list, so ' +
+            'it does nothing. Names must match exactly, capitals too.');
+        }
+      });
+      var beam = gameFind(fields, 'BEAM'), rate = gameFind(fields, 'FIRE_RATE');
+      if (beam === null && rate === null) {
+        problem(out, 'K3', 'weapons.json', name.line, name.value,  // rule:K3
+          name.value + ' has no FIRE_RATE. The game divides by it to size its store of shots in flight, so without ' +
+          'one that size comes out as nonsense. Every weapon the game ships has one.');
+      }
+      rate = firstValue(rate);
+      if (rate !== null && isDecimal(rate)) {
+        var r = parseFloat(rate.value);
+        if (r <= 0) {
+          problem(out, 'K3', 'weapons.json', rate.line, name.value,  // rule:K3
+            name.value + ': FIRE_RATE ' + rate.value + ' isn\'t above 0, so the time between shots (1 / FIRE_RATE) is ' +
+            'endless or below 0. FIRE_RATE is shots per second.');
+        } else if (beam === null && 1 / r > 60) {
+          problem(out, 'K3', 'weapons.json', rate.line, name.value,  // rule:K3
+            name.value + ': FIRE_RATE is shots per second, so ' + rate.value + ' fires once every ' +
+            (1 / r < 1e9 ? Math.floor(1 / r + 0.5) + ' seconds' : 'billion seconds or more') +
+            '. Beams keep a tiny FIRE_RATE; a weapon that isn\'t a beam needs a real one, such as 0.25 for a shot ' +
+            'every 4 seconds.', 'note');
+        }
+      }
+      if (beam !== null) {
+        var vel = gameFind(fields, 'VELOCITY');
+        if (vel) {
+          problem(out, 'K3', 'weapons.json', vel[0].line, name.value,  // rule:K3
+            name.value + ': a beam ignores VELOCITY; its speed comes from BEAM\'s TIME_TO_MAX_RANGE.', 'note');
+        }
+        var mass = gameFind(fields, 'MASS');
+        if (mass && mass[1] !== null && gameFind(mass[1], 'ammo')) {
+          problem(out, 'K3', 'weapons.json', mass[0].line, name.value,  // rule:K3
+            name.value + ' is a beam with MASS ammo. No beam the game ships has ammo; check it\'s what you meant.',
+            'note');
+        }
+      }
+    });
   }
 
   var ROW_NAME = new RegExp('^[A-Za-z0-9_]{1,' + MAX_NAME + '}$');
@@ -392,8 +757,11 @@
 
   // ---- all of it ----
 
-  function check(weaponsText, rowsText, dll) {
+  function check(weaponsText, rowsText, dll, soundsText, soilsText) {
     var out = [], summary = { weapons: null, rows: null }, s = { good: [], defs: new Map(), stray: [] };
+    var have = function (t) { return t !== null && t !== undefined; };
+    var names = { sounds: have(soundsText) ? soundNames(soundsText, out) : null,
+      soils: (have(soilsText) ? soilNames(soilsText, out) : null) || FIELDS.soils };
     var haveJson = weaponsText !== null && weaponsText !== undefined;
     if (haveJson) {
       var root = null;
@@ -404,7 +772,12 @@
           'rezbd won\'t take it.');
         haveJson = false;
       }
-      if (root !== null) { s = checkStructure(root, out); summary.weapons = s.good.length; }
+      if (root !== null) {
+        s = checkStructure(root, out);
+        summary.weapons = s.good.length;
+        if (root.kind === 'list' && root.value.length === 1 && root.value[0].kind === 'list' && gameFind(root.value[0], 'BALLISTICS'))
+          checkFields(root.value[0], s.good, s.defs, out, names);
+      }
     }
     out.sort(function (a, b) { return (a.code !== 'S3') - (b.code !== 'S3'); });  // the early-closed list first
 
@@ -508,8 +881,19 @@
   var SLOTS = [
     { key: 'weapons', file: 'weapons.json', what: 'from unzbd (needed)', accept: '.json,application/json', text: true },
     { key: 'rows', file: 'weapon-rows.txt', what: 'your rows (optional)', accept: '.txt,text/plain', text: true },
-    { key: 'dll', file: 'Mech3Msg.dll', what: 'the one you play with (optional)', accept: '.dll', text: false }
+    { key: 'dll', file: 'Mech3Msg.dll', what: 'the one you play with (optional)', accept: '.dll', text: false },
+    { key: 'sounds', file: 'sounds.zrd.json', what: 'from the same reader.zbd, to check sound names (optional)',
+      accept: '.json,application/json', text: true },
+    { key: 'soils', file: 'soils.zrd.json', what: 'only if your mod changes the ground types (optional)',
+      accept: '.json,application/json', text: true }
   ];
+  var FILE_KEYS = { 'weapons.json': 'weapons', 'weapon-rows.txt': 'rows', 'sounds.zrd.json': 'sounds', 'soils.zrd.json': 'soils' };
+
+  function slotFor(name) {  // a dropped file's slot, by its name
+    var n = name.toLowerCase(), key = /\.dll$/.test(n) ? 'dll' : /\.txt$/.test(n) ? 'rows' :
+      /^sounds.*\.json$/.test(n) ? 'sounds' : /^soils.*\.json$/.test(n) ? 'soils' : /\.json$/.test(n) ? 'weapons' : null;
+    return SLOTS.filter(function (s) { return s.key === key; })[0] || null;
+  }
 
   function el(tag, cls, text) {
     var e = document.createElement(tag);
@@ -521,7 +905,7 @@
   function decode(buf) { return new TextDecoder('utf-8').decode(buf); }  // drops a BOM, as read_text() in check_weapons.py
 
   function start(box) {
-    var state = { weapons: null, rows: null, dll: null }, names = {}, ui = {};
+    var state = { weapons: null, rows: null, dll: null, sounds: null, soils: null }, names = {}, ui = {};
     box.classList.add('wcheck');
     box.textContent = '';
 
@@ -591,8 +975,7 @@
     box.addEventListener('drop', function (e) {
       e.preventDefault();
       Array.prototype.forEach.call(e.dataTransfer.files, function (f) {
-        var n = f.name.toLowerCase();
-        var slot = /\.dll$/.test(n) ? SLOTS[2] : /\.txt$/.test(n) ? SLOTS[1] : /\.json$/.test(n) ? SLOTS[0] : null;
+        var slot = slotFor(f.name);
         if (slot) load(slot, f);
       });
     });
@@ -622,9 +1005,9 @@
     }
 
     function context(file, line) {  // a few lines around the problem, from the file the person gave
-      var text = file === 'weapons.json' ? state.weapons : file === 'weapon-rows.txt' ? state.rows : null;
+      var text = own(FILE_KEYS, file) ? state[FILE_KEYS[file]] : null;
       if (text === null || line === null) return null;
-      var lines = file === 'weapons.json' ? text.replace(/^\ufeff/, '').split('\n') : splitlines(text);
+      var lines = file !== 'weapon-rows.txt' ? text.replace(/^\ufeff/, '').split('\n') : splitlines(text);
       var pre = el('pre', 'wc-context');
       for (var k = Math.max(1, line - 3); k <= Math.min(lines.length, line + 2); k++) {
         var row = el('span', k === line ? 'wc-here' : '');
@@ -656,11 +1039,11 @@
     function render() {
       results.textContent = '';
       if (state.weapons === null && state.rows === null) {
-        results.appendChild(el('p', 'wc-hint', 'Give it weapons.json to start. Add weapon-rows.txt to check your rows, and ' +
-          'Mech3Msg.dll to check the labels and DESC names.'));
+        results.appendChild(el('p', 'wc-hint', 'Give it weapons.json to start. Add weapon-rows.txt to check your rows, ' +
+          'Mech3Msg.dll to check the labels and DESC names, and sounds.zrd.json to check the sound names.'));
         return;
       }
-      var r = check(state.weapons, state.rows, state.dll), ps = r.problems;
+      var r = check(state.weapons, state.rows, state.dll, state.sounds, state.soils), ps = r.problems;
       var errors = ps.filter(function (p) { return p.severity === 'error'; }).length;
       var parts = [];
       if (r.summary.weapons !== null) parts.push(r.summary.weapons + ' ' + plural(r.summary.weapons, 'weapon', 'weapons') + ' in the list');
@@ -688,7 +1071,8 @@
         results.appendChild(call);
       }
 
-      [['weapons.json', 'weapons.json'], ['weapon-rows.txt', 'weapon-rows.txt'], ['Mech3Msg.dll', 'Mech3Msg.dll']].forEach(function (g) {
+      [['weapons.json', 'weapons.json'], ['weapon-rows.txt', 'weapon-rows.txt'], ['Mech3Msg.dll', 'Mech3Msg.dll'],
+        ['sounds.zrd.json', 'sounds.zrd.json'], ['soils.zrd.json', 'soils.zrd.json']].forEach(function (g) {
         var mine = ps.filter(function (p) { return p.file === g[0] && p !== early; });
         if (!mine.length) return;
         var sec = el('section', 'wc-group');
@@ -703,6 +1087,8 @@
       if (state.weapons === null) notes.push('Without weapons.json, only the rows\' own lines were checked.');
       if (state.rows === null) notes.push('Add weapon-rows.txt to check your rows against the list.');
       if (state.dll === null) notes.push('Add the Mech3Msg.dll you play with to check the labels and every DESC and MILITARY_NAME.');
+      if (state.weapons !== null && state.sounds === null) notes.push('Add sounds.zrd.json, from the same reader.zbd, to check every sound name.');
+      if (state.weapons !== null) notes.push('Not checked yet: animation, model and effect names. Those live in each mission\'s own files.');
       notes.push('Not checked here: a row with the same name as one of the game\'s own weapons. The stand-in DLL checks that when the ' +
         'game starts, and proxy_install.py check does with your exe.');
       var ul2 = el('ul', 'wc-notes');

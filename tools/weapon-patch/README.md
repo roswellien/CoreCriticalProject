@@ -108,14 +108,24 @@ original has them, as the game tells them apart. Leave out `DESC` and the HUD sh
 ### Checking weapons.json
 
 `check_weapons.py` reads the `weapons.json` you edited, before `rezbd`, and lists every problem with its line and what it means in the
-game. Add your rows and the `Mech3Msg.dll` you play with to check those too:
+game. Add your rows and the `Mech3Msg.dll` you play with to check those too, and `sounds.zrd.json` (from the same `reader.zbd`)
+to check the sound names. `--soils soils.zrd.json` is for a mod that changes the ground types:
 
-    python tools/weapon-patch/check_weapons.py weapons.json --rows weapon-rows.txt --msg-dll Mech3Msg.dll
+    python tools/weapon-patch/check_weapons.py weapons.json --rows weapon-rows.txt --msg-dll Mech3Msg.dll --sounds sounds.zrd.json
 
 Valid JSON isn't enough. A pasted line with one `]` too many closes the weapons list (`BALLISTICS`) early: every weapon after it
 lands outside the list, the game never reads them, and their rows show 0 tons in the lab. The check says where the list closes and
 which weapons fell out. It also checks that each entry is a name and its list of fields, that no weapon or field is there twice, the
 rows' own rules (above), and every `DESC` and `MILITARY_NAME` against the DLL.
+
+It also reads each field as the game does. Some numbers the game takes as the four bytes they are, without asking which kind was
+typed: `VELOCITY [900]` reads as almost 0 (write `900.0`), `FLYOUT_HEALTH [1.0]` as over a billion. Others it ignores unless they are
+the right kind (`MASS` `ammo [2.5]` is skipped). It flags fields the game never reads, a field it finds first inside an earlier
+block (a weapon's `HEAT` after its `IMPACT` takes `IMPACT`'s), ground types under `IMPACT` the game doesn't know, `BURST` and
+`U_DESIGNATE_AIRSTRIKE` names missing from the list, a weapon named earlier inside another (the game finds that one first), a
+missing or zero `FIRE_RATE`, lists longer than the game has room for, and sound names `sounds.zrd` lacks. The field table it works
+from sits in `web/weapon-check.js` and is the modding reference's (`docs/modding-reference.md`); the test holds it to that and to
+the ported readers. Animation, model and effect names aren't checked yet: they live in each mission's own files.
 
 `web/` is the same check as a page that runs in the browser and sends nothing anywhere: open `web/index.html`. `proxy_install.py check
 <game folder> rows.txt --weapons weapons.json` runs it in place of reading `zbd/reader.zbd`, then checks the names against your exe.
@@ -205,7 +215,8 @@ As of 2026-11-05:
     python tools/weapon-patch/test_weapon_check.py
 
 `test_weapon_check.py` needs Node and no game files: it runs `check_weapons.py` and the page's `web/weapon-check.js` on the same
-made-up files, wants the same output from both, and switches off each of their checks in turn to show the cases catch it.
+made-up files, wants the same output from both, and switches off each of their checks in turn to show the cases catch it. It
+also holds the field table to the modding reference and to the readers in `src/` (zwep_init.cpp, weapon.cpp).
 
 Run from the top of this repository, with the official 1.2 install at `game/mw3-1.2/` (`Mech3.exe`, `Mech3Msg.dll`, `IFORCE2.dll`,
 `zbd/reader.zbd`). They use `tests/differential/original.py`, the repository's emulator harness; `test_proxy.py` also needs mingw and takes about

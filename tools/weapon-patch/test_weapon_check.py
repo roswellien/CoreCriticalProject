@@ -31,15 +31,22 @@ PY, JS = HERE / 'check_weapons.py', HERE / 'web' / 'weapon-check.js'
 # ---- the made-up files ----
 
 WEAPONS = [
-    ('TestLaser', ['DESC', ['MSG_TEST_LASER'], 'DAMAGE', [5.0],
+    ('TestLaser', ['DESC', ['MSG_TEST_LASER'], 'DAMAGE', [5.0], 'FIRE_RATE', [0.25],
                    'MASS', ['sphere', [5, 2], 'clan', [4, 1]], 'NAMESOUND', ['snd_a']]),
-    ('TestCannon', ['DESC', ['MSG_TEST_CANNON'], 'DAMAGE', [10.0],
+    ('TestCannon', ['DESC', ['MSG_TEST_CANNON'], 'DAMAGE', [10.0], 'FIRE_RATE', [0.5],
                     'MASS', ['sphere', [12, 7], 'ammo', [1, 1]], 'NAMESOUND', ['snd_b']]),
-    ('TestMissile', ['DESC', ['MSG_TEST_MISSILE'], 'MILITARY_NAME', ['MSG_TEST_MIL'],
+    ('TestMissile', ['DESC', ['MSG_TEST_MISSILE'], 'MILITARY_NAME', ['MSG_TEST_MIL'], 'FIRE_RATE', [1.0],
                      'MASS', ['clan', [3, 1], 'ammo', [1, 1]], 'IMPACT', None]),
-    ('TestBeam', ['DESC', ['MSG_TEST_BEAM'], 'MASS', ['sphere', [1, 1]], 'NAMESOUND', ['snd_c']]),
-    ('TestNoMass', ['DESC', ['MSG_TEST_BEAM'], 'DAMAGE', [1.0]]),
+    ('TestBeam', ['DESC', ['MSG_TEST_BEAM'], 'BEAM', ['TIME_TO_MAX_RANGE', [0.0001], 'BOUNCE', [0]],
+                  'FIRE_RATE', [0.0001], 'MASS', ['sphere', [1, 1]], 'NAMESOUND', ['snd_c']]),
+    ('TestNoMass', ['DESC', ['MSG_TEST_BEAM'], 'DAMAGE', [1.0], 'FIRE_RATE', [0.25],
+                    'FIRE', ['EFFECT', None, 'SOUND', ['snd_a', 'snd_b']],
+                    'IMPACT', ['default', ['ANIMATION', None], 'mech', ['SOUND', ['snd_a']]]]),
 ]
+SOUNDS = json.dumps([['SYNTAX', [2], 'SETS', ['common', [['snd_a', 'a.wav'], ['snd_b', 'b.wav', 'VOLUME', 0.5]],
+                                               'mech', [['snd_c', 'c.wav']]],
+                      'SOUND_GROUPS', [['snd_group', ['snd_a'], ['snd_b']]]]], indent=2) + '\n'
+SOILS = json.dumps([['dirt', 'mud', 'mech', 'ice']], indent=2) + '\n'
 NAMES = [b'MSG_TEST_LASER', b'MSG_TEST_CANNON', b'MSG_TEST_MISSILE', b'MSG_TEST_MIL', b'MSG_TEST_BEAM']
 IDS = [(0x2ee, 0x2f0)]
 
@@ -70,6 +77,20 @@ def insert_before(text, needle, lines, nth=1):
         at = text.index(needle, at + 1)
     start = text.rindex('\n', 0, at) + 1
     return text[:start] + lines + text[start:]
+
+
+def changed(name, fields, weapons=WEAPONS, drop=()):
+    """The made-up weapons with `fields` added at the end of `name`'s, and the fields named in `drop` taken out."""
+    out = []
+    for n, f in weapons:
+        if n == name:
+            f = [x for i, x in enumerate(f) if not (i % 2 == 0 and x in drop or i % 2 and f[i - 1] in drop)] + fields
+        out.append((n, f))
+    return out
+
+
+def with_fields(name, fields, drop=()):
+    return weapons_text(changed(name, fields, drop=drop))
 
 
 def drop_last_bracket(text):
@@ -144,12 +165,14 @@ def reader_zbd(text):
 def cases():
     out = []
 
-    def case(name, weapons, rows, dll, expected, names=None):
-        out.append({'name': name, 'weapons': weapons, 'rows': rows, 'dll': dll, 'expected': expected, 'names': names})
+    def case(name, weapons, rows, dll, expected, names=None, sounds=None, soils=None):
+        out.append({'name': name, 'weapons': weapons, 'rows': rows, 'dll': dll, 'expected': expected, 'names': names,
+                    'sounds': sounds, 'soils': soils})
 
     case('good, all three', GOOD, GOOD_ROWS, DLL, [])
     case('good, the list alone', GOOD, None, None, [])
     case('good, the rows alone', None, GOOD_ROWS, None, [])
+    case('good, with sounds and soils', GOOD, None, None, [], sounds=SOUNDS, soils=SOILS)
 
     # S1
     t = GOOD.replace('"DAMAGE",\n', '"DAMAGE"\n', 1)
@@ -238,6 +261,89 @@ def cases():
          [('D2', line_of(t, '"MSG_TEST_MIL"'), 'TestMissile')])
     case('D2 a DESC that is plain text', GOOD.replace('MSG_TEST_LASER', 'Laser 600m'), GOOD_ROWS, DLL,
          [('D2', line_of(GOOD, '"MSG_TEST_LASER"'), 'TestLaser')])
+
+    # the fields as the game reads them (made-up weapons, as a modder's would be)
+    t = with_fields('TestLaser', ['VELOCITY', [900], 'RANGE', [-5], 'GRAVITY', [0]])
+    case('F1 a whole number where the game reads a decimal', t, None, None,
+         [('F1', line_of(t, '900'), 'TestLaser'), ('F1', line_of(t, '-5'), 'TestLaser')])
+    t = with_fields('TestLaser', ['FLYOUT_HEALTH', [1.0], 'IMPACT_TYPE', [2.5], 'MASS', ['ammo', [0.5]],
+                                  'U_FIRE_TIME', ['long']], drop=('MASS',))
+    case('F1 a decimal where the game reads or takes a whole number, a word for a number', t, None, None,
+         [('F1', line_of(t, '1.0'), 'TestLaser'), ('F1', line_of(t, '2.5'), 'TestLaser'),
+          ('F1', line_of(t, '0.5', 1), 'TestLaser'), ('F1', line_of(t, '"long"'), 'TestLaser')])
+    t = with_fields('TestLaser', ['EXPIRES', [0.5], 'MINE', ['yes'], 'INSTANT', ['On'], 'HIT_OWNER', [1]])
+    case('F1 a switch', t, None, None, [('F1', line_of(t, '0.5'), 'TestLaser'), ('F1', line_of(t, '"yes"'), 'TestLaser')])
+    t = with_fields('TestLaser', ['DESTROY_ANIMATION', [5], 'U_LOOPED', [7],
+                                  'FIRE', ['ANIMATION', [3], 'SOUND', ['snd_a', 4]]])
+    case('F1 a number for a name', t, None, None,
+         [('F1', line_of(t, '"DESTROY_ANIMATION"') + 2, 'TestLaser'), ('F1', line_of(t, '"U_LOOPED"') + 2, 'TestLaser'),
+          ('F1', line_of(t, '"ANIMATION"') + 2, 'TestLaser'), ('F1', line_of(t, '"SOUND"') + 3, 'TestLaser')])
+    t = with_fields('TestLaser', ['IMPACT', ['DAMAGE_ANIM_ON_HEALTH', [[0.5, 'smoke'], [1, 'fire'], 'sparks', [0.2]]]])
+    case('F1 DAMAGE_ANIM_ON_HEALTH\'s pairs', t, None, None,
+         [('F1', line_of(t, '            1,'), 'TestLaser'), ('F1', line_of(t, '"sparks"'), 'TestLaser'),
+          ('F1', line_of(t, '0.2\n') - 1, 'TestLaser')])
+    t = GOOD.replace('"VERSION",\n    [\n      2\n', '"VERSION",\n    [\n      3\n', 1)
+    case('K4 VERSION 3', t, None, None, [('K4', line_of(t, '      3'), None)])
+    t = GOOD.replace('"VERSION",\n    [\n      2\n', '"VERSION",\n    [\n      2.0\n', 1)
+    case('F1 VERSION 2.0', t, None, None, [('F1', line_of(t, '2.0'), None)])
+
+    t = with_fields('TestLaser', ['HEAT', [0.5], 'FIRE', ['SOUND', ['a', 'b', 'c', 'd', 'e']],
+                                  'LOCK_ON_LEAD', [], 'RANDOM_DEVIATION', []])
+    case('F2 too few and too many', t, None, None,
+         [('F2', line_of(t, '"HEAT"') + 1, 'TestLaser'), ('F2', line_of(t, '"SOUND"') + 1, 'TestLaser'),
+          ('F2', line_of(t, '"RANDOM_DEVIATION"') + 1, 'TestLaser')])
+    t = with_fields('TestBeam', ['BEAM', ['PULSE', [0.2, 0.5]], 'IMPACT', ['FREEZE', [1.0, 2.0]]], drop=('BEAM',))
+    case('F2 a count the game checks', t, None, None,
+         [('F2', line_of(t, '"PULSE"') + 1, 'TestBeam'), ('F2', line_of(t, '"FREEZE"') + 1, 'TestBeam')])
+
+    t = with_fields('TestLaser', ['VELOCTY', [900.0], 'offRECOIL', [1.0], 'IMPACT', ['default', ['SOUNDS', ['snd_a']]]])
+    t = t.replace('"BOUNCE",\n          [\n            0', '"BOUNCE",\n          [\n            1', 1)
+    case('F3 fields the game never reads (notes)', t, None, None,
+         [('F3', line_of(t, '"VELOCTY"'), 'TestLaser'), ('F3', line_of(t, '"SOUNDS"'), 'TestLaser'),
+          ('F3', line_of(t, '"BOUNCE"'), 'TestBeam')])
+    hot = [0.1, 0.2, 0.3, 0.4, 0.5, 0.6]
+    t = with_fields('TestLaser', ['IMPACT', ['HEAT', hot], 'HEAT', [0.4, 0.1]])
+    case('F4 a field after a block that has the same one', t, None, None, [('F4', line_of(t, '"HEAT"', 2), 'TestLaser')])
+    t = with_fields('TestLaser', ['IMPACT', ['HEAT', hot, 'default', ['KILL_ANIMATION', ['boom'], 'SOUND', ['snd_a']]]])
+    case('F5 a field only inside a block below', t, None, None,
+         [('F5', line_of(t, '"KILL_ANIMATION"'), 'TestLaser'), ('F5', line_of(t, '"HEAT"'), 'TestLaser')])
+
+    t = with_fields('TestLaser', ['IMPACT', ['default', ['SOUND', ['snd_a']], 'ice', ['SOUND', ['snd_b']],
+                                             'Mech', ['SOUND', ['snd_b']]]])
+    case('K1 ground types the game doesn\'t know', t, None, None,
+         [('K1', line_of(t, '"ice"'), 'TestLaser'), ('K1', line_of(t, '"Mech"'), 'TestLaser')])
+    case('K1 a ground type a mod\'s soils.zrd adds', t, None, None, [('K1', line_of(t, '"Mech"'), 'TestLaser')],
+         soils=SOILS)
+    t = with_fields('TestLaser', ['BURST', ['wep', ['TestCanon'], 'count', [3], 'radius', [4.0]],
+                                  'U_DESIGNATE_AIRSTRIKE', ['testnomass']])
+    case('K2 a weapon name that isn\'t in the list', t, None, None,
+         [('K2', line_of(t, '"TestCanon"'), 'TestLaser'), ('K2', line_of(t, '"testnomass"'), 'TestLaser')])
+    t = with_fields('TestNoMass', ['U_DESIGNATE_AIRSTRIKE', ['TestCannon'], 'BURST', ['wep', ['TestLaser']]])
+    case('K2 good weapon names', t, None, None, [])
+    t = with_fields('TestLaser', [], drop=('FIRE_RATE',))
+    case('K3 no FIRE_RATE', t, None, None, [('K3', line_of(t, '"TestLaser"'), 'TestLaser')])
+    w = changed('TestLaser', ['FIRE_RATE', [0.0]], drop=('FIRE_RATE',))
+    t = weapons_text(changed('TestCannon', ['FIRE_RATE', [0.001]], w, drop=('FIRE_RATE',)))
+    case('K3 FIRE_RATE 0, and one shot every 1000 seconds (a note)', t, None, None,
+         [('K3', line_of(t, '0.0'), 'TestLaser'), ('K3', line_of(t, '0.001'), 'TestCannon')])
+    t = with_fields('TestBeam', ['VELOCITY', [900.0], 'MASS', ['sphere', [1, 1], 'ammo', [10]]], drop=('MASS',))
+    case('K3 a beam with VELOCITY and ammo (notes)', t, None, None,
+         [('K3', line_of(t, '"VELOCITY"'), 'TestBeam'), ('K3', line_of(t, '"MASS"', 4), 'TestBeam')])
+    t = with_fields('TestLaser', ['FLYOUT', ['EFFECT', ['smoke'], 'MODEL', ['shell.flt']]])
+    case('K5 MODEL with an EFFECT (a note)', t, None, None, [('K5', line_of(t, '"MODEL"'), 'TestLaser')])
+
+    case('N0 sounds.zrd.json not JSON', GOOD, None, None, [('N0', 2, None)], sounds='[\n  {\n')
+    case('N0 sounds.zrd.json without SETS', GOOD, None, None, [('N0', 1, None)], sounds='[\n  [\n    1\n  ]\n]\n')
+    case('N0 soils.zrd.json not JSON', GOOD, None, None, [('N0', 3, None)], soils='[\n  "dirt",\n')
+    case('N0 soils.zrd.json not a list of names', GOOD, None, None, [('N0', 1, None)], soils='[\n  "dirt"\n]\n')
+    t = with_fields('TestLaser', ['FIRE', ['SOUND', ['snd_A', 'snd_group']], 'U_RECHARGE_SND', ['snd_d']])
+    t = t.replace('"VERSION",', '"NO_AMMO_WARNING",\n    [\n      "click"\n    ],\n    "VERSION",', 1)
+    case('N1 sound names sounds.zrd doesn\'t have', t, None, None,
+         [('N1', line_of(t, '"click"'), None), ('N1', line_of(t, '"snd_A"'), 'TestLaser'),
+          ('N1', line_of(t, '"snd_d"'), 'TestLaser')], sounds=SOUNDS)
+    case('N1 not without sounds.zrd', t, None, None, [])
+    t = with_fields('TestLaser', ['U_DESIGNATE_AIRSTRIKE', ['TestCannon']])
+    case('N2 a weapon named inside an earlier one', t, None, None, [('N2', line_of(t, '"TestCannon"', 2), 'TestCannon')])
     return out
 
 
@@ -253,14 +359,15 @@ def load_python(path):
 NODE_RUN = r'''
 const W = require(process.argv[1]);
 const cases = JSON.parse(require('fs').readFileSync(0, 'utf8'));
-const out = cases.map((c) => W.check(c.weapons, c.rows, c.dll === null ? null : Uint8Array.from(Buffer.from(c.dll, 'base64'))));
+const out = cases.map((c) => W.check(c.weapons, c.rows, c.dll === null ? null : Uint8Array.from(Buffer.from(c.dll, 'base64')),
+  c.sounds, c.soils));
 process.stdout.write(JSON.stringify(out));
 '''
 
 
 def run_js(path, all_cases):
     import base64
-    payload = [{'weapons': c['weapons'], 'rows': c['rows'],
+    payload = [{'weapons': c['weapons'], 'rows': c['rows'], 'sounds': c['sounds'], 'soils': c['soils'],
                 'dll': None if c['dll'] is None else base64.b64encode(c['dll']).decode()} for c in all_cases]
     r = subprocess.run(['node', '-e', NODE_RUN, str(path)], input=json.dumps(payload), capture_output=True, text=True,
                        timeout=120)
@@ -273,7 +380,7 @@ def run_py(path, all_cases):
     m = load_python(path)
     results = []
     for c in all_cases:
-        problems, summary = m.check(c['weapons'], c['rows'], c['dll'])
+        problems, summary = m.check(c['weapons'], c['rows'], c['dll'], c['sounds'], c['soils'])
         results.append(json.loads(json.dumps({'problems': problems, 'summary': summary})))
     return results
 
@@ -387,6 +494,86 @@ def against_parse_rows(all_cases):
     return bad
 
 
+# ---- the field table against the port ----
+
+SRC = HERE.parent.parent / 'src'
+# The modding reference's path column, as the table's contexts.
+REFERENCE_PATHS = {'': ['top'], 'W': ['weapon'], 'E': ['effect'], 'BEAM': ['BEAM'], 'CRATER, QUICKSAND': ['CRATER'],
+                   'IMPACT': ['IMPACT'], 'SALVO, BURST': ['SALVO', 'BURST'], 'SALVO': ['SALVO'], 'MASS': ['MASS'],
+                   'BURST': ['BURST'], 'a weapon, IMPACT': ['weapon', 'IMPACT']}
+# Where each context's keys are read: (file, the line it starts after, the line it ends before).
+READERS = {
+    'top': [('gamez/zweapon/zwep_init.cpp', 'int init(', 'if (bal) {')],
+    'weapon': [('gamez/zweapon/zwep_init.cpp', 'Node* n = zrdr::find(bal, item(bal, k).s);', 'Node* imp = zrdr::find(n'),
+               ('gamez/zweapon/zwep_init.cpp', 'Node* imp = zrdr::find(n', 'read_effect(imp,'),
+               ('mech3/weapon.cpp', 'WeaponType::WeaponType(', 'WeaponType::~WeaponType')],
+    'BEAM': [('gamez/zweapon/zwep_init.cpp', 'zrdr::find(n, "BEAM")', 'zrdr::find(n, "CRATER")')],
+    'CRATER': [('gamez/zweapon/zwep_init.cpp', 'void read_crater(', 'void read_target_heat(')],
+    'IMPACT': [('gamez/zweapon/zwep_init.cpp', 'Node* imp = zrdr::find(n', 'Shells with gravity')],
+    'effect': [('gamez/zweapon/zwep_init.cpp', 'void read_effect(', 'int init(')],
+    'SALVO': [('mech3/weapon.cpp', 'zrdr::find(node, "SALVO")', 'zrdr::find(node, "MASS")')],
+    'MASS': [('mech3/weapon.cpp', 'zrdr::find(node, "MASS")', 'zrdr::find(node, "BURST")')],
+    'BURST': [('mech3/weapon.cpp', 'zrdr::find(node, "BURST")', 'zrdr::get_bool(node, "ISNARC"')],
+}
+# How a stretch of reader code takes its value, as the table's read kinds (a name kind is n).
+READS = [('f', r'get_float\(|type == zrdr::Float'), ('i', r'get_int\('), ('b', r'read_bit\(|get_bool\('),
+         ('c', r'get_i?vec2\('), ('n', r'get_string\(|\.s\b'), ('d', r'\.f\b|read_target_heat\('), ('w', r'\.i\b')]
+
+
+def region(file, start, end):
+    text = (SRC / file).read_text()
+    a = text.index(start)
+    return text[a:text.index(end, a + len(start))]
+
+
+def against_sources():
+    """The table's keys are the modding reference's, context by context, and each key's read kinds are the ones the
+    ported readers use on it; the first six ground types are the game's own."""
+    import re
+    bad = []
+    fields = load_python(PY).FIELDS
+    reference = set()
+    for path, key in re.findall(r'^\s*\{(W|E|"[^"]*"), "([^"]+)"', (SRC / 'upgrades/reference/reference_weapons.cpp')
+                                .read_text(), re.M):
+        for ctx in REFERENCE_PATHS[path.strip('"')]:
+            reference.add((ctx, key))
+    table = {(ctx, key) for ctx, keys in fields['contexts'].items() for key in keys}
+    for ctx, key in sorted(table - reference):
+        bad.append(f'the table has {ctx} {key}, which the modding reference lacks')
+    for ctx, key in sorted(reference - table):
+        bad.append(f'the modding reference has {ctx} {key}, which the table lacks')
+    every = {key for _, key in table}
+    for ctx, keys in fields['contexts'].items():
+        code = [region(*r) for r in READERS[ctx]]
+        for key, spec in keys.items():
+            spans = []
+            for text in code:
+                lines = text.splitlines()
+                for i, line in enumerate(lines):
+                    if f'"{key}"' in line:
+                        j = i + 1
+                        while j < len(lines) and not any(f'"{k}"' in lines[j] for k in every if k != key):
+                            j += 1
+                        spans.append('\n'.join(lines[i:j]))
+            if not spans:
+                bad.append(f'{ctx} {key}: no reader reads it')
+                continue
+            got = set()
+            for span in spans:
+                kinds = {kind for kind, pattern in READS if re.search(pattern, span)}
+                got |= kinds - {'d', 'w'} if re.search(r'type == zrdr::(Int|Float)', span) else kinds  # read by type
+            want = {'n' if k in fields['names'] else k for k in spec.get('v', []) + spec.get('pairs', []) +
+                    ([spec['rep']] if 'rep' in spec else [])}
+            if not want <= got:
+                bad.append(f'{ctx} {key}: the table says {sorted(want)}, the readers read {sorted(got)}')
+            for kind in sorted(got & {'f', 'd'} - want) if want & {'f', 'd'} else []:
+                bad.append(f'{ctx} {key}: the readers read it as {kind} too, and the table doesn\'t say so')
+    own = re.search(r'g_soils = \{([^}]*)\}', (SRC / 'gamez/zmodel/gmod_matl.cpp').read_text())
+    if re.findall(r'"([^"]+)"', own.group(1)) != fields['soils'][:6]:
+        bad.append(f'the table\'s first six ground types are not the game\'s own ({own.group(1)})')
+    return bad
+
+
 def tagged(path, marker):
     return [i for i, line in enumerate(path.read_text().splitlines()) if marker in line]
 
@@ -401,6 +588,9 @@ def broken_copy(path, index, folder):
     copy = folder / path.name
     copy.write_text(''.join(lines))
     shutil.copy(HERE / 'patch_weapons.py', folder / 'patch_weapons.py')
+    if path.suffix == '.py':
+        (folder / 'web').mkdir()
+        shutil.copy(JS, folder / 'web' / JS.name)  # the field table check_weapons.py reads
     return copy
 
 
@@ -408,7 +598,7 @@ def main(argv):
     all_cases = cases()
     py, js = run_py(PY, all_cases), run_js(JS, all_cases)
     failures = (judge(all_cases, py, js) + against_proxy_check(all_cases) + against_check_json(all_cases) +
-                against_parse_rows(all_cases))
+                against_parse_rows(all_cases) + against_sources())
     for f in failures:
         print('FAIL', f)
     rules = sorted({line.split('rule:')[1].split()[0] for line in PY.read_text().splitlines() if '# rule:' in line})

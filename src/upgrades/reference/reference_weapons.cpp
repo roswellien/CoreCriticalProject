@@ -47,7 +47,7 @@ File weapons() {
               {W, "DESTROY_ANIMATION", "an animation", "none", "", "Played where it is destroyed."},
               {W, "RANDOM_DEVIATION", "flag 0/1", "0", "", "Shots stray a little."},
               {W, "EXPIRES", "flag 0/1", "0", "", "Shots vanish at the end of their range."},
-              {W, "FIRE_RATE", "float (s)", "0", "> 0", "The time between shots."},
+              {W, "FIRE_RATE", "float (per s)", "0", "> 0", "Shots per second (the game waits 1/FIRE_RATE seconds between shots)."},
               {W, "FIXED_ROTATE", "flag 0/1", "0", "", "The shot's model does not turn with its flight."},
               {W, "GRAVITY", "float", "0", "", "Shells fall: the muzzle speed is then worked out from RANGE."},
               {W, "HIT_OWNER", "flag 0/1", "0", "", "Can hit the mech that fired it."},

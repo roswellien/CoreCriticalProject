@@ -558,6 +558,11 @@ Bugs whose intent is clear, fixed as the port reaches the code:
     so both count as done from the start (approved 2026-10-25). Done:
     pointed at 03 / 04 after the read (`fix_objective_data`, until there is
     an importer); mission_c2m3_firefly_objectives_open_headless.
+  - weapons.zrd: the Medium and Small Lasers' FIRE SOUND names `wep_slaser_fire_medium` and
+    `wep_slaser_fire_small`; sounds.zrd has `wep_slaser_medium_fire` and `wep_slaser_small_fire`, so their
+    muzzle sound never plays (discoveries.md, Weapons). Not fixed yet: a
+    FIX (bug) in `read_effect` (zwep_init) behind the bug-fixes switch, swapping the two names when the
+    sound list lacks them. Pirate's Moon's data the same.
 
 - CPU speed, 0x5988c0 (Intel's `cpuspeed`): divides by zero on PCs whose
   performance counter runs at CPU speed, a startup crash; the 1.2 NoCD exe
@@ -701,6 +706,12 @@ Kept:
 
 ## Candidates
 
+- **LRM_BG's missiles can't be shot down by gunfire** (2026-11-30, the weapons check; discoveries.md,
+  Weapons). Its `FLYOUT_HEALTH [1.0]` is read as an int (0x583880: `(float)item.i`), so the health is
+  1,065,353,216, not 1; the AMS still downs them (it zeroes the health, 0x004b3bb0). The only weapon with
+  FLYOUT_HEALTH, fired by the `triturret` turret. Whether one point of health (any hit downs a missile) was
+  meant to play is a guess: changing it makes that turret's missiles easy to shoot down. A fix would read a
+  typed decimal as a decimal there, behind the bug-fixes switch. Not changed.
 - **The torso twist and free look carry on through a power-down** (issue #10 item 7, 2026-11-27;
   discoveries.md, Heat). Asked to power down, the controls' stop 0x426c10 zeroes the throttle,
   turn and pitch (+0x14, +0x18, +0x24, +0x28) but not the twist (+0x1c) or the look axes

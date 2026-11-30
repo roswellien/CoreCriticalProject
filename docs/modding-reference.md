@@ -94,7 +94,7 @@ A reader file: `KEY value` pairs and `( ... )` lists. Keys match exactly, case i
 | `DESTROY_ANIMATION` | a weapon | an animation | none | - | Played where it is destroyed. |
 | `RANDOM_DEVIATION` | a weapon | flag 0/1 | 0 | - | Shots stray a little. |
 | `EXPIRES` | a weapon | flag 0/1 | 0 | - | Shots vanish at the end of their range. |
-| `FIRE_RATE` | a weapon | float (s) | 0 | > 0 | The time between shots. |
+| `FIRE_RATE` | a weapon | float (per s) | 0 | > 0 | Shots per second (the game waits 1/FIRE_RATE seconds between shots). |
 | `FIXED_ROTATE` | a weapon | flag 0/1 | 0 | - | The shot's model does not turn with its flight. |
 | `GRAVITY` | a weapon | float | 0 | - | Shells fall: the muzzle speed is then worked out from RANGE. |
 | `HIT_OWNER` | a weapon | flag 0/1 | 0 | - | Can hit the mech that fired it. |

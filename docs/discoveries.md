@@ -849,6 +849,16 @@ From the weapon code (weapons.md).
   muzzle flash, trail and all; `[900.0]` flies (0x583880, `zwep_init`).
   The same holds for every number the stock file writes with a `.0`. (Found
   2026-11-23 with a modder's new weapon.)
+- **The Medium and Small Lasers have no firing sound.** Each laser names a sound for its muzzle and one for its
+  beam. These two ask for `wep_slaser_fire_medium` and `wep_slaser_fire_small`, but the sound list calls them
+  `wep_slaser_medium_fire` and `wep_slaser_small_fire`. The game finds no such names and plays nothing at the
+  muzzle; you hear only the beam's hum (`wep_slaser_on`). The recorded firing sounds ship with the game and are
+  never played. (weapons.zrd, `zwep_init`; Pirate's Moon's data the same)
+- **The missile turret's missiles can't really be shot down.** One weapon, `LRM_BG` (the `triturret` turret's
+  missiles), gives its missiles health so that gunfire can destroy them in flight: `FLYOUT_HEALTH [1.0]`, one
+  point. The loader reads that number as a whole number, so the decimal 1.0 comes out as 1,065,353,216, and no
+  hit wears it down. Anti-missile systems still take them out; they don't use health. (0x583880, `zwep_init`.
+  For modders: write FLYOUT_HEALTH as a whole number, `[1]`.)
 - **For modders: a SALVO multiplies the ammo per ton.** A weapon's `MASS`
   `ammo` is rounds per ton before the salvo: with a `SALVO`, the game
   multiplies it by the salvo's `truecount` (the machine gun's 50 is really 200,
@@ -1872,6 +1882,9 @@ SUNFIRE, DESERT, WASP, SLATE, JUNGLE, ARCTIC and SPECTRE.
   with a 128x64 mask, which fits only its alternate `supernova18`. Whether the game logs and drops these at run time is
   unverified (it depends on which name the entry loads, +8 or +0xc). The
   rebuild drops the extra slots, so both show their battle damage as drawn.
+- **A mission can give its mechs only the first eight camos.** An AI mech's camo in a mission's vehicle list
+  (`skin` in aiv.zrd) is used only from 1 to 7. 0 and anything above 7 leave the mech in its first camo, so a
+  ninth camo added by a mod can't be put on a mission's mechs. (0x0049fa20)
 - **Variant camos are only suffixes.** Every camo after the first is the
   primary list with `_b`, `_c` ... appended to each texture name; the files
   never list variant textures one by one.

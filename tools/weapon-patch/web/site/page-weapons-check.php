@@ -14,7 +14,7 @@ get_header();
       <h1 class="display text"><?php the_title(); ?></h1>
       <p>For MechWarrior 3 1.2 modders. Give it the weapons.json you made with mech3ax's unzbd, and it says what's wrong,
         on which line, and what it does in the game. Add your weapon-rows.txt and the Mech3Msg.dll you play with to check
-        your mech-lab rows too.</p>
+        your mech-lab rows too, and sounds.zrd.json from the same reader.zbd to check the sound names.</p>
     </div>
   </div>
 </header>

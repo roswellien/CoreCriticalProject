@@ -196,6 +196,8 @@ def check_structure(root, out):
             else:
                 seen[key.value] = key
             continue
+        if key.kind == 'str' and key.value in TOP_KEYS and val is not None and val.kind == 'list':
+            continue  # the other keys the game reads at the top: check_fields checks them
         if 'BALLISTICS' in seen and key.kind == 'str' and val is not None and is_pairs(val):
             stray.append(key)
             continue
@@ -230,8 +232,8 @@ def check_structure(root, out):
                 names=names)
     for key, val in late:
         problem(out, 'S2', 'weapons.json', key.line, None,  # rule:S2
-                f'{describe(key)} is at the top level, where only VERSION and BALLISTICS belong. '
-                'The game ignores it.')
+                f'{describe(key)} is at the top level, where the game reads only VERSION, BALLISTICS and the '
+                'warning sounds. It ignores this.')
     if ballistics is None:
         problem(out, 'S2', 'weapons.json', top.line, None,  # rule:S2
                 'There is no BALLISTICS list, so the file has no weapons.')
@@ -265,21 +267,332 @@ def check_structure(root, out):
         if name.value in first_seen:
             problem(out, 'S6', 'weapons.json', name.line, name.value,  # rule:S6
                     f'{name.value} is in the weapons list twice (lines {first_seen[name.value]} and {name.line}). '
-                    'Keep one: which copy the game uses isn\'t certain.')
+                    'Keep one: the game reads the first copy for both.')
         else:
             first_seen[name.value] = name.line
         keys = {}
         for f in fields.value[::2]:
             if f.value in keys:
                 problem(out, 'S7', 'weapons.json', f.line, name.value,  # rule:S7
-                        f'{name.value} has {f.value} twice (lines {keys[f.value]} and {f.line}). The shipped file has '
-                        'one such pair too, so it doesn\'t break the game, but check it\'s what you meant.',
+                        f'{name.value} has {f.value} twice (lines {keys[f.value]} and {f.line}). The game reads the first. '
+                        'The shipped file has one such pair too, so it doesn\'t break the game, but check it\'s what '
+                        'you meant.',
                         severity='note')
             else:
                 keys[f.value] = f.line
         good.append((name, fields))
         prev = name.value
     return good, defs, stray
+
+
+# ---- the fields: what the game reads in each block, and how ----
+
+def load_fields():
+    """The field table shared with the page: the JSON between /*FIELDS*/ and /*END*/ in web/weapon-check.js. Its
+    contexts are the modding reference's weapons.zrd registry (src/upgrades/reference/reference_weapons.cpp) and its
+    read kinds the ported readers' (zwep_init.cpp, weapon.cpp); test_weapon_check.py holds it to both."""
+    js = (HERE / 'web' / 'weapon-check.js').read_text()
+    return json.loads(js[js.index('/*FIELDS*/') + len('/*FIELDS*/'):js.index('/*END*/')])
+
+
+FIELDS = load_fields()
+TOP_KEYS = set(FIELDS['contexts']['top'])
+
+
+def is_decimal(node):
+    return node.kind == 'num' and any(c in node.value for c in '.eE')
+
+
+def game_find(node, key):
+    """The reader's find (0x5569e0): the first string equal to `key` anywhere in the list, depth first, in order, as
+    (that string, the item after it or None), or None."""
+    for i, item in enumerate(node.value):
+        if item.kind == 'list':
+            hit = game_find(item, key)
+            if hit:
+                return hit
+        elif item.kind == 'str' and item.value == key:
+            return item, (node.value[i + 1] if i + 1 < len(node.value) else None)
+    return None
+
+
+def first_value(found):
+    """The first value in a found key's list, or None."""
+    if not found or found[1] is None or found[1].kind != 'list' or not found[1].value:
+        return None
+    return found[1].value[0]
+
+
+def form_problem(kind, node, spec):
+    """What goes wrong when `node` sits where the reader takes `kind`, or None. Raw reads take the four bytes as they
+    are, so the other form of number is misread, not converted."""
+    if kind == 'd':
+        if node.kind != 'num':
+            return f'{describe(node)} is where a number goes, so the game reads nonsense here.'
+        if not is_decimal(node) and int(node.value) != 0:
+            gets = 'almost 0' if int(node.value) > 0 else 'not a number at all'
+            return (f'{node.value} is a whole number where the game reads a decimal, so it reads it as {gets}. '
+                    f'Write {node.value}.0.')
+    elif kind == 'w':
+        if node.kind != 'num':
+            return f'{describe(node)} is where a whole number goes, so the game reads nonsense here.'
+        if is_decimal(node) and float(node.value) != 0:
+            return f'{node.value} is a decimal where the game reads a whole number, so it reads a huge wrong number.'
+    elif kind == 'i':
+        if is_decimal(node):
+            return f'{node.value} is a decimal where the game takes a whole number, so it ignores it and keeps its default.'
+        if node.kind != 'num':
+            return f'{describe(node)} is where a whole number goes, so the game ignores it and keeps its default.'
+    elif kind in ('f', 'c'):
+        if node.kind != 'num':
+            return f'{describe(node)} is where a number goes, so the game ignores it and keeps its default.'
+    elif kind == 'b':
+        if node.kind == 'str' and node.value.lower() in ('true', 'on', 'false', 'off'):
+            return None
+        if is_decimal(node):
+            return f'{node.value} is a decimal where a switch goes (0 or 1), so the game ignores it.'
+        if node.kind != 'num':
+            return f'{describe(node)} is where a switch goes (0 or 1, true or false), so the game ignores it.'
+    elif node.kind != 'str':
+        what = FIELDS['names'][kind]
+        if spec.get('safe'):
+            return f'{describe(node)} is where {what} goes, so the game ignores it.'
+        return f'{describe(node)} is where {what} goes; the game takes a number there for text, which can crash it.'
+    return None
+
+
+def check_values(who, where, key, spec, values, out):
+    """One field's values against its spec."""
+    items = values.value
+    lead = key if where is None else f'{where}: {key}'
+    if 'rep' in spec or 'pairs' in spec:
+        if 'max' in spec and len(items) > spec['max']:
+            problem(out, 'F2', 'weapons.json', values.line, who,  # rule:F2
+                    f'{lead} has {len(items)} entries and the game has room for {spec["max"]}. The original '
+                    'game writes the rest over the fields after them; this rebuild uses the first '
+                    f'{spec["max"]}.')
+        for it in items:
+            if 'rep' in spec:
+                pairs = [(spec['rep'], it)]
+            elif it.kind != 'list' or len(it.value) < len(spec['pairs']):
+                problem(out, 'F1', 'weapons.json', it.line, who,  # rule:F1
+                        f'{where}: each entry of {key} is a list of a decimal and an animation name, such as '
+                        '[0.5, "name"]. The game reads nonsense from this one.')
+                continue
+            else:
+                pairs = zip(spec['pairs'], it.value)
+            for kind, node in pairs:
+                text = form_problem(kind, node, spec)
+                if text:
+                    problem(out, 'F1', 'weapons.json', node.line, who, f'{lead}: {text}')  # rule:F1
+        return
+    kinds = spec['v']
+    need = spec.get('min', len(kinds))
+    if spec.get('guard') and not items:
+        return  # an empty list where the game checks the count: the shipped file's way of saying none
+    if len(items) < need:
+        misread = not (spec.get('guard') or spec.get('safe')) and kinds[0] not in ('f', 'i', 'b', 'c')
+        problem(out, 'F2', 'weapons.json', values.line, who,  # rule:F2
+                f'{lead} needs {need} {plural(need, "value", "values")} and has {len(items)}, so the game '
+                + ('reads past the end of the list: nonsense.' if misread else 'ignores it.'))
+        return
+    for kind, node in zip(kinds, items):
+        text = form_problem(kind, node, spec)
+        if text:
+            problem(out, 'F1', 'weapons.json', node.line, who, f'{lead}: {text}')  # rule:F1
+    if 'is' in spec and items[0].kind == 'num' and not is_decimal(items[0]) and int(items[0].value) != spec['is']:
+        problem(out, 'K4', 'weapons.json', items[0].line, who,  # rule:K4
+                f'{key} must be {spec["is"]}: the game refuses the whole file otherwise, and no weapon loads.')
+
+
+def direct_pairs(block):
+    v = block.value
+    return [(v[i], v[i + 1]) for i in range(0, len(v) - 1, 2) if v[i].kind == 'str' and v[i + 1].kind == 'list']
+
+
+def check_block(who, ctx, where, block, out, names, above=()):
+    """Every field of one block (`where` names it in the text; `above`, the blocks holding it as (table, block)):
+    whether the game reads it, which copy it finds, its values and the names in it."""
+    table = FIELDS['contexts'][ctx]
+    inside = above + ((table, block),)
+    pairs = direct_pairs(block)
+    direct = {id(k) for k, _ in pairs}
+    here = {k.value for k, _ in pairs}
+    for key, values in pairs:
+        name = key.value
+        if ctx == 'IMPACT' and name not in table and is_pairs(values):  # a ground type's block
+            if name not in names['soils']:
+                problem(out, 'K1', 'weapons.json', key.line, who,  # rule:K1
+                        f'{where} has a block for "{name}", which isn\'t a ground type the game knows '
+                        f'({", ".join(names["soils"])}), so it is never used: hits there use "default". Names '
+                        'must match exactly, capitals too.')
+            check_block(who, 'effect', f'{who}: IMPACT "{name}"', values, out, names, inside)
+            continue
+        spec = table.get(name)
+        if spec is None:
+            right = FIELDS['misnamed'].get(ctx, {}).get(name)
+            if right and all(x.kind == 'num' and float(x.value) == 0 for x in values.value):
+                continue  # the shipped beams' BOUNCE 0: never read, and off either way
+            if any(name in t and game_find(b, name)[0] is key for t, b in above):
+                continue  # read from a block above: its F5
+            if not name.startswith('off') and (ctx != 'top' or who is not None):
+                problem(out, 'F3', 'weapons.json', key.line, who,  # rule:F3
+                        f'{where}: the game never reads a field called {name} here, so it does nothing.'
+                        + (f' The field the game reads is {right}.' if right else
+                           ' Check the spelling (capitals count) and that it sits in the right block.'),
+                        severity='note')
+            continue
+        found = game_find(block, name)
+        if found[0] is not key:
+            if id(found[0]) not in direct:  # a copy at this level is S2's or S7's
+                problem(out, 'F4', 'weapons.json', key.line, who,  # rule:F4
+                        f'{where}: the game doesn\'t read this {name}. It looks through the blocks in order and '
+                        f'finds the {name} at line {found[0].line}, inside an earlier block, first. Move this {name} '
+                        'above that block.')
+            continue
+        if 'block' in spec:
+            check_block(who, spec['block'], f'{where}: {name}', values, out, names, inside)
+            continue
+        if 'records' in spec:
+            continue
+        check_values(who, where if who is not None else None, name, spec, values, out)
+        kinds = [spec['rep']] * len(values.value) if 'rep' in spec else spec.get('v', [])
+        for kind, node in zip(kinds, values.value):
+            if kind == 'snd' and node.kind == 'str' and names['sounds'] is not None and \
+                    node.value not in names['sounds']:
+                problem(out, 'N1', 'weapons.json', node.line, who,  # rule:N1
+                        f'{where}: {name} names the sound "{node.value}", which sounds.zrd doesn\'t have, so the '
+                        'game plays nothing for it. Names must match exactly, capitals too.')
+    for name in table:
+        if name in here or 'records' in table[name]:
+            continue
+        found = game_find(block, name)
+        if not found:
+            continue
+        outer = next(((k, v) for k, v in pairs if (game_find(v, name) or (None,))[0] is found[0]), None)
+        if outer is None:
+            continue  # a loose string at this level: S2's, S5's
+        inner = 'effect' if ctx == 'IMPACT' and outer[0].value not in table else \
+            table.get(outer[0].value, {}).get('block')
+        own = inner is not None and name in FIELDS['contexts'][inner]
+        block_name = f'"{outer[0].value}"' if ctx == 'IMPACT' and outer[0].value not in table else outer[0].value
+        problem(out, 'F5', 'weapons.json', found[0].line, who,  # rule:F5
+                f'{where} has no {name} of its own, so the game takes the {name} inside {block_name} (line '
+                f'{found[0].line}) as its own'
+                + (f', as well as {block_name}\'s. Give it its own {name}, above {block_name}.' if own else
+                   f': it counts everywhere, not only in {block_name}.'),
+                severity='error' if own else 'note')
+    if ctx == 'effect':
+        effect, model = game_find(block, 'EFFECT'), game_find(block, 'MODEL')
+        if effect and model:
+            problem(out, 'K5', 'weapons.json', model[0].line, who,  # rule:K5
+                    f'{where}: the game reads MODEL only when a block has no EFFECT, so this MODEL is never shown.',
+                    severity='note')
+
+
+def sound_names(text, out):
+    """The names in sounds.zrd: each SETS entry's and each SOUND_GROUPS group's, or None when it can't be read."""
+    try:
+        root = parse_json(text)
+    except JsonError as e:
+        problem(out, 'N0', 'sounds.zrd.json', e.line, None,  # rule:N0
+                f'sounds.zrd.json isn\'t valid JSON at line {e.line}, column {e.column}: {e.what}. Its sound names '
+                'were not checked.')
+        return None
+    sets = game_find(root, 'SETS') if root.kind == 'list' else None
+    if not sets or sets[1] is None or sets[1].kind != 'list':
+        problem(out, 'N0', 'sounds.zrd.json', root.line, None,  # rule:N0
+                'sounds.zrd.json has no SETS list, so its sound names were not checked.')
+        return None
+    names = set()
+    lists = [x for x in sets[1].value[1::2] if x.kind == 'list']
+    groups = game_find(root, 'SOUND_GROUPS')
+    if groups and groups[1] is not None and groups[1].kind == 'list':
+        lists.append(groups[1])
+    for entries in lists:
+        for entry in entries.value:
+            if entry.kind == 'list' and entry.value and entry.value[0].kind == 'str':
+                names.add(entry.value[0].value)
+    return names
+
+
+def soil_names(text, out):
+    """The ground types: the game's own six, then soils.zrd's (its first list), or None when it can't be read."""
+    try:
+        root = parse_json(text)
+    except JsonError as e:
+        problem(out, 'N0', 'soils.zrd.json', e.line, None,  # rule:N0
+                f'soils.zrd.json isn\'t valid JSON at line {e.line}, column {e.column}: {e.what}. The stock ground '
+                'types were used instead.')
+        return None
+    if root.kind != 'list' or not root.value or root.value[0].kind != 'list':
+        problem(out, 'N0', 'soils.zrd.json', root.line, None,  # rule:N0
+                'soils.zrd.json should be one list of ground type names. The stock ground types were used instead.')
+        return None
+    names = list(FIELDS['soils'][:6])
+    for x in root.value[0].value:
+        if x.kind == 'str' and x.value not in names:
+            names.append(x.value)
+    return names
+
+
+def check_fields(top, good, defs, out, names):
+    """Each weapon's fields as the game reads them, the names it looks up, and the rules between fields."""
+    check_block(None, 'top', 'The file', top, out, names)
+    ballistics = game_find(top, 'BALLISTICS')
+    if ballistics[1] is None or ballistics[1].kind != 'list':
+        return
+    first = {}
+    for name, fields in good:
+        found = game_find(ballistics[1], name.value)
+        if found[0] is not name and found[0].value not in first:
+            problem(out, 'N2', 'weapons.json', name.line, name.value,  # rule:N2
+                    f'{name.value}: the game looks each weapon up by its name through the whole weapons list, and '
+                    f'finds "{name.value}" first at line {found[0].line}, inside an earlier weapon, so it reads the '
+                    f'wrong fields for {name.value}. Move {name.value} above that weapon.')
+            continue
+        first.setdefault(name.value, name)
+        if found[0] is not name:
+            continue  # the second copy of a weapon: S6
+        check_block(name.value, 'weapon', name.value, fields, out, names)
+        burst = game_find(fields, 'BURST')
+        for key, hit in (('BURST', game_find(burst[1], 'wep') if burst and burst[1] is not None else None),
+                         ('U_DESIGNATE_AIRSTRIKE', game_find(fields, 'U_DESIGNATE_AIRSTRIKE'))):
+            node = first_value(hit)
+            if node is not None and node.kind == 'str' and node.value not in defs:
+                problem(out, 'K2', 'weapons.json', node.line, name.value,  # rule:K2
+                        f'{name.value}: {key} names the weapon "{node.value}", which isn\'t in the weapons list, so '
+                        'it does nothing. Names must match exactly, capitals too.')
+        beam = game_find(fields, 'BEAM')
+        rate = game_find(fields, 'FIRE_RATE')
+        if beam is None and rate is None:
+            problem(out, 'K3', 'weapons.json', name.line, name.value,  # rule:K3
+                    f'{name.value} has no FIRE_RATE. The game divides by it to size its store of shots in flight, '
+                    'so without one that size comes out as nonsense. Every weapon the game ships has one.')
+        rate = first_value(rate)
+        if rate is not None and rate.kind == 'num' and is_decimal(rate):
+            r = float(rate.value)
+            if r <= 0:
+                problem(out, 'K3', 'weapons.json', rate.line, name.value,  # rule:K3
+                        f'{name.value}: FIRE_RATE {rate.value} isn\'t above 0, so the time between shots (1 / '
+                        'FIRE_RATE) is endless or below 0. FIRE_RATE is shots per second.')
+            elif beam is None and 1 / r > 60:
+                problem(out, 'K3', 'weapons.json', rate.line, name.value,  # rule:K3
+                        f'{name.value}: FIRE_RATE is shots per second, so {rate.value} fires once every '
+                        + (f'{int(1 / r + 0.5)} seconds' if 1 / r < 1e9 else 'billion seconds or more') +
+                        '. Beams keep a tiny FIRE_RATE; a weapon that isn\'t a beam '
+                        'needs a real one, such as 0.25 for a shot every 4 seconds.', severity='note')
+        if beam is not None:
+            vel = game_find(fields, 'VELOCITY')
+            if vel:
+                problem(out, 'K3', 'weapons.json', vel[0].line, name.value,  # rule:K3
+                        f'{name.value}: a beam ignores VELOCITY; its speed comes from BEAM\'s TIME_TO_MAX_RANGE.',
+                        severity='note')
+            mass = game_find(fields, 'MASS')
+            if mass and mass[1] is not None and game_find(mass[1], 'ammo'):
+                problem(out, 'K3', 'weapons.json', mass[0].line, name.value,  # rule:K3
+                        f'{name.value} is a beam with MASS ammo. No beam the game ships has ammo; check it\'s what '
+                        'you meant.', severity='note')
 
 
 def parse_row_line(line):
@@ -348,9 +661,11 @@ def dll_knows(dll, value):
         return False
 
 
-def check(weapons_text=None, rows_text=None, dll=None):
+def check(weapons_text=None, rows_text=None, dll=None, sounds_text=None, soils_text=None):
     """The problems, in the order the page shows them, and a summary."""
     out = []
+    names = {'sounds': sound_names(sounds_text, out) if sounds_text is not None else None,
+             'soils': (soil_names(soils_text, out) if soils_text is not None else None) or FIELDS['soils']}
     summary = {'weapons': None, 'rows': None}
     good, defs, stray = [], {}, []
     have_json = weapons_text is not None
@@ -365,6 +680,9 @@ def check(weapons_text=None, rows_text=None, dll=None):
         else:
             good, defs, stray = check_structure(root, out)
             summary['weapons'] = len(good)
+            if root.kind == 'list' and len(root.value) == 1 and root.value[0].kind == 'list' and \
+                    game_find(root.value[0], 'BALLISTICS'):
+                check_fields(root.value[0], good, defs, out, names)
     out.sort(key=lambda p: p['code'] != 'S3')  # the early-closed list first: it explains the rest
 
     ids, why = (None, None)
@@ -453,6 +771,8 @@ def main(argv=None):
     parser.add_argument('weapons', type=Path, nargs='?', help='weapons.json from unzbd')
     parser.add_argument('--rows', type=Path, help='weapon-rows.txt')
     parser.add_argument('--msg-dll', type=Path, help='the Mech3Msg.dll you play with')
+    parser.add_argument('--sounds', type=Path, help='sounds.zrd.json from unzbd, to check sound names')
+    parser.add_argument('--soils', type=Path, help='soils.zrd.json from unzbd, when a mod changes the ground types')
     parser.add_argument('--json', action='store_true', help='print the problems as JSON')
     args = parser.parse_args(argv)
     if not (args.weapons or args.rows):
@@ -460,7 +780,9 @@ def main(argv=None):
     try:
         problems, summary = check(read_text(args.weapons) if args.weapons else None,
                                   read_text(args.rows) if args.rows else None,
-                                  args.msg_dll.read_bytes() if args.msg_dll else None)
+                                  args.msg_dll.read_bytes() if args.msg_dll else None,
+                                  read_text(args.sounds) if args.sounds else None,
+                                  read_text(args.soils) if args.soils else None)
     except OSError as e:
         print(f'refused: {e}', file=sys.stderr)
         return 2
