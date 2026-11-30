@@ -226,6 +226,7 @@ class ChangelogTests(unittest.TestCase):
             return {
                 "user": {"id": author}, "author_association": "OWNER",
                 "body": f"<!-- corecritical-discord-nightly:{day} -->\n" + json.dumps(value),
+                "created_at": f"{day}T19:00:00Z",
             }
 
         today = record()
@@ -235,12 +236,54 @@ class ChangelogTests(unittest.TestCase):
         self.assertIsNone(dc.staged_inputs([record(value={"skip": True})], DAY))
         for comments in (
             [], [today, today], [record(author=123)], [record("2026-11-25")],
+            [{**today, "created_at": f"{DAY}T04:00:00Z"}], [{**today, "created_at": None}],
             [record(value={"skip": 1})], [record(value={"version": "1.0.62-preview"})],
             [record(value={"version": "invalid", "updates": ["x"], "known_issues": []})],
             [record("2026-11-25")] * 99 + [today],
         ):
             with self.subTest(count=len(comments)), self.assertRaises(dc.ChangelogError):
                 dc.staged_inputs(comments, DAY)
+
+    def test_collection_requires_locked_issue(self):
+        env = {
+            "GITHUB_EVENT_NAME": "schedule", "GITHUB_REPOSITORY": dc.REPO,
+            "GITHUB_REF": dc.REF, "GITHUB_RUN_ATTEMPT": "1", "GH_TOKEN": "fixture",
+        }
+        request = Mock(return_value={"locked": False})
+        with self.assertRaisesRegex(dc.ChangelogError, "must be locked"):
+            dc.collect_nightly(DAY, env, request)
+        request.assert_called_once()
+        request = Mock(side_effect=[{"locked": True}, [{
+            "user": {"id": dc.QUEUE_OWNER_ID}, "author_association": "OWNER",
+            "created_at": f"{DAY}T19:00:00Z",
+            "body": f"<!-- corecritical-discord-nightly:{DAY} -->\n" + json.dumps({"skip": True}),
+        }]])
+        self.assertIsNone(dc.collect_nightly(DAY, env, request))
+        self.assertIn(f"/issues/{dc.QUEUE_ISSUE}/comments?", request.call_args.args[0])
+
+    def test_only_explicit_rate_limit_retries_and_rechecks_destination(self):
+        request = Mock(side_effect=[listing(42), TARGET, dc.DiscordRateLimit(1.5), listing(42), TARGET, RECEIPT])
+        sleep = Mock()
+        self.assertTrue(dc.send_once(NAME, DAY, "42", "token", WEBHOOK, {}, request, lambda: DAY, sleep))
+        sleep.assert_called_once_with(1.75)
+        self.assertEqual(request.call_count, 6)
+        request = Mock(side_effect=[listing(42), TARGET, dc.DiscordRateLimit(1.5), listing(42), TARGET, dc.DiscordRateLimit(1.5)])
+        with self.assertRaisesRegex(dc.ChangelogError, "both attempts"):
+            dc.send_once(NAME, DAY, "42", "token", WEBHOOK, {}, request, lambda: DAY, Mock())
+        self.assertEqual(request.call_count, 6)
+
+    def test_rate_limit_header_is_scoped_and_bounded(self):
+        for url, headers, expected in (
+            (WEBHOOK + "?wait=true", {"Retry-After": "1.5"}, dc.DiscordRateLimit),
+            (WEBHOOK, {"Retry-After": "999"}, dc.ChangelogError),
+            ("https://api.github.com/example", {"Retry-After": "1.5"}, dc.ChangelogError),
+        ):
+            with patch.object(dc.urllib.request, "build_opener") as build:
+                build.return_value.open.side_effect = urllib.error.HTTPError(url, 429, url, headers, None)
+                with self.assertRaises(expected) as caught:
+                    dc.read_json(url, payload={})
+                self.assertIs(type(caught.exception), expected)
+                self.assertNotIn(url, str(caught.exception))
 
     def test_collect_dry_validates_without_webhook_or_reservation(self):
         env = {

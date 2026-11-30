@@ -5,6 +5,7 @@ import json
 import os
 import re
 import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -13,7 +14,8 @@ from zoneinfo import ZoneInfo
 
 REPO = "roswellien/CoreCriticalProject"
 REF = "refs/heads/develop"
-QUEUE_ISSUE = 525
+QUEUE_ISSUE = 731
+MAX_RATE_LIMIT_WAIT = 90
 QUEUE_OWNER_ID = 234812136
 GUILD = "1562413268843110492"
 CHANNEL = "1575495199998742598"
@@ -31,13 +33,24 @@ class ChangelogError(Exception):
     """A safe, fixed diagnostic that never includes transport details."""
 
 
+class DiscordRateLimit(ChangelogError):
+    """An explicit Discord rejection with a bounded retry delay."""
+    def __init__(self, seconds):
+        super().__init__("Discord rate limited delivery")
+        self.seconds = seconds
+
+
 class NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, request, fp, code, msg, headers, newurl):
         return None
 
 
+def mountain_zone():
+    return ZoneInfo("America/Denver")
+
+
 def today_mountain():
-    return dt.datetime.now(ZoneInfo("America/Denver")).date().isoformat()
+    return dt.datetime.now(mountain_zone()).date().isoformat()
 
 
 def units(text):
@@ -142,6 +155,12 @@ def read_json(url, *, headers=None, payload=None, max_bytes=131072, response_typ
             result = json.loads(raw)
     except urllib.error.HTTPError as error:
         with error:
+            if error.code == 429 and payload is not None and WEBHOOK.fullmatch(url.removesuffix("?wait=true")):
+                retry = error.headers.get("Retry-After", "") if error.headers is not None else ""
+                if re.fullmatch(r"[0-9]{1,4}(?:\.[0-9]{1,6})?", retry):
+                    wait = float(retry)
+                    if 0 <= wait <= MAX_RATE_LIMIT_WAIT:
+                        raise DiscordRateLimit(wait) from None
             raise ChangelogError(f"Provider rejected request (HTTP {error.code})") from None
     except (OSError, ValueError, RecursionError):
         raise ChangelogError("Provider response unavailable or invalid") from None
@@ -195,21 +214,27 @@ def reserve_preflight(name, token, webhook, request=read_json):
 
 
 def send_once(
-    name, day, artifact_id, token, webhook, payload, request=read_json, today=today_mountain
+    name, day, artifact_id, token, webhook, payload, request=read_json, today=today_mountain, sleep=time.sleep
 ):
     if not re.fullmatch(r"[1-9][0-9]{0,21}", artifact_id):
         raise ChangelogError("A verified reservation ID is required")
-    if reservations(name, token, request) != [int(artifact_id)]:
-        raise ChangelogError("The unique send reservation is not visible")
-    if today() != day:
-        raise ChangelogError("The report date is no longer current")
-    check_webhook(webhook, request)
-    if today() != day:
-        raise ChangelogError("The report date is no longer current")
-    try:
-        delivered = request(webhook + "?wait=true", payload=payload)
-    except ChangelogError:
-        raise ChangelogError("Discord delivery not confirmed; do not rerun") from None
+    for attempt in range(2):
+        if reservations(name, token, request) != [int(artifact_id)]:
+            raise ChangelogError("The unique send reservation is not visible")
+        if today() != day:
+            raise ChangelogError("The report date is no longer current")
+        check_webhook(webhook, request)
+        if today() != day:
+            raise ChangelogError("The report date is no longer current")
+        try:
+            delivered = request(webhook + "?wait=true", payload=payload)
+            break
+        except DiscordRateLimit as error:
+            if attempt == 1:
+                raise ChangelogError("Discord rate limited both attempts; no message sent") from None
+            sleep(error.seconds + 0.25)
+        except ChangelogError:
+            raise ChangelogError("Discord delivery not confirmed; do not rerun") from None
     message_id = delivered.get("id")
     if (
         not isinstance(message_id, str)
@@ -238,7 +263,13 @@ def staged_inputs(comments, day):
             and isinstance(body, str)
             and body.startswith(marker)
         ):
-            matches.append(body[len(marker):])
+            try:
+                created = dt.datetime.strptime(comment["created_at"], "%Y-%m-%dT%H:%M:%SZ")
+                created_day = created.replace(tzinfo=dt.timezone.utc).astimezone(mountain_zone()).date().isoformat()
+            except (KeyError, TypeError, ValueError):
+                raise ChangelogError("Cannot verify nightly record creation date") from None
+            if created_day == day:
+                matches.append(body[len(marker):])
     if len(matches) != 1 or len(matches[0]) > 16000:
         raise ChangelogError("Expected exactly one maintainer-staged report for today")
     try:
@@ -273,18 +304,20 @@ def collect_nightly(day, environment, request=read_json):
         or not environment.get("GH_TOKEN")
     ):
         raise ChangelogError("Nightly collection requires the scheduled first run on develop")
-    start = dt.datetime.combine(dt.date.fromisoformat(day), dt.time(), ZoneInfo("America/Denver"))
+    queue_url = f"https://api.github.com/repos/{REPO}/issues/{QUEUE_ISSUE}"
+    headers = {
+        "Authorization": f"Bearer {environment['GH_TOKEN']}",
+        "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+    }
+    queue = request(queue_url, headers=headers)
+    if queue.get("locked") is not True:
+        raise ChangelogError("Nightly staging issue must be locked to collaborators")
+    start = dt.datetime.combine(dt.date.fromisoformat(day), dt.time(), mountain_zone())
     since = start.astimezone(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     query = urllib.parse.urlencode({"since": since, "per_page": 100})
     comments = request(
-        f"https://api.github.com/repos/{REPO}/issues/{QUEUE_ISSUE}/comments?{query}",
-        headers={
-            "Authorization": f"Bearer {environment['GH_TOKEN']}",
-            "Accept": "application/vnd.github+json",
-            "X-GitHub-Api-Version": "2022-11-28",
-        },
-        max_bytes=262144,
-        response_type=list,
+        f"{queue_url}/comments?{query}", headers=headers, max_bytes=262144, response_type=list
     )
     return staged_inputs(comments, day)
 
