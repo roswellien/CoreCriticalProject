@@ -11,7 +11,7 @@ changes: [Changing a contract](workstreams.md#changing-a-contract).
 | --- | --- | --- | --- |
 | [1. Pack manifest](#1-pack-manifest) | 1.3 | The fields of `pack.json` | Everyone |
 | [2. Installed layout](#2-installed-layout) | 1.1 | Where payloads sit on disk and how ticks are stored | Runtime, launcher |
-| [3. Runtime content report](#3-runtime-content-report) | 1.3 | What the runtime says it found | Launcher, Mod Studio |
+| [3. Runtime content report](#3-runtime-content-report) | 1.4 | What the runtime says it found | Launcher, Mod Studio |
 | [4. Visual binding rules](#4-visual-binding-rules) | 1.4 | How visuals find the thing they dress | Runtime, mod tools, pack authors |
 | [5. Feed format](#5-feed-format) | 0 (draft) | The catalogue a launcher downloads | Launcher, pack publishers |
 
@@ -26,7 +26,7 @@ so nothing is drawn from packs at startup, and the contextual report is pending.
 The example tests also validate the binding and registry schemas directly. The runtime's
 content report emits version 1.0. Both report readers check only the first version number
 and validate against the shared report schema. Built with this schema, they accept report
-1.3 but ignore `hud`, `binding`, `ui_profile` and `ui_kind` in their displayed details.
+1.3 and 1.4 but ignore `hud`, `binding`, `ui_profile` and `ui_kind` in their displayed details.
 An older shipped reader with the old schema rejects those unknown fields, but accepts
 1.3 when it contains no unknown fields. Neither reader enforces the minor-version rule
 in contract 3 yet. HUD plan task 7 must update the launcher reader; task 8's authoring
@@ -333,8 +333,11 @@ It mounts nothing and starts no game. The document's form is
 [an example](../../tests/fixtures/packs/example-content-report.json) sits with the
 example packs, with
 [a version 1.3 example](../../tests/fixtures/packs/example-content-report-hud.json) that
-carries the `hud` object.
+carries the `hud` object, and
+[a version 1.4 example](../../tests/fixtures/packs/example-content-report-skin-lod.json)
+showing both a no-`lod` skin and a per-LOD pair.
 
+Report 1.4 splits skin inventory items by authored LOD as described below.
 Report 1.3 adds the optional `hud` object and binding details below. Report 1.0 remains
 valid without them. The written contract's version 1.1 clarified campaign names and
 version 1.2 added the `visuals.txt` rules. Neither changed the document's fields, so
@@ -372,11 +375,15 @@ For report 1.3, every UI binding has a distinct item name `game:mw3/ui/<index>`.
 `index` is its zero-based position in the manifest's `visuals` array, from 0 to 511.
 The name is at most 15 characters. This also distinguishes repeated legacy bindings.
 Report 1.0 keeps its old `game:mw3/ui` names. Do not truncate a registry path to make
-a name. Skin inventory items in `adds.skins` use `<name>/lod/0` and `<name>/lod/1`, with
-`title` holding the skin's authored name, and `target` and `kind: skin` identifying
-what they dress. Each authored LOD has one item; a no-`lod` binding has both. Names
+a name.
+
+For report 1.4, skin inventory items in `adds.skins` use `<name>/lod/0` and
+`<name>/lod/1`, with `title` holding the skin's authored name, and `target` and
+`kind: skin` identifying what they dress. Each authored LOD has one item; a no-`lod`
+binding has both. Names
 are at most 70 characters. `used` means that LOD wins under contract 4, independently
 of the other LOD. A fallback does not invent another authored inventory item.
+Reports 1.0 to 1.3 keep one item named `<name>` per skin binding.
 Other kinds keep their existing names.
 
 Every UI binding inventory item must include `ui_profile` and `ui_kind`. A typed binding
@@ -566,6 +573,8 @@ A name is lowercase letters, digits, `_` and `-`, at most 32 characters.
 - A `skin` has a `name`, shown once per target and name in the Mech Lab when either
   LOD is bound. Its optional `lod` is 0 (close) or 1 (distant). Without `lod`, its
   `textures` file serves both LODs, preserving existing packs.
+  Before 1.4, `lod` on a skin had no defined meaning and no pack we know of set it;
+  under 1.4 it selects that LOD.
 - `registry` is the existing registry file for that kind of payload. Those four kinds
   keep their present inner format unless a binding selects the typed HUD profile below.
 
@@ -612,22 +621,31 @@ registries need no migration. This new duplicate rule does not reject an old pac
   independently: the first binding that is itself used wins, and the report names
   both. A later no-`lod` skin can therefore win only the LOD left unclaimed by an
   earlier per-LOD skin. Resolve both LODs before applying fallback.
+  The two LODs of one named skin may come from different packs, each drawing its
+  file from its own pack. This mix is not a fallback and emits no warning.
 - **`ui` bindings combine per image, not per binding.** Two listed packs may both hold
   `ui` bindings and neither loses as a whole. Named HUD artwork is decided for each
   artwork name, in the same `visuals.txt` order, as
   [Combining named and legacy artwork](#combining-named-and-legacy-artwork) says. A
   legacy registry keeps matching each image by its identity.
-- **Within one pack, one binding per key.** A pack holds at most one model per target
-  and `lod`. For each skin target and `name`, it holds either one binding without
-  `lod`, or at most one `lod: 0` and one `lod: 1`. A no-`lod` binding mixed with any
+- **Within one pack, models, skins and the typed HUD profile have duplicate limits.**
+  A pack holds at most one model per target and `lod`. For each skin target and
+  `name`, it holds either one binding without `lod`, or at most one `lod: 0` and one
+  `lod: 1`. A no-`lod` binding mixed with any
   per-LOD binding, repeated no-`lod` bindings, and repeated explicit LODs are
   `visual-duplicate-binding`, regardless of their file paths or array order.
+  It holds at most one binding with `hud_profile: modular-hud-v1`, as stated above.
 - **A named skin with only one winning LOD stays listed.** After all eligible packs
   are resolved, the unbound LOD draws the bound LOD's file, as the existing one-file
   behavior does. Emit `visual-skin-lod-fallback` once per target and name in the start
-  log and on the owning source in the selected content report. Its message identifies
-  the target, skin name, missing LOD, source LOD and source pack. This distinct warning
-  makes fallback visible without mislabeling a valid skin as a target or skeleton error.
+  log and on the owning source in the selected content report. Its message names
+  the model by its plain name (for example, `thor`, without the `mech-model:` prefix
+  or any colon), the missing and source LOD numbers, and the source pack id. It must
+  not quote the skin name: the problem's place in the report (its source and item)
+  identifies the skin, keeping arbitrary skin text out of the display-safe message.
+  For example: `Model thor uses LOD 0 from pack desert for missing LOD 1.`
+  This distinct warning makes fallback visible without mislabeling a valid skin
+  as a target or skeleton error.
   A complete pair, including a legacy no-`lod` binding, emits no warning. Unselected or
   ineligible skins emit none. With no `visuals.txt`, the report remains an unordered
   inventory and emits no resolution fallback warning. The report does not decode

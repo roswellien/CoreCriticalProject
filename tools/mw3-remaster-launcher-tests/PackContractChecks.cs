@@ -222,6 +222,57 @@ namespace MW3RemasterLauncherTests
                         $"Visual kind check expected [{string.Join(", ", expectedCodes)}], got [{string.Join(", ", actual)}].");
                 }
 
+                Dictionary<string, object> Skin(int? lod, string name = "Test skin",
+                    string target = "mech-model:thor")
+                {
+                    var skin = Visual("skin", target, "textures");
+                    skin["name"] = name;
+                    if (lod.HasValue) skin["lod"] = lod.Value;
+                    return skin;
+                }
+                void CheckSkinLods(int?[] lods, params string[] expectedCodes)
+                {
+                    try { Check(lods.Select(lod => Skin(lod)).ToArray(), expectedCodes); }
+                    catch (Exception error)
+                    {
+                        var description = string.Join(", ", lods.Select(lod =>
+                            lod.HasValue ? lod.Value.ToString() : "absent"));
+                        throw new Exception($"Skin LODs [{description}]: {error.Message}", error);
+                    }
+                }
+
+                foreach (var lods in new[]
+                {
+                    new int?[] { null }, new int?[] { 0 }, new int?[] { 1 },
+                    new int?[] { 0, 1 }, new int?[] { 1, 0 }
+                })
+                    CheckSkinLods(lods);
+
+                // A missing lod occupies both slots, including when it follows an
+                // explicit lod. Reuse the same path so duplicate checks cannot key on files.
+                foreach (var lods in new[]
+                {
+                    new int?[] { 0, null }, new int?[] { null, 0 },
+                    new int?[] { 1, null }, new int?[] { null, 1 },
+                    new int?[] { null, null }, new int?[] { 0, 0 }, new int?[] { 1, 1 }
+                })
+                {
+                    CheckSkinLods(lods, "visual-duplicate-binding");
+                    CheckSkinLods(lods.Reverse().ToArray(), "visual-duplicate-binding");
+                }
+                Check(new[]
+                {
+                    Skin(0, "Alpha"), Skin(0, "Beta"),
+                    Skin(0, "Alpha", "mech-model:atlas"), Skin(1, "Alpha")
+                });
+                foreach (var invalidLod in new[] { "-1", "2", "true", "\"0\"", "null", "0.0" })
+                {
+                    var skin = Skin(null);
+                    // Preserve 0.0 as authored JSON rather than serializing it as integer 0.
+                    skin["lod"] = JsonSerializer.Deserialize<JsonElement>(invalidLod);
+                    Check(new[] { skin }, "manifest-invalid");
+                }
+
                 Check(new[] { Visual("model", "mech-model:thor", "mesh", "textures", "normals", "materials") });
                 Check(new[] { Visual("skin", "mech-model:thor", "textures", "normals") });
                 foreach (var target in new[] { "world:c1", "mission:c1/2" })

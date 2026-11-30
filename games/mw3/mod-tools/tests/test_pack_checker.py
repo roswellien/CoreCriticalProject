@@ -457,6 +457,20 @@ class PackCheckerTests(unittest.TestCase):
         self.assertIn("-- not used", output)
         self.assertIn("1 error, 0 warnings", output)
 
+    def test_report_1_4_skin_lod_items_are_read_and_displayed(self) -> None:
+        pack = copy_pack(EXAMPLES / "valid" / "visuals-only", self.root / "visuals-only")
+        text = (EXAMPLES / "example-content-report-skin-lod.json").read_text(encoding="utf-8")
+        report = pack_checker.parse_report(text)
+        self.assertEqual(report["report_version"], "1.4")
+        runtime = FakeRuntime(output=text)
+
+        exit_code, output = self.run_checker(self.runtime_arguments(pack), runtime)
+
+        self.assertEqual(exit_code, 0)
+        self.assertIn("Example Stripe/lod/0", output)
+        self.assertIn("Example Stripe/lod/1", output)
+        self.assertIn("0 errors, 0 warnings", output)
+
     def test_report_with_an_unknown_major_version_is_refused(self) -> None:
         pack = copy_pack(EXAMPLES / "valid" / "gameplay-only", self.root / "gameplay-only")
         report = make_report("example-gameplay")

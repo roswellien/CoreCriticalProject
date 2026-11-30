@@ -146,6 +146,18 @@ public static class ContentReportChecks
 
         var future = Example(); future["report_version"] = "2.0"; Refuse(future, "major version");
         future["report_version"] = "1.42"; Parse(future);
+        var skinLodExample = File.ReadAllText(Path.Combine(
+            PackContractChecks.FindRepositoryRoot(),
+            "tests/fixtures/packs/example-content-report-skin-lod.json"));
+        var skinLodReport = ContentReport.Parse(skinLodExample);
+        Assert(skinLodReport.Document.GetProperty("report_version").GetString() == "1.4" &&
+            skinLodReport.Sources.Count == 2, "The report 1.4 skin LOD example must parse.");
+        foreach (var source in skinLodReport.Sources)
+        {
+            foreach (var lod in new[] { 0, 1 })
+                Assert(source.Details.Contains($"skins: Example Stripe/lod/{lod}"),
+                    $"Report 1.4 lost skin LOD {lod} for {source.Id}.");
+        }
         foreach (var select in new Func<JsonObject, JsonObject>[]
         {
             root => root,

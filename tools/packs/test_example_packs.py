@@ -97,6 +97,31 @@ class ExamplePacks(unittest.TestCase):
         keywords = [v.keyword for v in json_schema_subset.find_violations(report, schema)]
         self.assertEqual(keywords, ["enum"])
 
+    def test_example_skin_lod_report_matches_its_schema_and_bindings(self) -> None:
+        schema = read_json(SCHEMAS / "content-report-v1.schema.json")
+        report = read_json(EXAMPLES / "example-content-report-skin-lod.json")
+        self.assertEqual(report["report_version"], "1.4")
+        self.assertEqual(json_schema_subset.find_violations(report, schema), [])
+        self.assertEqual(len(report["sources"]), 2)
+        for source, folder in zip(report["sources"], ["gameplay-and-visuals", "visuals-only"]):
+            with self.subTest(pack=folder):
+                manifest = read_json(EXAMPLES / "valid" / folder / "pack.json")
+                self.assertEqual(source["id"], manifest["id"])
+                expected_items = []
+                for skin in manifest["visuals"]:
+                    if skin["kind"] != "skin":
+                        continue
+                    lods = [skin["lod"]] if "lod" in skin else [0, 1]
+                    for lod in lods:
+                        expected_items.append({
+                            "name": f"{skin['name']}/lod/{lod}",
+                            "title": skin["name"],
+                            "target": skin["target"],
+                            "kind": "skin",
+                            "used": True,
+                        })
+                self.assertEqual(source["adds"]["skins"], expected_items)
+
 
 def base_manifest(visuals: list[dict]) -> dict:
     """A minimal valid manifest holding the given visuals; the test fills in files."""
