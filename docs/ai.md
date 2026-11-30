@@ -2691,9 +2691,10 @@ formation net, and for the refit 0x004ea260's tests in its order (no base
 up, then 0x0047a780's: no mcbwaynet, the bases busy (0x0045b740) or not
 driving, i.e. not called with M; `program_mfb_refused`), else no point.
 `mission_c1m4_lance_orders_in_the_log_headless`: F8 unselected, F8, F7 on
-an enemy (not an ally), F6 with no target, F6, F10 before M (not called)
-and after M, M (taken). Breaks: the answer's call dropped (no lines); the
-not-called test dropped (F10 says no field base point).
+an enemy (not an ally), F6 with no target, F6, F10 before M (not called),
+F10 while the bases repair the player (busy), and after the repair with
+M, M again (taken). Breaks: the answer's call dropped (no lines); the
+not-called test dropped, or the busy one (F10 says no field base point).
 
 **A dead pilot's triggers** (0x4d8a00 -> 0x49e540 -> 0x49e4e0, ported:
 `player_takes_triggers`): when an AI pilot dies, its vlist entries that

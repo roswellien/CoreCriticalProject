@@ -18171,7 +18171,8 @@ TEST(mission_c1m4_lance_orders_reach_dominic_and_he_answers_headless) {
 }
 
 // The lance orders in the log (ours, upgrades/lance/order_log): each the player's key gives, through the program's
-// own hooks, one line naming Dominic, the order, and taken or why not; a key no lancemate hears says so.
+// own hooks, one line naming Dominic, the order, and taken or why not; a key no lancemate hears says so. F10 before
+// the bases are called, while they repair the player, and after with the bases called again.
 TEST(mission_c1m4_lance_orders_in_the_log_headless) {
   if (!have_game()) return;
   SavedMounts keep;
@@ -18204,7 +18205,9 @@ TEST(mission_c1m4_lance_orders_in_the_log_headless) {
   p.input = &input;
   upgrades::lance_order_lines().clear();
   std::vector<std::string> lines;
-  bool found = false;
+  bool found = false, on_point = false, busy_done = false, done = false, have_point = false;
+  int after = 0;
+  float dock_at[3] = {};
   {
     mech3::GameEngine engine(p, "mech3.exe -nofmv");
     engine.quiet = true;
@@ -18258,16 +18261,42 @@ TEST(mission_c1m4_lance_orders_in_the_log_headless) {
         order(0x54, true, true);    // F6 on the enemy
         order(0x56, true, false);   // F10 repair in MFB: the bases not called yet (the play report's case)
         mech3::program_mcb_command(mech3::mech_mission_player());  // M: the nearest dock point picked
+        const char* label = nullptr;
+        have_point = mech3::program_dock_point(&label, dock_at);
       } else if (frames == 61 && pt) {
-        mech3::program_mcb_command(mech3::mech_mission_player());  // M again: the bases called
-      } else if (frames == 62 && pt) {
-        order(0x56, true, false);  // F10 again: taken
-        lines = upgrades::lance_order_lines();
+        mech3::program_mcb_command(mech3::mech_mission_player());  // M again: the bases called for the player
+        const char* label = nullptr;
+        if (!have_point) have_point = mech3::program_dock_point(&label, dock_at);
+      } else if (frames > 61 && pt && !done) {
+        // The player's own repair (W12's way): onto the dock point, powered down, at the contact; F10 during it.
+        void* player = mech3::mech_mission_player();
+        const mech3::DockSummary d = mech3::program_dock_summary();
+        if (d.front == 2 && !on_point && have_point) {
+          const float at[3] = {dock_at[0], ground_under(dock_at[0], dock_at[1] + 100.0f, dock_at[2]), dock_at[2]};
+          mech3::move_mech(player, at, 0.0f);
+          mech3::mech_power(player, 1);
+          on_point = true;
+        }
+        if (d.front == 4 && d.busy && !busy_done) {
+          order(0x56, true, false);  // F10 mid-repair of the player: busy (the play report's first case)
+          busy_done = true;
+        }
+        if (busy_done && !after && (d.front == 0 || d.front == 7)) {  // the repair over: powered up, M, M, F10
+          mech3::mech_power(player, 0);
+          after = frames;
+        }
+        if (after && frames == after + 1) mech3::program_mcb_command(player);
+        if (after && frames == after + 2) mech3::program_mcb_command(player);
+        if (after && frames == after + 3) {
+          order(0x56, true, false);  // F10 with the bases called again: taken
+          lines = upgrades::lance_order_lines();
+          done = true;
+        }
       }
     };
     CountingPump pump;
-    pump.limit = 3000;
-    pump.stop = [&] { return frames > 62 || (frames > 3 && !found); };
+    pump.limit = 12000;
+    pump.stop = [&] { return done || frames > 8000 || (frames > 3 && !found); };
     app.run(pump);
     mech3::missions().cleanup(false);
     app.stop_game();
@@ -18283,8 +18312,10 @@ TEST(mission_c1m4_lance_orders_in_the_log_headless) {
                       "lance order: attack my target (10): no one heard it: no target",
                       "lance order: Dominic Paine: attack my target (10): taken",
                       "lance order: Dominic Paine: repair in MFB (12): refused: the field bases are not called (M)",
+                      "lance order: Dominic Paine: repair in MFB (12): refused: the field bases are busy",
                       "lance order: Dominic Paine: repair in MFB (12): taken",
                   }));
+  EXPECT(on_point && busy_done && done);
   upgrades::lance_order_lines().clear();
   zrdr::close_archives(true);
   mech3::reset_states();
