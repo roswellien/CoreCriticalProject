@@ -440,7 +440,7 @@ public sealed class PackEntryTicks
 
     // The caller holds GameUpdateGate throughout installation/uninstallation.
     internal IReadOnlyList<PackEntryWarning> InstallDefaults(PackManifest pack,
-        IEnumerable<PackManifest> installedPacks)
+        IEnumerable<PackManifest> installedPacks, Action? completeInstall = null)
     {
         if (!pack.HasGameplay) return [];
         var warnings = new List<PackEntryWarning>();
@@ -466,6 +466,8 @@ public sealed class PackEntryTicks
                     Warn(warnings, entry.Id, refusal.Message);
                 }
             }
+            // Include the visuals selection in the tick journal's commit boundary.
+            completeInstall?.Invoke();
             return warnings;
         }
         catch (Exception failure)

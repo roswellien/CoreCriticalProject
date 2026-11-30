@@ -11,6 +11,9 @@ public sealed class PackContentRow(PackManifest? manifest, ContentSource? source
     public string Author => Manifest?.Author ?? "";
     public bool CanManage => Manifest != null && source?.IsPlayerMod != true;
     public bool HasGameplay => CanManage && Manifest!.HasGameplay;
+    public bool HasVisuals => CanManage && Manifest!.HasVisuals;
+    public bool CanEnableLegacy => CanManage && Manifest!.SchemaVersion != 3;
+    public bool VisualsEnabled => Manifest?.VisualsEnabled == true;
     public bool IsEnabled
     {
         get => Manifest?.IsEnabled == true;

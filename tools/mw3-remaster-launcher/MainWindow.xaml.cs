@@ -241,13 +241,14 @@ namespace MW3RemasterLauncher
             BtnInstallPack.IsEnabled = BtnInspectConflicts.IsEnabled = game.Playable && !_nativeSessionActive && !_assetInstallActive;
             TxtEnvironmentMigration.Visibility = Visibility.Collapsed;
             TxtPackLibraryStatus.Text = game.Playable
-                ? $"{game.Name} packs, grouped by type. Install {game.PackExtension} files or drag them into this window."
+                ? $"{game.Name} packs, highest priority first. Install {game.PackExtension} files or drag them into this window."
                 : $"{game.Name} support is planned. Its {game.PackExtension} content and {game.UpdateExtension} updates will have their own library. Installation is not available yet.";
         }
 
         private void DisplayPackRows()
         {
             var manager = _libraryPackMgr ?? _packMgr;
+            manager.RefreshVisualsSelection();
             var report = manager.ContentReportState.Report;
             var game = GameCatalog.Get(manager.GameId);
             if (!game.Playable)
@@ -257,10 +258,13 @@ namespace MW3RemasterLauncher
             else
                 TxtPackEmpty.Text = "No content reported or installed packs. Choose Install New Pack to add one.";
             var view = System.Windows.Data.CollectionViewSource.GetDefaultView(PackContentRow.Build(manager.Packs, report));
-            view.GroupDescriptions.Add(new System.Windows.Data.PropertyGroupDescription(nameof(PackContentRow.Category)));
+            // Category grouping would pull a lower-priority visual ahead of another category.
+            if (!manager.Packs.Any(pack => pack.SchemaVersion == 3))
+                view.GroupDescriptions.Add(new System.Windows.Data.PropertyGroupDescription(nameof(PackContentRow.Category)));
             ListPacks.ItemsSource = view;
             TxtContentReportStatus.Text = manager.ContentReportState.Status;
             if (report?.ProblemsText.Length > 0) TxtContentReportStatus.Text += "\n" + report.ProblemsText;
+            if (manager.VisualsStatus.Length > 0) TxtContentReportStatus.Text += "\n" + manager.VisualsStatus;
         }
 
         private async void RefreshContentReport_Click(object sender, RoutedEventArgs e)
@@ -562,27 +566,31 @@ namespace MW3RemasterLauncher
                 new PackEntriesWindow(_libraryPackMgr ?? _packMgr, pack) { Owner = this }.ShowDialog();
         }
 
-        private void BtnMoveUp_Click(object sender, RoutedEventArgs e)
+        private void PackVisualsCheckbox_Click(object sender, RoutedEventArgs e)
         {
-            if (sender is Button btn && btn.Tag is PackManifest pack)
-            {
-                _packMgr.MovePriority(pack, -1);
-                DisplayPackRows();
-                _settingsMgr.Current.ActivePacks = _packMgr.GetActivePackIds();
-                _settingsMgr.Save();
-            }
+            if (sender is not CheckBox checkbox || checkbox.Tag is not PackManifest pack) return;
+            string? error = null;
+            try { (_libraryPackMgr ?? _packMgr).SetVisualsEnabled(pack, checkbox.IsChecked == true); }
+            catch (Exception failure) { error = failure.Message; }
+            DisplayPackRows();
+            if (error != null) TxtContentReportStatus.Text += "\n" + error;
         }
 
-        private void BtnMoveDown_Click(object sender, RoutedEventArgs e)
+        private void ChangePackPriority(object sender, int direction)
         {
-            if (sender is Button btn && btn.Tag is PackManifest pack)
-            {
-                _packMgr.MovePriority(pack, 1);
-                DisplayPackRows();
-                _settingsMgr.Current.ActivePacks = _packMgr.GetActivePackIds();
-                _settingsMgr.Save();
-            }
+            if (sender is not Button button || button.Tag is not PackManifest pack) return;
+            string? error = null;
+            try { (_libraryPackMgr ?? _packMgr).MovePriority(pack, direction); }
+            catch (Exception failure) { error = failure.Message; }
+            DisplayPackRows();
+            if (error != null) TxtContentReportStatus.Text += "\n" + error;
+            _settingsMgr.Current.ActivePacks = _packMgr.GetActivePackIds();
+            _settingsMgr.Save();
         }
+
+        private void BtnMoveUp_Click(object sender, RoutedEventArgs e) => ChangePackPriority(sender, -1);
+
+        private void BtnMoveDown_Click(object sender, RoutedEventArgs e) => ChangePackPriority(sender, 1);
 
         private void BtnUninstallPack_Click(object sender, RoutedEventArgs e)
         {

@@ -400,8 +400,9 @@ public static class ContentReportChecks
                     ((UIElement)window.FindName("ViewMods")).Visibility = Visibility.Visible;
                     await manager.RefreshContentReportAsync();
                     await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
-                    window.UpdateLayout();
                     var list = (ListView)window.FindName("ListPacks");
+                    VirtualizingPanel.SetIsVirtualizing(list, false);
+                    window.UpdateLayout();
                     var rows = list.Items.Cast<PackContentRow>().ToArray();
                     Assert(rows.Length == 3 && rows[2].Category.Contains("Player's own") && !rows[2].CanManage,
                         "Player mod was not presented read-only.");
@@ -456,6 +457,7 @@ public static class ContentReportChecks
                     Assert(manager.ContentReportState.Report == null && manager.ContentReportState.Reason.Contains("Close the game"),
                         "Launch preparation did not cancel the active report.");
                     preparing.Invoke(window, [false]);
+                    await VisualsControls(window, manager, document);
                     Console.WriteLine("PASS: Mods & Packs opened using only a temporary library and injected report.");
                 }
                 catch (Exception error) { failure = error; }
@@ -465,6 +467,77 @@ public static class ContentReportChecks
         });
         thread.SetApartmentState(ApartmentState.STA); thread.Start(); thread.Join();
         if (failure != null) throw new Exception("Content report window failed.", failure);
+    }
+
+    private static async Task VisualsControls(MainWindow window, PackManager manager, JsonObject document)
+    {
+        var flags = BindingFlags.Instance | BindingFlags.NonPublic;
+        var running = false;
+        typeof(PackEntryTicks).GetField("gameIsRunning", flags)!.SetValue(manager.EntryTicks,
+            (Func<bool>)(() => running));
+        var root = Path.GetDirectoryName(manager.ModsRoot)!;
+        manager.Packs.Clear();
+        var first = manager.InstallPack(PackVisualsListChecks.Archive(root, "first"));
+        var second = manager.InstallPack(PackVisualsListChecks.Archive(root, "second"));
+        manager.InstallPack(PackVisualsListChecks.Archive(root, "gameplay", gameplay: true, visuals: false));
+        document["problems"] = new JsonArray(
+            new JsonObject { ["code"] = "pack-visuals-unknown", ["severity"] = "warning",
+                ["message"] = "An unknown visual pack was selected.", ["file"] = "visuals.txt", ["line"] = 3 },
+            new JsonObject { ["code"] = "pack-visuals-line-invalid", ["severity"] = "warning",
+                ["message"] = "A selection line is invalid.", ["file"] = "visuals.txt", ["line"] = 4 });
+        manager.ConfigureContentReport(_ => Task.FromResult(new ContentReportResult(Parse(document), "")));
+        await manager.RefreshContentReportAsync();
+        await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+        window.UpdateLayout();
+        var list = (ListView)window.FindName("ListPacks");
+        var status = (TextBlock)window.FindName("TxtContentReportStatus");
+        Assert(status.Text.Contains("pack-visuals-unknown") && status.Text.Contains("pack-visuals-line-invalid") &&
+            status.Text.Contains("visuals.txt") && status.Text.Contains("line 3") && status.Text.Contains("line 4"),
+            "Visuals report warnings did not reach the visible report status.");
+        Assert(list.Items.Cast<PackContentRow>().Where(row => row.Manifest?.HasVisuals == true)
+            .Select(row => row.Manifest!.Id).SequenceEqual(new[] { "first", "second" }),
+            "Displayed visuals did not follow file priority.");
+        var toggles = Descendants<CheckBox>(list).Where(box => box.Visibility == Visibility.Visible &&
+            box.Content as string == "Visuals").ToArray();
+        Assert(toggles.Length == 2 && toggles.All(box => box.IsChecked == true),
+            "Visual-only packs lack their enabled whole-pack controls, or gameplay-only pack has a visuals toggle.");
+        var visualRow = Descendants<ListViewItem>(list).Single(item =>
+            ((PackContentRow)item.DataContext).Manifest?.Id == "first");
+        Assert(Descendants<Button>(visualRow).All(button => button.Content as string != "Gameplay entries..." ||
+            button.Visibility != Visibility.Visible), "Visual-only pack has a gameplay ticks control.");
+        var toggle = toggles.Single(box => ReferenceEquals(box.Tag, first));
+        toggle.IsChecked = false;
+        toggle.RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
+        await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+        window.UpdateLayout();
+        Assert(File.ReadAllText(manager.Visuals.FilePath) == "pack=second\n", "Visuals UI toggle did not persist off.");
+        toggle = Descendants<CheckBox>(list).Single(box => box.Content as string == "Visuals" && ReferenceEquals(box.Tag, first));
+        running = true;
+        toggle.IsChecked = true;
+        toggle.RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
+        await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+        window.UpdateLayout();
+        Assert(File.ReadAllText(manager.Visuals.FilePath) == "pack=second\n" && status.Text.Contains("Close the game"),
+            "Visuals UI did not preserve selection and show the running-game refusal.");
+        Assert(Descendants<CheckBox>(list).Single(box => box.Content as string == "Visuals" &&
+            ReferenceEquals(box.Tag, first)).IsChecked == false, "Refused checkbox was not restored from the file.");
+        running = false;
+        toggle = Descendants<CheckBox>(list).Single(box => box.Content as string == "Visuals" && ReferenceEquals(box.Tag, first));
+        toggle.IsChecked = true;
+        toggle.RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
+        await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+        window.UpdateLayout();
+        // Re-enabling leaves first below the still-enabled second; its existing up button changes file priority.
+        var up = Descendants<Button>(list).Single(button => ReferenceEquals(button.Tag, first) &&
+            button.ToolTip as string == "Move Up in Priority (Load First)");
+        up.RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
+        await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+        window.UpdateLayout();
+        Assert(File.ReadAllText(manager.Visuals.FilePath) == "pack=first\npack=second\n" &&
+            list.Items.Cast<PackContentRow>().Where(row => row.Manifest?.HasVisuals == true)
+                .Select(row => row.Manifest!.Id).SequenceEqual(new[] { "first", "second" }),
+            "Priority UI did not write the same order it displays.");
+        Console.WriteLine("PASS: visuals toggle, priority, refusal and report warnings rendered in Mods & Packs.");
     }
 
     public static async Task Run(bool openWindow = true)
