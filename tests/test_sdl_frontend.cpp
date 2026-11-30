@@ -85,6 +85,7 @@ int unsetenv(const char* name) { return _putenv_s(name, ""); }
 #include "frontend/sdl/mw3_recipe.h"
 #include "frontend/sdl/launcher_own.h"
 #include "mech3/game_setup.h"
+#include "rekit/game_folder.h"
 #include "rekit/status.h"
 #include "upgrades/settings/rumble.h"
 #include "upgrades/settings/upgrades.h"
@@ -9048,6 +9049,18 @@ TEST(sdl_game_folder_retries_what_a_move_left_behind) {
 }
 #endif
 
+#endif  // !_WIN32 (the old-installs tests run on Windows too: the PC run)
+// The old-installs tests' environment (ProcessEnvVar is the POSIX block's): set for the test, put back after.
+struct OldInstallsEnv {
+  std::string name, old;
+  bool had = false;
+  OldInstallsEnv(const char* n, const char* v) : name(n) {
+    if (const char* o = std::getenv(n)) had = true, old = o;
+    setenv(n, v, 1);
+  }
+  ~OldInstallsEnv() { had ? (void)setenv(name.c_str(), old.c_str(), 1) : (void)unsetenv(name.c_str()); }
+};
+
 // Old installs no uninstaller points to (ours, 2026-11-29; mw3_old_installs.h): under a check the machine's folders
 // come only from MW3_OLD_INSTALLS_ROOT (none without it); the built-in table is tools/package/known-files.txt and the
 // kit takes it; at a start an earlier Setup's folder loses only what is ours, a registered one, the launcher's (no
@@ -9069,7 +9082,7 @@ TEST(sdl_old_installs_at_the_start) {
     EXPECT(none.programs.empty() && none.roots.empty());  // a check never looks at the machine's own folders
   }
   const fs::path root = dir / "machine", wd = dir / "user", own = dir / "own" / "MechWarrior 3";
-  ProcessEnvVar stand_in("MW3_OLD_INSTALLS_ROOT", root.string().c_str());
+  OldInstallsEnv stand_in("MW3_OLD_INSTALLS_ROOT", root.string().c_str());
   const sdlfe::OldInstallPlaces places = sdlfe::mw3_old_install_places();
   EXPECT(places.programs == (std::vector<std::string>{(root / "pf64").string(), (root / "pf32").string(), (root / "userpf").string()}));
   EXPECT(places.roots == (std::vector<std::string>{(root / "pf64" / "BattleTech").string(), (root / "userpf" / "BattleTech").string()}));
@@ -9091,11 +9104,14 @@ TEST(sdl_old_installs_at_the_start) {
                  registered = root / "userpf" / "MechWarrior 3 Rebuild", launcher = root / "userpf" / "BattleTech" / "MechWarrior 3";
   setup_folder(whole, true), setup_folder(changed, true), setup_folder(registered, true), setup_folder(launcher, false);
   setup_folder(own, true);
-  // One this user can't write (an all-users folder): left whole, said once, retried quietly after.
+#if !defined(_WIN32)
+  // One this user can't write (an all-users folder): left whole, said once, retried quietly after. (Windows: an ACL,
+  // not these bits; the kit's Windows run and the Setup twins cover it.)
   const fs::path locked = root / "pf64" / "BattleTech" / "MechWarrior 3";
   setup_folder(locked, true);
   fs::permissions(locked / "data", fs::perms::owner_write, fs::perm_options::remove);
   fs::permissions(locked, fs::perms::owner_write, fs::perm_options::remove);
+#endif
   put(changed / "data" / "a.txt", "alpha, edited"), put(changed / "music" / "track02.ogg", "rip");
   game.registered = [&] { return std::vector<fs::path>{registered}; };
   const sdlfe::OldInstallsStart first = sdlfe::mw3_clear_old_installs(game, own.string(), wd.string());
@@ -9105,15 +9121,51 @@ TEST(sdl_old_installs_at_the_start) {
          !fs::exists(changed / "mw3.exe") && !fs::exists(changed / "unins000.exe"));
   EXPECT(fs::exists(registered / "mw3.exe") && fs::exists(launcher / "mw3.exe") && fs::exists(own / "mw3.exe") && fs::exists(own / "unins000.exe"));
   EXPECT(first.note.find(changed.string()) != std::string::npos && first.note.find(whole.string()) == std::string::npos);
+#if !defined(_WIN32)
   EXPECT(fs::exists(locked / "mw3.exe") && fs::exists(locked / "unins000.exe") && first.note.find(locked.string()) != std::string::npos);
+#endif
   const sdlfe::OldInstallsStart second = sdlfe::mw3_clear_old_installs(game, own.string(), wd.string());
   for (const std::string& line : second.log) std::printf("  again: %s\n", line.c_str());
-  EXPECT(second.note.empty() && fs::exists(registered / "mw3.exe") && fs::exists(locked / "mw3.exe"));
-  EXPECT(fs::exists(wd / rekit::kOldInstallsSaid));
+  EXPECT(second.note.empty() && fs::exists(registered / "mw3.exe"));
+#if !defined(_WIN32)
+  EXPECT(fs::exists(locked / "mw3.exe") && fs::exists(wd / rekit::kOldInstallsSaid));
   fs::permissions(locked, fs::perms::owner_write, fs::perm_options::add);
   fs::permissions(locked / "data", fs::perms::owner_write, fs::perm_options::add);
+#endif
   fs::remove_all(dir, ec);
 }
+
+// The places check for a Windows run (2026-11-29): what the real lookups name, the real folders only read and never
+// handed to clear_old_installs. Each candidate printed with what is in it (unins000.*, the record, the mark). On the
+// Mac and Linux the lookups name nothing; on Windows the three program folders and the roots, five folders a root.
+TEST(sdl_old_installs_real_places_listed) {
+  namespace fs = std::filesystem;
+  const char* kit = std::getenv("RE_KIT_TEST");
+  const std::string kept = kit ? kit : "";
+  unsetenv("RE_KIT_TEST");  // the real lookups: read here, nothing cleared
+  const sdlfe::OldInstallPlaces places = sdlfe::mw3_old_install_places();
+  if (kit) setenv("RE_KIT_TEST", kept.c_str(), 1);
+  EXPECT(std::getenv("RE_KIT_TEST") != nullptr || !kit);
+  rekit::OldInstallGame game;
+  std::string why;
+  EXPECT(sdlfe::mw3_old_install_game(places, MW3_TEST_TMP, &game, &why));
+  std::error_code ec;
+  for (const std::string& p : places.programs) std::printf("  program folder: %s\n", p.c_str());
+  for (const std::string& r : places.roots) std::printf("  family root: %s\n", r.c_str());
+  for (const std::string& f : game.folders) {
+    const fs::path d(f);
+    std::printf("  candidate: %s: %s%s%s%s\n", f.c_str(), fs::is_directory(d, ec) ? "there" : "none",
+                fs::exists(d / "unins000.exe", ec) || fs::exists(d / "unins000.dat", ec) ? ", unins000" : "",
+                fs::exists(d / "rebuild-files.sha256", ec) ? ", record" : "", fs::exists(d / rekit::kGameFolderMark, ec) ? ", mark" : "");
+  }
+#if defined(_WIN32)
+  EXPECT(places.programs.size() >= 2 && !places.roots.empty());
+  EXPECT(game.folders.size() == places.programs.size() + places.roots.size());
+#else
+  EXPECT(places.programs.empty() && places.roots.empty() && game.folders.empty());
+#endif
+}
+#if !defined(_WIN32)
 
 // A second user of an all-users install (docs/upgrade-audit.md): the first user's start filled L's install/ and video/;
 // the second user's has nothing of its own to move, reads L's copy in place (the game folder's own, ahead of anything
