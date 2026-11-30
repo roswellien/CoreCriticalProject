@@ -12509,13 +12509,23 @@ TEST(sdl_program_counts_install_once_and_the_switch) {
   auto start = [&](const std::string& w, const std::string& name) {
     int code = 0;
     const std::string log = ingame::run(
-        dir + "/" + name + ".log", {"--write-dir", w, "--frames", "120", "-nofmv", "--hidden", "--nosound"},
+        // 600 frames: a quick hidden run's quit stops a count still in flight (the record is kept, the count lost)
+        dir + "/" + name + ".log", {"--write-dir", w, "--frames", "600", "-nofmv", "--hidden", "--nosound"},
         {{"RE_KIT_TEST", ingame::kUnset}, {"RE_LAUNCHER", ingame::kUnset}, {"MW3_UPDATE_WORLD", dir + "/world"}, {"MW3_UPDATE_KEY", key},
          {"MW3_INSTALL_KIND", "folder"}, {"MW3_COUNTS_TO", site.url()}, {"REKIT_LOCAL_HTTP", "1"}},
         &code);
     EXPECT(code == 0);
+    for (size_t at = 0; (at = log.find("rekit: ", at)) != std::string::npos; ++at)  // the kit's lines: the check and the count
+      std::printf("    %s: %s\n", name.c_str(), log.substr(at, log.find('\n', at) - at).c_str());
     return log;
   };
+  // The start-up check off (the update check would come first and a quick run's quit stop it, the count with it):
+  // the start check goes straight to the count.
+  for (const std::string& w : {wd, off}) {
+    rekit::UpdatePrefs p;
+    p.ask_at_start = false;
+    rekit::write_update_prefs(w, p);
+  }
   rekit::note_first_setup(wd);
   start(wd, "first");
   const std::string version = rekit::read_update_prefs(wd).last_version;
