@@ -134,7 +134,8 @@ switch ($Game) {
   'chr' { $Defines += "/DAppGuid=$AppId" }
 }
 $Text = Twin-Iss ([IO.File]::ReadAllText((Resolve-Path $Iss))) (Join-Path $Work 'twin')
-# The stub package also holds the licence the .iss shows (LICENSE.txt or LICENSE): ISCC stops without it.
+# The stub package also holds the licence the .iss names (LICENSE.txt or LICENSE), so the licence page's line is compiled
+# too (each .iss takes it only #if the file is there: a stub without it compiles as well).
 foreach ($m in [regex]::Matches($Text, '(?m)^LicenseFile=\{#Dist\}\\(\S+)\s*$')) { Put (Join-Path $Stub $m.Groups[1].Value) 'stub licence' }
 $BreakEdits = [ordered]@{
   'sums ignored' = @('  if SumOf(Path) <> Lowercase(Sum) then exit;', '')
