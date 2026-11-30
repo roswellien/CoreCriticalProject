@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
 """Checks a world's gamez files (mech3ax's unzbd output of a gamez.zbd: metadata.json, textures.json, materials.json,
-models.json and nodes.json, or the zip unzbd writes) and says what is wrong, where, and what it does in the game.
+models.json and nodes.json, or the zip unzbd writes), its anim files (unzbd's output of the same world's anim.zbd)
+beside them, and weapons.json against both, and says what is wrong, where, and what it does in the game.
 
-    check_gamez.py gamez.zip [--json]
-    check_gamez.py folder/ [--json]
+    check_gamez.py gamez.zip [anim.zip] [weapons.json] [--json]
+    check_gamez.py folder/ [--json]        (a folder holding any of those, or their files in folders)
 
 web/gamez-check.js is the same check for the browser; test_gamez_check.py holds the two to the same output, and each
 rule's report line carries a `rule:` tag both sides share. What the rules rest on: docs/gamez.md (the free chain),
-docs/render.md (which nodes are drawn), src/upgrades/json/gamez_json.cpp and src/gamez/zclass/cls_mechlib_json.cpp
+docs/render.md (which nodes are drawn), docs/anim.md (the anim fixup pass), src/upgrades/json/gamez_json.cpp and src/gamez/zclass/cls_mechlib_json.cpp
 (what the game's own JSON reader takes). Standard library only.
 """
 import argparse
@@ -432,19 +433,311 @@ def check(files):
     nodes = top_list('nodes.json')
     if nodes is not None:
         check_nodes(nodes, nmo, sizes, out, at, shape, summary)
+    check_anim(files, nodes, out, summary)
 
-    # Each rule's problems in each file: the first MAX_EACH, then a count of the rest.
+    # Each rule's problems in each file (the anim definitions count as one file): the first MAX_EACH, then a count
+    # of the rest.
     kept, counts = [], {}
     for p in out:
-        k = (p['file'], p['code'])
+        k = (group_of(p['file']), p['code'])
         counts[k] = counts.get(k, 0) + 1
         if counts[k] <= MAX_EACH:
             kept.append(p)
     for (file, code), n in counts.items():
         if n > MAX_EACH:
-            problem(kept, 'Z9', file, None, None,  # rule:Z9
+            problem(kept, 'Z9', file if file != ANIM_DEFS else ANIM_META, None, None,  # rule:Z9
                     f'{n - MAX_EACH} more {code} problems in {file} like those above, not shown.', severity='note')
     return kept, summary
+
+
+ANIM_META, ANIM_DEFS = 'anim/metadata.json', 'the anim files'
+
+
+def group_of(file):
+    return ANIM_DEFS if file.startswith('anim/') and file != ANIM_META else file
+
+
+# ---- anim.zbd beside its world (docs/anim.md, the fixup pass) ----
+
+def line_of(text, needle, after=None):
+    """The line `needle` is first on, past the first `after` when given; None when it isn't there."""
+    start = 0
+    if after is not None:
+        start = text.find(after)
+        if start < 0:
+            return None
+    at = text.find(needle, start)
+    return None if at < 0 else text.count('\n', 0, at) + 1
+
+
+def quoted(s):
+    return json.dumps(s, ensure_ascii=False)
+
+
+def anim_shape(d):
+    """What's wrong with a definition's shape for these checks, or None."""
+    if not isinstance(d, dict):
+        return 'should be one { } block'
+    for k in ('name', 'anim_name', 'anim_root_name'):
+        if not isinstance(d.get(k), str):
+            return f'should have a "{k}"'
+    for k in TABLE['anim_ref_lists']:
+        v = d.get(k)
+        if v is not None and not (isinstance(v, list) and all(isinstance(x, dict) and isinstance(x.get('name'), str)
+                                                              for x in v)):
+            return f'its "{k}" should be null or a list of {{ }} blocks, each with a "name"'
+    v = d.get('activ_prereqs')
+    if v is not None and not (isinstance(v, list) and all(
+            isinstance(x, dict) and len(x) == 1 and isinstance(next(iter(x.values())), dict) and
+            isinstance(next(iter(x.values())).get('name'), str) for x in v)):
+        return 'its "activ_prereqs" should be null or a list of one-key { } blocks, each with a "name"'
+    return None
+
+
+def anim_events(d):
+    """Each event of the definition, as (kind, its fields)."""
+    seqs = [d.get('reset_state')] + (d.get('sequences') if isinstance(d.get('sequences'), list) else [])
+    for s in seqs:
+        evs = s.get('events') if isinstance(s, dict) else None
+        for ev in evs if isinstance(evs, list) else []:
+            data = ev.get('data') if isinstance(ev, dict) else None
+            if isinstance(data, dict) and len(data) == 1:
+                kind, v = next(iter(data.items()))
+                yield kind, v if isinstance(v, dict) else {}
+
+
+def weapon_names(w):
+    """From weapons.json: (weapon, key, name) for each animation name and node name a weapon gives, in file order."""
+    top = w[0] if isinstance(w, list) and len(w) == 1 and isinstance(w[0], list) else w
+    if not isinstance(top, list) or 'BALLISTICS' not in top:
+        return None
+    k = top.index('BALLISTICS')
+    b = top[k + 1] if k + 1 < len(top) and isinstance(top[k + 1], list) else []
+    keys = set(TABLE['weapon_anims']) | set(TABLE['weapon_nodes'])
+    found = []
+
+    def strings(v):
+        return [x for x in v if isinstance(x, str)] if isinstance(v, list) else []
+
+    def walk(v, weapon):
+        for j, x in enumerate(v):
+            if isinstance(x, str) and x in keys and j + 1 < len(v) and isinstance(v[j + 1], list):
+                if x == 'DAMAGE_ANIM_ON_HEALTH':
+                    for pair in v[j + 1]:
+                        found.extend((weapon, x, s) for s in strings(pair))
+                elif strings(v[j + 1])[:1]:
+                    found.append((weapon, x, strings(v[j + 1])[0]))
+            elif isinstance(x, list):
+                walk(x, weapon)
+
+    for i in range(len(b) - 1):
+        if isinstance(b[i], str) and isinstance(b[i + 1], list):
+            walk(b[i + 1], b[i])
+    return found
+
+
+def check_anim(files, nodes, out, summary):
+    n_anim, n_node = TABLE['anim_name'], TABLE['node_name']
+    world, by_name = None, {}
+    if isinstance(nodes, list):
+        world = set()
+        for i, n in enumerate(nodes):
+            if isinstance(n, dict) and isinstance(n.get('name'), str) and node_class(n) not in (None, 'Empty'):
+                world.add(n['name'][:n_node])
+                by_name.setdefault(n['name'][:n_node], []).append(i)
+
+    under = {}
+
+    def subtree(name):
+        """Every name at or under a world node of that name (0x4f9d60 searches a node and its children)."""
+        if name not in under:
+            got, todo, seen = {name}, list(by_name.get(name, [])), set()
+            while todo:
+                i = todo.pop()
+                if i in seen or not 0 <= i < len(nodes) or not isinstance(nodes[i], dict) or \
+                        not isinstance(nodes[i].get('name'), str):
+                    continue
+                seen.add(i)
+                got.add(nodes[i]['name'][:n_node])
+                kids = nodes[i].get('child_indices')
+                todo.extend(int(c) for c in (kids if isinstance(kids, list) else []) if is_int(c))
+            under[name] = got
+        return under[name]
+
+    anim_names, made = None, set()
+    meta_text = files.get(ANIM_META)
+    if meta_text is not None:
+        meta_text = meta_text.lstrip('﻿')
+        try:
+            meta = parse(meta_text)
+        except JsonError as e:
+            meta = None
+            problem(out, 'Z0', ANIM_META, e.line, None,  # rule:Z0
+                    f'{ANIM_META} isn\'t valid JSON' + (f' at line {e.line}, column {e.column}' if e.line else '') +
+                    f': {e.what}. rezbd won\'t take it, and the animations weren\'t checked.')
+        listed = meta.get('anim_def_names') if isinstance(meta, dict) else None
+        if meta is not None and not (isinstance(listed, list) and all(isinstance(x, str) for x in listed)):
+            problem(out, 'Z1', ANIM_META, None, ANIM_META,  # rule:Z1
+                    f'{ANIM_META}: its "anim_def_names" should be a list of names. unzbd writes it that way, and rezbd '
+                    'won\'t take it otherwise; the animations weren\'t checked.')
+            listed = None
+        if listed is not None:
+            summary['animations'] = len(listed)
+            defs = []
+            for name in listed:
+                key = f'anim/{name}.json'
+                text = files.get(key)
+                if text is None:
+                    problem(out, 'D1', ANIM_META, line_of(meta_text, quoted(name), '"anim_def_names"'), name,  # rule:D1
+                            f'"{name}" is in anim_def_names, but there\'s no {name}.json beside it. rezbd stops with '
+                            'an error.')
+                    continue
+                text = text.lstrip('﻿')
+                try:
+                    d = parse(text)
+                except JsonError as e:
+                    problem(out, 'Z0', key, e.line, name,  # rule:Z0
+                            f'{name}.json isn\'t valid JSON' + (f' at line {e.line}, column {e.column}' if e.line
+                                                                 else '') +
+                            f': {e.what}. rezbd won\'t take it, and nothing else in it was checked.')
+                    continue
+                why = anim_shape(d)
+                if why:
+                    problem(out, 'Z1', key, None, name,  # rule:Z1
+                            f'{name}.json {why}. unzbd writes it that way, and rezbd won\'t take it otherwise; the '
+                            'rest of it wasn\'t checked.')
+                    continue
+                defs.append((key, name, d, text))
+            scripts = meta.get('script_names')
+            scripts = [x for x in scripts if isinstance(x, str)] if isinstance(scripts, list) else []
+            for name in scripts:
+                if f'anim/{name}.json' not in files:
+                    problem(out, 'D1', ANIM_META, line_of(meta_text, quoted(name), '"script_names"'), name,  # rule:D1
+                            f'"{name}" is in script_names, but there\'s no {name}.json beside it. rezbd stops with an '
+                            'error.')
+            wanted = {f'anim/{name}.json' for name in listed + scripts}
+            for key in files:
+                if key.startswith('anim/') and key != ANIM_META and key not in wanted:
+                    stem = key[5:-5]
+                    problem(out, 'D2', key, None, stem,  # rule:D2
+                            f'{stem}.json isn\'t in {ANIM_META}\'s anim_def_names (or script_names), so rezbd leaves it '
+                            f'out: nothing in it reaches the game. Add "{stem}" to the list to use it.', severity='warning')
+            anim_names = {d['anim_name'][:n_anim] for _, _, d, _ in defs}
+
+            for key, name, d, text in defs:
+                # Names: rezbd keeps 31 characters of each (mech3ax's from_str_padded), and stops at non-ASCII ones.
+                names = [('its node name', d['name'], '"name"'), ('anim_name', d['anim_name'], '"anim_name"'),
+                         ('anim_root_name', d['anim_root_name'], '"anim_root_name"')]
+                for lk in TABLE['anim_ref_lists']:
+                    names += [(f'a name in {lk}', x['name'], f'"{lk}"') for x in d.get(lk) or []]
+                names += [('an activation prerequisite', next(iter(x.values()))['name'], '"activ_prereqs"')
+                          for x in d.get('activ_prereqs') or []]
+                names += [('a CallObjectConnector', v['name'], '"CallObjectConnector"')
+                          for kind, v in anim_events(d) if kind == 'CallObjectConnector' and isinstance(v.get('name'),
+                                                                                                         str)]
+                told = set()
+                for what, s, after in names:
+                    if s in told:
+                        continue
+                    told.add(s)
+                    line = line_of(text, quoted(s), after)
+                    if not ascii_only(s):
+                        problem(out, 'T1', key, line, name,  # rule:T1
+                                f'{name}: {what}, "{s}", has a letter outside plain ASCII (an accent, a curly quote); '
+                                'rezbd won\'t take it.')
+                    elif len(s) > n_anim:
+                        problem(out, 'T1', key, line, name,  # rule:T1
+                                f'{name}: {what}, "{s}", is {len(s)} characters, and the file keeps {n_anim}: rezbd '
+                                f'writes "{s[:n_anim]}" without a word, and the game looks for that name.',
+                                severity='warning')
+
+                # A connector is started by the name of the animation it draws (0x506290); none of that name, none
+                # is drawn.
+                for kind, v in anim_events(d):
+                    s = v.get('name')
+                    if kind == 'CallObjectConnector' and isinstance(s, str) and s[:n_anim] not in anim_names:
+                        problem(out, 'D5', key, line_of(text, quoted(s), '"CallObjectConnector"'), name,  # rule:D5
+                                f'{name}: a CallObjectConnector starts "{s}", and no animation in these files has '
+                                'that anim_name. The game finds none, so the connector is never drawn.',
+                                severity='warning')
+
+            # The pairing (docs/anim.md, Fixup pass): each definition's node, root and object and node names are
+            # looked up in the world as the mission loads; the lights and sound nodes a definition makes join the
+            # world under their names. The first name the game can't find ends the load.
+            if world is not None:
+                for key, name, d, text in defs:
+                    def known(s):
+                        return s[:n_anim] in world or s[:n_anim] in made
+
+                    if not known(d['name']):
+                        problem(out, 'P1', key, line_of(text, quoted(d['name']), '"name"'), name,  # rule:P1
+                                f'{name}: its node, "{d["name"]}", isn\'t a node in this world\'s nodes.json. The '
+                                'game looks each animation\'s node up as the mission loads, stops reading the '
+                                'animations at the first it can\'t find, and the mission crashes as it starts. An '
+                                'anim.zbd only works beside the gamez.zbd it was made for: check both from the same '
+                                'world.')
+                    if not known(d['anim_root_name']):
+                        problem(out, 'P2', key, line_of(text, quoted(d['anim_root_name']), '"anim_root_name"'),  # rule:P2
+                                name,
+                                f'{name}: its anim_root_name, "{d["anim_root_name"]}", isn\'t a node in this world. '
+                                'The game stops reading the animations there, and the mission crashes as it starts.')
+                    for lk in TABLE['anim_made_lists']:
+                        made |= {x['name'][:n_anim] for x in d.get(lk) or []}
+                    for lk in TABLE['anim_found_lists']:
+                        for x in d.get(lk) or []:
+                            if not known(x['name']):
+                                problem(out, 'P2', key, line_of(text, quoted(x['name']), f'"{lk}"'),  # rule:P2
+                                        name,
+                                        f'{name}: "{x["name"]}" in its {lk} isn\'t a node in this world. The game '
+                                        'stops reading the animations there, and the mission crashes as it starts.')
+                    last = None
+                    for x in d.get('activ_prereqs') or []:
+                        kind, v = next(iter(x.items()))
+                        if kind == 'Animation':
+                            continue
+                        s = v['name'][:n_anim]
+                        ok = s in subtree(last) if last is not None else known(s)
+                        if not ok:
+                            under_last = f' under "{last}" (the node the prerequisite before it found)' if last else ''
+                            problem(out, 'P3', key, line_of(text, quoted(v['name']), '"activ_prereqs"'),  # rule:P3
+                                    name,
+                                    f'{name}: its activation prerequisite names the node "{v["name"]}", which isn\'t '
+                                    f'in this world{under_last}. The game drops every activation prerequisite of this '
+                                    'animation, so it runs without waiting for any of them.', severity='warning')
+                            break
+                        last = s if kind == 'Parent' else None
+
+    # A weapon's animations are found by anim_name in the mission's anim.zbd (0x50b450), its MODEL among the world's
+    # nodes; weapons.zrd is shared by every world, so each world's files need them all.
+    wtext = files.get('weapons.json')
+    if wtext is not None and (anim_names is not None or world is not None):
+        wtext = wtext.lstrip('﻿')
+        try:
+            names = weapon_names(parse(wtext))
+        except JsonError:
+            names = None
+        if names is None:
+            problem(out, 'W0', 'weapons.json', None, None,  # rule:W0
+                    'weapons.json isn\'t a weapons list this can read (check it with the weapons check), so its '
+                    'animations and models weren\'t checked against this world.', severity='note')
+            return
+        missing = {}
+        for weapon, k, s in names:
+            is_node = k in TABLE['weapon_nodes']
+            if is_node and world is not None and s[:n_node] not in world and s[:n_anim] not in made:
+                missing.setdefault(('W2', s), []).append(f'{k} of {weapon}')
+            elif not is_node and anim_names is not None and s[:n_anim] not in anim_names:
+                missing.setdefault(('W1', s), []).append(f'{k} of {weapon}')
+        for (code, s), uses in missing.items():
+            line = line_of(wtext, quoted(s))
+            if code == 'W1':
+                problem(out, 'W1', 'weapons.json', line, s,  # rule:W1
+                        f'"{s}" ({", ".join(uses)}) isn\'t the anim_name of any animation in this world\'s anim files. '
+                        'The game finds none of that name, so none plays.', severity='warning')
+            else:
+                problem(out, 'W2', 'weapons.json', line, s,  # rule:W2
+                        f'"{s}" ({", ".join(uses)}) isn\'t a node in this world\'s nodes.json. The game finds no '
+                        'model of that name, so the shot has nothing to draw.', severity='warning')
 
 
 def check_nodes(nodes, nmo, sizes, out, at, shape, summary):
@@ -629,35 +922,83 @@ def check_nodes(nodes, nmo, sizes, out, at, shape, summary):
 
 # ---- files ----
 
-def read_files(path):
-    """The five texts from a folder or a zip (by name, in any folder inside it), and what was missing."""
+WEAPONS = ('weapons.json', 'weapons.zrd.json')
+
+
+def classify(entries):
+    """(path, text) pairs, from zips and folders, into the files check() takes. A folder whose metadata.json has
+    anim_def_names is an anim export: its .json files go in as anim/<name>; any other folder gives the five gamez
+    files by name; weapons.json (or weapons.zrd.json, as unzbd names it) is taken from anywhere. The first copy of
+    each wins, and a second anim export is left out whole."""
+    groups, order = {}, []
+    for path, text in entries:
+        path = path.replace('\\', '/')
+        folder, _, base = path.rpartition('/')
+        if folder not in groups:
+            groups[folder] = []
+            order.append(folder)
+        groups[folder].append((base, text.lstrip('\ufeff')))
     files = {}
-    if path.is_dir():
-        for name in FILES:
-            p = path / name
-            if p.is_file():
-                files[name] = p.read_bytes().decode('utf-8-sig', 'replace')
-    else:
-        with zipfile.ZipFile(path) as z:
-            for info in z.infolist():
-                base = info.filename.replace('\\', '/').rsplit('/', 1)[-1].lower()
-                if base in FILES and base not in files:
-                    files[base] = z.read(info).decode('utf-8-sig', 'replace')
+    for folder in order:
+        group = groups[folder]
+        meta = next((t for b, t in group if b.lower() == 'metadata.json'), None)
+        is_anim = meta is not None and '"anim_def_names"' in meta
+        if is_anim and ANIM_META in files:
+            continue
+        for base, text in group:
+            low = base.lower()
+            if low in WEAPONS:
+                files.setdefault('weapons.json', text)
+            elif is_anim and low.endswith('.json'):
+                files.setdefault(ANIM_META if low == 'metadata.json' else 'anim/' + base, text)
+            elif not is_anim and low in FILES:
+                files.setdefault(low, text)
     return files
 
 
+def read_entries(path, prefix=''):
+    """Every .json in a folder (and in zips inside it) or a zip, as (path, text), in name order."""
+    found = []
+    if path.is_dir():
+        for p in sorted(path.rglob('*')):
+            rel = prefix + p.relative_to(path).as_posix()
+            if p.is_file() and p.suffix.lower() == '.json':
+                found.append((rel, p.read_bytes().decode('utf-8', 'replace')))
+            elif p.is_file() and p.suffix.lower() == '.zip':
+                found += read_entries(p, rel + '/')
+    elif path.suffix.lower() == '.json':
+        found.append((prefix + path.name, path.read_bytes().decode('utf-8', 'replace')))
+    else:
+        with zipfile.ZipFile(path) as z:
+            for info in z.infolist():
+                if info.filename.lower().endswith('.json'):
+                    found.append((prefix + info.filename, z.read(info).decode('utf-8', 'replace')))
+    return found
+
+
+def read_files(*paths):
+    entries = []
+    for path in paths:
+        path = Path(path)
+        entries += read_entries(path, path.name + '/' if path.is_file() and path.suffix.lower() == '.zip' else '')
+    return classify(entries)
+
+
 def main(argv=None):
-    parser = argparse.ArgumentParser(description='Checks a world\'s gamez files from unzbd.')
-    parser.add_argument('path', type=Path, help='the zip unzbd wrote for a gamez.zbd, or a folder of its files')
+    parser = argparse.ArgumentParser(description='Checks a world\'s gamez and anim files from unzbd, and weapons.json '
+                                                 'against them.')
+    parser.add_argument('paths', type=Path, nargs='+',
+                        help='the zips unzbd wrote for a world\'s gamez.zbd and anim.zbd, folders of their files, '
+                             'weapons.json')
     parser.add_argument('--json', action='store_true', help='print the problems as JSON')
     args = parser.parse_args(argv)
     try:
-        files = read_files(args.path)
+        files = read_files(*args.paths)
     except (OSError, zipfile.BadZipFile) as e:
         print(f'refused: {e}', file=sys.stderr)
         return 2
     problems, summary = check(files)
-    for name in FILES:
+    for name in FILES + (ANIM_META,):
         if name not in files:
             problems.insert(0, {'code': 'Z0', 'file': name, 'line': None, 'where': None, 'severity': 'note',
                                 'text': f'{name} wasn\'t given, so the rules that need it weren\'t checked.'})
@@ -668,8 +1009,9 @@ def main(argv=None):
             where = p['file'] + (f' line {p["line"]}' if p['line'] else '')
             print(f'{p["severity"]} {p["code"]} {where}: {p["text"]}')
         errors = sum(p['severity'] == 'error' for p in problems)
-        print(f'{errors} {plural(errors, "problem", "problems")}; ' +
-              ', '.join(f'{v} {k}' for k, v in summary.items()))
+        warnings = sum(p['severity'] == 'warning' for p in problems)
+        print(f'{errors} {plural(errors, "problem", "problems")}, {warnings} {plural(warnings, "warning", "warnings")}; '
+              + ', '.join(f'{v} {k}' for k, v in summary.items()))
     return 1 if any(p['severity'] == 'error' for p in problems) else 0
 
 

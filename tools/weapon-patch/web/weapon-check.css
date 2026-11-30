@@ -1,5 +1,5 @@
 /* The weapons.json check (weapon-check.js). Uses the site's tokens; index.html defines the same ones for use offline. */
-.wcheck { --wc-bad: #ff8f7a; --wc-good: #8fd694; margin: 24px 0 40px; }
+.wcheck { --wc-bad: #ff8f7a; --wc-warn: #f2c66d; --wc-good: #8fd694; margin: 24px 0 40px; }
 .wcheck .wc-slots { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
 @media (max-width: 760px) { .wcheck .wc-slots { grid-template-columns: 1fr; } }
 .wcheck .wc-slot { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 10px;
@@ -43,6 +43,7 @@
 .wcheck .wc-badge { font-size: 12px; font-weight: 700; text-transform: uppercase; letter-spacing: .06em; padding: 1px 7px;
                     border-radius: 4px; background: var(--wc-bad); color: #1a0c08; }
 .wcheck .wc-note .wc-badge { background: var(--line); color: var(--text); }
+.wcheck .wc-warning .wc-badge { background: var(--wc-warn); color: #1f1606; }
 .wcheck .wc-where { color: var(--muted); }
 .wcheck .wc-weapon { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; color: var(--accent2); }
 .wcheck .wc-text { margin: 6px 0 0; }

@@ -66,9 +66,51 @@ def world():
     }
 
 
+def anim_def(node_, anim, root, **lists):
+    d = {'name': node_, 'anim_name': anim, 'anim_root_name': root, 'activation': 'OnCall'}
+    for k in ('objects', 'nodes', 'lights', 'puffers', 'dynamic_sounds', 'static_sounds', 'activ_prereqs'):
+        d[k] = lists.get(k)
+    d['reset_state'] = {'events': lists.get('reset', []), 'pointer': 0}
+    d['sequences'] = [{'name': 'seq1', 'events': lists.get('events', [])}]
+    return d
+
+
+def refs(*names):
+    return [{'name': n, 'ptr': 0} for n in names]
+
+
+def event(kind, **fields):
+    return {'start': None, 'data': {kind: fields}}
+
+
+def full():
+    """The made-up world with its anim files and weapons.json: the tower fires (its light, found again by name in
+    its own nodes, and a connector drawing the gun's flash), the gun's flash waits on the tower and the gun under it,
+    the rock falls under the world; one script; one weapon using the flash and the rock."""
+    w = world()
+    w['anim/metadata.json'] = {'mission': 'Test', 'gravity': -9.8,
+                               'anim_def_names': ['tower-tower_fire', 'gun-gun_flash', 'rock-rock_fall'],
+                               'script_names': ['si-script-000.zan'], 'anim_list': []}
+    w['anim/tower-tower_fire.json'] = anim_def(
+        'tower', 'tower_fire', 'tower', objects=refs('tower'), nodes=refs('tower_light'), lights=refs('tower_light'),
+        events=[event('CallObjectConnector', name='gun_flash', from_node={'name': 'tower', 'pos': True})])
+    w['anim/gun-gun_flash.json'] = anim_def(
+        'gun', 'gun_flash', 'gun', nodes=refs('tower_light'),
+        activ_prereqs=[{'Parent': {'name': 'tower', 'required': True, 'active': True, 'ptr': 0}},
+                       {'Parent': {'name': 'gun', 'required': True, 'active': True, 'ptr': 0}},
+                       {'Animation': {'name': 'tower_fire', 'required': True}}])
+    w['anim/rock-rock_fall.json'] = anim_def('rock', 'rock_fall', 'world1', objects=refs('rock', 'world1'))
+    w['anim/si-script-000.zan.json'] = {'name': 'si-script-000.zan', 'frames': []}
+    w['weapons.json'] = [['VERSION', [2], 'BALLISTICS', [
+        'Gun1', ['FIRE', ['ANIMATION', ['gun_flash', 1], 'MODEL', ['rock']],
+                 'IMPACT', ['default', ['DAMAGE_ANIM_ON_HEALTH', [[0.5, 'rock_fall']]]]],
+        'Gun2', ['FLYOUT', ['MODEL_ANIMATION', ['tower_fire']]]]]]
+    return w
+
+
 def texts(w):
-    """As unzbd writes them: two-space indents."""
-    return {name: json.dumps(v, indent=2) + '\n' for name, v in w.items()}
+    """As unzbd writes them: two-space indents, letters outside ASCII as they are."""
+    return {name: json.dumps(v, indent=2, ensure_ascii=False) + '\n' for name, v in w.items()}
 
 
 def line_of(text, needle, nth=1):
@@ -76,6 +118,11 @@ def line_of(text, needle, nth=1):
     for _ in range(nth):
         at = text.index(needle, at + 1)
     return text.count('\n', 0, at) + 1
+
+
+def line_of_after(text, needle, after=None):
+    start = text.index(after) if after else 0
+    return text.count('\n', 0, text.index(needle, start)) + 1
 
 
 def item_line(text, i):
@@ -237,6 +284,106 @@ def cases():
     w = world()
     del w['models.json']
     case('a file not given', w, [])
+
+    # ---- the anim files and weapons.json beside the world ----
+    def ln(name, needle, after=None):
+        return lambda t: line_of_after(t[name], needle, after)
+
+    def expect(*rows):
+        return lambda t: [(c, f, l(t) if callable(l) else l, wh) for c, f, l, wh in rows]
+
+    TF, GF, RF = 'anim/tower-tower_fire.json', 'anim/gun-gun_flash.json', 'anim/rock-rock_fall.json'
+    case('a good world with its animations and weapons', full(), [])
+    w = full()
+    w['anim/metadata.json']['anim_def_names'].append('ghost-boo')
+    w['anim/metadata.json']['script_names'].append('si-script-001.zan')
+    case('D1 a listed animation or script without its file', w,
+         expect(('D1', 'anim/metadata.json', ln('anim/metadata.json', '"ghost-boo"', '"anim_def_names"'), 'ghost-boo'),
+                ('D1', 'anim/metadata.json', ln('anim/metadata.json', '"si-script-001.zan"', '"script_names"'),
+                 'si-script-001.zan')))
+    w = full()
+    case('Z0 the anim list that isn\'t JSON', w, [('Z0', 'anim/metadata.json', 3, None)],
+         edit=lambda t: {**t, 'anim/metadata.json': t['anim/metadata.json'].replace('"Test",', '"Test"', 1)})
+    w = full()
+    w['anim/spare-spare.json'] = anim_def('rock', 'spare', 'rock')
+    case('D2 an animation file not in the list', w, [('D2', 'anim/spare-spare.json', None, 'spare-spare')])
+    w = full()
+    case('Z0 an animation that isn\'t JSON', w,
+         expect(('Z0', RF, ln(RF, '"anim_root_name"'), 'rock-rock_fall'),
+                ('W1', 'weapons.json', ln('weapons.json', '"rock_fall"'), 'rock_fall')),
+         edit=lambda t: {**t, RF: t[RF].replace('"rock_fall",', '"rock_fall"', 1)})
+    w = full()
+    del w[GF]['anim_name']
+    w['anim/metadata.json']['anim_def_names'][2] = 7
+    case('Z1 an animation or the list the wrong shape', w,
+         [('Z1', 'anim/metadata.json', None, 'anim/metadata.json')])
+    w = full()
+    del w[GF]['anim_name']
+    case('Z1 an animation without anim_name', w,
+         expect(('Z1', GF, None, 'gun-gun_flash'),
+                ('D5', TF, ln(TF, '"gun_flash"', '"CallObjectConnector"'), 'tower-tower_fire'),
+                ('W1', 'weapons.json', ln('weapons.json', '"gun_flash"'), 'gun_flash')))
+    w = full()
+    w[RF]['objects'] = refs('rock', 'a_name_far_longer_than_thirty_one_letters')
+    w[TF]['lights'] = refs('tower_l\u00efght')
+    w[TF]['nodes'] = refs('tower')
+    case('T1 animation names the file can\'t keep', w,
+         expect(('T1', TF, ln(TF, '"tower_l\u00efght"', '"lights"'), 'tower-tower_fire'),
+                ('T1', RF, ln(RF, '"a_name_far_longer_than_thirty_one_letters"', '"objects"'), 'rock-rock_fall'),
+                ('P2', GF, ln(GF, '"tower_light"', '"nodes"'), 'gun-gun_flash'),
+                ('P2', RF, ln(RF, '"a_name_far_longer_than_thirty_one_letters"', '"objects"'), 'rock-rock_fall')))
+    w = full()
+    w[TF]['sequences'][0]['events'][0]['data']['CallObjectConnector']['name'] = 'gun_flsh'
+    case('D5 a connector naming no animation', w,
+         expect(('D5', TF, ln(TF, '"gun_flsh"', '"CallObjectConnector"'), 'tower-tower_fire')))
+    w = full()
+    w[RF]['name'] = 'boulder'
+    case('P1 a node the world doesn\'t have', w, expect(('P1', RF, ln(RF, '"boulder"', '"name"'), 'rock-rock_fall')))
+    w = full()
+    w['anim/metadata.json']['anim_def_names'] = ['gun-gun_flash', 'tower-tower_fire', 'rock-rock_fall']
+    w[GF]['name'] = 'tower_light'
+    case('P1 and P2 a light named before the animation that makes it', w,
+         expect(('P1', GF, ln(GF, '"tower_light"', '"name"'), 'gun-gun_flash'),
+                ('P2', GF, ln(GF, '"tower_light"', '"nodes"'), 'gun-gun_flash')))
+    w = full()
+    w[TF]['anim_root_name'] = 'tower_light'
+    w[RF]['objects'] = refs('rock', 'pebble')
+    case('P2 a root before its own light, and a missing object', w,
+         expect(('P2', TF, ln(TF, '"tower_light"', '"anim_root_name"'), 'tower-tower_fire'),
+                ('P2', RF, ln(RF, '"pebble"', '"objects"'), 'rock-rock_fall')))
+    w = full()
+    w[GF]['activ_prereqs'][1]['Parent']['name'] = 'rock'
+    case('P3 a parent prerequisite not under the one before', w,
+         expect(('P3', GF, ln(GF, '"rock"', '"activ_prereqs"'), 'gun-gun_flash')))
+    w = full()
+    w[GF]['activ_prereqs'] = [{'Object': {'name': 'tower', 'required': True, 'active': True, 'ptr': 0}},
+                              {'Parent': {'name': 'rock', 'required': True, 'active': True, 'ptr': 0}},
+                              {'Object': {'name': 'gone', 'required': True, 'active': True, 'ptr': 0}}]
+    case('P3 an object prerequisite resets the search; a missing one', w,
+         expect(('P3', GF, ln(GF, '"gone"', '"activ_prereqs"'), 'gun-gun_flash')))
+    w = full()
+    w['weapons.json'][0][3][1][1][1] = ['gun_fl4sh']
+    w['weapons.json'][0][3][1][1][3] = ['boulder']
+    w['weapons.json'][0][3][1][3][1][1] = [[0.5, 'rock_drop']]
+    case('W1 and W2 a weapon\'s animation and model the world lacks', w,
+         expect(('W1', 'weapons.json', ln('weapons.json', '"gun_fl4sh"'), 'gun_fl4sh'),
+                ('W2', 'weapons.json', ln('weapons.json', '"boulder"'), 'boulder'),
+                ('W1', 'weapons.json', ln('weapons.json', '"rock_drop"'), 'rock_drop')))
+    w = full()
+    w['weapons.json'] = {'BALLISTICS': []}
+    case('W0 weapons.json not a weapons list', w, [('W0', 'weapons.json', None, None)])
+    w = full()
+    del w['anim/metadata.json']
+    w['weapons.json'][0][3][1][1][3] = ['boulder']
+    case('weapons and the world without the anim files', w,
+         expect(('W2', 'weapons.json', ln('weapons.json', '"boulder"'), 'boulder')))
+    w = full()
+    for k in range(53):
+        w['anim/metadata.json']['anim_def_names'].append(f'lost{k}-lost{k}')
+        w[f'anim/lost{k}-lost{k}.json'] = anim_def(f'lost{k}', f'lost{k}', 'rock')
+    case('Z9 past fifty of one rule over the anim files', w,
+         expect(*[('P1', f'anim/lost{k}-lost{k}.json', 2, f'lost{k}-lost{k}') for k in range(50)],
+                ('Z9', 'anim/metadata.json', None, None)))
     return out
 
 
@@ -287,41 +434,52 @@ def judge(all_cases, py, js):
 ZIP_RUN = r'''
 const G = require(process.argv[1]);
 const zips = JSON.parse(require('fs').readFileSync(0, 'utf8'));
-Promise.all(zips.map((z) => G.readZip(Uint8Array.from(Buffer.from(z, 'base64')))))
+Promise.all(zips.map((z) => G.readZip(Uint8Array.from(Buffer.from(z[1], 'base64')), z[0] + '/')
+  .then((r) => ({ files: G.classify(r.entries), why: r.why }))))
   .then((r) => process.stdout.write(JSON.stringify(r)));
 '''
 
 
 def against_zip():
-    """The page's zip reader gives read_files' texts: stored and deflated, in a folder, a BOM dropped,
-    a first copy winning over a second; and a file that isn't a zip is refused."""
+    """The page's zip reader and sorting give read_files' files: stored and deflated, at the top or in a folder, a
+    BOM dropped, a first copy winning over a second; a whole world in one zip (gamez and anim folders, weapons.zrd.json),
+    a second anim export left out; and a file that isn't a zip is refused."""
     import base64
     m = load_python(PY)
-    t = texts(world())
-    t['nodes.json'] = '﻿' + t['nodes.json']
+    t = texts(full())
+    gamez = {k: t[k] for k in FILES}
+    anim = {k[5:]: v for k, v in t.items() if k.startswith('anim/')}
     zips, want = [], []
     with tempfile.TemporaryDirectory() as tmp:
-        for k, (method, prefix) in enumerate(((zipfile.ZIP_STORED, ''), (zipfile.ZIP_DEFLATED, 'c1/'))):
-            path = Path(tmp) / f'{k}.zip'
+        def make(name, method, members):
+            path = Path(tmp) / name
             with zipfile.ZipFile(path, 'w', method) as z:
-                for name in FILES:
-                    z.writestr(prefix + name, t[name])
-                z.writestr('other/NODES.JSON', '[]')
-                z.writestr('readme.txt', 'x')
-            zips.append(base64.b64encode(path.read_bytes()).decode())
+                for k, v in members:
+                    z.writestr(k, v)
+            zips.append([name, base64.b64encode(path.read_bytes()).decode()])
             want.append({'files': m.read_files(path), 'why': None})
-    zips.append(base64.b64encode(b'not a zip at all, just some bytes that go on long enough').decode())
+            return want[-1]['files']
+
+        bom = dict(gamez, **{'nodes.json': '\ufeff' + gamez['nodes.json']})
+        plain = make('0.zip', zipfile.ZIP_STORED, list(bom.items()) + [('other/NODES.JSON', '[]'), ('readme.txt', 'x')])
+        make('1.zip', zipfile.ZIP_DEFLATED, [('c1/' + k, v) for k, v in bom.items()] + [('other/NODES.JSON', '[]')])
+        whole = make('world.zip', zipfile.ZIP_DEFLATED,
+                     [('c1/gamez/' + k, v) for k, v in gamez.items()] + [('c1/anim/' + k, v) for k, v in anim.items()] +
+                     [('c2/anim/metadata.json', anim['metadata.json']), ('c2/anim/extra-extra.json', '{}'),
+                      ('reader/weapons.zrd.json', t['weapons.json'])])
+    zips.append(['bad.zip', base64.b64encode(b'not a zip at all, just some bytes that go on long enough').decode()])
     want.append({'files': {}, 'why': 'it isn\'t a zip'})
     r = subprocess.run(['node', '-e', ZIP_RUN, str(JS)], input=json.dumps(zips), capture_output=True, text=True,
                        timeout=120)
     if r.returncode:
         return [f'zip: node failed: {r.stderr.strip()[:300]}']
     got = json.loads(r.stdout)
-    bad = [f'zip {k}: the page read {sorted(g["files"])} ({g["why"]}), python {sorted(w["files"])}'
+    bad = [f'zip {zips[k][0]}: the page read {sorted(g["files"])} ({g["why"]}), python {sorted(w["files"])}'
            for k, (g, w) in enumerate(zip(got, want)) if g != w]
-    t['nodes.json'] = t['nodes.json'][1:]  # both drop a BOM, as a browser's TextDecoder does
-    if want[0]['files'] != t:
-        bad.append('zip: read_files didn\'t give the texts back')
+    if plain != gamez:
+        bad.append('zip: read_files didn\'t give the gamez texts back')
+    if whole != t:
+        bad.append(f'zip: the whole world came back as {sorted(whole)}')
     return bad
 
 
@@ -352,7 +510,8 @@ LEFT_OUT = {
 
 def against_sources():
     """Each whole-number key in the table is one the game's JSON readers read as a whole number, and each key they
-    read so is in the table or LEFT_OUT."""
+    read so is in the table or LEFT_OUT; the weapon keys the check reads as animation and model names are the ones
+    the weapon reader looks up so."""
     files = ['upgrades/json/gamez_json.cpp', 'gamez/zclass/cls_mechlib_json.cpp']
     text = {f: (SRC / f).read_text() for f in files}
     read = set()
@@ -365,6 +524,21 @@ def against_sources():
             bad.append(f'sources: {key} is no longer read in {f} by "{needle}"')
         read.add(key)
     table = load_python(PY).TABLE
+    # The weapon keys read as an animation name (zwep::anim, 0x50b450) or a node (find_node on list 6): the key
+    # of the nearest zrdr::find above each call.
+    lines = (SRC / 'gamez/zweapon/zwep_init.cpp').read_text().split('\n')
+    reads = {'weapon_anims': set(), 'weapon_nodes': set()}
+    for i, line in enumerate(lines):
+        for pattern, kind in ((r'\banim\(', 'weapon_anims'), (r'find_node\(6,', 'weapon_nodes')):
+            if re.search(pattern, line) and 'Handle anim(' not in line:
+                for k in range(i, max(i - 8, -1), -1):
+                    keys = re.findall(r'zrdr::find\(\w+, "(\w+)"\)', lines[k])
+                    if keys:
+                        reads[kind].add(keys[-1])
+                        break
+    for kind, got in reads.items():
+        if got != set(table[kind]):
+            bad.append(f'sources: the table\'s {kind} is {sorted(table[kind])}, zwep_init.cpp reads {sorted(got)}')
     mine = set(table['whole']) | set(table['whole_lists'])
     for k in sorted(mine - read):
         bad.append(f'sources: the table has {k}, which the game\'s JSON readers don\'t read as a whole number')

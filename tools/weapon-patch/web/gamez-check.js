@@ -34,7 +34,14 @@
     "node_name": 35,
     "node_lists": {"World": ["light_indices", "sound_indices"], "Light": ["parent_indices"]},
     "node_fields": {"Camera": ["world_index", "window_index", "focus_node_xy", "focus_node_xz"]},
-    "chain_end": 16777215
+    "chain_end": 16777215,
+    "anim_name": 31,
+    "anim_ref_lists": ["objects", "nodes", "lights", "puffers", "dynamic_sounds", "static_sounds"],
+    "anim_found_lists": ["objects", "nodes"],
+    "anim_made_lists": ["lights", "dynamic_sounds"],
+    "weapon_anims": ["ANIMATION", "ANIMATION_ATTACHED", "ANIMATION_MIN_RANGE", "MODEL_ANIMATION", "SURFACE_ANIMATION",
+                     "DESTROY_ANIMATION", "KILL_ANIMATION", "DAMAGE_ANIMATION", "DAMAGE_ANIM_ON_HEALTH"],
+    "weapon_nodes": ["MODEL"]
   }/*END*/;
 
   // ---- JSON ----
@@ -394,22 +401,347 @@
 
     var nodes = topList('nodes.json');
     if (nodes !== null) checkNodes(nodes, nmo, sizes, out, at, shape, summary);
+    checkAnim(files, nodes, out, summary);
 
-    // Each rule's problems in each file: the first MAX_EACH, then a count of the rest.
+    // Each rule's problems in each file (the anim definitions count as one file): the first MAX_EACH, then a count
+    // of the rest.
     var kept = [], counts = new Map();
     out.forEach(function (p) {
-      var k = p.file + '\u0000' + p.code;
+      var k = groupOf(p.file) + '\u0000' + p.code;
       counts.set(k, (counts.get(k) || 0) + 1);
       if (counts.get(k) <= MAX_EACH) kept.push(p);
     });
     counts.forEach(function (n, k) {
       var file = k.split('\u0000')[0], code = k.split('\u0000')[1];
       if (n > MAX_EACH) {
-        problem(kept, 'Z9', file, null, null,  // rule:Z9
+        problem(kept, 'Z9', file !== ANIM_DEFS ? file : ANIM_META, null, null,  // rule:Z9
           (n - MAX_EACH) + ' more ' + code + ' problems in ' + file + ' like those above, not shown.', 'note');
       }
     });
     return { problems: kept, summary: summary };
+  }
+
+  var ANIM_META = 'anim/metadata.json', ANIM_DEFS = 'the anim files';
+
+  function groupOf(file) { return file.indexOf('anim/') === 0 && file !== ANIM_META ? ANIM_DEFS : file; }
+
+  // ---- anim.zbd beside its world (docs/anim.md, the fixup pass) ----
+
+  function lineOf(text, needle, after) {  // the line needle is first on, past the first `after` when given
+    var start = 0;
+    if (after !== undefined) {
+      start = text.indexOf(after);
+      if (start < 0) return null;
+    }
+    var at = text.indexOf(needle, start);
+    return at < 0 ? null : text.slice(0, at).split('\n').length;
+  }
+
+  function quoted(s) { return JSON.stringify(s); }
+  function noBom(t) { return t.replace(/^﻿+/, ''); }
+  function only(o) { return o[Object.keys(o)[0]]; }
+
+  function animShape(d) {  // what's wrong with a definition's shape for these checks, or null
+    if (!isObj(d)) return 'should be one { } block';
+    var keys = ['name', 'anim_name', 'anim_root_name'];
+    for (var i = 0; i < keys.length; i++) if (typeof get(d, keys[i]) !== 'string') return 'should have a "' + keys[i] + '"';
+    var lists = TABLE.anim_ref_lists;
+    for (i = 0; i < lists.length; i++) {
+      var v = get(d, lists[i]);
+      if (v !== undefined && v !== null && !(Array.isArray(v) && v.every(function (x) { return isObj(x) && typeof get(x, 'name') === 'string'; }))) {
+        return 'its "' + lists[i] + '" should be null or a list of { } blocks, each with a "name"';
+      }
+    }
+    v = get(d, 'activ_prereqs');
+    if (v !== undefined && v !== null && !(Array.isArray(v) && v.every(function (x) {
+      return isObj(x) && Object.keys(x).length === 1 && isObj(only(x)) && typeof get(only(x), 'name') === 'string';
+    }))) return 'its "activ_prereqs" should be null or a list of one-key { } blocks, each with a "name"';
+    return null;
+  }
+
+  function animEvents(d) {  // each event of the definition, as [kind, its fields]
+    var seqs = [get(d, 'reset_state')].concat(Array.isArray(get(d, 'sequences')) ? d.sequences : []), r = [];
+    seqs.forEach(function (s) {
+      var evs = isObj(s) ? get(s, 'events') : null;
+      (Array.isArray(evs) ? evs : []).forEach(function (ev) {
+        var data = isObj(ev) ? get(ev, 'data') : null;
+        if (isObj(data) && Object.keys(data).length === 1) {
+          var kind = Object.keys(data)[0];
+          r.push([kind, isObj(data[kind]) ? data[kind] : {}]);
+        }
+      });
+    });
+    return r;
+  }
+
+  function listOf(d, k) { var v = get(d, k); return Array.isArray(v) ? v : []; }
+
+  function weaponNames(w) {  // from weapons.json: [weapon, key, name] for each animation and node name, in file order
+    var top = Array.isArray(w) && w.length === 1 && Array.isArray(w[0]) ? w[0] : w;
+    if (!Array.isArray(top) || top.indexOf('BALLISTICS') < 0) return null;
+    var k = top.indexOf('BALLISTICS');
+    var b = k + 1 < top.length && Array.isArray(top[k + 1]) ? top[k + 1] : [];
+    var keys = TABLE.weapon_anims.concat(TABLE.weapon_nodes), found = [];
+    function strings(v) { return Array.isArray(v) ? v.filter(function (x) { return typeof x === 'string'; }) : []; }
+    function walk(v, weapon) {
+      v.forEach(function (x, j) {
+        if (typeof x === 'string' && keys.indexOf(x) >= 0 && j + 1 < v.length && Array.isArray(v[j + 1])) {
+          if (x === 'DAMAGE_ANIM_ON_HEALTH') {
+            v[j + 1].forEach(function (pair) { strings(pair).forEach(function (s) { found.push([weapon, x, s]); }); });
+          } else if (strings(v[j + 1]).length) {
+            found.push([weapon, x, strings(v[j + 1])[0]]);
+          }
+        } else if (Array.isArray(x)) {
+          walk(x, weapon);
+        }
+      });
+    }
+    for (var i = 0; i < b.length - 1; i++) if (typeof b[i] === 'string' && Array.isArray(b[i + 1])) walk(b[i + 1], b[i]);
+    return found;
+  }
+
+  function checkAnim(files, nodes, out, summary) {
+    var nAnim = TABLE.anim_name, nNode = TABLE.node_name, world = null, byName = new Map();
+    if (Array.isArray(nodes)) {
+      world = new Set();
+      nodes.forEach(function (n, i) {
+        if (isObj(n) && typeof get(n, 'name') === 'string' && [null, 'Empty'].indexOf(nodeClass(n)) < 0) {
+          var nm = n.name.slice(0, nNode);
+          world.add(nm);
+          if (!byName.has(nm)) byName.set(nm, []);
+          byName.get(nm).push(i);
+        }
+      });
+    }
+
+    var under = new Map();
+    function subtree(name) {  // every name at or under a world node of that name (0x4f9d60 searches a node and its children)
+      if (!under.has(name)) {
+        var got = new Set([name]), todo = (byName.get(name) || []).slice(), seen = new Set();
+        while (todo.length) {
+          var i = todo.pop();
+          if (seen.has(i) || !(i >= 0 && i < nodes.length) || !isObj(nodes[i]) || typeof get(nodes[i], 'name') !== 'string') continue;
+          seen.add(i);
+          got.add(nodes[i].name.slice(0, nNode));
+          var kids = get(nodes[i], 'child_indices');
+          (Array.isArray(kids) ? kids : []).forEach(function (c) { if (isInt(c)) todo.push(c); });
+        }
+        under.set(name, got);
+      }
+      return under.get(name);
+    }
+
+    var animNames = null, made = new Set();
+    var metaText = own(files, ANIM_META) ? files[ANIM_META] : null;
+    if (metaText !== null && metaText !== undefined) {
+      metaText = noBom(metaText);
+      var meta = null;
+      try {
+        meta = parse(metaText);
+      } catch (e) {
+        if (!(e instanceof JsonError)) throw e;
+        problem(out, 'Z0', ANIM_META, e.line, null,  // rule:Z0
+          ANIM_META + ' isn\'t valid JSON' + (e.line ? ' at line ' + e.line + ', column ' + e.column : '') +
+          ': ' + e.what + '. rezbd won\'t take it, and the animations weren\'t checked.');
+      }
+      var listed = isObj(meta) ? get(meta, 'anim_def_names') : undefined;
+      if (listed === undefined) listed = null;
+      if (meta !== null && !(Array.isArray(listed) && listed.every(function (x) { return typeof x === 'string'; }))) {
+        problem(out, 'Z1', ANIM_META, null, ANIM_META,  // rule:Z1
+          ANIM_META + ': its "anim_def_names" should be a list of names. unzbd writes it that way, and rezbd ' +
+          'won\'t take it otherwise; the animations weren\'t checked.');
+        listed = null;
+      }
+      if (listed !== null) {
+        summary.animations = listed.length;
+        var defs = [];
+        listed.forEach(function (name) {
+          var key = 'anim/' + name + '.json';
+          var text = own(files, key) ? files[key] : null;
+          if (text === null || text === undefined) {
+            problem(out, 'D1', ANIM_META, lineOf(metaText, quoted(name), '"anim_def_names"'), name,  // rule:D1
+              '"' + name + '" is in anim_def_names, but there\'s no ' + name + '.json beside it. rezbd stops with ' +
+              'an error.');
+            return;
+          }
+          text = noBom(text);
+          var d;
+          try {
+            d = parse(text);
+          } catch (e) {
+            if (!(e instanceof JsonError)) throw e;
+            problem(out, 'Z0', key, e.line, name,  // rule:Z0
+              name + '.json isn\'t valid JSON' + (e.line ? ' at line ' + e.line + ', column ' + e.column : '') +
+              ': ' + e.what + '. rezbd won\'t take it, and nothing else in it was checked.');
+            return;
+          }
+          var why = animShape(d);
+          if (why) {
+            problem(out, 'Z1', key, null, name,  // rule:Z1
+              name + '.json ' + why + '. unzbd writes it that way, and rezbd won\'t take it otherwise; the ' +
+              'rest of it wasn\'t checked.');
+            return;
+          }
+          defs.push([key, name, d, text]);
+        });
+        var scripts = get(meta, 'script_names');
+        scripts = Array.isArray(scripts) ? scripts.filter(function (x) { return typeof x === 'string'; }) : [];
+        scripts.forEach(function (name) {
+          if (!own(files, 'anim/' + name + '.json')) {
+            problem(out, 'D1', ANIM_META, lineOf(metaText, quoted(name), '"script_names"'), name,  // rule:D1
+              '"' + name + '" is in script_names, but there\'s no ' + name + '.json beside it. rezbd stops with an ' +
+              'error.');
+          }
+        });
+        var wanted = new Set(listed.concat(scripts).map(function (name) { return 'anim/' + name + '.json'; }));
+        Object.keys(files).forEach(function (key) {
+          if (key.indexOf('anim/') === 0 && key !== ANIM_META && !wanted.has(key)) {
+            var stem = key.slice(5, -5);
+            problem(out, 'D2', key, null, stem,  // rule:D2
+              stem + '.json isn\'t in ' + ANIM_META + '\'s anim_def_names (or script_names), so rezbd leaves it ' +
+              'out: nothing in it reaches the game. Add "' + stem + '" to the list to use it.', 'warning');
+          }
+        });
+        animNames = new Set(defs.map(function (x) { return x[2].anim_name.slice(0, nAnim); }));
+
+        defs.forEach(function (x) {
+          var key = x[0], name = x[1], d = x[2], text = x[3];
+          // Names: rezbd keeps 31 characters of each (mech3ax's from_str_padded), and stops at non-ASCII ones.
+          var names = [['its node name', d.name, '"name"'], ['anim_name', d.anim_name, '"anim_name"'],
+            ['anim_root_name', d.anim_root_name, '"anim_root_name"']];
+          TABLE.anim_ref_lists.forEach(function (lk) {
+            listOf(d, lk).forEach(function (r) { names.push(['a name in ' + lk, r.name, '"' + lk + '"']); });
+          });
+          listOf(d, 'activ_prereqs').forEach(function (r) { names.push(['an activation prerequisite', only(r).name, '"activ_prereqs"']); });
+          animEvents(d).forEach(function (ev) {
+            if (ev[0] === 'CallObjectConnector' && typeof get(ev[1], 'name') === 'string') {
+              names.push(['a CallObjectConnector', ev[1].name, '"CallObjectConnector"']);
+            }
+          });
+          var told = new Set();
+          names.forEach(function (n) {
+            var what = n[0], s = n[1], after = n[2];
+            if (told.has(s)) return;
+            told.add(s);
+            var line = lineOf(text, quoted(s), after);
+            if (!asciiOnly(s)) {
+              problem(out, 'T1', key, line, name,  // rule:T1
+                name + ': ' + what + ', "' + s + '", has a letter outside plain ASCII (an accent, a curly quote); ' +
+                'rezbd won\'t take it.');
+            } else if (s.length > nAnim) {
+              problem(out, 'T1', key, line, name,  // rule:T1
+                name + ': ' + what + ', "' + s + '", is ' + s.length + ' characters, and the file keeps ' + nAnim + ': rezbd ' +
+                'writes "' + s.slice(0, nAnim) + '" without a word, and the game looks for that name.', 'warning');
+            }
+          });
+
+          // A connector is started by the name of the animation it draws (0x506290); none of that name, none is drawn.
+          animEvents(d).forEach(function (ev) {
+            var s = get(ev[1], 'name');
+            if (ev[0] === 'CallObjectConnector' && typeof s === 'string' && !animNames.has(s.slice(0, nAnim))) {
+              problem(out, 'D5', key, lineOf(text, quoted(s), '"CallObjectConnector"'), name,  // rule:D5
+                name + ': a CallObjectConnector starts "' + s + '", and no animation in these files has ' +
+                'that anim_name. The game finds none, so the connector is never drawn.', 'warning');
+            }
+          });
+        });
+
+        // The pairing (docs/anim.md, Fixup pass): each definition's node, root and object and node names are looked
+        // up in the world as the mission loads; the lights and sound nodes a definition makes join the world under
+        // their names. The first name the game can't find ends the load.
+        if (world !== null) {
+          defs.forEach(function (x) {
+            var key = x[0], name = x[1], d = x[2], text = x[3];
+            function known(s) { return world.has(s.slice(0, nAnim)) || made.has(s.slice(0, nAnim)); }
+            if (!known(d.name)) {
+              problem(out, 'P1', key, lineOf(text, quoted(d.name), '"name"'), name,  // rule:P1
+                name + ': its node, "' + d.name + '", isn\'t a node in this world\'s nodes.json. The ' +
+                'game looks each animation\'s node up as the mission loads, stops reading the ' +
+                'animations at the first it can\'t find, and the mission crashes as it starts. An ' +
+                'anim.zbd only works beside the gamez.zbd it was made for: check both from the same ' +
+                'world.');
+            }
+            if (!known(d.anim_root_name)) {
+              problem(out, 'P2', key, lineOf(text, quoted(d.anim_root_name), '"anim_root_name"'),  // rule:P2
+                name,
+                name + ': its anim_root_name, "' + d.anim_root_name + '", isn\'t a node in this world. ' +
+                'The game stops reading the animations there, and the mission crashes as it starts.');
+            }
+            TABLE.anim_made_lists.forEach(function (lk) {
+              listOf(d, lk).forEach(function (r) { made.add(r.name.slice(0, nAnim)); });
+            });
+            TABLE.anim_found_lists.forEach(function (lk) {
+              listOf(d, lk).forEach(function (r) {
+                if (!known(r.name)) {
+                  problem(out, 'P2', key, lineOf(text, quoted(r.name), '"' + lk + '"'),  // rule:P2
+                    name,
+                    name + ': "' + r.name + '" in its ' + lk + ' isn\'t a node in this world. The game ' +
+                    'stops reading the animations there, and the mission crashes as it starts.');
+                }
+              });
+            });
+            var last = null, prereqs = listOf(d, 'activ_prereqs');
+            for (var i = 0; i < prereqs.length; i++) {
+              var kind = Object.keys(prereqs[i])[0], v = prereqs[i][kind];
+              if (kind === 'Animation') continue;
+              var s = v.name.slice(0, nAnim);
+              var ok = last !== null ? subtree(last).has(s) : known(s);
+              if (!ok) {
+                var underLast = last ? ' under "' + last + '" (the node the prerequisite before it found)' : '';
+                problem(out, 'P3', key, lineOf(text, quoted(v.name), '"activ_prereqs"'),  // rule:P3
+                  name,
+                  name + ': its activation prerequisite names the node "' + v.name + '", which isn\'t ' +
+                  'in this world' + underLast + '. The game drops every activation prerequisite of this ' +
+                  'animation, so it runs without waiting for any of them.', 'warning');
+                break;
+              }
+              last = kind === 'Parent' ? s : null;
+            }
+          });
+        }
+      }
+    }
+
+    // A weapon's animations are found by anim_name in the mission's anim.zbd (0x50b450), its MODEL among the world's
+    // nodes; weapons.zrd is shared by every world, so each world's files need them all.
+    var wtext = own(files, 'weapons.json') ? files['weapons.json'] : null;
+    if (wtext !== null && wtext !== undefined && (animNames !== null || world !== null)) {
+      wtext = noBom(wtext);
+      var names = null;
+      try {
+        names = weaponNames(parse(wtext));
+      } catch (e) {
+        if (!(e instanceof JsonError)) throw e;
+      }
+      if (names === null) {
+        problem(out, 'W0', 'weapons.json', null, null,  // rule:W0
+          'weapons.json isn\'t a weapons list this can read (check it with the weapons check), so its ' +
+          'animations and models weren\'t checked against this world.', 'note');
+        return;
+      }
+      var missing = new Map();
+      names.forEach(function (n) {
+        var weapon = n[0], k = n[1], s = n[2], isNode = TABLE.weapon_nodes.indexOf(k) >= 0, code = null;
+        if (isNode && world !== null && !world.has(s.slice(0, nNode)) && !made.has(s.slice(0, nAnim))) code = 'W2';
+        else if (!isNode && animNames !== null && !animNames.has(s.slice(0, nAnim))) code = 'W1';
+        if (code === null) return;
+        var mk = code + '\u0000' + s;
+        if (!missing.has(mk)) missing.set(mk, []);
+        missing.get(mk).push(k + ' of ' + weapon);
+      });
+      missing.forEach(function (uses, mk) {
+        var code = mk.split('\u0000')[0], s = mk.slice(code.length + 1), line = lineOf(wtext, quoted(s));
+        if (code === 'W1') {
+          problem(out, 'W1', 'weapons.json', line, s,  // rule:W1
+            '"' + s + '" (' + uses.join(', ') + ') isn\'t the anim_name of any animation in this world\'s anim files. ' +
+            'The game finds none of that name, so none plays.', 'warning');
+        } else {
+          problem(out, 'W2', 'weapons.json', line, s,  // rule:W2
+            '"' + s + '" (' + uses.join(', ') + ') isn\'t a node in this world\'s nodes.json. The game finds no ' +
+            'model of that name, so the shot has nothing to draw.', 'warning');
+        }
+      });
+    }
   }
 
   function checkNodes(nodes, nmo, sizes, out, at, shape, summary) {
@@ -602,25 +934,24 @@
   function u16(b, o) { return b[o] | (b[o + 1] << 8); }
   function u32(b, o) { return (b[o] | (b[o + 1] << 8) | (b[o + 2] << 16) | (b[o + 3] << 24)) >>> 0; }
 
-  // The five texts from a zip (by name, in any folder inside it), as check_gamez.py's read_files: a promise of
-  // { files, why } with why set when it isn't a zip this can read.
-  function readZip(bytes) {
+  // Every .json in a zip, as [path, text] in the zip's order (check_gamez.py's read_entries): a promise of
+  // { entries, why } with why set when it isn't a zip this can read.
+  function readZip(bytes, prefix) {
+    prefix = prefix || '';
     var eocd = -1;
     for (var k = bytes.length - 22; k >= Math.max(0, bytes.length - 22 - 65535); k--) {
       if (u32(bytes, k) === 0x06054b50) { eocd = k; break; }
     }
-    if (eocd < 0) return Promise.resolve({ files: {}, why: 'it isn\'t a zip' });
-    var count = u16(bytes, eocd + 10), at = u32(bytes, eocd + 16), wanted = [], seen = {};
+    if (eocd < 0) return Promise.resolve({ entries: [], why: 'it isn\'t a zip' });
+    var count = u16(bytes, eocd + 10), at = u32(bytes, eocd + 16), wanted = [];
     for (var e = 0; e < count; e++) {
-      if (u32(bytes, at) !== 0x02014b50) return Promise.resolve({ files: {}, why: 'its list of files is damaged' });
+      if (u32(bytes, at) !== 0x02014b50) return Promise.resolve({ entries: [], why: 'its list of files is damaged' });
       var method = u16(bytes, at + 10), csize = u32(bytes, at + 20), nlen = u16(bytes, at + 28);
       var xlen = u16(bytes, at + 30), clen = u16(bytes, at + 32), local = u32(bytes, at + 42);
       var name = new TextDecoder('utf-8').decode(bytes.subarray(at + 46, at + 46 + nlen));
-      var base = name.replace(/\\/g, '/').split('/').pop().toLowerCase();
-      if (FILES.indexOf(base) >= 0 && !own(seen, base)) {
-        seen[base] = true;
+      if (/\.json$/i.test(name)) {
         var start = local + 30 + u16(bytes, local + 26) + u16(bytes, local + 28);
-        wanted.push({ name: base, method: method, data: bytes.subarray(start, start + csize) });
+        wanted.push({ name: name, method: method, data: bytes.subarray(start, start + csize) });
       }
       at += 46 + nlen + xlen + clen;
     }
@@ -630,15 +961,44 @@
       var stream = new Blob([w.data]).stream().pipeThrough(new DecompressionStream('deflate-raw'));
       return new Response(stream).arrayBuffer().then(function (b) { return new Uint8Array(b); });
     })).then(function (all) {
-      var files = {};
-      all.forEach(function (b, k) { files[wanted[k].name] = new TextDecoder('utf-8').decode(b); });
-      return { files: files, why: null };
+      return { entries: all.map(function (b, k) { return [prefix + wanted[k].name, new TextDecoder('utf-8').decode(b)]; }), why: null };
     }, function (err) {
-      return { files: {}, why: 'this browser can\'t unpack ' + err.message + ' from it (unzip it and give the files)' };
+      return { entries: [], why: 'this browser can\'t unpack ' + err.message + ' from it (unzip it and give the files)' };
     });
   }
 
-  var api = { check: check, readZip: readZip, FILES: FILES, TABLE: TABLE };
+  var WEAPONS = ['weapons.json', 'weapons.zrd.json'];
+
+  // [path, text] pairs, from zips and folders, into the files check() takes (check_gamez.py's classify): a folder
+  // whose metadata.json has anim_def_names is an anim export, its .json files going in as anim/<name>; any other
+  // folder gives the five gamez files by name; weapons.json (or weapons.zrd.json) is taken from anywhere. The first
+  // copy of each wins, and a second anim export is left out whole.
+  function classify(entries) {
+    var groups = new Map();
+    entries.forEach(function (e) {
+      var path = e[0].replace(/\\/g, '/'), cut = path.lastIndexOf('/');
+      var folder = cut < 0 ? '' : path.slice(0, cut), base = path.slice(cut + 1);
+      if (!groups.has(folder)) groups.set(folder, []);
+      groups.get(folder).push([base, noBom(e[1])]);
+    });
+    var files = {};
+    function take(k, t) { if (!own(files, k)) files[k] = t; }
+    groups.forEach(function (group) {
+      var meta = null;
+      for (var i = 0; i < group.length; i++) if (group[i][0].toLowerCase() === 'metadata.json') { meta = group[i][1]; break; }
+      var isAnim = meta !== null && meta.indexOf('"anim_def_names"') >= 0;
+      if (isAnim && own(files, ANIM_META)) return;
+      group.forEach(function (g) {
+        var base = g[0], low = base.toLowerCase();
+        if (WEAPONS.indexOf(low) >= 0) take('weapons.json', g[1]);
+        else if (isAnim && /\.json$/.test(low)) take(low === 'metadata.json' ? ANIM_META : 'anim/' + base, g[1]);
+        else if (!isAnim && FILES.indexOf(low) >= 0) take(low, g[1]);
+      });
+    });
+    return files;
+  }
+
+  var api = { check: check, readZip: readZip, classify: classify, FILES: FILES, TABLE: TABLE };
   if (typeof module !== 'undefined' && module.exports) { module.exports = api; return; }
 
   // In a Web Worker: check what the page sends.
@@ -677,7 +1037,7 @@
   }
 
   function start(box) {
-    var files = {}, label = {}, busy = 0;
+    var entries = [], files = {}, busy = 0, said = [];
     box.classList.add('wcheck');
     box.textContent = '';
     var input = el('input');
@@ -686,20 +1046,31 @@
     input.accept = '.zip,.json';
     input.id = 'gc-files';
     input.className = 'wc-input';
+    var folder = el('input');
+    folder.type = 'file';
+    folder.multiple = true;
+    folder.setAttribute('webkitdirectory', '');
+    folder.id = 'gc-folder';
+    folder.className = 'wc-input';
     var drop = el('label', 'wc-drop');
     drop.htmlFor = input.id;
-    drop.appendChild(el('span', 'wc-name display', 'gamez.zip'));
-    drop.appendChild(el('span', 'wc-what', 'The zip unzbd wrote for a world\'s gamez.zbd, or the five .json files in it'));
-    var status = el('span', 'wc-status', 'Drop it here, or click to choose');
+    drop.appendChild(el('span', 'wc-name display', 'A world\'s files'));
+    drop.appendChild(el('span', 'wc-what', 'The zips unzbd wrote for a world\'s gamez.zbd and anim.zbd, their folders, ' +
+      'and weapons.json (from reader.zbd), or one folder holding them'));
+    var status = el('span', 'wc-status', 'Drop them here, or click to choose');
     drop.appendChild(status);
     var card = el('div', 'wc-slot');
     card.appendChild(input);
+    card.appendChild(folder);
     card.appendChild(drop);
     var chips = el('p', 'gc-chips');
     card.appendChild(chips);
+    var pick = el('label', 'wc-btn', 'Choose a folder');
+    pick.htmlFor = folder.id;
     var clear = el('button', 'wc-btn', 'Clear');
     clear.type = 'button';
     var bar = el('div', 'wc-bar');
+    bar.appendChild(pick);
     bar.appendChild(clear);
     card.appendChild(bar);
     var slots = el('div', 'gc-slots');
@@ -710,51 +1081,92 @@
     box.appendChild(results);
     box.appendChild(el('p', 'wc-private', 'Your files stay in your browser: nothing is uploaded or kept.'));
 
-    clear.addEventListener('click', function () { input.value = ''; files = {}; label = {}; render(); });
-    input.addEventListener('change', function () { take(input.files); });
+    clear.addEventListener('click', function () { input.value = ''; folder.value = ''; entries = []; said = []; render(); });
+    input.addEventListener('change', function () { takeFiles(Array.prototype.map.call(input.files, function (f) { return [f.name, f]; })); });
+    folder.addEventListener('change', function () {
+      takeFiles(Array.prototype.map.call(folder.files, function (f) { return [f.webkitRelativePath || f.name, f]; }));
+    });
     ['dragenter', 'dragover'].forEach(function (t) {
       box.addEventListener(t, function (e) { e.preventDefault(); card.classList.add('wc-over'); });
     });
     ['dragleave', 'drop'].forEach(function (t) {
       box.addEventListener(t, function () { card.classList.remove('wc-over'); });
     });
-    box.addEventListener('drop', function (e) { e.preventDefault(); take(e.dataTransfer.files); });
-
-    function take(list) {
-      Array.prototype.forEach.call(list, function (f) {
-        var n = f.name.toLowerCase();
-        if (!/\.zip$/.test(n) && FILES.indexOf(n) < 0) return;
+    box.addEventListener('drop', function (e) {
+      e.preventDefault();
+      var items = e.dataTransfer.items, roots = [];
+      if (items && items.length && items[0].webkitGetAsEntry) {
+        Array.prototype.forEach.call(items, function (it) { var en = it.webkitGetAsEntry(); if (en) roots.push(en); });
         busy++;
         render();
-        f.arrayBuffer().then(function (buf) {
+        Promise.all(roots.map(function (en) { return walk(en, ''); })).then(function (lists) {
+          busy--;
+          takeFiles([].concat.apply([], lists));
+        }, function () { busy--; status.textContent = 'Couldn\'t read that folder'; render(); });
+      } else {
+        takeFiles(Array.prototype.map.call(e.dataTransfer.files, function (f) { return [f.name, f]; }));
+      }
+    });
+
+    function walk(en, at) {  // a promise of [path, File] for each file under a dropped entry
+      if (en.isFile) return new Promise(function (ok, no) { en.file(function (f) { ok([[at + en.name, f]]); }, no); });
+      var reader = en.createReader(), all = [];
+      return new Promise(function (ok, no) {
+        (function more() {
+          reader.readEntries(function (got) {
+            if (!got.length) {
+              Promise.all(all.map(function (c) { return walk(c, at + en.name + '/'); }))
+                .then(function (lists) { ok([].concat.apply([], lists)); }, no);
+              return;
+            }
+            all = all.concat(Array.prototype.slice.call(got));
+            more();
+          }, no);
+        })();
+      });
+    }
+
+    function takeFiles(list) {
+      list = list.filter(function (p) { return /\.(zip|json)$/i.test(p[0]); });
+      if (!list.length) { render(); return; }
+      busy++;
+      render();
+      Promise.all(list.map(function (p) {
+        return p[1].arrayBuffer().then(function (buf) {
           var bytes = new Uint8Array(buf);
-          if (/\.zip$/.test(n)) {
-            return readZip(bytes).then(function (r) {
-              if (r.why) { status.textContent = f.name + ': ' + r.why; return; }
-              files = r.files;
-              label = {};
-              FILES.forEach(function (k) { if (own(files, k)) label[k] = f.name; });
+          if (/\.zip$/i.test(p[0])) {
+            return readZip(bytes, p[0] + '/').then(function (r) {
+              if (r.why) said.push(p[1].name + ': ' + r.why);
+              return r.entries;
             });
           }
-          files[n] = new TextDecoder('utf-8').decode(bytes);
-          label[n] = f.name;
-        }).catch(function () { status.textContent = 'Couldn\'t read ' + f.name; })
-          .then(function () { busy--; render(); });
+          return [[p[0], new TextDecoder('utf-8').decode(bytes)]];
+        }, function () { said.push('Couldn\'t read ' + p[1].name); return []; });
+      })).then(function (lists) {
+        lists.forEach(function (l) { entries = entries.concat(l); });
+        busy--;
+        render();
       });
     }
 
     var run = 0;
     function render() {
+      files = classify(entries);
+      var defs = Object.keys(files).filter(function (k) { return groupOf(k) === ANIM_DEFS; }).length;
       chips.textContent = '';
-      FILES.forEach(function (k) { chips.appendChild(el('span', own(files, k) ? 'gc-chip gc-on' : 'gc-chip', k)); });
+      FILES.concat(['anim', 'weapons.json']).forEach(function (k) {
+        var on = k === 'anim' ? own(files, ANIM_META) : own(files, k);
+        chips.appendChild(el('span', on ? 'gc-chip gc-on' : 'gc-chip', k === 'anim' ? 'anim (' + defs + ' files)' : k));
+      });
       card.classList.toggle('wc-has', Object.keys(files).length > 0);
       results.textContent = '';
       if (busy) { results.appendChild(el('p', 'wc-hint', 'Reading…')); return; }
+      if (said.length) status.textContent = said.join('; ');
       if (!Object.keys(files).length) {
-        results.appendChild(el('p', 'wc-hint', 'Give it a world\'s gamez files and the problems show here.'));
+        results.appendChild(el('p', 'wc-hint', 'Give it a world\'s files and the problems show here.'));
         return;
       }
-      status.textContent = Object.keys(files).length + ' of 5 files';
+      if (!said.length) status.textContent = 'Add more, or Clear to start again';
       var mine = ++run, t0 = Date.now();
       results.appendChild(el('p', 'wc-hint', 'Checking…'));
       runCheck(files).then(function (r) {
@@ -770,7 +1182,7 @@
     function item(p) {
       var li = el('li', 'wc-p wc-' + p.severity);
       var head = el('div', 'wc-head');
-      head.appendChild(el('span', 'wc-badge', p.severity === 'note' ? 'note' : 'problem'));
+      head.appendChild(el('span', 'wc-badge', p.severity === 'error' ? 'problem' : p.severity));
       if (p.line !== null) head.appendChild(el('span', 'wc-where', p.file + ' line ' + p.line));
       if (p.where) head.appendChild(el('span', 'wc-weapon', p.where));
       li.appendChild(head);
@@ -778,31 +1190,42 @@
       return li;
     }
 
+    function count(ps, sev) { return ps.filter(function (p) { return p.severity === sev; }).length; }
+
     function show(r, ms) {
       results.textContent = '';
-      var ps = r.problems, errors = ps.filter(function (p) { return p.severity === 'error'; }).length;
+      var ps = r.problems, errors = count(ps, 'error'), warnings = count(ps, 'warning');
       var sum = el('div', 'wc-summary ' + (errors ? 'wc-bad' : 'wc-good'));
-      sum.appendChild(el('strong', 'display', errors ? errors + ' ' + plural(errors, 'problem', 'problems') : 'No problems found'));
+      var head = [];
+      if (errors) head.push(errors + ' ' + plural(errors, 'problem', 'problems'));
+      if (warnings) head.push(warnings + ' ' + plural(warnings, 'warning', 'warnings'));
+      sum.appendChild(el('strong', 'display', head.length ? head.join(', ') : 'No problems found'));
       var parts = [];
-      ['textures', 'materials', 'models', 'nodes'].forEach(function (k) {
+      ['textures', 'materials', 'models', 'nodes', 'animations'].forEach(function (k) {
         if (own(r.summary, k)) parts.push(r.summary[k] + ' ' + k);
       });
       sum.appendChild(el('span', '', parts.join(', ') + ' · checked in ' + (ms / 1000).toFixed(1) + ' s'));
       results.appendChild(sum);
-      FILES.forEach(function (f) {
+      var order = FILES.concat(['weapons.json', ANIM_META]);
+      ps.forEach(function (p) { if (order.indexOf(p.file) < 0) order.push(p.file); });
+      order.forEach(function (f) {
         var mine = ps.filter(function (p) { return p.file === f; });
         if (!mine.length) return;
         var sec = el('section', 'wc-group');
         sec.appendChild(el('h3', 'display', f));
         var ul = el('ul', 'wc-list');
-        mine.sort(function (a, b) { return (a.severity === 'note') - (b.severity === 'note'); }).forEach(function (p) { ul.appendChild(item(p)); });
+        var rank = { error: 0, warning: 1, note: 2 };
+        mine.sort(function (a, b) { return rank[a.severity] - rank[b.severity]; }).forEach(function (p) { ul.appendChild(item(p)); });
         sec.appendChild(ul);
         results.appendChild(sec);
       });
       var notes = [];
-      FILES.forEach(function (f) { if (!own(files, f)) notes.push(f + ' wasn\'t given, so the rules that need it weren\'t checked.'); });
-      notes.push('Not checked here: whether the textures are in the world\'s texture files, and the names animations ' +
-        'and scripts use. Those live in other files.');
+      FILES.forEach(function (f) { if (!own(files, f)) notes.push('gamez ' + f + ' wasn\'t given, so the rules that need it weren\'t checked.'); });
+      if (!own(files, ANIM_META)) notes.push('The anim files weren\'t given (the zip unzbd writes for the same world\'s anim.zbd), so the animations weren\'t checked against this world.');
+      if (!own(files, 'weapons.json')) notes.push('weapons.json wasn\'t given, so the weapons\' animations and models weren\'t checked against this world.');
+      notes.push('Not checked here: whether the textures are in the world\'s texture files, the sound names, the names ' +
+        'scripts use, and the animations one animation starts or stops by name (the game\'s own files name many ' +
+        'that don\'t exist, which does nothing).');
       var ul2 = el('ul', 'wc-notes');
       notes.forEach(function (t) { ul2.appendChild(el('li', '', t)); });
       results.appendChild(ul2);

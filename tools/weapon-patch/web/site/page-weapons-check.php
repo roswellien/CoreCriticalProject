@@ -31,10 +31,12 @@ get_header();
   endwhile;
   ?>
   <div id="weapon-check"><p>This check needs JavaScript.</p></div>
-  <h2 class="display" id="world">World files (gamez)</h2>
-  <p>Give it the zip unzbd writes for a world's gamez.zbd (or the five .json files in it), and it checks what rezbd
-    doesn't: every index points at something that exists, each parent and child list agrees, and the chain of free node
-    slots never reaches a node in use (nodes added past the end of the list crash the game when that happens).</p>
+  <h2 class="display" id="world">World files (gamez and anim)</h2>
+  <p>Give it the zips unzbd writes for a world's gamez.zbd and anim.zbd (or their folders, or one folder holding
+    them), and weapons.json if you changed the weapons. It checks what rezbd doesn't: every index points at
+    something that exists, each parent and child list agrees, the chain of free node slots never reaches a node in use,
+    every node an animation names is in that world (an anim.zbd beside a world without its nodes crashes the mission as
+    it starts), and every animation and model a weapon names is there.</p>
   <div id="gamez-check"><p>This check needs JavaScript.</p></div>
 </main>
 <?php

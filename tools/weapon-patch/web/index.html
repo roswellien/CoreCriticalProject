@@ -28,11 +28,12 @@
     <code>Mech3Msg.dll</code> you play with to check your mech-lab rows too, and <code>sounds.zrd.json</code> from the
     same <code>reader.zbd</code> to check the sound names.</p>
   <div id="weapon-check"><p>This check needs JavaScript.</p></div>
-  <h2 class="display" id="world">World files (gamez)</h2>
-  <p>Give it the zip <code>unzbd</code> writes for a world's <code>gamez.zbd</code> (or the five <code>.json</code> files in
-    it), and it checks what rezbd doesn't: every index points at something that exists, each parent and child list
-    agrees, and the chain of free node slots never reaches a node in use (nodes added past the end of the list crash the
-    game when that happens).</p>
+  <h2 class="display" id="world">World files (gamez and anim)</h2>
+  <p>Give it the zips <code>unzbd</code> writes for a world's <code>gamez.zbd</code> and <code>anim.zbd</code> (or their folders, or one folder holding
+    them), and <code>weapons.json</code> if you changed the weapons. It checks what rezbd doesn't: every index points at
+    something that exists, each parent and child list agrees, the chain of free node slots never reaches a node in use,
+    every node an animation names is in that world (an anim.zbd beside a world without its nodes crashes the mission as
+    it starts), and every animation and model a weapon names is there.</p>
   <div id="gamez-check"><p>This check needs JavaScript.</p></div>
 </main>
 <script src="weapon-check.js"></script>
