@@ -434,7 +434,17 @@ K:<scan>` (up to two), `KEY <cmd> NONE`, `JOY <cmd> <button>` and `MOUSE
 <cmd> <4-7>` rows, and are set on the launcher's controls screen. A command
 with no KEY row keeps its default key, 1 to 4, so they work with no file.
 The keys are read whenever the window has keyboard focus, the mouse captured
-or not, with their modifiers matched exactly.
+or not, with their modifiers matched exactly. A chord that suppresses its
+inputs holds a lancemate key or mouse button in it, as it does an original
+command's. One key, joystick button or mouse button picks one lancemate; the
+file is refused otherwise. With a controller profile on, the launcher writes
+no `JOY` row for them: the profile owns the buttons.
+
+Two limits: the panel still numbers its lancemate rows 1 to 4, as the
+original does, whatever keys pick them; and the launcher's controls screen
+copies a joystick button from the throttle presets and can clear it, but
+can't assign one (mouse buttons 1 to 3 aren't offered either: the retail map
+shares them).
 
 - **A saved stick axis with no stick walks the mech.** With no stick, 0x00480570
   sets `ready` only for a file exactly like the defaults (`t.stock`), which lets

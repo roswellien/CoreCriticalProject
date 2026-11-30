@@ -199,8 +199,18 @@ public sealed class ControlProfiles
     /// </summary>
     public static bool HasCustomLancemateKeys(ControlProfile profile) =>
         profile.LancemateBindings != null && LancemateActions.Select((action, index) => (action, index)).Any(item =>
-            !profile.LancemateBindings.TryGetValue(item.action.Name, out var binding) || binding.Primary != DefaultLancemateKey(item.index) ||
-            binding.Secondary != 0 || binding.Mouse != 0 || binding.Joystick != 0);
+            !profile.LancemateBindings.TryGetValue(item.action.Name, out var binding) ||
+            !HasOnlyDefaultLancemateKey(binding, item.index) || binding.Mouse != 0 || binding.Joystick != 0);
+
+    /// <summary>
+    /// Whether a lancemate's keys are just its default, in either slot: the input bindings file then needs no
+    /// KEY row for it.
+    /// </summary>
+    internal static bool HasOnlyDefaultLancemateKey(ControlBinding binding, int index)
+    {
+        var keys = new[] { binding.Primary, binding.Secondary }.Where(key => key != 0).ToArray();
+        return keys.Length == 1 && keys[0] == DefaultLancemateKey(index);
+    }
 
     /// <summary>Whether the layout's lancemate bindings are what loading it fresh would give it.</summary>
     internal static bool LancematesAsMigrated(ControlProfile profile)
@@ -284,7 +294,7 @@ public sealed class ControlProfiles
         if (lancemates == null) return;
         if (lancemates.Count != LancemateActions.Count || LancemateActions.Any(action => !lancemates.ContainsKey(action.Name)))
             throw new InvalidDataException("Invalid or incomplete lancemate controls.");
-        static bool IsKey(int key) => key == 0 || (key <= 0x7ff && (key & 255) != 0 && !ControlKeys.IsReservedScan(key & 255));
+        static bool IsKey(int key) => key == 0 || (key > 0 && key <= 0x7ff && (key & 255) != 0 && !ControlKeys.IsReservedScan(key & 255));
         var inputs = new HashSet<string>(StringComparer.Ordinal);
         foreach (var binding in lancemates.Values)
         {

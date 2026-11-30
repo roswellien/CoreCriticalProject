@@ -203,6 +203,8 @@ void poll(bool callbacks) {
   // An input callback can close a map or open text entry. Remaining edges
   // belong to the context in which the snapshot was taken.
   if (!callbacks || !commands_enabled || text_entry) return;
+  // A device callback above may have popped and freed poll_map.
+  if (s.map != poll_map) return;
   // The extra commands past the saved map (zinput.h, #693) are read here too.
   const auto all_commands = static_cast<int32_t>(poll_map->callbacks.size());
   for (int32_t cmd = 0; s.map == poll_map && cmd < all_commands; ++cmd) {

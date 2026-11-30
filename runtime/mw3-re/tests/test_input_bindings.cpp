@@ -32,10 +32,13 @@ void button(SdlInput& input, Uint8 id, bool down) {
   input.on_event(event);
 }
 
-void key(SdlInput& input, SDL_Scancode scan, bool down) {
+void key(SdlInput& input, SDL_Scancode scan, bool down, SDL_Keymod mod = SDL_KMOD_NONE,
+         bool repeat = false) {
   SDL_Event event{};
   event.type = down ? SDL_EVENT_KEY_DOWN : SDL_EVENT_KEY_UP;
   event.key.scancode = scan;
+  event.key.mod = mod;
+  event.key.repeat = repeat;
   input.on_event(event);
 }
 
@@ -207,6 +210,43 @@ TEST(extended_sdl_lancemate_keys_need_only_keyboard_focus) {
   EXPECT(!input.extended_command_pressed(167));
   tap(SDL_SCANCODE_F1);
   poll(input, false, false);
+  EXPECT(!input.extended_command_pressed(167));
+}
+
+// #693: each modifier reaches the lancemate keys as its own bit through
+// on_event (Alt 1, Ctrl 2, Shift 4), and an OS key repeat is no new press.
+TEST(extended_sdl_lancemate_keys_match_modifiers_and_skip_repeats) {
+  SdlInput input;
+  input.set_input_bindings(fixture("lancemate-mods.txt",
+                                   "CC_MW3_INPUT_V1\nKEY 167 1 K:3B\nKEY 168 2 K:3B\nKEY 169 4 K:3B\n"
+                                   "KEY 170 NONE\n"));
+  input.in_mission = [] { return true; };
+  input.windowed = [] { return true; };
+  acquire(input, Input::kMouse);
+  acquire(input, Input::kKeyboard);
+  poll(input);
+  const std::pair<SDL_Keymod, unsigned> cases[] = {
+      {SDL_KMOD_LALT, 167}, {SDL_KMOD_LCTRL, 168}, {SDL_KMOD_LSHIFT, 169}};
+  for (const auto& [mod, cmd] : cases) {
+    key(input, SDL_SCANCODE_F1, true, mod);
+    key(input, SDL_SCANCODE_F1, false, mod);
+    poll(input);
+    for (unsigned other = 167; other <= 170; ++other)
+      EXPECT(input.extended_command_pressed(other) == (other == cmd));
+  }
+  // Plain F1 picks no one, and lancemate 4 has no keys: its default 4 is cleared.
+  key(input, SDL_SCANCODE_F1, true);
+  key(input, SDL_SCANCODE_F1, false);
+  key(input, SDL_SCANCODE_4, true);
+  key(input, SDL_SCANCODE_4, false);
+  poll(input);
+  for (unsigned cmd = 167; cmd <= 170; ++cmd) EXPECT(!input.extended_command_pressed(cmd));
+  // Held with Alt: the first press picks, the OS's repeats don't.
+  key(input, SDL_SCANCODE_F1, true, SDL_KMOD_LALT);
+  poll(input);
+  EXPECT(input.extended_command_pressed(167));
+  key(input, SDL_SCANCODE_F1, true, SDL_KMOD_LALT, true);
+  poll(input);
   EXPECT(!input.extended_command_pressed(167));
 }
 

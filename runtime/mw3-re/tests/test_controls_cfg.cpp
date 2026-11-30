@@ -405,7 +405,8 @@ TEST(controls_input_lancemate_rows) {
            "KEY 167 0 K:0x43", "KEY 167 0 K:0x44", "KEY 167 0 K:0x57", "KEY 167 0 K:02 extra",
            "KEY 167 0 K:02\nKEY 167 0 K:03\nKEY 167 0 K:04", "KEY 167 NONE\nKEY 167 0 K:02",
            "KEY 167 0 K:02\nKEY 167 NONE", "KEY 167 NONE\nKEY 167 NONE", "JOY 167 0", "JOY 167 16",
-           "JOY 167 3\nJOY 167 4", "MOUSE 167 3", "MOUSE 167 6\nMOUSE 168 6", "TAP 167 1"})
+           "JOY 167 3\nJOY 167 4", "MOUSE 167 3", "MOUSE 167 6\nMOUSE 168 6", "TAP 167 1",
+           "JOY 167 3\nJOY 168 3", "KEY 167 0 K:3B\nKEY 167 0 K:3B", "KEY 167 0 K:3B\nKEY 168 0 K:3B"})
     EXPECT(rejects([&] { read_fixture(kInputHeader + row); }));
 }
 
@@ -438,6 +439,45 @@ TEST(controls_input_lancemate_presses) {
   EXPECT(state.extended_command_pressed(169));
   state.evaluate(config, keys, buttons, false, true, joy);  // held: no new press
   EXPECT(!state.extended_command_pressed(168) && !state.extended_command_pressed(169));
+}
+
+TEST(controls_input_lancemate_chords_and_resets) {
+  using State = sdlfe::InputBindingState;
+  const auto config = read_fixture(kInputHeader + "COMBO 13 1 2 K:11 K:02\nCOMBO 13 1 2 K:11 M:5\n"
+                                   "MOUSE 168 5\nJOY 169 3\n");
+  State state;
+  State::Keys keys{};
+  State::Buttons buttons{};
+  State::JoyButtons joy{};
+  State::KeyPresses presses{};
+  // W+1 is a suppressing chord: 1 doesn't pick lancemate 1 while it's held.
+  keys[0x11] = keys[0x02] = true;
+  presses[0x02] = 1u << 0;
+  state.evaluate(config, keys, buttons, false, true, joy);
+  state.evaluate_lancemate_keys(config, presses, true);
+  EXPECT(!state.lancemate_key_pressed(167));
+  keys = {};
+
+  // W+Mouse 5, then W let go with Mouse 5 still held: no new press of lancemate 2.
+  keys[0x11] = true;
+  buttons[5] = true;
+  state.evaluate(config, keys, buttons, false, true, joy);
+  EXPECT(!state.extended_command_pressed(168));
+  keys[0x11] = false;
+  state.evaluate(config, keys, buttons, false, true, joy);
+  EXPECT(!state.extended_command_pressed(168));
+  buttons[5] = false;
+
+  // A joystick button still down after a reset (focus loss, loading) needs a new press.
+  joy[3] = true;
+  state.reset_transients();
+  state.evaluate(config, keys, buttons, false, true, joy);
+  EXPECT(!state.extended_command_pressed(169));
+  joy[3] = false;
+  state.evaluate(config, keys, buttons, false, true, joy);
+  joy[3] = true;
+  state.evaluate(config, keys, buttons, false, true, joy);
+  EXPECT(state.extended_command_pressed(169));
 }
 
 TEST(controls_input_chords_share_one_snapshot) {
@@ -557,6 +597,16 @@ TEST(controls_input_callback_registration_and_dispatch) {
   zin::set_callback(kNextWeapon, [](int32_t) { zin::pop_map(); });
   zin::poll(true);
   EXPECT(zin::current_map() == zin::state().base.get() && calls[kPreviousWeapon] == 1);
+
+  // A device callback (the mouse read's) can pop and free the map too: the
+  // extended dispatch after it must not read the freed map.
+  zin::push_map(nullptr);
+  zin::bind_mouse(3, kZoomLock);
+  zin::set_callback(kZoomLock, [](int32_t) { zin::pop_map(); });
+  input.mouse.buttons[2] = 0x80;
+  zin::poll(true);
+  input.mouse.buttons[2] = 0;
+  EXPECT(zin::current_map() == zin::state().base.get());
 }
 
 // #693: the commands past the saved map take a callback (only with fixes on),

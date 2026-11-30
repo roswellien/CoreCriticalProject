@@ -239,8 +239,24 @@ internal static class NativeControlChecks
         var expected = "KEY 167 0 K:3B\nKEY 167 4 K:3B\nKEY 168 NONE\nJOY 169 3\nMOUSE 170 5\n";
         var rows = Rows(Prepare(profile, v2));
         Check(rows == expected, $"Lancemate rows wrong:\n{rows}");
-        Check(log.Last(line => line.Contains("extended MW3-RE input")).Contains("Applied 4 extended"),
+        Check(log.Last(line => line.Contains("extended MW3-RE input")).Contains("Applied 5 extended"),
             "Lancemate rows not counted");
+
+        // With a controller profile on, no joystick button picks a lancemate: the profile owns the buttons.
+        var controllers = new ControllerProfiles(root);
+        controllers.Save(new ControllerProfile { Enabled = true, DeviceKey = new string('a', 64) });
+        rows = Rows(Prepare(profile, v2));
+        Check(rows == expected.Replace("JOY 169 3\n", "", StringComparison.Ordinal),
+            $"Lancemate joystick row written with a controller profile on:\n{rows}");
+        Check(profile.LancemateBindings!["CMD_LANCE_SELECT3"].Joystick == 3, "Controller projection changed the saved layout");
+        controllers.Save(new ControllerProfile());
+
+        // A lancemate's default key in the second slot alone is still its default: no file.
+        var moved = Mw3DefaultControls.Create();
+        moved.LancemateBindings!["CMD_LANCE_SELECT1"].Secondary = moved.LancemateBindings["CMD_LANCE_SELECT1"].Primary;
+        moved.LancemateBindings["CMD_LANCE_SELECT1"].Primary = 0;
+        Check(!ControlProfiles.HasCustomLancemateKeys(moved) && Prepare(moved, v2) == null,
+            "A default key in the second slot wrote an input bindings file");
         Check(Prepare(profile, v1) == null && Prepare(profile, null) == null &&
             !File.Exists(Path.Combine(write, "mw3-input.txt")), "Lancemate rows sent to a runtime without v2");
         var zrd = ControlProfiles.Preset(profile);

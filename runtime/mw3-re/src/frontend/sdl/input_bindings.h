@@ -203,11 +203,19 @@ class InputBindingConfig {
       if (keys.count == kMaxLancemateKeys) throw std::runtime_error("Too many MW3 lancemate keys");
       const unsigned mods = number(token(line), 0, 7);
       const unsigned scan = key_scan(token(line));
+      // One key picks one lancemate, as the launcher allows (and as MOUSE rows).
+      for (const LancemateKeys& other : lancemate_keys_)
+        for (size_t k = 0; k < other.count; ++k)
+          if (other.keys[k].scan == scan && other.keys[k].mods == mods)
+            throw std::runtime_error("Duplicate MW3 lancemate key");
       keys.keys[keys.count++] = {scan, mods};
       lancemate_keys_given_[index] = true;
     } else if (kind == "JOY") {
       if (lancemate_joy_[index]) throw std::runtime_error("Duplicate MW3 lancemate joystick binding");
-      lancemate_joy_[index] = number(token(line), 1, 15);
+      const unsigned button = number(token(line), 1, 15);
+      for (const unsigned other : lancemate_joy_)
+        if (other == button) throw std::runtime_error("Duplicate MW3 lancemate joystick binding");
+      lancemate_joy_[index] = button;
     } else if (kind == "MOUSE") {
       const unsigned id = number(token(line), 4, 7);
       if (lancemate_mouse_[id]) throw std::runtime_error("Duplicate MW3 mouse binding");
@@ -246,7 +254,13 @@ class InputBindingState {
   // made with modifiers m, the 0 to 7 of LancemateKey::mods (Shift alone sets
   // bit 4), so a tap between two polls still counts once.
   using KeyPresses = std::array<uint8_t, 256>;
-  void reset_transients() { *this = {}; }
+  void reset_transients() {
+    *this = {};
+    // The joystick buttons come from the game's last joystick read, which a
+    // reset (focus loss, loading) doesn't refresh: count each as held, so a
+    // button still down from before needs a release and a new press to pick.
+    lancemate_joy_was_down_.fill(true);
+  }
   void enqueue_wheel(unsigned mouse_id, unsigned count = 1) {
     if (mouse_id == 6 || mouse_id == 7) wheel_[mouse_id - 6].enqueue(count);
   }
@@ -274,6 +288,8 @@ class InputBindingState {
       const InputBindingConfig::LancemateKeys keys = config.lancemate_keys(index);
       for (size_t k = 0; k < keys.count; ++k) {
         const InputBindingConfig::LancemateKey& key = keys.keys[k];
+        // A chord that suppresses its keys (evaluate, same poll) holds this one.
+        if (key_suppressed_[key.scan]) continue;
         const bool pressed_with_these_mods = (presses[key.scan] >> key.mods & 1u) != 0;
         if (pressed_with_these_mods) lancemate_key_pressed_[index] = true;
       }
@@ -328,8 +344,11 @@ class InputBindingState {
     for (unsigned id = 4; id <= 7; ++id) {
       const unsigned lancemate = config.lancemate_mouse_[id];
       if (!lancemate) continue;
-      const bool active = mouse_down_[id] && !mouse_suppressed_[id];
-      record(InputBindingConfig::kFirstLancemate + lancemate - 1, active, lancemate_mouse_was_down_[id]);
+      // As above: a button held through a chord's release has no new press.
+      if (mouse_suppressed_[id]) lancemate_mouse_was_down_[id] = mouse_down_[id];
+      else
+        record(InputBindingConfig::kFirstLancemate + lancemate - 1, mouse_down_[id],
+               lancemate_mouse_was_down_[id]);
     }
     for (size_t index = 0; index < InputBindingConfig::kLancemates; ++index) {
       const unsigned button = config.lancemate_joy_[index];

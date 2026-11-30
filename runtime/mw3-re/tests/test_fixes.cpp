@@ -2335,6 +2335,12 @@ TEST(fix_pocket_lancemate_select_commands) {
     set_mech_build_hooks(nullptr);
     c = p->leave(true);
   }
+  // Outside the panel a weapon group key reaches the mech again.
+  set_mech_build_hooks(&hooks);
+  hooks.reached.clear();
+  player_command(0x2c);
+  EXPECT((hooks.reached == std::vector<int32_t>{0x2c}));
+  set_mech_build_hooks(nullptr);
   // Outside the panel the select commands do nothing to the player's controls.
   const float throttle = prev->throttle_target;
   prev->command(167);

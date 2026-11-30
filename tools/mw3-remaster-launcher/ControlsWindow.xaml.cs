@@ -28,7 +28,9 @@ public partial class ControlsWindow : Window
     private string? captureAction;
     private int nativeVirtualKey, nativeScan;
     // #693: whether the bundled MW3-RE runtime reads the lancemate select keys (input bindings v2).
-    private readonly bool runtimeReadsLancemateKeys = BundledRuntimeReadsLancemateKeys();
+    // Read off the UI thread when the window opens (it hashes the whole runtime); until then the rows
+    // carry no "needs a newer runtime" note.
+    private bool runtimeReadsLancemateKeys = true;
     private enum JoystickChoiceKind { Automatic, None, Device, Unavailable }
     private sealed record JoystickChoiceItem(string Label, string InstanceGuid, string ProductName,
         JoystickChoiceKind Kind);
@@ -46,6 +48,7 @@ public partial class ControlsWindow : Window
         Profiles.ItemsSource = document.Profiles;
         UpdateActive(); initializing = false;
         Profiles.SelectedItem = document.Profiles.FirstOrDefault(p => p.Id == document.ActiveId) ?? document.Profiles.FirstOrDefault();
+        _ = ReadRuntimeSupportAsync();
         Closing += (_, _) => CancelCapture();
         Deactivated += (_, _) => { if (captureMode != CaptureMode.None) { CancelCapture(); Status.Text = "Assignment canceled."; } };
         PreviewGotKeyboardFocus += (_, e) => { if (captureMode == CaptureMode.MouseBinding) { CancelCapture(); Status.Text = "Assignment canceled."; } };
@@ -341,6 +344,13 @@ public partial class ControlsWindow : Window
         if (combos.Count == 1) return ComboEditorWindow.FormatCombo(combos[0]);
         return combos.Count + " combos: " + string.Join(", ", combos.Select(ComboEditorWindow.FormatCombo));
     }
+    private async Task ReadRuntimeSupportAsync()
+    {
+        var reads = await Task.Run(BundledRuntimeReadsLancemateKeys); // resumes on the UI thread
+        if (reads == runtimeReadsLancemateKeys) return;
+        runtimeReadsLancemateKeys = reads;
+        RefreshRows();
+    }
     private static bool BundledRuntimeReadsLancemateKeys()
     {
         try
@@ -397,7 +407,7 @@ public partial class ControlsWindow : Window
             RequireClosedForImport();
             var original = store.ImportOriginal(RegistryCandidates());
             if (MessageBox.Show(this, "Reset this layout's bindings to your original game controls? Save afterward to keep the reset.", "Reset layout", MessageBoxButton.YesNo) != MessageBoxResult.Yes) return;
-            working.Bindings = original.Bindings; working.Description = ""; LayoutDescription.Text = "";
+            working.Bindings = original.Bindings; working.LancemateBindings = original.LancemateBindings; working.Description = ""; LayoutDescription.Text = "";
             working.Mw2JumpJets = original.Mw2JumpJets;
             initializing = true; Mw2JumpJets.IsChecked = working.Mw2JumpJets; initializing = false;
             dirty = true; RefreshRows(); Status.Text = "Original bindings copied into this layout. Save to keep the reset.";

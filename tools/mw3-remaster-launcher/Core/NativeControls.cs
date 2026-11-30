@@ -96,6 +96,9 @@ public static class NativeControls
                 log("MW3-RE controls changed since the launcher applied its layout; preserved the latest in-game controls for restore.");
         }
 
+        // The layout the input bindings file is written from: with a controller profile on, its copy
+        // with every joystick button cleared, lancemates' included, so one button never does two things.
+        var inputProfile = profile;
         if (profile == null && !controllerProfile.Enabled)
         {
             if (restore != null)
@@ -128,6 +131,7 @@ public static class NativeControls
                 activePreset = ReadDefaultPreset(writeDirectory, gameDirectory);
             if (activePreset == null || !ReadAxisRows(activePreset).Any()) activePreset = DefaultAxesPreset();
             var controllerPreset = ControllerPreset(selected, controllerProfile);
+            if (controllerProfile.Enabled && profile != null) inputProfile = selected;
             if (controllerProfile.Enabled)
             {
                 _ = ExportControllerProfile(dataRoot, writeDirectory, controllerProfile);
@@ -167,7 +171,7 @@ public static class NativeControls
             log("Applied launcher key and mouse bindings to MW3-RE's per-profile controls files.");
         }
 
-        var inputPath = ExportInputBindings(writeDirectory, profile, runtime, out var bindingCount);
+        var inputPath = ExportInputBindings(writeDirectory, inputProfile, runtime, out var bindingCount);
         var jumpJetsState = jumpJets.HasValue ? (jumpJets.Value ? "enabled" : "disabled") : "use game setting";
         log($"Applied {bindingCount} extended MW3-RE input binding(s). MW2JJets: {jumpJetsState}.");
         PrepareJoystickSelection(writeDirectory, settings, log);
@@ -230,10 +234,11 @@ public static class NativeControls
         {
             var binding = lancemates[action.Name];
             var keys = new[] { binding.Primary, binding.Secondary }.Where(key => key != 0).ToArray();
-            var defaultKeys = keys.Length == 1 && keys[0] == ControlProfiles.DefaultLancemateKey(index);
+            var defaultKeys = ControlProfiles.HasOnlyDefaultLancemateKey(binding, index);
             if (keys.Length == 0)
             {
                 text.Append(CultureInfo.InvariantCulture, $"KEY {action.Command} NONE\n");
+                rows++;
             }
             else if (!defaultKeys)
             {
@@ -286,6 +291,7 @@ public static class NativeControls
     {
         if (!controller.Enabled) return null;
         foreach (var action in ControlProfiles.Actions) selected.Bindings[action.Name].Joystick = 0;
+        foreach (var binding in selected.LancemateBindings?.Values ?? Enumerable.Empty<ControlBinding>()) binding.Joystick = 0;
 
         var axisByControl = new[] { 0, 2, 3, 1 }; // throttle, twist, pitch, turn
         var names = new[] { "Throttle", "Twist", "Pitch", "LR" };
