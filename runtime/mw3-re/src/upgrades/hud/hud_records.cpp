@@ -31,17 +31,23 @@ bool exact_fields(const Json &value, const std::set<std::string> &names) {
             return false;
     return true;
 }
+// The pack folder as its own directory entry. A spelling that ends in a separator or
+// in "/." names the same folder, but a link query on it is answered for the link's
+// target, so a junction used as the pack folder would look like a plain folder.
+// Drive and filesystem roots are left as they are.
+fs::path pack_folder_entry(const fs::path &folder) {
+    fs::path entry = folder.lexically_normal();
+    while (entry.filename().empty()) {
+        if (!entry.has_relative_path())
+            break;
+        entry = entry.parent_path();
+    }
+    return entry;
+}
 // Inspect every component, including the pack root. Lexical policy is checked
 // first; canonical containment is additional protection against redirected paths.
 void refuse_links(const fs::path &root, const std::string &relative, content_io::Budget *budget) {
-    fs::path at = root;
-    // Windows queries the junction target when its name ends in a separator.
-    // Preserve drive/filesystem roots while exposing the installed folder itself.
-    while (at.filename().empty()) {
-        if (!at.has_relative_path())
-            break;
-        at = at.parent_path();
-    }
+    fs::path at = pack_folder_entry(root);
     if (content_io::is_link(at))
         throw std::runtime_error("link");
     const auto canonical_root = fs::weakly_canonical(at);
@@ -253,13 +259,8 @@ HudRegistry read_hud_registry(const std::string &folder, const PackManifest &man
     const auto &registry = binding->second;
     const fs::path root = fs::u8path(folder);
     const fs::path path = root / fs::u8path(registry);
-    auto folder_identity = root;
-    while (folder_identity.filename().empty()) {
-        if (!folder_identity.has_relative_path())
-            break;
-        folder_identity = folder_identity.parent_path();
-    }
-    const HudSource source{manifest.id, std::nullopt, content_io::utf8(folder_identity.filename())};
+    const std::string installed_folder = content_io::utf8(pack_folder_entry(root).filename());
+    const HudSource source{manifest.id, std::nullopt, installed_folder};
     const auto reject_registry = [&](const char *code, const char *message) {
         result.problems.push_back(registry_problem(source, code, message, registry));
         return result;

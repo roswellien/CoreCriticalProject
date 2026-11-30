@@ -617,6 +617,37 @@ TEST(hud_resolver_standalone_identity_order_and_deduplication) {
     EXPECT(result.problems[0].problem.file == "z");
 }
 
+TEST(hud_resolver_same_label_in_a_standalone_input_and_a_pack_is_two_charges) {
+    const auto pack = named_pack("a", {{"heat/bar", "ui/heat.rgba", true, 4}});
+    const HudLegacyBudget legacy{{{0, "ui/heat.rgba", 4}}, {}};
+    const auto result = resolve_hud_records({pack}, selection_context({"a"}), legacy);
+    EXPECT(result.decoded_bytes == 8);
+    EXPECT(result.charged_images.size() == 2);
+    EXPECT(result.problems.empty());
+}
+
+TEST(hud_resolver_charge_after_a_fitting_one_does_not_wrap) {
+    // With a non-zero running total, "total + bytes > limit" would wrap for a huge
+    // record and accept it. The huge record must be refused and the total kept.
+    const std::uint64_t huge = std::numeric_limits<std::uint64_t>::max();
+    const HudLegacyBudget legacy{{{0, "a-small", 4}, {0, "b-huge", huge}}, {}};
+    const auto result = resolve_hud_records({}, HudContext{}, legacy);
+    EXPECT(result.decoded_bytes == 4);
+    EXPECT(result.charged_images.size() == 1);
+    EXPECT(problem_codes(result.problems) == std::vector<std::string>{"hud-limit-exceeded"});
+}
+
+TEST(hud_resolver_packs_sharing_an_id_visit_legacy_charges_once) {
+    auto first = named_pack("same", {{"heat/bar", "a.rgba", true, 4}});
+    auto second = named_pack("same", {{"heat/meter", "b.rgba", true, 4}});
+    first.installed_folder = "alpha";
+    second.installed_folder = "beta";
+    const HudLegacyBudget legacy{{}, {{"same", {{"too-big.rgba", kHudDecodedLimit}}}}};
+    const auto result =
+        resolve_hud_records({second, first}, selection_context({"same"}), legacy);
+    EXPECT(problem_codes(result.problems) == std::vector<std::string>{"hud-limit-exceeded"});
+}
+
 TEST(hud_resolver_large_byte_totals_do_not_wrap) {
     constexpr std::uint64_t four_gibibytes = std::uint64_t{1} << 32;
     const auto pack = named_pack("a", {{"heat/bar", "huge.rgba", true, four_gibibytes},
@@ -860,7 +891,10 @@ TEST(hud_records_pack_root_junction_with_trailing_separator_is_refused) {
     fixture.save();
     const auto manifest = fixture.load().manifest;
     // A rejection is meaningful only if the same spelling admits a real folder.
-    for (const auto &suffix : {"", "/", "//"}) {
+    // "/." and "/./" matter on Windows: a link query on such a spelling of a junction
+    // is answered for the junction's target, so only normalising the path finds it.
+    const std::vector<std::string> spellings = {"", "/", "//", "/.", "/./"};
+    for (const auto &suffix : spellings) {
         const auto registry =
             read_hud_registry(fixture.pack.generic_string() + suffix, manifest, 1);
         EXPECT(registry.valid);
@@ -881,12 +915,16 @@ TEST(hud_records_pack_root_junction_with_trailing_separator_is_refused) {
         std::printf("SKIP HUD root link: cannot create a junction/symlink.\n");
         return;
     }
-    for (const auto &suffix : {"", "/", "//"}) {
+    for (const auto &suffix : spellings) {
         const auto registry = read_hud_registry(alias.generic_string() + suffix, manifest, 1);
         EXPECT(!registry.valid);
         EXPECT(registry.records.empty());
         EXPECT(problem_codes(registry.problems) ==
                std::vector<std::string>{"hud-registry-invalid"});
+        const bool names_the_installed_folder =
+            registry.problems.size() == 1 &&
+            registry.problems[0].source.installed_folder == "linked-pack";
+        EXPECT(names_the_installed_folder);
     }
 #if defined(_WIN32)
     const bool link_removed = RemoveDirectoryW(alias.c_str()) != 0;

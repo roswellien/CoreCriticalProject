@@ -53,6 +53,7 @@ HudResolution resolve_hud_records(const std::vector<HudPack> &packs,
                 standalone_paths.insert(identity);
         }
     }
+    std::set<std::string> legacy_visited_pack_ids;
     std::vector<const HudPack *> ordered;
     for (const auto &pack : packs)
         ordered.push_back(&pack);
@@ -154,8 +155,13 @@ HudResolution resolve_hud_records(const std::vector<HudPack> &packs,
         }
         // Task 5 validates legacy kind, gameplay eligibility and pixels, and supplies
         // binding/identity order. Actual native matching remains in the draw adapter.
-        const bool charge_legacy_pack = pack_selected && pack_valid && charge_images;
+        // Two installed folders can only share an id in a broken library. The legacy
+        // charges are keyed by pack id, so they are visited once, with the first folder.
+        const bool legacy_already_visited = legacy_visited_pack_ids.count(manifest.id) != 0;
+        const bool charge_legacy_pack =
+            pack_selected && pack_valid && charge_images && !legacy_already_visited;
         if (charge_legacy_pack) {
+            legacy_visited_pack_ids.insert(manifest.id);
             for (const auto &legacy_pack : legacy.packs) {
                 if (legacy_pack.pack_id != manifest.id)
                     continue;
