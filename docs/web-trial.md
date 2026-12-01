@@ -172,8 +172,30 @@ runs on our own servers.
   The workflow's copy step and the root page are what change; each game's
   page already works from its own folder.
 - **Headers:** none needed (above). Pages serves with gzip and its own
-  10-minute cache; the page's file names are fixed, so a new version reaches
-  a player within ten minutes, or at once on a reload past the cache.
+  10-minute cache, for each file apart.
+- **The build stamp:** because each file is cached apart, a browser could
+  meet a page from one publish and a script from the next (a player who
+  came back within ten minutes of a publish saw the new page sit at
+  "Loading" with the old scripts). The publishing step stamps the page
+  (`tools/web_trial/stamp_page.py`, the commit's first 12 characters):
+  `index.html` asks for its scripts and fonts with `?v=<stamp>`, and
+  `mw3-page.js` asks for the game's script and wasm with the same one
+  (Emscripten's `locateFile`), so one publish's files load together. The
+  page itself stays short-cached. `mw3-page.js` also carries the stamp it
+  was built with: if it differs from the one it was asked for with (an old
+  page cached, a new script served), the page reloads once. The local test
+  server serves the unstamped placeholder, which the page takes as it is.
+- **The live check** (`tests/web/check_live_web.py --url <page>`): the page
+  stamped (with `--stamp`, the one just published) and one stamp on its
+  four references; every published file there with that stamp and its type
+  (the wasm as `application/wasm`, starting with the wasm magic), and
+  `mw3-page.js` of the same build; then (unless `--no-browser`) a fresh
+  headless Chrome profile in real time: the start box and its button up
+  within 5 s, every script, wasm and font asked for with the stamp, the
+  saves said kept, no script error. The workflow runs its HTTP part after
+  each publish (up to five minutes, while Pages catches up), so a publish
+  that serves the wrong files fails its run. Run it with the browser by
+  hand after a publish.
 - **The repository's Pages settings** (Settings, Pages): Source "GitHub
   Actions"; Custom domain `play.reverse-engineered.com`; "Enforce HTTPS"
   ticked once GitHub has issued the certificate (it does so after the DNS
@@ -727,6 +749,19 @@ left at "Loading":
 | WebGL 2 | "This browser can't draw the game" (hardware acceleration off, or an old browser) |
 | Folder access (neither the folder picker nor the site's private storage) | "This browser can't reach your game files" |
 
+**The start box shows at once.** `gameFolder.begin()` runs as the page
+opens, before the game's script is even asked for, so the box and its
+button are up within a fraction of a second while the game loads behind it
+(the game's preRun waits on the player's choice). Until 2026-12-01 the box
+was shown from the preRun, after the game's script had loaded and its wasm
+compiled: a few seconds of black for a first visit, and a page left at
+"Loading" whenever the script didn't run (a cached older script, a stalled
+download). The test server's game listing is asked for only on this
+machine's address (`127.0.0.1`, `localhost`); the published page never
+fetches it. The saves line is said once the saves have been read, never on
+a timer before (it said "Saves will not last" whenever the game had not yet
+loaded a second in).
+
 Without a secure context the browser withholds the folder picker and the
 private storage, and `game-folder.js` stopped on its first line (the file
 handle's class is missing there), so the page sat at "Loading". It now
@@ -750,6 +785,10 @@ fresh profile):
   it and comes back once the lock is let go;
 - `?wide=0`: 640x480, letterboxed in a 900x1000 window; on a static host
   the start box asks for the folder.
+- the first visit, served as a static host serves it: the start box and its
+  button up within 3 s with the game's wasm blocked (never arriving), the
+  saves line silent meanwhile; a stamped copy through the live check; a
+  page of one stamp with a script of another reloads once and then stays.
 
 With `--shots DIR` it keeps a picture of each state at 1920x1080 and
 900x1000.
@@ -761,6 +800,10 @@ With `--shots DIR` it keeps a picture of each state at 1920x1080 and
 | The window not resizable | The canvas keeps its first size: both resizes and full screen |
 | The feature check off | All four said nothing (http: the old silent page) |
 | The bar always shown | Shown under the pointer lock: 3b, 3c |
+| The box begun from the preRun, as before | Never up with the wasm blocked: 5a |
+| The saves line on a 1 s timer, as before | "Saves will not last" before the saves were read: 5a |
+| The wasm asked for without the stamp | The live check's stamp row: 5b |
+| No reload on a mixed publish | 5c (a plain navigation) |
 
 ## Saves
 

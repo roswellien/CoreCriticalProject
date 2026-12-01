@@ -4,11 +4,12 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>MW3 web trial</title>
+<!-- __BUILD__: the build stamp, written in by the publishing step (tools/web_trial/stamp_page.py). -->
 <!-- The launcher's look (docs/web-trial.md, The page): its colors, its two fonts (Saira Condensed, OFL, served
      beside this page; font-OFL.txt), its boxes and buttons. The game fills the page; the bar comes and goes. -->
 <style>
-  @font-face { font-family: "Launcher Title"; src: url("font.ttf") format("truetype"); font-weight: 700; font-display: block; }
-  @font-face { font-family: "Launcher Body"; src: url("font_body.ttf") format("truetype"); font-weight: 500; font-display: block; }
+  @font-face { font-family: "Launcher Title"; src: url("font.ttf?v=__BUILD__") format("truetype"); font-weight: 700; font-display: block; }
+  @font-face { font-family: "Launcher Body"; src: url("font_body.ttf?v=__BUILD__") format("truetype"); font-weight: 500; font-display: block; }
   :root {
     color-scheme: dark;
     --ink: #e4e6e8; --dim: #b4bac4; --soft: #959ca8; --gray: #787c82;
@@ -123,7 +124,7 @@
     <p id="problem-say"></p>
   </div>
 </div>
-<script src="game-folder.js"></script>
-<script src="mw3-page.js"></script>
+<script src="game-folder.js?v=__BUILD__"></script>
+<script src="mw3-page.js?v=__BUILD__"></script>
 </body>
 </html>

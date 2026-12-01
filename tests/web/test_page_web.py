@@ -21,7 +21,15 @@ profile each step, the test server's game listing (no picker) unless said:
      the game runs and comes back near the top;
   3. a mission at 16:9: the frame kept, the pointer lock taken by a click,
      the bar away under it;
-  4. ?wide=0 (as a check's run): the original's 640x480, letterboxed.
+  4. ?wide=0 (as a check's run): the original's 640x480, letterboxed;
+  5. the page as a player first opens it (served as a static host serves it,
+     no game listing): a. the start box and its button up within 3 s with
+     the game's wasm never arriving (blocked), the saves note silent until the
+     saves are read (never "will not last" early); b. a stamped copy
+     (tools/web_trial/stamp_page.py) passes the live check
+     (check_live_web.py: one stamp on every file, the box at once, the saves
+     said kept, no script error); c. a mixed publish (the page from one
+     stamp, its script from another) reloads once, then stays.
 
 With --shots DIR, a picture of each of the page's states (the start box, the
 menu with and without the bar, a mission, the problem box) at 1920x1080 and
@@ -52,14 +60,14 @@ HIDE_FOLDERS = ("Object.defineProperty(window, 'showDirectoryPicker', {value: un
 
 
 class Server:
-    def __init__(self, a, out):
-        self.a, self.out = a, out
+    def __init__(self, a, out, page=None, game=True):
+        self.a, self.out, self.page, self.game = a, out, page or os.path.join(a.web, "web"), game
         os.makedirs(out, exist_ok=True)
 
     def __enter__(self):
         self.p = subprocess.Popen(
-            [sys.executable, os.path.join(TOOLS, "serve.py"), "--page", os.path.join(self.a.web, "web"), "--game",
-             self.a.game, "--out", self.out, "--skip", "video", "--port", str(PORT)],
+            [sys.executable, os.path.join(TOOLS, "serve.py"), "--page", self.page, "--out", self.out, "--port", str(PORT)]
+            + (["--game", self.a.game, "--skip", "video"] if self.game else []),
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         time.sleep(1.0)
         return self
@@ -84,7 +92,7 @@ PAGE_STATE = """(() => {
   const link = $('problem-say').querySelector('a');
   return { problem: !$('problem').hidden, title: $('problem-title').textContent, say: $('problem-say').textContent,
            link: link ? link.href : null, status: $('status').textContent,
-           loaded: [...document.scripts].some((s) => /mw3(-jspi)?\\.js$/.test(s.src)),
+           loaded: [...document.scripts].some((s) => /mw3(-jspi)?\\.js(\\?|$)/.test(s.src)),
            bar: !$('bar').classList.contains('away'), inner: [innerWidth, innerHeight],
            full: !!document.fullscreenElement };
 })()"""
@@ -130,7 +138,7 @@ def main():
     ap.add_argument("--work", required=True)
     ap.add_argument("--chrome", default=None)
     ap.add_argument("--shots", default=None)
-    ap.add_argument("--only", choices=["missing", "frame", "mission", "narrow"], default=None)
+    ap.add_argument("--only", choices=["missing", "frame", "mission", "narrow", "open"], default=None)
     a = ap.parse_args()
     work = os.path.abspath(a.work)
     shutil.rmtree(work, ignore_errors=True)
@@ -294,6 +302,49 @@ def main():
                     if tag == "1920x1080":
                         check("4c a static host: the start box asks for the folder", bool(s), s)
                     shot(c, a, "start-" + tag)
+
+    if a.only in (None, "open"):
+        # 5a. The box before the game: its wasm blocked, so only the page's own scripts run.
+        with Server(a, os.path.join(work, "5a")), Chrome(os.path.join(work, "5a-profile"), a.chrome) as c:
+            view(c, 1920, 1080)
+            c.call("Network.enable")
+            c.call("Network.setBlockedURLs", urls=["*.wasm*"])
+            t = time.time()
+            c.open(BASE + "?source=folder")
+            box = wait(lambda: c.eval("(() => { const f = document.getElementById('folder');"
+                                      " const b = [...f.querySelectorAll('button')].find((x) => !x.hidden);"
+                                      " return !f.hidden && b ? b.textContent : null; })()"), 3)
+            took = time.time() - t
+            time.sleep(2.0)
+            st = c.eval(PAGE_STATE)
+            note = c.eval("document.getElementById('saves-note').textContent")
+            check("5a the start box up at once, the wasm never arriving", bool(box) and st["status"].startswith("Waiting"),
+                  f"{box!r} in {took:.1f} s, status {st['status']!r}")
+            check("5a the saves note silent until the saves are read", note == "", repr(note))
+            shot(c, a, "open-1920x1080")
+        # 5b. A stamped copy, served as Pages serves it (no listing), through the live check.
+        stamped = os.path.join(work, "5b-page")
+        shutil.copytree(os.path.join(a.web, "web"), stamped)
+        subprocess.run([sys.executable, os.path.join(TOOLS, "stamp_page.py"), stamped, "s1"], check=True,
+                       stdout=subprocess.DEVNULL)
+        with Server(a, os.path.join(work, "5b"), page=stamped, game=False):
+            r = subprocess.run([sys.executable, os.path.join(HERE, "check_live_web.py"), "--url", BASE, "--stamp", "s1"]
+                               + (["--chrome", a.chrome] if a.chrome else []), capture_output=True, text=True, timeout=300)
+            lines = [l for l in r.stdout.splitlines() if l.startswith(("ok", "FAIL"))]
+            check("5b a stamped copy passes the live check", r.returncode == 0 and len(lines) >= 16,
+                  [l for l in lines if l.startswith("FAIL")] or f"{len(lines)} checks")
+        # 5c. The page from publish s1, its script from s2 (a host's caches mixing two publishes): one reload.
+        with open(os.path.join(stamped, "mw3-page.js")) as f:
+            js = f.read()
+        with open(os.path.join(stamped, "mw3-page.js"), "w") as f:
+            f.write(js.replace('kBuildSelf = "s1"', 'kBuildSelf = "s2"'))
+        with Server(a, os.path.join(work, "5c"), page=stamped, game=False), \
+                Chrome(os.path.join(work, "5c-profile"), a.chrome) as c:
+            c.open(BASE)
+            time.sleep(4.0)
+            r = c.eval("({ nav: performance.getEntriesByType('navigation')[0].type,"
+                       " once: sessionStorage.getItem('mw3.reloadedFor'), box: !document.getElementById('folder').hidden })")
+            check("5c a mixed publish reloads once, then stays", r == {"nav": "reload", "once": "s2", "box": True}, r)
 
     print("all page checks pass" if not bad else f"{bad} page checks fail")
     return 1 if bad else 0

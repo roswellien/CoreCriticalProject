@@ -7,6 +7,24 @@
 
 const params = new URLSearchParams(location.search);
 
+// The build stamp (docs/web-trial.md, Publishing): the publishing step writes the commit into index.html's ?v= on
+// every script and font, and into this file; the game's script and wasm are asked for with it too. A host caches
+// each file apart (GitHub Pages: ten minutes), so a page from before a publish could meet a script from after it:
+// that shows as this file's stamp differing from the one it was asked for with, and the page reloads once.
+const kBuildSelf = "__BUILD__";
+const kBuild = (() => {
+  try { return new URL(document.currentScript.src).searchParams.get("v") || ""; } catch (e) { return ""; }
+})();
+const kStamp = kBuild ? "?v=" + encodeURIComponent(kBuild) : "";
+const stale = (() => {
+  if (!kBuild || kBuild === kBuildSelf) return false;
+  try {
+    if (sessionStorage.getItem("mw3.reloadedFor") === kBuildSelf) return false;  // once only
+    sessionStorage.setItem("mw3.reloadedFor", kBuildSelf);
+  } catch (e) { return false; }
+  return true;
+})();
+
 // What the page needs from the browser (docs/web-trial.md, The page), checked before the game is loaded: anything
 // missing is said in plain words, never a page left at "Loading". JSPI is not among them (without it the Asyncify
 // build loads).
@@ -369,6 +387,7 @@ const saves = {
       FS.mount(Module.IDBFS || IDBFS, {}, "/save");
     } catch (e) {
       this.error = "no browser storage: " + e;
+      savesNote();
       done();
       return;
     }
@@ -376,10 +395,12 @@ const saves = {
       if (err) this.error = "the saves could not be read: " + err;
       else this.kept = true;
       this.watch();
+      savesNote();
       done();
     });
     if (navigator.storage && navigator.storage.persist) {
-      navigator.storage.persist().then((p) => { this.persisted = p; }, () => {});
+      // The browser's answer may come after the saves are read: said again then.
+      navigator.storage.persist().then((p) => { this.persisted = p; if (this.kept) savesNote(); }, () => {});
     }
   },
   // Every change under /save marks the saves to be stored.
@@ -471,18 +492,20 @@ function wireSaveButtons() {
     await saves.flushed();
     setTimeout(() => location.reload(), 1500);
   };
-  const show = () => {
-    note.dataset.saves = saves.kept
-      ? "Saves are kept in this browser." + (saves.persisted === false ? " The browser may clear them when short of space: export a copy." : "")
-      : "Saves will not last: " + (saves.error || "this browser does not keep them") + ". Export a copy before you leave.";
-    note.textContent = (note.dataset.notes ? note.dataset.notes + " " : "") + note.dataset.saves;
-  };
-  setTimeout(show, 1000);
+}
+// Said once the saves have been read (saves.load), never before: until then nothing is known of them.
+function savesNote() {
+  const note = document.getElementById("saves-note");
+  note.dataset.saves = saves.kept
+    ? "Saves are kept in this browser." + (saves.persisted === false ? " The browser may clear them when short of space: export a copy." : "")
+    : "Saves will not last: " + (saves.error || "this browser does not keep them") + ". Export a copy before you leave.";
+  note.textContent = (note.dataset.notes ? note.dataset.notes + " " : "") + note.dataset.saves;
 }
 addEventListener("DOMContentLoaded", wireSaveButtons);
 
 var Module = {
   canvas: document.getElementById("canvas"),
+  locateFile: (path, prefix) => prefix + path + kStamp,  // the wasm with this build's stamp
   print: (t) => { say(t); },
   printErr: (t) => { say("err: " + t); },
   setStatus: (t) => {
@@ -604,7 +627,10 @@ window.addEventListener("error", (e) => { say("page error: " + e.message); });
 // The build: JSPI where the browser has it (smaller, faster), else Asyncify (docs/web-trial.md, How the loop
 // runs). ?async=jspi|asyncify, or the test server's choice (window.mw3Async), picks one.
 const lacking = missingFeature();
-if (lacking) {
+if (stale) {
+  say(`trial: this script is build ${kBuildSelf}, the page asked for ${kBuild}: reloading once`);
+  location.reload();
+} else if (lacking) {
   say("trial: not started: " + lacking.title);
   page.problem(lacking.title, lacking.say, lacking.link, lacking.after);
   for (const id of ["export-saves", "import-saves", "remove-game"]) page.$(id).disabled = true;  // no game, no saves here
@@ -618,8 +644,9 @@ if (lacking) {
   })();
   Module.mw3Async = build;
   say("trial: the " + build + " build");
+  gameFolder.begin();  // the start box at once, while the game loads behind it
   const s = document.createElement("script");
-  s.src = build === "jspi" ? "mw3-jspi.js" : "mw3.js";
+  s.src = (build === "jspi" ? "mw3-jspi.js" : "mw3.js") + kStamp;
   s.onerror = () => page.problem("The game could not be loaded", "Its files did not arrive. Check the connection and reload the page.");
   document.body.appendChild(s);
 }

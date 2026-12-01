@@ -142,8 +142,8 @@ def main():
                 return
             if self.path.split("?")[0] in ("/", "/index.html") and a.build:  # the build the test asked for
                 with open(os.path.join(page, "index.html"), "rb") as f:
-                    body = f.read().replace(b'<script src="game-folder.js">',
-                                            f'<script>window.mw3Async = "{a.build}";</script>\n<script src="game-folder.js">'.encode())
+                    body = f.read().replace(b'<script src="game-folder.js',
+                                            f'<script>window.mw3Async = "{a.build}";</script>\n<script src="game-folder.js'.encode())
                 self.send_response(200)
                 self.send_header("Content-Type", "text/html; charset=utf-8")
                 self.send_header("Content-Length", str(len(body)))

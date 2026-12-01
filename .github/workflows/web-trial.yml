@@ -84,6 +84,8 @@ jobs:
             cp "build-web/web/$f" site/mech3/
           done
           cp src/frontend/web/site/index.html site/
+          python3 tools/web_trial/stamp_page.py site/mech3 "${GITHUB_SHA::12}"
+          if grep -rl __BUILD__ site; then exit 1; fi
           ls -laR site
           test "$(ls -A site/mech3 | wc -l)" -eq 10
           test "$(ls -A site | tr '\n' ' ')" = "index.html mech3 "
@@ -105,3 +107,15 @@ jobs:
     steps:
       - id: deployment
         uses: actions/deploy-pages@v5
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      # The live page checked (tests/web/check_live_web.py): this publish's stamp on every file, each served with
+      # its type. Pages takes a little while to serve a new publish everywhere: tried for up to five minutes.
+      - name: Live check
+        run: |
+          for n in $(seq 20); do
+            python3 tests/web/check_live_web.py --url https://play.reverse-engineered.com/mech3/ --stamp "${GITHUB_SHA::12}" --no-browser && exit 0
+            sleep 15
+          done
+          exit 1

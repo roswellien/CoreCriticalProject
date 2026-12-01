@@ -431,7 +431,7 @@ const gameFolder = (() => {
         }
       }
       Module.mw3Install = { source: under(d.source), patch: d.patch !== undefined ? under(kPatchDir) : "" };
-      watchInstall(Module.FS);
+      installing = true;
       panel("Installing from the disc", []);
       resolve(handleSource(all, "disc", "the disc", "/src/"));
     };
@@ -560,16 +560,29 @@ const gameFolder = (() => {
   }
   let note = "";
 
-  // Resolves with the source once the player has given the folder (or at once, when it is known).
+  // The source, once known: begun as the page opens (begin, from mw3-page.js), before the game's own script has
+  // loaded, so the box is up at once; the game's preRun waits on it (choose). The test server's listing is asked for
+  // only where the test server runs (this machine); a published page never fetches it.
+  let started = null, installing = false;
+  const local = /^(127\.0\.0\.1|localhost|\[::1\])$/.test(location.hostname);
+  function begin() {
+    if (!started) started = pick();
+    return started;
+  }
   async function choose() {
-    if (params.get("source") !== "folder") {
+    const s = await begin();
+    if (installing) watchInstall(Module.FS);  // the install's files kept as written (the game's FS now exists)
+    return s;
+  }
+  async function pick() {
+    if (local && params.get("source") !== "folder") {
       try {
         const r = await fetch("game-manifest.json");
         if (r.ok) {
           served = await r.json();
           return serverSource;
         }
-      } catch (e) { /* a static host: the player's folder */ }
+      } catch (e) { /* no test server: the player's folder */ }
     }
     // A copy not started for a month is dropped first, whichever route this browser takes now.
     try {
@@ -710,7 +723,7 @@ const gameFolder = (() => {
   }
   addEventListener("DOMContentLoaded", wireRemove);
 
-  const api = { choose, removeGameFiles, route, copyComplete, pickedFiles: null,
+  const api = { begin, choose, removeGameFiles, route, copyComplete, pickedFiles: null,
                 backedSize: (path) => { const n = backedNode(path); return n ? n.mw3Back.size : -1; },
                 readBacked, finishInstall, installProgress, discIn };
   return api;
