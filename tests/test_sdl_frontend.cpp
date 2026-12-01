@@ -723,6 +723,77 @@ TEST(sdl_input_virtual_gamepad_through_zinput_drives_the_axes) {
   SDL_DetachVirtualJoystick(id);
 }
 
+// mw3-re #14: a pad's d-pad and triggers are buttons 11..16 (up, right,
+// down, left, left trigger, right trigger); the controls screen's wait
+// (0x0051dd20) finds them, and they get their names. A bound direction leaves
+// the hat (the free look) and a bound trigger the Z axis; unbound, both work
+// as before. With the fixes off (the original's path) only 1..10 count.
+TEST(sdl_input_issue14_pad_dpad_and_triggers_are_buttons) {
+  EXPECT(SDL_InitSubSystem(SDL_INIT_JOYSTICK | SDL_INIT_GAMEPAD));
+  SDL_VirtualJoystickDesc d;
+  SDL_INIT_INTERFACE(&d);
+  d.type = SDL_JOYSTICK_TYPE_GAMEPAD, d.naxes = SDL_GAMEPAD_AXIS_COUNT, d.nbuttons = SDL_GAMEPAD_BUTTON_COUNT;
+  d.name = "mw3 test pad";
+  const SDL_JoystickID id = SDL_AttachVirtualJoystick(&d);
+  SDL_Joystick* v = SDL_OpenJoystick(id);
+  const zfix::Options saved = zfix::options();
+  zfix::options().fixed = true;
+  zin::init(0xa7, "DefaultCmdMap");
+  zin::make_joy_names();
+  sdlfe::SdlInput in;
+  platform::Input* was = zin::state().di;
+  zin::state().di = &in;
+  EXPECT(zin::joy_init(0) == 1 && zin::joy_gamepad());
+  const int16_t kRest = -32768, kThird = -10923;  // a virtual pad's trigger: -32768 released, 32767 down
+  auto set = [&](bool up, bool right, int16_t lt, int16_t rt) {
+    SDL_SetJoystickVirtualButton(v, SDL_GAMEPAD_BUTTON_DPAD_UP, up);
+    SDL_SetJoystickVirtualButton(v, SDL_GAMEPAD_BUTTON_DPAD_RIGHT, right);
+    SDL_SetJoystickVirtualAxis(v, SDL_GAMEPAD_AXIS_LEFT_TRIGGER, lt);
+    SDL_SetJoystickVirtualAxis(v, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER, rt);
+    SDL_UpdateJoysticks();
+    return zin::joy_read(false);
+  };
+  set(false, false, kRest, kRest);
+  const platform::JoyState* j = set(true, true, kThird, 32767);  // the left trigger a third down
+  EXPECT(j != nullptr);
+  const int32_t z_both = j ? j->z : 0;
+  std::printf("  unbound: pov %u, z %d, buttons 11..16 %x %x %x %x %x %x\n", j ? j->pov[0] : 0, z_both,
+              j ? j->buttons[10] : 0, j ? j->buttons[11] : 0, j ? j->buttons[12] : 0, j ? j->buttons[13] : 0,
+              j ? j->buttons[14] : 0, j ? j->buttons[15] : 0);
+  EXPECT(j && j->pov[0] == 4500 && z_both < -400);  // up-right on the hat; the right trigger pulls Z down
+  EXPECT(zin::joy_button(11) == zin::kPressed && zin::joy_button(12) == zin::kPressed);
+  EXPECT(zin::joy_button(13) == 0 && zin::joy_button(14) == 0);
+  EXPECT(zin::joy_button(15) == 0 && zin::joy_button(16) == zin::kPressed);  // a third is not a press
+  char name[64] = {};
+  EXPECT(std::strcmp(zin::joy_button_name(11, name, sizeof name), "D-pad Up") == 0);
+  EXPECT(std::strcmp(zin::joy_button_name(16, name, sizeof name), "Right Trigger") == 0);
+  EXPECT(std::strcmp(zin::joy_button_name(3, name, sizeof name), "Button 3") == 0);
+  set(false, false, kRest, kRest);
+  set(false, false, kRest, 32767);
+  EXPECT(zin::joy_wait_button(false) == 16);  // the controls screen binds the right trigger
+  zin::bind_joy(11, 0x27);  // the d-pad's up: Next weapon
+  zin::bind_joy(16, 0x3d);  // the right trigger: fire
+  set(false, false, kRest, kRest);
+  j = set(true, true, kThird, 32767);
+  std::printf("  bound up and the right trigger: pov %u, z %d (unbound %d)\n", j ? j->pov[0] : 0, j ? j->z : 0, z_both);
+  EXPECT(j && j->pov[0] == 9000);  // right only: up is a button now
+  EXPECT(j && j->z > 250 && j->z < 400);  // the left trigger alone, a third up
+  EXPECT(zin::joy_button(11) == zin::kPressed && zin::command(0x27) == zin::kPressed &&
+         zin::command(0x3d) == zin::kPressed);
+  j = set(false, false, kRest, 32767);
+  EXPECT(j && j->pov[0] == 0xffffffffu && j->z == 0);  // the bound trigger moves nothing
+  zfix::options().fixed = false;  // the original: buttons 1..10, the hat and Z as they were
+  set(false, false, kRest, kRest);
+  j = set(true, true, kThird, 32767);
+  EXPECT(j && j->pov[0] == 4500 && j->z == z_both);
+  EXPECT(zin::joy_wait_button(false) == 0);
+  zfix::options() = saved;
+  zin::joy_close();
+  zin::state().di = was;
+  SDL_CloseJoystick(v);
+  SDL_DetachVirtualJoystick(id);
+}
+
 // Issue #16 (a DualSense on the Mac, a DualSense and an XInput pad on
 // Windows: "rumble works but I can't bind any controls"): a pad that rumbles
 // is taken exclusive and foreground (cooperative level 5, as zInput asks for

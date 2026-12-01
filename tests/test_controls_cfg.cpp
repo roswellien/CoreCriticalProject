@@ -7,6 +7,7 @@
 #include "check.h"
 #include "gamez/zinput/zinput.h"
 #include "gamez/zreader/zreader.h"
+#include "gamez/zutil/zfix.h"
 #include "gamez/zutil/zutl_path.h"
 #include "mech3/controls_cfg.h"
 
@@ -63,6 +64,55 @@ TEST(controls_defaults_save_and_load_round_trip) {
   EXPECT(zin::key1_of(1) == 0);  // not in the file: unbound, as in the original
   EXPECT(mech3::axis_table().axes[1].source == 9 && mech3::axis_table().axes[0].source == 3);
   EXPECT(mech3::axis_table().ready == 0 && mech3::axis_table().stock == 0);
+}
+
+// mw3-re #14: a pad's d-pad and triggers are buttons 11..16 (SdlInput); 16
+// does not fit the binding word's four bits, so it takes bit 28. Saved and
+// loaded with the controls file; the original's reader (and an older
+// rebuild's) takes joybtn(0x10) as no button and the rest as before.
+TEST(controls_issue14_pad_buttons_saved_and_loaded) {
+  fresh();
+  const zfix::Options saved = zfix::options();
+  EXPECT(mech3::controls_set_defaults() == 1);
+  const int32_t fire = 0x3d, jump = mech3::controls_command("CMD_COOLANTFLUSH"), next = mech3::controls_command("CMD_NEXT_WEAPON");
+  EXPECT(jump > 0 && next > 0);
+  zin::bind_joy(16, fire);  // the right trigger
+  zin::bind_joy(15, jump);  // the left trigger
+  zin::bind_joy(13, next);  // the d-pad's down
+  std::printf("  joy_of: fire %u, jump %u, next %u; button 16 runs %#x\n", zin::joy_of(fire), zin::joy_of(jump),
+              zin::joy_of(next), zin::joy_command(16));
+  EXPECT(zin::joy_of(fire) == 16 && zin::joy_of(jump) == 15 && zin::joy_of(next) == 13);
+  EXPECT(zin::joy_command(16) == fire && zin::joy_command(0) == 0);
+  EXPECT(zin::key1_of(fire) == 0x39 && zin::mouse_of(fire) == 1);  // the rest of the word kept
+  zin::bind_joy(16, next);  // moved: off fire, and next's d-pad given up
+  EXPECT(zin::joy_of(fire) == 0 && zin::joy_of(next) == 16 && zin::joy_command(13) == 0);
+  zin::bind_joy(13, fire);
+  zin::bind_joy(16, fire);  // back: fire 16, next none
+  EXPECT(zin::joy_of(fire) == 16 && zin::joy_of(next) == 0 && zin::joy_command(13) == 0);
+  zin::bind_joy(13, next);
+  mech3::controls_save("keys\pad.zrd");
+  std::FILE* f = zutl::open("keys\pad.zrd", "rb");
+  std::string text(1 << 16, '\0');
+  text.resize(f ? std::fread(&text[0], 1, text.size(), f) : 0);
+  if (f) std::fclose(f);
+  EXPECT(text.find("joybtn(0x10)") != std::string::npos && text.find("joybtn(0xf)") != std::string::npos);
+  zin::bind_joy(0, fire), zin::bind_joy(0, jump), zin::bind_joy(0, next);
+  zin::bind_joy(1, fire);
+  mech3::controls_load("keys\pad.zrd");
+  EXPECT(zin::joy_of(fire) == 16 && zin::joy_of(jump) == 15 && zin::joy_of(next) == 13);
+  EXPECT(zin::joy_command(16) == fire && zin::joy_command(1) == 0);
+  // The original's reading (fixes off, as the probes and an older rebuild):
+  // 16 is no button, 15 and 13 stay, the keys and mouse as they were.
+  zfix::options().fixed = false;
+  mech3::controls_load("keys\pad.zrd");
+  std::printf("  read as the original: fire %u (key %#x, mouse %u), jump %u, next %u\n", zin::joy_of(fire),
+              zin::key1_of(fire), zin::mouse_of(fire), zin::joy_of(jump), zin::joy_of(next));
+  EXPECT(zin::joy_of(fire) == 0 && zin::key1_of(fire) == 0x39 && zin::mouse_of(fire) == 1);
+  EXPECT(zin::joy_of(jump) == 15 && zin::joy_of(next) == 13);
+  zfix::options() = saved;
+  zin::bind_joy(16, fire);
+  zin::map_reset(false);  // every binding cleared: button 16 runs nothing after the rebuild
+  EXPECT(zin::joy_of(fire) == 0 && zin::joy_command(16) == 0);
 }
 
 // Playtest W40: a map saved with the quit box up (mouse button 1 on nothing,

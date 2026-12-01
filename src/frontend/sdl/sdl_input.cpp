@@ -675,10 +675,19 @@ int32_t SdlInput::joystick_state(platform::JoyState* out) {
         SDL_GAMEPAD_BUTTON_LEFT_SHOULDER, SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER, SDL_GAMEPAD_BUTTON_BACK,
         SDL_GAMEPAD_BUTTON_START, SDL_GAMEPAD_BUTTON_LEFT_STICK, SDL_GAMEPAD_BUTTON_RIGHT_STICK};
     for (int i = 0; i < 10; ++i) out->buttons[i] = SDL_GetGamepadButton(pad_, kButtons[i]) ? 0x80 : 0;
-    const int hat = (SDL_GetGamepadButton(pad_, SDL_GAMEPAD_BUTTON_DPAD_UP) ? 1 : 0) |
-                    (SDL_GetGamepadButton(pad_, SDL_GAMEPAD_BUTTON_DPAD_RIGHT) ? 2 : 0) |
-                    (SDL_GetGamepadButton(pad_, SDL_GAMEPAD_BUTTON_DPAD_DOWN) ? 4 : 0) |
-                    (SDL_GetGamepadButton(pad_, SDL_GAMEPAD_BUTTON_DPAD_LEFT) ? 8 : 0);
+    // FIX (B), mw3-re #14: the d-pad's four directions and the triggers (half
+    // way down) are buttons 11..16 as well; a bound direction leaves the hat
+    // (the free look) and a bound trigger the Z axis (pad_axis).
+    static const SDL_GamepadButton kDpad[4] = {SDL_GAMEPAD_BUTTON_DPAD_UP, SDL_GAMEPAD_BUTTON_DPAD_RIGHT,
+                                               SDL_GAMEPAD_BUTTON_DPAD_DOWN, SDL_GAMEPAD_BUTTON_DPAD_LEFT};
+    int hat = 0;
+    for (int i = 0; i < 4; ++i) {
+      const bool down = SDL_GetGamepadButton(pad_, kDpad[i]);
+      out->buttons[platform::Input::kPadDpadUp - 1 + i] = down ? 0x80 : 0;
+      if (down && !(bound_ >> (platform::Input::kPadDpadUp + i) & 1)) hat |= 1 << i;
+    }
+    out->buttons[platform::Input::kPadLeftTrigger - 1] = trigger(SDL_GAMEPAD_AXIS_LEFT_TRIGGER) >= 0.5 ? 0x80 : 0;
+    out->buttons[platform::Input::kPadRightTrigger - 1] = trigger(SDL_GAMEPAD_AXIS_RIGHT_TRIGGER) >= 0.5 ? 0x80 : 0;
     const int32_t a = kAngles[hat];
     out->pov[0] = a < 0 ? 0xffffffffu : static_cast<uint32_t>(a);
   } else {
@@ -715,11 +724,14 @@ int SdlInput::axis_count() const {
 // they are, Z the left trigger less the right one (each 0..1).
 double SdlInput::pad_axis(int i) const {
   auto ax = [this](SDL_GamepadAxis a) { return (SDL_GetGamepadAxis(pad_, a) + 32768) / 65535.0 * 2.0 - 1.0; };
-  auto trig = [this](SDL_GamepadAxis a) { return SDL_GetGamepadAxis(pad_, a) / 32767.0; };
+  // FIX (B): a trigger bound as a button (joystick_bound) is left out.
+  auto trig = [this](SDL_GamepadAxis a, int button) { return bound_ >> button & 1 ? 0.0 : trigger(a); };
   switch (i) {
     case 0: return ax(SDL_GAMEPAD_AXIS_LEFTX);
     case 1: return ax(SDL_GAMEPAD_AXIS_LEFTY);
-    case 2: return trig(SDL_GAMEPAD_AXIS_LEFT_TRIGGER) - trig(SDL_GAMEPAD_AXIS_RIGHT_TRIGGER);
+    case 2:
+      return trig(SDL_GAMEPAD_AXIS_LEFT_TRIGGER, platform::Input::kPadLeftTrigger) -
+             trig(SDL_GAMEPAD_AXIS_RIGHT_TRIGGER, platform::Input::kPadRightTrigger);
     case 3: return ax(SDL_GAMEPAD_AXIS_RIGHTX);
     case 4: return ax(SDL_GAMEPAD_AXIS_RIGHTY);
     default: return 0.0;

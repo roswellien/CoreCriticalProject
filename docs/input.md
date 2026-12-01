@@ -207,6 +207,20 @@ the probes (`zfix fixed`):
   map's 16 slots hold 15, but the reads, the callbacks, `command()` and the
   names stop at 10. `zin::joy_last_button()` gives 15 (10 in the probes);
   the reset clears through it, keeping the quirk's shape.
+- A pad's d-pad and triggers (mw3-re #14, 2026-12-01). DirectInput gives
+  an XInput pad's d-pad as the hat and its triggers as one Z axis (left
+  less right); the game reads the hat as the free look and Z as the
+  throttle, so neither reaches a command. SdlInput reports them as buttons
+  11..16 too (d-pad up, right, down, left; left trigger, right trigger,
+  pressed from half way). Before each read `joy_read` tells the platform
+  which of 11..16 the current map binds (`joystick_bound`): a bound
+  direction is left out of the hat and a bound trigger out of Z. 16 needs
+  a fifth bit: `pack` puts it in bit 28 (`joy_field` reads it back) and the
+  map keeps its command in `joy_high`, past the original's table, whose
+  slot 16 is the mouse's slot 0. The original's 16 is none (four bits),
+  so a controls file's `joybtn(0x10)` reads as no button in the original
+  and in older rebuilds. `joy_button_name` names 11..16 on a pad. All of it
+  `zfix fixed` (off in the probes).
 - A stick plugged in after the start. The original opens a stick only in
   `start()`; with none, `joy_flags` stays 0 and `joy_use` counts no user,
   and the app's start (0x00480570) turns UseJoystick off and the axes to

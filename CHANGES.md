@@ -445,9 +445,19 @@ These change how the game talks to the computer, not how it plays.
   for a joystick only at its start, so one plugged in later did nothing
   until the game was started again. Now it is taken when it is plugged in,
   with your joystick setting and axes as they were saved.
-- **Joystick buttons 11 to 15 can be bound.** The original read only the
+- **Joystick buttons 11 to 16 can be bound.** The original read only the
   first ten buttons, so the extra buttons on today's pads and sticks did
   nothing. In the controls screen they bind like the others.
+- **A gamepad's d-pad and triggers can be bound as buttons** (issue #14).
+  The original saw a pad's d-pad only as the free look and its triggers only
+  as the throttle, so a pad could not reach enough commands. In the controls
+  screen's joystick column they now bind like buttons, shown as D-pad Up,
+  D-pad Right, D-pad Down, D-pad Left, Left Trigger and Right Trigger (a
+  trigger counts as pressed half way down). A d-pad direction bound to a
+  command stops moving the view, and a trigger bound to one stops moving
+  the throttle; the ones left unbound work as before. The controls file
+  keeps them; the original and older rebuilds read a right trigger
+  binding as no button and the rest of the file as before.
 - **Force feedback becomes rumble.** The original drove force-feedback
   joysticks through Immersion's driver. The rebuild reads the same effect
   file and plays the effects on your pad's or stick's rumble motors: weapon

@@ -90,6 +90,11 @@ bool joy_gamepad() { return state().di && joy_present() && state().di->joystick_
 platform::JoyState* joy_read(bool callbacks) {
   State& s = state();
   if (s.joy_ready == 0) return nullptr;
+  // FIX (B): the pad's d-pad and triggers bound as buttons (platform.h).
+  uint32_t bound = 0;
+  for (int b = platform::Input::kPadDpadUp; b <= platform::Input::kPadRightTrigger && s.map && zfix::options().fixed; ++b)
+    if (s.map->joy_cmd(static_cast<uint32_t>(b)) != 0) bound |= 1u << b;
+  s.di->joystick_bound(bound);
   const int32_t hr = s.di->joystick_state(&s.joy_read);
   if (s.axes[3].name[0] == 0) s.joy_read.rx = 0;
   if (s.axes[4].name[0] == 0) s.joy_read.ry = 0;

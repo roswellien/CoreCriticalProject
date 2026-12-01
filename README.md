@@ -571,6 +571,10 @@ installed copy does not have. Two ways to get it back:
   click does not fire.
 - **Options > Mouse sensitivity** (ours, under Invert Mouse) sets how fast the mouse aims in a mission; it starts at the original's setting. Click the bar where you want it.
 - Gamepads work as they did on Windows 98, and force feedback becomes rumble.
+- A gamepad's d-pad and triggers bind like buttons in the controls screen's
+  joystick column (D-pad Up .. Right Trigger); a d-pad direction bound to a
+  command no longer moves the view, and a bound trigger no longer moves the
+  throttle.
 - Flight sticks' axes (twist, throttle lever) go where the game expects
   them. With several devices, `joystick=Part of its name` in `mw3.cfg`
   picks one; an odd stick's axes can be set with `joystick_axes=X,Y,Rz,S0`

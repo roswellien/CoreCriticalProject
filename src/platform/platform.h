@@ -153,6 +153,12 @@ class Input {
   virtual int32_t joystick_caps(uint32_t* flags, uint32_t* axes) { *flags = *axes = 0; return 0; }
   // Ours: the joystick is a gamepad read in DirectInput's XInput layout (W56).
   virtual bool joystick_gamepad() const { return false; }
+  // Ours, FIX (B): a gamepad's d-pad and triggers are buttons 11..16 too (up,
+  // right, down, left, left trigger, right trigger); bit b set when button b
+  // is bound to a command, which takes that direction off the hat and that
+  // trigger off the Z axis (zin::joy_read gives it before each read).
+  static constexpr int kPadDpadUp = 11, kPadLeftTrigger = 15, kPadRightTrigger = 16;
+  virtual void joystick_bound(uint32_t) {}
   // Ours, FIX (B): true once when a stick was plugged in while none was open
   // (zInput then opens it: zin::poll).
   virtual bool joystick_arrived() { return false; }

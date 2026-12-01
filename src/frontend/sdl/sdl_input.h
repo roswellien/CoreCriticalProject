@@ -1,6 +1,7 @@
 #pragma once
 #include <SDL3/SDL.h>
 
+#include <algorithm>
 #include <deque>
 #include <functional>
 #include <string>
@@ -68,6 +69,7 @@ class SdlInput : public platform::Input {
   int32_t joystick_caps(uint32_t* flags, uint32_t* axes) override;
   bool joystick_arrived() override { return std::exchange(arrived_, false); }
   bool joystick_gamepad() const override { return pad_ != nullptr || (unplugged_ && pad_was_); }
+  void joystick_bound(uint32_t mask) override { bound_ = mask; }
   SDL_Joystick* joystick() const { return joy_; }  // the force feedback's device (sdl_force.h)
   int32_t joystick_object_name(uint32_t ofs, char* name, uint32_t n) override;
   int32_t joystick_set_range(uint32_t ofs, int32_t min, int32_t max) override;
@@ -182,6 +184,7 @@ class SdlInput : public platform::Input {
   void neutral(platform::JoyState* out) const;
   int32_t joystick_result() const;  // issue #16: 0, or "input lost" / "not acquired"
   double pad_axis(int i) const;
+  double trigger(SDL_GamepadAxis a) const { return std::max(0, static_cast<int>(SDL_GetGamepadAxis(pad_, a))) / 32767.0; }
   bool opened_[3] = {};
   bool acquired_[3] = {};
   bool lost_[3] = {};
@@ -252,6 +255,7 @@ class SdlInput : public platform::Input {
   platform::JoyState last_;  // the last live read
   bool tried_ = false;      // zInput asked for a joystick
   bool arrived_ = false;    // ours, FIX (B): plugged in with none open (joystick_arrived)
+  uint32_t bound_ = 0;      // ours, FIX (B): the pad's buttons 11..16 bound (joystick_bound)
 };
 
 // The default hid_usages: the device's HID descriptor through SDL_hid, only

@@ -29336,6 +29336,63 @@ bool issue16_bind(int how) {
 }
 }  // namespace
 
+namespace {
+// mw3-re #14: the controls screen's stick column binds the pad's right trigger
+// (button 16) to the group's first command and the d-pad's left (14) to its
+// second, and shows them by name.
+bool issue14_bind() {
+  W40Setup w("issue14_write");
+  PadInput in;
+  int stage = 0, wait = 0, row = 0;
+  int32_t cmd[2] = {};
+  uint32_t got[2] = {};
+  std::string shown[2];
+  const int kButton[2] = {16, 14};
+  w40_run(w.dir, nullptr, nullptr, [&](mech3::GameEngine& engine, mech3::Mech3App& app) {
+    if (ztwod::MessageBox* box = engine.message_box_open()) {
+      box->buttons[0].on_left_up();
+      return false;
+    }
+    auto* os = dynamic_cast<mech3::OptionsState*>(app.current());
+    auto* c = os ? dynamic_cast<mech3::ControlsScreen*>(engine.screen_of(os->screen_)) : nullptr;
+    if (stage == 0 && at_main_menu(app)) {
+      const_cast<mech3::MainMenu*>(mech3::main_menu())->buttons[mech3::MainMenuButton::kOptions].on_left_up();
+      stage = 1;
+    } else if (stage == 1 && os) {
+      auto* g = dynamic_cast<mech3::GameOptionsScreen*>(engine.screen_of(os->screen_));
+      if (!g) return false;
+      g->controls.on_left_up();
+      stage = 2;
+    } else if (stage == 2 && c) {
+      cmd[row] = engine.controls_group_command(c->group(), row);
+      c->joy.select(row), c->joy.on_left_up();
+      stage = 3, wait = 0;
+    } else if (stage == 3 && c) {
+      ++wait;
+      if (wait >= 4 && wait < 8) in.pad.buttons[kButton[row] - 1] = 0x80;
+      if (wait == 8) in.pad.buttons[kButton[row] - 1] = 0;
+      got[row] = zin::joy_of(cmd[row]);
+      if (got[row] == static_cast<uint32_t>(kButton[row]) && wait > 8) {
+        c->fill(c->group());
+        shown[row] = c->joy.strings.size() > static_cast<size_t>(row) ? c->joy.strings[row] : "";
+        if (++row == 2) return true;
+        stage = 2;
+      }
+      if (wait > 60) return true;
+    }
+    return false;
+  }, &in);
+  std::printf("  issue 14: cmd %#x on %u (\"%s\"), cmd %#x on %u (\"%s\")\n", cmd[0], got[0], shown[0].c_str(), cmd[1],
+              got[1], shown[1].c_str());
+  return got[0] == 16 && shown[0] == "Right Trigger" && got[1] == 14 && shown[1] == "D-pad Left";
+}
+}  // namespace
+
+TEST(issue14_controls_screen_binds_the_pad_triggers_and_dpad_headless) {
+  if (!have_game()) return;
+  EXPECT(issue14_bind());
+}
+
 TEST(issue16_controls_screen_binds_a_pad_button_headless) {
   if (!have_game()) return;
   EXPECT(issue16_bind(0));
