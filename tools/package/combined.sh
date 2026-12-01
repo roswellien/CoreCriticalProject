@@ -33,6 +33,10 @@ if [ "$PLATFORM" = linux ]; then  # absolute, for the worktrees
   [ ${#EXTRA[@]} -ge 2 ] || { echo "linux needs PREFIX and TOOLS (make-appimage.sh's)" >&2; exit 2; }
   EXTRA=("$(cd "${EXTRA[0]}" && pwd)" "$(cd "${EXTRA[1]}" && pwd)")
 fi
+# The deps prefix, often reused from an earlier release: writable and named by its own .pc files, or stop here.
+if [ "$PLATFORM" = linux ]; then python3 -I tools/package/check_deps.py "${EXTRA[0]}"
+elif [[ " ${EXTRA[*]-} " == *" --deps "* ]]; then python3 -I tools/package/check_deps.py "$ROOT/build-deps/mac/prefix"
+fi
 W="$ROOT/build-pkg"
 OUT="$W/dist/$PLATFORM"
 mkdir -p "$W"

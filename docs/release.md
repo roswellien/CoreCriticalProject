@@ -269,6 +269,15 @@ Moon.app".
       ref builds MW1 into the combined package; without it, none). Each makes the
       three packages in `build-pkg/dist/<platform>/` with their SHA256SUMS and
       runs the platform's own checks (section 3) on each.
+- [ ] The deps prefix (the Mac's `build-deps/mac/prefix` with `--deps`, Linux's
+      PREFIX) is checked first by `tools/package/check_deps.py`, and the run
+      stops when one is not fit: nothing in it may be read-only (its licenses
+      are copied into the app with their modes, and a read-only folder there
+      stops the smoke's clean-up and an update's removal of the old copy),
+      and its pkg-config files must name the folder it is in (a prefix moved
+      after its build names the old one, and CMake refuses it). A reused
+      prefix that fails: `chmod -R u+w` it, and rebuild it in place or point
+      its .pc files' prefix, libdir and includedir lines at it.
 - [ ] No version ends in `-dirty`, and the combined package's file names carry
       main's version, PM alone's pm's.
 - [ ] Every platform's files gathered in one folder and
