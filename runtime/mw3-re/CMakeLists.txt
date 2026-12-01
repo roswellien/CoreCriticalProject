@@ -240,6 +240,7 @@ add_library(mw3core STATIC
   src/mech3/veh_controls.cpp
   src/mech3/veh_move.cpp
   src/mech3/step_log.cpp  # ours (#485): --step-log, one record per simulation step
+  src/mech3/live_view.cpp  # ours (#751, experimental): --cc-live-view
   src/mech3/fixed_step.cpp  # ours (#485): the mission simulation's fixed 1/30 s step
   src/mech3/veh_stealth.cpp
   src/mech3/game_editor.cpp

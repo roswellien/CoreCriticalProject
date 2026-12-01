@@ -1,10 +1,18 @@
 // #751 stage 1, the live view test build: its preview of the next step must be
 // exactly what the step will compute. These tests pin the pieces against the
 // step's own code.
+#include <cmath>
+#include <cstdio>
+#include <cstring>
 #include <utility>
 
 #include "check.h"
 #include "gamez/zinput/zinput.h"
+#include "mech3/live_view_math.h"
+#include "mech3/mech.h"
+#include "mech3/mech_control.h"
+#include "mech3/mech_move.h"
+#include "mech3/mech_reader.h"
 
 namespace {
 
@@ -77,6 +85,171 @@ TEST(live_view_mouse_peek_matches_the_next_read_and_changes_nothing) {
       EXPECT(peek->fdx == s.mouse.fdx && peek->fdy == s.mouse.fdy);
     }
   }
+}
+
+namespace {
+
+constexpr float kStep = 1.0f / 30.0f;
+// A mech's torso limits (the definition's +0x174, +0x178, +0x17c) and the
+// cockpit camera's narrower free-look ones.
+constexpr float kMaxYaw = 1.2f, kMaxPitch = 0.5f, kMinPitch = -0.3f;
+constexpr float kLookYaw = 0.9f, kLookUp = 0.4f, kLookDown = -0.2f;
+
+const mech3::MechDfn& test_dfn() {
+  static mech3::MechDfn dfn(0, nullptr);
+  dfn.put<float>(0x174, kMaxYaw);
+  dfn.put<float>(0x178, kMaxPitch);
+  dfn.put<float>(0x17c, kMinPitch);
+  return dfn;
+}
+
+bool g_zoomed_in = false;
+
+// A player torso in mode 1 with the hooks its update reads, set back after.
+struct PlayerTorso {
+  mech3::Mech mech;
+  mech3::MechControls controls;
+  mech3::Torso torso;
+  mech3::Leg legs[2];    // MechPart::update asks whether both feet are in water
+  mech3::Foot feet[2];
+  float local[12] = {1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0};  // node_changed writes the rotation here
+  PlayerTorso() {
+    controls.owner = &mech;
+    mech.controls = &controls;
+    mech.torso = &torso;
+    for (int i = 0; i < 2; ++i) legs[i].foot = &feet[i], mech.legs[i] = &legs[i];
+    torso.mech = &mech;
+    torso.mode = 1;
+    torso.rotation = local;
+    torso.translation = reinterpret_cast<mech3::Vec3*>(local + 9);
+    mech3::update_calls().dfn = [](mech3::Mech&) -> const mech3::MechDfn* { return &test_dfn(); };
+    mech3::part_calls().look_limits = [](mech3::Mech&, float* yaw, float* up, float* down) {
+      *yaw = kLookYaw, *up = kLookUp, *down = kLookDown;
+    };
+    // The reticule zoom (slow_turn): the player's HUD with bit 4 clear.
+    mech3::world().player = &mech;
+    mech3::heat_calls().screen = [](mech3::Mech&) -> void* { return &g_zoomed_in; };
+    mech3::part_calls().screen_flags = [](void*) -> uint32_t { return g_zoomed_in ? 0u : 0x10u; };
+  }
+  ~PlayerTorso() {
+    mech3::update_calls().dfn = nullptr;
+    mech3::part_calls().look_limits = nullptr;
+    mech3::part_calls().screen_flags = nullptr;
+    mech3::heat_calls().screen = nullptr;
+    mech3::world().player = nullptr;
+  }
+  mech3::LookState state() const {
+    mech3::LookState s;
+    s.controls_pitch = controls.pitch, s.controls_twist = controls.twist;
+    s.controls_look_pitch = controls.axis_2c, s.controls_look_yaw = controls.axis_30;
+    s.angles = {torso.yaw, torso.pitch, torso.look_yaw_angle, torso.look_pitch_angle};
+    s.pitch_lock = torso.pitch_lock, s.slow = g_zoomed_in, s.absolute = torso.absolute;
+    s.torso = {kMaxYaw, kMaxPitch, kMinPitch};
+    s.look = {kLookYaw, kLookUp, kLookDown};
+    return s;
+  }
+  // The step: PlayerControls::update's easing, animate_torso_hip, Torso::update.
+  void step(const mech3::ControlTargets& t) {
+    mech3::controls_approach(controls.pitch, t.pitch, kStep);
+    mech3::controls_approach(controls.twist, t.twist, kStep);
+    mech3::controls_approach(controls.axis_2c, t.look_pitch, kStep);
+    mech3::controls_approach(controls.axis_30, t.look_yaw, kStep);
+    torso.set_twist(controls.twist, controls.axis_30);
+    torso.set_pitch(controls.pitch, controls.axis_2c);
+    torso.update(kStep);
+  }
+};
+
+bool same_bits(float a, float b) { return std::memcmp(&a, &b, sizeof a) == 0; }
+
+struct TorsoCase {
+  const char* name;
+  bool absolute, pitch_lock, zoomed_in;
+  float yaw, pitch, look_yaw, look_pitch;
+  mech3::ControlTargets targets;
+};
+
+}  // namespace
+
+// The live view's next step is the step's own result, bit for bit: the rate
+// and absolute modes, the pitch lock, the zoom's slow turn, and the clamps.
+TEST(live_view_next_look_is_the_steps_own_result) {
+  const TorsoCase cases[] = {
+      {"rate, mouse twist", false, false, false, 0.1f, 0.0f, 0, 0, {0.0f, 2.4f, 0, 0}},
+      {"rate, mouse pitch down", false, false, false, 0.0f, 0.2f, 0, 0, {-3.0f, 0.0f, 0, 0}},
+      {"rate, twist key", false, false, false, -0.4f, 0.1f, 0, 0, {0.0f, -1.5f, 0, 0}},
+      {"rate, against the yaw limit", false, false, false, 1.19f, 0.0f, 0, 0, {0.0f, 6.0f, 0, 0}},
+      {"rate, against the pitch limits", false, false, false, 0.0f, 0.49f, 0, 0, {9.0f, 0.0f, 0, 0}},
+      {"rate, free look", false, false, false, 0.2f, 0.0f, 0.3f, 0.1f, {0.0f, 0.0f, 2.0f, -4.0f}},
+      {"rate, free look at its limit", false, false, false, 0.0f, 0.0f, 0.89f, 0.0f, {0, 0, 0.0f, 9.0f}},
+      {"rate, zoomed in", false, false, true, 0.0f, 0.0f, 0, 0, {1.0f, 1.0f, 0, 0}},
+      {"rate, pitch lock", false, true, false, 0.0f, 0.3f, 0.0f, 0.2f, {1.0f, 0.5f, 1.0f, 0.0f}},
+      {"absolute, stick", true, false, false, 0.3f, -0.1f, 0, 0, {0.8f, -0.6f, 0.0f, 0.0f}},
+      {"absolute, near the target", true, false, false, 0.95f, 0.0f, 0, 0, {0.0f, 0.8f, 0, 0}},
+  };
+  for (const TorsoCase& c : cases) {
+    PlayerTorso player;
+    g_zoomed_in = c.zoomed_in;
+    player.torso.absolute = c.absolute;
+    player.torso.pitch_lock = c.pitch_lock;
+    player.torso.yaw = c.yaw, player.torso.pitch = c.pitch;
+    player.torso.look_yaw_angle = c.look_yaw, player.torso.look_pitch_angle = c.look_pitch;
+    player.controls.twist = 0.3f, player.controls.pitch = -0.2f;
+    player.controls.axis_30 = 0.1f, player.controls.axis_2c = 0.05f;
+    // Two steps, so the second starts from what the first left.
+    for (int n = 0; n < 2; ++n) {
+      const mech3::LookStep predicted = mech3::next_look(player.state(), c.targets, kStep);
+      player.step(c.targets);
+      const mech3::Torso& t = player.torso;
+      const bool same = same_bits(predicted.angles.yaw, t.yaw) && same_bits(predicted.angles.pitch, t.pitch) &&
+                        same_bits(predicted.angles.look_yaw, t.look_yaw_angle) &&
+                        same_bits(predicted.angles.look_pitch, t.look_pitch_angle) &&
+                        same_bits(predicted.inputs.twist, t.twist_in) && same_bits(predicted.inputs.pitch, t.pitch_in) &&
+                        same_bits(predicted.inputs.look_pitch, t.look_pitch);
+      if (!same) std::printf("  case: %s, step %d\n", c.name, n + 1);
+      EXPECT(same);
+    }
+  }
+  g_zoomed_in = false;
+}
+
+// At alpha = 1 the live value is the next step's exactly, and at alpha = 0
+// with no motion it is the newest step's: nothing jumps at a step.
+TEST(live_view_split_ends_are_exact) {
+  EXPECT(same_bits(mech3::live_angle(0.1f, 0.2f, 0.37f, 1.0f, true, -1.0f, 1.0f), 0.37f));
+  EXPECT(same_bits(mech3::live_angle(0.1f, 0.2f, 0.2f, 0.0f, true, -1.0f, 1.0f), 0.1f));
+  // Mouse motion at full weight from the first frame of a step.
+  EXPECT(std::fabs(mech3::live_angle(0.1f, 0.1f, 0.4f, 0.0f, true, -1.0f, 1.0f) - 0.4f) < 1e-6f);
+  // The rate mode's clamp, and none in the absolute mode.
+  EXPECT(mech3::live_angle(0.9f, 1.0f, 1.0f, 0.5f, true, -1.0f, 1.0f) <= 1.0f);
+  EXPECT(mech3::live_angle(0.0f, 0.0f, 1.5f, 0.5f, false, -1.0f, 1.0f) > 1.0f);
+  const float newest[4] = {1, 0, 0, 0}, still[4] = {0.9950042f, 0, 0.0998334f, 0};
+  const float moved[4] = {0.9800666f, 0, 0.1986693f, 0};
+  float out[4];
+  mech3::live_rotation(newest, still, moved, 1.0f, out);
+  EXPECT(std::memcmp(out, moved, sizeof out) == 0);
+  mech3::live_rotation(newest, still, still, 0.0f, out);
+  bool newest_back = true;
+  for (int i = 0; i < 4; ++i) newest_back = newest_back && std::fabs(out[i] - newest[i]) < 1e-6f;
+  EXPECT(newest_back);
+}
+
+// A held twist key: the frames just before a step and just after it differ
+// by about one frame's share of the step, not a step's jump.
+TEST(live_view_a_held_twist_key_does_not_jump_at_the_step) {
+  PlayerTorso player;
+  const mech3::ControlTargets key{0.0f, 1.5f, 0.0f, 0.0f};
+  for (int n = 0; n < 5; ++n) player.step(key);  // up to speed
+  constexpr float kLastFrame = 0.9f;  // alpha of the last frame drawn before the step
+  const mech3::LookState before = player.state();
+  const mech3::LookStep next = mech3::next_look(before, key, kStep);
+  const float last = mech3::live_angle(before.angles.yaw, next.angles.yaw, next.angles.yaw, kLastFrame, true,
+                                       -kMaxYaw, kMaxYaw);
+  player.step(key);
+  const float first = player.torso.yaw;  // alpha 0 after the step: the newest step's value
+  const float step_size = first - before.angles.yaw;
+  EXPECT(step_size > 0.0f);
+  EXPECT(std::fabs(first - last) <= (1.0f - kLastFrame) * step_size + 1e-6f);
 }
 
 TEST(live_view_mouse_peek_is_zero_without_the_mouse) {

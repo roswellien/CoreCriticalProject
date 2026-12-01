@@ -485,6 +485,11 @@ class HudZoomWindow : public HudZoomView {
   // which each fixed step runs from the exact scene (program_place_step_camera).
   // False, and nothing placed, while hidden with no scale: no draw shows it.
   bool place_camera_pose();
+  // Ours (#751, the live view test build): a point the draw aims the zoom
+  // camera at in place of the step's reticle point, so the window turns with
+  // the live view. Set only between interp::apply and restore, and cleared
+  // before restore; null (the step's point) everywhere else.
+  static void set_drawn_aim(const float* point);
   // +0x28 0x00442f50: the zoom's 3D pass (hud.md section 23). Direct3D only
   // (the software path is not ported, CLAUDE.md Rendering).
   void draw3d(float dt) override;

@@ -238,6 +238,9 @@ class ViewHooks : public zgame::Unported {
   virtual uint8_t game_byte_8e(uint32_t game) = 0;
 };
 ViewHooks& view_hooks();
+// Ours (#751): 0x00525f80, a rotation's Euler angles as the view hands them to
+// the camera (place_look), for the live view's drawn camera.
+void camera_euler(const float q[4], float out[3]);
 
 // Mech3.exe 1.2 @ 0x004a3290 (ECX the records, EDX how many): the nearest
 // hit to `from` among them, false for none. A hit on soil 1 (water) is

@@ -232,6 +232,9 @@ struct TorsoAngles {
 };
 // One mode-1 update's settings, after the pitch lock's first levelling and
 // the centring turn (0x00464e80).
+// 0x005e4f30 / 0x005e4f50: the pitch lock's levelling and the absolute mode's
+// approach, per second.
+constexpr float kTorsoLevelRate = 1.75f;
 struct TorsoStep {
   float dt = 0;
   bool pitch_lock = false;

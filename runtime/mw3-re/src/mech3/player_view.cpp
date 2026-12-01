@@ -64,6 +64,8 @@ Mech& mech_of(PlayerView& v) { return static_cast<Mech&>(*v.target); }
 
 ViewHooks& view_hooks() { return *g_hooks; }
 
+void camera_euler(const float q[4], float out[3]) { to_euler(q, out); }
+
 void ViewHooks::pull_in(float pos[3], const float at[3], const float back[3]) {
   mech3::pull_in(player_target(), pos, at, back);  // [0x005f4c8c] +0x64
 }

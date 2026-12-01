@@ -1432,6 +1432,16 @@ void HudZoomWindow::place_camera() {
   else text.set_text_id(0x22e, d);
 }
 
+namespace {
+bool g_zoom_drawn_aim_set = false;
+float g_zoom_drawn_aim[3] = {};
+}  // namespace
+
+void HudZoomWindow::set_drawn_aim(const float* point) {
+  g_zoom_drawn_aim_set = point != nullptr;
+  if (point) g_zoom_drawn_aim[0] = point[0], g_zoom_drawn_aim[1] = point[1], g_zoom_drawn_aim[2] = point[2];
+}
+
 bool HudZoomWindow::place_camera_pose() {
   if ((flags & ztwod::kHidden) && zoom == 0.0f) return false;
   HudHooks& h = *g_hooks;
@@ -1439,7 +1449,8 @@ bool HudZoomWindow::place_camera_pose() {
   float place[3], angles[3];
   h.player_camera_place(place);
   h.camera_set_position(view.camera, place);
-  const float to[3] = {hit.point.x, hit.point.y, hit.point.z};
+  float to[3] = {hit.point.x, hit.point.y, hit.point.z};
+  if (g_zoom_drawn_aim_set) to[0] = g_zoom_drawn_aim[0], to[1] = g_zoom_drawn_aim[1], to[2] = g_zoom_drawn_aim[2];
   zmth::direction_angles(place, to, angles);
   h.camera_set_angles(view.camera, angles);
   h.camera_set_zone(view.camera, h.player_camera_zone());
