@@ -5784,16 +5784,45 @@ TEST(mission_c1m1_hud_zoom_opens_between_steps_headless) {
     z.follow(z.rect_args[0] + z.base_w / 2, z.rect_args[1] + z.base_h / 2);
     mech3::set_hud_in_steps(was_in_steps);
     if (!z.left_steps) ++missed_step_blends;
+    auto same_rect = [](const ztwod::Rect& a, const ztwod::Rect& b) {
+      return a.left == b.left && a.top == b.top && a.right == b.right && a.bottom == b.bottom;
+    };
+    const float kept_zoom_exact = z.zoom_exact;
     // A frame drawn before such a window's first step back: drawn at its own
-    // size, not a blend of out-of-date ends.
+    // size, not a blend of out-of-date ends. Fully open, and part-way (sized
+    // at 0.6 by follow, as a step would).
+    auto check_own_size = [&](float scale) {
+      z.zoom = scale;
+      z.follow(z.rect_args[0] + z.base_w / 2, z.rect_args[1] + z.base_h / 2);
+      z.left_steps = false;
+      z.last_step_number = mech3::hud_step_number() - 2;  // missed the latest step
+      z.rect_zoom_previous = 0.0f, z.rect_zoom_current = 0.5f;  // out of date
+      const ztwod::Rect own = z.rect;
+      z.draw_begin(0.5f);
+      const bool drawn_at_own_size = same_rect(z.rect, own);
+      z.draw_end();
+      if (!drawn_at_own_size || z.drawing_blended) ++missed_step_blends;
+    };
+    check_own_size(1.0f);
+    check_own_size(0.6f);
+    // A window current with the steps, part-way open: the draw blends to
+    // another size, and draw_end puts the step's size and scale back exactly.
     z.left_steps = false;
-    z.last_step_number = mech3::hud_step_number() - 2;  // missed the latest step
-    z.rect_zoom_previous = 0.0f, z.rect_zoom_current = 0.5f;  // out of date
-    const ztwod::Rect own = z.rect;
+    z.last_step_number = mech3::hud_step_number();
+    z.rect_zoom_previous = 0.3f, z.rect_zoom_current = 0.6f;  // rect_zoom_used is 0.6 from the last follow
+    const ztwod::Rect step_rect = z.rect;
+    z.zoom = 0.7f;  // the step's scale after its grow, unlike the 0.6 its set_rect used
     z.draw_begin(0.5f);
-    const bool drawn_at_own_size = z.rect.left == own.left && z.rect.right == own.right;
+    const bool blended_to_another_size = !same_rect(z.rect, step_rect) && z.zoom != 0.7f;
     z.draw_end();
-    if (!drawn_at_own_size) ++missed_step_blends;
+    const bool put_back = same_rect(z.rect, step_rect) && z.zoom == 0.7f && !z.drawing_blended;
+    if (!blended_to_another_size || !put_back) ++missed_step_blends;
+    z.zoom_exact = kept_zoom_exact;
+    // Back at full size: this check runs only while the window is fully open
+    // (zoom and zoom_before_step 1), so follow at scale 1 from its own last
+    // place writes the rect, light, text and box exactly as the step left them.
+    z.zoom = 1.0f;
+    z.follow(z.rect_args[0] + z.base_w / 2, z.rect_args[1] + z.base_h / 2);
     z.rect_zoom_previous = kept.previous, z.rect_zoom_current = kept.current, z.rect_zoom_used = kept.used;
     z.left_steps = kept.left_steps, z.shut_this_step = kept.shut, z.last_step_number = kept.last_step_number;
   };
