@@ -325,13 +325,17 @@ def drop(spec, name):
 def model_cases():
     out = []
 
-    def case(name, main=None, low=None, expect=(), extra=None, dfn=True):
+    def case(name, main=None, low=None, expect=(), extra=None, dfn=True, parts=None):
+        """parts: {firepoint: its part in the dfn}."""
         m, lo = model_parts(), model_parts(low=True)
         if main:
             main(m)
         if low:
             low(lo)
-        t = text(base())
+        top = base()
+        for fp, name_ in (parts or {}).items():
+            at(top, 'firepoints', fp, 'part')[0] = name_
+        t = text(top)
         fs = {MF: model(part('mech_madcat.flt', part('madcat', m))), LF: model(part('mech_madcat_1.flt',
                                                                                  part('madcat', lo)))}
         if dfn:
@@ -366,6 +370,20 @@ def model_cases():
          low=lambda m: find_part(m, 'rtoe01').__setitem__(0, 'rtoe_a'),
          expect=[('L6', MF, None, 'madcat'), ('L6', LF, None, 'madcat')])
     case('no butt', main=lambda m: drop(m, 'butt'), expect=[('L7', MF, None, 'madcat')])
+
+    def to_torso(fp):
+        return lambda m: find_part(m, 'torso')[1].append(drop(m, fp))
+    case('the hand and its arm, the head and the torso agree', main=to_torso('fp2'), parts={'fp2': 'head'})
+    case('a side-torso firepoint on a hand', parts={'fp1': 'rtorso'},
+         expect=[('L8', FILE, lambda t: line_of(t, '"rtorso"'), 'fp1')])
+    case('a side-torso firepoint on an arm', main=lambda m: find_part(m, 'rarm')[1].append(drop(m, 'fp1')),
+         parts={'fp1': 'rtorso'}, expect=[('L8', FILE, lambda t: line_of(t, '"rtorso"'), 'fp1')])
+    case('an arm firepoint on the torso', main=to_torso('fp2'),
+         expect=[('L8', FILE, lambda t: line_of(t, '"larm"'), 'fp2')])
+    case('one arm\'s firepoint on the other', parts={'fp1': 'larm'},
+         expect=[('L8', FILE, lambda t: line_of(t, '"larm"'), 'fp1')])
+    case('a leg firepoint on the torso', main=to_torso('fp2'), parts={'fp2': 'lthigh'},
+         expect=[('L8', FILE, lambda t: line_of(t, '"lthigh"'), 'fp2')])
     return out
 
 
@@ -979,7 +997,8 @@ def against_games(folder):
 def against_stock(folder, mechlib=None):
     """Every stock dfn and sounds.zrd: both sides agree, and only the game's own known faults are reported, as notes:
     the Elemental's armor, the Strider's recoil_slide, the Sunder's extra; in sounds.zrd three VOICE_QUEUEs, the AMS's
-    3D list, the six ammo groups' PLAY_COUNT and six names neither a sound nor a group (docs/discoveries.md)."""
+    3D list, the six ammo groups' PLAY_COUNT and six names neither a sound nor a group (docs/discoveries.md); with the
+    models, the Champion's two side-torso firepoints on its arms (docs/damage.md)."""
     files = {p.name: p.read_text() for p in sorted(Path(folder).glob('dfn_*.json'))}
     if len(files) != 19 or not (Path(folder) / SND).exists():
         return [f'stock: {len(files)} dfn files in {folder}, wanted 19, and {SND}']
@@ -994,7 +1013,8 @@ def against_stock(folder, mechlib=None):
     got = sorted((x['code'], x['file'], x['severity']) for x in py[0]['problems'])
     want = sorted([('M3', 'dfn_elemental.zrd.json', 'note'), ('M14', 'dfn_strider.zrd.json', 'note'),
                    ('M11', 'dfn_sunder.zrd.json', 'note')] + [('A7', SND, 'note')] * 4 + [('A10', SND, 'note')] * 6 +
-                  [('A11', SND, 'note')] * 6)
+                  [('A11', SND, 'note')] * 6 +
+                  [('L8', 'dfn_champion.zrd.json', 'note')] * (2 if mechlib else 0))  # side-torso firepoints on arms
     bad = [] if got == want else [f'stock: got {got}, wanted {want}']
     unmarked = [(p['code'], p['file'], p['where']) for p in py[0]['problems'] if not p.get('stock')]
     if unmarked:

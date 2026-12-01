@@ -120,6 +120,26 @@ From the damage code (damage.md).
   to destroy.
 - **Ammo criticals don't explode.** An ammo critical empties the smallest bin;
   no damage follows. CASE in the part blocks it.
+- **On most mechs a "weapon destroyed" critical on an arm does nothing.** The
+  critical looks for weapons by where the 3D model mounts them, and on 14 of
+  the 19 mechs every arm weapon is mounted on the hand, which counts as a part
+  of its own. So the critical finds no weapon, and because a critical replaces
+  the hit's damage, the hit does nothing at all. Only the Cauldron-Born, Owens,
+  Strider, the Shadowcat's right arm and the Champion can lose an arm weapon to
+  a critical. Losing the whole arm still takes its weapons. (damage.md, Which
+  part a weapon belongs to)
+- **Head weapons are hit through the torso.** No mech's model mounts a weapon
+  on the head: weapons the mech lab lists in the head sit on the torso, so a
+  torso critical can destroy them and a head critical never does.
+- **A few weapons can't be hit by criticals at all.** Two of the Champion's
+  centre-torso weapons, two of the Firefly's side-torso weapons and the Thor's
+  head weapon are mounted on the hip in the model, and no critical ever looks
+  at the hip.
+- **The Champion's side-torso weapons ride on its arms.** The mech lab lists
+  firepoints 5 and 6 in the side torsos, but the model mounts them on the arms.
+  Shooting an arm off doesn't destroy them (they belong to the side torso),
+  and they keep firing from the empty space where the arm was. An arm critical
+  can destroy them, though.
 - **Losing one leg kills the mech**; losing an arm or a side torso never does
   (a lost side torso takes its arm with it).
 - **A part can't be destroyed while it has armor.** Structure damage can never
@@ -1954,8 +1974,10 @@ From the mech definitions (mechdef-parts.md).
   reads these slots is not known yet.
 - **Firepoints in the dfn name a part, but the game aims from the model.**
   The weapons find their firing part from the 3D model node with the
-  firepoint's name (0x46cb80), not from the `part` written in the file; the
-  file's part is only reached through the config item (0x473220).
+  firepoint's name (0x46cb80), and weapon criticals go by that part too. The
+  `part` written in the file decides which part's loss destroys the weapon,
+  which arm fires in the side views, and the mech lab's location
+  (0x473220). The two differ on every stock mech (see Damage).
 
 ## Mechs: loadouts
 

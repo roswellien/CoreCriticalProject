@@ -163,6 +163,7 @@ class Mech(Check):
         self.tech = CLAN if tech == 'clan' else SPHERE if tech == 'sphere' else None
         self.firepoints = set()
         self.fp_lines = {}  # each firepoint name's first line, for the model check
+        self.fp_parts = {}  # each firepoint's part as the game reads it (get_string), and its line
 
     def block(self, ctx, where, block, lead=()):
         """Every field of one block: whether the game reads it, which copy it finds, its values and names."""
@@ -264,6 +265,10 @@ class Mech(Check):
             if ctx == 'firepoint':
                 self.firepoints.add(key.value)
                 self.fp_lines.setdefault(key.value, key.line)
+                found = game_find(body, 'part') if body.kind == 'list' else None
+                v = found[1] if found else None
+                if v is not None and v.kind == 'list' and v.value and v.value[0].kind == 'str':
+                    self.fp_parts.setdefault(key.value, (v.value[0].value, v.value[0].line))
             if ctx == 'config':
                 self.loadout(f'{self.name}: {key.value}', body)
             else:
@@ -697,6 +702,12 @@ PART_NAMES = ('torso', 'larm', 'rarm', 'lthigh', 'rthigh', 'head', 'ltorso', 'rt
 BUILD_ORDER = ('hip', 'torso', 'head', 'larm', 'lhand', 'rarm', 'rhand', 'lthigh', 'lcalf', 'lfoot', 'rthigh', 'rcalf',
                'rfoot')
 OPTIONAL_PARTS = ('lhand', 'rhand')  # four stock mechs have no hands
+LAB_PARTS = set(PART_NAMES) | {'lleg', 'rleg'}  # the names part_id (mech_names.cpp) knows
+# Which limb a part is on, for a firepoint's two parts (docs/damage.md, Which part a weapon belongs to); the rest is the
+# body (torso, side torsos, head, hip).
+LIMBS = {'larm': 'the left arm', 'lhand': 'the left arm', 'rarm': 'the right arm', 'rhand': 'the right arm',
+         'lthigh': 'the left leg', 'lleg': 'the left leg', 'lcalf': 'the left leg', 'lfoot': 'the left leg',
+         'rthigh': 'the right leg', 'rleg': 'the right leg', 'rcalf': 'the right leg', 'rfoot': 'the right leg'}
 
 
 class Tree:
@@ -807,9 +818,27 @@ class Model(Check):
                                  f'{fp} is in {main_file}, but not under any of the mech\'s parts (hip, torso, arms, '
                                  'legs, head). The original game crashes when it builds this mech; this rebuild leaves '
                                  'the firepoint on no part.')
+                    elif fp in mech.fp_parts and mech.fp_parts[fp][0] in LAB_PARTS:
+                        self.apart(fp, mech.fp_parts[fp], owners[i])
         if low and low_top is not None:
             self.file = low_file
             self.feet(low, low_top)
+
+    def apart(self, fp, lab, tree):
+        """A firepoint the mech lab puts on one limb (or the body) and the model on another: the weapon is lost with
+        the lab's part (0x4b1040) but fires from, and takes criticals on, the model's (0x4b36e0, 0x4b0de0)."""
+        lab_limb, tree_limb = LIMBS.get(lab[0], 'the body'), LIMBS.get(tree, 'the body')
+        if lab_limb == tree_limb:
+            return
+        text = f'{fp} is in {lab[0]} in the mech lab but under {tree} in the model.'
+        if lab_limb.endswith('arm'):
+            text += f' Losing {lab_limb} destroys its weapon even so.'
+        if tree_limb.endswith('arm'):
+            text += f' Losing {tree_limb} doesn\'t destroy its weapon, ' + (
+                'which stays on the mech but never fires again: the hand goes with the arm.' if tree.endswith('hand')
+                else 'which keeps firing from where the arm was.')
+        self.say('L8', lab[1], fp,  # rule:L8
+                 text + ' Weapon critical hits look for it where the model has it.', severity='note')
 
     def feet(self, tree, top):
         for part in ('lfoot', 'rfoot'):

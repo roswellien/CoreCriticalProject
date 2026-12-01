@@ -360,6 +360,8 @@
       "V11 aiv.zrd.json player: reg_outside_c4m7",
       "E1 detail.zrd.json SoundAPI",
       "E7 detail.zrd.json detail.zrd",
+      "L8 dfn_champion.zrd.json firepoint05",
+      "L8 dfn_champion.zrd.json firepoint06",
       "D3 dfn_annihilator.zrd.json MSG_CONFIG_EXOTIC_A",
       "D3 dfn_annihilator.zrd.json MSG_CONFIG_EXOTIC_B",
       "D3 dfn_atlas.zrd.json MSG_CONFIG_EXOTIC_A",
@@ -497,6 +499,7 @@
     this.tech = tech === 'clan' ? CLAN : tech === 'sphere' ? SPHERE : null;
     this.firepoints = Object.create(null);
     this.fpLines = new Map();  // each firepoint name's first line, for the model check
+    this.fpParts = new Map();  // each firepoint's part as the game reads it (get_string), and its line
   }
 
   Mech.prototype.say = function (code, line, where, text, severity) {
@@ -651,6 +654,9 @@
       if (ctx === 'firepoint') {
         this.firepoints[key.value] = true;
         if (!this.fpLines.has(key.value)) this.fpLines.set(key.value, key.line);
+        var fpart = body.kind === 'list' ? gameFind(body, 'part') : null, pv = fpart ? fpart[1] : null;
+        if (pv !== null && pv.kind === 'list' && pv.value.length && pv.value[0].kind === 'str' &&
+            !this.fpParts.has(key.value)) this.fpParts.set(key.value, [pv.value[0].value, pv.value[0].line]);
       }
       if (ctx === 'config') this.loadout(this.name + ': ' + key.value, body);
       else this.block(ctx, where + ' ' + key.value, body, TABLES[ctx]._lead || []);
@@ -1121,6 +1127,12 @@
   var BUILD_ORDER = ['hip', 'torso', 'head', 'larm', 'lhand', 'rarm', 'rhand', 'lthigh', 'lcalf', 'lfoot', 'rthigh',
     'rcalf', 'rfoot'];
   var OPTIONAL_PARTS = ['lhand', 'rhand'];  // four stock mechs have no hands
+  var LAB_PARTS = PART_NAMES.concat(['lleg', 'rleg']);  // the names part_id (mech_names.cpp) knows
+  // Which limb a part is on, for a firepoint's two parts (docs/damage.md, Which part a weapon belongs to); the rest is
+  // the body (torso, side torsos, head, hip).
+  var LIMBS = { larm: 'the left arm', lhand: 'the left arm', rarm: 'the right arm', rhand: 'the right arm',
+    lthigh: 'the left leg', lleg: 'the left leg', lcalf: 'the left leg', lfoot: 'the left leg',
+    rthigh: 'the right leg', rleg: 'the right leg', rcalf: 'the right leg', rfoot: 'the right leg' };
 
   function Tree(data) {  // a mechlib model as unzbd writes it ({"nodes": [...]}); ok false when it isn't one
     this.ok = false;
@@ -1233,6 +1245,8 @@
                 fp + ' is in ' + mainFile + ', but not under any of the mech\'s parts (hip, torso, arms, ' +
                 'legs, head). The original game crashes when it builds this mech; this rebuild leaves ' +
                 'the firepoint on no part.');
+            } else if (mech.fpParts.has(fp) && LAB_PARTS.indexOf(mech.fpParts.get(fp)[0]) >= 0) {
+              self.apart(fp, mech.fpParts.get(fp), owners.get(i));
             }
           });
       }
@@ -1244,6 +1258,22 @@
   };
 
   function two(n) { return (n < 10 ? '0' : '') + n; }
+
+  // A firepoint the mech lab puts on one limb (or the body) and the model on another: the weapon is lost with the lab's
+  // part (0x4b1040) but fires from, and takes criticals on, the model's (0x4b36e0, 0x4b0de0).
+  Model.prototype.apart = function (fp, lab, tree) {
+    var labLimb = own(LIMBS, lab[0]) ? LIMBS[lab[0]] : 'the body', treeLimb = own(LIMBS, tree) ? LIMBS[tree] : 'the body';
+    if (labLimb === treeLimb) return;
+    var text = fp + ' is in ' + lab[0] + ' in the mech lab but under ' + tree + ' in the model.';
+    if (/arm$/.test(labLimb)) text += ' Losing ' + labLimb + ' destroys its weapon even so.';
+    if (/arm$/.test(treeLimb)) {
+      text += ' Losing ' + treeLimb + ' doesn\'t destroy its weapon, ' + (/hand$/.test(tree) ?
+        'which stays on the mech but never fires again: the hand goes with the arm.' :
+        'which keeps firing from where the arm was.');
+    }
+    this.say('L8', lab[1], fp,  // rule:L8
+      text + ' Weapon critical hits look for it where the model has it.', 'note');
+  };
 
   Model.prototype.feet = function (tree, top) {
     var self = this;

@@ -197,8 +197,16 @@ are skipped):
 It checks what the mech's build looks up in the tree: the feet (the original crashes without them), the other parts
 (`hip`, `torso`, `head`, the arms, thighs and calves; hands are optional, four stock mechs have none), the same parts in
 the low-detail model, toes numbered from `01` (`ltoe01`, `ltoe02`...), the `butt` node the jump jets' flame comes from,
-and each of the definition's firepoints: in the tree and under one of the parts (the original crashes otherwise). The
-stock models give nothing.
+and each of the definition's firepoints: in the tree and under one of the parts (the original crashes otherwise).
+
+A firepoint's `part` in the definition and the part the model puts it under do different jobs. The definition's part
+is the mech lab's location and decides which part's loss destroys the weapon, and which arm fires in the side views.
+The model's part is where the weapon fires from and where weapon critical hits look for it. Most stock arm weapons sit
+under the hand while the definition says the arm, which is fine, as the hand goes with its arm. A note marks a firepoint
+the two put on different limbs (an arm, a leg, or the body). Such a weapon outlives the model's arm and fires from
+where that arm was; under a hand, it stays on the mech but never fires again. The stock models give two such notes,
+both the Champion's (`firepoint05` and `firepoint06`, side torso in the lab, on the arms in the model). The rules are
+in `docs/damage.md`, Which part a weapon belongs to.
 
 ### Checking the sounds (sounds.zrd)
 
