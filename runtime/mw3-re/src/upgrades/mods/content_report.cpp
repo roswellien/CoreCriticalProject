@@ -975,9 +975,15 @@ std::string content_report(const std::string &install, const std::string &write_
                     do {
                         label = "Skin " + std::to_string(++next);
                     } while (authored_skin_names[visual.target].count(label));
+                    // Broken manifests use the report's source identifier, but
+                    // arbitrary folder text must never become message text.
+                    const std::string pack_id = source.pack.id.empty() ?
+                        source.value["id"].get<std::string>() : source.pack.id;
+                    const std::string attribution = content_io::pack_id_valid(pack_id) ?
+                        " from pack " + pack_id : "";
                     source.value["problems"].push_back(issue(
                         "visual-skin-name-replaced", "warning",
-                        "Model " + target + " shows a skin from pack " + source.pack.id +
+                        "Model " + target + " shows a skin" + attribution +
                             " as " + label + ".", textures));
                 }
                 report_name = label;

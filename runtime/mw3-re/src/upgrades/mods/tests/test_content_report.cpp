@@ -1577,6 +1577,42 @@ TEST(content_report_skin_names_display_safety) {
     }
 }
 
+TEST(content_report_skin_name_invalid_pack_id) {
+    const std::vector<std::pair<std::string, bool>> folders = {
+        {"bad-pack", true}, {"a", true}, {"0_skin-1", true}, {std::string(40, 'p'), true},
+        {"Bad-Pack", false}, {"_bad", false}, {"bad pack", false}, {"bad!pack", false},
+        {std::string(41, 'p'), false}};
+    for (const auto &[folder, safe_id] : folders) {
+        Library test;
+        auto visual = skin();
+        visual["name"] = "/Tiger";
+        visual["lod"] = 0;
+        test.pack(folder, {{"visuals", Json::array({visual})}}, {{"stripe.txt", "authored"}});
+        const auto manifest_path = test.library / folder / "pack.json";
+        auto manifest = Json::parse(read(manifest_path));
+        manifest["id"] = "BAD_ID";
+        put(manifest_path, manifest.dump());
+        const auto report = selection_report(test);
+        const auto &owner = source(report, folder);
+        EXPECT(owner["used"] == false);
+        EXPECT(has_code(owner, "manifest-invalid"));
+        // An invalid manifest cannot win a LOD, so it cannot emit a fallback.
+        EXPECT(!has_code(owner, "visual-skin-lod-fallback"));
+        size_t replacements = 0;
+        for (const auto &problem : owner["problems"]) {
+            if (problem["code"] != "visual-skin-name-replaced")
+                continue;
+            ++replacements;
+            const std::string attribution = safe_id ? " from pack " + folder : "";
+            EXPECT(problem["message"] ==
+                   "Model thor shows a skin" + attribution + " as Skin 1.");
+            EXPECT(problem["severity"] == "warning");
+            EXPECT(problem["file"] == "stripe.txt");
+        }
+        EXPECT(replacements == 1);
+    }
+}
+
 TEST(content_report_skin_lod_priority) {
     for (const std::string name : {"Stripe", "/Tiger"}) {
         Library test;
