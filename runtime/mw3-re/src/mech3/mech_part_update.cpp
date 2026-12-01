@@ -91,8 +91,13 @@ float crt_asin(float x) {
   return static_cast<float>(std::atan2(double{x}, double{s}));
 }
 
+void yaw_pitch(float yaw, float pitch, float* out) { torso_yaw_pitch(yaw, pitch, out); }
+}  // namespace
+
+PartCalls& part_calls() { return g_calls; }
+
 // x then y onto a quaternion, normalised (0x005251a0, 0x00525130, 0x005255d0, 0x00525500).
-void yaw_pitch(float yaw, float pitch, float* out) {
+void torso_yaw_pitch(float yaw, float pitch, float* out) {
   zmth::Quat a, b, c, n;
   zmth::quat_yaw(yaw, a);
   zmth::quat_pitch(pitch, b);
@@ -102,14 +107,78 @@ void yaw_pitch(float yaw, float pitch, float* out) {
 }
 
 // (target - v) * rate * dt + v, snapped within 0.01.
-void approach(float* v, float target, float rate, float dt) {
+void torso_approach(float* v, float target, float rate, float dt) {
   const float n = (target - *v) * rate * dt + *v;
   *v = n;
   if (std::fabs(target - n) < kNear) *v = target;
 }
-}  // namespace
 
-PartCalls& part_calls() { return g_calls; }
+// Mech3.exe 1.2 @ 0x00464ce0: the player's rate mode. The inputs turn yaw
+// and pitch at dt per second (x 0.3 with the HUD's bit 4 clear), clamped to
+// the limits; the pitch lock levels at 1.75/s and drops the pitch input.
+bool torso_steer(float dt, bool pitch_lock, bool slow, const TorsoLimits& limits, float* y, float* p,
+                 float yaw_in, float* p_in) {
+  if (pitch_lock) {
+    const float n = kLevel * dt * -*p + *p;
+    *p = n;
+    if (std::fabs(-n) < kSnap) *p = 0.0f;
+    *p_in = 0.0f;
+  }
+  const float f = slow ? kSlow : 1.0f;
+  *p = dt * *p_in * f + *p;
+  *y = dt * yaw_in * f + *y;
+  bool yc = true, pc = true;
+  if (*y > limits.max_yaw) *y = limits.max_yaw;
+  else if (!(*y >= -limits.max_yaw)) *y = -limits.max_yaw;
+  else yc = false;
+  if (*p > limits.max_pitch) *p = limits.max_pitch;
+  else if (!(*p >= limits.min_pitch)) *p = limits.min_pitch;
+  else pc = false;
+  return yc || pc;
+}
+
+bool torso_player_angles(const TorsoStep& s, TorsoInputs* in, TorsoAngles* a) {
+  if (!s.approach_mode) {
+    const bool clamped =
+        torso_steer(s.dt, s.pitch_lock, s.slow, s.torso, &a->yaw, &a->pitch, in->twist, &in->pitch);
+    torso_steer(s.dt, s.pitch_lock, s.slow, s.look, &a->look_yaw, &a->look_pitch, in->look_yaw,
+                &in->look_pitch);
+    return clamped;
+  }
+  const float pitch_target = in->pitch >= 0.0f ? s.torso.max_pitch * in->pitch : -(s.torso.min_pitch * in->pitch);
+  const float look_pitch_limit = in->look_pitch >= 0.0f ? s.look.max_pitch : -s.look.min_pitch;
+  torso_approach(&a->yaw, s.torso.max_yaw * in->twist, s.rate, s.dt);
+  torso_approach(&a->pitch, pitch_target, s.rate, s.dt);
+  torso_approach(&a->look_yaw, in->look_yaw * s.look.max_yaw, s.rate, s.dt);
+  torso_approach(&a->look_pitch, look_pitch_limit * in->look_pitch, s.rate, s.dt);
+  return false;
+}
+
+void torso_update_pitch_level(float dt, float* p) {
+  const float n = -*p * kLevel * dt + *p;
+  *p = n;
+  if (std::fabs(-n) < kSnap) *p = 0.0f;
+}
+
+void torso_shake_q(const float turn[4], float kick_twist, const float jolt_rotation[4], const Vec3& jolt_offset,
+                   float out[4]) {
+  zmth::Quat k, a, b, e, c, n;
+  zmth::quat_yaw(kick_twist, k);
+  zmth::quat_mul(quat(turn), k, a);
+  zmth::quat_mul(a, quat(jolt_rotation), b);
+  zmth::quat_exp(v3(jolt_offset), e);
+  zmth::quat_mul(b, e, c);
+  zmth::quat_normalize(c, n);
+  store(out, n);
+}
+
+void torso_rotation(const float pose[4], const float shake[4], float* rotation_out) {
+  zmth::Quat o;
+  zmth::quat_mul(quat(pose), quat(shake), o);
+  float oq[4];
+  store(oq, o);
+  zmth::quat_matrix(oq, rotation_out);
+}
 
 // Mech3.exe 1.2 @ 0x0045fdd0: a part with a mech and a node joins it.
 bool MechPart::setup() {
@@ -621,51 +690,15 @@ bool Torso::aim_view(Vec3* out, float* p, float* y) {
   return true;
 }
 
-// Mech3.exe 1.2 @ 0x00464ce0: the player's rate mode. The inputs turn yaw
-// and pitch at dt per second (x 0.3 with the HUD's bit 4 clear), clamped to
-// the limits; the pitch lock levels at 1.75/s and drops the pitch input.
-bool Torso::steer(float dt, float* y, float* p, const float* yaw_in, float* p_in) {
-  if (pitch_lock) {
-    const float n = kLevel * dt * -*p + *p;
-    *p = n;
-    if (std::fabs(-n) < kSnap) *p = 0.0f;
-    *p_in = 0.0f;
-  }
-  const float f = slow_turn(*mech) ? kSlow : 1.0f;
-  *p = dt * *p_in * f + *p;
-  *y = dt * *yaw_in * f + *y;
-  bool yc = true, pc = true;
-  if (*y > max_yaw) *y = max_yaw;
-  else if (!(*y >= -max_yaw)) *y = -max_yaw;
-  else yc = false;
-  if (*p > max_pitch) *p = max_pitch;
-  else if (!(*p >= min_pitch)) *p = min_pitch;
-  else pc = false;
-  return yc || pc;
-}
-
 // Mech3.exe 1.2 @ 0x00465940: the torso's turn, the arms' recoil twist, the
 // jolt's spin and the shake spring's position, as one rotation.
-void Torso::shake_q(float out[4]) const {
-  zmth::Quat k, a, b, e, c, n;
-  zmth::quat_yaw(kick_twist, k);
-  zmth::quat_mul(quat(turn_q), k, a);
-  zmth::quat_mul(a, quat(jolt_q), b);
-  zmth::quat_exp(v3(jolt_pos), e);
-  zmth::quat_mul(b, e, c);
-  zmth::quat_normalize(c, n);
-  store(out, n);
-}
+void Torso::shake_q(float out[4]) const { torso_shake_q(turn_q, kick_twist, jolt_q, jolt_pos, out); }
 
 // Mech3.exe 1.2 @ 0x004659c0: the pose's rotation, then the turn and shake.
 void Torso::node_changed() {
   float r[4];
   shake_q(r);
-  zmth::Quat o;
-  zmth::quat_mul(quat(rot), quat(r), o);
-  float oq[4];
-  store(oq, o);
-  zmth::quat_matrix(oq, rotation);
+  torso_rotation(rot, r, rotation);
   MechPart::node_changed();
 }
 
@@ -716,9 +749,7 @@ void Torso::update(float dt) {
     const Sound servo = m.servo();
     facing = 1.0f;
     if (pitch_lock) {
-      const float n = -pitch * kLevel * dt + pitch;
-      pitch = n;
-      if (std::fabs(-n) < kSnap) pitch = 0.0f;
+      torso_update_pitch_level(dt, &pitch);
       pitch_in = 0.0f;
     }
     bool slow = slow_turn(m);
@@ -739,36 +770,38 @@ void Torso::update(float dt) {
         centring = 0;
       }
     }
-    float rate = 0.0f;
-    bool approach_mode = absolute;
+    TorsoStep step;
+    step.dt = dt;
+    step.pitch_lock = pitch_lock;
+    step.slow = slow_turn(m);  // the rate mode reads the zoom afresh, centring or not
+    step.approach_mode = absolute;
     if (!absolute) {
       if (centring != 0) {
-        rate = kCentre;
-        approach_mode = true;
-      } else {
-        const MechDfn* d = mech_def(m);
-        max_yaw = d->get<float>(0x174);
-        max_pitch = d->get<float>(0x178);
-        min_pitch = d->get<float>(0x17c);
-        clamped = steer(dt, &yaw, &pitch, &twist_in, &pitch_in);
-        if (g_calls.look_limits) g_calls.look_limits(m, &max_yaw, &max_pitch, &min_pitch);
-        steer(dt, &look_yaw_angle, &look_pitch_angle, &look_yaw, &look_pitch);
+        step.rate = kCentre;
+        step.approach_mode = true;
       }
     } else {
-      rate = centring != 0 ? kCentre : kLevel;
+      step.rate = centring != 0 ? kCentre : kLevel;
     }
-    if (approach_mode) {
-      if (rate == kCentre && slow) rate = kSlow;
-      const MechDfn* d = mech_def(m);
-      max_yaw = d->get<float>(0x174);
-      max_pitch = d->get<float>(0x178);
-      min_pitch = d->get<float>(0x17c);
-      approach(&yaw, max_yaw * twist_in, rate, dt);
-      approach(&pitch, pitch_in >= 0.0f ? max_pitch * pitch_in : -(min_pitch * pitch_in), rate, dt);
-      if (g_calls.look_limits) g_calls.look_limits(m, &max_yaw, &max_pitch, &min_pitch);
-      approach(&look_yaw_angle, look_yaw * max_yaw, rate, dt);
-      approach(&look_pitch_angle, (look_pitch >= 0.0f ? max_pitch : -min_pitch) * look_pitch, rate, dt);
-    }
+    if (step.approach_mode && step.rate == kCentre && slow) step.rate = kSlow;
+    // Both modes read the torso's limits from the definition, then the cockpit
+    // camera's free-look limits over them; the members keep the last ones.
+    const MechDfn* d = mech_def(m);
+    step.torso = {d->get<float>(0x174), d->get<float>(0x178), d->get<float>(0x17c)};
+    step.look = step.torso;
+    if (g_calls.look_limits) g_calls.look_limits(m, &step.look.max_yaw, &step.look.max_pitch, &step.look.min_pitch);
+    TorsoInputs in{twist_in, pitch_in, look_yaw, look_pitch};
+    TorsoAngles angles{yaw, pitch, look_yaw_angle, look_pitch_angle};
+    clamped = torso_player_angles(step, &in, &angles);
+    pitch_in = in.pitch;
+    look_pitch = in.look_pitch;
+    yaw = angles.yaw;
+    pitch = angles.pitch;
+    look_yaw_angle = angles.look_yaw;
+    look_pitch_angle = angles.look_pitch;
+    max_yaw = step.look.max_yaw;
+    max_pitch = step.look.max_pitch;
+    min_pitch = step.look.min_pitch;
     yaw_pitch(yaw, pitch, turn_q);
     yaw_pitch(look_yaw_angle + yaw, look_pitch_angle + pitch, view_q);
     if (!servo) {
