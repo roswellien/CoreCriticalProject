@@ -39,7 +39,8 @@ aim state set it, reads it as the last step's aim state left it
 shrinks at 7 closing, `HudZoomWindow::grow`), which the reticle sizes the
 window from in each step (`follow`) and TARGET projects through, also moves
 once a step there, between the aim state and the lock timer as in the exe's
-reticle update, so the window opens and closes in 30 Hz steps. The rest of the
+reticle update. The window is drawn between steps at the blend of its last two
+step sizes (below), so it opens and closes smoothly at any frame rate. The rest of the
 HUD's frame stays in the drawn frame: its 2D parts draw themselves as they
 update (the radar's blips are blitted in `HudRadar::update`). Whether the
 reticle is over the target reads TARGET's bracket and lead circle, which
@@ -54,7 +55,8 @@ the zoom pass after the frame's lists and before `world_tick`. So through the
 zoom window, at the window's very edge, the lock can differ from the exe's by
 one step of reticle motion (alike at every frame rate). The bracket and lead
 circle stay where the last step placed them while the world is drawn blended,
-so at high frame rates they move in 30 Hz steps.
+so at high frame rates they move in 30 Hz steps (the triangle's cut at the zoom
+window's edge follows the window as drawn).
 
 The pocket commander's pick request (`PocketControls` +0x184) is set by the
 panel's buttons and read by `pocket_frame` in the step; the original cleared it
@@ -119,10 +121,21 @@ names that camera and its placer (`HudZoomWindow::place_camera_pose`), and
 window, whether or not the last draw drew it, just after the player view's
 camera, where the draw's zoom pass draws it. The step that opens the window and
 the steps after it then see the same camera at every frame rate (a draw between
-two steps, or none), and each draw's own placing of it, the first one
-included, is always put back. On the step that opens it, TARGET projects
+two steps, or none). `interp` blends the zoom camera between its last two step
+poses like any camera, and while a frame is drawn between steps the window
+leaves it there instead of placing it again (`HudZoomWindow::place_camera`,
+`zcls::drawing_between_steps`), so the zoom picture is as smooth as the main
+view; the exact pose is put back after the draw. While the window is shut its
+camera keeps an old pose, so the first step that places it again takes that
+pose for both ends of its record (a cut), and the first draw after the window
+opens doesn't swing from the old one. On the step that opens it, TARGET projects
 through the camera as the window last left it, as the exe's first frame did
-before its first zoom pass. Other cameras a draw moves (the
+before its first zoom pass. The window's size is blended the same way
+(`Hud::draw_begin` and `draw_end`, around the draw in `CoreState::frame`): its
+rectangle is drawn at the blend of the sizes its last two steps set, which also
+sizes its light, text and frame and the cut of TARGET's triangle at its edge,
+then the step's own size is set again. The lock, the bracket and the lead circle
+stay once a step. Other cameras a draw moves (the
 debug and arena cameras, the HUD's MFD views, which draw one model, not the
 world) keep their new place, as before; none of them is prepared for the steps.
 
