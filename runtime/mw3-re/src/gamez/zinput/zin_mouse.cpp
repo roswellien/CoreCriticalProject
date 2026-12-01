@@ -179,6 +179,21 @@ int32_t mouse_read(bool callbacks) {
   return hr;
 }
 
+void mouse_peek(MouseInfo* out) {
+  *out = MouseInfo{};
+  const State& s = state();
+  if (s.mouse_acquired == 0 || !s.mouse_open) return;
+  platform::MouseState motion;
+  if (s.di->peek_mouse_motion(&motion) != 0) return;
+  // mouse_integrate's cut and scale_all's scale, on copies.
+  const float fx = static_cast<float>(motion.x) * s.accel_x + s.frac_x;
+  const float fy = static_cast<float>(motion.y) * s.accel_y + s.frac_y;
+  out->dx = static_cast<int32_t>(fx);
+  out->dy = static_cast<int32_t>(fy);
+  out->fdx = static_cast<float>(out->dx) * s.scale_x;
+  out->fdy = static_cast<float>(out->dy) * s.scale_y;
+}
+
 // Mech3.exe 1.2 @ 0x0051b910
 // The read's counts times the acceleration (cut toward zero) moved onto the
 // position, kept on the screen; the wheel unscaled and unclamped.

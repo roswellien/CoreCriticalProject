@@ -741,6 +741,7 @@ add_executable(mw3tests
   tests/test_ztimer.cpp
   tests/test_fixed_step.cpp
   tests/test_interp.cpp
+  tests/test_live_view.cpp  # ours (#751): the live view test build
   tests/test_zgameapp.cpp
   tests/test_app.cpp
   tests/test_mainmenu.cpp
