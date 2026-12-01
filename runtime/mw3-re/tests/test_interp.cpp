@@ -1,4 +1,5 @@
 #include <cmath>
+#include <cstring>
 
 #include "check.h"
 #include "gamez/zclass/camera.h"
@@ -304,4 +305,68 @@ TEST(interp_forgotten_node_starts_fresh) {
   EXPECT(local_of(node)[9] == 3.0f);
   zcls::interp::restore();
   zcls::interp::clear();
+}
+
+namespace {
+bool same_floats(const float* a, const float* b, int n) { return std::memcmp(a, b, n * sizeof(float)) == 0; }
+float* world_of(zcls::Node* node) { return static_cast<zcls::Object3d*>(node->data)->floats(0x60); }
+uint32_t data_flags_of(zcls::Node* node) { return static_cast<zcls::Object3d*>(node->data)->get<uint32_t>(0); }
+}  // namespace
+
+// #751: the live view writes a node's local transform and a camera's place
+// for the draw only. Restore gives back both bit for bit, the child's cache and
+// every data flags word too, and no node keeps a changed mark it didn't have
+// (object3d_set_matrix would have set one). Outside a draw nothing is written.
+TEST(interp_drawn_writes_are_put_back_and_leave_no_changed_mark) {
+  constexpr uint32_t kMark = 0x2000000, kWorldStale = 0x20;
+  zcls::interp::clear();
+  zcls::Node* parent = zcls::object3d_create();
+  zcls::Node* child = zcls::object3d_create();
+  zcls::Node* camera = zcls::camera_create();
+  EXPECT(parent != nullptr && child != nullptr && camera != nullptr);
+  if (!parent || !child || !camera) return;
+  zcls::node_add_child(parent, child);
+  float m[12];
+  yaw_at(0, 1, m);
+  zcls::object3d_set_matrix(parent, m);
+  zcls::camera_set_position(camera, 1.0f, 2.0f, 3.0f);
+  zcls::camera_set_rotation(camera, 0.1f, 0.2f, 0.3f);
+  for (zcls::Node* n : {parent, child}) {
+    n->set_flags(n->flags() & ~kMark);
+    auto* data = static_cast<zcls::Object3d*>(n->data);
+    data->put<uint32_t>(0, data->get<uint32_t>(0) & ~kWorldStale);  // caches up to date
+  }
+  zcls::interp::record();
+  float parent_local[12], parent_world[12], child_world[12];
+  std::memcpy(parent_local, local_of(parent), sizeof parent_local);
+  std::memcpy(parent_world, world_of(parent), sizeof parent_world);
+  std::memcpy(child_world, world_of(child), sizeof child_world);
+  const uint32_t parent_flags = data_flags_of(parent), child_flags = data_flags_of(child);
+  const uint32_t parent_node_flags = parent->flags(), child_node_flags = child->flags();
+  uint8_t camera_before[sizeof(zcls::Camera::raw)];
+  std::memcpy(camera_before, static_cast<zcls::Camera*>(camera->data)->raw, sizeof camera_before);
+  float turned[12];
+  yaw_at(40, 1, turned);
+  const float place[3] = {4.0f, 5.0f, 6.0f}, angles[3] = {0.4f, 0.5f, 0.6f};
+
+  EXPECT(!zcls::interp::set_drawn_local(parent, turned));  // outside a draw
+  EXPECT(!zcls::interp::set_drawn_camera(camera, place, angles));
+  EXPECT(same_floats(local_of(parent), parent_local, 12) && camera_x(camera) == 1.0f);
+
+  zcls::interp::apply(0.5f);
+  EXPECT(zcls::interp::set_drawn_local(parent, turned));
+  EXPECT(zcls::interp::set_drawn_camera(camera, place, angles));
+  EXPECT(same_floats(local_of(parent), turned, 12) && camera_x(camera) == 4.0f);
+  EXPECT((data_flags_of(parent) & kWorldStale) && (data_flags_of(child) & kWorldStale));  // the draw follows
+  EXPECT(parent->flags() == parent_node_flags && child->flags() == child_node_flags);
+  zcls::interp::restore();
+
+  EXPECT(same_floats(local_of(parent), parent_local, 12));
+  EXPECT(same_floats(world_of(parent), parent_world, 12) && same_floats(world_of(child), child_world, 12));
+  EXPECT(data_flags_of(parent) == parent_flags && data_flags_of(child) == child_flags);
+  EXPECT(parent->flags() == parent_node_flags && child->flags() == child_node_flags);
+  EXPECT(std::memcmp(static_cast<zcls::Camera*>(camera->data)->raw, camera_before, sizeof camera_before) == 0);
+  EXPECT(!zcls::interp::set_drawn_local(parent, turned));  // after the draw
+  zcls::interp::clear();
+  zcls::node_destroy(camera);
 }
