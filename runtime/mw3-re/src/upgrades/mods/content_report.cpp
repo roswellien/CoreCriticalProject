@@ -1014,6 +1014,11 @@ std::string content_report(const std::string &install, const std::string &write_
                     "No enabled content or the game provides this visual target.", "pack.json"));
         }
     }
+    // Collapse repeated validation problems before adding one fallback warning
+    // per target/name. Distinct skins can have identical fallback messages/files.
+    for (auto &source : sources)
+        if (!source.limited)
+            sort_unique(source.value["problems"]);
     // First wins, in visuals.txt order, after validation and before the stable
     // sort: a listed binding loses only to an earlier listed binding of the same
     // key that is itself used; an unusable, unknown or ineligible earlier
@@ -1075,7 +1080,9 @@ std::string content_report(const std::string &install, const std::string &write_
         if (source.limited)
             continue;
         sort_unique(source.value["ticked_for"]);
-        sort_unique(source.value["problems"]);
+        auto &problems = source.value["problems"];
+        std::sort(problems.begin(), problems.end(),
+                  [](const Json &a, const Json &b) { return a.dump() < b.dump(); });
         for (auto &items : source.value["adds"]) {
             std::sort(items.begin(), items.end(), [](const Json &a, const Json &b) {
                 if (a["name"] != b["name"])

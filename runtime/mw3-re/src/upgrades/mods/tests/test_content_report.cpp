@@ -1612,6 +1612,37 @@ TEST(content_report_skin_lod_priority) {
     }
 }
 
+TEST(content_report_skin_lod_fallback_shared_textures) {
+    Library test;
+    auto tiger = skin();
+    tiger["name"] = "Tiger";
+    tiger["lod"] = 0;
+    tiger["files"]["textures"] = "skins/shared.bwtex";
+    auto camo = tiger;
+    camo["name"] = "Camo";
+    test.pack("desert", {{"visuals", Json::array({tiger, camo})}},
+              {{"skins/shared.bwtex", "authored"}});
+    // Other repeated problems must still collapse to a single diagnostic.
+    tiger["target"] = "mech-model:unknown";
+    camo["target"] = "mech-model:unknown";
+    test.pack("unknown", {{"visuals", Json::array({tiger, camo})}},
+              {{"skins/shared.bwtex", "authored"}});
+    put(test.library / "visuals.txt", "pack=desert\npack=unknown\n");
+    const auto report = selection_report(test);
+    const auto &owner = source(report, "desert");
+    EXPECT(owner["adds"]["skins"].size() == 2);
+    EXPECT(owner["problems"].size() == 2);
+    for (const auto &problem : owner["problems"]) {
+        EXPECT(problem["code"] == "visual-skin-lod-fallback");
+        EXPECT(problem["severity"] == "warning");
+        EXPECT(problem["file"] == "skins/shared.bwtex");
+        EXPECT(problem["message"] ==
+               "Model thor uses LOD 0 from pack desert for missing LOD 1.");
+    }
+    EXPECT(source(report, "unknown")["problems"].size() == 1);
+    EXPECT(has_code(source(report, "unknown"), "visual-target-unknown"));
+}
+
 TEST(content_report_skin_lod_fallback_scope) {
     for (const bool longest : {false, true}) {
         // Maximum identities must survive safe_message intact. Arbitrary skin text
