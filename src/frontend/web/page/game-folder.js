@@ -58,6 +58,17 @@ const gameFolder = (() => {
     const low = new Set([...files.keys()].map((k) => k.toLowerCase()));
     return low.has("mech3msg.dll") && low.has("zbd/reader.zbd");
   };
+  // What to say of a folder that holds no game: a disc, its image or a zip of either said as such (the disc
+  // is not installed here yet: docs/web-trial.md, The game folder in the page), else what to pick.
+  const kWant = "your installed MechWarrior 3 folder (the one with Mech3.exe), not the disc";
+  function notGame(names, label) {
+    const disc = names.some((n) => /(^|\/)data1\.(cab|hdr)$|\.(cue|bin|iso|img|zip|7z|rar)$/i.test(n));
+    return disc
+      ? `${label} looks like the MechWarrior 3 disc, or an image of it. The page can't install from the disc yet: ` +
+        `it needs ${kWant}.`
+      : `${label} has no MechWarrior 3 in it. Pick ${kWant}.`;
+  }
+
   // The picked folder, or the one inside it that is the game (the player picked its parent).
   async function gameIn(dir, skip) {
     const files = await walk(dir, skip);
@@ -256,7 +267,8 @@ const gameFolder = (() => {
       const use = async (handle) => {
         const g = await gameIn(handle, new Set());
         if (!g) {
-          panel(`"${handle.name}" has no MechWarrior 3 in it: pick the folder with Mech3.exe.`, ["folder-pick"]);
+          const names = [...(await walk(handle, new Set(["video"]))).keys()];
+          panel(notGame(names, `"${handle.name || "That folder"}"`), ["folder-pick"]);
           return;
         }
         await remembered(handle).catch(() => {});
@@ -286,7 +298,7 @@ const gameFolder = (() => {
         panel(note + "Your MechWarrior 3 folder is remembered. The browser asks once a visit before the game reads it.",
               ["folder-continue", "folder-pick"]);
       } else {
-        panel(note + "Pick your MechWarrior 3 folder (the one with Mech3.exe). It is read where it is; nothing is " +
+        panel(note + `Pick ${kWant}. It is read where it is; nothing is ` +
               "copied or sent anywhere.", ["folder-pick"]);
       }
     });
@@ -301,9 +313,9 @@ const gameFolder = (() => {
     const have = await copyComplete();
     if (have) return start(have);
     return new Promise((ok) => {
-      const copy = async (entries) => {
+      const copy = async (entries, names) => {
         if (!entries) {
-          panel("That folder has no MechWarrior 3 in it: pick the folder with Mech3.exe.", ["folder-copy"]);
+          panel(notGame(names || [], "That folder"), ["folder-copy"]);
           return;
         }
         panel("", []);
@@ -316,7 +328,9 @@ const gameFolder = (() => {
         }
       };
       // The picker's files (each with its path under the picked folder); the test hands its own the same way.
-      api.pickedFiles = (files) => { if (files.length) copy(entriesFromFiles(files)); };
+      api.pickedFiles = (files) => {
+        if (files.length) copy(entriesFromFiles(files), files.map((f) => f.webkitRelativePath));
+      };
       $("folder-input").onchange = () => {
         const files = [...$("folder-input").files];
         $("folder-input").value = "";
@@ -327,7 +341,7 @@ const gameFolder = (() => {
         else $("folder-input").click();
       };
       panel(note + "This browser can't read a folder in place, so the game's files (about 400 MB, without the " +
-            "movies) are copied into its private storage once. Nothing is sent anywhere. Pick your MechWarrior 3 folder:",
+            "movies) are copied into its private storage once. Nothing is sent anywhere. Pick " + kWant + ":",
             ["folder-copy"]);
     });
   }

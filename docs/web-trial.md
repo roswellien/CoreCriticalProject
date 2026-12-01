@@ -246,6 +246,58 @@ before the game starts:
   still starts.
 - The local test server stays a source: a page served with its game
   listing uses it, unless `?source=folder`.
+- **What the page asks for:** "your installed MechWarrior 3 folder (the one
+  with Mech3.exe), not the disc". A folder holding a disc image (`.cue`,
+  `.bin`, `.iso`, `.img`, or a `.zip`, `.7z` or `.rar` of one) or the disc's
+  own files (`DATA1.CAB`/`DATA1.HDR`) is told it looks like the disc, which
+  the page can't install from yet (below). Any other folder is told what to
+  pick.
+
+### Disc images (planned, not built)
+
+Many players have only the disc, often as a Redump set (`MechWarrior 3
+(USA).cue` with Tracks 1 to 3 `.bin`), or a zip of it. The native SETUP
+already installs from these, and nearly all of it can run in the page
+unchanged:
+
+- **Shared, unchanged:** `mech3::install_from_disc` (`disc_install.cpp`).
+  It reads the disc through `rekit::Disc` (a folder, an ISO 9660 image, or
+  a cue's MODE1/2352 data track), unpacks `DATA1.CAB` with the kit's
+  InstallShield 5 reader, merges the file groups as unshield does, and
+  turns the cue's audio tracks into `music/trackNN.wav`. `probe_source`
+  says what was picked before the long copy. It is already compiled into
+  the web build's `mw3core`. Linking it in adds 104 KB of wasm (35 KB
+  gzipped), measured, and needs no libarchive: a cue/bin, an iso and a
+  disc folder take nothing more.
+- **Web glue, new:**
+  - The picked files mounted read-only at `/src` through the range reads,
+    as `/mw3` is now.
+  - The installer writing into `/install`. Each file it closes is moved
+    into the OPFS copy and its node left as a sized range-read stub,
+    so memory holds about one file at a time and the installer can still
+    read back what it wrote (its version check hashes the data files).
+    The movies are dropped on the way, and the copy's mark is written
+    last, as now.
+  - Progress, and the installer's own plain-words failures, on the page.
+- **Zips:** a stored entry is read in place. A deflated one has no random
+  access, so it is inflated once by the browser's `DecompressionStream`
+  into an OPFS staging file, then installed from there and the staging
+  file dropped. This is the native one-pass install's staging. It needs
+  the space of the image while it runs. `.7z` and `.rar` would need
+  libarchive built for the web (zlib from Emscripten's ports, liblzma
+  built here): later, if wanted.
+- **The 1.2 patch:** the disc is 1.0. The page could install it as 1.0
+  data, which the rebuild plays. It could also take the official patch
+  file as well, which the native `apply_patch` already reads, or fetch it
+  as the launcher does. Which one is a decision to make.
+- **Size:** about 2 sittings. One for a cue/bin, an iso or a disc folder:
+  the mount, the write-through, the page route, and a test. The test
+  installs the native tests' made-up disc (the patch's cabinet built into
+  an iso and a cue with an audio track) in the page and compares the copy
+  file for file with `install_from_disc` run natively on the same disc,
+  plus the real disc where one is on the machine. One more for zips,
+  the music tracks in the page's player and the patch. Add half a sitting
+  for libarchive.
 
 `tests/web/test_game_folder_web.py`: one headless Chrome profile, a new
 browser process per step, the page served as a static host would serve it.
@@ -266,6 +318,9 @@ Each step checks the game files by the build's `?filecheck=` (CRC32 through
    with its movies and a stray file beside it.
 10. A folder with an empty `zbd/reader.zbd`: the game doesn't start, and
     the page says why.
+11. A disc image's folder picked in place: said to look like the disc.
+12. The same for the disc's own files given to the copy; a folder of
+    something else is told what to pick.
 
 Headless Chrome has no folder picker, and DevTools can't give the folder
 input a directory: it hands over no files. So step 4 picks a folder handle
@@ -282,6 +337,7 @@ pressed with trusted clicks. In this test the copy of 406 MB took 2 to 3 s.
 | The remove deletes the saves too | Steps 6 and 8's saves |
 | A parent folder not looked into | Step 9 |
 | The start check's refusal ignored | Step 10 |
+| A disc not told apart from any other folder | Steps 11 and 12 |
 
 Not checked: the real pickers by hand (Chrome's `showDirectoryPicker`, a
 Firefox or Safari folder input), the permission prompt on a later visit,
