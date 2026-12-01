@@ -184,7 +184,21 @@ list, a field the game never reads or finds first inside an earlier block) and c
   views, canned effects and gaits the game looks up.
 
 The page has it too (`web/mech-check.js`). The game's own files give three notes: the Elemental's armor, the Strider's
-`recoil_slide` written as text, and the Sunder's `extra`. Skins and the mech's models in `mechlib` aren't checked yet.
+`recoil_slide` written as text, and the Sunder's `extra`. Skins aren't checked yet.
+
+### Checking a mech's model (mechlib)
+
+Give `check_mech.py` the mech's models from `unzbd mw mechlib mechlib.zbd mechlib.zip` too, `mech_<mech>.flt.json` and
+the low-detail `mech_<mech>_1.flt.json`, beside its `dfn_<mech>.zrd.json` (the cockpit's `_hud` model and other models
+are skipped):
+
+    python tools/weapon-patch/check_mech.py dfn_madcat.zrd.json mech_madcat.flt.json mech_madcat_1.flt.json
+
+It checks what the mech's build looks up in the tree: the feet (the original crashes without them), the other parts
+(`hip`, `torso`, `head`, the arms, thighs and calves; hands are optional, four stock mechs have none), the same parts in
+the low-detail model, toes numbered from `01` (`ltoe01`, `ltoe02`...), the `butt` node the jump jets' flame comes from,
+and each of the definition's firepoints: in the tree and under one of the parts (the original crashes otherwise). The
+stock models give nothing.
 
 ### Checking the sounds (sounds.zrd)
 
@@ -294,8 +308,9 @@ weapons, checks the page's zip reading and sorting against Python's, and holds t
 (gamez_json.cpp, cls_mechlib_json.cpp) and the weapon keys read as animations and models to zwep_init.cpp.
 `test_mech_check.py` does the same for `check_mech.py` and `web/mech-check.js` on made-up mechs, holds their field table to the
 modding reference's dfn registry and the mech readers (mech_reader.cpp, player_view.cpp, mech_data.cpp) and their names to
-mech_names.cpp, its sound words to the sound readers (zsnd_init.cpp, zsnd_grp.cpp, sound_extra.cpp), and with
-`--stock DIR` (a folder of `unzbd`'s files) checks the 19 shipped mechs and `sounds.zrd` give only the notes above.
+mech_names.cpp, its sound words to the sound readers (zsnd_init.cpp, zsnd_grp.cpp, sound_extra.cpp) and its part names
+and build order to mech_names.cpp and mech_build.cpp, and with `--stock DIR` (a folder of `unzbd`'s reader files) checks
+the 19 shipped mechs and `sounds.zrd` give only the notes above; `--mechlib DIR` adds the shipped mech models.
 
 Run from the top of this repository, with the official 1.2 install at `game/mw3-1.2/` (`Mech3.exe`, `Mech3Msg.dll`, `IFORCE2.dll`,
 `zbd/reader.zbd`). They use `tests/differential/original.py`, the repository's emulator harness; `test_proxy.py` also needs mingw and takes about

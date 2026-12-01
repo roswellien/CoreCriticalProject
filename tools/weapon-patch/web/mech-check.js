@@ -217,6 +217,7 @@
     var tech = own(FIELDS.mechs, name) ? FIELDS.mechs[name] : null;
     this.tech = tech === 'clan' ? CLAN : tech === 'sphere' ? SPHERE : null;
     this.firepoints = Object.create(null);
+    this.fpLines = new Map();  // each firepoint name's first line, for the model check
   }
 
   Mech.prototype.say = function (code, line, where, text, severity) {
@@ -340,7 +341,12 @@
         where + ' is read as pairs: a name, then its ( ) block. This one isn\'t, so the game reads ' +
         'nonsense from it.');
       if (ctx === 'firepoint') {  // the names it does read, so the weapons aren't reported too
-        for (var f = 0; f < items.length; f += 2) if (items[f].kind === 'str') this.firepoints[items[f].value] = true;
+        for (var f = 0; f < items.length; f += 2) {
+          if (items[f].kind === 'str') {
+            this.firepoints[items[f].value] = true;
+            if (!this.fpLines.has(items[f].value)) this.fpLines.set(items[f].value, items[f].line);
+          }
+        }
       }
       return;
     }
@@ -363,7 +369,10 @@
           continue;
         }
       }
-      if (ctx === 'firepoint') this.firepoints[key.value] = true;
+      if (ctx === 'firepoint') {
+        this.firepoints[key.value] = true;
+        if (!this.fpLines.has(key.value)) this.fpLines.set(key.value, key.line);
+      }
       if (ctx === 'config') this.loadout(this.name + ': ' + key.value, body);
       else this.block(ctx, where + ' ' + key.value, body, TABLES[ctx]._lead || []);
     }
@@ -824,6 +833,162 @@
     }
   };
 
+  // ---- mechlib models ----
+
+  // part_name (0x484cc0) by id - 1, and the order mech_parts (0x415e40) makes them in: each marks its node's whole
+  // subtree as its own, so a later (inner) part takes over from an earlier one.
+  var PART_NAMES = ['torso', 'larm', 'rarm', 'lthigh', 'rthigh', 'head', 'ltorso', 'rtorso', 'lhand', 'rhand', 'lcalf',
+    'rcalf', 'lfoot', 'rfoot', 'hip'];
+  var BUILD_ORDER = ['hip', 'torso', 'head', 'larm', 'lhand', 'rarm', 'rhand', 'lthigh', 'lcalf', 'lfoot', 'rthigh',
+    'rcalf', 'rfoot'];
+  var OPTIONAL_PARTS = ['lhand', 'rhand'];  // four stock mechs have no hands
+
+  function Tree(data) {  // a mechlib model as unzbd writes it ({"nodes": [...]}); ok false when it isn't one
+    this.ok = false;
+    if (data === null || typeof data !== 'object' || Array.isArray(data) || !Array.isArray(data.nodes) ||
+        !data.nodes.length) return;
+    var nodes = data.nodes;
+    for (var i = 0; i < nodes.length; i++) {
+      var n = nodes[i];
+      if (n === null || typeof n !== 'object' || Array.isArray(n) || typeof n.name !== 'string' ||
+          !Array.isArray(n.child_indices)) return;
+      for (var k = 0; k < n.child_indices.length; k++) {
+        var c = n.child_indices[k];
+        if (typeof c !== 'number' || !Number.isInteger(c) || c < 0 || c >= nodes.length) return;
+      }
+    }
+    this.nodes = nodes;
+    this.ok = true;
+  }
+  Tree.prototype.child = function (i, k) {
+    var c = this.nodes[i].child_indices;
+    return c.length > (k || 0) ? c[k || 0] : null;
+  };
+  Tree.prototype.name = function (i) { return this.nodes[i].name; };
+  Tree.prototype.object3d = function (i) {
+    var d = this.nodes[i].data;
+    return d !== null && typeof d === 'object' && !Array.isArray(d) && Object.prototype.hasOwnProperty.call(d, 'Object3d');
+  };
+  Tree.prototype.walk = function (start) {  // start and everything under it, depth first, each node once
+    var seen = new Set(), order = [], stack = [start];
+    while (stack.length) {
+      var i = stack.pop();
+      if (seen.has(i)) continue;
+      seen.add(i);
+      order.push(i);
+      var c = this.nodes[i].child_indices;
+      for (var k = c.length - 1; k >= 0; k--) stack.push(c[k]);
+    }
+    return order;
+  };
+  Tree.prototype.find = function (start, name) {
+    if (start === null) return null;
+    var w = this.walk(start);
+    for (var k = 0; k < w.length; k++) if (this.nodes[w[k]].name === name) return w[k];
+    return null;
+  };
+  Tree.prototype.owners = function (start) {  // each node's part, as the parts' set-up marks them (0x460050)
+    var out = new Map(), self = this;
+    BUILD_ORDER.forEach(function (part) {
+      var i = self.find(start, part);
+      if (i !== null && self.object3d(i)) self.walk(i).forEach(function (j) { out.set(j, part); });
+    });
+    return out;
+  };
+
+  // mech_<name>.flt (and _1, the low-detail one) as the mech's build reads it (0x415b00, 0x415e40, the feet 0x462590,
+  // the firepoints 0x46cb80), against the mech's definition when it's given.
+  function Model(file, name, out) { this.file = file; this.name = name; this.out = out; }
+  Model.prototype.say = Mech.prototype.say;
+
+  Model.prototype.check = function (main, mainFile, low, lowFile, mech) {
+    var self = this, top = main ? main.child(0) : null, name = this.name;
+    if (main && top === null) {
+      this.file = mainFile;
+      this.say('L0', null, name,  // rule:L0
+        name + ': the model has nothing under its top node, so the game can\'t build the mech ' +
+        '("Failed to copy Mech Database Tree").');
+      return;
+    }
+    var lowTop = low && low.child(0) !== null ? low.child(low.child(0)) : null;
+    if (main) {
+      this.file = mainFile;
+      BUILD_ORDER.forEach(function (part) {
+        var i = main.find(top, part);
+        if (i === null || !main.object3d(i)) {
+          var what = i === null ? 'no node called' : 'a node that isn\'t an object3d for';
+          if (part === 'lfoot' || part === 'rfoot') {
+            self.say('L1', null, name,  // rule:L1
+              name + ': the model has ' + what + ' ' + part + ', and the original game crashes building ' +
+              'a mech without its feet.');
+          } else if (OPTIONAL_PARTS.indexOf(part) < 0) {
+            self.say('L2', null, name,  // rule:L2
+              name + ': the model has ' + what + ' ' + part + ', so that part has nothing to move or ' +
+              'show. Every stock mech has one.', 'warning');
+          }
+        } else if (low && lowTop !== null && low.find(lowTop, part) === null) {
+          self.file = lowFile;
+          self.say('L5', null, name,  // rule:L5
+            name + ': the low-detail model has no ' + part + ', so at a distance that part doesn\'t ' +
+            'move with the mech, and stays on when it\'s shot off.', 'warning');
+          self.file = mainFile;
+        }
+      });
+      this.feet(main, top);
+      if (main.find(top, 'butt') === null) {
+        this.say('L7', null, name,  // rule:L7
+          name + ': the model has no node called butt, so the jump jets show no flame.', 'note');
+      }
+      if (mech) {
+        var owners = main.owners(top);
+        this.file = mech.file;
+        Array.from(mech.fpLines.keys()).sort(function (a, b) { return mech.fpLines.get(a) - mech.fpLines.get(b); })
+          .forEach(function (fp) {
+            var i = main.find(top, fp);
+            if (i === null) {
+              self.say('L3', mech.fpLines.get(fp), fp,  // rule:L3
+                fp + ' isn\'t in ' + mainFile + '\'s tree. The original game crashes when it builds this ' +
+                'mech; this rebuild leaves the firepoint on no part.');
+            } else if (!owners.has(i)) {
+              self.say('L4', mech.fpLines.get(fp), fp,  // rule:L4
+                fp + ' is in ' + mainFile + ', but not under any of the mech\'s parts (hip, torso, arms, ' +
+                'legs, head). The original game crashes when it builds this mech; this rebuild leaves ' +
+                'the firepoint on no part.');
+            }
+          });
+      }
+    }
+    if (low && lowTop !== null) {
+      this.file = lowFile;
+      this.feet(low, lowTop);
+    }
+  };
+
+  function two(n) { return (n < 10 ? '0' : '') + n; }
+
+  Model.prototype.feet = function (tree, top) {
+    var self = this;
+    ['lfoot', 'rfoot'].forEach(function (part) {
+      var i = tree.find(top, part);
+      if (i === null) return;
+      var c = tree.name(i).slice(0, 1), count = 0, missing = [];
+      tree.nodes[i].child_indices.forEach(function (k) { if (tree.name(k).indexOf(c + 'toe') === 0) count += 1; });
+      for (var n = 1; n <= count; n++) if (tree.find(i, c + 'toe' + two(n)) === null) missing.push(c + 'toe' + two(n));
+      if (missing.length) {
+        self.say('L6', null, self.name,  // rule:L6
+          self.name + ': ' + part + ' has ' + count + ' ' + plural(count, 'child', 'children') + ' named ' + c +
+          'toe..., and the game looks them up as ' + c + 'toe01 to ' + c + 'toe' + two(count) + ', so it finds no ' +
+          missing.join(', ') + '. Number the toes from 01.', 'warning');
+      }
+    });
+  };
+
+  function modelName(file) {  // mech_<mech>.flt.json: [mech, '' or '_1' or '_hud']; any other .flt: ['', 'other']
+    var m = /^(?:.*[\/\\])?mech_([A-Za-z0-9]+?)(_1|_hud)?\.flt(?:\.json)?$/i.exec(file);
+    if (m) return [m[1].toLowerCase(), (m[2] || '').toLowerCase()];
+    return /\.flt(?:\.json)?$/i.test(file) ? ['', 'other'] : null;
+  }
+
   function isSounds(file) {  // sounds.zrd.json (or any .json named sounds...): the sounds check, not a mech's
     return file.split(/[\/\\]/).pop().toLowerCase().indexOf('sounds') === 0;
   }
@@ -841,8 +1006,17 @@
     if (rowsText !== null && rowsText !== undefined) {
       W.checkRows(rowsText, out).forEach(function (row) { weapons[row.name.toLowerCase()] = true; });
     }
-    var summary = { mechs: 0, loadouts: 0, weapons: 0, sets: 0, sounds: 0, groups: 0 };
+    var summary = { mechs: 0, loadouts: 0, weapons: 0, models: 0, sets: 0, sounds: 0, groups: 0 };
+    var mechs = new Map(), models = new Map();
     Object.keys(files).sort().forEach(function (file) {
+      var named = modelName(file);
+      if (named) {
+        if (named[1] !== '_hud' && named[1] !== 'other') {  // the cockpit's model, the mech lab's: not the build
+          if (!models.has(named[0])) models.set(named[0], new Map());
+          models.get(named[0]).set(named[1], file);
+        }
+        return;
+      }
       if (isSounds(file)) {
         var sounds = new Sounds(file, out), soundsRoot;
         try {
@@ -867,6 +1041,7 @@
         return;
       }
       mech.check(rootNode);
+      mechs.set(mech.name, mech);
       summary.mechs += 1;
       var configs = gameFind(rootNode, 'configurations');
       if (isList(configs)) {
@@ -877,6 +1052,28 @@
           if (isList(w)) summary.weapons += w[1].value.length;
         });
       }
+    });
+    Array.from(models.keys()).sort().forEach(function (name) {
+      var trees = new Map(), kinds = models.get(name);
+      Array.from(kinds.keys()).sort().forEach(function (kind) {
+        var file = kinds.get(kind), tree = null;
+        try {
+          tree = new Tree(JSON.parse(files[file]));
+        } catch (e) {
+          if (!(e instanceof SyntaxError)) throw e;
+        }
+        if (tree === null || !tree.ok) {
+          problem(out, 'L0', file, null, name,  // rule:L0
+            name + ': this isn\'t a mechlib model as unzbd writes it (valid JSON with a "nodes" list), so ' +
+            'it isn\'t checked.');
+          return;
+        }
+        trees.set(kind, [tree, file]);
+      });
+      if (!trees.size) return;
+      summary.models += 1;
+      var main = trees.get('') || [null, null], low = trees.get('_1') || [null, null];
+      new Model(main[1] || low[1], name, out).check(main[0], main[1], low[0], low[1], mechs.get(name) || null);
     });
     return { problems: out, summary: summary };
   }

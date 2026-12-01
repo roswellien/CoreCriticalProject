@@ -146,6 +146,7 @@ class Mech(Check):
         tech = FIELDS['mechs'].get(name)
         self.tech = CLAN if tech == 'clan' else SPHERE if tech == 'sphere' else None
         self.firepoints = set()
+        self.fp_lines = {}  # each firepoint name's first line, for the model check
 
     def block(self, ctx, where, block, lead=()):
         """Every field of one block: whether the game reads it, which copy it finds, its values and names."""
@@ -223,7 +224,10 @@ class Mech(Check):
                      f'{where} is read as pairs: a name, then its ( ) block. This one isn\'t, so the game reads '
                      'nonsense from it.')
             if ctx == 'firepoint':  # the names it does read, so the weapons aren't reported too
-                self.firepoints.update(x.value for x in items[::2] if x.kind == 'str')
+                for x in items[::2]:
+                    if x.kind == 'str':
+                        self.firepoints.add(x.value)
+                        self.fp_lines.setdefault(x.value, x.line)
             return
         if ctx not in TABLES:
             return  # skins: not checked yet
@@ -243,6 +247,7 @@ class Mech(Check):
                     continue
             if ctx == 'firepoint':
                 self.firepoints.add(key.value)
+                self.fp_lines.setdefault(key.value, key.line)
             if ctx == 'config':
                 self.loadout(f'{self.name}: {key.value}', body)
             else:
@@ -669,6 +674,150 @@ class Sounds(Check):
             i += 1
 
 
+# part_name (0x484cc0) by id - 1, and the order mech_parts (0x415e40) makes them in: each marks its node's whole
+# subtree as its own, so a later (inner) part takes over from an earlier one.
+PART_NAMES = ('torso', 'larm', 'rarm', 'lthigh', 'rthigh', 'head', 'ltorso', 'rtorso', 'lhand', 'rhand', 'lcalf',
+              'rcalf', 'lfoot', 'rfoot', 'hip')
+BUILD_ORDER = ('hip', 'torso', 'head', 'larm', 'lhand', 'rarm', 'rhand', 'lthigh', 'lcalf', 'lfoot', 'rthigh', 'rcalf',
+               'rfoot')
+OPTIONAL_PARTS = ('lhand', 'rhand')  # four stock mechs have no hands
+
+
+class Tree:
+    """A mechlib model as unzbd writes it ({"nodes": [...]}), or None when it isn't one."""
+
+    def __init__(self, data):
+        self.ok = False
+        if not isinstance(data, dict) or not isinstance(data.get('nodes'), list) or not data['nodes']:
+            return
+        nodes = data['nodes']
+        for n in nodes:
+            if not isinstance(n, dict) or not isinstance(n.get('name'), str) or \
+                    not isinstance(n.get('child_indices'), list) or \
+                    any(not isinstance(c, int) or isinstance(c, bool) or not 0 <= c < len(nodes)
+                        for c in n['child_indices']):
+                return
+        self.nodes = nodes
+        self.ok = True
+
+    def child(self, i, k=0):
+        c = self.nodes[i]['child_indices']
+        return c[k] if len(c) > k else None
+
+    def name(self, i):
+        return self.nodes[i]['name']
+
+    def object3d(self, i):
+        d = self.nodes[i].get('data')
+        return isinstance(d, dict) and 'Object3d' in d
+
+    def walk(self, start):
+        """start and everything under it, depth first (as zClass's find walks), each node once."""
+        seen, order, stack = set(), [], [start]
+        while stack:
+            i = stack.pop()
+            if i in seen:
+                continue
+            seen.add(i)
+            order.append(i)
+            stack.extend(reversed(self.nodes[i]['child_indices']))
+        return order
+
+    def find(self, start, name):
+        if start is None:
+            return None
+        return next((i for i in self.walk(start) if self.nodes[i]['name'] == name), None)
+
+    def owners(self, start):
+        """Each node's part, as the parts' set-up marks them (0x460050)."""
+        out = {}
+        for part in BUILD_ORDER:
+            i = self.find(start, part)
+            if i is not None and self.object3d(i):
+                for j in self.walk(i):
+                    out[j] = part
+        return out
+
+
+class Model(Check):
+    """mech_<name>.flt (and mech_<name>_1.flt, the low-detail one) as the mech's build reads it (0x415b00, 0x415e40,
+    the feet 0x462590, the firepoints 0x46cb80), against the mech's definition when it's given."""
+
+    def check(self, main, main_file, low, low_file, mech):
+        top = main.child(0) if main else None
+        if main and top is None:
+            self.file = main_file
+            self.say('L0', None, self.name,  # rule:L0
+                     f'{self.name}: the model has nothing under its top node, so the game can\'t build the mech '
+                     '("Failed to copy Mech Database Tree").')
+            return
+        low_top = low.child(low.child(0)) if low and low.child(0) is not None else None
+        if main:
+            self.file = main_file
+            for part in BUILD_ORDER:
+                i = main.find(top, part)
+                if i is None or not main.object3d(i):
+                    what = 'no node called' if i is None else 'a node that isn\'t an object3d for'
+                    if part in ('lfoot', 'rfoot'):
+                        self.say('L1', None, self.name,  # rule:L1
+                                 f'{self.name}: the model has {what} {part}, and the original game crashes building '
+                                 'a mech without its feet.')
+                    elif part not in OPTIONAL_PARTS:
+                        self.say('L2', None, self.name,  # rule:L2
+                                 f'{self.name}: the model has {what} {part}, so that part has nothing to move or '
+                                 'show. Every stock mech has one.', severity='warning')
+                elif low and low_top is not None and low.find(low_top, part) is None:
+                    self.file = low_file
+                    self.say('L5', None, self.name,  # rule:L5
+                             f'{self.name}: the low-detail model has no {part}, so at a distance that part doesn\'t '
+                             'move with the mech, and stays on when it\'s shot off.', severity='warning')
+                    self.file = main_file
+            self.feet(main, top)
+            if main.find(top, 'butt') is None:
+                self.say('L7', None, self.name,  # rule:L7
+                         f'{self.name}: the model has no node called butt, so the jump jets show no flame.',
+                         severity='note')
+            if mech is not None:
+                owners = main.owners(top)
+                self.file = mech.file
+                for fp in sorted(mech.fp_lines, key=lambda k: mech.fp_lines[k]):
+                    i = main.find(top, fp)
+                    if i is None:
+                        self.say('L3', mech.fp_lines[fp], fp,  # rule:L3
+                                 f'{fp} isn\'t in {main_file}\'s tree. The original game crashes when it builds this '
+                                 'mech; this rebuild leaves the firepoint on no part.')
+                    elif i not in owners:
+                        self.say('L4', mech.fp_lines[fp], fp,  # rule:L4
+                                 f'{fp} is in {main_file}, but not under any of the mech\'s parts (hip, torso, arms, '
+                                 'legs, head). The original game crashes when it builds this mech; this rebuild leaves '
+                                 'the firepoint on no part.')
+        if low and low_top is not None:
+            self.file = low_file
+            self.feet(low, low_top)
+
+    def feet(self, tree, top):
+        for part in ('lfoot', 'rfoot'):
+            i = tree.find(top, part)
+            if i is None:
+                continue
+            c = tree.name(i)[:1]
+            count = sum(tree.name(k).startswith(c + 'toe') for k in tree.nodes[i]['child_indices'])
+            missing = [f'{c}toe{n:02d}' for n in range(1, count + 1) if tree.find(i, f'{c}toe{n:02d}') is None]
+            if missing:
+                self.say('L6', None, self.name,  # rule:L6
+                         f'{self.name}: {part} has {count} {plural(count, "child", "children")} named {c}toe..., and '
+                         f'the game looks them up as {c}toe01 to {c}toe{count:02d}, so it finds no '
+                         f'{", ".join(missing)}. Number the toes from 01.', severity='warning')
+
+
+def model_name(file):
+    """mech_<mech>.flt.json: (mech, '' or '_1' or '_hud'); any other .flt model: ('', 'other'); else None."""
+    m = re.match(r'(?:.*[/\\])?mech_([A-Za-z0-9]+?)(_1|_hud)?\.flt(?:\.json)?$', file, re.I)
+    if m:
+        return m.group(1).lower(), (m.group(2) or '').lower()
+    return ('', 'other') if re.search(r'\.flt(?:\.json)?$', file, re.I) else None
+
+
 def is_sounds(file):
     """sounds.zrd.json (or any .json named sounds...): the sounds check, not a mech's."""
     return re.split(r'[/\\]', file)[-1].lower().startswith('sounds')
@@ -690,8 +839,14 @@ def check(files, rows_text=None):
     weapons = {w.lower() for w in FIELDS['weapons']}
     if rows_text is not None:
         weapons |= {row['name'].lower() for row in check_rows(rows_text, out)}
-    summary = {'mechs': 0, 'loadouts': 0, 'weapons': 0, 'sets': 0, 'sounds': 0, 'groups': 0}
+    summary = {'mechs': 0, 'loadouts': 0, 'weapons': 0, 'models': 0, 'sets': 0, 'sounds': 0, 'groups': 0}
+    mechs, models = {}, {}
     for file in sorted(files):
+        named = model_name(file)
+        if named:
+            if named[1] not in ('_hud', 'other'):  # the cockpit's model, the mech lab's: not the mech's build
+                models.setdefault(named[0], {})[named[1]] = file
+            continue
         if is_sounds(file):
             sounds = Sounds(file, out)
             try:
@@ -712,6 +867,7 @@ def check(files, rows_text=None):
                     f'This isn\'t valid JSON at line {e.line}, column {e.column}: {e.what}.')
             continue
         mech.check(root)
+        mechs[mech.name] = mech
         summary['mechs'] += 1
         configs = game_find(root, 'configurations')
         if configs and configs[1] is not None and configs[1].kind == 'list':
@@ -721,6 +877,25 @@ def check(files, rows_text=None):
                 w = game_find(b, 'weapons') if b.kind == 'list' else None
                 if w and w[1] is not None and w[1].kind == 'list':
                     summary['weapons'] += len(w[1].value)
+    for name in sorted(models):
+        trees = {}
+        for kind, file in sorted(models[name].items()):
+            try:
+                tree = Tree(json.loads(files[file]))
+            except ValueError:
+                tree = None
+            if tree is None or not tree.ok:
+                problem(out, 'L0', file, None, name,  # rule:L0
+                        f'{name}: this isn\'t a mechlib model as unzbd writes it (valid JSON with a "nodes" list), so '
+                        'it isn\'t checked.')
+                continue
+            trees[kind] = (tree, file)
+        if not trees:
+            continue
+        summary['models'] += 1
+        main, main_file = trees.get('', (None, None))
+        low, low_file = trees.get('_1', (None, None))
+        Model(main_file or low_file, name, out).check(main, main_file, low, low_file, mechs.get(name))
     return out, summary
 
 
@@ -731,7 +906,8 @@ def read_text(path):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description='Checks mech definitions (dfn_<mech>.zrd.json from unzbd).')
-    parser.add_argument('dfn', type=Path, nargs='+', help='dfn_<mech>.zrd.json files')
+    parser.add_argument('dfn', type=Path, nargs='+',
+                        help='dfn_<mech>.zrd.json, sounds.zrd.json and mechlib\'s mech_<mech>(_1).flt.json files')
     parser.add_argument('--rows', type=Path, help='weapon-rows.txt, when a mod adds weapons')
     parser.add_argument('--json', action='store_true', help='print the problems as JSON')
     args = parser.parse_args(argv)

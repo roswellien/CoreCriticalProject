@@ -3,10 +3,11 @@
 case that needs it (a break per tagged line on both sides), and the shared field table to the modding reference
 (src/upgrades/reference/reference_dfn.cpp) and the ported readers.
 
-    test_mech_check.py [--no-breaks] [--stock DIR]
+    test_mech_check.py [--no-breaks] [--stock DIR [--mechlib DIR]]
 
---stock DIR also checks every dfn_*.json in DIR (unzbd's reader.zbd export): both sides agree, and only the game's
-own known quirks are reported (the Elemental's armor, the Strider's recoil_slide, the Sunder's extra).
+--stock DIR also checks every dfn_*.json and sounds.zrd.json in DIR (unzbd's reader.zbd export), with --mechlib DIR
+every mech_*.flt.json in it (unzbd's mechlib.zbd export): both sides agree, and only the game's own known quirks are
+reported (against_stock).
 Needs node. Standard library only.
 """
 import copy
@@ -266,6 +267,106 @@ def sound_cases():
     return out
 
 
+MF, LF = 'mech_madcat.flt.json', 'mech_madcat_1.flt.json'
+
+
+def part(name, *children, kind='Object3d'):
+    return [name, list(children), kind]
+
+
+def model_parts(hands=True, low=False):
+    """hip and everything under it; fp1 and fp2 (base()'s firepoints) on the hands unless low."""
+    fp = (lambda n: [part(n)]) if not low else (lambda n: [])
+    rarm = part('rarm', part('rhand', *fp('fp1'))) if hands else part('rarm', *fp('fp1'))
+    larm = part('larm', part('lhand', *fp('fp2'))) if hands else part('larm', *fp('fp2'))
+    return part('hip', part('lfoot', part('ltoe01'), part('ltoe02')), part('rfoot', part('rtoe01'), part('rtoe02')),
+                part('lthigh', part('lcalf')), part('rthigh', part('rcalf')), part('torso', rarm, larm, part('head')),
+                part('butt'))
+
+
+def model(spec):
+    """unzbd's {"nodes": [...]} from nested [name, children, kind]."""
+    nodes = []
+
+    def add(n, parent):
+        i = len(nodes)
+        nodes.append({'name': n[0], 'parent_indices': [] if parent is None else [parent], 'child_indices': [],
+                      'data': {n[2]: {}}})
+        for c in n[1]:
+            nodes[i]['child_indices'].append(add(c, i))
+        return i
+    add(spec, None)
+    return json.dumps({'nodes': nodes}, indent=1)
+
+
+def find_part(spec, name):
+    if spec[0] == name:
+        return spec
+    for c in spec[1]:
+        found = find_part(c, name)
+        if found:
+            return found
+    return None
+
+
+def drop(spec, name):
+    """Takes the node called name out of the tree; returns it."""
+    for i, c in enumerate(spec[1]):
+        if c[0] == name:
+            return spec[1].pop(i)
+        found = drop(c, name)
+        if found:
+            return found
+    return None
+
+
+def model_cases():
+    out = []
+
+    def case(name, main=None, low=None, expect=(), extra=None, dfn=True):
+        m, lo = model_parts(), model_parts(low=True)
+        if main:
+            main(m)
+        if low:
+            low(lo)
+        t = text(base())
+        fs = {MF: model(part('mech_madcat.flt', part('madcat', m))), LF: model(part('mech_madcat_1.flt',
+                                                                                 part('madcat', lo)))}
+        if dfn:
+            fs[FILE] = t
+        fs.update(extra or {})
+        out.append({'name': 'models: ' + name, 'files': fs, 'rows': None,
+                    'expected': [(c, f, line(t) if callable(line) else line, w) for c, f, line, w in expect]})
+
+    case('clean')
+    case('the cockpit model and other files are not mech models',
+         extra={'mech_madcat_hud.flt.json': '{', 'lab.flt.json': '['})
+    case('no hands is fine', main=lambda m: m.__setitem__(slice(0, 3), model_parts(hands=False)),
+         low=lambda m: m.__setitem__(slice(0, 3), model_parts(hands=False, low=True)))
+    case('a model alone', dfn=False)
+    case('not JSON', extra={MF: '{"nodes": ['}, expect=[('L0', MF, None, 'madcat')])
+    case('no nodes', extra={MF: '{"nodes": []}', LF: '[1]'},
+         expect=[('L0', MF, None, 'madcat'), ('L0', LF, None, 'madcat')])
+    case('nothing under the top node', extra={MF: model(part('mech_madcat.flt'))}, expect=[('L0', MF, None, 'madcat')])
+    case('no left foot', main=lambda m: find_part(m, 'lfoot').__setitem__(0, 'lpaw'),
+         expect=[('L1', MF, None, 'madcat')])
+    case('a right foot that isn\'t an object3d', main=lambda m: find_part(m, 'rfoot').__setitem__(2, 'Empty'),
+         expect=[('L1', MF, None, 'madcat')])
+    case('no head', main=lambda m: drop(m, 'head'), expect=[('L2', MF, None, 'madcat')])
+    case('a firepoint not in the model', main=lambda m: find_part(m, 'fp2').__setitem__(0, 'firepoint02'),
+         expect=[('L3', FILE, lambda t: line_of(t, '"fp2"'), 'fp2')])
+    case('a firepoint under no part',
+         extra={MF: model(part('mech_madcat.flt', part('madcat', part('fp1'), (lambda m: (drop(m, 'fp1'), m)[1])(
+             model_parts()))))},
+         expect=[('L4', FILE, lambda t: line_of(t, '"fp1"'), 'fp1')])
+    case('the low-detail model without a calf', low=lambda m: drop(m, 'rcalf'), expect=[('L5', LF, None, 'madcat')])
+    case('toes numbered wrong', main=lambda m: find_part(m, 'ltoe02').__setitem__(0, 'ltoe03'),
+         low=lambda m: find_part(m, 'rtoe01').__setitem__(0, 'rtoe_a'),
+         expect=[('L6', MF, None, 'madcat'), ('L6', LF, None, 'madcat')])
+    case('no butt', main=lambda m: drop(m, 'butt'), expect=[('L7', MF, None, 'madcat')])
+    return out
+
+
 def load_python(path):
     spec = importlib.util.spec_from_file_location('check_mech_under_test', path)
     module = importlib.util.module_from_spec(spec)
@@ -423,6 +524,25 @@ def against_sources():
     ewords = set(re.findall(r'strcmp\(s, "(\w+)"\)', entry))
     if ewords != set(m.ENTRY_VALUES) | {'PLAY_SOLO'}:
         bad.append(f'sounds: the entry words are not read_entry\'s: {sorted(ewords)}')
+    names = (SRC / 'mech3/mech_names.cpp').read_text()
+    table = names[names.index('const char* part_name('):]
+    table = re.findall(r'"(\w+)"', table[:table.index('}')])
+    if tuple(table) != m.PART_NAMES:
+        bad.append(f'models: PART_NAMES {m.PART_NAMES} are not part_name\'s {tuple(table)}')
+    build = (SRC / 'mech3/mech_build.cpp').read_text()
+    body = build[build.index('bool mech_parts(Mech& m) {'):]
+    body = body[:body.index('h.part_setup(')]
+    ids = {}
+    for header in sorted((SRC / 'mech3').glob('*.h')):
+        e = re.search(r'kTorso = 1,([^}]*)', header.read_text())
+        if e:
+            ids = {k: i for i, k in enumerate(['kTorso'] + re.findall(r'(k\w+)', e.group(1)), 1)}
+            break
+    order = tuple(m.PART_NAMES[ids[k] - 1] for k in re.findall(r'dfn\.parts\[(k\w+)\]', body))
+    if order != m.BUILD_ORDER:
+        bad.append(f'models: BUILD_ORDER {m.BUILD_ORDER} is not mech_parts\' {order}')
+    if '"butt"' not in build or '"%ctoe%02d"' not in (SRC / 'mech3/mech_part_build.cpp').read_text():
+        bad.append('models: the jump jets\' "butt" or the toes\' "%ctoe%02d" are no longer in the build')
     mechs = {m: 'clan' if t == '1' else 'sphere' for m, t in
              re.findall(r'\{"(\w+)", (\d)\}', names[names.index('kMechs[19]'):names.index('kEquipment[15]')])}
     if mechs != fields['mechs']:
@@ -430,7 +550,7 @@ def against_sources():
     return bad
 
 
-def against_stock(folder):
+def against_stock(folder, mechlib=None):
     """Every stock dfn and sounds.zrd: both sides agree, and only the game's own known faults are reported, as notes:
     the Elemental's armor, the Strider's recoil_slide, the Sunder's extra; in sounds.zrd three VOICE_QUEUEs, the AMS's
     3D list, the six ammo groups' PLAY_COUNT and six names neither a sound nor a group (docs/discoveries.md)."""
@@ -438,6 +558,11 @@ def against_stock(folder):
     if len(files) != 19 or not (Path(folder) / SND).exists():
         return [f'stock: {len(files)} dfn files in {folder}, wanted 19, and {SND}']
     files[SND] = (Path(folder) / SND).read_text()
+    if mechlib:
+        models = {p.name: p.read_text() for p in sorted(Path(mechlib).glob('mech_*.flt.json'))}
+        if len(models) != 56:  # 19 mechs, each with _1, and _hud but for the Elemental
+            return [f'stock: {len(models)} mech models in {mechlib}, wanted 56']
+        files.update(models)
     c = [{'name': 'stock', 'files': files, 'rows': None, 'expected': []}]
     py, js = run_py(PY, c), run_js(JS, c)
     got = sorted((x['code'], x['file'], x['severity']) for x in py[0]['problems'])
@@ -445,6 +570,8 @@ def against_stock(folder):
                    ('M11', 'dfn_sunder.zrd.json', 'note')] + [('A7', SND, 'note')] * 4 + [('A10', SND, 'note')] * 6 +
                   [('A11', SND, 'note')] * 6)
     bad = [] if got == want else [f'stock: got {got}, wanted {want}']
+    if mechlib and py[0]['summary']['models'] != 19:
+        bad.append(f'stock: {py[0]["summary"]["models"]} models checked, wanted 19')
     if py != js:
         bad.append('stock: python and the page differ')
     return bad
@@ -478,11 +605,12 @@ def broken_copy(path, index, folder):
 
 
 def main(argv):
-    all_cases = cases() + sound_cases()
+    all_cases = cases() + sound_cases() + model_cases()
     py, js = run_py(PY, all_cases), run_js(JS, all_cases)
     failures = judge(all_cases, py, js) + against_sources()
     if '--stock' in argv:
-        failures += against_stock(argv[argv.index('--stock') + 1])
+        failures += against_stock(argv[argv.index('--stock') + 1],
+                                  argv[argv.index('--mechlib') + 1] if '--mechlib' in argv else None)
     for f in failures:
         print('FAIL', f)
     rules = sorted({line.split('rule:')[1].split()[0] for line in PY.read_text().splitlines() if '# rule:' in line})
