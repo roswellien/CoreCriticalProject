@@ -44,16 +44,20 @@ requirements to evaluate and implement, not claims about current capabilities.
 
 ## Operation 1 — The Beachhead (Tropical/Coastal Basin)
 
-The campaign opens at dusk, moves into pitch black, and concludes under a dense, foggy morning dawn.
+The campaign opens at dusk, moves into early night under slight moonlight, deepens into midnight, and concludes under a dense, foggy morning dawn.
+
+Direction bearings below use the renderer's world axes (`north = -z`, `east = +x`, so `bearing = (azimuth + 90) mod 360`; see [HUD compass notes](../runtime/mw3-re/docs/hud.md) for map-dependent heading conventions). Both bearings remain unconfirmed in game until the first capture observes the displayed heading. For `#755`, `--cc-sun-test` is a temporary launch-time override; built-in mission intensities remain unchanged and permanent table values await owner selection.
 
 ### Mission 1 — Dropzone (`c1m1`)
 
 - **Time of day:** Dusk (Late Twilight). The sky is a deep, bruised purple fading into low amber on the horizon. Long, dramatic shadows stretch across the terrain.
+- **Direction:** Azimuth 245°, elevation 7° (approximately bearing 335° north-north-west; unconfirmed in game until first capture).
 - **Weather:** Clear but humid. The ocean air creates a slight atmospheric haze that scatters the light of low-angle weapon trails.
 
 ### Mission 2 — Beachhead (`c1m2`)
 
-- **Time of day:** Nightfall / Early Night. Pitch black overhead, but the environment is artificially illuminated by burning drop-pod wreckage, distant base searchlights, and defensive flares.
+- **Time of day:** Nightfall / Early Night. Slight moonlight overhead, with the environment artificially illuminated by burning drop-pod wreckage, distant base searchlights, and defensive flares.
+- **Direction:** Azimuth 65°, elevation 25° (approximately bearing 155° south-south-east; unconfirmed in game until first capture).
 - **Weather:** Light coastal drizzle. Rain drops should catch the glare of lasers, and the damp ground should provide sharp, wet reflections from explosions.
 
 ### Mission 3 — Bridgehead (`c1m3`)
