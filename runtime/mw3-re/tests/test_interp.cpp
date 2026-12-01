@@ -213,6 +213,24 @@ TEST(interp_a_step_placed_camera_never_keeps_a_draws_place) {
   zcls::node_destroy(other);
 }
 
+// A step camera named with no placer (#703) is never placed, so the steps
+// never prepare it, and preparing the others doesn't call through null.
+TEST(interp_a_step_camera_without_a_placer_is_left_alone) {
+  zcls::interp::clear();
+  zcls::Node* zoom = zcls::camera_create();
+  EXPECT(zoom != nullptr);
+  if (!zoom) return;
+  g_zoom_camera = zoom;
+  g_zoom_placed = 0;
+  zcls::interp::set_step_camera({&zoom_camera, nullptr});
+  zcls::camera_set_position(zoom, 4.0f, 4.0f, 4.0f);
+  zcls::interp::prepare_cameras();
+  EXPECT(g_zoom_placed == 0 && camera_x(zoom) == 4.0f);
+  zcls::interp::set_step_camera({});
+  zcls::interp::clear();
+  zcls::node_destroy(zoom);
+}
+
 // A node drawn at a blended place gets its sphere-stale bit (+0x2c bit 0)
 // before and after each draw, so every draw between two steps works out its
 // sphere from its own place; a node not blended keeps the bit as it was.

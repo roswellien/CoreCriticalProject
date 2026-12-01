@@ -451,8 +451,9 @@ void prepare_cameras() {
   // It is placed in turn, after the cameras before it are prepared: it takes
   // the player camera's zone as that camera's preparing just left it. The
   // weapons' zone list is the last prepared camera's, as in the draw.
-  const bool step_camera_usable =
-      steps_place && on_camera_list(steps_place) && is_live_camera(steps_place);
+  // A step camera with no placer (#703) is never placed, so never prepared.
+  const bool step_camera_usable = steps_place && g_step_camera.place && on_camera_list(steps_place) &&
+                                  is_live_camera(steps_place);
   steps_place_at = std::min(steps_place_at, cameras.size());
   for (size_t i = 0; i <= cameras.size(); ++i) {
     if (i == steps_place_at && step_camera_usable && g_step_camera.place()) camera_prepare(steps_place);

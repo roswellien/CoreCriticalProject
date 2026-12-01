@@ -27,7 +27,10 @@ void frame_update();                // 0x004f7f70
 // Ours (#485): set by zcls::interp while a frame is drawn between fixed
 // steps; frame_update then leaves the sequences and animates to the steps.
 void set_drawing_between_steps(bool on);
-int update_changed();               // 0x004f7e50
+// Ours (#715): whether a frame is being drawn between fixed steps now, for
+// drawing code that must keep interp's blend rather than place things itself.
+bool drawing_between_steps();
+int update_changed();              // 0x004f7e50
 struct UpdateHooks {
   void* ctx = nullptr;
   void (*update_node)(void* ctx, Node* node) = [](void*, Node* n) { zcls::update_node(n); };  // 0x004f7e00
