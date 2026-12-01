@@ -278,6 +278,32 @@ TEST(interp_the_step_camera_is_not_blended_from_before_the_window_opened) {
   zcls::node_destroy(zoom);
 }
 
+// The view moved to another mech whose zoom window is open: its zoom camera is
+// another camera, last recorded at an old pose, so its first placed step is a
+// cut too, not a swing from that old pose.
+TEST(interp_a_new_step_camera_is_not_blended_from_its_old_pose) {
+  zcls::interp::clear();
+  zcls::Node* first = zcls::camera_create();
+  zcls::Node* second = zcls::camera_create();
+  EXPECT(first != nullptr && second != nullptr);
+  if (!first || !second) return;
+  g_zoom_shows = true;
+  zcls::interp::set_step_camera({&zoom_camera, &place_zoom_camera});
+  zcls::camera_set_position(second, 4.0f, 2.0f, 3.0f);  // the other mech's zoom, left where it was
+  g_zoom_camera = first;
+  zoom_step(1.0f);
+  zoom_step(1.0f);
+  g_zoom_camera = second;  // the view moves to the other mech
+  zoom_step(1.0f);
+  zcls::interp::apply(0.5f);
+  EXPECT(camera_x(second) == 1.0f);
+  zcls::interp::restore();
+  zcls::interp::set_step_camera({});
+  zcls::interp::clear();
+  zcls::node_destroy(first);
+  zcls::node_destroy(second);
+}
+
 namespace {
 // The camera camera_prepare last worked on when the zoom camera was placed.
 const void* g_prepared_before_zoom = nullptr;

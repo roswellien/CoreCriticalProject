@@ -199,10 +199,12 @@ uint8_t g_zones_before[4];  // the zone list the weapons' casts read (zmod::zone
 // rendered_cameras, which a pause menu's own drawing may add to.
 std::vector<Node*> g_drawn_cameras;
 StepCamera g_step_camera;
-// Whether the last step placed the step camera (#715). While the zoom window is
+// The step camera the last step placed, or null (#715). While the zoom window is
 // shut the camera keeps its old pose, which `record` still takes each step; the
-// first step that places it again is a cut, not a move to blend across.
-bool g_step_camera_placed_last = false;
+// first step that places it again is a cut, not a move to blend across. Kept as
+// the camera, not a flag: when the view moves to another mech whose window is
+// open, its camera is a different one, so that is a cut too.
+Node* g_step_camera_placed_last = nullptr;
 // The nodes that had kChangedMark when the draw began.
 std::vector<Node*> g_marked;
 
@@ -467,12 +469,12 @@ void prepare_cameras() {
     }
     if (i < cameras.size()) camera_prepare(cameras[i]);
   }
-  const bool just_opened = placed && !g_step_camera_placed_last;
+  const bool just_opened = placed && g_step_camera_placed_last != steps_place;
   if (just_opened) {
     auto found = g_cameras.find(steps_place);
     if (found != g_cameras.end()) found->second.has_previous = false;  // this step's `record` takes both ends
   }
-  g_step_camera_placed_last = placed;
+  g_step_camera_placed_last = placed ? steps_place : nullptr;
 }
 
 void apply(float alpha) {
@@ -571,6 +573,7 @@ void restore() {
 }
 
 void forget(const Node* node) {
+  if (g_step_camera_placed_last == node) g_step_camera_placed_last = nullptr;  // its slot may be reused
   g_records.erase(node);
   g_order.clear();
   g_cameras.erase(node);
@@ -598,7 +601,7 @@ void clear(bool keep_drawn_cameras) {
   if (!keep_drawn_cameras) g_drawn_cameras.clear();
   g_marked.clear();
   g_before_draw.clear();
-  g_step_camera_placed_last = false;
+  g_step_camera_placed_last = nullptr;
   // A draw that threw between apply and restore leaves no frame half drawn here.
   set_drawing_between_steps(false);
 }
