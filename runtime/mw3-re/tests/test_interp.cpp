@@ -3,11 +3,13 @@
 #include "check.h"
 #include "gamez/zclass/camera.h"
 #include "gamez/zclass/class.h"
+#include "gamez/zclass/cls_world.h"
 #include "gamez/zclass/cls_data.h"
 #include "gamez/zclass/cls_node.h"
 #include "gamez/zclass/interp.h"
 #include "gamez/zclass/list.h"
 #include "gamez/zclass/object3d.h"
+#include "gamez/zclass/window.h"
 
 // #485 (docs/fixed-step.md): frames drawn between simulation steps blend each
 // moved node, and the simulation only ever sees the exact transforms.
@@ -274,6 +276,95 @@ TEST(interp_the_step_camera_is_not_blended_from_before_the_window_opened) {
   zcls::interp::set_step_camera({});
   zcls::interp::clear();
   zcls::node_destroy(zoom);
+}
+
+namespace {
+// The camera camera_prepare last worked on when the zoom camera was placed.
+const void* g_prepared_before_zoom = nullptr;
+bool place_zoom_camera_noting_order() {
+  g_prepared_before_zoom = zcls::scene_walk().camera;
+  return place_zoom_camera();
+}
+// A camera a draw would draw (camera_would_draw): a window with an area and a
+// world. Returns the two nodes to destroy after.
+struct DrawableParts {
+  zcls::Node* window;
+  zcls::Node* world;
+};
+DrawableParts make_drawable(zcls::Node* camera) {
+  DrawableParts parts{zcls::window_create(), zcls::world_create()};
+  zcls::camera_set_window(camera, parts.window);
+  zcls::camera_set_world(camera, parts.world);
+  return parts;
+}
+}  // namespace
+
+// Before a mission's first draw there is no drawn set to follow, so the steps
+// prepare the cameras on the cameras' list a draw would draw, with the zoom
+// camera second: after the first (the player view's), as the draw draws them
+// (#703). Pinned so a change to that order shows up here.
+TEST(interp_before_the_first_draw_the_step_camera_is_prepared_second) {
+  zcls::interp::clear();
+  zcls::Node* zoom = zcls::camera_create();
+  zcls::Node* other = zcls::camera_create();
+  EXPECT(zoom != nullptr && other != nullptr);
+  if (!zoom || !other) return;
+  const DrawableParts parts = make_drawable(other);
+  g_zoom_camera = zoom;
+  g_zoom_shows = true;
+  g_prepared_before_zoom = nullptr;
+  zcls::scene_walk().camera = nullptr;
+  zcls::interp::set_step_camera({&zoom_camera, &place_zoom_camera_noting_order});
+  zcls::interp::prepare_cameras();
+  EXPECT(g_prepared_before_zoom == other->data);
+  zcls::interp::set_step_camera({});
+  zcls::interp::clear();
+  zcls::node_destroy(zoom);
+  zcls::node_destroy(other);
+  zcls::node_destroy(parts.window);
+  zcls::node_destroy(parts.world);
+}
+
+// A return from the pause menu (clear(true)) keeps the cameras the last frame
+// drew, so the next step prepares them in that frame's order; a mission start
+// (clear()) forgets them, and the steps fall back to the cameras' list with the
+// zoom camera second (#703). The drawn frame here drew the zoom camera first,
+// which the fallback never does, so the two cases can't pass for each other.
+TEST(interp_clear_true_keeps_the_drawn_cameras_clear_forgets_them) {
+  zcls::interp::clear();
+  zcls::Node* zoom = zcls::camera_create();
+  zcls::Node* other = zcls::camera_create();
+  EXPECT(zoom != nullptr && other != nullptr);
+  if (!zoom || !other) return;
+  const DrawableParts parts = make_drawable(other);
+  g_zoom_camera = zoom;
+  g_zoom_shows = true;
+  zcls::interp::set_step_camera({&zoom_camera, &place_zoom_camera_noting_order});
+  auto draw_zoom_first = [&] {
+    zcls::interp::record();
+    zcls::interp::apply(0.5f);
+    zcls::rendered_cameras().push_back(zoom);
+    zcls::rendered_cameras().push_back(other);
+    zcls::interp::restore();
+  };
+  auto prepared_before_zoom = [&] {
+    zcls::scene_walk().camera = nullptr;
+    g_prepared_before_zoom = &g_prepared_before_zoom;  // not a camera: set by the placer
+    zcls::interp::prepare_cameras();
+    return g_prepared_before_zoom;
+  };
+  draw_zoom_first();
+  zcls::interp::clear(true);
+  EXPECT(prepared_before_zoom() == nullptr);  // kept: the zoom camera first
+  draw_zoom_first();
+  zcls::interp::clear();
+  EXPECT(prepared_before_zoom() == other->data);  // forgotten: the cameras' list, the zoom second
+  zcls::interp::set_step_camera({});
+  zcls::interp::clear();
+  zcls::node_destroy(zoom);
+  zcls::node_destroy(other);
+  zcls::node_destroy(parts.window);
+  zcls::node_destroy(parts.world);
 }
 
 // A step camera named with no placer (#703) is never placed, so the steps
