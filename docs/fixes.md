@@ -717,6 +717,27 @@ Kept:
   sound gets 20,000-90,000 Hz (0x56f280's +0x28/+0x24), so turning the control on would sweep a 22 kHz hum
   across that whole range. The sound the designers wanted is a guess. Not changed; the log lines stay.
   Decided (2026-12-01): changed only if the designers' intent is certain; BT-35 looks for the evidence.
+  BT-35's finding (2026-12-01): the intent can't be made certain, and the evidence says the sweep was never heard,
+  so the recommendation is to keep it.
+  - Nobody ever heard it. The buffer's flags are volume and pan (0x80, 0x40), plus frequency (0x20) only with
+    `FREQUENCY` (zsnd_create.cpp, 0x20 at line 193); never the old CTRLDEFAULT. DirectSound refuses SetFrequency
+    without that control on every version, so the 1999 game on Win98 failed the same way. No `FREQUENCY` in any
+    sounds.zrd, MW3 1.0, 1.2 or Pirate's Moon (the reader archives' 179, 179 and 199 files have none).
+  - The range is an engine default, not TAG's. 20,000 and 90,000 Hz are stored for every sound by both sound
+    readers, in MW3 1.0, 1.2 and PM and in Recoil (Zipper's earlier game, same zSound: `D:\Proj\GameZRecoil\
+    zSound`); no reader takes a range from the data (Recoil's words are MW3's).
+  - The range doesn't fit the sound. It is absolute Hz, but `wep_slaser_on.wav` is 22,050 Hz in soundsH and
+    11,025 Hz in soundsL (0.28 s loop, the same in 1.0, 1.2 and PM). As the beam starts (t = 0) it would play at
+    0.91 times its pitch in high quality and 1.81 in low; slipping off a target after a 0.9 s hold would jump it to
+    3.8 times (high) or 7.5 times (low) and slide back down as the count runs out. Holding on a target never calls it,
+    so the rising count makes no sound.
+  - The hum is every laser's. `wep_slaser_on` is the FLYOUT sound of all nine lasers and `mine_turr` too, so turning
+    the control on means marking that shared sound (nothing else retunes it: TAG's beam is the only caller of
+    0x56f280, its three calls at 0x581272, 0x581ce1, 0x581d9c; the doppler path reaches only vehicles' sounds).
+  - No outside account: web searches of reviews and mod pages found nothing on TAG's sound, and nothing in
+    community-issues.md or the questions the community has asked us touches it (not asked of them directly).
+  The code shows a "losing the lock" cue was planned. Its pitch was never chosen, and it was never tested, since it
+  could never play. A fix would pick the pitch for the designers, so keep the steady hum (Owen to decide, BT-35).
 - **LRM_BG's missiles can't be shot down by gunfire** (2026-11-30, the weapons check; discoveries.md,
   Weapons). Its `FLYOUT_HEALTH [1.0]` is read as an int (0x583880: `(float)item.i`), so the health is
   1,065,353,216, not 1; the AMS still downs them (it zeroes the health, 0x004b3bb0). The only weapon with

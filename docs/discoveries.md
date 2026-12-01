@@ -828,6 +828,10 @@ From the weapon code (weapons.md).
   Moon has that mark, so DirectSound refuses every retune and the hum stays at its one pitch. The original wrote
   "DirectSound Error [DSERR_CONTROLUNAVAIL]" to its error log (mech3.err) each time; the rebuild logs the same
   line. (0x56f280 from TAG's beam 0x581230 and its update; sounds.zrd. The rebuild leaves the pitch alone.)
+  It never worked anywhere, in 1999 either: the game never asks DirectSound for pitch control on this sound, and
+  the range it would have used is a default every sound gets (also in Recoil, the studio's earlier game). That
+  default is absolute, so at low sound quality the hum would have started nearly an octave up. Nobody ever
+  heard it, so nobody can say what it was meant to sound like.
 - **The ERPPC's HUD static lasts 2 seconds** in the data, but the original
   read the first number twice and held it 0.5 s; the rebuild uses the 2 s.
 - **Unused weapon features**: zWeapon supports mines that bounce, lie in wait
