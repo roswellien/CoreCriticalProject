@@ -436,13 +436,22 @@ uint32_t ConfigItem::save(std::FILE* f) const {
 }
 
 // Mech3.exe 1.2 @ 0x00472bc0
-uint32_t WeaponItem::save(std::FILE* f) const { return ConfigItem::save(f) + wr(f, &tech, 4); }
+uint32_t WeaponItem::save(std::FILE* f) const {
+  const uint32_t count = ConfigItem::save(f);
+  return count + wr(f, &tech, 4);
+}
 
 // Mech3.exe 1.2 @ 0x00472c40
-uint32_t EquipmentItem::save(std::FILE* f) const { return ConfigItem::save(f) + wr(f, &tech, 4); }
+uint32_t EquipmentItem::save(std::FILE* f) const {
+  const uint32_t count = ConfigItem::save(f);
+  return count + wr(f, &tech, 4);
+}
 
 // Mech3.exe 1.2 @ 0x00472cb0
-uint32_t EngineItem::save(std::FILE* f) const { return ConfigItem::save(f) + wr(f, &xl, 1); }
+uint32_t EngineItem::save(std::FILE* f) const {
+  const uint32_t count = ConfigItem::save(f);
+  return count + wr(f, &xl, 1);
+}
 
 // Mech3.exe 1.2 @ 0x00472b90
 void WeaponItem::load(std::FILE* f) {

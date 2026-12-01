@@ -372,12 +372,17 @@ void LabChassisList::select(int32_t index) {
 }
 
 // Mech3.exe 1.2 @ 0x0044b1c0: the 3D model's skin follows when one is up.
-void LabSkinList::select(int32_t i) {
+void LabSkinList::preview(int32_t i) {
   CycleButton::select(i);
-  Engine& e = e_;
   const LabState& lab = states().lab;
-  if (lab.model_) e.lab_model_skin(lab.model_, i);
-  if (e.lab_slot(lab.pilot_, 0)) e.lab_slot_set_skin(e.lab_slot(lab.pilot_, 0), i);
+  if (lab.model_ && item(i)) e_.lab_model_skin(lab.model_, value_at(i));
+}
+
+void LabSkinList::select(int32_t i) {
+  preview(i);
+  if (!item(i)) return;
+  const LabState& lab = states().lab;
+  if (const Handle slot = e_.lab_slot(lab.pilot_, lab.slot_)) e_.lab_slot_set_skin(slot, value_at(i));
 }
 
 // Mech3.exe 1.2 @ 0x0044f390
@@ -2417,7 +2422,7 @@ void LabScreen::refresh() {
 
 // Mech3.exe 1.2 @ 0x0044cf70: what every page shows for a loadout (none:
 // the slot's mech without one). CONFIG_LIST emptied, SKIN_LIST from the
-// mech's skins with the player's (slot 0's) chosen, CURRENT_CHASSIS's second
+// mech's skins with this slot's choice, CURRENT_CHASSIS's second
 // label, the data panels, the item lists, ARMOR_TITLES, ENGINE_TABLE and
 // the groups (later steps' hooks); CRITICALS and WEAPON GROUPS only with a
 // loadout, WEAPONS, EQUIPMENT and MISSION DATA hidden, ACCEPT only while
@@ -2427,18 +2432,23 @@ void LabScreen::refresh(Handle config) {
   const LabState& lab = states().lab;
   configs.clear_items();  // 0x0044e7b0, 0x004aa700
   configs.layout();
-  const int32_t mech = config ? e.config_mech(config) : e.lab_slot_mech(e.lab_slot(lab.pilot_, lab.slot_));
+  const Handle slot = e.lab_slot(lab.pilot_, lab.slot_);
+  const int32_t mech = config ? e.config_mech(config) : e.lab_slot_mech(slot);
+  skins.clear_items();
   if (const Handle dfn = e.mech_dfn_handle(mech)) {
     std::vector<Engine::LabSkin> list;
     e.lab_dfn_skins(dfn, &list);
-    const int32_t n = static_cast<int32_t>(list.size());
-    int32_t skin = e.lab_slot(lab.pilot_, 0) ? e.lab_slot_skin(e.lab_slot(lab.pilot_, 0)) : 0;
-    skins.clear_items();
-    for (const auto& s : list)
-      if (s.skin) skins.add_item(s.named ? s.name.c_str() : nullptr, static_cast<int32_t>(s.skin));
-    if (skin > n) skin = n;  // (n itself: past the last)
-    else if (skin < 0) skin = 0;
-    skins.select(skin);
+    const int32_t skin = slot ? e.lab_slot_skin(slot) : 0;
+    int32_t selected = 0;
+    // The first add_item normally calls virtual select, which persists a choice.
+    skins.CycleButton::select(0);
+    for (int32_t row = 0; row < static_cast<int32_t>(list.size()); ++row) {
+      const auto& s = list[static_cast<size_t>(row)];
+      if (!s.skin) continue;
+      const int32_t item = skins.add_item(row == 0 ? "Default" : (s.named ? s.name.c_str() : nullptr), row);
+      if (row == skin) selected = item;
+    }
+    skins.preview(skins.count() ? selected : -1);
     if (config_edit.x38c == 0) skins.set_arrows(1, 1);
     configs.fill();
   }
@@ -2547,8 +2557,7 @@ void LabScreen::show_page(int32_t p, bool show) {
     else chassis_data->hide();
     if (show) loadouts.show_for(-1.0f);
     else loadouts.hide();
-    const bool skins_on = show && e.vcall(e.field32(lab.pilot_, 0x6c), 0x2c, {}) != 3;
-    if (skins_on) skins.show_for(-1.0f);
+    if (show) skins.show_for(-1.0f);
     else skins.hide();
     if (show) sort_name.show_for(-1.0f);
     else sort_name.hide();
@@ -2611,9 +2620,25 @@ void MechButton::set_mech(int32_t m, bool sel, ztwod::Image* glow) {
     img_disabled = mech_icon(e_, m, 3);
     img_activate = mech_icon(e_, m, 0);
     mech = m;
-    if (!(name.flags & ztwod::kHidden)) show_name(true);  // the name already showing
+    const bool had_slot_label = slot_label_fallback;
+    slot_label_fallback = m >= kFirstModMech && m < mech_count() && !img_normal;
+    if (slot_label_fallback) {
+      const std::string label = "Slot " + std::to_string(id - 7);
+      name.set_pos(get_x(), get_y());
+      name.set_text_plain(label.c_str());
+      name.show_for(-1.0f);
+    } else if (had_slot_label) {
+      show_name(false);
+    } else if (!(name.flags & ztwod::kHidden)) {
+      show_name(true);
+    }
   }
   LabScreen::lab_tab_glow(*this, sel, glow);
+}
+
+int32_t MechButton::hit(int32_t x, int32_t y) {
+  if (const int32_t base = HelpButton::hit(x, y)) return base;
+  return slot_label_fallback && !(flags & ztwod::kHidden) && !(name.flags & ztwod::kHidden) && name.hit(x, y);
 }
 
 // Mech3.exe 1.2 @ 0x0044af90: the page's tab chosen (no blink, its

@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <list>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "mech3/mech.h"
@@ -58,6 +59,7 @@ struct NetMech : Mech {
   float heading_q[4] = {1, 0, 0, 0};  // +0x750  its heading: (cos h, 0, sin h, 0)
   float velocity_in[3] = {};          // +0x760  its velocity, damped by the dead reckoning
   Handle label = nullptr;  // +0x76c  an object 0x005a00c0 makes (GDI text, not ported)
+  std::string skin_choice;
 };
 
 // The network mech's controls (0x74 bytes, vtables 0x005c34e0 and
@@ -70,6 +72,7 @@ struct NetControls : MechControls {
 
 struct NetGame {
   bool running = false;                // [0x00605fb4]  a network game is up
+  bool skin_selection = false;
   std::list<NetMech*> mechs;           // [0x00605f84], count [0x00605f88]: the remote mechs
   std::vector<Config*> configs;        // [0x00605f74..0x00605f7c]: their loadouts (0x0046d450)
   std::list<uint32_t> missing;         // [0x00605f94], count [0x00605f98]: players whose loadout failed (0x0046d450); never read
@@ -323,7 +326,7 @@ void net_host_replay();
 // and its place at aiv.zrd's "remote_<n>" for its lobby slot. False without
 // that place.
 bool net_launch_player(Mech& m, const std::vector<uint32_t>& packed, int32_t skin, bool unlimited_ammo,
-                       bool outside_view);
+                       bool outside_view, std::string_view skin_choice = {});
 // 0x0046e0a0 (ECX the point, EDX the slot): players sharing a start point
 // spread 10 m by their slot.
 void net_spawn_offset(float pos[3], int32_t slot);

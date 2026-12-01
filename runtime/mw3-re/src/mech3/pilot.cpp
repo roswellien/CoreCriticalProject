@@ -1,13 +1,20 @@
 // The pilot, its file and the pilot list (docs/pilot.md).
 #include "mech3/pilot.h"
 
+#include <chrono>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
+#include <map>
+#include <sstream>
 #include <string>
+#include <tuple>
 
 #include "gamez/zutil/zfix.h"
 #include "gamez/zutil/zutl_path.h"
+#include "mech3/mech_names.h"
 #include "mech3/mod_rows_file.h"
+#include "mech3/patch_import.h"
 
 namespace mech3 {
 
@@ -64,6 +71,150 @@ bool rd4(std::FILE* f, void* p) {
   return !std::ferror(f);
 }
 bool wr4(std::FILE* f, const void* p) { return std::fwrite(p, 1, 4, f) == 4; }
+
+using SkinKey = std::tuple<int32_t, int32_t, int32_t, int32_t, std::string>;
+constexpr size_t kMaxSkinFile = 1 << 20;
+constexpr size_t kMaxPilotFileForSkins = 16 << 20;
+
+constexpr size_t kMaxSkinRecords = 4096;
+constexpr size_t kMaxSkinChassis = 512;
+constexpr size_t kMaxSkinChoice = 4096;
+
+// Framing is textual, with length-prefixed raw chassis and selection bytes.
+bool write_skin_records(std::ostream& out, const std::string& fingerprint, const std::map<SkinKey, std::string>& rows) {
+  if (fingerprint.size() != 64 || rows.size() > kMaxSkinRecords) return false;
+  out << "MW3SKINS1\n" << fingerprint << '\n' << rows.size() << '\n';
+  for (const auto& [key, choice] : rows) {
+    const auto& [mode, op, mission, position, chassis] = key;
+    if (chassis.empty() || chassis.size() > kMaxSkinChassis || choice.empty() || choice.size() > kMaxSkinChoice) return false;
+    out << mode << ' ' << op << ' ' << mission << ' ' << position << ' ' << chassis.size() << ' ' << choice.size() << '\n'
+        << chassis << choice << '\n';
+    if (!out || out.tellp() > static_cast<std::streamoff>(kMaxSkinFile)) return false;
+  }
+  return static_cast<bool>(out);
+}
+
+bool read_skin_records(std::istream& in, const std::string& fingerprint, std::map<SkinKey, std::string>* rows) {
+  std::string line;
+  if (fingerprint.size() != 64 || !std::getline(in, line) || line != "MW3SKINS1" ||
+      !std::getline(in, line) || line != fingerprint || !std::getline(in, line) || line.size() > 100) return false;
+  std::istringstream count_line(line);
+  size_t count = 0;
+  if (!(count_line >> count) || count > kMaxSkinRecords || count_line.peek() != std::char_traits<char>::eof()) return false;
+  std::map<SkinKey, std::string> records;
+  for (size_t i = 0; i < count; ++i) {
+    if (!std::getline(in, line) || line.size() > 100) return false;
+    std::istringstream fields(line);
+    int32_t mode = 0, op = 0, mission = 0, position = 0;
+    size_t chassis_size = 0, choice_size = 0;
+    if (!(fields >> mode >> op >> mission >> position >> chassis_size >> choice_size) ||
+        fields.peek() != std::char_traits<char>::eof() || chassis_size == 0 || chassis_size > kMaxSkinChassis ||
+        choice_size == 0 || choice_size > kMaxSkinChoice) return false;
+    std::string chassis(chassis_size, '\0');
+    std::string choice(choice_size, '\0');
+    if (!in.read(chassis.data(), static_cast<std::streamsize>(chassis.size())) ||
+        !in.read(choice.data(), static_cast<std::streamsize>(choice.size())) || in.get() != '\n') return false;
+    if (!records.emplace(SkinKey{mode, op, mission, position, std::move(chassis)}, std::move(choice)).second) return false;
+  }
+  if (in.eof() || in.peek() != std::char_traits<char>::eof() || in.bad()) return false;
+  *rows = std::move(records);
+  return true;
+}
+
+std::string skin_sidecar(const std::string& pilot_path) { return pilot_path + ".skins"; }
+
+std::string pilot_skin_fingerprint(const std::string& pilot_path) {
+  const std::string path = zutl::write_path(pilot_path.c_str());
+  std::error_code ec;
+  const auto size = fs::file_size(path, ec);
+  return !ec && size <= kMaxPilotFileForSkins ? sha256_file_hex(path) : std::string{};
+}
+
+template <typename Callback>
+void for_pilot_skin_slot(const Pilot& pilot, Callback visit) {
+  auto visit_slot = [&](int32_t mode, int32_t op, int32_t mission, int32_t position, GameSlot* slot) {
+    if (slot && slot->mech >= 0 && slot->mech < mech_count()) {
+      visit(SkinKey{mode, op, mission, position, mech_name(slot->mech)}, slot->skin_choice);
+    }
+  };
+  for (Game* game : {static_cast<Game*>(pilot.lab), static_cast<Game*>(pilot.action_game),
+                     static_cast<Game*>(pilot.multi), static_cast<Game*>(pilot.training)}) {
+    visit_slot(game->type(), 0, 0, 0, &game->slot);
+  }
+  for (size_t i = 1; i < pilot.campaigns.size(); ++i) {
+    auto* game = static_cast<CampaignGame*>(pilot.campaigns[i]);
+    visit_slot(kCampaign, game->operation(), game->mission_number(), 0, &game->slot);
+    // The active mission's count is unset on load and during campaign advance.
+    for (size_t mate = 0; mate < game->lancemates.size(); ++mate) {
+      visit_slot(kCampaign, game->operation(), game->mission_number(),
+                 static_cast<int32_t>(mate + 1), game->lancemates[mate]);
+    }
+  }
+}
+
+void load_pilot_skins(const Pilot& pilot) {
+  const std::string relative = pilot.file_path();
+  std::ifstream file(zutl::write_path(skin_sidecar(relative).c_str()), std::ios::binary);
+  if (!file) return;
+  std::string data(kMaxSkinFile + 1, '\0');
+  file.read(data.data(), static_cast<std::streamsize>(data.size()));
+  if (file.bad() || file.gcount() > static_cast<std::streamsize>(kMaxSkinFile)) return;
+  data.resize(static_cast<size_t>(file.gcount()));
+  std::istringstream stream(data);
+  std::map<SkinKey, std::string> rows;
+  if (read_skin_records(stream, pilot_skin_fingerprint(relative), &rows)) {
+    for_pilot_skin_slot(pilot, [&](const SkinKey& key, std::string& selection) {
+      const auto entry = rows.find(key);
+      if (entry != rows.end()) selection = entry->second;
+    });
+    auto& lineup = pilot.action_game->lineup_skins;
+    for (const auto& [key, choice] : rows) {
+      const auto& [mode, op, mission, position, chassis] = key;
+      if (mode == kInstantAction && op == 0 && mission == 0 && position >= 0 && position != 1 &&
+          static_cast<size_t>(position) < lineup.size()) {
+        lineup[static_cast<size_t>(position)] = {chassis, choice};
+      }
+    }
+  }
+}
+
+bool save_pilot_skins(const Pilot& pilot) {
+  const std::string relative = pilot.file_path();
+  const std::string path = zutl::write_path(skin_sidecar(relative).c_str());
+  std::map<SkinKey, std::string> rows;
+  for_pilot_skin_slot(pilot, [&](const SkinKey& key, const std::string& selection) {
+    if (!selection.empty()) rows.emplace(key, selection);
+  });
+  const auto& lineup = pilot.action_game->lineup_skins;
+  // The commander comes from the legacy GameSlot above. The field base has no paint.
+  for (size_t position = 2; position < lineup.size(); ++position) {
+    const auto& choice = lineup[position];
+    if (!choice.mech.empty() && !choice.id.empty()) {
+      rows.insert_or_assign(SkinKey{kInstantAction, 0, 0, static_cast<int32_t>(position), choice.mech}, choice.id);
+    }
+  }
+  std::error_code ec;
+  if (rows.empty() && !fs::exists(path, ec) && !ec) return true;
+  std::ostringstream stream;
+  if (!write_skin_records(stream, pilot_skin_fingerprint(relative), rows)) return false;
+  const std::string bytes = stream.str();
+  if (bytes.size() > kMaxSkinFile) return false;
+  const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+  for (int attempt = 0; attempt < 8; ++attempt) {
+    const std::string temp = path + ".tmp-" + std::to_string(stamp) + "-" + std::to_string(attempt);
+    std::FILE* f = std::fopen(temp.c_str(), "wbx");
+    if (!f) continue;
+    const bool written = std::fwrite(bytes.data(), 1, bytes.size(), f) == bytes.size() && std::fflush(f) == 0;
+    const bool closed = std::fclose(f) == 0;
+    if (written && closed) {
+      fs::rename(temp, path, ec);
+      if (!ec) return true;
+    }
+    fs::remove(temp, ec);
+    return false;
+  }
+  return false;
+}
 }  // namespace
 
 std::list<Pilot*>& pilots() { return g_pilots; }
@@ -102,9 +253,15 @@ Pilot::~Pilot() {
   close();
 }
 
-void Pilot::close() {
-  if (file) std::fclose(file);
+bool Pilot::close() {
+  const bool ok = !file || std::fclose(file) == 0;
   file = nullptr;
+  if (skin_save_pending_ && ok) {
+    dirty = 0;
+    if (!save_pilot_skins(*this)) std::printf("mw3: could not save mech skins for %s\n", file_path().c_str());
+  }
+  skin_save_pending_ = false;
+  return ok;
 }
 
 // Mech3.exe 1.2 @ 0x00478c80 (ours: in pilots_folder())
@@ -166,10 +323,8 @@ bool same_name(const char* a, const char* b) {
 // 0x00477fe0, 0x00478f10): open, the header, the games, close.
 bool Pilot::save() {
   open();
-  const bool ok = write_header();
-  if (ok) write();
-  close();
-  return ok;
+  const bool written = write_header() && write();
+  return close() && written;
 }
 
 // Mech3.exe 1.2 @ 0x004790d0. The four games in the file's order, then the
@@ -192,7 +347,9 @@ bool Pilot::read() {
     else delete c;
     if (std::feof(file)) break;
   }
-  return rows_file::read_end(nullptr);  // ours: refused when it names a row no enabled mod adds
+  const bool ok = rows_file::read_end(nullptr);  // refused when it names a row no enabled mod adds
+  if (ok && !std::ferror(file)) load_pilot_skins(*this);
+  return ok;
 }
 
 // Mech3.exe 1.2 @ 0x00479390. The new campaign (the first) is never saved.
@@ -206,9 +363,9 @@ bool Pilot::write() {
   std::fwrite(&n, 1, 4, file);
   if (n)
     for (size_t i = 1; i < campaigns.size(); ++i) campaigns[i]->save();
-  dirty = 0;
   rows_file::write_end(file_path());
-  return true;
+  skin_save_pending_ = std::fflush(file) == 0 && !std::ferror(file);
+  return skin_save_pending_;
 }
 
 // Mech3.exe 1.2 @ 0x00477fe0. The campaigns' saved games are moved to the
@@ -231,8 +388,8 @@ bool Pilot::rename(const char* n) {
   std::strncpy(name, n, sizeof name - 1);
   move_file(old_path.c_str(), file_path().c_str());
   rows_file::move_sidecar(old_path, file_path());  // ours (save() writes it again anyway)
-  save();
-  return true;
+  move_file(skin_sidecar(old_path).c_str(), skin_sidecar(file_path()).c_str());
+  return save();
 }
 
 // Mech3.exe 1.2 @ 0x004781e0, with 0x00433ca0 for each campaign
@@ -240,7 +397,9 @@ bool Pilot::delete_files() {
   for (Game* g : campaigns) delete_file(static_cast<CampaignGame*>(g)->path());
   dirty = 0;
   rows_file::delete_sidecar(file_path());  // ours
-  return delete_file(file_path().c_str());
+  const bool removed = delete_file(file_path().c_str());
+  if (removed) delete_file(skin_sidecar(file_path()).c_str());
+  return removed;
 }
 
 // Mech3.exe 1.2 @ 0x00478250. A campaign is the last one, the newest save.

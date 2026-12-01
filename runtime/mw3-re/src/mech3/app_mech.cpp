@@ -372,6 +372,10 @@ class WiredLaunch : public LaunchHooks {
   }
   Config* config_of(uint32_t handle) override { return static_cast<Config*>(g_w.object_of(g_w.engine, handle)); }
   Handle game_slot(Handle game) override { return h(g_w.vcall(g_w.engine, low(game), 0x34, {0})); }
+  Skin* slot_skin(Handle slot, const SkinSet& skins) override {
+    if (Skin* skin = program_selected_launch_skin(skins)) return skin;
+    return LaunchHooks::slot_skin(slot, skins);
+  }
   int32_t game_type(Handle game) override { return static_cast<int32_t>(g_w.vcall(g_w.engine, low(game), 0x2c, {})); }
   int32_t use_joystick() override { return 0; }   // keyboard and mouse
   int32_t camera_mode() override { return program_camera_option(); }  // 0x0040ce70
@@ -445,7 +449,8 @@ class WiredLaunch : public LaunchHooks {
     Mech* m = launched_mech();
     if (m && g_launch_game && g_launch_game(&g)) {
       if (!g.loadout) g.loadout = m->config;  // a debug start's game has no slot loadout: the mech's own
-      if (g.loadout) net_launch_player(*m, g.loadout->packed(), g.skin, g.unlimited_ammo, g.outside_view);
+      net_game().skin_selection = g.skin_selection;
+      if (g.loadout) net_launch_player(*m, g.loadout->packed(), g.skin, g.unlimited_ammo, g.outside_view, g.skin_choice);
     }
   }
   // The Instant Action (and multiplayer) launch's pilot save: the file opened

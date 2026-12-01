@@ -15,6 +15,8 @@
 namespace mech3 {
 
 namespace ai { class AivRecord; }
+struct Skin;
+struct SkinSet;
 
 class LaunchHooks : public zgame::Unported {
  public:
@@ -39,6 +41,7 @@ class LaunchHooks : public zgame::Unported {
   virtual int32_t camera_mode() { return static_cast<int32_t>(unported("0x0040ce70", {})); }
   virtual void set_camera_mode(int32_t m) { unported("0x0040ce10", {m}); }
   virtual Handle game_slot(Handle game) { return h(unported("game.vt+0x34", {low(game), 0})); }
+  virtual Skin* slot_skin(Handle slot, const SkinSet& skins);  // the slot's selected skin
   virtual int32_t game_type(Handle game) { return static_cast<int32_t>(unported("game.vt+0x2c", {low(game)})); }
   // The mech's view, HUD and AI target (not ported).
   virtual void mech_attach_view(Mech& m);                     // vt+0x108, 0x0041ce30

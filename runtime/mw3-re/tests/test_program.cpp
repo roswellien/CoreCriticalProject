@@ -6450,6 +6450,141 @@ TEST(mission_with_its_files_gone_fails_with_a_box_headless) {
   }
 }
 
+TEST(per_mech_skin_slot_choice) {
+  mech3::SkinSet skins(3);
+  auto* stock = new mech3::Skin("Stock", 0);
+  auto* alternate = new mech3::Skin("Alternate", 0);
+  auto* prepared = new mech3::Skin("Paint", 0);
+  skins.add(stock);
+  skins.add(alternate);
+  skins.add(prepared);
+  prepared->prepared_skin_index = -2;
+  prepared->selection_id = mech3::prepared_skin_selection_id("raven", "Paint");
+
+  mech3::GameSlot first(7);
+  mech3::GameSlot second(7);
+  second.skin_choice = prepared->selection_id;
+  EXPECT(first.selected_skin(skins) == stock);
+  EXPECT(second.selected_skin(skins) == prepared);
+
+  mech3::GameSlot legacy_stock(7, nullptr, 1);
+  mech3::GameSlot legacy_prepared(7, nullptr, 2);
+  EXPECT(legacy_stock.selected_skin(skins) == alternate);
+  EXPECT(legacy_prepared.selected_skin(skins) == stock);
+
+  mech3::GameSlot copied;
+  copied.copy_from(second);
+  second.skin_choice.clear();
+  EXPECT(copied.selected_skin(skins) == prepared);
+  EXPECT(second.selected_skin(skins) == stock);
+}
+
+TEST(per_mech_skin_pilot_round_trip) {
+  SavedMounts keep;
+  zutl::mounts() = zutl::Mounts{};
+  zutl::set_write_dir(temp_dir("skin_pilot_write"));
+  const mech3::ActionSetup previous_setup = mech3::action_setup();
+  const std::string paint = mech3::prepared_skin_selection_id(mech3::mech_name(3), "Oxide \"Night\"\n1");
+  const std::string other = mech3::prepared_skin_selection_id(mech3::mech_name(3), "Cobalt");
+  mech3::Pilot original("SkinRoundTrip");
+  auto* campaign = mech3::new_campaign_game(&original, 1, 2);
+  original.campaigns.push_back(campaign);
+  for (const std::string& choice : {paint, other}) {
+    auto* mate = new mech3::GameSlot(3, nullptr, 0);
+    mate->skin_choice = choice;
+    campaign->lancemates.push_back(mate);
+  }
+  // Saved campaigns are kept on pilot load only when their world file exists.
+  const auto world = std::filesystem::path(zutl::write_path(campaign->path()));
+  std::filesystem::create_directories(world.parent_path());
+  std::ofstream(world, std::ios::binary).put('\0');
+  EXPECT(campaign->slot_count() == 1);
+  original.action_game->slot.skin_choice = paint;
+  original.multi->slot.skin_choice = other;
+  original.lab->slot.skin = 2;
+  EXPECT(original.save());
+  const auto sidecar = [](const mech3::Pilot& p) { return zutl::write_path((p.file_path() + ".skins").c_str()); };
+  EXPECT(std::filesystem::is_regular_file(sidecar(original)));
+
+  mech3::Pilot loaded("SkinRoundTrip");
+  EXPECT(loaded.open() && loaded.read());
+  loaded.close();
+  loaded.dirty = 0;
+  EXPECT(loaded.action_game->slot.skin_choice == paint);
+  EXPECT(loaded.multi->slot.skin_choice == other);
+  EXPECT(loaded.lab->slot.skin_choice.empty() && loaded.lab->slot.skin == 2);
+  EXPECT(loaded.campaigns.size() == 2);
+  if (loaded.campaigns.size() == 2) {
+    const auto* restored = static_cast<const mech3::CampaignGame*>(loaded.campaigns[1]);
+    EXPECT(restored->slot_count() == 1);
+    EXPECT(restored->lancemates.size() == 2);
+    if (restored->lancemates.size() == 2) {
+      EXPECT(restored->lancemates[0]->skin_choice == paint);
+      EXPECT(restored->lancemates[1]->skin_choice == other);
+    }
+  }
+
+  const std::string old = sidecar(loaded);
+  EXPECT(loaded.rename("SkinRenamed"));
+  EXPECT(!std::filesystem::exists(old) && std::filesystem::is_regular_file(sidecar(loaded)));
+  {
+    mech3::Pilot renamed("SkinRenamed");
+    EXPECT(renamed.open() && renamed.read());
+    renamed.close();
+    renamed.dirty = 0;
+    EXPECT(renamed.action_game->slot.skin_choice == paint && renamed.multi->slot.skin_choice == other);
+  }
+  {
+    // Changing the legacy file makes the sidecar inapplicable while preserving
+    // the stock choices and the legacy loader's behavior.
+    std::ofstream out(zutl::write_path(loaded.file_path().c_str()), std::ios::binary | std::ios::app);
+    out.put('\0');
+  }
+  mech3::Pilot changed("SkinRenamed");
+  EXPECT(changed.open() && changed.read());
+  changed.close();
+  changed.dirty = 0;
+  EXPECT(changed.action_game->slot.skin_choice.empty());
+  EXPECT(changed.multi->slot.skin_choice.empty());
+  EXPECT(changed.lab->slot.skin == 2);
+  EXPECT(changed.delete_files() && !std::filesystem::exists(sidecar(changed)));
+  mech3::action_setup() = previous_setup;
+}
+
+TEST(pilot_loadout_item_stream_round_trip) {
+  std::FILE* file = std::tmpfile();
+  EXPECT(file != nullptr);
+  if (!file) return;
+  mech3::EquipmentItem equipment;
+  equipment.tech = 2;
+  equipment.equipment = 9;
+  equipment.count = 1;
+  equipment.part = 8;
+  mech3::WeaponItem weapon;
+  weapon.weapon = 28;
+  weapon.tech = 2;
+  weapon.count = 1;
+  mech3::EngineItem engine;
+  engine.engine = 21;
+  engine.xl = 1;
+  std::list<mech3::ConfigItem*> written{&equipment, &weapon, &engine};
+  mech3::save_item_list(written, 0, file);
+  std::rewind(file);
+  std::list<mech3::ConfigItem*> loaded;
+  mech3::load_item_list(loaded, file);
+  EXPECT(loaded.size() == written.size());
+  if (loaded.size() == written.size()) {
+    const auto* first = dynamic_cast<const mech3::EquipmentItem*>(loaded.front());
+    const auto* second = dynamic_cast<const mech3::WeaponItem*>(*std::next(loaded.begin()));
+    const auto* third = dynamic_cast<const mech3::EngineItem*>(loaded.back());
+    EXPECT(first && first->equipment == 9 && first->part == 8 && first->tech == 2);
+    EXPECT(second && second->weapon == 28 && second->tech == 2);
+    EXPECT(third && third->engine == 21 && third->xl == 1);
+  }
+  for (auto* item : loaded) delete item;
+  std::fclose(file);
+}
+
 TEST(per_mech_skin_identity) {
   // Asset-free: entry-less skins, owned by their sets.
   mech3::SkinSet set(3);
@@ -6708,7 +6843,8 @@ TEST(net_lobby_screen_headless) {
     // Upgrades page's word: "UPGR", the five (all on here).
     // then each mod's own hash: "MOD1", none (upgrades/mods/mp_mods.h).
     uint32_t mine[16] = {}, size = sizeof mine;
-    EXPECT(znet::get_player_data(1, mine, &size) && size == 0x38 && mine[12] == 0x31444f4d && mine[13] == 0);
+    EXPECT(znet::get_player_data(1, mine, &size) && size == 0x3c && mine[12] == 0x31444f4d && mine[13] == 0 &&
+           mine[14] == 0x314e4b53u);
     EXPECT(mine[0] == 1 && mine[1] == 1 && mine[2] == 0 && mine[3] == 2 && mine[4] == 0x302 && mine[5] == 0x402);
     EXPECT(mine[6] == 0x53444f4d && mine[7] == 0 && mine[8] == 0 && mine[9] == 0);
     EXPECT(mine[10] == 0x52475055 && mine[11] == upgrades::bits());
@@ -7438,6 +7574,37 @@ TEST(net_lobby_start_host_headless) {
   r.game.set_kills(1, 9);
   znet::poll(-1);
   EXPECT(r.game.kills_of(1) == 9);
+}
+
+TEST(net_lobby_paint_negotiated_headless) {
+  if (!have_game()) return;
+  LobbyRig r("net_skin_start_write");
+  if (!r.l) return;
+  znet::SessionDesc desc;
+  desc.name = "Skins";
+  desc.max_players = 4;
+  desc.user[1] = mech3::kGameVersion;
+  EXPECT(znet::host_session(desc, "Ann"));
+  znet::Transport* bob = r.hub.endpoint();
+  EXPECT(bob->join("loopback") && bob->create_player("Bob", "Bob") == 2);
+  znet::poll(-1);
+  r.enter();
+  // Both new clients send the same capability block, through the real lobby record.
+  std::vector<uint32_t> record(128);
+  uint32_t size = static_cast<uint32_t>(record.size() * sizeof(uint32_t));
+  EXPECT(znet::get_player_data(1, record.data(), &size));
+  EXPECT(bob->set_data(false, 2, record.data(), size));
+  znet::poll(-1);
+  r.l->update(0.1f);
+  r.l->start();
+  znet::Packet packet;
+  bool sent = false;
+  while (bob->receive(&packet)) {
+    if (packet.from == 1 && packet.data.size() == 0x28 && packet.data[0] == 0x1e) {
+      sent = word_at(packet.data, 0x24) == 0x314e4b53u;
+    }
+  }
+  EXPECT(r.game.net_skin_selection && sent);
 }
 
 // A joiner's start (piece 11c): the host's places taken, then START our own;
