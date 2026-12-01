@@ -409,7 +409,13 @@ first binding in `visuals` order. Its display-safe message must use the plain
 model name (without `mech-model:`), pack id and replacement label, with fixed prose
 and no `:`, `/`, `\` or unsafe authored text. For example:
 `Model thor shows a skin from pack desert as Skin 1.`
-This changes only the report label, never the authored name used for skin resolution.
+Include the model name only when the target matches
+`mech-model:[a-z0-9][a-z0-9_-]{0,31}`; otherwise use fixed wording such as
+`A skin from pack desert is shown as Skin 1.`
+Omit the pack attribution when its id fails `[a-z0-9][a-z0-9_-]{0,39}`.
+If a rejected skin target itself fails display safety, omit the inventory item's
+optional `target` field; keep label numbering and authored binding identity unchanged.
+These display substitutions never change the authored name or target used for skin resolution.
 Schema 3 install support shipped in
 [launcher 1.0.62-preview](../mechlab/2026-11-28.md), so contract 1 keeps accepting
 those names rather than rejecting packs already accepted by a release.

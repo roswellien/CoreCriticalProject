@@ -1578,24 +1578,59 @@ TEST(content_report_skin_names_display_safety) {
 }
 
 TEST(content_report_skin_name_invalid_pack_id) {
+    struct Case {
+        std::string folder, target, subject;
+        bool safe_id, invalid_id;
+    };
+    std::vector<Case> cases;
     const std::vector<std::pair<std::string, bool>> folders = {
         {"bad-pack", true}, {"a", true}, {"0_skin-1", true}, {std::string(40, 'p'), true},
         {"Bad-Pack", false}, {"_bad", false}, {"bad pack", false}, {"bad!pack", false},
         {std::string(41, 'p'), false}};
-    for (const auto &[folder, safe_id] : folders) {
+    for (const auto &[folder, safe_id] : folders)
+        cases.push_back({folder, "mech-model:thor", "Model thor shows a skin", safe_id, true});
+    // Rejected targets stay in the manifest's inventory. Their text must not
+    // reach warning prose, even when the pack id also needs to be omitted.
+    const std::vector<std::string> invalid_targets = {
+        "mech-model:Bad/Thing", "mech-model:a:b", "mech-model:\x01", "no-colon",
+        "mech-model:", "mech-model:_thor", "mech-model:Thor",
+        "mech-model:" + std::string(33, 'm'), "world:thor"};
+    for (const auto &target : invalid_targets) {
+        cases.push_back({"desert", target, "A skin", true, false});
+        cases.push_back({"Bad-Pack", target, "A skin", false, true});
+    }
+    for (const auto &model : std::vector<std::string>{"0", "a_b-0", std::string(32, 'm')})
+        cases.push_back({"desert", "mech-model:" + model,
+                         "Model " + model + " shows a skin", true, true});
+    for (const auto &[folder, target, subject, safe_id, invalid_id] : cases) {
         Library test;
-        auto visual = skin();
+        auto visual = skin(target);
         visual["name"] = "/Tiger";
         visual["lod"] = 0;
         test.pack(folder, {{"visuals", Json::array({visual})}}, {{"stripe.txt", "authored"}});
         const auto manifest_path = test.library / folder / "pack.json";
         auto manifest = Json::parse(read(manifest_path));
-        manifest["id"] = "BAD_ID";
+        if (invalid_id)
+            manifest["id"] = "BAD_ID";
         put(manifest_path, manifest.dump());
+        put(test.library / "visuals.txt", "pack=" + folder + "\n");
         const auto report = selection_report(test);
         const auto &owner = source(report, folder);
         EXPECT(owner["used"] == false);
-        EXPECT(has_code(owner, "manifest-invalid"));
+        if (invalid_id)
+            EXPECT(has_code(owner, "manifest-invalid"));
+        else
+            EXPECT(has_code(owner, target == "world:thor" ? "visual-kind-target-mismatch" :
+                                                          "visual-target-invalid"));
+        EXPECT(owner["adds"]["skins"].size() == 1);
+        for (const auto &item : owner["adds"]["skins"]) {
+            EXPECT(item["name"] == "Skin 1");
+            EXPECT(item["used"] == false);
+            if (target == "mech-model:\x01")
+                EXPECT(!item.contains("target"));
+            else
+                EXPECT(item["target"] == target);
+        }
         // An invalid manifest cannot win a LOD, so it cannot emit a fallback.
         EXPECT(!has_code(owner, "visual-skin-lod-fallback"));
         size_t replacements = 0;
@@ -1604,8 +1639,9 @@ TEST(content_report_skin_name_invalid_pack_id) {
                 continue;
             ++replacements;
             const std::string attribution = safe_id ? " from pack " + folder : "";
+            const std::string action = subject == "A skin" ? " is shown as " : " as ";
             EXPECT(problem["message"] ==
-                   "Model thor shows a skin" + attribution + " as Skin 1.");
+                   subject + attribution + action + "Skin 1.");
             EXPECT(problem["severity"] == "warning");
             EXPECT(problem["file"] == "stripe.txt");
         }

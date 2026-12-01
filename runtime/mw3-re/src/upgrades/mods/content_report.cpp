@@ -981,10 +981,16 @@ std::string content_report(const std::string &install, const std::string &write_
                         source.value["id"].get<std::string>() : source.pack.id;
                     const std::string attribution = content_io::pack_id_valid(pack_id) ?
                         " from pack " + pack_id : "";
+                    // Rejected targets remain in the inventory; only quote a
+                    // model name that passed the skin target grammar.
+                    static const std::regex model_target("mech-model:[a-z0-9][a-z0-9_-]{0,31}");
+                    const bool valid_model = std::regex_match(visual.target, model_target);
+                    const std::string subject = valid_model ?
+                        "Model " + target + " shows a skin" : "A skin";
+                    const std::string action = valid_model ? " as " : " is shown as ";
                     source.value["problems"].push_back(issue(
                         "visual-skin-name-replaced", "warning",
-                        "Model " + target + " shows a skin" + attribution +
-                            " as " + label + ".", textures));
+                        subject + attribution + action + label + ".", textures));
                 }
                 report_name = label;
             }
@@ -994,8 +1000,13 @@ std::string content_report(const std::string &install, const std::string &write_
                 auto &item = add_item(source, category, name, "", used, visual.kind, visual.target, lod);
                 // Index by authored identity, so a replacement cannot merge with
                 // another skin actually named "Skin <n>" or change priority.
-                if (visual.kind == "skin")
+                if (visual.kind == "skin") {
                     item["name"] = bounded(report_name.empty() ? "invalid-entry" : report_name, 80);
+                    // Invalid manifests can retain targets with control characters
+                    // or paths. The optional display field must be safe too.
+                    if (!display_safe_skin_name(visual.target))
+                        item.erase("target");
+                }
                 source.visual_records.push_back(
                     {category, Source::ItemKey{name, "", visual.kind, visual.target, lod},
                      binding, used, textures});
