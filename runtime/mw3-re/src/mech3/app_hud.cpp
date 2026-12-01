@@ -1047,6 +1047,7 @@ void program_hud_update(float dt) {
   if (Mech* m = program_view_mech()) hud_handoff(*m, dt);
 }
 void program_hud_step(float dt) {
+  count_hud_step();  // ours (#715): every step, whatever the view (an arena bot's has no HUD step)
   if (Mech* m = program_view_mech()) hud_step(*m, dt);
 }
 

@@ -3009,6 +3009,11 @@ void HudZoomWindow::draw_begin(float alpha) {
   if (shut_at_both_ends) return;
   zoom_exact = zoom;
   drawing_blended = true;
+  // Not stepped on the latest step (the view just came back to this mech, or
+  // the fixed step just came back on): its two ends are out of date until its
+  // next step, so it is drawn at its own size, unblended.
+  const bool current_with_the_steps = last_step_number == hud_step_number() && !left_steps;
+  if (!current_with_the_steps) alpha = 1.0f;
   const float drawn_rect_zoom = rect_zoom_previous + (rect_zoom_current - rect_zoom_previous) * alpha;
   zoom = drawn_rect_zoom;
   set_rect(rect_args[0], rect_args[1], rect_args[2], rect_args[3]);
@@ -3605,6 +3610,13 @@ bool g_in_steps = false;
 void set_hud_in_steps(bool in_steps) { g_in_steps = in_steps; }
 bool hud_in_steps() { return g_in_steps; }
 
+namespace {
+uint32_t g_hud_step_number = 0;
+}  // namespace
+
+void count_hud_step() { ++g_hud_step_number; }
+uint32_t hud_step_number() { return g_hud_step_number; }
+
 // Mech3.exe 1.2 @ 0x0043c820: the debug overlays (hooked), the layer's own
 // objects, the timer, the objectives and the radar; the reticle's aim state
 // while it is 5 (none set this frame), then the reticle. With the fixed step
@@ -3642,11 +3654,7 @@ void Hud::lock_step(float dt) {
   // from (follow) and TARGET projects through: grown or shrunk here, where
   // the exe's reticle update did it, between the aim state and the lock timer.
   reticle.zoom.grow(dt);
-  // Ours (#715): this step's size, for drawing between steps. One lock_step
-  // runs a step (the viewed mech's), so the count tells a window whether the
-  // step before was its own.
-  static uint32_t hud_steps = 0;
-  reticle.zoom.step_done(++hud_steps);
+  reticle.zoom.step_done(hud_step_number());  // ours (#715): this step's size, for drawing between steps
   reticle.lock_tick(dt);
   reticle.state = 5;
 }

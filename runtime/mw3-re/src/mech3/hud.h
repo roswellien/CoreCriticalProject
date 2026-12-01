@@ -1123,6 +1123,10 @@ void set_hud_hooks(HudHooks* h);
 // once a step; the drawn frame's HUD update then leaves both out.
 void set_hud_in_steps(bool in_steps);
 bool hud_in_steps();
+// Ours (#715): every fixed step counted (program_hud_step, whatever the view),
+// so a zoom window can tell whether it was stepped on the step just before.
+void count_hud_step();
+uint32_t hud_step_number();
 
 // The timer (+0x18410): a FontText "00:00:00.00" at (0x244, 0x0f) in
 // mech_string, set as it is made (vtable 0x005bc598, FontText's slots).

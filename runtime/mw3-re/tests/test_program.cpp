@@ -5752,10 +5752,6 @@ TEST(mission_c1m1_hud_zoom_opens_between_steps_headless) {
   int drawn_after_reopen = 0;
   int shut_steps = 0;  // steps that left it at scale 0 after closing
   int reopen_shrinks = 0;  // drawn frames after the reopening narrower than the one before
-  // The triangle's cut (#715): a step's triangle around the zoom window's
-  // center, larger than it, cut to the window at a smaller drawn size, then
-  // the step's cut put back. Round: the lines inside the drawn circle; box:
-  // the cut rect is the drawn one. Either way, back exactly after cut_back.
   // A window not stepped on the step before (the view was on another mech) or
   // run outside the steps since (fixed step off) blends from nothing out of
   // date: its first step back has both ends at that step's size.
@@ -5780,9 +5776,20 @@ TEST(mission_c1m1_hud_zoom_opens_between_steps_headless) {
     z.rect_zoom_used = 1.0f;
     z.step_done(z.last_step_number + 1);  // the very next step: blended as usual
     if (z.rect_zoom_previous != 0.25f) ++missed_step_blends;
+    // follow outside the steps (fixed step off) marks the window, so its next
+    // step is a cut; at its own last place, so its size doesn't change.
+    z.left_steps = false;
+    mech3::set_hud_in_steps(false);
+    z.follow(z.rect_args[0] + z.base_w / 2, z.rect_args[1] + z.base_h / 2);
+    mech3::set_hud_in_steps(true);
+    if (!z.left_steps) ++missed_step_blends;
     z.rect_zoom_previous = kept.previous, z.rect_zoom_current = kept.current, z.rect_zoom_used = kept.used;
     z.left_steps = kept.left_steps, z.shut_this_step = kept.shut, z.last_step_number = kept.last_step_number;
   };
+  // The triangle's cut (#715): a step's triangle around the zoom window's
+  // center, larger than it, cut to the window at a smaller drawn size, then
+  // the step's cut put back. Round: the lines inside the drawn circle; box:
+  // the cut rect is the drawn one. Either way, back exactly after cut_back.
   bool triangle_checked = false;
   int triangle_cut_wrong = 0, triangle_not_put_back = 0;
   auto check_triangle_cut = [&](mech3::Hud& h, bool round) {
