@@ -367,6 +367,195 @@ def model_cases():
     return out
 
 
+TG, AV, RG, DT, IP, AN = ('m1/targets.zrd.json', 'm1/aiv.zrd.json', 'm1/reg_a.zrd.json', 'reader/detail.zrd.json',
+                          'interp.json', 'anim/metadata.json')
+
+
+def targets_base():
+    return ['satdish', [2, 'destroy_anim', ['dish_destroy'], 'target', ['satdish'], 'centroid', ['satdish', [0.0, 1.0, 0.0]],
+                        'health', [35.0], 'name', ['MSG_DISH'], 'radar', ['true'], 'height', [4.0],
+                        'health_below', ['dish_hit', 1, 35.0, 'dish_down', 1, 0.0], 'translate_to_anim_root'],
+            'tower', [1, 'destroy_anim', ['tower_fall'], 'height', 12.0]]
+
+
+def order(region='reg_a', valve='valve_a'):
+    return [1, 0, 0.25, 0, 0, 0.999, 0, 0.8, 1, region, 0, 0.0, 0, 60.0, 1, valve, 0]
+
+
+P8 = [1.0, 2.0, 3.0, 4.0, 5, 6.0, 7.0, 8.0, 9.0, 1, 0, 1.0, 2.0, 1, 0, 1, 0]
+
+
+def aiv_base():
+    return ['Enemy_01', [3, [1.0, 2.0, 3.0], 90.0, 2, 'params', [100.0, 1, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0],
+                         'p2', [1, 0, 1, 0, 0.5, 0.5, 0.5, 0.5], 'p6', [1, 0.5, 2, 3], 'p8', P8,
+                         'p9', [1.0, 2.0, 3.0, 1, 4.0], 'p10', [1.0, 2], 'p12', ['madcat', 0, 1], 'p13', [1],
+                         'pilot', ['MSG_PILOT', 'can_configure', [1]], 'skin', [0], 'lancemate', ['off'],
+                         'sound_tag', ['dom'], 'vlist', [order(), order(0, 'valve_b')]],
+            'player', [0, [0.0, 0.0, 0.0], 0.0, 1]]
+
+
+def detail_base():
+    return ['VMode', [[['CPU_CLASS', '>=', 'CPU_CLASS_PENTIUM_PRO'], 'ZVID_640x480x16'], ['DEFAULT', 'ZVID_320x240x16']],
+            'Lighting', [[['CPU_MHZ', '>', 200], 'TRUE'], ['DEFAULT', 'FALSE']]]
+
+
+def interp_base():
+    return [{'name': 'c1.gs', 'lines': ['set DB c1  # the world', 'source support\\common.gw', 'source support\\%DB%.gw',
+                                        'ifdef HARDWARE', 'SetVertexShading on', 'endif', 'FindNode horscroll',
+                                        'Object3DSetScrollAlways on 0.015 0.0', 'CameraSetFOV 90.0, 70.0',
+                                        'SEQSetLoop 1', 'LensFlareTexture 0 lflare1', 'mkdir saves']},
+            {'name': 'Support\\common.gw', 'lines': ['', '# a comment', 'Quit']}]
+
+
+def mission_cases():
+    out = []
+    E7 = ('E7', DT, 1, 'detail.zrd')
+
+    def case(name, edit=None, expect=(), raw=None, only=None):
+        """edit(files) changes the base objects; raw gives a file's text as is; only keeps just those files."""
+        objs = {TG: targets_base(), AV: aiv_base(), DT: detail_base(), IP: interp_base(),
+                AN: {'anim_def_names': ['satdish-dish_destroy01', 'tower-tower_fall']}}
+        if edit:
+            edit(objs)
+        texts = {f: json.dumps(v, indent=2) if f in (IP, AN) else text(v) for f, v in objs.items()}
+        texts[RG] = '[]'
+        texts.update(raw or {})
+        if only:
+            texts = {f: t for f, t in texts.items() if f in only}
+        out.append({'name': 'missions: ' + name, 'files': texts, 'rows': None,
+                    'expected': [(c, f, line(texts[f]) if callable(line) else line, w(texts[f]) if callable(w) else w)
+                                 for c, f, line, w in expect]})
+
+    def put(f, value):
+        return lambda o: o.__setitem__(f, value)
+
+    case('clean', expect=[E7])
+    case('another reader file and the archive\'s list are not checked',
+         raw={'m1/valves.zrd.json': '[5]', 'm1/manifest.json': '{', 'metadata.json': '{"mission": "x"}'},
+         expect=[E7])
+    case('targets: not JSON', raw={TG: text(targets_base())[:-2] + ',]'}, only=(TG,),
+         expect=[('O0', TG, lambda t: t.count('\n') + 1, None)])
+    case('targets: not a list of records', raw={TG: '[5]'}, only=(TG,), expect=[('O0', TG, 1, None)])
+    case('targets: an empty file', raw={TG: '[\n  null\n]'}, only=(TG,))
+    case('targets: twice, and a value that isn\'t a list',
+         put(TG, targets_base() + ['tower', [1, 'destroy_anim', ['tower_fall']], 'x', 'oops']), only=(TG, AN),
+         expect=[('O6', TG, lambda t: line_of(t, '"tower"', nth=2), 'tower'),
+                 ('O1', TG, lambda t: line_of(t, '"oops"'), 'x')])
+    case('targets: no side, nothing after a key, no destroy_anim',
+         put(TG, ['x', ['destroy_anim', ['a']]]), only=(TG,),
+         expect=[('O2', TG, lambda t: line_of(t, '"destroy_anim"'), 'x'),
+                 ('O7', TG, lambda t: line_of(t, '"destroy_anim"') + 1, 'x'),
+                 ('O4', TG, lambda t: line_of(t, '"x"') + 1, 'x')])
+    case('targets: wrong forms, and an animation the world lacks',
+         put(TG, ['bad', [2, 'helth', [5.0], 'height', ['tall'], 'name', [5], 'target', [3], 'centroid', ['c', [1.0]],
+                          'radar', 'on', 'health_below', [77, 1, 2.0, 'v'], 'health', [35], 'destroy_anim', ['nope']]]),
+         only=(TG, AN),
+         expect=[('O7', TG, lambda t: line_of(t, '"helth"'), 'bad: helth'),
+                 ('F1', TG, lambda t: line_of(t, '"height"'), 'bad'),
+                 ('F1', TG, lambda t: line_of(t, '"name"') + 1, 'bad'),
+                 ('F1', TG, lambda t: line_of(t, '"target"') + 1, 'bad'),
+                 ('F1', TG, lambda t: line_of(t, '"c"') + 1, 'bad'),
+                 ('O3', TG, lambda t: line_of(t, '"radar"'), 'bad'),
+                 ('O7', TG, lambda t: line_of(t, '"on"'), 'bad: on'),
+                 ('F2', TG, lambda t: line_of(t, '"health_below"') + 1, 'bad'),
+                 ('F1', TG, lambda t: line_of(t, '77'), 'bad'),
+                 ('F1', TG, lambda t: line_of(t, '35'), 'bad'),
+                 ('O5', TG, lambda t: line_of(t, '"nope"'), 'bad')])
+    case('targets: a value spelled like a key', put(TG, ['sh', [2, 'target', ['name'], 'name', ['MSG'],
+                                                              'destroy_anim', ['a']]]), only=(TG,),
+         expect=[('O8', TG, lambda t: line_of(t, '"name"'), 'sh')])
+    case('aiv: not JSON', raw={AV: '[\n  ["x"'}, only=(AV,), expect=[('V0', AV, 2, None)])
+    case('aiv: not a list of records', raw={AV: '[5]'}, only=(AV,), expect=[('V0', AV, 1, None)])
+    case('aiv: a value that isn\'t a list, too short', put(AV, ['x', 'oops', 'y', [1, [0.0, 0.0, 0.0]]]), only=(AV,),
+         expect=[('V1', AV, lambda t: line_of(t, '"oops"'), 'x'),
+                 ('V2', AV, lambda t: line_of(t, '"y"') + 1, 'y')])
+    case('aiv: no place, and a tag where the side goes', put(AV, ['x', [1, 5.5, 0.0, 'vlist', []]]), only=(AV,),
+         expect=[('V2', AV, lambda t: line_of(t, '5.5'), 'x'),
+                 ('V2', AV, lambda t: line_of(t, '"vlist"'), 'x'),
+                 ('V7', AV, lambda t: line_of(t, '"vlist"') + 1, 'x')])
+    case('aiv: tags', put(AV, ['Enemy_02', [3, [1.0, 2.0, 3.0], 90.0, 2, 'p99', [1], 'params', 55, 'p3', [1, 2, 3, 4, 5, 6],
+                                            'p8', P8, 'pilot', [5, 'can_configure', ['maybe']],
+                                            'lancemate', ['maybe'], 'p12', [0, 1, 1], 'p2', [1.5, 0, 1, 'x', 0.5]]]),
+         only=(AV,),
+         expect=[('V7', AV, lambda t: line_of(t, '"p99"'), 'Enemy_02: p99'),
+                 ('V3', AV, lambda t: line_of(t, '"params"'), 'Enemy_02: params'),
+                 ('V7', AV, lambda t: line_of(t, '55'), 'Enemy_02'),
+                 ('V5', AV, lambda t: line_of(t, '"p3"'), 'Enemy_02: p3'),
+                 ('F1', AV, lambda t: line_of(t, '"pilot"') + 1, 'Enemy_02'),
+                 ('F1', AV, lambda t: line_of(t, '"can_configure"'), 'Enemy_02'),
+                 ('F1', AV, lambda t: line_of(t, '"lancemate"') + 1, 'Enemy_02'),
+                 ('V4', AV, lambda t: line_of(t, '"p12"') + 1, 'Enemy_02'),
+                 ('F2', AV, lambda t: line_of(t, '"p2"') + 1, 'Enemy_02'),
+                 ('V5', AV, lambda t: line_of(t, '"Enemy_02"') + 1, 'Enemy_02')])
+    case('aiv: raw numbers', put(AV, ['x', [3.0, [1, 2.0, 3.0], 90, 2, 'params', [100, 1.5, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0,
+                                                                                 8.0], 'p13', ['on']]]),
+         only=(AV,),
+         expect=[('F1', AV, lambda t: line_of(t, '3.0'), 'x'), ('F1', AV, lambda t: line_of(t, '1,'), 'x'),
+                 ('F1', AV, lambda t: line_of(t, '90'), 'x'), ('F1', AV, lambda t: line_of(t, '100'), 'x'),
+                 ('F1', AV, lambda t: line_of(t, '1.5'), 'x'), ('F1', AV, lambda t: line_of(t, '"on"'), 'x')])
+    case('aiv: names', put(AV, ['Alan_Matila', [0, [0.0, 0.0, 0.0], 0.0, 1, 'p12', ['mech_x', 0, 0], 'skin', [0]],
+                                'Epona_Rhi2', [0, [0.0, 0.0, 0.0], 0.0, 1, 'sound_tag', [5]],
+                                'Dominic_Pain', [0, [0.0, 0.0, 0.0], 0.0, 1, 'sound_tag', 'dom'],
+                                'Enemy_09', [3, [1.0, 2.0, 3.0], 90.0, 2, 'vlist', [order('reg_a', 'skin')], 'skin', [0]],
+                                'Enemy_09', [0, [0.0, 0.0, 0.0], 0.0]]),
+         only=(AV, RG),
+         expect=[('V6', AV, lambda t: line_of(t, '"Enemy_09"', nth=2), 'Enemy_09'),
+                 ('V4', AV, lambda t: line_of(t, '"mech_x"'), 'Alan_Matila'),
+                 ('V9', AV, lambda t: line_of(t, '"Alan_Matila"') + 1, 'Alan_Matila'),
+                 ('F1', AV, lambda t: line_of(t, '"sound_tag"') + 1, 'Epona_Rhi2'),
+                 ('V10', AV, lambda t: line_of(t, '"skin"', nth=2), 'Enemy_09')])
+    case('aiv: orders', put(AV, ['Enemy_03', [3, [1.0, 2.0, 3.0], 90.0, 2, 'vlist', [55, order('reg_zz'), order(7, 'v'),
+                                                                                  order()[:10]]],
+                                 'Enemy_04', [3, [1.0, 2.0, 3.0], 90.0, 2, 'p13', [1], order(), order()],
+                                 'Enemy_05', [3, [1.0, 2.0, 3.0], 90.0, 2, 'vlist', [order()], order()]]),
+         only=(AV, RG),
+         expect=[('V3', AV, lambda t: line_of(t, '55'), 'Enemy_03'),
+                 ('V11', AV, lambda t: line_of(t, '"reg_zz"'), 'Enemy_03: reg_zz'),
+                 ('V3', AV, lambda t: line_of(t, '7'), lambda t: 'Enemy_03: order on line %d' % (line_of(t, '7') - 10)),
+                 ('F2', AV, lambda t: line_of(t, '"reg_a"') - 10,
+                  lambda t: 'Enemy_03: order on line %d' % (line_of(t, '"reg_a"') - 10)),
+                 ('V8', AV, lambda t: line_of(t, '"p13"') + 4, 'Enemy_04'),
+                 ('V8', AV, lambda t: line_of(t, '"reg_a"', nth=5) - 10, 'Enemy_05')])
+    case('aiv: no region files, no region check', put(AV, ['x', [3, [1.0, 2.0, 3.0], 90.0, 2, 'vlist', [order('reg_zz')]]]),
+         only=(AV,))
+    case('detail: not a list of settings', raw={DT: '[5]'}, only=(DT,), expect=[('E0', DT, 1, None)])
+    case('detail: not JSON', raw={DT: '['}, only=(DT,), expect=[('E0', DT, 1, None)])
+    case('detail: settings', put(DT, ['VMode', [[['CPU_CLAS', '=>', 'BOGUS'], 'ZVID_9'], ['DEFAULT', 'ZVID_320x240x16'],
+                                                ['DEFAULT', 'X']],
+                                      'SoundAPI', [['DEFAULT', 'SOUND_API_DSOUND']], 'Lighting', 'TRUE',
+                                      'Shadow', [55, ['DEFAULT'], ['ALWAYS', 'TRUE'], [['RAM_KB', '>'], 'TRUE'],
+                                                 [['VIDEO_KB', '>', 100], ['TRUE']]],
+                                      'VMode', [['DEFAULT', 'ZVID_320x240x16']]]),
+         only=(DT,),
+         expect=[('E4', DT, lambda t: line_of(t, '"CPU_CLAS"'), 'VMode'),
+                 ('E4', DT, lambda t: line_of(t, '"=>"'), 'VMode'),
+                 ('E5', DT, lambda t: line_of(t, '"BOGUS"'), 'VMode'),
+                 ('E5', DT, lambda t: line_of(t, '"ZVID_9"'), 'VMode'),
+                 ('E6', DT, lambda t: line_of(t, '"DEFAULT"', nth=2) - 1, 'VMode'),
+                 ('E1', DT, lambda t: line_of(t, '"SoundAPI"'), 'SoundAPI'),
+                 ('E2', DT, lambda t: line_of(t, '"TRUE"'), 'Lighting'),
+                 ('E3', DT, lambda t: line_of(t, '55'), 'Shadow'),
+                 ('E3', DT, lambda t: line_of(t, '"DEFAULT"', nth=4) - 1, 'Shadow'),
+                 ('E4', DT, lambda t: line_of(t, '"ALWAYS"'), 'Shadow'),
+                 ('E4', DT, lambda t: line_of(t, '"RAM_KB"') - 1, 'Shadow'),
+                 ('E4', DT, lambda t: line_of(t, '"VIDEO_KB"'), 'Shadow'),
+                 ('E5', DT, lambda t: line_of(t, '"TRUE"', nth=4) - 1, 'Shadow'),
+                 ('E1', DT, lambda t: line_of(t, '"VMode"', nth=2), 'VMode'), E7])
+    case('scripts: not the scripts', raw={IP: '{"x": 1}'}, only=(IP,), expect=[('I0', IP, None, None)])
+    case('scripts: commands', put(IP, [{'name': 'c1.gs', 'lines': [
+        'Object3DSetScrllAlways on 0.1 0.1', 'CameraSetFOVwide 90.0 70.0', 'SEQFoo', 'Idle 1', 'FindNode',
+        'CameraSetFOV wide 70.0', 'SetVertexShading 1', 'source support\\missing.gw',
+        'FindNode a b c d e f g h i j k l m n o p q', 'CameraSetFOVwide 1.0 1.0', 'ifdef X', 'ifndef Y', 'endif',
+        'CameraSetRot 1.0 2.0 3.0', 'LoadGameGen x']}]), only=(IP,),
+         expect=[('I3', IP, None, 'c1.gs line 5'), ('I4', IP, None, 'c1.gs line 6'), ('I4', IP, None, 'c1.gs line 7'),
+                 ('I5', IP, None, 'c1.gs: support\\missing.gw'), ('I6', IP, None, 'c1.gs line 9'),
+                 ('I1', IP, None, 'c1.gs: Object3DSetScrllAlways'), ('I2', IP, None, 'c1.gs: CameraSetFOVwide'),
+                 ('I1', IP, None, 'c1.gs: SEQFoo'), ('I1', IP, None, 'c1.gs: Idle'),
+                 ('I2', IP, None, 'c1.gs: CameraSetRot'), ('I1', IP, None, 'c1.gs: LoadGameGen'),
+                 ('I7', IP, None, 'c1.gs line 11')])
+    return out
+
+
 def load_python(path):
     spec = importlib.util.spec_from_file_location('check_mech_under_test', path)
     module = importlib.util.module_from_spec(spec)
@@ -547,7 +736,91 @@ def against_sources():
              re.findall(r'\{"(\w+)", (\d)\}', names[names.index('kMechs[19]'):names.index('kEquipment[15]')])}
     if mechs != fields['mechs']:
         bad.append(f'the table\'s mechs are not the game\'s: {mechs}')
+    return bad + against_mission_sources(fields)
+
+
+def body_of(text, start, end):
+    return text[text.index(start):text.index(end, text.index(start))]
+
+
+def against_mission_sources(fields):
+    """The targets keys and aiv tags are the ported readers' (zrdraiv.cpp), detail.zrd's names, conditions, operators
+    and settings are the settings loader's (options.cpp), and the script commands, their matching lengths and order
+    are the interpreter's (zinterp_parse.cpp), with an argument list for each from the modding reference."""
+    bad = []
+    aiv = (SRC / 'mech3/zrdraiv.cpp').read_text()
+    target = aiv[aiv.index('"destroy_anim"') - 2000:aiv.index('"health_below"') + 200]
+    target = target[target.index('auto find = [&]'):]
+    tkeys = set(re.findall(r'find\((?:value, )?"(\w+)"\)', target))
+    switches = re.findall(r'\{"(\w+)", 0x[0-9a-f]+\}', target)
+    if tkeys | set(switches) != set(fields['targets']['keys']) or switches != fields['targets']['switches']:
+        bad.append(f'targets: the keys are not the reader\'s: {sorted(tkeys)} and the switches {switches}')
+    vehicle = aiv[aiv.index('find("params")') - 200:aiv.index('find("mech3")') + 20]
+    tags = set(re.findall(r'find\((?:value, )?"(\w+)"\)', vehicle))
+    a = fields['aiv']
+    mine = set(a['tags']) | set(a['other']) | set(a['old'])
+    if tags != mine:
+        bad.append(f'aiv: the tags {sorted(mine)} are not the reader\'s {sorted(tags)}')
+    known = re.findall(r'strcmp\(name, "(\w+)"\) == 0', aiv[aiv.index('find(value, "sound_tag")'):])[:5]
+    if [n for n in known if n not in a['voices']] != a['misspelt']:
+        bad.append(f'aiv: the misspelt voices {a["misspelt"]} are not the ones the rebuild knows: {known}')
+    opts = (SRC / 'mech3/options.cpp').read_text()
+    named = {k: int(v) for k, v in re.findall(r'\{"(\w+)", (\d+)\}', body_of(opts, 'kNamed[] = {', '};'))}
+    d = fields['detail']
+    if named != d['values']:
+        bad.append(f'detail: the values are not kNamed: {named}')
+    cond = body_of(opts, '"DEFAULT"', '\n}\n')
+    if re.findall(r'strcmp\(name, "(\w+)"\)', cond) != d['conditions']:
+        bad.append(f'detail: the conditions {d["conditions"]} are not the loader\'s')
+    if re.findall(r'strcmp\(op, "([^"]+)"\)', body_of(opts, 'int32_t compare(', '\n}\n')) != d['ops']:
+        bad.append(f'detail: the operators {d["ops"]} are not compare()\'s')
+    reads = re.findall(r'\bd\((?:hw \? )?"(\w+)"(?: : "(\w+)")?', opts)
+    reads = {w for pair in reads for w in pair if w}
+    if reads != set(d['read']):
+        bad.append(f'detail: the settings {sorted(d["read"])} are not the ones read: {sorted(reads)}')
+    src = (SRC / 'gamez/zinterp/zinterp_parse.cpp').read_text()
+
+    def names(text):  # [name, length], -1 for an exact match, in the order the interpreter tries them
+        return [[m.group(1) or m.group(3), int(m.group(2), 0) if m.group(2) else -1] for m in
+                re.finditer(r'\bis\(argv0, "(\w+)", (\w+)\)|\b(?:exact\(argv0|argv0_is\(in), "(\w+)"\)', text)]
+
+    i = fields['interp']
+    if names(body_of(src, 'bool preprocess(', '\n}\n')) != i['pre']:
+        bad.append('interp: the preprocessor\'s words are not the table\'s')
+    letters = {}
+    for m in re.finditer(r'^Result letter_(\w+)\(Interp& in, const char\* argv0\) \{', src, re.M):
+        letters[m.group(1).upper()] = names(body_of(src, m.group(0), '\n}\n'))
+    disp = body_of(src, 'bool dispatch(', '\n}\n')
+    for letter, call in re.findall(r"case '(\w)':(?: case '\w':)?\s*r = (is\(argv0[^)]*\))", disp):
+        letters[letter] = names(call)
+    if letters != i['letters']:
+        diff = sorted(k for k in set(letters) | set(i['letters']) if letters.get(k) != i['letters'].get(k))
+        bad.append(f'interp: the commands under {diff} are not the interpreter\'s')
+    ref = (SRC / 'upgrades/reference/reference_interp.cpp').read_text()
+    types = {n: k for n, k in re.findall(r'\{"(?:command|MW3)", "(\w+)", "([^"]*)"', ref) if n != 'SEQ'}
+    if types != i['types']:
+        bad.append(f'interp: the argument lists are not the modding reference\'s: '
+                   f'{sorted(set(types.items()) ^ set(i["types"].items()))[:6]}')
+    if 'argv0_is(in, "WorldSetGravity")' not in (SRC / 'mech3/mech3_interp.cpp').read_text():
+        bad.append('interp: MW3\'s WorldSetGravity is no longer matched by its exact name')
+    commands = {n for k, v in letters.items() for n, _ in v if n != 'SEQ'} | {'WorldSetGravity'}
+    if set(types) - commands:
+        bad.append(f'interp: the reference has commands the interpreter lacks: {sorted(set(types) - commands)}')
     return bad
+
+
+def against_wanted():
+    """The page keeps the files the check reads from a dropped zip or folder and skips the rest."""
+    want = {'reader/dfn_madcat.zrd.json': 'reader', 'sounds.zrd.json': 'reader', 'm1/targets.zrd.json': 'reader',
+            'm1/aiv.zrd.json': 'reader', 'm1/reg_inside_c4m7.zrd.json': 'reader', 'anim/metadata.json': 'reader',
+            'reader/detail.zrd.json': 'reader', 'interp.json': 'reader', 'rows.txt': 'rows',
+            'mech_madcat.flt.json': 'model', 'mech_madcat_hud.flt.json': None, 'm1/valves.zrd.json': None,
+            'm1/manifest.json': None, 'reg_x.json': None}
+    r = subprocess.run(['node', '-e', 'const M = require(process.argv[1]); const names = JSON.parse(process.argv[2]);'
+                        'process.stdout.write(JSON.stringify(names.map(n => M.wanted(n))))', str(JS),
+                        json.dumps(list(want))], capture_output=True, text=True, timeout=60)
+    got = dict(zip(want, json.loads(r.stdout))) if not r.returncode else r.stderr.strip()[:300]
+    return [] if got == want else [f'wanted: got {got}']
 
 
 def against_marks():
@@ -560,10 +833,14 @@ def against_marks():
     at(dfn, 'recoil_slide')[0] = '1.5.0'
     c = [{'name': 'marks', 'files': {SND: text(snd), 'dfn_strider.zrd.json': text(dfn), FILE: text(dfn)},
           'rows': None, 'expected': []}]
+    aiv = ['Alan_Matilla', [0, [0.0, 0.0, 0.0], 0.0, 1, 'skin', [0]], 'Alan_Matila', [0, [0.0, 0.0, 0.0], 0.0, 1, 'skin', [0]]]
+    c[0]['files'].update({'c1/aiv.zrd.json': text(aiv)})
     py, js = run_py(PY, c), run_js(JS, c)
-    got = sorted((p['code'], p['file'], p['where'], bool(p.get('stock'))) for p in py[0]['problems'])
-    want = [('A7', SND, 'set mech: mech_heat_critical', True), ('A7', SND, 'set mech: snd_new', False),
-            ('M14', FILE, 'madcat', False), ('M14', 'dfn_strider.zrd.json', 'strider', True)]
+    got = sorted((p['code'], p['file'], p['where'], bool(p.get('stock')), p['severity']) for p in py[0]['problems'])
+    want = [('A7', SND, 'set mech: mech_heat_critical', True, 'note'), ('A7', SND, 'set mech: snd_new', False, 'note'),
+            ('M14', FILE, 'madcat', False, 'note'), ('M14', 'dfn_strider.zrd.json', 'strider', True, 'note'),
+            ('V9', 'c1/aiv.zrd.json', 'Alan_Matila', False, 'warning'),
+            ('V9', 'c1/aiv.zrd.json', 'Alan_Matilla', True, 'note')]
     bad = [] if got == want else [f'marks: got {got}, wanted {want}']
     if py != js:
         bad.append('marks: python and the page differ')
@@ -600,6 +877,41 @@ def against_stock(folder, mechlib=None):
     return bad
 
 
+def against_missions(folder):
+    """Every stock mission reader (DIR/missions/<world>-reader*/, unzbd's exports), each world's anim names
+    (DIR/anim-<world>/metadata.json), detail.zrd (DIR/reader/detail.zrd.json) and interp.zbd's scripts
+    (DIR/interp.json): both sides agree, and only the game's own known faults are reported, all marked, as notes
+    (docs/discoveries.md): c4's two Instant Action records with loose orders, c4b mission 6's two regions, the two
+    misspelled Alan_Mattila records, four auxname keys in c4b mission 5, SoundAPI, and the script commands the exe
+    lacks (LoadGameGen, GameGenSetWorld, SetModelDirectory) and c1's Object3DSetScrllAlways."""
+    root = Path(folder)
+    files = {}
+    for d in sorted(root.glob('missions/*-reader*')):
+        if d.is_dir():
+            files.update({str(p.relative_to(root)): p.read_text() for p in sorted(d.glob('*.json'))})
+    files.update({str(p.relative_to(root)): p.read_text() for p in sorted(root.glob('anim-*/metadata.json'))})
+    for name in ('reader/detail.zrd.json', 'interp.json'):
+        if (root / name).exists():
+            files[name] = (root / name).read_text()
+    c = [{'name': 'stock missions', 'files': files, 'rows': None, 'expected': []}]
+    py, js = run_py(PY, c), run_js(JS, c)
+    s = py[0]['summary']
+    counts = (s['targets'], s['vehicles'], s['orders'], s['settings'], s['scripts'])
+    bad = [] if counts == (127, 768, 2573, 26, 44) else [
+        f'stock missions: {counts} targets, vehicles, orders, settings, scripts; wanted (127, 768, 2573, 26, 44)']
+    got = sorted((x['code'], x['severity']) for x in py[0]['problems'])
+    want = sorted([('I1', 'note')] * 21 + [('O7', 'note')] * 4 + [('V11', 'note')] * 3 + [('V9', 'note')] * 2 +
+                  [('V8', 'note')] * 2 + [('E1', 'note'), ('E7', 'note')])
+    if got != want:
+        bad.append(f'stock missions: got {got}, wanted {want}')
+    unmarked = [(p['code'], p['file'], p['where']) for p in py[0]['problems'] if not p.get('stock')]
+    if unmarked:
+        bad.append(f'stock missions: not marked as also in the stock game: {unmarked}')
+    if py != js:
+        bad.append('stock missions: python and the page differ')
+    return bad
+
+
 def tagged(path, marker):
     return [i for i, line in enumerate(path.read_text().splitlines()) if marker in line]
 
@@ -628,12 +940,14 @@ def broken_copy(path, index, folder):
 
 
 def main(argv):
-    all_cases = cases() + sound_cases() + model_cases()
+    all_cases = cases() + sound_cases() + model_cases() + mission_cases()
     py, js = run_py(PY, all_cases), run_js(JS, all_cases)
-    failures = judge(all_cases, py, js) + against_sources() + against_marks()
+    failures = judge(all_cases, py, js) + against_sources() + against_marks() + against_wanted()
     if '--stock' in argv:
         failures += against_stock(argv[argv.index('--stock') + 1],
                                   argv[argv.index('--mechlib') + 1] if '--mechlib' in argv else None)
+    if '--missions' in argv:
+        failures += against_missions(argv[argv.index('--missions') + 1])
     for f in failures:
         print('FAIL', f)
     rules = sorted({line.split('rule:')[1].split()[0] for line in PY.read_text().splitlines() if '# rule:' in line})

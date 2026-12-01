@@ -214,8 +214,41 @@ that isn't a keyword renames the group), its keywords' numbers, a group name twi
 that doesn't exist. The game's own file gives notes only: three `VOICE_QUEUE`s, the AMS's `3D` list, the six ammo groups'
 `PLAY_COUNT`, and six names that point nowhere (`docs/discoveries.md`, Sound).
 
-Each report the game's own files raise too (these 19 notes) is marked "also in the stock game", so a mod's checks show
-which faults came with the game; the list is `stock_notes` in `web/mech-check.js`'s table.
+### Checking a mission's files (targets, aiv, detail.zrd, the scripts)
+
+The same tool checks the files modders reach less often. Each mission's reader archive (`unzbd mw reader
+"zbd/c1/reader1.zbd" c1-reader1.zip`, one per mission) holds `targets.zrd.json`, `aiv.zrd.json` and the regions
+`reg_*.zrd.json`; the world's `anim.zbd` (`unzbd mw anim`) gives `metadata.json` with its animations' names; the main
+`reader.zbd` holds `detail.zrd.json`; and `unzbd mw interp "zbd/interp.zbd" interp.json` writes the scripts:
+
+    python tools/weapon-patch/check_mech.py c1-reader1/targets.zrd.json c1-reader1/aiv.zrd.json c1-reader1/reg_*.zrd.json anim-c1/metadata.json
+    python tools/weapon-patch/check_mech.py detail.zrd.json interp.json
+
+- `targets.zrd`: each target's side first, its keys and their lists, `health_below` in threes, and a `destroy_anim`
+  the world's animations have (an animation of that node whose name starts that way): without one the game makes no
+  target, and a target with no `destroy_anim` at all keeps none of its health, name or switches.
+- `aiv.zrd`: each vehicle's kind, place, facing and side, its tags and their numbers (the game copies each number's
+  bytes as they are, so a whole number where a decimal goes reads as almost 0, and the other way round as a huge
+  wrong number), `p12`'s mech, orders inside `vlist` (one left loose outside it is skipped by the original), each
+  order's 17 items and its region (one with no `reg_<name>.zrd` beside the file acts as if it had none), and the three
+  lancemates' names, which get their radio voices only spelled exactly.
+- `detail.zrd`: the settings the game reads, each a list of ( condition value ) pairs, the conditions' names and
+  operators, the value names (exact, capitals too), and pairs after a `DEFAULT`, which the game never reaches. It sets
+  the options only on a first start.
+- The scripts: every command as the interpreter matches it (by its first letter, then by name or by its first few
+  letters), so it names words the game skips and words it runs as another command, missing or wrong arguments,
+  `source` naming no script, more than 16 words on a line, and an `ifdef` with no `endif`.
+
+A record's value spelled like one of its keys is reported too: the game looks a key up anywhere in the record, so it
+takes the first match.
+
+The shipped files give notes only: the scripts' commands the exe lacks (`LoadGameGen`, `GameGenSetWorld`,
+`SetModelDirectory`) and c1's `Object3DSetScrllAlways`, four `auxname` keys in c4b mission 5, two Instant Action records
+with orders outside `vlist`, three regions c4b mission 6 lacks, two misspelled `Alan_Mattila` records, `SoundAPI` in
+`detail.zrd`, and a note that `detail.zrd` counts only on a first start (`docs/discoveries.md`).
+
+Each report the game's own files raise too (the 19 above and these 33) is marked "also in the stock game" and shown as a
+note, so a mod's checks show which faults came with the game; the list is `stock_notes` in `web/mech-check.js`'s table.
 
 ### Picking a message id
 
@@ -314,6 +347,10 @@ modding reference's dfn registry and the mech readers (mech_reader.cpp, player_v
 mech_names.cpp, its sound words to the sound readers (zsnd_init.cpp, zsnd_grp.cpp, sound_extra.cpp) and its part names
 and build order to mech_names.cpp and mech_build.cpp, and with `--stock DIR` (a folder of `unzbd`'s reader files) checks
 the 19 shipped mechs and `sounds.zrd` give only the notes above; `--mechlib DIR` adds the shipped mech models.
+`--missions DIR` checks every shipped mission's reader files (`DIR/missions/<world>-reader*/`), each world's
+`DIR/anim-<world>/metadata.json`, `DIR/reader/detail.zrd.json` and `DIR/interp.json` the same way, and the targets keys,
+vehicle tags, detail.zrd's names and the script commands are held to zrdraiv.cpp, options.cpp, zinterp_parse.cpp and the
+modding reference.
 
 Run from the top of this repository, with the official 1.2 install at `game/mw3-1.2/` (`Mech3.exe`, `Mech3Msg.dll`, `IFORCE2.dll`,
 `zbd/reader.zbd`). They use `tests/differential/original.py`, the repository's emulator harness; `test_proxy.py` also needs mingw and takes about

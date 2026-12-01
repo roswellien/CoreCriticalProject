@@ -2644,6 +2644,11 @@ file (docs/assets.md, Data versions):
   triggers (`health_below`) fire from the highest threshold down as its
   health drops, all at once when it is destroyed. If two objects share a
   name, only the first gets the triggers.
+- **The lava tubes' second names go unread.** The four delivery sources in
+  operation 4's mission 5 (the c4b world, `quad1` to `quad4`) each carry an
+  `auxname` ("Delivery Source1" and so on) in targets.zrd, a key only the
+  AI's nav points read. Targets never look at it; their HUD name comes from
+  `name`. Nothing is lost in play.
 - **Old formats still load.** The vehicle reader also understands an older
   layout of the AI settings (tags p3, p4, p5, p7) that no shipped mission
   uses, and complains if a file mixes it with the new one.

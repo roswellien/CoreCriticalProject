@@ -35,12 +35,16 @@
     every node an animation names is in that world (an anim.zbd beside a world without its nodes crashes the mission as
     it starts), and every animation and model a weapon names is there.</p>
   <div id="gamez-check"><p>This check needs JavaScript.</p></div>
-  <h2 class="display" id="mechs">Mechs and sounds (dfn, sounds.zrd, mechlib)</h2>
+  <h2 class="display" id="mechs">Mechs, sounds and missions (dfn, sounds.zrd, mechlib, targets, aiv, detail, interp)</h2>
   <p>Give it a mech's <code>dfn_&lt;mech&gt;.zrd.json</code> from <code>reader.zbd</code> and its models from
     <code>mechlib.zbd</code> (<code>mech_&lt;mech&gt;.flt.json</code> and <code>mech_&lt;mech&gt;_1.flt.json</code>),
     <code>sounds.zrd.json</code>, or the whole zips <code>unzbd</code> writes. It reads each field as the game does and
     checks what the game acts on: the loadouts' armor, weapons, firepoints, parts and equipment, the model's parts, feet
-    and firepoints (a missing one crashes the original), and the sounds' sets, words and groups.</p>
+    and firepoints (a missing one crashes the original), and the sounds' sets, words and groups. A mission's
+    <code>targets.zrd.json</code> and <code>aiv.zrd.json</code> (with its <code>reg_*.zrd.json</code> regions and the
+    world's <code>metadata.json</code> from <code>anim.zbd</code>), <code>detail.zrd.json</code> and the scripts'
+    <code>interp.json</code> are checked too: the targets' animations, the vehicles' settings, orders and radio voices,
+    detail.zrd's conditions and values, and every script command the game would skip.</p>
   <div id="mech-check"><p>This check needs JavaScript.</p></div>
 </main>
 <script src="weapon-check.js"></script>

@@ -151,6 +151,161 @@
         "trans": {"v": ["c", "c"]}
       }
     },
+    "_missions": "targets.zrd, aiv.zrd, detail.zrd and interp.zbd's scripts, held to the readers by test_mech_check.py",
+    "targets": {
+      "keys": [
+        "health", "translate_to_anim_root", "destroy_anim", "target", "centroid", "name", "radar", "display",
+        "reticule_select", "zoom_select", "height", "health_below"
+      ],
+      "switches": ["radar", "display", "reticule_select", "zoom_select"]
+    },
+    "aiv": {
+      "tags": {
+        "params": ["d", "w", "d", "d", "d", "d", "d", "d", "d"], "p2": ["w", "z", "z", "z", "d", "d", "d", "d"],
+        "p6": ["w", "d", "w", "w"],
+        "p8": ["d", "d", "d", "d", "w", "d", "d", "d", "d", "w", "w", "d", "d", "w", "w", "w", "w"],
+        "p9": ["d", "d", "d", "z", "d"], "p10": ["d", "w"], "p11": ["n"], "p13": ["z"], "skin": ["w"], "mech3": ["z"]
+      },
+      "other": ["p12", "pilot", "sound_tag", "lancemate", "vlist"],
+      "old": {"p3": 6, "p4": 23, "p5": 5, "p7": 8},
+      "voices": ["Dominic_Paine", "Alan_Mattila", "Epona_Rhi"],
+      "misspelt": ["Alan_Mattilla", "Alan_Matilla"],
+      "order": ["z", "z", "d", "z", "z", "d", "z", "d", "z", "region", "z", "d", "z", "d", "z", "valve", "z"]
+    },
+    "detail": {
+      "read": [
+        "VMode", "InGameVMode", "TextureMemory_SW", "TextureMemory_HW", "Transparency", "Lighting", "Perspective",
+        "GlobalLight_HW", "GlobalLight_SW", "AllVideoBuffer", "SoundLOD", "ObjectLOD_SW", "ObjectLOD_HW",
+        "EffectsLevel_SW", "EffectsLevel_HW", "ShadowParts_SW", "ShadowParts_HW", "Shadow", "CameraMode",
+        "Invincible", "InfiniteAmmo", "HeatMgmt", "TorsoAutoRtn", "ThrottleConst", "UseJoystick", "MW2JJets",
+        "FastMenu"
+      ],
+      "values": {
+        "TRUE": 1, "FALSE": 0, "HIGH": 0, "MEDIUM": 1, "LOW": 2, "CPU_CLASS_8086": 0, "CPU_CLASS_80286": 2,
+        "CPU_CLASS_80386": 3, "CPU_CLASS_80486": 4, "CPU_CLASS_PENTIUM": 5, "CPU_CLASS_PENTIUM_PRO": 6,
+        "CPU_CLASS_PENTIUM_NEWER": 7, "TEXMEM_MAX": 0, "TEXMEM_12MB": 1, "TEXMEM_10MB": 2, "TEXMEM_8MB": 3,
+        "TEXMEM_6MB": 4, "TEXMEM_4MB": 5, "TEXMEM_2MB": 6, "ZVID_320x200x16": 2, "ZVID_320x240x16": 3,
+        "ZVID_640x400x16": 4, "ZVID_640x480x16": 5, "ZVID_800x600x16": 6, "ZVID_1024x768x16": 7,
+        "SOUND_API_DSOUND": 0, "SOUND_API_A3D": 1, "camAttach": 1, "camTether": 0, "camTetherZ": 2
+      },
+      "conditions": ["CPU_CLASS", "CPU_MHZ", "VIDEO_KB", "RAM_KB", "HW_ACCEL"],
+      "ops": ["==", "<", ">", "<=", ">=", "!=", "~="]
+    },
+    "interp": {
+      "pre": [
+        ["endif", 5], ["ifdef", 5], ["ifndef", 6], ["mkdir", 5], ["Quit", -1], ["set", 3], ["source", 6], ["who", 3],
+        ["var", 3]
+      ],
+      "letters": {
+        "A": [["AddChild", 8], ["AddClutterTemplates", 19], ["AddEnhancerImage", 16], ["AnimSetZBDFile", 14],
+          ["AnimSetDebugFrame", 17]],
+        "C": [["CameraSetRotate", 12], ["CameraGetTranslate", -1], ["CameraSetActive", 15], ["CameraSetDynamicLOD", 19],
+          ["CameraSetFOV", 12], ["CameraSetHorizonXZ", 18], ["CameraSetHorizon", 16], ["CameraSetLODMultiplier", 22],
+          ["CameraSetNearFarClip", 20], ["CameraSetNearClip", -1], ["CameraSetFarClip", -1],
+          ["CameraSetObjectHSETest", 22], ["CameraSetWindow", 15], ["CameraSetWorld", 14], ["CameraSetTranslate", 15],
+          ["CountCameraNodes", 14], ["CountUsedNodes", 14], ["CycleTextureSetLooping", 22],
+          ["CycleTextureSetMap", 18], ["CycleTextureSetOn", 17], ["CycleTextureSetSpeed", 20],
+          ["ClearScreenBuffer", 17]],
+        "D": [["DeleteChild", 11], ["DeleteFile", 10], ["DeleteTree", 10], ["DirectedLightFluctuate", -1],
+          ["DirectedLightFluctuatePeriod", -1], ["DirectedLightFluctuateWavelength", -1],
+          ["DirectedLightFluctuateBaseAndAmp", -1], ["DirectedLightFluctuateHeading", -1], ["DisplayOrigin", 13],
+          ["DisplayResolution", 17], ["DisplaySetClearColor", 20]],
+        "E": [["Echo", 4]],
+        "F": [["FindNode", 8], ["FindSubNode", 11], ["FogLargeObjects", 15], ["FreeNode", 8]],
+        "G": [["GameZReadZBDFile", 16], ["GameZWriteZBDFile", 17], ["GetBFETolerance", 15],
+          ["GlobalWindRandomMaxSpeed", 24], ["GlobalWindRandomAccel", 21], ["GlobalWindRandomAngVel", 22],
+          ["GlobalWindStaticVelocity", 24]],
+        "L": [["LensFlareTexture", 16], ["LightNew", 8], ["LightSetActive", 14], ["LightSetAmbient", 15],
+          ["LightSetColor", 13], ["LightSetDiffuse", 15], ["LightSetDirectedSource", 22], ["LightSetDirectional", 19],
+          ["LightSetOrientation", 19], ["LightSetPointSource", 19], ["LightSetRanges", 14], ["LightSetSaturated", 17],
+          ["LightSetStatic", 14], ["LightSetSubdivide", 17], ["LightSetTranslate", 17], ["LoadSoils", 9],
+          ["LODAddChild", 11], ["LODSetRange", 11]],
+        "M": [["MakeShadows", -1], ["MatlFaceColor", 13], ["MatlNew", 7], ["MatlTexture", 11], ["ModelNew", 8],
+          ["ModelDoShadows", 14], ["ModelPolygonBegin", 17], ["ModelPolygonEnd", 15], ["ModelPolygonUV", 14],
+          ["ModelPolygonVertex", 18]],
+        "N": [["NewCamera", 9], ["NewDisplay", 10], ["NewLOD", 6], ["NewNode", 7], ["NewObject3D", 11], ["NewSEQ", 6],
+          ["NewWindow", 9], ["NewWorld", 8], ["NodeDump", -1], ["NodeSetActive", 13], ["NodeSetDescription", 18],
+          ["NodeSetCanModify", 16], ["NodeSetLighting", 15], ["NodeSetOverwrite", 16]],
+        "O": [["Object3DAddChild", 16], ["Object3DGetTranslate", -1], ["Object3DRegisterTexturesToWorld", 31],
+          ["Object3DRotate", 14], ["Object3DScale", 13], ["Object3DSetActionPriority", 25], ["Object3DSetActive", 17],
+          ["Object3DSetColor", 16], ["Object3DSetFacade", 17], ["Object3DSetOpacityIsSet", 23],
+          ["Object3DSetOpacity", 18], ["Object3DSetPoints", 17], ["Object3DSetPriority", 19],
+          ["Object3DSetScrollAlways", 23], ["Object3DSetScroll", 17], ["Object3DSetShowBackFace", 23],
+          ["Object3DSetTextureWorldBaseCoordinates", 38], ["Object3DSetTextureWorldTexturesPerMeter", 37],
+          ["Object3DSetMorphVertex", 22], ["Object3DTranslate", 17]],
+        "P": [["PerspectiveTexture", 18], ["PrintNodeCount", 14], ["PrintTree", -1], ["PrintUsedNodes", 14]],
+        "R": [["RdrAddPath", 10], ["RdrSetPath", 10]],
+        "S": [["SEQ", 3], ["SetAltitudeSurface", 18], ["SetBFETolerance", 15], ["SetCoplanarTolerance", 20],
+          ["SetColinearTolerance", 20], ["SetGameZNodeArraySize", 21], ["SetMaterialArraySize", 20],
+          ["SetModel3DArraySize", 19], ["SetIntersectBBOX", 16], ["SetIntersectSurface", 19], ["SetLandmark", 11],
+          ["SetPaletteName", 14], ["SetPaletteShading", 17], ["SetPerspectiveAdaptiveCorrection", 32],
+          ["SetPerspectiveTextureDeltaX", 27], ["SetInverseZTolerance", 20], ["SetPerspectiveInverseZTolerance", 20],
+          ["SetPerspectiveTextureFarZ", 25], ["SetProximity", 12], ["SetSmallPolygonRejectArea", 25],
+          ["SetTextureDirectory", 19], ["SetVertexShading", 16]],
+        "SEQ": [["SEQAddChild", 11], ["SEQNew", 6], ["SEQSetActive", 12], ["SEQSetLoop", 10], ["SEQSetPause", 12],
+          ["SEQSetRepeat", 12]],
+        "T": [["TextureAdd", 10]],
+        "V": [["Verbose", 7], ["VideoSetDither", -1], ["VideoSetWireFrame", -1]],
+        "W": [["WindowAddClearPolygonVertex", 27], ["WindowBuffer", 15], ["WindowCloseClearPolygon", 23],
+          ["WindowOrigin", 12], ["WindowResolution", 16], ["WindowSetClearPolygon", 21], ["WorldAddLight", 13],
+          ["WorldExtents", 12], ["WorldOrigin", 11], ["WorldPartitionInclusionTolerance", 32],
+          ["WorldPartitionMaxDECFeatureCount", 32], ["WorldPartition", 14], ["WorldSetFogAltitude", 19],
+          ["WorldSetFogColor", 16], ["WorldGetFogColor", -1], ["WorldSetFogDensity", 18], ["WorldSetFogRange", -1],
+          ["WorldSetFogRangeNear", -1], ["WorldSetFogRangeFar", -1], ["WorldGetFogRange", -1],
+          ["WorldSetFogState", 16], ["WorldSetVirtualPartitionMapSize", 31], ["WorldSetVirtualPartition", 24],
+          ["WriteTextureSetType", 19], ["WriteTextureSetMap", 18]],
+        "e": [["echo", 4]]
+      },
+      "types": {
+        "AddChild": "s", "AddClutterTemplates": "s", "AddEnhancerImage": "s", "AnimSetDebugFrame": "-",
+        "AnimSetZBDFile": "s", "CameraGetTranslate": "-", "CameraSetActive": "b", "CameraSetDynamicLOD": "f",
+        "CameraSetFOV": "ff", "CameraSetFarClip": "f", "CameraSetHorizon": "s", "CameraSetHorizonXZ": "s",
+        "CameraSetLODMultiplier": "f", "CameraSetNearClip": "f", "CameraSetNearFarClip": "ff",
+        "CameraSetObjectHSETest": "b", "CameraSetRotate": "fff", "CameraSetTranslate": "fff", "CameraSetWindow": "s",
+        "CameraSetWorld": "s", "ClearScreenBuffer": "b", "CountCameraNodes": "-", "CountUsedNodes": "-",
+        "CycleTextureSetLooping": "b", "CycleTextureSetMap": "s", "CycleTextureSetOn": "i",
+        "CycleTextureSetSpeed": "f", "DeleteChild": "s", "DeleteFile": "s", "DeleteTree": "s",
+        "DirectedLightFluctuate": "b", "DirectedLightFluctuateBaseAndAmp": "ff", "DirectedLightFluctuateHeading": "f",
+        "DirectedLightFluctuatePeriod": "f", "DirectedLightFluctuateWavelength": "f", "DisplayOrigin": "ii",
+        "DisplayResolution": "ii", "DisplaySetClearColor": "fff", "Echo": "-", "FindNode": "s", "FindSubNode": "s",
+        "FogLargeObjects": "b", "FreeNode": "s", "GameZReadZBDFile": "s", "GameZWriteZBDFile": "s",
+        "GetBFETolerance": "-", "GlobalWindRandomAccel": "f", "GlobalWindRandomAngVel": "f",
+        "GlobalWindRandomMaxSpeed": "f", "GlobalWindStaticVelocity": "fff", "LODAddChild": "s", "LODSetRange": "ff",
+        "LensFlareTexture": "is", "LightNew": "s", "LightSetActive": "b", "LightSetAmbient": "f",
+        "LightSetColor": "fff", "LightSetDiffuse": "f", "LightSetDirectedSource": "-", "LightSetDirectional": "b",
+        "LightSetOrientation": "fff", "LightSetPointSource": "-", "LightSetRanges": "ff", "LightSetSaturated": "b",
+        "LightSetStatic": "b", "LightSetSubdivide": "b", "LightSetTranslate": "fff", "LoadSoils": "s",
+        "MakeShadows": "-", "MatlFaceColor": "fff", "MatlNew": "-", "MatlTexture": "s", "ModelDoShadows": "b",
+        "ModelNew": "ss", "ModelPolygonBegin": "-", "ModelPolygonEnd": "-", "ModelPolygonUV": "ff",
+        "ModelPolygonVertex": "fff", "NewCamera": "s", "NewDisplay": "s", "NewLOD": "s", "NewNode": "s",
+        "NewObject3D": "s", "NewSEQ": "s", "NewWindow": "s", "NewWorld": "s", "NodeDump": "-", "NodeSetActive": "b",
+        "NodeSetCanModify": "b", "NodeSetDescription": "s", "NodeSetLighting": "b", "NodeSetOverwrite": "b",
+        "Object3DAddChild": "s", "Object3DGetTranslate": "-", "Object3DRegisterTexturesToWorld": "b",
+        "Object3DRotate": "fff", "Object3DScale": "fff", "Object3DSetActionPriority": "i", "Object3DSetActive": "b",
+        "Object3DSetColor": "i", "Object3DSetFacade": "-", "Object3DSetMorphVertex": "f", "Object3DSetOpacity": "f",
+        "Object3DSetOpacityIsSet": "i", "Object3DSetPoints": "-", "Object3DSetPriority": "i",
+        "Object3DSetScroll": "bff", "Object3DSetScrollAlways": "bff", "Object3DSetShowBackFace": "b",
+        "Object3DSetTextureWorldBaseCoordinates": "ff", "Object3DSetTextureWorldTexturesPerMeter": "ff",
+        "Object3DTranslate": "fff", "PerspectiveTexture": "b", "PrintNodeCount": "s", "PrintTree": "-",
+        "PrintUsedNodes": "-", "RdrAddPath": "s", "RdrSetPath": "s", "SEQAddChild": "sif", "SEQNew": "s",
+        "SEQSetActive": "i", "SEQSetLoop": "i", "SEQSetPause": "i", "SEQSetRepeat": "i", "SetAltitudeSurface": "b",
+        "SetBFETolerance": "f", "SetColinearTolerance": "f", "SetCoplanarTolerance": "f",
+        "SetGameZNodeArraySize": "i", "SetIntersectBBOX": "b", "SetIntersectSurface": "b",
+        "SetInverseZTolerance": "f", "SetLandmark": "b", "SetMaterialArraySize": "i", "SetModel3DArraySize": "i",
+        "SetPaletteName": "s", "SetPaletteShading": "b", "SetPerspectiveAdaptiveCorrection": "iif",
+        "SetPerspectiveInverseZTolerance": "f", "SetPerspectiveTextureDeltaX": "i", "SetPerspectiveTextureFarZ": "f",
+        "SetProximity": "b", "SetSmallPolygonRejectArea": "f", "SetTextureDirectory": "s", "SetVertexShading": "b",
+        "TextureAdd": "s", "Verbose": "b", "VideoSetDither": "b", "VideoSetWireFrame": "b",
+        "WindowAddClearPolygonVertex": "fff", "WindowBuffer": "i", "WindowCloseClearPolygon": "-",
+        "WindowOrigin": "ii", "WindowResolution": "ii", "WindowSetClearPolygon": "b", "WorldAddLight": "s",
+        "WorldExtents": "ff", "WorldGetFogColor": "-", "WorldGetFogRange": "-", "WorldOrigin": "ff",
+        "WorldPartition": "ff", "WorldPartitionInclusionTolerance": "ff", "WorldPartitionMaxDECFeatureCount": "i",
+        "WorldSetFogAltitude": "ff", "WorldSetFogColor": "fff", "WorldSetFogDensity": "f", "WorldSetFogRange": "ff",
+        "WorldSetFogRangeFar": "f", "WorldSetFogRangeNear": "f", "WorldSetFogState": "s", "WorldSetGravity": "f",
+        "WorldSetVirtualPartition": "b", "WorldSetVirtualPartitionMapSize": "ii", "WriteTextureSetMap": "s",
+        "WriteTextureSetType": "i", "echo": "-"
+      }
+    },
     "_stock_notes": "what the game's own files raise (code, file, where): marked so a modder knows they aren't theirs",
     "stock_notes": [
       "M3 dfn_elemental.zrd.json elemental: MSG_CONFIG_PRIMARY",
@@ -171,7 +326,40 @@
       "A11 sounds.zrd.json wep_ppc_impact: wep_ppc_impact03",
       "A11 sounds.zrd.json wep_ppc_impact: wep_ppc_impact04",
       "A11 sounds.zrd.json wep_ppc_impact: wep_ppc_impact05",
-      "A11 sounds.zrd.json train26: snd_t1212"
+      "A11 sounds.zrd.json train26: snd_t1212",
+      "I1 interp.json Support\\c1.gw: Object3DSetScrllAlways",
+      "I1 interp.json Support\\common.gw: SetModelDirectory",
+      "I1 interp.json Support\\mechs.gw: SetModelDirectory",
+      "I1 interp.json Support\\mechs.gw: LoadGameGen",
+      "I1 interp.json Support\\vehicles.gw: SetModelDirectory",
+      "I1 interp.json Support\\vehicles.gw: LoadGameGen",
+      "I1 interp.json Support\\weapons.gw: LoadGameGen",
+      "I1 interp.json Support\\world.gw: GameGenSetWorld",
+      "I1 interp.json Support\\c1_mp.gw: LoadGameGen",
+      "I1 interp.json Support\\c2_mp.gw: LoadGameGen",
+      "I1 interp.json Support\\c3_mp.gw: LoadGameGen",
+      "I1 interp.json Support\\c4_mp.gw: LoadGameGen",
+      "I1 interp.json c1.gs: LoadGameGen",
+      "I1 interp.json c2.gs: LoadGameGen",
+      "I1 interp.json c3.gs: LoadGameGen",
+      "I1 interp.json c4.gs: LoadGameGen",
+      "I1 interp.json dev1.gs: LoadGameGen",
+      "I1 interp.json dev2.gs: LoadGameGen",
+      "I1 interp.json lab.gs: SetModelDirectory",
+      "I1 interp.json t1.gs: LoadGameGen",
+      "I1 interp.json c4b.gs: LoadGameGen",
+      "V9 aiv.zrd.json Alan_Mattilla",
+      "V9 aiv.zrd.json Alan_Matilla",
+      "V8 aiv.zrd.json Enemy_12",
+      "V8 aiv.zrd.json Enemy_06",
+      "O7 targets.zrd.json quad1: auxname",
+      "O7 targets.zrd.json quad2: auxname",
+      "O7 targets.zrd.json quad3: auxname",
+      "O7 targets.zrd.json quad4: auxname",
+      "V11 aiv.zrd.json player: reg_inside_c4m7",
+      "V11 aiv.zrd.json player: reg_outside_c4m7",
+      "E1 detail.zrd.json SoundAPI",
+      "E7 detail.zrd.json detail.zrd"
     ]
   }/*END*/;
 
@@ -181,7 +369,8 @@
   var TEXT_NUMBER = /^\s*[+-]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?/;  // what strtof takes
   var RECORD_NAMES = { view: 'views', canned: 'canned', gait: 'gaits' };  // records the game looks up by name
   var NAME_WHAT = { part: 'a part name', node: 'a node name', anim: 'an animation name', word: 'a word',
-    wep: 'a weapon name', fp: 'a firepoint name', eqp: 'an equipment name' };
+    wep: 'a weapon name', fp: 'a firepoint name', eqp: 'an equipment name', valve: 'a valve name',
+    mech: 'a mech name', msg: 'a message name' };
 
   function own(obj, key) { return Object.prototype.hasOwnProperty.call(obj, key); }
 
@@ -208,6 +397,7 @@
   function isList(found) { return !!found && found[1] !== null && found[1] !== undefined && found[1].kind === 'list'; }
 
   function formProblem(kind, node) {
+    if (kind === 'region' || kind === 'valve') return null;  // an order's names, or 0: Aiv.vlist checks them
     if (kind === 'd') {
       if (node.kind !== 'num') return describe(node) + ' is where a number goes, so the game reads nonsense here.';
       if (!isDecimal(node) && parseInt(node.value, 10) !== 0) {
@@ -223,6 +413,13 @@
       if (node.kind !== 'num') return describe(node) + ' is where a whole number goes, so the game ignores it.';
     } else if (kind === 'f' || kind === 'c') {
       if (node.kind !== 'num') return describe(node) + ' is where a number goes, so the game ignores it.';
+    } else if (kind === 'z') {
+      if (node.kind !== 'num') {
+        return describe(node) + ' is where a switch goes (0 off, any other number on), so the original reads it ' +
+          'as on and this rebuild as off. Write 0 or 1.';
+      }
+    } else if (kind === 'n') {
+      if (node.kind !== 'num') return describe(node) + ' is where a number goes, so the game reads nonsense here.';
     } else if (kind === 'b') {
       if (node.kind === 'str' && ['true', 'on', 'false', 'off'].indexOf(node.value.toLowerCase()) >= 0) return null;
       if (isDecimal(node)) return node.value + ' is a decimal where a switch goes (0 or 1), so the game ignores it.';
@@ -252,7 +449,7 @@
     if (items.length < need) {
       this.say('F2', values.line, where,  // rule:F2
         lead + ' needs ' + need + ' ' + plural(need, 'value', 'values') + ' and has ' + items.length + ', so the game ' +
-        (kinds[0] === 'w' ? 'reads past the end of the list: nonsense.' : 'ignores it.'));
+        (kinds[0] === 'w' || spec.past ? 'reads past the end of the list: nonsense.' : 'ignores it.'));
       return null;
     }
     for (var i = 0; i < Math.min(kinds.length, items.length); i++) {
@@ -1005,14 +1202,651 @@
     });
   };
 
+  // ---- targets.zrd, aiv.zrd, detail.zrd and interp.zbd's scripts ----
+
+  function listNode(items, line) { return { kind: 'list', value: items, line: line }; }
+
+  function recordsOf(rootNode) {  // [name Node, value Node] pairs; null when the file isn't one list of them
+    if (rootNode.kind !== 'list' || rootNode.value.length !== 1 || rootNode.value[0].kind !== 'list') return null;
+    var top = rootNode.value[0].value;
+    if (top.length % 2) return null;
+    var out = [];
+    for (var i = 0; i < top.length; i += 2) {
+      if (top[i].kind !== 'str') return null;
+      out.push([top[i], top[i + 1]]);
+    }
+    return out;
+  }
+
+  function folderOf(file) { var parts = file.split(/[\/\\]/); parts.pop(); return parts.join('/'); }
+  function baseOf(file) { return file.split(/[\/\\]/).pop(); }
+
+  function near(a, b) {  // a letter or two apart (an edit distance of 2 or less, capitals ignored)
+    a = a.toLowerCase(); b = b.toLowerCase();
+    if (Math.abs(a.length - b.length) > 2) return false;
+    var row = [];
+    for (var j = 0; j <= b.length; j++) row.push(j);
+    for (var i = 1; i <= a.length; i++) {
+      var prev = row[0];
+      row[0] = i;
+      for (j = 1; j <= b.length; j++) {
+        var here = row[j];
+        row[j] = Math.min(row[j] + 1, row[j - 1] + 1, prev + (a[i - 1] !== b[j - 1] ? 1 : 0));
+        prev = here;
+      }
+    }
+    return row[b.length] <= 2;
+  }
+
+  function Records() {}
+  Records.prototype.say = Mech.prototype.say;
+  Records.prototype.values = Mech.prototype.values;
+
+  Records.prototype.duplicates = function (code, recs, what) {
+    var seen = new Map(), self = this;
+    recs.forEach(function (r) {
+      var name = r[0];
+      if (seen.has(name.value)) {
+        self.say(code, name.line, name.value,  // rule:O6
+          name.value + ': a second record by this name (the first is on line ' + seen.get(name.value) + '). ' + what,
+          'warning');
+      } else {
+        seen.set(name.value, name.line);
+      }
+    });
+  };
+
+  Records.prototype.shadows = function (code, where, rec, keys) {  // a value spelled like a key hides the key
+    var self = this;
+    keys.forEach(function (key) {
+      var hit = gameFind(rec, key);
+      if (hit && rec.value.indexOf(hit[0]) < 0) {
+        self.say(code, hit[0].line, where,  // rule:O8
+          where + ': the game looks for ' + key + ' anywhere in the record, in order, and first finds the "' + key +
+          '" on line ' + hit[0].line + ', inside another key\'s list, so it reads what follows that one as ' + key +
+          '. Rename what is called ' + key + ' there.', 'warning');
+      }
+    });
+  };
+
+  function Targets(file, out, anims) {  // ZRdrTarget (0x4e08c0) and the targets' making (0x4d2d80)
+    this.file = file; this.name = 'targets'; this.out = out; this.anims = anims;
+  }
+  Targets.prototype = Object.create(Records.prototype);
+
+  Targets.prototype.check = function (rootNode) {
+    var recs = recordsOf(rootNode), self = this;
+    if (recs === null) {
+      this.say('O0', rootNode.line, null,  // rule:O0
+        'targets.zrd is one list holding each target\'s name, then its ( ) list. This file isn\'t, so ' +
+        'the game reads nonsense from it.');
+      return 0;
+    }
+    this.duplicates('O6', recs, 'The game makes a target from each, so that object takes two.');
+    recs.forEach(function (r) { self.record(r[0].value, r[1]); });
+    return recs.length;
+  };
+
+  Targets.prototype.record = function (where, rec) {
+    if (rec.kind !== 'list') {
+      this.say('O1', rec.line, where,  // rule:O1
+        where + ': a target\'s value is a ( ) list. This one isn\'t, and the original reads it as one: nonsense.');
+      return;
+    }
+    var items = rec.value;
+    if (items.length && items[0].kind === 'str') {
+      this.say('O2', items[0].line, where,  // rule:O2
+        where + ': the first item is the target\'s side (2 in most stock targets, 1 for a few), and here it is "' +
+        items[0].value + '", so the game reads the text\'s address as the side. Write the side first.');
+    } else if (items.length) {
+      this.values(where, 'its side', { v: ['w'] }, listNode(items.slice(0, 1), rec.line));
+    }
+    var keys = FIELDS.targets.keys, anim = null, i = 1;
+    while (i < items.length) {
+      var k = items[i], v = i + 1 < items.length ? items[i + 1] : null;
+      if (k.kind !== 'str') {
+        this.say('O7', k.line, where,  // rule:O7
+          where + ': ' + describe(k) + ' isn\'t after a key, so the game never reads it.', 'note');
+        i += 1;
+        continue;
+      }
+      var hasList = v !== null && v.kind === 'list';
+      var bare = k.value === 'height' && v !== null && v.kind === 'num';
+      i += hasList || bare ? 2 : 1;
+      if (keys.indexOf(k.value) < 0) {
+        this.say('O7', k.line, where + ': ' + k.value,  // rule:O7
+          where + ': the game doesn\'t read ' + k.value + ' in a target, so it does nothing. A target takes ' +
+          keys.join(', ') + '.', 'warning');
+        continue;
+      }
+      if (k.value === 'translate_to_anim_root') continue;
+      if (k.value === 'height') {
+        var node = hasList && v.value.length ? v.value[0] : v;
+        if (node === null || node.kind !== 'num') {
+          this.say('F1', k.line, where,  // rule:F1
+            where + ': height takes a number, so the game ignores it.', 'warning');
+        }
+        continue;
+      }
+      if (!hasList) {
+        this.say('O3', k.line, where,  // rule:O3
+          where + ': ' + k.value + ' takes a ( ) list after it, and the original reads what is there as one: nonsense.');
+        continue;
+      }
+      var here = where + ': ' + k.value;
+      if (k.value === 'health') {
+        this.values(where, k.value, { v: ['d'], past: true }, v);
+      } else if (FIELDS.targets.switches.indexOf(k.value) >= 0) {
+        this.values(where, k.value, { v: ['b'], past: true }, v);
+      } else if (k.value === 'destroy_anim') {
+        if (v.value.length && v.value[0].kind === 'str') anim = v.value[0];
+      } else if (k.value === 'name') {
+        if (!v.value.length || v.value[0].kind !== 'str') {
+          this.say('F1', v.line, where,  // rule:F1
+            here + ' takes a message name (MSG_...), so the game ignores it.', 'warning');
+        }
+      } else if (k.value === 'target' || k.value === 'centroid') {
+        if (!v.value.length || v.value[0].kind !== 'str') {
+          this.say('F1', v.line, where,  // rule:F1
+            here + ' takes a node\'s name first, so the game ignores it.', 'warning');
+        }
+        if (v.value.length > 1 && (v.value[1].kind !== 'list' || v.value[1].value.length < 3 ||
+            v.value[1].value.slice(0, 3).some(function (x) { return x.kind !== 'num'; }))) {
+          this.say('F1', v.value[1].line, where,  // rule:F1
+            here + ': its offset is a list of three numbers, such as [0.0, 2.5, 0.0], so the game ignores this one.',
+            'warning');
+        }
+      } else if (k.value === 'health_below') {
+        this.healthBelow(where, v);
+      }
+    }
+    if (anim === null) {
+      this.say('O4', rec.line, where,  // rule:O4
+        where + ' has no destroy_anim (an animation\'s name). The game still makes the target, but its health, name, ' +
+        'health_below and the four switches come with that animation, so they are all ignored and ' +
+        'nothing happens when it is destroyed.', 'warning');
+    } else if (this.anims !== null && !Array.from(this.anims).some(function (a) {
+      return a.indexOf(where + '-') === 0 && a.slice(where.length + 1).indexOf(anim.value) === 0;
+    })) {
+      this.say('O5', anim.line, where,  // rule:O5
+        where + ': destroy_anim is "' + anim.value + '", and the world\'s anim.zbd has no animation of the node ' +
+        where + ' whose name starts that way, so the game makes no target here: it can\'t be targeted or destroyed.');
+    }
+    this.shadows('O8', where, rec, FIELDS.targets.keys);
+  };
+
+  Targets.prototype.healthBelow = function (where, v) {
+    var items = v.value;
+    if (items.length % 3) {
+      this.say('F2', v.line, where,  // rule:F2
+        where + ': health_below is read in threes (valve, value, health), and this one has ' + items.length +
+        ' items, so the game reads past the end of the list: nonsense.');
+    }
+    for (var i = 0; i < items.length - items.length % 3; i += 3) {
+      var valve = items[i];
+      if (valve.kind !== 'str') {
+        this.say('F1', valve.line, where,  // rule:F1
+          where + ': health_below: ' + describe(valve) + ' is where a valve\'s name goes, so the game skips this one.',
+          'warning');
+        continue;
+      }
+      this.values(where + ': health_below ' + valve.value, 'its value and health', { v: ['w', 'd'] },
+        listNode([items[i + 1], items[i + 2]], v.line));
+    }
+  };
+
+  function Aiv(file, out, regions) {  // ZRdrAiv (0x4df730): every number copied as its four bytes
+    this.file = file; this.name = 'aiv'; this.out = out; this.regions = regions; this.orders = 0;
+  }
+  Aiv.prototype = Object.create(Records.prototype);
+
+  Aiv.prototype.check = function (rootNode) {
+    var recs = recordsOf(rootNode), self = this;
+    if (recs === null) {
+      this.say('V0', rootNode.line, null,  // rule:V0
+        'aiv.zrd is one list holding each vehicle\'s name, then its ( ) list. This file isn\'t, so the ' +
+        'game reads nonsense from it.');
+      return 0;
+    }
+    this.duplicates('V6', recs, 'The game looks a vehicle up by name and reads only the first.');
+    recs.forEach(function (r) { self.record(r[0].value, r[1]); });
+    return recs.length;
+  };
+
+  Aiv.prototype.record = function (where, rec) {
+    if (rec.kind !== 'list') {
+      this.say('V1', rec.line, where,  // rule:V1
+        where + ': a vehicle\'s value is a ( ) list. This one isn\'t, and the original reads it as one: nonsense.');
+      return;
+    }
+    var items = rec.value;
+    if (items.length < 3) {
+      this.say('V2', rec.line, where,  // rule:V2
+        where + ': a vehicle starts with its kind, its place ( x y z ) and its facing, and this one has ' +
+        items.length + ' items, so the game reads past the end of the list: nonsense.');
+      return;
+    }
+    this.values(where, 'its kind', { v: ['w'] }, listNode(items.slice(0, 1), rec.line));
+    if (items[1].kind !== 'list') {
+      this.say('V2', items[1].line, where,  // rule:V2
+        where + ': the second item is its place, a list of three numbers, and the original reads ' +
+        describe(items[1]) + ' as one: nonsense.');
+    } else {
+      this.values(where, 'its place', { v: ['d', 'd', 'd'], past: true }, items[1]);
+    }
+    this.values(where, 'its facing', { v: ['d'] }, listNode(items.slice(2, 3), rec.line));
+    if (items.length > 3) {
+      if (items[3].kind === 'str') {
+        this.say('V2', items[3].line, where,  // rule:V2
+          where + ': the fourth item is its side, and here it is "' + items[3].value + '", so the original ' +
+          'reads the text\'s address as the side (this rebuild reads 0). Write the side (0, 1 or 2) before the tags.');
+      } else {
+        this.values(where, 'its side', { v: ['w'] }, listNode(items.slice(3, 4), rec.line));
+      }
+    }
+    if (items.length < 5) return;
+    var tags = FIELDS.aiv, specs = tags.tags, seen = new Set(), loose = [];
+    var hasVlist = items.slice(4).some(function (x) { return x.kind === 'str' && x.value === 'vlist'; });
+    var i = 4;
+    while (i < items.length) {
+      var k = items[i], v = i + 1 < items.length ? items[i + 1] : null;
+      if (k.kind !== 'str') {
+        if (k.kind === 'list' && k.value.length >= 17 && k.value[0].kind !== 'str' && items[i - 1].kind !== 'str') {
+          loose.push(k);
+        } else {
+          this.say('V7', k.line, where,  // rule:V7
+            where + ': ' + describe(k) + ' isn\'t after a tag, so the game never reads it.', 'note');
+        }
+        i += 1;
+        continue;
+      }
+      var hasList = v !== null && v.kind === 'list';
+      var bare = (k.value === 'sound_tag' || k.value === 'lancemate') && v !== null && (v.kind === 'str' ||
+        v.kind === 'num');
+      i += hasList || bare ? 2 : 1;
+      if (bare) { v = listNode([v], v.line); hasList = true; }
+      var tag = k.value, here = where + ': ' + tag;
+      if (!own(specs, tag) && tags.other.indexOf(tag) < 0 && !own(tags.old, tag)) {
+        this.say('V7', k.line, here,  // rule:V7
+          where + ': the game doesn\'t read ' + tag + ' in a vehicle, so it does nothing.', 'warning');
+        continue;
+      }
+      seen.add(tag);
+      if (!hasList) {
+        this.say('V3', k.line, here,  // rule:V3
+          here + ' takes a ( ) list after it, and the original reads what is there as one: nonsense.');
+        continue;
+      }
+      if (own(tags.old, tag)) {
+        this.say('V5', k.line, here,  // rule:V5
+          here + ': an older form of the AI settings, which p8 replaced; no stock file has it.', 'note');
+        var kinds = [];
+        for (var n = 0; n < tags.old[tag]; n++) kinds.push('n');
+        this.values(where, tag, { v: kinds, past: true }, v);
+      } else if (tag === 'p12') {
+        this.p12(where, v);
+      } else if (own(specs, tag)) {
+        this.values(where, tag, { v: specs[tag], past: true }, v);
+      } else if (tag === 'pilot') {
+        if (!v.value.length || v.value[0].kind !== 'str') {
+          this.say('F1', v.line, where,  // rule:F1
+            here + ' takes the pilot\'s message name first, so the game gives no name.', 'warning');
+        }
+        var found = gameFind(v, 'can_configure');
+        if (found) {
+          var node = found[1];
+          node = node !== null && node !== undefined && node.kind === 'list' && node.value.length ? node.value[0] : node;
+          if (node === null || node === undefined || formProblem('b', node)) {
+            this.say('F1', found[0].line, where,  // rule:F1
+              here + ': can_configure takes a switch (0 or 1, true or false), so the game ignores it.', 'warning');
+          }
+        }
+      } else if (tag === 'sound_tag') {
+        var st = v.value.length ? v.value[0] : null;
+        if (st === null || !(st.kind === 'str' || (st.kind === 'num' && st.value === '0'))) {
+          this.say('F1', v.line, where,  // rule:F1
+            here + ' takes the radio voice\'s name (dom, alan or epona), so the game ignores it.', 'warning');
+        }
+      } else if (tag === 'lancemate') {
+        var lm = v.value.length ? v.value[0] : null;
+        var ok = lm !== null && ((lm.kind === 'num' && !isDecimal(lm)) || (lm.kind === 'str' &&
+          ['true', 'on', 'false', 'off', 'none', 'default'].indexOf(lm.value.toLowerCase()) >= 0));
+        if (!ok) {
+          this.say('F1', v.line, where,  // rule:F1
+            here + ' takes 0, 1 or 2 (or on, off, none, default), so the game ignores it.', 'warning');
+        }
+      } else if (tag === 'vlist') {
+        this.vlist(where, v);
+      }
+    }
+    if (loose.length) {
+      var count = loose.length;
+      this.say('V8', loose[0].line, where,  // rule:V8
+        where + ': ' + count + ' ' + plural(count, 'order sits', 'orders sit') + ' loose in the record, outside a ' +
+        'vlist, so ' + (hasVlist ? 'the game never reads ' + plural(count, 'it', 'them') :
+          'the original never reads ' + plural(count, 'it', 'them') + ' (this rebuild does, with SMALL FIXES on)') +
+        '. Put the orders in vlist [ ... ].', 'warning');
+    }
+    var olds = Object.keys(tags.old).filter(function (t) { return seen.has(t); }).sort();
+    if (seen.has('p8') && olds.length) {
+      this.say('V5', rec.line, where,  // rule:V5
+        where + ' has p8 and the older ' + olds.join(', ') + ': the game takes p8 and logs that they don\'t go ' +
+        'together.', 'warning');
+    }
+    if (!seen.has('sound_tag')) {
+      var self = this;
+      tags.voices.forEach(function (voice) {
+        if (where !== voice && near(where, voice)) {
+          self.say('V9', rec.line, where,  // rule:V9
+            where + ': the game gives a lancemate\'s radio voice only to a record named exactly ' + voice +
+            ' (or one with a sound_tag), so this one has none' + (tags.misspelt.indexOf(where) >= 0 ?
+              ' in the original (this rebuild knows this spelling)' : '') + '. Rename it or add sound_tag.', 'warning');
+        }
+      });
+    }
+    this.shadows('V10', where, rec, Object.keys(specs).concat(tags.other, Object.keys(tags.old)));
+  };
+
+  Aiv.prototype.p12 = function (where, v) {
+    if (!v.value.length || v.value[0].kind !== 'str') {
+      this.say('V4', v.line, where,  // rule:V4
+        where + ': p12 starts with the mech\'s name, and without one the original crashes.');
+      return;
+    }
+    this.values(where, 'p12', { v: ['mech', 'z', 'z'], past: true }, v);
+    if (!own(FIELDS.mechs, v.value[0].value.toLowerCase()) && v.value[0].value !== 'notmech') {  // the files' none
+      this.say('V4', v.value[0].line, where,  // rule:V4
+        where + ': p12 names the mech "' + v.value[0].value + '", which isn\'t one of the game\'s 19 (capitals ' +
+        'don\'t matter), so the game finds none for it.', 'warning');
+    }
+  };
+
+  Aiv.prototype.vlist = function (where, v) {
+    var self = this;
+    v.value.forEach(function (order) {
+      if (order.kind !== 'list') {
+        self.say('V3', order.line, where,  // rule:V3
+          where + ': vlist holds orders, each a ( ) list, and the original reads ' + describe(order) + ' as one: ' +
+          'nonsense.');
+        return;
+      }
+      self.orders += 1;
+      var here = where + ': order on line ' + order.line;
+      var got = self.values(here, 'the order', { v: FIELDS.aiv.order, min: 16, past: true }, order);
+      if (got === null) return;
+      [[9, 'region'], [15, 'valve']].forEach(function (s) {
+        var x = order.value[s[0]];
+        if (x.kind === 'list' || (x.kind === 'num' && parseFloat(x.value) !== 0)) {
+          self.say('V3', x.line, here,  // rule:V3
+            here + ': item ' + (s[0] + 1) + ' is a ' + s[1] + '\'s name, or 0 for none, and the original reads ' +
+            describe(x) + ' as a name: a crash.');
+        }
+      });
+      var r = order.value[9];
+      if (r.kind === 'str' && self.regions !== null && !self.regions.has(r.value)) {
+        self.say('V11', r.line, where + ': ' + r.value,  // rule:V11
+          where + ': an order names the region ' + r.value + ', and there is no ' + r.value + '.zrd beside this ' +
+          'file, so the game finds none and the order acts as if it had no region.', 'warning');
+      }
+    });
+  };
+
+  function Detail(file, out) {  // the settings loader (0x40c3b0): each setting a list of ( condition value ) pairs
+    this.file = file; this.name = 'detail'; this.out = out;
+  }
+  Detail.prototype.say = Mech.prototype.say;
+
+  Detail.prototype.check = function (rootNode) {
+    var recs = recordsOf(rootNode), d = FIELDS.detail, seen = new Map(), self = this;
+    if (recs === null) {
+      this.say('E0', rootNode.line, null,  // rule:E0
+        'detail.zrd is one list holding each setting\'s name, then its ( ) list. This file isn\'t, so ' +
+        'the game reads nonsense from it.');
+      return 0;
+    }
+    recs.forEach(function (r) {
+      var name = r[0], v = r[1], where = name.value;
+      if (seen.has(where)) {
+        self.say('E1', name.line, where,  // rule:E1
+          where + ' is here twice; the game reads the first (line ' + seen.get(where) + ').', 'warning');
+        return;
+      }
+      seen.set(where, name.line);
+      if (d.read.indexOf(where) < 0) {
+        self.say('E1', name.line, where,  // rule:E1
+          'The game doesn\'t read a setting called ' + where + ', so it does nothing. It reads ' + d.read.join(', ') +
+          '.', 'warning');
+        return;
+      }
+      if (v.kind !== 'list') {
+        self.say('E2', v.line, where,  // rule:E2
+          where + ' takes a ( ) list of ( condition value ) pairs, and the original reads ' + describe(v) +
+          ' as one: nonsense.');
+        return;
+      }
+      var afterDefault = null;
+      for (var i = 0; i < v.value.length; i++) {
+        var e = v.value[i];
+        if (afterDefault !== null) {
+          self.say('E6', e.line, where,  // rule:E6
+            where + ': this comes after DEFAULT (line ' + afterDefault + '), which always matches, so the game ' +
+            'never reaches it.', 'warning');
+          break;
+        }
+        if (e.kind !== 'list' || e.value.length < 2) {
+          self.say('E3', e.line, where,  // rule:E3
+            where + ': each entry is a ( condition value ) pair, and the original reads this one as one anyway: ' +
+            'nonsense.');
+          continue;
+        }
+        if (self.condition(where, e.value[0])) afterDefault = e.value[0].line;
+        self.named(where, e.value[1]);
+      }
+    });
+    if (recs.length) {
+      this.say('E7', rootNode.line, 'detail.zrd',  // rule:E7
+        'detail.zrd sets the options only on a first start, or after the options are reset: a player\'s ' +
+        'saved options win over it.', 'note');
+    }
+    return recs.length;
+  };
+
+  Detail.prototype.condition = function (where, cond) {  // true when it is DEFAULT
+    var d = FIELDS.detail;
+    if (cond.kind === 'str') {
+      if (cond.value === 'DEFAULT') return true;
+      this.say('E4', cond.line, where,  // rule:E4
+        where + ': a condition is DEFAULT or ( NAME OP VALUE ), and "' + cond.value + '" is neither, so it ' +
+        'never matches.', 'warning');
+      return false;
+    }
+    if (cond.kind !== 'list' || cond.value.length !== 3) {
+      this.say('E4', cond.line, where,  // rule:E4
+        where + ': a condition is DEFAULT or ( NAME OP VALUE ), three items, so this one never matches.', 'warning');
+      return false;
+    }
+    var name = cond.value[0], op = cond.value[1];
+    if (name.kind !== 'str' || d.conditions.indexOf(name.value) < 0) {
+      this.say('E4', name.line, where,  // rule:E4
+        where + ': the game knows ' + d.conditions.join(', ') + ', so it compares ' + describe(name) + ' as 0.',
+        'warning');
+    } else if (name.value === 'VIDEO_KB') {
+      this.say('E4', name.line, where,  // rule:E4
+        where + ': VIDEO_KB is always 0 in the game (it reads the value beside it), so this compares 0.', 'note');
+    }
+    if (op.kind !== 'str' || d.ops.indexOf(op.value) < 0) {
+      this.say('E4', op.line, where,  // rule:E4
+        where + ': the game compares with ' + d.ops.join(' ') + ', so ' + describe(op) + ' never matches.', 'warning');
+    }
+    this.named(where, cond.value[2]);
+    return false;
+  };
+
+  Detail.prototype.named = function (where, value) {
+    if (value.kind === 'str' && !own(FIELDS.detail.values, value.value)) {
+      this.say('E5', value.line, where,  // rule:E5
+        where + ': the game doesn\'t know the value "' + value.value + '", so it reads 0. Names must match ' +
+        'exactly, capitals too.', 'warning');
+    } else if (value.kind === 'list') {
+      this.say('E5', value.line, where,  // rule:E5
+        where + ': a value is a number or a name, so the game reads this list as 0.', 'warning');
+    }
+  };
+
+  var SPACE = /^[ \t\n\r\v\f]+/;
+
+  function tokens(line) {  // 0x595850: '#' ends the line; split on comma, space, tab; a comma after a space: ''
+    var hash = line.indexOf('#'), p = (hash >= 0 ? line.slice(0, hash) : line).replace(SPACE, ''), out = [], m;
+    while ((m = /[, \t\n]/.exec(p))) {
+      out.push(p.slice(0, m.index));
+      var c = m[0];
+      p = p.slice(m.index + 1);
+      if (c === '\n') { p = ''; break; }
+      p = p.replace(SPACE, '');
+    }
+    if (p) out.push(p);
+    return out;
+  }
+
+  function interpWord(word) {  // ['pre', name], ['cmd', name], ['none', why] or ['miss', null]
+    var t = FIELDS.interp, i, j;
+    function hit(name, n) { return n < 0 ? word === name : word.slice(0, n) === name.slice(0, n) && word.length >= n; }
+    for (i = 0; i < t.pre.length; i++) if (hit(t.pre[i][0], t.pre[i][1])) return ['pre', t.pre[i][0]];
+    if (word === 'WorldSetGravity') return ['cmd', word];
+    if (word[0] === 'I') return ['none', 'I'];
+    var list = t.letters[word[0] === 'm' ? 'M' : word[0]] || [];
+    for (i = 0; i < list.length; i++) {
+      if (!hit(list[i][0], list[i][1])) continue;
+      if (list[i][0] !== 'SEQ') return ['cmd', list[i][0]];
+      for (j = 0; j < t.letters.SEQ.length; j++) {
+        if (hit(t.letters.SEQ[j][0], t.letters.SEQ[j][1])) return ['cmd', t.letters.SEQ[j][0]];
+      }
+      return ['none', 'SEQ'];
+    }
+    return ['miss', null];
+  }
+
+  function Scripts(file, out) {  // interp.zbd's scripts: each line's command as the interpreter matches it
+    this.file = file; this.name = 'interp'; this.out = out;
+  }
+  Scripts.prototype.say = Mech.prototype.say;
+
+  Scripts.prototype.check = function (text) {
+    var data = null, self = this;
+    try { data = JSON.parse(text); } catch (e) { if (!(e instanceof SyntaxError)) throw e; }
+    var ok = Array.isArray(data) && data.every(function (s) {
+      return s !== null && typeof s === 'object' && !Array.isArray(s) && typeof s.name === 'string' &&
+        Array.isArray(s.lines) && s.lines.every(function (x) { return typeof x === 'string'; });
+    });
+    if (!ok) {
+      this.say('I0', null, null,  // rule:I0
+        'This isn\'t interp.zbd\'s scripts as unzbd writes them (a list of scripts, each with its name ' +
+        'and its lines), so it isn\'t checked.');
+      return 0;
+    }
+    var names = new Set(data.map(function (s) { return s.name.toLowerCase().replace(/\//g, '\\'); }));
+    data.forEach(function (s) { self.script(s.name, s.lines, names); });
+    return data.length;
+  };
+
+  Scripts.prototype.script = function (script, lines, names) {
+    var types = FIELDS.interp.types, found = new Map(), depth = [], self = this;
+    function note(word, kind, name, number) {
+      var key = JSON.stringify([word, kind, name]);
+      if (!found.has(key)) found.set(key, [word, kind, name, []]);
+      found.get(key)[3].push(number);
+    }
+    lines.forEach(function (line, index) {
+      var number = index + 1, t = tokens(line);
+      if (!t.length) return;
+      var word = t[0], at = script + ' line ' + number;
+      if (t.length > 16) {
+        self.say('I6', null, at,  // rule:I6
+          at + ': the game reads 16 words a line at most, and this one has more (the original writes the rest over ' +
+          'its macros: a crash).');
+      }
+      var r = word ? interpWord(word) : ['miss', null], kind = r[0], name = r[1];
+      if (kind === 'pre') {
+        if (name === 'ifdef' || name === 'ifndef') depth.push(number);
+        else if (name === 'endif' && depth.length) depth.pop();
+        else if (name === 'source' && t.length > 1 && t[1].indexOf('%') < 0 &&
+                 !names.has(t[1].toLowerCase().replace(/\//g, '\\'))) {
+          self.say('I5', null, script + ': ' + t[1],  // rule:I5
+            at + ': source ' + t[1] + ': there is no script by that name here, so the game looks for a loose file ' +
+            'of that name and runs nothing if there is none.', 'warning');
+        }
+        return;
+      }
+      if (kind === 'miss' || kind === 'none') { note(word, kind, name, number); return; }
+      if (name !== word) note(word, 'prefix', name, number);
+      var want = own(types, name) ? types[name] : '-', args = t.slice(1);
+      if (want !== '-' && args.length < want.length) {
+        self.say('I3', null, at,  // rule:I3
+          at + ': ' + name + ' takes ' + want.length + ' ' + plural(want.length, 'argument', 'arguments') +
+          ' and has ' + args.length + ', so the game reads the missing ones as 0, off or no name.', 'warning');
+      }
+      var kinds = want !== '-' ? want : '';
+      for (var i = 0; i < Math.min(args.length, kinds.length); i++) {
+        var a = args[i], k = kinds[i];
+        if (a.indexOf('%') >= 0) continue;
+        if ((k === 'f' || k === 'i') && !TEXT_NUMBER.test(a)) {
+          self.say('I4', null, at,  // rule:I4
+            at + ': ' + name + ': "' + a + '" is where a number goes, so the game reads 0.', 'warning');
+        } else if (k === 'b' && ['on', 'true', 'off', 'false'].indexOf(a.toLowerCase()) < 0) {
+          self.say('I4', null, at,  // rule:I4
+            at + ': ' + name + ': only on or true (any capitals) turns it on, so the game reads "' + a + '" as off.',
+            'warning');
+        }
+      }
+    });
+    found.forEach(function (f) {
+      var word = f[0], kind = f[1], name = f[2], at = f[3];
+      var said = plural(at.length, 'line', 'lines') + ' ' + at.slice(0, 5).join(', ') +
+        (at.length > 5 ? ' and ' + (at.length - 5) + ' more' : '');
+      if (kind === 'prefix') {
+        self.say('I2', null, script + ': ' + word,  // rule:I2
+          script + ', ' + said + ': the game runs ' + word + ' as ' + name + ', the command it starts with. Write ' +
+          name + '.', 'warning');
+      } else if (kind === 'none') {
+        self.say('I1', null, script + ': ' + word,  // rule:I1
+          script + ', ' + said + ': ' + word + ' does nothing: ' + (name === 'I' ?
+            'the game has no command starting with I and skips these without a word.' :
+            'no SEQ command has that name, and the game skips it without a word.'), 'warning');
+      } else {
+        var close = Object.keys(FIELDS.interp.types).filter(function (n) { return near(word, n); });
+        self.say('I1', null, script + ': ' + word,  // rule:I1
+          script + ', ' + said + ': the game has no command ' + word + ', so it skips ' +
+          (at.length === 1 ? 'it' : 'them') + (close.length ? ' (did you mean ' + close[0] + '?)' : '') + '.',
+          'warning');
+      }
+    });
+    if (depth.length) {
+      var last = depth[depth.length - 1];
+      this.say('I7', null, script + ' line ' + last,  // rule:I7
+        script + ' line ' + last + ': this if has no endif, so when its condition fails the game skips ' +
+        'the rest of the script.', 'warning');
+    }
+  };
+
+  var MISSION_FILES = { targets: 'targets', aiv: 'vehicles', detail: 'settings' };
+
+  function readerKind(file) {  // what a file is to this check, by its name
+    var base = baseOf(file).toLowerCase(), kinds = ['targets', 'aiv', 'detail', 'interp'];
+    if (modelName(file)) return 'model';
+    if (base.indexOf('sounds') === 0) return 'sounds';
+    for (var i = 0; i < kinds.length; i++) {
+      if (base.indexOf(kinds[i]) === 0 && /\.json$/.test(base)) return kinds[i];
+    }
+    if (base === 'metadata.json') return 'meta';
+    if (base.indexOf('reg_') === 0 && /\.zrd\.json$/.test(base)) return 'region';
+    if (base === 'manifest.json' || (/\.zrd\.json$/.test(base) && base.indexOf('dfn_') !== 0)) return 'skip';
+    return 'dfn';
+  }
+
   function modelName(file) {  // mech_<mech>.flt.json: [mech, '' or '_1' or '_hud']; any other .flt: ['', 'other']
     var m = /^(?:.*[\/\\])?mech_([A-Za-z0-9]+?)(_1|_hud)?\.flt(?:\.json)?$/i.exec(file);
     if (m) return [m[1].toLowerCase(), (m[2] || '').toLowerCase()];
     return /\.flt(?:\.json)?$/i.test(file) ? ['', 'other'] : null;
-  }
-
-  function isSounds(file) {  // sounds.zrd.json (or any .json named sounds...): the sounds check, not a mech's
-    return file.split(/[\/\\]/).pop().toLowerCase().indexOf('sounds') === 0;
   }
 
   function mechName(file) {  // dfn_<mech>.zrd.json's mech, lower case; else the name without its last extension
@@ -1028,9 +1862,47 @@
     if (rowsText !== null && rowsText !== undefined) {
       W.checkRows(rowsText, out).forEach(function (row) { weapons[row.name.toLowerCase()] = true; });
     }
-    var summary = { mechs: 0, loadouts: 0, weapons: 0, models: 0, sets: 0, sounds: 0, groups: 0 };
-    var mechs = new Map(), models = new Map();
+    var summary = { mechs: 0, loadouts: 0, weapons: 0, models: 0, sets: 0, sounds: 0, groups: 0, targets: 0,
+      vehicles: 0, orders: 0, settings: 0, scripts: 0 };
+    var mechs = new Map(), models = new Map(), anims = null, regions = new Map();
     Object.keys(files).sort().forEach(function (file) {
+      var kind = readerKind(file);
+      if (kind === 'meta') {
+        var meta = null;
+        try { meta = JSON.parse(files[file]); } catch (e) { if (!(e instanceof SyntaxError)) throw e; }
+        if (meta !== null && typeof meta === 'object' && !Array.isArray(meta) && Array.isArray(meta.anim_def_names)) {
+          anims = anims || new Set();
+          meta.anim_def_names.forEach(function (a) { if (typeof a === 'string') anims.add(a); });
+        }
+      } else if (kind === 'region') {
+        if (!regions.has(folderOf(file))) regions.set(folderOf(file), new Set());
+        regions.get(folderOf(file)).add(baseOf(file).slice(0, -'.zrd.json'.length));
+      }
+    });
+    Object.keys(files).sort().forEach(function (file) {
+      var kind = readerKind(file);
+      if (kind === 'meta' || kind === 'region' || kind === 'skip') return;
+      if (kind === 'interp') {
+        summary.scripts += new Scripts(file, out).check(files[file]);
+        return;
+      }
+      if (own(MISSION_FILES, kind)) {
+        var checker = kind === 'targets' ? new Targets(file, out, anims) :
+          kind === 'aiv' ? new Aiv(file, out, regions.has(folderOf(file)) ? regions.get(folderOf(file)) : null) :
+            new Detail(file, out);
+        var missionRoot;
+        try {
+          missionRoot = W.parseJson(files[file]);
+        } catch (e) {
+          if (!(e instanceof W.JsonError)) throw e;
+          problem(out, { targets: 'O0', aiv: 'V0', detail: 'E0' }[kind], file, e.line, null,  // rule:O0
+            'This isn\'t valid JSON at line ' + e.line + ', column ' + e.column + ': ' + e.what + '.');
+          return;
+        }
+        summary[MISSION_FILES[kind]] += checker.check(missionRoot);
+        if (kind === 'aiv') summary.orders += checker.orders;
+        return;
+      }
       var named = modelName(file);
       if (named) {
         if (named[1] !== '_hud' && named[1] !== 'other') {  // the cockpit's model, the mech lab's: not the build
@@ -1039,7 +1911,7 @@
         }
         return;
       }
-      if (isSounds(file)) {
+      if (kind === 'sounds') {
         var sounds = new Sounds(file, out), soundsRoot;
         try {
           soundsRoot = W.parseJson(files[file]);
@@ -1104,7 +1976,7 @@
   function markStock(out) {  // the game's own files raise these too: say so, so a modder knows they aren't theirs
     out.forEach(function (p) {
       var base = p.file === null ? '' : p.file.split(/[\/\\]/).pop();
-      if (FIELDS.stock_notes.indexOf(p.code + ' ' + base + ' ' + p.where) >= 0) p.stock = true;
+      if (FIELDS.stock_notes.indexOf(p.code + ' ' + base + ' ' + p.where) >= 0) { p.stock = true; p.severity = 'note'; }
     });
   }
 
@@ -1118,7 +1990,8 @@
   function wanted(path) {  // the files this check reads, by name: from a zip or folder the rest are skipped
     var base = path.split(/[\/\\]/).pop();
     if (/\.txt$/i.test(base)) return 'rows';
-    if (/^dfn_.+\.json$/i.test(base) || /^sounds.*\.json$/i.test(base)) return 'reader';
+    if (/^(dfn_.+|sounds.*|targets.*|aiv.*|detail.*|interp.*|reg_.+\.zrd)\.json$/i.test(base) ||
+        base === 'metadata.json') return 'reader';
     var named = modelName(base);
     return named && named[1] !== '_hud' && named[1] !== 'other' ? 'model' : null;
   }
@@ -1321,7 +2194,8 @@
       if (warnings) head.push(warnings + ' ' + plural(warnings, 'warning', 'warnings'));
       sum.appendChild(el('strong', 'display', head.length ? head.join(', ') : 'No problems found'));
       var parts = [];
-      ['mechs', 'loadouts', 'weapons', 'models', 'sets', 'sounds', 'groups'].forEach(function (k) {
+      ['mechs', 'loadouts', 'weapons', 'models', 'sets', 'sounds', 'groups', 'targets', 'vehicles', 'orders', 'settings',
+        'scripts'].forEach(function (k) {
         if (r.summary[k]) parts.push(r.summary[k] + ' ' + plural(r.summary[k], k.slice(0, -1), k));
       });
       sum.appendChild(el('span', '', parts.join(', ') + ' · checked in ' + (ms / 1000).toFixed(1) + ' s'));
