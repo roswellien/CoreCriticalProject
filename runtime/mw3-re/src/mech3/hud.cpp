@@ -10,6 +10,7 @@
 
 #include "crt/msvc_math.h"
 #include "crt/msvc_rand.h"
+#include "gamez/zclass/class.h"
 #include "gamez/zimage/zimg_library.h"
 #include "gamez/zutil/zfix.h"
 #include "gamez/ztwod/twod_host.h"
@@ -1410,7 +1411,11 @@ void HudZoomWindow::place_camera() {
   HudHooks& h = *g_hooks;
   Hud* hd = static_cast<Hud*>(source);  // +0x168
   const zwep::HitRecord& hit = hd->reticle.hit;  // 0x00444330
-  place_camera_pose();
+  // Ours (#715): with the fixed step, the steps place this camera
+  // (interp::set_step_camera) and interp::apply has already drawn it at the
+  // blend of its last two step poses. Placing it here again would put the
+  // step's pose back and draw the zoom window at 30 Hz.
+  if (!zcls::drawing_between_steps()) place_camera_pose();
   text.show_for(-1.0f);
   float distance = hd->reticle.aim_distance;  // 0x00444690
   const char* name = nullptr;

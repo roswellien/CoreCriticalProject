@@ -2,6 +2,7 @@
 
 #include "check.h"
 #include "gamez/zclass/camera.h"
+#include "gamez/zclass/class.h"
 #include "gamez/zclass/cls_data.h"
 #include "gamez/zclass/cls_node.h"
 #include "gamez/zclass/interp.h"
@@ -151,11 +152,12 @@ namespace {
 zcls::Node* g_zoom_camera = nullptr;
 bool g_zoom_shows = true;
 int g_zoom_placed = 0;
+float g_zoom_x = 1.0f;  // where the next step places the zoom camera
 zcls::Node* zoom_camera() { return g_zoom_camera; }
 bool place_zoom_camera() {
   if (!g_zoom_shows) return false;
   ++g_zoom_placed;
-  zcls::camera_set_position(g_zoom_camera, 1.0f, 2.0f, 3.0f);
+  zcls::camera_set_position(g_zoom_camera, g_zoom_x, 2.0f, 3.0f);
   return true;
 }
 float camera_x(zcls::Node* camera) {
@@ -211,6 +213,67 @@ TEST(interp_a_step_placed_camera_never_keeps_a_draws_place) {
   zcls::interp::clear();
   zcls::node_destroy(zoom);
   zcls::node_destroy(other);
+}
+
+// One step of the zoom window's camera, as run_fixed_steps does it: placed by
+// prepare_cameras, then recorded.
+static void zoom_step(float x) {
+  g_zoom_x = x;
+  zcls::interp::prepare_cameras();
+  zcls::interp::record();
+}
+
+// The zoom window's camera is drawn between steps at the blend of its last two
+// step poses, as the player's is, and the step's exact pose is back after the
+// draw (#715). The window's own draw doesn't place it while drawing between
+// steps (HudZoomWindow::place_camera), so the blend stands for the whole draw.
+TEST(interp_the_step_camera_is_drawn_at_its_blend) {
+  zcls::interp::clear();
+  zcls::Node* zoom = zcls::camera_create();
+  EXPECT(zoom != nullptr);
+  if (!zoom) return;
+  g_zoom_camera = zoom;
+  g_zoom_shows = true;
+  zcls::interp::set_step_camera({&zoom_camera, &place_zoom_camera});
+  zoom_step(1.0f);
+  zoom_step(3.0f);
+  zcls::interp::apply(0.5f);
+  EXPECT(zcls::drawing_between_steps());
+  EXPECT(camera_x(zoom) == 2.0f);
+  zcls::interp::restore();
+  EXPECT(!zcls::drawing_between_steps());
+  EXPECT(camera_x(zoom) == 3.0f);
+  zcls::interp::set_step_camera({});
+  zcls::interp::clear();
+  zcls::node_destroy(zoom);
+}
+
+// While the zoom window is shut its camera keeps an old pose, which the steps
+// still record; the first step that places it again is a cut, so the first draw
+// after the window opens shows the new pose, not a swing from the old one.
+TEST(interp_the_step_camera_is_not_blended_from_before_the_window_opened) {
+  zcls::interp::clear();
+  zcls::Node* zoom = zcls::camera_create();
+  EXPECT(zoom != nullptr);
+  if (!zoom) return;
+  g_zoom_camera = zoom;
+  zcls::interp::set_step_camera({&zoom_camera, &place_zoom_camera});
+  g_zoom_shows = false;
+  zcls::camera_set_position(zoom, 4.0f, 2.0f, 3.0f);
+  zoom_step(4.0f);
+  zoom_step(4.0f);
+  g_zoom_shows = true;
+  zoom_step(1.0f);
+  zcls::interp::apply(0.5f);
+  EXPECT(camera_x(zoom) == 1.0f);
+  zcls::interp::restore();
+  zoom_step(3.0f);  // the next step blends again
+  zcls::interp::apply(0.5f);
+  EXPECT(camera_x(zoom) == 2.0f);
+  zcls::interp::restore();
+  zcls::interp::set_step_camera({});
+  zcls::interp::clear();
+  zcls::node_destroy(zoom);
 }
 
 // A step camera named with no placer (#703) is never placed, so the steps
