@@ -198,6 +198,16 @@ calls its read (+0x78), applies MOUSETRAP (l t r b) by writing it over the
 four dwords at +0x34 of whatever object it is (no shipped dialog has one),
 and gives it the static background with an empty rectangle.
 
+A name the dialog lacks leaves the control unbound, and the report goes
+nowhere in the release exe (0x0049bfd0 is empty); the rebuild logs it as
+`report 0x200 ... twod_dialog.cpp:1852 BindButton (NAME) failed`. Twelve are
+the original's own and harmless (the exe asks for them; no shipped dialog has
+them under BUTTONS): MB_YES, MB_NO, MB_ABORT, MB_RETRY, MB_IGNORE (the message
+box), ICON_WEAPONS, ICON_EQUIPMENT, ICON_MISSIONDATA, CONFIG_ADD (the mech
+lab), CALL_BUTTON, PLAYER_NAME (multiplayer; PLAYER_NAME exists, not as a
+button) and TRANSPORT_PROGRESS (asked for in every briefing, present in a few
+missions' only: c3m4, c4m1, c4m3).
+
 A BUTTONS entry (Control 0x0059cdc0): POSITION, BITMAP ("name" ["offset" (x
 y)]), LABEL, FLASH, and ROLLOVER, DISABLE, ACTIVATE, each with BITMAP, SOUND
 ("name" [volume]), LABEL and FLASH. A LABEL (0x0059cb30) is ("MSG_KEY" [x y
