@@ -5748,6 +5748,8 @@ TEST(mission_c1m1_hud_zoom_opens_between_steps_headless) {
   int drawn_between = 0;              // draws after the same step as the last draw, at another width
   size_t last_drawn_steps = 0;
   int32_t last_drawn_width = -1;
+  bool reopened = false;
+  int reopen_shrinks = 0;  // drawn frames after the reopening narrower than the one before
   // The triangle's cut (#715): a step's triangle around the zoom window's
   // center, larger than it, cut to the window at a smaller drawn size, then
   // the step's cut put back. Round: the lines inside the drawn circle; box:
@@ -5828,6 +5830,10 @@ TEST(mission_c1m1_hud_zoom_opens_between_steps_headless) {
       if (app.current() != &mech3::states().core) return;
       ++frames;
       if (frames == 4) mech3::program_hud_mfd_mode(2), mech3::program_hud_zoom_show(), opened = true;
+      // Shut fully, then opened again: the reopening grows from nothing,
+      // never first shrinking from the size it had while it closed.
+      if (mech3::HudZoomWindow* z = zoom_window(); z && frames == 30) z->hide();
+      if (frames == 50) mech3::program_hud_zoom_show(), reopened = true, last_drawn_width = -1;
       // on_present runs once the draw is over and the step's exact window is
       // back; the size the zoom pass drew is its depth clear's.
       // In render pixels (scaled from the window's), so drawn sizes are
@@ -5837,11 +5843,12 @@ TEST(mission_c1m1_hud_zoom_opens_between_steps_headless) {
       const int32_t drawn = gpu.drawn_width;
       gpu.drawn_width = -1;
       if (step_widths.size() == last_drawn_steps && drawn != last_drawn_width) ++drawn_between;
+      if (reopened && last_drawn_width >= 0 && drawn < last_drawn_width) ++reopen_shrinks;
       last_drawn_steps = step_widths.size();
       last_drawn_width = drawn;
     };
     CountingPump pump;
-    pump.stop = [&] { return frames >= 60; };
+    pump.stop = [&] { return frames >= 90; };
     pump.limit = 3000;
     app.run(pump);
     mech3::after_each_step() = nullptr;
@@ -5865,6 +5872,8 @@ TEST(mission_c1m1_hud_zoom_opens_between_steps_headless) {
   EXPECT(drawn_between >= 4);
   EXPECT(steps_left_blended == 0);
   EXPECT(steps_grown_too_far == 0);
+  std::printf("  zoom reopened: %d drawn frames narrower than the one before\n", reopen_shrinks);
+  EXPECT(reopened && reopen_shrinks == 0);
   std::printf("  triangle cut: checked %d, %d cut wrong, %d not put back\n", triangle_checked, triangle_cut_wrong,
               triangle_not_put_back);
   EXPECT(triangle_checked && triangle_cut_wrong == 0 && triangle_not_put_back == 0);

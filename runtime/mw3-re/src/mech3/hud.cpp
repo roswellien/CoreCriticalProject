@@ -1522,8 +1522,8 @@ void HudZoomWindow::toggle_lock() {
 void HudZoomWindow::set_rect(int32_t px, int32_t py, int32_t w, int32_t h) {
   if (!drawing_blended) {  // ours (#715): the step's call, which draw_end repeats
     rect_args[0] = px, rect_args[1] = py, rect_args[2] = w, rect_args[3] = h;
-    has_rect_args = true;
     rect_zoom_used = zoom;
+    sized_this_step = true;
   }
   int32_t sw = crt::msvc_ftol(static_cast<float>(w) * zoom);
   int32_t sh = crt::msvc_ftol(static_cast<float>(h) * zoom);
@@ -2982,12 +2982,15 @@ void HudZoomWindow::grow(float dt) {
 
 void HudZoomWindow::step_done() {
   rect_zoom_previous = rect_zoom_current;
-  rect_zoom_current = rect_zoom_used;
+  // A step that didn't size the window (shut, at scale 0: follow skips it)
+  // counts as size 0, so reopening blends up from nothing, not from the size
+  // it had when it last closed.
+  rect_zoom_current = sized_this_step ? rect_zoom_used : 0.0f;
+  sized_this_step = false;
 }
 
 void HudZoomWindow::draw_begin(float alpha) {
   draw_end();  // a blend left open (its draw_end missed) never becomes the step's state
-  if (!has_rect_args) return;
   zoom_exact = zoom;
   drawing_blended = true;
   const float drawn_rect_zoom = rect_zoom_previous + (rect_zoom_current - rect_zoom_previous) * alpha;
@@ -3000,7 +3003,7 @@ void HudZoomWindow::draw_begin(float alpha) {
 
 void HudZoomWindow::draw_end() {
   if (!drawing_blended) return;
-  zoom = rect_zoom_current;  // the scale the step's own set_rect call used
+  zoom = rect_zoom_used;  // the scale the last step set_rect call used: the rect as the step left it
   set_rect(rect_args[0], rect_args[1], rect_args[2], rect_args[3]);
   zoom = zoom_exact;
   drawing_blended = false;
