@@ -22,7 +22,7 @@ drawn from packs at startup, and the contextual report is pending. Also built: t
 pack check and visual kind table, the pack builder, schema 3 install and uninstall from a
 file, runtime gameplay payload discovery, visual declaration discovery, the runtime
 binding HD models and skins from
-the packs listed in `visuals.txt`, content report 1.0 and skins keyed by model name.
+the packs listed in `visuals.txt`, content report 1.4 and skins keyed by model name.
 "What exists today" below is kept as the starting point it was written from.
 
 ## Decisions

@@ -24,7 +24,7 @@ and resolve named HUD records, and the GPU HUD can look up and draw named artwor
 given the resolved winners. Nothing selects packs or supplies those winners at start yet,
 so nothing is drawn from packs at startup, and the contextual report is pending.
 The example tests also validate the binding and registry schemas directly. The runtime's
-content report emits version 1.0. Both report readers check only the first version number
+content report emits version 1.4. Both report readers check only the first version number
 and validate against the shared report schema. Built with this schema, they accept report
 1.3 and 1.4 but ignore `hud`, `binding`, `ui_profile` and `ui_kind` in their displayed details.
 An older shipped reader with the old schema rejects those unknown fields, but accepts
@@ -342,8 +342,9 @@ Report 1.4 splits skin inventory items by authored LOD as described below.
 Report 1.3 adds the optional `hud` object and binding details below. Report 1.0 remains
 valid without them. The written contract's version 1.1 clarified campaign names and
 version 1.2 added the `visuals.txt` rules. Neither changed the document's fields, so
-there is no report 1.1 or 1.2 document form. Today's runtime emits report 1.0, not these
-HUD fields. Reader behavior and the remaining reader work are stated in the status above.
+there is no report 1.1 or 1.2 document form. Today's runtime emits report 1.4 with per-LOD
+skin inventory items, but not these HUD fields. Reader behavior and the remaining reader
+work are stated in the status above.
 
 ### What it holds
 
