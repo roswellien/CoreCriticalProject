@@ -2991,6 +2991,10 @@ void HudZoomWindow::step_done() {
 
 void HudZoomWindow::draw_begin(float alpha) {
   draw_end();  // a blend left open (its draw_end missed) never becomes the step's state
+  // Shut at both ends of the blend: nothing is drawn (draw3d returns while
+  // hidden at scale 0), so there is nothing to size.
+  const bool shut_at_both_ends = (flags & ztwod::kHidden) && zoom == 0.0f && zoom_before_step == 0.0f;
+  if (shut_at_both_ends) return;
   zoom_exact = zoom;
   drawing_blended = true;
   const float drawn_rect_zoom = rect_zoom_previous + (rect_zoom_current - rect_zoom_previous) * alpha;
