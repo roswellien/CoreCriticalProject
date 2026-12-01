@@ -534,7 +534,7 @@ class HudZoomWindow : public HudZoomView {
   void draw_end();
   int32_t rect_args[4] = {};         // ours: the last step's set_rect inputs (x, y, width, height)
   float rect_zoom_used = 0.0f;       // ours: the scale that set_rect call used
-  bool sized_this_step = false;      // ours: set_rect ran in the step now running
+  bool shut_this_step = false;       // ours: follow found the window shut in the step now running
   float rect_zoom_previous = 0.0f;   // ours: rect_zoom_used as of the step before the last
   float rect_zoom_current = 0.0f;    // ours: rect_zoom_used as of the last step
   float zoom_before_step = 0.0f;     // ours: the scale before the last step's grow

@@ -1523,7 +1523,6 @@ void HudZoomWindow::set_rect(int32_t px, int32_t py, int32_t w, int32_t h) {
   if (!drawing_blended) {  // ours (#715): the step's call, which draw_end repeats
     rect_args[0] = px, rect_args[1] = py, rect_args[2] = w, rect_args[3] = h;
     rect_zoom_used = zoom;
-    sized_this_step = true;
   }
   int32_t sw = crt::msvc_ftol(static_cast<float>(w) * zoom);
   int32_t sh = crt::msvc_ftol(static_cast<float>(h) * zoom);
@@ -1733,6 +1732,7 @@ void HudReticle::set_miss(const float* p, float far_z) {
 // Mech3.exe 1.2 @ 0x00443660
 void HudZoomWindow::follow(int32_t px, int32_t py) {
   if (!(flags & ztwod::kHidden) || zoom != 0.0f) set_rect(px - base_w / 2, py - base_h / 2, base_w, base_h);
+  else shut_this_step = true;  // ours (#715): shut, so drawn from size 0 when it reopens
 }
 
 // Mech3.exe 1.2 @ 0x00443d00
@@ -2982,11 +2982,12 @@ void HudZoomWindow::grow(float dt) {
 
 void HudZoomWindow::step_done() {
   rect_zoom_previous = rect_zoom_current;
-  // A step that didn't size the window (shut, at scale 0: follow skips it)
-  // counts as size 0, so reopening blends up from nothing, not from the size
-  // it had when it last closed.
-  rect_zoom_current = sized_this_step ? rect_zoom_used : 0.0f;
-  sized_this_step = false;
+  // A step whose follow found the window shut (hidden at scale 0) counts as
+  // size 0, so reopening blends up from nothing, not from the size it had when
+  // it last closed. A step that skipped follow for another reason (the mech
+  // dead, no look position) keeps the last size, as the original leaves it.
+  rect_zoom_current = shut_this_step ? 0.0f : rect_zoom_used;
+  shut_this_step = false;
 }
 
 void HudZoomWindow::draw_begin(float alpha) {
@@ -3003,7 +3004,7 @@ void HudZoomWindow::draw_begin(float alpha) {
 
 void HudZoomWindow::draw_end() {
   if (!drawing_blended) return;
-  zoom = rect_zoom_used;  // the scale the last step set_rect call used: the rect as the step left it
+  zoom = rect_zoom_used;  // the scale the last step's set_rect call used: the rect as the step left it
   set_rect(rect_args[0], rect_args[1], rect_args[2], rect_args[3]);
   zoom = zoom_exact;
   drawing_blended = false;
