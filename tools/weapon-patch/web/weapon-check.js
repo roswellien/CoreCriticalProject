@@ -870,7 +870,10 @@
     return { problems: out, summary: summary };
   }
 
-  var api = { check: check, parseJson: parseJson, shlexSplit: shlexSplit, pyRepr: pyRepr, splitlines: splitlines };
+  var api = { check: check, parseJson: parseJson, shlexSplit: shlexSplit, pyRepr: pyRepr, splitlines: splitlines,
+    // for mech-check.js
+    JsonError: JsonError, checkRows: checkRows, gameFind: gameFind, describe: describe, isDecimal: isDecimal,
+    plural: plural };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   root.WeaponCheck = api;
 

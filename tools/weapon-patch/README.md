@@ -163,6 +163,30 @@ exist, which does nothing.
 The page has it too (`web/gamez-check.js`, below the weapons check). It takes zips, `.json` files and whole folders, and runs in a
 Web Worker: a whole world with its animations takes about two seconds there.
 
+### Checking a mech (dfn_<mech>.zrd)
+
+`check_mech.py` reads the `dfn_<mech>.zrd.json` files `unzbd` writes from `reader.zbd` (a mod's new mech too), and
+`weapon-rows.txt` if your mod adds weapons:
+
+    python tools/weapon-patch/check_mech.py dfn_madcat.zrd.json --rows weapon-rows.txt
+
+It reads each field as the game does (the same kinds of mistakes as the weapons check: the wrong kind of number, a short
+list, a field the game never reads or finds first inside an earlier block) and checks what the mech reader acts on:
+
+- `version` must be 2 and `configurations` must be there: the game refuses the mech otherwise, and the original crashes
+  later when it frees it;
+- each loadout's armor adds up to what its tonnage gives (16 points a ton, ferro-fibrous 19.2 for Clan mechs and 17.92 for
+  Inner Sphere ones; the game only logs a mismatch, as with the Elemental's own file);
+- weapons the game knows (its 37 and your rows', capitals don't count), at most 16, each on a firepoint the `firepoints`
+  block has, in groups 1 to 5, with `extra` inside `ammo` (the Sunder's own file has one beside it, which only this rebuild
+  loads);
+- part names (`firepoints`, `ammo`, `equipment`), equipment names (exact, capitals too), `endosteel`, and the camera
+  views, canned effects and gaits the game looks up.
+
+The page has it too (`web/mech-check.js`). The game's own files give three notes: the Elemental's armor, the Strider's
+`recoil_slide` written as text, and the Sunder's `extra`. Skins, the mech's models in `mechlib` and `sounds.zrd` aren't
+checked yet.
+
 ### Picking a message id
 
 The name is yours to add: put a message in your own edited `Mech3Msg.dll`, at an id its message
@@ -247,6 +271,7 @@ As of 2026-11-05:
     python tools/weapon-patch/test_new_weapon.py
     python tools/weapon-patch/test_weapon_check.py
     python tools/weapon-patch/test_gamez_check.py
+    python tools/weapon-patch/test_mech_check.py
 
 `test_weapon_check.py` needs Node and no game files: it runs `check_weapons.py` and the page's `web/weapon-check.js` on the same
 made-up files, wants the same output from both, and switches off each of their checks in turn to show the cases catch it. It
@@ -254,6 +279,10 @@ also holds the field table to the modding reference and to the readers in `src/`
 `test_gamez_check.py` does the same for `check_gamez.py` and `web/gamez-check.js` on made-up worlds with their animations and
 weapons, checks the page's zip reading and sorting against Python's, and holds the whole-number keys to the game's JSON readers
 (gamez_json.cpp, cls_mechlib_json.cpp) and the weapon keys read as animations and models to zwep_init.cpp.
+`test_mech_check.py` does the same for `check_mech.py` and `web/mech-check.js` on made-up mechs, holds their field table to the
+modding reference's dfn registry and the mech readers (mech_reader.cpp, player_view.cpp, mech_data.cpp) and their names to
+mech_names.cpp, and with `--stock DIR` (a folder of `unzbd`'s dfn files) checks the 19 shipped mechs give only those three
+notes.
 
 Run from the top of this repository, with the official 1.2 install at `game/mw3-1.2/` (`Mech3.exe`, `Mech3Msg.dll`, `IFORCE2.dll`,
 `zbd/reader.zbd`). They use `tests/differential/original.py`, the repository's emulator harness; `test_proxy.py` also needs mingw and takes about

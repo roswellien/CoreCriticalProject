@@ -1,0 +1,392 @@
+#!/usr/bin/env python3
+"""Holds check_mech.py and web/mech-check.js to the same output on made-up mech definitions, each rule's report to a
+case that needs it (a break per tagged line on both sides), and the shared field table to the modding reference
+(src/upgrades/reference/reference_dfn.cpp) and the ported readers.
+
+    test_mech_check.py [--no-breaks] [--stock DIR]
+
+--stock DIR also checks every dfn_*.json in DIR (unzbd's reader.zbd export): both sides agree, and only the game's
+own known quirks are reported (the Elemental's armor, the Strider's recoil_slide, the Sunder's extra).
+Needs node. Standard library only.
+"""
+import copy
+import importlib.util
+import json
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+PY = HERE / 'check_mech.py'
+JS = HERE / 'web' / 'mech-check.js'
+SRC = HERE.parent.parent / 'src'
+FILE = 'dfn_madcat.zrd.json'
+
+
+def base():
+    """A small mech that checks clean: 10 tons of standard armor, 160 points."""
+    top = ['version', [2], 'chicken', [1], 'max_turn_rate', [1.0], 'torso_limits', [60.0, -30.0, 30.0],
+           'recoil_slide', [0.5],
+           'torso_shake', ['pitch_amp', [28.0], 'freq', [14.0]],
+           'camera', ['attach', ['dist', [0.0], 'desired_pos', [0.0, 3, -0.9], 'look_limits', ['up', [17], 'down',
+                                                                                               [-15]]]],
+           'animations', ['canned', ['jumpjets', ['jumpjets', 'ofs', [0.0, 1.0, 0.0], 'node', ['hip']]],
+                          'motion', ['walk', ['anim', ['madcat_walk'], 'trans', [0.02, 0.9]]]],
+           'omnimech', ['true'],
+           'firepoints', ['fp1', ['radius', [0.5], 'share', [0.5], 'part', ['rarm']], 'fp2', ['part', ['larm']]],
+           'configurations', ['MSG_A', [
+               'engine', ['rating', [375], 'xl', ['true'], 'max_speed', [64.8]],
+               'weapons', [['AC20', 'fp1', 'group', [1], 'ammo', [5, 'part', ['ltorso'], 'extra', [5]]],
+                           ['Laser_Large', 'fp2', 'group', [2]]],
+               'equipment', [['case', 'ltorso'], 'ams'],
+               'internal', ['endosteel'],
+               'armor', ['ferro-fibrous', ['false'], 'mass', [10.0], 'head', [10], 'torso', [30, 10],
+                         'torsolr', [15, 4], 'arms', [16], 'legs', [20]]]]]
+    return top
+
+
+def text(top):
+    return json.dumps([top], indent=2)
+
+
+def at(top, *path):
+    """The list after each key in turn: at(top, 'configurations', 'MSG_A', 'armor')."""
+    node = top
+    for key in path:
+        node = node[node.index(key) + 1]
+    return node
+
+
+def line_of(t, needle, nth=1, after=None):
+    """The line of the nth `needle` (after the first `after`, if given)."""
+    start = t.index(after) if after else 0
+    pos = start - 1
+    for _ in range(nth):
+        pos = t.index(needle, pos + 1)
+    return t.count('\n', 0, pos) + 1
+
+
+def cases():
+    out = []
+
+    def case(name, edit=None, expect=(), files=None, rows=None):
+        top = base()
+        if edit:
+            edit(top)
+        t = text(top)
+        fs = files(t) if files else {FILE: t}
+        out.append({'name': name, 'files': fs, 'rows': rows,
+                    'expected': [(c, f, line(t) if callable(line) else line, w) for c, f, line, w in expect]})
+
+    A = 'madcat: MSG_A'
+    case('clean')
+    case('the stock keys the game never reads, quiet', lambda t: t.extend(['max_mass', [75.0], 'clan', ['true']]))
+    case('not JSON', files=lambda t: {FILE: t[:-2] + ',]'},
+         expect=[('M0', FILE, lambda t: t.count('\n'), 'madcat')])
+    case('not a list of fields', files=lambda t: {'dfn_x.json': '[5]'}, expect=[('M0', 'dfn_x.json', 1, 'x')])
+    case('version 3', lambda t: at(t, 'version').__setitem__(0, 3),
+         expect=[('M1', FILE, lambda t: line_of(t, '"version"'), 'madcat')])
+    case('version as text', lambda t: at(t, 'version').__setitem__(0, '2'),
+         expect=[('M1', FILE, lambda t: line_of(t, '"version"'), 'madcat')])
+    case('no version', lambda t: t.__delitem__(slice(0, 2)), expect=[('M1', FILE, 2, 'madcat')])
+    case('no loadouts', lambda t: t.__delitem__(slice(t.index('configurations'), None)),
+         expect=[('M2', FILE, 2, 'madcat')])
+    case('a switch and a short list', lambda t: (at(t, 'chicken').__setitem__(0, 'yes'), at(t, 'torso_limits').pop()),
+         expect=[('F1', FILE, lambda t: line_of(t, '"yes"'), 'madcat'),
+                 ('F2', FILE, lambda t: line_of(t, '"torso_limits"') + 1, 'madcat')])
+    case('unknown names', lambda t: (t.extend(['lean_angel', [1.0], 'parts', ['hip']]),
+                                     at(t, 'camera').extend(['chase', ['dist', [3.0]]])),
+         expect=[('F3', FILE, lambda t: line_of(t, '"chase"'), 'madcat: camera'),
+                 ('F3', FILE, lambda t: line_of(t, '"lean_angel"'), 'madcat'),
+                 ('F3', FILE, lambda t: line_of(t, '"parts"'), 'madcat')])
+    case('a field found first inside an earlier block',
+         lambda t: (at(t, 'torso_shake').extend(['lean_angle', [5.0]]), t.extend(['lean_angle', [25.0]])),
+         expect=[('F3', FILE, lambda t: line_of(t, '"lean_angle"'), 'madcat: torso_shake'),
+                 ('F4', FILE, lambda t: line_of(t, '"lean_angle"', 2), 'madcat')])
+    case('a view found first inside an earlier view',
+         lambda t: at(t, 'camera').__setitem__(slice(0, 0), ['tether', ['dist', [1.0], 'attach', [2.0]]]),
+         expect=[('F3', FILE, lambda t: line_of(t, '"attach"'), 'madcat: camera tether'),
+                 ('F4', FILE, lambda t: line_of(t, '"attach"', 2), 'madcat: camera')])
+    case('the turn rate taken from a loadout',
+         lambda t: (t.__delitem__(slice(t.index('max_turn_rate'), t.index('max_turn_rate') + 2)),
+                    at(t, 'configurations', 'MSG_A', 'engine').extend(['max_turn_rate', [2.0]])),
+         expect=[('F5', FILE, lambda t: line_of(t, '"max_turn_rate"'), 'madcat')])
+    case('a loose key', lambda t: t.extend(['lean_angle', 5.0]),
+         expect=[('F6', FILE, lambda t: line_of(t, '"lean_angle"'), 'madcat')])
+    case('a field twice', lambda t: t.extend(['chicken', [0]]),
+         expect=[('F7', FILE, lambda t: line_of(t, '"chicken"', 2), 'madcat')])
+    case('records out of step', lambda t: at(t, 'firepoints').append('fp3'),
+         expect=[('F8', FILE, lambda t: line_of(t, '"firepoints"') + 1, 'madcat: firepoints')])
+    case('a canned effect without its animation',
+         lambda t: at(t, 'animations', 'canned', 'jumpjets').__setitem__(0, 7),
+         expect=[('F1', FILE, lambda t: line_of(t, '7', after='"canned"'), 'madcat: animations: canned jumpjets')])
+    case('armor that does not add up', lambda t: at(t, 'configurations', 'MSG_A', 'armor', 'head').__setitem__(0, 9),
+         expect=[('M3', FILE, lambda t: line_of(t, '"armor"', 1, after='"internal"') + 1, A)])
+    case('no armor', lambda t: at(t, 'configurations', 'MSG_A').__delitem__(slice(-2, None)),
+         expect=[('M3', FILE, lambda t: line_of(t, '"MSG_A"') + 1, A)])
+    case('clan ferro-fibrous adds up', lambda t: [at(t, 'configurations', 'MSG_A', 'armor', k).__setitem__(*v) for k, v in
+                                                  (('ferro-fibrous', (0, 'true')), ('mass', (0, 8.0)), ('head', (0, 3)))])
+    case('a mod\'s mech: either tech', lambda t: None, files=lambda t: {'dfn_newmech.zrd.json': t})
+    case('17 weapons', lambda t: at(t, 'configurations', 'MSG_A', 'weapons').extend([['AC2', 'fp1']] * 15),
+         expect=[('M4', FILE, lambda t: line_of(t, '"weapons"') + 1, A)])
+    case('a weapon the game lacks', lambda t: at(t, 'configurations', 'MSG_A', 'weapons')[1].__setitem__(0, 'Laser_X'),
+         expect=[('M5', FILE, lambda t: line_of(t, '"Laser_X"'), A)])
+    case('a weapon from the rows', lambda t: at(t, 'configurations', 'MSG_A', 'weapons')[1].__setitem__(0, 'laser_x'),
+         rows='Laser_X 3 sphere no 0x2ee\n')
+    case('a firepoint the block lacks', lambda t: at(t, 'configurations', 'MSG_A', 'weapons')[1].__setitem__(1, 'fp9'),
+         expect=[('M6', FILE, lambda t: line_of(t, '"fp9"'), A)])
+    case('unknown parts', lambda t: (at(t, 'firepoints', 'fp2', 'part').__setitem__(0, 'leftarm'),
+                                     at(t, 'configurations', 'MSG_A', 'equipment')[0].__setitem__(1, 'lt')),
+         expect=[('M7', FILE, lambda t: line_of(t, '"leftarm"'), 'madcat: firepoints fp2'),
+                 ('M7', FILE, lambda t: line_of(t, '"lt"'), A)])
+    case('an ammo part', lambda t: at(t, 'configurations', 'MSG_A', 'weapons')[0][5][2].__setitem__(0, 'Ltorso'),
+         expect=[('M7', FILE, lambda t: line_of(t, '"Ltorso"'), A + ': AC20 ammo')])
+    case('equipment the game lacks', lambda t: at(t, 'configurations', 'MSG_A', 'equipment').append('AMS'),
+         expect=[('M8', FILE, lambda t: line_of(t, '"AMS"'), A)])
+    case('endo steel misspelled', lambda t: at(t, 'configurations', 'MSG_A', 'internal').__setitem__(0, 'endo_steel'),
+         expect=[('M9', FILE, lambda t: line_of(t, '"endo_steel"'), A)])
+    case('malformed entries', lambda t: (at(t, 'configurations', 'MSG_A', 'equipment').append(4),
+                                         at(t, 'configurations', 'MSG_A', 'weapons').append('PPC')),
+         expect=[('M10', FILE, lambda t: line_of(t, '4', after='"equipment"'), A),
+                 ('M10', FILE, lambda t: line_of(t, '"PPC"'), A)])
+    case('extra beside ammo', lambda t: at(t, 'configurations', 'MSG_A', 'weapons')[0].__setitem__(
+        slice(4, 6), ['ammo', [5, 'part', ['ltorso']], 'extra', [5]]),
+         expect=[('M11', FILE, lambda t: line_of(t, '"extra"'), A)])
+    case('group 9', lambda t: at(t, 'configurations', 'MSG_A', 'weapons')[1][3].__setitem__(0, 9),
+         expect=[('M12', FILE, lambda t: line_of(t, '"group"', 2) + 1, A)])
+    case('an equipment tech', lambda t: at(t, 'configurations', 'MSG_A', 'equipment')[0].append('inner'),
+         expect=[('M13', FILE, lambda t: line_of(t, '"inner"'), A),
+                 ('M13', FILE, lambda t: line_of(t, '"ams"'), A)])
+    case('recoil_slide as text', lambda t: at(t, 'recoil_slide').__setitem__(0, '1.5.0'),
+         expect=[('M14', FILE, lambda t: line_of(t, '"1.5.0"'), 'madcat')])
+    case('other numbers as text', lambda t: at(t, 'max_turn_rate').__setitem__(0, '1.5'),
+         expect=[('F1', FILE, lambda t: line_of(t, '"1.5"'), 'madcat')])
+    case('ammo empty', lambda t: at(t, 'configurations', 'MSG_A', 'weapons')[0].__setitem__(5, []),
+         expect=[('F2', FILE, lambda t: line_of(t, '"ammo"') + 1, A)])
+    case('ammo a decimal', lambda t: at(t, 'configurations', 'MSG_A', 'weapons')[0][5].__setitem__(0, 5.5),
+         expect=[('F1', FILE, lambda t: line_of(t, '5.5'), 'madcat: MSG_A: AC20 ammo')])
+    return out
+
+
+def load_python(path):
+    spec = importlib.util.spec_from_file_location('check_mech_under_test', path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+NODE_RUN = r'''
+const M = require(process.argv[1]);
+const cases = JSON.parse(require('fs').readFileSync(0, 'utf8'));
+process.stdout.write(JSON.stringify(cases.map((c) => M.check(c.files, c.rows))));
+'''
+
+
+def run_js(path, all_cases):
+    r = subprocess.run(['node', '-e', NODE_RUN, str(path)], input=json.dumps(all_cases), capture_output=True,
+                       text=True, timeout=300)
+    if r.returncode:
+        raise RuntimeError(f'node failed: {r.stderr.strip()[:300]}')
+    return json.loads(r.stdout)
+
+
+def run_py(path, all_cases):
+    m = load_python(path)
+    out = []
+    for c in all_cases:
+        problems, summary = m.check(c['files'], c['rows'])
+        out.append(json.loads(json.dumps({'problems': problems, 'summary': summary})))
+    return out
+
+
+def judge(all_cases, py, js):
+    bad = []
+    for c, p, j in zip(all_cases, py, js):
+        got = [(x['code'], x['file'], x['line'], x['where']) for x in p['problems']]
+        if got != [tuple(e) for e in c['expected']]:
+            bad.append(f'{c["name"]}: python gave {got}, wanted {c["expected"]}')
+        if p != j:
+            bad.append(f'{c["name"]}: python and the page differ')
+    return bad
+
+
+# ---- the field table against the port ----
+
+# The reference's paths, as the table's contexts (or its record names).
+REFERENCE_PATHS = {
+    '': ['top'], 'torso_shake': ['torso_shake'], 'firepoints/<node>, ammo': ['firepoint', 'ammo'],
+    'firepoints/<node>': ['firepoint'], 'configurations/<name>': ['config'], 'configurations/<name>/engine': ['engine'],
+    'configurations/<name>/armor': ['armor'], 'configurations/<name>/weapons/(...)': ['weapon'],
+    'configurations/<name>/weapons/(...)/ammo': ['ammo'], 'camera': ['=views'], 'camera/<view>': ['view'],
+    'camera/<view>/look_limits': ['look_limits'], 'animations': ['animations'], 'animations/canned': ['=canned'],
+    'animations/canned/<effect>': ['canned'], 'animations/motion': ['=gaits'], 'animations/motion/<gait>': ['gait'],
+}
+# Where each context's keys are read: (file, the text it starts at, the text it ends before).
+READERS = {
+    'top': [('mech3/mech_reader.cpp', 'bool read_head(', 'void read_firepoints(')],
+    'torso_shake': [('mech3/mech_reader.cpp', '"torso_shake"', 'lod_range')],
+    'firepoint': [('mech3/mech_reader.cpp', 'void read_firepoints(', 'void read_part_slots(')],
+    'config': [('mech3/mech_reader.cpp', 'void read_equipment(', 'void read_armor('),
+               ('mech3/mech_reader.cpp', 'bool read_configurations(', 'LoadSaved g_load_saved')],
+    'engine': [('mech3/mech_reader.cpp', 'bool read_configurations(', 'LoadSaved g_load_saved')],
+    'armor': [('mech3/mech_reader.cpp', 'void read_armor(', 'void read_weapons(')],
+    'weapon': [('mech3/mech_reader.cpp', 'void read_weapons(', '}  // namespace')],
+    'ammo': [('mech3/mech_reader.cpp', 'void read_weapons(', '}  // namespace')],
+    'view': [('mech3/player_view.cpp', 'bool MechCamera::read(', 'deg("down"')],
+    'look_limits': [('mech3/player_view.cpp', '"look_limits"', 'deg("down", &look_down);\n')],
+    'animations': [('mech3/mech_data.cpp', 'void load_animations(', 'for (int i = 0; i <= 6; ++i)')],
+    'canned': [('mech3/mech_data.cpp', 'bool load_canned(', 'void make_cockpit(')],
+    'gait': [('mech3/mech_data.cpp', 'bool load_gait(', 'bool load_action_motion(')],
+}
+# How a stretch of reader code takes its value, as the table's read kinds (a name kind is n).
+READS = [('f', r'get_float\(|float_key\(|angle_key\(|reader_float\(|\bdeg\('), ('i', r'get_int\(|int_key\(|== zrdr::Int'),
+         ('b', r'get_bool\('), ('c', r'get_i?vec[23]\(|reader_vec3\('),
+         ('n', r'get_string\(|reader_string\(|list\[1\]\.type == zrdr::String')]
+NAME_KINDS = {'part', 'node', 'anim', 'word', 'wep', 'fp', 'eqp'}
+
+
+def region(file, start, end):
+    t = (SRC / file).read_text()
+    a = t.index(start)
+    return t[a:t.index(end, a + len(start)) + (len(end) if end.endswith('\n') else 0)]
+
+
+def against_sources():
+    """The table's keys and record names are the modding reference's; each key's read kinds are the ones the ported
+    readers use on it; the part, equipment, weapon and mech names are the game's tables (mech_names.cpp)."""
+    bad = []
+    fields = load_python(PY).FIELDS
+    reference = set()
+    for path, key in re.findall(r'^\s*\{("[^"]*"|C|A|Cam), "([^"]+)"',
+                                (SRC / 'upgrades/reference/reference_dfn.cpp').read_text(), re.M):
+        path = {'C': 'configurations/<name>', 'A': 'configurations/<name>/armor', 'Cam': 'camera/<view>'}.get(
+            path, path.strip('"'))
+        for ctx in REFERENCE_PATHS[path]:
+            reference.add((ctx, key))
+    table = {(ctx, key) for ctx, keys in fields['contexts'].items() for key, spec in keys.items()
+             if not key.startswith('_') and not spec.get('unread', '').startswith('stock') and 'beside' not in spec}
+    table |= {(ctx, 'hud') for ctx in ['top']}  # read for whether it is there
+    table |= {('=' + kind, name) for kind, names in fields['names'].items() for name in names}
+    for ctx, key in sorted(table - reference):
+        bad.append(f'the table has {ctx} {key}, which the modding reference lacks')
+    for ctx, key in sorted(reference - table):
+        bad.append(f'the modding reference has {ctx} {key}, which the table lacks')
+    every = {key for _, keys in fields['contexts'].items() for key in keys}
+    for ctx, keys in fields['contexts'].items():
+        code = [region(*r) for r in READERS[ctx]]
+        for key, spec in keys.items():
+            if 'v' not in spec:
+                continue
+            spans = []
+            for t in code:
+                lines = t.splitlines()
+                for i, line in enumerate(lines):
+                    if f'"{key}"' in line:
+                        j = i + 1
+                        while j < len(lines) and not any(f'"{k}"' in lines[j] for k in every if k != key):
+                            j += 1
+                        spans.append('\n'.join(lines[i:j]))
+            if not spans:
+                bad.append(f'{ctx} {key}: no reader reads it')
+                continue
+            got = {kind for kind, pattern in READS for span in spans if re.search(pattern, span)}
+            want = {'n' if k in NAME_KINDS else k for k in spec['v']}
+            if not want <= got:
+                bad.append(f'{ctx} {key}: the table says {sorted(want)}, the readers read {sorted(got)}')
+    names = (SRC / 'mech3/mech_names.cpp').read_text()
+    parts = re.findall(r'\{"(\w+)", \d+\}', names[names.index('kIds[]'):names.index('const char* part_name')])
+    if parts != fields['parts']:
+        bad.append(f'the table\'s parts are not part_id\'s: {parts}')
+    eq = re.findall(r'"(\w+)"', names[names.index('kEquipment[15]'):names.index('kWeapons[38]')])
+    if eq != fields['equipment']:
+        bad.append(f'the table\'s equipment is not the game\'s: {eq}')
+    weapons = re.findall(r'"(\w+)"', names[names.index('kWeapons[38]'):names.index('};', names.index('kWeapons[38]'))])
+    if weapons[:37] != fields['weapons']:
+        bad.append(f'the table\'s weapons are not the game\'s 37: {weapons[:37]}')
+    mechs = {m: 'clan' if t == '1' else 'sphere' for m, t in
+             re.findall(r'\{"(\w+)", (\d)\}', names[names.index('kMechs[19]'):names.index('kEquipment[15]')])}
+    if mechs != fields['mechs']:
+        bad.append(f'the table\'s mechs are not the game\'s: {mechs}')
+    return bad
+
+
+def against_stock(folder):
+    """Every stock dfn: both sides agree, and only the game's own known quirks are reported."""
+    files = {p.name: p.read_text() for p in sorted(Path(folder).glob('dfn_*.json'))}
+    if len(files) != 19:
+        return [f'stock: {len(files)} dfn files in {folder}, wanted 19']
+    c = [{'name': 'stock', 'files': files, 'rows': None, 'expected': []}]
+    py, js = run_py(PY, c), run_js(JS, c)
+    got = sorted((x['code'], x['file'], x['severity']) for x in py[0]['problems'])
+    want = sorted([('M3', 'dfn_elemental.zrd.json', 'note'), ('M14', 'dfn_strider.zrd.json', 'note'),
+                   ('M11', 'dfn_sunder.zrd.json', 'note')])
+    bad = [] if got == want else [f'stock: got {got}, wanted {want}']
+    if py != js:
+        bad.append('stock: python and the page differ')
+    return bad
+
+
+def tagged(path, marker):
+    return [i for i, line in enumerate(path.read_text().splitlines()) if marker in line]
+
+
+def broken_copy(path, index, folder):
+    """The file with the report on line `index` switched off: the call stays, its problem goes nowhere."""
+    lines = path.read_text().splitlines(keepends=True)
+    if path.suffix == '.py':
+        assert re.search(r'(self\.say|problem)\(', lines[index]), lines[index]
+        lines[index] = re.sub(r'(self\.say|problem)\(', '(lambda *a, **k: None)(', lines[index], count=1)
+    else:
+        assert re.search(r'(self\.say|this\.say|problem)\(', lines[index]), lines[index]
+        lines[index] = re.sub(r'(self\.say|this\.say|problem)\(', '(function () {})(', lines[index], count=1)
+    folder = Path(tempfile.mkdtemp(dir=folder))  # its own folder: same size, same second, so a shared one reuses .pyc
+    copy_ = folder / path.name
+    copy_.write_text(''.join(lines))
+    if path.suffix == '.py':
+        (folder / 'web').mkdir()
+        shutil.copy(JS, folder / 'web' / JS.name)  # the table check_mech.py reads
+        shutil.copy(HERE / 'check_weapons.py', folder)
+        shutil.copy(HERE / 'patch_weapons.py', folder)
+        shutil.copy(HERE / 'web' / 'weapon-check.js', folder / 'web')
+    else:
+        shutil.copy(HERE / 'web' / 'weapon-check.js', folder)
+    return copy_
+
+
+def main(argv):
+    all_cases = cases()
+    py, js = run_py(PY, all_cases), run_js(JS, all_cases)
+    failures = judge(all_cases, py, js) + against_sources()
+    if '--stock' in argv:
+        failures += against_stock(argv[argv.index('--stock') + 1])
+    for f in failures:
+        print('FAIL', f)
+    rules = sorted({line.split('rule:')[1].split()[0] for line in PY.read_text().splitlines() if '# rule:' in line})
+    print(f'{len(all_cases)} cases, {len(rules)} rules ({" ".join(rules)}): '
+          f'{"all agree" if not failures else f"{len(failures)} failures"}')
+    if failures or '--no-breaks' in argv:
+        return 1 if failures else 0
+
+    missed = []
+    with tempfile.TemporaryDirectory() as tmp:
+        for path, marker in ((PY, '# rule:'), (JS, '// rule:')):
+            for index in tagged(path, marker):
+                rule = path.read_text().splitlines()[index].split('rule:')[1].split()[0]
+                copy_ = broken_copy(path, index, tmp)
+                if path == PY:
+                    caught = judge(all_cases, run_py(copy_, all_cases), js)
+                else:
+                    caught = judge(all_cases, py, run_js(copy_, all_cases))
+                what = f'{path.name} line {index + 1} ({rule})'
+                print(f'break {what}: {"caught, " + str(len(caught)) + " failing" if caught else "MISSED"}')
+                if not caught:
+                    missed.append(what)
+    print(f'breaks: {"all caught" if not missed else "missed " + ", ".join(missed)}')
+    return 1 if missed else 0
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv[1:]))
