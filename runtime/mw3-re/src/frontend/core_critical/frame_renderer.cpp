@@ -304,6 +304,27 @@ mw34::sun::Settings parse_lighting(const sdlfe::CoreCriticalAssets &options) {
   return result;
 }
 
+mw34::sun::TestOverride parse_sun_test(const sdlfe::CoreCriticalAssets &options) {
+  if (!options.sun_test_explicit)
+    return {};
+  auto parse_value = [](const std::string &text, float low, float high) {
+    char *end = nullptr;
+    const float value = std::strtof(text.c_str(), &end);
+    if (text.empty() || end == text.c_str() || *end || !std::isfinite(value) ||
+        value < low || value > high)
+      throw std::runtime_error(
+          "Invalid --cc-sun-test value (strength 0..4, ambient 0..1, "
+          "disc diameter 0..10)");
+    return value;
+  };
+  mw34::sun::TestOverride result;
+  result.enabled = true;
+  result.strength = parse_value(options.sun_test_strength, 0.f, 4.f);
+  result.ambient = parse_value(options.sun_test_ambient, 0.f, 1.f);
+  result.disc_width = parse_value(options.sun_test_disc_degrees, 0.f, 10.f);
+  return result;
+}
+
 bool parse_modern_flare_style(const sdlfe::CoreCriticalAssets &assets) {
   if (assets.flare_style != "modern" && assets.flare_style != "original")
     throw std::runtime_error("--cc-flare-style supports modern or original");
@@ -503,6 +524,7 @@ public:
         modern_flare_style_(parse_modern_flare_style(assets)),
         base_lighting_(lighting_), campaign_enabled_(assets.lighting != "off"),
         sun_explicit_(assets.sun_explicit),
+        sun_test_(parse_sun_test(assets)),
         environment_(assets.environment),
         bridge_config_(configure_bridge(backend, quality, assets)),
         benchmark_run_(assets.benchmark_run),
@@ -756,6 +778,7 @@ public:
     record("sun_elevation", lighting.elevation);
     record("sun_strength", lighting.strength);
     record("ambient", lighting.ambient);
+    record("disc_width", lighting.disc_width);
     record("normal_strength", lighting.normal_strength);
     record("ground_normal_strength", lighting.ground_normal_strength);
     record("shadow_range", lighting.shadow_range);
@@ -1274,7 +1297,36 @@ public:
     lighting_ = mw34::campaign::mission_sun_settings(
         base_lighting_, resolved, campaign_enabled_, sun_explicit_,
         environment_.get(), lighting_id);
+    const bool profile_active =
+        campaign_enabled_ && resolved.has_profile && resolved.environment;
+    const bool sun_test_applied = mw34::sun::apply_test_override(
+        lighting_, sun_test_, lighting_id, profile_active);
     display_hdr_ = window_hdr_enabled();
+    if (sun_test_.enabled) {
+      const auto displayed_mission_lighting =
+          mw34::sun::display_ambient(lighting_, campaign_enabled_, display_hdr_);
+      const char *ignored_reason = "none";
+      if (!sun_test_applied) {
+        if (!lighting_.enabled)
+          ignored_reason = "lighting-off";
+        else if (!profile_active)
+          ignored_reason = "inactive-profile";
+        else
+          ignored_reason = "unsupported-id";
+      }
+      MW3_LOG(
+          I,
+          "[SUN_TEST] id=%s status=%s reason=%s requested=(%.4f,%.4f,%.4f) "
+          "strength=%.4f authored_ambient=%.4f displayed_ambient=%.4f "
+          "disc_degrees=%.4f sdr_ambient_multiplier=%.4f "
+          "sdr_extra_shadow_lift=%.4f\n",
+          lighting_id.empty() ? "(empty)" : lighting_id.c_str(),
+          sun_test_applied ? "applied" : "ignored", ignored_reason,
+          sun_test_.strength, sun_test_.ambient, sun_test_.disc_width,
+          lighting_.strength, lighting_.ambient,
+          displayed_mission_lighting.ambient, lighting_.disc_width,
+          lighting_.sdr_ambient_multiplier, lighting_.sdr_extra_shadow_lift);
+    }
     if (renderer_)
       renderer_->update_lighting_settings(display_lighting());
     const bool identity_changed =
@@ -3427,6 +3479,7 @@ private:
   bool display_hdr_ = false;
   const mw34::sun::Settings base_lighting_;
   const bool campaign_enabled_, sun_explicit_;
+  const mw34::sun::TestOverride sun_test_;
   bool lab_preview_lighting_{};
   std::shared_ptr<const ::platform::prepared::EnvironmentSelection>
       environment_;
@@ -3699,6 +3752,7 @@ RendererBridgeConfig configure_bridge(sdlfe::RendererBackend backend,
   };
   config.sun_azimuth = number(assets.sun_azimuth, -360.0f, 360.0f);
   config.sun_elevation = number(assets.sun_elevation, 1.0f, 89.0f);
+  (void)parse_sun_test(assets);
   config.sun = assets.lighting != "off" || assets.geometry != "legacy";
   config.sun_normals = (assets.lighting == "normal");
   config.normal_maps_enabled = (assets.lighting == "normal");

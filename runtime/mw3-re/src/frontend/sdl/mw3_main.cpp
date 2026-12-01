@@ -367,6 +367,7 @@ void usage() {
       "    [--cc-environment-pack DIR]... [--cc-environment-packs-explicit]\n"
       "    [--cc-model-materials CHASSIS LOD BWSFM1]...\n"
       "    [--cc-model-normals CHASSIS LOD BWNRM2]... [--cc-lighting off|flat|normal] [--cc-sun AZIMUTH ELEVATION]\n"
+      "    [--cc-sun-test STRENGTH AMBIENT DISC_DEGREES (strength 0..4, ambient 0..1, disc 0..10)]\n"
       "    [--cc-dynamic-lighting 0|1] [--cc-sun-shadows 0|1]\n"
       "    [--cc-water-detail 0|1] [--cc-cloud-detail 0|1]\n"
       "    [--cc-effect-lights CATALOG] [--cc-fixture-lights 0|1]\n"
@@ -666,6 +667,17 @@ bool parse(int argc, char** argv, Args& a) {
     else if (s == "--cc-sun" && next(2)) {
       a.cc_assets.sun_explicit = true;
       a.cc_assets.sun_azimuth = argv[++i], a.cc_assets.sun_elevation = argv[++i];
+    } else if (s == "--cc-sun-test") {
+      if (!next(3)) {
+        std::fprintf(stderr,
+                     "mw3: --cc-sun-test requires STRENGTH AMBIENT DISC_DEGREES "
+                     "(strength 0..4, ambient 0..1, disc 0..10)\n");
+        return false;
+      }
+      a.cc_assets.sun_test_explicit = true;
+      a.cc_assets.sun_test_strength = argv[++i];
+      a.cc_assets.sun_test_ambient = argv[++i];
+      a.cc_assets.sun_test_disc_degrees = argv[++i];
     } else if (s == "--cc-dynamic-lighting" && next(1)) {
       const std::string value = argv[++i];
       if (value != "0" && value != "1") {

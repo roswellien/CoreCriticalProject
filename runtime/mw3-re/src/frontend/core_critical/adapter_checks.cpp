@@ -4516,6 +4516,70 @@ void check_campaign_lighting_and_policy() {
                   u.pom_policy == zero_u4,
               "c1m1 no-override uniform drifted from expected baseline");
     }
+
+    // CoreCriticalAssets emptiness and configure_bridge() --cc-sun-test validation.
+    {
+      const sdlfe::CoreCriticalAssets default_assets{};
+      require(default_assets.empty(),
+              "Default CoreCriticalAssets must remain empty");
+      sdlfe::CoreCriticalAssets explicit_zero_assets{};
+      explicit_zero_assets.sun_test_explicit = true;
+      explicit_zero_assets.sun_test_strength = "0";
+      explicit_zero_assets.sun_test_ambient = "0";
+      explicit_zero_assets.sun_test_disc_degrees = "0";
+      require(!explicit_zero_assets.empty(),
+              "Explicit all-zero --cc-sun-test must make CoreCriticalAssets "
+              "non-empty");
+
+      const std::array<std::array<const char *, 3>, 3> valid_triples{{
+          {"0", "0", "0"},
+          {"4", "1", "10"},
+          {"1.5", "0.25", "2.5"},
+      }};
+      for (const auto &triple : valid_triples) {
+        sdlfe::CoreCriticalAssets assets{};
+        assets.sun_test_explicit = true;
+        assets.sun_test_strength = triple[0];
+        assets.sun_test_ambient = triple[1];
+        assets.sun_test_disc_degrees = triple[2];
+        (void)cc_mw3_re::configure_bridge(
+            sdlfe::RendererBackend::core_critical_dxgi,
+            sdlfe::CoreCriticalQuality{}, assets);
+      }
+
+      const std::array<std::array<const char *, 3>, 10> invalid_triples{{
+          {"", "0.5", "1"},
+          {"nan", "0.5", "1"},
+          {"inf", "0.5", "1"},
+          {"1x", "0.5", "1"},
+          {"-0.01", "0.5", "1"},
+          {"4.01", "0.5", "1"},
+          {"1", "-0.01", "1"},
+          {"1", "1.01", "1"},
+          {"1", "0.5", "-0.01"},
+          {"1", "0.5", "10.01"},
+      }};
+      for (const auto &triple : invalid_triples) {
+        sdlfe::CoreCriticalAssets assets{};
+        assets.sun_test_explicit = true;
+        assets.sun_test_strength = triple[0];
+        assets.sun_test_ambient = triple[1];
+        assets.sun_test_disc_degrees = triple[2];
+        bool rejected_with_diagnostic = false;
+        try {
+          (void)cc_mw3_re::configure_bridge(
+              sdlfe::RendererBackend::core_critical_dxgi,
+              sdlfe::CoreCriticalQuality{}, assets);
+        } catch (const std::runtime_error &error) {
+          rejected_with_diagnostic =
+              std::string_view(error.what()).find("--cc-sun-test") !=
+              std::string_view::npos;
+        }
+        require(rejected_with_diagnostic,
+                "Invalid --cc-sun-test values must be rejected with a "
+                "--cc-sun-test diagnostic");
+      }
+    }
   }
   const std::pair<std::string_view, float> sdr_missions[] = {
       {"c1m2", 1.4f},      {"c1m3", 11.023497f}, {"c2m2", 1.4f}, {"c2m4", 1.4f},
