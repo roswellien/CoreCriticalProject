@@ -853,7 +853,7 @@ From the weapon code (weapons.md).
   beam. These two ask for `wep_slaser_fire_medium` and `wep_slaser_fire_small`, but the sound list calls them
   `wep_slaser_medium_fire` and `wep_slaser_small_fire`. The game finds no such names and plays nothing at the
   muzzle; you hear only the beam's hum (`wep_slaser_on`). The recorded firing sounds ship with the game and are
-  never played. (weapons.zrd, `zwep_init`; Pirate's Moon's data the same)
+  never played. (weapons.zrd, `zwep_init`; Pirate's Moon's data the same. The rebuild plays them.)
 - **The missile turret's missiles can't really be shot down.** One weapon, `LRM_BG` (the `triturret` turret's
   missiles), gives its missiles health so that gunfire can destroy them in flight: `FLYOUT_HEALTH [1.0]`, one
   point. The loader reads that number as a whole number, so the decimal 1.0 comes out as 1,065,353,216, and no

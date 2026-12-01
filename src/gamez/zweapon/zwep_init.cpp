@@ -34,6 +34,16 @@ char* dup(const char* s) {  // MSVCRT _strdup: NULL in, NULL out
 
 Handle sound(const char* name) { return g_hooks.sound ? g_hooks.sound(name) : nullptr; }
 Handle anim(const char* name) { return g_hooks.anim ? g_hooks.anim(name) : nullptr; }
+
+// FIX (bug): the Medium and Small Lasers name their muzzle sounds with the
+// words swapped; sounds.zrd has them as wep_slaser_medium_fire / _small_fire
+// (fixes.md). The right name for a typo, else null.
+const char* laser_sound_typo(const char* name) {
+  if (!name) return nullptr;
+  if (std::strcmp(name, "wep_slaser_fire_medium") == 0) return "wep_slaser_medium_fire";
+  if (std::strcmp(name, "wep_slaser_fire_small") == 0) return "wep_slaser_small_fire";
+  return nullptr;
+}
 const char* message(const char* key) { return g_hooks.message ? g_hooks.message(key) : nullptr; }
 
 void set_bit(uint32_t& flags, int bit, int32_t v) { flags = (flags & ~(1u << bit)) | (uint32_t(v & 1) << bit); }
@@ -111,7 +121,11 @@ void read_effect(Node* parent, Effect* e, const char* key) {
   // them into the next fields. No shipped weapon has more (docs/fixes.md).
   if (Node* n = zrdr::find(b, "SOUND")) {
     e->sound_count = count(n) - 1;
-    for (int i = 1; i < count(n) && i <= 4; ++i) e->sounds[i - 1] = sound(item(n, i).s);
+    for (int i = 1; i < count(n) && i <= 4; ++i) {
+      e->sounds[i - 1] = sound(item(n, i).s);
+      const char* typo = laser_sound_typo(item(n, i).s);  // FIX (bug), above
+      if (!e->sounds[i - 1] && typo && zfix::options().fixed) e->sounds[i - 1] = sound(typo);
+    }
   }
   if (Node* n = zrdr::find(b, "BOUNCE_SOUND")) {
     e->bounce_sound_count = count(n) - 1;

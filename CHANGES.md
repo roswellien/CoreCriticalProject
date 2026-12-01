@@ -34,6 +34,7 @@ it is clear what the designers meant.
 - **The Firefly's fifth camo is named SLATE.** It was labelled WASP like the fourth. Always on.
 - **All of mission 1's ocean scrolls.** One water surface was left still by a misspelt word in the world's script. Always on.
 - **The Small Pulse Laser has its muzzle flash.** Its weapon data named a flash no mission has, so it fired with none; it now shows the Small Laser's blue flash, as every other laser uses its size's colour.
+- **The Medium and Small Lasers have their firing sounds.** Their weapon data named the sounds with two words swapped, so they fired with only the beam's hum; they now play the firing sounds recorded for them, which ship with the game. Always on.
 - **Typing in the cheat box or the chat no longer moves your view.** A key you type into a box still counted for the game when you let it go after pressing Enter, as you do when typing fast; L is the hold-to-look key, so "operation cwal" left the mouse turning the torso instead of moving the reticle. Keys typed into a box are the box's now.
 - **Artemis works in a side torso.** The rebuild looked for Artemis on the torso as one piece, so a launcher and its Artemis in the same side torso (some stock mechs have them there) never got it. Now, as in the original, a locked shot from that launcher tracks at double rate and hugs the ground.
 

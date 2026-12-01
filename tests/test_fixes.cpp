@@ -2138,6 +2138,52 @@ TEST(fcs_shot_low_with_a_clear_line_reads_no_record) {
 
 // A 17th weapon, which the exe writes over the manager's owner: a mod's mech, or a peer's
 // config, which validate() lets through by weight alone (docs/weapons.md, Sixteen weapons).
+// The Medium and Small Lasers name their muzzle sounds with the words
+// swapped (wep_slaser_fire_medium for sounds.zrd's wep_slaser_medium_fire):
+// with the bug fixes on, sounds.zrd's names; off, none, as in the exe
+// (fixes.md). The Large Laser's right name is the same either way.
+TEST(laser_muzzle_sounds_read_as_meant) {
+  const std::string path = std::string(MW3_GAME_DIR) + "/zbd/reader.zbd";
+  if (std::FILE* f = std::fopen(path.c_str(), "rb")) {
+    std::fclose(f);
+  } else {
+    std::printf("  (skipped: no %s)\n", path.c_str());
+    return;
+  }
+  static const char* const kSounds[] = {"wep_slaser_fire", "wep_slaser_medium_fire", "wep_slaser_small_fire"};
+  const zfix::Options saved = zfix::options();
+  const zwep::InitHooks hooks = zwep::init_hooks();
+  zrdr::init();
+  EXPECT(zrdr::open_archive(path.c_str(), true));
+  for (const bool fixed : {true, false}) {
+    zfix::options().fixed = fixed;
+    zwep::init_hooks() = zwep::InitHooks{};
+    zwep::init_hooks().sound = [](const char* n) -> zwep::Handle {  // sounds.zrd's laser names only
+      for (const char* const& k : kSounds)
+        if (n && std::strcmp(n, k) == 0) return const_cast<char**>(&k);
+      return nullptr;
+    };
+    EXPECT(zwep::init(nullptr, "weapons.zrd", 0, nullptr) == 0);
+    const zwep::WeaponDef* lm = zwep::find_def("Laser_Medium");
+    const zwep::WeaponDef* ls = zwep::find_def("Laser_Small");
+    const zwep::WeaponDef* ll = zwep::find_def("Laser_Large");
+    EXPECT(lm && ls && ll);
+    if (lm && ls && ll) {
+      std::printf("  fixes %s: medium %s, small %s\n", fixed ? "on" : "off",
+                  lm->fire.sounds[0] ? *static_cast<const char* const*>(lm->fire.sounds[0]) : "(none)",
+                  ls->fire.sounds[0] ? *static_cast<const char* const*>(ls->fire.sounds[0]) : "(none)");
+      EXPECT(lm->fire.sound_count == 1 && ls->fire.sound_count == 1);
+      EXPECT(lm->fire.sounds[0] == (fixed ? &kSounds[1] : nullptr));
+      EXPECT(ls->fire.sounds[0] == (fixed ? &kSounds[2] : nullptr));
+      EXPECT(ll->fire.sounds[0] == &kSounds[0]);
+    }
+    zwep::shutdown(nullptr);
+  }
+  zrdr::close_archives(true);
+  zwep::init_hooks() = hooks;
+  zfix::options() = saved;
+}
+
 TEST(weapon_manager_refuses_a_seventeenth) {
   static mech3::WeaponType type;
   type.salvo_truecount = 1;  // the firepoint spread needs a mech
