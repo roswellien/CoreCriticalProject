@@ -915,6 +915,21 @@ From the weapon code (weapons.md).
   name, so all six are called "PLAY_COUNT" and the lookups find nothing.
   The rebuild restores them: Dom, Alan and Epona now call out low and empty
   ammo, each line at most twice a mission (a hint to rearm at the MFB).
+- **Three warnings never queue.** In `sounds.zrd` the heat-critical warning
+  (`mech_heat_critical`) and the two gyro calls (`snd_gyro_overload`,
+  `snd_gyro_ok`) say `VOICE_QUEUE` where every other voice says `VOICE`,
+  `QUEUE`. The game knows no such word, so these three are neither voice
+  lines nor queued: they play at once, over whatever the radio is saying.
+- **The AMS's range is written where nothing reads it.** `wep_ams_fire` says
+  `3D` followed by `100.0, 1000.0`, but `3D` is a word by itself and a sound's
+  range is `RANGE`, so the anti-missile gun keeps the default range like any
+  other 3D sound. The numbers look like a range the designers meant it to
+  have.
+- **Names that point nowhere.** The sound group `wep_ppc_impact` picks
+  among `wep_ppc_impact01` to `05`, and no sound has those names (nothing
+  plays the group either, so it is a leftover). One training lesson's chain
+  (`train26`) names `snd_t1212`, which doesn't exist, so the game skips it in
+  silence and the next line follows a second later.
 - **Radio chatter queues newest first.** Lines marked QUEUE wait their turn,
   half a second apart, but the queue is a stack: the most recent line plays
   next, and a line that waited more than 5 seconds is dropped unheard.

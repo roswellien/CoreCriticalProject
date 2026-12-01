@@ -186,7 +186,13 @@
   function isList(found) { return !!found && found[1] !== null && found[1] !== undefined && found[1].kind === 'list'; }
 
   function formProblem(kind, node) {
-    if (kind === 'w') {
+    if (kind === 'd') {
+      if (node.kind !== 'num') return describe(node) + ' is where a number goes, so the game reads nonsense here.';
+      if (!isDecimal(node) && parseInt(node.value, 10) !== 0) {
+        return node.value + ' is a whole number where the game reads a decimal, so it reads it as ' +
+          (parseInt(node.value, 10) > 0 ? 'almost 0' : 'not a number at all') + '. Write ' + node.value + '.0.';
+      }
+    } else if (kind === 'w') {
       if (node.kind !== 'num') return describe(node) + ' is where a whole number goes, so the game reads nonsense here.';
       if (isDecimal(node) && parseFloat(node.value) !== 0)
         return node.value + ' is a decimal where the game reads a whole number, so it reads a huge wrong number.';
@@ -535,6 +541,293 @@
     }
   };
 
+  // ---- sounds.zrd ----
+
+  var SOUND_FLAGS = ['3D', 'LOOPED', 'FREQUENCY', 'HARDWARE', 'PURGEABLE', 'VOICE'];  // read_syntax2's has()
+  var SOUND_FORMATS = ['HIGH', 'MEDIUM', 'MED', 'LOW'];  // MED: the original's spelling (read_format)
+  var GROUP_VALUES = ['DELAY_REPEAT', 'DELAY_TERMINATION', 'DYNAMIC_WEIGHTS', 'REPEAT'];  // read_group
+  var ENTRY_VALUES = ['DELAY_PLAY', 'PLAY_COUNT', 'WEIGHT'];  // read_entry
+
+  function Sounds(file, out) {  // read_syntax2 (0x570af0), read_groups (0x573420) and the sounds' EXTRA reader
+    this.file = file; this.name = 'sounds'; this.out = out;
+    this.names = Object.create(null);
+    this.summary = { sets: 0, sounds: 0, groups: 0 };
+  }
+  Sounds.prototype.say = Mech.prototype.say;
+  Sounds.prototype.values = Mech.prototype.values;
+
+  Sounds.prototype.check = function (rootNode) {
+    var self = this;
+    if (rootNode.kind !== 'list' || !rootNode.value.length || rootNode.value[0].kind !== 'list') {
+      this.say('A0', rootNode.line, null,  // rule:A0
+        'sounds.zrd is one list holding its fields. This file isn\'t, so the game reads nothing from it.');
+      return;
+    }
+    var top = rootNode.value[0];
+    var syntax = gameFind(rootNode, 'SYNTAX');
+    var v = isList(syntax) && syntax[1].value.length ? intValue(syntax[1].value[0]) : null;
+    if (v !== 2) {
+      this.say('A1', syntax ? syntax[0].line : top.line, null,  // rule:A1
+        (syntax ? 'SYNTAX isn\'t 2' : 'There is no SYNTAX') + ', so the game reads the file the ' +
+        'older way (sounds.md): no keywords, sub-sets or groups\' load callback, and every sound as name, ' +
+        'file, volume and TRUE words. Write SYNTAX (2).', 'warning');
+      return;
+    }
+    ['HIGH_DEFAULT', 'MEDIUM_DEFAULT', 'LOW_DEFAULT'].forEach(function (key) {
+      var found = gameFind(rootNode, key);
+      if (isList(found)) self.values(key, 'rate, bits and channels', { v: ['w', 'w', 'w'] }, found[1]);
+    });
+    var found = gameFind(rootNode, 'SPEED_OF_SOUND');
+    if (isList(found)) this.values('SPEED_OF_SOUND', 'its value', { v: ['f'] }, found[1]);
+    var playback = gameFind(rootNode, 'PLAYBACK_FORMAT');
+    if (isList(playback)) {
+      ['HIGH', 'MEDIUM', 'LOW'].forEach(function (key) {
+        var f = gameFind(playback[1], key);
+        if (isList(f)) self.values('PLAYBACK_FORMAT ' + key, 'rate, bits and channels', { v: ['w', 'w', 'w'] }, f[1]);
+      });
+    }
+    var sets = gameFind(rootNode, 'SETS');
+    if (!isList(sets)) {
+      this.say('A2', top.line, null,  // rule:A2
+        'There is no SETS block, so the game has no sounds at all.', 'warning');
+    } else {
+      this.sets(sets[1]);
+    }
+    var groups = gameFind(rootNode, 'SOUND_GROUPS');
+    if (isList(groups)) this.groups(groups[1]);
+  };
+
+  Sounds.prototype.sets = function (block) {
+    var items = block.value, bad = items.length % 2 !== 0;
+    for (var i = 0; i < items.length - 1; i += 2) if (items[i].kind !== 'str' || items[i + 1].kind !== 'list') bad = true;
+    if (bad) {
+      this.say('A2', block.line, null,  // rule:A2
+        'SETS is read as pairs: a set\'s name, then its ( ) list of sounds. This one isn\'t, so the game ' +
+        'reads nonsense from it.');
+      return;
+    }
+    var defined = Object.create(null);
+    for (var s = 0; s < items.length; s += 2) {
+      var name = items[s], body = items[s + 1], where = 'set ' + name.value;
+      this.summary.sets += 1;
+      var sub = gameFind(body, 'SUB_SET');
+      if (sub && body.value.indexOf(sub[0]) >= 0) {
+        if (!isList(sub) || sub[1].value.some(function (x) { return x.kind !== 'str'; })) {
+          this.say('A5', sub[0].line, where,  // rule:A5
+            where + ': SUB_SET takes a list of set names, such as SUB_SET ( dom alan ). The game ' +
+            'reads nonsense from this one.');
+        } else {
+          for (var k = 0; k < sub[1].value.length; k++) {
+            var x = sub[1].value[k];
+            if (!own(defined, x.value)) {
+              this.say('A5', x.line, where,  // rule:A5
+                where + ': its SUB_SET names ' + x.value + ', which isn\'t a set above this one, so ' +
+                'the game loads nothing for it. The game only finds sets written earlier.', 'warning');
+            }
+          }
+        }
+      }
+      var seen = Object.create(null), j = 0;
+      while (j < body.value.length) {
+        var e = body.value[j];
+        if (e.kind !== 'list') {
+          if (!(sub && e === sub[0])) {
+            this.say('A4', e.line, where,  // rule:A4
+              where + ': ' + describe(e) + ' sits among the sounds, and the game skips it and the item ' +
+              'after it. A set holds sounds, each a ( name file ... ) list, and one SUB_SET.', 'warning');
+          }
+          j += 2;
+          continue;
+        }
+        j += 1;
+        var nameNode = this.sound(where, e);
+        if (nameNode === null) continue;
+        if (own(seen, nameNode.value)) {
+          this.say('A8', nameNode.line, where,  // rule:A8
+            where + ' has a sound called ' + nameNode.value + ' twice (lines ' + seen[nameNode.value] + ' and ' +
+            nameNode.line + '). The game plays the first.', 'warning');
+        } else {
+          seen[nameNode.value] = nameNode.line;
+        }
+      }
+      defined[name.value] = true;
+    }
+  };
+
+  var LIST_EXAMPLE = { QUEUE: '( ) or QUEUE ( 2.0 )', RANGE: '( 50.0 400.0 )', MINDELAY: '( 30.0 )', SUBTITLE: '( MSG_NAME )' };
+  var LIST_NEED = { QUEUE: 0, RANGE: 2, MINDELAY: 1, SUBTITLE: 1 };
+  var LIST_KINDS = { QUEUE: ['d'], RANGE: ['d', 'd'], MINDELAY: ['d'] };
+
+  Sounds.prototype.sound = function (where, e) {  // one ( name file ... ) entry; its name node, or null
+    var items = e.value;
+    if (items.length < 2 || items[0].kind !== 'str' || items[1].kind !== 'str') {
+      this.say('A3', e.line, where,  // rule:A3
+        where + ': each sound is a list that starts with its name and its file, such as ' +
+        '["menu_select", "sfx_button6.wav"]. The game reads this one anyway, which can crash it.');
+      return null;
+    }
+    this.summary.sounds += 1;
+    this.names[items[0].value] = true;
+    var here = where + ': ' + items[0].value, k = 2;
+    while (k < items.length) {
+      var x = items[k], v = k + 1 < items.length ? items[k + 1] : null;
+      if (x.kind !== 'str') {
+        this.say('A7', x.line, here,  // rule:A7
+          here + ': ' + describe(x) + ' isn\'t after a keyword that takes it, so the game never reads it.', 'note');
+        k += 1;
+      } else if (SOUND_FLAGS.indexOf(x.value) >= 0) {
+        if (v !== null && v.kind === 'list' && v.value.length) {
+          this.say('A7', v.line, here,  // rule:A7
+            here + ': ' + x.value + ' is a word by itself, so the game never reads the list after it.' +
+            (x.value === '3D' ? ' RANGE ( near far ) sets how far a 3D sound is heard.' : ''), 'note');
+          k += 2;
+        } else {
+          k += 1;
+        }
+      } else if (x.value === 'VOLUME' || x.value === 'A3DDIST') {
+        if (v === null || (v.kind === 'list' && !v.value.length) || (v.kind === 'list' && v.value[0].kind !== 'num') ||
+            v.kind === 'str') {
+          this.say('F1', x.line, here,  // rule:F1
+            here + ': ' + x.value + ' needs a number after it, so the game ignores it.');
+        } else {
+          var n = parseFloat((v.kind === 'list' ? v.value[0] : v).value);
+          if (x.value === 'VOLUME' && !(n >= 0 && n <= 1)) {
+            this.say('A6', x.line, here,  // rule:A6
+              here + ': VOLUME goes from 0 to 1, so the game plays it at ' + (n < 0 ? 0 : 1) + '.', 'note');
+          }
+        }
+        k += 2;
+      } else if (own(LIST_NEED, x.value)) {
+        if (v === null || v.kind !== 'list') {
+          this.say('A6', x.line, here,  // rule:A6
+            here + ': ' + x.value + ' takes a list after it, such as ' + x.value + ' ' + LIST_EXAMPLE[x.value] +
+            ', so the game reads nonsense here.');
+        } else if (x.value === 'SUBTITLE') {
+          this.subtitle(here, v);
+        } else {
+          this.values(here, x.value, { v: LIST_KINDS[x.value], min: LIST_NEED[x.value] }, v);
+        }
+        k += 2;
+      } else if (SOUND_FORMATS.indexOf(x.value) >= 0) {
+        if (v !== null && v.kind === 'list') {
+          this.values(here, x.value, { v: ['w', 'w', 'w'] }, v);
+        } else if (v === null || v.kind !== 'str') {
+          this.say('F1', x.line, here,  // rule:F1
+            here + ': ' + x.value + ' takes a file name or a list of rate, bits and channels, so the game ' +
+            'ignores this one.');
+        }
+        k += 2;
+      } else {
+        this.say('A7', x.line, here,  // rule:A7
+          here + ': the game doesn\'t know the word ' + x.value + ', so it does nothing. The words a sound ' +
+          'takes are ' + SOUND_FLAGS.join(', ') + ', QUEUE, VOLUME, A3DDIST, RANGE, HIGH, MEDIUM, LOW, ' +
+          'MINDELAY and SUBTITLE.', 'note');
+        k += v !== null && v.kind === 'list' ? 2 : 1;
+      }
+    }
+    return items[0];
+  };
+
+  Sounds.prototype.subtitle = function (here, v) {
+    if (!v.value.length || v.value[0].kind !== 'str') {
+      this.say('F1', v.line, here,  // rule:F1
+        here + ': SUBTITLE takes a message name, such as SUBTITLE ( MSG_NAME ), so the game reads ' +
+        'nonsense here.');
+    }
+  };
+
+  Sounds.prototype.groups = function (block) {
+    var self = this, named = Object.create(null), skip = GROUP_VALUES.concat(['EXTRA', 'PLAY_COUNT', 'PLAY_SOLO']);
+    this.missing = new Map();
+    // an entry may name a group too: find() (0x56f6f0) tries the sets, then every group, when it first plays
+    this.groupNames = Object.create(null);
+    block.value.forEach(function (g) {
+      if (g.kind === 'list') g.value.forEach(function (x) {
+        if (x.kind === 'str' && skip.indexOf(x.value) < 0) self.groupNames[x.value] = true;
+      });
+    });
+    block.value.forEach(function (g) {
+      if (g.kind !== 'list') {
+        self.say('A9', g.line, null,  // rule:A9
+          'SOUND_GROUPS: ' + describe(g) + ' isn\'t a group (a list), so the game skips it.', 'warning');
+        return;
+      }
+      self.summary.groups += 1;
+      var name = null, items = g.value, i = 0;
+      while (i < items.length) {
+        var x = items[i];
+        if (x.kind === 'list') {
+          self.entry(name, x);
+        } else if (x.kind === 'str' && GROUP_VALUES.indexOf(x.value) >= 0) {
+          var v = i + 1 < items.length ? items[i + 1] : null;
+          if (v === null || v.kind !== 'num') {
+            self.say('A9', x.line, name,  // rule:A9
+              'group ' + name + ': ' + x.value + ' needs a number after it, so the game logs an error and ' +
+              'keeps its default.');
+          }
+          i += 1;
+        } else if (x.kind === 'str' && x.value === 'EXTRA') {
+          i += 1;
+        } else if (x.kind === 'str' && x.value === 'PLAY_COUNT') {
+          self.say('A10', x.line, name,  // rule:A10
+            'group ' + name + ': PLAY_COUNT belongs inside each entry. The original game takes it as the ' +
+            'group\'s name, so nothing finds this group; this rebuild gives every entry the count.', 'note');
+          i += 1;
+        } else if (x.kind === 'str' && x.value !== 'PLAY_SOLO') {
+          if (name !== null) {
+            self.say('A10', x.line, x.value,  // rule:A10
+              'group ' + name + ': "' + x.value + '" isn\'t a group keyword, so the game takes it as the ' +
+              'group\'s name instead: the group is called ' + x.value + '.', 'warning');
+          }
+          name = x.value;
+        }
+        i += 1;
+      }
+      if (name === null) {
+        self.say('A10', g.line, null,  // rule:A10
+          'SOUND_GROUPS: this group has no name, so nothing can play it.', 'warning');
+      } else if (own(named, name)) {
+        self.say('A12', g.line, name,  // rule:A12
+          'group ' + name + ' is in SOUND_GROUPS twice (lines ' + named[name] + ' and ' + g.line + '). The game finds ' +
+          'this later one.', 'warning');
+      } else {
+        named[name] = g.line;
+      }
+    });
+    this.missing.forEach(function (m, sound) {
+      self.say('A11', m[0], m[1],  // rule:A11
+        'group ' + m[1] + ': ' + sound + ' is neither a sound in SETS nor a group, so this entry plays nothing' +
+        (m[2] > 1 ? ' (and in ' + (m[2] - 1) + ' more ' + plural(m[2] - 1, 'place', 'places') + ').' : '.'), 'note');
+    });
+  };
+
+  Sounds.prototype.entry = function (group, e) {
+    var items = e.value, i = 0;
+    while (i < items.length) {
+      var x = items[i];
+      if (x.kind === 'list') {
+        this.entry(group, x);
+      } else if (x.kind === 'str' && ENTRY_VALUES.indexOf(x.value) >= 0) {
+        var v = i + 1 < items.length ? items[i + 1] : null;
+        if (v === null || v.kind !== 'num') {
+          this.say('A9', x.line, group,  // rule:A9
+            'group ' + group + ': ' + x.value + ' needs a number after it, so the game logs an error and keeps ' +
+            'its default.');
+        }
+        i += 1;
+      } else if (x.kind === 'str' && x.value !== 'PLAY_SOLO' && x.value !== 'NULL' && !own(this.names, x.value) &&
+          !own(this.groupNames, x.value)) {
+        var m = this.missing.get(x.value) || [x.line, group, 0];
+        this.missing.set(x.value, [m[0], m[1], m[2] + 1]);
+      }
+      i += 1;
+    }
+  };
+
+  function isSounds(file) {  // sounds.zrd.json (or any .json named sounds...): the sounds check, not a mech's
+    return file.split(/[\/\\]/).pop().toLowerCase().indexOf('sounds') === 0;
+  }
+
   function mechName(file) {  // dfn_<mech>.zrd.json's mech, lower case; else the name without its last extension
     var m = /^(?:.*[\/\\])?dfn_([A-Za-z0-9_]+?)(?:\.zrd)?\.json$/i.exec(file);
     if (m) return m[1].toLowerCase();
@@ -548,8 +841,22 @@
     if (rowsText !== null && rowsText !== undefined) {
       W.checkRows(rowsText, out).forEach(function (row) { weapons[row.name.toLowerCase()] = true; });
     }
-    var summary = { mechs: 0, loadouts: 0, weapons: 0 };
+    var summary = { mechs: 0, loadouts: 0, weapons: 0, sets: 0, sounds: 0, groups: 0 };
     Object.keys(files).sort().forEach(function (file) {
+      if (isSounds(file)) {
+        var sounds = new Sounds(file, out), soundsRoot;
+        try {
+          soundsRoot = W.parseJson(files[file]);
+        } catch (e) {
+          if (!(e instanceof W.JsonError)) throw e;
+          problem(out, 'A0', file, e.line, null,  // rule:A0
+            'This isn\'t valid JSON at line ' + e.line + ', column ' + e.column + ': ' + e.what + '.');
+          return;
+        }
+        sounds.check(soundsRoot);
+        Object.keys(sounds.summary).forEach(function (k) { summary[k] += sounds.summary[k]; });
+        return;
+      }
       var mech = new Mech(file, mechName(file), out, weapons), rootNode;
       try {
         rootNode = W.parseJson(files[file]);

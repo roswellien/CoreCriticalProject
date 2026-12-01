@@ -171,6 +171,101 @@ def cases():
     return out
 
 
+SND = 'sounds.zrd.json'
+
+
+def sounds_base():
+    """A small sounds.zrd that checks clean."""
+    return ['SYNTAX', [2], 'HIGH_DEFAULT', [22050, 8, 2], 'SPEED_OF_SOUND', [340.0],
+            'PLAYBACK_FORMAT', ['HIGH', [22050, 16, 2], 'LOW', [11025, 16, 1]],
+            'SETS', ['MENU', [['menu_select', 'sfx6.wav'], ['arrow', 'cheesit.wav', 'VOLUME', 0.7]],
+                     'mech', [['mech_powerup', '0001.wav', 'VOICE', 'QUEUE', [], 'SUBTITLE', ['MSG_X']],
+                              ['wep_fire', 'f.wav', '3D', 'RANGE', [50.0, 400.0], 'HIGH', 'f_hi.wav', 'A3DDIST', [1]]],
+                     'c1', ['SUB_SET', ['mech'], ['c1_line', 'c1.wav', 'MINDELAY', [30.0], 'LOW', [11025, 8, 1]]]],
+            'SOUND_GROUPS', [['menu_grp', 'DYNAMIC_WEIGHTS', 0.5, 'EXTRA', ['MINDELAY', [30.0]], ['menu_select'],
+                              ['arrow', 'WEIGHT', 2.0]],
+                             ['chain', 'PLAY_SOLO', ['NULL', 'DELAY_PLAY', 1, ['c1_line', 'PLAY_COUNT', 2],
+                                                     ['menu_grp']]]]]
+
+
+def sound_cases():
+    out = []
+
+    def case(name, edit=None, expect=(), raw=None):
+        top = sounds_base()
+        if edit:
+            edit(top)
+        t = raw if raw is not None else text(top)
+        out.append({'name': 'sounds: ' + name, 'files': {SND: t}, 'rows': None,
+                    'expected': [(c, SND, line(t) if callable(line) else line, w) for c, line, w in expect]})
+
+    sets = lambda t: at(t, 'SETS')  # noqa: E731
+    groups = lambda t: at(t, 'SOUND_GROUPS')  # noqa: E731
+    case('clean')
+    case('not JSON', raw='[["SYNTAX", [2]]', expect=[('A0', 1, None)])
+    case('not a list of fields', raw='[5]', expect=[('A0', 1, None)])
+    case('SYNTAX 1', lambda t: at(t, 'SYNTAX').__setitem__(0, 1), expect=[('A1', lambda t: line_of(t, '"SYNTAX"'), None)])
+    case('no SYNTAX', lambda t: t.__delitem__(slice(0, 2)), expect=[('A1', 2, None)])
+    case('no SETS', lambda t: t.__delitem__(slice(t.index('SETS'), t.index('SETS') + 2)),
+         expect=[('A2', 2, None), ('A11', lambda t: line_of(t, '"menu_select"'), 'menu_grp'),
+                 ('A11', lambda t: line_of(t, '"arrow"'), 'menu_grp'), ('A11', lambda t: line_of(t, '"c1_line"'), 'chain')])
+    case('SETS out of step', lambda t: sets(t).append('extra'),
+         expect=[('A2', lambda t: line_of(t, '"SETS"') + 1, None),
+                 ('A11', lambda t: line_of(t, '"menu_select"', 2), 'menu_grp'),
+                 ('A11', lambda t: line_of(t, '"arrow"', 2), 'menu_grp'),
+                 ('A11', lambda t: line_of(t, '"c1_line"', 2), 'chain')])
+    case('a sound without its file', lambda t: at(sets(t), 'MENU').append(['lonely']),
+         expect=[('A3', lambda t: line_of(t, '"lonely"') - 1, 'set MENU')])
+    case('a loose word in a set', lambda t: at(sets(t), 'MENU').extend(['LOOPED', ['x', 'x.wav']]),
+         expect=[('A4', lambda t: line_of(t, '"LOOPED"'), 'set MENU')])
+    case('SUB_SET not a list', lambda t: at(sets(t), 'c1').__setitem__(1, 'mech'),
+         expect=[('A5', lambda t: line_of(t, '"SUB_SET"'), 'set c1')])
+    case('SUB_SET naming a later set', lambda t: at(sets(t), 'MENU').__setitem__(slice(0, 0), ['SUB_SET', ['c1']]),
+         expect=[('A5', lambda t: line_of(t, '"c1"'), 'set MENU')])
+    case('VOLUME over 1', lambda t: at(sets(t), 'MENU')[1].__setitem__(3, 1.5),
+         expect=[('A6', lambda t: line_of(t, '"VOLUME"'), 'set MENU: arrow')])
+    case('RANGE not a list', lambda t: at(sets(t), 'mech')[1].__setitem__(4, 50.0),
+         expect=[('A6', lambda t: line_of(t, '"RANGE"'), 'set mech: wep_fire')])
+    case('words and values the game never reads',
+         lambda t: at(sets(t), 'mech')[0].__setitem__(slice(2, 4), ['VOICE_QUEUE', 7, '3D', [100.0, 1000.0]]),
+         expect=[('A7', lambda t: line_of(t, '"VOICE_QUEUE"'), 'set mech: mech_powerup'),
+                 ('A7', lambda t: line_of(t, '7', after='"VOICE_QUEUE"'), 'set mech: mech_powerup'),
+                 ('A7', lambda t: line_of(t, '"3D"') + 1, 'set mech: mech_powerup'),
+                 ('A7', lambda t: line_of(t, '[]', after='"3D"'), 'set mech: mech_powerup')])
+    case('a sound twice', lambda t: at(sets(t), 'MENU').append(['arrow', 'a2.wav']),
+         expect=[('A8', lambda t: line_of(t, '"arrow"', 2), 'set MENU')])
+    case('a group not a list', lambda t: groups(t).append('lost'),
+         expect=[('A9', lambda t: line_of(t, '"lost"'), None)])
+    case('keywords without numbers', lambda t: (groups(t)[0].__setitem__(2, 'half'),
+                                                groups(t)[1][2].__setitem__(2, 'one')),
+         expect=[('A9', lambda t: line_of(t, '"DYNAMIC_WEIGHTS"'), 'menu_grp'),
+                 ('A9', lambda t: line_of(t, '"DELAY_PLAY"'), 'chain')])
+    case('PLAY_COUNT for the group', lambda t: groups(t)[0].__setitem__(slice(1, 1), ['PLAY_COUNT', 2]),
+         expect=[('A10', lambda t: line_of(t, '"PLAY_COUNT"'), 'menu_grp')])
+    case('two names', lambda t: groups(t)[0].insert(1, 'menu_group'),
+         expect=[('A10', lambda t: line_of(t, '"menu_group"'), 'menu_group')])
+    case('no name', lambda t: groups(t)[1].__delitem__(0),
+         expect=[('A10', lambda t: line_of(t, '"PLAY_SOLO"') - 1, None)])
+    case('sounds no set has', lambda t: (groups(t)[0].append(['missing']), groups(t)[1][2].append(['missing']),
+                                         groups(t)[1][2].append(['gone'])),
+         expect=[('A11', lambda t: line_of(t, '"missing"'), 'menu_grp'),
+                 ('A11', lambda t: line_of(t, '"gone"'), 'chain')])
+    case('a group twice', lambda t: groups(t).append(['chain', ['NULL']]),
+         expect=[('A12', lambda t: line_of(t, '"chain"', 2) - 1, 'chain')])
+    case('values of the wrong kind', lambda t: (at(sets(t), 'MENU')[1].__setitem__(3, 'loud'),
+                                                at(sets(t), 'mech')[1].__setitem__(6, 5),
+                                                at(sets(t), 'mech')[0][6].__setitem__(0, 5)),
+         expect=[('F1', lambda t: line_of(t, '"VOLUME"'), 'set MENU: arrow'),
+                 ('F1', lambda t: line_of(t, '"SUBTITLE"') + 1, 'set mech: mech_powerup'),
+                 ('F1', lambda t: line_of(t, '"HIGH"', 2), 'set mech: wep_fire')])
+    case('raw numbers', lambda t: (at(sets(t), 'mech')[1][4].__setitem__(0, 50), at(t, 'HIGH_DEFAULT').__setitem__(0, 22.05),
+                                   at(sets(t), 'c1')[2][3].pop()),
+         expect=[('F1', lambda t: line_of(t, '22.05'), 'HIGH_DEFAULT'),
+                 ('F1', lambda t: line_of(t, '50', after='"RANGE"'), 'set mech: wep_fire'),
+                 ('F2', lambda t: line_of(t, '"MINDELAY"') + 1, 'set c1: c1_line')])
+    return out
+
+
 def load_python(path):
     spec = importlib.util.spec_from_file_location('check_mech_under_test', path)
     module = importlib.util.module_from_spec(spec)
@@ -306,6 +401,28 @@ def against_sources():
     weapons = re.findall(r'"(\w+)"', names[names.index('kWeapons[38]'):names.index('};', names.index('kWeapons[38]'))])
     if weapons[:37] != fields['weapons']:
         bad.append(f'the table\'s weapons are not the game\'s 37: {weapons[:37]}')
+    m = load_python(PY)
+    init = (SRC / 'gamez/zsound/zsnd_init.cpp').read_text()
+    syntax2 = init[init.index('int32_t read_syntax2('):init.index('int32_t open_device(')]
+    flags = tuple(re.findall(r'has\(node, "(\w+)"\)', syntax2))
+    if flags != m.SOUND_FLAGS:
+        bad.append(f'sounds: the flags {m.SOUND_FLAGS} are not read_syntax2\'s has(): {flags}')
+    finds = {w for pair in re.findall(r'find\(node, (?:zfix::options\(\)\.fixed \? "(\w+)" : )?"(\w+)"\)', syntax2)
+             for w in pair if w}
+    finds |= set(re.findall(r'get_float\(node, "(\w+)"', syntax2))
+    finds |= set(re.findall(r'find\(extra, "(\w+)"\)', (SRC / 'mech3/sound_extra.cpp').read_text()))
+    mine = {'QUEUE', 'RANGE', 'MINDELAY', 'SUBTITLE', 'VOLUME', 'A3DDIST'} | set(m.SOUND_FORMATS)
+    if finds != mine:
+        bad.append(f'sounds: the valued words {sorted(mine)} are not the readers\' {sorted(finds)}')
+    grp = (SRC / 'gamez/zsound/zsnd_grp.cpp').read_text()
+    group = grp[grp.index('Group* read_group('):grp.index('void groups_update(')]
+    entry = grp[grp.index('void read_entry('):grp.index('GroupEntry* pick(')]
+    gwords = set(re.findall(r'strcmp\(s, "(\w+)"\)', group))
+    if gwords != set(m.GROUP_VALUES) | {'PLAY_SOLO', 'EXTRA', 'PLAY_COUNT'}:
+        bad.append(f'sounds: the group words are not read_group\'s: {sorted(gwords)}')
+    ewords = set(re.findall(r'strcmp\(s, "(\w+)"\)', entry))
+    if ewords != set(m.ENTRY_VALUES) | {'PLAY_SOLO'}:
+        bad.append(f'sounds: the entry words are not read_entry\'s: {sorted(ewords)}')
     mechs = {m: 'clan' if t == '1' else 'sphere' for m, t in
              re.findall(r'\{"(\w+)", (\d)\}', names[names.index('kMechs[19]'):names.index('kEquipment[15]')])}
     if mechs != fields['mechs']:
@@ -314,15 +431,19 @@ def against_sources():
 
 
 def against_stock(folder):
-    """Every stock dfn: both sides agree, and only the game's own known quirks are reported."""
+    """Every stock dfn and sounds.zrd: both sides agree, and only the game's own known faults are reported, as notes:
+    the Elemental's armor, the Strider's recoil_slide, the Sunder's extra; in sounds.zrd three VOICE_QUEUEs, the AMS's
+    3D list, the six ammo groups' PLAY_COUNT and six names neither a sound nor a group (docs/discoveries.md)."""
     files = {p.name: p.read_text() for p in sorted(Path(folder).glob('dfn_*.json'))}
-    if len(files) != 19:
-        return [f'stock: {len(files)} dfn files in {folder}, wanted 19']
+    if len(files) != 19 or not (Path(folder) / SND).exists():
+        return [f'stock: {len(files)} dfn files in {folder}, wanted 19, and {SND}']
+    files[SND] = (Path(folder) / SND).read_text()
     c = [{'name': 'stock', 'files': files, 'rows': None, 'expected': []}]
     py, js = run_py(PY, c), run_js(JS, c)
     got = sorted((x['code'], x['file'], x['severity']) for x in py[0]['problems'])
     want = sorted([('M3', 'dfn_elemental.zrd.json', 'note'), ('M14', 'dfn_strider.zrd.json', 'note'),
-                   ('M11', 'dfn_sunder.zrd.json', 'note')])
+                   ('M11', 'dfn_sunder.zrd.json', 'note')] + [('A7', SND, 'note')] * 4 + [('A10', SND, 'note')] * 6 +
+                  [('A11', SND, 'note')] * 6)
     bad = [] if got == want else [f'stock: got {got}, wanted {want}']
     if py != js:
         bad.append('stock: python and the page differ')
@@ -357,7 +478,7 @@ def broken_copy(path, index, folder):
 
 
 def main(argv):
-    all_cases = cases()
+    all_cases = cases() + sound_cases()
     py, js = run_py(PY, all_cases), run_js(JS, all_cases)
     failures = judge(all_cases, py, js) + against_sources()
     if '--stock' in argv:
