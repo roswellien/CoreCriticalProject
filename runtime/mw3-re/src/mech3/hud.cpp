@@ -3013,8 +3013,10 @@ void HudZoomWindow::draw_begin(float alpha) {
   // the fixed step just came back on): its two ends are out of date until its
   // next step, so it is drawn at its own size, unblended.
   const bool current_with_the_steps = last_step_number == hud_step_number() && !left_steps;
-  if (!current_with_the_steps) alpha = 1.0f;
-  const float drawn_rect_zoom = rect_zoom_previous + (rect_zoom_current - rect_zoom_previous) * alpha;
+  if (!current_with_the_steps) alpha = 1.0f;  // the reader blend below: the exact scale
+  const float drawn_rect_zoom = current_with_the_steps
+                                    ? rect_zoom_previous + (rect_zoom_current - rect_zoom_previous) * alpha
+                                    : rect_zoom_used;  // the size the window has now
   zoom = drawn_rect_zoom;
   set_rect(rect_args[0], rect_args[1], rect_args[2], rect_args[3]);
   // The draw's other readers of the scale (the light at full size, the early

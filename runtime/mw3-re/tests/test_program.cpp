@@ -5779,10 +5779,21 @@ TEST(mission_c1m1_hud_zoom_opens_between_steps_headless) {
     // follow outside the steps (fixed step off) marks the window, so its next
     // step is a cut; at its own last place, so its size doesn't change.
     z.left_steps = false;
+    const bool was_in_steps = mech3::hud_in_steps();
     mech3::set_hud_in_steps(false);
     z.follow(z.rect_args[0] + z.base_w / 2, z.rect_args[1] + z.base_h / 2);
-    mech3::set_hud_in_steps(true);
+    mech3::set_hud_in_steps(was_in_steps);
     if (!z.left_steps) ++missed_step_blends;
+    // A frame drawn before such a window's first step back: drawn at its own
+    // size, not a blend of out-of-date ends.
+    z.left_steps = false;
+    z.last_step_number = mech3::hud_step_number() - 2;  // missed the latest step
+    z.rect_zoom_previous = 0.0f, z.rect_zoom_current = 0.5f;  // out of date
+    const ztwod::Rect own = z.rect;
+    z.draw_begin(0.5f);
+    const bool drawn_at_own_size = z.rect.left == own.left && z.rect.right == own.right;
+    z.draw_end();
+    if (!drawn_at_own_size) ++missed_step_blends;
     z.rect_zoom_previous = kept.previous, z.rect_zoom_current = kept.current, z.rect_zoom_used = kept.used;
     z.left_steps = kept.left_steps, z.shut_this_step = kept.shut, z.last_step_number = kept.last_step_number;
   };
