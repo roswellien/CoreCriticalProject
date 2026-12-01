@@ -2,7 +2,8 @@
 
 The first live run of the [first milestone](README.md#first-milestone)'s eight checks for
 issue 739. It stopped after check 2 failed: Instant Action does not list a pack's mech without a
-further step. Checks 3 to 8 need that step settled first, so they were not run to a result. This
+further step. Checks 3 to 8 were not run to a result: most need that step settled first, and the
+run ended before checks 6 and 7, which do not, were finished. This
 record says what was checked, how, and what is left for run 2.
 
 ## What was tested
@@ -12,10 +13,11 @@ record says what was checked, how, and what is left for run 2.
   its build folder with its own `NativePreview` runtime, against the owner's real game folder,
   pack library and native profile.
 - **Pack A, `marauder` 1.0.0:**
-  - Gameplay: the mech row `mech=marauder tech=sphere mass=75 class=heavy model=marauder`, the
+  - Gameplay: the mech row `mech=marauder tech=sphere mass=75 class=heavy model=marauder title=Marauder`, the
     definition converted from the schema 2 Marauder pack, and the stock Mad Cat's mechlib
     models and motions as its base model.
-  - Visuals: the MW5 HD model at LOD 0 and LOD 1, and the skin `Gun Metal - Worn` as a per-LOD
+  - Visuals: the schema 2 pack's prepared HD model (its description calls it the MW5 model) at
+    LOD 0 and LOD 1, and the skin `Gun Metal - Worn` as a per-LOD
     pair (contract 4 1.4).
   - Known gaps, not worked around: issue 744 (silhouette), 745 (sockets on HD bones: the stock
     Mad Cat firepoints are used), 746 (base skin label) and 747 (pack-tool skeleton check).
@@ -23,8 +25,10 @@ record says what was checked, how, and what is left for run 2.
   (Thor B, 70 t, on the stock Thor model).
 - **Library:** the two schema 2 Marauder packs, `com.corecritical.marauder` and
   `com.corecritical.marauder.gunmetal`, were unticked for the run. Settings, both packs and the
-  native profile were backed up first and restored afterwards; the restored files match the
-  backup's hashes.
+  native profile were backed up first and restored afterwards. Right after the restore, with no
+  launcher running, the settings file, the profile, both schema 2 packs and the pack library's
+  folder listing were compared with the backup by SHA-256 and matched. The state before the
+  restore is kept beside the backup.
 - **Not committed:** pack sources, archives, builds and logs stay local, because they hold
   donor media.
 
@@ -81,7 +85,7 @@ During the run both packs were ticked for the MechWarrior 3 campaign on the in-g
 and PLAY was pressed. The game restarted into the campaign with both packs mounted ("entry mw3
 (MechWarrior 3): 2 mods"), reached the pilot screen, and CANCEL returned to MODS.
 
-That shows the campaign takes packs only when ticked. The unmodded campaign was not played to
+That shows the campaign mounts packs when they are ticked. The unmodded campaign was not played to
 compare with stock.
 
 ### Check 7: partly seen
