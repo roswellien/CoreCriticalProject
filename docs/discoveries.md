@@ -821,6 +821,13 @@ From the weapon code (weapons.md).
     always have about 67 ms to spare, and the airstrike homes on the mech
     you marked. Flown by the original's own missile code, all four hit a
     mech walking, crossing or running at 20 m/s.
+- **TAG's hum was meant to change pitch, and never does.** When the beam slips from a target onto the ground and
+  its count runs back down, the game retunes its hum (`wep_slaser_on`) by how much of the count is left, and sets
+  it to the bottom as the beam starts and on open sky. But
+  a sound can only be retuned if the sound list marks it `FREQUENCY`, and no sound in MechWarrior 3 or Pirate's
+  Moon has that mark, so DirectSound refuses every retune and the hum stays at its one pitch. The original wrote
+  "DirectSound Error [DSERR_CONTROLUNAVAIL]" to its error log (mech3.err) each time; the rebuild logs the same
+  line. (0x56f280 from TAG's beam 0x581230 and its update; sounds.zrd. The rebuild leaves the pitch alone.)
 - **The ERPPC's HUD static lasts 2 seconds** in the data, but the original
   read the first number twice and held it 0.5 s; the rebuild uses the 2 s.
 - **Unused weapon features**: zWeapon supports mines that bounce, lie in wait

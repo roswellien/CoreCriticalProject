@@ -707,6 +707,14 @@ Kept:
 
 ## Candidates
 
+- **TAG's hum never changes pitch** (2026-11-30, from a Remake log's 18 DSERR_CONTROLUNAVAIL lines;
+  discoveries.md, Weapons). TAG's beam (0x581230 and its update) calls 0x56f280 to retune its FLYOUT sound
+  `wep_slaser_on` (0 as it starts and on open sky; on the ground, the count left over DESIGNATE's 1 s as it runs
+  back down; on the target itself, not at all), but no
+  sound in either game's sounds.zrd has `FREQUENCY`, so the buffer has no frequency control and every call fails
+  (reported at zsnd_parm.cpp:218, as the original's mech3.err did). No data sets a pitch range either: every
+  sound gets 20,000-90,000 Hz (0x56f280's +0x28/+0x24), so turning the control on would sweep a 22 kHz hum
+  across that whole range. The sound the designers wanted is a guess. Not changed; the log lines stay.
 - **LRM_BG's missiles can't be shot down by gunfire** (2026-11-30, the weapons check; discoveries.md,
   Weapons). Its `FLYOUT_HEALTH [1.0]` is read as an int (0x583880: `(float)item.i`), so the health is
   1,065,353,216, not 1; the AMS still downs them (it zeroes the health, 0x004b3bb0). The only weapon with
