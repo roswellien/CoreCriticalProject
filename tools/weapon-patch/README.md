@@ -250,6 +250,23 @@ with orders outside `vlist`, three regions c4b mission 6 lacks, two misspelled `
 Each report the game's own files raise too (the 19 above and these 33) is marked "also in the stock game" and shown as a
 note, so a mod's checks show which faults came with the game; the list is `stock_notes` in `web/mech-check.js`'s table.
 
+### Checking the message names (Mech3Msg.dll)
+
+The game's files name their text by message name (`MSG_CONFIG_PRIMARY`, `MSG_TGT_CLAN_FORTRESS`), and the game finds each
+name's text in `Mech3Msg.dll`. A name the DLL lacks shows on screen as the name itself. Give the check the DLL you play
+with, and every reader file is checked, the ones above and any other (`weapons.zrd`, a dialog's, a mission's
+`sainfo.zrd` or waynet), with one warning per missing name and file:
+
+    python tools/weapon-patch/check_mech.py reader/*.zrd.json --msg-dll Mech3Msg.dll
+
+The game matches a name's capitals exactly, so `MSG_Config_Primary` is missing too; the warning names the DLL's spelling.
+The page takes the DLL among the other files (from a zip or folder it picks `Mech3Msg.dll`).
+
+MW3 1.2's files and DLL match. MW3 1.0's c3 mission 6 names two targets its DLL lacks, and Pirate's Moon has twenty names
+its own DLL lacks: three weapon names in `weapons.zrd`, four loadout names in a dozen mechs, the eleven standalone
+missions' descriptions, a line of the win dialog (`dlgWin.zrd`) and a waypoint in c3's fourth Instant Action map. These are marked
+"also in the stock game".
+
 ### Picking a message id
 
 The name is yours to add: put a message in your own edited `Mech3Msg.dll`, at an id its message
@@ -351,6 +368,9 @@ the 19 shipped mechs and `sounds.zrd` give only the notes above; `--mechlib DIR`
 `DIR/anim-<world>/metadata.json`, `DIR/reader/detail.zrd.json` and `DIR/interp.json` the same way, and the targets keys,
 vehicle tags, detail.zrd's names and the script commands are held to zrdraiv.cpp, options.cpp, zinterp_parse.cpp and the
 modding reference.
+`--messages DIR` checks each game's reader files with its own DLL (`DIR/mw3-1.2/`, `DIR/mw3-1.0/`, `DIR/pm/`, each
+holding `unzbd`'s exports of every `reader*.zbd` and the game's `Mech3Msg.dll`): only the game's own missing names above,
+all marked.
 
 Run from the top of this repository, with the official 1.2 install at `game/mw3-1.2/` (`Mech3.exe`, `Mech3Msg.dll`, `IFORCE2.dll`,
 `zbd/reader.zbd`). They use `tests/differential/original.py`, the repository's emulator harness; `test_proxy.py` also needs mingw and takes about

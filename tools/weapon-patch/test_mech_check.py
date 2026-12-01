@@ -3,15 +3,17 @@
 case that needs it (a break per tagged line on both sides), and the shared field table to the modding reference
 (src/upgrades/reference/reference_dfn.cpp) and the ported readers.
 
-    test_mech_check.py [--no-breaks] [--stock DIR [--mechlib DIR]]
+    test_mech_check.py [--no-breaks] [--stock DIR [--mechlib DIR]] [--missions DIR] [--messages DIR]
 
 --stock DIR also checks every dfn_*.json and sounds.zrd.json in DIR (unzbd's reader.zbd export), with --mechlib DIR
 every mech_*.flt.json in it (unzbd's mechlib.zbd export): both sides agree, and only the game's own known quirks are
-reported (against_stock).
+reported (against_stock). --messages DIR checks each game's reader files and its own Mech3Msg.dll (against_games).
 Needs node. Standard library only.
 """
+import base64
 import copy
 import importlib.util
+import struct
 import json
 import re
 import shutil
@@ -556,6 +558,82 @@ def mission_cases():
     return out
 
 
+# ---- message names (Mech3Msg.dll) ----
+
+SA = 'c1/sainfo.zrd.json'
+
+
+def message_dll(names=(b'MSG_A', b'MSG_SA'), exports=True):
+    """A small Mech3Msg.dll: its export ZLocGetID calls a search whose `mov ebx, table` and `cmp ebx, end` bound the
+    8-byte {name, id} entries, as in the game's DLL (zutl_msgdll.cpp read_ids). Image base 0x10000000, .text at 0x1000,
+    .data at 0x2000 (the export directory, the table, then the names)."""
+    base, data_rva = 0x10000000, 0x2000
+    table = data_rva + 0x80
+    strings = table + 8 * len(names)
+    data = bytearray(0x80)
+    struct.pack_into('<IIIII', data, 0x14, 1, 1, data_rva + 0x40, data_rva + 0x48, data_rva + 0x50)  # 1 function, 1 name
+    struct.pack_into('<IIIH', data, 0x40, 0x1000, 0, data_rva + 0x60, 0)  # functions, names, ordinals
+    data[0x60:0x6a] = b'ZLocGetID\0'
+    at = strings
+    for i, n in enumerate(names):
+        data += struct.pack('<II', base + at, 0x100 + i)
+        at += len(n) + 1
+    data += b''.join(n + b'\0' for n in names)
+    data += bytes(-len(data) % 0x200)
+    end = base + table + 8 * len(names)
+    code = bytearray(0x200)
+    code[0:5] = b'\xe8' + struct.pack('<i', 0x1010 - 0x1005)  # ZLocGetID: call the search
+    code[0x10:0x1e] = b'\x53\xbb' + struct.pack('<I', base + table) + b'\x90\x81\xfb' + struct.pack('<I', end) + b'\xc3'
+    head = bytearray(0x200)
+    head[:2] = b'MZ'
+    struct.pack_into('<I', head, 0x3c, 0x40)
+    head[0x40:0x44] = b'PE\0\0'
+    struct.pack_into('<HH', head, 0x44, 0x14c, 2)
+    struct.pack_into('<H', head, 0x54, 0xe0)
+    opt = 0x58
+    struct.pack_into('<H', head, opt, 0x10b)
+    struct.pack_into('<I', head, opt + 28, base)
+    if exports:
+        struct.pack_into('<II', head, opt + 96, data_rva, 0x80)
+    for i, (name, va, blob, raw) in enumerate(((b'.text', 0x1000, code, 0x200), (b'.data', data_rva, data, 0x400))):
+        o = opt + 0xe0 + 40 * i
+        head[o:o + 8] = name.ljust(8, b'\0')
+        struct.pack_into('<IIII', head, o + 8, len(blob), va, len(blob), raw)
+    return bytes(head + code + data)
+
+
+def message_cases():
+    out = []
+
+    def case(name, dll, edit=None, expect=(), sainfo=None):
+        top = base()
+        if edit:
+            edit(top)
+        t = text(top)
+        sa = sainfo if isinstance(sainfo, str) else text(sainfo if sainfo is not None else ['mission_name', ['MSG_SA']])
+        fs = {FILE: t, SA: sa, 'interp.json': json.dumps([{'name': 'c1.gs', 'lines': ['echo MSG_B']}])}  # scripts: not read
+        out.append({'name': 'messages: ' + name, 'files': fs, 'rows': None, 'dll': base64.b64encode(dll).decode(),
+                    'expected': [(c, f, line(t, sa) if callable(line) else line, w) for c, f, line, w in expect]})
+
+    case('all in the DLL', message_dll())
+    case('a name the DLL lacks', message_dll([b'MSG_SA']),
+         expect=[('D3', FILE, lambda t, sa: line_of(t, '"MSG_A"'), 'MSG_A')])
+    case('capitals differ', message_dll(), lambda t: at(t, 'configurations').__setitem__(0, 'MSG_a'),
+         expect=[('D3', FILE, lambda t, sa: line_of(t, '"MSG_a"'), 'MSG_a')])
+    case('lower-case msg_ counts', message_dll(), sainfo=['mission_name', ['msg_sa']],
+         expect=[('D3', SA, lambda t, sa: line_of(sa, '"msg_sa"'), 'msg_sa')])
+    case('one report for a name used twice', message_dll(), sainfo=['a', ['MSG_X'], 'b', ['MSG_SA'], 'c', ['MSG_X']],
+         expect=[('D3', SA, lambda t, sa: line_of(sa, '"MSG_X"'), 'MSG_X')])
+    case('in each file, in order', message_dll([b'MSG_Z']), expect=[('D3', SA, lambda t, sa: line_of(sa, '"MSG_SA"'), 'MSG_SA'),
+                                                                   ('D3', FILE, lambda t, sa: line_of(t, '"MSG_A"'), 'MSG_A')])
+    case('a broken reader file is passed over', message_dll(), sainfo='[["mission_name", ["MSG_Q"]]')
+    case('a DLL with no names', message_dll([]), expect=[('D0', 'Mech3Msg.dll', None, None)])
+    case('not a DLL', b'not a dll', expect=[('D0', 'Mech3Msg.dll', None, None)])
+    case('a DLL without ZLocGetID', message_dll(exports=False), expect=[('D0', 'Mech3Msg.dll', None, None)])
+    case('a DLL cut short', message_dll()[:0x420], expect=[('D0', 'Mech3Msg.dll', None, None)])
+    return out
+
+
 def load_python(path):
     spec = importlib.util.spec_from_file_location('check_mech_under_test', path)
     module = importlib.util.module_from_spec(spec)
@@ -566,7 +644,8 @@ def load_python(path):
 NODE_RUN = r'''
 const M = require(process.argv[1]);
 const cases = JSON.parse(require('fs').readFileSync(0, 'utf8'));
-process.stdout.write(JSON.stringify(cases.map((c) => M.check(c.files, c.rows))));
+process.stdout.write(JSON.stringify(cases.map((c) => M.check(c.files, c.rows,
+  c.dll === undefined || c.dll === null ? null : Uint8Array.from(Buffer.from(c.dll, 'base64'))))));
 '''
 
 
@@ -582,7 +661,8 @@ def run_py(path, all_cases):
     m = load_python(path)
     out = []
     for c in all_cases:
-        problems, summary = m.check(c['files'], c['rows'])
+        dll = c.get('dll')
+        problems, summary = m.check(c['files'], c['rows'], None if dll is None else base64.b64decode(dll))
         out.append(json.loads(json.dumps({'problems': problems, 'summary': summary})))
     return out
 
@@ -810,11 +890,13 @@ def against_mission_sources(fields):
 
 
 def against_wanted():
-    """The page keeps the files the check reads from a dropped zip or folder and skips the rest."""
+    """The page keeps the files the check reads from a dropped zip or folder and skips the rest: every reader file is
+    read for its message names."""
     want = {'reader/dfn_madcat.zrd.json': 'reader', 'sounds.zrd.json': 'reader', 'm1/targets.zrd.json': 'reader',
             'm1/aiv.zrd.json': 'reader', 'm1/reg_inside_c4m7.zrd.json': 'reader', 'anim/metadata.json': 'reader',
             'reader/detail.zrd.json': 'reader', 'interp.json': 'reader', 'rows.txt': 'rows',
-            'mech_madcat.flt.json': 'model', 'mech_madcat_hud.flt.json': None, 'm1/valves.zrd.json': None,
+            'mech_madcat.flt.json': 'model', 'mech_madcat_hud.flt.json': None, 'm1/valves.zrd.json': 'reader',
+            'reader/weapons.zrd.json': 'reader', 'Mech3Msg.dll': 'dll', 'game/Ir50_32.dll': 'dll',
             'm1/manifest.json': None, 'reg_x.json': None}
     r = subprocess.run(['node', '-e', 'const M = require(process.argv[1]); const names = JSON.parse(process.argv[2]);'
                         'process.stdout.write(JSON.stringify(names.map(n => M.wanted(n))))', str(JS),
@@ -844,6 +926,53 @@ def against_marks():
     bad = [] if got == want else [f'marks: got {got}, wanted {want}']
     if py != js:
         bad.append('marks: python and the page differ')
+    return bad
+
+
+def against_message_marks():
+    """A missing name the game's own files have is marked on both sides; the same name in another file isn't."""
+    dll = base64.b64encode(message_dll()).decode()
+    c = [{'name': 'message marks', 'rows': None, 'expected': [], 'dll': dll,
+          'files': {'c1/sainfo.zrd.json': text(['verbose', ['MSG_C1SA1_VERBOSE']]),
+                    'c1/other.zrd.json': text(['verbose', ['MSG_C1SA1_VERBOSE']])}}]
+    py, js = run_py(PY, c), run_js(JS, c)
+    got = sorted((p['code'], p['file'], p['where'], bool(p.get('stock')), p['severity']) for p in py[0]['problems'])
+    want = [('D3', 'c1/other.zrd.json', 'MSG_C1SA1_VERBOSE', False, 'warning'),
+            ('D3', 'c1/sainfo.zrd.json', 'MSG_C1SA1_VERBOSE', True, 'note')]
+    bad = [] if got == want else [f'message marks: got {got}, wanted {want}']
+    if py != js:
+        bad.append('message marks: python and the page differ')
+    return bad
+
+
+# Each game's message names the DLL it ships with lacks (docs/fixes.md), as reports (one per name and file), and the
+# message names its reader files hold.
+GAMES = {'mw3-1.2': (0, 2095), 'mw3-1.0': (2, 2071), 'pm': (58, 1956)}
+
+
+def against_games(folder):
+    """DIR/<game>/: every reader file of that game (unzbd's exports of each reader*.zbd, in any folders) and its
+    Mech3Msg.dll, for mw3-1.2, mw3-1.0 and pm. Both sides agree; the only message reports are the game's own (MW3 1.0's
+    two in c3 mission 6, Pirate's Moon's twenty names), all marked as also in the stock game."""
+    bad = []
+    for game, (reports, names) in GAMES.items():
+        root = Path(folder) / game
+        if not (root / 'Mech3Msg.dll').exists():
+            bad.append(f'games: no {root / "Mech3Msg.dll"}')
+            continue
+        files = {str(p.relative_to(root)): p.read_text() for p in sorted(root.rglob('*.zrd.json'))}
+        c = [{'name': game, 'files': files, 'rows': None, 'expected': [],
+              'dll': base64.b64encode((root / 'Mech3Msg.dll').read_bytes()).decode()}]
+        py, js = run_py(PY, c), run_js(JS, c)
+        got = [p for p in py[0]['problems'] if p['code'] in ('D0', 'D3')]
+        if (len(got), py[0]['summary']['messages']) != (reports, names):
+            bad.append(f'games: {game} gave {len(got)} message reports and {py[0]["summary"]["messages"]} names, '
+                       f'wanted {reports} and {names}')
+        unmarked = [(p['file'], p['where']) for p in got if not p.get('stock')]
+        if unmarked:
+            bad.append(f'games: {game} not marked as also in the stock game: {unmarked}')
+        if py != js:
+            bad.append(f'games: {game}: python and the page differ')
     return bad
 
 
@@ -940,14 +1069,17 @@ def broken_copy(path, index, folder):
 
 
 def main(argv):
-    all_cases = cases() + sound_cases() + model_cases() + mission_cases()
+    all_cases = cases() + sound_cases() + model_cases() + mission_cases() + message_cases()
     py, js = run_py(PY, all_cases), run_js(JS, all_cases)
-    failures = judge(all_cases, py, js) + against_sources() + against_marks() + against_wanted()
+    failures = (judge(all_cases, py, js) + against_sources() + against_marks() + against_message_marks() +
+                against_wanted())
     if '--stock' in argv:
         failures += against_stock(argv[argv.index('--stock') + 1],
                                   argv[argv.index('--mechlib') + 1] if '--mechlib' in argv else None)
     if '--missions' in argv:
         failures += against_missions(argv[argv.index('--missions') + 1])
+    if '--messages' in argv:
+        failures += against_games(argv[argv.index('--messages') + 1])
     for f in failures:
         print('FAIL', f)
     rules = sorted({line.split('rule:')[1].split()[0] for line in PY.read_text().splitlines() if '# rule:' in line})

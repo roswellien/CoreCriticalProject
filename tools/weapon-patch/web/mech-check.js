@@ -306,7 +306,7 @@
         "WriteTextureSetType": "i", "echo": "-"
       }
     },
-    "_stock_notes": "what the game's own files raise (code, file, where): marked so a modder knows they aren't theirs",
+    "_stock_notes": "what the game's own files raise (code, file, where): marked so a modder knows they aren't theirs; the D3s are MW3 1.0's two (c3 mission 6) and Pirate's Moon's twenty, each with its own Mech3Msg.dll",
     "stock_notes": [
       "M3 dfn_elemental.zrd.json elemental: MSG_CONFIG_PRIMARY",
       "M14 dfn_strider.zrd.json strider",
@@ -359,7 +359,67 @@
       "V11 aiv.zrd.json player: reg_inside_c4m7",
       "V11 aiv.zrd.json player: reg_outside_c4m7",
       "E1 detail.zrd.json SoundAPI",
-      "E7 detail.zrd.json detail.zrd"
+      "E7 detail.zrd.json detail.zrd",
+      "D3 dfn_annihilator.zrd.json MSG_CONFIG_EXOTIC_A",
+      "D3 dfn_annihilator.zrd.json MSG_CONFIG_EXOTIC_B",
+      "D3 dfn_atlas.zrd.json MSG_CONFIG_EXOTIC_A",
+      "D3 dfn_atlas.zrd.json MSG_CONFIG_EXOTIC_B",
+      "D3 dfn_atlas.zrd.json MSG_CONFIG_EXOTIC_C",
+      "D3 dfn_atlas.zrd.json MSG_CONFIG_EXOTIC_D",
+      "D3 dfn_avatar.zrd.json MSG_CONFIG_EXOTIC_A",
+      "D3 dfn_avatar.zrd.json MSG_CONFIG_EXOTIC_B",
+      "D3 dfn_avatar.zrd.json MSG_CONFIG_EXOTIC_C",
+      "D3 dfn_awesome.zrd.json MSG_CONFIG_EXOTIC_A",
+      "D3 dfn_awesome.zrd.json MSG_CONFIG_EXOTIC_B",
+      "D3 dfn_awesome.zrd.json MSG_CONFIG_EXOTIC_C",
+      "D3 dfn_awesome.zrd.json MSG_CONFIG_EXOTIC_D",
+      "D3 dfn_bushwacker.zrd.json MSG_CONFIG_EXOTIC_A",
+      "D3 dfn_bushwacker.zrd.json MSG_CONFIG_EXOTIC_B",
+      "D3 dfn_cauldron.zrd.json MSG_CONFIG_EXOTIC_A",
+      "D3 dfn_centurion.zrd.json MSG_CONFIG_EXOTIC_A",
+      "D3 dfn_centurion.zrd.json MSG_CONFIG_EXOTIC_B",
+      "D3 dfn_centurion.zrd.json MSG_CONFIG_EXOTIC_C",
+      "D3 dfn_centurion.zrd.json MSG_CONFIG_EXOTIC_D",
+      "D3 dfn_champion.zrd.json MSG_CONFIG_EXOTIC_A",
+      "D3 dfn_clint.zrd.json MSG_CONFIG_EXOTIC_A",
+      "D3 dfn_clint.zrd.json MSG_CONFIG_EXOTIC_B",
+      "D3 dfn_clint.zrd.json MSG_CONFIG_EXOTIC_C",
+      "D3 dfn_clint.zrd.json MSG_CONFIG_EXOTIC_D",
+      "D3 dfn_madcat.zrd.json MSG_CONFIG_EXOTIC_A",
+      "D3 dfn_madcat.zrd.json MSG_CONFIG_EXOTIC_B",
+      "D3 dfn_madcat.zrd.json MSG_CONFIG_EXOTIC_C",
+      "D3 dfn_masakari.zrd.json MSG_CONFIG_EXOTIC_A",
+      "D3 dfn_orion.zrd.json MSG_CONFIG_EXOTIC_A",
+      "D3 dfn_puma.zrd.json MSG_CONFIG_EXOTIC_A",
+      "D3 dfn_ryoken.zrd.json MSG_CONFIG_EXOTIC_A",
+      "D3 dfn_shadowcat.zrd.json MSG_CONFIG_EXOTIC_A",
+      "D3 dfn_shadowcat.zrd.json MSG_CONFIG_EXOTIC_B",
+      "D3 dfn_strider.zrd.json MSG_CONFIG_EXOTIC_A",
+      "D3 dfn_strider.zrd.json MSG_CONFIG_EXOTIC_B",
+      "D3 dfn_sunder.zrd.json MSG_CONFIG_EXOTIC_A",
+      "D3 dfn_sunder.zrd.json MSG_CONFIG_EXOTIC_B",
+      "D3 dfn_sunder.zrd.json MSG_CONFIG_EXOTIC_C",
+      "D3 dfn_supernova.zrd.json MSG_CONFIG_EXOTIC_A",
+      "D3 dfn_thor.zrd.json MSG_CONFIG_EXOTIC_A",
+      "D3 dfn_vulture.zrd.json MSG_CONFIG_EXOTIC_A",
+      "D3 dlgWin.zrd.json MSG_WIN_CAMP_MISS",
+      "D3 sainfo.zrd.json MSG_C1SA1_VERBOSE",
+      "D3 sainfo.zrd.json MSG_C1SA2_VERBOSE",
+      "D3 sainfo.zrd.json MSG_C1SA3_VERBOSE",
+      "D3 sainfo.zrd.json MSG_C1SA4_VERBOSE",
+      "D3 sainfo.zrd.json MSG_C2SA1_VERBOSE",
+      "D3 sainfo.zrd.json MSG_C2SA2_VERBOSE",
+      "D3 sainfo.zrd.json MSG_C3SA1_VERBOSE",
+      "D3 sainfo.zrd.json MSG_C3SA2_VERBOSE",
+      "D3 sainfo.zrd.json MSG_C3SA3_VERBOSE",
+      "D3 sainfo.zrd.json MSG_C4SA1_VERBOSE",
+      "D3 sainfo.zrd.json MSG_C4SA2_VERBOSE",
+      "D3 targets.zrd.json MSG_TGT_CLAN_FORTRESS",
+      "D3 targets.zrd.json MSG_TGT_CLAN_SPACEPORT",
+      "D3 waynet_ia4.zrd.json MSG_WPT_START",
+      "D3 weapons.zrd.json MSG_WPN_ERLASER_MCR",
+      "D3 weapons.zrd.json MSG_WPN_M_GUN_H",
+      "D3 weapons.zrd.json MSG_WPN_M_GUN_LT"
     ]
   }/*END*/;
 
@@ -1856,14 +1916,73 @@
     return dot > 0 ? base.slice(0, dot) : base;
   }
 
-  function check(files, rowsText) {  // files: {file name: text}
+  function messageNames(dll) {  // check_mech.message_names: {names} or {why}
+    var pe = dll.length >= 0x40 ? (dll[0x3c] | dll[0x3d] << 8 | dll[0x3e] << 16 | dll[0x3f] << 24) >>> 0 : 0;
+    if (dll.length < 0x40 || dll[0] !== 0x4d || dll[1] !== 0x5a || !(pe + 4 <= dll.length && dll[pe] === 0x50 &&
+        dll[pe + 1] === 0x45 && dll[pe + 2] === 0 && dll[pe + 3] === 0)) return { why: 'it isn\'t a Windows DLL' };
+    var names;
+    try {
+      names = W.messageNames(dll);
+    } catch (e) {
+      if (e instanceof RangeError) return { why: 'its names can\'t be read' };
+      throw e;
+    }
+    if (!Object.keys(names).length) return { why: 'it has no message names (no ZLocGetID table), so it isn\'t a Mech3Msg.dll' };
+    return { names: names };
+  }
+
+  // Every message name (a string starting MSG_, any case) in the reader files against the DLL's: the game looks one up
+  // by its exact name, and shows the name itself where its text belongs when the DLL lacks it (zutl::localize). One
+  // report per name and file, at its first line.
+  function checkMessages(files, dll, out, summary) {
+    var m = messageNames(dll);
+    if (m.why) {
+      problem(out, 'D0', 'Mech3Msg.dll', null, null,  // rule:D0
+        'Mech3Msg.dll can\'t be checked: ' + m.why + '. The message names were not checked.');
+      return;
+    }
+    var names = m.names, folded = Object.create(null);
+    Object.keys(names).forEach(function (n) { if (!(n.toLowerCase() in folded)) folded[n.toLowerCase()] = n; });
+    Object.keys(files).sort().forEach(function (file) {
+      var kind = readerKind(file);
+      if (kind === 'model' || kind === 'meta' || kind === 'interp') return;
+      var root;
+      try {
+        root = W.parseJson(files[file]);
+      } catch (e) {
+        if (!(e instanceof W.JsonError)) throw e;
+        return;  // the file's own check says so, where it has one
+      }
+      var seen = new Map();
+      (function walk(node) {
+        if (node.kind === 'list') node.value.forEach(walk);
+        else if (node.kind === 'str' && node.value.slice(0, 4).toUpperCase() === 'MSG_') {
+          summary.messages += 1;
+          if (!(node.value in names)) {
+            if (!seen.has(node.value)) seen.set(node.value, []);
+            seen.get(node.value).push(node.line);
+          }
+        }
+      })(root);
+      seen.forEach(function (lines, name) {  // in the file's order
+        var more = lines.length > 1 ? ' It is used ' + lines.length + ' times in this file.' : '';
+        var near = folded[name.toLowerCase()];
+        var hint = near !== undefined ? ' The DLL has ' + near + ': the game matches capitals exactly.' : '';
+        problem(out, 'D3', file, lines[0], name,  // rule:D3
+          name + ' isn\'t in this Mech3Msg.dll, so the game shows "' + name + '" itself where its text belongs.' +
+          hint + more + ' Check against the Mech3Msg.dll you play with.', 'warning');
+      });
+    });
+  }
+
+  function check(files, rowsText, dll) {  // files: {file name: text}; dll: Mech3Msg.dll's bytes, or null
     var out = [], weapons = Object.create(null);
     FIELDS.weapons.forEach(function (w) { weapons[w.toLowerCase()] = true; });
     if (rowsText !== null && rowsText !== undefined) {
       W.checkRows(rowsText, out).forEach(function (row) { weapons[row.name.toLowerCase()] = true; });
     }
     var summary = { mechs: 0, loadouts: 0, weapons: 0, models: 0, sets: 0, sounds: 0, groups: 0, targets: 0,
-      vehicles: 0, orders: 0, settings: 0, scripts: 0 };
+      vehicles: 0, orders: 0, settings: 0, scripts: 0, messages: 0 };
     var mechs = new Map(), models = new Map(), anims = null, regions = new Map();
     Object.keys(files).sort().forEach(function (file) {
       var kind = readerKind(file);
@@ -1969,6 +2088,7 @@
       var main = trees.get('') || [null, null], low = trees.get('_1') || [null, null];
       new Model(main[1] || low[1], name, out).check(main[0], main[1], low[0], low[1], mechs.get(name) || null);
     });
+    if (dll !== null && dll !== undefined) checkMessages(files, dll, out, summary);
     markStock(out);
     return { problems: out, summary: summary };
   }
@@ -1990,8 +2110,9 @@
   function wanted(path) {  // the files this check reads, by name: from a zip or folder the rest are skipped
     var base = path.split(/[\/\\]/).pop();
     if (/\.txt$/i.test(base)) return 'rows';
-    if (/^(dfn_.+|sounds.*|targets.*|aiv.*|detail.*|interp.*|reg_.+\.zrd)\.json$/i.test(base) ||
-        base === 'metadata.json') return 'reader';
+    if (/\.dll$/i.test(base)) return 'dll';
+    if (/^(dfn_.+|sounds.*|targets.*|aiv.*|detail.*|interp.*)\.json$/i.test(base) || /\.zrd\.json$/i.test(base) ||
+        base === 'metadata.json') return 'reader';  // any other reader file for its message names
     var named = modelName(base);
     return named && named[1] !== '_hud' && named[1] !== 'other' ? 'model' : null;
   }
@@ -2010,7 +2131,7 @@
     var input = el('input');
     input.type = 'file';
     input.multiple = true;
-    input.accept = '.zip,.json,.txt';
+    input.accept = '.zip,.json,.txt,.dll';
     input.id = 'mc-files';
     input.className = 'wc-input';
     var folder = el('input');
@@ -2023,7 +2144,8 @@
     drop.htmlFor = input.id;
     drop.appendChild(el('span', 'wc-name display', 'A mech\'s files'));
     drop.appendChild(el('span', 'wc-what', 'dfn_<mech>.zrd.json and sounds.zrd.json from reader.zbd, mech_<mech>.flt.json ' +
-      'and mech_<mech>_1.flt.json from mechlib.zbd, weapon-rows.txt if you added weapons; or the zips unzbd wrote'));
+      'and mech_<mech>_1.flt.json from mechlib.zbd, weapon-rows.txt if you added weapons, the Mech3Msg.dll you play ' +
+      'with to check the message names; or the zips unzbd wrote'));
     var status = el('span', 'wc-status', 'Drop them here, or click to choose');
     drop.appendChild(status);
     var card = el('div', 'wc-slot');
@@ -2122,6 +2244,7 @@
               return keep(r.entries);
             });
           }
+          if (wanted(p[0]) === 'dll') return [[p[0], bytes]];
           return [[p[0], new TextDecoder('utf-8').decode(bytes)]];
         }, function () { said.push('Couldn\'t read ' + p[1].name); return []; });
       })).then(function (lists) {
@@ -2133,15 +2256,19 @@
 
     var run = 0;
     function render() {
-      var files = Object.create(null), rows = null, kinds = { reader: 0, model: 0, rows: 0 };
+      var files = Object.create(null), rows = null, dlls = [], kinds = { reader: 0, model: 0, rows: 0, dll: 0 };
       entries.forEach(function (p) {
         var kind = wanted(p[0]);
         kinds[kind]++;
         if (kind === 'rows') rows = (rows === null ? '' : rows + '\n') + p[1];
+        else if (kind === 'dll') dlls.push(p);
         else files[p[0]] = p[1];
       });
+      // One DLL: the one named Mech3Msg.dll when there are several (a game folder holds others), else the last given.
+      var dll = dlls.filter(function (p) { return /^mech3msg\.dll$/i.test(p[0].split(/[\/\\]/).pop()); }).pop() ||
+        dlls[dlls.length - 1] || null;
       chips.textContent = '';
-      [['reader', 'reader files'], ['model', 'models'], ['rows', 'weapon rows']].forEach(function (k) {
+      [['reader', 'reader files'], ['model', 'models'], ['rows', 'weapon rows'], ['dll', 'Mech3Msg.dll']].forEach(function (k) {
         chips.appendChild(el('span', kinds[k[0]] ? 'gc-chip gc-on' : 'gc-chip', k[1] + ' (' + kinds[k[0]] + ')'));
       });
       card.classList.toggle('wc-has', entries.length > 0);
@@ -2149,6 +2276,7 @@
       if (busy) { results.appendChild(el('p', 'wc-hint', 'Reading…')); return; }
       var tell = said.slice();
       if (skipped) tell.push(skipped + ' ' + plural(skipped, 'file', 'files') + ' this check doesn\'t read, skipped');
+      if (dlls.length > 1) tell.push(dlls.length + ' DLLs given: the names are checked against ' + dll[0]);
       status.textContent = tell.length ? tell.join('; ') : entries.length ? 'Add more, or Clear to start again' :
         'Drop them here, or click to choose';
       if (!Object.keys(files).length) {
@@ -2161,13 +2289,13 @@
         if (mine !== run) return;
         var r;
         try {
-          r = check(files, rows);
+          r = check(files, rows, dll && dll[1]);
         } catch (e) {
           results.textContent = '';
           results.appendChild(el('p', 'wc-hint', 'The check stopped: ' + e.message));
           return;
         }
-        show(r, files, Date.now() - t0);
+        show(r, files, dll, Date.now() - t0);
       }, 30);
     }
 
@@ -2185,7 +2313,7 @@
 
     function count(ps, sev) { return ps.filter(function (p) { return p.severity === sev; }).length; }
 
-    function show(r, files, ms) {
+    function show(r, files, dll, ms) {
       results.textContent = '';
       var ps = r.problems, errors = count(ps, 'error'), warnings = count(ps, 'warning');
       var sum = el('div', 'wc-summary ' + (errors ? 'wc-bad' : 'wc-good'));
@@ -2195,8 +2323,9 @@
       sum.appendChild(el('strong', 'display', head.length ? head.join(', ') : 'No problems found'));
       var parts = [];
       ['mechs', 'loadouts', 'weapons', 'models', 'sets', 'sounds', 'groups', 'targets', 'vehicles', 'orders', 'settings',
-        'scripts'].forEach(function (k) {
-        if (r.summary[k]) parts.push(r.summary[k] + ' ' + plural(r.summary[k], k.slice(0, -1), k));
+        'scripts', 'messages'].forEach(function (k) {
+        var what = k === 'messages' ? ['message name', 'message names'] : [k.slice(0, -1), k];
+        if (r.summary[k]) parts.push(r.summary[k] + ' ' + plural(r.summary[k], what[0], what[1]));
       });
       sum.appendChild(el('span', '', parts.join(', ') + ' · checked in ' + (ms / 1000).toFixed(1) + ' s'));
       results.appendChild(sum);
@@ -2218,7 +2347,8 @@
       var models = names.filter(function (f) { return modelName(f); });
       if (dfns.length && !models.length) notes.push('No mech_<mech>.flt.json was given (from mechlib.zbd), so the firepoints weren\'t checked against the model.');
       if (models.length && !dfns.length) notes.push('No dfn_<mech>.zrd.json was given, so the model\'s firepoints weren\'t checked.');
-      notes.push('Not checked here: the skins, the mech lab\'s names (Mech3Msg.dll), and whether each sound\'s file is in the sound archives.');
+      if (!dll) notes.push('Add the Mech3Msg.dll you play with to check every message name (MSG_...) against it.');
+      notes.push('Not checked here: the skins, and whether each sound\'s file is in the sound archives.');
       var ul2 = el('ul', 'wc-notes');
       notes.forEach(function (t) { ul2.appendChild(el('li', '', t)); });
       results.appendChild(ul2);

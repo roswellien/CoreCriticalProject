@@ -2,15 +2,16 @@
 """Checks a mech's definition, dfn_<mech>.zrd.json (mech3ax's unzbd output of reader.zbd), its models, sounds.zrd, and
 a mission's targets.zrd, aiv.zrd (with its reg_*.zrd regions) and the world's anim names (anim.zbd's metadata.json),
 detail.zrd and interp.zbd's scripts (unzbd's interp.json), as the game reads them, and says what is wrong, where, and
-what it means in the game.
+what it means in the game. Given Mech3Msg.dll, it also checks every message name (MSG_...) in the reader files against
+the DLL's names.
 
-    check_mech.py dfn_madcat.zrd.json [more files] [--rows weapon-rows.txt] [--json]
+    check_mech.py dfn_madcat.zrd.json [more files] [--rows weapon-rows.txt] [--msg-dll Mech3Msg.dll] [--json]
 
 web/mech-check.js is the same check for the browser; test_mech_check.py holds the two to the same output, and each
 rule's report line carries a `rule:` tag both sides share. The readers it follows are mech3/mech_reader.cpp (read_dfn,
 0x46ba40), player_view.cpp (the cameras) and mech_data.cpp (the canned effects and gaits); docs/mechdef-*.md; for the
-missions zrdraiv.cpp (targets and vehicles), options.cpp (detail.zrd) and zinterp_parse.cpp (the scripts).
-Standard library only.
+missions zrdraiv.cpp (targets and vehicles), options.cpp (detail.zrd) and zinterp_parse.cpp (the scripts); for
+the message names zutl_msgdll.cpp (ZLocGetID's table) and zutl::localize. Standard library only.
 """
 import argparse
 import json
@@ -22,6 +23,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 from check_weapons import JsonError, Node, check_rows, describe, game_find, is_decimal, parse_json, plural  # noqa: E402
+import patch_weapons as pw  # noqa: E402
 
 
 def load_fields():
@@ -1462,14 +1464,66 @@ def mech_name(file):
     return base[:dot] if dot > 0 else base
 
 
-def check(files, rows_text=None):
-    """files: {file name: text}. Returns (problems, summary)."""
+def message_names(dll):
+    """Mech3Msg.dll's message names (patch_weapons.message_names), or the reason it can't be read."""
+    if dll[:2] != b'MZ' or len(dll) < 0x40 or dll[int.from_bytes(dll[0x3c:0x40], 'little'):][:4] != b'PE\0\0':
+        return None, 'it isn\'t a Windows DLL'
+    try:
+        names = pw.message_names(dll)
+    except IndexError:
+        return None, 'its names can\'t be read'
+    if not names:
+        return None, 'it has no message names (no ZLocGetID table), so it isn\'t a Mech3Msg.dll'
+    return names, None
+
+
+def check_messages(files, dll, out, summary):
+    """Every message name (a string starting MSG_, any case) in the reader files against the DLL's: the game looks one
+    up by its exact name, and shows the name itself where its text belongs when the DLL lacks it (zutl::localize).
+    One report per name and file, at its first line."""
+    names, why = message_names(dll)
+    if why:
+        problem(out, 'D0', 'Mech3Msg.dll', None, None,  # rule:D0
+                f'Mech3Msg.dll can\'t be checked: {why}. The message names were not checked.')
+        return
+    folded = {}
+    for n in names:
+        folded.setdefault(n.lower(), n)
+    for file in sorted(files):
+        if reader_kind(file) in ('model', 'meta', 'interp'):
+            continue
+        try:
+            root = parse_json(files[file])
+        except JsonError:
+            continue  # the file's own check says so, where it has one
+        seen = {}
+        stack = [root]
+        while stack:
+            node = stack.pop()
+            if node.kind == 'list':
+                stack.extend(reversed(node.value))
+            elif node.kind == 'str' and node.value[:4].upper() == 'MSG_':
+                summary['messages'] += 1
+                if node.value not in names:
+                    seen.setdefault(node.value, []).append(node.line)
+        for name in seen:  # in the file's order
+            lines = seen[name]
+            more = f' It is used {len(lines)} times in this file.' if len(lines) > 1 else ''
+            near = folded.get(name.lower())
+            hint = f' The DLL has {near}: the game matches capitals exactly.' if near else ''
+            problem(out, 'D3', file, lines[0], name,  # rule:D3
+                    f'{name} isn\'t in this Mech3Msg.dll, so the game shows "{name}" itself where its text '
+                    f'belongs.{hint}{more} Check against the Mech3Msg.dll you play with.', severity='warning')
+
+
+def check(files, rows_text=None, dll=None):
+    """files: {file name: text}; dll: Mech3Msg.dll's bytes, or None. Returns (problems, summary)."""
     out = []
     weapons = {w.lower() for w in FIELDS['weapons']}
     if rows_text is not None:
         weapons |= {row['name'].lower() for row in check_rows(rows_text, out)}
     summary = {'mechs': 0, 'loadouts': 0, 'weapons': 0, 'models': 0, 'sets': 0, 'sounds': 0, 'groups': 0,
-               'targets': 0, 'vehicles': 0, 'orders': 0, 'settings': 0, 'scripts': 0}
+               'targets': 0, 'vehicles': 0, 'orders': 0, 'settings': 0, 'scripts': 0, 'messages': 0}
     mechs, models = {}, {}
     anims, regions = None, {}
     for file in sorted(files):
@@ -1562,6 +1616,8 @@ def check(files, rows_text=None):
         main, main_file = trees.get('', (None, None))
         low, low_file = trees.get('_1', (None, None))
         Model(main_file or low_file, name, out).check(main, main_file, low, low_file, mechs.get(name))
+    if dll is not None:
+        check_messages(files, dll, out, summary)
     mark_stock(out)
     return out, summary
 
@@ -1584,13 +1640,16 @@ def main(argv=None):
     parser.add_argument('dfn', type=Path, nargs='+',
                         help='dfn_<mech>.zrd.json, sounds.zrd.json, mechlib\'s mech_<mech>(_1).flt.json, a mission\'s '
                              'targets.zrd.json and aiv.zrd.json (with its reg_*.zrd.json), anim\'s metadata.json, '
-                             'detail.zrd.json and interp.json')
+                             'detail.zrd.json and interp.json; any other reader file (*.zrd.json) for its message '
+                             'names')
     parser.add_argument('--rows', type=Path, help='weapon-rows.txt, when a mod adds weapons')
+    parser.add_argument('--msg-dll', type=Path, help='the Mech3Msg.dll you play with, to check the message names')
     parser.add_argument('--json', action='store_true', help='print the problems as JSON')
     args = parser.parse_args(argv)
     try:
         files = {str(p): read_text(p) for p in args.dfn}
-        problems, summary = check(files, read_text(args.rows) if args.rows else None)
+        problems, summary = check(files, read_text(args.rows) if args.rows else None,
+                                  args.msg_dll.read_bytes() if args.msg_dll else None)
     except OSError as e:
         print(f'refused: {e}', file=sys.stderr)
         return 2
@@ -1602,7 +1661,7 @@ def main(argv=None):
             print(f'{p["severity"]} {p["code"]} {where}: {p["text"]}' + (' (also in the stock game)' if p.get('stock') else ''))
         errors = sum(p['severity'] == 'error' for p in problems)
         print(f'{errors} {plural(errors, "problem", "problems")}; ' +
-              ', '.join(f'{v} {k}' for k, v in summary.items() if v))
+              ', '.join(f'{v} {"message names" if k == "messages" else k}' for k, v in summary.items() if v))
     return 1 if any(p['severity'] == 'error' for p in problems) else 0
 
 

@@ -742,6 +742,62 @@
     }
   }
 
+  // patch_weapons.message_names: the DLL's {name: id}, as ZLocGetID finds a name (its export calls a binary search over
+  // 8-byte {name, id} entries from `mov ebx, table` to `cmp ebx, end`). Empty without that export; a RangeError when a
+  // read falls outside the file.
+  function messageNames(dll) {
+    function u8(o) {
+      if (o < 0 || o >= dll.length) throw new RangeError('out of the file');
+      return dll[o];
+    }
+    function u16(o) { return u8(o) | u8(o + 1) << 8; }
+    function u32(o) { return (u16(o) | u16(o + 2) << 16) >>> 0; }
+    var pe = u32(0x3c), count = u16(pe + 6), opt = pe + 24, base = u32(opt + 28), sections = [];
+    for (var i = 0; i < count; i++) {
+      var sh = opt + u16(pe + 20) + 40 * i, vsize = u32(sh + 8), rsize = u32(sh + 16);
+      sections.push([u32(sh + 12), Math.max(vsize, rsize), u32(sh + 20), rsize]);
+    }
+    function off(rva) {  // the file offset of an address relative to the image, or 0
+      for (var k = 0; k < sections.length; k++) {
+        var x = sections[k];
+        if (x[0] <= rva && rva < x[0] + x[1] && rva - x[0] < x[3]) return x[2] + rva - x[0];
+      }
+      return 0;
+    }
+    function text(rva) {  // the zero-ended name there, or null
+      var o = off(rva);
+      if (!o) return null;
+      var t = '';
+      for (var e = o; u8(e); e++) t += String.fromCharCode(dll[e]);
+      return t;
+    }
+    var out = Object.create(null), exportsAt = off(u32(opt + 96));
+    if (!exportsAt) return out;
+    var named = u32(exportsAt + 0x18), funcs = u32(exportsAt + 0x1c), names = u32(exportsAt + 0x20);
+    var ords = u32(exportsAt + 0x24), fn = 0;
+    for (i = 0; i < Math.min(named, 0x10000); i++) {
+      if (text(u32(off(names) + 4 * i)) === 'ZLocGetID') fn = u32(off(funcs) + 4 * u16(off(ords) + 2 * i));
+    }
+    var code = fn ? off(fn) : 0;
+    if (!code) return out;
+    for (i = code; i < code + 16; i++) {  // the export calls the search
+      if (u8(i) === 0xe8) { code = off((fn + (i - code) + 5 + u32(i + 1)) >>> 0); break; }
+    }
+    var table = 0, end = 0;
+    for (i = code; i < (code ? code + 0xc0 : code); i++) {
+      if (!table && u8(i) === 0xbb) table = u32(i + 1);
+      if (u8(i) === 0x81 && u8(i + 1) === 0xfb) end = u32(i + 2);
+    }
+    if (!table || end <= table || end - table > 0x100000) return out;
+    for (var at = table; at < end; at += 8) {
+      var o = off(at - base);
+      if (!o) break;
+      var name = text(u32(o) - base);
+      if (name !== null) out[name] = u32(o + 4);
+    }
+    return out;
+  }
+
   function inRanges(ranges, id) { return ranges.some(function (r) { return r[0] <= id && id <= r[1]; }); }
 
   function latin1(bytes) {
@@ -873,7 +929,7 @@
   var api = { check: check, parseJson: parseJson, shlexSplit: shlexSplit, pyRepr: pyRepr, splitlines: splitlines,
     // for mech-check.js
     JsonError: JsonError, checkRows: checkRows, gameFind: gameFind, describe: describe, isDecimal: isDecimal,
-    plural: plural };
+    plural: plural, messageNames: messageNames };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   root.WeaponCheck = api;
 
