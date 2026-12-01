@@ -244,8 +244,8 @@ def main():
     os.makedirs(os.path.join(fixture, "badzip"))
     with open(os.path.join(fixture, "badzip", "cue.zip"), "wb") as f:
         f.write(zb)
-    files_url = lambda rel: "/files/" + "/".join(p for p in rel.split("/"))
-    base = f"http://127.0.0.1:{PORT}/index.html?source=folder"
+    files_url = lambda rel: "files/" + "/".join(p for p in rel.split("/"))
+    base = f"http://127.0.0.1:{PORT}/mech3/index.html?source=folder"
     bad = 0
 
     def check(name, ok, detail):
@@ -370,7 +370,7 @@ def main():
         serve = [("real.zip", z)] + ([("patch.zip", os.path.abspath(a.patch_zip))] if i == 1 else [])
         music = music_of_zip(z)
         if i == 0:  # where it lies, through a folder handle: the page reads the ZIP in place
-            install_case("the real disc's ZIP, in place", "inplace", [["/files/real.zip", os.path.basename(z)]],
+            install_case("the real disc's ZIP, in place", "inplace", [["files/real.zip", os.path.basename(z)]],
                          reference=a.reference, extra_sha=music, serve=serve, secs=1200)
         else:
             # The 1.0 folder with the patch's 28 data files from the 1.2 folder: the importer takes those and no
@@ -380,8 +380,8 @@ def main():
             patched = {k: v for k, v in ref12.items() if k not in setup_only and ref10.get(k) != v}
             check("the 1.2 folder's patched files are the patch's 28", len(patched) == 28, sorted(patched)[:30])
             install_case("the real disc's ZIP with the real patch's, the picker's files", "copy",
-                         [["/files/real.zip", "Picked/" + os.path.basename(z)],
-                          ["/files/patch.zip", "Picked/" + os.path.basename(a.patch_zip)]],
+                         [["files/real.zip", "Picked/" + os.path.basename(z)],
+                          ["files/patch.zip", "Picked/" + os.path.basename(a.patch_zip)]],
                          reference=a.reference_12, want_tree=dict(ref10, **patched), extra_sha=music, serve=serve,
                          patch=True, secs=1200)
 

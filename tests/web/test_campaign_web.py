@@ -87,7 +87,7 @@ def main():
     try:
         with Chrome(os.path.join(work, "profile"), a.chrome) as c:
             t = time.time()
-            c.open(f"http://127.0.0.1:{PORT}/index.html?chain={a.chain}&framems={ARGS['framems']}&seed={ARGS['seed']}")
+            c.open(f"http://127.0.0.1:{PORT}/mech3/index.html?chain={a.chain}&framems={ARGS['framems']}&seed={ARGS['seed']}")
             path = os.path.join(out, "result.json")
             while time.time() - t < a.secs:
                 if os.path.exists(path):

@@ -68,7 +68,7 @@ def main():
                 if before:  # run before the page's own scripts (taken only with the Page domain on)
                     c.call("Page.enable")
                     c.call("Page.addScriptToEvaluateOnNewDocument", source=before)
-                c.open(f"http://127.0.0.1:{PORT}/index.html?filecheck={','.join(FILES)}{extra}")
+                c.open(f"http://127.0.0.1:{PORT}/mech3/index.html?filecheck={','.join(FILES)}{extra}")
                 r = None
                 for _ in range(600):
                     p = os.path.join(out, "result.json")

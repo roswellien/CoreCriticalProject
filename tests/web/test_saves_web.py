@@ -102,7 +102,7 @@ def main():
     shutil.rmtree(work, ignore_errors=True)
     os.makedirs(work)
     profile = os.path.join(work, "profile")
-    url = f"http://127.0.0.1:{PORT}/index.html"
+    url = f"http://127.0.0.1:{PORT}/mech3/index.html"
     bad = 0
 
     def check(name, ok, detail):

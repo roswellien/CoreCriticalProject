@@ -188,7 +188,7 @@ function flushLines() {
   if (!trial.lines.length) return;
   const text = trial.lines.join("\n") + "\n";
   trial.lines = [];
-  post("/log", text);
+  post("log", text);
 }
 setInterval(flushLines, 500);
 
@@ -413,7 +413,7 @@ var Module = {
         say("trial: the game files could not be read: " + (e.message || e));
         document.getElementById("status").textContent = "The game files could not be read: " + (e.message || e);
         flushLines();
-        post("/result", JSON.stringify({ abort: "game files: " + (e.message || e) }));
+        post("result", JSON.stringify({ abort: "game files: " + (e.message || e) }));
       });
     },
   ],
@@ -448,11 +448,11 @@ var Module = {
     tap.on = on;
   },
   mw3TapSave: async (name) => {
-    await fetch("/file/" + name, { method: "POST", body: floatWav(tap.left, tap.right, tap.rate) });
+    await fetch("file/" + name, { method: "POST", body: floatWav(tap.left, tap.right, tap.rate) });
     return tap.buffers;
   },
   mw3MusicTapSave: async (name) => {
-    await fetch("/file/" + name, { method: "POST", body: floatWav(music.left, music.right, music.ctx.sampleRate) });
+    await fetch("file/" + name, { method: "POST", body: floatWav(music.left, music.right, music.ctx.sampleRate) });
     return music.left.length;
   },
   mw3Report: (json) => {
@@ -473,9 +473,9 @@ var Module = {
       r.tap_context = tap.state;
     }
     flushLines();
-    post("/result", JSON.stringify(r));
+    post("result", JSON.stringify(r));
   },
-  onAbort: (what) => { say("abort: " + what); flushLines(); post("/result", JSON.stringify({ abort: String(what) })); },
+  onAbort: (what) => { say("abort: " + what); flushLines(); post("result", JSON.stringify({ abort: String(what) })); },
 };
 window.addEventListener("error", (e) => { say("page error: " + e.message); });
 

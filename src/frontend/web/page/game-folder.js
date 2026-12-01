@@ -146,9 +146,9 @@ const gameFolder = (() => {
   let served = null;  // the test server's listing, when there is one
   const serverSource = {
     route: "server", name: "the test server", mount: "/mw3/",
-    async manifest() { return served || (served = await (await fetch("/game-manifest.json")).json()); },
+    async manifest() { return served || (served = await (await fetch("game-manifest.json")).json()); },
     async readRange(rel, offset, length) {
-      const r = await fetch("/game/" + rel.split("/").map(encodeURIComponent).join("/"),
+      const r = await fetch("game/" + rel.split("/").map(encodeURIComponent).join("/"),
                             { headers: { Range: `bytes=${offset}-${offset + length - 1}` } });
       if (r.status !== 206 && r.status !== 200) throw new Error(`${rel}: ${r.status}`);
       const data = new Uint8Array(await r.arrayBuffer());
@@ -259,7 +259,7 @@ const gameFolder = (() => {
   async function entriesFromServer() {
     const list = await serverSource.manifest();
     return list.map(([rel, size]) => ({
-      rel, size, blob: async () => (await fetch("/game/" + rel.split("/").map(encodeURIComponent).join("/"))).blob(),
+      rel, size, blob: async () => (await fetch("game/" + rel.split("/").map(encodeURIComponent).join("/"))).blob(),
     }));
   }
 
@@ -561,7 +561,7 @@ const gameFolder = (() => {
   async function choose() {
     if (params.get("source") !== "folder") {
       try {
-        const r = await fetch("/game-manifest.json");
+        const r = await fetch("game-manifest.json");
         if (r.ok) {
           served = await r.json();
           return serverSource;

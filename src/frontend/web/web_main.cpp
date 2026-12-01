@@ -85,7 +85,7 @@ EM_ASYNC_JS(int, web_fetch_to, (const char* url, const char* path), {
   return 1;
 });
 EM_ASYNC_JS(void, web_post_file, (const char* path, const char* name), {
-  await fetch("/file/" + UTF8ToString(name), { method: "POST", body: FS.readFile(UTF8ToString(path)) });
+  await fetch("file/" + UTF8ToString(name), { method: "POST", body: FS.readFile(UTF8ToString(path)) });
 });
 
 namespace {

@@ -55,7 +55,7 @@ def main():
     try:
         time.sleep(1.0)
         cmd = [sys.executable, os.path.join(TOOLS, "run_chrome.py"),
-               f"http://127.0.0.1:{PORT}/index.html?filecheck={','.join(FILES)}", work, "180"]
+               f"http://127.0.0.1:{PORT}/mech3/index.html?filecheck={','.join(FILES)}", work, "180"]
         if a.chrome:
             cmd += ["--chrome", a.chrome]
         r = subprocess.run(cmd, capture_output=True, text=True, timeout=300)

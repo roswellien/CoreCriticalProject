@@ -260,7 +260,7 @@ def main():
         try:
             time.sleep(1.0)
             cmd = [sys.executable, os.path.join(TOOLS, "run_chrome.py"),
-                   f"http://127.0.0.1:{PORT}/index.html?soundcheck={name},{sset}", out, "60"]
+                   f"http://127.0.0.1:{PORT}/mech3/index.html?soundcheck={name},{sset}", out, "60"]
             if a.chrome:
                 cmd += ["--chrome", a.chrome]
             subprocess.run(cmd, capture_output=True, text=True, timeout=120)
@@ -288,7 +288,7 @@ def main():
     try:
         time.sleep(1.0)
         cmd = [sys.executable, os.path.join(TOOLS, "run_chrome.py"),
-               f"http://127.0.0.1:{PORT}/index.html?musiccheck=music/track02.wav", out, "60"]
+               f"http://127.0.0.1:{PORT}/mech3/index.html?musiccheck=music/track02.wav", out, "60"]
         if a.chrome:
             cmd += ["--chrome", a.chrome]
         subprocess.run(cmd, capture_output=True, text=True, timeout=120)

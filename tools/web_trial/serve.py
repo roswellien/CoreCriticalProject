@@ -22,6 +22,12 @@ a POST to /file/<name> writes <name> into --out (the replay's frames).
 made-up music track), listed and served as if it were there. A GET
 with a Range header (bytes=a-b) gets those bytes, as the page reads the game's
 files in pieces.
+
+--base (default /mech3/) is where the page sits, as on the published site:
+every path above is under it (/mech3/game/..., /mech3/files/...), / serves
+the site's root page (src/frontend/web/site/index.html), and anything else
+is not found, so a path the page made absolute fails in the tests. Each such
+request is listed in --out's outside.log.
 """
 import argparse
 import http.server
@@ -56,7 +62,11 @@ def main():
     ap.add_argument("--files", default=None, help="a folder served at /files/")
     ap.add_argument("--extra", action="append", default=[], help="REL=FILE: a file added to the game folder")
     ap.add_argument("--file", action="append", default=[], help="REL=FILE: one file served at /files/REL")
+    ap.add_argument("--base", default="/mech3/", help="the page's folder on the site (/ for the root)")
     a = ap.parse_args()
+    base = "/" + a.base.strip("/") + "/" if a.base.strip("/") else "/"
+    root_page = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "src", "frontend", "web", "site",
+                             "index.html")
     page = os.path.realpath(a.page)
     game = os.path.realpath(a.game) if a.game else None
     out = os.path.realpath(a.out) if a.out else None
@@ -81,6 +91,35 @@ def main():
             self.send_header("Cache-Control", "no-store")
             super().end_headers()
 
+        def inside(self):
+            """Takes the base off self.path; False when the request was answered here."""
+            if base == "/":
+                return True
+            p = urllib.parse.urlsplit(self.path).path
+            if p.startswith(base):
+                self.path = "/" + self.path[len(base):]
+                return True
+            if p == base.rstrip("/"):
+                self.send_response(301)
+                self.send_header("Location", base)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return False
+            if p == "/" and self.command == "GET":
+                with open(root_page, "rb") as f:
+                    body = f.read()
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return False
+            if out and p != "/favicon.ico":  # the browser's own ask
+                with open(os.path.join(out, "outside.log"), "a") as f:
+                    f.write(f"{self.command} {self.path}\n")
+            self.send_error(404)
+            return False
+
         def translate_path(self, path):
             p = urllib.parse.unquote(urllib.parse.urlsplit(path).path)
             if p.startswith("/game/") and p[len("/game/"):] in extras:
@@ -99,6 +138,8 @@ def main():
             return full if full == base or full.startswith(base + os.sep) else os.path.join(page, "-")
 
         def do_GET(self):
+            if not self.inside():
+                return
             if self.path.split("?")[0] in ("/", "/index.html") and a.build:  # the build the test asked for
                 with open(os.path.join(page, "index.html"), "rb") as f:
                     body = f.read().replace(b'<script src="game-folder.js">',
@@ -139,8 +180,14 @@ def main():
                 return
             super().do_GET()
 
+        def do_HEAD(self):
+            if self.inside():
+                super().do_HEAD()
+
         def do_POST(self):
             body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+            if not self.inside():
+                return
             name = {"/log": "page.log", "/result": "result.json"}.get(self.path)
             if self.path.startswith("/file/"):
                 n = os.path.basename(urllib.parse.unquote(self.path[len("/file/"):]))
@@ -157,7 +204,7 @@ def main():
     http.server.SimpleHTTPRequestHandler.extensions_map[".wasm"] = "application/wasm"
     srv = http.server.ThreadingHTTPServer(("127.0.0.1", a.port), Handler)
     games = f"{len(json.loads(listing))} game files" if listing else "no game files: the page asks for your folder"
-    print(f"serving on http://127.0.0.1:{a.port}/ ({games})", flush=True)
+    print(f"serving on http://127.0.0.1:{a.port}{base} ({games})", flush=True)
     srv.serve_forever()
 
 

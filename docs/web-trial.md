@@ -40,7 +40,7 @@ Build and run:
 emcmake cmake -S . -B build-web -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build build-web --target mw3web
 python3 tools/web_trial/serve.py --page build-web/web --game <MW3 folder> --out <log dir> --skip video
-# then open http://127.0.0.1:8770/index.html
+# then open http://127.0.0.1:8770/mech3/
 #   ?secs=N        stop after N seconds
 #   ?mission=c1m1  straight into a mission, as --mission does
 #   ?frames=N      stop after N frames of the mission
@@ -149,11 +149,26 @@ runs on our own servers.
   cached by its version and emsdk commit. Emscripten's own cache (the SDL3
   and SDL3_ttf ports it builds) is cached apart, by the version and
   `CMakeLists.txt`.
-- **What is published:** exactly seven files, copied by name: `index.html`,
-  `game-folder.js`, `mw3-page.js`, `mw3.js`, `mw3.wasm`, `mw3-jspi.js` and
-  `mw3-jspi.wasm`. The step fails if the folder holds anything else. No game
-  files: the page reads the player's own. The build folder's test page
-  (`read-test.html`) stays out.
+- **What is published:** the game's page at `/mech3/`
+  (`play.reverse-engineered.com/mech3/`): exactly seven files in `mech3/`,
+  copied by name: `index.html`, `game-folder.js`, `mw3-page.js`, `mw3.js`,
+  `mw3.wasm`, `mw3-jspi.js` and `mw3-jspi.wasm`. Beside the folder, only the
+  site's root page (`src/frontend/web/site/index.html`), which sends
+  visitors on to `mech3/` (a meta refresh and a plain link, no script). The
+  step fails if either folder holds anything else. No game files: the page
+  reads the player's own. The build folder's test page (`read-test.html`)
+  stays out.
+- **Paths:** the page names everything relative to itself (its scripts,
+  the wasm, the test server's `game/`, `files/`, `log` and `result`), so it
+  works from any folder. The test server puts it at `/mech3/` as the site
+  does (`serve.py --base`), answers only there and at `/` (the root page),
+  and lists anything else asked for; the game folder test checks that list
+  stays empty and that the root page lands on `/mech3/`.
+- **More games later:** one domain points at one Pages site, so another
+  game's page is another folder in this same published site (say `mech3pm/`
+  from the `pm` branch's build), and the root page becomes a list of them.
+  The workflow's copy step and the root page are what change; each game's
+  page already works from its own folder.
 - **Headers:** none needed (above). Pages serves with gzip and its own
   10-minute cache; the page's file names are fixed, so a new version reaches
   a player within ten minutes, or at once on a reload past the cache.

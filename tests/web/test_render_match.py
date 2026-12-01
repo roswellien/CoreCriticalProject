@@ -106,7 +106,7 @@ def main():
         time.sleep(1.0)
         for n in ready:
             shots = CASES[n][3]
-            url = f"http://127.0.0.1:{PORT}/index.html?replay=/files/{n}.r3d&shots={shots}&name={n}"
+            url = f"http://127.0.0.1:{PORT}/mech3/index.html?replay=files/{n}.r3d&shots={shots}&name={n}"
             cmd = [sys.executable, os.path.join(TOOLS, "run_chrome.py"), url, web, "120"]
             if a.chrome:
                 cmd += ["--chrome", a.chrome]

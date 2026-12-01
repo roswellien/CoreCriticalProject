@@ -29,7 +29,7 @@ async function estimate() {
 
 async function opfsRoute() {
   const skip = (q.get("skip") || "").toLowerCase();
-  let list = await (await fetch("/game-manifest.json")).json();
+  let list = await (await fetch("game-manifest.json")).json();
   if (skip) list = list.filter(([rel]) => rel.split("/")[0].toLowerCase() !== skip);
   const root = await navigator.storage.getDirectory();
   await root.removeEntry("mw3", { recursive: true }).catch(() => {});
@@ -42,7 +42,7 @@ async function opfsRoute() {
     const parts = rel.split("/");
     for (const p of parts.slice(0, -1)) d = await d.getDirectoryHandle(p, { create: true });
     let t = performance.now();
-    const blob = await (await fetch("/game/" + parts.map(encodeURIComponent).join("/"))).blob();
+    const blob = await (await fetch("game/" + parts.map(encodeURIComponent).join("/"))).blob();
     sourceMs += performance.now() - t;
     t = performance.now();
     const fh = await d.getFileHandle(parts.at(-1), { create: true });
@@ -99,9 +99,9 @@ async function filesRoute(files) {
       r = await filesRoute(pick.files);
     }
     say(JSON.stringify(r, null, 1));
-    await post("/result", JSON.stringify(r));
+    await post("result", JSON.stringify(r));
   } catch (e) {
-    await post("/result", JSON.stringify({ error: String(e) }));
+    await post("result", JSON.stringify({ error: String(e) }));
   }
 })();
 </script>

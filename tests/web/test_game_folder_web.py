@@ -149,7 +149,7 @@ def main():
     shutil.rmtree(work, ignore_errors=True)
     os.makedirs(work)
     profile = os.path.join(work, "profile")
-    base = f"http://127.0.0.1:{PORT}/index.html"
+    base = f"http://127.0.0.1:{PORT}/mech3/index.html"
     check_files = "&filecheck=" + ",".join(FILES)
     want = {f: crc_of(os.path.join(a.game, f)) for f in FILES}
     bytes_want = sum(os.path.getsize(os.path.join(r, f)) for r, _, fs in os.walk(a.game) for f in fs
@@ -262,12 +262,12 @@ def main():
     # (DevTools cannot give that input a folder): every file as a File with its path under the picked folder, the
     # game one level down with its movies, a stray file beside it.
     picked = """(async () => {
-      const list = await (await fetch('/game-manifest.json')).json();
+      const list = await (await fetch('game-manifest.json')).json();
       const files = [];
       const add = (blob, path) => { const f = new File([blob], path.split('/').pop());
         Object.defineProperty(f, 'webkitRelativePath', { value: path }); files.push(f); };
       for (const [rel] of list)
-        add(await (await fetch('/game/' + rel.split('/').map(encodeURIComponent).join('/'))).blob(), 'Games/MechWarrior 3/' + rel);
+        add(await (await fetch('game/' + rel.split('/').map(encodeURIComponent).join('/'))).blob(), 'Games/MechWarrior 3/' + rel);
       add(new Blob(['notes']), 'Games/notes.txt');
       gameFolder.pickedFiles(files);
       return files.length;
@@ -372,6 +372,25 @@ def main():
             got = c.eval("(() => { const s = " + json.dumps(sizes) + ";"
                          " return gameFolder.discIn(Object.keys(s), (n) => s[n] || 0); })()")
             check(f"13 {name}", got == want, got)
+
+    # 14. The site's layout: the root page sends visitors on to /mech3/, and no step asked the server for anything
+    # outside /mech3/ (serve.py lists such requests): the page's paths are all relative.
+    with Page(a, work, "14-root") as p, Chrome(profile, a.chrome) as c:
+        c.open(f"http://127.0.0.1:{PORT}/")
+        at = None
+        for _ in range(100):
+            at = c.eval("location.pathname + '|' + !!document.getElementById('folder-pick')")
+            if at == "/mech3/|true":
+                break
+            time.sleep(0.1)
+        check("14 the root page sends visitors on to the game's page", at == "/mech3/|true", at)
+    outside = {}
+    for d in sorted(os.listdir(work)):
+        log = os.path.join(work, d, "outside.log")
+        if os.path.exists(log):
+            with open(log) as f:
+                outside[d] = f.read().split("\n")[:5]
+    check("14 nothing asked for outside /mech3/", not outside, outside)
 
     print("all game folder checks pass" if not bad else f"{bad} game folder checks fail")
     return 1 if bad else 0

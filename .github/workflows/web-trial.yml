@@ -79,12 +79,14 @@ jobs:
       # Exactly these files, nothing else (the build folder's test page left out).
       - name: The published folder
         run: |
-          mkdir site
+          mkdir -p site/mech3
           for f in index.html game-folder.js mw3-page.js mw3.js mw3.wasm mw3-jspi.js mw3-jspi.wasm; do
-            cp "build-web/web/$f" site/
+            cp "build-web/web/$f" site/mech3/
           done
-          ls -la site
-          test "$(ls site | wc -l)" -eq 7
+          cp src/frontend/web/site/index.html site/
+          ls -laR site
+          test "$(ls -A site/mech3 | wc -l)" -eq 7
+          test "$(ls -A site | tr '\n' ' ')" = "index.html mech3 "
 
       - uses: actions/upload-pages-artifact@v3
         with:

@@ -12,7 +12,7 @@ Build the page (`emcmake cmake -B build-web && cmake --build build-web
 
     python3 tools/web_trial/serve.py --page build-web/web --port 8780
 
-Open <http://127.0.0.1:8780/> in Chrome or Edge. The page asks for your
+Open <http://127.0.0.1:8780/mech3/> in Chrome or Edge. The page asks for your
 MechWarrior 3 folder as it would on a static host: the folder is read where
 it is, through the browser, and nothing is uploaded; the server only hands
 out the page. Firefox and Safari take the copy route instead (about 400 MB
