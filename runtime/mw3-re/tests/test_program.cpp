@@ -5750,6 +5750,7 @@ TEST(mission_c1m1_hud_zoom_opens_between_steps_headless) {
   int32_t last_drawn_width = -1;
   bool closed = false, shut_seen = false, reopened = false;  // shut_seen: a step left it at scale 0
   int drawn_after_reopen = 0;
+  int shut_steps = 0;  // steps that left it at scale 0 after closing
   int reopen_shrinks = 0;  // drawn frames after the reopening narrower than the one before
   // The triangle's cut (#715): a step's triangle around the zoom window's
   // center, larger than it, cut to the window at a smaller drawn size, then
@@ -5819,7 +5820,8 @@ TEST(mission_c1m1_hud_zoom_opens_between_steps_headless) {
       if (z->drawing_blended) ++steps_left_blended;
       step_widths.push_back(z->rect.right - z->rect.left);
       step_scales.push_back(z->zoom);
-      if (closed && !reopened && z->zoom == 0.0f) shut_seen = true;
+      if (closed && !reopened && z->zoom == 0.0f) ++shut_steps;
+      shut_seen = shut_steps >= 3;  // shut for a few steps, the closing drawn to its end
       if (!triangle_checked && z->zoom == 1.0f && z->zoom_before_step == 1.0f) {
         triangle_checked = true;
         auto* h = static_cast<mech3::Hud*>(mech3::program_mech_hud(mech3::mech_mission_player()));
@@ -5835,7 +5837,9 @@ TEST(mission_c1m1_hud_zoom_opens_between_steps_headless) {
       // Shut fully, then opened again: the reopening grows from nothing,
       // never first shrinking from the size it had while it closed.
       if (mech3::HudZoomWindow* z = zoom_window(); z && frames == 30) z->hide(), closed = true;
-      if (frames == 50) mech3::program_hud_zoom_show(), reopened = true, last_drawn_width = -1;
+      // Opened again once steps have kept it fully shut for a while (not at a
+      // fixed frame, which depends on how much step time each headless frame runs).
+      if (shut_seen && !reopened) mech3::program_hud_zoom_show(), reopened = true, last_drawn_width = -1;
       // on_present runs once the draw is over and the step's exact window is
       // back; the size the zoom pass drew is its depth clear's.
       // In render pixels (scaled from the window's), so drawn sizes are

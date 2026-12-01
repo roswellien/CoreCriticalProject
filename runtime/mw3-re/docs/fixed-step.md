@@ -124,11 +124,13 @@ the steps after it then see the same camera at every frame rate (a draw between
 two steps, or none). `interp` blends the zoom camera between its last two step
 poses like any camera, and while a frame is drawn between steps the window
 leaves it there instead of placing it again (`HudZoomWindow::place_camera`,
-`zcls::drawing_between_steps`), so the zoom picture is as smooth as the main
-view; the exact pose is put back after the draw. While the window is shut its
-camera keeps an old pose, so the first step that places it again takes that
-pose for both ends of its record (a cut), and the first draw after the window
-opens doesn't swing from the old one. On the step that opens it, TARGET projects
+while its `draw_begin` has the window blended), so the zoom picture is as
+smooth as the main view; the exact pose is put back after the draw. While the
+window is shut its camera keeps an old pose, so the first step that places it
+again takes that pose for both ends of its record (a cut), and the first draw
+after the window opens doesn't swing from the old one. A step that places a
+different camera than the last step did (the view moved to another mech) is a
+cut too. On the step that opens it, TARGET projects
 through the camera as the window last left it, as the exe's first frame did
 before its first zoom pass. The window's size is blended the same way
 (`Hud::draw_begin` and `draw_end`, around the draw in `CoreState::frame`): its
