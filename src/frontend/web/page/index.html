@@ -4,36 +4,124 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>MW3 web trial</title>
+<!-- The launcher's look (docs/web-trial.md, The page): its colors, its two fonts (Saira Condensed, OFL, served
+     beside this page; font-OFL.txt), its boxes and buttons. The game fills the page; the bar comes and goes. -->
 <style>
-  :root { color-scheme: dark; }
-  body { margin: 0; background: #000; color: #ccc; font: 14px system-ui, sans-serif; }
-  canvas { display: block; margin: 0; width: 1280px; height: 960px; }
-  #status, #saves { text-align: center; padding: 8px; }
-  #saves button, #folder button { font: inherit; margin: 0 6px; }
-  #folder { text-align: center; padding: 16px; max-width: 760px; margin: 0 auto; }
-  #folder p { margin: 0 0 12px; }
-  #problem { text-align: center; padding: 16px; color: #f88; }
+  @font-face { font-family: "Launcher Title"; src: url("font.ttf") format("truetype"); font-weight: 700; font-display: block; }
+  @font-face { font-family: "Launcher Body"; src: url("font_body.ttf") format("truetype"); font-weight: 500; font-display: block; }
+  :root {
+    color-scheme: dark;
+    --ink: #e4e6e8; --dim: #b4bac4; --soft: #959ca8; --gray: #787c82;
+    --amber: #f0a020; --amber-hot: #ffb84d; --amber-line: #ffb040; --amber-text: #f5c27a; --amber-ink: #14100a;
+    --plate: #1c2026; --plate-hot: #2a2e36; --plate-line: #454c55; --plate-off: #22252a; --line-off: #3a3f46;
+    --panel-top: #2c313a; --panel-bottom: #1a1d22; --panel-line: #3c424b;
+    --good: #c8e6c8; --bad: #f0beb4; --night: #06070a;
+    --title: "Launcher Title", "Saira Condensed", "Arial Narrow", sans-serif;
+    --body: "Launcher Body", "Saira Condensed", "Arial Narrow", sans-serif;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #000; }
+  body { color: var(--ink); font: 500 15px/1.4 var(--body); text-shadow: 1px 2px #000; }
+
+  /* The game: the canvas fills the page (SDL reads its size, web_main.cpp), the frame letterboxed in it by the game. */
+  #canvas { position: fixed; left: 0; top: 0; width: 100vw; height: 100vh; display: block; background: #000; outline: none; }
+  body.replay #canvas { width: 1280px; height: 960px; }  /* the renderer comparison's fixed size (test_render_match.py) */
+
+  /* The bar along the top: what the page is doing and the page's own buttons. Shown while there is no game yet,
+     and when the pointer comes near the top; hidden under the pointer lock and while playing. */
+  #bar {
+    position: fixed; left: 0; right: 0; top: 0; z-index: 2; display: flex; align-items: center; gap: 16px;
+    min-height: 52px; padding: 8px 16px; border-bottom: 1px solid var(--amber-line);
+    background: linear-gradient(rgba(44, 49, 58, 0.94), rgba(26, 29, 34, 0.94));
+    transition: transform 0.25s ease, opacity 0.25s ease;
+  }
+  #bar.away { transform: translateY(-100%); opacity: 0; pointer-events: none; }
+  #words { flex: 1; min-width: 0; }
+  #status { font: 700 17px/1.25 var(--title); letter-spacing: 0.02em; text-transform: uppercase; }
+  #status.bad { color: var(--bad); }
+  #saves-note { font-size: 13px; line-height: 17px; color: var(--dim); }
+  #saves-note:empty { display: none; }
+  #saves { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; }
+
+  /* Buttons, as the launcher's: amber for what to do next, plates for the rest. */
+  button {
+    font: 700 16px/1.2 var(--title); letter-spacing: 0.02em; text-transform: uppercase; text-shadow: 1px 2px #000;
+    color: var(--ink); background: var(--plate); border: 1px solid var(--plate-line); border-radius: 2px;
+    min-height: 36px; padding: 4px 15px; cursor: pointer;
+  }
+  button:hover, button:focus-visible { background: var(--plate-hot); border-color: var(--amber-line); outline: none; }
+  button:disabled { background: var(--plate-off); border-color: var(--line-off); color: var(--gray); cursor: default; }
+  button.amber { background: var(--amber); border-color: var(--amber); color: var(--amber-ink); text-shadow: none; min-height: 42px; font-size: 18px; }
+  button.amber:hover, button.amber:focus-visible { background: var(--amber-hot); border-color: var(--amber-line); }
+  #saves button { min-height: 32px; font-size: 15px; padding: 3px 12px; }
+  #saves button.armed { border-color: var(--bad); color: var(--bad); }
+
+  /* A box over the page, as the launcher's cover: the game's folder, a problem, how far an install is. */
+  .cover {
+    position: fixed; inset: 0; z-index: 1; display: flex; align-items: center; justify-content: center;
+    padding: 76px 16px 16px; background: rgba(6, 7, 10, 0.78);
+  }
+  .cover[hidden] { display: none; }
+  .box {
+    width: 560px; max-width: 100%; max-height: 100%; overflow: auto; padding: 18px 20px 20px;
+    border: 1px solid var(--amber-line); border-radius: 2px; background: linear-gradient(var(--panel-top), var(--panel-bottom));
+  }
+  .box h2 {
+    margin: 0 0 12px; padding-bottom: 6px; border-bottom: 1px solid var(--panel-line);
+    font: 700 22px/34px var(--title); letter-spacing: 0.02em; text-transform: uppercase; color: var(--amber-line);
+  }
+  .box p { margin: 0 0 12px; font-size: 16px; line-height: 23px; }
+  .box p:empty { display: none; }
+  .box .buttons { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 16px; }
+  .box .buttons button { flex: 1 1 200px; }
+  .box .buttons button[hidden] { display: none; }
+  #folder-progress { color: var(--amber-text); }
+  #problem-say a { color: var(--amber-line); word-break: break-all; }
+
+  @media (max-width: 640px) {
+    #bar { flex-wrap: wrap; gap: 8px; padding: 8px 12px; }
+    #words { flex-basis: 100%; }
+    #saves { justify-content: flex-start; }
+    #saves button { font-size: 14px; padding: 3px 10px; }
+    .cover { padding-top: 132px; }
+    .box h2 { font-size: 20px; line-height: 30px; }
+  }
 </style>
 </head>
 <body>
-<div id="problem" hidden></div>
-<div id="folder" hidden>
-  <p id="folder-say"></p>
-  <button id="folder-continue" hidden>Continue</button>
-  <button id="folder-pick" hidden>Pick the folder</button>
-  <button id="folder-copy" hidden>Pick the folder to copy</button>
-  <button id="folder-install" hidden>Install from the disc</button>
-  <input id="folder-input" type="file" webkitdirectory hidden>
-  <p id="folder-progress"></p>
+<canvas id="canvas" width="640" height="480" tabindex="-1" oncontextmenu="event.preventDefault()"></canvas>
+<div id="bar">
+  <div id="words">
+    <div id="status">Loading</div>
+    <div id="saves-note"></div>
+  </div>
+  <div id="saves">
+    <button id="export-saves">Export saves</button>
+    <button id="import-saves">Import saves</button>
+    <input id="import-file" type="file" accept=".zip,application/zip" hidden>
+    <button id="remove-game" title="Your saves stay">Remove game files</button>
+    <button id="full-screen" title="Alt+Enter">Full screen</button>
+  </div>
 </div>
-<canvas id="canvas" width="640" height="480" oncontextmenu="event.preventDefault()"></canvas>
-<div id="status">Loading</div>
-<div id="saves">
-  <button id="export-saves">Export saves</button>
-  <button id="import-saves">Import saves</button>
-  <input id="import-file" type="file" accept=".zip,application/zip" hidden>
-  <button id="remove-game">Remove game files (keep my saves)</button>
-  <div id="saves-note"></div>
+<div id="folder" class="cover" hidden>
+  <div class="box">
+    <h2>Your game files</h2>
+    <p id="folder-say"></p>
+    <p id="folder-progress"></p>
+    <div class="buttons">
+      <button id="folder-continue" class="amber" hidden>Continue</button>
+      <button id="folder-pick" class="amber" hidden>Pick the folder</button>
+      <button id="folder-copy" class="amber" hidden>Pick the folder to copy</button>
+      <button id="folder-install" class="amber" hidden>Install from the disc</button>
+    </div>
+    <input id="folder-input" type="file" webkitdirectory hidden>
+  </div>
+</div>
+<div id="problem" class="cover" hidden>
+  <div class="box">
+    <h2 id="problem-title">The game can't start here</h2>
+    <p id="problem-say"></p>
+  </div>
 </div>
 <script src="game-folder.js"></script>
 <script src="mw3-page.js"></script>

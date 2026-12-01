@@ -41,6 +41,7 @@
 #include "frontend/web/web_render3d.h"
 #include "gamez/zinput/zinput.h"
 #include "gamez/ztwod/twod_host.h"
+#include "gamez/zutil/zfix.h"
 #include "gamez/zutil/zutl_path.h"
 #include "mech3/app.h"
 #include "mech3/app_engine.h"
@@ -63,13 +64,15 @@ EM_JS(char*, web_query_text, (const char* key), {
   const v = new URLSearchParams(location.search).get(UTF8ToString(key)) || "";
   return stringToNewUTF8(v);
 });
-// A problem with the game's folder, on the page (fatal: the game does not start).
+// A problem with the game's folder, on the page (fatal: the game does not start, said in the page's box; else a
+// note under its bar).
 EM_JS(void, web_problem, (const char* what, int fatal), {
   const t = UTF8ToString(what);
-  const s = document.getElementById("problem");
-  if (s) s.hidden = false, s.textContent += (s.textContent ? " " : "") + (fatal ? "" : "Note: ") + t;
+  if (Module.mw3Problem) Module.mw3Problem(t, !!fatal);
   Module.print("mw3: " + (fatal ? "cannot start: " : "warning: ") + t);
 });
+// The screen's height in the page's pixels (CSS), for a first start's 16:9 size.
+EM_JS(int, web_screen_height, (), { return Math.round((window.screen && screen.height) || window.innerHeight || 0); });
 EM_JS(void, web_report, (const char* what), { Module.mw3Report && Module.mw3Report(UTF8ToString(what)); });
 // The sound check's (docs/web-trial.md, Sound): the page's tap on what reaches Web Audio.
 EM_JS(void, web_tap, (int on), { Module.mw3Tap(!!on); });
@@ -97,10 +100,11 @@ void trace_found(const std::string& p) {
   if (web_query_int("trace", 0)) std::printf("mw3: found %s\n", p.c_str());
 }
 
-// The game's window: the canvas (its title the page's).
+// The game's window: the canvas (its title the page's). The page sizes the canvas to fill itself (CSS), so the
+// frame keeps its shape in it as a native window's (sdl_fit.h), letterboxed where the page's shape differs.
 class WebWindow : public platform::Window {
  public:
-  explicit WebWindow(SDL_Window* w) : w_(w) {}
+  WebWindow(SDL_Window* w, sdlfe::FrameShape* shape) : w_(w), shape_(shape) {}
   uint32_t create(const std::string& title, int, int) override {
     SDL_SetWindowTitle(w_, title.c_str());
     return sdlfe::SdlWindow::kHwnd;
@@ -108,9 +112,26 @@ class WebWindow : public platform::Window {
   void set_title(const std::string& title) override { SDL_SetWindowTitle(w_, title.c_str()); }
   void show() override {}
   void client_size(int* w, int* h) override { *w = kW, *h = kH; }
+  // As SdlWindow::frame_size, the window itself never resized: the page is its size.
+  void frame_size(int width, int height, int canvas_w, int canvas_h) override {
+    shape_->frame_w = width, shape_->frame_h = height;
+    shape_->canvas_w = canvas_w, shape_->canvas_h = canvas_h;
+    shape_->fit = zfix::options().any_resolution;
+  }
+  // FIX (B), as SdlWindow::first_start_size: a first start (no InGameVMode saved) plays 16:9 at the screen's
+  // height (resolution.md, the first start; docs/web-trial.md, The page), not at the screen's own shape.
+  bool first_start_size(int* w, int* h) override {
+    if (!first_start_) return false;
+    const int sh = std::clamp(web_screen_height(), 480, 2160);
+    *h = sh, *w = (sh * 16 / 9 + 1) & ~1;
+    return true;
+  }
+  void set_first_start(bool on) { first_start_ = on; }
 
  private:
   SDL_Window* w_;
+  sdlfe::FrameShape* shape_;
+  bool first_start_ = false;
 };
 
 // The game's time between frames, not the wait for the browser's (the trial's report).
@@ -420,15 +441,23 @@ int pad_check() {
 // The input test's view (tests/web/test_input_web.py): the game's state, the pointer lock, SDL's relative mode,
 // the mouse held, and what the game's mouse reads have added up.
 extern "C" EMSCRIPTEN_KEEPALIVE const char* web_input_status() {
-  static char line[300];
+  static char line[500];
   if (!g_input) return "{}";
+  // The page's test (tests/web/test_page_web.py): the frame, the window in CSS pixels and in the canvas's, and
+  // where the frame sits in it.
+  int ww = 0, wh = 0, pw = 0, ph = 0;
+  if (g_input->window) SDL_GetWindowSize(g_input->window, &ww, &wh), SDL_GetWindowSizeInPixels(g_input->window, &pw, &ph);
+  const sdlfe::FrameShape sh = g_input->shape ? *g_input->shape : sdlfe::FrameShape{};
+  const sdlfe::FitRect r = sdlfe::fit_rect(static_cast<float>(pw), static_cast<float>(ph), sh);
   std::snprintf(line, sizeof line,
                 "{\"state\":\"%s\",\"locked\":%s,\"relative\":%s,\"captured\":%s,\"dx\":%lld,\"dy\":%lld,"
-                "\"presses\":%d,\"let_go\":%d}",
+                "\"presses\":%d,\"let_go\":%d,\"frame\":[%d,%d],\"fit\":%s,\"window\":[%d,%d],\"pixels\":[%d,%d],"
+                "\"rect\":[%.0f,%.0f,%.0f,%.0f]}",
                 g_state, webfe::pointer_locked() ? "true" : "false",
                 g_input->window && SDL_GetWindowRelativeMouseMode(g_input->window) ? "true" : "false",
                 g_input->captured() ? "true" : "false", static_cast<long long>(g_input->dx),
-                static_cast<long long>(g_input->dy), g_input->presses, g_pointer ? g_pointer->let_go_count() : 0);
+                static_cast<long long>(g_input->dy), g_input->presses, g_pointer ? g_pointer->let_go_count() : 0,
+                sh.frame_w, sh.frame_h, sh.fit ? "true" : "false", ww, wh, pw, ph, r.x, r.y, r.w, r.h);
   return line;
 }
 
@@ -451,8 +480,9 @@ int main() {
     std::printf("mw3: SDL_Init: %s\n", SDL_GetError());
     return 1;
   }
-  // The native builds' default window, 1280 x 960: the frame drawn at that size, shown as the page scales it.
-  SDL_Window* sdl_window = SDL_CreateWindow("MechWarrior 3", 2 * kW, 2 * kH, SDL_WINDOW_OPENGL);
+  // The canvas is sized by the page (CSS, filling it; a replay's 1280 x 960): resizable, SDL follows the page's size
+  // (a resize, fullscreen) in the canvas's pixels, one a CSS pixel as natively a point (no high density).
+  SDL_Window* sdl_window = SDL_CreateWindow("MechWarrior 3", 2 * kW, 2 * kH, SDL_WINDOW_OPENGL | SDL_WINDOW_RESIZABLE);
   if (!sdl_window) {
     std::printf("mw3: window: %s\n", SDL_GetError());
     return 1;
@@ -504,7 +534,7 @@ int main() {
     return 1;
   }
 
-  WebWindow window(sdl_window);
+  WebWindow window(sdl_window, &shape);
   CountingInput input;
   input.window = sdl_window;
   input.shape = &shape;
@@ -554,6 +584,9 @@ int main() {
   const int frames_wanted = web_query_int("frames", 0);  // 3D frames once in a mission
   const int secs = web_query_int("secs", 0);              // or a time limit
   const bool briefing = web_query_int("briefing", 0) != 0;
+  // A player's start plays a first start 16:9, as natively; a check (?frames, ?secs, ?chain) keeps the original's
+  // 640x480, as natively. ?wide=1 or 0 says which, for the page's test.
+  window.set_first_start(web_query_int("wide", frames_wanted == 0 && secs == 0 && !chain_arg[0] ? 1 : 0) != 0);
   int result = 1;
   {
     mech3::GameEngine engine(p, "mech3.exe -nofmv");

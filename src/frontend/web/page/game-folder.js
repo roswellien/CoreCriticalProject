@@ -184,7 +184,9 @@ const gameFolder = (() => {
     try { localStorage.removeItem(kLastUse); } catch (e) { /* storage blocked */ }
   }
   // One file into the copy: by createWritable, or (a browser without it: older Safari) a worker's sync handle.
-  const useWorker = params.get("opfswrite") === "worker" || !("createWritable" in FileSystemFileHandle.prototype);
+  // FileSystemFileHandle exists only in a secure context: elsewhere the page says so and never copies (mw3-page.js).
+  const useWorker = params.get("opfswrite") === "worker" ||
+                    (typeof FileSystemFileHandle !== "undefined" && !("createWritable" in FileSystemFileHandle.prototype));
   let writer = null;
   function workerWrite(parts, blob) {
     if (!writer) {
@@ -266,6 +268,7 @@ const gameFolder = (() => {
   // The start panel: what to do, and the buttons for it.
   function panel(text, buttons) {
     $("folder").hidden = false;
+    if (typeof page !== "undefined") page.status("Waiting for your game files");  // not "Loading" (mw3-page.js)
     $("folder-say").textContent = text;
     for (const id of ["folder-pick", "folder-continue", "folder-copy", "folder-install"]) $(id).hidden = !buttons.includes(id);
   }
@@ -694,8 +697,9 @@ const gameFolder = (() => {
     b.onclick = async () => {
       if (Date.now() - armed > 5000) {
         armed = Date.now();
-        b.textContent = "Click again to remove the game files (your saves stay)";
-        setTimeout(() => { if (Date.now() - armed >= 5000) b.textContent = label; }, 5100);
+        b.textContent = "Click again: remove (saves stay)";
+        b.classList.add("armed");
+        setTimeout(() => { if (Date.now() - armed >= 5000) b.textContent = label, b.classList.remove("armed"); }, 5100);
         return;
       }
       b.disabled = true;

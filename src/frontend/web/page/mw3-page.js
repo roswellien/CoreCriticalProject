@@ -5,6 +5,113 @@
 // folder instead (File System Access in place, or a copy in OPFS).
 "use strict";
 
+const params = new URLSearchParams(location.search);
+
+// What the page needs from the browser (docs/web-trial.md, The page), checked before the game is loaded: anything
+// missing is said in plain words, never a page left at "Loading". JSPI is not among them (without it the Asyncify
+// build loads).
+function missingFeature() {
+  if (!window.isSecureContext) {
+    const url = "https://" + location.host + location.pathname + location.search + location.hash;
+    return { title: "This page needs a secure connection",
+             say: "The browser lets a page read your game folder and keep your saves only over a secure connection. Open ",
+             link: url, after: " instead." };
+  }
+  const current = " Use a current Chrome, Edge, Firefox or Safari.";
+  if (typeof WebAssembly !== "object" || typeof WebAssembly.instantiate !== "function") {
+    return { title: "This browser can't run the game", say: "It has no WebAssembly, which the game is built as." + current };
+  }
+  let gl = null;
+  try { gl = document.createElement("canvas").getContext("webgl2"); } catch (e) { gl = null; }
+  if (!gl) {
+    return { title: "This browser can't draw the game",
+             say: "WebGL 2 is off or missing. Turn on hardware acceleration in the browser's settings, or use a current " +
+                  "Chrome, Edge, Firefox or Safari." };
+  }
+  const lose = gl.getExtension("WEBGL_lose_context");
+  if (lose) lose.loseContext();
+  const inPlace = typeof window.showDirectoryPicker === "function";
+  const copy = !!(navigator.storage && typeof navigator.storage.getDirectory === "function") &&
+               "webkitdirectory" in HTMLInputElement.prototype;
+  if (!inPlace && !copy) {
+    return { title: "This browser can't reach your game files", say: "It can't read a folder from your computer." + current };
+  }
+  return null;
+}
+
+// The page's own parts: the bar (what it is doing, its buttons), the box for a problem, full screen.
+const page = {
+  running: false, near: false, timer: 0,
+  $: (id) => document.getElementById(id),
+  status(text, bad) {
+    const s = this.$("status");
+    s.textContent = text;
+    s.classList.toggle("bad", !!bad);
+  },
+  // A problem that stops the game, in the box over the page; the bar's buttons stay for the saves.
+  problem(title, say, link, after) {
+    const box = this.$("problem"), words = this.$("problem-say");
+    this.$("problem-title").textContent = title;
+    words.textContent = say || "";
+    if (link) {
+      const a = document.createElement("a");
+      a.href = a.textContent = link;
+      words.append(a, after || "");
+    }
+    box.hidden = false;
+    this.status(title, true);
+    this.running = false;
+    this.bar();
+  },
+  // A note that does not stop the game (a mission that will not load), under the bar's status.
+  note(text) {
+    const n = this.$("saves-note");
+    n.textContent = (n.dataset.notes = (n.dataset.notes ? n.dataset.notes + " " : "") + "Note: " + text) +
+                    (n.dataset.saves ? " " + n.dataset.saves : "");
+  },
+  // The bar shows while there is no game yet and while the pointer is near the top; never under the pointer lock.
+  bar() {
+    const show = !document.pointerLockElement && (!this.running || this.near);
+    this.$("bar").classList.toggle("away", !show);
+  },
+  full() {
+    const d = document.documentElement;
+    if (document.fullscreenElement || document.webkitFullscreenElement) {
+      (document.exitFullscreen || document.webkitExitFullscreen).call(document);
+    } else {
+      const go = d.requestFullscreen || d.webkitRequestFullscreen;
+      if (go) Promise.resolve(go.call(d, { navigationUI: "hide" })).catch(() => {});
+    }
+  },
+};
+if (params.get("replay")) document.body.classList.add("replay");
+addEventListener("pointermove", (e) => {
+  const near = e.clientY < 72 || page.$("bar").contains(e.target);
+  if (near) {
+    clearTimeout(page.timer);
+    if (!page.near) { page.near = true; page.bar(); }
+  } else if (page.near && !page.timer) {
+    page.timer = setTimeout(() => { page.timer = 0; page.near = false; page.bar(); }, 1500);
+  }
+});
+document.addEventListener("pointerlockchange", () => page.bar());
+// Alt+Enter, as natively (sdl_platform.cpp): full screen and back. The game's pump drops the key as natively.
+addEventListener("keydown", (e) => {
+  if (e.altKey && e.key === "Enter" && !e.repeat) page.full();
+}, true);
+for (const ev of ["fullscreenchange", "webkitfullscreenchange"]) {
+  document.addEventListener(ev, () => {
+    page.$("full-screen").textContent = document.fullscreenElement || document.webkitFullscreenElement ? "Leave full screen" : "Full screen";
+  });
+}
+addEventListener("DOMContentLoaded", () => {
+  page.$("full-screen").onclick = () => page.full();
+  // A bar button clicked gives the keys back to the game (a focused button would take Enter and Space).
+  page.$("bar").addEventListener("click", (e) => {
+    if (e.target.closest("button")) setTimeout(() => { e.target.closest("button").blur(); page.$("canvas").focus(); }, 0);
+  });
+});
+
 const trial = {
   sizes: new Map(),  // a game file's path under /mw3 to its size
   ranges: 0,
@@ -339,7 +446,7 @@ for (const ev of ["pagehide", "visibilitychange"]) {
 function wireSaveButtons() {
   const out = document.getElementById("export-saves"), into = document.getElementById("import-saves");
   const pick = document.getElementById("import-file"), note = document.getElementById("saves-note");
-  if (!out || !into || !pick) return;
+  if (!out || !into || !pick || lacking) return;
   out.onclick = () => {
     try {
       const zip = saves.exportZip();
@@ -365,9 +472,10 @@ function wireSaveButtons() {
     setTimeout(() => location.reload(), 1500);
   };
   const show = () => {
-    note.textContent = saves.kept
+    note.dataset.saves = saves.kept
       ? "Saves are kept in this browser." + (saves.persisted === false ? " The browser may clear them when short of space: export a copy." : "")
       : "Saves will not last: " + (saves.error || "this browser does not keep them") + ". Export a copy before you leave.";
+    note.textContent = (note.dataset.notes ? note.dataset.notes + " " : "") + note.dataset.saves;
   };
   setTimeout(show, 1000);
 }
@@ -377,7 +485,16 @@ var Module = {
   canvas: document.getElementById("canvas"),
   print: (t) => { say(t); },
   printErr: (t) => { say("err: " + t); },
-  setStatus: (t) => { document.getElementById("status").textContent = t || "Running"; },
+  setStatus: (t) => {
+    if (!page.$("problem").hidden) return;  // the problem's words stay
+    page.status(t || "Running");
+    page.running = !t;
+    page.bar();
+  },
+  mw3Problem: (text, fatal) => {
+    if (fatal) page.problem("The game can't start", text);
+    else page.note(text);
+  },
   preRun: [
     () => {
       Module.addRunDependency("saves");
@@ -411,7 +528,7 @@ var Module = {
         Module.removeRunDependency("manifest");
       }).catch((e) => {
         say("trial: the game files could not be read: " + (e.message || e));
-        document.getElementById("status").textContent = "The game files could not be read: " + (e.message || e);
+        page.problem("The game files could not be read", String(e.message || e));
         flushLines();
         post("result", JSON.stringify({ abort: "game files: " + (e.message || e) }));
       });
@@ -475,21 +592,34 @@ var Module = {
     flushLines();
     post("result", JSON.stringify(r));
   },
-  onAbort: (what) => { say("abort: " + what); flushLines(); post("result", JSON.stringify({ abort: String(what) })); },
+  onAbort: (what) => {
+    say("abort: " + what);
+    flushLines();
+    post("result", JSON.stringify({ abort: String(what) }));
+    page.problem("The game stopped", "Reload the page to start it again. Your saves are kept. (" + String(what) + ")");
+  },
 };
 window.addEventListener("error", (e) => { say("page error: " + e.message); });
 
 // The build: JSPI where the browser has it (smaller, faster), else Asyncify (docs/web-trial.md, How the loop
 // runs). ?async=jspi|asyncify, or the test server's choice (window.mw3Async), picks one.
-const build = (() => {
-  const want = window.mw3Async || new URLSearchParams(location.search).get("async");
-  if (want === "jspi" || want === "asyncify") return want;
-  return typeof WebAssembly.Suspending === "function" ? "jspi" : "asyncify";
-})();
-Module.mw3Async = build;
-say("trial: the " + build + " build");
-{
+const lacking = missingFeature();
+if (lacking) {
+  say("trial: not started: " + lacking.title);
+  page.problem(lacking.title, lacking.say, lacking.link, lacking.after);
+  for (const id of ["export-saves", "import-saves", "remove-game"]) page.$(id).disabled = true;  // no game, no saves here
+  flushLines();
+  post("result", JSON.stringify({ missing: lacking.title }));
+} else {
+  const build = (() => {
+    const want = window.mw3Async || params.get("async");
+    if (want === "jspi" || want === "asyncify") return want;
+    return typeof WebAssembly.Suspending === "function" ? "jspi" : "asyncify";
+  })();
+  Module.mw3Async = build;
+  say("trial: the " + build + " build");
   const s = document.createElement("script");
   s.src = build === "jspi" ? "mw3-jspi.js" : "mw3.js";
+  s.onerror = () => page.problem("The game could not be loaded", "Its files did not arrive. Check the connection and reload the page.");
   document.body.appendChild(s);
 }

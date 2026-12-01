@@ -813,6 +813,10 @@ if(EMSCRIPTEN)
   foreach(f index.html game-folder.js mw3-page.js read-test.html)
     configure_file(src/frontend/web/page/${f} "${CMAKE_BINARY_DIR}/web/${f}" COPYONLY)
   endforeach()
+  # The launcher's two fonts and their licence, for the page's look (docs/web-trial.md, The page).
+  foreach(f font.ttf font_body.ttf font-OFL.txt)
+    configure_file(assets/launcher/${f} "${CMAKE_BINARY_DIR}/web/${f}" COPYONLY)
+  endforeach()
 endif()
 
 # The SDL3 front end and the programs on it. Not in the web build, which

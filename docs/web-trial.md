@@ -150,9 +150,11 @@ runs on our own servers.
   and SDL3_ttf ports it builds) is cached apart, by the version and
   `CMakeLists.txt`.
 - **What is published:** the game's page at `/mech3/`
-  (`play.reverse-engineered.com/mech3/`): exactly seven files in `mech3/`,
+  (`play.reverse-engineered.com/mech3/`): exactly ten files in `mech3/`,
   copied by name: `index.html`, `game-folder.js`, `mw3-page.js`, `mw3.js`,
-  `mw3.wasm`, `mw3-jspi.js` and `mw3-jspi.wasm`. Beside the folder, only the
+  `mw3.wasm`, `mw3-jspi.js`, `mw3-jspi.wasm`, and the launcher's two fonts
+  with their licence, `font.ttf`, `font_body.ttf` and `font-OFL.txt` (The
+  page, below). Beside the folder, only the
   site's root page (`src/frontend/web/site/index.html`), which sends
   visitors on to `mech3/` (a meta refresh and a plain link, no script). The
   step fails if either folder holds anything else. No game files: the page
@@ -291,7 +293,8 @@ before the game starts:
 - **A month unused:** each start of the copy records the time
   (`localStorage`). The first visit after 30 days drops the copy before
   anything else, and says so. The saves are kept.
-- **"Remove game files (keep my saves)":** two clicks within five seconds.
+- **"Remove game files"** (its tip says the saves stay): two clicks within
+  five seconds, the first turning it to "Click again: remove (saves stay)".
   It drops the copy and forgets the folder, then the page starts over. The
   saves are in their own storage (Saves) and stay.
 - **What counts as the game:** `zbd/reader.zbd` and `Mech3Msg.dll`, in any
@@ -673,6 +676,91 @@ default), so a flight stick's axes may land elsewhere; not checked.
 | Chrome's "XInput" shown to SDL | The Xbox pad's right stick full left at rest |
 
 Some browser shortcuts can't be taken over by a page.
+
+## The page
+
+`src/frontend/web/page/index.html` and `mw3-page.js`.
+
+**The look** is the launcher's (`assets/launcher/ui/launcher.rcss`): its
+colors, its two fonts (Saira Condensed bold for titles and buttons, medium
+for text; SIL Open Font License, served beside the page with the licence,
+not fetched from a font service), its amber buttons for the next step and
+plain plates for the rest, and its box for anything that needs the player.
+No game art and no names beyond what the words need.
+
+**The game fills the page.** The canvas is sized by the page's CSS to the
+whole window. `web_main.cpp` makes SDL's window resizable, so SDL reads that
+size, sets the canvas's pixels to it and reports a resize whenever the
+window changes (a resize, full screen); the renderer fits the frame into the
+canvas each frame, as the native window does (`sdl_fit.h`). One canvas pixel
+is a CSS pixel, as natively a point (no high density). Under `?replay=` the
+canvas stays 1280x960, the renderer comparison's size.
+
+**16:9 by default**, as the native game's first start (resolution.md,
+sections 6, 10 and 12). The web window passes on the frame's shape
+(`WebWindow::frame_size`, as `SdlWindow::frame_size`) and gives a first start
+(no InGameVMode saved) a 16:9 size at the screen's height
+(`WebWindow::first_start_size`; a 1920x1080 screen plays at 1920x1080). The
+menus follow it (wide menus). A window of another shape letterboxes or
+pillarboxes the frame. A size the player picks in GRAPHICS is kept, as
+natively. A check's run (`?frames=`, `?secs=`, `?chain=`) keeps the
+original's 640x480, as natively; `?wide=1` or `?wide=0` decides it either way.
+
+**The bar** along the top holds what the page is doing and its buttons
+(EXPORT SAVES, IMPORT SAVES, REMOVE GAME FILES, FULL SCREEN). It shows until
+the game runs, then only while the pointer is near the top, and never under
+the pointer lock. A button clicked gives the keys back to the game. A note
+that doesn't stop the game (a mission that won't load) goes under its
+status line; a problem that does goes in the box.
+
+**Full screen:** the bar's button, or Alt+Enter as natively. The game's pump
+drops the key, as natively.
+
+**What the page needs**, checked before the game is loaded. Each one missing
+is said in the box, with the status line saying the same, instead of a page
+left at "Loading":
+
+| Missing | Said |
+|---|---|
+| A secure context (plain http on a host that isn't this machine) | "This page needs a secure connection", with the https address built from the page's own |
+| WebAssembly | "This browser can't run the game" |
+| WebGL 2 | "This browser can't draw the game" (hardware acceleration off, or an old browser) |
+| Folder access (neither the folder picker nor the site's private storage) | "This browser can't reach your game files" |
+
+Without a secure context the browser withholds the folder picker and the
+private storage, and `game-folder.js` stopped on its first line (the file
+handle's class is missing there), so the page sat at "Loading". It now
+loads, and the check says what is wrong. JSPI isn't checked: without it the
+Asyncify build loads. IndexedDB missing isn't fatal: the saves line says
+they won't last. A game script that doesn't arrive, and the game stopping
+(Emscripten's abort), are said in the box too.
+
+`tests/web/test_page_web.py` (headless Chrome through DevTools, each step a
+fresh profile):
+
+- each missing thing said, the game never loaded: plain http on
+  `insecure.test` (Chrome's host map sends it here), Chrome without WebGL,
+  WebAssembly and folder access taken away before the page's scripts run;
+  the page as served here loads the game;
+- a first start on a 1920x1080 page and screen draws 1920x1080, filling it;
+  the window resized taller letterboxes it and wider pillarboxes it, the
+  canvas following; Alt+Enter goes full screen and back; the bar leaves
+  once the game runs and comes back near the top;
+- c1m1 at 16:9: a click takes the pointer lock, the bar stays away under
+  it and comes back once the lock is let go;
+- `?wide=0`: 640x480, letterboxed in a 900x1000 window; on a static host
+  the start box asks for the folder.
+
+With `--shots DIR` it keeps a picture of each state at 1920x1080 and
+900x1000.
+
+| Break | Caught |
+|---|---|
+| The frame's shape not passed on (`frame_size` empty) | Stretched over the page: 2a and both resizes |
+| No 16:9 first start | 640x480 pillarboxed in the 16:9 page: 2a, 2c |
+| The window not resizable | The canvas keeps its first size: both resizes and full screen |
+| The feature check off | All four said nothing (http: the old silent page) |
+| The bar always shown | Shown under the pointer lock: 3b, 3c |
 
 ## Saves
 

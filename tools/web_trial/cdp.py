@@ -22,8 +22,8 @@ from run_chrome import find_chrome
 
 
 class Chrome:
-    def __init__(self, profile, chrome=None, size=(1300, 1000)):
-        self.profile, self.chrome, self.size = profile, find_chrome(chrome), size
+    def __init__(self, profile, chrome=None, size=(1300, 1000), flags=()):
+        self.profile, self.chrome, self.size, self.flags = profile, find_chrome(chrome), size, list(flags)
         self.loop = asyncio.new_event_loop()
         self.proc = self.ws = None
         self.n = 0
@@ -37,7 +37,7 @@ class Chrome:
         self.proc = subprocess.Popen(
             [self.chrome, "--headless=new", "--mute-audio", "--remote-debugging-port=0", f"--user-data-dir={self.profile}",
              f"--window-size={self.size[0]},{self.size[1]}", "--no-first-run", "--no-default-browser-check",
-             "--autoplay-policy=no-user-gesture-required", "about:blank"],
+             "--autoplay-policy=no-user-gesture-required", *self.flags, "about:blank"],
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         for _ in range(200):
             if os.path.exists(port_file) and open(port_file).read().strip():
