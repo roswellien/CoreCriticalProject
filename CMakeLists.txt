@@ -815,8 +815,13 @@ if(EMSCRIPTEN)
   endforeach()
 endif()
 
-# The SDL3 front end and the programs on it.
-find_package(SDL3 CONFIG QUIET)
+# The SDL3 front end and the programs on it. Not in the web build, which
+# has its own above: Emscripten's ports cache holds an SDL3 package once the
+# ports are built, and finding it would configure these native programs
+# (and require glslangValidator on its UNIX).
+if(NOT EMSCRIPTEN)
+  find_package(SDL3 CONFIG QUIET)
+endif()
 if(SDL3_FOUND)
   # Platform implementations on SDL (docs/program.md): window and message
   # pump, input, render3d, sound, music; the debug world loader.
