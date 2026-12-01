@@ -1730,8 +1730,13 @@ void HudReticle::set_miss(const float* p, float far_z) {
 
 // Mech3.exe 1.2 @ 0x00443660
 void HudZoomWindow::follow(int32_t px, int32_t py) {
-  if (!(flags & ztwod::kHidden) || zoom != 0.0f) set_rect(px - base_w / 2, py - base_h / 2, base_w, base_h);
-  else shut_this_step = true;  // ours (#715): shut, so drawn from size 0 when it reopens
+  const bool shown_or_scaled = !(flags & ztwod::kHidden) || zoom != 0.0f;
+  if (shown_or_scaled) set_rect(px - base_w / 2, py - base_h / 2, base_w, base_h);
+  // Ours (#715): in a step, a shut window counts as size 0 for drawing between
+  // steps (step_done). Outside the steps (fixed step off) nothing is blended,
+  // and the next step's blend starts again from that step's own size.
+  if (!hud_in_steps()) left_steps = true;
+  else if (!shown_or_scaled) shut_this_step = true;
 }
 
 // Mech3.exe 1.2 @ 0x00443d00
@@ -2979,14 +2984,21 @@ void HudZoomWindow::grow(float dt) {
   else if (zoom < 0.0f) zoom = 0.0f;
 }
 
-void HudZoomWindow::step_done() {
-  rect_zoom_previous = rect_zoom_current;
+void HudZoomWindow::step_done(uint32_t step_number) {
   // A step whose follow found the window shut (hidden at scale 0) counts as
   // size 0, so reopening blends up from nothing, not from the size it had when
   // it last closed. A step that skipped follow for another reason (the mech
   // dead, no look position) keeps the last size, as the original leaves it.
-  rect_zoom_current = shut_this_step ? 0.0f : rect_zoom_used;
+  const float this_step = shut_this_step ? 0.0f : rect_zoom_used;
+  // The step before was this window's own only when it was stepped then and
+  // nothing ran outside the steps in between (the view on another mech, the
+  // fixed step off). Otherwise its last value is out of date: a cut.
+  const bool stepped_just_before = step_number == last_step_number + 1 && !left_steps;
+  rect_zoom_previous = stepped_just_before ? rect_zoom_current : this_step;
+  rect_zoom_current = this_step;
+  last_step_number = step_number;
   shut_this_step = false;
+  left_steps = false;
 }
 
 void HudZoomWindow::draw_begin(float alpha) {
@@ -3630,7 +3642,11 @@ void Hud::lock_step(float dt) {
   // from (follow) and TARGET projects through: grown or shrunk here, where
   // the exe's reticle update did it, between the aim state and the lock timer.
   reticle.zoom.grow(dt);
-  reticle.zoom.step_done();  // ours (#715): this step's size, for drawing between steps
+  // Ours (#715): this step's size, for drawing between steps. One lock_step
+  // runs a step (the viewed mech's), so the count tells a window whether the
+  // step before was its own.
+  static uint32_t hud_steps = 0;
+  reticle.zoom.step_done(++hud_steps);
   reticle.lock_tick(dt);
   reticle.state = 5;
 }

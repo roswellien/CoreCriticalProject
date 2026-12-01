@@ -525,7 +525,7 @@ class HudZoomWindow : public HudZoomView {
   // grows the scale (Hud::lock_step), so the rect a step leaves uses the scale
   // from before that step's grow: the blend is of the scale set_rect used.
   // Called once a step from Hud::lock_step, after grow.
-  void step_done();
+  void step_done(uint32_t step_number);
   // Around a frame drawn between steps (CoreState::frame): draw_begin sizes the
   // window at the blend and gives the draw's other readers the blended scale;
   // draw_end puts back exactly what the step left, by calling set_rect with the
@@ -535,6 +535,8 @@ class HudZoomWindow : public HudZoomView {
   int32_t rect_args[4] = {};         // ours: the last step's set_rect inputs (x, y, width, height)
   float rect_zoom_used = 0.0f;       // ours: the scale that set_rect call used
   bool shut_this_step = false;       // ours: follow found the window shut in the step now running
+  bool left_steps = false;           // ours: follow ran outside the fixed steps since the last step
+  uint32_t last_step_number = 0;     // ours: the HUD step count at this window's last step_done
   float rect_zoom_previous = 0.0f;   // ours: rect_zoom_used as of the step before the last
   float rect_zoom_current = 0.0f;    // ours: rect_zoom_used as of the last step
   float zoom_before_step = 0.0f;     // ours: the scale before the last step's grow

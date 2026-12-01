@@ -5756,6 +5756,33 @@ TEST(mission_c1m1_hud_zoom_opens_between_steps_headless) {
   // center, larger than it, cut to the window at a smaller drawn size, then
   // the step's cut put back. Round: the lines inside the drawn circle; box:
   // the cut rect is the drawn one. Either way, back exactly after cut_back.
+  // A window not stepped on the step before (the view was on another mech) or
+  // run outside the steps since (fixed step off) blends from nothing out of
+  // date: its first step back has both ends at that step's size.
+  int missed_step_blends = 0;
+  auto check_missed_steps = [&](mech3::HudZoomWindow& z) {
+    struct Kept {
+      float previous, current, used;
+      bool left_steps, shut;
+      uint32_t last_step_number;
+    } const kept{z.rect_zoom_previous, z.rect_zoom_current, z.rect_zoom_used, z.left_steps, z.shut_this_step,
+                 z.last_step_number};
+    auto first_step_back = [&](uint32_t step_number, bool left_steps) {
+      z.rect_zoom_current = 0.25f;  // out of date
+      z.rect_zoom_used = 1.0f;      // this step's
+      z.left_steps = left_steps;
+      z.step_done(step_number);
+      if (z.rect_zoom_previous != 1.0f || z.rect_zoom_current != 1.0f) ++missed_step_blends;
+    };
+    first_step_back(z.last_step_number + 3, false);  // steps went to another HUD
+    first_step_back(z.last_step_number + 1, true);   // the fixed step was off
+    z.rect_zoom_current = 0.25f;
+    z.rect_zoom_used = 1.0f;
+    z.step_done(z.last_step_number + 1);  // the very next step: blended as usual
+    if (z.rect_zoom_previous != 0.25f) ++missed_step_blends;
+    z.rect_zoom_previous = kept.previous, z.rect_zoom_current = kept.current, z.rect_zoom_used = kept.used;
+    z.left_steps = kept.left_steps, z.shut_this_step = kept.shut, z.last_step_number = kept.last_step_number;
+  };
   bool triangle_checked = false;
   int triangle_cut_wrong = 0, triangle_not_put_back = 0;
   auto check_triangle_cut = [&](mech3::Hud& h, bool round) {
@@ -5827,6 +5854,7 @@ TEST(mission_c1m1_hud_zoom_opens_between_steps_headless) {
         auto* h = static_cast<mech3::Hud*>(mech3::program_mech_hud(mech3::mech_mission_player()));
         check_triangle_cut(*h, true);
         check_triangle_cut(*h, false);
+        check_missed_steps(*z);
       }
     };
     int frames = 0;
@@ -5885,6 +5913,8 @@ TEST(mission_c1m1_hud_zoom_opens_between_steps_headless) {
   std::printf("  triangle cut: checked %d, %d cut wrong, %d not put back\n", triangle_checked, triangle_cut_wrong,
               triangle_not_put_back);
   EXPECT(triangle_checked && triangle_cut_wrong == 0 && triangle_not_put_back == 0);
+  std::printf("  zoom missed steps: %d wrong blends\n", missed_step_blends);
+  EXPECT(missed_step_blends == 0);
   zrdr::close_archives(true);
   mech3::reset_states();
   reset_process_state();
