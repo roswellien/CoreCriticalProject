@@ -3248,6 +3248,13 @@ void HudTarget::triangle(int32_t team, float dt, bool zoomed) {
   const float p1[2] = {a[0] - B, A + a[1]};
   const float p2[2] = {B + a[0], A + a[1]};
   const float* ends[3][2] = {{p0, p1}, {p1, p2}, {p2, p0}};
+  // Ours (#715): kept, so a frame drawn between steps can cut the same
+  // corners to the zoom window at its drawn size (cut_to_drawn_window).
+  triangle_in_zoom = zoomed;
+  triangle_round = round;
+  const float* corners[3] = {p0, p1, p2};
+  for (int i = 0; i < 3; ++i) triangle_corners[i][0] = corners[i][0], triangle_corners[i][1] = corners[i][1];
+  triangle_step_rect = g_triangle_rect;
   if (round) {
     for (int i = 0; i < 3; ++i) {
       float o0[2], o1[2];
@@ -3269,6 +3276,46 @@ void HudTarget::triangle(int32_t team, float dt, bool zoomed) {
   for (ztwod::Line2D& l : lines) l.show_for(-1.0f);
 }
 
+// Ours (#715): the triangle's cut follows the zoom window as drawn. A box
+// window's lines are cut at draw time through g_triangle_rect, so only the rect
+// changes; a circle's are cut here, in the step, so they are cut again from the
+// kept corners. Not while another cut is open (cut_back first).
+void HudTarget::cut_to_drawn_window(const HudZoomWindow& z) {
+  cut_back();
+  if (!triangle_in_zoom) return;
+  for (int i = 0; i < 3; ++i) {
+    ztwod::Line2D& l = lines[i];  // get_x and get_y aren't const
+    triangle_step_lines[i] = {l.get_x(), l.get_y(), l.end_x, l.end_y, (l.flags & ztwod::kHidden) != 0};
+  }
+  triangle_recut = true;
+  g_triangle_rect = z.rect;
+  if (!triangle_round) return;
+  for (int i = 0; i < 3; ++i) {
+    const float* from = triangle_corners[i];
+    const float* to = triangle_corners[(i + 1) % 3];
+    float o0[2], o1[2];
+    if (clip_round_f(g_triangle_rect, from, to, o0, o1)) {
+      lines[i].set(ftol(o0[0]), ftol(o0[1]), ftol(o1[0]), ftol(o1[1]));
+      lines[i].show_for(-1.0f);
+    } else {
+      lines[i].hide();
+    }
+  }
+}
+
+void HudTarget::cut_back() {
+  if (!triangle_recut) return;
+  triangle_recut = false;
+  g_triangle_rect = triangle_step_rect;
+  if (!triangle_round) return;
+  for (int i = 0; i < 3; ++i) {
+    const LineState& s = triangle_step_lines[i];
+    lines[i].set(s.x0, s.y0, s.x1, s.y1);
+    if (s.hidden) lines[i].hide();
+    else lines[i].show_for(-1.0f);
+  }
+}
+
 // Mech3.exe 1.2 @ 0x00440b00: TARGET's camera behind the target and turned
 // toward it; the target projected (through the zoom window first when it
 // shows); on screen, the targeting computer's lead circle (with ECM it
@@ -3276,6 +3323,7 @@ void HudTarget::triangle(int32_t team, float dt, bool zoomed) {
 // in the team's colour. Then the MFD modes' tails for the target.
 void HudTarget::track(float dt) {
   since_set += dt;  // ours (the shots' log)
+  triangle_in_zoom = false;  // ours (#715): until this step's triangle says otherwise
   if (flags & ztwod::kHidden) return;
   HudHooks& h = *g_hooks;
   if (!h.target_valid(target)) return;
@@ -3566,9 +3614,6 @@ void Hud::update(float dt) {
 // camera update, as in the exe's frame just before its aim state): from the
 // exact view, and through the zoom window's camera, which the steps place.
 void Hud::lock_step(float dt) {
-  // Ours (#715): the step works on the exact window, even if a draw's
-  // draw_end was missed (the viewed mech changed between begin and end).
-  reticle.zoom.draw_end();
   if (!mech) return;
   HudHooks& h = hud_hooks();
   if (reticle.state == 5)
@@ -3583,8 +3628,14 @@ void Hud::lock_step(float dt) {
   reticle.state = 5;
 }
 
-void Hud::draw_begin(float alpha) { reticle.zoom.draw_begin(alpha); }
+void Hud::draw_begin(float alpha) {
+  reticle.zoom.draw_begin(alpha);
+  target.cut_to_drawn_window(reticle.zoom);
+}
 
-void Hud::draw_end() { reticle.zoom.draw_end(); }
+void Hud::draw_end() {
+  target.cut_back();
+  reticle.zoom.draw_end();
+}
 
 }  // namespace mech3

@@ -5748,6 +5748,51 @@ TEST(mission_c1m1_hud_zoom_opens_between_steps_headless) {
   int drawn_between = 0;              // draws after the same step as the last draw, at another width
   size_t last_drawn_steps = 0;
   int32_t last_drawn_width = -1;
+  // The triangle's cut (#715): a step's triangle around the zoom window's
+  // center, larger than it, cut to the window at a smaller drawn size, then
+  // the step's cut put back. Round: the lines inside the drawn circle; box:
+  // the cut rect is the drawn one. Either way, back exactly after cut_back.
+  bool triangle_checked = false;
+  int triangle_cut_wrong = 0, triangle_not_put_back = 0;
+  auto check_triangle_cut = [&](mech3::Hud& h, bool round) {
+    mech3::HudZoomWindow& z = h.reticle.zoom;
+    mech3::HudTarget& t = h.target;
+    const ztwod::Rect full = z.rect;
+    const float cx = (full.left + full.right) * 0.5f, cy = (full.top + full.bottom) * 0.5f;
+    const float reach = static_cast<float>(full.right - full.left);  // past the window's edge
+    const float corners[3][2] = {{cx, cy - reach}, {cx - reach, cy + reach}, {cx + reach, cy + reach}};
+    t.triangle_in_zoom = true;
+    t.triangle_round = round;
+    std::memcpy(t.triangle_corners, corners, sizeof corners);
+    t.triangle_step_rect = full;
+    mech3::triangle_rect() = full;
+    for (int i = 0; i < 3; ++i) t.lines[i].set(1 + i, 2, 3, 4 + i), t.lines[i].show_for(-1.0f);
+    const int32_t inset = (full.right - full.left) / 4;
+    z.rect = {full.left + inset, full.top + inset, full.right - inset, full.bottom - inset};  // the drawn size
+    t.cut_to_drawn_window(z);
+    const ztwod::Rect drawn = z.rect;
+    const bool rect_followed = mech3::triangle_rect().left == drawn.left && mech3::triangle_rect().right == drawn.right;
+    if (!rect_followed) ++triangle_cut_wrong;
+    if (round) {
+      const float radius = (drawn.right - drawn.left) * 0.5f + 1.5f;
+      for (ztwod::Line2D& l : t.lines) {
+        if (l.flags & ztwod::kHidden) continue;
+        const float ends[2][2] = {{static_cast<float>(l.get_x()), static_cast<float>(l.get_y())},
+                                  {static_cast<float>(l.end_x), static_cast<float>(l.end_y)}};
+        for (const auto& e : ends)
+          if (std::hypot(e[0] - cx, e[1] - cy) > radius) ++triangle_cut_wrong;
+      }
+    }
+    t.cut_back();
+    z.rect = full;
+    if (mech3::triangle_rect().left != full.left || mech3::triangle_rect().right != full.right) ++triangle_not_put_back;
+    for (int i = 0; i < 3; ++i) {
+      ztwod::Line2D& l = t.lines[i];
+      const bool back = l.get_x() == 1 + i && l.get_y() == 2 && l.end_x == 3 && l.end_y == 4 + i && !(l.flags & ztwod::kHidden);
+      if (!back) ++triangle_not_put_back;
+    }
+    t.triangle_in_zoom = false;
+  };
   int steps_left_blended = 0;         // steps that found a draw's blend still in place
   bool opened = false;
   {
@@ -5771,6 +5816,12 @@ TEST(mission_c1m1_hud_zoom_opens_between_steps_headless) {
       if (z->drawing_blended) ++steps_left_blended;
       step_widths.push_back(z->rect.right - z->rect.left);
       step_scales.push_back(z->zoom);
+      if (!triangle_checked && z->zoom == 1.0f && z->zoom_before_step == 1.0f) {
+        triangle_checked = true;
+        auto* h = static_cast<mech3::Hud*>(mech3::program_mech_hud(mech3::mech_mission_player()));
+        check_triangle_cut(*h, true);
+        check_triangle_cut(*h, false);
+      }
     };
     int frames = 0;
     engine.on_present = [&](int) {
@@ -5814,6 +5865,9 @@ TEST(mission_c1m1_hud_zoom_opens_between_steps_headless) {
   EXPECT(drawn_between >= 4);
   EXPECT(steps_left_blended == 0);
   EXPECT(steps_grown_too_far == 0);
+  std::printf("  triangle cut: checked %d, %d cut wrong, %d not put back\n", triangle_checked, triangle_cut_wrong,
+              triangle_not_put_back);
+  EXPECT(triangle_checked && triangle_cut_wrong == 0 && triangle_not_put_back == 0);
   zrdr::close_archives(true);
   mech3::reset_states();
   reset_process_state();

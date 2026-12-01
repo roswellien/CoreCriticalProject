@@ -422,6 +422,8 @@ class HudMfd : public ztwod::Object2D {
   HudText title;                     // +0x828
 };
 
+class HudZoomWindow;
+
 // TARGET (vtable 0x005c03e8, 0x2414 bytes): an MFD for the target, with its
 // arrows, markers and three texts above it.
 class HudTarget : public HudMfd {
@@ -442,6 +444,11 @@ class HudTarget : public HudMfd {
   int32_t shown_mode() override;     // +0x80  0x004413a0: none without a live target
   void track(float dt);              // 0x00440b00: the camera, the arrow or circle, the triangle (hud.md section 14)
   void triangle(int32_t team, float dt, bool zoomed);  // 0x00440510: the three lines around the target
+  // Ours (#715): around a frame drawn between fixed steps, the step's triangle
+  // in the zoom window cut to the window as drawn (HudZoomWindow::draw_begin),
+  // then the step's cut put back. Its corners stay where the step put them.
+  void cut_to_drawn_window(const HudZoomWindow& z);
+  void cut_back();
   void draw3d(float dt) override;    // +0x28  0x00441410: mode 1 the target through the view
   ztwod::Shape shape1;               // +0xcd8
   ztwod::Line2D lines[3];            // +0xdfc (0x004400e0: all zero)
@@ -455,6 +462,18 @@ class HudTarget : public HudMfd {
   float x240c = 0.0f;                // +0x240c the new target's pulse: the triangle starts large and shrinks
   float since_set = 0.0f;            // ours: seconds since the target last changed, for the shots' log
   int32_t line_h = 0;                // +0x2410
+
+  // Ours (#715): the last step's triangle, for cut_to_drawn_window.
+  bool triangle_in_zoom = false;     // ours: this step's triangle was cut to the zoom window
+  bool triangle_round = false;       // ours: to its circle (else its rect, at draw time)
+  float triangle_corners[3][2] = {}; // ours: the corners before the cut
+  ztwod::Rect triangle_step_rect{};  // ours: the step's cut rect (g_triangle_rect)
+  struct LineState {
+    int32_t x0, y0, x1, y1;
+    bool hidden;
+  };
+  LineState triangle_step_lines[3] = {};  // ours: the step's cut lines, while the draw has others
+  bool triangle_recut = false;       // ours: between cut_to_drawn_window and cut_back
 };
 
 // The reticle's zoom window (0x00442ac0, vtable 0x005c0608): the zoom

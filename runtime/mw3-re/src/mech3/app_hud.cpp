@@ -1051,15 +1051,23 @@ void program_hud_step(float dt) {
 }
 
 // Ours (#715): the viewed mech's zoom window at its blended size for a frame
-// drawn between fixed steps, then back as the step left it.
+// drawn between fixed steps, then back as the step left it. The end goes to
+// the HUD the begin went to, even if the view moved to another mech during
+// the draw, so no HUD is left at a blended size for the next step. Mechs are
+// freed between missions, never during a draw.
+namespace {
+Hud* g_blended_hud = nullptr;
+}  // namespace
+
 void program_hud_draw_begin(float alpha) {
   Mech* m = program_view_mech();
-  if (Hud* h = m && m->pilot ? pilot_hud(*m->pilot) : nullptr) h->draw_begin(alpha);
+  g_blended_hud = m && m->pilot ? pilot_hud(*m->pilot) : nullptr;
+  if (g_blended_hud) g_blended_hud->draw_begin(alpha);
 }
 
 void program_hud_draw_end() {
-  Mech* m = program_view_mech();
-  if (Hud* h = m && m->pilot ? pilot_hud(*m->pilot) : nullptr) h->draw_end();
+  if (g_blended_hud) g_blended_hud->draw_end();
+  g_blended_hud = nullptr;
 }
 
 // Ours (#485): the viewed mech's zoom window camera, placed in each fixed step
