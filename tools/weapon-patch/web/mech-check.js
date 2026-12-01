@@ -1078,7 +1078,253 @@
     return { problems: out, summary: summary };
   }
 
-  var api = { check: check, FIELDS: FIELDS };
+  var api = { check: check, FIELDS: FIELDS, wanted: wanted };
   if (typeof module !== 'undefined' && module.exports) { module.exports = api; return; }
   root.MechCheck = api;
+  if (typeof document === 'undefined') return;
+
+  // ---- the page ----
+
+  function wanted(path) {  // the files this check reads, by name: from a zip or folder the rest are skipped
+    var base = path.split(/[\/\\]/).pop();
+    if (/\.txt$/i.test(base)) return 'rows';
+    if (/^dfn_.+\.json$/i.test(base) || /^sounds.*\.json$/i.test(base)) return 'reader';
+    var named = modelName(base);
+    return named && named[1] !== '_hud' && named[1] !== 'other' ? 'model' : null;
+  }
+
+  function el(tag, cls, text) {
+    var e = document.createElement(tag);
+    if (cls) e.className = cls;
+    if (text !== undefined) e.textContent = text;
+    return e;
+  }
+
+  function start(box) {
+    var entries = [], said = [], skipped = 0, busy = 0;
+    box.classList.add('wcheck');
+    box.textContent = '';
+    var input = el('input');
+    input.type = 'file';
+    input.multiple = true;
+    input.accept = '.zip,.json,.txt';
+    input.id = 'mc-files';
+    input.className = 'wc-input';
+    var folder = el('input');
+    folder.type = 'file';
+    folder.multiple = true;
+    folder.setAttribute('webkitdirectory', '');
+    folder.id = 'mc-folder';
+    folder.className = 'wc-input';
+    var drop = el('label', 'wc-drop');
+    drop.htmlFor = input.id;
+    drop.appendChild(el('span', 'wc-name display', 'A mech\'s files'));
+    drop.appendChild(el('span', 'wc-what', 'dfn_<mech>.zrd.json and sounds.zrd.json from reader.zbd, mech_<mech>.flt.json ' +
+      'and mech_<mech>_1.flt.json from mechlib.zbd, weapon-rows.txt if you added weapons; or the zips unzbd wrote'));
+    var status = el('span', 'wc-status', 'Drop them here, or click to choose');
+    drop.appendChild(status);
+    var card = el('div', 'wc-slot');
+    card.appendChild(input);
+    card.appendChild(folder);
+    card.appendChild(drop);
+    var chips = el('p', 'gc-chips');
+    card.appendChild(chips);
+    var pick = el('label', 'wc-btn', 'Choose a folder');
+    pick.htmlFor = folder.id;
+    var clear = el('button', 'wc-btn', 'Clear');
+    clear.type = 'button';
+    var bar = el('div', 'wc-bar');
+    bar.appendChild(pick);
+    bar.appendChild(clear);
+    card.appendChild(bar);
+    var slots = el('div', 'gc-slots');
+    slots.appendChild(card);
+    box.appendChild(slots);
+    var results = el('div', 'wc-results');
+    results.setAttribute('aria-live', 'polite');
+    box.appendChild(results);
+    box.appendChild(el('p', 'wc-private', 'Your files stay in your browser: nothing is uploaded or kept.'));
+
+    clear.addEventListener('click', function () {
+      input.value = ''; folder.value = ''; entries = []; said = []; skipped = 0; render();
+    });
+    input.addEventListener('change', function () { take(Array.prototype.map.call(input.files, function (f) { return [f.name, f]; })); });
+    folder.addEventListener('change', function () {
+      take(Array.prototype.map.call(folder.files, function (f) { return [f.webkitRelativePath || f.name, f]; }));
+    });
+    ['dragenter', 'dragover'].forEach(function (t) {
+      box.addEventListener(t, function (e) { e.preventDefault(); card.classList.add('wc-over'); });
+    });
+    ['dragleave', 'drop'].forEach(function (t) {
+      box.addEventListener(t, function () { card.classList.remove('wc-over'); });
+    });
+    box.addEventListener('drop', function (e) {
+      e.preventDefault();
+      var items = e.dataTransfer.items, roots = [];
+      if (items && items.length && items[0].webkitGetAsEntry) {
+        Array.prototype.forEach.call(items, function (it) { var en = it.webkitGetAsEntry(); if (en) roots.push(en); });
+        busy++;
+        render();
+        Promise.all(roots.map(function (en) { return walk(en, ''); })).then(function (lists) {
+          busy--;
+          take([].concat.apply([], lists));
+        }, function () { busy--; said.push('Couldn\'t read that folder'); render(); });
+      } else {
+        take(Array.prototype.map.call(e.dataTransfer.files, function (f) { return [f.name, f]; }));
+      }
+    });
+
+    function walk(en, at) {  // a promise of [path, File] for each file under a dropped entry
+      if (en.isFile) return new Promise(function (ok, no) { en.file(function (f) { ok([[at + en.name, f]]); }, no); });
+      var reader = en.createReader(), all = [];
+      return new Promise(function (ok, no) {
+        (function more() {
+          reader.readEntries(function (got) {
+            if (!got.length) {
+              Promise.all(all.map(function (c) { return walk(c, at + en.name + '/'); }))
+                .then(function (lists) { ok([].concat.apply([], lists)); }, no);
+              return;
+            }
+            all = all.concat(Array.prototype.slice.call(got));
+            more();
+          }, no);
+        })();
+      });
+    }
+
+    function keep(list) {  // [path, text] pairs this check reads; the count of the rest
+      return list.filter(function (p) {
+        if (wanted(p[0])) return true;
+        skipped++;
+        return false;
+      });
+    }
+
+    function take(list) {
+      list = list.filter(function (p) {
+        if (/\.zip$/i.test(p[0]) || wanted(p[0])) return true;
+        skipped++;
+        return false;
+      });
+      if (!list.length) { render(); return; }
+      busy++;
+      render();
+      Promise.all(list.map(function (p) {
+        return p[1].arrayBuffer().then(function (buf) {
+          var bytes = new Uint8Array(buf);
+          if (/\.zip$/i.test(p[0])) {
+            if (!root.GamezCheck) { said.push(p[1].name + ': zips need gamez-check.js on the page'); return []; }
+            return root.GamezCheck.readZip(bytes, p[0] + '/').then(function (r) {
+              if (r.why) said.push(p[1].name + ': ' + r.why);
+              return keep(r.entries);
+            });
+          }
+          return [[p[0], new TextDecoder('utf-8').decode(bytes)]];
+        }, function () { said.push('Couldn\'t read ' + p[1].name); return []; });
+      })).then(function (lists) {
+        lists.forEach(function (l) { entries = entries.concat(l); });
+        busy--;
+        render();
+      });
+    }
+
+    var run = 0;
+    function render() {
+      var files = Object.create(null), rows = null, kinds = { reader: 0, model: 0, rows: 0 };
+      entries.forEach(function (p) {
+        var kind = wanted(p[0]);
+        kinds[kind]++;
+        if (kind === 'rows') rows = (rows === null ? '' : rows + '\n') + p[1];
+        else files[p[0]] = p[1];
+      });
+      chips.textContent = '';
+      [['reader', 'reader files'], ['model', 'models'], ['rows', 'weapon rows']].forEach(function (k) {
+        chips.appendChild(el('span', kinds[k[0]] ? 'gc-chip gc-on' : 'gc-chip', k[1] + ' (' + kinds[k[0]] + ')'));
+      });
+      card.classList.toggle('wc-has', entries.length > 0);
+      results.textContent = '';
+      if (busy) { results.appendChild(el('p', 'wc-hint', 'Reading…')); return; }
+      var tell = said.slice();
+      if (skipped) tell.push(skipped + ' ' + plural(skipped, 'file', 'files') + ' this check doesn\'t read, skipped');
+      status.textContent = tell.length ? tell.join('; ') : entries.length ? 'Add more, or Clear to start again' :
+        'Drop them here, or click to choose';
+      if (!Object.keys(files).length) {
+        results.appendChild(el('p', 'wc-hint', 'Give it a mech\'s files and the problems show here.'));
+        return;
+      }
+      var mine = ++run, t0 = Date.now();
+      results.appendChild(el('p', 'wc-hint', 'Checking…'));
+      setTimeout(function () {
+        if (mine !== run) return;
+        var r;
+        try {
+          r = check(files, rows);
+        } catch (e) {
+          results.textContent = '';
+          results.appendChild(el('p', 'wc-hint', 'The check stopped: ' + e.message));
+          return;
+        }
+        show(r, files, Date.now() - t0);
+      }, 30);
+    }
+
+    function item(p) {
+      var li = el('li', 'wc-p wc-' + p.severity);
+      var head = el('div', 'wc-head');
+      head.appendChild(el('span', 'wc-badge', p.severity === 'error' ? 'problem' : p.severity));
+      if (p.line !== null) head.appendChild(el('span', 'wc-where', p.file + ' line ' + p.line));
+      if (p.where) head.appendChild(el('span', 'wc-weapon', p.where));
+      li.appendChild(head);
+      li.appendChild(el('p', 'wc-text', p.text));
+      return li;
+    }
+
+    function count(ps, sev) { return ps.filter(function (p) { return p.severity === sev; }).length; }
+
+    function show(r, files, ms) {
+      results.textContent = '';
+      var ps = r.problems, errors = count(ps, 'error'), warnings = count(ps, 'warning');
+      var sum = el('div', 'wc-summary ' + (errors ? 'wc-bad' : 'wc-good'));
+      var head = [];
+      if (errors) head.push(errors + ' ' + plural(errors, 'problem', 'problems'));
+      if (warnings) head.push(warnings + ' ' + plural(warnings, 'warning', 'warnings'));
+      sum.appendChild(el('strong', 'display', head.length ? head.join(', ') : 'No problems found'));
+      var parts = [];
+      ['mechs', 'loadouts', 'weapons', 'models', 'sets', 'sounds', 'groups'].forEach(function (k) {
+        if (r.summary[k]) parts.push(r.summary[k] + ' ' + plural(r.summary[k], k.slice(0, -1), k));
+      });
+      sum.appendChild(el('span', '', parts.join(', ') + ' · checked in ' + (ms / 1000).toFixed(1) + ' s'));
+      results.appendChild(sum);
+      var order = [];
+      ps.forEach(function (p) { if (order.indexOf(p.file) < 0) order.push(p.file); });
+      var rank = { error: 0, warning: 1, note: 2 };
+      order.forEach(function (f) {
+        var sec = el('section', 'wc-group');
+        sec.appendChild(el('h3', 'display', f === null ? 'weapon-rows.txt' : f));
+        var ul = el('ul', 'wc-list');
+        ps.filter(function (p) { return p.file === f; })
+          .sort(function (a, b) { return rank[a.severity] - rank[b.severity]; })
+          .forEach(function (p) { ul.appendChild(item(p)); });
+        sec.appendChild(ul);
+        results.appendChild(sec);
+      });
+      var names = Object.keys(files), notes = [];
+      var dfns = names.filter(function (f) { return /dfn_[^\/\\]*$/i.test(f); });
+      var models = names.filter(function (f) { return modelName(f); });
+      if (dfns.length && !models.length) notes.push('No mech_<mech>.flt.json was given (from mechlib.zbd), so the firepoints weren\'t checked against the model.');
+      if (models.length && !dfns.length) notes.push('No dfn_<mech>.zrd.json was given, so the model\'s firepoints weren\'t checked.');
+      notes.push('Not checked here: the skins, the mech lab\'s names (Mech3Msg.dll), and whether each sound\'s file is in the sound archives.');
+      var ul2 = el('ul', 'wc-notes');
+      notes.forEach(function (t) { ul2.appendChild(el('li', '', t)); });
+      results.appendChild(ul2);
+    }
+    render();
+  }
+
+  function boot() {
+    var box = document.getElementById('mech-check');
+    if (box) start(box);
+  }
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', boot);
+  else boot();
 })(typeof self !== 'undefined' ? self : this);

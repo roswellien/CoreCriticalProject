@@ -2,8 +2,8 @@
 /**
  * Template Name: Weapons Check
  *
- * The MechWarrior 3 weapons.json and world (gamez) checks: the tools are assets/js/weapon-check.js and
- * assets/js/gamez-check.js with assets/css/weapon-check.css, enqueued for this template only (functions.php). It reads the files in the browser; nothing is uploaded or kept.
+ * The MechWarrior 3 weapons.json, world (gamez) and mech checks: the tools are assets/js/weapon-check.js,
+ * assets/js/gamez-check.js and assets/js/mech-check.js with assets/css/weapon-check.css, enqueued for this template only (functions.php). It reads the files in the browser; nothing is uploaded or kept.
  * Source: mech3-re, tools/weapon-patch/web/.
  */
 get_header();
@@ -38,6 +38,13 @@ get_header();
     every node an animation names is in that world (an anim.zbd beside a world without its nodes crashes the mission as
     it starts), and every animation and model a weapon names is there.</p>
   <div id="gamez-check"><p>This check needs JavaScript.</p></div>
+  <h2 class="display" id="mechs">Mechs and sounds (dfn, sounds.zrd, mechlib)</h2>
+  <p>Give it a mech's dfn_<mech>.zrd.json from reader.zbd and its models from
+    mechlib.zbd (mech_<mech>.flt.json and mech_<mech>_1.flt.json),
+    sounds.zrd.json, or the whole zips unzbd writes. It reads each field as the game does and
+    checks what the game acts on: the loadouts' armor, weapons, firepoints, parts and equipment, the model's parts, feet
+    and firepoints (a missing one crashes the original), and the sounds' sets, words and groups.</p>
+  <div id="mech-check"><p>This check needs JavaScript.</p></div>
 </main>
 <?php
 get_footer();
