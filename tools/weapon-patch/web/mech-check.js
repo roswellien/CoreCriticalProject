@@ -150,7 +150,29 @@
         "anim": {"v": ["anim"]},
         "trans": {"v": ["c", "c"]}
       }
-    }
+    },
+    "_stock_notes": "what the game's own files raise (code, file, where): marked so a modder knows they aren't theirs",
+    "stock_notes": [
+      "M3 dfn_elemental.zrd.json elemental: MSG_CONFIG_PRIMARY",
+      "M14 dfn_strider.zrd.json strider",
+      "M11 dfn_sunder.zrd.json sunder: MSG_CONFIG_ALTERNATE_B",
+      "A7 sounds.zrd.json set mech: mech_heat_critical",
+      "A7 sounds.zrd.json set mech: snd_gyro_overload",
+      "A7 sounds.zrd.json set mech: snd_gyro_ok",
+      "A7 sounds.zrd.json set common: wep_ams_fire",
+      "A10 sounds.zrd.json dom_low_ammo",
+      "A10 sounds.zrd.json alan_low_ammo",
+      "A10 sounds.zrd.json epona_low_ammo",
+      "A10 sounds.zrd.json dom_out_of_ammo",
+      "A10 sounds.zrd.json alan_out_of_ammo",
+      "A10 sounds.zrd.json epona_out_of_ammo",
+      "A11 sounds.zrd.json wep_ppc_impact: wep_ppc_impact01",
+      "A11 sounds.zrd.json wep_ppc_impact: wep_ppc_impact02",
+      "A11 sounds.zrd.json wep_ppc_impact: wep_ppc_impact03",
+      "A11 sounds.zrd.json wep_ppc_impact: wep_ppc_impact04",
+      "A11 sounds.zrd.json wep_ppc_impact: wep_ppc_impact05",
+      "A11 sounds.zrd.json train26: snd_t1212"
+    ]
   }/*END*/;
 
   var TABLES = FIELDS.contexts;
@@ -804,7 +826,7 @@
       }
     });
     this.missing.forEach(function (m, sound) {
-      self.say('A11', m[0], m[1],  // rule:A11
+      self.say('A11', m[0], m[1] === null ? sound : m[1] + ': ' + sound,  // rule:A11
         'group ' + m[1] + ': ' + sound + ' is neither a sound in SETS nor a group, so this entry plays nothing' +
         (m[2] > 1 ? ' (and in ' + (m[2] - 1) + ' more ' + plural(m[2] - 1, 'place', 'places') + ').' : '.'), 'note');
     });
@@ -1075,7 +1097,15 @@
       var main = trees.get('') || [null, null], low = trees.get('_1') || [null, null];
       new Model(main[1] || low[1], name, out).check(main[0], main[1], low[0], low[1], mechs.get(name) || null);
     });
+    markStock(out);
     return { problems: out, summary: summary };
+  }
+
+  function markStock(out) {  // the game's own files raise these too: say so, so a modder knows they aren't theirs
+    out.forEach(function (p) {
+      var base = p.file === null ? '' : p.file.split(/[\/\\]/).pop();
+      if (FIELDS.stock_notes.indexOf(p.code + ' ' + base + ' ' + p.where) >= 0) p.stock = true;
+    });
   }
 
   var api = { check: check, FIELDS: FIELDS, wanted: wanted };
@@ -1274,6 +1304,7 @@
       head.appendChild(el('span', 'wc-badge', p.severity === 'error' ? 'problem' : p.severity));
       if (p.line !== null) head.appendChild(el('span', 'wc-where', p.file + ' line ' + p.line));
       if (p.where) head.appendChild(el('span', 'wc-weapon', p.where));
+      if (p.stock) head.appendChild(el('span', 'wc-stock', 'also in the stock game'));
       li.appendChild(head);
       li.appendChild(el('p', 'wc-text', p.text));
       return li;

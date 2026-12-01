@@ -214,6 +214,9 @@ that isn't a keyword renames the group), its keywords' numbers, a group name twi
 that doesn't exist. The game's own file gives notes only: three `VOICE_QUEUE`s, the AMS's `3D` list, the six ammo groups'
 `PLAY_COUNT`, and six names that point nowhere (`docs/discoveries.md`, Sound).
 
+Each report the game's own files raise too (these 19 notes) is marked "also in the stock game", so a mod's checks show
+which faults came with the game; the list is `stock_notes` in `web/mech-check.js`'s table.
+
 ### Picking a message id
 
 The name is yours to add: put a message in your own edited `Mech3Msg.dll`, at an id its message

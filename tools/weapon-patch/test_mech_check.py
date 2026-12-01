@@ -208,13 +208,13 @@ def sound_cases():
     case('SYNTAX 1', lambda t: at(t, 'SYNTAX').__setitem__(0, 1), expect=[('A1', lambda t: line_of(t, '"SYNTAX"'), None)])
     case('no SYNTAX', lambda t: t.__delitem__(slice(0, 2)), expect=[('A1', 2, None)])
     case('no SETS', lambda t: t.__delitem__(slice(t.index('SETS'), t.index('SETS') + 2)),
-         expect=[('A2', 2, None), ('A11', lambda t: line_of(t, '"menu_select"'), 'menu_grp'),
-                 ('A11', lambda t: line_of(t, '"arrow"'), 'menu_grp'), ('A11', lambda t: line_of(t, '"c1_line"'), 'chain')])
+         expect=[('A2', 2, None), ('A11', lambda t: line_of(t, '"menu_select"'), 'menu_grp: menu_select'),
+                 ('A11', lambda t: line_of(t, '"arrow"'), 'menu_grp: arrow'), ('A11', lambda t: line_of(t, '"c1_line"'), 'chain: c1_line')])
     case('SETS out of step', lambda t: sets(t).append('extra'),
          expect=[('A2', lambda t: line_of(t, '"SETS"') + 1, None),
-                 ('A11', lambda t: line_of(t, '"menu_select"', 2), 'menu_grp'),
-                 ('A11', lambda t: line_of(t, '"arrow"', 2), 'menu_grp'),
-                 ('A11', lambda t: line_of(t, '"c1_line"', 2), 'chain')])
+                 ('A11', lambda t: line_of(t, '"menu_select"', 2), 'menu_grp: menu_select'),
+                 ('A11', lambda t: line_of(t, '"arrow"', 2), 'menu_grp: arrow'),
+                 ('A11', lambda t: line_of(t, '"c1_line"', 2), 'chain: c1_line')])
     case('a sound without its file', lambda t: at(sets(t), 'MENU').append(['lonely']),
          expect=[('A3', lambda t: line_of(t, '"lonely"') - 1, 'set MENU')])
     case('a loose word in a set', lambda t: at(sets(t), 'MENU').extend(['LOOPED', ['x', 'x.wav']]),
@@ -249,8 +249,8 @@ def sound_cases():
          expect=[('A10', lambda t: line_of(t, '"PLAY_SOLO"') - 1, None)])
     case('sounds no set has', lambda t: (groups(t)[0].append(['missing']), groups(t)[1][2].append(['missing']),
                                          groups(t)[1][2].append(['gone'])),
-         expect=[('A11', lambda t: line_of(t, '"missing"'), 'menu_grp'),
-                 ('A11', lambda t: line_of(t, '"gone"'), 'chain')])
+         expect=[('A11', lambda t: line_of(t, '"missing"'), 'menu_grp: missing'),
+                 ('A11', lambda t: line_of(t, '"gone"'), 'chain: gone')])
     case('a group twice', lambda t: groups(t).append(['chain', ['NULL']]),
          expect=[('A12', lambda t: line_of(t, '"chain"', 2) - 1, 'chain')])
     case('values of the wrong kind', lambda t: (at(sets(t), 'MENU')[1].__setitem__(3, 'loud'),
@@ -550,6 +550,26 @@ def against_sources():
     return bad
 
 
+def against_marks():
+    """A note the game's own files raise is marked on both sides; the same fault a mod adds elsewhere isn't."""
+    snd = sounds_base()
+    mech = at(snd, 'SETS', 'mech')
+    mech[0][0:3] = ['mech_heat_critical', '0001.wav', 'VOICE_QUEUE']
+    mech.append(['snd_new', 'new.wav', 'VOICE_QUEUE'])
+    dfn = base()
+    at(dfn, 'recoil_slide')[0] = '1.5.0'
+    c = [{'name': 'marks', 'files': {SND: text(snd), 'dfn_strider.zrd.json': text(dfn), FILE: text(dfn)},
+          'rows': None, 'expected': []}]
+    py, js = run_py(PY, c), run_js(JS, c)
+    got = sorted((p['code'], p['file'], p['where'], bool(p.get('stock'))) for p in py[0]['problems'])
+    want = [('A7', SND, 'set mech: mech_heat_critical', True), ('A7', SND, 'set mech: snd_new', False),
+            ('M14', FILE, 'madcat', False), ('M14', 'dfn_strider.zrd.json', 'strider', True)]
+    bad = [] if got == want else [f'marks: got {got}, wanted {want}']
+    if py != js:
+        bad.append('marks: python and the page differ')
+    return bad
+
+
 def against_stock(folder, mechlib=None):
     """Every stock dfn and sounds.zrd: both sides agree, and only the game's own known faults are reported, as notes:
     the Elemental's armor, the Strider's recoil_slide, the Sunder's extra; in sounds.zrd three VOICE_QUEUEs, the AMS's
@@ -570,6 +590,9 @@ def against_stock(folder, mechlib=None):
                    ('M11', 'dfn_sunder.zrd.json', 'note')] + [('A7', SND, 'note')] * 4 + [('A10', SND, 'note')] * 6 +
                   [('A11', SND, 'note')] * 6)
     bad = [] if got == want else [f'stock: got {got}, wanted {want}']
+    unmarked = [(p['code'], p['file'], p['where']) for p in py[0]['problems'] if not p.get('stock')]
+    if unmarked:
+        bad.append(f'stock: not marked as also in the stock game: {unmarked}')
     if mechlib and py[0]['summary']['models'] != 19:
         bad.append(f'stock: {py[0]["summary"]["models"]} models checked, wanted 19')
     if py != js:
@@ -607,7 +630,7 @@ def broken_copy(path, index, folder):
 def main(argv):
     all_cases = cases() + sound_cases() + model_cases()
     py, js = run_py(PY, all_cases), run_js(JS, all_cases)
-    failures = judge(all_cases, py, js) + against_sources()
+    failures = judge(all_cases, py, js) + against_sources() + against_marks()
     if '--stock' in argv:
         failures += against_stock(argv[argv.index('--stock') + 1],
                                   argv[argv.index('--mechlib') + 1] if '--mechlib' in argv else None)

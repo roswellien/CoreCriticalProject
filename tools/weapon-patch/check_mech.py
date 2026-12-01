@@ -648,7 +648,7 @@ class Sounds(Check):
             else:
                 named[name] = g.line
         for sound, (line, group, count) in self.missing.items():
-            self.say('A11', line, group,  # rule:A11
+            self.say('A11', line, sound if group is None else f'{group}: {sound}',  # rule:A11
                      f'group {group}: {sound} is neither a sound in SETS nor a group, so this entry plays nothing'
                      + (f' (and in {count - 1} more {plural(count - 1, "place", "places")}).' if count > 1 else '.'),
                      severity='note')
@@ -896,7 +896,16 @@ def check(files, rows_text=None):
         main, main_file = trees.get('', (None, None))
         low, low_file = trees.get('_1', (None, None))
         Model(main_file or low_file, name, out).check(main, main_file, low, low_file, mechs.get(name))
+    mark_stock(out)
     return out, summary
+
+
+def mark_stock(out):
+    """The game's own files raise these too: say so, so a modder knows they aren't theirs."""
+    for p in out:
+        base = '' if p['file'] is None else re.split(r'[/\\]', p['file'])[-1]
+        if f'{p["code"]} {base} {p["where"]}' in FIELDS['stock_notes']:
+            p['stock'] = True
 
 
 def read_text(path):
@@ -922,7 +931,7 @@ def main(argv=None):
     else:
         for p in problems:
             where = p['file'] + (f' line {p["line"]}' if p['line'] else '')
-            print(f'{p["severity"]} {p["code"]} {where}: {p["text"]}')
+            print(f'{p["severity"]} {p["code"]} {where}: {p["text"]}' + (' (also in the stock game)' if p.get('stock') else ''))
         errors = sum(p['severity'] == 'error' for p in problems)
         print(f'{errors} {plural(errors, "problem", "problems")}; ' +
               ', '.join(f'{v} {k}' for k, v in summary.items()))

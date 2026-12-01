@@ -45,6 +45,7 @@
 .wcheck .wc-note .wc-badge { background: var(--line); color: var(--text); }
 .wcheck .wc-warning .wc-badge { background: var(--wc-warn); color: #1f1606; }
 .wcheck .wc-where { color: var(--muted); }
+.wcheck .wc-stock { color: var(--muted); font-style: italic; }
 .wcheck .wc-weapon { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; color: var(--accent2); }
 .wcheck .wc-text { margin: 6px 0 0; }
 .wcheck .wc-show summary { cursor: pointer; color: var(--link); font-size: 14px; margin-top: 6px; }
