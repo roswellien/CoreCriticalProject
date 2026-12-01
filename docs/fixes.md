@@ -716,12 +716,14 @@ Kept:
   (reported at zsnd_parm.cpp:218, as the original's mech3.err did). No data sets a pitch range either: every
   sound gets 20,000-90,000 Hz (0x56f280's +0x28/+0x24), so turning the control on would sweep a 22 kHz hum
   across that whole range. The sound the designers wanted is a guess. Not changed; the log lines stay.
+  Decided (2026-12-01): changed only if the designers' intent is certain; BT-35 looks for the evidence.
 - **LRM_BG's missiles can't be shot down by gunfire** (2026-11-30, the weapons check; discoveries.md,
   Weapons). Its `FLYOUT_HEALTH [1.0]` is read as an int (0x583880: `(float)item.i`), so the health is
   1,065,353,216, not 1; the AMS still downs them (it zeroes the health, 0x004b3bb0). The only weapon with
   FLYOUT_HEALTH, fired by the `triturret` turret. Whether one point of health (any hit downs a missile) was
   meant to play is a guess: changing it makes that turret's missiles easy to shoot down. A fix would read a
   typed decimal as a decimal there, behind the bug-fixes switch. Not changed.
+  Decided (2026-12-01): kept as the original.
 - **The torso twist and free look carry on through a power-down** (issue #10 item 7, 2026-11-27;
   discoveries.md, Heat). Asked to power down, the controls' stop 0x426c10 zeroes the throttle,
   turn and pitch (+0x14, +0x18, +0x24, +0x28) but not the twist (+0x1c) or the look axes
@@ -732,6 +734,7 @@ Kept:
   port matches the exe (test_controls.py, test_player.py). Not changed: whether a power-down
   was meant to hold the torso as it was is a guess. A fix would zero +0x1c, +0x2c and +0x30
   in the stop (or ease them to 0 while vt+0xa0 is set), under SMALL FIXES.
+  Decided (2026-12-01): kept as the original.
 
 - **Effects named in weapons.zrd that no world has** (data, not code; found
   2026-11-10 by the check below in modding.md, Animations a def at a time,
@@ -784,6 +787,7 @@ Kept:
   delay (c1m1: the Owens 534 m off). Raising it to half the height (8 m)
   would be the mechs' rule; the intent is a guess, so kept as the exe has it
   (the lead, 2026-10-31: not behind the bugs switch).
+  Decided (2026-12-01): kept as the original.
 
 - A missile launcher put into a part with no firepoint that scatters
   (dev, 2026-10-26, mechlab.md The item rules): 0x00454600 still fits it
@@ -803,6 +807,7 @@ Kept:
   a click while the bar is still filling does nothing and is forgotten;
   It read as lost clicks. Remembering the click until the charge is
   full (or for a short time) would fire it then. Not changed.
+  Decided (2026-12-01): kept as the original.
 
 - How the player's allies fight (mac 4, 2026-10-22, ai.md 17.8b;
   proposal, a balance change, not coded): as the exe has it, allies shoot
