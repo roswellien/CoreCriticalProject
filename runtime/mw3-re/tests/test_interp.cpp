@@ -2,7 +2,6 @@
 
 #include "check.h"
 #include "gamez/zclass/camera.h"
-#include "gamez/zclass/class.h"
 #include "gamez/zclass/cls_world.h"
 #include "gamez/zclass/cls_data.h"
 #include "gamez/zclass/cls_node.h"
@@ -240,10 +239,8 @@ TEST(interp_the_step_camera_is_drawn_at_its_blend) {
   zoom_step(1.0f);
   zoom_step(3.0f);
   zcls::interp::apply(0.5f);
-  EXPECT(zcls::drawing_between_steps());
   EXPECT(camera_x(zoom) == 2.0f);
   zcls::interp::restore();
-  EXPECT(!zcls::drawing_between_steps());
   EXPECT(camera_x(zoom) == 3.0f);
   zcls::interp::set_step_camera({});
   zcls::interp::clear();

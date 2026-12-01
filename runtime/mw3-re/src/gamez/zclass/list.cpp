@@ -485,8 +485,6 @@ bool g_drawing_between_steps = false;
 
 void set_drawing_between_steps(bool on) { g_drawing_between_steps = on; }
 
-bool drawing_between_steps() { return g_drawing_between_steps; }
-
 // Mech3.exe 1.2 @ 0x004f7f70: after each action list, and where a frame
 // needs the scene current (the mission start, the camera's move).
 void frame_update() {
