@@ -366,6 +366,7 @@ unusual happens.
 - A vehicle whose weapon list (`vehicle.zrd`) names a weapon the game does not know no longer crashes the mission start; that weapon slot stays empty.
 - A modded mission with more than three mobile field bases no longer overwrites the first base's valve; the extra bases are put out of play as the original does, without the stray write. No shipped mission has more than three.
 - A mobile field base hit while there is no player's mech no longer crashes the game (it cannot happen in the shipped game).
+- The mobile field bases forget the last mission's dock point when a mission starts. It pointed at memory that mission had let go; nothing in the game read it before your next MFB call set it again, so play is unchanged.
 - A modded mission with fewer than three mobile field bases no longer crashes when a repair starts.
 - An AI "deploy", "mcbwait" or "valve_assign" waypoint without its switches named no longer crashes the game; the missing switches read as off and are not set.
 - An AI jump waypoint that does not lead to a path node no longer crashes the game; the pilot jumps without turning.

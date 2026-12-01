@@ -53,6 +53,7 @@
 #include "mech3/mech_control.h"
 #include "platform/platform.h"
 #include "mech3/mech_fieldbase.h"
+#include "mech3/app_vehicle.h"
 #include "mech3/mech_pocket.h"
 #include "mech3/pocket_panel.h"
 #include "mech3/mech_skin.h"
@@ -1631,6 +1632,29 @@ TEST(fix_field_bases_alive_reads_three_slots) {
   b[1].active = false;
   r.count = 4;
   EXPECT(r.alive() == 2);
+}
+
+// A mission's start (0x00459e80) forgets the last mission's dock point (FIX (A),
+// BT-33): it pointed into that mission's mcbwaynet, freed with it, and our
+// program_dock_point read it in the next mission before an M set it.
+TEST(fix_field_bases_mission_start_forgets_the_dock_point) {
+  struct Veh : mech3::VehBasicHooks {
+    mech3::Handle sound_find(const char*) override { return nullptr; }
+    mech3::Handle anim_find(const char*) override { return nullptr; }
+  } veh;
+  struct Bases : mech3::FieldBaseHooks {
+    mech3::ai::Valve* valve_get(const char*) override { return nullptr; }
+  } bases;
+  mech3::set_veh_basic_hooks(&veh);
+  mech3::set_field_base_hooks(&bases);
+  int last_mission = 0;
+  mech3::field_bases().dock_point = &last_mission;
+  mech3::field_bases_mission_start();
+  EXPECT(mech3::field_bases().dock_point == nullptr);
+  float at[3];
+  EXPECT(!mech3::field_bases().dock_point && !mech3::program_dock_point(nullptr, at));
+  mech3::set_field_base_hooks(nullptr);
+  mech3::set_veh_basic_hooks(nullptr);
 }
 
 // The turrets' turns (0x004a70d0, FIX (B)): by game time the pick takes as

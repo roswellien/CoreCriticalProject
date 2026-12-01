@@ -159,6 +159,7 @@ void field_bases_mission_start() {
                                           "mcb_abort",         "mcb_complete"};
   VehBasicHooks& vh = veh_basic_hooks();
   g_bases.clear();
+  g_bases.dock_point = nullptr;  // FIX (A): the last mission's point, freed with its waynet (fixes.md; BT-33)
   for (int i = 0; i < 11; ++i) g_bases.sounds[i] = vh.sound_find(kSounds[i]);  // 0x0056f6f0
   g_bases.effects = vh.anim_find("mfbeffects");                              // 0x0050b450
   g_bases.states.clear();
