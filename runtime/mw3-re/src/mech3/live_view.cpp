@@ -299,10 +299,30 @@ void live_view_after_step() {
   }
   g_previous = now.valid ? g_newest : StepRecord{};
   g_newest = now;
+  g_step = LiveStep{};
   g_step.valid = now.valid;
+  if (!now.valid) return;
   g_step.yaw = now.yaw;
   g_step.pitch = now.pitch;
   pitch_and_yaw(now.camera_final, &g_step.camera_pitch, &g_step.camera_yaw);
+  const Torso& torso = *mech->torso;
+  const Vec3& spin = torso.jolt_spin;
+  g_step.jolt_spin = std::sqrt(spin.x * spin.x + spin.y * spin.y + spin.z * spin.z);
+  g_step.kick = torso.kick;
+  g_step.kick_twist = torso.kick_twist;
+  g_step.blocked = mech->blocked[0] || mech->blocked[1] || mech->blocked[2] || mech->blocked[3];
+  g_step.yaw_rate = mech->vec_58.y;
+  g_step.anim_state = mech->anim_state;
+  g_step.view = mech->controls ? mech->controls->view : 0;
+  g_step.camera_mode = view->mode ? view->mode->id : -1;
+  if (mech->controls && mech->pilot) {
+    // The definition's limits: the torso's own members hold the free look's after its update.
+    const MechDfn* dfn = update_calls().dfn ? update_calls().dfn(*mech) : mech_dfn(mech->pilot->roster);
+    const float max_yaw = dfn->get<float>(0x174), max_pitch = dfn->get<float>(0x178);
+    const float min_pitch = dfn->get<float>(0x17c);
+    g_step.at_limit = torso.yaw >= max_yaw || torso.yaw <= -max_yaw || torso.pitch >= max_pitch ||
+                      torso.pitch <= min_pitch;
+  }
 }
 
 const LiveStep& live_view_last_step() { return g_step; }

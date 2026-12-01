@@ -23,10 +23,19 @@ struct LiveFrame {
   float predicted_yaw = 0, predicted_pitch = 0, predicted_camera_yaw = 0, predicted_camera_pitch = 0;
 };
 
-// What a step left, for the latency trace.
+// What a step left, for the latency trace. The rest is what the trace's
+// events are worked out from, comparing two steps (no hook in the simulation).
 struct LiveStep {
   bool valid = false;
   float yaw = 0, pitch = 0, camera_yaw = 0, camera_pitch = 0;
+  float jolt_spin = 0;            // the torso's jolt spin's length: grows on a hit
+  float kick = 0, kick_twist = 0;  // the arms' recoil: grows on firing
+  bool blocked = false;           // Collide held the mech (blocked[0..3])
+  float yaw_rate = 0;             // vec_58.y, the body's collision turn
+  int32_t anim_state = 0;
+  int32_t view = 0;               // the controls' view state
+  int32_t camera_mode = -1;       // the view's camera mode id
+  bool at_limit = false;          // the torso's yaw or pitch at a limit
 };
 
 void live_view_set_enabled(bool on);  // --cc-live-view

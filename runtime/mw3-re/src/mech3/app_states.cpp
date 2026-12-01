@@ -27,6 +27,7 @@
 #include "mech3/app_mech.h"
 #include "mech3/arena.h"
 #include "mech3/fixed_step.h"
+#include "mech3/latency_trace.h"
 #include "mech3/live_view.h"
 #include "gamez/zclass/cls_node.h"
 #include "gamez/zclass/interp.h"
@@ -508,7 +509,10 @@ void CoreState::run_fixed_steps() {
     // The step's transforms, for drawing between steps (none drawn in a hidden arena run).
     if (!arena::arena_headless()) {
       zcls::interp::record();
-      if (live_view_active()) live_view_after_step();  // ours (#751, experimental): the live view's history
+      if (live_view_active()) {  // ours (#751, experimental): the live view's history and trace
+        live_view_after_step();
+        if (latency_trace_on()) latency_trace_step(zcls::frames().step, live_view_last_step());
+      }
     }
     if (after_each_step()) after_each_step()();  // the tests' look at each step
   }
@@ -522,7 +526,10 @@ void CoreState::run_fixed_steps() {
 void CoreState::restart_fixed_step(bool resuming) {
   mission_fixed_step().reset();
   zcls::interp::clear(resuming);
-  if (live_view_active()) live_view_reset();
+  if (live_view_active()) {
+    live_view_reset();
+    latency_trace_flush();
+  }
   step_total_scaled_ = ztimer::state().total_scaled;
   step_total_raw_ = ztimer::state().total_raw;
 }
@@ -579,7 +586,10 @@ bool CoreState::frame() {
     const float alpha = mission_fixed_step().alpha();
     zcls::interp::apply(alpha);
     // Ours (#751, experimental): the player's torso and camera drawn live.
-    if (live_view_active()) live_view_before_draw(alpha);
+    if (live_view_active()) {
+      const LiveFrame& drawn = live_view_before_draw(alpha);
+      if (latency_trace_on()) latency_trace_frame(drawn, ztimer::state().raw_dt);
+    }
   }
   switch (renderer_) {
     case kSoftware: stop = draw_software(veh, flag); break;
