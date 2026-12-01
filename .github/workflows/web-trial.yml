@@ -37,7 +37,7 @@ jobs:
   build:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           submodules: recursive
           persist-credentials: false
@@ -49,7 +49,7 @@ jobs:
       # by the version and the build's CMakeLists, falling back to the version's last.
       - name: Emscripten SDK (cached)
         id: sdk
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             emsdk
@@ -62,7 +62,7 @@ jobs:
           git -C emsdk checkout --detach "$EMSDK_COMMIT"
           emsdk/emsdk install "$EMSCRIPTEN_VERSION"
       - name: Emscripten ports (cached)
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: emsdk/upstream/emscripten/cache
           key: emcache-${{ runner.os }}-${{ env.EMSCRIPTEN_VERSION }}-${{ hashFiles('CMakeLists.txt') }}
@@ -88,7 +88,7 @@ jobs:
           test "$(ls -A site/mech3 | wc -l)" -eq 7
           test "$(ls -A site | tr '\n' ' ')" = "index.html mech3 "
 
-      - uses: actions/upload-pages-artifact@v3
+      - uses: actions/upload-pages-artifact@v5
         with:
           path: site
 
@@ -104,4 +104,4 @@ jobs:
       url: ${{ steps.deployment.outputs.page_url }}
     steps:
       - id: deployment
-        uses: actions/deploy-pages@v4
+        uses: actions/deploy-pages@v5
