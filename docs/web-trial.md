@@ -247,57 +247,87 @@ before the game starts:
 - The local test server stays a source: a page served with its game
   listing uses it, unless `?source=folder`.
 - **What the page asks for:** "your installed MechWarrior 3 folder (the one
-  with Mech3.exe), not the disc". A folder holding a disc image (`.cue`,
+  with Mech3.exe), or the folder with your disc image (.cue and .bin, or
+  .iso)". A folder holding a disc image (`.cue`,
   `.bin`, `.iso`, `.img`, or a `.zip`, `.7z` or `.rar` of one) or the disc's
-  own files (`DATA1.CAB`/`DATA1.HDR`) is told it looks like the disc, which
-  the page can't install from yet (below). Any other folder is told what to
+  own files (`DATA1.CAB`/`DATA1.HDR`) is offered the install from the disc
+  (below); a packed one is told to unpack it. Any other folder is told what to
   pick.
 
-### Disc images (planned, not built)
+### Disc images
 
 Many players have only the disc, often as a Redump set (`MechWarrior 3
-(USA).cue` with Tracks 1 to 3 `.bin`), or a zip of it. The native SETUP
-already installs from these, and nearly all of it can run in the page
-unchanged:
+(USA).cue` with Tracks 1 to 3 `.bin`), or a zip of it. The page installs from
+a cue sheet, an ISO image or the disc's own folder with the native SETUP's
+`setup::install_from_disc`, unchanged; zips, the CD music and the 1.2 patch
+are next (below).
 
-- **Shared, unchanged:** `mech3::install_from_disc` (`disc_install.cpp`).
-  It reads the disc through `rekit::Disc` (a folder, an ISO 9660 image, or
-  a cue's MODE1/2352 data track), unpacks `DATA1.CAB` with the kit's
-  InstallShield 5 reader, merges the file groups as unshield does, and
-  turns the cue's audio tracks into `music/trackNN.wav`. `probe_source`
-  says what was picked before the long copy. It is already compiled into
-  the web build's `mw3core`. Linking it in adds 104 KB of wasm (35 KB
-  gzipped), measured, and needs no libarchive: a cue/bin, an iso and a
-  disc folder take nothing more.
-- **Web glue, new:**
-  - The picked files mounted read-only at `/src` through the range reads,
-    as `/mw3` is now.
-  - The installer writing into `/install`. Each file it closes is moved
-    into the OPFS copy and its node left as a sized range-read stub,
-    so memory holds about one file at a time and the installer can still
-    read back what it wrote (its version check hashes the data files).
-    The movies are dropped on the way, and the copy's mark is written
-    last, as now.
-  - Progress, and the installer's own plain-words failures, on the page.
-- **Zips:** a stored entry is read in place. A deflated one has no random
-  access, so it is inflated once by the browser's `DecompressionStream`
-  into an OPFS staging file, then installed from there and the staging
-  file dropped. This is the native one-pass install's staging. It needs
-  the space of the image while it runs. `.7z` and `.rar` would need
-  libarchive built for the web (zlib from Emscripten's ports, liblzma
-  built here): later, if wanted.
-- **The 1.2 patch:** the disc is 1.0. The page could install it as 1.0
-  data, which the rebuild plays. It could also take the official patch
-  file as well, which the native `apply_patch` already reads, or fetch it
-  as the launcher does. Which one is a decision to make.
-- **Size:** about 2 sittings. One for a cue/bin, an iso or a disc folder:
-  the mount, the write-through, the page route, and a test. The test
-  installs the native tests' made-up disc (the patch's cabinet built into
-  an iso and a cue with an audio track) in the page and compares the copy
-  file for file with `install_from_disc` run natively on the same disc,
-  plus the real disc where one is on the machine. One more for zips,
-  the music tracks in the page's player and the patch. Add half a sitting
-  for libarchive.
+- **What is picked:** a folder holding a `.cue`, else an `.iso`/`.img`,
+  else `DATA1.HDR` (the disc's folder), the shallowest first, any number
+  of folders down. The page offers "Install from the disc" on both routes.
+  A `.zip`, `.7z` or `.rar` is told to be unpacked first, and a `.bin`
+  without its `.cue` is told to keep the `.cue` beside it.
+- **Reading** (`web_files.cpp`): the picked files are mounted read-only at
+  `/src` through the same range reads as the game's. The kit's
+  `rekit::Disc` opens them with `fopen`, so the cue's tracks, the image's
+  sectors and the cabinet are read in pieces from the player's files.
+- **The install** (`src/upgrades/web/web_install.cpp`): run from `main`,
+  where the program can wait on the page's reads, into `/install`, with
+  progress on the page.
+- **Writing** (game-folder.js, the install): each file the installer
+  closes under `/install` goes into a Blob, queued for a staging folder in
+  OPFS. Its memory is let go and its size kept on the node; reads of it
+  (the installer hashes the data files it wrote) come back through the
+  range layer from the Blob or the staging file. The movies' bytes are
+  dropped at once. Renames move the node, so the installer's staging
+  folder, swap and moves need nothing extra. When the install is done,
+  the final tree is moved file by file into the game's copy and the mark
+  is written last (`from: "disc"`). The page then starts over into the
+  copy, which the in-place route uses too, since a disc has no folder to
+  read in place.
+- **Movies and the record of the files:** the copy keeps no movies. After
+  a successful install `web_install.cpp` removes `/install/video` and
+  writes the record of the files (`rebuild-files.sha256`, for CHECK MY
+  FILES) again, so it matches what the copy holds.
+- A failed install (a damaged disc, say) keeps nothing. The page shows the
+  installer's own plain-words summary and puts its log in the console.
+- **Size:** linking the installer adds 104 KB of wasm (35 KB gzipped). No
+  libarchive is needed.
+
+`tests/web/test_disc_web.py`: the native tests' made-up disc (the 1.2
+patch's cabinet built into an ISO image, a cue with a data and an audio
+track, and the disc's folder; `tests/test_program.cpp`,
+`disc_fixture_for_the_web`), written with the native
+`setup::install_from_disc` of each form beside it. In headless Chrome,
+served as a static host would serve it, a new profile per case:
+
+| Case | Checked |
+|---|---|
+| The cue, through the picker's files, a stray file beside it | Offered; installed; the copy file for file the native install's (SHA-256; its note less the source line, its record less the movies); no staging left; the next visit plays from the copy |
+| The image, picked in place | The same |
+| The disc's folder, its parent picked | The same |
+| A damaged image (one byte of the cabinet) | Refused in the installer's words, no copy, no staging |
+| The real disc (`--real-cue`, `--reference` its 1.0 install) | Installed in 15 s: all 126 files the 1.0 folder's exactly, the installer's note and record on top; 2.7 MB of JS heap |
+
+| Break | Caught |
+|---|---|
+| Reads of the install's own files wrong | Every case: the version check and the record differ |
+| A disc copy not used on the in-place route | The image's next visit |
+| A cue sheet not seen | The cue case |
+| The movies' bytes kept while staging | Not caught, by design: the copy is kept free of movies by `web_install.cpp` and the assembly; the drop saves memory and space only |
+| A failed install assembled anyway | Not caught, by design: a failed install leaves no `/install` to assemble |
+
+Next (sitting 2):
+
+- **Zips:** a stored entry is read in place. A deflated one is inflated
+  once by the browser's `DecompressionStream` into an OPFS staging file,
+  installed from there, then dropped (the native one-pass staging).
+- **The CD music:** the cue's audio tracks as `music/trackNN.wav` for the
+  page's player.
+- **The 1.2 patch:** the 1.0 data by default. If the player also gives the
+  official patch, `apply_patch` puts it in. Nothing is fetched: the page
+  reaches nothing but its own files. `.7z` and `.rar` stay "unpack it
+  first" (no libarchive).
 
 `tests/web/test_game_folder_web.py`: one headless Chrome profile, a new
 browser process per step, the page served as a static host would serve it.
@@ -318,9 +348,10 @@ Each step checks the game files by the build's `?filecheck=` (CRC32 through
    with its movies and a stray file beside it.
 10. A folder with an empty `zbd/reader.zbd`: the game doesn't start, and
     the page says why.
-11. A disc image's folder picked in place: said to look like the disc.
-12. The same for the disc's own files given to the copy; a folder of
-    something else is told what to pick.
+11. Picked in place, a `.zip` and a `.bin` without its `.cue`: each told
+    what to do.
+12. The disc's own files given to the copy: the install offered. A folder
+    of something else is told what to pick.
 
 Headless Chrome has no folder picker, and DevTools can't give the folder
 input a directory: it hands over no files. So step 4 picks a folder handle
@@ -337,7 +368,7 @@ pressed with trusted clicks. In this test the copy of 406 MB took 2 to 3 s.
 | The remove deletes the saves too | Steps 6 and 8's saves |
 | A parent folder not looked into | Step 9 |
 | The start check's refusal ignored | Step 10 |
-| A disc not told apart from any other folder | Steps 11 and 12 |
+| A disc not told apart from any other folder | Steps 11 and 12 (before the install existed; the disc test's breaks since) |
 
 Not checked: the real pickers by hand (Chrome's `showDirectoryPicker`, a
 Firefox or Safari folder input), the permission prompt on a later visit,

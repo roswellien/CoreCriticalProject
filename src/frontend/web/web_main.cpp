@@ -33,6 +33,7 @@
 #include "mech3/game_setup.h"
 #include "platform/reg_file.h"
 #include "rekit/zip.h"
+#include "upgrades/web/web_install.h"
 #include "frontend/web/web_music.h"
 #include "frontend/web/web_render3d.h"
 #include "gamez/zinput/zinput.h"
@@ -461,6 +462,7 @@ int main() {
   render.after_present = [&work] { work.wait(); };
 
   if (replay[0]) return replay_shots(render, replay);
+  if (const int installed = upgrades::web_install_if_asked(); installed >= 0) return installed;  // the disc picked
   char* check = web_query_text("filecheck");  // ?filecheck=a,b: the range layer's test
   const bool checking = check[0] != 0;
   std::free(check);

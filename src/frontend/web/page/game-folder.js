@@ -60,13 +60,30 @@ const gameFolder = (() => {
   };
   // What to say of a folder that holds no game: a disc, its image or a zip of either said as such (the disc
   // is not installed here yet: docs/web-trial.md, The game folder in the page), else what to pick.
-  const kWant = "your installed MechWarrior 3 folder (the one with Mech3.exe), not the disc";
+  const kWant = "your installed MechWarrior 3 folder (the one with Mech3.exe), or the folder with your disc image " +
+                "(.cue and .bin, or .iso)";
   function notGame(names, label) {
-    const disc = names.some((n) => /(^|\/)data1\.(cab|hdr)$|\.(cue|bin|iso|img|zip|7z|rar)$/i.test(n));
-    return disc
-      ? `${label} looks like the MechWarrior 3 disc, or an image of it. The page can't install from the disc yet: ` +
-        `it needs ${kWant}.`
-      : `${label} has no MechWarrior 3 in it. Pick ${kWant}.`;
+    const d = discIn(names);
+    if (d && d.packed)
+      return `${label} holds a packed disc image (.zip, .7z or .rar). Unpack it first, then pick the folder it ` +
+             `unpacks to, or pick ${kWant}.`;
+    if (d && d.nocue) return `${label} has a disc image's .bin without its .cue. Keep the .cue beside it, or pick ${kWant}.`;
+    return `${label} has no MechWarrior 3 in it. Pick ${kWant}.`;
+  }
+  // The disc in what was picked (paths under the picked folder): a cue sheet, else an image, else the disc's own
+  // folder (its DATA1.HDR), the shallowest first; {source} the path install_from_disc takes, under /src.
+  function discIn(names) {
+    const depth = (n) => n.split("/").length;
+    const pick = (re) => names.filter((n) => re.test(n)).sort((a, b) => depth(a) - depth(b) || (a < b ? -1 : 1))[0];
+    const cue = pick(/\.cue$/i);
+    if (cue) return { source: cue };
+    const image = pick(/\.(iso|img)$/i);
+    if (image) return { source: image };
+    const hdr = pick(/(^|\/)data1\.hdr$/i);
+    if (hdr) return { source: hdr.includes("/") ? hdr.slice(0, hdr.lastIndexOf("/")) : "" };
+    if (pick(/\.(zip|7z|rar)$/i)) return { packed: true };
+    if (pick(/\.bin$/i)) return { nocue: true };
+    return null;
   }
 
   // The picked folder, or the one inside it that is the game (the player picked its parent).
@@ -82,14 +99,14 @@ const gameFolder = (() => {
   }
 
   // Reads from file handles (in place, or the copy in OPFS): each file's File kept, read again if it changed.
-  function handleSource(files, route, name) {
+  function handleSource(files, route, name, mount = "/mw3/") {
     const open = new Map();
     const file = async (rel, fresh) => {
       if (fresh || !open.has(rel)) open.set(rel, await files.get(rel).getFile());
       return open.get(rel);
     };
     return {
-      route, name,
+      route, name, mount,
       async manifest() {
         const list = [];
         for (const [rel, h] of files) list.push([rel, open.has(rel) ? open.get(rel).size : (await file(rel)).size]);
@@ -107,7 +124,7 @@ const gameFolder = (() => {
 
   let served = null;  // the test server's listing, when there is one
   const serverSource = {
-    route: "server", name: "the test server",
+    route: "server", name: "the test server", mount: "/mw3/",
     async manifest() { return served || (served = await (await fetch("/game-manifest.json")).json()); },
     async readRange(rel, offset, length) {
       const r = await fetch("/game/" + rel.split("/").map(encodeURIComponent).join("/"),
@@ -127,11 +144,13 @@ const gameFolder = (() => {
       return null;
     }
   }
-  async function copyComplete() {
+  // The finished copy, or null; `fromDisc`: only one the page installed from the disc.
+  async function copyComplete(fromDisc) {
     const d = await copyDir(false);
     if (!d) return null;
     try {
-      await d.getFileHandle(kDone);
+      const mark = await (await d.getFileHandle(kDone)).getFile();
+      if (fromDisc && JSON.parse(await mark.text()).from !== "disc") return null;
       return d;
     } catch (e) {
       return null;
@@ -177,8 +196,8 @@ const gameFolder = (() => {
       writer.w.postMessage({ id, parts, blob });
     });
   }
-  async function writeInto(root, rel, blob) {
-    const parts = [kCopyDir, ...rel.split("/")];
+  const writeInto = (root, rel, blob) => writeAt(root, [kCopyDir, ...rel.split("/")], blob);
+  async function writeAt(root, parts, blob) {
     if (useWorker) return workerWrite(parts, blob);
     let d = root;
     for (const p of parts.slice(0, -1)) d = await d.getDirectoryHandle(p, { create: true });
@@ -227,13 +246,153 @@ const gameFolder = (() => {
   function panel(text, buttons) {
     $("folder").hidden = false;
     $("folder-say").textContent = text;
-    for (const id of ["folder-pick", "folder-continue", "folder-copy"]) $(id).hidden = !buttons.includes(id);
+    for (const id of ["folder-pick", "folder-continue", "folder-copy", "folder-install"]) $(id).hidden = !buttons.includes(id);
   }
   const progressLine = (done, total) => {
     $("folder-progress").textContent = `Copying: ${(done / 1048576).toFixed(0)} of ${(total / 1048576).toFixed(0)} MB`;
   };
 
   const route = params.get("route") || (window.showDirectoryPicker ? "inplace" : "copy");
+  async function startCopy(dir) {
+    try { localStorage.setItem(kLastUse, String(Date.now())); } catch (e) { /* blocked */ }
+    $("folder").hidden = true;
+    return handleSource(await walk(dir, new Set()), "copy", "the copy in this browser");
+  }
+
+  // The install from the disc (docs/web-trial.md, Disc images): offered when what was picked is the disc. The
+  // picked files are mounted at /src; web_install.cpp runs the native install_from_disc into /install; each file
+  // it closes there goes into the site's storage as it is written (a staging folder), its memory let go and its
+  // reads served from there; the finished install becomes the game's copy, the mark last, and the page starts over.
+  const kStage = "mw3-install-stage";
+  const staged = { n: 0, chain: Promise.resolve(), error: null, watching: false };
+  function offerInstall(files, d, resolve, again) {
+    panel("That looks like the MechWarrior 3 disc. The page can install the game from it into this browser's " +
+          "private storage (about 400 MB, without the movies). Nothing is sent anywhere.", ["folder-install", again]);
+    $("folder-install").onclick = () => {
+      Module.mw3Install = { source: "/src" + (d.source ? "/" + d.source : "") };
+      watchInstall(Module.FS);
+      panel("Installing from the disc", []);
+      resolve(handleSource(files, "disc", "the disc", "/src/"));
+    };
+  }
+  const underInstall = (p) => typeof p === "string" && /^\/install/.test(p);
+  function watchInstall(FS) {
+    if (staged.watching) return;
+    staged.watching = true;
+    const close = FS.close;
+    FS.close = function (stream) {
+      const node = stream.node, path = stream.path, wrote = (stream.flags & 3) !== 0;
+      const r = close.apply(this, arguments);
+      if (wrote && node && FS.isFile(node.mode) && underInstall(path)) stage(node, path);
+      return r;
+    };
+    const open = FS.open;
+    FS.open = function () {
+      const s = open.apply(this, arguments);
+      if (s && s.node && s.node.mw3Back && (s.flags & 3) !== 0) s.node.mw3Back = null;  // written again: its own now
+      return s;
+    };
+  }
+  // A file just written under /install: its bytes into a Blob (a copy), queued for the staging folder; the movies
+  // not kept at all.
+  function stage(node, path) {
+    const size = node.usedBytes || 0;
+    const movie = /\/video\//i.test(path);
+    const back = { size, movie, blob: movie ? null : new Blob([node.contents ? node.contents.subarray(0, size) : []]),
+                   file: null, id: ++staged.n };
+    node.contents = null;
+    node.usedBytes = 0;
+    sized(node, size);  // mw3-page.js: its size still told
+    node.mw3Back = back;
+    if (movie) return;
+    staged.chain = staged.chain.then(async () => {
+      await writeAt(await opfs(), [kStage, "b" + back.id], back.blob);
+      back.file = "b" + back.id;
+      back.blob = null;
+    }).catch((e) => { staged.error = staged.error || e; });
+  }
+  function backedNode(path) {
+    try {
+      const n = Module.FS.lookupPath(path).node;
+      return n && n.mw3Back && !n.mw3Back.movie ? n : null;
+    } catch (e) {
+      return null;
+    }
+  }
+  async function readBacked(path, offset, length) {
+    const b = backedNode(path).mw3Back;
+    const blob = b.blob;
+    const from = blob || await (await (await (await opfs()).getDirectoryHandle(kStage)).getFileHandle(b.file)).getFile();
+    return new Uint8Array(await from.slice(offset, offset + length).arrayBuffer());
+  }
+  // The install done: the tree under /install made the game's copy, the mark last; the staging folder dropped.
+  async function finishInstall(ok, json) {
+    const report = JSON.parse(json);
+    await staged.chain;
+    if (ok && staged.error) ok = false, report.summary = "The install could not be kept: " + staged.error;
+    const root = await opfs();
+    let files = 0, bytes = 0;
+    if (ok) {
+      try {
+        await dropCopy();
+        const stageDir = await root.getDirectoryHandle(kStage, { create: true });
+        const FS = Module.FS;
+        const each = async (dir, rel) => {
+          for (const name of FS.readdir(dir)) {
+            if (name === "." || name === "..") continue;
+            const p = dir + "/" + name, r = rel ? rel + "/" + name : name;
+            const node = FS.lookupPath(p).node;
+            if (FS.isDir(node.mode)) {
+              if (!(rel === "" && name.toLowerCase() === "video")) await each(p, r);
+              continue;
+            }
+            const b = node.mw3Back;
+            if (b && b.movie) continue;
+            if (b) {
+              const h = await stageDir.getFileHandle(b.file);
+              const parts = [kCopyDir, ...r.split("/")];
+              let d = root;
+              for (const part of parts.slice(0, -1)) d = await d.getDirectoryHandle(part, { create: true });
+              if (typeof h.move === "function" && !useWorker) await h.move(d, parts[parts.length - 1]);
+              else await writeAt(root, parts, await h.getFile());
+              bytes += b.size;
+            } else {
+              const data = node.contents ? node.contents.subarray(0, node.usedBytes) : new Uint8Array(0);
+              await writeInto(root, r, new Blob([data]));
+              bytes += data.length;
+            }
+            files++;
+          }
+        };
+        await each("/install", "");
+        await writeInto(root, kDone, new Blob([JSON.stringify({ files, bytes, made: Date.now(), from: "disc" })]));
+        try { localStorage.setItem(kLastUse, String(Date.now())); } catch (e) { /* blocked */ }
+      } catch (e) {
+        ok = false;
+        report.summary = "The install could not be kept (" + (e.message || e) + "); nothing was. The browser may be short of space.";
+        await dropCopy();
+      }
+    }
+    try { await root.removeEntry(kStage, { recursive: true }); } catch (e) { /* none */ }
+    report.ok = ok;
+    report.copy = { files, bytes };
+    Module.mw3Report && Module.mw3Report(JSON.stringify({ install: report }));
+    if (ok) {
+      panel(`Installed from the disc: ${files} files` +
+            (report.warnings && report.warnings.length ? ` (${report.warnings.length} notes in the log)` : "") +
+            ". Starting the game.", []);
+      setTimeout(() => location.reload(), 1500);
+    } else {
+      say("trial: the install: " + report.summary + "\n" + (report.detail || ""));  // the log, for the console
+      panel(report.summary, [route === "inplace" ? "folder-pick" : "folder-copy"]);
+      $(route === "inplace" ? "folder-pick" : "folder-copy").onclick = () => location.reload();
+    }
+    return ok;
+  }
+  function installProgress(stageName, fraction, message) {
+    $("folder").hidden = false;
+    $("folder-progress").textContent = `${stageName}: ${Math.round(fraction * 100)}%` + (message ? ` (${message})` : "");
+  }
   let note = "";
 
   // Resolves with the source once the player has given the folder (or at once, when it is known).
@@ -262,13 +421,18 @@ const gameFolder = (() => {
   }
 
   async function chooseInPlace() {
+    const installed = await copyComplete(true);  // a disc installed here before: no folder to read in place
+    if (installed) return startCopy(installed);
     const known = await remembered().catch(() => null);
     return new Promise((ok) => {
       const use = async (handle) => {
         const g = await gameIn(handle, new Set());
         if (!g) {
-          const names = [...(await walk(handle, new Set(["video"]))).keys()];
-          panel(notGame(names, `"${handle.name || "That folder"}"`), ["folder-pick"]);
+          const all = await walk(handle, new Set());
+          const names = [...all.keys()];
+          const d = discIn(names);
+          if (d && d.source !== undefined) offerInstall(all, d, ok, "folder-pick");
+          else panel(notGame(names, `"${handle.name || "That folder"}"`), ["folder-pick"]);
           return;
         }
         await remembered(handle).catch(() => {});
@@ -305,17 +469,15 @@ const gameFolder = (() => {
   }
 
   async function chooseCopy() {
-    const start = async (dir) => {
-      try { localStorage.setItem(kLastUse, String(Date.now())); } catch (e) { /* blocked */ }
-      $("folder").hidden = true;
-      return handleSource(await walk(dir, new Set()), "copy", "the copy in this browser");
-    };
+    const start = startCopy;
     const have = await copyComplete();
     if (have) return start(have);
     return new Promise((ok) => {
-      const copy = async (entries, names) => {
+      const copy = async (entries, names, picked) => {
         if (!entries) {
-          panel(notGame(names || [], "That folder"), ["folder-copy"]);
+          const d = discIn(names || []);
+          if (d && d.source !== undefined && picked) offerInstall(picked, d, ok, "folder-copy");
+          else panel(notGame(names || [], "That folder"), ["folder-copy"]);
           return;
         }
         panel("", []);
@@ -329,7 +491,11 @@ const gameFolder = (() => {
       };
       // The picker's files (each with its path under the picked folder); the test hands its own the same way.
       api.pickedFiles = (files) => {
-        if (files.length) copy(entriesFromFiles(files), files.map((f) => f.webkitRelativePath));
+        if (!files.length) return;
+        // Paths under the picked folder (its own name taken off), as the disc's install reads them.
+        const under = (f) => f.webkitRelativePath.split("/").slice(1).join("/");
+        const picked = new Map(files.map((f) => [under(f), { getFile: async () => f }]));
+        copy(entriesFromFiles(files), [...picked.keys()], picked);
       };
       $("folder-input").onchange = () => {
         const files = [...$("folder-input").files];
@@ -373,6 +539,8 @@ const gameFolder = (() => {
   }
   addEventListener("DOMContentLoaded", wireRemove);
 
-  const api = { choose, removeGameFiles, route, copyComplete, pickedFiles: null };
+  const api = { choose, removeGameFiles, route, copyComplete, pickedFiles: null,
+                backedSize: (path) => { const n = backedNode(path); return n ? n.mw3Back.size : -1; },
+                readBacked, finishInstall, installProgress };
   return api;
 })();

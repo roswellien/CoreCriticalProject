@@ -32,10 +32,11 @@ One headless, muted Chrome profile, a new browser process per step:
      copied without the movies, read;
  10. a folder with an empty zbd/reader.zbd picked: the game does not start,
      and the page says why in the launcher's words;
- 11. a disc image's folder (.cue, .bin) picked in place: the page says it
-     looks like the disc and that it needs the installed folder;
- 12. for the copy: the disc's own files (DATA1.CAB), said the same; a folder
-     of something else, told what to pick.
+ 11. picked in place, a packed image (.zip) and a .bin without its .cue: each
+     told what to do;
+ 12. for the copy: the disc's own files (DATA1.CAB): the install offered
+     (test_disc_web.py installs); a folder of something else, told what to
+     pick.
 
   test_game_folder_web.py --web <build-web dir> --game <MW3 folder> --work <scratch dir>
 
@@ -195,8 +196,8 @@ def main():
     with Page(a, work, "4-inplace") as p, Chrome(profile, a.chrome) as c:
         c.open(place_url)
         say = panel(c, "folder-pick")
-        check("4 the panel asks for the installed folder, not the disc", bool(say) and "read where it is" in say
-              and "your installed MechWarrior 3 folder (the one with Mech3.exe), not the disc" in say, say)
+        check("4 the panel asks for the installed folder or the disc image", bool(say) and "read where it is" in say
+              and "your installed MechWarrior 3 folder (the one with Mech3.exe), or the folder with your disc image" in say, say)
         press(c, "folder-pick")
         ok, d = files_ok(p.result(), "inplace")
         check("4 the game found inside the picked folder, read in place", ok, d)
@@ -297,23 +298,23 @@ def main():
         check("10 a folder the game cannot start from, said", "cannot start" in r.get("problem", "")
               and "the folder has an empty or missing zbd" in (status or ""), {"problem": r.get("problem"), "page": status})
 
-    # 11, 12. A disc image picked, and a folder with nothing of the game: said plainly, in place and as the copy.
-    disc_folder = """(async () => {
-      const top = await navigator.storage.getDirectory();
-      const d = await top.getDirectoryHandle('disc', {create: true});
-      for (const n of ['MechWarrior 3 (USA) (Track 1).bin', 'MechWarrior 3 (USA).cue'])
-        { const w = await (await d.getFileHandle(n, {create: true})).createWritable(); await w.write('x'); await w.close(); }
-      return true;
-    })()"""
-    with Page(a, work, "11-disc") as p, Chrome(profile, a.chrome) as c:
-        c.open(base + "?source=folder&route=inplace&pickfrom=opfs&pickdir=disc")
-        panel(c, "folder-pick")
-        c.eval(disc_folder)
-        press(c, "folder-pick")
-        time.sleep(1.0)
-        say = panel(c, "folder-pick")
-        check("11 a disc image picked in place, said", bool(say) and "looks like the MechWarrior 3 disc" in say
-              and "not the disc" in say, say)
+    # 11, 12. What is not an installed game, said plainly: a packed image and a .bin without its .cue in place; the
+    # disc's own files (the install offered: tests/web/test_disc_web.py installs) and a folder of something else.
+    folder_of = lambda name, files: ("(async () => { const top = await navigator.storage.getDirectory();"
+                                     f" const d = await top.getDirectoryHandle('{name}', {{create: true}});"
+                                     " for (const n of " + json.dumps(files) + ")"
+                                     " { const w = await (await d.getFileHandle(n, {create: true})).createWritable();"
+                                     " await w.write('x'); await w.close(); } return true; })()")
+    for case, files, want in (("zip", ["MechWarrior 3 (USA).zip"], "Unpack it first"),
+                              ("bin", ["MechWarrior 3 (USA) (Track 1).bin"], "Keep the .cue beside it")):
+        with Page(a, work, "11-" + case) as p, Chrome(profile, a.chrome) as c:
+            c.open(base + f"?source=folder&route=inplace&pickfrom=opfs&pickdir={case}")
+            panel(c, "folder-pick")
+            c.eval(folder_of(case, files))
+            press(c, "folder-pick")
+            time.sleep(1.0)
+            say = panel(c, "folder-pick")
+            check(f"11 a {case} picked in place, said", bool(say) and want in say and "your disc image" in say, say)
     picked_as = lambda paths: ("(() => { const f = " + json.dumps(paths) + ".map((p) => { const x = new File(['x'], p.split('/').pop());"
                                " Object.defineProperty(x, 'webkitRelativePath', { value: p }); return x; });"
                                " gameFolder.pickedFiles(f); return f.length; })()")
@@ -324,12 +325,12 @@ def main():
         c.open(base + "?source=folder&route=copy")
         panel(c, "folder-copy")
         c.eval(picked_as(["MW3 CD/DATA1.CAB", "MW3 CD/DATA1.HDR", "MW3 CD/SETUP.EXE"]))
-        time.sleep(0.5)
-        disc = panel(c, "folder-copy")
+        disc = panel(c, "folder-install", 10)
         c.eval(picked_as(["Pictures/a.png", "Pictures/b.png"]))
         time.sleep(0.5)
         other = panel(c, "folder-copy")
-        check("12 the disc's own files picked for the copy, said", bool(disc) and "looks like the MechWarrior 3 disc" in disc, disc)
+        check("12 the disc's own files picked for the copy: the install offered", bool(disc)
+              and "looks like the MechWarrior 3 disc" in disc, disc)
         check("12 a folder of something else, said", bool(other) and "has no MechWarrior 3 in it. Pick your installed" in other, other)
 
     print("all game folder checks pass" if not bad else f"{bad} game folder checks fail")

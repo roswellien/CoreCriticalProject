@@ -175,7 +175,9 @@ extern "C" FILE* __wrap_fopen(const char* path, const char* mode) {
     std::filesystem::path p(path);
     if (p.is_relative()) p = std::filesystem::current_path(ec) / p;
     const std::string n = p.lexically_normal().string();
-    if (n.rfind("/mw3/", 0) == 0) {
+    // The game's files; a picked disc (/src) and the install's own files, kept by the page as it goes (/install,
+    // its staging beside it: docs/web-trial.md, Disc images).
+    if (n.rfind("/mw3/", 0) == 0 || n.rfind("/src/", 0) == 0 || n.rfind("/install", 0) == 0) {
       const double size = web_game_size(n.c_str());
       if (size >= 0) {
         auto [it, added] = g_ids.emplace(n, static_cast<int>(g_ids.size()));

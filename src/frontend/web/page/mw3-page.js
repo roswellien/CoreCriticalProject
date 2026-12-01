@@ -393,7 +393,7 @@ var Module = {
         const FS = Module.FS;
         let total = 0;
         for (const [rel, size] of list) {
-          const path = "/mw3/" + rel;
+          const path = source.mount + rel;
           FS.mkdirTree(path.slice(0, path.lastIndexOf("/")));
           FS.writeFile(path, new Uint8Array(0));
           sized(FS.lookupPath(path).node, size);
@@ -417,11 +417,12 @@ var Module = {
       });
     },
   ],
-  mw3Size: (path) => (trial.sizes.has(path) ? trial.sizes.get(path) : -1),
+  mw3Size: (path) => (trial.sizes.has(path) ? trial.sizes.get(path) : gameFolder.backedSize(path)),
   mw3ReadRange: async (path, offset, length, dest) => {
     const t = performance.now();
     try {
-      const data = await source.readRange(path.slice(5), offset, length);
+      const data = trial.sizes.has(path) ? await source.readRange(path.slice(source.mount.length), offset, length)
+                                         : await gameFolder.readBacked(path, offset, length);  // an install's own file
       Module.HEAPU8.set(data, dest);  // after the await: memory may have grown meanwhile
       trial.ranges++;
       trial.bytes += data.length;
@@ -434,6 +435,8 @@ var Module = {
   },
   mw3Music: music,
   mw3Saves: saves,
+  mw3InstallProgress: (stage, fraction, message) => gameFolder.installProgress(stage, fraction, message),
+  mw3InstallFinish: (ok, json) => gameFolder.finishInstall(ok, json),
   mw3PadPress: padPress,
   mw3InputStatus: () => JSON.parse(Module.UTF8ToString(Module._web_input_status())),
   mw3AudioCalls: () => tap.calls,
