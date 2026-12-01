@@ -1,0 +1,32 @@
+{
+  "schema_version": 3,
+  "game_id": "mw3",
+  "id": "example-duplicate-skin-lod",
+  "name": "Example: overlapping skin LODs",
+  "version": "1.0.0",
+  "visuals": [
+    {
+      "target": "mech-model:thor",
+      "kind": "skin",
+      "name": "Example Stripe",
+      "files": {
+        "textures": "visuals/skin.bwtex"
+      }
+    },
+    {
+      "target": "mech-model:thor",
+      "kind": "skin",
+      "name": "Example Stripe",
+      "files": {
+        "textures": "visuals/skin.bwtex"
+      },
+      "lod": 0
+    }
+  ],
+  "files": {
+    "visuals/skin.bwtex": {
+      "sha256": "67adc0bddfb599396e3c4c2a663fafa32ddd09e7f6fc65b48a4d04a0771741f0",
+      "bytes": 27
+    }
+  }
+}

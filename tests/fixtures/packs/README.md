@@ -21,6 +21,8 @@ archive holds once extracted.
 - `example-content-report-hud.json`: the same report at version 1.3, with the two HUD
   example packs and the `hud` object. It is a separate file because the launcher's tests
   read the version 1.0 example and count its sources.
+- `example-content-report-skin-lod.json`: a version 1.4 skin inventory, with two items
+  for a no-`lod` binding and two for a pair of explicit LOD bindings.
 
 `hud-legacy` carries the old `prepared-ui-v1` registry meaning on an untyped schema 3
 UI binding. `hud-named-artwork` has an untyped legacy menu binding and a typed HUD

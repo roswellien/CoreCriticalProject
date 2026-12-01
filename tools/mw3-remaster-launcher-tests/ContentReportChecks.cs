@@ -146,6 +146,54 @@ public static class ContentReportChecks
 
         var future = Example(); future["report_version"] = "2.0"; Refuse(future, "major version");
         future["report_version"] = "1.42"; Parse(future);
+        var skinLodExample = File.ReadAllText(Path.Combine(
+            PackContractChecks.FindRepositoryRoot(),
+            "tests/fixtures/packs/example-content-report-skin-lod.json"));
+        var skinLodReport = ContentReport.Parse(skinLodExample);
+        Assert(skinLodReport.Document.GetProperty("report_version").GetString() == "1.4" &&
+            skinLodReport.Sources.Count == 2, "The report 1.4 skin LOD example must parse.");
+        foreach (var source in skinLodReport.Sources)
+        {
+            foreach (var lod in new[] { 0, 1 })
+                Assert(source.Details.Contains($"skins: Example Stripe (LOD {lod})"),
+                    $"Report 1.4 lost skin LOD {lod} for {source.Id}.");
+        }
+        // Punctuation in authored names must not turn an LOD label into a path.
+        foreach (var name in new[] { "Desert (Alt)", "Foo.", "Stripe!", "Stripe+", "Stripe " })
+        {
+            var namedReport = JsonNode.Parse(skinLodExample)!.AsObject();
+            foreach (var item in namedReport["sources"]![0]!["adds"]!["skins"]!.AsArray())
+            {
+                item!["name"] = name;
+                item["used"] = item["lod"]!.GetValue<int>() == 0;
+            }
+            var lines = Parse(namedReport).Sources[0].Details.Split('\n');
+            Assert(lines.Any(line => line.StartsWith($"skins: {name} (LOD 0)") &&
+                !line.Contains("NOT USED")) &&
+                lines.Any(line => line.StartsWith($"skins: {name} (LOD 1)") &&
+                line.Contains("NOT USED")), "Skin LOD names or per-item usage lost: " + name);
+        }
+        foreach (var invalidLod in new[] { "-1", "2", "true", "\"0\"", "null", "0.0" })
+        {
+            var invalidSkinReport = JsonNode.Parse(skinLodExample)!.AsObject();
+            invalidSkinReport["sources"]![0]!["adds"]!["skins"]![0]!["lod"] =
+                JsonNode.Parse(invalidLod);
+            Refuse(invalidSkinReport, invalidLod is "-1" or "2" ? "enum" : "type");
+        }
+        foreach (var kind in new[]
+            { "mechs", "weapons", "maps", "missions", "campaigns", "visuals" })
+        {
+            var invalidKindReport = Example();
+            invalidKindReport["sources"]![0]!["adds"]![kind] = new JsonArray(
+                new JsonObject { ["name"] = "fixture", ["lod"] = 0 });
+            Refuse(invalidKindReport, "additionalProperties");
+        }
+        var legacySkinReport = Example();
+        legacySkinReport["sources"]![0]!["adds"]!["skins"] = new JsonArray(
+            new JsonObject { ["name"] = "Vintage (Alt)", ["kind"] = "skin" });
+        var legacyDetails = Parse(legacySkinReport).Sources[0].Details;
+        Assert(legacyDetails.Contains("skins: Vintage (Alt)") && !legacyDetails.Contains("(LOD"),
+            "A legacy skin without lod must retain its original label.");
         foreach (var select in new Func<JsonObject, JsonObject>[]
         {
             root => root,
@@ -184,6 +232,35 @@ public static class ContentReportChecks
         { ["code"] = "library-unreadable", ["severity"] = "error", ["message"] = "Cannot read the library." });
         Assert(Parse(cases).ProblemsText.Contains("error [library-unreadable]"), "Global problem hidden.");
 
+        foreach (var global in new[] { false, true })
+        {
+            foreach (var path in new[] { "skins (v2)/stripe.bwtex", "visuals/é/x.bwtex",
+                "visuals/Ã©/x.bwtex", "a+b/c.bwtex", "skins (/stripe.bwtex" })
+            {
+                var pathDocument = Example();
+                var problem = new JsonObject { ["code"] = "visual-skin-lod-fallback",
+                    ["severity"] = "warning", ["message"] = "Model thor uses a base texture.",
+                    ["file"] = path };
+                var problems = global ? pathDocument["problems"]!.AsArray()
+                    : pathDocument["sources"]![0]!["problems"]!.AsArray();
+                problems.Add(problem);
+                var parsed = Parse(pathDocument);
+                var text = global ? parsed.ProblemsText : parsed.Sources[0].Details;
+                Assert(text.Contains("(" + path + ")"), "Pack-relative file changed: " + path);
+            }
+            foreach (var path in new[] { "/x", @"C:\x", "C:/x", @"\\server\x", "../x",
+                "a/../x", @"a\x", "", "a//x", "./x", "a/./x", "a/", "C:x",
+                "a./x", "a /x", "a\n/x", "a?/x", "CON/x" })
+            {
+                var pathDocument = Example();
+                var problems = global ? pathDocument["problems"]!.AsArray()
+                    : pathDocument["sources"]![0]!["problems"]!.AsArray();
+                problems.Add(new JsonObject { ["code"] = "visual-skin-lod-fallback",
+                    ["severity"] = "warning", ["message"] = "Model thor uses a base texture.",
+                    ["file"] = path });
+                Refuse(pathDocument, "unsafe file path");
+            }
+        }
         foreach (var path in new[] { @"C:\private\player\pack.json", "C:/private/player/pack.json", "/home/player/pack.json", @"\\server\player\pack.json" })
         {
             var privateDocument = Example();
@@ -195,7 +272,7 @@ public static class ContentReportChecks
             Refuse(privateDocument, "absolute path");
             privateDocument = Example();
             privateDocument["sources"]![1]!["problems"]![0]!["file"] = path;
-            Refuse(privateDocument, "absolute path");
+            Refuse(privateDocument, "unsafe file path");
         }
     }
 

@@ -11,8 +11,8 @@ changes: [Changing a contract](workstreams.md#changing-a-contract).
 | --- | --- | --- | --- |
 | [1. Pack manifest](#1-pack-manifest) | 1.3 | The fields of `pack.json` | Everyone |
 | [2. Installed layout](#2-installed-layout) | 1.1 | Where payloads sit on disk and how ticks are stored | Runtime, launcher |
-| [3. Runtime content report](#3-runtime-content-report) | 1.3 | What the runtime says it found | Launcher, Mod Studio |
-| [4. Visual binding rules](#4-visual-binding-rules) | 1.3 | How visuals find the thing they dress | Runtime, mod tools, pack authors |
+| [3. Runtime content report](#3-runtime-content-report) | 1.4 | What the runtime says it found | Launcher, Mod Studio |
+| [4. Visual binding rules](#4-visual-binding-rules) | 1.4 | How visuals find the thing they dress | Runtime, mod tools, pack authors |
 | [5. Feed format](#5-feed-format) | 0 (draft) | The catalogue a launcher downloads | Launcher, pack publishers |
 
 A version of 1.x means the contract is fixed enough to build against. It does not mean
@@ -26,7 +26,7 @@ so nothing is drawn from packs at startup, and the contextual report is pending.
 The example tests also validate the binding and registry schemas directly. The runtime's
 content report emits version 1.0. Both report readers check only the first version number
 and validate against the shared report schema. Built with this schema, they accept report
-1.3 but ignore `hud`, `binding`, `ui_profile` and `ui_kind` in their displayed details.
+1.3 and 1.4 but ignore `hud`, `binding`, `ui_profile` and `ui_kind` in their displayed details.
 An older shipped reader with the old schema rejects those unknown fields, but accepts
 1.3 when it contains no unknown fields. Neither reader enforces the minor-version rule
 in contract 3 yet. HUD plan task 7 must update the launcher reader; task 8's authoring
@@ -63,12 +63,14 @@ launcher use the same codes, so a pack author sees the same word everywhere.
 | `visual-role-missing` | A role the kind requires is absent from the visual's `files` | error | Pack check |
 | `visual-role-unknown` | A role the kind's row in contract 4 does not list | error | Pack check |
 | `visual-field-missing` | A `model` without `lod`, or a `skin` without `name` | error | Pack check |
-| `visual-duplicate-binding` | Two bindings in one pack share a target, kind and `lod` (models), a target and `name` (skins), or the typed HUD profile | error | Pack check |
+| `visual-duplicate-binding` | Two bindings in one pack share a target, kind and `lod` (models), a target, `name` and overlapping LODs (skins; no `lod` covers both), or the typed HUD profile | error | Pack check |
 | `visual-target-unknown` | Nothing enabled provides the visual's target | error | Runtime |
 | `pack-id-clash` | A pack's `id` is also a folder in the player's `mods\` | error | Runtime |
 | `pack-dependency-missing` | A pack this one depends on is absent, off or too old | error | Runtime |
 | `pack-visuals-unknown` | `visuals.txt` lists a pack that is not installed | warning | Runtime |
 | `pack-visuals-line-invalid` | A line of `visuals.txt` that is not blank or a comment is not `pack=<pack id>`, or the file cannot be read | warning | Runtime |
+| `visual-skin-lod-fallback` | A selected named skin has only one winning LOD; its file serves the other LOD too | warning | Runtime |
+| `visual-skin-name-replaced` | A skin's report name needs a safe replacement for display | warning | Runtime |
 | `visual-skeleton-mismatch` | An HD model refers to a part that is missing from the base model, or is there more than once | warning | Runtime |
 | `hud-binding-invalid` | A typed HUD binding fails its closed binding schema | error | Pack check |
 | `hud-profile-unsupported` | Unsupported HUD profile | error | Pack check |
@@ -332,8 +334,11 @@ It mounts nothing and starts no game. The document's form is
 [an example](../../tests/fixtures/packs/example-content-report.json) sits with the
 example packs, with
 [a version 1.3 example](../../tests/fixtures/packs/example-content-report-hud.json) that
-carries the `hud` object.
+carries the `hud` object, and
+[a version 1.4 example](../../tests/fixtures/packs/example-content-report-skin-lod.json)
+showing both a no-`lod` skin and a per-LOD pair.
 
+Report 1.4 splits skin inventory items by authored LOD as described below.
 Report 1.3 adds the optional `hud` object and binding details below. Report 1.0 remains
 valid without them. The written contract's version 1.1 clarified campaign names and
 version 1.2 added the `visuals.txt` rules. Neither changed the document's fields, so
@@ -371,7 +376,43 @@ For report 1.3, every UI binding has a distinct item name `game:mw3/ui/<index>`.
 `index` is its zero-based position in the manifest's `visuals` array, from 0 to 511.
 The name is at most 15 characters. This also distinguishes repeated legacy bindings.
 Report 1.0 keeps its old `game:mw3/ui` names. Do not truncate a registry path to make
-a name. Other kinds keep their existing names.
+a name.
+
+For report 1.4, skin inventory items in `adds.skins` keep the skin's authored `name`,
+as in reports 1.0 to 1.3, without a duplicate `title`. An integer `lod` (0 or 1)
+identifies each authored LOD; `target` and `kind: skin` identify what it dresses.
+A no-`lod` binding yields two items with the same `name`, one for each `lod`.
+Names remain 1 to 64 characters. Each item's `used` means that LOD wins under
+contract 4, independently of the other LOD.
+A fallback does not invent another authored inventory item.
+Reports 1.0 to 1.3 keep one item per skin binding, without `lod`.
+Only skin items carry `lod`; the schema uses a separate `skin_items` definition
+for `adds.skins` and refuses `lod` on other kinds. Other kinds keep their names.
+
+In every report version, a skin name that fails the launcher's display-safety rules
+(for example, `C:\Tiger` or `/Tiger`) must be written with a safe replacement name.
+Within each source, walk its skin bindings in `visuals` order. Each distinct
+(`target`, unsafe authored `name`) pair gets the next `Skin <n>` label for that
+target, starting at 1. Skip any `n` for which `Skin <n>` is an authored skin name
+on that same target anywhere in the source, including later bindings. Every binding
+with that pair uses the same label, whether it has no `lod`, `lod: 0` or `lod: 1`.
+For example, a source's bindings on `mech-model:thor`, in order, are `/Tiger` with
+`lod: 0`, `/Tiger` with `lod: 1`, authored `Skin 1` with no `lod`, and `/Desert`
+with no `lod`. Both `/Tiger` bindings get `Skin 2` (skip the reserved `Skin 1`);
+both inventory items from `/Desert` get `Skin 3`. Authored `Skin 1` stays unchanged.
+Another target or source starts its own numbering and authored-name reservations.
+
+Emit one warning `visual-skin-name-replaced` on the source per target and unsafe
+authored name, with `file` set to the pack-relative `textures` path of that pair's
+first binding in `visuals` order. Its display-safe message must use the plain
+model name (without `mech-model:`), pack id and replacement label, with fixed prose
+and no `:`, `/`, `\` or unsafe authored text. For example:
+`Model thor shows a skin from pack desert as Skin 1.`
+This changes only the report label, never the authored name used for skin resolution.
+Schema 3 install support shipped in
+[launcher 1.0.62-preview](../mechlab/2026-11-28.md), so contract 1 keeps accepting
+those names rather than rejecting packs already accepted by a release.
+The runtime replacement and warning remain issue 743 work.
 
 Every UI binding inventory item must include `ui_profile` and `ui_kind`. A typed binding
 uses `ui_profile: modular-hud-v1`, `ui_kind: hud`, even if its registry is invalid or
@@ -505,8 +546,16 @@ the native image.
   that pass validation. An unknown field remains an error in any accepted version.
   New fields require a rise in the second number and matching semantic reader support;
   merely updating the shared schema does not establish that support.
-- **No absolute paths of the player's machine** in `message` or `file`. `location` is
-  the one place a path appears.
+- **Display and path safety.** `location` is the only field that may contain an
+  absolute path of the player's machine. Free-text fields, including `message`,
+  keep their existing display-safety checks. A problem's optional `file` is a
+  pack-relative path, checked with contract 1's portable path rules instead of the
+  free-text absolute-path regex. Readers refuse rooted paths, drive or UNC prefixes,
+  backslashes, and empty, `.` or `..` parts; the remaining contract 1 restrictions
+  (length, trailing dots or spaces, control and reserved characters, and Windows
+  device names) apply too. Valid paths such as `skins (v2)/stripe.bwtex`,
+  `visuals/é/x.bwtex` and `a+b/c.bwtex` are kept as written. The runtime ships bundled
+  with the launcher, so no released launcher reads a report from a newer runtime.
 
 ### Settled questions
 
@@ -557,7 +606,11 @@ A name is lowercase letters, digits, `_` and `-`, at most 32 characters.
 
 - A `model` has a `lod`: 0 is the close version and 1 the distant one. A target may have
   one of each.
-- A `skin` has a `name`, shown in the Mech Lab.
+- A `skin` has a `name`, shown once per target and name in the Mech Lab when either
+  LOD is bound. Its optional `lod` is 0 (close) or 1 (distant). Without `lod`, its
+  `textures` file serves both LODs, preserving existing packs.
+  Before 1.4, `lod` on a skin had no defined meaning and no pack we know of set it;
+  under 1.4 it selects that LOD.
 - `registry` is the existing registry file for that kind of payload. Those four kinds
   keep their present inner format unless a binding selects the typed HUD profile below.
 
@@ -567,7 +620,8 @@ table does not allow is `visual-kind-target-mismatch`; a required role absent fr
 visual's `files` is `visual-role-missing`; a role the table does not list for that kind
 is `visual-role-unknown`; a `model` without `lod` or a `skin` without `name` is
 `visual-field-missing`; and two bindings in one pack for the same target, kind and `lod`
-(models) or the same target and `name` (skins) are `visual-duplicate-binding`.
+(models), or overlapping LODs for the same target and `name` (skins), are
+`visual-duplicate-binding`. A no-`lod` skin overlaps both LODs.
 
 One pack may hold several `ui` bindings, including a legacy menu registry and a named
 HUD registry. It may hold at most one binding with `hud_profile: modular-hud-v1`.
@@ -580,6 +634,19 @@ registries need no migration. This new duplicate rule does not reject an old pac
 - **Skins and models are keyed by model name everywhere.** The Mech Lab's skin list and
   the renderer use the same key. Two mechs that share a base model share its HD model and
   its skins. The condition that a mech must have exactly eight original skins is removed.
+- **A chosen pack skin is identified by its model and authored `name`.** Sharing a skin
+  list does not share a choice: each mech slot holds its own, and a slot without a choice
+  uses its model's default look: the look it has when no pack skin is chosen. Wherever a
+  choice is kept or sent (the Mech Lab, saves, mission spawning and multiplayer), it is
+  the pair of the model's plain name and the skin's authored `name`, never a row number,
+  a catalogue position, a pack id or the report's `Skin <n>` label. The authored `name`
+  is kept and compared exactly, byte for byte, with no case folding or replacement.
+  Pack order and the pack that supplies each LOD may change without changing the choice.
+  When no binding that is itself used resolves that pair, the slot draws its model's
+  default look and keeps the choice, so the skin returns when its pack does. Each
+  multiplayer peer resolves the pair against its own listed packs. Stock skins keep
+  their original numbering, so saves that chose one read unchanged; a save made before
+  this rule that holds a pack skin's row number reads as no choice.
 - **A mech that wants its own look has its own base model.** A variant that only changes
   numbers borrows a stock model and is drawn as that stock mech.
 - **The HD model follows the base model's skeleton.** Each part name the HD model refers
@@ -598,17 +665,41 @@ registries need no migration. This new duplicate rule does not reject an old pac
   counts as on), the visual is left out with `pack-dependency-missing` or
   `visual-target-unknown`.
 - **Two listed packs that bind the same thing:** a model's target and `lod`; a skin's
-  target and `name`; for the other kinds except `ui` the same target and kind. The
-  order in `visuals.txt` decides, the first binding that is itself used wins, and the
-  report names both.
+  target, `name` and LOD; for the other kinds except `ui` the same target and kind.
+  A skin without `lod` binds both LODs. The order in `visuals.txt` decides each LOD
+  independently: the first binding that is itself used wins, and the report names
+  both. A later no-`lod` skin can therefore win only the LOD left unclaimed by an
+  earlier per-LOD skin. Resolve both LODs before applying fallback.
+  The two LODs of one named skin may come from different packs, each drawing its
+  file from its own pack. This mix is not a fallback and emits no warning.
 - **`ui` bindings combine per image, not per binding.** Two listed packs may both hold
   `ui` bindings and neither loses as a whole. Named HUD artwork is decided for each
   artwork name, in the same `visuals.txt` order, as
   [Combining named and legacy artwork](#combining-named-and-legacy-artwork) says. A
   legacy registry keeps matching each image by its identity.
-- **Within one pack, one binding per key.** A pack holds at most one model per target
-  and `lod`, and at most one skin per target and `name`; the pack check reports a repeat
-  as `visual-duplicate-binding`.
+- **Within one pack, models, skins and the typed HUD profile have duplicate limits.**
+  A pack holds at most one model per target and `lod`. For each skin target and
+  `name`, it holds either one binding without `lod`, or at most one `lod: 0` and one
+  `lod: 1`. A no-`lod` binding mixed with any
+  per-LOD binding, repeated no-`lod` bindings, and repeated explicit LODs are
+  `visual-duplicate-binding`, regardless of their file paths or array order.
+  It holds at most one binding with `hud_profile: modular-hud-v1`, as stated above.
+- **A named skin with only one winning LOD stays listed.** After all eligible packs
+  are resolved, the unbound LOD draws the bound LOD's file, as the existing one-file
+  behavior does. Emit `visual-skin-lod-fallback` once per target and name in the start
+  log and on the owning source in the selected content report. Its message names
+  the model by its plain name (for example, `thor`, without the `mech-model:` prefix
+  or any colon), the missing and source LOD numbers, and the source pack id. It must
+  not quote the skin name. The problem's `file` is the pack-relative path of the
+  winning LOD's `textures` file, identifying the binding while keeping arbitrary
+  skin text out of the display-safe message.
+  For example: `Model thor uses LOD 0 from pack desert for missing LOD 1.`
+  This distinct warning makes fallback visible without mislabeling a valid skin
+  as a target or skeleton error.
+  A complete pair, including a legacy no-`lod` binding, emits no warning. Unselected or
+  ineligible skins emit none. With no `visuals.txt`, the report remains an unordered
+  inventory and emits no resolution fallback warning. The report does not decode
+  textures or prove a draw; decode failures retain the existing runtime fallback.
 
 ### Named HUD registry
 

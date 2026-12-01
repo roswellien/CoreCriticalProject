@@ -57,7 +57,13 @@ public sealed class ContentReport
             foreach (var property in value.EnumerateObject())
             {
                 if (!names.Add(property.Name)) throw new InvalidDataException("Repeated report field.");
-                CheckDisplaySafety(property.Value, property.Name == "location");
+                if (property.Name == "file")
+                {
+                    // Pack paths allow punctuation that the free-text path detector rejects.
+                    if (!PackCheck.PathIsSafe(property.Value.GetString()!))
+                        throw new InvalidDataException("The report contains an unsafe file path.");
+                }
+                else CheckDisplaySafety(property.Value, property.Name == "location");
             }
         }
         else if (value.ValueKind == JsonValueKind.Array)
@@ -147,6 +153,8 @@ public sealed class ContentSource(JsonElement document)
                 {
                     itemCount++;
                     var text = kind.Name + ": " + item.GetProperty("name").GetString();
+                    if (kind.Name == "skins" && item.TryGetProperty("lod", out var lod))
+                        text += " (LOD " + lod.GetInt32() + ")";
                     if (item.TryGetProperty("title", out var title)) text += " — " + title.GetString();
                     if (item.TryGetProperty("target", out var target)) text += " → " + target.GetString();
                     if (item.TryGetProperty("kind", out var itemKind)) text += " (" + itemKind.GetString() + ")";

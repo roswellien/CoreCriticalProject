@@ -83,6 +83,10 @@
       "code": "visual-duplicate-binding",
       "found_by": "pack-check"
     },
+    "visual-duplicate-binding-skin-lod": {
+      "code": "visual-duplicate-binding",
+      "found_by": "pack-check"
+    },
     "visual-field-missing": {
       "code": "visual-field-missing",
       "found_by": "pack-check"

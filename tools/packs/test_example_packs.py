@@ -14,6 +14,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from typing import Any
 
 import check_pack
 import fill_file_table
@@ -96,6 +97,48 @@ class ExamplePacks(unittest.TestCase):
         keywords = [v.keyword for v in json_schema_subset.find_violations(report, schema)]
         self.assertEqual(keywords, ["enum"])
 
+    def test_example_skin_lod_report_matches_its_schema_and_bindings(self) -> None:
+        schema = read_json(SCHEMAS / "content-report-v1.schema.json")
+        report = read_json(EXAMPLES / "example-content-report-skin-lod.json")
+        self.assertEqual(report["report_version"], "1.4")
+        self.assertEqual(json_schema_subset.find_violations(report, schema), [])
+        self.assertEqual(len(report["sources"]), 2)
+        for source, folder in zip(report["sources"], ["gameplay-and-visuals", "visuals-only"]):
+            with self.subTest(pack=folder):
+                manifest = read_json(EXAMPLES / "valid" / folder / "pack.json")
+                self.assertEqual(source["id"], manifest["id"])
+                expected_items = []
+                for skin in manifest["visuals"]:
+                    if skin["kind"] != "skin":
+                        continue
+                    lods = [skin["lod"]] if "lod" in skin else [0, 1]
+                    for lod in lods:
+                        expected_items.append({
+                            "name": skin["name"],
+                            "lod": lod,
+                            "target": skin["target"],
+                            "kind": "skin",
+                            "used": True,
+                        })
+                self.assertEqual(source["adds"]["skins"], expected_items)
+
+    def test_skin_lod_report_rejects_invalid_lods(self) -> None:
+        schema = read_json(SCHEMAS / "content-report-v1.schema.json")
+        for lod in [-1, 2, True, "0", None, 0.0]:
+            with self.subTest(lod=lod):
+                report = read_json(EXAMPLES / "example-content-report-skin-lod.json")
+                report["sources"][0]["adds"]["skins"][0]["lod"] = lod
+                violations = json_schema_subset.find_violations(report, schema)
+                self.assertEqual([v.keyword for v in violations],
+                                 ["enum" if type(lod) is int else "type"])
+
+        for kind in ["mechs", "weapons", "maps", "missions", "campaigns", "visuals"]:
+            with self.subTest(kind=kind):
+                report = read_json(EXAMPLES / "example-content-report-skin-lod.json")
+                report["sources"][0]["adds"][kind] = [{"name": "fixture", "lod": 0}]
+                violations = json_schema_subset.find_violations(report, schema)
+                self.assertEqual([v.keyword for v in violations], ["additionalProperties"])
+
 
 def base_manifest(visuals: list[dict]) -> dict:
     """A minimal valid manifest holding the given visuals; the test fills in files."""
@@ -107,6 +150,11 @@ def base_manifest(visuals: list[dict]) -> dict:
         "version": "1.0.0",
         "visuals": visuals,
     }
+
+
+# Sentinel for "leave the lod field out of the visual"; None itself is one of
+# the invalid lod values the schema rejects.
+ABSENT = object()
 
 
 class VisualKindRules(unittest.TestCase):
@@ -134,6 +182,19 @@ class VisualKindRules(unittest.TestCase):
     def codes_for(self, manifest: dict, payloads: dict[str, bytes]) -> list[str]:
         problems = check_pack.check_pack(self.build_pack(manifest, payloads))
         return [problem.code for problem in problems]
+
+    def skin(self, name: str = "Example Stripe", lod: Any = ABSENT,
+             target: str = "mech-model:thor") -> dict:
+        """A skin visual; lod ABSENT leaves the field out, any other value is written."""
+        visual = {
+            "target": target,
+            "kind": "skin",
+            "name": name,
+            "files": {"textures": "visuals/stripe.bwtex"},
+        }
+        if lod is not ABSENT:
+            visual["lod"] = lod
+        return visual
 
     def test_kind_not_allowed_for_its_target(self) -> None:
         visuals = [
@@ -260,6 +321,54 @@ class VisualKindRules(unittest.TestCase):
         }
         codes = self.codes_for(base_manifest(visuals), payloads)
         self.assertEqual(codes, ["visual-duplicate-binding"])
+
+    def test_skin_lod_shapes_are_valid(self) -> None:
+        # Absent lod means both LODs; explicit 0 and 1, in either order, are one
+        # binding per LOD and never overlap each other.
+        payloads = {"visuals/stripe.bwtex": b"placeholder textures"}
+        for lods in [(ABSENT,), (0,), (1,), (0, 1), (1, 0)]:
+            with self.subTest(lods=lods):
+                visuals = [self.skin(lod=lod) for lod in lods]
+                self.assertEqual(self.codes_for(base_manifest(visuals), payloads), [])
+
+    def test_skin_lod_overlaps_are_duplicates(self) -> None:
+        # Each pair repeats one occupied LOD of the same target and name; a
+        # no-lod binding overlaps both, in either array order.
+        payloads = {"visuals/stripe.bwtex": b"placeholder textures"}
+        overlaps = [
+            (ABSENT, ABSENT),
+            (0, 0),
+            (1, 1),
+            (ABSENT, 0),
+            (0, ABSENT),
+            (ABSENT, 1),
+            (1, ABSENT),
+        ]
+        for lods in overlaps:
+            with self.subTest(lods=lods):
+                visuals = [self.skin(lod=lod) for lod in lods]
+                codes = self.codes_for(base_manifest(visuals), payloads)
+                self.assertEqual(codes, ["visual-duplicate-binding"])
+
+    def test_skin_lod_distinct_names_and_targets_are_independent(self) -> None:
+        payloads = {"visuals/stripe.bwtex": b"placeholder textures"}
+        visuals = [
+            self.skin(name="Alpha", lod=0),
+            self.skin(name="Beta", lod=0),
+            self.skin(name="Alpha", lod=0, target="mech-model:atlas"),
+            self.skin(name="Alpha", lod=1),
+        ]
+        self.assertEqual(self.codes_for(base_manifest(visuals), payloads), [])
+
+    def test_skin_lod_must_be_a_proper_zero_or_one(self) -> None:
+        # The schema's lod enum is type-strict, so every non-integer or
+        # out-of-range value is manifest-invalid before the key checks run.
+        payloads = {"visuals/stripe.bwtex": b"placeholder textures"}
+        for lod in (-1, 2, True, "0", None, 0.0):
+            with self.subTest(lod=lod):
+                visuals = [self.skin(lod=lod)]
+                codes = self.codes_for(base_manifest(visuals), payloads)
+                self.assertEqual(codes, ["manifest-invalid"])
 
     def test_two_models_with_different_lods_are_valid(self) -> None:
         visuals = [
