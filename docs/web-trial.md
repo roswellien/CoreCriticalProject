@@ -258,15 +258,42 @@ before the game starts:
 
 Many players have only the disc, often as a Redump set (`MechWarrior 3
 (USA).cue` with Tracks 1 to 3 `.bin`), or a zip of it. The page installs from
-a cue sheet, an ISO image or the disc's own folder with the native SETUP's
-`setup::install_from_disc`, unchanged; zips, the CD music and the 1.2 patch
-are next (below).
+a cue sheet, an ISO image or the disc's own folder, loose or in a ZIP, with
+the native SETUP's `setup::install_from_disc`, unchanged: the 1.0 data, the
+cue's CD audio as the music, and the official 1.2 patch put in when the
+player gives it too. Nothing is fetched; the page reaches only its own files.
 
 - **What is picked:** a folder holding a `.cue`, else an `.iso`/`.img`,
   else `DATA1.HDR` (the disc's folder), the shallowest first, any number
-  of folders down. The page offers "Install from the disc" on both routes.
-  A `.zip`, `.7z` or `.rar` is told to be unpacked first, and a `.bin`
-  without its `.cue` is told to keep the `.cue` beside it.
+  of folders down, ZIPs' entries included. The page offers "Install from
+  the disc" on both routes. A `.7z` or `.rar` is told to be unpacked first
+  (no libarchive in the page), and a `.bin` without its `.cue` is told to
+  keep the `.cue` beside it.
+- **The patch:** a folder (loose or in a ZIP) holding a `DATA1.HDR` beside
+  a small cabinet (under 50 MB: the patch's is 5 MB, the disc's 200) is the
+  official patch, when there is an image beside it; of two such folders the
+  bigger cabinet's is the disc and the other the patch; one folder alone is
+  the disc, unless its cabinet is small and it has no `VIDEO` folder: the
+  patch alone, which the page says needs the disc. The offer names the
+  patch when there is one. Its folder's own files are
+  mounted apart at `/src/#patch`, since the importer reads every cabinet
+  and ZIP under the folder it is given, and the disc must not be among
+  them. A damaged or wrong patch stops the install, in the installer's
+  words.
+- **ZIPs** (game-folder.js, ZIPs): each picked `.zip`'s entries are listed
+  from its central directory (ZIP64 too) and mounted beside it as
+  `<zip>#/<entry>`. A stored entry is read where it lies, as a slice of the
+  ZIP. A deflated one is inflated on its first read by the browser's
+  `DecompressionStream` into a staging file in the site's storage (with
+  progress on the page), its CRC-32 and size checked, so only what the
+  install reads is unpacked; the staging is dropped when the install ends,
+  or at the next start if the page was closed meanwhile. A damaged entry
+  stops the install: "<file> is damaged inside its ZIP".
+- **The music:** `install_from_disc` writes a cue's audio tracks as
+  `trackNN.wav` (from INDEX 01, the pregap left out) into `/install-music`,
+  through the same write-through as the rest. `web_install.cpp` moves them
+  into the copy's `music/`, where the game's CD player finds them
+  (`zsnd_cd`, any mounted folder's `music/trackNN`).
 - **Reading** (`web_files.cpp`): the picked files are mounted read-only at
   `/src` through the same range reads as the game's. The kit's
   `rekit::Disc` opens them with `fopen`, so the cue's tracks, the image's
@@ -298,36 +325,49 @@ are next (below).
 patch's cabinet built into an ISO image, a cue with a data and an audio
 track, and the disc's folder; `tests/test_program.cpp`,
 `disc_fixture_for_the_web`), written with the native
-`setup::install_from_disc` of each form beside it. In headless Chrome,
-served as a static host would serve it, a new profile per case:
+`setup::install_from_disc` of each form beside it (the cue's with its music,
+the image's also with the patch), and ZIPs of it made by the test. In
+headless Chrome, served as a static host would serve it, a new profile per
+case:
 
 | Case | Checked |
 |---|---|
-| The cue, through the picker's files, a stray file beside it | Offered; installed; the copy file for file the native install's (SHA-256; its note less the source line, its record less the movies); no staging left; the next visit plays from the copy |
+| The cue, through the picker's files, a stray file beside it | Offered; installed; the copy file for file the native install's (SHA-256; its note less the source line, its record less the movies and music), the music included; no staging left; the next visit plays from the copy |
 | The image, picked in place | The same |
 | The disc's folder, its parent picked | The same |
+| A ZIP of the cue and tracks (deflated), in place | The same, the music included |
+| A stored ZIP of the image with the patch's folder, the picker's files | The same against the native install with the patch (its note says 1.2, the plain one's "unknown"); the offer names the patch |
+| The image with the patch's own ZIP, in place | The same |
 | A damaged image (one byte of the cabinet) | Refused in the installer's words, no copy, no staging |
-| The real disc (`--real-cue`, `--reference` its 1.0 install) | Installed in 15 s: all 126 files the 1.0 folder's exactly, the installer's note and record on top; 2.7 MB of JS heap |
+| A damaged ZIP (one byte of a deflated track) | Refused: "disc (Track 1).bin is damaged inside its ZIP", nothing kept |
+| A damaged patch (one byte of its cabinet) | Refused in the installer's words, nothing kept |
+| The real disc's ZIP (`--real-zip`, `--reference` its 1.0 install), in place where it lies | Installed in 24 to 67 s over three runs (the test's own copy of the 560 MB ZIP into the picked folder included): all 126 files the 1.0 folder's exactly, both CD tracks the music (`track02.wav`, `track03.wav`, byte for byte the cue's audio from INDEX 01), the installer's note and record on top; 2.8 MB of JS heap. The ZIP read only, its checksum unchanged |
+| The same disc's other ZIP with the real patch's ZIP (`--patch-zip`, `--reference-12`), the picker's files | Installed in 29 to 63 s: the 1.0 folder with the patch's 28 data files exactly as the 1.2 folder has them (`Mech3Msg.dll`, `force_eff.ifr`, 16 `.zbd`, 10 `.wav`), the music, 2.9 MB of JS heap. The exe and readmes stay the disc's: the 1.2 folder took those from the patch's own setup, and the importer takes the 28 data files only |
+
+`test_game_folder_web.py` step 13 checks the choice of disc and patch from
+names and sizes directly (two folders, a patch beside an image or in a ZIP,
+a big cabinet that is not the patch), which the made-up disc can't, its
+cabinet being the patch's.
 
 | Break | Caught |
 |---|---|
 | Reads of the install's own files wrong | Every case: the version check and the record differ |
 | A disc copy not used on the in-place route | The image's next visit |
 | A cue sheet not seen | The cue case |
+| The patch not passed to the installer | Both patch cases (the note says "unknown"), and the damaged patch installed |
+| A stored ZIP entry read from its local header | The stored ZIP's case: not read as a disc |
+| The ZIP's CRC-32 check skipped | The damaged ZIP: the installer refuses it anyway (its own cabinet check), in the wrong words |
+| The ZIP's staging kept after the install | Both deflated and patch ZIP cases, and the damaged ZIP |
+| The music not moved into the copy (`web_install.cpp`) | Both cue cases |
+| The patch alone taken as a disc | Steps 12 and 13 of the game folder test |
 | The movies' bytes kept while staging | Not caught, by design: the copy is kept free of movies by `web_install.cpp` and the assembly; the drop saves memory and space only |
 | A failed install assembled anyway | Not caught, by design: a failed install leaves no `/install` to assemble |
 
-Next (sitting 2):
-
-- **Zips:** a stored entry is read in place. A deflated one is inflated
-  once by the browser's `DecompressionStream` into an OPFS staging file,
-  installed from there, then dropped (the native one-pass staging).
-- **The CD music:** the cue's audio tracks as `music/trackNN.wav` for the
-  page's player.
-- **The 1.2 patch:** the 1.0 data by default. If the player also gives the
-  official patch, `apply_patch` puts it in. Nothing is fetched: the page
-  reaches nothing but its own files. `.7z` and `.rar` stay "unpack it
-  first" (no libarchive).
+What the page doesn't do: `.7z` and `.rar` (unpack first); the movies stay
+out of the copy, as before. The patch picked on its own (a small cabinet
+with no `VIDEO` folder beside it) is said to need the disc beside it, not
+installed: the installer would take it for a disc and make a copy of only
+its files.
 
 `tests/web/test_game_folder_web.py`: one headless Chrome profile, a new
 browser process per step, the page served as a static host would serve it.
@@ -348,7 +388,7 @@ Each step checks the game files by the build's `?filecheck=` (CRC32 through
    with its movies and a stray file beside it.
 10. A folder with an empty `zbd/reader.zbd`: the game doesn't start, and
     the page says why.
-11. Picked in place, a `.zip` and a `.bin` without its `.cue`: each told
+11. Picked in place, a `.7z` and a `.bin` without its `.cue`: each told
     what to do.
 12. The disc's own files given to the copy: the install offered. A folder
     of something else is told what to pick.
@@ -650,13 +690,14 @@ renderer's line depends on when that backend reaches a release.
 | Saves | done | The write folder in IndexedDB, stored on every change; export and import as one ZIP (Saves) |
 | The page, with both storage routes | done | Folder access remembered (Chrome, Edge), the copy without the movies (Firefox, Safari), dropped after a month unused, a remove button that keeps the saves, the native start check (The game folder in the page) |
 | JSPI where the browser has it | done | Both builds, the page loading JSPI where the browser has it (How the loop runs) |
+| Disc images | done | A cue sheet, an image or the disc's folder, loose or in a ZIP, installed in the page with the native installer; the CD music; the official 1.2 patch when given (Disc images) |
 | Hosting on a static host | 1 | A build that writes the page's files, compressed, with cache headers; published by the repo's CI to a static host, nothing processed on our servers |
 | The campaign run through | 1–2 | A whole campaign in the browser: a pilot made, missions won and lost, the between-mission screens, movies skipped cleanly, saves across a reload; the idle yield on spinning passes |
 
-Total to a playable campaign trial: **15 to 19 sittings**, of which the
+Total to a playable campaign trial: **17 to 21 sittings**, of which the
 renderer's 4 to 5, the range reads' 2, sound's 1 to 2, input's 1 to 2,
-saves' 2, the page's 2 and JSPI's 1 are done, leaving 2 to 3: hosting and
-the campaign run.
+saves' 2, the page's 2, JSPI's 1 and the disc images' 2 are done, leaving
+2 to 3: hosting and the campaign run.
 
 ## Changes to shared code
 

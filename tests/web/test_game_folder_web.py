@@ -32,11 +32,16 @@ One headless, muted Chrome profile, a new browser process per step:
      copied without the movies, read;
  10. a folder with an empty zbd/reader.zbd picked: the game does not start,
      and the page says why in the launcher's words;
- 11. picked in place, a packed image (.zip) and a .bin without its .cue: each
+ 11. picked in place, a packed image (.7z) and a .bin without its .cue: each
      told what to do;
  12. for the copy: the disc's own files (DATA1.CAB): the install offered
      (test_disc_web.py installs); a folder of something else, told what to
-     pick.
+     pick;
+ 13. what the page takes as the disc and the patch, from names and sizes: an
+     image before a folder, the patch beside it (a folder or inside a ZIP),
+     of two disc folders the bigger cabinet's, one folder alone the disc
+     (the patch alone said so), a big cabinet beside an image not the patch;
+     the patch alone picked: said so.
 
   test_game_folder_web.py --web <build-web dir> --game <MW3 folder> --work <scratch dir>
 
@@ -305,7 +310,7 @@ def main():
                                      " for (const n of " + json.dumps(files) + ")"
                                      " { const w = await (await d.getFileHandle(n, {create: true})).createWritable();"
                                      " await w.write('x'); await w.close(); } return true; })()")
-    for case, files, want in (("zip", ["MechWarrior 3 (USA).zip"], "Unpack it first"),
+    for case, files, want in (("7z", ["MechWarrior 3 (USA).7z"], "Unpack it first"),
                               ("bin", ["MechWarrior 3 (USA) (Track 1).bin"], "Keep the .cue beside it")):
         with Page(a, work, "11-" + case) as p, Chrome(profile, a.chrome) as c:
             c.open(base + f"?source=folder&route=inplace&pickfrom=opfs&pickdir={case}")
@@ -324,14 +329,49 @@ def main():
         c.eval("gameFolder.removeGameFiles()")  # step 9's copy dropped, so the copy route asks again
         c.open(base + "?source=folder&route=copy")
         panel(c, "folder-copy")
-        c.eval(picked_as(["MW3 CD/DATA1.CAB", "MW3 CD/DATA1.HDR", "MW3 CD/SETUP.EXE"]))
+        c.eval(picked_as(["MW3 CD/DATA1.CAB", "MW3 CD/DATA1.HDR", "MW3 CD/SETUP.EXE", "MW3 CD/VIDEO/C1.AVI"]))
         disc = panel(c, "folder-install", 10)
         c.eval(picked_as(["Pictures/a.png", "Pictures/b.png"]))
         time.sleep(0.5)
         other = panel(c, "folder-copy")
         check("12 the disc's own files picked for the copy: the install offered", bool(disc)
               and "looks like the MechWarrior 3 disc" in disc, disc)
+        c.eval(picked_as(["MW3 1.2 patch/data1.hdr", "MW3 1.2 patch/data1.cab", "MW3 1.2 patch/Setup.exe"]))
+        time.sleep(0.5)
+        alone = panel(c, "folder-copy")
+        check("12 the patch alone, said", bool(alone) and "has the official 1.2 patch, but not the disc" in alone, alone)
         check("12 a folder of something else, said", bool(other) and "has no MechWarrior 3 in it. Pick your installed" in other, other)
+
+    # 13. The disc and the patch from names and sizes (the cabinets: the disc's about 200 MB, the patch's 5).
+    M = 1 << 20
+    rules = [
+        ("a cue and its tracks", {"MW3/a.cue": 1, "MW3/a (Track 1).bin": 600 * M}, {"source": "MW3/a.cue"}),
+        ("an image with the patch's folder", {"a.iso": 600 * M, "p/data1.hdr": 1, "p/data1.cab": 5 * M},
+         {"source": "a.iso", "patch": "p"}),
+        ("an image with the patch's ZIP", {"a.iso": 600 * M, "p.zip": 5 * M, "p.zip#/P12/data1.hdr": 1,
+                                           "p.zip#/P12/data1.cab": 5 * M}, {"source": "a.iso", "patch": "p.zip#/P12"}),
+        ("a cue in a ZIP", {"d.zip": 500 * M, "d.zip#/x.cue": 1, "d.zip#/x.bin": 600 * M}, {"source": "d.zip#/x.cue"}),
+        ("the disc's folder and the patch's", {"CD/DATA1.HDR": 1, "CD/DATA1.CAB": 200 * M, "a/b/data1.hdr": 1,
+                                               "a/b/data1.cab": 5 * M}, {"source": "CD", "patch": "a/b"}),
+        ("the same, the patch's shallower", {"x/y/CD/DATA1.HDR": 1, "x/y/CD/DATA1.CAB": 200 * M, "data1.hdr": 1,
+                                             "data1.cab": 5 * M}, {"source": "x/y/CD", "patch": ""}),
+        ("one folder alone, its movies beside", {"CD/DATA1.HDR": 1, "CD/DATA1.CAB": 5 * M, "CD/VIDEO/C1.AVI": 9},
+         {"source": "CD"}),
+        ("one folder alone, a big cabinet", {"CD/DATA1.HDR": 1, "CD/DATA1.CAB": 200 * M}, {"source": "CD"}),
+        ("the patch alone", {"P12/data1.hdr": 1, "P12/data1.cab": 5 * M, "P12/Setup.exe": 9}, {"patchOnly": True}),
+        ("an image beside a big cabinet: no patch", {"a.iso": 600 * M, "CD/DATA1.HDR": 1, "CD/DATA1.CAB": 200 * M},
+         {"source": "a.iso"}),
+        ("a .7z", {"a.7z": 500 * M}, {"packed": True}),
+        ("a .bin alone", {"a.bin": 600 * M}, {"nocue": True}),
+        ("nothing of the disc", {"a.png": 1}, None),
+    ]
+    with Page(a, work, "13") as p, Chrome(profile, a.chrome) as c:
+        c.open(base + "?source=folder&route=copy")
+        panel(c, "folder-copy")
+        for name, sizes, want in rules:
+            got = c.eval("(() => { const s = " + json.dumps(sizes) + ";"
+                         " return gameFolder.discIn(Object.keys(s), (n) => s[n] || 0); })()")
+            check(f"13 {name}", got == want, got)
 
     print("all game folder checks pass" if not bad else f"{bad} game folder checks fail")
     return 1 if bad else 0

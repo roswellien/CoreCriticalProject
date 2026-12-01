@@ -792,8 +792,9 @@ TEST(setup_add_from_disc_takes_the_movies_and_the_music) {
 // every file group merged) with the disc's VIDEO, its data the 1.0 disc's by
 // assets.md's hashes; with the patch, 1.2's.
 // For tests/web/test_disc_web.py (MW3_DISC_FIXTURE=<folder>; nothing otherwise): the disc above as an image, a cue
-// sheet with an audio track and a folder, and the native install of each (native-iso, native-cue, native-drive), for
-// the page's install of the same disc to be compared with file for file.
+// sheet with an audio track and a folder, and the native install of each (native-iso, native-cue with its music in
+// native-cue-music, native-drive, native-iso-patch with the 1.2 patch's folder), for the page's install of the same
+// disc to be compared with file for file.
 TEST(disc_fixture_for_the_web) {
   const char* to = std::getenv("MW3_DISC_FIXTURE");
   const std::string folder = std::string(MW3_SOURCE_DIR) + "/game/patch-1.2/MechWarrior-3_Patch_Win_EN_Patch-12-US";
@@ -818,11 +819,14 @@ TEST(disc_fixture_for_the_web) {
   spit_file(dir + "/disc.cue", std::vector<uint8_t>(cue.begin(), cue.end()));
   for (const auto& [name, d] : disc.root) spit_file(dir + "/drive/" + name, d);
   for (const auto& [name, d] : disc.video) spit_file(dir + "/drive/VIDEO/" + name, d);
-  for (const char* src : {"iso", "cue", "drive"}) {
-    const std::string from = dir + (std::string(src) == "drive" ? "/drive" : std::string("/disc.") + src);
-    const mech3::setup::Result r = mech3::setup::install_from_disc(from, dir + "/native-" + src, "", "", nullptr);
-    std::printf("  %s: %s, %d files, %d movies\n", src, r.summary.c_str(), r.files, r.movies);
-    EXPECT(r.ok && r.files == 31);
+  for (const char* src : {"iso", "cue", "drive", "iso-patch"}) {
+    const std::string s = src, form = s.substr(0, s.find('-'));
+    const std::string from = dir + (form == "drive" ? "/drive" : "/disc." + form);
+    // The cue's audio track as the music; "iso-patch": with the 1.2 patch's folder.
+    const mech3::setup::Result r = mech3::setup::install_from_disc(from, dir + "/native-" + s, s == "iso-patch" ? folder : "",
+                                                                   form == "cue" ? dir + "/native-cue-music" : "", nullptr);
+    std::printf("  %s: %s, %d files, %d movies, %d music\n", src, r.summary.c_str(), r.files, r.movies, r.music_tracks);
+    EXPECT(r.ok && r.files == 31 && r.music_tracks == (form == "cue" ? 1 : 0));
   }
 }
 

@@ -23,6 +23,9 @@ EM_JS(char*, web_install_source, (), {
   const s = Module.mw3Install && Module.mw3Install.source;
   return s ? stringToNewUTF8(s) : 0;
 });
+EM_JS(char*, web_install_patch, (), {  // the official 1.2 patch's folder, when the player gave it
+  return stringToNewUTF8((Module.mw3Install && Module.mw3Install.patch) || "");
+});
 EM_JS(void, web_install_progress, (const char* stage, double fraction, const char* message), {
   Module.mw3InstallProgress && Module.mw3InstallProgress(UTF8ToString(stage), fraction, UTF8ToString(message));
 });
@@ -49,10 +52,14 @@ int web_install_if_asked() {
   if (!source) return -1;
   const std::string from = source;
   std::free(source);
-  std::printf("mw3: installing from %s\n", from.c_str());
-  // The 1.0 disc's data as it is: the patch only when the player gave one (sitting 2); no music here yet.
+  char* patch_c = web_install_patch();
+  const std::string patch = patch_c;
+  std::free(patch_c);
+  std::printf("mw3: installing from %s%s\n", from.c_str(), patch.empty() ? "" : (" with the patch " + patch).c_str());
+  // The 1.0 disc's data, with the 1.2 patch when the player gave it (nothing is fetched); a cue's CD audio as the
+  // music, put in the copy's music/ below (the game's music/trackNN, zsnd_cd.h).
   const mech3::setup::Result r = mech3::setup::install_from_disc(
-      from, "/install", "", "", [](const mech3::setup::Progress& p) {
+      from, "/install", patch, "/install-music", [](const mech3::setup::Progress& p) {
         web_install_progress(p.stage.c_str(), p.fraction, p.message.c_str());
         return true;
       });
@@ -70,6 +77,10 @@ int web_install_if_asked() {
     std::error_code ec;
     for (const auto& e : std::filesystem::directory_iterator("/install", ec))
       if (e.is_directory(ec) && e.path().filename() == "video") std::filesystem::remove_all(e.path(), ec);
+    for (const auto& e : std::filesystem::directory_iterator("/install-music", ec)) {
+      std::filesystem::create_directories("/install/music", ec);
+      std::filesystem::rename(e.path(), std::filesystem::path("/install/music") / e.path().filename(), ec);
+    }
     std::string why;
     if (!rekit::write_manifest("/install", {}, nullptr, &why)) std::printf("mw3: the record of the files: %s\n", why.c_str());
   }

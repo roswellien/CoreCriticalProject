@@ -8,28 +8,41 @@ copy.
 The disc is the native tests' made-up one (tests/test_program.cpp,
 disc_fixture_for_the_web: the 1.2 patch's cabinet built into an ISO 9660
 image, a cue sheet with a data and an audio track, and the disc's folder),
-written with the native install of each form beside it. In headless, muted
-Chrome, served as a static host would serve it, a new profile per case:
+written with the native install of each form beside it (the cue's with its
+music, the image's also with the patch). In headless, muted Chrome, served as
+a static host would serve it, a new profile per case:
   - the cue sheet, through the picker's files (Firefox, Safari), with a stray
-    file beside it;
+    file beside it: its audio track the copy's music;
   - the image, picked in place (Chrome: a folder handle, the kind the picker
     gives, from the site's storage);
-  - the disc's folder, its parent picked, through the picker's files.
-For each: the page offers the install; installed; the copy file for file the
-same as the native install (SHA-256), the movies left out, the mark last; the
-staging folder gone; the next visit plays from the copy (?filecheck=, the
-CRC32 of a file read through fopen).
-Then a damaged image (one byte of the cabinet changed): the install fails,
-the page says so, nothing is kept.
+  - the disc's folder, its parent picked, through the picker's files;
+  - a ZIP of the cue and its tracks (deflated), in place: inflated as read;
+  - a ZIP of the image (stored, read where it lies) with the official 1.2
+    patch's folder, through the picker's files: the copy the native install
+    with the patch;
+  - the image with the patch's own ZIP, in place: the same.
+For each: the page offers the install (naming the patch when there is one);
+installed; the copy file for file the same as the native install (SHA-256),
+the movies left out, the mark last; no staging left; the next visit plays
+from the copy (?filecheck=, the CRC32 of a file read through fopen).
+Then what must be refused, with nothing kept: a damaged image (one byte of
+the cabinet changed), a damaged ZIP (one byte of a deflated track), a damaged
+patch (one byte of its cabinet).
 
-With --real-cue <a disc's .cue> and --reference <its installed 1.0 folder>:
-the real disc installed the same way and compared with that folder.
+With --real-zip <a ZIP of the disc's cue and tracks> and --reference <the
+installed 1.0 folder>: the real disc installed from the ZIP, read in place
+where it lies (never changed), compared with that folder, its CD audio the
+music. A second --real-zip is given through the picker's files, with
+--patch-zip <the official patch's ZIP>: the copy the 1.0 folder with the
+patch's 28 data files as --reference-12 <the installed 1.2 folder> has them
+(the importer takes those; the exe and readmes stay the disc's).
 
-  test_disc_web.py --web <build-web dir> --native <build dir> --work <scratch dir> [--real-cue X --reference Y]
+  test_disc_web.py --web <build-web dir> --native <build dir> --work <scratch dir> [--real-zip X ...]
 
 Nothing leaves this machine: the test server listens on 127.0.0.1 only.
 """
 import argparse
+import struct
 import hashlib
 import json
 import os
@@ -37,6 +50,7 @@ import shutil
 import subprocess
 import sys
 import time
+import zipfile
 import zlib
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -47,14 +61,15 @@ PORT = 8781
 
 
 class Page:
-    def __init__(self, a, out, files):
-        self.a, self.out, self.files, self.last = a, out, files, None
+    def __init__(self, a, out, files, singles=()):
+        self.a, self.out, self.files, self.singles, self.last = a, out, files, singles, None
         os.makedirs(out, exist_ok=True)
 
     def __enter__(self):
         self.server = subprocess.Popen(
             [sys.executable, os.path.join(TOOLS, "serve.py"), "--page", os.path.join(self.a.web, "web"), "--out", self.out,
-             "--files", self.files, "--port", str(PORT)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+             "--files", self.files, "--port", str(PORT)] + [f"--file={rel}={path}" for rel, path in self.singles],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         time.sleep(1.0)
         return self
 
@@ -117,8 +132,9 @@ COPY_SHA = """(async () => {
   await walk(d, '');
   return out;
 })()"""
-STAGE_LEFT = """(async () => { try { await (await navigator.storage.getDirectory()).getDirectoryHandle('mw3-install-stage');
-  return true; } catch (e) { return false; } })()"""
+STAGE_LEFT = """(async () => { const top = await navigator.storage.getDirectory(), left = [];
+  for (const n of ['mw3-install-stage', 'mw3-zip-stage']) { try { await top.getDirectoryHandle(n); left.push(n); } catch (e) {} }
+  return left.length ? left : false; })()"""
 
 
 def picked_files(paths):
@@ -141,14 +157,48 @@ def opfs_folder(name, paths):
             " return true; })()")
 
 
+def wav_sha(pcm_chunks, size):
+    """The SHA-256 of a CD track as the installer writes it: a plain 44-byte WAV header (16-bit stereo, 44.1 kHz)."""
+    h = hashlib.sha256(b"RIFF" + struct.pack("<I", 36 + size) + b"WAVEfmt " + struct.pack("<IHHIIHH", 16, 1, 2, 44100, 176400, 4, 16)
+                       + b"data" + struct.pack("<I", size))
+    for c in pcm_chunks:
+        h.update(c)
+    return h.hexdigest()
+
+
+def music_of_zip(path):
+    """music/trackNN.wav's SHA-256s for a ZIP of a cue sheet and its .bin tracks: each AUDIO track from its INDEX 01."""
+    out = {}
+    with zipfile.ZipFile(path) as z:
+        cue = next(n for n in z.namelist() if n.lower().endswith(".cue"))
+        file, track, audio = None, None, False
+        for line in z.read(cue).decode("latin-1").splitlines():
+            w = line.split()
+            if w[:1] == ["FILE"]:
+                file = line[line.index('"') + 1:line.rindex('"')]
+            elif w[:1] == ["TRACK"]:
+                track, audio = int(w[1]), w[2] == "AUDIO"
+            elif w[:2] == ["INDEX", "01"] and audio:
+                m, sec, fr = (int(x) for x in w[2].split(":"))
+                skip = ((m * 60 + sec) * 75 + fr) * 2352
+                entry = (os.path.dirname(cue) + "/" if os.path.dirname(cue) else "") + file
+                size = z.getinfo(entry).file_size - skip
+                with z.open(entry) as f:
+                    f.read(skip)
+                    out[f"music/track{track:02d}.wav"] = wav_sha(iter(lambda: f.read(1 << 20), b""), size)
+    return out
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--web", required=True)
     ap.add_argument("--native", required=True)
     ap.add_argument("--work", required=True)
     ap.add_argument("--chrome", default=None)
-    ap.add_argument("--real-cue", default=None)
+    ap.add_argument("--real-zip", action="append", default=[])
+    ap.add_argument("--patch-zip", default=None)
     ap.add_argument("--reference", default=None)
+    ap.add_argument("--reference-12", default=None)
     a = ap.parse_args()
     from cdp import Chrome
     work = os.path.abspath(a.work)
@@ -168,6 +218,32 @@ def main():
     os.makedirs(os.path.join(fixture, "bad"))
     with open(os.path.join(fixture, "bad", "disc.iso"), "wb") as f:
         f.write(img)
+    # The official 1.2 patch: its folder, its ZIP, and its folder with one byte of the cabinet changed.
+    patch_dir = os.path.join(ROOT, "game", "patch-1.2", "MechWarrior-3_Patch_Win_EN_Patch-12-US")
+    shutil.copytree(patch_dir, os.path.join(fixture, "patch"))
+    shutil.copy(patch_dir + ".zip", os.path.join(fixture, "patch.zip"))
+    shutil.copytree(patch_dir, os.path.join(fixture, "badpatch"))
+    with open(os.path.join(fixture, "badpatch", "data1.cab"), "r+b") as f:
+        f.seek(os.path.getsize(f.name) // 2 + 333)
+        b = f.read(1)
+        f.seek(-1, 1)
+        f.write(bytes([b[0] ^ 0x10]))
+    patch_names = sorted(os.listdir(patch_dir))
+    # ZIPs of the disc: the cue and its tracks deflated, the image stored; a damaged one (a byte of Track 1's data).
+    cue_files = ["disc.cue", "disc (Track 1).bin", "disc (Track 2).bin"]
+    with zipfile.ZipFile(os.path.join(fixture, "cue.zip"), "w", zipfile.ZIP_DEFLATED) as z:
+        for n in cue_files:
+            z.write(os.path.join(fixture, n), "MW3/" + n)
+    with zipfile.ZipFile(os.path.join(fixture, "iso.zip"), "w", zipfile.ZIP_STORED) as z:
+        z.write(os.path.join(fixture, "disc.iso"), "disc.iso")
+    with zipfile.ZipFile(os.path.join(fixture, "cue.zip")) as z:
+        info = z.getinfo("MW3/disc (Track 1).bin")
+    with open(os.path.join(fixture, "cue.zip"), "rb") as f:
+        zb = bytearray(f.read())
+    zb[info.header_offset + 30 + len(info.filename.encode()) + len(info.extra) + info.compress_size // 2] ^= 0x10
+    os.makedirs(os.path.join(fixture, "badzip"))
+    with open(os.path.join(fixture, "badzip", "cue.zip"), "wb") as f:
+        f.write(zb)
     files_url = lambda rel: "/files/" + "/".join(p for p in rel.split("/"))
     base = f"http://127.0.0.1:{PORT}/index.html?source=folder"
     bad = 0
@@ -177,11 +253,14 @@ def main():
         bad += not ok
         print(f"{'ok  ' if ok else 'FAIL'} {name}: {str(detail)[:400]}")
 
-    def install_case(name, route, give, native, reference_sha=None, secs=300):
-        out = os.path.join(work, name.split()[0])
-        profile = os.path.join(work, "profile-" + name.split()[0])
+    def install_case(name, route, give, native=None, music=None, reference=None, extra_sha=None, serve=(),
+                     patch=False, secs=300, want_tree=None):
+        """native: the fixture's install to match (music: its music folder); reference: an installed folder to
+        match instead, the installer's note and record and extra_sha's files (the music) on top."""
+        out = os.path.join(work, name.split()[0].strip(",") + str(len(os.listdir(work))))
+        profile = out + "-profile"
         url = f"{base}&route={route}" + ("&pickfrom=opfs&pickdir=picked" if route == "inplace" else "")
-        with Page(a, out, fixture if not a.real_cue or reference_sha is None else os.path.dirname(a.real_cue)) as p, \
+        with Page(a, out, fixture, serve) as p, \
                 Chrome(profile, a.chrome) as c:
             c.open(url)
             pick = "folder-pick" if route == "inplace" else "folder-copy"
@@ -192,24 +271,32 @@ def main():
                 press(c, "folder-pick")
             else:
                 c.eval(picked_files(give))
-            say = panel(c, "folder-install")
-            check(f"{name}: the install offered", bool(say) and "looks like the MechWarrior 3 disc" in say, say)
+            say = panel(c, "folder-install", 120)
+            check(f"{name}: the install offered", bool(say) and "looks like the MechWarrior 3 disc" in say
+                  and (", with the official 1.2 patch" in say) == patch, say)
             press(c, "folder-install")
             r = (p.result(secs) or {}).get("install", {})
             took = time.time() - t
             heap = (p.last or {}).get("js_heap_mb")
             sha = c.eval(COPY_SHA) or {}
-            want = dict(reference_sha if reference_sha is not None else sha_tree(os.path.join(fixture, native)))
+            if reference is None:
+                want = dict(sha_tree(os.path.join(fixture, native)))
+                if music:
+                    want.update({"music/" + k: v for k, v in sha_tree(os.path.join(fixture, music)).items()})
+            else:
+                want = dict(want_tree if want_tree is not None else sha_tree(reference))
+                want.update(extra_sha or {})
             mark = sha.pop("copy-complete.json", None)
             # Named apart: the install's note (it names where the disc was) and its record of the files (the native
-            # one lists the movies, the copy has none), each compared as text less those lines.
-            if reference_sha is None:
+            # one lists the movies and not the music, which it puts elsewhere), each compared as text less those lines.
+            if reference is None:
                 ref_dir = os.path.join(fixture, native)
                 page_text = lambda rel: c.eval(f"(async () => {{ let d = await (await navigator.storage.getDirectory())"
                                                f".getDirectoryHandle('mw3-game'); return await (await (await d.getFileHandle("
                                                f"'{rel}')).getFile()).text(); }})()") or ""
                 for rel, keep in (("mw3-install.txt", lambda l: not l.startswith("source=")),
-                                  ("rebuild-files.sha256", lambda l: "video/" not in l.lower() and "mw3-install.txt" not in l)):
+                                  ("rebuild-files.sha256", lambda l: not any(x in l.lower() for x in
+                                                                             ("video/", "music/", "mw3-install.txt")))):
                     with open(os.path.join(ref_dir, rel)) as f:
                         native_lines = [l for l in f.read().splitlines() if keep(l)]
                     page_lines = [l for l in page_text(rel).splitlines() if keep(l)]
@@ -217,53 +304,86 @@ def main():
                         sha[rel] = want[rel]
 
             differ = sorted(k for k in set(want) | set(sha) if want.get(k) != sha.get(k)
-                            and not (reference_sha is not None and k not in want
+                            and not (reference is not None and k not in want
                                      and k in ("mw3-install.txt", "rebuild-files.sha256")))  # the installer's own
             check(f"{name}: installed ({took:.0f} s), the copy the native install's file for file",
                   r.get("ok") and not differ and mark and not any(k.lower().startswith("video/") for k in sha),
-                  {"ok": r.get("ok"), "summary": r.get("summary"), "files": r.get("copy"), "differ": differ[:8],
-                   "of": len(want), "heap_mb": heap})
-            check(f"{name}: no staging left", c.eval(STAGE_LEFT) is False, "")
+                  {"ok": r.get("ok"), "summary": r.get("summary"), "version": r.get("version"), "files": r.get("copy"),
+                   "differ": differ[:8], "of": len(want), "music": sorted(k for k in sha if k.startswith("music/")),
+                   "heap_mb": heap})
+            left = c.eval(STAGE_LEFT)
+            check(f"{name}: no staging left", left is False, left)
             time.sleep(2.0)  # the page starts over into the copy
             c.open(url + "&filecheck=zbd/reader.zbd")
             r2 = p.result(60) or {}
             got = (r2.get("files") or {}).get("zbd/reader.zbd", {}).get("crc")
-            with open(os.path.join(fixture if reference_sha is None else a.reference, native if reference_sha is None else "",
-                                   "zbd", "reader.zbd"), "rb") as f:
+            with open(os.path.join(fixture, native, "zbd", "reader.zbd") if reference is None
+                      else os.path.join(reference, "zbd", "reader.zbd"), "rb") as f:
                 want_crc = zlib.crc32(f.read())
             check(f"{name}: the next visit plays from the copy", r2.get("source") == "copy" and got == want_crc,
                   {"source": r2.get("source"), "crc": got == want_crc})
 
+    def refused_case(name, give, words, secs=120):
+        out = os.path.join(work, "refused" + str(len(os.listdir(work))))
+        with Page(a, out, fixture) as p, Chrome(out + "-profile", a.chrome) as c:
+            c.open(f"{base}&route=copy")
+            panel(c, "folder-copy")
+            c.eval(picked_files(give))
+            panel(c, "folder-install")
+            press(c, "folder-install")
+            r = (p.result(secs) or {}).get("install", {})
+            say = panel(c, "folder-copy", 10)
+            copy = c.eval(COPY_SHA)
+            left = c.eval(STAGE_LEFT)
+            check(f"{name}: refused, said, nothing kept", r.get("ok") is False and copy is None and bool(say)
+                  and words in (say or "") and left is False, {"summary": r.get("summary"), "say": say, "copy": copy,
+                                                                "left": left})
+
+    patch_give = lambda under: [[files_url("patch/" + n), under + n] for n in patch_names]
     install_case("cue, the picker's files", "copy",
-                 [[files_url(n), "Picked/" + n] for n in ["disc.cue", "disc (Track 1).bin", "disc (Track 2).bin"]]
-                 + [[files_url("disc.cue"), "Picked/readme.txt"]], "native-cue")
+                 [[files_url(n), "Picked/" + n] for n in cue_files] + [[files_url("disc.cue"), "Picked/readme.txt"]],
+                 "native-cue", music="native-cue-music")
     install_case("iso, in place", "inplace", [[files_url("disc.iso"), "disc.iso"]], "native-iso")
     install_case("drive, its parent picked", "copy",
                  [[files_url("drive/" + n), "Picked/MW3 CD/" + n] for n in ["DATA1.CAB", "DATA1.HDR", "SETUP.EXE"]]
                  + [[files_url("drive/VIDEO/" + n), "Picked/MW3 CD/VIDEO/" + n] for n in ["C1.AVI", "INTRO.AVI"]],
                  "native-drive")
+    install_case("a ZIP of the cue (deflated), in place", "inplace", [[files_url("cue.zip"), "MechWarrior 3.zip"]],
+                 "native-cue", music="native-cue-music")
+    install_case("a stored ZIP of the image with the patch's folder, the picker's files", "copy",
+                 [[files_url("iso.zip"), "Picked/MW3.zip"]] + patch_give("Picked/MW3 1.2 patch/"), "native-iso-patch",
+                 patch=True)
+    install_case("the image with the patch's ZIP, in place", "inplace",
+                 [[files_url("disc.iso"), "disc.iso"], [files_url("patch.zip"), "MechWarrior-3_Patch_Win_EN_Patch-12-US.zip"]],
+                 "native-iso-patch", patch=True)
 
-    # A damaged image.
-    out = os.path.join(work, "damaged")
-    with Page(a, out, fixture) as p, Chrome(os.path.join(work, "profile-damaged"), a.chrome) as c:
-        c.open(f"{base}&route=copy")
-        panel(c, "folder-copy")
-        c.eval(picked_files([[files_url("bad/disc.iso"), "Picked/disc.iso"]]))
-        panel(c, "folder-install")
-        press(c, "folder-install")
-        r = (p.result(120) or {}).get("install", {})
-        say = panel(c, "folder-copy", 10)
-        copy = c.eval(COPY_SHA)
-        check("damaged: refused, said, nothing kept", r.get("ok") is False and copy is None and bool(say)
-              and c.eval(STAGE_LEFT) is False, {"summary": r.get("summary"), "say": say, "copy": copy})
+    refused_case("a damaged image", [[files_url("bad/disc.iso"), "Picked/disc.iso"]], "could not be read")
+    refused_case("a damaged ZIP", [[files_url("badzip/cue.zip"), "Picked/disc.zip"]],
+                 "disc (Track 1).bin is damaged inside its ZIP")
+    refused_case("a damaged patch", [[files_url("disc.iso"), "Picked/disc.iso"]] + [
+        [files_url("badpatch/" + n), "Picked/patch/" + n] for n in patch_names], "1.2 patch")
 
-    if a.real_cue and a.reference:
-        cue_dir = os.path.dirname(os.path.abspath(a.real_cue))
-        names = sorted(os.listdir(cue_dir))
-        ref = sha_tree(a.reference)
-        install_case("the real disc, the picker's files", "copy",
-                     [["/files/" + n, "Picked/" + n] for n in names if n.lower().endswith((".cue", ".bin"))],
-                     "", reference_sha=ref, secs=900)
+    for i, z in enumerate(a.real_zip[:2]):
+        z = os.path.abspath(z)
+        if not a.reference or (i == 1 and not (a.patch_zip and a.reference_12)):
+            continue
+        serve = [("real.zip", z)] + ([("patch.zip", os.path.abspath(a.patch_zip))] if i == 1 else [])
+        music = music_of_zip(z)
+        if i == 0:  # where it lies, through a folder handle: the page reads the ZIP in place
+            install_case("the real disc's ZIP, in place", "inplace", [["/files/real.zip", os.path.basename(z)]],
+                         reference=a.reference, extra_sha=music, serve=serve, secs=1200)
+        else:
+            # The 1.0 folder with the patch's 28 data files from the 1.2 folder: the importer takes those and no
+            # more. Mech3.exe and the readmes, which the 1.2 folder took from the patch's own setup, stay the disc's.
+            ref10, ref12 = sha_tree(a.reference), sha_tree(a.reference_12)
+            setup_only = {"Mech3.exe", "readme.doc", "readme.txt", "README-1.0.TXT"}
+            patched = {k: v for k, v in ref12.items() if k not in setup_only and ref10.get(k) != v}
+            check("the 1.2 folder's patched files are the patch's 28", len(patched) == 28, sorted(patched)[:30])
+            install_case("the real disc's ZIP with the real patch's, the picker's files", "copy",
+                         [["/files/real.zip", "Picked/" + os.path.basename(z)],
+                          ["/files/patch.zip", "Picked/" + os.path.basename(a.patch_zip)]],
+                         reference=a.reference_12, want_tree=dict(ref10, **patched), extra_sha=music, serve=serve,
+                         patch=True, secs=1200)
 
     print("all disc checks pass" if not bad else f"{bad} disc checks fail")
     return 1 if bad else 0

@@ -15,7 +15,8 @@ as on a static host (a try by hand: tools/web_trial/README.md). Without --out
 the page's posts are dropped. --async (else $MW3_WEB_ASYNC) makes the page
 load that build whatever the browser has, so the tests run either.
 
---files serves a folder at /files/ (a renderer recording, docs/web-trial.md);
+--files serves a folder at /files/ (a renderer recording, docs/web-trial.md),
+--file REL=FILE one file there (a disc image the tests read where it lies);
 a POST to /file/<name> writes <name> into --out (the replay's frames).
 --extra REL=FILE (repeatable) adds FILE to the game folder as REL (a test's
 made-up music track), listed and served as if it were there. A GET
@@ -54,6 +55,7 @@ def main():
     ap.add_argument("--skip", action="append", default=[], help="a top folder left out (video)")
     ap.add_argument("--files", default=None, help="a folder served at /files/")
     ap.add_argument("--extra", action="append", default=[], help="REL=FILE: a file added to the game folder")
+    ap.add_argument("--file", action="append", default=[], help="REL=FILE: one file served at /files/REL")
     a = ap.parse_args()
     page = os.path.realpath(a.page)
     game = os.path.realpath(a.game) if a.game else None
@@ -65,6 +67,10 @@ def main():
     for e in a.extra:
         rel, _, path = e.partition("=")
         extras[rel.strip("/")] = os.path.realpath(path)
+    singles = {}
+    for e in a.file:
+        rel, _, path = e.partition("=")
+        singles[rel.strip("/")] = os.path.realpath(path)
     listing = json.dumps(manifest(game, {s.lower() for s in a.skip}) +
                          [[rel, os.path.getsize(p)] for rel, p in extras.items()]).encode() if game else None
 
@@ -79,6 +85,8 @@ def main():
             p = urllib.parse.unquote(urllib.parse.urlsplit(path).path)
             if p.startswith("/game/") and p[len("/game/"):] in extras:
                 return extras[p[len("/game/"):]]
+            if p.startswith("/files/") and p[len("/files/"):] in singles:
+                return singles[p[len("/files/"):]]
             if p.startswith("/game/"):
                 if not game:
                     return os.path.join(page, "-")

@@ -58,30 +58,50 @@ const gameFolder = (() => {
     const low = new Set([...files.keys()].map((k) => k.toLowerCase()));
     return low.has("mech3msg.dll") && low.has("zbd/reader.zbd");
   };
-  // What to say of a folder that holds no game: a disc, its image or a zip of either said as such (the disc
-  // is not installed here yet: docs/web-trial.md, The game folder in the page), else what to pick.
+  // What to say of a folder that holds no game and no disc the page can install from (discIn's word): the patch
+  // alone, a .7z or .rar, a .bin without its .cue, else what to pick (docs/web-trial.md, Disc images).
   const kWant = "your installed MechWarrior 3 folder (the one with Mech3.exe), or the folder with your disc image " +
                 "(.cue and .bin, or .iso)";
-  function notGame(names, label) {
-    const d = discIn(names);
+  function notGame(d, label) {
+    if (d && d.patchOnly)
+      return `${label} has the official 1.2 patch, but not the disc. Put the patch in one folder with your disc ` +
+             `image (or the disc's files) and pick that folder, or pick ${kWant}.`;
     if (d && d.packed)
-      return `${label} holds a packed disc image (.zip, .7z or .rar). Unpack it first, then pick the folder it ` +
-             `unpacks to, or pick ${kWant}.`;
+      return `${label} holds a disc image packed as .7z or .rar, which the page can't read. Unpack it first, then ` +
+             `pick the folder it unpacks to, or pick ${kWant}.`;
     if (d && d.nocue) return `${label} has a disc image's .bin without its .cue. Keep the .cue beside it, or pick ${kWant}.`;
     return `${label} has no MechWarrior 3 in it. Pick ${kWant}.`;
   }
-  // The disc in what was picked (paths under the picked folder): a cue sheet, else an image, else the disc's own
-  // folder (its DATA1.HDR), the shallowest first; {source} the path install_from_disc takes, under /src.
-  function discIn(names) {
+  // The disc in what was picked (paths under the picked folder, a ZIP's entries as <zip>#/<entry>): a cue sheet,
+  // else an image, else the disc's own folder (its DATA1.HDR; of two, the bigger cabinet's), the shallowest
+  // first; {source} the path install_from_disc takes, under /src. The official 1.2 patch, when given: a folder
+  // with a DATA1.HDR beside a small cabinet (the patch's is 5 MB, the disc's 200), {patch}; alone (no image and
+  // no VIDEO folder beside it, which the disc has), {patchOnly}.
+  const kBigCab = 50 << 20;
+  function discIn(names, sizeOf = () => 0) {
     const depth = (n) => n.split("/").length;
-    const pick = (re) => names.filter((n) => re.test(n)).sort((a, b) => depth(a) - depth(b) || (a < b ? -1 : 1))[0];
-    const cue = pick(/\.cue$/i);
-    if (cue) return { source: cue };
-    const image = pick(/\.(iso|img)$/i);
-    if (image) return { source: image };
-    const hdr = pick(/(^|\/)data1\.hdr$/i);
-    if (hdr) return { source: hdr.includes("/") ? hdr.slice(0, hdr.lastIndexOf("/")) : "" };
-    if (pick(/\.(zip|7z|rar)$/i)) return { packed: true };
+    const order = (a, b) => depth(a) - depth(b) || (a < b ? -1 : 1);
+    const pick = (re) => names.filter((n) => re.test(n)).sort(order)[0];
+    const dirOf = (n) => (n.includes("/") ? n.slice(0, n.lastIndexOf("/")) : "");
+    const cabOf = (hdr) => {
+      const cab = names.find((n) => dirOf(n) === dirOf(hdr) && /(^|\/)data1\.cab$/i.test(n));
+      return cab ? sizeOf(cab) : 0;
+    };
+    const hdrs = names.filter((n) => /(^|\/)data1\.hdr$/i.test(n)).sort(order);
+    const small = hdrs.filter((h) => cabOf(h) > 0 && cabOf(h) < kBigCab).sort((a, b) => cabOf(a) - cabOf(b));
+    const withPatch = (d, patchHdr) => (patchHdr !== undefined ? Object.assign(d, { patch: dirOf(patchHdr) }) : d);
+    const image = pick(/\.cue$/i) || pick(/\.(iso|img)$/i);
+    if (image) return withPatch({ source: image }, small[0]);
+    if (hdrs.length === 1) {  // the disc, unless a small cabinet without the disc's VIDEO folder: the patch alone
+      const at = dirOf(hdrs[0]) ? dirOf(hdrs[0]) + "/" : "";
+      const movies = names.some((n) => n.toLowerCase().startsWith(at.toLowerCase() + "video/"));
+      return small.length && !movies ? { patchOnly: true } : { source: dirOf(hdrs[0]) };
+    }
+    if (hdrs.length > 1) {
+      const disc = [...hdrs].sort((a, b) => cabOf(b) - cabOf(a) || order(a, b))[0];
+      return withPatch({ source: dirOf(disc) }, small.find((h) => dirOf(h) !== dirOf(disc)));
+    }
+    if (pick(/\.(7z|rar)$/i)) return { packed: true };
     if (pick(/\.bin$/i)) return { nocue: true };
     return null;
   }
@@ -109,7 +129,8 @@ const gameFolder = (() => {
       route, name, mount,
       async manifest() {
         const list = [];
-        for (const [rel, h] of files) list.push([rel, open.has(rel) ? open.get(rel).size : (await file(rel)).size]);
+        for (const [rel, h] of files)
+          list.push([rel, open.has(rel) ? open.get(rel).size : h.size !== undefined ? h.size : (await file(rel)).size]);
         return list;
       },
       async readRange(rel, offset, length) {
@@ -259,20 +280,157 @@ const gameFolder = (() => {
     return handleSource(await walk(dir, new Set()), "copy", "the copy in this browser");
   }
 
+  // ZIPs (docs/web-trial.md, Disc images): a ZIP's entries listed from its central directory and mounted as
+  // <zip>#/<entry> beside it. A stored entry is a slice of the ZIP; a deflated one is inflated on its first read by
+  // the browser's DecompressionStream into a staging file in the site's storage, its CRC-32 and size checked, so
+  // only what the install reads is unpacked. Nothing is fetched.
+  const kZipStage = "mw3-zip-stage";
+  let zipN = 0, zipError = "";  // the first ZIP entry found damaged, for the install's words
+  const u16 = (b, o) => b[o] | (b[o + 1] << 8);
+  const u32 = (b, o) => (b[o] | (b[o + 1] << 8) | (b[o + 2] << 16) | (b[o + 3] << 24)) >>> 0;
+  const u64 = (b, o) => u32(b, o) + u32(b, o + 4) * 4294967296;
+  const bytesOf = async (blob, from, to) => new Uint8Array(await blob.slice(from, to).arrayBuffer());
+  async function zipList(zip) {
+    const tailAt = Math.max(0, zip.size - 65557), tail = await bytesOf(zip, tailAt, zip.size);
+    let e = -1;
+    for (let i = tail.length - 22; i >= 0; i--) if (u32(tail, i) === 0x06054b50) { e = i; break; }
+    if (e < 0) return null;
+    let count = u16(tail, e + 10), cdSize = u32(tail, e + 12), cdAt = u32(tail, e + 16);
+    if (cdAt === 0xffffffff || count === 0xffff) {  // ZIP64: its own end record, through the locator before
+      const loc = e - 20;
+      if (loc < 0 || u32(tail, loc) !== 0x07064b50) return null;
+      const z = await bytesOf(zip, u64(tail, loc + 8), u64(tail, loc + 8) + 56);
+      if (u32(z, 0) !== 0x06064b50) return null;
+      count = u64(z, 32), cdSize = u64(z, 40), cdAt = u64(z, 48);
+    }
+    const cd = await bytesOf(zip, cdAt, cdAt + cdSize), out = [];
+    const utf8 = new TextDecoder("utf-8"), latin = new TextDecoder("windows-1252");
+    for (let o = 0, k = 0; k < count && o + 46 <= cd.length; k++) {
+      if (u32(cd, o) !== 0x02014b50) return null;
+      const flags = u16(cd, o + 8), n = u16(cd, o + 28), x = u16(cd, o + 30), c = u16(cd, o + 32);
+      const ent = { method: u16(cd, o + 10), crc: u32(cd, o + 16), csize: u32(cd, o + 20), usize: u32(cd, o + 24),
+                    at: u32(cd, o + 42), name: ((flags & 0x800) ? utf8 : latin).decode(cd.subarray(o + 46, o + 46 + n)) };
+      for (let p = o + 46 + n; p + 4 <= o + 46 + n + x;) {  // ZIP64 sizes and offset, where the fields are full
+        const id = u16(cd, p), len = u16(cd, p + 2);
+        if (id === 1) {
+          let q = p + 4;
+          if (ent.usize === 0xffffffff) ent.usize = u64(cd, q), q += 8;
+          if (ent.csize === 0xffffffff) ent.csize = u64(cd, q), q += 8;
+          if (ent.at === 0xffffffff) ent.at = u64(cd, q);
+        }
+        p += 4 + len;
+      }
+      out.push(ent);
+      o += 46 + n + x + c;
+    }
+    return out;
+  }
+  const kCrc = (() => {
+    const t = new Uint32Array(256);
+    for (let i = 0; i < 256; i++) { let c = i; for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1; t[i] = c >>> 0; }
+    return t;
+  })();
+  function crcOn(c, b) {
+    for (let i = 0; i < b.length; i++) c = kCrc[(c ^ b[i]) & 255] ^ (c >>> 8);
+    return c;
+  }
+  function zipMember(zip, ent) {
+    let staged = null;
+    const start = async () => {
+      const h = await bytesOf(zip, ent.at, ent.at + 30);
+      if (u32(h, 0) !== 0x04034b50) throw new Error(`${ent.name}: the ZIP is damaged`);
+      return ent.at + 30 + u16(h, 26) + u16(h, 28);
+    };
+    return {
+      size: ent.usize,
+      async getFile() {
+        if (ent.method === 0) { const s0 = await start(); return zip.slice(s0, s0 + ent.usize); }
+        if (ent.method !== 8) throw new Error(`${ent.name}: packed in a way the page can't read (ZIP method ${ent.method})`);
+        if (!staged) staged = inflate(zip, await start(), ent).catch((e) => { staged = null; throw e; });
+        return staged;
+      },
+    };
+  }
+  async function inflate(zip, from, ent) {
+    const name = "z" + (++zipN);
+    const dir = await (await opfs()).getDirectoryHandle(kZipStage, { create: true });
+    const h = await dir.getFileHandle(name, { create: true });
+    let crc = ~0, n = 0, shown = 0;
+    const label = ent.name.split("/").pop();
+    const meter = new TransformStream({
+      transform(chunk, ctl) {
+        crc = crcOn(crc, chunk);
+        n += chunk.length;
+        if (n - shown > (8 << 20) || n === ent.usize) {
+          shown = n;
+          $("folder-progress").textContent = `Unpacking ${label}: ${(n / 1048576).toFixed(0)} of ${(ent.usize / 1048576).toFixed(0)} MB`;
+        }
+        ctl.enqueue(chunk);
+      },
+    });
+    const body = zip.slice(from, from + ent.csize).stream().pipeThrough(new DecompressionStream("deflate-raw")).pipeThrough(meter);
+    try {
+      if (!useWorker) await body.pipeTo(await h.createWritable());
+      else await workerWrite([kZipStage, name], await new Response(body).blob());
+    } catch (e) {  // the deflated data itself broken (or the browser short of space: said as the error)
+      if (e && e.name === "QuotaExceededError") throw e;
+      zipError = zipError || label;
+      throw new Error(`${ent.name} is damaged in the ZIP (${e.message || e})`);
+    }
+    if (n !== ent.usize || ((~crc) >>> 0) !== ent.crc) {
+      say(`trial: ${ent.name}: ${n} bytes, CRC ${((~crc) >>> 0).toString(16)} against ${ent.crc.toString(16)}`);
+      zipError = zipError || ent.name.split("/").pop();
+      throw new Error(`${ent.name} is damaged in the ZIP (its check does not match)`);
+    }
+    return h.getFile();
+  }
+  // What was picked, each ZIP's entries added beside it (rel -> {getFile, size?}); a ZIP that can't be read, left.
+  async function withZips(files) {
+    const out = new Map(files);
+    for (const [rel, h] of files) {
+      if (!/\.zip$/i.test(rel)) continue;
+      try {
+        const zip = await h.getFile();
+        const list = await zipList(zip);
+        for (const ent of list || []) if (!ent.name.endsWith("/")) out.set(`${rel}#/${ent.name}`, zipMember(zip, ent));
+      } catch (e) {
+        say(`trial: ${rel}: not read as a ZIP (${e.message || e})`);
+      }
+    }
+    return out;
+  }
+  async function dropZipStage() {
+    try { await (await opfs()).removeEntry(kZipStage, { recursive: true }); } catch (e) { /* none */ }
+  }
+
   // The install from the disc (docs/web-trial.md, Disc images): offered when what was picked is the disc. The
   // picked files are mounted at /src; web_install.cpp runs the native install_from_disc into /install; each file
   // it closes there goes into the site's storage as it is written (a staging folder), its memory let go and its
   // reads served from there; the finished install becomes the game's copy, the mark last, and the page starts over.
   const kStage = "mw3-install-stage";
   const staged = { n: 0, chain: Promise.resolve(), error: null, watching: false };
+  const kPatchDir = "#patch";
   function offerInstall(files, d, resolve, again) {
-    panel("That looks like the MechWarrior 3 disc. The page can install the game from it into this browser's " +
-          "private storage (about 400 MB, without the movies). Nothing is sent anywhere.", ["folder-install", again]);
+    panel("That looks like the MechWarrior 3 disc" + (d.patch !== undefined ? ", with the official 1.2 patch" : "") +
+          ". The page can install the game from it into this browser's private storage (about 400 MB, without the " +
+          "movies" + (d.patch !== undefined ? "; the patch put in" : "") + "). Nothing is sent anywhere.",
+          ["folder-install", again]);
     $("folder-install").onclick = () => {
-      Module.mw3Install = { source: "/src" + (d.source ? "/" + d.source : "") };
+      const under = (rel) => "/src" + (rel ? "/" + rel : "");
+      // The patch's own files (its folder holds no others) mounted apart at /src/#patch, so the patch importer,
+      // which reads every cabinet and ZIP under the folder it is given, sees the patch and nothing of the disc.
+      const all = new Map(files);
+      if (d.patch !== undefined) {
+        const at = d.patch ? d.patch + "/" : "";
+        for (const [rel, h] of files) {
+          const name = rel.slice(at.length);
+          if (rel.startsWith(at) && name && !name.includes("/")) all.set(kPatchDir + "/" + name, h);
+        }
+      }
+      Module.mw3Install = { source: under(d.source), patch: d.patch !== undefined ? under(kPatchDir) : "" };
       watchInstall(Module.FS);
       panel("Installing from the disc", []);
-      resolve(handleSource(files, "disc", "the disc", "/src/"));
+      resolve(handleSource(all, "disc", "the disc", "/src/"));
     };
   }
   const underInstall = (p) => typeof p === "string" && /^\/install/.test(p);
@@ -332,6 +490,9 @@ const gameFolder = (() => {
     if (ok && staged.error) ok = false, report.summary = "The install could not be kept: " + staged.error;
     const root = await opfs();
     let files = 0, bytes = 0;
+    if (!ok && zipError)
+      report.summary = `${zipError} is damaged inside its ZIP (its check does not match), so nothing was installed. ` +
+                       "Try another copy of the ZIP, or unpack it and pick what it holds.";
     if (ok) {
       try {
         await dropCopy();
@@ -374,6 +535,7 @@ const gameFolder = (() => {
       }
     }
     try { await root.removeEntry(kStage, { recursive: true }); } catch (e) { /* none */ }
+    await dropZipStage();
     report.ok = ok;
     report.copy = { files, bytes };
     Module.mw3Report && Module.mw3Report(JSON.stringify({ install: report }));
@@ -417,6 +579,9 @@ const gameFolder = (() => {
         }
       }
     } catch (e) { /* storage blocked */ }
+    // What an install cut short (the page closed meanwhile) left staged, dropped: it is begun again from the disc.
+    try { await (await opfs()).removeEntry(kStage, { recursive: true }); } catch (e) { /* none */ }
+    await dropZipStage();
     return route === "inplace" ? chooseInPlace() : chooseCopy();
   }
 
@@ -428,11 +593,13 @@ const gameFolder = (() => {
       const use = async (handle) => {
         const g = await gameIn(handle, new Set());
         if (!g) {
-          const all = await walk(handle, new Set());
+          const all = await withZips(await walk(handle, new Set()));
           const names = [...all.keys()];
-          const d = discIn(names);
+          const sizes = new Map();
+          for (const [rel, h] of all) sizes.set(rel, h.size !== undefined ? h.size : /data1\.cab$/i.test(rel) ? (await h.getFile()).size : 0);
+          const d = discIn(names, (n) => sizes.get(n) || 0);
           if (d && d.source !== undefined) offerInstall(all, d, ok, "folder-pick");
-          else panel(notGame(names, `"${handle.name || "That folder"}"`), ["folder-pick"]);
+          else panel(notGame(d, `"${handle.name || "That folder"}"`), ["folder-pick"]);
           return;
         }
         await remembered(handle).catch(() => {});
@@ -475,9 +642,9 @@ const gameFolder = (() => {
     return new Promise((ok) => {
       const copy = async (entries, names, picked) => {
         if (!entries) {
-          const d = discIn(names || []);
+          const d = discIn(names || [], (n) => (picked && picked.get(n) ? picked.get(n).size || 0 : 0));
           if (d && d.source !== undefined && picked) offerInstall(picked, d, ok, "folder-copy");
-          else panel(notGame(names || [], "That folder"), ["folder-copy"]);
+          else panel(notGame(d, "That folder"), ["folder-copy"]);
           return;
         }
         panel("", []);
@@ -490,11 +657,11 @@ const gameFolder = (() => {
         }
       };
       // The picker's files (each with its path under the picked folder); the test hands its own the same way.
-      api.pickedFiles = (files) => {
+      api.pickedFiles = async (files) => {
         if (!files.length) return;
         // Paths under the picked folder (its own name taken off), as the disc's install reads them.
         const under = (f) => f.webkitRelativePath.split("/").slice(1).join("/");
-        const picked = new Map(files.map((f) => [under(f), { getFile: async () => f }]));
+        const picked = await withZips(new Map(files.map((f) => [under(f), { size: f.size, getFile: async () => f }])));
         copy(entriesFromFiles(files), [...picked.keys()], picked);
       };
       $("folder-input").onchange = () => {
@@ -541,6 +708,6 @@ const gameFolder = (() => {
 
   const api = { choose, removeGameFiles, route, copyComplete, pickedFiles: null,
                 backedSize: (path) => { const n = backedNode(path); return n ? n.mw3Back.size : -1; },
-                readBacked, finishInstall, installProgress };
+                readBacked, finishInstall, installProgress, discIn };
   return api;
 })();
