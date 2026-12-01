@@ -4,6 +4,8 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <map>
+#include <string>
 #include <vector>
 
 #include "crt/msvc_math.h"
@@ -333,6 +335,18 @@ bool read_dfn(MechDfn& dfn) {
   HeadValues head;
   if (!read_head(dfn, &head)) return false;
   dfn.skins = read_skins(dfn.reader);
+  // Host-only stable identity for each native skin: scoped to this stock definition,
+  // its exact name and its duplicate occurrence (the name last), whatever the packs.
+  if (dfn.skins) {
+    const char* mech = mech_name(dfn.index);
+    std::map<std::string, int32_t> seen;
+    for (Skin* native : dfn.skins->skins) {
+      if (!native) continue;
+      const std::string label = native->name ? native->name : "";
+      native->selection_id = std::string("native:") + (mech ? mech : "") + ":" +
+                             std::to_string(seen[label]++) + ":" + label;
+    }
+  }
   // A mod row can borrow another mech's model while keeping its own skin list.
   platform::prepared::for_each_model_skin(
       *platform::prepared::configured_skin_catalog(), mech_model_name(dfn.index),
@@ -349,6 +363,7 @@ bool read_dfn(MechDfn& dfn) {
         // renderer consumes the shared identity instead of inventing bank names.
         for (SkinEntry* entry : primary->entries) added->push(entry, false);
         added->prepared_skin_index = prepared_index;
+        added->selection_id = prepared_skin_selection_id(skin.chassis, skin.name);
         // Catalogue display names are literal; "damage" is only special in the
         // original definition and must not replace its damage mask here.
         const auto row = dfn.skins->skins.size();

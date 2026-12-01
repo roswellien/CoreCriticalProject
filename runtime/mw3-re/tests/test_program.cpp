@@ -6450,6 +6450,39 @@ TEST(mission_with_its_files_gone_fails_with_a_box_headless) {
   }
 }
 
+TEST(per_mech_skin_identity) {
+  // Asset-free: entry-less skins, owned by their sets.
+  mech3::SkinSet set(3);
+  const bool added = set.add(new mech3::Skin("camo", 0)) &&
+                     set.add(new mech3::Skin("camo", 0)) && set.add(new mech3::Skin("desert", 0));
+  EXPECT(added);
+  if (!added || set.skins.size() != 3) return;
+  set.skins[0]->selection_id = "native:test:0:camo";
+  set.skins[1]->selection_id = "native:test:1:camo";
+  const std::string desert = mech3::prepared_skin_selection_id("test", "desert");
+  set.skins[2]->selection_id = desert;
+  EXPECT(set.resolve_selection(desert) == set.skins[2]);
+  EXPECT(set.resolve_selection(mech3::prepared_skin_selection_id("test", "Desert")) == set.skins[0]);
+  EXPECT(set.resolve_selection(mech3::prepared_skin_selection_id("other", "desert")) == set.skins[0]);
+  EXPECT(mech3::prepared_skin_selection_id("a", "b:c") != mech3::prepared_skin_selection_id("a:b", "c"));
+  mech3::Skin* const first = set.skins[0];
+  mech3::Skin* const second = set.skins[1];
+  // Duplicate labels: the name finds only the first, the identity each one.
+  EXPECT(set.named("camo") == first);
+  EXPECT(set.resolve_selection("native:test:0:camo") == first);
+  EXPECT(set.resolve_selection("native:test:1:camo") == second);
+  // A missing or empty identity falls back to the first valid skin.
+  EXPECT(set.resolve_selection("native:test:2:camo") == first);
+  EXPECT(set.resolve_selection("") == first);
+  // The same identity survives a reorder.
+  std::swap(set.skins[0], set.skins[1]);
+  EXPECT(set.resolve_selection("native:test:1:camo") == second);
+  EXPECT(set.resolve_selection("native:test:0:camo") == first);
+  EXPECT(set.resolve_selection("missing") == second);
+  mech3::SkinSet empty(0);
+  EXPECT(empty.resolve_selection("native:test:0:camo") == nullptr);
+}
+
 TEST(net_mech_made_from_a_record_c1m1_headless) {
   if (!have_game()) return;
   SavedMounts keep;
