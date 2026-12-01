@@ -281,7 +281,29 @@ and the world watch rebuilds on a move (unit tested on a door), but a lancemate
 following the player up onto it is for a playtest. Cost in a Release build: the
 worst search in these runs 16.8 ms, the median under 3 ms; building 768 places a
 frame about 2 ms (a tile in 11 frames; by work, not time, so a mission plays the
-same each run); the 9 tiles at the start 0.2 s. A failed search over the
+same each run); the 9 tiles at the start 0.2 to 0.45 s, now promised (below). A failed search over the
 widest window would cost 344 ms at once in Release, so a search runs over frames
 (`PathSearch`, 3000 cells a frame shared by all pilots): the same one has a worst
 frame of 4.0 ms over 99 frames, and backs off 5 to 60 s when it finds none.
+
+**The start's tiles are promised, not built (BT-10, 2026-11-30).** Building the
+3 x 3 tiles round the player at LAUNCH took 0.21 to 0.46 s natively in Release
+and 8 to 14 s in the web page, from Op 1 mission 4 on (the first mission with a
+lancemate on the grid). `nav_prebuild` now promises them (`Grid::promise`): each
+counts as built at once (the version moves as a build's does, the queue never
+asks for it), and each of its places is built the first time anything reads it
+(`cell`: a path, a line, a hold round a parked vehicle): its ground, its east
+and south neighbours' grounds, then its edges, which read only those. The rest
+are built by `service` over the first frames, 256 places a frame on a budget of
+its own (a tile in about 32 frames), so the first frames are no slower than
+before (c2m1's worst of the first 90 frames 17 ms, as before; 768 a frame made
+it 31). A place's cells come only from the world's static geometry (mechs and
+vehicles are left out), so built later or in another order they are the same:
+`MW3_NAV_CHECK=1` builds the 9 tiles at LAUNCH as before into a grid of their
+own and compares each promised tile when its work is done, or the places built
+so far when the next mission drops it. Over the seeded 20-mission chain: 78
+tiles, 39,335 places, all the same, and the chain's 1,001 lines are the same as
+before. LAUNCH to play is now 16 to 54 ms natively and 0.1 s in the page
+(`web-trial.md`). Tests:
+`nav_promised_tiles_read_as_tiles_built_at_once` and
+`nav_promised_tiles_build_over_frames_in_order_and_a_refresh_replaces_one`.

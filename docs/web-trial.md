@@ -976,21 +976,24 @@ Results (2026-11-30, the game served from the test server, headless Chrome):
 | A mission in a loaded world (to its briefing) | | 0.2 to 0.3 s | about the same |
 | LAUNCH to play, Op 1 missions 1 to 3 | | 0.1 to 0.3 s | 0.1 to 0.2 s |
 | LAUNCH to play, from Op 1 mission 4 on | 1.4 to 5.1 s (the grid alone) | 8 to 13 s (median 8.3) | 8 to 14.5 s (median 9.0) |
+| The same since BT-10 (2026-12-01, the grid promised) | 16 to 54 ms (Release) | 0.1 s every mission | |
 | JS heap at the end; wasm memory | | 34 MB; 172 MB | 30 MB; 172 MB |
 
 - **The only difference from the native chain is the movies.** With them,
   the native shows a frame more at the intro and at each operation's movie
   (its frame numbers run 1 and then 2 ahead); with `-nofmv` every line is the
   same.
-- **The wait at LAUNCH is ours, not the original's:** the improved AI's
-  walkability grid (`GameEngine::nav_prebuild`, W58,
-  `docs/lancemate-pathing.md`), the 3 by 3 tiles round the player built in
-  one go as play starts, once lancemates use the grid (Op 1 mission 4 on).
-  It takes 1.4 to 5.1 s natively and 7.9 to 14.4 s in the page (2.5 to 6.5
-  times as long; nearly all segment queries against the world's models).
-  Ways to shorten it, for both builds: build the tiles over the first frames
-  (`Grid::build` already takes a budget), or the far ones only when needed.
-  Not changed here: it is the AI's code.
+- **The wait at LAUNCH was ours, not the original's, and is gone (BT-10):**
+  the improved AI's walkability grid (`GameEngine::nav_prebuild`, W58,
+  `docs/lancemate-pathing.md`) built the 3 by 3 tiles round the player in
+  one go as play started, once lancemates use the grid (Op 1 mission 4 on):
+  1.4 to 5.1 s natively and 7.9 to 14.4 s in the page (nearly all segment
+  queries against the world's models). The tiles are now promised: each
+  place is built when the AI first reads it, the rest over the first frames.
+  Measured again on 2026-12-01 (JSPI, the same chain): before, 7.8 to 11.7 s
+  from Op 1 mission 4 on (median 8.2) and a whole run of 293 s; after, 0.1 s
+  for every mission and 155 s. The chain's 1,001 lines are the page's and
+  the native's alike, before and after.
 - What isn't checked here: shots of the briefings (the chain takes them
   through the native renderer), sound and music during the run (the run is
   muted), and a player's own pace (the frame clock runs the game as fast as

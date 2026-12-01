@@ -7,6 +7,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <algorithm>
 #include <cstring>
 #include <type_traits>
@@ -2929,6 +2930,8 @@ void hook_census_report(const char* key) {
 
 // Ours (W58, docs/lancemate-pathing.md): as play starts, the 3 x 3 tiles
 // round the player built when a pilot uses the grid (the lance starts by him).
+// BT-10: promised, not built here: each is built when first read or over the
+// first frames (nav::service), and reads as it would have built here.
 void GameEngine::nav_prebuild() {
   if (zfix::options().improved_ai) ai::nav::restart();
   void* p = mech_mission_player();
@@ -2940,18 +2943,45 @@ void GameEngine::nav_prebuild() {
   if (!any) return;
   float pos[3];
   mech_world_position(p, pos);
-  const auto t0 = std::chrono::steady_clock::now();
   ai::nav::Grid& g = ai::nav::grid();
   const int tx = ai::nav::tile_of(ai::nav::cell_of(pos[0])), tz = ai::nav::tile_of(ai::nav::cell_of(pos[2]));
+  // MW3_NAV_CHECK=1 (the tests): the tiles also built here as before, into a grid of
+  // their own, and each promised one compared with its copy when its work is done,
+  // or its built places when the next mission's restart drops it half done. The
+  // build's own flags only: holds and avoid marks come later, in both.
+  static ai::nav::Grid check;
+  const char* env = std::getenv("MW3_NAV_CHECK");
+  const bool checking = env && *env == '1';
+  g.on_promised_done = nullptr;
+  if (checking) {
+    check.reset(g.world());
+    for (int dz = -1; dz <= 1; ++dz)
+      for (int dx = -1; dx <= 1; ++dx) {
+        int budget = 1 << 30;
+        check.build(tx + dx, tz + dz, &budget);
+      }
+    g.on_promised_done = [](int x, int z, const ai::nav::Tile& t) {
+      using namespace ai::nav;
+      const Cell* c = check.cell(x * kTile, z * kTile, 0);
+      const uint16_t built = kNoGround | kWallE | kWallS | kLow;
+      int differ = 0, places = 0;
+      for (int i = 0; c && i < kTile * kTile; ++i) {
+        const int has = t.place.empty() ? 3 : t.place[i];
+        places += (has & 2) != 0;
+        for (int l = 0; has && l < kLevels; ++l) {
+          const Cell& a = t.cells[i * kLevels + l];
+          const Cell& b = c[i * kLevels + l];
+          differ += a.y != b.y || a.depth != b.depth || ((a.flags ^ b.flags) & (has & 2 ? built : built & ~(kWallE | kWallS))) ||
+                    (has & 2 && (a.east != b.east || a.south != b.south));
+        }
+      }
+      std::printf("mw3: nav check: tile %d,%d at %.3f s: %s (%d cells differ, %d of %d places)\n", x, z, ai::brain_hooks().now(),
+                  c && !differ ? "same" : "differs", differ, places, kTile * kTile);
+    };
+  }
   for (int dz = -1; dz <= 1; ++dz)
-    for (int dx = -1; dx <= 1; ++dx) {
-      int budget = 1 << 30;
-      g.build(tx + dx, tz + dz, &budget);
-    }
-  if (!quiet)
-    std::printf("mw3: nav: %d tiles round the player built in %lld ms\n", g.tiles_done(),
-                static_cast<long long>(
-                    std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count()));
+    for (int dx = -1; dx <= 1; ++dx) g.promise(tx + dx, tz + dz);
+  if (!quiet) std::printf("mw3: nav: %d tiles round the player promised\n", g.promised());
 }
 
 }  // namespace mech3
