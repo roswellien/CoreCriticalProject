@@ -111,7 +111,8 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{
 #endif
 
 [Files]
-Source: "{#Dist}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+; Never portable: the zip's portable.txt (and any user-data) stays out of the Setup (rekit/portable.h).
+Source: "{#Dist}\*"; DestDir: "{app}"; Excludes: "\portable.txt,\user-data"; Flags: ignoreversion recursesubdirs createallsubdirs
 #ifdef Alone
 ; The files earlier Setups installed, by name and sum, for an old install with no record ([Code], ClearOldInstall).
 Source: "..\package\known-files.txt"; DestDir: "{tmp}"; Flags: dontcopy

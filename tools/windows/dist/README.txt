@@ -156,6 +156,14 @@ Uninstalling the rebuild keeps this folder, and installing a new version
 keeps your pilots, saves, settings and mods. Your MechWarrior 3 install is
 only read, never changed. Deleting this folder resets everything.
 
+The portable zip (its name ends in -portable.zip) has a portable.txt beside
+mw3.exe, which keeps all of this in user-data in the game's own folder
+instead, with nothing in %APPDATA%. The first start copies in your pilots
+and settings from the folder above, if there are any. Delete portable.txt to
+use the folder above, or put one (any text file of that name) beside mw3.exe
+in a copy from the usual zip to make it portable. The usual zip and the
+Setup are not portable.
+
 mw3.log is written new at every start; the start before it is kept as
 mw3.old.log, so after a crash the crash's log is mw3.old.log if you have
 started the game again since.

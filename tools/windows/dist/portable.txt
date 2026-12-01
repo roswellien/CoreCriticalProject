@@ -1,0 +1,1 @@
+This copy keeps its files in user-data beside it. Delete this file to use your user folder instead.

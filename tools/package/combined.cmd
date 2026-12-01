@@ -9,6 +9,8 @@ rem   Mech3-PM-Setup-<pm v>.exe and Mech3-PM-<pm v>-win64.zip   mw3pm alone (bra
 rem                                                             under its old names: old_names.txt)
 rem   Mech1-Remake-<v>-win64.zip                                 mw1 and mw1data\ (mw1\tools\package on mw1), with a third ref
 rem   Mech1-Remake-Setup-<v>.exe                                 its installer, when that ref's script makes one (from 1.1.0)
+rem   and each zip's <zip>-portable.zip                         the same with portable.txt, for people (never an updater's:
+rem                                                             no catalog, recipe or old name; docs/windows.md, Packaging)
 rem and their SHA256SUMS (tools\package\sums.py; again over every platform's files once collected).
 rem Usage: tools\package\combined.cmd <main ref> <pm ref> [<mw1 ref>]   e.g. v1.3.0 pm-v1.2.4 mw1-v1.0.7
 rem The worktrees are build-pkg\main, build-pkg\pm and build-pkg\mw1 (ours, replaced each run); deps\ is joined into each.
@@ -31,6 +33,7 @@ call tools\windows\package.cmd || (popd & exit /b 1)
 popd
 copy /y "%W%\pm\build-win\dist\Mech3-PM-Setup-*.exe" "%OUT%\" >nul || exit /b 1
 copy /y "%W%\pm\build-win\dist\Mech3-PM-*-win64.zip" "%OUT%\" >nul || exit /b 1
+copy /y "%W%\pm\build-win\dist\Mech3-PM-*-win64-portable.zip" "%OUT%\" >nul || exit /b 1
 
 rem MechWarrior 1 Remake alone, when asked for (its own script on mw1, beside pm's untouched ones).
 if not "%~3"=="" (
@@ -38,6 +41,7 @@ if not "%~3"=="" (
   call mw1\tools\package\package.cmd || (popd & exit /b 1)
   popd
   copy /y "%W%\mw1\build-mw1-win\dist\Mech1-Remake-*-win64.zip" "%OUT%\" >nul || exit /b 1
+  copy /y "%W%\mw1\build-mw1-win\dist\Mech1-Remake-*-win64-portable.zip" "%OUT%\" >nul || exit /b 1
   copy /y "%W%\mw1\build-mw1-win\dist\Mech1-Remake-Setup-*.exe" "%OUT%\" >nul || exit /b 1
 )
 
@@ -49,6 +53,7 @@ set MW3_PKG_STEM=
 popd
 copy /y "%W%\main\build-win\dist\Mech3-Setup-*.exe" "%OUT%\" >nul || exit /b 1
 copy /y "%W%\main\build-win\dist\Mech3-*-win64.zip" "%OUT%\" >nul || exit /b 1
+copy /y "%W%\main\build-win\dist\Mech3-*-win64-portable.zip" "%OUT%\" >nul || exit /b 1
 rem Every program in the Windows zips carries the UTF-8 code page in its manifest (tools\package\code_page.py).
 python tools\package\code_page.py "%OUT%" || exit /b 1
 python tools\package\old_names.py "%OUT%" || exit /b 1

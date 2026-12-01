@@ -63,6 +63,7 @@ set NAME=%MW3_PKG_STEM%-%VER%-win64
 set DIST=build-win\dist\%NAME%
 if exist "%DIST%" rmdir /s /q "%DIST%"
 if exist "build-win\dist\%NAME%.zip" del "build-win\dist\%NAME%.zip"
+if exist "build-win\dist\%NAME%-portable.zip" del "build-win\dist\%NAME%-portable.zip"
 mkdir "%DIST%\licenses" || exit /b 1
 
 rem The three programs and the DLLs their builds copied beside them.
@@ -160,6 +161,14 @@ powershell -NoProfile -ExecutionPolicy Bypass -File extern\re-setup-kit\tools\fi
 if not defined MW3_PKG_LAUNCHER_ONLY findstr /l /c:"  setup-kit-settings.json" "%DIST%\rebuild-files.sha256" >nul || (echo the record does not list setup-kit-settings.json & exit /b 1)
 if not defined MW3_PKG_LAUNCHER_ONLY findstr /l /c:"  badge_mw3.png" "%DIST%\rebuild-files.sha256" >nul || (echo the record does not list badge_mw3.png & exit /b 1)
 tar -a -c -f "build-win\dist\%NAME%.zip" -C build-win\dist "%NAME%" || exit /b 1
+rem The portable zip for people, <zip>-portable.zip (rekit/portable.h): the same folder with portable.txt, which keeps
+rem the player's files in user-data beside the programs. The usual zip above stays unmarked: it is the one every
+rem updater fetches, and released ones would take the mark (docs/windows.md, Packaging). Its name never ends in
+rem -win64.zip (launchers up to 2.3.3 update themselves from any such zip). The mark is never recorded
+rem (files_manifest) and goes again before the Setup is made from this folder.
+copy /y tools\windows\dist\portable.txt "%DIST%\portable.txt" >nul || exit /b 1
+tar -a -c -f "build-win\dist\%NAME%-portable.zip" -C build-win\dist "%NAME%" || exit /b 1
+del "%DIST%\portable.txt" || exit /b 1
 
 rem The installer, MW3-Rebuild-Setup-<version>.exe (tools\windows\installer.iss),
 rem with Inno Setup's compiler: iscc on the PATH (scoop's shim), else its usual folders.
@@ -180,3 +189,4 @@ echo Setup:   build-win\dist\%MW3_PKG_STEM%-Setup-%VER%.exe
 :done
 echo Package: %DIST%
 echo Zip:     build-win\dist\%NAME%.zip
+echo Portable: build-win\dist\%NAME%-portable.zip

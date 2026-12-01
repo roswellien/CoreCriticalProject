@@ -95,7 +95,16 @@ collects:
   `deps\*` folder's own `LICENSE*`/`COPYING*` files under `licenses\`,
   pl_mpeg's, miniz's, and `licenses\ffmpeg-configuration.txt` (`mw3import
   --version`: FFmpeg's version and configure line, naming the libraries
-  built into its DLLs).
+  built into its DLLs);
+- `portable.txt` (`tools\windows\dist\`), in the portable zip only. After the usual zip, the same folder with
+  `portable.txt` (rekit/portable.h: a copy keeps the player's files in `user-data` beside the programs) becomes
+  `<zip>-portable.zip`, and the mark is deleted again before the Setup is made from the folder (`installer.iss`'s
+  `Excludes` leaves it out too). The usual zip stays unmarked because it is the one every updater fetches: released
+  kits' in-game updates (the catalog's `files.windows`, else the recipe) and launchers' game installs (the catalog's
+  `files`, then `assets`) by exact name, and launchers up to 2.3.3 their own update from any `BattleTech-Launcher-*`
+  ending in `-win64.zip`. None of them strips the mark, so a marked updater zip would turn every copy portable. The
+  portable zip has no catalog, recipe or old-names entry, and its name never ends in `-win64.zip`.
+  `tools/package/test_zip_portable.py` holds `package.cmd`, `installer.iss`, `combined.cmd` and `old_names.py` to that.
 
 **The installer**: then `MW3-Rebuild-Setup-<git describe>.exe` beside the
 zip, made by Inno Setup's compiler from `tools\windows\installer.iss`
