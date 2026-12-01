@@ -4704,7 +4704,7 @@ void check_campaign_lighting_and_policy() {
     require(c1m2_builtin.ambient_color ==
                     std::array<float, 3>{0.18f, 0.22f, 0.32f} &&
                 c1m2_builtin.ambient == 0.14f &&
-                c1m2_builtin.azimuth == 210.0f &&
+                c1m2_builtin.azimuth == 65.0f &&
                 c1m2_builtin.elevation == 25.0f &&
                 c1m2_builtin.color ==
                     std::array<float, 3>{0.46f, 0.56f, 0.74f} &&
@@ -4933,6 +4933,8 @@ void check_campaign_lighting_and_policy() {
   const auto *c1m2 = find_builtin_environment("c1m2");
   require(c1m2 && c1m2->env_lights.size() == 4 && c1m2->rain_intensity == 0.35f,
           "c1m2 light emitters mismatch");
+  require(c1m2->azimuth == 65.0f && c1m2->elevation == 25.0f,
+          "c1m2 moonlight angle mismatch");
 
   const auto *c1m3 = find_builtin_environment("c1m3");
   require(c1m3 && c1m3->has_lightning && c1m3->rain_intensity == 0.95f,

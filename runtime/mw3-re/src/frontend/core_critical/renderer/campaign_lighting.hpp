@@ -286,7 +286,7 @@ inline const std::vector<MissionEnvironment> &builtin_mission_database() {
        "Beachhead",
        "Nightfall / Early Night",
        "Light coastal drizzle",
-       210.0f,
+       65.0f,
        25.0f,
        {0.46f, 0.56f, 0.74f},
        0.34f, // Moonlight filtered through coastal clouds
