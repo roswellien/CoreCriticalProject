@@ -5653,7 +5653,9 @@ TEST(mission_c1m1_hud_zoom_drawn_headless) {
       // Ours (#485): the window at full size picks its light from the
       // reticle's state, one of its four images, with the lock in the steps too.
       auto* h = static_cast<mech3::Hud*>(mech3::program_mech_hud(mech3::mech_mission_player()));
-      if (h && h->reticle.zoom.zoom == 1.0f) {
+      // Ours (#715): the light shows once the window is drawn at full size,
+      // both its step ends full, not the step its scale reaches 1.
+      if (h && h->reticle.zoom.zoom == 1.0f && h->reticle.zoom.zoom_before_step == 1.0f) {
         ++light_frames;
         const int32_t light = h->reticle.zoom.light.current;
         if (light < 0 || light > 3) ++lights_out_of_range;
@@ -5687,6 +5689,131 @@ TEST(mission_c1m1_hud_zoom_drawn_headless) {
               lights_out_of_range, no_gauge_seen);
   EXPECT(light_frames > 0 && lights_out_of_range == 0);
   EXPECT(no_gauge_seen >= 0 && no_gauge_seen <= 3);
+  zrdr::close_archives(true);
+  mech3::reset_states();
+  reset_process_state();
+  mech3::options() = mech3::Options{};
+}
+
+// Ours (#715): between fixed steps the zoom window is drawn at the blend of its
+// last two step sizes, so it opens smoothly at any frame rate; each step still
+// sees its own exact scale, grown once a step.
+TEST(mission_c1m1_hud_zoom_opens_between_steps_headless) {
+  if (!have_game()) return;
+  SavedMounts keep;
+  zutl::mounts() = zutl::Mounts{};
+  zutl::mount(MW3_GAME_DIR);
+  zutl::set_write_dir(temp_dir("mission_zoom_blend_write"));
+  mech3::reset_states();
+  reset_process_state();
+  mech3::missions() = mech3::Missions{};
+  mech3::mech_types_forget();
+  mech3::player_controls_instance() = nullptr;
+  mech3::options() = mech3::Options{};
+  struct WidthGpu : platform::Render3D {  // a device, so the Direct3D paths run
+    int32_t drawn_width = -1;  // the zoom pass's depth clear: the window as drawn
+    int32_t create_texture(int, int, const uint8_t*, uint8_t) override { return 1; }
+    void release_texture(int32_t) override {}
+    void update_texture(int32_t, int, int, const uint8_t*) override {}
+    void set_viewport(int, int, int, int) override {}
+    void clear(bool, uint8_t, uint8_t, uint8_t) override {}
+    void clear_depth_rect(int, int, int width, int) override { drawn_width = width; }
+    void begin_scene() override {}
+    void end_scene() override {}
+    void draw(platform::Primitive, const platform::TLVertex*, int, const platform::DrawState&) override {}
+    void set_fog_color(uint8_t, uint8_t, uint8_t) override {}
+    void present() override {}
+  } gpu;
+  FakeWindow window;
+  FakeAlert alert;
+  FakeClock clock;
+  FakeScreen screen;
+  platform::SilentSoundOutput sound;
+  mech3::MountFiles files;
+  mech3::Platform p;
+  p.window = &window, p.alert = &alert, p.clock = &clock, p.movie_clock = &fast_movie_clock(), p.screen = &screen, p.sound = &sound, p.files = &files;
+  p.render = &gpu;
+  struct ModeHost : ztwod::Host {
+    mech3::GameEngine* e = nullptr;
+    int32_t video_mode() override { return e->video_mode(); }
+    const char* message_text(uint32_t id) override { return e->message(static_cast<int32_t>(id)); }
+    uint32_t format_message(char* buf, uint32_t size, uint32_t id, va_list args) override {
+      const std::string t = zutl::format_message_v(static_cast<int32_t>(id), args);
+      std::snprintf(buf, size, "%s", t.c_str());
+      return static_cast<uint32_t>(t.size());
+    }
+  } host;
+  std::vector<int32_t> step_widths;   // the window's width each step leaves
+  std::vector<float> step_scales;     // its scale each step leaves
+  int drawn_between = 0;              // draws after the same step as the last draw, at another width
+  size_t last_drawn_steps = 0;
+  int32_t last_drawn_width = -1;
+  int steps_left_blended = 0;         // steps that found a draw's blend still in place
+  bool opened = false;
+  {
+    mech3::GameEngine engine(p, "mech3.exe -nofmv");
+    engine.quiet = true;
+    host.e = &engine;
+    ztwod::set_host(&host);
+    mech3::Mech3App app(&engine);
+    mech3::set_app(&app);
+    EXPECT(app.init_instance());
+    mech3::GameEngine::Launch l;  // c1m1
+    engine.set_launch(l);
+    app.post_intro_ = &mech3::states().load;
+    auto zoom_window = []() -> mech3::HudZoomWindow* {
+      auto* h = static_cast<mech3::Hud*>(mech3::program_mech_hud(mech3::mech_mission_player()));
+      return h ? &h->reticle.zoom : nullptr;
+    };
+    mech3::after_each_step() = [&] {
+      mech3::HudZoomWindow* z = zoom_window();
+      if (!z || !opened) return;
+      if (z->drawing_blended) ++steps_left_blended;
+      step_widths.push_back(z->rect.right - z->rect.left);
+      step_scales.push_back(z->zoom);
+    };
+    int frames = 0;
+    engine.on_present = [&](int) {
+      if (app.current() != &mech3::states().core) return;
+      ++frames;
+      if (frames == 4) mech3::program_hud_mfd_mode(2), mech3::program_hud_zoom_show(), opened = true;
+      // on_present runs once the draw is over and the step's exact window is
+      // back; the size the zoom pass drew is its depth clear's.
+      // In render pixels (scaled from the window's), so drawn sizes are
+      // compared with each other: two draws after the same step that differ
+      // mean the size moved between steps.
+      if (gpu.drawn_width < 0) return;
+      const int32_t drawn = gpu.drawn_width;
+      gpu.drawn_width = -1;
+      if (step_widths.size() == last_drawn_steps && drawn != last_drawn_width) ++drawn_between;
+      last_drawn_steps = step_widths.size();
+      last_drawn_width = drawn;
+    };
+    CountingPump pump;
+    pump.stop = [&] { return frames >= 60; };
+    pump.limit = 3000;
+    app.run(pump);
+    mech3::after_each_step() = nullptr;
+    mech3::missions().cleanup(false);
+    app.stop_game();
+    app.exit_instance();
+    mech3::set_app(nullptr);
+    ztwod::set_host(nullptr);
+  }
+  // grow once a step: the scale moves by at most one step's 4.8/30 s.
+  int steps_grown_too_far = 0;
+  for (size_t i = 1; i < step_scales.size(); ++i)
+    if (step_scales[i] - step_scales[i - 1] > 4.8f / 30.0f + 1e-5f) ++steps_grown_too_far;
+  std::printf("  zoom blend: %zu steps, final scale %.2f, %d draws between step sizes, %d steps left blended, %d grown too far\n",
+              step_scales.size(), step_scales.empty() ? -1.0 : static_cast<double>(step_scales.back()), drawn_between,
+              steps_left_blended, steps_grown_too_far);
+  EXPECT(!step_scales.empty() && step_scales.back() == 1.0f);  // fully open
+  // The window takes 7 steps to open. Drawn at each step's size alone, at most
+  // the frame it first shows differs (1 seen without the blend); with it, most
+  // of the opening steps' second draws do (8 seen).
+  EXPECT(drawn_between >= 4);
+  EXPECT(steps_left_blended == 0);
+  EXPECT(steps_grown_too_far == 0);
   zrdr::close_archives(true);
   mech3::reset_states();
   reset_process_state();

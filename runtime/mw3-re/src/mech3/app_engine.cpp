@@ -1107,6 +1107,8 @@ void GameEngine::hud_update() {
 }
 void GameEngine::hud_in_steps(bool in_steps) { set_hud_in_steps(in_steps); }
 void GameEngine::hud_step() { program_hud_step(frame_dt()); }
+void GameEngine::hud_draw_begin(float alpha) { program_hud_draw_begin(alpha); }
+void GameEngine::hud_draw_end() { program_hud_draw_end(); }
 void GameEngine::hud_draw() {
   mods_edit_frame();  // ours: MODS's EDIT opens the editor on the mission's first frame
   editor_frame();

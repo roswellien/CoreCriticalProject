@@ -570,14 +570,21 @@ bool CoreState::frame() {
   // Ours (#485): drawn between the last two steps, then the exact transforms
   // back. A hidden arena run draws no world (app_mission.cpp), so none of it.
   const bool blend = fixed && !arena::arena_headless();
-  if (blend) zcls::interp::apply(mission_fixed_step().alpha());
+  const float alpha = blend ? mission_fixed_step().alpha() : 0.0f;
+  if (blend) {
+    zcls::interp::apply(alpha);
+    en.hud_draw_begin(alpha);  // ours (#715): the zoom window's size, as apply did the cameras
+  }
   switch (renderer_) {
     case kSoftware: stop = draw_software(veh, flag); break;
     case kDoubled: stop = draw_doubled(veh, flag); break;
     case kHardware: stop = draw_hardware(veh, flag); break;
     default: break;  // the original calls through a null object here
   }
-  if (blend) zcls::interp::restore();
+  if (blend) {
+    en.hud_draw_end();
+    zcls::interp::restore();
+  }
   if (stop) {
     if (en.vcall(en.field32(en.pilot(), 0x6c), 0x2c, {}) != 3) return true;
     en.message_box_quit_prompt(message_box_);

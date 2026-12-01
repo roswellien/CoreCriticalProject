@@ -1520,6 +1520,11 @@ void HudZoomWindow::toggle_lock() {
 
 // Mech3.exe 1.2 @ 0x004438f0
 void HudZoomWindow::set_rect(int32_t px, int32_t py, int32_t w, int32_t h) {
+  if (!drawing_blended) {  // ours (#715): the step's call, which draw_end repeats
+    rect_args[0] = px, rect_args[1] = py, rect_args[2] = w, rect_args[3] = h;
+    has_rect_args = true;
+    rect_zoom_used = zoom;
+  }
   int32_t sw = crt::msvc_ftol(static_cast<float>(w) * zoom);
   int32_t sh = crt::msvc_ftol(static_cast<float>(h) * zoom);
   if (sw < 2) sw = 2;
@@ -2968,10 +2973,37 @@ void HudZoomWindow::update(float dt) {
 }
 
 void HudZoomWindow::grow(float dt) {
+  if (hud_in_steps()) zoom_before_step = zoom;  // ours (#715): the drawn scale's other end
   const bool hidden = (flags & ztwod::kHidden) != 0;
   zoom -= dt * (hidden ? 7.0f : -4.8f);
   if (zoom > 1.0f) zoom = 1.0f;
   else if (zoom < 0.0f) zoom = 0.0f;
+}
+
+void HudZoomWindow::step_done() {
+  rect_zoom_previous = rect_zoom_current;
+  rect_zoom_current = rect_zoom_used;
+}
+
+void HudZoomWindow::draw_begin(float alpha) {
+  draw_end();  // a blend left open (its draw_end missed) never becomes the step's state
+  if (!has_rect_args) return;
+  zoom_exact = zoom;
+  drawing_blended = true;
+  const float drawn_rect_zoom = rect_zoom_previous + (rect_zoom_current - rect_zoom_previous) * alpha;
+  zoom = drawn_rect_zoom;
+  set_rect(rect_args[0], rect_args[1], rect_args[2], rect_args[3]);
+  // The draw's other readers of the scale (the light at full size, the early
+  // returns while shut) see the blend of grow's two step values.
+  zoom = zoom_before_step + (zoom_exact - zoom_before_step) * alpha;
+}
+
+void HudZoomWindow::draw_end() {
+  if (!drawing_blended) return;
+  zoom = rect_zoom_current;  // the scale the step's own set_rect call used
+  set_rect(rect_args[0], rect_args[1], rect_args[2], rect_args[3]);
+  zoom = zoom_exact;
+  drawing_blended = false;
 }
 
 // Mech3.exe 1.2 @ 0x004441a0: the reticle itself only while the zoom window
@@ -3534,6 +3566,9 @@ void Hud::update(float dt) {
 // camera update, as in the exe's frame just before its aim state): from the
 // exact view, and through the zoom window's camera, which the steps place.
 void Hud::lock_step(float dt) {
+  // Ours (#715): the step works on the exact window, even if a draw's
+  // draw_end was missed (the viewed mech changed between begin and end).
+  reticle.zoom.draw_end();
   if (!mech) return;
   HudHooks& h = hud_hooks();
   if (reticle.state == 5)
@@ -3543,8 +3578,13 @@ void Hud::lock_step(float dt) {
   // from (follow) and TARGET projects through: grown or shrunk here, where
   // the exe's reticle update did it, between the aim state and the lock timer.
   reticle.zoom.grow(dt);
+  reticle.zoom.step_done();  // ours (#715): this step's size, for drawing between steps
   reticle.lock_tick(dt);
   reticle.state = 5;
 }
+
+void Hud::draw_begin(float alpha) { reticle.zoom.draw_begin(alpha); }
+
+void Hud::draw_end() { reticle.zoom.draw_end(); }
 
 }  // namespace mech3

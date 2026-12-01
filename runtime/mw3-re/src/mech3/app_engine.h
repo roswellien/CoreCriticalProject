@@ -656,6 +656,8 @@ class GameEngine : public Engine {
   void hud_update() override;  // 0x0040fac0: the HUD frame, its parts in the exe's order
   void hud_in_steps(bool in_steps) override;
   void hud_step() override;
+  void hud_draw_begin(float alpha) override;
+  void hud_draw_end() override;
   void hud_draw() override;    // 0x0040e4b0: the game editor's frame (game_editor)
   Handle pilot_hud(Handle data) override;          // 0x00430aa0 on the MechData
   void hud_static(Handle hud, float dt) override;  // 0x0043cd20

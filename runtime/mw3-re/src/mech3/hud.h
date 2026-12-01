@@ -500,6 +500,27 @@ class HudZoomWindow : public HudZoomView {
   HudLight light{4};                 // +0x630 hud_zoomoff, on, over, cant
   ztwod::Frame frame;                // +0x700 the circle
   ztwod::PolyLine box;               // +0x754 (vtable 0x005c0580)
+
+  // Ours (#715): the window drawn between fixed steps at the blend of its last
+  // two step sizes. A step sizes it (follow, from the mech update) before it
+  // grows the scale (Hud::lock_step), so the rect a step leaves uses the scale
+  // from before that step's grow: the blend is of the scale set_rect used.
+  // Called once a step from Hud::lock_step, after grow.
+  void step_done();
+  // Around a frame drawn between steps (CoreState::frame): draw_begin sizes the
+  // window at the blend and gives the draw's other readers the blended scale;
+  // draw_end puts back exactly what the step left, by calling set_rect with the
+  // step's own inputs, never through follow's shown-or-scaled check.
+  void draw_begin(float alpha);
+  void draw_end();
+  int32_t rect_args[4] = {};         // ours: the last step's set_rect inputs (x, y, width, height)
+  bool has_rect_args = false;        // ours: set_rect has run in a step
+  float rect_zoom_used = 0.0f;       // ours: the scale that set_rect call used
+  float rect_zoom_previous = 0.0f;   // ours: rect_zoom_used as of the step before the last
+  float rect_zoom_current = 0.0f;    // ours: rect_zoom_used as of the last step
+  float zoom_before_step = 0.0f;     // ours: the scale before the last step's grow
+  float zoom_exact = 0.0f;           // ours: the step's scale, kept while the draw has the blend
+  bool drawing_blended = false;      // ours: between draw_begin and draw_end
 };
 
 // The reticle (vtable 0x005c0688, 0x95c bytes): its images by state and the
@@ -1106,6 +1127,10 @@ class Hud : public ztwod::Layer {
   // Ours (#485): update's missile lock (the reticle's aim state, its timers),
   // once a fixed step while hud_in_steps(); update then leaves it out.
   void lock_step(float dt);
+  // Ours (#715): around a frame drawn between fixed steps, the zoom window at
+  // its blended size, then back as the step left it (HudZoomWindow::draw_begin).
+  void draw_begin(float alpha);
+  void draw_end();
   void draw3d(float dt);             // 0x0043c6b0: the Direct3D pass (from the mech's 0x0041cd90)
   void data_update(float dt);        // 0x0043c390: the game's numbers into the pieces (from 0x0040f8d0)
   void reset();                      // 0x0043be10

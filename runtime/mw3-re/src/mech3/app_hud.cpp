@@ -1050,6 +1050,18 @@ void program_hud_step(float dt) {
   if (Mech* m = program_view_mech()) hud_step(*m, dt);
 }
 
+// Ours (#715): the viewed mech's zoom window at its blended size for a frame
+// drawn between fixed steps, then back as the step left it.
+void program_hud_draw_begin(float alpha) {
+  Mech* m = program_view_mech();
+  if (Hud* h = m && m->pilot ? pilot_hud(*m->pilot) : nullptr) h->draw_begin(alpha);
+}
+
+void program_hud_draw_end() {
+  Mech* m = program_view_mech();
+  if (Hud* h = m && m->pilot ? pilot_hud(*m->pilot) : nullptr) h->draw_end();
+}
+
 // Ours (#485): the viewed mech's zoom window camera, placed in each fixed step
 // from the exact player camera and reticle point whenever a draw would show
 // the window (interp::prepare_cameras, before it prepares the step's cameras).
