@@ -775,11 +775,11 @@ add_test(NAME mw3tests COMMAND mw3tests)
 
 # The browser build (docs/web-trial.md), a feasibility test: Emscripten only
 # (emcmake cmake -B build-web), SDL3 and SDL3_ttf from Emscripten's ports.
-# MW3_WEB_ASYNC: ASYNCIFY runs in every browser; JSPI is smaller and faster
-# where the browser has it.
+# Two builds from the same objects: mw3-jspi.js (JSPI, the browser's own stack
+# switching: smaller and faster) and mw3.js (Asyncify, every browser); the page
+# loads the first where the browser has JSPI (docs/web-trial.md, How the loop runs).
 if(EMSCRIPTEN)
-  set(MW3_WEB_ASYNC "ASYNCIFY" CACHE STRING "How the main loop gives the browser its turn: ASYNCIFY or JSPI")
-  add_executable(mw3web
+  add_library(mw3web_objs OBJECT
     src/frontend/web/web_main.cpp
     src/frontend/web/web_render3d.cpp
     src/frontend/web/web_files.cpp
@@ -794,13 +794,20 @@ if(EMSCRIPTEN)
     src/frontend/sdl/held_keys.cpp
     src/frontend/sdl/sdl_focus.cpp
     src/frontend/sdl/sdl_sound.cpp)
-  target_compile_options(mw3web PRIVATE --use-port=sdl3 --use-port=sdl3_ttf)
-  target_link_libraries(mw3web PRIVATE mw3core)
-  # The native builds' main thread has megabytes of stack; the game's frames need it.
-  target_link_options(mw3web PRIVATE --use-port=sdl3 --use-port=sdl3_ttf -s${MW3_WEB_ASYNC} -sSTACK_SIZE=8MB
-                      -sASYNCIFY_STACK_SIZE=1MB -sMIN_WEBGL_VERSION=2 -sMAX_WEBGL_VERSION=2 -Wl,--wrap=fopen -lidbfs.js -sALLOW_MEMORY_GROWTH -sMAXIMUM_MEMORY=4GB -sFORCE_FILESYSTEM
-                      -sEXPORTED_RUNTIME_METHODS=FS,IDBFS,UTF8ToString,stringToNewUTF8,HEAPU8,addRunDependency,removeRunDependency)
+  target_compile_options(mw3web_objs PRIVATE --use-port=sdl3 --use-port=sdl3_ttf)
+  target_link_libraries(mw3web_objs PRIVATE mw3core)
+  foreach(variant mw3web mw3web_jspi)
+    add_executable(${variant} $<TARGET_OBJECTS:mw3web_objs>)
+    target_link_libraries(${variant} PRIVATE mw3core)
+    # The native builds' main thread has megabytes of stack; the game's frames need it.
+    target_link_options(${variant} PRIVATE --use-port=sdl3 --use-port=sdl3_ttf -sSTACK_SIZE=8MB
+                        -sMIN_WEBGL_VERSION=2 -sMAX_WEBGL_VERSION=2 -Wl,--wrap=fopen -lidbfs.js -sALLOW_MEMORY_GROWTH -sMAXIMUM_MEMORY=4GB -sFORCE_FILESYSTEM
+                        -sEXPORTED_RUNTIME_METHODS=FS,IDBFS,UTF8ToString,stringToNewUTF8,HEAPU8,addRunDependency,removeRunDependency)
+  endforeach()
+  target_link_options(mw3web PRIVATE -sASYNCIFY -sASYNCIFY_STACK_SIZE=1MB)
+  target_link_options(mw3web_jspi PRIVATE -sJSPI)
   set_target_properties(mw3web PROPERTIES OUTPUT_NAME mw3 SUFFIX ".js" RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/web")
+  set_target_properties(mw3web_jspi PROPERTIES OUTPUT_NAME mw3-jspi SUFFIX ".js" RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/web")
   foreach(f index.html game-folder.js mw3-page.js read-test.html)
     configure_file(src/frontend/web/page/${f} "${CMAKE_BINARY_DIR}/web/${f}" COPYONLY)
   endforeach()

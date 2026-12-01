@@ -459,6 +459,7 @@ var Module = {
     r.read_ms = Math.round(trial.readMs);
     r.misses = trial.misses;
     r.source = source ? source.route : null;
+    r.async = Module.mw3Async;
     r.page_ms = Math.round(performance.now() - trial.started);
     if (performance.memory) r.js_heap_mb = +(performance.memory.usedJSHeapSize / 1048576).toFixed(1);
     r.wasm_heap_mb = +(Module.HEAPU8.length / 1048576).toFixed(1);
@@ -474,3 +475,18 @@ var Module = {
   onAbort: (what) => { say("abort: " + what); flushLines(); post("/result", JSON.stringify({ abort: String(what) })); },
 };
 window.addEventListener("error", (e) => { say("page error: " + e.message); });
+
+// The build: JSPI where the browser has it (smaller, faster), else Asyncify (docs/web-trial.md, How the loop
+// runs). ?async=jspi|asyncify, or the test server's choice (window.mw3Async), picks one.
+const build = (() => {
+  const want = window.mw3Async || new URLSearchParams(location.search).get("async");
+  if (want === "jspi" || want === "asyncify") return want;
+  return typeof WebAssembly.Suspending === "function" ? "jspi" : "asyncify";
+})();
+Module.mw3Async = build;
+say("trial: the " + build + " build");
+{
+  const s = document.createElement("script");
+  s.src = build === "jspi" ? "mw3-jspi.js" : "mw3.js";
+  document.body.appendChild(s);
+}

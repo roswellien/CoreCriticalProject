@@ -7,7 +7,13 @@ only: it stands for the player's own folder) and its file list at
 /game-manifest.json. The page's log lines and its result arrive by POST and
 go to files in --out.
 
-  serve.py --page <built page dir> --game <MW3 folder> --out <dir> [--port 8770] [--skip video] [--files <dir>]
+  serve.py --page <built page dir> [--game <MW3 folder>] [--out <dir>] [--port 8770] [--skip video] [--files <dir>]
+           [--async jspi|asyncify]
+
+Without --game the page has no listing and asks for the player's own folder,
+as on a static host (a try by hand: tools/web_trial/README.md). Without --out
+the page's posts are dropped. --async (else $MW3_WEB_ASYNC) makes the page
+load that build whatever the browser has, so the tests run either.
 
 --files serves a folder at /files/ (a renderer recording, docs/web-trial.md);
 a POST to /file/<name> writes <name> into --out (the replay's frames).
@@ -41,22 +47,26 @@ def manifest(game, skip):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--page", required=True)
-    ap.add_argument("--game", required=True)
-    ap.add_argument("--out", required=True)
+    ap.add_argument("--game", default=None)
+    ap.add_argument("--out", default=None)
+    ap.add_argument("--async", dest="build", default=os.environ.get("MW3_WEB_ASYNC", ""), choices=["", "jspi", "asyncify"])
     ap.add_argument("--port", type=int, default=8770)
     ap.add_argument("--skip", action="append", default=[], help="a top folder left out (video)")
     ap.add_argument("--files", default=None, help="a folder served at /files/")
     ap.add_argument("--extra", action="append", default=[], help="REL=FILE: a file added to the game folder")
     a = ap.parse_args()
-    page, game, out = (os.path.realpath(p) for p in (a.page, a.game, a.out))
+    page = os.path.realpath(a.page)
+    game = os.path.realpath(a.game) if a.game else None
+    out = os.path.realpath(a.out) if a.out else None
     files = os.path.realpath(a.files) if a.files else None
-    os.makedirs(out, exist_ok=True)
+    if out:
+        os.makedirs(out, exist_ok=True)
     extras = {}
     for e in a.extra:
         rel, _, path = e.partition("=")
         extras[rel.strip("/")] = os.path.realpath(path)
     listing = json.dumps(manifest(game, {s.lower() for s in a.skip}) +
-                         [[rel, os.path.getsize(p)] for rel, p in extras.items()]).encode()
+                         [[rel, os.path.getsize(p)] for rel, p in extras.items()]).encode() if game else None
 
     class Handler(http.server.SimpleHTTPRequestHandler):
         def end_headers(self):
@@ -70,6 +80,8 @@ def main():
             if p.startswith("/game/") and p[len("/game/"):] in extras:
                 return extras[p[len("/game/"):]]
             if p.startswith("/game/"):
+                if not game:
+                    return os.path.join(page, "-")
                 base, rel = game, p[len("/game/"):]
             elif p.startswith("/files/") and files:
                 base, rel = files, p[len("/files/"):]
@@ -79,7 +91,17 @@ def main():
             return full if full == base or full.startswith(base + os.sep) else os.path.join(page, "-")
 
         def do_GET(self):
-            if self.path.split("?")[0] == "/game-manifest.json":
+            if self.path.split("?")[0] in ("/", "/index.html") and a.build:  # the build the test asked for
+                with open(os.path.join(page, "index.html"), "rb") as f:
+                    body = f.read().replace(b'<script src="game-folder.js">',
+                                            f'<script>window.mw3Async = "{a.build}";</script>\n<script src="game-folder.js">'.encode())
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            if self.path.split("?")[0] == "/game-manifest.json" and listing is not None:
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(listing)))
@@ -115,7 +137,7 @@ def main():
             if self.path.startswith("/file/"):
                 n = os.path.basename(urllib.parse.unquote(self.path[len("/file/"):]))
                 name = n if n and not n.startswith(".") and n not in ("page.log", "result.json") else None
-            if name:
+            if name and out:
                 with open(os.path.join(out, name), "ab" if name == "page.log" else "wb") as f:
                     f.write(body)
             self.send_response(204)
@@ -126,7 +148,8 @@ def main():
 
     http.server.SimpleHTTPRequestHandler.extensions_map[".wasm"] = "application/wasm"
     srv = http.server.ThreadingHTTPServer(("127.0.0.1", a.port), Handler)
-    print(f"serving on http://127.0.0.1:{a.port}/ ({len(json.loads(listing))} game files)", flush=True)
+    games = f"{len(json.loads(listing))} game files" if listing else "no game files: the page asks for your folder"
+    print(f"serving on http://127.0.0.1:{a.port}/ ({games})", flush=True)
     srv.serve_forever()
 
 

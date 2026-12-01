@@ -94,9 +94,22 @@ the pausing:
   unwind and rewind its own stack, which makes the wasm about 65% larger
   (9.9 MB against 6.0 MB) and the game's frame about 7% slower.
 - **JSPI** uses the browser's own stack switching. It is smaller and faster,
-  but only browsers that have shipped it can run it. The build takes either
-  (`-DMW3_WEB_ASYNC=JSPI`), so the page could pick by what the browser
-  supports.
+  but only browsers that have shipped it can run it.
+
+Both are built from the same objects: `mw3-jspi.js` (6.2 MB of wasm) and
+`mw3.js` (Asyncify, 10.1 MB). The page loads the JSPI build where
+`WebAssembly.Suspending` exists, else Asyncify; `?async=jspi|asyncify`
+overrides. The test server's `--async` (or `MW3_WEB_ASYNC`) makes the page
+load one build whatever the browser has, so every web test runs on either.
+All of them pass on both. `tests/web/test_async_web.py` checks the choice:
+
+- Chrome as it is: JSPI.
+- With `WebAssembly.Suspending` removed before the page runs: Asyncify.
+- `?async=asyncify`: Asyncify.
+
+Each case's files are read right through that build. Breaks, each caught:
+always Asyncify fails the first case; always JSPI fails the second (the
+JSPI build does not run there).
 
 Between frames the loop spins through its passes, as it does natively
 (millions of passes in a minute), so one core stays busy while the game
@@ -549,14 +562,14 @@ renderer's line depends on when that backend reaches a release.
 | Pointer lock and gamepads | done | The browser's pointer lock as a native window's held mouse; the standard pads as natively (Input) |
 | Saves | done | The write folder in IndexedDB, stored on every change; export and import as one ZIP (Saves) |
 | The page, with both storage routes | done | Folder access remembered (Chrome, Edge), the copy without the movies (Firefox, Safari), dropped after a month unused, a remove button that keeps the saves, the native start check (The game folder in the page) |
-| JSPI where the browser has it | 1 | A second build with JSPI for browsers that have it, Asyncify for the rest, chosen by the page |
+| JSPI where the browser has it | done | Both builds, the page loading JSPI where the browser has it (How the loop runs) |
 | Hosting on a static host | 1 | A build that writes the page's files, compressed, with cache headers; published by the repo's CI to a static host, nothing processed on our servers |
 | The campaign run through | 1–2 | A whole campaign in the browser: a pilot made, missions won and lost, the between-mission screens, movies skipped cleanly, saves across a reload; the idle yield on spinning passes |
 
 Total to a playable campaign trial: **15 to 19 sittings**, of which the
 renderer's 4 to 5, the range reads' 2, sound's 1 to 2, input's 1 to 2,
-saves' 2 and the page's 2 are done, leaving 3 to 4: JSPI, hosting and the
-campaign run.
+saves' 2, the page's 2 and JSPI's 1 are done, leaving 2 to 3: hosting and
+the campaign run.
 
 ## Changes to shared code
 
