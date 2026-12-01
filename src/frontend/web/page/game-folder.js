@@ -61,7 +61,7 @@ const gameFolder = (() => {
   // What to say of a folder that holds no game and no disc the page can install from (discIn's word): the patch
   // alone, a .7z or .rar, a .bin without its .cue, else what to pick (docs/web-trial.md, Disc images).
   const kWant = "your installed MechWarrior 3 folder (the one with Mech3.exe), or the folder with your disc image " +
-                "(.cue and .bin, or .iso)";
+                "(.cue and .bin, or .iso, loose or in a .zip)";
   function notGame(d, label) {
     if (d && d.patchOnly)
       return `${label} has the official 1.2 patch, but not the disc. Put the patch in one folder with your disc ` +

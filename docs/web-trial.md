@@ -307,7 +307,7 @@ before the game starts:
   listing uses it, unless `?source=folder`.
 - **What the page asks for:** "your installed MechWarrior 3 folder (the one
   with Mech3.exe), or the folder with your disc image (.cue and .bin, or
-  .iso)". A folder holding a disc image (`.cue`,
+  .iso, loose or in a .zip)". A folder holding a disc image (`.cue`,
   `.bin`, `.iso`, `.img`, or a `.zip`, `.7z` or `.rar` of one) or the disc's
   own files (`DATA1.CAB`/`DATA1.HDR`) is offered the install from the disc
   (below); a packed one is told to unpack it. Any other folder is told what to
