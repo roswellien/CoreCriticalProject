@@ -9,6 +9,7 @@
 #include <cstring>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 
 namespace mw34::sun {
 struct Settings {
@@ -50,7 +51,34 @@ struct Settings {
   float sdr_shadow_lift{0.f};
   float sdr_extra_shadow_lift{0.f};
   float sdr_ambient_multiplier{1.f};
+  // Opt-in sun/moon disc angular diameter in degrees; 0 disables the disc and
+  // keeps the legacy 3x3 shadow filter.
+  float disc_width{0.f};
 };
+
+struct TestOverride {
+  bool enabled{};
+  float strength{0.f};
+  float ambient{0.f};
+  // Angular diameter of the rendered light disc in degrees.
+  float disc_width{0.f};
+};
+
+inline bool apply_test_override(Settings &settings,
+                                const TestOverride &override,
+                                std::string_view lighting_id,
+                                bool profile_active) {
+  const bool supported_mission =
+      lighting_id == "c1m1" || lighting_id == "c1m2";
+  if (!override.enabled || !profile_active || !settings.enabled ||
+      !supported_mission) {
+    return false;
+  }
+  settings.strength = override.strength;
+  settings.ambient = override.ambient;
+  settings.disc_width = override.disc_width;
+  return true;
+}
 // One colour selection for both mission haze and edge fog, including frame gaps.
 // Campaign lighting already owns this replacement; never change authored ZBD colours.
 inline std::array<float, 3> fog_color(const Settings &settings,
@@ -223,7 +251,10 @@ inline Uniform uniform(const std::array<float, 12> &normal, const Settings &s) {
   u.normal = normal;
   u.direction = {float(std::cos(el) * std::cos(az)), float(std::sin(el)),
                  float(std::cos(el) * std::sin(az)), s.strength};
-  u.color = {s.color[0], s.color[1], s.color[2], 0};
+  // color[3] stores the light disc angular radius in radians (half of
+  // disc_width in degrees) so the shader can test sunColor.w > 0.0.
+  u.color = {s.color[0], s.color[1], s.color[2],
+             float(s.disc_width * radians * 0.5)};
   u.ambient = {s.ambient * s.ambient_color[0], s.ambient * s.ambient_color[1],
                s.ambient * s.ambient_color[2], 0.f};
   u.extra = {0, s.normal_strength, s.shadow_debug ? 1.f : 0.f, 0};

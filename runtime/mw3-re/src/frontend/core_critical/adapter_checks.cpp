@@ -4236,6 +4236,287 @@ void check_campaign_lighting_and_policy() {
               c1m1_lift.sdr_extra_shadow_lift == 0.f &&
               base.sdr_extra_shadow_lift == 0.f,
           "C1M2 SDR tuning leaked into other missions");
+  {
+    constexpr double pi = 3.14159265358979323846;
+    const std::array<float, 12> identity_normal{
+        1.f, 0.f, 0.f, 0.f, 0.f, 1.f, 0.f, 0.f, 0.f, 0.f, 1.f, 0.f};
+    auto same_other_settings = [](const mw34::sun::Settings &a,
+                                  const mw34::sun::Settings &b) {
+      return a.enabled == b.enabled && a.normals == b.normals &&
+             a.shadows == b.shadows && a.shadow_debug == b.shadow_debug &&
+             a.weather_enabled == b.weather_enabled && a.azimuth == b.azimuth &&
+             a.elevation == b.elevation &&
+             a.normal_strength == b.normal_strength &&
+             a.ground_normal_strength == b.ground_normal_strength &&
+             a.shadow_range == b.shadow_range &&
+             a.shadow_bias == b.shadow_bias &&
+             a.shadow_darkness == b.shadow_darkness &&
+             a.shadow_size == b.shadow_size && a.color == b.color &&
+             a.ambient_color == b.ambient_color && a.sky_tint == b.sky_tint &&
+             a.haze_scale == b.haze_scale && a.haze_color == b.haze_color &&
+             a.sky_active == b.sky_active && a.haze_active == b.haze_active &&
+             a.haze_manual == b.haze_manual && a.sky_manual == b.sky_manual &&
+             a.sky_shading == b.sky_shading &&
+             a.suppress_sky == b.suppress_sky &&
+             a.sky_source == b.sky_source &&
+             a.sky_brightness == b.sky_brightness &&
+             a.glow_strength == b.glow_strength &&
+             a.glow_focus == b.glow_focus &&
+             a.anti_brightness == b.anti_brightness &&
+             a.anti_saturation == b.anti_saturation &&
+             a.anti_haze == b.anti_haze && a.horizon_low == b.horizon_low &&
+             a.horizon == b.horizon && a.glow_color == b.glow_color &&
+             a.rain_wetness == b.rain_wetness &&
+             a.dust_intensity == b.dust_intensity &&
+             a.heat_shimmer == b.heat_shimmer && a.lava_glow == b.lava_glow &&
+             a.valley_fog_density == b.valley_fog_density &&
+             a.valley_fog_altitude == b.valley_fog_altitude &&
+             a.night_world_gain == b.night_world_gain &&
+             a.sdr_shadow_lift == b.sdr_shadow_lift &&
+             a.sdr_extra_shadow_lift == b.sdr_extra_shadow_lift &&
+             a.sdr_ambient_multiplier == b.sdr_ambient_multiplier;
+    };
+    auto same_all_settings = [&](const mw34::sun::Settings &a,
+                                 const mw34::sun::Settings &b) {
+      return same_other_settings(a, b) && a.strength == b.strength &&
+             a.ambient == b.ambient && a.disc_width == b.disc_width;
+    };
+    auto same_uniform_except_disc_radius = [](const mw34::sun::Uniform &a,
+                                              const mw34::sun::Uniform &b) {
+      return a.normal == b.normal && a.direction == b.direction &&
+             a.color[0] == b.color[0] && a.color[1] == b.color[1] &&
+             a.color[2] == b.color[2] && a.ambient == b.ambient &&
+             a.projection == b.projection && a.extra == b.extra &&
+             a.surface_parameters == b.surface_parameters &&
+             a.surface_eye == b.surface_eye && a.world == b.world &&
+             a.shadow == b.shadow && a.shadow_params == b.shadow_params &&
+             a.sky_eye == b.sky_eye && a.sky_tint == b.sky_tint &&
+             a.sky_glow == b.sky_glow && a.sky_grade == b.sky_grade &&
+             a.sky_blend == b.sky_blend && a.detail == b.detail &&
+             a.detail_motion == b.detail_motion && a.weather == b.weather &&
+             a.weather_fog == b.weather_fog &&
+             a.emission_params == b.emission_params &&
+             a.emission_regions == b.emission_regions &&
+             a.geometry_fog0 == b.geometry_fog0 &&
+             a.geometry_fog1 == b.geometry_fog1 &&
+             a.tiled_lights == b.tiled_lights &&
+             a.pom_params == b.pom_params && a.pom_uv == b.pom_uv &&
+             a.pom_atlas == b.pom_atlas && a.pom_policy == b.pom_policy;
+    };
+
+    const auto default_uniform = mw34::sun::uniform(identity_normal, base);
+    require(default_uniform.color[3] == 0.f,
+            "Default disc width must pack zero angular radius");
+    auto disc_two = base;
+    disc_two.disc_width = 2.f;
+    const auto uniform_two = mw34::sun::uniform(identity_normal, disc_two);
+    require(std::abs(uniform_two.color[3] - float(pi / 180.0)) < 1e-6f &&
+                same_uniform_except_disc_radius(default_uniform, uniform_two),
+            "2-degree disc width must pack pi/180 radius without altering "
+            "other uniform fields");
+    auto disc_ten = base;
+    disc_ten.disc_width = 10.f;
+    const auto uniform_ten = mw34::sun::uniform(identity_normal, disc_ten);
+    require(std::abs(uniform_ten.color[3] - float(pi / 36.0)) < 1e-6f &&
+                same_uniform_except_disc_radius(default_uniform, uniform_ten),
+            "10-degree disc width must pack pi/36 radius without altering "
+            "other uniform fields");
+
+    const mw34::sun::TestOverride test_override{true, 2.25f, 0.45f, 3.5f};
+    for (const std::string_view accepted_id : {"c1m1", "c1m2"}) {
+      const auto resolved = resolve_mission_lighting(accepted_id);
+      const auto before =
+          mission_sun_settings(base, resolved, true, false, nullptr,
+                               std::string(accepted_id));
+      auto after = before;
+      const bool applied = mw34::sun::apply_test_override(
+          after, test_override, accepted_id,
+          resolved.has_profile && resolved.environment != nullptr);
+      require(applied && after.strength == test_override.strength &&
+                  after.ambient == test_override.ambient &&
+                  after.disc_width == test_override.disc_width &&
+                  same_other_settings(before, after),
+              "Test override must replace only strength, ambient and "
+              "disc_width on c1m1/c1m2");
+    }
+
+    const mw34::sun::TestOverride disabled_override{false, 2.25f, 0.45f, 3.5f};
+    {
+      auto unchanged = c1m1_lift;
+      require(!mw34::sun::apply_test_override(unchanged, disabled_override,
+                                              "c1m1", true) &&
+                  same_all_settings(unchanged, c1m1_lift),
+              "Disabled test override must not alter settings");
+      require(!mw34::sun::apply_test_override(unchanged, test_override, "c1m1",
+                                              false) &&
+                  same_all_settings(unchanged, c1m1_lift),
+              "Inactive profile must not accept test override");
+      auto lighting_off = c1m1_lift;
+      lighting_off.enabled = false;
+      const auto lighting_off_before = lighting_off;
+      require(!mw34::sun::apply_test_override(lighting_off, test_override,
+                                              "c1m1", true) &&
+                  same_all_settings(lighting_off, lighting_off_before),
+              "Disabled lighting must not accept test override");
+      for (const std::string_view rejected_id :
+           {"", "unknown", "t1m1", "c1m3", "c2m2", "c2m4", "c3m5"}) {
+        const auto resolved = resolve_mission_lighting(rejected_id);
+        const auto before =
+            mission_sun_settings(base, resolved, true, false, nullptr,
+                                 std::string(rejected_id));
+        auto candidate = before;
+        require(!mw34::sun::apply_test_override(
+                    candidate, test_override, rejected_id,
+                    resolved.has_profile && resolved.environment != nullptr) &&
+                    same_all_settings(candidate, before),
+                "Unsupported mission id must ignore test override");
+      }
+    }
+
+    // Fresh mission resolution across transitions must never leak disc_width.
+    {
+      const auto r1 = resolve_mission_lighting("c1m1");
+      auto s1 = mission_sun_settings(base, r1, true, false, nullptr, "c1m1");
+      require(mw34::sun::apply_test_override(s1, test_override, "c1m1", true) &&
+                  s1.disc_width == test_override.disc_width,
+              "c1m1 should accept test override in transition sequence");
+      const auto r2 = resolve_mission_lighting("c1m2");
+      auto s2 = mission_sun_settings(base, r2, true, false, nullptr, "c1m2");
+      require(s2.disc_width == 0.f &&
+                  mw34::sun::apply_test_override(s2, test_override, "c1m2",
+                                                 true) &&
+                  s2.disc_width == test_override.disc_width,
+              "c1m2 should start fresh before accepting test override");
+      for (const std::string_view next_id : {"c2m2", "unknown"}) {
+        const auto rn = resolve_mission_lighting(next_id);
+        auto sn = mission_sun_settings(base, rn, true, false, nullptr,
+                                       std::string(next_id));
+        require(!mw34::sun::apply_test_override(
+                    sn, test_override, next_id,
+                    rn.has_profile && rn.environment != nullptr) &&
+                    sn.disc_width == 0.f,
+                "Sealed or unknown transition must not carry a disc forward");
+      }
+    }
+
+    // c1m2 override preserves colour, angles, night_world_gain, ambient_color,
+    // and SDR tuning multipliers.
+    {
+      const auto r_c1m2 = resolve_mission_lighting("c1m2");
+      const auto c1m2_before =
+          mission_sun_settings(base, r_c1m2, true, false, nullptr, "c1m2");
+      auto c1m2_overridden = c1m2_before;
+      require(mw34::sun::apply_test_override(c1m2_overridden, test_override,
+                                             "c1m2", true),
+              "c1m2 must accept test override");
+      require(c1m2_overridden.color == c1m2_before.color &&
+                  c1m2_overridden.azimuth == c1m2_before.azimuth &&
+                  c1m2_overridden.elevation == c1m2_before.elevation &&
+                  c1m2_overridden.night_world_gain ==
+                      c1m2_before.night_world_gain &&
+                  c1m2_overridden.ambient_color == c1m2_before.ambient_color &&
+                  c1m2_overridden.sdr_extra_shadow_lift == .9f &&
+                  c1m2_overridden.sdr_ambient_multiplier == 1.4f,
+              "c1m2 override altered preserved mission fields or SDR tuning");
+      const auto c1m2_sdr =
+          mw34::sun::display_ambient(c1m2_overridden, true, false);
+      const auto c1m2_hdr =
+          mw34::sun::display_ambient(c1m2_overridden, true, true);
+      require(std::abs(c1m2_sdr.ambient -
+                       (test_override.ambient * 1.2f * 1.4f)) < 1e-6f &&
+                  c1m2_hdr.ambient == test_override.ambient,
+              "c1m2 override SDR/HDR ambient scaling mismatched");
+    }
+
+    // Pin c1m1 no-override result and uniform against independent expectations.
+    {
+      const auto r_c1m1 = resolve_mission_lighting("c1m1");
+      auto c1m1_plain =
+          mission_sun_settings(base, r_c1m1, true, false, nullptr, "c1m1");
+      require(!mw34::sun::apply_test_override(c1m1_plain, disabled_override,
+                                              "c1m1", true),
+              "Disabled override should not modify c1m1");
+      require(c1m1_plain.enabled && !c1m1_plain.normals &&
+                  !c1m1_plain.shadows && !c1m1_plain.shadow_debug &&
+                  c1m1_plain.weather_enabled && c1m1_plain.azimuth == 245.f &&
+                  c1m1_plain.elevation == 7.f &&
+                  c1m1_plain.color == std::array<float, 3>{1.f, .45f, .20f} &&
+                  c1m1_plain.strength == 1.40f &&
+                  c1m1_plain.ambient_color ==
+                      std::array<float, 3>{.42f, .32f, .55f} &&
+                  c1m1_plain.ambient == .25f &&
+                  c1m1_plain.normal_strength == 1.f &&
+                  c1m1_plain.ground_normal_strength == 1.f &&
+                  c1m1_plain.shadow_range == 200.f &&
+                  c1m1_plain.shadow_bias == .05f &&
+                  c1m1_plain.shadow_darkness == 1.f &&
+                  c1m1_plain.shadow_size == 4096u &&
+                  c1m1_plain.sky_source == 3.f &&
+                  c1m1_plain.sky_tint ==
+                      std::array<float, 3>{.65f, .38f, .60f} &&
+                  c1m1_plain.sky_brightness == .75f &&
+                  c1m1_plain.glow_color ==
+                      std::array<float, 3>{1.f, .50f, .20f} &&
+                  c1m1_plain.glow_strength == .90f &&
+                  c1m1_plain.glow_focus == 2.5f &&
+                  c1m1_plain.anti_brightness == .55f &&
+                  c1m1_plain.anti_saturation == .45f &&
+                  c1m1_plain.anti_haze == .65f &&
+                  c1m1_plain.horizon_low == .02f &&
+                  c1m1_plain.horizon == .25f &&
+                  c1m1_plain.haze_color ==
+                      std::array<float, 3>{.28f, .18f, .25f} &&
+                  c1m1_plain.haze_scale == std::array<float, 3>{1.f, 1.f, 1.f} &&
+                  c1m1_plain.sky_active && c1m1_plain.haze_active &&
+                  c1m1_plain.haze_manual && !c1m1_plain.sky_manual &&
+                  c1m1_plain.sky_shading && !c1m1_plain.suppress_sky &&
+                  c1m1_plain.rain_wetness == 0.f &&
+                  c1m1_plain.dust_intensity == 0.f &&
+                  c1m1_plain.heat_shimmer == 0.f &&
+                  c1m1_plain.lava_glow == 0.f &&
+                  c1m1_plain.valley_fog_density == 0.f &&
+                  c1m1_plain.valley_fog_altitude == 0.f &&
+                  c1m1_plain.night_world_gain == 1.f &&
+                  c1m1_plain.sdr_shadow_lift == 0.f &&
+                  c1m1_plain.sdr_extra_shadow_lift == 0.f &&
+                  c1m1_plain.sdr_ambient_multiplier == 1.f &&
+                  c1m1_plain.disc_width == 0.f,
+              "c1m1 no-override settings drifted from expected baseline");
+      const auto u = mw34::sun::uniform(identity_normal, c1m1_plain);
+      const double az_rad = 245.0 * pi / 180.0;
+      const double el_rad = 7.0 * pi / 180.0;
+      const std::array<float, 4> expected_direction{
+          float(std::cos(el_rad) * std::cos(az_rad)), float(std::sin(el_rad)),
+          float(std::cos(el_rad) * std::sin(az_rad)), 1.40f};
+      const std::array<float, 4> expected_ambient{
+          .25f * .42f, .25f * .32f, .25f * .55f, 0.f};
+      const std::array<float, 4> zero4{};
+      const std::array<float, 12> zero12{};
+      const std::array<std::uint32_t, 4> zero_u4{};
+      const std::array<std::array<float, 4>, 32> zero_regions{};
+      require(u.normal == identity_normal &&
+                  u.direction == expected_direction &&
+                  u.color == std::array<float, 4>{1.f, .45f, .20f, 0.f} &&
+                  u.ambient == expected_ambient && u.projection == zero4 &&
+                  u.extra == std::array<float, 4>{0.f, 1.f, 0.f, 0.f} &&
+                  u.surface_parameters == zero4 && u.surface_eye == zero4 &&
+                  u.world == zero12 && u.shadow == zero12 &&
+                  u.shadow_params == zero4 && u.sky_eye == zero4 &&
+                  u.sky_tint == std::array<float, 4>{.65f, .38f, .60f, 3.f} &&
+                  u.sky_glow == std::array<float, 4>{1.f, .50f, .20f, .90f} &&
+                  u.sky_grade == std::array<float, 4>{.75f, .55f, .45f, 2.5f} &&
+                  u.sky_blend == std::array<float, 4>{.02f, .25f, .65f, 0.f} &&
+                  u.detail == zero4 && u.detail_motion == zero4 &&
+                  u.weather == zero4 && u.weather_fog == zero4 &&
+                  u.emission_params == zero4 &&
+                  u.emission_regions == zero_regions &&
+                  u.geometry_fog0 == zero4 && u.geometry_fog1 == zero4 &&
+                  u.tiled_lights == zero_u4 && u.pom_params == zero4 &&
+                  u.pom_uv == zero4 && u.pom_atlas == zero4 &&
+                  u.pom_policy == zero_u4,
+              "c1m1 no-override uniform drifted from expected baseline");
+    }
+  }
   const std::pair<std::string_view, float> sdr_missions[] = {
       {"c1m2", 1.4f},      {"c1m3", 11.023497f}, {"c2m2", 1.4f}, {"c2m4", 1.4f},
       {"c3m5", 6.025114f}, {"c3m6", 1.4f},       {"c4m1", 1.4f}, {"c4m2", 1.4f}};
