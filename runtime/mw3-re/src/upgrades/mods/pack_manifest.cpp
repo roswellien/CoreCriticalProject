@@ -166,7 +166,7 @@ void read_visuals(PackManifest &pack, const Json &document) {
         visual.kind = string_value(value, "kind");
         visual.name = string_value(value, "name");
         if (value.contains("lod")) {
-            if (value["lod"] == 0 || value["lod"] == 1)
+            if (value["lod"].is_number_integer() && (value["lod"] == 0 || value["lod"] == 1))
                 visual.lod = value["lod"].get<int>();
             else
                 problem(pack, "manifest-invalid", "A visual LOD must be zero or one.");
@@ -223,7 +223,16 @@ void read_visuals(PackManifest &pack, const Json &document) {
             const std::string key =
                 visual.target + "/" + visual.kind + "/" +
                 (visual.kind == "model" ? std::to_string(visual.lod) : visual.name);
-            if (!bindings.insert(key).second)
+            bool repeated = false;
+            if (visual.kind == "skin") {
+                for (int lod = 0; lod != 2; ++lod) {
+                    if (visual.lod == -1 || visual.lod == lod)
+                        repeated = !bindings.insert(key + "/" + std::to_string(lod)).second ||
+                                   repeated;
+                }
+            } else
+                repeated = !bindings.insert(key).second;
+            if (repeated)
                 problem(pack, "visual-duplicate-binding",
                         "Two visuals in the pack have the same binding key.");
         }
@@ -352,6 +361,12 @@ void check_files(PackManifest &pack, const fs::path &folder, const Json &table,
     }
 }
 } // namespace
+
+std::string skin_lod_fallback_message(const std::string &model,
+                                      int missing_lod, const std::string &pack) {
+    return "Model " + model + " uses LOD " + std::to_string(1 - missing_lod) +
+           " from pack " + pack + " for missing LOD " + std::to_string(missing_lod) + ".";
+}
 
 bool pack_relative_path_valid(const std::string &path) {
     if (path.empty() || path.size() > 240 || path.back() == '/')

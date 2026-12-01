@@ -51,6 +51,7 @@ public sealed class ContentReport
 
     private static void CheckDisplaySafety(JsonElement value, bool isLocation = false)
     {
+        // Keep string safety in step with content_report.cpp display_safe_skin_name.
         if (value.ValueKind == JsonValueKind.Object)
         {
             var names = new HashSet<string>(StringComparer.Ordinal);
@@ -70,11 +71,14 @@ public sealed class ContentReport
         {
             foreach (var item in value.EnumerateArray()) CheckDisplaySafety(item);
         }
-        else if (value.ValueKind == JsonValueKind.String && !isLocation &&
-            (Path.IsPathRooted(value.GetString()!) || Regex.IsMatch(value.GetString()!,
-                @"[a-zA-Z]:[\\/]|\\\\|file:[\\/]+|(?<![a-zA-Z0-9_:/\\-])/\S", RegexOptions.IgnoreCase)))
+        else if (value.ValueKind == JsonValueKind.String && !isLocation)
         {
-            throw new InvalidDataException("The report contains an absolute path outside location.");
+            var text = value.GetString()!;
+            if (text.Any(char.IsControl))
+                throw new InvalidDataException("The report contains a control character outside location.");
+            if (Path.IsPathRooted(text) || Regex.IsMatch(text,
+                @"[a-zA-Z]:[\\/]|\\\\|file:[\\/]+|(?<![a-zA-Z0-9_:/\\-])/\S", RegexOptions.IgnoreCase))
+                throw new InvalidDataException("The report contains an absolute path outside location.");
         }
     }
 
@@ -152,7 +156,8 @@ public sealed class ContentSource(JsonElement document)
                 foreach (var item in kind.Value.EnumerateArray())
                 {
                     itemCount++;
-                    var text = kind.Name + ": " + item.GetProperty("name").GetString();
+                    var name = item.GetProperty("name").GetString()!;
+                    var text = kind.Name + ": " + name;
                     if (kind.Name == "skins" && item.TryGetProperty("lod", out var lod))
                         text += " (LOD " + lod.GetInt32() + ")";
                     if (item.TryGetProperty("title", out var title)) text += " — " + title.GetString();
@@ -160,7 +165,6 @@ public sealed class ContentSource(JsonElement document)
                     if (item.TryGetProperty("kind", out var itemKind)) text += " (" + itemKind.GetString() + ")";
                     if (item.TryGetProperty("used", out var used) && !used.GetBoolean()) text += " — NOT USED";
                     lines.Add(text);
-                    var name = item.GetProperty("name").GetString()!;
                     if (kind.Name == "campaigns" && !OwnsCampaignEntry(name))
                         lines.Add("Report problem: campaign entry '" + name + "' does not belong to source '" +
                             Id + "' and is not offered as a gameplay entry.");

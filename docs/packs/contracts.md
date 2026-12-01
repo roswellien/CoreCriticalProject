@@ -24,7 +24,7 @@ and resolve named HUD records, and the GPU HUD can look up and draw named artwor
 given the resolved winners. Nothing selects packs or supplies those winners at start yet,
 so nothing is drawn from packs at startup, and the contextual report is pending.
 The example tests also validate the binding and registry schemas directly. The runtime's
-content report emits version 1.0. Both report readers check only the first version number
+content report emits version 1.4. Both report readers check only the first version number
 and validate against the shared report schema. Built with this schema, they accept report
 1.3 and 1.4 but ignore `hud`, `binding`, `ui_profile` and `ui_kind` in their displayed details.
 An older shipped reader with the old schema rejects those unknown fields, but accepts
@@ -342,8 +342,9 @@ Report 1.4 splits skin inventory items by authored LOD as described below.
 Report 1.3 adds the optional `hud` object and binding details below. Report 1.0 remains
 valid without them. The written contract's version 1.1 clarified campaign names and
 version 1.2 added the `visuals.txt` rules. Neither changed the document's fields, so
-there is no report 1.1 or 1.2 document form. Today's runtime emits report 1.0, not these
-HUD fields. Reader behavior and the remaining reader work are stated in the status above.
+there is no report 1.1 or 1.2 document form. Today's runtime emits report 1.4 with per-LOD
+skin inventory items, but not these HUD fields. Reader behavior and the remaining reader
+work are stated in the status above.
 
 ### What it holds
 
@@ -408,7 +409,13 @@ first binding in `visuals` order. Its display-safe message must use the plain
 model name (without `mech-model:`), pack id and replacement label, with fixed prose
 and no `:`, `/`, `\` or unsafe authored text. For example:
 `Model thor shows a skin from pack desert as Skin 1.`
-This changes only the report label, never the authored name used for skin resolution.
+Include the model name only when the target matches
+`mech-model:[a-z0-9][a-z0-9_-]{0,31}`; otherwise use fixed wording such as
+`A skin from pack desert is shown as Skin 1.`
+Omit the pack attribution when its id fails `[a-z0-9][a-z0-9_-]{0,39}`.
+If a rejected skin target itself fails display safety, omit the inventory item's
+optional `target` field; keep label numbering and authored binding identity unchanged.
+These display substitutions never change the authored name or target used for skin resolution.
 Schema 3 install support shipped in
 [launcher 1.0.62-preview](../mechlab/2026-11-28.md), so contract 1 keeps accepting
 those names rather than rejecting packs already accepted by a release.

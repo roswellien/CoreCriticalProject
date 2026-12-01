@@ -8,7 +8,7 @@
 
 #include "gamez/zutil/zutl_json.h"
 
-// Contracts 1 and 4, both version 1.1: shared by discovery and the content
+// Contract 1 version 1.3 and contract 4 version 1.4: shared by discovery and the content
 // report. This reader checks metadata and optionally hashes files; it never decodes assets,
 // mounts a payload or writes to the pack. Problems never contain machine paths.
 namespace mech3 {
@@ -52,6 +52,10 @@ struct PackManifest {
 };
 
 bool pack_relative_path_valid(const std::string &path);
+
+// Contract 4: registration and the selected report describe the same fallback.
+std::string skin_lod_fallback_message(const std::string &model,
+                                      int missing_lod, const std::string &pack);
 
 // Count directories as well as files, so empty directory trees cannot evade the
 // walk bound. Callers can request a stricter limit, never a larger one.
