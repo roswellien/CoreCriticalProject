@@ -46,7 +46,7 @@ Every release's full notes are on the [Releases](../../releases) page, and
 [CHANGES.md](CHANGES.md) lists everything the rebuild changes from the
 original.
 
-**1.9.0** (the full notes are in
+**1.9.0 (2026-12-01)** (the full notes are in
 [docs/release-notes-1.9.0.md](docs/release-notes-1.9.0.md)): a portable zip on
 Windows that keeps everything in its own folder, and the Medium and Small
 Lasers' firing sounds.

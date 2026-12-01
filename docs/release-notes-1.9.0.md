@@ -1,4 +1,4 @@
-# MechWarrior 3 Rebuild 1.9.0
+# MechWarrior 3 Rebuild 1.9.0 (2026-12-01)
 
 A portable copy on Windows, and the Medium and Small Lasers' firing sounds.
 
