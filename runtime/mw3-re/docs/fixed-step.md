@@ -270,3 +270,20 @@ as `--variable-step` does.
   transform, a mech's limbs under their live nodes included, then each
   vehicle's position, forward row and supports in the air). Runs that simulate
   alike write the same file at any frame rate.
+
+Experimental, #751 stage 1 (a draft test build, not merged or released):
+
+- `--cc-live-view`: each frame drawn between steps shows the player's torso
+  turn, free look, cockpit camera and zoom window from the newest step plus the
+  input read so far, using the step's own math (`live_view.h`). The mouse
+  motion counts at once; keys, stick and momentum come in over the step. It is
+  draw-only, through `interp`, so `--step-log` is the same with it on or off.
+  It stands aside (the blend as above) for anything but the player's cockpit
+  camera, and for a dead, fallen, acting or powered-down mech, centring, the
+  absolute mouse view, a 3D replay and a hidden arena run.
+- `--latency-trace FILE`: JSON Lines, a record per drawn frame, per step and
+  per event (`latency_trace.h`), with the live view on or off. Keep trace
+  files outside the checkout.
+- `--mouse-ingame DX,DY@N[:M]`: scripted mouse motion of DX, DY each game frame
+  from N up to M (N + 1 by default), pushed through SDL as a real mouse's. A
+  malformed value stops the run.
