@@ -389,11 +389,16 @@ void shadeScene() {
                     // Tunable artwork estimates for OriginalClouds cover from raw sampled
                     // texel.rgb. Do not read normalMap alpha: the cloud-detail generator
                     // writes 255 everywhere to scale relief strength, not as a cloud mask.
-                    const float discCloudClearLuma=0.20;
-                    const float discCloudOpaqueLuma=0.65;
+                    // Measured on c1m2: the painted sky is a bright overcast deck whose
+                    // luma runs about 0.75 to 1.0, so the disc shines through it dimmed
+                    // rather than vanishing; darker wisps are thinner cloud.
+                    const float discCloudClearLuma=0.70;
+                    const float discCloudOpaqueLuma=1.00;
+                    // Share of the disc that still shows through the thickest cloud.
+                    const float discCloudMinimumTransmission=0.25;
                     float brightness=dot(texel.rgb,vec3(0.2126,0.7152,0.0722));
                     float cover=smoothstep(discCloudClearLuma,discCloudOpaqueLuma,brightness);
-                    visibility=clamp(1.0-cover,0.0,1.0);
+                    visibility=mix(1.0,discCloudMinimumTransmission,cover);
                 }
                 base+=skyDiscColor(v,visibility);
             }
