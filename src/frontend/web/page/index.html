@@ -76,7 +76,26 @@
   .box .buttons { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 16px; }
   .box .buttons button { flex: 1 1 200px; }
   .box .buttons button[hidden] { display: none; }
-  #folder-progress { color: var(--amber-text); }
+  /* The start box: one big button, a plainer one for a folder, the box a drop zone; a choice; how far it is. */
+  #folder .box { width: 640px; }
+  #folder [hidden] { display: none !important; }
+  .drop {
+    display: flex; flex-direction: column; gap: 12px; padding: 20px; border: 2px dashed rgba(255, 176, 64, 0.45);
+    border-radius: 4px; transition: background 0.15s ease, border-color 0.15s ease;
+  }
+  #folder.dragging .drop { border-color: var(--amber-hot); background: rgba(240, 160, 32, 0.10); }
+  button.big { min-height: 76px; font-size: 27px; letter-spacing: 0.04em; }
+  .drop-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 10px 14px; color: var(--dim); }
+  .choices { display: flex; flex-direction: column; gap: 8px; margin: 0 0 16px; }
+  .choices button { text-align: left; text-transform: none; font: 500 16px/1.3 var(--body); padding: 9px 14px; }
+  #folder-what { margin: 14px 0 0; font-size: 14px; line-height: 20px; color: var(--dim); text-align: center; }
+  #folder-step { font: 700 18px/1.3 var(--title); letter-spacing: 0.02em; text-transform: uppercase; color: var(--amber-text); margin-bottom: 10px; }
+  #folder-meter { display: block; width: 100%; height: 14px; appearance: none; -webkit-appearance: none; border: 1px solid var(--plate-line); background: var(--plate); }
+  #folder-meter::-webkit-progress-bar { background: var(--plate); }
+  #folder-meter::-webkit-progress-value { background: var(--amber); }
+  #folder-meter::-moz-progress-bar { background: var(--amber); }
+  #folder-progress { margin: 10px 0 4px; color: var(--amber-text); }
+  #folder-note { font-size: 14px; line-height: 20px; color: var(--dim); }
   #problem-say a { color: var(--amber-line); word-break: break-all; }
 
   @media (max-width: 640px) {
@@ -86,6 +105,7 @@
     #saves button { font-size: 14px; padding: 3px 10px; }
     .cover { padding-top: 132px; }
     .box h2 { font-size: 20px; line-height: 30px; }
+    button.big { min-height: 64px; font-size: 22px; }
   }
 </style>
 </head>
@@ -108,13 +128,21 @@
   <div class="box">
     <h2>Your game files</h2>
     <p id="folder-say"></p>
-    <p id="folder-progress"></p>
-    <div class="buttons">
+    <div id="folder-choices" class="choices" hidden></div>
+    <div id="folder-start" class="drop">
+      <button id="folder-files" class="amber big">Pick your game files to play</button>
       <button id="folder-continue" class="amber" hidden>Continue</button>
-      <button id="folder-pick" class="amber" hidden>Pick the folder</button>
-      <button id="folder-copy" class="amber" hidden>Pick the folder to copy</button>
-      <button id="folder-install" class="amber" hidden>Install from the disc</button>
+      <div class="drop-row"><button id="folder-pick">Or pick a folder</button><span>or drop the files or the folder here</span></div>
     </div>
+    <p id="folder-what">Your installed MechWarrior 3 folder, or the disc image (an .iso, or a .cue with its .bin files),
+      loose or in a .zip. Read where they are; nothing is sent anywhere.</p>
+    <div id="folder-busy" hidden>
+      <div id="folder-step"></div>
+      <progress id="folder-meter" max="1"></progress>
+      <p id="folder-progress"></p>
+      <p id="folder-note"></p>
+    </div>
+    <input id="files-input" type="file" multiple hidden>
     <input id="folder-input" type="file" webkitdirectory hidden>
   </div>
 </div>

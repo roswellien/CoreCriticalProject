@@ -321,7 +321,14 @@ def main():
             check("5a the start box up at once, the wasm never arriving", bool(box) and st["status"].startswith("Waiting"),
                   f"{box!r} in {took:.1f} s, status {st['status']!r}")
             check("5a the saves note silent until the saves are read", note == "", repr(note))
-            shot(c, a, "open-1920x1080")
+        if a.shots:  # the opening state as a player sees it: the game loading behind the box
+            with Server(a, os.path.join(work, "5a-shot")), Chrome(os.path.join(work, "5a-shot-profile"), a.chrome) as c:
+                for w, h, tag in ((1920, 1080, ""), (900, 1000, "-narrow")):
+                    view(c, w, h)
+                    c.open(BASE + "?source=folder")
+                    wait(lambda: c.eval("!document.getElementById('folder').hidden"), 5)
+                    time.sleep(1.0)
+                    shot(c, a, f"open-{w}x{h}" if not tag else "open" + tag)
         # 5b. A stamped copy, served as Pages serves it (no listing), through the live check.
         stamped = os.path.join(work, "5b-page")
         shutil.copytree(os.path.join(a.web, "web"), stamped)

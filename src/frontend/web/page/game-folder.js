@@ -52,70 +52,92 @@ const gameFolder = (() => {
     }
     return out;
   }
-  // zbd/reader.zbd and Mech3Msg.dll at the top, in any case: what the native start check needs (game_setup.h,
-  // start_check, run again by web_main on what is found here).
-  const isGame = (files) => {
-    const low = new Set([...files.keys()].map((k) => k.toLowerCase()));
-    return low.has("mech3msg.dll") && low.has("zbd/reader.zbd");
-  };
-  // What to say of a folder that holds no game and no disc the page can install from (discIn's word): the patch
-  // alone, a .7z or .rar, a .bin without its .cue, else what to pick (docs/web-trial.md, Disc images).
-  const kWant = "your installed MechWarrior 3 folder (the one with Mech3.exe), or the folder with your disc image " +
-                "(.cue and .bin, or .iso, loose or in a .zip)";
-  function notGame(d, label) {
-    if (d && d.patchOnly)
-      return `${label} has the official 1.2 patch, but not the disc. Put the patch in one folder with your disc ` +
-             `image (or the disc's files) and pick that folder, or pick ${kWant}.`;
-    if (d && d.packed)
-      return `${label} holds a disc image packed as .7z or .rar, which the page can't read. Unpack it first, then ` +
-             `pick the folder it unpacks to, or pick ${kWant}.`;
-    if (d && d.nocue) return `${label} has a disc image's .bin without its .cue. Keep the .cue beside it, or pick ${kWant}.`;
-    return `${label} has no MechWarrior 3 in it. Pick ${kWant}.`;
-  }
-  // The disc in what was picked (paths under the picked folder, a ZIP's entries as <zip>#/<entry>): a cue sheet,
-  // else an image, else the disc's own folder (its DATA1.HDR; of two, the bigger cabinet's), the shallowest
-  // first; {source} the path install_from_disc takes, under /src. The official 1.2 patch, when given: a folder
-  // with a DATA1.HDR beside a small cabinet (the patch's is 5 MB, the disc's 200), {patch}; alone (no image and
-  // no VIDEO folder beside it, which the disc has), {patchOnly}.
+  // What counts, under the button; what was looked for, in every "not found" (docs/web-trial.md, The game folder).
+  const kLooked = "an installed MechWarrior 3 (a folder with Mech3Msg.dll and its zbd folder) or the disc (an .iso, a " +
+                  ".cue with its .bin files, or the disc's own files), loose or in a .zip";
+
+  // Every copy of the game in what was given (paths under it, a ZIP's entries as <zip>#/<entry>; docs/web-trial.md,
+  // Disc images): an installed game (Mech3Msg.dll beside zbd/reader.zbd, in any case: what the native start check
+  // needs, game_setup.h), a cue sheet, an image (.iso, .img), the disc's own folder (its DATA1.HDR beside the disc's
+  // 200 MB cabinet, or beside its movies). The official 1.2 patch (a DATA1.HDR beside its 5 MB cabinet, no movies)
+  // is no copy: it goes with each disc, the smallest such cabinet's when there are two. With none, {why}: the patch
+  // alone, a .7z or .rar, a Nero image (.nrg: the installer reads none), a .bin without its .cue.
   const kBigCab = 50 << 20;
-  function discIn(names, sizeOf = () => 0) {
+  const dirOf = (n) => (n.includes("/") ? n.slice(0, n.lastIndexOf("/")) : "");
+  const under = (d) => (d ? d + "/" : "");
+  function copiesIn(names, sizeOf = () => 0) {
+    const low = new Set(names.map((n) => n.toLowerCase()));
     const depth = (n) => n.split("/").length;
     const order = (a, b) => depth(a) - depth(b) || (a < b ? -1 : 1);
-    const pick = (re) => names.filter((n) => re.test(n)).sort(order)[0];
-    const dirOf = (n) => (n.includes("/") ? n.slice(0, n.lastIndexOf("/")) : "");
     const cabOf = (hdr) => {
       const cab = names.find((n) => dirOf(n) === dirOf(hdr) && /(^|\/)data1\.cab$/i.test(n));
       return cab ? sizeOf(cab) : 0;
     };
-    const hdrs = names.filter((n) => /(^|\/)data1\.hdr$/i.test(n)).sort(order);
-    const small = hdrs.filter((h) => cabOf(h) > 0 && cabOf(h) < kBigCab).sort((a, b) => cabOf(a) - cabOf(b));
-    const withPatch = (d, patchHdr) => (patchHdr !== undefined ? Object.assign(d, { patch: dirOf(patchHdr) }) : d);
-    const image = pick(/\.cue$/i) || pick(/\.(iso|img)$/i);
-    if (image) return withPatch({ source: image }, small[0]);
-    if (hdrs.length === 1) {  // the disc, unless a small cabinet without the disc's VIDEO folder: the patch alone
-      const at = dirOf(hdrs[0]) ? dirOf(hdrs[0]) + "/" : "";
-      const movies = names.some((n) => n.toLowerCase().startsWith(at.toLowerCase() + "video/"));
-      return small.length && !movies ? { patchOnly: true } : { source: dirOf(hdrs[0]) };
+    const movies = (d) => names.some((n) => n.toLowerCase().startsWith(under(d).toLowerCase() + "video/"));
+    const copies = [], patches = [];
+    for (const n of names.filter((x) => /(^|\/)mech3msg\.dll$/i.test(x)).sort(order))
+      if (low.has((under(dirOf(n)) + "zbd/reader.zbd").toLowerCase())) copies.push({ kind: "game", root: dirOf(n) });
+    for (const hdr of names.filter((n) => /(^|\/)data1\.hdr$/i.test(n)).sort(order)) {
+      const cab = cabOf(hdr);
+      if (cab > 0 && cab < kBigCab && !movies(dirOf(hdr))) patches.push(hdr);
+      else copies.push({ kind: "disc", form: "folder", source: dirOf(hdr) });
     }
-    if (hdrs.length > 1) {
-      const disc = [...hdrs].sort((a, b) => cabOf(b) - cabOf(a) || order(a, b))[0];
-      return withPatch({ source: dirOf(disc) }, small.find((h) => dirOf(h) !== dirOf(disc)));
+    for (const n of names.filter((x) => /\.cue$/i.test(x)).sort(order)) copies.push({ kind: "disc", form: "cue", source: n });
+    for (const n of names.filter((x) => /\.(iso|img)$/i.test(x)).sort(order)) copies.push({ kind: "disc", form: "image", source: n });
+    const patch = patches.sort((a, b) => cabOf(a) - cabOf(b) || order(a, b))[0];
+    if (patch !== undefined) for (const c of copies) if (c.kind === "disc") c.patch = dirOf(patch);
+    let why = null;
+    if (!copies.length) {
+      const has = (re) => names.some((n) => re.test(n));
+      why = patches.length ? "patch" : has(/\.(7z|rar)$/i) ? "packed" : has(/\.nrg$/i) ? "nrg" : has(/\.bin$/i) ? "nocue" : null;
     }
-    if (pick(/\.(7z|rar)$/i)) return { packed: true };
-    if (pick(/\.bin$/i)) return { nocue: true };
-    return null;
+    return { copies, why };
   }
-
-  // The picked folder, or the one inside it that is the game (the player picked its parent).
-  async function gameIn(dir, skip) {
-    const files = await walk(dir, skip);
-    if (isGame(files)) return { dir, files };
-    for await (const [, h] of dir.entries()) {
-      if (h.kind !== "directory") continue;
-      const inner = await walk(h, skip);
-      if (isGame(inner)) return { dir: h, files: inner };
+  // Each cue sheet's tracks (its FILE lines) beside it, else {missing}; an image a cue names is that cue's own, no
+  // copy apart.
+  async function checkCues(found, all) {
+    const low = new Map([...all.keys()].map((k) => [k.toLowerCase(), k]));
+    const named = new Set();
+    for (const c of found.copies) {
+      if (c.form !== "cue") continue;
+      let text = "";
+      try {
+        text = await (await all.get(c.source).getFile()).text();
+      } catch (e) {
+        c.missing = ["(the .cue could not be read)"];
+        continue;
+      }
+      const missing = [];
+      for (const m of text.matchAll(/^\s*FILE\s+(?:"([^"]+)"|(\S+))/gim)) {
+        const f = (m[1] || m[2]).replace(/\\/g, "/").split("/").pop();
+        const rel = low.get((under(dirOf(c.source)) + f).toLowerCase());
+        if (rel) named.add(rel); else missing.push(f);
+      }
+      if (missing.length) c.missing = missing;
     }
-    return null;
+    found.copies = found.copies.filter((c) => !(c.form === "image" && named.has(c.source)));
+  }
+  // A copy in words, for the choice and the log.
+  const shown = (p) => p.split("#/").join(" › ");
+  function copyName(c, label) {
+    const at = c.kind === "game" ? c.root : c.source;
+    const where = at ? `"${shown(at)}"` : label;
+    return c.kind === "game" ? `${where}: MechWarrior 3, installed`
+      : c.form === "cue" ? `${where}: the disc image (.cue and .bin)`
+      : c.form === "image" ? `${where}: the disc image`
+      : `${where}: the disc's files`;
+  }
+  function nothingSaid(why, label, n) {
+    const said = {
+      patch: `${label} has the official 1.2 patch, but not the game or the disc. Give the patch together with your disc image.`,
+      packed: `${label} holds a disc image packed as .7z or .rar, which the page can't unpack. Unpack it first, then ` +
+              "give what it unpacks to.",
+      nrg: `${label} holds a Nero image (.nrg), which the page can't read. Convert it to an .iso first (most disc ` +
+           "tools can), or give your installed game.",
+      nocue: `${label} has a disc image's .bin without its .cue. Give the .cue and its .bin files together.`,
+    }[why];
+    return said || `No MechWarrior 3 in ${label}` + (n ? ` (${n.toLocaleString("en-US")} files looked through)` : "") +
+                   `. The page looks for ${kLooked}.`;
   }
 
   // Reads from file handles (in place, or the copy in OPFS): each file's File kept, read again if it changed.
@@ -165,13 +187,14 @@ const gameFolder = (() => {
       return null;
     }
   }
-  // The finished copy, or null; `fromDisc`: only one the page installed from the disc.
-  async function copyComplete(fromDisc) {
+  // The finished copy, or null; `ownOnly`: only one the in-place route made (installed from the disc, or copied from
+  // a ZIP or loose files), marked with where it came from.
+  async function copyComplete(ownOnly) {
     const d = await copyDir(false);
     if (!d) return null;
     try {
       const mark = await (await d.getFileHandle(kDone)).getFile();
-      if (fromDisc && JSON.parse(await mark.text()).from !== "disc") return null;
+      if (ownOnly && !JSON.parse(await mark.text()).from) return null;
       return d;
     } catch (e) {
       return null;
@@ -228,7 +251,7 @@ const gameFolder = (() => {
     await blob.stream().pipeTo(w);  // closes it
   }
   // The copy made from entries [{rel, size, blob()}]: everything but the movies, the mark last.
-  async function makeCopy(entries, progress) {
+  async function makeCopy(entries, progress, from) {
     await dropCopy();
     const root = await opfs();
     const want = entries.filter((e) => !kSkip.has(e.rel.split("/")[0].toLowerCase()));
@@ -239,23 +262,10 @@ const gameFolder = (() => {
       done += e.size;
       progress(done, total);
     }
-    await writeInto(root, kDone, new Blob([JSON.stringify({ files: want.length, bytes: total, made: Date.now() })]));
+    const mark = { files: want.length, bytes: total, made: Date.now() };
+    if (from) mark.from = from;
+    await writeInto(root, kDone, new Blob([JSON.stringify(mark)]));
     return want.length;
-  }
-  // The entries of a folder the player gave (input webkitdirectory: each File's path starts with the folder's name).
-  function entriesFromFiles(fileList) {
-    const all = [...fileList].map((f) => ({ rel: f.webkitRelativePath.split("/").slice(1).join("/"), size: f.size, blob: async () => f }));
-    const low = new Set(all.map((e) => e.rel.toLowerCase()));
-    if (low.has("mech3msg.dll") && low.has("zbd/reader.zbd")) return all;
-    // A parent picked: the game one level down.
-    for (const e of all) {
-      const m = e.rel.match(/^([^/]+)\/mech3msg\.dll$/i);
-      if (m && low.has(`${m[1]}/zbd/reader.zbd`.toLowerCase())) {
-        const cut = m[1].length + 1;
-        return all.filter((x) => x.rel.startsWith(m[1] + "/")).map((x) => ({ ...x, rel: x.rel.slice(cut) }));
-      }
-    }
-    return null;
   }
   // ?copyfrom=server (tests): the copy made from the test server's files, in place of the player's picked folder.
   async function entriesFromServer() {
@@ -265,21 +275,67 @@ const gameFolder = (() => {
     }));
   }
 
-  // The start panel: what to do, and the buttons for it.
-  function panel(text, buttons) {
+  // The start box (docs/web-trial.md, The game folder): the big button for files, a plainer one for a folder, the
+  // box a drop zone (the whole page takes a drop); what the page is doing while it looks, copies or installs; a
+  // choice only when there is one.
+  let mode = "";      // what the box shows: start, said (words, the buttons again), choose, busy; "" hidden
+  let spent = false;  // an install ran and failed: picking again starts the page over
+  let known = null;   // the remembered folder (in place)
+  const kInstallNote = "Installs about 400 MB into this browser's private storage; nothing is sent anywhere.";
+  const kCopyNote = "Copies about 400 MB (without the movies) into this browser's private storage once; nothing is " +
+                    "sent anywhere.";
+  function box(m, text, choices) {
+    mode = m;
     $("folder").hidden = false;
-    if (typeof page !== "undefined") page.status("Waiting for your game files");  // not "Loading" (mw3-page.js)
-    $("folder-say").textContent = text;
-    for (const id of ["folder-pick", "folder-continue", "folder-copy", "folder-install"]) $(id).hidden = !buttons.includes(id);
+    $("folder").dataset.mode = m;
+    $("folder-say").textContent = text || "";
+    const idle = m !== "busy";
+    $("folder-start").hidden = !idle;
+    $("folder-what").hidden = !idle;
+    $("folder-busy").hidden = idle;
+    $("folder-continue").hidden = !(idle && known);
+    const list = $("folder-choices");
+    list.replaceChildren(...(choices || []).map(([label, act]) => {
+      const b = document.createElement("button");
+      b.textContent = label;
+      b.onclick = act;
+      return b;
+    }));
+    list.hidden = !(choices && choices.length);
+    if (idle && typeof page !== "undefined") page.status("Waiting for your game files");  // mw3-page.js
   }
+  function busy(step, line, note) {
+    if (mode !== "busy") box("busy", "");
+    $("folder-step").textContent = step;
+    $("folder-progress").textContent = line || "";
+    $("folder-note").textContent = note || "";
+    meter(null);
+    if (typeof page !== "undefined") page.status(step.replace(/ \(.*/, ""));
+  }
+  function meter(f) {
+    const m = $("folder-meter");
+    if (f === null) m.removeAttribute("value");
+    else m.value = Math.max(0, Math.min(1, f));
+  }
+  const mb = (n) => (n / 1048576).toFixed(0);
   const progressLine = (done, total) => {
-    $("folder-progress").textContent = `Copying: ${(done / 1048576).toFixed(0)} of ${(total / 1048576).toFixed(0)} MB`;
+    meter(total ? done / total : 0);
+    $("folder-progress").textContent = `${Math.round(total ? (100 * done) / total : 0)}% · ${mb(done)} of ${mb(total)} MB`;
   };
+  const hide = () => { mode = ""; $("folder").hidden = true; };
 
   const route = params.get("route") || (window.showDirectoryPicker ? "inplace" : "copy");
-  async function startCopy(dir) {
+  // The source settled once: the box hidden unless the install keeps it.
+  let settle = null, settledYet = false;
+  const settled = new Promise((ok) => { settle = ok; });
+  function use(source, keepBox) {
+    if (settledYet) return;
+    settledYet = true;
+    if (!keepBox) hide();
+    settle(source);
+  }
+  async function copySource(dir) {
     try { localStorage.setItem(kLastUse, String(Date.now())); } catch (e) { /* blocked */ }
-    $("folder").hidden = true;
     return handleSource(await walk(dir, new Set()), "copy", "the copy in this browser");
   }
 
@@ -411,30 +467,28 @@ const gameFolder = (() => {
   // it closes there goes into the site's storage as it is written (a staging folder), its memory let go and its
   // reads served from there; the finished install becomes the game's copy, the mark last, and the page starts over.
   const kStage = "mw3-install-stage";
-  const staged = { n: 0, chain: Promise.resolve(), error: null, watching: false };
+  const staged = { n: 0, bytes: 0, chain: Promise.resolve(), error: null, watching: false };
   const kPatchDir = "#patch";
-  function offerInstall(files, d, resolve, again) {
-    panel("That looks like the MechWarrior 3 disc" + (d.patch !== undefined ? ", with the official 1.2 patch" : "") +
-          ". The page can install the game from it into this browser's private storage (about 400 MB, without the " +
-          "movies" + (d.patch !== undefined ? "; the patch put in" : "") + "). Nothing is sent anywhere.",
-          ["folder-install", again]);
-    $("folder-install").onclick = () => {
-      const under = (rel) => "/src" + (rel ? "/" + rel : "");
-      // The patch's own files (its folder holds no others) mounted apart at /src/#patch, so the patch importer,
-      // which reads every cabinet and ZIP under the folder it is given, sees the patch and nothing of the disc.
-      const all = new Map(files);
-      if (d.patch !== undefined) {
-        const at = d.patch ? d.patch + "/" : "";
-        for (const [rel, h] of files) {
-          const name = rel.slice(at.length);
-          if (rel.startsWith(at) && name && !name.includes("/")) all.set(kPatchDir + "/" + name, h);
-        }
+  // The disc found: what install_from_disc reads mounted at /src (a cue sheet's folder, an image alone, the disc's
+  // folder; the patch's own files apart at /src/#patch, so the patch importer, which reads every cabinet and ZIP
+  // under the folder it is given, sees the patch and nothing of the disc), and the game started on it.
+  function install(c, all) {
+    const keep = c.form === "folder" ? (rel) => !c.source || rel.startsWith(c.source + "/")
+               : c.form === "cue" ? (rel) => dirOf(rel) === dirOf(c.source) : (rel) => rel === c.source;
+    const files = new Map([...all].filter(([rel]) => keep(rel)));
+    if (c.patch !== undefined) {
+      const at = under(c.patch);
+      for (const [rel, h] of all) {
+        const name = rel.slice(at.length);
+        if (rel.startsWith(at) && name && !name.includes("/")) files.set(kPatchDir + "/" + name, h);
       }
-      Module.mw3Install = { source: under(d.source), patch: d.patch !== undefined ? under(kPatchDir) : "" };
-      installing = true;
-      panel("Installing from the disc", []);
-      resolve(handleSource(all, "disc", "the disc", "/src/"));
-    };
+    }
+    const src = (rel) => "/src" + (rel ? "/" + rel : "");
+    Module.mw3Install = { source: src(c.source), patch: c.patch !== undefined ? src(kPatchDir) : "" };
+    installing = true;
+    busy("Installing from the disc", "Starting the installer…",
+         kInstallNote + (c.patch !== undefined ? " The official 1.2 patch goes in too." : ""));
+    use(handleSource(files, "disc", "the disc", "/src/"), true);
   }
   const underInstall = (p) => typeof p === "string" && /^\/install/.test(p);
   function watchInstall(FS) {
@@ -466,6 +520,7 @@ const gameFolder = (() => {
     sized(node, size);  // mw3-page.js: its size still told
     node.mw3Back = back;
     if (movie) return;
+    staged.bytes += size;
     staged.chain = staged.chain.then(async () => {
       await writeAt(await opfs(), [kStage, "b" + back.id], back.blob);
       back.file = "b" + back.id;
@@ -543,156 +598,330 @@ const gameFolder = (() => {
     report.copy = { files, bytes };
     Module.mw3Report && Module.mw3Report(JSON.stringify({ install: report }));
     if (ok) {
-      panel(`Installed from the disc: ${files} files` +
-            (report.warnings && report.warnings.length ? ` (${report.warnings.length} notes in the log)` : "") +
-            ". Starting the game.", []);
+      busy("Installed", `${files} files, ${mb(bytes)} MB` +
+           (report.warnings && report.warnings.length ? ` (${report.warnings.length} notes in the log)` : "") +
+           ". Starting the game.");
+      meter(1);
       setTimeout(() => location.reload(), 1500);
     } else {
       say("trial: the install: " + report.summary + "\n" + (report.detail || ""));  // the log, for the console
-      panel(report.summary, [route === "inplace" ? "folder-pick" : "folder-copy"]);
-      $(route === "inplace" ? "folder-pick" : "folder-copy").onclick = () => location.reload();
+      spent = true;  // the game has run its install: a new pick starts the page over
+      box("said", report.summary);
     }
     return ok;
   }
   function installProgress(stageName, fraction, message) {
-    $("folder").hidden = false;
-    $("folder-progress").textContent = `${stageName}: ${Math.round(fraction * 100)}%` + (message ? ` (${message})` : "");
+    if (mode !== "busy") box("busy", "");
+    $("folder-step").textContent = "Installing: " + stageName;
+    meter(fraction);
+    $("folder-progress").textContent = `${Math.round(fraction * 100)}% · ${mb(staged.bytes)} MB written` +
+                                       (message ? ` · ${message}` : "");
   }
   let note = "";
 
   // The source, once known: begun as the page opens (begin, from mw3-page.js), before the game's own script has
   // loaded, so the box is up at once; the game's preRun waits on it (choose). The test server's listing is asked for
   // only where the test server runs (this machine); a published page never fetches it.
-  let started = null, installing = false;
+  let started = false, installing = false;
   const local = /^(127\.0\.0\.1|localhost|\[::1\])$/.test(location.hostname);
   function begin() {
-    if (!started) started = pick();
-    return started;
+    if (!started) started = true, start();
+    return settled;
   }
   async function choose() {
     const s = await begin();
     if (installing) watchInstall(Module.FS);  // the install's files kept as written (the game's FS now exists)
     return s;
   }
-  async function pick() {
+  async function start() {
     if (local && params.get("source") !== "folder") {
       try {
         const r = await fetch("game-manifest.json");
         if (r.ok) {
           served = await r.json();
-          return serverSource;
+          return use(serverSource);
         }
-      } catch (e) { /* no test server: the player's folder */ }
+      } catch (e) { /* no test server: the player's files */ }
     }
-    // A copy not started for a month is dropped first, whichever route this browser takes now.
-    try {
-      const last = Number(localStorage.getItem(kLastUse) || 0);
-      if (await copyDir(false)) {
-        if (!last) localStorage.setItem(kLastUse, String(Date.now()));
-        else if (Date.now() - last > kMonth) {
-          await dropCopy();
-          note = "The copy of your game files was removed after a month unused; your saves are kept. ";
-        }
-      }
-    } catch (e) { /* storage blocked */ }
-    // What an install cut short (the page closed meanwhile) left staged, dropped: it is begun again from the disc.
-    try { await (await opfs()).removeEntry(kStage, { recursive: true }); } catch (e) { /* none */ }
-    await dropZipStage();
-    return route === "inplace" ? chooseInPlace() : chooseCopy();
-  }
-
-  async function chooseInPlace() {
-    const installed = await copyComplete(true);  // a disc installed here before: no folder to read in place
-    if (installed) return startCopy(installed);
-    const known = await remembered().catch(() => null);
-    return new Promise((ok) => {
-      const use = async (handle) => {
-        const g = await gameIn(handle, new Set());
-        if (!g) {
-          const all = await withZips(await walk(handle, new Set()));
-          const names = [...all.keys()];
-          const sizes = new Map();
-          for (const [rel, h] of all) sizes.set(rel, h.size !== undefined ? h.size : /data1\.cab$/i.test(rel) ? (await h.getFile()).size : 0);
-          const d = discIn(names, (n) => sizes.get(n) || 0);
-          if (d && d.source !== undefined) offerInstall(all, d, ok, "folder-pick");
-          else panel(notGame(d, `"${handle.name || "That folder"}"`), ["folder-pick"]);
-          return;
-        }
-        await remembered(handle).catch(() => {});
-        $("folder").hidden = true;
-        ok(handleSource(g.files, "inplace", handle.name));
-      };
-      $("folder-pick").onclick = async () => {
-        let h;
-        try {
-          if (params.get("pickfrom") === "opfs") {  // tests: a folder in OPFS handed over as if picked ("." its top)
-            const top = await opfs(), dir = params.get("pickdir") || ".";
-            h = dir === "." ? top : await top.getDirectoryHandle(dir);
-          } else {
-            h = await window.showDirectoryPicker({ id: "mw3", mode: "read" });
+    wire();
+    // What is known without the player (the site's storage, the remembered folder) is looked at first, briefly:
+    // the box waits for it at most 300 ms, so it neither flashes up for a player whose copy is there nor waits on
+    // a slow storage.
+    const checks = (async () => {
+      // A copy not started for a month is dropped first, whichever route this browser takes now.
+      try {
+        const last = Number(localStorage.getItem(kLastUse) || 0);
+        if (await copyDir(false)) {
+          if (!last) localStorage.setItem(kLastUse, String(Date.now()));
+          else if (Date.now() - last > kMonth) {
+            await dropCopy();
+            note = "The copy of your game files was removed after a month unused; your saves are kept. ";
           }
-        } catch (e) {
-          return;  // the player closed the picker
         }
-        use(h);
-      };
-      $("folder-continue").onclick = async () => {
-        if ((await known.requestPermission({ mode: "read" })) === "granted") use(known);
-        else panel(note + "The browser did not allow the folder. Pick it again:", ["folder-pick"]);
-      };
-      if (known) {
-        $("folder-continue").textContent = `Continue with "${known.name}"`;
-        panel(note + "Your MechWarrior 3 folder is remembered. The browser asks once a visit before the game reads it.",
-              ["folder-continue", "folder-pick"]);
-      } else {
-        panel(note + `Pick ${kWant}. It is read where it is; nothing is ` +
-              "copied or sent anywhere.", ["folder-pick"]);
+      } catch (e) { /* storage blocked */ }
+      // What an install cut short (the page closed meanwhile) left staged, dropped: it is begun again from the disc.
+      try { await (await opfs()).removeEntry(kStage, { recursive: true }); } catch (e) { /* none */ }
+      await dropZipStage();
+      const have = await copyComplete(route === "inplace");
+      if (have) return use(await copySource(have)), true;
+      if (route === "inplace") {
+        known = await remembered().catch(() => null);
+        if (known) {
+          $("folder-continue").textContent = `Continue with "${known.name}"`;
+          let allowed = "";
+          try { allowed = await known.queryPermission({ mode: "read" }); } catch (e) { /* asked below */ }
+          if (allowed === "granted") return take({ dir: known, top: known }), true;
+        }
       }
-    });
+      return false;
+    })();
+    const quick = await Promise.race([checks, new Promise((ok) => setTimeout(() => ok("slow"), 300))]);
+    if (quick !== true && !settledYet && !mode) box("start", note);
+    if (quick === "slow" && (await checks) === false && mode === "start") box("start", note);  // its Continue now
   }
 
-  async function chooseCopy() {
-    const start = startCopy;
-    const have = await copyComplete();
-    if (have) return start(have);
-    return new Promise((ok) => {
-      const copy = async (entries, names, picked) => {
-        if (!entries) {
-          const d = discIn(names || [], (n) => (picked && picked.get(n) ? picked.get(n).size || 0 : 0));
-          if (d && d.source !== undefined && picked) offerInstall(picked, d, ok, "folder-copy");
-          else panel(notGame(d, "That folder"), ["folder-copy"]);
-          return;
-        }
-        panel("", []);
-        try {
-          await makeCopy(entries, progressLine);
-          ok(await start(await copyComplete()));
-        } catch (e) {
-          await dropCopy();
-          panel(`The copy failed (${e.message || e}); nothing was kept. The browser may be short of space.`, ["folder-copy"]);
-        }
-      };
-      // The picker's files (each with its path under the picked folder); the test hands its own the same way.
-      api.pickedFiles = async (files) => {
-        if (!files.length) return;
-        // Paths under the picked folder (its own name taken off), as the disc's install reads them.
-        const under = (f) => f.webkitRelativePath.split("/").slice(1).join("/");
-        const picked = await withZips(new Map(files.map((f) => [under(f), { size: f.size, getFile: async () => f }])));
-        copy(entriesFromFiles(files), [...picked.keys()], picked);
-      };
-      $("folder-input").onchange = () => {
-        const files = [...$("folder-input").files];
-        $("folder-input").value = "";
-        api.pickedFiles(files);
-      };
-      $("folder-copy").onclick = async () => {
-        if (params.get("copyfrom") === "server") copy(await entriesFromServer());
-        else $("folder-input").click();
-      };
-      panel(note + "This browser can't read a folder in place, so the game's files (about 400 MB, without the " +
-            "movies) are copied into its private storage once. Nothing is sent anywhere. Pick " + kWant + ":",
-            ["folder-copy"]);
+  function wire() {
+    $("folder-files").onclick = pickFiles;
+    $("folder-pick").onclick = pickFolder;
+    $("folder-continue").onclick = async () => {
+      if (spent) return location.reload();
+      let allowed = "";
+      try { allowed = await known.requestPermission({ mode: "read" }); } catch (e) { /* not allowed */ }
+      if (allowed === "granted") take({ dir: known, top: known });
+      else box("said", note + "The browser did not allow the folder. Pick it again, or pick the files themselves.");
+    };
+    $("files-input").onchange = () => {
+      const files = [...$("files-input").files];
+      $("files-input").value = "";
+      if (files.length) take({ files });
+    };
+    $("folder-input").onchange = () => {
+      const files = [...$("folder-input").files];
+      $("folder-input").value = "";
+      if (files.length) take({ files });
+      else box("said", note + "That folder looked empty to the browser. Pick the files themselves with the big button.");
+    };
+    wireDrop();
+  }
+  // The big button: several files at once (a .zip, an .iso, a .cue with its .bin files), read where they are.
+  async function pickFiles() {
+    if (spent) return location.reload();
+    if (route === "inplace" && typeof window.showOpenFilePicker === "function") {
+      let handles;
+      try {
+        handles = await window.showOpenFilePicker({ multiple: true, id: "mw3files" });
+      } catch (e) {
+        if (e && e.name !== "AbortError") box("said", note + `The browser would not open its file picker (${e.message || e}).`);
+        return;  // closed
+      }
+      return take({ handles });
+    }
+    $("files-input").click();
+  }
+  // "Or pick a folder": the installed game, or a folder holding any of the above.
+  async function pickFolder() {
+    if (spent) return location.reload();
+    if (route !== "inplace") {
+      if (params.get("copyfrom") === "server") return copyFromServer();
+      return $("folder-input").click();
+    }
+    let h;
+    try {
+      if (params.get("pickfrom") === "opfs") {  // tests: a folder in OPFS handed over as if picked ("." its top)
+        const top = await opfs(), dir = params.get("pickdir") || ".";
+        h = dir === "." ? top : await top.getDirectoryHandle(dir);
+      } else {
+        h = await window.showDirectoryPicker({ id: "mw3", mode: "read" });
+      }
+    } catch (e) {
+      // Closed, or a folder the browser keeps from pages (Chrome: the home folder, Desktop, Downloads and the like
+      // say "can't open this folder", and the picker ends as if closed).
+      box("said", note + (e && e.name === "AbortError"
+        ? "No folder was picked. If the browser said it can't open that folder: browsers keep some folders (your home " +
+          "folder, Desktop, Downloads) from pages. Pick the files themselves with the big button instead, or a folder inside."
+        : `The browser would not let the page read that folder (${e.message || e}). Pick the files themselves with the ` +
+          "big button instead, or a folder inside it."));
+      return;
+    }
+    take({ dir: h, top: h });
+  }
+  // ?copyfrom=server (tests): the copy made from the test server's files, as from a picked folder.
+  async function copyFromServer() {
+    busy("Copying the game into this browser", "", kCopyNote);
+    try {
+      await makeCopy(await entriesFromServer(), progressLine);
+      use(await copySource(await copyComplete()));
+    } catch (e) {
+      await dropCopy();
+      box("said", `The copy failed (${e.message || e}); nothing was kept. The browser may be short of space.`);
+    }
+  }
+
+  // A drop anywhere on the page, while the box asks: Chrome's handles (read in place), else the entries of what was
+  // dropped (Firefox, Safari: a folder walked), else its files. The items are read in the drop event itself (the
+  // browser empties them after); a drop is never let through to open the file in place of the page.
+  const accepting = () => mode === "start" || mode === "said" || mode === "choose";
+  function wireDrop() {
+    const over = (e) => {
+      e.preventDefault();
+      e.dataTransfer.dropEffect = accepting() ? "copy" : "none";
+      if (accepting()) $("folder").classList.add("dragging");
+    };
+    addEventListener("dragenter", over);
+    addEventListener("dragover", over);
+    addEventListener("dragleave", (e) => { if (!e.relatedTarget) $("folder").classList.remove("dragging"); });
+    addEventListener("drop", (e) => {
+      e.preventDefault();
+      $("folder").classList.remove("dragging");
+      if (!accepting()) return;
+      const items = [...(e.dataTransfer.items || [])].filter((i) => i.kind === "file");
+      const handles = route === "inplace" && items.length && typeof items[0].getAsFileSystemHandle === "function"
+        ? items.map((i) => i.getAsFileSystemHandle().catch(() => null)) : null;
+      const entries = items.map((i) => (typeof i.webkitGetAsEntry === "function" ? i.webkitGetAsEntry() : null));
+      takeDrop(handles, entries, [...(e.dataTransfer.files || [])]);
     });
+  }
+  async function takeDrop(handles, entries, files) {
+    const hs = handles ? (await Promise.all(handles)).filter(Boolean) : [];
+    if (hs.length && hs.length === (handles || []).length) {
+      return take(hs.length === 1 && hs[0].kind === "directory" ? { dir: hs[0], top: hs[0] } : { handles: hs });
+    }
+    const es = entries.filter(Boolean);
+    if (es.length && es.length === entries.length) {
+      return take(es.length === 1 && es[0].isDirectory ? { entryDir: es[0] } : { entries: es });
+    }
+    if (files.length) return take({ files });
+  }
+
+  // What was given, looked through: a folder (a handle, or a dropped folder's entries), several files or folders,
+  // or the picker's Files (their paths under a picked folder, or each alone). Each file a handle or {size, getFile}.
+  const kDeep = 6;  // folders deeper than this are not looked in
+  const kOurs = new Set(["mw3-install-stage", "mw3-zip-stage"]);  // the site's staging (tests pick its top)
+  const fileItem = (f) => ({ size: f.size, getFile: async () => f });
+  const isHandle = (h) => typeof FileSystemFileHandle !== "undefined" && h instanceof FileSystemFileHandle;
+  async function walkInto(out, dir, prefix, count, depth = 0) {
+    for await (const [name, h] of dir.entries()) {
+      if (h.kind === "directory") {
+        if (depth < kDeep && !name.startsWith(".") && !kOurs.has(name)) await walkInto(out, h, prefix + name + "/", count, depth + 1);
+      } else {
+        out.set(prefix + name, h);
+        count();
+      }
+    }
+  }
+  const fileOf = (e) => new Promise((ok, no) => e.file(ok, no));
+  const readAll = (dir) => new Promise((ok, no) => {
+    const r = dir.createReader(), got = [];
+    const more = () => r.readEntries((b) => (b.length ? (got.push(...b), more()) : ok(got)), no);
+    more();
+  });
+  async function entriesInto(out, dir, prefix, count, depth = 0) {
+    for (const e of await readAll(dir)) {
+      if (e.isDirectory) {
+        if (depth < kDeep && !e.name.startsWith(".")) await entriesInto(out, e, prefix + e.name + "/", count, depth + 1);
+      } else {
+        out.set(prefix + e.name, fileItem(await fileOf(e)));
+        count();
+      }
+    }
+  }
+  async function take(g) {
+    if (spent) return location.reload();
+    if (mode === "busy") return;
+    const named = (x) => `"${x}"`;
+    const list = g.handles || g.entries;
+    const folder = g.files && g.files.some((f) => f.webkitRelativePath);
+    const label = g.dir ? named(g.dir.name || "the folder") : g.entryDir ? named(g.entryDir.name)
+      : list ? (list.length === 1 ? named(list[0].name) : `the ${list.length} things given`)
+      : folder ? named(g.files[0].webkitRelativePath.split("/")[0])
+      : g.files.length === 1 ? named(g.files[0].name) : `the ${g.files.length} files picked`;
+    let all = new Map(), n = 0, t = 0;
+    const tell = () => { $("folder-step").textContent = `Looking through ${label}… (${n.toLocaleString("en-US")} ${n === 1 ? "file" : "files"})`; };
+    const count = () => {
+      n++;
+      if (performance.now() - t > 100) t = performance.now(), tell();
+    };
+    try {
+      busy("", "", "");
+      tell();
+      if (g.dir) await walkInto(all, g.dir, "", count);
+      else if (g.entryDir) await entriesInto(all, g.entryDir, "", count);
+      else if (g.handles) {
+        for (const h of g.handles) {
+          if (h.kind === "directory") await walkInto(all, h, h.name + "/", count);
+          else all.set(h.name, h), count();
+        }
+      } else if (g.entries) {
+        for (const e of g.entries) {
+          if (e.isDirectory) await entriesInto(all, e, e.name + "/", count);
+          else all.set(e.name, fileItem(await fileOf(e))), count();
+        }
+      } else {
+        for (const f of g.files) all.set(folder ? f.webkitRelativePath.split("/").slice(1).join("/") : f.name, fileItem(f)), count();
+      }
+      tell();
+      const zips = [...all.keys()].filter((k) => /\.zip$/i.test(k)).length;
+      if (zips) {
+        $("folder-step").textContent = `Looking inside ${zips === 1 ? "the .zip" : zips + " .zip files"}…`;
+        all = await withZips(all);
+      }
+      const sizes = new Map();
+      for (const [rel, h] of all) if (/(^|\/)data1\.cab$/i.test(rel)) sizes.set(rel, h.size !== undefined ? h.size : (await h.getFile()).size);
+      const found = copiesIn([...all.keys()], (x) => sizes.get(x) || 0);
+      await checkCues(found, all);
+      const usable = found.copies.filter((c) => !c.missing);
+      say(`trial: ${label}: ${n} files; ${usable.length ? usable.map((c) => copyName(c, label)).join("; ") : "no copy"}`);
+      if (usable.length === 1) return go(usable[0], all, g.top || null, label);
+      if (usable.length > 1) {
+        return box("choose", `${label} holds ${usable.length} copies of MechWarrior 3. Which one?`,
+                   usable.map((c) => [copyName(c, label), () => mode === "choose" && go(c, all, g.top || null, label)]));
+      }
+      const alone = found.copies.find((c) => c.missing);
+      if (alone) {
+        return box("said", `${named(shown(alone.source))} needs its .bin ${alone.missing.length > 1 ? "files" : "file"} ` +
+                           `(${alone.missing.join(", ")}). Pick the .cue and its .bin files together (select all of ` +
+                           "them), or the folder that holds them.");
+      }
+      box("said", nothingSaid(found.why, label, n));
+    } catch (e) {
+      say(`trial: ${label}: ${e.message || e}`);
+      box("said", `The browser would not let the page read ${label} (${e.message || e}). Pick the files themselves ` +
+                  "with the big button instead, or a folder inside it.");
+    }
+  }
+  // The one copy (or the one chosen), straight on: an installed game read in place where it can be (a folder the
+  // in-place route was given), else copied into the site's storage; a disc installed.
+  async function go(c, all, top, label) {
+    const found = `Found ${copyName(c, label)}.`;
+    if (c.kind === "disc") {
+      install(c, all);
+      $("folder-say").textContent = found;
+      return;
+    }
+    const at = under(c.root), sub = new Map();
+    for (const [rel, h] of all) {
+      if (!rel.startsWith(at) || (rel.includes("#/") && !at.includes("#/"))) continue;  // another ZIP's entries
+      sub.set(rel.slice(at.length), h);
+    }
+    if (route === "inplace" && top && [...sub.values()].every(isHandle)) {
+      await remembered(top).catch(() => {});
+      return use(handleSource(sub, "inplace", top.name));
+    }
+    busy("Copying the game into this browser", "", kCopyNote);
+    $("folder-say").textContent = found;
+    try {
+      const entries = [];
+      for (const [rel, h] of sub) {
+        if (kSkip.has(rel.split("/")[0].toLowerCase())) continue;
+        entries.push({ rel, size: h.size !== undefined ? h.size : (await h.getFile()).size, blob: () => h.getFile() });
+      }
+      await makeCopy(entries, progressLine, route === "inplace" ? "copy" : "");
+      await dropZipStage();
+      use(await copySource(await copyComplete()));
+    } catch (e) {
+      await dropCopy();
+      box("said", `The copy failed (${e.message || e}); nothing was kept. The browser may be short of space.`);
+    }
   }
 
   // "Remove game files (keep my saves)": the copy dropped and the folder forgotten; the saves stay.
@@ -723,8 +952,8 @@ const gameFolder = (() => {
   }
   addEventListener("DOMContentLoaded", wireRemove);
 
-  const api = { begin, choose, removeGameFiles, route, copyComplete, pickedFiles: null,
+  const api = { begin, choose, removeGameFiles, route, copyComplete, pickedFiles: (files) => take({ files }), copiesIn,
                 backedSize: (path) => { const n = backedNode(path); return n ? n.mw3Back.size : -1; },
-                readBacked, finishInstall, installProgress, discIn };
+                readBacked, finishInstall, installProgress };
   return api;
 })();

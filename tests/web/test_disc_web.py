@@ -16,15 +16,22 @@ a static host would serve it, a new profile per case:
   - the image, picked in place (Chrome: a folder handle, the kind the picker
     gives, from the site's storage);
   - the disc's folder, its parent picked, through the picker's files;
-  - a ZIP of the cue and its tracks (deflated), in place: inflated as read;
+  - a ZIP of the cue and its tracks (deflated), the big button in place:
+    inflated as read;
+  - the image, and the cue with its tracks, the big button's file input;
   - a ZIP of the image (stored, read where it lies) with the official 1.2
     patch's folder, through the picker's files: the copy the native install
     with the patch;
   - the image with the patch's own ZIP, in place: the same.
-For each: the page offers the install (naming the patch when there is one);
-installed; the copy file for file the same as the native install (SHA-256),
-the movies left out, the mark last; no staging left; the next visit plays
-from the copy (?filecheck=, the CRC32 of a file read through fopen).
+For each: found and installing at once, no second button (the box's states
+recorded through a MutationObserver), its progress and the note beneath
+(naming the patch when there is one); installed; the copy file for file the
+same as the native install (SHA-256), the movies left out, the mark last; no
+staging left; the next visit plays from the copy (?filecheck=, the CRC32 of a
+file read through fopen). Through the big button: a ZIP of the cue in place
+(its picker handed the handles), the image and the cue with its tracks through
+its file input (DevTools' setFileInputFiles: the files where they lie); a cue
+alone through the file input, asked for its tracks with nothing started.
 Then what must be refused, with nothing kept: a damaged image (one byte of
 the cabinet changed), a damaged ZIP (one byte of a deflated track), a damaged
 patch (one byte of its cabinet).
@@ -91,14 +98,44 @@ class Page:
         return None
 
 
-def panel(c, button, secs=60):
+BOX_FN = """() => { const p = document.getElementById('folder'); if (!p || p.hidden) return null;
+  const t = (id) => { const e = document.getElementById(id); return e && !e.hidden ? e.textContent : null; };
+  return { mode: p.dataset.mode, say: t('folder-say'), step: t('folder-step'), progress: t('folder-progress'),
+           note: t('folder-note') }; }"""
+BOX = f"({BOX_FN})()"
+# Every state the box shows from now on, kept in sessionStorage (it outlives the page's reload into the game).
+RECORD = """(() => { const box = """ + BOX_FN + """;
+  const snap = () => { const s = box(); if (!s) return; const k = JSON.stringify(s);
+    const all = JSON.parse(sessionStorage.getItem('mw3.seen') || '[]');
+    if (all[all.length - 1] !== k) all.push(k), sessionStorage.setItem('mw3.seen', JSON.stringify(all.slice(-500))); };
+  new MutationObserver(snap).observe(document.getElementById('folder'),
+                                     { subtree: true, childList: true, characterData: true, attributes: true });
+  snap(); return true; })()"""
+SEEN = "JSON.parse(sessionStorage.getItem('mw3.seen') || '[]').map((k) => JSON.parse(k))"
+
+
+def boxed(c, mode, secs=60, want=None):
+    """Waits for the game files box in `mode` (start, said, choose, busy), and `want` of it; its words, else None."""
     for _ in range(secs * 10):
-        s = c.eval(f"(() => {{ const p = document.getElementById('folder'), b = document.getElementById('{button}');"
-                   " return p && !p.hidden && b && !b.hidden ? document.getElementById('folder-say').textContent : null; })()")
-        if s is not None:
+        s = c.eval(BOX)
+        if s and s["mode"] == mode and (want is None or want(s)):
             return s
         time.sleep(0.1)
     return None
+
+
+def set_input(c, paths):
+    """The big button's file input given files from this machine, as the picker would (DevTools; its change fires)."""
+    doc = c.call("DOM.getDocument")["root"]["nodeId"]
+    node = c.call("DOM.querySelector", nodeId=doc, selector="#files-input")["nodeId"]
+    c.call("DOM.setFileInputFiles", nodeId=node, files=paths)
+
+
+# The big button in place (Chrome): its picker handed the files of a folder in the site's storage, as handles.
+OPEN_PICKER = """(() => { window.showOpenFilePicker = async () => {
+  const d = await (await navigator.storage.getDirectory()).getDirectoryHandle('picked'), out = [];
+  for await (const [, h] of d.entries()) if (h.kind === 'file') out.push(h);
+  return out; }; return true; })()"""
 
 
 def press(c, button):
@@ -254,28 +291,39 @@ def main():
         print(f"{'ok  ' if ok else 'FAIL'} {name}: {str(detail)[:400]}")
 
     def install_case(name, route, give, native=None, music=None, reference=None, extra_sha=None, serve=(),
-                     patch=False, secs=300, want_tree=None):
+                     patch=False, secs=300, want_tree=None, how="folder", found=None):
         """native: the fixture's install to match (music: its music folder); reference: an installed folder to
-        match instead, the installer's note and record and extra_sha's files (the music) on top."""
+        match instead, the installer's note and record and extra_sha's files (the music) on top. how: "folder"
+        (or a picked folder), "files" (the big button: in place its picker's handles, else its file input given
+        `give`'s fixture files from this machine); found: words the box says it found."""
         out = os.path.join(work, name.split()[0].strip(",") + str(len(os.listdir(work))))
         profile = out + "-profile"
         url = f"{base}&route={route}" + ("&pickfrom=opfs&pickdir=picked" if route == "inplace" else "")
         with Page(a, out, fixture, serve) as p, \
                 Chrome(profile, a.chrome) as c:
             c.open(url)
-            pick = "folder-pick" if route == "inplace" else "folder-copy"
-            panel(c, pick)
+            boxed(c, "start")
+            c.eval(RECORD)
             t = time.time()
             if route == "inplace":
                 c.eval(opfs_folder("picked", give))
-                press(c, "folder-pick")
+                if how == "files":
+                    c.eval(OPEN_PICKER)
+                press(c, "folder-files" if how == "files" else "folder-pick")
+            elif how == "files":
+                set_input(c, [os.path.join(fixture, rel) for rel in give])
             else:
                 c.eval(picked_files(give))
-            say = panel(c, "folder-install", 120)
-            check(f"{name}: the install offered", bool(say) and "looks like the MechWarrior 3 disc" in say
-                  and (", with the official 1.2 patch" in say) == patch, say)
-            press(c, "folder-install")
+            # One copy found: installing at once, no second button; the progress with its note beneath.
             r = (p.result(secs) or {}).get("install", {})
+            states = c.eval(SEEN) or (time.sleep(2.0), c.eval(SEEN))[1] or []  # read again past the reload
+            b = next((x for x in states if x["mode"] == "busy" and (x["step"] or "").startswith("Installing:")
+                      and "%" in (x["progress"] or "")), None)
+            check(f"{name}: found, installing at once with its progress and the note", bool(b)
+                  and "Installs about 400 MB into this browser's private storage; nothing is sent anywhere." in b["note"]
+                  and ("official 1.2 patch goes in too" in b["note"]) == patch and (b["say"] or "").startswith("Found ")
+                  and (found is None or found in b["say"]) and not any(x["mode"] in ("said", "choose") for x in states),
+                  b or states[-4:])
             took = time.time() - t
             heap = (p.last or {}).get("js_heap_mb")
             sha = c.eval(COPY_SHA) or {}
@@ -327,12 +375,10 @@ def main():
         out = os.path.join(work, "refused" + str(len(os.listdir(work))))
         with Page(a, out, fixture) as p, Chrome(out + "-profile", a.chrome) as c:
             c.open(f"{base}&route=copy")
-            panel(c, "folder-copy")
+            boxed(c, "start")
             c.eval(picked_files(give))
-            panel(c, "folder-install")
-            press(c, "folder-install")
             r = (p.result(secs) or {}).get("install", {})
-            say = panel(c, "folder-copy", 10)
+            say = (boxed(c, "said", 10) or {}).get("say")
             copy = c.eval(COPY_SHA)
             left = c.eval(STAGE_LEFT)
             check(f"{name}: refused, said, nothing kept", r.get("ok") is False and copy is None and bool(say)
@@ -348,14 +394,30 @@ def main():
                  [[files_url("drive/" + n), "Picked/MW3 CD/" + n] for n in ["DATA1.CAB", "DATA1.HDR", "SETUP.EXE"]]
                  + [[files_url("drive/VIDEO/" + n), "Picked/MW3 CD/VIDEO/" + n] for n in ["C1.AVI", "INTRO.AVI"]],
                  "native-drive")
-    install_case("a ZIP of the cue (deflated), in place", "inplace", [[files_url("cue.zip"), "MechWarrior 3.zip"]],
-                 "native-cue", music="native-cue-music")
+    install_case("a ZIP of the cue (deflated), the big button in place", "inplace",
+                 [[files_url("cue.zip"), "MechWarrior 3.zip"]], "native-cue", music="native-cue-music", how="files",
+                 found='"MechWarrior 3.zip › MW3/disc.cue": the disc image (.cue and .bin)')
+    install_case("the image, the big button's file input", "copy", ["disc.iso"], "native-iso", how="files",
+                 found='"disc.iso": the disc image')
+    install_case("the cue with its tracks, the big button's file input", "copy", cue_files, "native-cue",
+                 music="native-cue-music", how="files", found='"disc.cue": the disc image (.cue and .bin)')
     install_case("a stored ZIP of the image with the patch's folder, the picker's files", "copy",
                  [[files_url("iso.zip"), "Picked/MW3.zip"]] + patch_give("Picked/MW3 1.2 patch/"), "native-iso-patch",
                  patch=True)
     install_case("the image with the patch's ZIP, in place", "inplace",
                  [[files_url("disc.iso"), "disc.iso"], [files_url("patch.zip"), "MechWarrior-3_Patch_Win_EN_Patch-12-US.zip"]],
                  "native-iso-patch", patch=True)
+
+    # A cue sheet given without its tracks: asked for them together, nothing started.
+    out = os.path.join(work, "nobins")
+    with Page(a, out, fixture) as p, Chrome(out + "-profile", a.chrome) as c:
+        c.open(f"{base}&route=copy")
+        boxed(c, "start")
+        set_input(c, [os.path.join(fixture, "disc.cue")])
+        s = boxed(c, "said", 30) or {}
+        check("a cue without its tracks, the big button's file input: asked for together", '"disc.cue" needs its .bin files '
+              "(disc (Track 1).bin, disc (Track 2).bin). Pick the .cue and its .bin files together" in (s.get("say") or "")
+              and c.eval(COPY_SHA) is None and not os.path.exists(os.path.join(out, "result.json")), s)
 
     refused_case("a damaged image", [[files_url("bad/disc.iso"), "Picked/disc.iso"]], "could not be read")
     refused_case("a damaged ZIP", [[files_url("badzip/cue.zip"), "Picked/disc.zip"]],

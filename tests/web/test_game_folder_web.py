@@ -16,12 +16,15 @@ against the file itself).
 One headless, muted Chrome profile, a new browser process per step:
   1. saves written (?savecheck=write, from the test server), to see them kept
      through the removal;
-  2. copy: the panel, the copy made (no movies, the mark last), the files read;
+  2. copy: the box at once (the big button, "Or pick a folder", the drop), the
+     copy's step, percent and note, the copy made (no movies, the mark last),
+     the files read;
   3. copy again: used without asking;
   4. in place, the parent of the game folder picked: found, read;
-  5. in place again: "Continue" with the remembered folder, read;
+  5. in place again: used without asking where the browser still allows the
+     folder; where it asks again (queryPermission said "prompt"), "Continue";
   6. "Remove game files": two clicks; the copy and the remembered folder
-     gone, the panel asks again; the saves still there (?savecheck=read);
+     gone, the box asks again; the saves still there (?savecheck=read);
   7. copy through a worker's sync handle (?opfswrite=worker, as on a browser
      without createWritable), read;
   8. the copy's last use set back 31 days: dropped on the next visit, the
@@ -32,28 +35,38 @@ One headless, muted Chrome profile, a new browser process per step:
      copied without the movies, read;
  10. a folder with an empty zbd/reader.zbd picked: the game does not start,
      and the page says why in the launcher's words;
- 11. picked in place, a packed image (.7z) and a .bin without its .cue: each
-     told what to do;
- 12. for the copy: the disc's own files (DATA1.CAB): the install offered
-     (test_disc_web.py installs); a folder of something else, told what to
-     pick;
- 13. what the page takes as the disc and the patch, from names and sizes: an
-     image before a folder, the patch beside it (a folder or inside a ZIP),
-     of two disc folders the bigger cabinet's, one folder alone the disc
-     (the patch alone said so), a big cabinet beside an image not the patch;
-     the patch alone picked: said so.
+ 11. picked in place, a packed image (.7z), a .bin without its .cue and a Nero
+     image (.nrg): each told what to do, the buttons there again;
+ 12. the patch alone, and a folder of something else (what was looked for and
+     how many files);
+ 13. every copy the page sees in what was given, from names and sizes: the
+     disc's three forms, the patch beside them (a folder or inside a ZIP; of
+     two the smaller cabinet's), an image beside a big cabinet two copies, an
+     installed game loose and in a ZIP; and why there is none;
+ 15. a folder with a ZIP of the game and the game unpacked: asked which, both
+     listed; the one chosen started;
+ 16. a folder of 1,502 other files: "Looking through ... (N files)" rising as
+     it goes, then what was looked for and the count;
+ 17. the folder picker closed (as Chrome's ends on a folder it keeps from
+     pages) and refused: each said, the big button suggested;
+ 18. a .cue dropped on the page without its tracks: asked for them together;
+ 14. the root page sends visitors on, and nothing was asked for outside
+     /mech3/.
 
   test_game_folder_web.py --web <build-web dir> --game <MW3 folder> --work <scratch dir>
 
 The game files stay on this machine: the test server listens on 127.0.0.1 only.
 """
 import argparse
+import base64
+import io
 import json
 import os
 import shutil
 import subprocess
 import sys
 import time
+import zipfile
 import zlib
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -100,15 +113,26 @@ class Page:
         return None
 
 
-def panel(c, button, secs=30):
-    """Waits for the folder panel to show `button`; its text."""
+BOX = """(() => { const p = document.getElementById('folder'); if (!p || p.hidden) return null;
+  const t = (id) => { const e = document.getElementById(id); return e && !e.hidden ? e.textContent : null; };
+  return { mode: p.dataset.mode, say: t('folder-say'), what: t('folder-what'), step: t('folder-step'),
+           note: t('folder-note'), files: t('folder-files'), pick: t('folder-pick'), cont: t('folder-continue'),
+           choices: [...document.querySelectorAll('#folder-choices button')].map((b) => b.textContent) }; })()"""
+
+
+def boxed(c, mode, secs=30, want=None):
+    """Waits for the game files box in `mode` (start, said, choose, busy), and `want` of it; its words, else None."""
     for _ in range(secs * 10):
-        s = c.eval(f"(() => {{ const p = document.getElementById('folder'), b = document.getElementById('{button}');"
-                   " return p && !p.hidden && b && !b.hidden ? document.getElementById('folder-say').textContent : null; })()")
-        if s is not None:
+        s = c.eval(BOX)
+        if s and s["mode"] == mode and (want is None or want(s)):
             return s
         time.sleep(0.1)
     return None
+
+
+# The browser's own folder permission said to be "ask" (as after a restart, without Chrome's lasting permission):
+# set before the page's scripts run, for this tab.
+ASK_AGAIN = ("FileSystemHandle.prototype.queryPermission = async function () { return 'prompt'; };")
 
 
 def press(c, button):
@@ -173,14 +197,19 @@ def main():
         check("1 saves written", bool(p.result()), "")
         c.eval("Module.mw3Saves.flushed()")
 
-    # 2. The copy made.
+    # 2. The copy made: the box at once, the big button, a folder, the drop; the copy's progress and its note.
     copy_url = base + "?source=folder&route=copy&copyfrom=server" + check_files
     with Page(a, work, "2-copy") as p, Chrome(profile, a.chrome) as c:
         c.open(copy_url)
-        say = panel(c, "folder-copy")
-        check("2 the panel asks for the folder to copy", bool(say) and "copied" in say, say)
+        s = boxed(c, "start") or {}
+        check("2 the box asks: the big button, a folder, the drop", s.get("files") == "Pick your game files to play"
+              and s.get("pick") == "Or pick a folder" and "Read where they are; nothing is sent anywhere." in (s.get("what") or "")
+              and "drop the files or the folder here" in (c.eval("document.getElementById('folder-start').textContent") or ""), s)
         t = time.time()
-        press(c, "folder-copy")
+        press(c, "folder-pick")
+        b = boxed(c, "busy", 30, lambda s: "%" in (c.eval("document.getElementById('folder-progress').textContent") or ""))
+        check("2 copying: the step, the percent, the note", bool(b) and b["step"] == "Copying the game into this browser"
+              and (b["note"] or "").startswith("Copies about 400 MB (without the movies) into this browser's private storage"), b)
         r = p.result(600)
         ok, d = files_ok(r, "copy")
         check(f"2 copied ({time.time() - t:.0f} s) and read", ok, d)
@@ -194,41 +223,45 @@ def main():
         c.open(copy_url)
         ok, d = files_ok(p.result(), "copy")
         hidden = c.eval("document.getElementById('folder').hidden")
-        check("3 the copy used again, no panel", ok and hidden, d)
+        check("3 the copy used again, no box", ok and hidden, d)
 
-    # 4. In place: the folder above the game picked.
+    # 4. In place: the folder above the game picked (the site's storage, the copy one level down).
     place_url = base + "?source=folder&route=inplace&pickfrom=opfs&pickdir=." + check_files
     with Page(a, work, "4-inplace") as p, Chrome(profile, a.chrome) as c:
         c.open(place_url)
-        say = panel(c, "folder-pick")
-        check("4 the panel asks for the installed folder or the disc image", bool(say) and "read where it is" in say
-              and "your installed MechWarrior 3 folder (the one with Mech3.exe), or the folder with your disc image" in say, say)
+        boxed(c, "start")
         press(c, "folder-pick")
         ok, d = files_ok(p.result(), "inplace")
         check("4 the game found inside the picked folder, read in place", ok, d)
 
-    # 5. In place, remembered.
+    # 5. In place, remembered: used without asking where the browser still allows it; else "Continue".
     with Page(a, work, "5-inplace-again") as p, Chrome(profile, a.chrome) as c:
         c.open(place_url)
-        say = panel(c, "folder-continue")
-        check("5 the folder remembered", bool(say) and "remembered" in say, say)
+        ok, d = files_ok(p.result(), "inplace")
+        check("5 the remembered folder used again, no box", ok and c.eval("document.getElementById('folder').hidden"), d)
+    with Page(a, work, "5-continue") as p, Chrome(profile, a.chrome) as c:
+        c.call("Page.enable")  # a new document's script runs only with the Page domain on
+        c.call("Page.addScriptToEvaluateOnNewDocument", source=ASK_AGAIN)
+        c.open(place_url)
+        s = boxed(c, "start", 30, lambda s: s["cont"]) or {}
+        check("5 the browser asks again: Continue offered", (s.get("cont") or "").startswith("Continue with"), s)
         press(c, "folder-continue")
         ok, d = files_ok(p.result(), "inplace")
         check("5 continued and read", ok, d)
 
     # 6. Removed, the saves kept.
     with Page(a, work, "6-remove") as p, Chrome(profile, a.chrome) as c:
+        c.call("Page.enable")  # a new document's script runs only with the Page domain on
+        c.call("Page.addScriptToEvaluateOnNewDocument", source=ASK_AGAIN)
         c.open(base + "?source=folder&route=inplace")
-        panel(c, "folder-continue")
+        boxed(c, "start", 30, lambda s: s["cont"])
         press(c, "remove-game")
         time.sleep(0.3)
         press(c, "remove-game")
         time.sleep(2.0)  # removed; the page starts over
-        say = panel(c, "folder-pick")
+        s = boxed(c, "start") or {}
         copy = c.eval(OPFS_COPY)
-        cont = c.eval("document.getElementById('folder-continue').hidden")
-        check("6 removed: no copy, the folder forgotten", copy is None and cont and say and "Pick your installed" in say,
-              {"copy": copy, "say": say})
+        check("6 removed: no copy, the folder forgotten", copy is None and s and not s.get("cont"), {"copy": copy, "box": s})
     with Page(a, work, "6-saves") as p, Chrome(profile, a.chrome) as c:
         c.open(base + "?savecheck=read")
         files = (p.result() or {}).get("files", {})
@@ -237,9 +270,9 @@ def main():
     # 7. The copy through a worker's sync handle.
     with Page(a, work, "7-worker") as p, Chrome(profile, a.chrome) as c:
         c.open(copy_url + "&opfswrite=worker")
-        panel(c, "folder-copy")
+        boxed(c, "start")
         t = time.time()
-        press(c, "folder-copy")
+        press(c, "folder-pick")
         ok, d = files_ok(p.result(600), "copy")
         top = c.eval(OPFS_COPY)
         check(f"7 copied by the worker ({time.time() - t:.0f} s) and read", ok and top == top_want, d)
@@ -250,9 +283,9 @@ def main():
         p.result()
         c.eval(f"localStorage.setItem('mw3.gameCopy.lastUse', String(Date.now() - 31 * 24 * 3600 * 1000))")
         c.open(base + "?source=folder&route=copy")
-        say = panel(c, "folder-copy")
+        s = boxed(c, "start", 30, lambda s: s["say"]) or {}
         copy = c.eval(OPFS_COPY)
-        check("8 dropped after a month, said", copy is None and bool(say) and "a month unused" in say, {"copy": copy, "say": say})
+        check("8 dropped after a month, said", copy is None and "a month unused" in (s.get("say") or ""), {"copy": copy, "box": s})
     with Page(a, work, "8-saves") as p, Chrome(profile, a.chrome) as c:
         c.open(base + "?savecheck=read")
         files = (p.result() or {}).get("files", {})
@@ -274,7 +307,7 @@ def main():
     })()"""
     with Page(a, work, "9-picked") as p, Chrome(profile, a.chrome) as c:
         c.open(base + "?source=folder&route=copy" + check_files)
-        panel(c, "folder-copy")
+        boxed(c, "start")
         t = time.time()
         given = c.eval(picked)
         ok, d = files_ok(p.result(300), "copy")
@@ -295,83 +328,175 @@ def main():
     })()"""
     with Page(a, work, "10-broken") as p, Chrome(profile, a.chrome) as c:
         c.open(base + "?source=folder&route=inplace&pickfrom=opfs&pickdir=broken")
-        panel(c, "folder-pick")
+        boxed(c, "start")
         c.eval(broken)
         press(c, "folder-pick")
         r = p.result(60) or {}
         status = c.eval("document.getElementById('problem').textContent")
         check("10 a folder the game cannot start from, said", "cannot start" in r.get("problem", "")
               and "the folder has an empty or missing zbd" in (status or ""), {"problem": r.get("problem"), "page": status})
+        c.eval("gameFolder.removeGameFiles()")  # the folder forgotten: the next in-place steps pick their own
 
-    # 11, 12. What is not an installed game, said plainly: a packed image and a .bin without its .cue in place; the
-    # disc's own files (the install offered: tests/web/test_disc_web.py installs) and a folder of something else.
-    folder_of = lambda name, files: ("(async () => { const top = await navigator.storage.getDirectory();"
-                                     f" const d = await top.getDirectoryHandle('{name}', {{create: true}});"
-                                     " for (const n of " + json.dumps(files) + ")"
-                                     " { const w = await (await d.getFileHandle(n, {create: true})).createWritable();"
-                                     " await w.write('x'); await w.close(); } return true; })()")
-    for case, files, want in (("7z", ["MechWarrior 3 (USA).7z"], "Unpack it first"),
-                              ("bin", ["MechWarrior 3 (USA) (Track 1).bin"], "Keep the .cue beside it")):
+    # 11. What the page cannot use, said plainly, picked in place: a packed image, a .bin without its .cue, a Nero
+    # image (the installer reads none).
+    def opfs_tree(name, files):
+        """JS: a folder in the site's storage holding `files` ({path: text}), to be picked in place."""
+        return ("(async () => { const top = await navigator.storage.getDirectory();"
+                f" const d = await top.getDirectoryHandle('{name}', {{create: true}});"
+                " for (const [path, text] of Object.entries(" + json.dumps(files) + ")) {"
+                "  let dir = d; const parts = path.split('/');"
+                "  for (const q of parts.slice(0, -1)) dir = await dir.getDirectoryHandle(q, {create: true});"
+                "  const w = await (await dir.getFileHandle(parts[parts.length - 1], {create: true})).createWritable();"
+                "  await w.write(text); await w.close(); } return true; })()")
+    for case, files, want in (("7z", ["MechWarrior 3 (USA).7z"], '"7z" holds a disc image packed as .7z or .rar, which the '
+                                                                 "page can't unpack. Unpack it first"),
+                              ("bin", ["MechWarrior 3 (USA) (Track 1).bin"], '"bin" has a disc image\'s .bin without its '
+                                                                             ".cue. Give the .cue and its .bin files together."),
+                              ("nrg", ["MechWarrior 3.nrg"], '"nrg" holds a Nero image (.nrg), which the page can\'t read. '
+                                                             "Convert it to an .iso first")):
         with Page(a, work, "11-" + case) as p, Chrome(profile, a.chrome) as c:
             c.open(base + f"?source=folder&route=inplace&pickfrom=opfs&pickdir={case}")
-            panel(c, "folder-pick")
-            c.eval(folder_of(case, files))
+            boxed(c, "start")
+            c.eval(opfs_tree(case, {f: "x" for f in files}))
             press(c, "folder-pick")
-            time.sleep(1.0)
-            say = panel(c, "folder-pick")
-            check(f"11 a {case} picked in place, said", bool(say) and want in say and "your disc image" in say, say)
+            s = boxed(c, "said") or {}
+            check(f"11 a {case} picked in place, said; the buttons there again", want in (s.get("say") or "")
+                  and s.get("files") and s.get("pick"), s)
+
+    # 12. The patch alone and a folder of something else, given as the picker's files, said with what was looked for.
     picked_as = lambda paths: ("(() => { const f = " + json.dumps(paths) + ".map((p) => { const x = new File(['x'], p.split('/').pop());"
                                " Object.defineProperty(x, 'webkitRelativePath', { value: p }); return x; });"
                                " gameFolder.pickedFiles(f); return f.length; })()")
     with Page(a, work, "12-not-game") as p, Chrome(profile, a.chrome) as c:
         c.open(base + "?source=folder&route=inplace")
-        panel(c, "folder-pick")
+        boxed(c, "start")
         c.eval("gameFolder.removeGameFiles()")  # step 9's copy dropped, so the copy route asks again
         c.open(base + "?source=folder&route=copy")
-        panel(c, "folder-copy")
-        c.eval(picked_as(["MW3 CD/DATA1.CAB", "MW3 CD/DATA1.HDR", "MW3 CD/SETUP.EXE", "MW3 CD/VIDEO/C1.AVI"]))
-        disc = panel(c, "folder-install", 10)
-        c.eval(picked_as(["Pictures/a.png", "Pictures/b.png"]))
-        time.sleep(0.5)
-        other = panel(c, "folder-copy")
-        check("12 the disc's own files picked for the copy: the install offered", bool(disc)
-              and "looks like the MechWarrior 3 disc" in disc, disc)
+        boxed(c, "start")
         c.eval(picked_as(["MW3 1.2 patch/data1.hdr", "MW3 1.2 patch/data1.cab", "MW3 1.2 patch/Setup.exe"]))
-        time.sleep(0.5)
-        alone = panel(c, "folder-copy")
-        check("12 the patch alone, said", bool(alone) and "has the official 1.2 patch, but not the disc" in alone, alone)
-        check("12 a folder of something else, said", bool(other) and "has no MechWarrior 3 in it. Pick your installed" in other, other)
+        alone = boxed(c, "said") or {}
+        check("12 the patch alone, said", '"MW3 1.2 patch" has the official 1.2 patch, but not the game or the disc. '
+              "Give the patch together with your disc image." == alone.get("say"), alone)
+        c.eval(picked_as(["Pictures/a.png", "Pictures/b.png", "Pictures/old/c.png"]))
+        other = boxed(c, "said", 10, lambda s: "Pictures" in (s["say"] or "")) or {}
+        check("12 a folder of something else: what was looked for, how many files", (other.get("say") or "").startswith(
+            'No MechWarrior 3 in "Pictures" (3 files looked through). The page looks for an installed MechWarrior 3 '
+            "(a folder with Mech3Msg.dll and its zbd folder) or the disc (an .iso, a .cue with its .bin files, or the "
+            "disc's own files), loose or in a .zip."), other)
 
-    # 13. The disc and the patch from names and sizes (the cabinets: the disc's about 200 MB, the patch's 5).
+    # 13. Every copy in what was given, from names and sizes (the cabinets: the disc's about 200 MB, the patch's 5).
     M = 1 << 20
+    D = lambda form, source, patch=None: dict({"kind": "disc", "form": form, "source": source}, **({"patch": patch} if patch is not None else {}))
     rules = [
-        ("a cue and its tracks", {"MW3/a.cue": 1, "MW3/a (Track 1).bin": 600 * M}, {"source": "MW3/a.cue"}),
+        ("a cue and its tracks", {"MW3/a.cue": 1, "MW3/a (Track 1).bin": 600 * M}, [D("cue", "MW3/a.cue")], None),
         ("an image with the patch's folder", {"a.iso": 600 * M, "p/data1.hdr": 1, "p/data1.cab": 5 * M},
-         {"source": "a.iso", "patch": "p"}),
+         [D("image", "a.iso", "p")], None),
         ("an image with the patch's ZIP", {"a.iso": 600 * M, "p.zip": 5 * M, "p.zip#/P12/data1.hdr": 1,
-                                           "p.zip#/P12/data1.cab": 5 * M}, {"source": "a.iso", "patch": "p.zip#/P12"}),
-        ("a cue in a ZIP", {"d.zip": 500 * M, "d.zip#/x.cue": 1, "d.zip#/x.bin": 600 * M}, {"source": "d.zip#/x.cue"}),
+                                           "p.zip#/P12/data1.cab": 5 * M}, [D("image", "a.iso", "p.zip#/P12")], None),
+        ("a cue in a ZIP", {"d.zip": 500 * M, "d.zip#/x.cue": 1, "d.zip#/x.bin": 600 * M}, [D("cue", "d.zip#/x.cue")], None),
         ("the disc's folder and the patch's", {"CD/DATA1.HDR": 1, "CD/DATA1.CAB": 200 * M, "a/b/data1.hdr": 1,
-                                               "a/b/data1.cab": 5 * M}, {"source": "CD", "patch": "a/b"}),
+                                               "a/b/data1.cab": 5 * M}, [D("folder", "CD", "a/b")], None),
         ("the same, the patch's shallower", {"x/y/CD/DATA1.HDR": 1, "x/y/CD/DATA1.CAB": 200 * M, "data1.hdr": 1,
-                                             "data1.cab": 5 * M}, {"source": "x/y/CD", "patch": ""}),
+                                             "data1.cab": 5 * M}, [D("folder", "x/y/CD", "")], None),
         ("one folder alone, its movies beside", {"CD/DATA1.HDR": 1, "CD/DATA1.CAB": 5 * M, "CD/VIDEO/C1.AVI": 9},
-         {"source": "CD"}),
-        ("one folder alone, a big cabinet", {"CD/DATA1.HDR": 1, "CD/DATA1.CAB": 200 * M}, {"source": "CD"}),
-        ("the patch alone", {"P12/data1.hdr": 1, "P12/data1.cab": 5 * M, "P12/Setup.exe": 9}, {"patchOnly": True}),
-        ("an image beside a big cabinet: no patch", {"a.iso": 600 * M, "CD/DATA1.HDR": 1, "CD/DATA1.CAB": 200 * M},
-         {"source": "a.iso"}),
-        ("a .7z", {"a.7z": 500 * M}, {"packed": True}),
-        ("a .bin alone", {"a.bin": 600 * M}, {"nocue": True}),
-        ("nothing of the disc", {"a.png": 1}, None),
+         [D("folder", "CD")], None),
+        ("one folder alone, a big cabinet", {"CD/DATA1.HDR": 1, "CD/DATA1.CAB": 200 * M}, [D("folder", "CD")], None),
+        ("an image beside a big cabinet: two copies, no patch", {"a.iso": 600 * M, "CD/DATA1.HDR": 1, "CD/DATA1.CAB": 200 * M},
+         [D("folder", "CD"), D("image", "a.iso")], None),
+        ("an installed game and a ZIP of one", {"MechWarrior 3/Mech3Msg.dll": 1, "MechWarrior 3/ZBD/reader.zbd": 1,
+                                                "g.zip": 9, "g.zip#/MW3/MECH3MSG.DLL": 1, "g.zip#/MW3/zbd/READER.ZBD": 1},
+         [{"kind": "game", "root": "MechWarrior 3"}, {"kind": "game", "root": "g.zip#/MW3"}], None),
+        ("a game's files without its zbd", {"G/Mech3Msg.dll": 1}, [], None),
+        ("the patch alone", {"P12/data1.hdr": 1, "P12/data1.cab": 5 * M, "P12/Setup.exe": 9}, [], "patch"),
+        ("a .7z", {"a.7z": 500 * M}, [], "packed"),
+        ("a .nrg", {"a.nrg": 500 * M}, [], "nrg"),
+        ("a .bin alone", {"a.bin": 600 * M}, [], "nocue"),
+        ("nothing of the game", {"a.png": 1}, [], None),
     ]
     with Page(a, work, "13") as p, Chrome(profile, a.chrome) as c:
         c.open(base + "?source=folder&route=copy")
-        panel(c, "folder-copy")
-        for name, sizes, want in rules:
+        boxed(c, "start")
+        for name, sizes, copies, why in rules:
             got = c.eval("(() => { const s = " + json.dumps(sizes) + ";"
-                         " return gameFolder.discIn(Object.keys(s), (n) => s[n] || 0); })()")
-            check(f"13 {name}", got == want, got)
+                         " return gameFolder.copiesIn(Object.keys(s), (n) => s[n] || 0); })()")
+            check(f"13 {name}", got == {"copies": copies, "why": why}, got)
+
+    # 15. A folder with a ZIP of the game and the game unpacked beside it: both listed, the player's choice taken
+    # (the unpacked one, read in place: its empty reader.zbd says it was the one started).
+    game_zip = io.BytesIO()
+    with zipfile.ZipFile(game_zip, "w") as z:
+        z.writestr("MW3/Mech3Msg.dll", "x")
+        z.writestr("MW3/zbd/reader.zbd", "x")
+    zip_in = ("(async () => { const d = await (await navigator.storage.getDirectory()).getDirectoryHandle('both');"
+              " const w = await (await d.getFileHandle('MW3 backup.zip', {create: true})).createWritable();"
+              f" await w.write(Uint8Array.from(atob('{base64.b64encode(game_zip.getvalue()).decode()}'), (ch) => ch.charCodeAt(0)));"
+              " await w.close(); return true; })()")
+    with Page(a, work, "15-both") as p, Chrome(profile, a.chrome) as c:
+        c.open(base + "?source=folder&route=inplace&pickfrom=opfs&pickdir=both")
+        boxed(c, "start")
+        c.eval(opfs_tree("both", {"MechWarrior 3/Mech3Msg.dll": "x", "MechWarrior 3/zbd/reader.zbd": ""}))
+        c.eval(zip_in)
+        press(c, "folder-pick")
+        s = boxed(c, "choose") or {}
+        check("15 a ZIP and an unpacked copy: asked which, both listed", s.get("say") == '"both" holds 2 copies of '
+              "MechWarrior 3. Which one?" and s.get("choices") == ['"MechWarrior 3": MechWarrior 3, installed',
+                                                                    '"MW3 backup.zip › MW3": MechWarrior 3, installed'], s)
+        c.eval("document.querySelector('#folder-choices button').click()")
+        r = p.result(60) or {}
+        check("15 the one chosen started (in place)", "cannot start" in r.get("problem", "") and r.get("source") == "inplace",
+              {"problem": r.get("problem"), "source": r.get("source")})
+        c.eval("gameFolder.removeGameFiles()")
+
+    # 16. A folder with nothing usable: the scan's count as it goes, then what was looked for.
+    WATCH = ("(() => { window.mw3Steps = []; new MutationObserver(() => window.mw3Steps.push("
+             "document.getElementById('folder-step').textContent)).observe(document.getElementById('folder-step'),"
+             " { childList: true, characterData: true, subtree: true }); return true; })()")
+    junk = {f"photos/{i // 100}/img{i}.jpg": "x" for i in range(1500)}
+    junk.update({"notes.txt": "x", "setup.exe": "x"})
+    with Page(a, work, "16-nothing") as p, Chrome(profile, a.chrome) as c:
+        c.open(base + "?source=folder&route=inplace&pickfrom=opfs&pickdir=Downloads")
+        boxed(c, "start")
+        c.eval(opfs_tree("Downloads", junk))
+        c.eval(WATCH)
+        press(c, "folder-pick")
+        s = boxed(c, "said", 60) or {}
+        steps = c.eval("window.mw3Steps") or []
+        counts = [int(x.rsplit("(", 1)[1].split()[0].replace(",", "")) for x in steps
+                  if x.startswith('Looking through "Downloads"… (') and (x.endswith(" files)") or x.endswith("(1 file)"))]
+        # Said while looking (the first file at once, then every 100 ms), not only before and after.
+        check('16 the scan said as it goes: Looking through "Downloads"… (N files), rising to the whole',
+              counts == sorted(counts) and counts[-1] == len(junk) and any(0 < x < len(junk) for x in counts)
+              and "(1 file)" in "".join(steps), steps)
+        check("16 nothing usable: what was looked for, the count", (s.get("say") or "").startswith(
+            f'No MechWarrior 3 in "Downloads" ({len(junk):,} files looked through). The page looks for an installed'), s)
+
+    # 17. The browser refusing a folder (Chrome keeps the home folder, Desktop, Downloads from pages: its picker
+    # then ends as if closed), and refusing outright: each said, the big button suggested.
+    for case, err, want in (("closed", "AbortError", "No folder was picked. If the browser said it can't open that "
+                                                     "folder: browsers keep some folders (your home folder, Desktop, "
+                                                     "Downloads) from pages. Pick the files themselves with the big button"),
+                            ("refused", "SecurityError", "The browser would not let the page read that folder (not "
+                                                         "allowed). Pick the files themselves with the big button")):
+        with Page(a, work, "17-" + case) as p, Chrome(profile, a.chrome) as c:
+            c.open(base + "?source=folder&route=inplace")
+            boxed(c, "start")
+            c.eval(f"window.showDirectoryPicker = async () => {{ throw new DOMException('not allowed', '{err}'); }}")
+            press(c, "folder-pick")
+            s = boxed(c, "said") or {}
+            check(f"17 a folder the browser {case}, said", want in (s.get("say") or "") and s.get("files"), s)
+
+    # 18. A drop on the page: files dropped (a cue sheet alone, here) are looked through as if picked.
+    DROP = ("(() => { const dt = new DataTransfer(); dt.items.add(new File(['FILE \"x (Track 1).bin\" BINARY'], 'x.cue'));"
+            " const at = document.getElementById('folder-start'); const r = at.getBoundingClientRect();"
+            " for (const t of ['dragenter', 'dragover', 'drop']) at.dispatchEvent(new DragEvent(t, { dataTransfer: dt,"
+            " bubbles: true, cancelable: true, clientX: r.left + 5, clientY: r.top + 5 })); return true; })()")
+    with Page(a, work, "18-drop") as p, Chrome(profile, a.chrome) as c:
+        c.open(base + "?source=folder&route=inplace")
+        boxed(c, "start")
+        c.eval(DROP)
+        s = boxed(c, "said") or {}
+        check("18 a dropped .cue without its tracks: asked for them together", s.get("say", "").startswith(
+            '"x.cue" needs its .bin file (x (Track 1).bin). Pick the .cue and its .bin files together'), s)
 
     # 14. The site's layout: the root page sends visitors on to /mech3/, and no step asked the server for anything
     # outside /mech3/ (serve.py lists such requests): the page's paths are all relative.

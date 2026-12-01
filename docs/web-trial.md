@@ -298,20 +298,67 @@ disk's speed instead.
 
 Built as above. The game asks one source for a listing and byte ranges
 (`source.manifest()`, `source.readRange()`), and the page picks the source
-before the game starts:
+before the game starts.
 
-- **In place** (Chrome, Edge; the browser has `showDirectoryPicker`): the
-  player picks the folder. Its handle is kept in IndexedDB. On the next
-  visit the page offers "Continue with ...", and the browser asks once
-  before the game reads it. If the player picks the folder above the game,
-  the game is found one level down.
-- **A copy** (Firefox, Safari): the player picks the folder through
-  `<input webkitdirectory>`. Its files, without `video`, go into OPFS
-  (`mw3-game/`), with progress shown in MB. `copy-complete.json` is written
-  last, so a copy without it is treated as unfinished and made again. If
-  the copy fails, nothing is kept and the page says the browser may be
-  short of space. Writing uses `createWritable`, or a worker's sync access
-  handle where a browser lacks it (older Safari).
+**The box** shows as the page opens (The page), with one big button, "Pick
+your game files to play", then a plainer "Or pick a folder" and "or drop the
+files or the folder here". Under them, what it takes: the installed game,
+or the disc image (an `.iso`, or a `.cue` with its `.bin` files), loose or
+in a `.zip`, read where they are. Each way in leads to the same look
+(`take`):
+
+- **The big button** opens a file picker for several files at once:
+  `showOpenFilePicker({multiple: true})` on the in-place route (handles,
+  read where they are), else `<input type=file multiple>`.
+- **Or pick a folder:** `showDirectoryPicker` in place, else
+  `<input webkitdirectory>`. The folder is the installed game or any folder
+  holding one of the above, up to six folders down.
+- **A drop** anywhere on the page while the box asks: Chrome's
+  `getAsFileSystemHandle` (in place), else the dropped items' entries (a
+  folder walked; Firefox, Safari), else the plain files.
+- **Looking:** "Looking through "Downloads"… (1,502 files)" as the count
+  rises, then "Looking inside the .zip…". Then every copy of the game in it
+  is listed (`copiesIn`; Disc images has the rules for the disc and the
+  patch). An installed copy is `zbd/reader.zbd` beside `Mech3Msg.dll`, in
+  any case, which is what the native start check needs, inside a ZIP too.
+  A `.cue` must have every track its `FILE` lines name beside it.
+- **Exactly one copy:** straight on, with no second button. An installed
+  copy is read in place where it can be: a folder on the in-place route,
+  remembered. Otherwise it is copied into the site's storage. A disc
+  installs. Each shows a progress bar with its step, the percent and the MB
+  so far, and a line of text beneath it: "Installs about 400 MB into this
+  browser's private storage; nothing is sent anywhere." (the copy's says
+  the same for its copy). Then the game starts.
+- **More than one:** "<what was given> holds N copies of MechWarrior 3.
+  Which one?", with a button for each, e.g. ""MechWarrior 3": MechWarrior
+  3, installed" and ""MW3 backup.zip › MW3": MechWarrior 3, installed".
+- **None:** "No MechWarrior 3 in "Pictures" (3 files looked through). The
+  page looks for ..." and what it looks for. A `.cue` without its tracks:
+  ""disc.cue" needs its .bin files (...). Pick the .cue and its .bin files
+  together". The patch alone, a `.7z` or `.rar`, a Nero image (`.nrg`: the
+  kit's installer reads none) and a `.bin` without its `.cue` each get
+  their own sentence. The buttons stay, to try again.
+- **A folder the browser refuses:** Chrome keeps some folders from pages
+  (the home folder, Desktop, Downloads). It says it can't open the folder,
+  and the picker then ends as if closed. The page says so and suggests
+  picking the files themselves with the big button, or a folder inside.
+  The files Chrome does give.
+
+The rest:
+
+- **In place** (Chrome, Edge): the picked folder's handle is kept in
+  IndexedDB. On the next visit, a folder the browser still allows (Chrome's
+  lasting permission) is used without asking. Otherwise the box offers
+  "Continue with ...", and the browser asks once.
+- **A copy** (Firefox, Safari, and anything given as files rather than a
+  folder handle): the files, without `video`, go into OPFS (`mw3-game/`).
+  `copy-complete.json` is written last, so a copy without it is treated as
+  unfinished and made again. If the copy fails, nothing is kept and the
+  page says the browser may be short of space. Writing uses
+  `createWritable`, or a worker's sync access handle where a browser lacks
+  it (older Safari). The in-place route uses a copy only if it made it
+  itself (the mark's `from`: from a ZIP, from files, or installed from the
+  disc).
 - **A month unused:** each start of the copy records the time
   (`localStorage`). The first visit after 30 days drops the copy before
   anything else, and says so. The saves are kept.
@@ -319,21 +366,13 @@ before the game starts:
   five seconds, the first turning it to "Click again: remove (saves stay)".
   It drops the copy and forgets the folder, then the page starts over. The
   saves are in their own storage (Saves) and stay.
-- **What counts as the game:** `zbd/reader.zbd` and `Mech3Msg.dll`, in any
-  case, which is what the native start check needs. `web_main` then runs
-  that check (`setup::start_check`, the launcher's PLAY check) on what was
-  found. A folder the game cannot start from is refused in the launcher's
-  words, on the page. Missions that won't load are noted, and the game
-  still starts.
+- **The start check:** `web_main` runs the native check
+  (`setup::start_check`, the launcher's PLAY check) on what was found. A
+  folder the game cannot start from is refused in the launcher's words,
+  on the page. Missions that won't load are noted, and the game still
+  starts.
 - The local test server stays a source: a page served with its game
   listing uses it, unless `?source=folder`.
-- **What the page asks for:** "your installed MechWarrior 3 folder (the one
-  with Mech3.exe), or the folder with your disc image (.cue and .bin, or
-  .iso, loose or in a .zip)". A folder holding a disc image (`.cue`,
-  `.bin`, `.iso`, `.img`, or a `.zip`, `.7z` or `.rar` of one) or the disc's
-  own files (`DATA1.CAB`/`DATA1.HDR`) is offered the install from the disc
-  (below); a packed one is told to unpack it. Any other folder is told what to
-  pick.
 
 ### Disc images
 
@@ -344,19 +383,19 @@ the native SETUP's `setup::install_from_disc`, unchanged: the 1.0 data, the
 cue's CD audio as the music, and the official 1.2 patch put in when the
 player gives it too. Nothing is fetched; the page reaches only its own files.
 
-- **What is picked:** a folder holding a `.cue`, else an `.iso`/`.img`,
-  else `DATA1.HDR` (the disc's folder), the shallowest first, any number
-  of folders down, ZIPs' entries included. The page offers "Install from
-  the disc" on both routes. A `.7z` or `.rar` is told to be unpacked first
-  (no libarchive in the page), and a `.bin` without its `.cue` is told to
-  keep the `.cue` beside it.
+- **What counts as the disc:** each `.cue` (its tracks beside it), each
+  `.iso`/`.img` that no cue names, and each `DATA1.HDR` beside a big
+  cabinet or the disc's movies (the disc's folder), ZIPs' entries
+  included. Each is a copy in the box's list (The game folder in the page).
+  With one, the install starts at once on both routes. A `.7z` or `.rar` is
+  told to be unpacked first (there is no libarchive in the page). A `.nrg`
+  is told to be converted to an `.iso` (the kit reads no Nero images). A
+  `.bin` without its `.cue` is told to give them together.
 - **The patch:** a folder (loose or in a ZIP) holding a `DATA1.HDR` beside
-  a small cabinet (under 50 MB: the patch's is 5 MB, the disc's 200) is the
-  official patch, when there is an image beside it; of two such folders the
-  bigger cabinet's is the disc and the other the patch; one folder alone is
-  the disc, unless its cabinet is small and it has no `VIDEO` folder: the
-  patch alone, which the page says needs the disc. The offer names the
-  patch when there is one. Its folder's own files are
+  a small cabinet (under 50 MB: the patch's is 5 MB, the disc's 200) and no
+  `VIDEO` folder is the official patch. It goes with every disc found, the
+  smallest such cabinet's when there are two. Given alone, the page says it
+  needs the disc. The progress note says the patch goes in too. Its folder's own files are
   mounted apart at `/src/#patch`, since the importer reads every cabinet
   and ZIP under the folder it is given, and the disc must not be among
   them. A damaged or wrong patch stops the install, in the installer's
@@ -413,11 +452,14 @@ case:
 
 | Case | Checked |
 |---|---|
-| The cue, through the picker's files, a stray file beside it | Offered; installed; the copy file for file the native install's (SHA-256; its note less the source line, its record less the movies and music), the music included; no staging left; the next visit plays from the copy |
+| The cue, through the picker's files, a stray file beside it | Found and installing at once (no second button), the progress with the note beneath; installed; the copy file for file the native install's (SHA-256; its note less the source line, its record less the movies and music), the music included; no staging left; the next visit plays from the copy |
 | The image, picked in place | The same |
 | The disc's folder, its parent picked | The same |
-| A ZIP of the cue and tracks (deflated), in place | The same, the music included |
-| A stored ZIP of the image with the patch's folder, the picker's files | The same against the native install with the patch (its note says 1.2, the plain one's "unknown"); the offer names the patch |
+| A ZIP of the cue and tracks (deflated), the big button in place (its picker's handles) | The same, the music included |
+| The image, the big button's file input (DevTools' `setFileInputFiles`: the files where they lie) | The same |
+| The cue with its tracks, the big button's file input | The same, the music included |
+| The cue alone, the big button's file input | Asked for its tracks together ("needs its .bin files (...)"), nothing started |
+| A stored ZIP of the image with the patch's folder, the picker's files | The same against the native install with the patch (its note says 1.2, the plain one's "unknown"); the progress note names the patch |
 | The image with the patch's own ZIP, in place | The same |
 | A damaged image (one byte of the cabinet) | Refused in the installer's words, no copy, no staging |
 | A damaged ZIP (one byte of a deflated track) | Refused: "disc (Track 1).bin is damaged inside its ZIP", nothing kept |
@@ -425,10 +467,12 @@ case:
 | The real disc's ZIP (`--real-zip`, `--reference` its 1.0 install), in place where it lies | Installed in 24 to 67 s over three runs (the test's own copy of the 560 MB ZIP into the picked folder included): all 126 files the 1.0 folder's exactly, both CD tracks the music (`track02.wav`, `track03.wav`, byte for byte the cue's audio from INDEX 01), the installer's note and record on top; 2.8 MB of JS heap. The ZIP read only, its checksum unchanged |
 | The same disc's other ZIP with the real patch's ZIP (`--patch-zip`, `--reference-12`), the picker's files | Installed in 29 to 63 s: the 1.0 folder with the patch's 28 data files exactly as the 1.2 folder has them (`Mech3Msg.dll`, `force_eff.ifr`, 16 `.zbd`, 10 `.wav`), the music, 2.9 MB of JS heap. The exe and readmes stay the disc's: the 1.2 folder took those from the patch's own setup, and the importer takes the 28 data files only |
 
-`test_game_folder_web.py` step 13 checks the choice of disc and patch from
-names and sizes directly (two folders, a patch beside an image or in a ZIP,
-a big cabinet that is not the patch), which the made-up disc can't, its
-cabinet being the patch's.
+`test_game_folder_web.py` step 13 checks what the page takes as copies of
+the game, the disc and the patch from names and sizes directly (two
+folders, a patch beside an image or in a ZIP, a big cabinet beside an image
+two copies), which the made-up disc can't, its cabinet being the patch's.
+The made-up disc installs in about 2 s per case; the whole test runs in
+85 s.
 
 | Break | Caught |
 |---|---|
@@ -441,11 +485,14 @@ cabinet being the patch's.
 | The ZIP's staging kept after the install | Both deflated and patch ZIP cases, and the damaged ZIP |
 | The music not moved into the copy (`web_install.cpp`) | Both cue cases |
 | The patch alone taken as a disc | Steps 12 and 13 of the game folder test |
+| Picked loose files (no folder path) keyed as if under a folder | The big button's file input cases |
+| A cue's tracks never checked | The cue alone: the install started and failed ("could not be read as a disc") |
+| One disc offered as a choice instead of installed at once | The first case's "found, installing at once" (stopped there: every case would wait out its time) |
 | The movies' bytes kept while staging | Not caught, by design: the copy is kept free of movies by `web_install.cpp` and the assembly; the drop saves memory and space only |
 | A failed install assembled anyway | Not caught, by design: a failed install leaves no `/install` to assemble |
 
-What the page doesn't do: `.7z` and `.rar` (unpack first); the movies stay
-out of the copy, as before. The patch picked on its own (a small cabinet
+What the page doesn't do: `.7z` and `.rar` (unpack first), `.nrg` (convert
+to an `.iso` first); the movies stay out of the copy, as before. The patch picked on its own (a small cabinet
 with no `VIDEO` folder beside it) is said to need the disc beside it, not
 installed: the installer would take it for a disc and make a copy of only
 its files.
@@ -456,12 +503,14 @@ Each step checks the game files by the build's `?filecheck=` (CRC32 through
 `fopen`).
 
 1. Saves written.
-2. The copy: the panel, the files read, everything but the movies and
-   the mark, and the copy's 425,937,369 bytes equal to the folder's
-   without `video`.
+2. The copy: the box at once (the big button, "Or pick a folder", the drop
+   line, what it takes), the copy's step, percent and note; the files read,
+   everything but the movies and the mark, and the copy's 425,937,369 bytes
+   equal to the folder's without `video`.
 3. The copy used again without asking.
 4. In place, the folder above the game picked: the game found and read.
-5. "Continue" with the remembered folder.
+5. The remembered folder used again without asking; with the browser
+   asking again (`queryPermission` made to say "prompt"), "Continue".
 6. The remove button: no copy, the folder forgotten, the saves kept.
 7. The copy through the worker's sync handle.
 8. The last use set back 31 days: dropped and said, the saves kept.
@@ -469,16 +518,28 @@ Each step checks the game files by the build's `?filecheck=` (CRC32 through
    with its movies and a stray file beside it.
 10. A folder with an empty `zbd/reader.zbd`: the game doesn't start, and
     the page says why.
-11. Picked in place, a `.7z` and a `.bin` without its `.cue`: each told
-    what to do.
-12. The disc's own files given to the copy: the install offered. A folder
-    of something else is told what to pick.
+11. Picked in place, a `.7z`, a `.bin` without its `.cue` and an `.nrg`:
+    each told what to do, the buttons there again.
+12. The patch alone, and a folder of something else: what was looked for,
+    and how many files.
+13. What counts as a copy, from names and sizes (above).
+14. The root page sends visitors on; nothing asked for outside `/mech3/`.
+15. A folder with a ZIP of the game and the game unpacked: asked which,
+    both listed; the one chosen started.
+16. A folder of 1,502 other files: "Looking through "Downloads"… (N
+    files)" rising as it goes, then what was looked for and the count.
+17. The folder picker closed (as Chrome's ends on a folder it keeps from
+    pages) and refused outright: each said, the big button suggested.
+18. A `.cue` dropped on the page without its tracks (a synthetic drop with
+    a `DataTransfer`): asked for them together.
 
 Headless Chrome has no folder picker, and DevTools can't give the folder
 input a directory: it hands over no files. So step 4 picks a folder handle
 from OPFS, the same kind the picker returns, and step 9 hands the input's
-handler `File`s with their folder paths, made in the page. The buttons are
-pressed with trusted clicks. In this test the copy of 406 MB took 2 to 3 s.
+handler `File`s with their folder paths, made in the page. Step 17 replaces
+`showDirectoryPicker` with one that throws. The buttons are pressed with
+trusted clicks. In this test the copy of 406 MB took 0 to 2 s, and the whole
+test 50 s.
 
 | Break | Caught |
 |---|---|
@@ -490,10 +551,19 @@ pressed with trusted clicks. In this test the copy of 406 MB took 2 to 3 s.
 | A parent folder not looked into | Step 9 |
 | The start check's refusal ignored | Step 10 |
 | A disc not told apart from any other folder | Steps 11 and 12 (before the install existed; the disc test's breaks since) |
+| The first of several copies taken without asking | Step 15 |
+| The count of files looked through left out | Steps 12 and 16 |
+| A refused folder not said | Step 17 |
+| No drop handler | Step 18 |
+| The scan's count said only at the end | Step 16's "as it goes" |
 
-Not checked: the real pickers by hand (Chrome's `showDirectoryPicker`, a
-Firefox or Safari folder input), the permission prompt on a later visit,
-Safari at all, a disk that fills mid-copy, and the copy from a slow disk.
+Not checked: the real pickers by hand (Chrome's `showDirectoryPicker` and
+`showOpenFilePicker`, a Firefox or Safari folder input), Chrome refusing a
+real Downloads folder (the test makes the picker throw), a real drag from
+the desktop (the test's drop is synthetic, so Chrome's
+`getAsFileSystemHandle` and the dropped folder's entries are not
+exercised), the permission prompt on a later visit, Safari at all, a disk
+that fills mid-copy, and the copy from a slow disk.
 
 ## Movies
 
