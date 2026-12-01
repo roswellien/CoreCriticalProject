@@ -19,10 +19,13 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <memory>
 #include <set>
 #include <string>
 #include <vector>
 
+#include "crt/msvc_rand.h"
+#include "frontend/sdl/campaign_chain.h"
 #include "frontend/sdl/sdl_input.h"
 #include "frontend/sdl/sdl_platform.h"
 #include "frontend/sdl/sdl_twod_host.h"
@@ -538,6 +541,15 @@ int main() {
   p.window_width = kW, p.window_height = kH;
   p.ram_mb = 2048;
 
+  // ?chain=new:N (resume:N, kills:N, retry:N): the campaign as a player plays it, as --campaign-chain
+  // (campaign_chain.h), without its shots; ?framems=N each pass N ms on the game's clock and ?seed=N every srand's
+  // seed, as --frame-ms and --seed, so a run repeats the native one.
+  char* chain_arg = web_query_text("chain");
+  clock.frame_ms = static_cast<uint32_t>(std::max(0, web_query_int("framems", 0)));
+  if (const int seed = web_query_int("seed", -1); seed >= 0) {
+    crt::rand_fixed_seed() = static_cast<uint32_t>(seed);
+    std::printf("mw3: rand seeded with %d\n", seed);
+  }
   char* mission = web_query_text("mission");  // c1m1: straight into it, as --mission does
   const int frames_wanted = web_query_int("frames", 0);  // 3D frames once in a mission
   const int secs = web_query_int("secs", 0);              // or a time limit
@@ -575,6 +587,18 @@ int main() {
       launch = l.index >= 0;
     }
     WebPump pump(&input, &app);
+    std::unique_ptr<sdlfe::CampaignChain> chain;
+    if (chain_arg[0]) {
+      const std::string c = chain_arg;
+      sdlfe::ChainOptions co;
+      co.resume = c.rfind("resume", 0) == 0;
+      co.retry = c.rfind("retry", 0) == 0;
+      co.kills = co.retry || c.rfind("kills", 0) == 0;
+      if (const size_t colon = c.find(':'); colon != std::string::npos) co.wins = std::atoi(c.c_str() + colon + 1);
+      chain = std::make_unique<sdlfe::CampaignChain>(engine, app, nullptr, co);
+      engine.on_present = [&chain](int) { chain->frame(); };
+      pump.should_quit = [&chain] { return chain->done(); };
+    }
     int passes = 0;
     const double t0 = emscripten_get_now();
     double core_at = 0;
@@ -587,6 +611,7 @@ int main() {
     int click_step = 0;  // 0 move, 1 press, 2 release, per click
     pump.each_pass = [&] {
       ++passes;
+      if (clock.frame_ms) clock.frame();
       pointer.pass(input);
       const char* now = state_name(app);
       g_state = now;
@@ -645,6 +670,7 @@ int main() {
     g_input = nullptr, g_pointer = nullptr;
   }
   std::free(mission);
+  std::free(chain_arg);
   std::free(replay);
   zin::set_host(nullptr);
   return result;

@@ -62,7 +62,8 @@ class Chrome:
                 self.proc.kill()
         self.loop.close()
 
-    def call(self, method, **params):
+    def call(self, method, timeout=None, **params):
+        """A DevTools call; with `timeout` (seconds) a TimeoutError when the page doesn't answer (one spinning)."""
         async def go():
             self.n += 1
             i = self.n
@@ -73,13 +74,13 @@ class Chrome:
                     if "error" in r:
                         raise RuntimeError(f"{method}: {r['error']}")
                     return r.get("result", {})
-        return self.loop.run_until_complete(go())
+        return self.loop.run_until_complete(asyncio.wait_for(go(), timeout) if timeout else go())
 
     def open(self, url):
         self.call("Page.navigate", url=url)
 
-    def eval(self, js):
-        r = self.call("Runtime.evaluate", expression=js, returnByValue=True, awaitPromise=True)
+    def eval(self, js, timeout=None):
+        r = self.call("Runtime.evaluate", timeout=timeout, expression=js, returnByValue=True, awaitPromise=True)
         if "exceptionDetails" in r:
             return None
         return r["result"].get("value")

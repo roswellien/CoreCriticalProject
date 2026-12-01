@@ -5,7 +5,9 @@
 #include <cstdio>
 #include <functional>
 
-#include "frontend/sdl/sdl_render3d.h"
+#if !defined(__EMSCRIPTEN__)
+#include "frontend/sdl/sdl_render3d.h"  // the shots (the browser build runs the chain without them)
+#endif
 #include "gamez/zclass/class.h"
 #include "gamez/zclass/cls_node.h"
 #include "gamez/zeffect/zeff_anim_init.h"
@@ -135,7 +137,9 @@ void CampaignChain::shoot(const char* what) {
   }
   std::snprintf(path, sizeof path, "%s/chain_%02d_%s.bmp", o_.dir.c_str(), shots_++, what);
   shot_path_ = path;  // capture_next keeps the pointer until the frame is shown
+#if !defined(__EMSCRIPTEN__)
   render_->capture_next(shot_path_.c_str());
+#endif
   std::printf("mw3: chain shot %s (%s)\n", path, mission_name().c_str());
 }
 

@@ -135,6 +135,47 @@ synchronous reads from browser storage) would need those headers on every
 page. Some static hosts can set them; others can't, or only through a
 service-worker workaround. The single-thread build avoids the question.
 
+## Hosting
+
+The page is published to GitHub Pages by `.github/workflows/web-trial.yml`
+and served at `play.reverse-engineered.com`. Requests go to GitHub; nothing
+runs on our own servers.
+
+- **The workflow:** on a push to `main` that touches the code, it builds
+  both builds (JSPI and Asyncify) on Ubuntu with a pinned Emscripten (7.0.1,
+  emsdk at a fixed commit; the build fails if `emcc` reports another
+  version), as a check. Publishing is a run started by hand: Actions, Web
+  trial, Run workflow, with "Publish to GitHub Pages" ticked. The SDK is
+  cached by its version and emsdk commit. Emscripten's own cache (the SDL3
+  and SDL3_ttf ports it builds) is cached apart, by the version and
+  `CMakeLists.txt`.
+- **What is published:** exactly seven files, copied by name: `index.html`,
+  `game-folder.js`, `mw3-page.js`, `mw3.js`, `mw3.wasm`, `mw3-jspi.js` and
+  `mw3-jspi.wasm`. The step fails if the folder holds anything else. No game
+  files: the page reads the player's own. The build folder's test page
+  (`read-test.html`) stays out.
+- **Headers:** none needed (above). Pages serves with gzip and its own
+  10-minute cache; the page's file names are fixed, so a new version reaches
+  a player within ten minutes, or at once on a reload past the cache.
+- **The repository's Pages settings** (Settings, Pages): Source "GitHub
+  Actions"; Custom domain `play.reverse-engineered.com`; "Enforce HTTPS"
+  ticked once GitHub has issued the certificate (it does so after the DNS
+  record resolves). With the Actions source no `CNAME` file is needed in the
+  published folder. The same through the API:
+  `gh api -X POST repos/telltaleatheist/mech3-re/pages -f build_type=workflow`,
+  then `gh api -X PUT repos/telltaleatheist/mech3-re/pages -f cname=play.reverse-engineered.com`
+  (and `-F https_enforced=true` once the certificate is there).
+- **The DNS record**, in the `reverse-engineered.com` zone:
+
+  ```
+  play.reverse-engineered.com.  3600  IN  CNAME  telltaleatheist.github.io.
+  ```
+
+  The record points at the account's Pages host, not at the repository;
+  GitHub routes it to the repository whose settings name the domain.
+  Verifying the domain for the account (Settings, Pages, Verified domains:
+  a TXT record GitHub gives) keeps another account from claiming it.
+
 ## The file layer
 
 The page lays out the player's folder at `/mw3` at the start, every file
@@ -691,13 +732,53 @@ renderer's line depends on when that backend reaches a release.
 | The page, with both storage routes | done | Folder access remembered (Chrome, Edge), the copy without the movies (Firefox, Safari), dropped after a month unused, a remove button that keeps the saves, the native start check (The game folder in the page) |
 | JSPI where the browser has it | done | Both builds, the page loading JSPI where the browser has it (How the loop runs) |
 | Disc images | done | A cue sheet, an image or the disc's folder, loose or in a ZIP, installed in the page with the native installer; the CD music; the official 1.2 patch when given (Disc images) |
-| Hosting on a static host | 1 | A build that writes the page's files, compressed, with cache headers; published by the repo's CI to a static host, nothing processed on our servers |
-| The campaign run through | 1–2 | A whole campaign in the browser: a pilot made, missions won and lost, the between-mission screens, movies skipped cleanly, saves across a reload; the idle yield on spinning passes |
+| Hosting on a static host | 1 | GitHub Pages from the repo's workflow (Hosting): written, run after the merge |
+| The campaign run through | done | All 20 missions by the native chain, every line the native's on both builds (The campaign in the browser) |
 
-Total to a playable campaign trial: **17 to 21 sittings**, of which the
-renderer's 4 to 5, the range reads' 2, sound's 1 to 2, input's 1 to 2,
-saves' 2, the page's 2, JSPI's 1 and the disc images' 2 are done, leaving
-2 to 3: hosting and the campaign run.
+Total to a playable campaign trial: **18 to 21 sittings**, of which all
+but hosting's 1 are done (the campaign run took 1). Hosting is written
+(Hosting) and waits on the merge.
+
+## The campaign in the browser
+
+`tests/web/test_campaign_web.py` plays the campaign in the page as the
+native chain test plays it (`campaign_chain.h`): a new pilot, each briefing
+with the lab and the salvage, LAUNCH, the mission won by Exit Mission, the
+debriefing and CONTINUE, through all 20 missions, on a 33 ms frame clock with
+a fixed seed. The page takes them as `?chain=new:20&framems=33&seed=1999`
+(`--campaign-chain`, `--frame-ms`, `--seed`). The chain's own code is built
+into the page unchanged, less its shots. The native build runs the same
+chain with `-nofmv`, as the page starts the game.
+
+Results (2026-11-30, the game served from the test server, headless Chrome):
+
+| | Native | JSPI | Asyncify |
+|---|---|---|---|
+| The chain's 1,001 lines (each state at its frame, each briefing's store, salvage, slot, lance and bases, each LAUNCH, the census) | the reference | identical | identical |
+| Whole run | 121 s | 303 s | 319 s |
+| Loading an operation's world (before its first briefing) | | 1.6 to 1.9 s | about the same |
+| A mission in a loaded world (to its briefing) | | 0.2 to 0.3 s | about the same |
+| LAUNCH to play, Op 1 missions 1 to 3 | | 0.1 to 0.3 s | 0.1 to 0.2 s |
+| LAUNCH to play, from Op 1 mission 4 on | 1.4 to 5.1 s (the grid alone) | 8 to 13 s (median 8.3) | 8 to 14.5 s (median 9.0) |
+| JS heap at the end; wasm memory | | 34 MB; 172 MB | 30 MB; 172 MB |
+
+- **The only difference from the native chain is the movies.** With them,
+  the native shows a frame more at the intro and at each operation's movie
+  (its frame numbers run 1 and then 2 ahead); with `-nofmv` every line is the
+  same.
+- **The wait at LAUNCH is ours, not the original's:** the improved AI's
+  walkability grid (`GameEngine::nav_prebuild`, W58,
+  `docs/lancemate-pathing.md`), the 3 by 3 tiles round the player built in
+  one go as play starts, once lancemates use the grid (Op 1 mission 4 on).
+  It takes 1.4 to 5.1 s natively and 7.9 to 14.4 s in the page (2.5 to 6.5
+  times as long; nearly all segment queries against the world's models).
+  Ways to shorten it, for both builds: build the tiles over the first frames
+  (`Grid::build` already takes a budget), or the far ones only when needed.
+  Not changed here: it is the AI's code.
+- What isn't checked here: shots of the briefings (the chain takes them
+  through the native renderer), sound and music during the run (the run is
+  muted), and a player's own pace (the frame clock runs the game as fast as
+  the page can draw).
 
 ## Changes to shared code
 
@@ -720,6 +801,10 @@ the Windows cross-compile still compile the changed files:
   run with the pause overlay (`sdl_program_frames_end_a_paused_mission`).
 - `mw3_main.cpp`: `MW3_R3D_RECORD` wraps the renderer in the recorder; unset,
   nothing changes.
+- `campaign_chain.cpp`: built into the browser build too (The campaign in
+  the browser), its shots left out there (`#if !defined(__EMSCRIPTEN__)`
+  around the native renderer's include and its capture call); the native
+  build compiles exactly what it did.
 
 ## Not checked
 
@@ -729,9 +814,6 @@ the Windows cross-compile still compile the changed files:
 - The movies. Sound in a whole mission is checked only for
   running at speed, not by its samples (the checks play single sounds and a
   test tone).
-- A whole campaign run: the menus through the pilot screen, and a direct
-  start into c1m1, were run. The pilot screen's ACCEPT needs a pilot name,
-  which the scripted clicks don't type.
 - Browsers other than Chrome. The single-thread Asyncify build uses nothing
   Chrome-only.
 - Folder access in place through a real folder picker. That needs a person

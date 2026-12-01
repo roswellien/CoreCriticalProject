@@ -1,0 +1,105 @@
+# The browser trial (docs/web-trial.md, Hosting): both builds (JSPI and
+# Asyncify) made from main with a pinned Emscripten and published to GitHub
+# Pages. Only the page, its scripts and the wasm are published, checked by
+# name before the upload: no game files (the page reads the player's own) and
+# nothing else of ours. A push to main builds (a check); publishing is a run
+# started by hand (Actions, Web trial, Run workflow, publish ticked).
+name: Web trial
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "src/**"
+      - "third_party/**"
+      - "extern/**"
+      - "CMakeLists.txt"
+      - ".github/workflows/web-trial.yml"
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: "Publish to GitHub Pages"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: web-trial-pages
+  cancel-in-progress: false
+
+env:
+  EMSCRIPTEN_VERSION: "7.0.1"
+  EMSDK_COMMIT: bb61a8b851c4e40563cf61b9e06be0b85d3a2238  # emsdk itself, the commit the version was installed with
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Ninja
+        run: sudo apt-get update && sudo apt-get install -y ninja-build
+
+      # The SDK by its version and emsdk commit; Emscripten's own cache (the SDL3 and SDL3_ttf ports it builds) apart,
+      # by the version and the build's CMakeLists, falling back to the version's last.
+      - name: Emscripten SDK (cached)
+        id: sdk
+        uses: actions/cache@v4
+        with:
+          path: |
+            emsdk
+            !emsdk/upstream/emscripten/cache
+          key: emsdk-${{ runner.os }}-${{ env.EMSCRIPTEN_VERSION }}-${{ env.EMSDK_COMMIT }}
+      - name: Emscripten SDK (install)
+        if: steps.sdk.outputs.cache-hit != 'true'
+        run: |
+          git clone https://github.com/emscripten-core/emsdk.git emsdk
+          git -C emsdk checkout --detach "$EMSDK_COMMIT"
+          emsdk/emsdk install "$EMSCRIPTEN_VERSION"
+      - name: Emscripten ports (cached)
+        uses: actions/cache@v4
+        with:
+          path: emsdk/upstream/emscripten/cache
+          key: emcache-${{ runner.os }}-${{ env.EMSCRIPTEN_VERSION }}-${{ hashFiles('CMakeLists.txt') }}
+          restore-keys: emcache-${{ runner.os }}-${{ env.EMSCRIPTEN_VERSION }}-
+
+      - name: Build both
+        run: |
+          emsdk/emsdk activate "$EMSCRIPTEN_VERSION"
+          source emsdk/emsdk_env.sh
+          test "$(emcc -dumpversion)" = "$EMSCRIPTEN_VERSION"
+          emcmake cmake -S . -B build-web -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build build-web --target mw3web mw3web_jspi
+
+      # Exactly these files, nothing else (the build folder's test page left out).
+      - name: The published folder
+        run: |
+          mkdir site
+          for f in index.html game-folder.js mw3-page.js mw3.js mw3.wasm mw3-jspi.js mw3-jspi.wasm; do
+            cp "build-web/web/$f" site/
+          done
+          ls -la site
+          test "$(ls site | wc -l)" -eq 7
+
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: site
+
+  deploy:
+    needs: build
+    if: github.event_name == 'workflow_dispatch' && inputs.publish
+    runs-on: ubuntu-24.04
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4

@@ -787,6 +787,7 @@ if(EMSCRIPTEN)
     src/frontend/web/web_saves.cpp
     src/frontend/web/web_music.cpp
     src/upgrades/web/web_install.cpp
+    src/frontend/sdl/campaign_chain.cpp
     src/frontend/sdl/sdl_input.cpp
     src/frontend/sdl/sdl_platform.cpp
     src/frontend/sdl/sdl_twod_host.cpp
