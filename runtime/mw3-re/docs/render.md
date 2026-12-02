@@ -106,14 +106,41 @@ Emulator check of the conventions: `tests/differential/explore/render_matrix.py`
   textures are `LensFlareTexture` 0..3 (0x5676d0; every world's .gw sets
   lflare1..4); without all four nothing is drawn. The software frames
   (0x481290, 0x481a10, 0x443320) draw the list their own way (0x5675e0,
-  0x567dc0; not ported). The worlds' flaring lights (+0x40, +0x44, +0x48):
-  c1, c2, c4 and t1 one each (5, 30, 5000), c3 two (30, 20, 640), c4b none.
+  0x567dc0; not ported). The worlds' flaring lights (+0x40, +0x44, +0x48),
+  confirmed from the installed 1.2 world data on 2026-12-01 (#765): c1, c2
+  and c4 each have one, on the node `sunpoly` under `hormain` under
+  `horizon` (the sky node that follows the camera), (5, 30, 5000): the sun.
+  t1's one is `g15` under `hlite` under `lighthouse`, also (5, 30, 5000):
+  the lighthouse lamp, not a sun. c3's two are `xyflar1` and `xyflar2`,
+  children of the world at fixed ground positions, (30, 20, 640). c4b has
+  none. The fade fields cannot tell the sun from the lamp; the node names
+  and the `horizon` ancestor can.
   Checked: `test_flares.py`, `mission_c4m2_sun_flare_drawn_and_blocked_headless`
   (c4 mission 2 starts facing the sun: drawn; an AI mech on the line hides
   it). The cockpit's INTERSECT is on around the draw as in the exe, but over
   a full turn in c4m2 the sight line never met the cockpit's models in the
   port (its node, `mech_madcat_hud.flt`, holds no model; the canopy sits in
   its children) **[open: whether the exe's ever does]**.
+- The sun flare under campaign lighting (ours, #765). With campaign lighting
+  on and a mission profile resolved, the Core Critical frontend governs the
+  sun flare of a world that has exactly one `sunpoly` flaring light under
+  `horizon`. On missions whose sky is clear day or twilight (c1m1, c2m1,
+  c4m3) the authored flare is dropped and one is added each frame from the
+  lighting sun's direction, at the authored light's distance from the
+  camera, with the authored light's colour, fade fields and sprites. On the
+  other missions of those worlds (c1m2, c1m3, c1m4, c2m2, c2m3, c2m4, c4m1,
+  c4m2) the authored flare is dropped and none is added. Worlds without a
+  `sunpoly` (t1, c3, c4b), lighting off, unknown missions and lamp flares
+  keep the original behaviour. Two optional `zrndr::FlareHooks` callbacks do
+  this (`keep` in `flare_add`, `before_pick` in `camera_draw_flares` just
+  before picking); unset, the ported code behaves as before. The added flare
+  goes through the same first-hit segment, so terrain, buildings and mechs
+  still hide it. `Render3D::mission_scene_retiring()` clears the borrowed
+  light pointer before a mission frees its models. Checked:
+  `mission_c4m2_sun_flare_authored_suppression_headless`,
+  `mission_c4m2_sun_flare_moved_insertion_headless`,
+  `mission_c4m2_sun_flare_moved_mech_occlusion_headless` and the
+  `[CAMPAIGN_SUN_FLARE]` and `[SUN_FLARE_LIFETIME]` adapter checks.
 - The frame around the scene: the back buffer's lock for 2D on top
   (0x576d00 / 0x576d60 over 0x577590 / 0x577600), the scene nesting
   (0x579af0 / 0x579b10), the colour quad (0x57dd80, [0x72f3ec] = 0x57e380,
