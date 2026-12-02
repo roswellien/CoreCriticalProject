@@ -169,6 +169,24 @@ class BenchmarkLaunchTest(unittest.TestCase):
         self.assertEqual(preview["ui_packs"], [ui])
         self.assertIn("--window", plan["argv"])
 
+    def test_mech_normal_maps_follow_the_saved_setting(self):
+        # #771: no saved key means Light; a saved level and a CLI override both reach the request.
+        fake_plan = {"ok": True, "argv": ["installed.exe"]}
+        for saved, overrides, expected in (
+            (None, {}, "light"),
+            ("ultra", {}, "ultra"),
+            ("ultra", {"MechNormalMaps": "off"}, "off"),
+        ):
+            with self.subTest(saved=saved, overrides=overrides):
+                if saved is None:
+                    self.saved.pop("MechNormalMaps", None)
+                else:
+                    self.saved["MechNormalMaps"] = saved
+                with patch.object(run, "plan_launch", return_value=fake_plan) as planner:
+                    self.build(overrides)
+                request = planner.call_args.args[0]
+                self.assertEqual(request["preview"]["mech_normal_maps"], expected)
+
     def test_mandatory_conflicts_and_invalid_resolution_are_refused(self):
         for overrides in (
             {"RenderThread": False},
