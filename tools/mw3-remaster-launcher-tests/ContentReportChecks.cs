@@ -486,6 +486,22 @@ public static class ContentReportChecks
 
     public static void RunPackRows(string root) => Window(Path.GetFullPath(root), packRowsOnly: true);
 
+    private static MethodInfo WindowMethod(string name)
+    {
+        var method = typeof(MainWindow).GetMethod(name, BindingFlags.Instance | BindingFlags.NonPublic);
+        Assert(method != null, "Missing MainWindow private method: " + name);
+        return method;
+    }
+
+    private static T WindowField<T>(MainWindow window, string name)
+    {
+        var field = typeof(MainWindow).GetField(name, BindingFlags.Instance | BindingFlags.NonPublic);
+        Assert(field != null, "Missing MainWindow private field: " + name);
+        var value = field.GetValue(window);
+        Assert(value is T, "MainWindow private field " + name + " must contain a " + typeof(T).Name + ".");
+        return (T)value;
+    }
+
     private static void Window(string root, bool packRowsOnly = false)
     {
         Exception failure = null;
@@ -495,9 +511,9 @@ public static class ContentReportChecks
             var window = new MainWindow(root) { ShowInTaskbar = false, ShowActivated = false };
             var flags = BindingFlags.Instance | BindingFlags.NonPublic;
             // Opening the real surface needs no startup discovery, media, runtime or network.
-            var loaded = typeof(MainWindow).GetMethod("MainWindow_Loaded", flags)!;
+            var loaded = WindowMethod("MainWindow_Loaded");
             window.Loaded -= loaded.CreateDelegate<RoutedEventHandler>(window);
-            var manager = (PackManager)typeof(MainWindow).GetField("_packMgr", flags)!.GetValue(window)!;
+            var manager = WindowField<PackManager>(window, "_packMgr");
             typeof(PackEntryTicks).GetField("gameIsRunning", flags)!.SetValue(manager.EntryTicks,
                 (Func<bool>)(() => false));
             manager.Packs.Add(new PackManifest
@@ -518,7 +534,7 @@ public static class ContentReportChecks
                     ((UIElement)window.FindName("ViewMods")).Visibility = Visibility.Visible;
                     if (packRowsOnly)
                     {
-                        await PackRows(window, manager, root);
+                        await PackRows(root);
                         return;
                     }
                     await manager.RefreshContentReportAsync();
@@ -574,14 +590,33 @@ public static class ContentReportChecks
                     });
                     var activeRefresh = manager.RefreshContentReportAsync();
                     await started.Task;
-                    var preparing = typeof(MainWindow).GetMethod("SetLaunchPreparing", flags)!;
+                    var preparing = WindowMethod("SetLaunchPreparing");
                     preparing.Invoke(window, [true]);
                     await activeRefresh;
                     Assert(manager.ContentReportState.Report == null && manager.ContentReportState.Reason.Contains("Close the game"),
                         "Launch preparation did not cancel the active report.");
                     preparing.Invoke(window, [false]);
                     await VisualsControls(window, manager, document);
-                    await PackRows(window, manager);
+                    manager.ConfigureContentReport(_ => Task.FromResult(new ContentReportResult(Parse(document), "")));
+                    await manager.RefreshContentReportAsync();
+                    await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+                    var sharedPacks = manager.Packs.ToArray();
+                    var sharedReport = manager.ContentReportState;
+                    var sharedRows = list.ItemsSource;
+                    var sharedHeight = window.Height;
+                    var sharedVirtualizing = VirtualizingPanel.GetIsVirtualizing(list);
+                    await PackRows();
+                    Assert(manager.Packs.SequenceEqual(sharedPacks)
+                        && ReferenceEquals(manager.ContentReportState, sharedReport)
+                        && ReferenceEquals(list.ItemsSource, sharedRows)
+                        && window.Height == sharedHeight
+                        && VirtualizingPanel.GetIsVirtualizing(list) == sharedVirtualizing,
+                        "PackRows changed the shared content-report window or manager.");
+                    await manager.RefreshContentReportAsync();
+                    await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+                    Assert(((TextBlock)window.FindName("TxtContentReportStatus")).Text.Contains("pack-visuals-unknown"),
+                        "PackRows replaced the shared content-report configuration.");
+                    Console.WriteLine("PASS: PackRows preserved the shared window, packs and report configuration.");
                     Console.WriteLine("PASS: Mods & Packs opened using only a temporary library and injected report.");
                 }
                 catch (Exception error) { failure = error; }
@@ -593,7 +628,39 @@ public static class ContentReportChecks
         if (failure != null) throw new Exception("Content report window failed.", failure);
     }
 
-    private static async Task PackRows(MainWindow window, PackManager manager, string captureRoot = null)
+    private static async Task PackRows(string captureRoot = null)
+    {
+        // Row fixtures write settings and install packs as well as changing UI state.
+        // Give them their own data root and surface so later shared checks are unaffected.
+        var temporary = Directory.CreateTempSubdirectory("MW3PackRows-");
+        MainWindow window = null;
+        try
+        {
+            window = new MainWindow(temporary.FullName) { ShowInTaskbar = false, ShowActivated = false };
+            window.Loaded -= WindowMethod("MainWindow_Loaded").CreateDelegate<RoutedEventHandler>(window);
+            var manager = WindowField<PackManager>(window, "_packMgr");
+            var running = typeof(PackEntryTicks).GetField("gameIsRunning", BindingFlags.Instance | BindingFlags.NonPublic);
+            Assert(running != null, "Missing PackEntryTicks private field: gameIsRunning");
+            running.SetValue(manager.EntryTicks, (Func<bool>)(() => false));
+            ((UIElement)window.FindName("ViewPlay")).Visibility = Visibility.Collapsed;
+            ((UIElement)window.FindName("ViewMods")).Visibility = Visibility.Visible;
+            window.Show();
+            await PackRowContents(window, manager, captureRoot);
+        }
+        finally
+        {
+            try
+            {
+                window?.Close();
+                // Closing cancels the report and queues one last row rebuild.
+                // Drain it while the fixture's installed-pack directories still exist.
+                await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+            }
+            finally { temporary.Delete(recursive: true); }
+        }
+    }
+
+    private static async Task PackRowContents(MainWindow window, PackManager manager, string captureRoot)
     {
         manager.SuspendContentReport("Isolated pack row presentation check.");
         manager.ConfigureContentReport(_ => Task.FromResult(new ContentReportResult(null,
@@ -613,8 +680,7 @@ public static class ContentReportChecks
                 IsEnabled = index % 2 == 0
             });
         }
-        var flags = BindingFlags.Instance | BindingFlags.NonPublic;
-        var refresh = typeof(MainWindow).GetMethod("DisplayPackRows", flags)!;
+        var refresh = WindowMethod("DisplayPackRows");
         refresh.Invoke(window, null);
         await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
         var list = (ListView)window.FindName("ListPacks");
@@ -675,7 +741,7 @@ public static class ContentReportChecks
             && Control<TextBlock>(first, "PackStatus").Text == "Disabled"
             && ((SolidColorBrush)Control<TextBlock>(first, "PackStatus").Foreground).Color == Colors.LightCoral,
             "Disabling a pack changed expansion or left stale status text/colour.");
-        var dataRoot = (string)typeof(MainWindow).GetField("_dataRoot", flags)!.GetValue(window)!;
+        var dataRoot = WindowField<string>(window, "_dataRoot");
         Assert(!new SettingsManager(dataRoot, dataRoot).Current.ActivePacks.Contains("row-0"),
             "The existing enable handler did not save the selection.");
         checkbox.IsChecked = true;
