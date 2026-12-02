@@ -48,7 +48,7 @@ struct PackManifest {
     std::vector<PackDependency> dependencies;
     std::vector<PackVisual> visuals;
     std::vector<ContentProblem> problems;
-    bool usable() const { return problems.empty(); }
+    bool usable() const { return installed && problems.empty(); }
 };
 
 bool pack_relative_path_valid(const std::string &path);
@@ -68,6 +68,7 @@ struct PackManifestReadOptions {
 
 // folder is one installed pack, not the library. A broken manifest is returned
 // with problems, so callers can list it even when none of its fields can be read.
+// Recognized schema 1/2 assets return installed=false and no schema 3 problems.
 // By default only file presence, regular-file status, links and sizes are checked.
 PackManifest read_pack_manifest(const std::string &folder,
                                 const PackManifestReadOptions &options = {});

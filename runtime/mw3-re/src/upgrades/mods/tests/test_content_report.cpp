@@ -1222,6 +1222,37 @@ TEST(content_report_visuals_file_installed_classification) {
     }
 }
 
+TEST(content_report_mixed_legacy_and_runtime_packs) {
+    Library test;
+    for (const int schema : {1, 2}) {
+        const std::string id = "com.corecritical.legacy" + std::to_string(schema);
+        const Json manifest = {{"schema_version", schema}, {"game_id", "mw3"}, {"id", id},
+                               {"name", "Legacy prepared mech"}, {"version", "0.1.2-preview"},
+                               {"description", "Legacy asset pack"},
+                               {"native_payload", {{"profile", "prepared-native-v1"},
+                                                   {"registry", "models/models.json"},
+                                                   {"path_base", "pack-root"}}},
+                               {"files", Json::object()}};
+        put(test.library / id / "pack.json", manifest.dump());
+    }
+    test.pack("valid", {{"visuals", Json::array({skin()})}}, {{"stripe.txt", "texture"}});
+    test.pack("broken", {{"typo", true}}, {});
+    put(test.library / "malformed/pack.json", "{\"schema_version\":2,");
+    const auto before = snapshot(test.root);
+    const auto report = Json::parse(test.report());
+    EXPECT(report["sources"].size() == 3);
+    for (const auto &item : report["sources"])
+        EXPECT(item["id"].get<std::string>().find("com.corecritical.legacy") == std::string::npos);
+    EXPECT(source(report, "valid")["used"] == true);
+    EXPECT(source(report, "valid")["problems"].empty());
+    EXPECT(source(report, "broken")["used"] == false);
+    EXPECT(has_code(source(report, "broken"), "manifest-unknown-field"));
+    EXPECT(source(report, "malformed")["used"] == false);
+    EXPECT(has_code(source(report, "malformed"), "manifest-invalid"));
+    EXPECT(report["problems"].empty());
+    EXPECT(snapshot(test.root) == before);
+}
+
 TEST(content_report_visuals_file_incomplete_library_walk) {
     for (const bool linked : {true, false}) {
         Library test;

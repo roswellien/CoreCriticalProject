@@ -28,16 +28,32 @@ public sealed class PackContentRow(PackManifest? manifest, ContentSource? source
             return "";
         }
     }
-    public string ReportDetails => source?.Details ?? (Manifest?.SchemaVersion == 3
-        ? "No runtime report for this pack. Its content and acceptance are unknown." : "");
+    public string ReportDetails
+    {
+        get
+        {
+            if (CanEnableLegacy)
+            {
+                var selection = IsEnabled ? "Enabled for next launch." : "Disabled for next launch.";
+                return selection + " Runtime usage is not reported for legacy asset packs.";
+            }
+            if (source != null) return source.Details;
+            if (Manifest?.SchemaVersion == 3)
+                return "No runtime report for this pack. Its content and acceptance are unknown.";
+            return "";
+        }
+    }
 
     public static IReadOnlyList<PackContentRow> Build(IEnumerable<PackManifest> packs, ContentReport? report)
     {
         var installed = packs.ToList();
         var sources = report?.Sources ?? [];
-        // Keep the player's priority order while taking all schema 3 content from the report.
+        // Legacy assets use the launch planner, outside the schema 3 report contract.
+        // Older runtimes may report false schema 3 errors for them; keep their own metadata.
         var rows = installed.Select(pack => new PackContentRow(pack,
-            sources.FirstOrDefault(source => !source.IsPlayerMod && source.Id == pack.Id))).ToList();
+            pack.SchemaVersion == 3
+                ? sources.FirstOrDefault(source => !source.IsPlayerMod && source.Id == pack.Id)
+                : null)).ToList();
         foreach (var source in sources)
         {
             if (source.IsPlayerMod || installed.All(pack => pack.Id != source.Id)) rows.Add(new(null, source));

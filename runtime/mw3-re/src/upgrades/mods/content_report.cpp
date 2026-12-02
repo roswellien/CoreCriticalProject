@@ -605,6 +605,10 @@ std::string content_report(const std::string &install, const std::string &write_
                                             "A pack path cannot be represented by the runtime.",
                                             "pack.json"});
         }
+        // Recognized legacy assets have no schema 3 diagnostics. Their metadata
+        // and enable choice belong to the launcher, not this runtime inventory.
+        if (!source.pack.installed && source.pack.problems.empty())
+            continue;
         if (!source.pack.id.empty())
             source.value["id"] = source.pack.id;
         source.value["name"] = source.pack.name;
