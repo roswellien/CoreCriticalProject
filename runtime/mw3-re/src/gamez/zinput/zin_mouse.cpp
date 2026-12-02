@@ -182,16 +182,32 @@ int32_t mouse_read(bool callbacks) {
 void mouse_peek(MouseInfo* out) {
   *out = MouseInfo{};
   const State& s = state();
+  // With no motion to read, the next read leaves the position where it is.
+  out->x = s.mouse.x;
+  out->y = s.mouse.y;
+  out->fx = s.mouse.fx;
+  out->fy = s.mouse.fy;
   if (s.mouse_acquired == 0 || !s.mouse_open) return;
   platform::MouseState motion;
   if (s.di->peek_mouse_motion(&motion) != 0) return;
-  // mouse_integrate's cut and scale_all's scale, on copies.
+  // mouse_integrate's cut, clamp and scale_all's scale, on copies.
   const float fx = static_cast<float>(motion.x) * s.accel_x + s.frac_x;
   const float fy = static_cast<float>(motion.y) * s.accel_y + s.frac_y;
   out->dx = static_cast<int32_t>(fx);
   out->dy = static_cast<int32_t>(fy);
   out->fdx = static_cast<float>(out->dx) * s.scale_x;
   out->fdy = static_cast<float>(out->dy) * s.scale_y;
+  int32_t x = s.mouse.x + out->dx, y = s.mouse.y + out->dy;
+  if (s.no_clamp == 0) {
+    if (x < 0) x = 0;
+    if (x >= s.width) x = s.width - 1;
+    if (y < 0) y = 0;
+    if (y >= s.height) y = s.height - 1;
+  }
+  out->x = x;
+  out->y = y;
+  out->fx = static_cast<float>(x - s.centre_x) * s.scale_x;
+  out->fy = static_cast<float>(y - s.centre_y) * s.scale_y;
 }
 
 // Mech3.exe 1.2 @ 0x0051b910

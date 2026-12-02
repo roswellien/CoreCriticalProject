@@ -616,3 +616,51 @@ TEST(resolution_hud_zoom_window_keeps_size_at_edges) {
   for (auto it = hooks.nodes.rbegin(); it != hooks.nodes.rend(); ++it)
     EXPECT(zcls::node_delete(*it) == 0);
 }
+
+// #751, the live view test build: in torso mode the draw puts the reticle
+// where the mouse read so far will leave it, then puts the step's place back
+// before restore. The reticle and its open zoom window must end exactly as
+// the step left them, or the next step would aim from a drawn place.
+TEST(resolution_hud_reticle_drawn_place_is_put_back) {
+  ResolutionStateGuard state;
+  zfix::options().any_resolution = true;
+  mech3::options().screen_w = 3440;
+  mech3::options().screen_h = 1440;
+  mech3::set_vmode(mech3::kCustomVMode);
+  HudZoomProjectionHooks hooks;
+  HudZoomProjectionHost host;
+  mech3::set_hud_hooks(&hooks);
+  ztwod::set_host(&host);
+  {
+    mech3::HudReticle reticle("ret_on", "ret_off");
+    reticle.zoom.zoom = 1.0f;  // the zoom window open: follow moves it
+    // The step's place, as place leaves it (its aim needs a world).
+    reticle.set_pos(300, 200);
+    reticle.zoom.follow(reticle.get_x(), reticle.get_y());
+    const ztwod::Rect step_rect = reticle.zoom.rect;
+    int32_t step_view[4];
+    hooks.camera_window_rect(reticle.zoom.view.camera, &step_view[0], &step_view[1], &step_view[2],
+                             &step_view[3]);
+
+    // Two draws before one put-back, as two frames would never do but a
+    // second call must not forget the step's place.
+    reticle.draw_at(0.5f, -0.25f);
+    const int32_t drawn_x = reticle.get_x();
+    EXPECT(drawn_x != 300 && reticle.zoom.rect.left != step_rect.left);
+    reticle.draw_at(-0.75f, 0.5f);
+    reticle.draw_back();
+
+    EXPECT(!reticle.drawn_moved);
+    EXPECT(reticle.get_x() == 300 && reticle.get_y() == 200);
+    EXPECT(reticle.zoom.rect.left == step_rect.left && reticle.zoom.rect.top == step_rect.top &&
+           reticle.zoom.rect.right == step_rect.right && reticle.zoom.rect.bottom == step_rect.bottom);
+    int32_t view[4];
+    hooks.camera_window_rect(reticle.zoom.view.camera, &view[0], &view[1], &view[2], &view[3]);
+    EXPECT(std::memcmp(view, step_view, sizeof view) == 0);
+    // Nothing to put back: the place stays.
+    reticle.draw_back();
+    EXPECT(reticle.get_x() == 300 && reticle.get_y() == 200);
+  }
+  for (auto it = hooks.nodes.rbegin(); it != hooks.nodes.rend(); ++it)
+    EXPECT(zcls::node_delete(*it) == 0);
+}

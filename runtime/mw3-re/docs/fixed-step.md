@@ -278,9 +278,13 @@ Experimental, #751 stage 1 (a draft test build, not merged or released):
   input read so far, using the step's own math (`live_view.h`). The mouse
   motion counts at once; keys, stick and momentum come in over the step. It is
   draw-only, through `interp`, so `--step-log` is the same with it on or off.
+  In torso mode (MouseMode 2) the mouse moves the reticle, not the torso: the
+  reticle and the zoom window round it are drawn where the next read leaves
+  the mouse (`HudReticle::draw_at`, put back before restore), while its aim,
+  colour and the weapons stay the step's.
   It stands aside (the blend as above) for anything but the player's cockpit
-  camera, and for a dead, fallen, acting or powered-down mech, centring, the
-  absolute mouse view, a 3D replay and a hidden arena run.
+  camera, and for a dead, fallen, acting or powered-down mech, centring, a 3D
+  replay and a hidden arena run.
 - `--latency-trace FILE`: JSON Lines, a record per drawn frame, per step and
   per event (`latency_trace.h`), with the live view on or off. Keep trace
   files outside the checkout.

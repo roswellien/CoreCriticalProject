@@ -547,6 +547,16 @@ class HudReticle : public ztwod::Image {
   void aim_state(bool over);         // 0x00443d20: the lock and the reticle's image
   void lock_tick(float dt);          // ours (#485): update's lock timers, on their own
   void* source = nullptr;            // +0x958 (not set by the constructor)
+  // Ours (#751, the live view test build): the reticle drawn at (fx, fy) as
+  // place puts it, the zoom window following, with no aim worked out (the
+  // aim and the weapons stay the step's). Only between interp::apply and
+  // restore; draw_back puts the step's place back before restore. Both work
+  // the place out from the same integers, so the round trip is exact.
+  void draw_at(float fx, float fy);
+  void draw_back();
+  // The step's place (place's px, py) while draw_at has moved it.
+  bool drawn_moved = false;
+  int32_t step_x = 0, step_y = 0;
 };
 
 // What the HUD calls outside it.

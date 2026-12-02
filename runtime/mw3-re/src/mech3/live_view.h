@@ -6,8 +6,10 @@
 // blended, so the player's mouse look reaches the screen a step or more late.
 // With --cc-live-view each drawn frame instead shows the player's torso turn,
 // free look and cockpit camera from the newest step plus the input read so
-// far, computed with the step's own math (live_view_math.h). It writes only
-// draw-only state through zcls::interp, which restore puts back, so the
+// far, computed with the step's own math (live_view_math.h), and in torso
+// mode the reticle where the next read leaves the mouse. It writes only
+// draw-only state, through zcls::interp (which restore puts back) and the
+// reticle's draw_at (which live_view_after_draw puts back), so the
 // simulation never sees it.
 namespace mech3 {
 
@@ -21,6 +23,10 @@ struct LiveFrame {
   // The live values at alpha = 1 with this frame's input: the live view's
   // guess at the next step's result (the trace's prediction_miss).
   float predicted_yaw = 0, predicted_pitch = 0, predicted_camera_yaw = 0, predicted_camera_pitch = 0;
+  // Torso mode's reticle, -1..1 of the display's half size: where the live
+  // view draws it and where the newest step placed it. Only when `reticle`.
+  bool reticle = false;
+  float live_reticle_x = 0, live_reticle_y = 0, step_reticle_x = 0, step_reticle_y = 0;
 };
 
 // What a step left, for the latency trace. The rest is what the trace's

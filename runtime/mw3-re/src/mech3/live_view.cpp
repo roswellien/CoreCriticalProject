@@ -82,7 +82,9 @@ constexpr int kPitchUp = 4, kPitchDown = 5, kTwistLeft = 8, kTwistRight = 9;
 constexpr float kTwistKey = 1.5f;  // 0x3fc00000, the twist keys' target
 constexpr int kDead = 10, kFallenBack = 12, kFallenFront = 13;  // anim_state (mech_update.cpp)
 constexpr int kCockpitCamera = 1;  // "attach"
-constexpr int kAbsoluteMouseView = 2;
+// Torso mode (MouseMode 2): the mouse moves the reticle over the screen and
+// gives the torso no twist or pitch (read_axes' view 2); the keys turn it.
+constexpr int kTorsoModeView = 2;
 constexpr float kStepSeconds = static_cast<float>(FixedStep::kStepSeconds);
 
 bool g_enabled = false;
@@ -105,6 +107,7 @@ StepRecord g_previous, g_newest;
 LiveFrame g_frame;
 LiveStep g_step;
 bool g_zoom_aim_set = false;
+HudReticle* g_moved_reticle = nullptr;  // draw_at's, put back by live_view_after_draw
 
 void copy4(float* to, const float* from) { std::memcpy(to, from, 4 * sizeof(float)); }
 float lerp(float a, float b, float t) { return a + (b - a) * t; }
@@ -152,7 +155,6 @@ const char* stand_aside_reason(Mech* mech, PlayerView* view) {
   if (mech->is_powered_down()) return "powered_down";
   if (mech->torso->mode != 1) return "torso_mode";
   if (mech->torso->centring != 0) return "centring";
-  if (mech->controls->view == kAbsoluteMouseView) return "absolute_mouse";
   if (!g_previous.valid || !g_newest.valid) return "history";
   return nullptr;
 }
@@ -259,6 +261,21 @@ void next_camera(Mech& mech, PlayerView& view, CockpitCamera& camera, const Look
   camera.look_target(in, 0.0f, target, offset);
   PlayerView::look_step(view.look_q, target, view.dt, camera.look_rate, look);
   zmth::quat_mul(look, camera.delta_rot, out);
+}
+
+// Torso mode's reticle after the next step: read_axes' view 2 reads the
+// mouse's position through the bound axes (look_x, look_y) and player_frame
+// places the reticle there. `next` is the position the next read leaves
+// (zin::mouse_peek), so no blend is needed: with no motion the reticle stays
+// where the step put it, and the live place is the next step's. False in
+// any other view or with the stick's axes, where the step's place stays.
+bool next_reticle(const MechControls& controls, const zin::MouseInfo& next, float* x, float* y) {
+  const AxisBinding* axes = axis_bindings();
+  const bool mouse_axes = axes[2].source >= 9 && axes[1].source >= 9;
+  if (controls.view != kTorsoModeView || !mouse_axes) return false;
+  *x = axes[1].value(nullptr, &next);
+  *y = axes[2].value(nullptr, &next);
+  return true;
 }
 
 void pitch_and_yaw(const float q[4], float* pitch, float* yaw) {
@@ -418,6 +435,16 @@ const LiveFrame& live_view_before_draw(float alpha) {
   zmth::quat_mul(shake_swap, camera_live, with_shake);
   zmth::quat_mul(body, with_shake, drawn_camera);
   pitch_and_yaw(drawn_camera, &g_frame.live_camera_pitch, &g_frame.live_camera_yaw);
+  float reticle_x = 0, reticle_y = 0;
+  const bool live_reticle = next_reticle(*m.controls, motion, &reticle_x, &reticle_y);
+  if (live_reticle) {
+    const float* step_look = m.controls->look_position();
+    g_frame.reticle = true;
+    g_frame.live_reticle_x = reticle_x;
+    g_frame.live_reticle_y = reticle_y;
+    g_frame.step_reticle_x = step_look ? step_look[0] : 0.0f;
+    g_frame.step_reticle_y = step_look ? step_look[1] : 0.0f;
+  }
   if (!g_enabled) return g_frame;  // measuring only: nothing drawn differently
 
   auto* torso_node = static_cast<zcls::Node*>(torso.node);
@@ -449,11 +476,22 @@ const LiveFrame& live_view_before_draw(float alpha) {
     for (int i = 0; i < 3; ++i) aim_point[i] = place[i] + turned[i];
     HudZoomWindow::set_drawn_aim(aim_point);
     g_zoom_aim_set = true;
+    if (live_reticle) {
+      // Only the reticle's place (and the zoom window round it) is drawn
+      // live; its aim, colour and the weapons stay the step's.
+      Hud& drawn_hud = *static_cast<Hud*>(screen);
+      drawn_hud.reticle.draw_at(reticle_x, reticle_y);
+      g_moved_reticle = &drawn_hud.reticle;
+    }
   }
   return g_frame;
 }
 
 void live_view_after_draw() {
+  if (g_moved_reticle) {
+    g_moved_reticle->draw_back();
+    g_moved_reticle = nullptr;
+  }
   if (!g_zoom_aim_set) return;
   HudZoomWindow::set_drawn_aim(nullptr);
   g_zoom_aim_set = false;

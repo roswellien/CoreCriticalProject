@@ -128,6 +128,11 @@ void latency_trace_frame(const LiveFrame& f, float frame_seconds) {
   put_number("live_camera_pitch", ran ? f.live_camera_pitch : nothing());
   put_number("blended_camera_yaw", f.blended_camera_yaw);
   put_number("blended_camera_pitch", f.blended_camera_pitch);
+  const bool reticle = ran && f.reticle;
+  put_number("live_reticle_x", reticle ? f.live_reticle_x : nothing());
+  put_number("live_reticle_y", reticle ? f.live_reticle_y : nothing());
+  put_number("step_reticle_x", reticle ? f.step_reticle_x : nothing());
+  put_number("step_reticle_y", reticle ? f.step_reticle_y : nothing());
   if (f.skip) std::fprintf(g_file, "\"skip\":\"%s\"", f.skip);
   else std::fputs("\"skip\":null", g_file);
   end_record();

@@ -1642,6 +1642,30 @@ void HudReticle::place(float fx, float fy) {
   zoom.follow(get_x(), get_y());
 }
 
+void HudReticle::draw_at(float fx, float fy) {
+  HudHooks& k = *g_hooks;
+  const int32_t hw = k.display_w() / 2, hh = k.display_h() / 2;
+  const int32_t py = crt::msvc_ftol(static_cast<float>(hh) * fy) + hh;
+  const int32_t px = crt::msvc_ftol(static_cast<float>(hw) * fx) + hw;
+  if (!drawn_moved) {
+    step_x = get_x();
+    step_y = get_y();
+    drawn_moved = true;
+  }
+  Image::set_pos(px, py);
+  zoom.follow(get_x(), get_y());
+}
+
+void HudReticle::draw_back() {
+  if (!drawn_moved) return;
+  drawn_moved = false;
+  // set_pos and get_x undo each other while the image is the same, and the
+  // zoom window's follow works its rectangle out from the place alone (its
+  // scale changes only in a step), so this leaves both as the step did.
+  Image::set_pos(step_x, step_y);
+  zoom.follow(get_x(), get_y());
+}
+
 // Mech3.exe 1.2 @ 0x00444350: the reticle's point unprojected at the player
 // camera's near and far planes, the segment between queried with the mech
 // left out; the nearest hit counts unless its ground is soil kind 1 (one

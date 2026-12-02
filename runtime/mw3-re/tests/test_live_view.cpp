@@ -87,6 +87,35 @@ TEST(live_view_mouse_peek_matches_the_next_read_and_changes_nothing) {
   }
 }
 
+// Torso mode draws the reticle where the next read leaves the mouse, so the
+// peek's position must be that read's, clamp to the screen included.
+TEST(live_view_mouse_peek_gives_the_position_the_next_read_leaves) {
+  struct PositionCase {
+    int32_t start_x, start_y, counts_x, counts_y;
+    uint32_t no_clamp;
+  };
+  const PositionCase cases[] = {
+      {320, 240, 0, 0, 0},  {320, 240, 12, -7, 0},  {635, 3, 12, -7, 0},
+      {2, 476, -30, 9, 0},  {635, 3, 12, -7, 1},    {639, 479, 1, 1, 0},
+  };
+  for (const PositionCase& c : cases) {
+    PendingMouse mouse;
+    zin::State& s = zin::state();
+    zin::mouse_set_accel(1.3f, 1.3f);
+    s.no_clamp = c.no_clamp;
+    s.mouse.x = c.start_x, s.mouse.y = c.start_y;
+    s.mouse.fx = static_cast<float>(c.start_x - s.centre_x) * s.scale_x;
+    s.mouse.fy = static_cast<float>(c.start_y - s.centre_y) * s.scale_y;
+    mouse.pending_x = c.counts_x, mouse.pending_y = c.counts_y;
+    zin::MouseInfo peek;
+    zin::mouse_peek(&peek);
+    EXPECT(s.mouse.x == c.start_x && s.mouse.y == c.start_y);
+    zin::mouse_read(false);
+    EXPECT(peek.x == s.mouse.x && peek.y == s.mouse.y);
+    EXPECT(peek.fx == s.mouse.fx && peek.fy == s.mouse.fy);
+  }
+}
+
 namespace {
 
 constexpr float kStep = 1.0f / 30.0f;
@@ -255,12 +284,16 @@ TEST(live_view_a_held_twist_key_does_not_jump_at_the_step) {
 TEST(live_view_mouse_peek_is_zero_without_the_mouse) {
   PendingMouse mouse;
   mouse.pending_x = 5;
+  zin::state().mouse.x = 100;
+  zin::state().mouse.fx = -0.6875f;
   zin::state().mouse_acquired = 0;
   zin::MouseInfo peek;
   zin::mouse_peek(&peek);
   EXPECT(peek.dx == 0 && peek.fdx == 0.0f);
+  EXPECT(peek.x == 100 && peek.fx == -0.6875f);  // no motion: the position stays
   zin::state().mouse_acquired = 1;
   zin::state().mouse_open = false;
   zin::mouse_peek(&peek);
   EXPECT(peek.dx == 0 && peek.fdx == 0.0f);
+  EXPECT(peek.x == 100 && peek.fx == -0.6875f);
 }
