@@ -432,14 +432,25 @@
                                                         <ColumnDefinition Width="Auto" />
                                                     </Grid.ColumnDefinitions>
                                                     <TextBlock x:Name="PackName" Text="{Binding Name}" TextTrimming="CharacterEllipsis" ToolTip="{Binding Name}" FontWeight="Bold" FontSize="14" VerticalAlignment="Center" />
-                                                    <TextBlock x:Name="PackVersion" Grid.Column="1" Text="{Binding Version, StringFormat=' - {0} - '}" Foreground="{StaticResource BrushMuted}" VerticalAlignment="Center" />
+                                                    <TextBlock x:Name="PackVersion" Grid.Column="1" Foreground="{StaticResource BrushMuted}" VerticalAlignment="Center">
+                                                        <TextBlock.Style>
+                                                            <Style TargetType="TextBlock">
+                                                                <Setter Property="Text" Value="{Binding Version, StringFormat=' - {0} - '}" />
+                                                                <Style.Triggers>
+                                                                    <DataTrigger Binding="{Binding Version}" Value="">
+                                                                        <Setter Property="Text" Value=" - " />
+                                                                    </DataTrigger>
+                                                                </Style.Triggers>
+                                                            </Style>
+                                                        </TextBlock.Style>
+                                                    </TextBlock>
                                                     <TextBlock x:Name="PackStatus" Grid.Column="2" VerticalAlignment="Center">
                                                         <TextBlock.Style>
                                                             <Style TargetType="TextBlock">
                                                                 <Setter Property="Text" Value="Disabled" />
                                                                 <Setter Property="Foreground" Value="LightCoral" />
                                                                 <Style.Triggers>
-                                                                    <DataTrigger Binding="{Binding IsChecked, ElementName=PackEnabled}" Value="True">
+                                                                    <DataTrigger Binding="{Binding IsActive}" Value="True">
                                                                         <Setter Property="Text" Value="Enabled" />
                                                                         <Setter Property="Foreground" Value="LightGreen" />
                                                                     </DataTrigger>
@@ -448,11 +459,11 @@
                                                         </TextBlock.Style>
                                                     </TextBlock>
                                                 </Grid>
-                                                <ToggleButton x:Name="PackDetailsToggle" Grid.Column="2" Width="32" Padding="6,4" IsChecked="False" Foreground="{StaticResource BrushInk}" Background="{StaticResource BrushGroundDark}" BorderBrush="{StaticResource BrushRule}">
+                                                <ToggleButton x:Name="PackDetailsToggle" Grid.Column="2" Width="32" Padding="6,4" IsChecked="{Binding IsExpanded}" Cursor="Hand" Foreground="{StaticResource BrushInk}" Background="{StaticResource BrushGroundDark}" BorderBrush="{StaticResource BrushRule}">
                                                     <ToggleButton.Style>
                                                         <Style TargetType="ToggleButton">
                                                             <Setter Property="Content" Value="&#x25BC;" />
-                                                            <Setter Property="AutomationProperties.Name" Value="Show details" />
+                                                            <Setter Property="AutomationProperties.Name" Value="{Binding Name, StringFormat='Show details for {0}'}" />
                                                             <Setter Property="ToolTip" Value="Show details" />
                                                             <Setter Property="Template">
                                                                 <Setter.Value>
@@ -477,7 +488,7 @@
                                                             <Style.Triggers>
                                                                 <Trigger Property="IsChecked" Value="True">
                                                                     <Setter Property="Content" Value="&#x25B2;" />
-                                                                    <Setter Property="AutomationProperties.Name" Value="Hide details" />
+                                                                    <Setter Property="AutomationProperties.Name" Value="{Binding Name, StringFormat='Hide details for {0}'}" />
                                                                     <Setter Property="ToolTip" Value="Hide details" />
                                                                 </Trigger>
                                                             </Style.Triggers>
