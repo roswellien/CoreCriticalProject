@@ -1154,6 +1154,7 @@ bool MainState::enter() {
   Mech3App& ap = a();
   if (launcher_run().open_campaign) {
     launcher_run().open_campaign = false;
+    // NEW CAMPAIGN opens this same pilot/campaign screen on a plain main menu.
     en.push_state(en.peek32(menu_global(MainMenuButton::kNewCampaign)), 0);
   }
   const bool back_to_multi = ap.multiplayer() || en.network_lobby_active();

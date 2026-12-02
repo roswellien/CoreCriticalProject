@@ -5,6 +5,7 @@
 #include <cstdio>
 
 #include "mech3/mech_config.h"
+#include "mech3/app_hooks.h"
 #include "mech3/mech_reader.h"
 #include "mech3/mods_menu.h"
 #include "mech3/pilot.h"
@@ -27,9 +28,10 @@ bool entry_pilots_on() {
   return in_entry && !entry_run().id.empty() && !mods_menu_write_dir().empty();
 }
 
-void launcher_select_pilots(const std::string& entry) {
+void launcher_select_pilots(Engine& engine, const std::string& entry) {
   if (entry_run().id == entry) return;
   current_pilot() = nullptr;
+  engine.pilot_chosen(nullptr);  // module-memory readers must not resolve a freed pilot
   pilot_screens_forget_pilots();
   delete_other_pilots();  // save into the old folder, before changing it
   free_dfns();  // cached loadouts save to the old configs folder and reload in the new one

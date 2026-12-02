@@ -558,10 +558,11 @@ public sealed class NativeGameRunner
             log("Music pack not used for this launch: " + error.Message);
         }
 
-        var gameplayArguments = GameplayLaunchArguments(_dataRoot);
-        argv.AddRange(gameplayArguments);
-        if (gameplayArguments.Count > 1)
-            log("Pack library enabled for schema 3 content packs: " + gameplayArguments[2]);
+        var packLibraryArguments = PackLibraryArguments(_dataRoot);
+        argv.Add("--launcher-ticks");
+        argv.AddRange(packLibraryArguments);
+        if (packLibraryArguments.Count == 2)
+            log("Pack library enabled for schema 3 content packs: " + packLibraryArguments[1]);
 
         var start = new ProcessStartInfo(argv[0])
         {

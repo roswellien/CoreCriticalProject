@@ -1132,10 +1132,13 @@ Action takes mods from its own screen, not from MODS's list.
   launcher policy: ticks are remembered but must be accepted there. The in-game
   MODS screens still edit the same tick files as the launcher. Unchanged ticks
   already mounted need no restart; changed ticks may require one. A missing mod
-  remains visible in the list and must be unticked or installed again.
+  opens that mode plain (restarting plain if necessary), so its own MODS screen
+  remains reachable. The missing mod stays listed and must be unticked or installed again.
 - **The tab's hover line** (`ActionScreen::update`, ours): with the mouse
   over MODS, two rows under the mission's box say "Play Instant Action with
-  mods. The game starts again to load them."
+  mods. The game starts again to load them." In a launcher run with mods already
+  mounted, it says "Play Instant Action with mods. These mods are on now."
+  Multiplayer's tab follows the same rule and adds "Everyone needs the same mods."
 - **No mods at all** (playtest W6): ALL OFF is not shown (it was a second
   way out of the screen) and the note says "No mods yet. Get one on the
   main menu: MODS, then IMPORT."

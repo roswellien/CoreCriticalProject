@@ -16,13 +16,15 @@
 namespace mech3 {
 
 class Pilot;
+class Engine;
 
 // The run is inside an entry (entry_run.h) with a write dir to list from.
 bool entry_pilots_on();
 // Switch IA/MP pilot and loadout storage after reusing identical mounts.
 // Saves old pilots and cached loadouts before changing folders; clears every
-// pilot screen's pointer. Called at the main menu, with no game or lab open.
-void launcher_select_pilots(const std::string& entry);
+// pilot screen's pointer and the engine's chosen handle. Called at the main
+// menu, with no game or lab open.
+void launcher_select_pilots(Engine& engine, const std::string& entry);
 // The main menu's pilot names the entry lacks, sorted; empty outside an entry.
 std::vector<std::string> entry_main_pilots();
 bool entry_is_main_pilot(const std::string& name);  // one of those, in any letter case

@@ -1,6 +1,7 @@
 // Mods by campaign, step 1 (upgrades/mods/campaign_entries, docs/mods-campaigns-plan.md):
 // the entries listed from the mods folder, a mod's kind, each entry's folder
 // and ticks, what it mounts, and the first start's move of mw3.cfg's mod= lines.
+#include <algorithm>
 #include <filesystem>
 #include <fstream>
 #include <sstream>
@@ -8,6 +9,7 @@
 #include <vector>
 
 #include "check.h"
+#include "mech3/app_engine.h"
 #include "gamez/zutil/zutl_path.h"
 #include "mech3/mech_config.h"
 #include "mech3/mech_names.h"
@@ -19,6 +21,7 @@
 #include "mech3/pilot.h"
 #include "mech3/mods_menu.h"
 #include "upgrades/mods/ia_mods.h"
+#include "upgrades/mods/mods_tick_list.h"
 
 namespace {
 namespace fs = std::filesystem;
@@ -348,17 +351,24 @@ TEST(launcher_ticks_start_and_mode_storage) {
   mech3::entry_run() = {};
   mech3::launcher_run().enabled = true;
   mech3::launcher_run().mounted = mounted;
-  mech3::launcher_select_pilots("ia");
+  mech3::GameEngine engine(mech3::Platform{}, "mech3.exe -nofmv");
+  mech3::launcher_select_pilots(engine, "ia");
   auto* pilot = mech3::create_pilot("Isolated");
   EXPECT(pilot != nullptr);
   mech3::current_pilot() = pilot;
+  engine.pilot_chosen(pilot);
+  const auto chosen = engine.peek32(0x60861c);
+  EXPECT(chosen != 0 && engine.object_of(chosen) == pilot);
+  mech3::launcher_select_pilots(engine, "ia");
+  EXPECT(mech3::current_pilot() == pilot && engine.peek32(0x60861c) == chosen);
   EXPECT(mech3::entry_pilots_on());
   EXPECT(mech3::ia_mods_line(wd.string()) == "MODS: 2 on");
   // Definitions cache saved loadouts until destruction. They must flush to IA
   // before the folder changes, rather than leak those loadouts into MP.
   mech3::mech_dfn_slot(0) = new mech3::MechDfn(0, nullptr);
   mech3::mech_dfn_slot(0)->configs = new mech3::ConfigList(0, 0);
-  mech3::launcher_select_pilots("mp");
+  mech3::launcher_select_pilots(engine, "mp");
+  EXPECT(engine.peek32(0x60861c) == 0);
   EXPECT(mech3::mech_dfn_slot(0) == nullptr);
   const std::string loadout_file = std::string(mech3::mech_name(0)) + ".mw3";
   EXPECT(fs::is_regular_file(wd / "campaigns/ia/configs" / loadout_file));
@@ -367,9 +377,9 @@ TEST(launcher_ticks_start_and_mode_storage) {
   EXPECT(mech3::configs_folder() == mech3::entry_configs_folder("mp"));
   EXPECT(mech3::mp_mods_line(wd.string()) == "MODS: 2 on");
   EXPECT(mech3::ia_mods_line(wd.string()) == "MODS: off");
-  mech3::launcher_select_pilots("ia");
+  mech3::launcher_select_pilots(engine, "ia");
   EXPECT(mech3::find_pilot("Isolated") != nullptr);
-  mech3::launcher_select_pilots("");
+  mech3::launcher_select_pilots(engine, "");
   EXPECT(mech3::find_pilot("Isolated") == nullptr && !mech3::entry_pilots_on());
   EXPECT(mech3::pilots_folder() == "pilots" && mech3::configs_folder() == "configs");
   EXPECT((mech3::entry_ticks(wd.string(), "ia") == V{"a", "b"}));
@@ -378,6 +388,55 @@ TEST(launcher_ticks_start_and_mode_storage) {
   mech3::entry_run() = {};
   mech3::mods_menu_write_dir().clear();
   zutl::mounts() = {};
+}
+
+TEST(launcher_ticks_missing_or_broken_mode_opens_plain) {
+  using V = std::vector<std::string>;
+  const fs::path wd = tmp("launcher_missing_ticks");
+  put(wd / "mods/good/mod.txt", "name=Good\n");
+  put(wd / "mods/broken/mod.txt", "name=Broken\nfor=nosuchgame\n");
+  const auto all = mech3::campaign_entries(wd.string());
+  mech3::Engine engine;
+  for (const char* id : {mech3::kIaEntry, mech3::kMpEntry}) {
+    const auto* entry = mech3::find_entry(all, id);
+    EXPECT(entry != nullptr);
+    for (const char* bad : {"missing", "broken"}) {
+      const V ticks = {"good", bad};
+      EXPECT(mech3::entry_save_ticks(wd.string(), *entry, ticks));
+      EXPECT((mech3::entry_missing_mods(wd.string(), *entry) == V{bad}));
+      std::string why;
+      const auto wanted = mech3::launcher_mode_mounts(wd.string(), id, why);
+      EXPECT(wanted.empty() && why.find(bad) != std::string::npos);
+      EXPECT(!mech3::launcher_mode_restart({}, wanted));  // a plain reopen must not restart again
+      EXPECT(mech3::launcher_mode_restart({"good"}, wanted));  // drop existing mounts first
+      EXPECT(mech3::entry_ticks(wd.string(), id) == ticks);  // let this mode's MODS untick it
+      mech3::ModTickList list(engine);
+      list.no_campaign_only = true;
+      list.fill(wd.string(), ticks);
+      const auto row = std::find_if(list.rows.begin(), list.rows.end(),
+                                   [&](const mech3::ModsListEntry& m) { return m.info.folder == bad; });
+      EXPECT(row != list.rows.end());
+      if (row != list.rows.end()) {
+        EXPECT(row->on && !row->info.error.empty());
+        EXPECT(list.rows.front().info.folder == "good");
+        list.list.FileList::select(static_cast<int32_t>(row - list.rows.begin()));
+        EXPECT(!list.note().empty());
+        EXPECT(list.on_button(mech3::ModTickList::kToggle));
+        EXPECT((list.ticks == V{"good"}));
+        EXPECT(mech3::entry_save_ticks(wd.string(), *entry, list.ticks));
+        EXPECT((mech3::entry_ticks(wd.string(), id) == V{"good"}));
+      }
+    }
+    EXPECT(mech3::entry_save_ticks(wd.string(), *entry, {"good"}));
+    std::string why = "stale error";
+    EXPECT((mech3::launcher_mode_mounts(wd.string(), id, why) == V{"good"}));
+    EXPECT(why.empty());
+    // Unowned entry files must not swallow the mode click or get overwritten.
+    fs::remove(wd / "campaigns" / id / "mw3-campaign.txt");
+    EXPECT(mech3::launcher_mode_mounts(wd.string(), id, why).empty());
+    EXPECT(why.find("holds files the game did not put there") != std::string::npos);
+    EXPECT((mech3::entry_ticks(wd.string(), id) == V{"good"}));
+  }
 }
 
 // Which entries a main-menu pilot carries on in (entry_plays_own_campaign):

@@ -10,6 +10,7 @@
 #include "mech3/mission.h"
 #include "mech3/mods.h"
 #include "upgrades/mods/ia_mods_menu.h"
+#include "upgrades/mods/entry_run.h"
 #include "mech3/mech_config.h"
 #include "mech3/pilot.h"
 #include "mech3/player.h"
@@ -317,7 +318,10 @@ void ActionScreen::update(float dt) {
   const bool over = cursor && !(t.btn.flags & ztwod::kHidden) && t.btn.hit(cursor->get_x(), cursor->get_y());
   if (over == t.hinted) return;
   t.hinted = over;
-  const auto lines = over ? mods_note_lines("Play Instant Action with mods. The game starts again to load them.",
+  const char* note = launcher_run().enabled && !launcher_run().mounted.empty()
+      ? "Play Instant Action with mods. These mods are on now."
+      : "Play Instant Action with mods. The game starts again to load them.";
+  const auto lines = over ? mods_note_lines(note,
                                             [&](const std::string& s) { return mods_text_fits(s, &t.hint, 210, 50); })
                           : std::pair<std::string, std::string>{};
   mods_text_say(t.hint, lines.first);

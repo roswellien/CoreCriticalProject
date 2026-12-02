@@ -39,11 +39,14 @@ struct LauncherRun {
   bool enabled = false;
   bool open_campaign = false;
   std::vector<std::string> mounted;
-  // True when selection requested a restart and the caller must stop here.
+  // True only when a restart was requested; false lets the caller open the mode.
   std::function<bool(Mode)> select;
 };
 LauncherRun& launcher_run();
 std::string launcher_start_entry(const std::string& write_dir);
+// Missing/broken ticks or unavailable storage open the mode plain, as at startup.
+std::vector<std::string> launcher_mode_mounts(const std::string& write_dir,
+                                            const std::string& id, std::string& why);
 bool launcher_mode_restart(const std::vector<std::string>& mounted,
                            const std::vector<std::string>& wanted);
 

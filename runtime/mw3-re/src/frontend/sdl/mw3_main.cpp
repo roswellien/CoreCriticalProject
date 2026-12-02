@@ -2815,18 +2815,14 @@ int run(const Args& a, platform::VideoForWindows* vfw) {
           const std::string id = ia ? mech3::kIaEntry : mp ? mech3::kMpEntry : "";
           std::vector<std::string> wanted;
           if (!id.empty()) {
-            const auto all = mech3::campaign_entries(wd);
-            const auto* entry = mech3::find_entry(all, id);
             std::string why;
-            if (!entry || !mech3::entry_ensure(wd, *entry, &why)) {
-              std::fprintf(stderr, "mw3: launcher mode %s unavailable: %s\n", id.c_str(), why.c_str());
-              return true;
-            }
-            wanted = mech3::entry_mount_list(wd, *entry);
+            wanted = mech3::launcher_mode_mounts(wd, id, why);
+            if (!why.empty())
+              std::printf("mw3: launcher mode %s: %s; opening plain instead\n", id.c_str(), why.c_str());
           }
           if (!mech3::launcher_mode_restart(mech3::launcher_run().mounted, wanted)) {
             // Empty ticks use the main game's pilots, just as a plain start does.
-            mech3::launcher_select_pilots(wanted.empty() ? "" : id);
+            mech3::launcher_select_pilots(app.engine(), wanted.empty() ? "" : id);
             return false;
           }
           sdlfe::RestartTo to;
