@@ -1317,7 +1317,7 @@ public:
       MW3_LOG(
           I,
           "[SUN_TEST] id=%s status=%s reason=%s requested=(%.4f,%.4f,%.4f) "
-          "strength=%.4f authored_ambient=%.4f displayed_ambient=%.4f "
+          "strength=%.4f mission_ambient=%.4f displayed_ambient=%.4f "
           "disc_degrees=%.4f sdr_ambient_multiplier=%.4f "
           "sdr_extra_shadow_lift=%.4f\n",
           lighting_id.empty() ? "(empty)" : lighting_id.c_str(),
