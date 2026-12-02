@@ -7,7 +7,11 @@ using System.Text.Json.Nodes;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Controls.Primitives;
+using System.Windows.Automation;
+using System.Windows.Automation.Peers;
+using System.Windows.Automation.Provider;
 using System.Windows.Media;
+using System.Windows.Media.Imaging;
 using System.Windows.Threading;
 using MW3RemasterLauncher;
 using MW3RemasterLauncher.Core;
@@ -480,7 +484,9 @@ public static class ContentReportChecks
         }
     }
 
-    private static void Window(string root)
+    public static void RunPackRows(string root) => Window(Path.GetFullPath(root), packRowsOnly: true);
+
+    private static void Window(string root, bool packRowsOnly = false)
     {
         Exception failure = null;
         var thread = new Thread(() =>
@@ -510,6 +516,11 @@ public static class ContentReportChecks
                 {
                     ((UIElement)window.FindName("ViewPlay")).Visibility = Visibility.Collapsed;
                     ((UIElement)window.FindName("ViewMods")).Visibility = Visibility.Visible;
+                    if (packRowsOnly)
+                    {
+                        await PackRows(window, manager, root);
+                        return;
+                    }
                     await manager.RefreshContentReportAsync();
                     await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
                     var list = (ListView)window.FindName("ListPacks");
@@ -570,6 +581,7 @@ public static class ContentReportChecks
                         "Launch preparation did not cancel the active report.");
                     preparing.Invoke(window, [false]);
                     await VisualsControls(window, manager, document);
+                    await PackRows(window, manager);
                     Console.WriteLine("PASS: Mods & Packs opened using only a temporary library and injected report.");
                 }
                 catch (Exception error) { failure = error; }
@@ -579,6 +591,126 @@ public static class ContentReportChecks
         });
         thread.SetApartmentState(ApartmentState.STA); thread.Start(); thread.Join();
         if (failure != null) throw new Exception("Content report window failed.", failure);
+    }
+
+    private static async Task PackRows(MainWindow window, PackManager manager, string captureRoot = null)
+    {
+        manager.SuspendContentReport("Isolated pack row presentation check.");
+        manager.ConfigureContentReport(_ => Task.FromResult(new ContentReportResult(null,
+            "Isolated pack row presentation check.")));
+        if (captureRoot != null) window.Height = 1400;
+        manager.Packs.Clear();
+        for (var index = 0; index < 17; index++)
+        {
+            manager.Packs.Add(new PackManifest
+            {
+                Id = "row-" + index,
+                Name = index == 0 ? "Example Stripe" : "Example Mech " + index,
+                Version = "1.2.3",
+                Category = index < 4 ? "Mech Skins" : "Mechs",
+                Description = "Authored fixture description for expandable pack details.",
+                Author = "Launcher test fixture",
+                IsEnabled = index % 2 == 0
+            });
+        }
+        var flags = BindingFlags.Instance | BindingFlags.NonPublic;
+        var refresh = typeof(MainWindow).GetMethod("DisplayPackRows", flags)!;
+        refresh.Invoke(window, null);
+        await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+        var list = (ListView)window.FindName("ListPacks");
+        VirtualizingPanel.SetIsVirtualizing(list, false);
+        window.UpdateLayout();
+        var items = Descendants<ListViewItem>(list).ToArray();
+        Assert(items.Length == 17, "The compact list must retain all 17 packs.");
+        Assert(Descendants<TextBlock>(list).Any(text => text.Text == "Mech Skins" && text.IsVisible)
+            && Descendants<TextBlock>(list).Any(text => text.Text == "Mechs" && text.IsVisible),
+            "Compact rows lost their category headings.");
+        T Control<T>(ListViewItem item, string name) where T : FrameworkElement =>
+            Descendants<T>(item).Single(element => element.Name == name);
+        foreach (var item in items)
+        {
+            var row = (PackContentRow)item.DataContext;
+            var arrow = Control<ToggleButton>(item, "PackDetailsToggle");
+            var details = Control<Grid>(item, "PackDetails");
+            var status = Control<TextBlock>(item, "PackStatus");
+            Assert(arrow.IsChecked == false && details.Visibility == Visibility.Collapsed
+                && (string)arrow.Content == "\u25BC" && AutomationProperties.GetName(arrow) == "Show details",
+                "Pack details must start collapsed with an accessible down arrow.");
+            Assert(arrow.Focusable && arrow.IsTabStop && arrow.IsEnabled,
+                "The details arrow must be reachable by keyboard.");
+            Assert(Control<TextBlock>(item, "PackName").Text == row.Name
+                && Control<TextBlock>(item, "PackVersion").Text == " - " + row.Version + " - ",
+                "The summary must use the existing card's display name and version.");
+            Assert(status.Text == (row.IsEnabled ? "Enabled" : "Disabled")
+                && ((SolidColorBrush)status.Foreground).Color ==
+                    (row.IsEnabled ? Colors.LightGreen : Colors.LightCoral),
+                "Pack enabled/disabled text or colour is incorrect.");
+        }
+        void Capture(string name)
+        {
+            if (captureRoot == null) return;
+            Directory.CreateDirectory(captureRoot);
+            var image = new RenderTargetBitmap((int)window.ActualWidth, (int)window.ActualHeight,
+                96, 96, PixelFormats.Pbgra32);
+            image.Render(window);
+            var encoder = new PngBitmapEncoder();
+            encoder.Frames.Add(BitmapFrame.Create(image));
+            using var file = File.Create(Path.Combine(captureRoot, name));
+            encoder.Save(file);
+        }
+        Capture("pack-rows-collapsed.png");
+        var first = items[0];
+        var toggle = Control<ToggleButton>(first, "PackDetailsToggle");
+        var card = Control<Grid>(first, "PackDetails");
+        var checkbox = Control<CheckBox>(first, "PackEnabled");
+        // The real enable handler must still save the tick without opening the card.
+        checkbox.IsChecked = false;
+        checkbox.RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
+        await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+        window.UpdateLayout();
+        first = Descendants<ListViewItem>(list).First();
+        card = Control<Grid>(first, "PackDetails");
+        checkbox = Control<CheckBox>(first, "PackEnabled");
+        Assert(!manager.Packs[0].IsEnabled && card.Visibility == Visibility.Collapsed
+            && Control<TextBlock>(first, "PackStatus").Text == "Disabled"
+            && ((SolidColorBrush)Control<TextBlock>(first, "PackStatus").Foreground).Color == Colors.LightCoral,
+            "Disabling a pack changed expansion or left stale status text/colour.");
+        var dataRoot = (string)typeof(MainWindow).GetField("_dataRoot", flags)!.GetValue(window)!;
+        Assert(!new SettingsManager(dataRoot, dataRoot).Current.ActivePacks.Contains("row-0"),
+            "The existing enable handler did not save the selection.");
+        checkbox.IsChecked = true;
+        checkbox.RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
+        await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+        window.UpdateLayout();
+        items = Descendants<ListViewItem>(list).ToArray();
+        first = items[0];
+        toggle = Control<ToggleButton>(first, "PackDetailsToggle");
+        card = Control<Grid>(first, "PackDetails");
+        Assert(manager.Packs[0].IsEnabled && Control<TextBlock>(first, "PackStatus").Text == "Enabled"
+            && ((SolidColorBrush)Control<TextBlock>(first, "PackStatus").Foreground).Color == Colors.LightGreen
+            && card.Visibility == Visibility.Collapsed, "Enabling a pack did not update its compact status.");
+        Assert(new SettingsManager(dataRoot, dataRoot).Current.ActivePacks.Contains("row-0"),
+            "Enabling a pack did not persist the existing selection.");
+        first.IsSelected = true;
+        Assert(card.Visibility == Visibility.Collapsed, "Selecting a pack line opened its card.");
+        var peer = new ToggleButtonAutomationPeer(toggle);
+        var provider = (IToggleProvider)peer.GetPattern(PatternInterface.Toggle);
+        provider.Toggle();
+        window.UpdateLayout();
+        Assert(card.IsVisible && (string)toggle.Content == "\u25B2"
+            && peer.GetName() == "Hide details", "The arrow did not open details accessibly.");
+        Assert(Descendants<TextBlock>(card).Any(text => text.IsVisible && text.Text.Contains("Authored fixture"))
+            && Descendants<Button>(card).Count(button => button.IsVisible) == 4,
+            "Expanded details lost the description or order/reset/remove actions.");
+        Assert(items.Skip(1).All(item => Control<Grid>(item, "PackDetails").Visibility == Visibility.Collapsed),
+            "Expanding one pack opened another pack.");
+        Capture("pack-rows-expanded.png");
+        provider.Toggle();
+        window.UpdateLayout();
+        Assert(card.Visibility == Visibility.Collapsed && peer.GetName() == "Show details",
+            "The arrow did not collapse the card again.");
+        Console.WriteLine("PASS: 17 compact pack rows, category headings, collapsed defaults, accessible " +
+            "expand/collapse, independent selection and live enabled/disabled text/colour.");
     }
 
     private static async Task VisualsControls(MainWindow window, PackManager manager,

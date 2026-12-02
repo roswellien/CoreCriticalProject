@@ -403,81 +403,158 @@
                             </ListView.GroupStyle>
                             <ListView.ItemTemplate>
                                 <DataTemplate>
-                                    <Border Background="#1C2121" BorderBrush="{StaticResource BrushRule}" BorderThickness="1" CornerRadius="3" Padding="14" Margin="0,4">
-                                        <Grid>
-                                            <Grid.ColumnDefinitions>
-                                                <ColumnDefinition Width="Auto" />
-                                                <ColumnDefinition Width="*" />
-                                                <ColumnDefinition Width="Auto" />
-                                                <ColumnDefinition Width="Auto" />
-                                            </Grid.ColumnDefinitions>
+                                    <Border Background="#1C2121" BorderBrush="{StaticResource BrushRule}" BorderThickness="1" CornerRadius="3" Padding="10,6" Margin="0,3">
+                                        <StackPanel>
+                                            <Grid>
+                                                <Grid.ColumnDefinitions>
+                                                    <ColumnDefinition Width="Auto" />
+                                                    <ColumnDefinition Width="*" />
+                                                    <ColumnDefinition Width="Auto" />
+                                                </Grid.ColumnDefinitions>
 
-                                            <!-- Checkbox to Enable/Disable -->
-                                            <CheckBox Grid.Column="0" IsChecked="{Binding IsEnabled}" VerticalAlignment="Center" Margin="0,0,16,0" Click="PackCheckbox_Click">
-                                                <CheckBox.Style>
-                                                    <Style TargetType="CheckBox" BasedOn="{StaticResource {x:Type CheckBox}}">
-                                                        <Setter Property="Visibility" Value="Collapsed" />
-                                                        <Style.Triggers>
-                                                            <DataTrigger Binding="{Binding CanEnableLegacy}" Value="True">
-                                                                <Setter Property="Visibility" Value="Visible" />
-                                                            </DataTrigger>
-                                                        </Style.Triggers>
-                                                    </Style>
-                                                </CheckBox.Style>
-                                            </CheckBox>
-
-                                            <!-- Pack Information -->
-                                            <StackPanel Grid.Column="1" VerticalAlignment="Center">
-                                                <StackPanel Orientation="Horizontal">
-                                                    <TextBlock Text="{Binding Name}" FontWeight="Bold" FontSize="15" Foreground="{StaticResource BrushInk}" />
-                                                    <Border Background="#2A3030" CornerRadius="3" Padding="6,2" Margin="10,0,0,0" VerticalAlignment="Center">
-                                                        <TextBlock Text="{Binding Category}" FontSize="10" Foreground="{StaticResource BrushAmber}" />
-                                                    </Border>
-                                                    <TextBlock Text="{Binding Version, StringFormat='v{0}'}" FontSize="11" Foreground="{StaticResource BrushMuted}" Margin="8,2,0,0" VerticalAlignment="Center" />
-                                                </StackPanel>
-                                                <TextBlock Text="{Binding RuntimeLabel}" FontSize="11" Foreground="{StaticResource BrushAmber}" Margin="0,4,0,0" />
-                                                <TextBlock Text="{Binding ReportDetails}" TextWrapping="Wrap" FontSize="12" Foreground="{StaticResource BrushInk}" Margin="0,4,0,0" />
-                                                <TextBlock Text="{Binding Description}" FontSize="12" Foreground="{StaticResource BrushMuted}" TextTrimming="CharacterEllipsis" Margin="0,4,0,0" />
-                                                <TextBlock Text="{Binding Author, StringFormat='Author: {0}'}" FontSize="11" Foreground="#888880" Margin="0,2,0,0" />
-                                                <CheckBox Content="Visuals" IsChecked="{Binding VisualsEnabled, Mode=OneWay}"
-                                                          Tag="{Binding Manifest}" Click="PackVisualsCheckbox_Click"
-                                                          Margin="0,8,0,0" ToolTip="Use this pack's visuals on the next start. First in the list has highest priority.">
+                                                <!-- Only the arrow opens details; the checkbox keeps its enable action. -->
+                                                <CheckBox x:Name="PackEnabled" IsChecked="{Binding IsEnabled}" VerticalAlignment="Center" Margin="0,0,12,0" Click="PackCheckbox_Click" AutomationProperties.Name="{Binding Name}">
                                                     <CheckBox.Style>
                                                         <Style TargetType="CheckBox" BasedOn="{StaticResource {x:Type CheckBox}}">
                                                             <Setter Property="Visibility" Value="Collapsed" />
                                                             <Style.Triggers>
-                                                                <DataTrigger Binding="{Binding HasVisuals}" Value="True">
+                                                                <DataTrigger Binding="{Binding CanEnableLegacy}" Value="True">
                                                                     <Setter Property="Visibility" Value="Visible" />
                                                                 </DataTrigger>
                                                             </Style.Triggers>
                                                         </Style>
                                                     </CheckBox.Style>
                                                 </CheckBox>
-                                                <Button Content="Gameplay entries..." HorizontalAlignment="Left"
-                                                        Margin="0,8,0,0" Click="BtnPackEntries_Click" Tag="{Binding Manifest}">
-                                                    <Button.Style>
-                                                        <Style TargetType="Button" BasedOn="{StaticResource SecondaryButton}">
-                                                            <Setter Property="Visibility" Value="Collapsed" />
+                                                <Grid Grid.Column="1" HorizontalAlignment="Left" VerticalAlignment="Center" Margin="0,0,12,0">
+                                                    <Grid.ColumnDefinitions>
+                                                        <ColumnDefinition Width="*" />
+                                                        <ColumnDefinition Width="Auto" />
+                                                        <ColumnDefinition Width="Auto" />
+                                                    </Grid.ColumnDefinitions>
+                                                    <TextBlock x:Name="PackName" Text="{Binding Name}" TextTrimming="CharacterEllipsis" ToolTip="{Binding Name}" FontWeight="Bold" FontSize="14" VerticalAlignment="Center" />
+                                                    <TextBlock x:Name="PackVersion" Grid.Column="1" Text="{Binding Version, StringFormat=' - {0} - '}" Foreground="{StaticResource BrushMuted}" VerticalAlignment="Center" />
+                                                    <TextBlock x:Name="PackStatus" Grid.Column="2" VerticalAlignment="Center">
+                                                        <TextBlock.Style>
+                                                            <Style TargetType="TextBlock">
+                                                                <Setter Property="Text" Value="Disabled" />
+                                                                <Setter Property="Foreground" Value="LightCoral" />
+                                                                <Style.Triggers>
+                                                                    <DataTrigger Binding="{Binding IsChecked, ElementName=PackEnabled}" Value="True">
+                                                                        <Setter Property="Text" Value="Enabled" />
+                                                                        <Setter Property="Foreground" Value="LightGreen" />
+                                                                    </DataTrigger>
+                                                                </Style.Triggers>
+                                                            </Style>
+                                                        </TextBlock.Style>
+                                                    </TextBlock>
+                                                </Grid>
+                                                <ToggleButton x:Name="PackDetailsToggle" Grid.Column="2" Width="32" Padding="6,4" IsChecked="False" Foreground="{StaticResource BrushInk}" Background="{StaticResource BrushGroundDark}" BorderBrush="{StaticResource BrushRule}">
+                                                    <ToggleButton.Style>
+                                                        <Style TargetType="ToggleButton">
+                                                            <Setter Property="Content" Value="&#x25BC;" />
+                                                            <Setter Property="AutomationProperties.Name" Value="Show details" />
+                                                            <Setter Property="ToolTip" Value="Show details" />
+                                                            <Setter Property="Template">
+                                                                <Setter.Value>
+                                                                    <ControlTemplate TargetType="ToggleButton">
+                                                                        <Border x:Name="ArrowBorder" Background="{TemplateBinding Background}" BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="1" CornerRadius="2" Padding="{TemplateBinding Padding}">
+                                                                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center" />
+                                                                        </Border>
+                                                                        <ControlTemplate.Triggers>
+                                                                            <Trigger Property="IsChecked" Value="True">
+                                                                                <Setter TargetName="ArrowBorder" Property="Background" Value="{StaticResource BrushAmberDark}" />
+                                                                            </Trigger>
+                                                                            <Trigger Property="IsMouseOver" Value="True">
+                                                                                <Setter TargetName="ArrowBorder" Property="BorderBrush" Value="{StaticResource BrushAmber}" />
+                                                                            </Trigger>
+                                                                            <Trigger Property="IsKeyboardFocusWithin" Value="True">
+                                                                                <Setter TargetName="ArrowBorder" Property="BorderBrush" Value="{StaticResource BrushAmber}" />
+                                                                            </Trigger>
+                                                                        </ControlTemplate.Triggers>
+                                                                    </ControlTemplate>
+                                                                </Setter.Value>
+                                                            </Setter>
                                                             <Style.Triggers>
-                                                                <DataTrigger Binding="{Binding HasGameplay}" Value="True">
-                                                                    <Setter Property="Visibility" Value="Visible" />
-                                                                </DataTrigger>
+                                                                <Trigger Property="IsChecked" Value="True">
+                                                                    <Setter Property="Content" Value="&#x25B2;" />
+                                                                    <Setter Property="AutomationProperties.Name" Value="Hide details" />
+                                                                    <Setter Property="ToolTip" Value="Hide details" />
+                                                                </Trigger>
                                                             </Style.Triggers>
                                                         </Style>
-                                                    </Button.Style>
-                                                </Button>
-                                            </StackPanel>
+                                                    </ToggleButton.Style>
+                                                </ToggleButton>
+                                            </Grid>
+                                            <Grid x:Name="PackDetails" Margin="0,10,0,4">
+                                                <Grid.Style>
+                                                    <Style TargetType="Grid">
+                                                        <Setter Property="Visibility" Value="Collapsed" />
+                                                        <Style.Triggers>
+                                                            <DataTrigger Binding="{Binding IsChecked, ElementName=PackDetailsToggle}" Value="True">
+                                                                <Setter Property="Visibility" Value="Visible" />
+                                                            </DataTrigger>
+                                                        </Style.Triggers>
+                                                    </Style>
+                                                </Grid.Style>
+                                                <Grid.ColumnDefinitions>
+                                                    <ColumnDefinition Width="*" />
+                                                    <ColumnDefinition Width="Auto" />
+                                                    <ColumnDefinition Width="Auto" />
+                                                </Grid.ColumnDefinitions>
 
-                                            <!-- Priority Reordering Buttons -->
-                                            <StackPanel Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center" Margin="14,0" IsEnabled="{Binding CanManage}">
-                                                <Button Content="↶" Style="{StaticResource SecondaryButton}" Padding="8,4" Margin="0,0,4,0" Click="BtnRollbackPack_Click" Tag="{Binding Manifest}" ToolTip="Restore previous installed version" />
-                                                <Button Content="▲" Style="{StaticResource SecondaryButton}" Padding="8,4" Margin="0,0,4,0" Click="BtnMoveUp_Click" Tag="{Binding Manifest}" ToolTip="Move Up in Priority (Load First)" />
-                                                <Button Content="▼" Style="{StaticResource SecondaryButton}" Padding="8,4" Click="BtnMoveDown_Click" Tag="{Binding Manifest}" ToolTip="Move Down in Priority" />
-                                            </StackPanel>
+                                                <!-- Pack Information -->
+                                                <StackPanel Grid.Column="0" VerticalAlignment="Center">
+                                                    <StackPanel Orientation="Horizontal">
+                                                        <TextBlock Text="{Binding Name}" FontWeight="Bold" FontSize="15" Foreground="{StaticResource BrushInk}" />
+                                                        <Border Background="#2A3030" CornerRadius="3" Padding="6,2" Margin="10,0,0,0" VerticalAlignment="Center">
+                                                            <TextBlock Text="{Binding Category}" FontSize="10" Foreground="{StaticResource BrushAmber}" />
+                                                        </Border>
+                                                        <TextBlock Text="{Binding Version, StringFormat='v{0}'}" FontSize="11" Foreground="{StaticResource BrushMuted}" Margin="8,2,0,0" VerticalAlignment="Center" />
+                                                    </StackPanel>
+                                                    <TextBlock Text="{Binding RuntimeLabel}" FontSize="11" Foreground="{StaticResource BrushAmber}" Margin="0,4,0,0" />
+                                                    <TextBlock Text="{Binding ReportDetails}" TextWrapping="Wrap" FontSize="12" Foreground="{StaticResource BrushInk}" Margin="0,4,0,0" />
+                                                    <TextBlock Text="{Binding Description}" FontSize="12" Foreground="{StaticResource BrushMuted}" TextTrimming="CharacterEllipsis" Margin="0,4,0,0" />
+                                                    <TextBlock Text="{Binding Author, StringFormat='Author: {0}'}" FontSize="11" Foreground="#888880" Margin="0,2,0,0" />
+                                                    <CheckBox Content="Visuals" IsChecked="{Binding VisualsEnabled, Mode=OneWay}"
+                                                              Tag="{Binding Manifest}" Click="PackVisualsCheckbox_Click"
+                                                              Margin="0,8,0,0" ToolTip="Use this pack's visuals on the next start. First in the list has highest priority.">
+                                                        <CheckBox.Style>
+                                                            <Style TargetType="CheckBox" BasedOn="{StaticResource {x:Type CheckBox}}">
+                                                                <Setter Property="Visibility" Value="Collapsed" />
+                                                                <Style.Triggers>
+                                                                    <DataTrigger Binding="{Binding HasVisuals}" Value="True">
+                                                                        <Setter Property="Visibility" Value="Visible" />
+                                                                    </DataTrigger>
+                                                                </Style.Triggers>
+                                                            </Style>
+                                                        </CheckBox.Style>
+                                                    </CheckBox>
+                                                    <Button Content="Gameplay entries..." HorizontalAlignment="Left"
+                                                            Margin="0,8,0,0" Click="BtnPackEntries_Click" Tag="{Binding Manifest}">
+                                                        <Button.Style>
+                                                            <Style TargetType="Button" BasedOn="{StaticResource SecondaryButton}">
+                                                                <Setter Property="Visibility" Value="Collapsed" />
+                                                                <Style.Triggers>
+                                                                    <DataTrigger Binding="{Binding HasGameplay}" Value="True">
+                                                                        <Setter Property="Visibility" Value="Visible" />
+                                                                    </DataTrigger>
+                                                                </Style.Triggers>
+                                                            </Style>
+                                                        </Button.Style>
+                                                    </Button>
+                                                </StackPanel>
 
-                                            <!-- Delete / Uninstall Button -->
-                                            <Button Grid.Column="3" Content="✕" Style="{StaticResource SecondaryButton}" Padding="8,4" Foreground="#E06060" Click="BtnUninstallPack_Click" Tag="{Binding Manifest}" IsEnabled="{Binding CanManage}" ToolTip="Uninstall / Delete this pack" />
-                                        </Grid>
+                                                <!-- Priority Reordering Buttons -->
+                                                <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center" Margin="14,0" IsEnabled="{Binding CanManage}">
+                                                    <Button Content="↶" Style="{StaticResource SecondaryButton}" Padding="8,4" Margin="0,0,4,0" Click="BtnRollbackPack_Click" Tag="{Binding Manifest}" ToolTip="Restore previous installed version" />
+                                                    <Button Content="▲" Style="{StaticResource SecondaryButton}" Padding="8,4" Margin="0,0,4,0" Click="BtnMoveUp_Click" Tag="{Binding Manifest}" ToolTip="Move Up in Priority (Load First)" />
+                                                    <Button Content="▼" Style="{StaticResource SecondaryButton}" Padding="8,4" Click="BtnMoveDown_Click" Tag="{Binding Manifest}" ToolTip="Move Down in Priority" />
+                                                </StackPanel>
+
+                                                <!-- Delete / Uninstall Button -->
+                                                <Button Grid.Column="2" Content="✕" Style="{StaticResource SecondaryButton}" Padding="8,4" Foreground="#E06060" Click="BtnUninstallPack_Click" Tag="{Binding Manifest}" IsEnabled="{Binding CanManage}" ToolTip="Uninstall / Delete this pack" />
+                                            </Grid>
+                                        </StackPanel>
                                     </Border>
                                 </DataTemplate>
                             </ListView.ItemTemplate>
