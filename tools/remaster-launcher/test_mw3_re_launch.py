@@ -1298,6 +1298,26 @@ class NativePreviewPlanTests(unittest.TestCase):
             with self.subTest(field=field), self.assertRaisesRegex(ValueError, "must be Boolean"):
                 self.plan(self.request(**{field: value}))
 
+    def test_mech_normal_maps_level_reaches_the_runtime_under_normal_lighting(self):
+        # #771: each saved level becomes --cc-mech-normals; no field means no flag.
+        for level in ("off", "light", "normal", "strong", "ultra"):
+            with self.subTest(level=level):
+                argv = self.plan(self.request(mech_normal_maps=level))["argv"]
+                self.assertEqual(argv[argv.index("--cc-mech-normals") + 1], level)
+        self.assertNotIn("--cc-mech-normals", self.plan(self.request())["argv"])
+        for bad in ("12x", "Light", 1):
+            with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "mech normal maps must be"):
+                self.plan(self.request(mech_normal_maps=bad))
+        for lighting in ("off", "flat"):
+            with self.subTest(lighting=lighting):
+                result = self.plan(dict(self.request(mech_normal_maps="ultra"),
+                                        lighting=lighting, visuals={"pom": False}))
+                self.assertNotIn("--cc-mech-normals", result["argv"])
+                skipped = [item for item in result["skipped_packs"]
+                           if item.get("feature") == "mech_normal_maps"]
+                self.assertEqual(len(skipped), 1)
+                self.assertIn("need normal lighting", skipped[0]["reason"])
+
     def test_surface_detail_does_not_relax_the_pom_lighting_requirement(self):
         request = self.request(water_detail=True)
         request["lighting"] = "flat"

@@ -617,6 +617,13 @@ def _source_capabilities(source):
             and _file_contains_bytes(main_source, b"a.hd_movies[name] =")
             and (source / "runtime/mw3-re/src/mech3/hd_movie_mf.cpp").is_file()):
         caps.append(("hd-movie", (1,)))
+    # The launcher's Mech normal maps setting passes --cc-mech-normals only when the runtime parses
+    # it and routes prepared mech draws to the mech strength (#771).
+    scene_source = source / "runtime/mw3-re/src/frontend/core_critical/renderer/vk_scene.hpp"
+    if (_file_contains_bytes(main_source, b"--cc-mech-normals")
+            and _file_contains_bytes(main_source, b"a.cc_assets.mech_normals =")
+            and _file_contains_bytes(scene_source, b"bool prepared_model{}")):
+        caps.append(("mech-normal-maps", (1,)))
     return tuple(caps)
 
 
