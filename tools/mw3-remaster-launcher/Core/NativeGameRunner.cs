@@ -305,6 +305,9 @@ public sealed class NativeGameRunner
         return Array.Empty<string>();
     }
 
+    public static IReadOnlyList<string> GameplayLaunchArguments(string dataRoot) =>
+        new[] { "--launcher-ticks" }.Concat(PackLibraryArguments(dataRoot)).ToArray();
+
     /// <summary>Project saved choices and prepared inputs; the planner applies shadow dependencies.</summary>
     public static Mw3RePlanningOptions PlanningOptionsForSettings(LauncherSettings settings,
         Mw3ReRuntimeContract contract, int drawDistance, IReadOnlyList<string> models,
@@ -555,10 +558,10 @@ public sealed class NativeGameRunner
             log("Music pack not used for this launch: " + error.Message);
         }
 
-        var packLibraryArguments = PackLibraryArguments(_dataRoot);
-        argv.AddRange(packLibraryArguments);
-        if (packLibraryArguments.Count > 0)
-            log("Pack library enabled for schema 3 content packs: " + packLibraryArguments[1]);
+        var gameplayArguments = GameplayLaunchArguments(_dataRoot);
+        argv.AddRange(gameplayArguments);
+        if (gameplayArguments.Count > 1)
+            log("Pack library enabled for schema 3 content packs: " + gameplayArguments[2]);
 
         var start = new ProcessStartInfo(argv[0])
         {

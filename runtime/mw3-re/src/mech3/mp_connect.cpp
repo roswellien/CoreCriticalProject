@@ -463,6 +463,12 @@ void ConnectScreen::chosen() {
 // Mech3.exe 1.2 @ 0x00494920: the pilot's name, "<name>'s Game" (0x29b),
 // the providers and the limits; the reset. Ours: then the LAN searched.
 void ConnectScreen::take_pilot(Handle p, const char* pilot_name) {
+  // The main menu constructs this screen before a launcher run chooses MP.
+  if (mods_tab) {
+    const std::string line = mp_mods_line(mods_menu_write_dir());
+    mods_text_say(mods_tab->line, line);
+    std::printf("mw3: multiplayer open, %s\n", line.c_str());
+  }
   pilot = p;
   connections.fill();
   if (p && pilot_name) {

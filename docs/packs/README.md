@@ -29,6 +29,15 @@ the packs listed in `visuals.txt`, content report 1.4 and skins keyed by model n
 
 The owner made these on 2026-11-27. Treat them as settled.
 
+Owner update, 2026-12-01 (issue 761): launcher PLAY loads the ticked packs before
+Instant Action or multiplayer is played. There is no in-game ACCEPT step. The normal
+main menu opens. Each mode keeps its own ordered ticks; equal lists reuse the mounts,
+and different lists switch automatically with a quiet restart when entering that mode.
+PLAY passes `--launcher-ticks`: it mounts IA's saved ticks first, or MP's when IA is
+empty. With both empty, startup stays plain. Starting the stock campaign or Training
+uses a plain process when needed; leaving them returns to a plain main menu. Choosing
+IA or MP there loads its ticks again when needed. No gameplay ticks are combined or changed.
+
 1. **One pack, two possible payloads.** The asset pack is the only thing a player
    downloads, updates or installs. A pack may carry a gameplay payload, a visual payload,
    or both, so a new mech and its HD model ship and update together.
@@ -39,7 +48,8 @@ The owner made these on 2026-11-27. Treat them as settled.
    dynamic lights, environments, UI artwork, music and cinematics stay as prepared
    payloads.
 4. **Where a newly installed gameplay pack is on by default:** Instant Action, multiplayer
-   and custom campaigns. Never the game's own campaign, unless the player ticks it there.
+   and custom campaigns. Launcher PLAY keeps the game's own campaign stock.
+   An explicitly modded campaign can still be played through the in-game MODS screen.
 5. **Where a player turns a pack on or off:** in the launcher and on the in-game MODS
    screen. Both read and write the runtime's own tick files, so they cannot disagree.
    Which packs' visuals are on is a separate list the launcher writes (`visuals.txt`,
@@ -76,7 +86,9 @@ Documented in [modding.md](../../runtime/mw3-re/docs/modding.md), with every key
   (`campaign=`) and text (`strings.txt`). `needs=` and `conflicts=` warn and never block.
 - Mods are ticked per campaign entry and for Instant Action and multiplayer. Each entry
   keeps its ticks in `<write dir>\campaigns\<id>\mods.txt`
-  (`runtime/mw3-re/src/upgrades/mods/campaign_entries.cpp`). A plain start mounts no mod.
+  (`runtime/mw3-re/src/upgrades/mods/campaign_entries.cpp`). Launcher PLAY loads the
+  saved ticks automatically; a direct start without `--launcher-ticks` keeps the
+  existing opt-in behavior (`--entry`, `--mod` or in-game ACCEPT).
 - Saves record added mechs and weapons by name, and the multiplayer lobby compares a hash
   of the mounted gameplay files.
 

@@ -1,6 +1,7 @@
 #pragma once
 #include <functional>
 #include <string>
+#include <vector>
 
 // Ours (docs/mods-campaigns-plan.md, Inside a campaign entry): a run started
 // into a MODS campaign entry (--entry ID with --entry-play or --entry-ia)
@@ -30,5 +31,20 @@ struct EntryRun {
   std::string choose;
 };
 EntryRun& entry_run();
+
+// Launcher PLAY keeps the normal main menu. Mounts stay fixed for a process;
+// selecting a mode only needs another process when its ordered mounts differ.
+struct LauncherRun {
+  enum Mode { kInstantAction, kMultiplayer, kCampaign, kTraining };
+  bool enabled = false;
+  bool open_campaign = false;
+  std::vector<std::string> mounted;
+  // True when selection requested a restart and the caller must stop here.
+  std::function<bool(Mode)> select;
+};
+LauncherRun& launcher_run();
+std::string launcher_start_entry(const std::string& write_dir);
+bool launcher_mode_restart(const std::vector<std::string>& mounted,
+                           const std::vector<std::string>& wanted);
 
 }  // namespace mech3

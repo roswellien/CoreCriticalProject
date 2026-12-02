@@ -4,8 +4,11 @@
 #include <cctype>
 #include <cstdio>
 
+#include "mech3/mech_config.h"
+#include "mech3/mech_reader.h"
 #include "mech3/mods_menu.h"
 #include "mech3/pilot.h"
+#include "mech3/pilot_menu.h"
 #include "upgrades/mods/campaign_entries.h"
 #include "upgrades/mods/entry_pilot_copy.h"
 #include "upgrades/mods/entry_run.h"
@@ -19,7 +22,23 @@ std::string lower(std::string s) {
 }
 }  // namespace
 
-bool entry_pilots_on() { return entry_run().screen != EntryRun::kNone && !entry_run().id.empty() && !mods_menu_write_dir().empty(); }
+bool entry_pilots_on() {
+  const bool in_entry = entry_run().screen != EntryRun::kNone || launcher_run().enabled;
+  return in_entry && !entry_run().id.empty() && !mods_menu_write_dir().empty();
+}
+
+void launcher_select_pilots(const std::string& entry) {
+  if (entry_run().id == entry) return;
+  current_pilot() = nullptr;
+  pilot_screens_forget_pilots();
+  delete_other_pilots();  // save into the old folder, before changing it
+  free_dfns();  // cached loadouts save to the old configs folder and reload in the new one
+  set_pilots_folder(entry.empty() ? "pilots" : entry_pilots_folder(entry));
+  set_configs_folder(entry.empty() ? "" : entry_configs_folder(entry));
+  entry_run().id = entry;
+  current_entry() = entry.empty() ? "mw3" : entry;
+  load_pilots();
+}
 
 std::vector<std::string> entry_main_pilots() {
   std::vector<std::string> out;

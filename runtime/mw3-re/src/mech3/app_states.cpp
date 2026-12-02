@@ -1152,6 +1152,10 @@ bool MainState::enter() {
     en.message_box_words(0, "First start", notes);
   }
   Mech3App& ap = a();
+  if (launcher_run().open_campaign) {
+    launcher_run().open_campaign = false;
+    en.push_state(en.peek32(menu_global(MainMenuButton::kNewCampaign)), 0);
+  }
   const bool back_to_multi = ap.multiplayer() || en.network_lobby_active();
   if (back_to_multi) en.vcall(screen_ + kButtonMulti, 0x30, {});
   entry_run().opened = back_to_multi && entry_run().screen == EntryRun::kMultiplayer;  // ours (upgrades/mods/entry_run.h)

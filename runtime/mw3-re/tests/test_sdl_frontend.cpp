@@ -121,6 +121,23 @@ TEST(sdl_restart_keeps_pack_library) {
           Arguments{"--pack-library", "C:/my packs/library", "--entry", "ia", "--entry-ia", "--restarted"}));
 }
 
+TEST(sdl_restart_keeps_launcher_policy_and_drops_stock_destination) {
+  using V = std::vector<std::string>;
+  const V start = {"--launcher-ticks", "--entry", "ia", "--entry-ia"};
+  sdlfe::RestartTo stock;
+  stock.open_campaign = true;
+  stock.launcher_stock = true;
+  const auto campaign = sdlfe::restart_args(start, stock);
+  EXPECT((campaign == V{"--launcher-ticks", "--open-campaign", "--launcher-stock", "--restarted"}));
+  stock.open_campaign = false;
+  stock.open_training = true;
+  const auto training = sdlfe::restart_args(campaign, stock);
+  EXPECT((training == V{"--launcher-ticks", "--open-training", "--launcher-stock", "--restarted"}));
+  sdlfe::RestartTo mp;
+  mp.entry = "mp", mp.screen = sdlfe::RestartTo::kMultiplayer;
+  EXPECT((sdlfe::restart_args(training, mp) == V{"--launcher-ticks", "--entry", "mp", "--entry-mp", "--restarted"}));
+}
+
 // A benchmark scene's look never outlives the scene, also when it ends by an exception.
 TEST(arena_look_scope_restores_previous_look) {
   platform::arena_lighting_mission() = "c3m1";

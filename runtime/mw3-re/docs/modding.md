@@ -181,7 +181,9 @@ check and install, as its IMPORT would (`mods_take_incoming`); started alone, it
 the game's own box says what was done. An installer or a modded game folder of the other game goes the
 same way (it was refused before).
 
-**Enabling.** Since mods by campaign (below, step 2b) a plain start mounts no
+**Enabling.** Launcher PLAY loads the packs ticked for Instant Action and
+multiplayer before they are played; no in-game ACCEPT is needed. The stock
+campaign and Training stay stock. A direct start without `--launcher-ticks` still mounts no
 mods: a mod is ticked for a campaign entry (`campaigns\<id>\mods.txt`, the
 same lines) and mounted when that entry is played from MODS; `--mod NAME`
 still mounts one for a single run. Before that, and still the lines' form:
@@ -264,8 +266,8 @@ screen is Instant Action's: tick the mods, ACCEPT, and the game starts again
 inside multiplayer's own entry (`mp`, `--entry mp --entry-mp`) with those
 mods mounted and the same pilot, on the multiplayer screen again. ALL OFF and
 ACCEPT starts it again plain. The ticks are remembered
-(`campaigns/mp/mods.txt`); MULTIPLAYER on the main menu of a plain start
-still mounts nothing. The host hosts with what it has on; a joiner needs the
+(`campaigns/mp/mods.txt`). Launcher PLAY uses these ticks automatically. A
+direct start without the launcher policy still mounts nothing. The host hosts with what it has on; a joiner needs the
 same mods with the same files and is otherwise turned back to the multiplayer
 screen with what differs, mod by mod (`upgrades/mods/mp_mods.h`): "You do not
 have: X.", "Your copy of Y differs from the host's.", "The host does not
@@ -839,11 +841,22 @@ Tests: `sdl_restart_args_are_the_starts_own`,
 `sdl_program_restarts_into_and_out_of_an_entry` (one process: into Instant
 Action's entry, CANCEL, MODS), `campaign_entry_keeps_its_own_saved_loadouts`.
 
-### A plain start is the original (step 2b)
+### Direct starts and launcher starts
 
-- **The flip** (mw3_main.cpp): a start without `--entry` mounts no mods,
+- **Direct starts** (mw3_main.cpp): without the launcher policy, a start without `--entry` mounts no mods,
   whatever mw3.cfg's `mod=` lines say (they were moved to the entries once,
   `entries_migrate`). `--mod NAME` still mounts for one run (checks, modders).
+- **Launcher PLAY** passes `--launcher-ticks`. It mounts IA's saved ticks at
+  startup, or MP's if IA is empty, and opens the normal main menu. No ticks means
+  a plain start. IA and MP keep separate pilot and loadout folders even when
+  their equal ordered mounts share one process. Different mounts switch with a
+  quiet restart on mode selection. Main-menu campaign and Training use no
+  gameplay mods: `--launcher-stock` skips automatic startup mounts in the new
+  process, and `--open-campaign` or `--open-training` opens the chosen screen.
+  Leaving either returns to a plain main menu; selecting IA or MP there loads
+  its ticks when needed. These internal destinations are removed on the next
+  restart, while `--launcher-ticks` is retained. Explicit campaigns from MODS
+  keep their existing entry behavior.
 - **The run's entry** (`current_entry`, campaign_entries.h): `--entry`'s,
   else the game's own campaign. Everything that used to turn a mod on through
   mw3.cfg writes that entry's ticks instead (`entry_mods_on`,
@@ -1103,21 +1116,23 @@ Action takes mods from its own screen, not from MODS's list.
   left starts again plain on Instant Action (`--open-ia`: the main menu
   presses INSTANT ACTION at once, the app's reopen flag). ALL OFF is ALL OFF
   then ACCEPT.
-- **Leaving** modded Instant Action by its pilot screen's CANCEL starts again
+- **Leaving a direct entry start's** modded Instant Action by its pilot screen's CANCEL starts again
   on the main menu of a plain run (no `--open-mods`: the player came from the
   main menu).
-- **A plain start is unmodded** (Owen, 2026-11-11, playtest W9: "mods
-  should be disabled when you open the game, and you should enable them if
-  you want to play modded"). INSTANT ACTION on the main menu of a plain run
-  opens the original at once, "MODS: off", whatever the last session
-  ticked: the first version started the program again into the entry
-  ("straight in", `ia_straight_in`, gone). The ticks are remembered as
-  ticks: Instant Action's MODS screen opens with them ticked and says
-  "Ticked last time. ACCEPT starts the game again with them."; ACCEPT with
-  any ticked starts again into the entry, with none (or ALL OFF) it stays
-  the original and goes back. A ticked mod gone: the list shows which
-  (`ia_mods_missing`), and ACCEPT refuses until it is turned off or
-  imported again.
+  In a launcher start, CANCEL returns to the same main menu with mounts intact.
+- **Launcher starts load the ticks** (owner decision, 2026-12-01, issue 761).
+  PLAY opens the normal main menu with the selected gameplay packs mounted.
+  Open INSTANT ACTION or MULTIPLAYER to use their mechs immediately. There is no
+  MODS -> ACCEPT step. The two modes keep their own ordered ticks; a different
+  list switches automatically on entering that mode. Equal lists reuse the
+  mounts. Choosing the stock campaign or Training starts a plain process
+  when needed, so installed gameplay packs cannot change them. Leaving them
+  returns to a plain main menu.
+  The earlier W9 rule (2026-11-11) applies only to direct starts without the
+  launcher policy: ticks are remembered but must be accepted there. The in-game
+  MODS screens still edit the same tick files as the launcher. Unchanged ticks
+  already mounted need no restart; changed ticks may require one. A missing mod
+  remains visible in the list and must be unticked or installed again.
 - **The tab's hover line** (`ActionScreen::update`, ours): with the mouse
   over MODS, two rows under the mission's box say "Play Instant Action with
   mods. The game starts again to load them."
