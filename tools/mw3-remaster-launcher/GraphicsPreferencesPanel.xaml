@@ -78,6 +78,16 @@
             <ComboBoxItem Content="High (Full detail and range)" Tag="high" />
         </ComboBox>
         <TextBlock Text="Adds surface depth relief on terrain, rocks, buildings and mechs when an enabled pack provides BWSFM1 height maps. Off is bit-identical to normal mapping." FontSize="11" Opacity="0.7" TextWrapping="Wrap" Margin="0,0,0,16" />
+
+        <TextBlock Text="Mech normal maps:" FontWeight="SemiBold" Margin="0,0,0,6" />
+        <ComboBox x:Name="ComboMechNormalMaps" Margin="0,0,0,6" SelectionChanged="ControlChanged">
+            <ComboBoxItem Content="Off" Tag="off" />
+            <ComboBoxItem Content="Light (2x) (Default)" Tag="light" />
+            <ComboBoxItem Content="Normal (4x)" Tag="normal" />
+            <ComboBoxItem Content="Strong (8x)" Tag="strong" />
+            <ComboBoxItem Content="Ultra Strong (12x)" Tag="ultra" />
+        </ComboBox>
+        <TextBlock Text="How strongly panel lines and surface relief show on the replacement mechs. Needs Normal lighting. Off draws the mechs with their smooth shading only." FontSize="11" Opacity="0.7" TextWrapping="Wrap" Margin="0,0,0,16" />
         <CheckBox x:Name="ChkLoadCache" Content="Load Cache" Margin="0,0,0,6" Checked="ControlChanged" Unchecked="ControlChanged" />
         <TextBlock Text="Remembers which environment pack files were already fully checked, so later launches skip re-hashing unchanged packs (about 90 seconds with all campaign packs). A file is checked again whenever it changes or the game updates. Applies on the next launch." FontSize="11" Opacity="0.7" TextWrapping="Wrap" Margin="0,0,0,16" />
         <CheckBox x:Name="ChkVsync" Content="VSync" Margin="0,0,0,6" Checked="ControlChanged" Unchecked="ControlChanged"

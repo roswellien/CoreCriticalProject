@@ -71,6 +71,14 @@ static class GraphicsSetupUiChecks
             Check(!panel.Read().UpscaledCutscenes, "Upscaled cutscenes checkbox did not reach graphics preferences.");
             panel.Load(new LauncherSettings { DynamicLighting = true, Headlights = true, UpscaledCutscenes = false });
             Check(cutscenes.IsChecked == false, "Saved Upscaled cutscenes choice did not load.");
+            var mechNormals = (ComboBox)panel.FindName("ComboMechNormalMaps");
+            panel.Load(new LauncherSettings { DynamicLighting = true, Headlights = true });
+            Check(panel.Read().MechNormalMaps == "light", "Mech normal maps must default to Light (2x).");
+            panel.Load(new LauncherSettings { DynamicLighting = true, Headlights = true, MechNormalMaps = "ultra" });
+            Check((mechNormals.SelectedItem as ComboBoxItem)?.Tag?.ToString() == "ultra" &&
+                  panel.Read().MechNormalMaps == "ultra", "Saved mech normal map level did not load.");
+            mechNormals.SelectedItem = mechNormals.Items.OfType<ComboBoxItem>().Single(item => (string)item.Tag == "off");
+            Check(panel.Read().MechNormalMaps == "off", "Mech normal maps dropdown did not reach graphics preferences.");
             var master = (CheckBox)panel.FindName("ChkHeadlights");
             var dynamicLighting = (CheckBox)panel.FindName("ChkDynamicLighting");
             Check(master.IsEnabled && master.IsChecked == true && panel.Read().Headlights,

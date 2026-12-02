@@ -38,6 +38,9 @@ namespace MW3RemasterLauncher.Core
         public bool CloudDetail { get; set; } = true;
         // Opt-in parallax occlusion mapping quality ("off", "low", "high"). Default off until approved.
         public string PomQuality { get; set; } = "off";
+        // Mech normal map strength ("off", "light", "normal", "strong", "ultra"); #771.
+        // Light (2x) is the default; settings saved before this option load as Light.
+        public string MechNormalMaps { get; set; } = "light";
         // Remembers full environment pack hashes under the profile's cache folder so the next
         // launch skips re-hashing unchanged packs. Off (or MW3_DISK_CACHE=0) hashes every start.
         public bool LoadCache { get; set; } = true;

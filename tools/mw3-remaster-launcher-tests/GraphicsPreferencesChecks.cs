@@ -35,6 +35,25 @@ static class GraphicsPreferencesChecks
             settings.Save();
             if (new SettingsManager(root, root).Current.UpscaledCutscenes)
                 throw new Exception("Turning Upscaled cutscenes off did not persist.");
+            // #771: mech normal maps default to Light, persist, and reject unknown levels.
+            if (choice.MechNormalMaps != "light" || new LauncherSettings().MechNormalMaps != "light")
+                throw new Exception("Mech normal maps must default to light.");
+            (choice with { MechNormalMaps = "strong" }).ApplyTo(settings.Current);
+            settings.Save();
+            if (new SettingsManager(root, root).Current.MechNormalMaps != "strong")
+                throw new Exception("The mech normal map level did not persist.");
+            var savedSettingsPath = Directory.GetFiles(root, "*.json", SearchOption.AllDirectories)
+                .Single(path => File.ReadAllText(path).Contains("\"MechNormalMaps\""));
+            var withoutLevel = JsonNode.Parse(File.ReadAllText(savedSettingsPath))!.AsObject();
+            withoutLevel.Remove("MechNormalMaps");
+            File.WriteAllText(savedSettingsPath, withoutLevel.ToJsonString());
+            if (new SettingsManager(root, root).Current.MechNormalMaps != "light")
+                throw new Exception("Settings saved before the mech normal maps option must load as light.");
+            var rejectedLevel = false;
+            try { (choice with { MechNormalMaps = "12x" }).Validate(); }
+            catch (InvalidOperationException) { rejectedLevel = true; }
+            if (!rejectedLevel)
+                throw new Exception("An unknown mech normal map level passed validation.");
             var headlightStore=new HeadlightBindings(root);
             if(headlightStore.Load()!=new HeadlightBinding())throw new Exception("Fresh headlight settings must default to L");
             var nativeSession=Path.Combine(root,"headlight-native");

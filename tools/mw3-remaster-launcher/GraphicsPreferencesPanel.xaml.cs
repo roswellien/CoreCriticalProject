@@ -33,6 +33,8 @@ public partial class GraphicsPreferencesPanel : UserControl
             ChkWaterDetail.IsChecked = settings.WaterDetail;
             ChkCloudDetail.IsChecked = settings.CloudDetail;
             Select(ComboPomQuality, settings.PomQuality is "low" or "high" ? settings.PomQuality : "off");
+            Select(ComboMechNormalMaps, settings.MechNormalMaps is "off" or "normal" or "strong" or "ultra"
+                ? settings.MechNormalMaps : "light");
             ChkLoadCache.IsChecked = settings.LoadCache;
             ChkVsync.IsChecked = settings.Vsync;
             ChkUpscaledCutscenes.IsChecked = settings.UpscaledCutscenes;
@@ -50,7 +52,8 @@ public partial class GraphicsPreferencesPanel : UserControl
             ChkDynamicLighting.IsChecked == true, ChkShadows.IsChecked == true,
             ChkHeadlights.IsChecked == true, ChkWaterDetail.IsChecked == true,
             ChkCloudDetail.IsChecked == true, Value(ComboFlareStyle), ChkLoadCache.IsChecked == true,
-            ChkVsync.IsChecked == true, Value(ComboPomQuality), ChkUpscaledCutscenes.IsChecked == true);
+            ChkVsync.IsChecked == true, Value(ComboPomQuality), ChkUpscaledCutscenes.IsChecked == true,
+            Value(ComboMechNormalMaps));
         result.Validate();
         return result;
     }

@@ -252,6 +252,7 @@ static class NativeRuntimeLayoutChecks
                 throw new Exception("A runtime without controller capability was marked compatible.");
             File.WriteAllText(Path.Combine(root, "runtime.json"), GameRunner.SerializeLaunchProfile(descriptor));
             CheckVsyncProjection(root, descriptor);
+            CheckMechNormalMapsProjection(root, descriptor);
             foreach (var hdMovieVersions in new[] { null, new[] { 2 }, new[] { 1 } })
             {
                 var candidate = descriptor.DeepClone().AsObject();
@@ -1147,6 +1148,59 @@ static class NativeRuntimeLayoutChecks
                             throw new Exception("VSync off on an unsupported runtime was not reported as skipped.");
                     }
                 }
+            }
+        }
+        finally { File.WriteAllText(descriptorPath, GameRunner.SerializeLaunchProfile(descriptor)); }
+    }
+
+    /// <summary>
+    /// #771: the saved mech normal map level reaches --cc-mech-normals only when the runtime
+    /// declares mech-normal-maps v1; an older runtime gets neither the wire field nor the flag.
+    /// </summary>
+    private static void CheckMechNormalMapsProjection(string root, JsonObject descriptor)
+    {
+        var descriptorPath = Path.Combine(root, "runtime.json");
+        try
+        {
+            if (new LauncherSettings().MechNormalMaps != "light")
+                throw new Exception("Default LauncherSettings.MechNormalMaps must be light.");
+            foreach (var version in new[] { 0, 2, 1 })
+            {
+                var candidate = descriptor.DeepClone().AsObject();
+                if (version == 0) candidate["capabilities"]!.AsObject().Remove("mech-normal-maps");
+                else candidate["capabilities"]!["mech-normal-maps"] = new JsonArray(version);
+                File.WriteAllText(descriptorPath, GameRunner.SerializeLaunchProfile(candidate));
+                var contract = Mw3ReRuntimeContract.ReadStructure(root);
+                var supported = version == 1;
+                if (contract.SupportsMechNormalMaps != supported)
+                    throw new Exception("Mech normal maps capability version was not respected.");
+                foreach (var level in new[] { "light", "off", "ultra" })
+                {
+                    var settings = new LauncherSettings { MechNormalMaps = level };
+                    var options = NativeGameRunner.PlanningOptionsForSettings(settings, contract, 800,
+                        Array.Empty<string>(), Array.Empty<string>(), null);
+                    var json = Mw3ReLaunchRequest.Create(contract, options, "D:/Original MW3",
+                        Path.GetFullPath(Path.Combine(root, "..", "mech-normals-data")), "mech-normals-test");
+                    var field = JsonNode.Parse(json)!["preview"]!["mech_normal_maps"];
+                    if ((field != null) != supported || (supported && field!.GetValue<string>() != level))
+                        throw new Exception("Mech normal map level reached an unsupported runtime or was lost.");
+                    var argv = RunMw3RePlanner(json)["argv"]!.AsArray()
+                        .Select(value => value!.GetValue<string>()).ToList();
+                    if (argv.Contains("--cc-mech-normals") != supported ||
+                        (supported && argv[argv.IndexOf("--cc-mech-normals") + 1] != level))
+                        throw new Exception("Mech normal map argv did not respect the setting and installed runtime.");
+                }
+                var rejected = false;
+                try
+                {
+                    NativeGameRunner.PlanningOptionsForSettings(new LauncherSettings { MechNormalMaps = "12x" },
+                        contract, 800, Array.Empty<string>(), Array.Empty<string>(), null);
+                }
+                catch (InvalidOperationException error) when (error.Message.Contains("Unknown mech normal map level"))
+                {
+                    rejected = true;
+                }
+                if (!rejected) throw new Exception("An unknown saved mech normal map level was planned.");
             }
         }
         finally { File.WriteAllText(descriptorPath, GameRunner.SerializeLaunchProfile(descriptor)); }

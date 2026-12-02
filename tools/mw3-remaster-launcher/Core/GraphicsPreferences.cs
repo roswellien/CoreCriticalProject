@@ -6,12 +6,12 @@ public sealed record GraphicsPreferences(int Width, int Height, string WindowMod
     bool DynamicLighting, bool Shadows, bool Headlights = false,
     bool WaterDetail = true, bool CloudDetail = true, string FlareStyle = "modern",
     bool LoadCache = true, bool Vsync = false, string PomQuality = "off",
-    bool UpscaledCutscenes = true)
+    bool UpscaledCutscenes = true, string MechNormalMaps = "light")
 {
     public static GraphicsPreferences From(LauncherSettings s) => new(s.Width, s.Height,
         s.WindowMode, s.AntiAliasing, s.AnisotropicFiltering, s.DrawDistance,
         s.DynamicLighting, s.Shadows, s.Headlights, s.WaterDetail, s.CloudDetail, s.FlareStyle,
-        s.LoadCache, s.Vsync, s.PomQuality, s.UpscaledCutscenes);
+        s.LoadCache, s.Vsync, s.PomQuality, s.UpscaledCutscenes, s.MechNormalMaps);
 
     public void Validate()
     {
@@ -29,6 +29,8 @@ public sealed record GraphicsPreferences(int Width, int Height, string WindowMod
             throw new InvalidOperationException("Choose a supported lens flare style.");
         if (PomQuality is not ("off" or "low" or "high"))
             throw new InvalidOperationException("Choose a supported parallax occlusion mapping quality.");
+        if (MechNormalMaps is not ("off" or "light" or "normal" or "strong" or "ultra"))
+            throw new InvalidOperationException("Choose a supported mech normal map level.");
     }
 
     public void ApplyTo(LauncherSettings s)
@@ -42,6 +44,7 @@ public sealed record GraphicsPreferences(int Width, int Height, string WindowMod
         s.WaterDetail=WaterDetail; s.CloudDetail=CloudDetail;
         s.FlareStyle=FlareStyle;
         s.PomQuality=PomQuality;
+        s.MechNormalMaps=MechNormalMaps;
         s.LoadCache=LoadCache;
         s.Vsync=Vsync;
         s.UpscaledCutscenes=UpscaledCutscenes;
