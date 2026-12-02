@@ -16,6 +16,9 @@ namespace mech3 {
 // What one drawn frame did, for the latency trace (latency_trace.h).
 struct LiveFrame {
   const char* skip = nullptr;  // why the live view stood aside; null when it ran
+  // The cockpit camera drawn live. Off in the other cameras (tether and the
+  // rest), which keep the blend: live_camera_* are then the blended values.
+  bool camera_live = false;
   float alpha = 0;
   int32_t mouse_dx = 0, mouse_dy = 0;  // the unread motion, after zInput's acceleration
   float live_yaw = 0, live_pitch = 0, blended_yaw = 0, blended_pitch = 0;

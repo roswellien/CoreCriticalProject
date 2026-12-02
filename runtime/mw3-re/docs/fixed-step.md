@@ -282,9 +282,11 @@ Experimental, #751 stage 1 (a draft test build, not merged or released):
   reticle and the zoom window round it are drawn where the next read leaves
   the mouse (`HudReticle::draw_at`, put back before restore), while its aim,
   colour and the weapons stay the step's.
-  It stands aside (the blend as above) for anything but the player's cockpit
-  camera, and for a dead, fallen, acting or powered-down mech, centring, a 3D
-  replay and a hidden arena run.
+  In the other cameras on the player's mech (tether and the rest) the torso
+  and reticle are drawn live and the camera keeps the blend.
+  It stands aside (the blend as above) for a camera on anything but the
+  player's mech, and for a dead, fallen, acting or powered-down mech,
+  centring, a 3D replay and a hidden arena run.
 - `--latency-trace FILE`: JSON Lines, a record per drawn frame, per step and
   per event (`latency_trace.h`), with the live view on or off. Keep trace
   files outside the checkout.

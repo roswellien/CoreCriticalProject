@@ -85,12 +85,14 @@ void latency_trace_step(uint32_t step, const LiveStep& s) {
   put_number("camera_pitch", s.valid ? s.camera_pitch : nothing());
   put_number("shown_gap_yaw", frame_ran ? g_last_frame.live_yaw - s.yaw : nothing());
   put_number("shown_gap_pitch", frame_ran ? g_last_frame.live_pitch - s.pitch : nothing());
-  put_number("shown_gap_camera_yaw", frame_ran ? g_last_frame.live_camera_yaw - s.camera_yaw : nothing());
-  put_number("shown_gap_camera_pitch", frame_ran ? g_last_frame.live_camera_pitch - s.camera_pitch : nothing());
+  // The camera's only when the last frame drew it live (the cockpit).
+  const bool camera_ran = frame_ran && g_last_frame.camera_live;
+  put_number("shown_gap_camera_yaw", camera_ran ? g_last_frame.live_camera_yaw - s.camera_yaw : nothing());
+  put_number("shown_gap_camera_pitch", camera_ran ? g_last_frame.live_camera_pitch - s.camera_pitch : nothing());
   put_number("prediction_miss_yaw", frame_ran ? g_last_frame.predicted_yaw - s.yaw : nothing());
   put_number("prediction_miss_pitch", frame_ran ? g_last_frame.predicted_pitch - s.pitch : nothing());
-  put_number("prediction_miss_camera_yaw", frame_ran ? g_last_frame.predicted_camera_yaw - s.camera_yaw : nothing());
-  put_number("prediction_miss_camera_pitch", frame_ran ? g_last_frame.predicted_camera_pitch - s.camera_pitch : nothing(),
+  put_number("prediction_miss_camera_yaw", camera_ran ? g_last_frame.predicted_camera_yaw - s.camera_yaw : nothing());
+  put_number("prediction_miss_camera_pitch", camera_ran ? g_last_frame.predicted_camera_pitch - s.camera_pitch : nothing(),
              false);
   end_record();
   // Only the first step after a frame has that frame before it.
@@ -128,6 +130,7 @@ void latency_trace_frame(const LiveFrame& f, float frame_seconds) {
   put_number("live_camera_pitch", ran ? f.live_camera_pitch : nothing());
   put_number("blended_camera_yaw", f.blended_camera_yaw);
   put_number("blended_camera_pitch", f.blended_camera_pitch);
+  std::fprintf(g_file, "\"camera_live\":%s,", ran && f.camera_live ? "true" : "false");
   const bool reticle = ran && f.reticle;
   put_number("live_reticle_x", reticle ? f.live_reticle_x : nothing());
   put_number("live_reticle_y", reticle ? f.live_reticle_y : nothing());

@@ -146,9 +146,9 @@ const char* stand_aside_reason(Mech* mech, PlayerView* view) {
   if (!mech || !view || !mech->torso || !mech->controls || !mech->torso->node || !mech->torso->rotation)
     return "no_player";
   if (mech->arena_bot) return "spectator";
-  CockpitCamera* camera = cockpit_camera(view, mech);
-  if (!camera) return "camera";
-  if (camera->fixed || view->dist != 0.0f) return "camera";
+  // A camera on anything but the player's own mech. On it, the cockpit gets
+  // the camera live too and the others the torso and reticle alone.
+  if (view->target != mech) return "camera";
   if (mech->anim_state == kDead) return "dead";
   if (mech->anim_state == kFallenBack || mech->anim_state == kFallenFront) return "fallen";
   if (!mech->actions.empty()) return "acting";
@@ -278,6 +278,15 @@ bool next_reticle(const MechControls& controls, const zin::MouseInfo& next, floa
   return true;
 }
 
+// Only the reticle's place (and the zoom window round it) is drawn live; its
+// aim, colour and the weapons stay the step's. live_view_after_draw puts it back.
+void draw_reticle_live(void* screen, bool live_reticle, float x, float y) {
+  if (!screen || !live_reticle) return;
+  HudReticle& reticle = static_cast<Hud*>(screen)->reticle;
+  reticle.draw_at(x, y);
+  g_moved_reticle = &reticle;
+}
+
 void pitch_and_yaw(const float q[4], float* pitch, float* yaw) {
   float angles[3];
   camera_euler(q, angles);
@@ -360,7 +369,12 @@ const LiveFrame& live_view_before_draw(float alpha) {
   if (g_frame.skip) return g_frame;
   Mech& m = *mech;
   Torso& torso = *m.torso;
-  CockpitCamera& camera = *cockpit_camera(view, mech);
+  // The cockpit camera at the eye gets the camera live too. Any other camera
+  // on the player's mech (tether and the rest, which ease after the mech
+  // anyway) keeps its blended place and turn: the torso and reticle alone.
+  CockpitCamera* cockpit = cockpit_camera(view, mech);
+  const bool camera_live = cockpit && !cockpit->fixed && view->dist == 0.0f;
+  g_frame.camera_live = camera_live;
 
   // The newest step's look and the next step's, without and with the motion
   // the next poll will read.
@@ -404,11 +418,36 @@ const LiveFrame& live_view_before_draw(float alpha) {
   // The translation as the blend left it: the turn doesn't move the node.
   std::memcpy(local + 9, torso.rotation + 9, 3 * sizeof(float));
 
+  float reticle_x = 0, reticle_y = 0;
+  const bool live_reticle = next_reticle(*m.controls, motion, &reticle_x, &reticle_y);
+  if (live_reticle) {
+    const float* step_look = m.controls->look_position();
+    g_frame.reticle = true;
+    g_frame.live_reticle_x = reticle_x;
+    g_frame.live_reticle_y = reticle_y;
+    g_frame.step_reticle_x = step_look ? step_look[0] : 0.0f;
+    g_frame.step_reticle_y = step_look ? step_look[1] : 0.0f;
+  }
+  void* screen = heat_calls().screen ? heat_calls().screen(m) : nullptr;
+  if (!camera_live) {
+    // The camera as the blend draws it, for the trace.
+    g_frame.live_camera_yaw = g_frame.blended_camera_yaw;
+    g_frame.live_camera_pitch = g_frame.blended_camera_pitch;
+    if (!g_enabled) return g_frame;
+    if (!zcls::interp::set_drawn_local(static_cast<zcls::Node*>(torso.node), local)) {
+      g_frame.skip = "interp";
+      return g_frame;
+    }
+    draw_reticle_live(screen, live_reticle, reticle_x, reticle_y);
+    return g_frame;
+  }
+  CockpitCamera& camera = *cockpit;
+
   // The camera after the next step in the newest step's frame, then split.
-  float camera_still[4], camera_moved[4], camera_live[4];
+  float camera_still[4], camera_moved[4], camera_live_turn[4];
   next_camera(m, *view, camera, state, still, camera_still);
   next_camera(m, *view, camera, state, moved, camera_moved);
-  live_rotation(view->final_q, camera_still, camera_moved, alpha, camera_live);
+  live_rotation(view->final_q, camera_still, camera_moved, alpha, camera_live_turn);
   pitch_and_yaw(camera_moved, &g_frame.predicted_camera_pitch, &g_frame.predicted_camera_yaw);
   // Into the drawn frame. The body is drawn blended, so its turn is taken
   // from the newest step's to the blended one's (`body`). The shake is drawn
@@ -432,19 +471,9 @@ const LiveFrame& live_view_before_draw(float alpha) {
     zmth::quat_mul(b, frame_inverse, shake_swap);
   }
   float with_shake[4], drawn_camera[4];
-  zmth::quat_mul(shake_swap, camera_live, with_shake);
+  zmth::quat_mul(shake_swap, camera_live_turn, with_shake);
   zmth::quat_mul(body, with_shake, drawn_camera);
   pitch_and_yaw(drawn_camera, &g_frame.live_camera_pitch, &g_frame.live_camera_yaw);
-  float reticle_x = 0, reticle_y = 0;
-  const bool live_reticle = next_reticle(*m.controls, motion, &reticle_x, &reticle_y);
-  if (live_reticle) {
-    const float* step_look = m.controls->look_position();
-    g_frame.reticle = true;
-    g_frame.live_reticle_x = reticle_x;
-    g_frame.live_reticle_y = reticle_y;
-    g_frame.step_reticle_x = step_look ? step_look[0] : 0.0f;
-    g_frame.step_reticle_y = step_look ? step_look[1] : 0.0f;
-  }
   if (!g_enabled) return g_frame;  // measuring only: nothing drawn differently
 
   auto* torso_node = static_cast<zcls::Node*>(torso.node);
@@ -465,7 +494,7 @@ const LiveFrame& live_view_before_draw(float alpha) {
   zcls::interp::set_drawn_camera(static_cast<zcls::Node*>(view->camera), place, angles);
   // The zoom window aims where the drawn camera looks: the step's reticle
   // point turned with the camera's change from the step's rotation.
-  if (void* screen = heat_calls().screen ? heat_calls().screen(m) : nullptr) {
+  if (screen) {
     const Hud& hud = *static_cast<const Hud*>(screen);
     const float from_step[3] = {hud.reticle.hit.point.x - view->pos[0], hud.reticle.hit.point.y - view->pos[1],
                                 hud.reticle.hit.point.z - view->pos[2]};
@@ -476,14 +505,8 @@ const LiveFrame& live_view_before_draw(float alpha) {
     for (int i = 0; i < 3; ++i) aim_point[i] = place[i] + turned[i];
     HudZoomWindow::set_drawn_aim(aim_point);
     g_zoom_aim_set = true;
-    if (live_reticle) {
-      // Only the reticle's place (and the zoom window round it) is drawn
-      // live; its aim, colour and the weapons stay the step's.
-      Hud& drawn_hud = *static_cast<Hud*>(screen);
-      drawn_hud.reticle.draw_at(reticle_x, reticle_y);
-      g_moved_reticle = &drawn_hud.reticle;
-    }
   }
+  draw_reticle_live(screen, live_reticle, reticle_x, reticle_y);
   return g_frame;
 }
 
