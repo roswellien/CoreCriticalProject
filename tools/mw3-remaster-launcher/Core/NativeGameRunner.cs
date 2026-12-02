@@ -267,11 +267,11 @@ public sealed class NativeGameRunner
     }
 
     /// <summary>
-    /// Checks whether any installed pack in the library contains a schema 3 gameplay payload.
+    /// Checks whether any installed pack in the library contains a schema 3 gameplay or visuals section.
     /// When at least one such pack is installed, the launcher passes --pack-library &lt;folder&gt;
     /// to the native runtime (#646).
     /// </summary>
-    public static bool HasInstalledGameplayPack(string dataRoot, out string modsFolder)
+    public static bool HasInstalledRuntimePack(string dataRoot, out string modsFolder)
     {
         modsFolder = Path.GetFullPath(Path.Combine(GameCatalog.PackBase(dataRoot, GameCatalog.Mw3), "mods"));
         if (!Directory.Exists(modsFolder)) return false;
@@ -284,7 +284,7 @@ public sealed class NativeGameRunner
             try
             {
                 var manifest = PackStorage.ReadManifest(manifestFile);
-                if (manifest.SchemaVersion == 3 && manifest.Gameplay != null &&
+                if (manifest.SchemaVersion == 3 && (manifest.Gameplay != null || manifest.Visuals != null) &&
                     string.Equals(Path.GetFileName(dir), manifest.Id, StringComparison.Ordinal))
                 {
                     return true;
@@ -300,7 +300,7 @@ public sealed class NativeGameRunner
 
     public static IReadOnlyList<string> PackLibraryArguments(string dataRoot)
     {
-        if (HasInstalledGameplayPack(dataRoot, out var folder))
+        if (HasInstalledRuntimePack(dataRoot, out var folder))
             return new[] { "--pack-library", folder };
         return Array.Empty<string>();
     }
@@ -558,7 +558,7 @@ public sealed class NativeGameRunner
         var packLibraryArguments = PackLibraryArguments(_dataRoot);
         argv.AddRange(packLibraryArguments);
         if (packLibraryArguments.Count > 0)
-            log("Pack library enabled for schema 3 gameplay packs: " + packLibraryArguments[1]);
+            log("Pack library enabled for schema 3 content packs: " + packLibraryArguments[1]);
 
         var start = new ProcessStartInfo(argv[0])
         {

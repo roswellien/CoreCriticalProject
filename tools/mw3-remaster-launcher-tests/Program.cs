@@ -61,6 +61,16 @@ if (args.Length == 2 && args[0] == "--pack-contract-codes")
     Console.WriteLine(System.Text.Json.JsonSerializer.Serialize(codes));
     return;
 }
+if (args.Length is 1 or 2 && args[0] == "--pack-visuals-only")
+{
+    PackVisualsListChecks.Run(args.Length == 2 ? args[1] : null);
+    return;
+}
+if (args.Length == 2 && args[0] == "--pack-visuals-fixture")
+{
+    PackVisualsListChecks.WriteFixture(args[1]);
+    return;
+}
 if (args.Length == 1 && args[0] == "--pack-storage-only") { PackStorageChecks.Run(); return; }
 if (args.Length == 1 && args[0] == "--pack-entry-ticks-only") { PackEntryTickChecks.Run(); return; }
 if (args.Length == 1 && args[0] == "--content-report-only") { await ContentReportChecks.Run(); return; }

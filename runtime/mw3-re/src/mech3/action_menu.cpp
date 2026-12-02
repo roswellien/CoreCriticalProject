@@ -11,6 +11,8 @@
 #include "mech3/mods.h"
 #include "upgrades/mods/ia_mods_menu.h"
 #include "mech3/mech_config.h"
+#include "mech3/mech_reader.h"
+#include "mech3/mech_skin.h"
 #include "mech3/pilot.h"
 #include "mech3/player.h"
 #include "mech3/mech_names.h"
@@ -29,6 +31,8 @@ const ActionScenario kActionScenarios[6] = {
 
 namespace {
 ActionScreen* screen_of(ztwod::Layer* owner) { return dynamic_cast<ActionScreen*>(owner); }
+constexpr int32_t kPaintUnit = 6;
+constexpr int32_t kPaintSkin = 7;
 
 int32_t mode_of(int32_t scenario) {
   return scenario >= 0 && scenario < kActionScenarioCount ? kActionScenarios[scenario].mode : -1;
@@ -83,6 +87,13 @@ bool LineupCycle::read_control(zrdr::Node* node, ztwod::Dialog* dialog) {
     offset_y = o->list[2].i;
   }
   return r;
+}
+
+void LineupCycle::step(int32_t by) {
+  const Item* previous = item(index);
+  CycleButton::step(by);
+  if (skin_position < 0 || !previous || previous == item(index)) return;
+  if (ActionScreen* screen = screen_of(owner)) screen->lineup_chassis_changed(skin_position);
 }
 
 // Mech3.exe 1.2 @ 0x00489390. The old scenario's line-up is kept unless it was
@@ -257,6 +268,7 @@ ActionScreen::ActionScreen(Engine& e, Handle s)
     for (int i = 0; i < 5; ++i) {
       AllyList& l = allies[i];
       bind_button(&l, "ALLY_LIST");
+      if (i != 1) l.skin_position = i;
       const int32_t dx = l.offset_x, dy = l.offset_y;
       const int32_t y = allies[0].get_y() + dy * i;
       l.set_pos(allies[0].get_x() + dx * i, y);
@@ -265,6 +277,7 @@ ActionScreen::ActionScreen(Engine& e, Handle s)
     for (int i = 0; i < 6; ++i) {
       EnemyList& l = enemies[i];
       bind_button(&l, "ENEMY_LIST");
+      l.skin_position = 5 + i;
       int32_t dx = l.offset_x, dy = l.offset_y;
       int32_t y = enemies[0].get_y() + dy * i;
       l.set_pos(enemies[0].get_x() + dx * i, y);
@@ -276,6 +289,25 @@ ActionScreen::ActionScreen(Engine& e, Handle s)
       c.hide();
     }
     bind_button(&waves, "ENEMY_WAVE");
+    paint_ = std::make_unique<PaintControls>(e);
+    if (bind_button(&paint_->unit, "ENEMY_CONFIG_LIST") && bind_button(&paint_->skin, "ENEMY_CONFIG_LIST")) {
+      paint_->unit.cycle_id = kPaintUnit;
+      paint_->skin.cycle_id = kPaintSkin;
+      paint_->unit.set_pos(422, 236);
+      paint_->skin.set_pos(422, 270);
+      paint_->unit.set_arrows(1, 1, 1);
+      paint_->skin.set_arrows(1, 1, 1);
+      mods_text_put(paint_->unit_label, "ia_dark_grey", 422, 223);
+      mods_text_put(paint_->skin_label, "ia_dark_grey", 422, 257);
+      mods_text_say(paint_->unit_label, "Unit");
+      mods_text_say(paint_->skin_label, "Skin");
+      add(&paint_->unit_label);
+      add(&paint_->skin_label);
+    } else {
+      remove(&paint_->unit);
+      remove(&paint_->skin);
+      paint_.reset();
+    }
     if (ia_mods_page()) {  // ours
       mods_tab = std::make_unique<ModsTab>(e);
       if (bind_button(&mods_tab->btn, "IAMODS")) {
@@ -338,8 +370,104 @@ void ActionScreen::on_button(int32_t id, int32_t a, int32_t b) {
     Engine& e = engine();
     if (!ia_mods_state()) ia_mods_state() = e.construct(kIaModsStateCtor, {});
     if (ia_mods_state()) keep_lineup(), e.push_state(ia_mods_state(), 0);
+  } else if (id == kPaintUnit) {
+    refresh_skin_choices();
+  } else if (id == kPaintSkin) {
+    keep_skin_choice();
   }
   dirty_all();
+}
+
+void ActionScreen::lineup_chassis_changed(int32_t position) {
+  draft_skin_choices_[static_cast<size_t>(position)] = {mech_name(lineup_mech(position)), {}};
+  refresh_paint_units();
+}
+
+LineupCycle* ActionScreen::lineup_cycle(int32_t position) {
+  if (position >= 0 && position < 5 && position != 1) return &allies[position];
+  if (fixed && position >= 5 && position < 11) return &enemies[position - 5];
+  return nullptr;
+}
+
+int32_t ActionScreen::lineup_mech(int32_t position) {
+  LineupCycle* cycle = lineup_cycle(position);
+  const CycleButton::Item* item = cycle ? cycle->item(cycle->index) : nullptr;
+  return item && item->value >= 0 && item->value < mech_count() ? item->value : -1;
+}
+
+void ActionScreen::apply_slot_skin(ActionGame& game, GameSlot& slot, int32_t position) {
+  slot.action_position = position;
+  const auto& choice = game.lineup_skins[static_cast<size_t>(position)];
+  if (choice.mech == mech_name(slot.mech)) {
+    slot.skin_choice = choice.id;
+    slot.skin = 0;
+  }
+}
+
+void ActionScreen::restore_lineup_skin_mechs(int32_t begin, int32_t end) {
+  for (int32_t position = begin; position < end; ++position) {
+    LineupCycle* cycle = lineup_cycle(position);
+    const auto& choice = draft_skin_choices_[static_cast<size_t>(position)];
+    if (!cycle || choice.id.empty()) continue;
+    const int32_t mech = mech_index(choice.mech.c_str());
+    if (mech >= 0 && mech < mech_count() && lineup_mech(position) != mech) cycle->select_value(mech);
+  }
+}
+
+void ActionScreen::refresh_paint_units() {
+  if (!paint_) return;
+  const int32_t previous = paint_->unit.selected_value();
+  paint_->unit.clear_items();
+  for (int32_t position = 0; position < 11; ++position) {
+    if (lineup_mech(position) < 0) continue;
+    const std::string name = position == 0 ? "Commander"
+        : position < 5 ? "Lancemate " + std::to_string(position - 1) : "Enemy " + std::to_string(position - 4);
+    paint_->unit.add_item(name.c_str(), position);
+  }
+  paint_->unit.select_value(previous);
+  refresh_skin_choices();
+}
+
+void ActionScreen::refresh_skin_choices() {
+  if (!paint_) return;
+  paint_->skin.clear_items();
+  paint_->skin.set_arrows(0, 0, 0);
+  const int32_t position = paint_->unit.selected_value();
+  const int32_t mech = lineup_mech(position);
+  MechDfn* dfn = mech >= 0 ? mech_dfn(mech) : nullptr;
+  if (!dfn || !dfn->skins) return;
+  const Pilot* pilot = current_pilot();
+  const ActionGame* game = pilot ? pilot->action_game : nullptr;
+  const auto& choice = draft_skin_choices_[static_cast<size_t>(position)];
+  Skin* selected = nullptr;
+  if (choice.mech == mech_name(mech)) {
+    selected = dfn->skins->resolve_selection(choice.id);
+  } else if (position == 0 && game && game->slot.mech == mech) {
+    selected = game->slot.selected_skin(*dfn->skins);
+  }
+  int32_t item = 0;
+  const auto& skins = dfn->skins->skins;
+  for (int32_t row = 0; row < static_cast<int32_t>(skins.size()); ++row) {
+    const Skin* skin = skins[static_cast<size_t>(row)];
+    if (!skin) continue;
+    const int32_t added = paint_->skin.add_item(row == 0 ? "Default" : (skin->name ? skin->name : "Paint"), row);
+    if (skin == selected) item = added;
+  }
+  if (paint_->skin.count()) paint_->skin.select(item);
+  paint_->skin.set_arrows(paint_->skin.count() > 1, paint_->skin.count() > 1, paint_->skin.count() > 1);
+}
+
+void ActionScreen::keep_skin_choice() {
+  if (!paint_) return;
+  const int32_t position = paint_->unit.selected_value();
+  const int32_t mech = lineup_mech(position);
+  MechDfn* dfn = mech >= 0 ? mech_dfn(mech) : nullptr;
+  if (!dfn || !dfn->skins || !paint_->skin.item(paint_->skin.index)) return;
+  const int32_t row = paint_->skin.selected_value();
+  const auto& skins = dfn->skins->skins;
+  if (row < 0 || static_cast<size_t>(row) >= skins.size() || !skins[static_cast<size_t>(row)]) return;
+  auto& choice = draft_skin_choices_[static_cast<size_t>(position)];
+  choice = {mech_name(mech), row == 0 ? std::string{} : skins[static_cast<size_t>(row)]->selection_id};
 }
 
 // Inline in 0x00489390 and 0x0048a140: the allies' choices, and the wave in
@@ -380,6 +508,7 @@ void ActionScreen::show_wave(int32_t w) {
     l.set_arrows(0, 0, 0);
     l.set_label_font(l.inactive_font);
   }
+  refresh_paint_units();
 }
 
 // Mech3.exe 1.2 @ 0x0048a930: every mech for each enemy (the first without
@@ -412,8 +541,12 @@ void ActionScreen::show_custom() {
   for (int i = 0; i < 6; ++i) {
     if (k.g838[i] < 0) continue;
     enemies[i].select(k.g838[i]);
-    enemy_configs[i].select(k.g858[i]);
   }
+  restore_lineup_skin_mechs(5, 11);
+  for (int i = 0; i < 6; ++i) {
+    if (k.g838[i] >= 0) enemy_configs[i].select(k.g858[i]);
+  }
+  refresh_paint_units();
 }
 
 // Mech3.exe 1.2 @ 0x0048aac0. Quirk: the commander's mech is chosen by its
@@ -421,6 +554,9 @@ void ActionScreen::show_custom() {
 // the kept choice ([0x00605820]) replaces it when there is one.
 void ActionScreen::reset() {
   Engine& e = engine();
+  Pilot* pilot = current_pilot();
+  const ActionGame* game = pilot ? pilot->action() : nullptr;
+  draft_skin_choices_ = game ? game->lineup_skins : ActionGame::LineupSkins{};
   if (mods_tab) {  // ours: the line as this run stands, said in the log as the screen opens
     const std::string line = ia_mods_line(mods_menu_write_dir());
     mods_text_say(mods_tab->line, line);
@@ -467,11 +603,17 @@ void ActionScreen::reset() {
   for (int i = 0; i < 5; ++i) {
     if (k.g820[i] >= 0) allies[i].select(k.g820[i]);
   }
+  restore_lineup_skin_mechs(0, 5);
   if (mode_of(scenarios.value_at(scenarios.index)) == 2) {
     ActionGame* a = current_pilot() ? current_pilot()->action() : nullptr;
     const int32_t best = a ? a->waves : 0;  // (the exe reads the pilot's unchecked)
     waves.select(k.g87c < best ? best : k.g87c);
     waves.step(0);
+  }
+  refresh_paint_units();
+  if (paint_) {
+    paint_->unit.select_value(0);
+    refresh_skin_choices();
   }
 }
 
@@ -486,6 +628,7 @@ void ActionScreen::accept() {
   Pilot* p = current_pilot();
   ActionGame* g = p ? p->action() : nullptr;
   if (!g) return;  // (the exe goes on unchecked)
+  g->lineup_skins = draft_skin_choices_;
   g->count = 0;  // 0x00436a80(0)
   int32_t sc = scenarios.value_at(scenarios.index);
   const char* dir = e.mission_dir(static_cast<uint32_t>(worlds.value_at(worlds.index)));
@@ -502,10 +645,20 @@ void ActionScreen::accept() {
   g->set_text(&g->x3c, e.message(kActionScenarios[sc].name));
   g->set_text(&g->x40, e.message(kActionScenarios[sc].desc));
   g->field_bases = allies[1].value_at(allies[1].index) != -1;
-  if (GameSlot* s = player_slot()) s->mech = allies[0].value_at(allies[0].index);
+  if (GameSlot* s = player_slot()) {
+    const int32_t mech = allies[0].value_at(allies[0].index);
+    if (s->mech != mech) {
+      s->mech = mech;
+      s->skin = 0;
+      s->skin_choice.clear();
+    }
+    apply_slot_skin(*g, *s, 0);
+  }
   for (int i = 2; i < 5; ++i) {
     const int32_t mech = allies[i].value_at(allies[i].index);
-    if (mech != -1) g->add(mech, 1, nullptr, 0);
+    if (mech != -1) {
+      if (GameSlot* s = g->add(mech, 1, nullptr, 0)) apply_slot_skin(*g, *s, i);
+    }
   }
   g->x6c = g->mode == 2 ? action_setup().g87c + 1 : 1;
   g->x70 = 0;
@@ -516,7 +669,9 @@ void ActionScreen::accept() {
     for (int i = 0; i < 6; ++i) {
       const int32_t mech = enemies[i].value_at(enemies[i].index);
       if (mech == -1) continue;
-      g->add(mech, 0, enemy_configs[i].config_at(enemy_configs[i].index), 0);
+      if (GameSlot* s = g->add(mech, 0, enemy_configs[i].config_at(enemy_configs[i].index), 0)) {
+        apply_slot_skin(*g, *s, 5 + i);
+      }
     }
   }
   g->x74 = worlds.value_at(worlds.index);

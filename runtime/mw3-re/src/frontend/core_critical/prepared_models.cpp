@@ -392,12 +392,14 @@ PreparedModels::PreparedModels(const sdlfe::CoreCriticalAssets &options,
         platform::prepared::for_each_model_skin(
             *platform::prepared::configured_skin_catalog(), binding.chassis,
             [&](const auto &skin, int32_t prepared_index) {
-                const auto &path = skin.textures[model.distance_lod ? 1 : 0];
-                const auto key = skin.pack_files ? path : PreparedSkinCache::normalize_key(path);
+                const auto lod = model.distance_lod ? 1 : 0;
+                const auto &path = skin.textures[lod];
+                const auto &files = skin.pack_files[lod];
+                const auto key = files ? path : PreparedSkinCache::normalize_key(path);
                 if (!model.skins.emplace(prepared_index, key).second)
                     throw std::runtime_error("Prepared catalog skin overrides a selected skin index");
-                if (skin.pack_files)
-                    model.skin_sources.emplace(prepared_index, skin.pack_files);
+                if (files)
+                    model.skin_sources.emplace(prepared_index, files);
             });
         if (!selected.insert(model.source_asset).second)
             throw std::runtime_error("Duplicate prepared model selection");

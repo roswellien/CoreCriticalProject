@@ -323,7 +323,7 @@ picker for the earlier external content-tool route. README decision 2 says that 
 is not the pack system to extend. Do not describe its picker as schema 3 HUD support.
 
 R already reads pack manifests and produces a content report. Contract text saying
-the report is not built is stale. `content_report` emits report version `1.0` and
+the report is not built is stale. `content_report` emits report version `1.4` and
 lists a UI binding as `game:mw3/ui`. It checks availability; it does not resolve HUD
 artwork, enabled visual order or per-piece winners. `PackVisual::options` is stored
 as JSON but has no typed HUD meaning. Contract 4, Kinds and their files, permits `ui`

@@ -267,7 +267,7 @@ namespace MW3RemasterLauncher.Core
             // 4. Visuals payload checks
             bool hasGameplay = root.TryGetProperty("gameplay", out var gp) && gp.ValueKind == JsonValueKind.Object;
             var seenModelKeys = new HashSet<(string Target, int? Lod)>();
-            var seenSkinKeys = new HashSet<(string Target, string? Name)>();
+            var seenSkinKeys = new HashSet<(string Target, string? Name, int Lod)>();
             bool seenHudProfile = false;
             if (root.TryGetProperty("visuals", out var visualsElem) && visualsElem.ValueKind == JsonValueKind.Array)
             {
@@ -366,10 +366,23 @@ namespace MW3RemasterLauncher.Core
                     else if (kind == "skin")
                     {
                         var name = visual.TryGetProperty("name", out var nameValue) ? nameValue.GetString() : null;
-                        if (!seenSkinKeys.Add((target, name)))
+                        // The schema has already fixed a present lod to 0 or 1. A missing
+                        // lod occupies both LODs, so it overlaps any other binding of the
+                        // same target and name, whatever the array order; one repeated
+                        // binding is reported exactly once.
+                        int lod = -1;
+                        if (visual.TryGetProperty("lod", out var lodValue) &&
+                            lodValue.ValueKind == JsonValueKind.Number)
+                            lod = lodValue.GetInt32();
+                        var occupied = lod >= 0 ? new[] { lod } : new[] { 0, 1 };
+                        bool repeated = false;
+                        foreach (var item in occupied)
+                            repeated |= !seenSkinKeys.Add((target, name, item));
+                        if (repeated)
                         {
                             problems.Add(new PackProblem("visual-duplicate-binding",
-                                $"visual {index}: {target} already has a skin named {name}"));
+                                $"visual {index}: {target} already has a skin named {name} " +
+                                "on an overlapping LOD"));
                         }
                     }
 

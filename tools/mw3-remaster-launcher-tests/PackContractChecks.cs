@@ -222,6 +222,54 @@ namespace MW3RemasterLauncherTests
                         $"Visual kind check expected [{string.Join(", ", expectedCodes)}], got [{string.Join(", ", actual)}].");
                 }
 
+                Dictionary<string, object> Skin(int? lod, string name = "Test skin",
+                    string target = "mech-model:thor")
+                {
+                    var skin = Visual("skin", target, "textures");
+                    skin["name"] = name;
+                    if (lod.HasValue) skin["lod"] = lod.Value;
+                    return skin;
+                }
+                void CheckSkinLods(int?[] lods, params string[] expectedCodes)
+                {
+                    try { Check(lods.Select(lod => Skin(lod)).ToArray(), expectedCodes); }
+                    catch (Exception error)
+                    {
+                        var description = string.Join(", ", lods.Select(lod =>
+                            lod.HasValue ? lod.Value.ToString() : "absent"));
+                        throw new Exception($"Skin LODs [{description}]: {error.Message}", error);
+                    }
+                }
+
+                foreach (var lods in new[]
+                {
+                    new int?[] { null }, new int?[] { 0 }, new int?[] { 1 },
+                    new int?[] { 0, 1 }, new int?[] { 1, 0 }
+                })
+                    CheckSkinLods(lods);
+
+                // A missing lod occupies both slots, including when it follows an
+                // explicit lod. Reuse the same path so duplicate checks cannot key on files.
+                foreach (var lods in new[]
+                {
+                    new int?[] { 0, null }, new int?[] { null, 0 },
+                    new int?[] { 1, null }, new int?[] { null, 1 },
+                    new int?[] { null, null }, new int?[] { 0, 0 }, new int?[] { 1, 1 }
+                })
+                    CheckSkinLods(lods, "visual-duplicate-binding");
+                Check(new[]
+                {
+                    Skin(0, "Alpha"), Skin(0, "Beta"),
+                    Skin(0, "Alpha", "mech-model:atlas"), Skin(1, "Alpha")
+                });
+                foreach (var invalidLod in new[] { "-1", "2", "true", "\"0\"", "null", "0.0" })
+                {
+                    var skin = Skin(null);
+                    // Preserve 0.0 as authored JSON rather than serializing it as integer 0.
+                    skin["lod"] = JsonSerializer.Deserialize<JsonElement>(invalidLod);
+                    Check(new[] { skin }, "manifest-invalid");
+                }
+
                 Check(new[] { Visual("model", "mech-model:thor", "mesh", "textures", "normals", "materials") });
                 Check(new[] { Visual("skin", "mech-model:thor", "textures", "normals") });
                 foreach (var target in new[] { "world:c1", "mission:c1/2" })
@@ -403,6 +451,7 @@ namespace MW3RemasterLauncherTests
             CheckVisualKindRules();
             CheckLegacyManifestBehavior();
             HudArtworkChecks.Run();
+            PackVisualsListChecks.Run();
 
             // 3. Test pack installation, UI display, staging cleanup, and uninstallation
             Console.WriteLine("Testing schema 3 pack installation, staging cleanup, and uninstallation...");
@@ -512,8 +561,8 @@ namespace MW3RemasterLauncherTests
 
                 // 6. Test --pack-library argument passing logic
                 // Case A: With at least one schema 3 gameplay pack installed (we have 'gameplay-and-visuals' or 'gameplay-only' installed)
-                bool hasGameplayInstalled = NativeGameRunner.HasInstalledGameplayPack(testTempDir, out var packLibraryFolder);
-                Assert(hasGameplayInstalled, "HasInstalledGameplayPack returned false when schema 3 gameplay pack was installed");
+                bool hasGameplayInstalled = NativeGameRunner.HasInstalledRuntimePack(testTempDir, out var packLibraryFolder);
+                Assert(hasGameplayInstalled, "HasInstalledRuntimePack returned false when schema 3 gameplay pack was installed");
                 Assert(string.Equals(Path.GetFullPath(packLibraryFolder), Path.GetFullPath(packManager.ModsRoot), StringComparison.OrdinalIgnoreCase),
                     $"packLibraryFolder '{packLibraryFolder}' does not match mods root '{packManager.ModsRoot}'");
 
@@ -529,14 +578,18 @@ namespace MW3RemasterLauncherTests
                     var visualsManager = new PackManager(visualsOnlyTempDir, entryTicks: new PackEntryTicks(visualsOnlyTempDir, gameIsRunning: () => false));
                     var visualsArchive = Path.Combine(visualsOnlyTempDir, "visuals-only.mw3pack");
                     CreateArchiveFromDirectory(Path.Combine(fixturesDir, "valid", "visuals-only"), visualsArchive);
-                    visualsManager.InstallPack(visualsArchive);
+                    var visualsInstalled = visualsManager.InstallPack(visualsArchive);
 
                     var legacyFolder = Path.Combine(visualsManager.ModsRoot, "legacy");
                     Directory.CreateDirectory(legacyFolder);
                     File.WriteAllText(Path.Combine(legacyFolder, "pack.json"),
                         """{"schema_version":1,"id":"legacy","gameplay":{"root":"gameplay"}}""");
-                    Assert(NativeGameRunner.PackLibraryArguments(visualsOnlyTempDir).Count == 0,
-                        "Visual-only and legacy packs added --pack-library to native arguments.");
+                    Assert(NativeGameRunner.PackLibraryArguments(visualsOnlyTempDir).SequenceEqual(
+                        new[] { "--pack-library", visualsManager.ModsRoot }),
+                        "A visual-only pack did not add --pack-library to native arguments.");
+                    bool hasVisualsOnly = NativeGameRunner.HasInstalledRuntimePack(visualsOnlyTempDir, out _);
+                    Assert(hasVisualsOnly, "HasInstalledRuntimePack returned false for a visual-only pack.");
+                    visualsManager.UninstallPack(visualsInstalled);
                     // Staging, rollback and mismatched identities must not count as installations.
                     foreach (var folder in new[] { ".staging-test", ".rollback-test", "wrong-id" })
                     {
@@ -548,10 +601,6 @@ namespace MW3RemasterLauncherTests
                     Assert(NativeGameRunner.PackLibraryArguments(visualsOnlyTempDir).Count == 0,
                         "A staging, rollback or mismatched folder enabled --pack-library.");
 
-                    bool hasGameplayVisualsOnly = NativeGameRunner.HasInstalledGameplayPack(visualsOnlyTempDir, out _);
-                    Assert(!hasGameplayVisualsOnly,
-                        "HasInstalledGameplayPack returned true when only a visuals-only pack was installed; must be false!");
-
                     // Empty library
                     var emptyTempDir = Path.Combine(Path.GetTempPath(), "MW3EmptyLibraryChecks-" + Guid.NewGuid().ToString("N"));
                     Directory.CreateDirectory(emptyTempDir);
@@ -559,9 +608,9 @@ namespace MW3RemasterLauncherTests
                     {
                         Assert(NativeGameRunner.PackLibraryArguments(emptyTempDir).Count == 0,
                             "An empty library added --pack-library to native arguments.");
-                        bool hasGameplayEmpty = NativeGameRunner.HasInstalledGameplayPack(emptyTempDir, out _);
+                        bool hasGameplayEmpty = NativeGameRunner.HasInstalledRuntimePack(emptyTempDir, out _);
                         Assert(!hasGameplayEmpty,
-                            "HasInstalledGameplayPack returned true for empty library; must be false!");
+                            "HasInstalledRuntimePack returned true for empty library; must be false!");
                     }
                     finally
                     {

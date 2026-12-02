@@ -440,7 +440,7 @@ public sealed class PackEntryTicks
 
     // The caller holds GameUpdateGate throughout installation/uninstallation.
     internal IReadOnlyList<PackEntryWarning> InstallDefaults(PackManifest pack,
-        IEnumerable<PackManifest> installedPacks)
+        IEnumerable<PackManifest> installedPacks, Action? completeInstall = null)
     {
         if (!pack.HasGameplay) return [];
         var warnings = new List<PackEntryWarning>();
@@ -466,13 +466,45 @@ public sealed class PackEntryTicks
                     Warn(warnings, entry.Id, refusal.Message);
                 }
             }
+            // Include the visuals selection in the tick journal's commit boundary.
+            completeInstall?.Invoke();
             return warnings;
         }
         catch (Exception failure)
         {
+            IReadOnlyList<PackEntryWarning> KeepInstalled()
+            {
+                // Deleting the payload would strand ticks which cannot safely be restored
+                // while the game reads them. Finish registration and surface a recovery step.
+                var missing = new List<string>();
+                foreach (var entry in entries)
+                {
+                    try
+                    {
+                        if (!TryTickPath(entry.Id, out var path, out _) ||
+                            !ContainsTick(ReadBytes(path), pack.Id)) missing.Add(entry.Id);
+                    }
+                    catch (Exception error) when (IsDiscoveryFailure(error))
+                    {
+                        missing.Add(entry.Id);
+                    }
+                }
+                var message = "The pack remains installed with its gameplay ticks as written";
+                message += pack.HasVisuals
+                    ? " and visuals off. Close the game, then turn visuals on."
+                    : ". Close the game before changing gameplay ticks.";
+                message += missing.Count > 0
+                    ? " Default gameplay entries left unticked or unreadable: " +
+                        string.Join(", ", missing) + ". After closing the game, tick them in " +
+                        "Gameplay entries."
+                    : " No default gameplay entries were left unticked.";
+                warnings.Add(new("Pack installation", message));
+                return warnings;
+            }
             // A global failure (for example, the game starting) still rolls back the install.
             // Ordinary per-entry I/O failures above only skip that entry with a warning.
             var failures = new List<Exception> { failure };
+            var unrestoredTicks = false;
             foreach (var original in originals.AsEnumerable().Reverse())
             {
                 try
@@ -484,7 +516,12 @@ public sealed class PackEntryTicks
                     if (original.Existed) Replace(original.Path, original.Bytes);
                     else File.Delete(original.Path);
                 }
-                catch (Exception restoreFailure) { failures.Add(restoreFailure); }
+                catch (Exception restoreFailure)
+                {
+                    if (GameIsRunning) return KeepInstalled();
+                    unrestoredTicks = true;
+                    failures.Add(restoreFailure);
+                }
             }
             // The journal records successful creations, including a partially written
             // marker. Nonrecursive deletion preserves any unrelated content added later.
@@ -496,7 +533,11 @@ public sealed class PackEntryTicks
                     PackStorage.EnsureNoLinks(marker);
                     File.Delete(marker);
                 }
-                catch (Exception restoreFailure) { failures.Add(restoreFailure); }
+                catch (Exception restoreFailure)
+                {
+                    if (unrestoredTicks && GameIsRunning) return KeepInstalled();
+                    failures.Add(restoreFailure);
+                }
             }
             foreach (var directory in createdDirectories.AsEnumerable().Reverse())
             {
@@ -506,10 +547,17 @@ public sealed class PackEntryTicks
                     PackStorage.EnsureNoLinks(directory);
                     Directory.Delete(directory, recursive: false);
                 }
-                catch (Exception restoreFailure) { failures.Add(restoreFailure); }
+                catch (Exception restoreFailure)
+                {
+                    if (unrestoredTicks && GameIsRunning) return KeepInstalled();
+                    failures.Add(restoreFailure);
+                }
             }
             if (failures.Count > 1)
-                throw new AggregateException("Default gameplay ticks failed; some tick files could not be restored.", failures);
+                throw new AggregateException(
+                    "Default gameplay ticks failed; some installation cleanup " +
+                        "could not be completed.",
+                    failures);
             throw;
         }
     }

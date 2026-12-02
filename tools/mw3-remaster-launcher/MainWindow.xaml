@@ -413,7 +413,18 @@
                                             </Grid.ColumnDefinitions>
 
                                             <!-- Checkbox to Enable/Disable -->
-                                            <CheckBox Grid.Column="0" IsChecked="{Binding IsEnabled}" IsEnabled="{Binding CanManage}" VerticalAlignment="Center" Margin="0,0,16,0" Click="PackCheckbox_Click" />
+                                            <CheckBox Grid.Column="0" IsChecked="{Binding IsEnabled}" VerticalAlignment="Center" Margin="0,0,16,0" Click="PackCheckbox_Click">
+                                                <CheckBox.Style>
+                                                    <Style TargetType="CheckBox" BasedOn="{StaticResource {x:Type CheckBox}}">
+                                                        <Setter Property="Visibility" Value="Collapsed" />
+                                                        <Style.Triggers>
+                                                            <DataTrigger Binding="{Binding CanEnableLegacy}" Value="True">
+                                                                <Setter Property="Visibility" Value="Visible" />
+                                                            </DataTrigger>
+                                                        </Style.Triggers>
+                                                    </Style>
+                                                </CheckBox.Style>
+                                            </CheckBox>
 
                                             <!-- Pack Information -->
                                             <StackPanel Grid.Column="1" VerticalAlignment="Center">
@@ -428,6 +439,20 @@
                                                 <TextBlock Text="{Binding ReportDetails}" TextWrapping="Wrap" FontSize="12" Foreground="{StaticResource BrushInk}" Margin="0,4,0,0" />
                                                 <TextBlock Text="{Binding Description}" FontSize="12" Foreground="{StaticResource BrushMuted}" TextTrimming="CharacterEllipsis" Margin="0,4,0,0" />
                                                 <TextBlock Text="{Binding Author, StringFormat='Author: {0}'}" FontSize="11" Foreground="#888880" Margin="0,2,0,0" />
+                                                <CheckBox Content="Visuals" IsChecked="{Binding VisualsEnabled, Mode=OneWay}"
+                                                          Tag="{Binding Manifest}" Click="PackVisualsCheckbox_Click"
+                                                          Margin="0,8,0,0" ToolTip="Use this pack's visuals on the next start. First in the list has highest priority.">
+                                                    <CheckBox.Style>
+                                                        <Style TargetType="CheckBox" BasedOn="{StaticResource {x:Type CheckBox}}">
+                                                            <Setter Property="Visibility" Value="Collapsed" />
+                                                            <Style.Triggers>
+                                                                <DataTrigger Binding="{Binding HasVisuals}" Value="True">
+                                                                    <Setter Property="Visibility" Value="Visible" />
+                                                                </DataTrigger>
+                                                            </Style.Triggers>
+                                                        </Style>
+                                                    </CheckBox.Style>
+                                                </CheckBox>
                                                 <Button Content="Gameplay entries..." HorizontalAlignment="Left"
                                                         Margin="0,8,0,0" Click="BtnPackEntries_Click" Tag="{Binding Manifest}">
                                                     <Button.Style>

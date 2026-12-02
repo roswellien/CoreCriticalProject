@@ -569,7 +569,25 @@ static void check_pack_visuals(const std::string &rework_case = "") {
     const auto materials = build_single_batch_bwsfm1(
         mw34::materials::compute_mesh_uv_hash(mesh.batches, 0, mesh.batches.size()),
         "authored:close", "authored", 0.f, 0.f, 0.5f);
-    const std::map<std::string, std::string> payloads{{"model.mesh", mesh_bytes},
+    const auto lod_textures = [](bool distant) {
+        prepared_fixture::Bytes out;
+        out.value.assign("BWTEX1\0\0", 8);
+        out.u32(1); // One batch, two authored images, different per-file batch maps.
+        out.u32(2);
+        out.u32(distant ? 1 : 0);
+        for (const auto color : {uint16_t(0xf800), uint16_t(0x07e0)}) {
+            out.name(color == 0xf800 ? "authored-red" : "authored-green");
+            out.u32(1);
+            out.u32(1);
+            out.u64(0);
+            out.value += char(color & 255);
+            out.value += char(color >> 8);
+        }
+        return out.value;
+    };
+    const std::map<std::string, std::string> payloads{{"close.bwtex", lod_textures(false)},
+                                                      {"far.bwtex", lod_textures(true)},
+                                                      {"model.mesh", mesh_bytes},
                                                       {"model.tex", prepared_fixture::textures()},
                                                       {"model.nrm", prepared_fixture::normals()},
                                                       {"model.sfm", materials},
@@ -604,6 +622,111 @@ static void check_pack_visuals(const std::string &rework_case = "") {
     };
 #include "pack_visual_rework_checks.inc"
 #include "pack_visual_review_checks.inc"
+    const auto check_skin_lod = [&](const std::string &test_case) {
+        auto close = skin, distant_skin = skin, legacy = skin;
+        close["lod"] = 0;
+        distant_skin["lod"] = 1;
+        close["files"] = {{"textures", "close.bwtex"}};
+        distant_skin["files"] = {{"textures", "far.bwtex"}};
+        legacy["files"] = distant_skin["files"];
+        auto close_model = model, far_model = model;
+        close_model["files"].erase("normals");
+        close_model["files"].erase("materials");
+        far_model = close_model;
+        far_model["lod"] = 1;
+        write_pack("models", Json::array({close_model, far_model}));
+        const auto run = [&](const std::vector<std::string> &ids, const std::string &close_pack,
+                             const std::string &close_file, const std::string &far_pack,
+                             const std::string &far_file, int missing = -1) {
+            reset_catalog();
+            std::vector<std::string> messages;
+            sdlfe::CoreCriticalAssets options;
+            auto selected = ids;
+            selected.push_back("models");
+            register_selected_pack_visuals(directory.string(), selected, {}, options, messages);
+            const auto catalog = platform::prepared::configured_skin_catalog();
+            require(catalog->size() == 1, "Per-LOD skin must have one Lab identity");
+            const auto &record = catalog->front();
+            const auto path = [&](const std::string &pack, const std::string &file) {
+                return (directory / pack / file).generic_string();
+            };
+            require(record.textures[0] == path(close_pack, close_file) &&
+                        record.textures[1] == path(far_pack, far_file),
+                    "Per-LOD winners or deferred fallback chose the wrong file");
+            require(record.pack_files[0] && record.pack_files[1] &&
+                        record.pack_files[0]->files.count(record.textures[0]) &&
+                        record.pack_files[1]->files.count(record.textures[1]),
+                    "Each winning LOD must retain its own pack admission");
+            const auto fallback_count = log_count(messages, "visual-skin-lod-fallback");
+            require(fallback_count == (missing == -1 ? 0 : 1),
+                    "Skin fallback warning must occur once only for an incomplete pair");
+            if (missing != -1) {
+                const auto owner = missing == 0 ? far_pack : close_pack;
+                const auto expected = "Model authored uses LOD " + std::to_string(1 - missing) +
+                    " from pack " + owner + " for missing LOD " + std::to_string(missing) + ".";
+                require(log_count(messages, expected) == 1,
+                        "Fallback warning lost model, LODs or owner");
+                const auto warning = capture_visual_warning([&] {
+                    platform::prepared::log_pack_visuals(messages);
+                });
+                require(warning.find("visual-skin-lod-fallback") != std::string::npos,
+                        "Fallback did not reach the startup warning log");
+            }
+            require(record.pack_files[0]->payload_reads == 0 &&
+                        record.pack_files[1]->payload_reads == 0,
+                    "Skin registration decoded payloads prematurely");
+            cc_mw3_re::PreparedModels loaded(options);
+            require(loaded.loaded_assets().lods == 2, "Both fixture LOD models must load");
+            for (int lod = 0; lod != 2; ++lod) {
+                const auto file = lod ? far_file : close_file;
+                const auto expected_map = file == "far.bwtex" ? 1u : 0u;
+                const uint16_t expected_color = expected_map ? 0x07e0 : 0xf800;
+                const auto asset = lod ? "mech_authored_1.flt" : "mech_authored.flt";
+                const auto texture = loaded.resolve_skin(asset, -2);
+                require(texture && texture->bindings == std::vector<uint32_t>{expected_map},
+                        "Skin decoder did not retain the selected LOD batch map");
+                prepared_fixture::DonorTree tree("", false);
+                tree.asset->name = asset;
+                tree.controls.at("panel")->prepared_skin_index = -2;
+                const auto draw = loaded.draw(tree.context());
+                require(draw.replace && draw.batches.size() == 1 && draw.batches[0].texture &&
+                            draw.batches[0].texture->pixels == std::vector<uint16_t>{expected_color},
+                        "Prepared draw did not use this LOD's authored skin image");
+            }
+        };
+        if (test_case == "pair") {
+            write_pack("pair", Json::array({distant_skin, close})); // Array order cannot decide LOD.
+            run({"pair"}, "pair", "close.bwtex", "pair", "far.bwtex");
+        } else if (test_case == "legacy") {
+            write_pack("legacy", Json::array({legacy}));
+            run({"legacy"}, "legacy", "far.bwtex", "legacy", "far.bwtex");
+        } else if (test_case == "fallback") {
+            write_pack("close", Json::array({close}));
+            run({"close"}, "close", "close.bwtex", "close", "close.bwtex", 1);
+            write_pack("far", Json::array({distant_skin}));
+            run({"far"}, "far", "far.bwtex", "far", "far.bwtex", 0);
+        } else if (test_case == "priority") {
+            write_pack("early", Json::array({close}));
+            write_pack("later", Json::array({legacy}));
+            write_pack("last", Json::array({distant_skin}));
+            run({"early", "later", "last"}, "early", "close.bwtex", "later", "far.bwtex");
+            run({"later", "early"}, "later", "far.bwtex", "later", "far.bwtex");
+            // Explicit per-LOD winners from separate packs also complete a pair.
+            run({"early", "last"}, "early", "close.bwtex", "last", "far.bwtex");
+        } else
+            require(false, "Unknown skin LOD case");
+    };
+    if (rework_case.empty() || rework_case.rfind("skin_lod_", 0) == 0) {
+        for (const auto *test_case : {"pair", "legacy", "fallback", "priority"}) {
+            if (!rework_case.empty() && rework_case != std::string("skin_lod_") + test_case)
+                continue;
+            check_skin_lod(test_case);
+            std::printf("ok pack_visuals_skin_lod_%s\n", test_case);
+        }
+        reset_catalog();
+        if (!rework_case.empty())
+            return;
+    }
     write_pack("first", Json::array({model, skin}));
     write_pack("second", Json::array({model}));
     std::vector<std::string> log;
@@ -645,7 +768,7 @@ static void check_pack_visuals(const std::string &rework_case = "") {
             "Pack skins did not use the shared model-keyed catalogue");
     register_selected_pack_visuals("", {}, {}, explicit_options, log);
     auto explicit_catalog = *catalog;
-    for (auto &record : explicit_catalog) record.pack_files.reset();
+    for (auto &record : explicit_catalog) record.pack_files = {};
     platform::prepared::configured_skin_catalog() =
         std::make_shared<const platform::prepared::SkinCatalog>(std::move(explicit_catalog));
     const auto pack_files = pack_options.models.front().pack_source->files;

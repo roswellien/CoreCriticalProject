@@ -203,6 +203,26 @@ void check_tiled_view_budget() {
                                                64, 48, 64, 48) &&
                 draw_index == 7 && view.projection[0] != 0.f,
             "Usable tiled projection did not build its view");
+
+    // Supersampling makes the raster larger than the window: 3440x1440 with 2x1 SSAA
+    // renders at 6880x1440, and 5120x2160 with 2x2 SSAA at 10240x4320. Both must build a
+    // view; rejecting them left every draw without headlights or weapon lights (#708).
+    draw_index = 7;
+    require(tiled::try_draw_view_or_no_effect_lights(view, draw_index, 99, reported, identity, usable,
+                                               3440, 1440, 6880, 1440) &&
+                draw_index == 7 && view.extent[0] == 6880 && view.extent[1] == 1440 &&
+                view.extent[2] == 430 && view.extent[3] == 90,
+            "Ultrawide 2x1 supersampled raster did not build its tiled view");
+    require(tiled::try_draw_view_or_no_effect_lights(view, draw_index, 99, reported, identity, usable,
+                                               5120, 2160, 10240, 4320) &&
+                draw_index == 7 && view.extent[2] == 640 && view.extent[3] == 270,
+            "5K 2x2 supersampled raster did not build its tiled view");
+    // A raster past the limit still costs only the effect lights, never the frame.
+    const unsigned beyond_limit = unsigned(tiled::max_width) + 1;
+    require(!tiled::try_draw_view_or_no_effect_lights(view, draw_index, 99, reported, identity,
+                                                usable, 3440, 1440, beyond_limit, 1440) &&
+                draw_index == 99,
+            "Raster wider than the tiled limit was not given the no-effect-lights index");
   }
 
   const auto wide = tiled::make_view(identity, {1720, -720, 1720, 720}, 1, 100, 3440, 1440);
@@ -717,6 +737,23 @@ void check_tiled_gpu() {
   verify(
       std::vector<tiled::View>{tiled::make_view(identity, {32, -32, 32, 24}, 1, 100, 5120, 2160)},
       lights);
+  // The 3440x1440 2x1 SSAA raster from #708, culled on the GPU and compared tile by tile.
+  // The lights sit far to the right (x = 100 to 214 at depth 1 lands near pixel columns
+  // 3200 to 6900), so tiles past the old 5120 limit hold real lists, not only empty ones.
+  {
+    effects::Uniform wide_lights{};
+    wide_lights.params[0] = 4;
+    wide_lights.lights[0] = {{200, 0, 1, .5f}, {200, 0, 1, 0}, {1, 1, 1, 1}};
+    wide_lights.lights[1] = {{100, -30, 1, .5f}, {100, -30, 1, 0}, {1, 1, 1, 1}};
+    wide_lights.lights[2] = {{-4, 0, 8, .8f}, {-4, 0, 8, 0}, {1, 1, 1, 1}};
+    wide_lights.lights[3] = {{170, -10, 1, .2f}, {214, -40, 1, 1}, {1, 1, 1, 1}};
+    const auto supersampled_coverage = verify(
+        std::vector<tiled::View>{
+            tiled::make_view(identity, {32, -32, 32, 24}, 1, 100, 6880, 1440)},
+        wide_lights);
+    require(supersampled_coverage[0] > 0 && supersampled_coverage[1] > 0,
+            "Supersampled ultrawide view did not exercise populated and empty light lists");
+  }
   auto rejects = [&](const auto &cameras, const auto &fx) {
     bool failed = false;
     try {

@@ -25,10 +25,20 @@ void init_tiled() {
   f.vkGetPhysicalDeviceQueueFamilyProperties(gpu, &count, families.data());
   VkPhysicalDeviceProperties p{};
   f.vkGetPhysicalDeviceProperties(gpu, &p);
+  // One compute work group culls one tile, so the largest view needs this many groups
+  // per axis. Vulkan guarantees at least 65535, far above these.
+  const auto most_tiles_across = (mw34::tiled::max_width + mw34::tiled::tile_size - 1) /
+                                 mw34::tiled::tile_size;
+  const auto most_tiles_down = (mw34::tiled::max_height + mw34::tiled::tile_size - 1) /
+                               mw34::tiled::tile_size;
+  // 11232000 bytes is the light list of one 5120x2160 view; a device must hold at least
+  // that. Larger views are admitted against the real range by ViewBudget.
   if (!(families.at(family).queueFlags & VK_QUEUE_COMPUTE_BIT) ||
       p.limits.maxComputeWorkGroupInvocations < 64 || p.limits.maxComputeWorkGroupSize[0] < 64 ||
-      p.limits.maxComputeSharedMemorySize < 256 || p.limits.maxComputeWorkGroupCount[0] < 320 ||
-      p.limits.maxComputeWorkGroupCount[1] < 135 || p.limits.maxStorageBufferRange < 11232000)
+      p.limits.maxComputeSharedMemorySize < 256 ||
+      p.limits.maxComputeWorkGroupCount[0] < most_tiles_across ||
+      p.limits.maxComputeWorkGroupCount[1] < most_tiles_down ||
+      p.limits.maxStorageBufferRange < 11232000)
     throw std::runtime_error("Tiled light compute device limits unavailable");
   const auto alignment = p.limits.minUniformBufferOffsetAlignment;
   tiledViewStride = (sizeof(mw34::tiled::View) + alignment - 1) / alignment * alignment;

@@ -146,6 +146,79 @@ public static class ContentReportChecks
 
         var future = Example(); future["report_version"] = "2.0"; Refuse(future, "major version");
         future["report_version"] = "1.42"; Parse(future);
+        var skinLodExample = File.ReadAllText(Path.Combine(
+            PackContractChecks.FindRepositoryRoot(),
+            "tests/fixtures/packs/example-content-report-skin-lod.json"));
+        var skinLodReport = ContentReport.Parse(skinLodExample);
+        Assert(skinLodReport.Document.GetProperty("report_version").GetString() == "1.4" &&
+            skinLodReport.Sources.Count == 2, "The report 1.4 skin LOD example must parse.");
+        foreach (var source in skinLodReport.Sources)
+        {
+            foreach (var lod in new[] { 0, 1 })
+                Assert(source.Details.Contains($"skins: Example Stripe (LOD {lod})"),
+                    $"Report 1.4 lost skin LOD {lod} for {source.Id}.");
+        }
+        // Punctuation in authored names must not turn an LOD label into a path.
+        foreach (var name in new[] { "Desert (Alt)", "Foo.", "Stripe!", "Stripe+", "Stripe ",
+            "Tiger/Stripe", "Tiger / ", "Tiger /\u00a0", "Tiger /\u3000" })
+        {
+            var namedReport = JsonNode.Parse(skinLodExample)!.AsObject();
+            foreach (var item in namedReport["sources"]![0]!["adds"]!["skins"]!.AsArray())
+            {
+                item!["name"] = name;
+                item["used"] = item["lod"]!.GetValue<int>() == 0;
+            }
+            var lines = Parse(namedReport).Sources[0].Details.Split('\n');
+            Assert(lines.Any(line => line.StartsWith($"skins: {name} (LOD 0)") &&
+                !line.Contains("NOT USED")) &&
+                lines.Any(line => line.StartsWith($"skins: {name} (LOD 1)") &&
+                line.Contains("NOT USED")), "Skin LOD names or per-item usage lost: " + name);
+        }
+        foreach (var name in new[] { @"C:\Tiger", "/Tiger", @"\\server\x", "Tiger\u0001",
+            "Tiger\u007f", "Tiger\u0085", "C:Tiger", "a C:/Tiger", @"a \\server\x",
+            "a FiLe:/Tiger", "a (/Tiger", "a /Tiger" })
+        {
+            var unsafeReport = JsonNode.Parse(skinLodExample)!.AsObject();
+            unsafeReport["sources"]![0]!["adds"]!["skins"]![0]!["name"] = name;
+            Refuse(unsafeReport, name.Any(char.IsControl) ? "control character" : "absolute path");
+        }
+        foreach (var invalidLod in new[] { "-1", "2", "true", "\"0\"", "null", "0.0" })
+        {
+            var invalidSkinReport = JsonNode.Parse(skinLodExample)!.AsObject();
+            invalidSkinReport["sources"]![0]!["adds"]!["skins"]![0]!["lod"] =
+                JsonNode.Parse(invalidLod);
+            Refuse(invalidSkinReport, invalidLod is "-1" or "2" ? "enum" : "type");
+        }
+        foreach (var kind in new[]
+            { "mechs", "weapons", "maps", "missions", "campaigns", "visuals" })
+        {
+            var invalidKindReport = Example();
+            invalidKindReport["sources"]![0]!["adds"]![kind] = new JsonArray(
+                new JsonObject { ["name"] = "fixture", ["lod"] = 0 });
+            Refuse(invalidKindReport, "additionalProperties");
+        }
+        var legacySkinReport = Example();
+        legacySkinReport["sources"]![0]!["adds"]!["skins"] = new JsonArray(
+            new JsonObject { ["name"] = "Vintage (Alt)", ["kind"] = "skin" });
+        var legacyDetails = Parse(legacySkinReport).Sources[0].Details;
+        Assert(legacyDetails.Contains("skins: Vintage (Alt)") && !legacyDetails.Contains("(LOD"),
+            "A legacy skin without lod must retain its original label.");
+        // Contract 4 permits 32 model-name characters and 40 pack-id characters.
+        // Parsing runs CheckDisplaySafety before the message reaches Details.
+        foreach (var lod in new[] { 0, 1 })
+        {
+            var model = new string('m', 32);
+            var pack = new string('p', 40);
+            var message = $"Model {model} uses LOD {lod} from pack {pack} for missing LOD {1 - lod}.";
+            var fallback = JsonNode.Parse(skinLodExample)!.AsObject();
+            fallback["sources"]![0]!["problems"] = new JsonArray(new JsonObject
+            {
+                ["code"] = "visual-skin-lod-fallback", ["severity"] = "warning",
+                ["message"] = message, ["file"] = "skins/stripe.txt"
+            });
+            Assert(Parse(fallback).Sources[0].Details.Contains(message),
+                "The longest valid fallback message must pass display safety unchanged.");
+        }
         foreach (var select in new Func<JsonObject, JsonObject>[]
         {
             root => root,
@@ -180,10 +253,49 @@ public static class ContentReportChecks
         details = Parse(cases).Sources[0].Details;
         foreach (var kind in new[] { "mechs", "weapons", "skins", "maps", "missions", "campaigns", "visuals" })
             Assert(details.Contains(kind + ":"), "Missing content kind: " + kind);
+        cases["sources"]![0]!["adds"]!["skins"] = new JsonArray(
+            new JsonObject { ["name"] = "Stripe", ["lod"] = 0, ["kind"] = "skin",
+                ["target"] = "mech-model:thor", ["used"] = false },
+            new JsonObject { ["name"] = "Stripe", ["lod"] = 1, ["kind"] = "skin",
+                ["target"] = "mech-model:thor", ["used"] = true });
+        details = Parse(cases).Sources[0].Details;
+        Assert(details.Contains("skins: Stripe (LOD 0) \u2192 mech-model:thor (skin) \u2014 NOT USED") &&
+            details.Contains("skins: Stripe (LOD 1) \u2192 mech-model:thor (skin)") &&
+            !details.Contains("Stripe/lod/"),
+            "Per-LOD skins retain names, targets and used states.");
         cases["problems"]!.AsArray().Add(new JsonObject
         { ["code"] = "library-unreadable", ["severity"] = "error", ["message"] = "Cannot read the library." });
         Assert(Parse(cases).ProblemsText.Contains("error [library-unreadable]"), "Global problem hidden.");
 
+        foreach (var global in new[] { false, true })
+        {
+            foreach (var path in new[] { "skins (v2)/stripe.bwtex", "visuals/é/x.bwtex",
+                "visuals/Ã©/x.bwtex", "a+b/c.bwtex", "skins (/stripe.bwtex" })
+            {
+                var pathDocument = Example();
+                var problem = new JsonObject { ["code"] = "visual-skin-lod-fallback",
+                    ["severity"] = "warning", ["message"] = "Model thor uses a base texture.",
+                    ["file"] = path };
+                var problems = global ? pathDocument["problems"]!.AsArray()
+                    : pathDocument["sources"]![0]!["problems"]!.AsArray();
+                problems.Add(problem);
+                var parsed = Parse(pathDocument);
+                var text = global ? parsed.ProblemsText : parsed.Sources[0].Details;
+                Assert(text.Contains("(" + path + ")"), "Pack-relative file changed: " + path);
+            }
+            foreach (var path in new[] { "/x", @"C:\x", "C:/x", @"\\server\x", "../x",
+                "a/../x", @"a\x", "", "a//x", "./x", "a/./x", "a/", "C:x",
+                "a./x", "a /x", "a\n/x", "a?/x", "CON/x" })
+            {
+                var pathDocument = Example();
+                var problems = global ? pathDocument["problems"]!.AsArray()
+                    : pathDocument["sources"]![0]!["problems"]!.AsArray();
+                problems.Add(new JsonObject { ["code"] = "visual-skin-lod-fallback",
+                    ["severity"] = "warning", ["message"] = "Model thor uses a base texture.",
+                    ["file"] = path });
+                Refuse(pathDocument, "unsafe file path");
+            }
+        }
         foreach (var path in new[] { @"C:\private\player\pack.json", "C:/private/player/pack.json", "/home/player/pack.json", @"\\server\player\pack.json" })
         {
             var privateDocument = Example();
@@ -195,7 +307,7 @@ public static class ContentReportChecks
             Refuse(privateDocument, "absolute path");
             privateDocument = Example();
             privateDocument["sources"]![1]!["problems"]![0]!["file"] = path;
-            Refuse(privateDocument, "absolute path");
+            Refuse(privateDocument, "unsafe file path");
         }
     }
 
@@ -400,8 +512,9 @@ public static class ContentReportChecks
                     ((UIElement)window.FindName("ViewMods")).Visibility = Visibility.Visible;
                     await manager.RefreshContentReportAsync();
                     await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
-                    window.UpdateLayout();
                     var list = (ListView)window.FindName("ListPacks");
+                    VirtualizingPanel.SetIsVirtualizing(list, false);
+                    window.UpdateLayout();
                     var rows = list.Items.Cast<PackContentRow>().ToArray();
                     Assert(rows.Length == 3 && rows[2].Category.Contains("Player's own") && !rows[2].CanManage,
                         "Player mod was not presented read-only.");
@@ -456,6 +569,7 @@ public static class ContentReportChecks
                     Assert(manager.ContentReportState.Report == null && manager.ContentReportState.Reason.Contains("Close the game"),
                         "Launch preparation did not cancel the active report.");
                     preparing.Invoke(window, [false]);
+                    await VisualsControls(window, manager, document);
                     Console.WriteLine("PASS: Mods & Packs opened using only a temporary library and injected report.");
                 }
                 catch (Exception error) { failure = error; }
@@ -465,6 +579,171 @@ public static class ContentReportChecks
         });
         thread.SetApartmentState(ApartmentState.STA); thread.Start(); thread.Join();
         if (failure != null) throw new Exception("Content report window failed.", failure);
+    }
+
+    private static async Task VisualsControls(MainWindow window, PackManager manager,
+        JsonObject document)
+    {
+        var flags = BindingFlags.Instance | BindingFlags.NonPublic;
+        var running = false;
+        typeof(PackEntryTicks).GetField("gameIsRunning", flags)!.SetValue(manager.EntryTicks,
+            (Func<bool>)(() => running));
+        var root = Path.GetDirectoryName(manager.ModsRoot)!;
+        manager.Packs.Clear();
+        var first = manager.InstallPack(PackVisualsListChecks.Archive(root, "first"));
+        var second = manager.InstallPack(PackVisualsListChecks.Archive(root, "second"));
+        manager.InstallPack(PackVisualsListChecks.Archive(root, "gameplay", gameplay: true,
+            visuals: false));
+        document["problems"] = new JsonArray(
+            new JsonObject { ["code"] = "pack-visuals-unknown", ["severity"] = "warning",
+                ["message"] = "An unknown visual pack was selected.", ["file"] = "visuals.txt",
+                    ["line"] = 3 },
+            new JsonObject { ["code"] = "pack-visuals-line-invalid", ["severity"] = "warning",
+                ["message"] = "A selection line is invalid.", ["file"] = "visuals.txt",
+                    ["line"] = 4 });
+        manager.ConfigureContentReport(_ => Task.FromResult(new ContentReportResult(Parse(
+            document), "")));
+        await manager.RefreshContentReportAsync();
+        await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+        window.UpdateLayout();
+        var list = (ListView)window.FindName("ListPacks");
+        var status = (TextBlock)window.FindName("TxtContentReportStatus");
+        Assert(status.Text.Contains("pack-visuals-unknown") && status.Text.Contains(
+            "pack-visuals-line-invalid") &&
+            status.Text.Contains("visuals.txt") && status.Text.Contains("line 3")
+                && status.Text.Contains("line 4"),
+            "Visuals report warnings did not reach the visible report status.");
+        Assert(list.Items.Cast<PackContentRow>().Where(row => row.Manifest?.HasVisuals == true)
+            .Select(row => row.Manifest!.Id).SequenceEqual(new[] { "first", "second" }),
+            "Displayed visuals did not follow file priority.");
+        var toggles = Descendants<CheckBox>(list).Where(
+            box => box.Visibility == Visibility.Visible &&
+            box.Content as string == "Visuals").ToArray();
+        Assert(toggles.Length == 2 && toggles.All(box => box.IsChecked == true),
+            "Visual-only packs lack their enabled whole-pack controls, or gameplay-only " +
+            "pack has a visuals toggle.");
+        var visualRow = Descendants<ListViewItem>(list).Single(item =>
+            ((PackContentRow)item.DataContext).Manifest?.Id == "first");
+        Assert(Descendants<Button>(visualRow).All(
+            button => button.Content as string != "Gameplay entries..." ||
+            button.Visibility != Visibility.Visible),
+                "Visual-only pack has a gameplay ticks control.");
+        var toggle = toggles.Single(box => ReferenceEquals(box.Tag, first));
+        toggle.IsChecked = false;
+        toggle.RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
+        await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+        window.UpdateLayout();
+        Assert(File.ReadAllText(manager.Visuals.FilePath) == "pack=second\n",
+            "Visuals UI toggle did not persist off.");
+        toggle = Descendants<CheckBox>(list).Single(box => box.Content as string == "Visuals"
+            && ReferenceEquals(box.Tag, first));
+        running = true;
+        toggle.IsChecked = true;
+        toggle.RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
+        await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+        window.UpdateLayout();
+        Assert(File.ReadAllText(manager.Visuals.FilePath) == "pack=second\n"
+            && status.Text.Contains("Close the game"),
+            "Visuals UI did not preserve selection and show the running-game refusal.");
+        Assert(Descendants<CheckBox>(list).Single(box => box.Content as string == "Visuals" &&
+            ReferenceEquals(box.Tag, first)).IsChecked == false,
+                "Refused checkbox was not restored from the file.");
+        running = false;
+        toggle = Descendants<CheckBox>(list).Single(box => box.Content as string == "Visuals"
+            && ReferenceEquals(box.Tag, first));
+        toggle.IsChecked = true;
+        toggle.RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
+        await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+        window.UpdateLayout();
+        // Re-enabling appends after second; the existing buttons edit that file priority.
+        var up = Descendants<Button>(list).Single(button => ReferenceEquals(button.Tag, first) &&
+            button.ToolTip as string == "Move Up in Priority (Load First)");
+        up.RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
+        await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+        window.UpdateLayout();
+        Assert(File.ReadAllText(manager.Visuals.FilePath) == "pack=first\npack=second\n" &&
+            list.Items.Cast<PackContentRow>().Where(row => row.Manifest?.HasVisuals == true)
+                .Select(row => row.Manifest!.Id).SequenceEqual(new[] { "first", "second" }),
+            "Priority UI did not write the same order it displays.");
+
+        var down = Descendants<Button>(list).Single(button => ReferenceEquals(button.Tag, first) &&
+            button.ToolTip as string == "Move Down in Priority");
+        down.RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
+        await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+        window.UpdateLayout();
+        Assert(File.ReadAllText(manager.Visuals.FilePath) == "pack=second\npack=first\n" &&
+            manager.Packs.Take(2).SequenceEqual(new[] { second, first }),
+            "Move-down UI did not persist and display its priority.");
+
+        running = true;
+        up = Descendants<Button>(list).Single(button => ReferenceEquals(button.Tag, first) &&
+            button.ToolTip as string == "Move Up in Priority (Load First)");
+        up.RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
+        await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+        window.UpdateLayout();
+        Assert(File.ReadAllText(manager.Visuals.FilePath) == "pack=second\npack=first\n" &&
+            manager.Packs.Take(2).SequenceEqual(new[] { second, first }) &&
+            status.Text.Contains("Close the game"),
+            "Refused priority UI changed the order or omitted the recovery instruction.");
+        running = false;
+
+        manager.SetVisualsEnabled(first, false);
+        manager.SetVisualsEnabled(second, false);
+        manager.SuspendContentReport("Dashboard local tick fixture.");
+        typeof(MainWindow).GetMethod("UpdateSummaryDisplay", flags)!.Invoke(window, null);
+        Assert(((TextBlock)window.FindName("TxtSummaryPacks")).Text == "1 of 3 Packs Active",
+            "Dashboard counted disabled visual-only packs as active.");
+
+        manager.ConfigureContentReport(_ => new TaskCompletionSource<ContentReportResult>().Task);
+        Exception dialogFailure = null;
+        var editedDialog = false;
+        var editDialog = window.Dispatcher.InvokeAsync(() =>
+        {
+            var dialog = Application.Current.Windows.OfType<PackEntriesWindow>().Single();
+            try
+            {
+                dialog.UpdateLayout();
+                var ticked = Descendants<CheckBox>(dialog).Where(box => box.IsChecked == true)
+                    .ToArray();
+                Assert(ticked.Length > 0, "Gameplay entries dialog had no ticked defaults.");
+                foreach (var checkbox in ticked)
+                {
+                    checkbox.IsChecked = false;
+                    checkbox.RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
+                }
+                editedDialog = true;
+            }
+            catch (Exception error) { dialogFailure = error; }
+            finally { dialog.Close(); }
+        }, DispatcherPriority.ApplicationIdle);
+        var gameplay = manager.Packs.Single(pack => pack.Id == "gameplay");
+        typeof(MainWindow).GetMethod("BtnPackEntries_Click", flags)!.Invoke(window,
+            [new Button { Tag = gameplay }, new RoutedEventArgs()]);
+        await editDialog.Task;
+        if (dialogFailure != null) throw dialogFailure;
+        Assert(editedDialog && !manager.IsPackActive(gameplay) &&
+            ((TextBlock)window.FindName("TxtSummaryPacks")).Text == "0 of 3 Packs Active",
+            "Dashboard did not refresh after gameplay entries dialog closed.");
+
+        manager.InstallPack(PackVisualsListChecks.Archive(root, "rollback",
+            gameplay: true, visuals: false));
+        var updated = manager.InstallPack(PackVisualsListChecks.Archive(root, "rollback",
+            "2.0.0", gameplay: true));
+        await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+        manager.ConfigureContentReport(_ => new TaskCompletionSource<ContentReportResult>().Task);
+        typeof(MainWindow).GetMethod("RollbackPackAndRefresh", flags)!.Invoke(window, [updated]);
+        // No dispatcher yield: the row snapshot must change before a report can complete.
+        var restoredRow = list.Items.Cast<PackContentRow>().Single(row =>
+            row.Manifest?.Id == "rollback");
+        Assert(restoredRow.Manifest?.HasVisuals == false,
+            "Rollback kept the old row while awaiting the content report.");
+        typeof(MainWindow).GetMethod("UninstallPackAndRefresh", flags)!.Invoke(window, [first]);
+        Assert(!list.Items.Cast<PackContentRow>().Any(row => row.Manifest?.Id == "first"),
+            "Uninstall kept the removed row while awaiting the content report.");
+        manager.SuspendContentReport("Test complete.");
+        Console.WriteLine(
+            "PASS: visuals toggle, priority, refusal and report warnings rendered in Mods & " +
+            "Packs.");
     }
 
     public static async Task Run(bool openWindow = true)

@@ -59,6 +59,15 @@ class PlayerHooks : public zgame::Unported {
   virtual Handle mech_dfn_of(Handle mech) { return unported("0x0041e9a0", {mech}); }
   virtual int32_t dfn_skin_count(Handle dfn) = 0;             // dfn +0x1c -> +0x04..+0x08
   virtual Handle dfn_skin(Handle dfn, int32_t i) = 0;
+  // A roster slot's own skin choice: its paint row (slot +0x10) of the
+  // definition, row 0 when out of range. Stock/test-hook fallback (silent),
+  // no commander reads.
+  virtual Handle roster_slot_skin(Handle slot, Handle definition) {
+    const int32_t skins = dfn_skin_count(definition);
+    if (skins <= 0) return 0;
+    const int32_t p = static_cast<int32_t>(field32(slot, 0x10));
+    return dfn_skin(definition, p >= 0 && p < skins ? p : 0);
+  }
   virtual int32_t mech_index(const char* name) { return static_cast<int32_t>(unported("0x004845f0", {name})); }
   // A vehicle's AI net by its number: znet's object, its vt+0x28, then +0x34.
   virtual Handle znet_find(int32_t id) { return unported("0x0058b160", {id}); }
