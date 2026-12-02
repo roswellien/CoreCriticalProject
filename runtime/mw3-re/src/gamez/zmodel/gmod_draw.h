@@ -133,6 +133,11 @@ struct DrawHooks {
 };
 DrawHooks& draw_hooks();
 
+// Uses the currently prepared camera context, like the point renderer:
+// callers must run camera_update() and set_camera() for the camera passed
+// to camera_draw_flares(), after any intervening zoom or cockpit drawing.
+void flare_add_world(const float world[3], uint32_t color, Light& light);
+
 void material_cycle(Material& material);      // 0x005376c0  (gmod_matl.c)
 float normalize(float v[3]);                  // 0x004020d0
 int32_t screen_reject(const ClipPlanes& rect, int32_t count);  // 0x00535d20

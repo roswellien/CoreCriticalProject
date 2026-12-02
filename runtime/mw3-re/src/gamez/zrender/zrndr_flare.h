@@ -7,6 +7,7 @@
 #include <cstdint>
 
 namespace zimg { struct TextureEntry; }
+namespace zcls { struct Camera; }
 
 namespace zrndr {
 
@@ -32,6 +33,10 @@ Flares& flares();
 struct FlareHooks {
   void (*sprite)(const float screen[3], const zimg::TextureEntry* texture, float half_size, float alpha,
                  int32_t colored) = nullptr;
+  // Both callbacks run synchronously on the game thread. `light` points to
+  // the light record's +0x30, matching the pointer retained by each flare.
+  bool (*keep)(const uint8_t* light) = nullptr;
+  void (*before_pick)(zcls::Camera* camera, int32_t from) = nullptr;
 };
 FlareHooks& flare_hooks();
 

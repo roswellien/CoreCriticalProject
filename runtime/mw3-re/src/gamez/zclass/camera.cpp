@@ -1598,6 +1598,7 @@ int render_subtree(Node* camera_node, Node* node, int32_t hw,
 // Mech3.exe 1.2 @ 0x004f7350
 int camera_draw_flares(Camera* cam, int32_t from) {
   if (g_hooks.begin_scene) g_hooks.begin_scene(g_hooks.ctx);
+  if (zrndr::flare_hooks().before_pick) zrndr::flare_hooks().before_pick(cam, from);
   const int32_t n = zrndr::flares_pick(from);
   for (int32_t i = 0; i < n; ++i) {
     const zrndr::Flare* f = zrndr::flare_picked(i);

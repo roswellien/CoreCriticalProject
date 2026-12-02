@@ -16,6 +16,7 @@
 #include <cstdlib>
 #include "frontend/sdl/sdl_fit.h"
 #include <map>
+#include <limits>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
@@ -44,6 +45,7 @@
 #include "gamez/zclass/class.h"
 #include "gamez/zclass/cls_node.h"
 #include "gamez/zclass/camera.h"
+#include "gamez/zclass/cls_data.h"
 #include "gamez/zclass/list.h"
 #include "gamez/zclass/object3d.h"
 #include "gamez/zinput/zinput.h"
@@ -51,6 +53,7 @@
 #include "gamez/zmodel/gmod_cull.h"
 #include "gamez/zmodel/gmod_const.h"
 #include "gamez/zmodel/gmod_draw.h"
+#include "gamez/zmodel/gmod_init.h"
 #include "gamez/zmodel/gmod_matl.h"
 #include "gamez/zreader/zreader.h"
 #include "gamez/zrender/zrndr_blit.h"
@@ -72,6 +75,7 @@
 #include "gamez/zimage/zimg_texture.h"
 #include "gamez/zrender/zrndr_draw.h"
 #include "gamez/zrender/zrndr_flare.h"
+#include "gamez/zrender/zrndr_fog.h"
 #include "gamez/ztwod/twod_weather.h"
 #include "gamez/zweapon/zweapon.h"
 #include "gamez/zweapon/zwep_init.h"
@@ -4277,6 +4281,294 @@ TEST(missions_waynets_begin_in_the_registrys_order_headless) {
     reset_process_state();
     mech3::options() = mech3::Options{};
   }
+}
+
+namespace {
+enum class FlareTestEvent { BeginScene, BeforePick, Sprite, FlushTransparent, EndScene };
+
+// These callbacks borrow the fixture through the existing hook context only
+// for the synchronous draw; the guard restores it before the fixture dies.
+struct FlareTestScope {
+  zrndr::FlareHooks saved_flare_hooks = zrndr::flare_hooks();
+  zrndr::Flares saved_flares = zrndr::flares();
+  zcls::WorldRenderHooks saved_world_hooks = zcls::world_render_hooks();
+  zcls::UpdateHooks saved_update_hooks = zcls::update_hooks();
+  zcls::SegmentOptions saved_segment_options = zcls::segment_options();
+  zmod::DrawState saved_draw = zmod::draw_state();
+  zmod::DrawTable saved_table = zmod::draw_table();
+  zmod::DrawHooks saved_draw_hooks = zmod::draw_hooks();
+  zmod::WalkState saved_walk = zmod::walk_state();
+  zmod::Lighting saved_lighting = zmod::lighting();
+  zmth::MatrixStack saved_stack = zmth::matrix_stack();
+  zmth::View saved_view = zmth::view();
+  zmth::Projection saved_projection = zmth::projection();
+  zrndr::DeviceFog saved_device_fog = zrndr::device_fog();
+  zvid::ProducerViewStateForTest saved_producer = zvid::capture_producer_view_state_for_test();
+  zcls::Node camera_nodes[2]{}, window_nodes[2]{}, world_node{};
+  zcls::Camera cameras[2]{};
+  zcls::Window windows[2]{};
+  zcls::World world{};
+  zmod::Light light{};
+  std::vector<FlareTestEvent> events;
+  int keep_calls = 0, before_calls = 0, point_calls = 0, bypass_calls = 0;
+  bool accept = true;
+  const uint8_t* filtered_light = nullptr;
+  zcls::Camera* expected_camera = nullptr;
+  int32_t expected_from = 0;
+  float appended_world[3] = {2.0f, -2.0f, -10.0f};
+
+  FlareTestScope() {
+    zrndr::flare_hooks() = {};
+    zrndr::flares() = {};
+    zcls::world_render_hooks() = {};
+    zcls::world_render_hooks().ctx = this;
+    zcls::update_hooks().pending = nullptr;
+    zcls::segment_options() = {};
+    zmod::draw_state() = {};
+    zmod::draw_table() = {};
+    zmod::draw_hooks().flare = nullptr;
+    zmth::matrix_stack() = {};
+    zrndr::device_fog().active = 1;
+    world_node.put<int32_t>(0x34, 2);
+    world_node.data = &world;
+    for (int i = 0; i < 2; ++i) {
+      camera_nodes[i].put<int32_t>(0x34, 1);
+      camera_nodes[i].data = &cameras[i];
+      window_nodes[i].put<int32_t>(0x34, 3);
+      window_nodes[i].data = &windows[i];
+      cameras[i].nodes[0] = &world_node;
+      cameras[i].nodes[1] = &window_nodes[i];
+      // A supplied matrix avoids trigonometric rounding in the projection oracle.
+      cameras[i].put<uint32_t>(0x10, 2);
+      const zmth::Mat34 identity{{1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0}};
+      std::memcpy(cameras[i].floats(0x80), identity.m, sizeof identity.m);
+      cameras[i].put(0xb0, 2.0f);
+      cameras[i].put(0xb4, 100.0f);
+      cameras[i].put(0xe8, 1.0f), cameras[i].put(0xec, 1.0f);
+      cameras[i].put(0x1d4, 1.0f), cameras[i].put(0x1d8, 1.0f);
+      windows[i].put<int32_t>(0, 10), windows[i].put<int32_t>(4, 20);
+      windows[i].put<int32_t>(8, 200), windows[i].put<int32_t>(12, 100);
+    }
+    set_light_field<int32_t>(0x3c, 1);
+    set_light_field<float>(0x44, 1000.0f);
+    set_light_field<float>(0x48, 2000.0f);
+  }
+
+  ~FlareTestScope() {
+    zrndr::flare_hooks() = saved_flare_hooks;
+    zrndr::flares() = saved_flares;
+    zcls::world_render_hooks() = saved_world_hooks;
+    zcls::update_hooks() = saved_update_hooks;
+    zcls::segment_options() = saved_segment_options;
+    zmod::draw_state() = saved_draw;
+    zmod::draw_table() = saved_table;
+    zmod::draw_hooks() = saved_draw_hooks;
+    zmod::walk_state() = saved_walk;
+    zmod::lighting() = saved_lighting;
+    zmth::matrix_stack() = saved_stack;
+    zmth::view() = saved_view;
+    zmth::projection() = saved_projection;
+    zrndr::device_fog() = saved_device_fog;
+    zvid::restore_producer_view_for_test(saved_producer);
+  }
+
+  template <typename T> void set_light_field(int offset, T value) {
+    std::memcpy(light.raw + offset, &value, sizeof value);
+  }
+
+  void prepare(int index) {
+    zmth::Mat34 scratch;
+    zmth::push(&scratch);
+    EXPECT(zcls::camera_update(&camera_nodes[index]) == 0);
+    zmth::pop();
+    zmod::set_camera(&cameras[index]);
+  }
+
+  static FlareTestScope& current() {
+    return *static_cast<FlareTestScope*>(zcls::world_render_hooks().ctx);
+  }
+};
+}  // namespace
+
+TEST(flare_callbacks_null_accept_and_drop_asset_free) {
+  FlareTestScope scope;
+  const float screen[3] = {110.0f, 70.0f, 0.2f};
+  struct Case { bool filter, accept; int32_t count; };
+  const Case cases[] = {{false, true, 1}, {true, true, 1}, {true, false, 0}};
+  EXPECT(zrndr::flare_hooks().keep == nullptr && zrndr::flare_hooks().before_pick == nullptr);
+  for (const Case& row : cases) {
+    zrndr::flares_clear();
+    scope.accept = row.accept;
+    scope.keep_calls = 0;
+    scope.filtered_light = nullptr;
+    zrndr::flare_hooks().keep = nullptr;
+    if (row.filter) zrndr::flare_hooks().keep = [](const uint8_t* light) {
+      auto& scope = FlareTestScope::current();
+      ++scope.keep_calls;
+      scope.filtered_light = light;
+      return scope.accept;
+    };
+    const zrndr::Flare untouched{{-1, -2, -3}, {4, 5, 6}, 0x4321, nullptr};
+    zrndr::flares().list[0] = untouched;
+    zrndr::flare_add(scope.appended_world, screen, 0xabcd, scope.light.raw + 0x30);
+    EXPECT(zrndr::flare_count() == row.count);
+    EXPECT(scope.keep_calls == (row.filter ? 1 : 0));
+    if (row.filter) EXPECT(scope.filtered_light == scope.light.raw + 0x30);
+    if (row.count) {
+      const auto& flare = zrndr::flares().list[0];
+      EXPECT(flare.light == scope.light.raw + 0x30 && flare.color == 0xabcd);
+      EXPECT(std::memcmp(flare.world, scope.appended_world, sizeof flare.world) == 0);
+      EXPECT(std::memcmp(flare.screen, screen, sizeof flare.screen) == 0);
+    } else {
+      const auto& flare = zrndr::flares().list[0];
+      EXPECT(flare.light == untouched.light && flare.color == untouched.color);
+      EXPECT(std::memcmp(flare.world, untouched.world, sizeof flare.world) == 0);
+      EXPECT(std::memcmp(flare.screen, untouched.screen, sizeof flare.screen) == 0);
+    }
+  }
+  // The filter must also see submissions when the fixed list is already full.
+  zrndr::flares().count = zrndr::Flares::kMax;
+  scope.keep_calls = 0;
+  zrndr::flare_add(scope.appended_world, screen, 0xabcd, scope.light.raw + 0x30);
+  EXPECT(scope.keep_calls == 1 && zrndr::flare_count() == zrndr::Flares::kMax);
+}
+
+TEST(flare_before_pick_order_from_and_camera_context_asset_free) {
+  FlareTestScope scope;
+  const zmth::Mat34 second_camera{{0, 0, -1, 0, 1, 0, 1, 0, 0, 30, 5, 20}};
+  std::memcpy(scope.cameras[1].floats(0x80), second_camera.m, sizeof second_camera.m);
+  scope.cameras[1].put(0xb0, 4.0f);
+  scope.cameras[1].put(0x1d4, 2.0f), scope.cameras[1].put(0x1d8, 3.0f);
+  scope.windows[1].put<int32_t>(0, 30), scope.windows[1].put<int32_t>(4, 40);
+  scope.windows[1].put<int32_t>(8, 300), scope.windows[1].put<int32_t>(12, 180);
+  zcls::world_render_hooks().begin_scene = [](void*) {
+    FlareTestScope::current().events.push_back(FlareTestEvent::BeginScene);
+  };
+  zcls::world_render_hooks().flush_transparent = [](void*) {
+    FlareTestScope::current().events.push_back(FlareTestEvent::FlushTransparent);
+  };
+  zcls::world_render_hooks().end_scene = [](void*) {
+    FlareTestScope::current().events.push_back(FlareTestEvent::EndScene);
+  };
+  zrndr::flare_hooks().sprite = [](const float*, const zimg::TextureEntry*, float, float, int32_t) {
+    FlareTestScope::current().events.push_back(FlareTestEvent::Sprite);
+  };
+  struct Case { bool callback; int32_t from; };
+  const Case cases[] = {{false, 0}, {false, 1}, {true, 0}, {true, 1}, {true, 2}};
+  const float points[2][3] = {{2, -2, -10}, {20, 3, 18}};
+  const float expected_screen[2][3] = {{130, 80, 0.2f}, {240, 184, 0.4f}};
+  for (int camera_index = 0; camera_index < 2; ++camera_index) {
+    scope.prepare(camera_index);
+    scope.expected_camera = &scope.cameras[camera_index];
+    std::memcpy(scope.appended_world, points[camera_index], sizeof scope.appended_world);
+    for (const Case& row : cases) {
+      scope.events.clear();
+      scope.before_calls = 0;
+      scope.expected_from = row.from;
+      zrndr::flares_clear();
+      zrndr::flares().on = 1;
+      const float sentinel_screen[3] = {110, 70, 0.5f};
+      zrndr::flare_add(points[camera_index], sentinel_screen, 0, scope.light.raw + 0x30);
+      zrndr::flare_add(points[camera_index], sentinel_screen, 1, scope.light.raw + 0x30);
+      zrndr::flares().picked_count = -1;
+      zrndr::flare_hooks().before_pick = nullptr;
+      if (row.callback) zrndr::flare_hooks().before_pick = [](zcls::Camera* camera, int32_t from) {
+        auto& scope = FlareTestScope::current();
+        ++scope.before_calls;
+        EXPECT(camera == scope.expected_camera && from == scope.expected_from);
+        EXPECT(scope.events == std::vector<FlareTestEvent>{FlareTestEvent::BeginScene});
+        EXPECT(zrndr::flares().picked_count == -1);
+        scope.events.push_back(FlareTestEvent::BeforePick);
+        zmod::flare_add_world(scope.appended_world, 0x1234abcd, scope.light);
+      };
+      EXPECT(zcls::camera_draw_flares(scope.expected_camera, row.from) == 0);
+      const int32_t expected_count = 2 + (row.callback ? 1 : 0);
+      const int32_t expected_picked = expected_count - row.from;
+      EXPECT(zrndr::flare_count() == expected_count);
+      EXPECT(zrndr::flares().picked_count == expected_picked);
+      EXPECT(scope.before_calls == (row.callback ? 1 : 0));
+      for (int32_t i = 0; i < expected_picked; ++i)
+        EXPECT(zrndr::flare_picked(i) == &zrndr::flares().list[row.from + i]);
+      std::vector<FlareTestEvent> expected_events{FlareTestEvent::BeginScene};
+      if (row.callback) expected_events.push_back(FlareTestEvent::BeforePick);
+      expected_events.insert(expected_events.end(), 4 * expected_picked, FlareTestEvent::Sprite);
+      expected_events.push_back(FlareTestEvent::FlushTransparent);
+      expected_events.push_back(FlareTestEvent::EndScene);
+      EXPECT(scope.events == expected_events);
+      if (row.callback && zrndr::flare_count() == 3) {
+        const auto& flare = zrndr::flares().list[2];
+        EXPECT(flare.color == 0xabcd && flare.light == scope.light.raw + 0x30);
+        for (int i = 0; i < 3; ++i) {
+          EXPECT(flare.world[i] == points[camera_index][i]);
+          EXPECT(std::fabs(flare.screen[i] - expected_screen[camera_index][i]) < 1e-5f);
+        }
+      }
+    }
+  }
+}
+
+TEST(flare_add_world_projection_rejection_and_priority_asset_free) {
+  FlareTestScope scope;
+  scope.prepare(0);
+  zmod::draw_state().priority_scale = 0.125f;
+  zmod::draw_table().point = [](void*, const float*, uint32_t, int32_t) {
+    ++FlareTestScope::current().point_calls;
+  };
+  zmod::draw_hooks().flare = [](void*, const float*, const float*, uint32_t, zmod::Light*) {
+    ++FlareTestScope::current().bypass_calls;
+  };
+  const float nan = std::numeric_limits<float>::quiet_NaN();
+  struct Case {
+    float world[3];
+    int16_t priority;
+    int32_t enabled, count;
+    float screen[3];
+  };
+  const Case cases[] = {
+    {{2, -2, -10}, 0, 1, 1, {130, 80, 0.2f}},
+    {{0, 0, -2}, 0, 1, 0, {}},
+    {{0, 0, -1}, 0, 1, 0, {}},
+    {{0, 0, 10}, 0, 1, 0, {}},
+    {{-12, 0, -10}, 0, 1, 0, {}},
+    {{0, 12, -10}, 0, 1, 0, {}},
+    {{12, 0, -10}, 0, 1, 0, {}},
+    {{0, -12, -10}, 0, 1, 0, {}},
+    {{-10, 10, -10}, 0, 1, 1, {10, 20, 0.2f}},
+    {{2, -2, -10}, 2, 1, 1, {130, 80, 0.25f}},
+    {{2, -2, -10}, -2, 1, 1, {130, 80, 0.15f}},
+    {{2, -2, -10}, -8, 1, 1, {130, 80, 0}},
+    {{2, -2, -10}, 0, 0, 0, {}},
+    {{0, 0, -200}, 0, 1, 1, {110, 70, 0.01f}},
+    {{0, 0, nan}, 0, 1, 0, {}},
+  };
+  for (const Case& row : cases) {
+    zrndr::flares_clear();
+    scope.set_light_field(0x18, row.priority);
+    scope.set_light_field(0x3c, row.enabled);
+    const zmod::Light unchanged = scope.light;
+    zmod::flare_add_world(row.world, 0x1234abcd, scope.light);
+    EXPECT(zrndr::flare_count() == row.count);
+    EXPECT(std::memcmp(unchanged.raw, scope.light.raw, sizeof unchanged.raw) == 0);
+    if (row.count && zrndr::flare_count() == 1) {
+      const auto& flare = zrndr::flares().list[0];
+      EXPECT(flare.color == 0xabcd && flare.light == scope.light.raw + 0x30);
+      for (int i = 0; i < 3; ++i) {
+        EXPECT(flare.world[i] == row.world[i]);
+        EXPECT(std::fabs(flare.screen[i] - row.screen[i]) < 1e-5f);
+      }
+    }
+  }
+  scope.set_light_field<int32_t>(0x3c, 1);
+  // Unordered lower-bound comparisons must still reject, as in model_light.
+  for (int side : {0, 1}) {
+    const float saved_bound = zmod::draw_state().point_rect[side];
+    zmod::draw_state().point_rect[side] = nan;
+    zrndr::flares_clear();
+    zmod::flare_add_world(scope.appended_world, 0xabcd, scope.light);
+    EXPECT(zrndr::flare_count() == 0);
+    zmod::draw_state().point_rect[side] = saved_bound;
+  }
+  EXPECT(scope.point_calls == 0 && scope.bypass_calls == 0);
 }
 
 // The lens flares (0x00567420 .. 0x00567d30, 0x004f7350; docs/render.md,

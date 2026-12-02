@@ -194,6 +194,22 @@ void morph_vertices(const Model& m) {
   }
 }
 
+// Keep the point renderer's comparison order and float intermediates: its
+// lower rectangle checks reject NaNs, unlike ordinary less-than tests.
+bool project_light_camera_point(const float camera[3], const Light& light, float screen[3]) {
+  const DrawState& state = draw_state();
+  if (!(camera[2] > state.clip.near_z)) return false;
+  const zmth::Vec3 camera_point{camera[0], camera[1], camera[2]};
+  zmth::Vec3 projected;
+  zmth::project_d3d(&camera_point, &projected, 1);
+  if (below(projected.x, state.point_rect[0]) || below(projected.y, state.point_rect[1])) return false;
+  if (projected.x > state.point_rect[2] || projected.y > state.point_rect[3]) return false;
+  const float priority = static_cast<float>(light_field<int16_t>(light, 0x18));
+  screen[0] = projected.x, screen[1] = projected.y;
+  screen[2] = (priority * draw_state().priority_scale - -1.0f) * projected.z;  // 0x005ce1dc
+  return true;
+}
+
 // Mech3.exe 1.2 @ 0x00541df0 (ECX vertex, EDX colour, the light): one model
 // light as a point, the hardware path (the software one plots into the flare
 // list). The vertex to camera space by the stack's top (unless it is the
@@ -203,18 +219,11 @@ void morph_vertices(const Model& m) {
 // lens-flare list (0x00567420) with its world point (camera space by
 // 0x0073fc00) and that screen point.
 void model_light(const float* vertex, uint32_t color, Light& l) {
-  DrawState& s = g_state;
   zmth::MatrixStack& st = zmth::matrix_stack();
   float c[3] = {vertex[0], vertex[1], vertex[2]};
   if (!st.is_identity()) transform_point(vertex, st.matrix().m, c);
-  if (!(c[2] > s.clip.near_z)) return;
-  const zmth::Vec3 cam{c[0], c[1], c[2]};
-  zmth::Vec3 sc;
-  zmth::project_d3d(&cam, &sc, 1);
-  if (below(sc.x, s.point_rect[0]) || below(sc.y, s.point_rect[1])) return;
-  if (sc.x > s.point_rect[2] || sc.y > s.point_rect[3]) return;
-  const float priority = static_cast<float>(light_field<int16_t>(l, 0x18));
-  const float screen_pt[3] = {sc.x, sc.y, (priority * s.priority_scale - -1.0f) * sc.z};  // 0x005ce1dc
+  float screen_pt[3];
+  if (!project_light_camera_point(c, l, screen_pt)) return;
   int32_t alpha = 0xff;
   const float near_ = light_field<float>(l, 0x30), far_ = light_field<float>(l, 0x34);
   if (far_ != 0.0f) {
@@ -821,6 +830,14 @@ void draw_points(Model& m) {
 
 DrawBuffers& draw_buffers() { return g_buf; }
 DrawState& draw_state() { return g_state; }
+
+void flare_add_world(const float world[3], uint32_t color, Light& light) {
+  float camera[3], screen[3];
+  transform_point(world, zmth::view().view.m, camera);
+  if (!project_light_camera_point(camera, light, screen)) return;
+  if (light_field<int32_t>(light, 0x3c) != 0)
+    zrndr::flare_add(world, screen, color & 0xffff, light.raw + 0x30);
+}
 
 // Mech3.exe 1.2 @ 0x0053cef0, 0x0053cf00, 0x00526df0, 0x00526a00
 void set_bfe_tolerance(float v) { g_state.backface = v; }
