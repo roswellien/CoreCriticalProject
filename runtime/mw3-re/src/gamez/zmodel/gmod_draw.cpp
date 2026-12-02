@@ -196,7 +196,7 @@ void morph_vertices(const Model& m) {
 
 // Keep the point renderer's comparison order and float intermediates: its
 // lower rectangle checks reject NaNs, unlike ordinary less-than tests.
-bool project_light_camera_point(const float camera[3], const Light& light, float screen[3]) {
+static bool project_light_camera_point(const float camera[3], const Light& light, float screen[3]) {
   const DrawState& state = draw_state();
   if (!(camera[2] > state.clip.near_z)) return false;
   const zmth::Vec3 camera_point{camera[0], camera[1], camera[2]};
@@ -206,7 +206,7 @@ bool project_light_camera_point(const float camera[3], const Light& light, float
   if (projected.x > state.point_rect[2] || projected.y > state.point_rect[3]) return false;
   const float priority = static_cast<float>(light_field<int16_t>(light, 0x18));
   screen[0] = projected.x, screen[1] = projected.y;
-  screen[2] = (priority * draw_state().priority_scale - -1.0f) * projected.z;  // 0x005ce1dc
+  screen[2] = (priority * state.priority_scale - -1.0f) * projected.z;  // 0x005ce1dc
   return true;
 }
 
