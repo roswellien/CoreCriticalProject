@@ -145,6 +145,7 @@
 #include "mech3/salvage_screen.h"
 #include "mech3/action_menu.h"
 #include "mech3/pilot_menu.h"
+#include "upgrades/mods/entry_pilot_copy.h"
 #include "upgrades/mods/ia_mods_menu.h"
 #include "gamez/ztwod/twod.h"
 #include "gamez/ztwod/twod_host.h"
@@ -6506,6 +6507,26 @@ TEST(per_mech_skin_pilot_round_trip) {
   EXPECT(original.save());
   const auto sidecar = [](const mech3::Pilot& p) { return zutl::write_path((p.file_path() + ".skins").c_str()); };
   EXPECT(std::filesystem::is_regular_file(sidecar(original)));
+
+  const std::string entry = "campaigns/paint-copy";
+  const std::string entry_path = zutl::write_path(entry.c_str());
+  touch(entry_path + "/" + mech3::kCampaignMarker);
+  const auto copy = mech3::entry_copy_pilot(zutl::write_path("."), original.name, entry_path, "", false);
+  EXPECT(copy.ok);
+  if (copy.ok) {
+    const std::string previous_folder = mech3::pilots_folder();
+    mech3::set_pilots_folder(entry + "/pilots");
+    {
+      mech3::Pilot copied("SkinRoundTrip");
+      EXPECT(copied.open() && copied.read());
+      copied.close();
+      copied.dirty = 0;
+      EXPECT(copied.action_game->slot.skin_choice == paint);
+      EXPECT(copied.multi->slot.skin_choice == other);
+      EXPECT(copied.campaigns.size() == 1);  // This entry skips world saves.
+    }
+    mech3::set_pilots_folder(previous_folder);
+  }
 
   mech3::Pilot loaded("SkinRoundTrip");
   EXPECT(loaded.open() && loaded.read());
