@@ -145,6 +145,7 @@
 #include "mech3/salvage_screen.h"
 #include "mech3/action_menu.h"
 #include "mech3/pilot_menu.h"
+#include "upgrades/mods/ia_mods_menu.h"
 #include "gamez/ztwod/twod.h"
 #include "gamez/ztwod/twod_host.h"
 #include "mech3/player.h"
@@ -6548,6 +6549,56 @@ TEST(per_mech_skin_pilot_round_trip) {
   EXPECT(changed.multi->slot.skin_choice.empty());
   EXPECT(changed.lab->slot.skin == 2);
   EXPECT(changed.delete_files() && !std::filesystem::exists(sidecar(changed)));
+  mech3::action_setup() = previous_setup;
+}
+
+TEST(per_mech_skin_custom_campaign_save_identity) {
+  SavedMounts keep;
+  zutl::mounts() = zutl::Mounts{};
+  zutl::set_write_dir(temp_dir("skin_repeat_mission_write"));
+  const mech3::ActionSetup previous_setup = mech3::action_setup();
+  mech3::ModCampaign campaign;
+  campaign.mod = "paint-test";
+  campaign.id = "repeat-mission";
+  const bool parsed = mech3::campaign_parse("name=Repeat Mission\nmission=c1 1\nmission=c1 2\nmission=c1 2\n", &campaign);
+  EXPECT(parsed);
+  if (!parsed) return;
+  std::string why;
+  const bool entered = mech3::campaign_enter(campaign, &why);
+  EXPECT(entered);
+  if (!entered) return;
+  {
+    const std::string first = mech3::prepared_skin_selection_id(mech3::mech_name(3), "Oxide");
+    const std::string second = mech3::prepared_skin_selection_id(mech3::mech_name(3), "Cobalt");
+    mech3::Pilot original("RepeatPaint");
+    auto* earlier = mech3::new_campaign_game(&original, 1, 2);
+    auto* later = mech3::new_campaign_game(&original, 1, 3);
+    original.campaigns.push_back(earlier);
+    original.campaigns.push_back(later);
+    auto add_mate = [](mech3::CampaignGame& game, const std::string& paint) {
+      auto* mate = new mech3::GameSlot(3, nullptr, 0);
+      mate->skin_choice = paint;
+      game.lancemates.push_back(mate);
+      touch(zutl::write_path(game.path()));
+    };
+    add_mate(*earlier, first);
+    add_mate(*later, second);
+    EXPECT(earlier->operation() == later->operation() && earlier->mission_number() == later->mission_number());
+    EXPECT(earlier->mission != later->mission);
+    EXPECT(original.save());
+    mech3::Pilot loaded("RepeatPaint");
+    EXPECT(loaded.open() && loaded.read());
+    loaded.close();
+    loaded.dirty = 0;
+    EXPECT(loaded.campaigns.size() == 3);
+    if (loaded.campaigns.size() == 3) {
+      auto* earlier_mate = static_cast<mech3::CampaignGame*>(loaded.campaigns[1])->slot_at(1);
+      auto* later_mate = static_cast<mech3::CampaignGame*>(loaded.campaigns[2])->slot_at(1);
+      EXPECT(earlier_mate && earlier_mate->skin_choice == first);
+      EXPECT(later_mate && later_mate->skin_choice == second);
+    }
+  }
+  mech3::campaign_leave();
   mech3::action_setup() = previous_setup;
 }
 
@@ -15760,6 +15811,8 @@ TEST(instant_action_menus_to_wave1_tallies_headless) {
   mech3::player_controls_instance() = nullptr;
   mech3::options() = mech3::Options{};
   mech3::action_setup() = mech3::ActionSetup{};
+  const std::string previous_mods_dir = mech3::mods_menu_write_dir();
+  mech3::mods_menu_write_dir() = zutl::write_path(".");
   FakeWindow window;
   FakeAlert alert;
   FakeClock clock;
@@ -15803,6 +15856,28 @@ TEST(instant_action_menus_to_wave1_tallies_headless) {
         mech3::ActionScreen* a = action_screen();
         // (not inside the resume's own flip: the pilot screen's pop still running)
         if (!a || !app.pending_list().empty()) return;
+        auto* action = mech3::current_pilot()->action();
+        action->lineup_skins[2] = {"champion", "native:champion:0:paint-fixture"};
+        a->reset();
+        EXPECT(a->allies[2].selected_value() == 5);
+        a->allies[2].step(-a->allies[2].index);  // Select None through the normal cycle handler.
+        EXPECT(a->allies[2].selected_value() == -1);
+        stage = 20;
+        a->on_button(5, 0, 0);  // MODS
+      } else if (stage == 20) {
+        auto* state = dynamic_cast<mech3::IaModsState*>(app.current());
+        if (!state || !app.pending_list().empty()) return;
+        auto* mods = dynamic_cast<mech3::IaModsScreen*>(engine.screen_of(state->screen_));
+        if (!mods) return;
+        stage = 21;
+        mods->on_button(mech3::IaModsScreen::kBack, 0, 0);
+      } else if (stage == 21) {
+        mech3::ActionScreen* a = action_screen();
+        if (!a || !app.pending_list().empty()) return;
+        EXPECT(a->allies[2].selected_value() == -1);
+        auto* action = mech3::current_pilot()->action();
+        EXPECT(action->lineup_skins[2].id == "native:champion:0:paint-fixture");
+        action->lineup_skins[2] = {};
         a->scenarios.step(2);   // Battle -> Battle Waves -> Battle Progression
         a->allies[2].select(6);  // Lancemate: the Champion (mech 5; none is row 0)
         wave_row = label(a->waves);
@@ -15895,6 +15970,7 @@ TEST(instant_action_menus_to_wave1_tallies_headless) {
     mech3::set_app(nullptr);
   }
   zrdr::close_archives(true);
+  mech3::mods_menu_write_dir() = previous_mods_dir;
   mech3::reset_states();
   reset_process_state();
   mech3::options() = mech3::Options{};

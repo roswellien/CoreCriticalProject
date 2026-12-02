@@ -143,10 +143,11 @@ void for_pilot_skin_slot(const Pilot& pilot, Callback visit) {
   }
   for (size_t i = 1; i < pilot.campaigns.size(); ++i) {
     auto* game = static_cast<CampaignGame*>(pilot.campaigns[i]);
-    visit_slot(kCampaign, game->operation(), game->mission_number(), 0, &game->slot);
+    // Imported campaigns can play the same world mission at distinct save positions.
+    visit_slot(kCampaign, game->campaign, game->mission, 0, &game->slot);
     // The active mission's count is unset on load and during campaign advance.
     for (size_t mate = 0; mate < game->lancemates.size(); ++mate) {
-      visit_slot(kCampaign, game->operation(), game->mission_number(),
+      visit_slot(kCampaign, game->campaign, game->mission,
                  static_cast<int32_t>(mate + 1), game->lancemates[mate]);
     }
   }
