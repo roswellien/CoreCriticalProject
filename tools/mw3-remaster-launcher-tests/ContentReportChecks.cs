@@ -454,6 +454,33 @@ public static class ContentReportChecks
                 "An unavailable report changed pack selection or claimed runtime acceptance.");
         }
         Console.WriteLine("PASS: Mixed schema 2/3 library preserves metadata, selection and runtime errors.");
+
+        var missingFolder = Path.Combine(manager.ModsRoot, "missing-schema");
+        Directory.CreateDirectory(missingFolder);
+        File.WriteAllText(Path.Combine(missingFolder, "pack.json"), """
+            {"game_id":"mw3","id":"missing-schema","name":"Missing schema","version":"1.0.0","files":{}}
+            """);
+        foreach (var enabled in new[] { false, true })
+        {
+            manager.RefreshPacks(enabled ? ["missing-schema"] : []);
+            var manifest = manager.Packs.Single(pack => pack.Id == "missing-schema");
+            Assert(manifest.SchemaVersion == 1 && manifest.IsEnabled == enabled && manager.DiscoveryErrors.Count == 0,
+                "Missing schema changed discovery or launch selection compatibility.");
+            var document = Example();
+            var reported = document["sources"]![0]!.DeepClone();
+            reported["id"] = "missing-schema";
+            reported["used"] = false;
+            reported["problems"] = new JsonArray(new JsonObject
+            { ["code"] = "manifest-invalid", ["severity"] = "error",
+                ["message"] = "A manifest object is missing a required field.", ["file"] = "pack.json" });
+            document["sources"] = new JsonArray(reported);
+            var rows = PackContentRow.Build(manager.Packs, Parse(document));
+            var row = rows.Single(item => item.Manifest == manifest);
+            Assert(rows.Count == manager.Packs.Count && row.CanEnableLegacy &&
+                row.ReportDetails.Contains("error [manifest-invalid]") && !row.ReportDetails.Contains("legacy asset packs"),
+                "A missing schema_version hid the runtime's genuine manifest-invalid diagnostic.");
+        }
+        Console.WriteLine("PASS: Missing schema_version retains its runtime error and existing launch selection.");
     }
 
     private static async Task Lifecycle(string root)
@@ -653,6 +680,7 @@ public static class ContentReportChecks
                         "Launch preparation did not cancel the active report.");
                     preparing.Invoke(window, [false]);
                     await VisualsControls(window, manager, document);
+                    await LegacySelectionControls(window, manager);
                     Console.WriteLine("PASS: Mods & Packs opened using only a temporary library and injected report.");
                 }
                 catch (Exception error) { failure = error; }
@@ -662,6 +690,41 @@ public static class ContentReportChecks
         });
         thread.SetApartmentState(ApartmentState.STA); thread.Start(); thread.Join();
         if (failure != null) throw new Exception("Content report window failed.", failure);
+    }
+
+    private static async Task LegacySelectionControls(MainWindow window, PackManager manager)
+    {
+        manager.Packs.Clear();
+        manager.Packs.Add(new PackManifest { Id = "legacy-selection", Name = "Legacy selection", SchemaVersion = 2, IsEnabled = false });
+        manager.ConfigureContentReport(_ => Task.FromResult(new ContentReportResult(null, "Fixture report unavailable.")));
+        await manager.RefreshContentReportAsync();
+        await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+        window.UpdateLayout();
+        var list = (ListView)window.FindName("ListPacks");
+        var pending = new TaskCompletionSource<ContentReportResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        manager.ConfigureContentReport(_ => { started.TrySetResult(); return pending.Task; });
+        try
+        {
+            foreach (var enabled in new[] { true, false })
+            {
+                var checkbox = Descendants<CheckBox>(list).Single(box => box.Visibility == Visibility.Visible);
+                checkbox.IsChecked = enabled;
+                checkbox.RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
+                await started.Task.WaitAsync(TimeSpan.FromSeconds(3));
+                await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+                var selection = enabled ? "Enabled for next launch." : "Disabled for next launch.";
+                Assert(!pending.Task.IsCompleted && manager.Packs[0].IsEnabled == enabled &&
+                    Descendants<TextBlock>(list).Any(block => block.Text.StartsWith(selection)),
+                    "Legacy selection text stayed stale while the runtime report was pending: " + selection);
+            }
+        }
+        finally
+        {
+            pending.TrySetResult(new ContentReportResult(null, "Fixture report completed."));
+            manager.SuspendContentReport("Fixture finished.");
+        }
+        Console.WriteLine("PASS: Legacy checkbox updates the displayed selection before the async report completes.");
     }
 
     private static async Task VisualsControls(MainWindow window, PackManager manager,

@@ -1,8 +1,11 @@
+using System.ComponentModel;
+
 namespace MW3RemasterLauncher.Core;
 
 /// <summary>Report rows stay visible even when launcher manifest discovery refused a source.</summary>
-public sealed class PackContentRow(PackManifest? manifest, ContentSource? source)
+public sealed class PackContentRow(PackManifest? manifest, ContentSource? source) : INotifyPropertyChanged
 {
+    public event PropertyChangedEventHandler? PropertyChanged;
     public PackManifest? Manifest { get; } = manifest;
     public string Name => source?.Name ?? Manifest?.Name ?? "";
     public string Version => source?.Version ?? Manifest?.Version ?? "";
@@ -17,7 +20,13 @@ public sealed class PackContentRow(PackManifest? manifest, ContentSource? source
     public bool IsEnabled
     {
         get => Manifest?.IsEnabled == true;
-        set { if (CanManage) Manifest!.IsEnabled = value; }
+        set
+        {
+            if (!CanManage || Manifest!.IsEnabled == value) return;
+            Manifest.IsEnabled = value;
+            PropertyChanged?.Invoke(this, new(nameof(IsEnabled)));
+            PropertyChanged?.Invoke(this, new(nameof(ReportDetails)));
+        }
     }
     public string RuntimeLabel
     {
@@ -32,7 +41,7 @@ public sealed class PackContentRow(PackManifest? manifest, ContentSource? source
     {
         get
         {
-            if (CanEnableLegacy)
+            if (CanEnableLegacy && Manifest!.HasExplicitLegacySchema)
             {
                 var selection = IsEnabled ? "Enabled for next launch." : "Disabled for next launch.";
                 return selection + " Runtime usage is not reported for legacy asset packs.";
@@ -51,7 +60,7 @@ public sealed class PackContentRow(PackManifest? manifest, ContentSource? source
         // Legacy assets use the launch planner, outside the schema 3 report contract.
         // Older runtimes may report false schema 3 errors for them; keep their own metadata.
         var rows = installed.Select(pack => new PackContentRow(pack,
-            pack.SchemaVersion == 3
+            !pack.HasExplicitLegacySchema
                 ? sources.FirstOrDefault(source => !source.IsPlayerMod && source.Id == pack.Id)
                 : null)).ToList();
         foreach (var source in sources)

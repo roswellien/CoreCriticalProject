@@ -1222,6 +1222,40 @@ TEST(content_report_visuals_file_installed_classification) {
     }
 }
 
+TEST(pack_manifest_legacy_assets_are_not_usable) {
+    Library test;
+    for (const int schema : {1, 2}) {
+        const auto folder = test.library / ("legacy" + std::to_string(schema));
+        put(folder / "pack.json", Json({{"schema_version", schema}}).dump());
+        const auto manifest = mech3::read_pack_manifest(folder.generic_string());
+        EXPECT(!manifest.installed);
+        EXPECT(manifest.problems.empty());
+        EXPECT(!manifest.usable());
+    }
+}
+
+TEST(content_report_legacy_lookalikes_remain_diagnostic) {
+    for (const auto *text : {"{\"schema_version\":\"2\"}", "{\"schema_version\":2.0}",
+                             "{\"schema_version\":3,\"schema_version\":2}"}) {
+        Library test;
+        const auto folder = test.library / "lookalike";
+        put(folder / "pack.json", text);
+        const auto manifest = mech3::read_pack_manifest(folder.generic_string());
+        EXPECT(manifest.installed);
+        EXPECT(!manifest.usable());
+        bool invalid = false;
+        for (const auto &problem : manifest.problems)
+            invalid = invalid || problem.code == "manifest-invalid";
+        EXPECT(invalid);
+        const auto report = Json::parse(test.report());
+        EXPECT(report["sources"].size() == 1);
+        if (report["sources"].size() == 1) {
+            EXPECT(source(report, "lookalike")["used"] == false);
+            EXPECT(has_code(source(report, "lookalike"), "manifest-invalid"));
+        }
+    }
+}
+
 TEST(content_report_mixed_legacy_and_runtime_packs) {
     Library test;
     for (const int schema : {1, 2}) {
