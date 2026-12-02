@@ -378,6 +378,7 @@ void usage() {
       "    [--cc-render-thread 0|1] [--cc-pom off|low|high|0|1 (default off; requires Core Critical Vulkan and --cc-lighting normal)]\n"
       "    [--cc-draw-distance 800|1200|1600|2400|3200 (default 800)]\n"
       "    [--cc-flare-style modern|original (default modern)]\n"
+      "    [--cc-mech-normals off|light|normal|strong|ultra (default light)]\n"
       "    [--cc-vsync 0|1 (default 1)]\n"
       "    [--cc-controller FILE] (launcher-exported controller profile)\n"
       "    [--cc-input FILE] (launcher-exported extended mouse and combo bindings)\n"
@@ -602,6 +603,16 @@ bool parse(int argc, char** argv, Args& a) {
       a.cc_assets.flare_style = argv[++i];
       if (a.cc_assets.flare_style != "modern" && a.cc_assets.flare_style != "original") {
         std::fprintf(stderr, "--cc-flare-style supports modern or original\n");
+        return false;
+      }
+    }
+    else if (s == "--cc-mech-normals" && next(1)) {
+      a.cc_assets.mech_normals = argv[++i];
+      const auto &level = a.cc_assets.mech_normals;
+      const bool known_level = level == "off" || level == "light" || level == "normal" ||
+                               level == "strong" || level == "ultra";
+      if (!known_level) {
+        std::fprintf(stderr, "--cc-mech-normals supports off, light, normal, strong or ultra\n");
         return false;
       }
     }
