@@ -158,11 +158,9 @@ void check_campaign_sun_flare_lifetime(SDL_Window* window, sdlfe::RendererBacken
   renderer->mission_scene_changed({0, 1}, true);
   require(governed(), "Sun was not rediscovered after scene retirement");
   renderer->mission_scene_changed({}, false);
-  require(!governed(), "Retirement or failed load retained a sun binding");
+  require(!governed(), "Failed load retained a sun binding");
   renderer->mission_scene_changed({0, 1}, true);
   require(governed(), "Same-world restart did not rediscover the sun");
-  renderer->mission_scene_changed({}, false);
-  require(!governed(), "Failed load retained a sun binding");
   renderer->mission_scene_changed({0, 1}, true);
   renderer->reset_scene_resources();
   require(!governed(), "Resource reset retained a sun binding");

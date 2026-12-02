@@ -93,10 +93,15 @@ public:
     const float x = record->vertices[0], y = record->vertices[1], z = record->vertices[2];
     const float distance = std::sqrt(x * x + y * y + z * z);
     if (!std::isfinite(distance) || distance <= 0.f) return;
+    // Keep no borrowed pointer unless the flare is governed: an ungoverned
+    // binding then holds nothing that could outlive the mission's models.
+    const zrndr::SunFlareState state =
+        resolve_sun_flare(lighting_on, profile_resolved, true, sky_source, final_sun);
+    if (!state.governed) return;
     world_ = root;
     record_ = record;
     distance_ = distance;
-    state_ = resolve_sun_flare(lighting_on, profile_resolved, true, sky_source, final_sun);
+    state_ = state;
   }
 
   bool keep(const uint8_t* light) const noexcept {
@@ -128,17 +133,20 @@ private:
 
 // Frontend instances and flare callbacks share the game thread. Resolve the
 // active renderer in the trampolines rather than retaining an instance here.
-inline unsigned sun_flare_live_instances = 0;
+inline unsigned& sun_flare_live_instances() {
+  static unsigned count = 0;
+  return count;
+}
 inline void retain_sun_flare_hooks(bool (*keep)(const uint8_t*),
                                    void (*append)(zcls::Camera*, int32_t)) {
-  if (sun_flare_live_instances++ == 0) {
+  if (sun_flare_live_instances()++ == 0) {
     zrndr::flare_hooks().keep = keep;
     zrndr::flare_hooks().before_pick = append;
   }
 }
 inline void release_sun_flare_hooks(bool (*keep)(const uint8_t*),
                                     void (*append)(zcls::Camera*, int32_t)) {
-  if (--sun_flare_live_instances == 0) {
+  if (--sun_flare_live_instances() == 0) {
     if (zrndr::flare_hooks().keep == keep) zrndr::flare_hooks().keep = nullptr;
     if (zrndr::flare_hooks().before_pick == append) zrndr::flare_hooks().before_pick = nullptr;
   }
