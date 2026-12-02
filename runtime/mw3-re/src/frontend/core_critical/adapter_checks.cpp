@@ -28,6 +28,8 @@
 #include "renderer/campaign_environment_policy.hpp"
 #include "renderer/campaign_lighting.hpp"
 #include "renderer/campaign_sun_settings.hpp"
+#include "renderer/campaign_sun_flare_runtime.hpp"
+#include "mech3/mission_world.h"
 #include "renderer/effect_light_observations.hpp"
 #include "renderer/effect_lighting_stage.inc"
 #include "renderer/material_normals.hpp"
@@ -170,6 +172,7 @@ void check_device_fault_print() {
 #include "local_light_checks.inc"
 #include "native_fixture_checks.inc"
 #include "owned_rigid_capture_checks.inc"
+#include "campaign_sun_flare_checks.inc"
 
 void quad(platform::Render3D &renderer, float low, float high, float depth,
           uint32_t color, const platform::DrawState &state = {}) {
@@ -1903,6 +1906,7 @@ void check_native_sky_unlit(SDL_Window *window,
 // the configured stock lighting, not the mission's campaign profile: Operation 3's
 // red sky tint (c3m3) turned every paint orange and hid the selected skin.
 void check_lab_preview_lighting(SDL_Window *window, sdlfe::RendererBackend backend) {
+  check_campaign_sun_flare_lifetime(window, backend);
   sdlfe::CoreCriticalAssets assets;
   assets.lighting = "normal";
   auto renderer = make_check_renderer(window, backend, {}, assets);
@@ -4216,6 +4220,7 @@ void check_prepared(SDL_Window *window, sdlfe::RendererBackend backend,
 #include "ultrawide_checks.inc"
 
 void check_campaign_lighting_and_policy() {
+  check_campaign_sun_flare();
   using namespace mw34::campaign;
   mw34::sun::Settings base{};
   base.enabled = true;

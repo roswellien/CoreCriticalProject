@@ -31,6 +31,8 @@ int32_t mission_dir_index(const char* dir);  // any case; -1 when no world has i
 // The calls out of mission.cpp, by the original's address.
 class MissionHooks : public zgame::Unported {
  public:
+  // Host-only lifetime notification; silent for original differential traces.
+  virtual void scene_retiring() {}
   // The loading screen (briefing.cpp).
   virtual void progress(float f) { unported("0x004050d0", {zgame::bits(f)}); }
   virtual void progress_text(const char* s) { unported("0x00405120", {s}); }

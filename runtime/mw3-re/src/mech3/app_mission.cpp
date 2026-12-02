@@ -1571,6 +1571,10 @@ bool mp_mobile_bases() {
 }
 
 struct WiredMissionHooks : MissionHooks {
+  void scene_retiring() override {
+    if (auto* render = e->platform_parts().render)
+      render->mission_scene_retiring();
+  }
   void hooks_check() override { hook_census_install(); }
   Handle multiplayer() override { return e->launch().type == 3 ? 1 : 0; }  // 0x00479480
   // The loss in a network game (0x0048f9e0): the player's centre torso

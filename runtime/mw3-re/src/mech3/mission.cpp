@@ -380,6 +380,7 @@ bool Missions::setup() {
 // world's textures go to the GPU, which wants the main thread. The briefing
 // sees it finished at once (0x00490930).
 void Missions::start() {
+  g_hooks->scene_retiring();
   g_hooks->game_mission_index();
   done = 0;
   abort = 0;
@@ -629,6 +630,7 @@ void MissionHooks::unload() { missions().unload(); }
 // named by the app's +0x14c, which nothing writes (an empty name: no set).
 bool Missions::unload() {
   MissionHooks& h = *g_hooks;
+  h.scene_retiring();
   if (const Handle view = h.view()) h.camera_flag_off(h.field32(view, 4));
   h.ai_lists_free();
   h.fn_414000();
@@ -662,6 +664,7 @@ bool Missions::unload() {
 // is up. The two calls to the empty 0x005ac5c0 are left out.
 bool Missions::cleanup(bool unload) {
   MissionHooks& h = *g_hooks;
+  h.scene_retiring();
   if (!loaded) return false;
   const Handle saved = h.fn_4eb040();
   if (unload) h.fn_4eb030(0);

@@ -25,6 +25,8 @@
 
 #include "frontend/sdl/arena_benchmark.h"
 #include "renderer/campaign_sun_settings.hpp"
+#include "renderer/campaign_sun_flare_runtime.hpp"
+#include "mech3/mission_world.h"
 #include "renderer/effect_light_observations.hpp"
 #include "renderer/flare_alpha.hpp"
 #include "renderer/effect_lighting_stage.inc"
@@ -555,6 +557,16 @@ public:
       requests.push_back(std::move(request));
     }
     observation_session_ = zcls::observe_zbd_sources(std::move(requests));
+    mw34::campaign::retain_sun_flare_hooks(keep_sun_flare, append_sun_flare);
+  }
+
+  static bool keep_sun_flare(const uint8_t* light) {
+    auto* renderer = dynamic_cast<FrameRenderer*>(zvid::render3d());
+    return !renderer || renderer->sun_flare_.keep(light);
+  }
+  static void append_sun_flare(zcls::Camera* camera, int32_t from) {
+    if (auto* renderer = dynamic_cast<FrameRenderer*>(zvid::render3d()))
+      renderer->sun_flare_.append(camera, from);
   }
 
   bool ok() const override { return true; }
@@ -1232,6 +1244,9 @@ public:
   // Typed mission-change callback from the native missions object: owns the
   // canonical mission ID and the resolved campaign lighting/policy. Unknown or
   // failed identities clear any prior state (no stale profile).
+  // Only the borrowed sun pointer depends on mission storage; the rest of the
+  // mission state stays until the next mission_scene_changed().
+  void mission_scene_retiring() override { sun_flare_.clear(); }
   void mission_scene_changed(const ::platform::MissionIdentity& identity, bool world_loaded) override {
     mission_world_loaded_ = world_loaded;
     mission_changed(identity);
@@ -1274,6 +1289,10 @@ public:
     lighting_ = mw34::campaign::mission_sun_settings(
         base_lighting_, resolved, campaign_enabled_, sun_explicit_,
         environment_.get(), lighting_id);
+    sun_flare_.refresh(mission_world_loaded_ && !lab_preview_lighting_
+                           ? mech3::world_hooks().world : nullptr,
+                       campaign_enabled_ && lighting_.enabled, resolved.has_profile,
+                       resolved.policy.sky_source, lighting_);
     display_hdr_ = window_hdr_enabled();
     if (renderer_)
       renderer_->update_lighting_settings(display_lighting());
@@ -1317,6 +1336,13 @@ public:
     if (lab_preview_lighting_ == on)
       return;
     lab_preview_lighting_ = on;
+    if (on)
+      sun_flare_.clear();
+    else
+      sun_flare_.refresh(mission_world_loaded_ ? mech3::world_hooks().world : nullptr,
+                         campaign_enabled_ && lighting_.enabled,
+                         current_mission_lighting_.has_profile,
+                         current_mission_lighting_.policy.sky_source, lighting_);
     if (!renderer_)
       return;
     // Queued draws were recorded under the previous lighting; submit them first,
@@ -1353,6 +1379,7 @@ public:
            shown.strength == stock.strength && shown.ambient == stock.ambient;
   }
   void reset_scene_resources() override {
+    sun_flare_.clear();
     // Clear pending preload before the empty mission callback so scene teardown
     // does not warm old mission textures right before resetting them.
     surface_normals_.preload_pending = false;
@@ -1386,6 +1413,8 @@ public:
   }
 
   ~FrameRenderer() override {
+    sun_flare_.clear();
+    mw34::campaign::release_sun_flare_hooks(keep_sun_flare, append_sun_flare);
     try {
       detach_editor();
     } catch (...) {
@@ -3423,6 +3452,7 @@ private:
   const bool native_wsi_;
   const vk::Renderer::Quality quality_;
   mw34::sun::Settings lighting_;
+  mw34::campaign::SunFlareBinding sun_flare_;
   const bool modern_flare_style_;
   bool display_hdr_ = false;
   const mw34::sun::Settings base_lighting_;

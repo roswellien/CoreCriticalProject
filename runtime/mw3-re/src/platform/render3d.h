@@ -195,6 +195,9 @@ class Render3D {
   virtual void mission_scene_changed(const MissionIdentity& identity, bool) {
     mission_changed(identity);
   }
+  // The native mission is about to free its classes and models. Drop any
+  // pointer into them and do nothing else: this is not a mission change.
+  virtual void mission_scene_retiring() {}
   // The Mech Lab preview: a briefing loads its mission before the Lab opens, but the
   // chassis on the turntable is not part of that mission's scene. While this is on, a
   // renderer lights it with its configured stock lighting instead of the mission's

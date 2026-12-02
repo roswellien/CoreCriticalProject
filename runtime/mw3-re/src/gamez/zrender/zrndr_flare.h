@@ -11,6 +11,12 @@ namespace zcls { struct Camera; }
 
 namespace zrndr {
 
+struct SunFlareState {
+  bool governed{};
+  bool draw{};
+  float direction[3]{};
+};
+
 struct Flare {              // 0x20 bytes (0x007fb304 + 0x20 i)
   float world[3];           // +0x00  the light in world space (camera space by 0x0073fc00)
   float screen[3];          // +0x0c  x, y and the priority-biased depth of its point

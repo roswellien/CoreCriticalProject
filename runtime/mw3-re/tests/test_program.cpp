@@ -75,6 +75,7 @@
 #include "gamez/zimage/zimg_texture.h"
 #include "gamez/zrender/zrndr_draw.h"
 #include "gamez/zrender/zrndr_flare.h"
+#include "frontend/core_critical/renderer/campaign_sun_flare_runtime.hpp"
 #include "gamez/zrender/zrndr_fog.h"
 #include "gamez/ztwod/twod_weather.h"
 #include "gamez/zweapon/zweapon.h"
@@ -4571,14 +4572,234 @@ TEST(flare_add_world_projection_rejection_and_priority_asset_free) {
   EXPECT(scope.point_calls == 0 && scope.bypass_calls == 0);
 }
 
+namespace {
+struct SunFlareTestScope : FlareTestScope {
+  mw34::campaign::SunFlareBinding binding;
+  zcls::Node horizon{}, sun{}, duplicate{}, other_parent{}, other_world{};
+  zcls::Node* world_children[2] = {&horizon, &other_parent};
+  zcls::Node* sun_children[2] = {&sun, &duplicate};
+  zcls::Node* sun_parents[2] = {&other_parent, &horizon};
+  zmod::Model model{};
+  float local_vertex[3] = {0, 0, -100};
+  float unrelated_model_vertex[3] = {1000, 0, 0};
+  mw34::sun::Settings settings{};
+
+  SunFlareTestScope() {
+    std::strcpy(reinterpret_cast<char*>(horizon.raw), "horizon");
+    std::strcpy(reinterpret_cast<char*>(sun.raw), "sunpoly");
+    std::strcpy(reinterpret_cast<char*>(duplicate.raw), "sunpoly");
+    world_node.children = world_children;
+    world_node.put<int32_t>(0x5c, 2);
+    horizon.children = sun_children;
+    horizon.put<int32_t>(0x5c, 1);
+    sun.parents = sun_parents;
+    sun.put<int32_t>(0x54, 2);
+    sun.model = &model;
+    const uint32_t count = 1;
+    std::memcpy(model.header + 0x20, &count, sizeof count);
+    model.lights = &light;
+    model.vertices = unrelated_model_vertex;
+    light.vertices = local_vertex;
+    set_light_field<int32_t>(0x0c, 1);
+    settings.azimuth = 270.f;
+    settings.elevation = 0.f;
+    settings.enabled = true;
+    zrndr::flare_hooks().keep = [](const uint8_t* light) {
+      return current_sun().binding.keep(light);
+    };
+    zrndr::flare_hooks().before_pick = [](zcls::Camera* camera, int32_t from) {
+      current_sun().binding.append(camera, from);
+    };
+  }
+  static SunFlareTestScope& current_sun() {
+    return static_cast<SunFlareTestScope&>(FlareTestScope::current());
+  }
+  void refresh(mw34::campaign::SkySource source = mw34::campaign::SkySource::ClearDay,
+               bool lighting = true, bool profile = true) {
+    binding.refresh(&world_node, lighting, profile, source, settings);
+  }
+};
+} // namespace
+
+TEST(campaign_sun_flare_discovery_and_exact_record_asset_free) {
+  enum class Invalid { None, MissingSun, DuplicateSun, MissingHorizon, MissingModel,
+                       MissingLights, NoFlare, TwoFlares, VertexCount, MissingVertex,
+                       ZeroVertex, InfiniteVertex, NanVertex, NullWorld, ChildCycle,
+                       InvalidChildren, InvalidParents };
+  for (auto row : {Invalid::None, Invalid::MissingSun, Invalid::DuplicateSun,
+                   Invalid::MissingHorizon, Invalid::MissingModel, Invalid::MissingLights,
+                   Invalid::NoFlare, Invalid::TwoFlares, Invalid::VertexCount,
+                   Invalid::MissingVertex, Invalid::ZeroVertex, Invalid::InfiniteVertex,
+                   Invalid::NanVertex, Invalid::NullWorld, Invalid::ChildCycle,
+                   Invalid::InvalidChildren, Invalid::InvalidParents}) {
+    SunFlareTestScope scope;
+    zmod::Light two_lights[2] = {scope.light, scope.light};
+    switch (row) {
+      case Invalid::None: break;
+      case Invalid::MissingSun: scope.sun.raw[0] = 'x'; break;
+      case Invalid::DuplicateSun: scope.horizon.put<int32_t>(0x5c, 2); break;
+      case Invalid::MissingHorizon: scope.horizon.raw[0] = 'x'; break;
+      case Invalid::MissingModel: scope.sun.model = nullptr; break;
+      case Invalid::MissingLights: scope.model.lights = nullptr; break;
+      case Invalid::NoFlare: scope.set_light_field<int32_t>(0x3c, 0); break;
+      case Invalid::TwoFlares: {
+        const uint32_t count = 2;
+        std::memcpy(scope.model.header + 0x20, &count, sizeof count);
+        scope.model.lights = two_lights;
+        break;
+      }
+      case Invalid::VertexCount: scope.set_light_field<int32_t>(0x0c, 2); break;
+      case Invalid::MissingVertex: scope.light.vertices = nullptr; break;
+      case Invalid::ZeroVertex: scope.local_vertex[2] = 0.f; break;
+      case Invalid::InfiniteVertex: scope.local_vertex[2] = std::numeric_limits<float>::infinity(); break;
+      case Invalid::NanVertex: scope.local_vertex[2] = std::numeric_limits<float>::quiet_NaN(); break;
+      case Invalid::NullWorld: break;
+      case Invalid::ChildCycle:
+        scope.other_parent.children = scope.world_children;
+        scope.other_parent.put<int32_t>(0x5c, 2);
+        break;
+      case Invalid::InvalidChildren: scope.world_node.children = nullptr; break;
+      case Invalid::InvalidParents: scope.sun.parents = nullptr; break;
+    }
+    scope.binding.refresh(row == Invalid::NullWorld ? nullptr : &scope.world_node,
+                          true, true, mw34::campaign::SkySource::ClearDay, scope.settings);
+    const bool governed = row == Invalid::None;
+    EXPECT(scope.binding.keep(scope.light.raw + 0x30) == !governed);
+    zmod::Light g15 = scope.light;
+    const float screen[3] = {110, 70, .5f};
+    zrndr::flare_add(scope.appended_world, screen, 1, g15.raw + 0x30);
+    EXPECT(zrndr::flare_count() == 1 && zrndr::flares().list[0].light == g15.raw + 0x30);
+    zrndr::flare_add(scope.appended_world, screen, 2, scope.light.raw + 0x30);
+    EXPECT(zrndr::flare_count() == (governed ? 1 : 2));
+    scope.binding.clear();
+    EXPECT(scope.binding.keep(scope.light.raw + 0x30));
+  }
+}
+
+TEST(campaign_sun_flare_append_clear_rebind_and_camera_asset_free) {
+  using mw34::campaign::SkySource;
+  SunFlareTestScope scope;
+  scope.refresh(SkySource::OriginalClouds);
+  scope.prepare(0);
+  scope.binding.append(&scope.cameras[0], 0);
+  EXPECT(zrndr::flare_count() == 0 && !scope.binding.keep(scope.light.raw + 0x30));
+  for (const auto& guard : {std::pair<bool, bool>{false, true}, {true, false}}) {
+    scope.refresh(SkySource::ClearDay, guard.first, guard.second);
+    EXPECT(scope.binding.keep(scope.light.raw + 0x30));
+    scope.binding.append(&scope.cameras[0], 0);
+    EXPECT(zrndr::flare_count() == 0);
+  }
+  scope.refresh();
+  scope.binding.append(nullptr, 0);
+  scope.binding.append(&scope.cameras[0], -1);
+  scope.binding.append(&scope.cameras[0], 1);
+  scope.cameras[0].nodes[0] = &scope.other_world;
+  scope.binding.append(&scope.cameras[0], 0);
+  EXPECT(zrndr::flare_count() == 0);
+  scope.cameras[0].nodes[0] = &scope.world_node;
+  const zmth::Mat34 moved{{1, 0, 0, 0, 1, 0, 0, 0, 1, 30, 5, 20}};
+  std::memcpy(scope.cameras[1].floats(0x80), moved.m, sizeof moved.m);
+  for (int camera_index = 0; camera_index < 2; ++camera_index) {
+    scope.prepare(camera_index);
+    zrndr::flares_clear();
+    zmod::Light g15 = scope.light;
+    const float screen[3] = {110, 70, .5f};
+    zrndr::flare_add(scope.appended_world, screen, 0, g15.raw + 0x30);
+    zrndr::flares().on = 1;
+    EXPECT(zcls::camera_draw_flares(&scope.cameras[camera_index], 1) == 0);
+    EXPECT(zrndr::flare_count() == 2 && zrndr::flares().picked_count == 1);
+    EXPECT(zrndr::flare_picked(0) == &zrndr::flares().list[1]);
+    if (zrndr::flare_count() != 2) continue;
+    const auto& flare = zrndr::flares().list[1];
+    const auto direction = mw34::sun::uniform({}, scope.settings).direction;
+    for (int i = 0; i < 3; ++i)
+      EXPECT(std::abs(flare.world[i] - (scope.cameras[camera_index].get<float>(0x2c + i * 4) +
+                                       direction[i] * 100.f)) < 1e-5f);
+    EXPECT(std::abs(flare.screen[0] - 110.f) < 1e-4f);
+    EXPECT(std::abs(flare.screen[1] - 70.f) < 1e-4f);
+    EXPECT(std::abs(flare.screen[2] - .02f) < 1e-6f);
+    EXPECT(!scope.binding.keep(scope.light.raw + 0x30));
+    scope.binding.append(&scope.cameras[camera_index], 2);
+    EXPECT(zrndr::flare_count() == 3);
+  }
+  scope.binding.clear();
+  zrndr::flares_clear();
+  scope.binding.append(&scope.cameras[0], 0);
+  EXPECT(zrndr::flare_count() == 0 && scope.binding.keep(scope.light.raw + 0x30));
+  // A different allocation must replace the old exact pointer on rebind.
+  zmod::Light replacement = scope.light;
+  scope.model.lights = &replacement;
+  scope.refresh();
+  EXPECT(scope.binding.keep(scope.light.raw + 0x30));
+  EXPECT(!scope.binding.keep(replacement.raw + 0x30));
+  scope.binding.refresh(nullptr, true, true, SkySource::ClearDay, scope.settings);
+  EXPECT(scope.binding.keep(replacement.raw + 0x30));
+}
+
+TEST(campaign_sun_flare_mission_retirement_before_release_asset_free) {
+  SunFlareTestScope scope;
+  struct Hooks : mech3::MissionHooks {
+    SunFlareTestScope& scope;
+    int retirements = 0, released = 0;
+    explicit Hooks(SunFlareTestScope& source) : scope(source) {}
+    void scene_retiring() override { ++retirements; scope.binding.clear(); }
+    int32_t game_mission_index() override {
+      EXPECT(scope.binding.keep(scope.light.raw + 0x30));
+      return 0;
+    }
+    void classes_free() override {
+      ++released;
+      EXPECT(scope.binding.keep(scope.light.raw + 0x30));
+    }
+  } hooks(scope);
+  struct RestoreHooks {
+    mech3::MissionHooks* hooks = &mech3::mission_hooks();
+    mech3::Options options = mech3::options();
+    ~RestoreHooks() {
+      mech3::set_mission_hooks(hooks);
+      mech3::options() = options;
+    }
+  } restore;
+  mech3::set_mission_hooks(&hooks);
+  mech3::Missions mission{};
+  scope.refresh();
+  EXPECT(!mission.cleanup(false));
+  EXPECT(hooks.retirements == 1 && scope.binding.keep(scope.light.raw + 0x30));
+  scope.refresh();
+  mission.current = 0;
+  mission.start();
+  EXPECT(!mission.failed && hooks.retirements == 2);
+  EXPECT(scope.binding.keep(scope.light.raw + 0x30));
+  scope.refresh();
+  EXPECT(!scope.binding.keep(scope.light.raw + 0x30));
+  mission.start();
+  EXPECT(!mission.failed && hooks.retirements == 3);
+  EXPECT(scope.binding.keep(scope.light.raw + 0x30));
+  scope.refresh();
+  mission.current = -1;
+  mission.start();
+  EXPECT(mission.failed && hooks.retirements == 4);
+  EXPECT(scope.binding.keep(scope.light.raw + 0x30));
+  scope.refresh();
+  const int retired = hooks.retirements;
+  mission.unload();
+  EXPECT(hooks.retirements == retired + 1 && hooks.released == 1);
+  EXPECT(scope.binding.keep(scope.light.raw + 0x30));
+}
+
 // The lens flares (0x00567420 .. 0x00567d30, 0x004f7350; docs/render.md,
 // Lens flares): c4 mission 2 starts facing the sun, whose model light is the
 // world's flaring one. The frame lists it, picks it and draws its four
 // squares; with an AI mech put 15 m out on the line to it the sight line
 // meets the mech and nothing is drawn; the cockpit takes part in that line
 // test (its INTERSECT on around the draw, 0x004eb6d0) and is off again after.
-TEST(mission_c4m2_sun_flare_drawn_and_blocked_headless) {
-  if (!have_game()) return;
+enum class SunFlareMissionCase { Baseline, Suppressed, Moved, Blocked };
+void run_sun_flare_mission(SunFlareMissionCase test_case) {
+  if (!have_game()) {
+    std::fprintf(stderr, "SKIP c4m2 sun flare case %d: original installation unavailable at %s\n",
+                 static_cast<int>(test_case), MW3_GAME_DIR);
+    return;
+  }
   SavedMounts keep;
   zutl::mounts() = zutl::Mounts{};
   zutl::mount(MW3_GAME_DIR);
@@ -4599,13 +4820,138 @@ TEST(mission_c4m2_sun_flare_drawn_and_blocked_headless) {
   p.window = &window, p.alert = &alert, p.clock = &clock, p.movie_clock = &fast_movie_clock(), p.screen = &screen, p.sound = &sound, p.files = &files;
   struct Seen {
     int listed = 0, squares_open = -1, squares_blocked = -1, squares = 0;
+    int appends = 0, world_checks = 0, screen_checks = 0, retirements = 0;
+    bool chosen_direction = false, displaced = false;
+    mw34::campaign::SunFlareBinding binding;
+    mw34::sun::Settings settings{};
+    SunFlareMissionCase test_case = SunFlareMissionCase::Baseline;
+    const uint8_t* authored_record = nullptr;
     bool cockpit_on_in_draw = false, cockpit_off_after = false, have_ai = false;
     void* cockpit = nullptr;
     const zimg::TextureEntry* first_texture = nullptr;
   };
   static Seen seen;
   seen = Seen{};
-  const zrndr::FlareHooks keep_hooks = zrndr::flare_hooks();
+  seen.test_case = test_case;
+  struct RestoreHooks {
+    zrndr::FlareHooks hooks = zrndr::flare_hooks();
+    zrndr::Flares flares = zrndr::flares();
+    zcls::SegmentOptions segment = zcls::segment_options();
+    ~RestoreHooks() {
+      seen.binding.clear();
+      zrndr::flare_hooks() = hooks;
+      zrndr::flares() = flares;
+      zcls::segment_options() = segment;
+    }
+  } restore_hooks;
+  struct MissionRenderer : platform::Render3D {
+    int32_t create_texture(int, int, const uint8_t*, uint8_t) override { return 1; }
+    void release_texture(int32_t) override {}
+    void update_texture(int32_t, int, int, const uint8_t*) override {}
+    void set_viewport(int, int, int, int) override {}
+    void clear(bool, uint8_t, uint8_t, uint8_t) override {}
+    void begin_scene() override {}
+    void end_scene() override {}
+    void draw(platform::Primitive, const platform::TLVertex*, int, const platform::DrawState&) override {}
+    void set_fog_color(uint8_t, uint8_t, uint8_t) override {}
+    void present() override {}
+    void mission_scene_retiring() override {
+      seen.binding.clear();
+      ++seen.retirements;
+      EXPECT(seen.binding.keep(seen.authored_record));
+    }
+    void mission_scene_changed(const platform::MissionIdentity&, bool loaded) override {
+      seen.binding.clear();
+      if (!loaded) {
+        EXPECT(seen.binding.keep(seen.authored_record));
+        return;
+      }
+      seen.binding.refresh(mech3::world_hooks().world, true, true,
+                           seen.test_case == SunFlareMissionCase::Suppressed
+                               ? mw34::campaign::SkySource::OriginalClouds
+                               : mw34::campaign::SkySource::ClearDay,
+                           seen.settings);
+    }
+  } mission_renderer;
+  if (test_case != SunFlareMissionCase::Baseline) {
+    p.render = &mission_renderer;
+    zrndr::flare_hooks().keep = [](const uint8_t* light) { return seen.binding.keep(light); };
+    zrndr::flare_hooks().before_pick = [](zcls::Camera* camera, int32_t from) {
+      auto* sun = zcls::node_find(camera->nodes[0], "sunpoly");
+      EXPECT(sun && sun->model && sun->model->lights);
+      if (!sun || !sun->model || !sun->model->lights) return;
+      auto& record = sun->model->lights[0];
+      seen.authored_record = record.raw + 0x30;
+      EXPECT(!seen.binding.keep(seen.authored_record));
+      if (seen.test_case != SunFlareMissionCase::Suppressed && !seen.chosen_direction) {
+        // Offset the prepared camera's forward direction so the moved sun is
+        // visible but does not merely reproduce the original world point.
+        const float* basis = camera->floats(0x44);
+        float authored[3] = {record.vertices[0], record.vertices[1], record.vertices[2]};
+        zcls::node_world_point(sun, authored);
+        float authored_relative[3], authored_length_squared = 0.f;
+        for (int i = 0; i < 3; ++i) {
+          authored_relative[i] = authored[i] - camera->get<float>(0x2c + 4 * i);
+          authored_length_squared += authored_relative[i] * authored_relative[i];
+        }
+        const float authored_length = std::sqrt(authored_length_squared);
+        // Opposite visible offsets cannot both coincide with the authored ray.
+        for (float horizontal_offset : {.12f, -.12f}) {
+          float direction[3], length_squared = 0.f;
+          for (int i = 0; i < 3; ++i) {
+            direction[i] = -basis[6 + i] + horizontal_offset * basis[i] + .03f * basis[3 + i];
+            length_squared += direction[i] * direction[i];
+          }
+          const float length = std::sqrt(length_squared);
+          for (float& value : direction) value /= length;
+          constexpr float degrees = 180.f / 3.14159265358979323846f;
+          seen.settings.azimuth = std::atan2(direction[2], direction[0]) * degrees;
+          seen.settings.elevation = std::asin(direction[1]) * degrees;
+          const auto final_direction = mw34::sun::uniform({}, seen.settings).direction;
+          float dot = 0.f;
+          for (int i = 0; i < 3; ++i) dot += authored_relative[i] * final_direction[i];
+          seen.displaced = dot / authored_length < .999f;
+          if (seen.displaced) break;
+        }
+        seen.binding.refresh(camera->nodes[0], true, true, mw34::campaign::SkySource::ClearDay,
+                             seen.settings);
+        seen.chosen_direction = true;
+      }
+      const int32_t before = zrndr::flare_count();
+      seen.binding.append(camera, from);
+      if (seen.test_case == SunFlareMissionCase::Suppressed) {
+        EXPECT(zrndr::flare_count() == before);
+        return;
+      }
+      EXPECT(zrndr::flare_count() == before + 1);
+      if (zrndr::flare_count() != before + 1) return;
+      ++seen.appends;
+      const auto& flare = zrndr::flares().list[before];
+      const auto direction = mw34::sun::uniform({}, seen.settings).direction;
+      const float* vertex = record.vertices;
+      const float distance = std::sqrt(vertex[0] * vertex[0] + vertex[1] * vertex[1] + vertex[2] * vertex[2]);
+      float relative[3];
+      for (int i = 0; i < 3; ++i) {
+        const float expected = camera->get<float>(0x2c + 4 * i) + direction[i] * distance;
+        EXPECT(std::abs(flare.world[i] - expected) < .002f);
+        relative[i] = expected - camera->get<float>(0x2c + 4 * i);
+      }
+      ++seen.world_checks;
+      // Independently project with the camera's orthonormal world basis. The
+      // renderer's helper and its world-to-camera matrix are not the oracle.
+      const float* basis = camera->floats(0x44);
+      float right = 0.f, up = 0.f, forward = 0.f;
+      for (int i = 0; i < 3; ++i) {
+        right += relative[i] * basis[i];
+        up += relative[i] * basis[3 + i];
+        forward -= relative[i] * basis[6 + i];
+      }
+      const auto& projection = zmth::projection();
+      EXPECT(std::abs(flare.screen[0] - (projection.cx + projection.fx * right / forward)) < .03f);
+      EXPECT(std::abs(flare.screen[1] - (projection.cy - projection.fy * up / forward)) < .03f);
+      ++seen.screen_checks;
+    };
+  }
   zrndr::flare_hooks().sprite = [](const float* p, const zimg::TextureEntry* t, float sz, float a, int32_t c) {
     if (seen.squares++ == 0) seen.first_texture = t;
     if (seen.cockpit) seen.cockpit_on_in_draw = mech3::node_intersects(seen.cockpit);
@@ -4632,7 +4978,8 @@ TEST(mission_c4m2_sun_flare_drawn_and_blocked_headless) {
         seen.cockpit_off_after = seen.cockpit && !mech3::node_intersects(seen.cockpit);
         int32_t made = 0;
         const mech3::AiMechMade* ai = mech3::mission_ai_mechs(&made);
-        if (made > 0 && seen.listed > 0) {
+        if ((test_case == SunFlareMissionCase::Baseline || test_case == SunFlareMissionCase::Blocked) &&
+            made > 0 && seen.listed > 0) {
           seen.have_ai = true;
           // From the camera (data +0x2c) along the line to the sun, 15 m out,
           // with the mech's centroid on the line (it is shorter than the
@@ -4657,24 +5004,57 @@ TEST(mission_c4m2_sun_flare_drawn_and_blocked_headless) {
     pump.stop = [&] { return frames >= 5; };
     pump.limit = 3000;
     app.run(pump);
+    const int retired = seen.retirements;
     mech3::missions().cleanup(false);
+    if (test_case != SunFlareMissionCase::Baseline) {
+      EXPECT(seen.retirements > retired);
+      EXPECT(seen.binding.keep(seen.authored_record));
+    }
     app.stop_game();
     app.exit_instance();
     mech3::set_app(nullptr);
   }
-  zrndr::flare_hooks() = keep_hooks;
   if (std::getenv("MW3_FLARE_LOG"))
     std::fprintf(stderr, "FLARE listed %d squares open %d blocked %d cockpit in %d off %d ai %d tex %p\n", seen.listed,
                  seen.squares_open, seen.squares_blocked, seen.cockpit_on_in_draw, seen.cockpit_off_after, seen.have_ai,
                  static_cast<const void*>(seen.first_texture));
-  EXPECT(seen.listed == 1);
-  EXPECT(seen.squares_open > 0 && seen.squares_open % 4 == 0 && seen.first_texture == zrndr::flares().textures[0]);
-  EXPECT(seen.have_ai && seen.squares_blocked == 0);
-  EXPECT(seen.cockpit_on_in_draw && seen.cockpit_off_after);
+  if (test_case == SunFlareMissionCase::Baseline) {
+    EXPECT(seen.listed == 1);
+    EXPECT(seen.squares_open > 0 && seen.squares_open % 4 == 0 && seen.first_texture == zrndr::flares().textures[0]);
+    EXPECT(seen.have_ai && seen.squares_blocked == 0);
+    EXPECT(seen.cockpit_on_in_draw && seen.cockpit_off_after);
+  } else if (test_case == SunFlareMissionCase::Suppressed) {
+    EXPECT(seen.listed == 0 && seen.squares == 0 && seen.authored_record);
+  } else {
+    EXPECT(seen.listed == 1 && seen.appends > 0 && seen.displaced);
+    EXPECT(seen.world_checks == seen.appends && seen.screen_checks == seen.appends);
+    EXPECT(seen.squares_open > 0 && seen.squares_open % 4 == 0);
+    if (test_case == SunFlareMissionCase::Blocked)
+      EXPECT(seen.have_ai && seen.squares_blocked == 0);
+    else
+      EXPECT(seen.squares_blocked > 0);
+  }
+  if (test_case != SunFlareMissionCase::Baseline && std::getenv("MW3_FLARE_LOG"))
+    std::fprintf(stderr, "SUN_FLARE case %d listed %d append %d world %d screen %d open %d blocked %d retired %d\n",
+                 static_cast<int>(test_case), seen.listed, seen.appends, seen.world_checks,
+                 seen.screen_checks, seen.squares_open, seen.squares_blocked, seen.retirements);
   zrdr::close_archives(true);
   mech3::reset_states();
   reset_process_state();
   mech3::options() = mech3::Options{};
+}
+
+TEST(mission_c4m2_sun_flare_drawn_and_blocked_headless) {
+  run_sun_flare_mission(SunFlareMissionCase::Baseline);
+}
+TEST(mission_c4m2_sun_flare_authored_suppression_headless) {
+  run_sun_flare_mission(SunFlareMissionCase::Suppressed);
+}
+TEST(mission_c4m2_sun_flare_moved_insertion_headless) {
+  run_sun_flare_mission(SunFlareMissionCase::Moved);
+}
+TEST(mission_c4m2_sun_flare_moved_mech_occlusion_headless) {
+  run_sun_flare_mission(SunFlareMissionCase::Blocked);
 }
 
 // The weather (docs/weather.md) in a mission: the world parameters make it
