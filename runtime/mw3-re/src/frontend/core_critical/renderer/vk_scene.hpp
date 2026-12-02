@@ -228,7 +228,17 @@ struct Draw {
   std::shared_ptr<const mw34::materials::HeightBinding> height_binding;
   bool geometry_debug_normals{};
   ::platform::ProducerView producer_view{};
+  // #771: a prepared (replacement) mech draw. Legacy and cpu-reference geometry
+  // emit these as TL draws with no model, so this flag is what tells them apart
+  // from world draws when choosing the mech or the ground normal strength.
+  bool prepared_model{};
 };
+// True when a draw's normal map uses the mech normal strength rather than the
+// ground strength: prepared mech draws on any geometry path, and non-world
+// GPU model draws.
+inline bool uses_mech_normals(const Draw &d) {
+  return d.prepared_model || (d.model && !d.model->world);
+}
 struct Clear {
   unsigned flags;
   float color[4];
@@ -2180,14 +2190,17 @@ private:
             u.world = instance.sun_world;
             u.geometry_fog0 = instance.geometry_fog0;
             u.geometry_fog1 = instance.geometry_fog1;
-            if (instance.world)
-              u.extra[1] = environment.ground_normal_strength;
+            u.extra[1] = uses_mech_normals(draw) ? environment.normal_strength
+                                                 : environment.ground_normal_strength;
           } else {
             const auto &light = *draw.sun_tl;
             u = mw34::sun::uniform(light.camera_world, environment);
             u.projection = {light.projection[1], light.projection[2],
                             light.projection[3], light.projection[4]};
-            u.extra = {light.projection[0], environment.ground_normal_strength,
+            const float tl_normal_strength = uses_mech_normals(draw)
+                                                 ? environment.normal_strength
+                                                 : environment.ground_normal_strength;
+            u.extra = {light.projection[0], tl_normal_strength,
                        environment.shadow_debug ? 1.f : 0.f, 1};
           }
           if (draw.geometry_debug_normals)
@@ -2318,9 +2331,9 @@ private:
       for (size_t i = 0; i < s.draws.size(); ++i) {
         const auto &d = s.draws[i];
         const auto &normal_settings = environment;
-        const float normal_strength =
-            d.model && !d.model->world ? normal_settings.normal_strength
-                                       : normal_settings.ground_normal_strength;
+        const float normal_strength = uses_mech_normals(d)
+                                          ? normal_settings.normal_strength
+                                          : normal_settings.ground_normal_strength;
         const bool normal_active =
             (normal_strength > 0 ||
              mw34::detail::enabled(d.detail_role, s.detail_settings));

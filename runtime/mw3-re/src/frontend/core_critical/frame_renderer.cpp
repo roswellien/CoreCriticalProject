@@ -296,8 +296,10 @@ mw34::sun::Settings parse_lighting(const sdlfe::CoreCriticalAssets &options) {
     result.ambient_color = {1, 1, 1};
   }
   result.normals = options.lighting == "normal";
-  result.normal_strength = result.ground_normal_strength =
-      result.normals ? 1.f : 0.f;
+  // #771: mechs use the chosen level; world and terrain keep the full strength.
+  result.normal_strength =
+      result.normals ? mw34::sun::mech_normal_strength(options.mech_normals) : 0.f;
+  result.ground_normal_strength = result.normals ? 1.f : 0.f;
   // Native sky/weather/shadow production is not part of prepared-model
   // lighting.
   result.weather_enabled = false;
@@ -1976,6 +1978,7 @@ private:
                                   draw.scissor.extent.height};
     observation.sun_tl = bool(draw.sun_tl);
     observation.height_binding = bool(draw.height_binding);
+    observation.prepared_model = draw.prepared_model;
     observation.surface_eye = draw.surface_eye;
     if (draw.sun_tl) {
       observation.camera_world = draw.sun_tl->camera_world;
@@ -2371,6 +2374,7 @@ private:
           previous.emission_index == draw.emission_index &&
           mw34::materials::same_height_binding(previous.height_binding, draw.height_binding) &&
           previous.sampler == draw.sampler &&
+          previous.prepared_model == draw.prepared_model &&
           previous.key.packed() == draw.key.packed() &&
           std::memcmp(&previous.push, &draw.push, sizeof(draw.push)) == 0) {
         if (previous.lit_normals && draw.lit_normals) {
@@ -2658,6 +2662,7 @@ private:
         prepared_geometry(*source.batch), lighting_.enabled,
         cpu_profile_ ? &prepared_cpu_ : nullptr, prepared_cache_enabled_);
     auto draw = staged->draw;
+    draw.prepared_model = true;
     draw.producer_view = producer_view_;
     draw.scissor = producer_scissor();
     const auto texture = prepared_texture(*source.texture, source.texture_owner);
