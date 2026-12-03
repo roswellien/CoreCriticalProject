@@ -85,6 +85,65 @@ std::string virtual_pad_profile(SDL_JoystickID id, SDL_Gamepad* pad, const char*
 }
 }  // namespace
 
+// Ours (#781): replacing bindings replaces both hotkeys, without changing input dispatch.
+TEST(extended_sdl_photo_hotkeys_follow_config_replacement) {
+  SdlInput input;
+  auto hotkeys_are = [&](unsigned photo_scan, unsigned photo_modifiers,
+                         unsigned screenshot_scan, unsigned screenshot_modifiers) {
+    const SdlInput& read_only = input;
+    const auto& hotkeys = read_only.photo_hotkeys();
+    return hotkeys.photo.scan == photo_scan && hotkeys.photo.mods == photo_modifiers &&
+           hotkeys.screenshot.scan == screenshot_scan && hotkeys.screenshot.mods == screenshot_modifiers;
+  };
+  EXPECT(hotkeys_are(0x57, 0, 0x43, 0));
+  size_t count = 99;
+  EXPECT(input.set_input_bindings(fixture("photo-custom.txt", "CC_MW3_INPUT_V1\n"
+      "HOTKEY PHOTO 2 K:58\nHOTKEY SCREENSHOT 4 K:3B\n"), &count));
+  EXPECT(count == 0 && hotkeys_are(0x58, 2, 0x3b, 4));
+  for (int command = 0; command < 171; ++command)
+    EXPECT(!input.command_has_extended_binding(command));
+
+  EXPECT(input.set_input_bindings(fixture("photo-only.txt",
+      "CC_MW3_INPUT_V1\nHOTKEY PHOTO 1 K:3C\n"), &count));
+  EXPECT(count == 0 && hotkeys_are(0x3c, 1, 0x43, 0));
+  EXPECT(input.set_input_bindings(fixture("screenshot-only.txt",
+      "CC_MW3_INPUT_V1\nHOTKEY SCREENSHOT 7 K:58\n"), &count));
+  EXPECT(count == 0 && hotkeys_are(0x57, 0, 0x58, 7));
+  try {
+    input.set_input_bindings(fixture("photo-invalid.txt",
+        "CC_MW3_INPUT_V1\nHOTKEY PHOTO 0 K:58\nHOTKEY PHOTO 0 K:3B\n"), &count);
+    EXPECT(false);
+  } catch (const std::runtime_error&) {
+    EXPECT(count == 0 && hotkeys_are(0x57, 0, 0x58, 7));
+  }
+  EXPECT(input.set_input_bindings(fixture("photo-old.txt", "CC_MW3_INPUT_V1\nMOUSE 61 6\n"), &count));
+  EXPECT(count == 1 && hotkeys_are(0x57, 0, 0x43, 0));
+  EXPECT(input.command_has_extended_binding(61));
+  EXPECT(input.set_input_bindings(fixture("photo-empty.txt", "CC_MW3_INPUT_V1\n"), &count));
+  EXPECT(count == 0 && hotkeys_are(0x57, 0, 0x43, 0));
+  EXPECT(!input.command_has_extended_binding(61));
+
+  // Loading settings alone must not consume the current F9/F11 keyboard events.
+  acquire(input, Input::kKeyboard);
+  for (const auto scan : {SDL_SCANCODE_F9, SDL_SCANCODE_F11}) {
+    key(input, scan, true);
+    key(input, scan, false);
+  }
+  input.begin_poll(false, true);
+  platform::KeyEvent events[4]{};
+  uint32_t event_count = 4;
+  EXPECT(input.keyboard_data(events, &event_count) == 0 && event_count == 4);
+  EXPECT(events[0].ofs == 0x43 && events[0].data == 0x80);
+  EXPECT(events[1].ofs == 0x43 && events[1].data == 0);
+  EXPECT(events[2].ofs == 0x57 && events[2].data == 0x80);
+  EXPECT(events[3].ofs == 0x57 && events[3].data == 0);
+  for (int command = 0; command < 171; ++command) {
+    EXPECT(input.command_state(command) == 0 && !input.extended_command_pressed(command));
+    EXPECT(!input.command_has_extended_binding(command));
+  }
+  EXPECT(!input.key_suppressed(0x43) && !input.key_suppressed(0x57));
+}
+
 TEST(extended_sdl_buttons_snapshot_and_legacy_latches) {
   SdlInput input;
   size_t count = 0;

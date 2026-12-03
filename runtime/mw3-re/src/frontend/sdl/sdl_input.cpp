@@ -389,6 +389,11 @@ bool SdlInput::set_input_bindings(const std::string& path, size_t* count_out) {
   return true;
 }
 
+// Ours (#781): one configuration owns both game bindings and frontend settings.
+const InputBindingConfig::PhotoHotkeys& SdlInput::photo_hotkeys() const {
+  return input_config_.photo_hotkeys();
+}
+
 void SdlInput::set_headlight_wheel(uint32_t mask) {
   mask &= 3u;
   if (headlight_wheel_mask_ == mask) return;

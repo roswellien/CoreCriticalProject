@@ -79,6 +79,8 @@ class SdlInput : public platform::Input {
   int32_t joystick_set_deadzone(uint32_t ofs, uint32_t dz) override;
   uint32_t command_state(int32_t command) override;
   bool set_input_bindings(const std::string& path, size_t* count_out = nullptr);
+  // Ours (#781): expose loaded frontend settings without reserving their keys yet.
+  const InputBindingConfig::PhotoHotkeys& photo_hotkeys() const;
   void begin_poll(bool text_entry, bool commands_enabled) override;
   bool key_suppressed(uint32_t scan) const override;
   bool mouse_suppressed(int32_t id) const override;
