@@ -3233,6 +3233,9 @@ private:
   };
   mw34::sun::ShadowView lastShadowView;
   unsigned scenesSinceShadow{~0u};
+  // Scenes since a batch with a world receiver (a TL draw or a GPU world
+  // draw) was seen; ~0u before the first one. See prepare_shadow.
+  unsigned scenesSinceWorldReceiver{~0u};
   VkImage shadowImage{};
   VkDeviceMemory shadowMemory{};
   VkImageView shadowView{};
@@ -3421,6 +3424,8 @@ private:
     // samples the latest map with that map's exact sun transform.
     if (scenesSinceShadow != ~0u)
       ++scenesSinceShadow;
+    if (scenesSinceWorldReceiver != ~0u)
+      ++scenesSinceWorldReceiver;
     auto reuse = [&] {
       if (scenesSinceShadow <= 8) {
         frame.active = frame.reused = true;
@@ -3429,24 +3434,46 @@ private:
       }
       return frame;
     };
+    // The region follows the world camera. A lit TL receiver carries it
+    // directly; otherwise a GPU model draw's view stands in, a world draw
+    // (terrain) before an object draw (mechs, props).
     const mw34::sun::Tl *camera = nullptr;
-    mw34::sun::Tl model_cam{};
+    std::optional<mw34::sun::Tl> model_view;
+    bool world_receiver = false;
     for (const auto &d : s.draws) {
-      if (d.sun_tl && sun_lit(d)) {
+      if (!sun_lit(d))
+        continue;
+      if (d.sun_tl) {
         camera = d.sun_tl.get();
+        world_receiver = true;
         break;
       }
-      if (!camera && d.model && sun_lit(d)) {
-        // Known issue (#785 follow-up): these are model-to-camera rows, not the
-        // camera-to-world view the region centre expects. A correct view makes
-        // GPU-only mech batches self-shadow, which needs separate tuning.
-        model_cam.camera_world = d.model->camera;
-        model_cam.projection = d.model->projection;
-        camera = &model_cam;
+      if (d.model && !world_receiver && (!model_view || d.model->world)) {
+        if (auto view = model_tl_view(*d.model)) {
+          model_view = view;
+          world_receiver = d.model->world;
+        }
       }
     }
-    if (!camera)
+    if (!camera && !model_view)
       return reuse();
+    if (world_receiver) {
+      scenesSinceWorldReceiver = 0;
+    } else if (scenesSinceWorldReceiver <= 8) {
+      // A batch of GPU object draws alone, with the world drawn in another
+      // EndScene batch: the damage schematic's mech, or in partial geometry
+      // the player's mech when MW3 ends a scene between it and the terrain.
+      // It takes the latest map like any other batch without a camera
+      // reference, so the region and casters stay those the world receivers
+      // chose. Building a map from its own view would make the mech the only
+      // caster and shade it with its own shadow, which legacy (no GPU
+      // casters) never shows: in c1m1 at dusk the mech fell from 32 to 18
+      // mean brightness against legacy's 33 (#788). Scenes with no world
+      // receivers at all, such as a GPU-only view, still build their own map.
+      return reuse();
+    }
+    if (!camera)
+      camera = &*model_view;
     const auto &m = camera->camera_world;
     std::array<double, 3> centre{m[3], m[7], m[11]};
     const double fx = m[2], fz = m[10], fl = std::sqrt(fx * fx + fz * fz);
