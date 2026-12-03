@@ -16,6 +16,9 @@ namespace mech3 { class GameEngine; }
 namespace sdlfe {
 class SdlInput;
 class FrameRenderer;
+// Ours (#781): keep launch admission testable without opening the native game window.
+struct WatchArgs;
+bool photo_launch_allowed(const WatchArgs& watch, bool network_host, const std::string& network_join);
 class PhotoModeView {
  public:
   PhotoModeView(mech3::GameEngine& engine, SdlInput& input, FrameRenderer& renderer,
@@ -50,6 +53,7 @@ class PhotoModeView {
   std::unique_ptr<TextCache> text_cache_;
   bool held_[SDL_SCANCODE_COUNT] = {};
   bool swallowed_[SDL_SCANCODE_COUNT] = {};
+  bool camera_changed_ = false; // Ours (#781): discrete camera actions also publish a pose.
   bool capture_waiting_ = false;
   bool session_ = false, focused_ = true, legend_ = true, conflict_warned_ = false;
   mech3::photo::Input pending_;

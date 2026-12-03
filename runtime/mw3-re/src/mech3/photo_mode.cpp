@@ -22,6 +22,7 @@
 #include "mech3/sensors.h"
 #include "mech3/pilot.h"
 #include "mech3/options.h"
+#include "gamez/zclass/camera.h"
 
 namespace mech3 {
 
@@ -143,10 +144,18 @@ bool PhotoMode::enter(GameEngine &engine, CoreState &mission) {
         constexpr float kPi = 3.14159265358979323846f;
         constexpr float kRadiansToDegrees = 180.0f / kPi;
         const uint32_t camera_flags = displayed->get<uint32_t>(0x10);
-        if (camera_flags & 2u) {
-            saved->entry_pose.eye[0] = displayed->get<float>(0xa4);
-            saved->entry_pose.eye[1] = displayed->get<float>(0xa8);
-            saved->entry_pose.eye[2] = displayed->get<float>(0xac);
+        // Ours (#781): cockpit shutdown/fall cameras are torso-local. Resolve their
+        // displayed ancestry inside the restoring scope before publishing a world pose.
+        const bool parented_pose = saved->camera->parent_count() > 0 &&
+            saved->camera->parents[0] && saved->camera->parents[0]->cls() != 2;
+        if (parented_pose || (camera_flags & 2u)) {
+            zmth::Mat34 matrix_slot;
+            zmth::push(&matrix_slot);
+            zcls::camera_update(saved->camera);
+            zmth::pop();
+            saved->entry_pose.eye[0] = displayed->get<float>(0x2c);
+            saved->entry_pose.eye[1] = displayed->get<float>(0x30);
+            saved->entry_pose.eye[2] = displayed->get<float>(0x34);
             float euler[3] = {};
             zmth::Mat34 matrix;
             std::memcpy(matrix.m, displayed->raw + 0x44, sizeof matrix.m);

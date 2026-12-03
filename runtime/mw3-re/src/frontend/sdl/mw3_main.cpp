@@ -2982,8 +2982,7 @@ int run(const Args& a, platform::VideoForWindows* vfw) {
       } watch_detach{pump};
       // Ours (#781): excluded launch modes retain their existing interceptors and clocks.
       std::unique_ptr<sdlfe::PhotoModeView> photo_view;
-      if (a.watch.arena_path.empty() && a.watch.replay_path.empty() &&
-          a.watch.replay3d_path.empty() && !a.watch.benchmark_run && a.watch.benchmark_path.empty()) {
+      if (sdlfe::photo_launch_allowed(a.watch, a.net_host, a.net_join)) {
         photo_view = std::make_unique<sdlfe::PhotoModeView>(engine, input, *window.render(), a.write_dir);
         pump.intercept = [&](const SDL_Event& event) { return photo_view->handle(event); };
         pump.photo_idle = [&] { photo_view->update(); };

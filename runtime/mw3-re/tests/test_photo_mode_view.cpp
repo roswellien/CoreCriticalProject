@@ -7,9 +7,12 @@
 #include "gamez/zutil/ztimer.h"
 #include "mech3/app_engine.h"
 #include "mech3/app_states.h"
+#include "frontend/sdl/watch_launch.h"
 
 #include <filesystem>
 #include <fstream>
+#include <cmath>
+#include <algorithm>
 
 namespace {
 struct PhotoRenderer : sdlfe::FrameRenderer {
@@ -210,4 +213,213 @@ TEST(photo_view_rebound_hotkeys_and_ineligible_mission_pass_through) {
   fixture.view.update();
   fixture.tap(SDL_SCANCODE_F12);
   EXPECT(mech3::states().core.photo_mode.frozen());
+}
+
+// Ours (#781): the renderer viewport is logical; projection must match the fitted pixel frame.
+TEST(photo_view_untouched_entry_and_fitted_window_aspect) {
+  PhotoViewFixture fixture;
+  EXPECT(SDL_InitSubSystem(SDL_INIT_VIDEO));
+  SDL_Window* window = SDL_CreateWindow("Photo aspect fixture", 1920, 1080, SDL_WINDOW_HIDDEN);
+  EXPECT(window != nullptr);
+  if (!window) return;
+  fixture.input.window = window;
+  sdlfe::FrameShape shape{1024, 768, true};
+  fixture.input.shape = &shape;
+  fixture.tap(SDL_SCANCODE_F11);
+  auto& photo = mech3::states().core.photo_mode;
+  fixture.view.update();
+  fixture.nanoseconds += 100000000;
+  fixture.view.update();
+  EXPECT(!photo.has_custom_pose());
+  fixture.tap(SDL_SCANCODE_H);
+  fixture.tap(SDL_SCANCODE_F1);
+  fixture.tap(SDL_SCANCODE_EQUALS);
+  fixture.view.update();
+  EXPECT(!photo.has_custom_pose());
+  SDL_Event motion{};
+  motion.type = SDL_EVENT_MOUSE_MOTION;
+  motion.motion.xrel = 5;
+  fixture.pump.handle(motion);
+  fixture.view.update();
+  EXPECT(photo.has_custom_pose());
+  EXPECT(std::abs(photo.draw_aspect() - 4.0f / 3.0f) < 0.00001f);
+  // A resize must use the same rounded fit_rect as both scene renderers.
+  SDL_SetWindowSize(window, 1000, 700);
+  SDL_SyncWindow(window);
+  shape.frame_w = 1920; shape.frame_h = 1080;
+  fixture.tap(SDL_SCANCODE_R);
+  fixture.view.update();
+  int width = 0, height = 0;
+  SDL_GetWindowSizeInPixels(window, &width, &height);
+  const auto fitted = sdlfe::fit_rect(float(width), float(height), fixture.input.effective_shape());
+  EXPECT(std::abs(photo.draw_aspect() - fitted.w / fitted.h) < 0.00001f);
+  fixture.input.window = nullptr;
+  fixture.input.shape = nullptr;
+  SDL_DestroyWindow(window);
+  SDL_QuitSubSystem(SDL_INIT_VIDEO);
+}
+
+// Ours (#781): releases while away produce no SDL events, so old gates must not eat new presses.
+TEST(photo_view_focus_loss_forgets_released_keys_buttons_and_hotkeys) {
+  PhotoViewFixture fixture;
+  fixture.key(SDL_SCANCODE_W, true);
+  fixture.button(true);
+  fixture.key(SDL_SCANCODE_F11, true);
+  EXPECT(mech3::states().core.photo_mode.frozen());
+  SDL_Event focus{};
+  focus.type = SDL_EVENT_WINDOW_FOCUS_LOST;
+  fixture.pump.handle(focus);
+  focus.type = SDL_EVENT_WINDOW_FOCUS_GAINED;
+  fixture.pump.handle(focus);
+  fixture.tap(SDL_SCANCODE_ESCAPE);
+  fixture.eligible = false; // F11 is an ordinary game binding outside an eligible mission.
+  fixture.expect_no_keys();
+  fixture.key(SDL_SCANCODE_W, true);
+  fixture.key(SDL_SCANCODE_F11, true);
+  fixture.button(true);
+  platform::KeyEvent events[8]; uint32_t count = 8;
+  EXPECT(fixture.input.keyboard_data(events, &count) == 0);
+  EXPECT(count == 2 && events[0].ofs == 0x11 && events[0].data == 0x80 &&
+         events[1].ofs == 0x57 && events[1].data == 0x80);
+  fixture.expect_no_keys();
+  platform::MouseState mouse{};
+  EXPECT(fixture.input.mouse_state(&mouse) == 0 && mouse.buttons[0] == 0x80);
+  fixture.key(SDL_SCANCODE_W, false);
+  fixture.key(SDL_SCANCODE_F11, false);
+  fixture.button(false);
+  EXPECT(fixture.input.mouse_state(&mouse) == 0 && mouse.buttons[0] == 0);
+  count = 8;
+  EXPECT(fixture.input.keyboard_data(events, &count) == 0);
+  EXPECT(count == 2 && events[0].data == 0 && events[1].data == 0);
+  fixture.expect_no_keys();
+}
+
+// Ours (#781): clearing stale events must not turn physically held inputs into new game presses.
+TEST(photo_view_focus_regain_gates_only_current_physical_holds) {
+  PhotoViewFixture fixture;
+  fixture.key(SDL_SCANCODE_W, true);
+  fixture.button(true);
+  fixture.key(SDL_SCANCODE_F11, true);
+  fixture.input.photo_focus_state = [](bool* keys, uint32_t* buttons) {
+    keys[SDL_SCANCODE_W] = keys[SDL_SCANCODE_F11] = true;
+    *buttons = SDL_BUTTON_LMASK;
+  };
+  SDL_Event focus{};
+  focus.type = SDL_EVENT_WINDOW_FOCUS_LOST;
+  fixture.pump.handle(focus);
+  focus.type = SDL_EVENT_WINDOW_FOCUS_GAINED;
+  fixture.pump.handle(focus);
+  fixture.tap(SDL_SCANCODE_ESCAPE);
+  fixture.eligible = false;
+  fixture.key(SDL_SCANCODE_W, true, true);
+  fixture.key(SDL_SCANCODE_F11, true, true);
+  // SDL can synthesize non-repeat downs on reacquisition too.
+  fixture.key(SDL_SCANCODE_W, true);
+  fixture.key(SDL_SCANCODE_F11, true);
+  fixture.button(true);
+  fixture.expect_no_keys();
+  platform::MouseState mouse{};
+  EXPECT(fixture.input.mouse_state(&mouse) == 0 && mouse.buttons[0] == 0);
+  fixture.key(SDL_SCANCODE_W, false);
+  fixture.key(SDL_SCANCODE_F11, false);
+  fixture.button(false);
+  fixture.expect_no_keys();
+  fixture.key(SDL_SCANCODE_W, true);
+  fixture.key(SDL_SCANCODE_F11, true);
+  fixture.button(true);
+  platform::KeyEvent events[8]; uint32_t count = 8;
+  EXPECT(fixture.input.keyboard_data(events, &count) == 0);
+  EXPECT(count == 2 && events[0].ofs == 0x11 && events[1].ofs == 0x57);
+  EXPECT(fixture.input.mouse_state(&mouse) == 0 && mouse.buttons[0] == 0x80);
+  fixture.expect_no_keys();
+}
+
+// Ours (#781): the observer must clear stale release suppression even before overlay dispatch.
+TEST(photo_view_focus_loss_observer_clears_consumed_release_event) {
+  PhotoViewFixture fixture;
+  fixture.input.reserve_photo_key(0x11);
+  fixture.pump.overlay_event = [](const SDL_Event& event) { return event.type == SDL_EVENT_KEY_UP; };
+  fixture.key(SDL_SCANCODE_W, false); // consumed by a photo-independent overlay
+  fixture.pump.overlay_event = {};
+  fixture.input.reserve_photo_key(0x57);
+  SDL_Event focus{};
+  focus.type = SDL_EVENT_WINDOW_FOCUS_LOST;
+  fixture.input.observe_photo_input(focus);
+  EXPECT(!fixture.input.photo_key_blocked(0x57));
+  fixture.eligible = false;
+  // Direct lifecycle dispatch has no preceding observer to reset a stale release flag.
+  focus.type = SDL_EVENT_WINDOW_FOCUS_GAINED;
+  fixture.input.on_event(focus);
+  fixture.key(SDL_SCANCODE_W, true);
+  platform::KeyEvent events[8]; uint32_t count = 8;
+  EXPECT(fixture.input.keyboard_data(events, &count) == 0);
+  EXPECT(count == 1 && events[0].ofs == 0x11 && events[0].data == 0x80);
+}
+
+// Ours (#781): input sampled during an unfocused exit cannot override the next fresh sample.
+TEST(photo_view_focus_regain_replaces_history_recorded_while_away) {
+  PhotoViewFixture fixture;
+  fixture.tap(SDL_SCANCODE_F11);
+  SDL_Event focus{};
+  focus.type = SDL_EVENT_WINDOW_FOCUS_LOST;
+  fixture.pump.handle(focus);
+  fixture.key(SDL_SCANCODE_W, true);
+  fixture.button(true);
+  fixture.tap(SDL_SCANCODE_ESCAPE);
+  fixture.input.photo_focus_state = [](bool* keys, uint32_t* buttons) {
+    std::fill(keys, keys + SDL_SCANCODE_COUNT, false);
+    *buttons = 0;
+  };
+  focus.type = SDL_EVENT_WINDOW_FOCUS_GAINED;
+  fixture.pump.handle(focus);
+  fixture.eligible = false;
+  fixture.key(SDL_SCANCODE_W, true);
+  fixture.key(SDL_SCANCODE_F11, true);
+  fixture.button(true);
+  platform::KeyEvent events[8]; uint32_t count = 8;
+  EXPECT(fixture.input.keyboard_data(events, &count) == 0);
+  EXPECT(count == 2 && events[0].ofs == 0x11 && events[1].ofs == 0x57);
+  platform::MouseState mouse{};
+  EXPECT(fixture.input.mouse_state(&mouse) == 0 && mouse.buttons[0] == 0x80);
+  fixture.expect_no_keys();
+}
+
+// Ours (#781): never-opened photo tracking cannot change ordinary focus recovery.
+TEST(photo_view_never_opened_focus_does_not_gate_game_input) {
+  PhotoViewFixture fixture;
+  fixture.eligible = false;
+  int physical_samples = 0;
+  fixture.input.photo_focus_state = [&](bool*, uint32_t*) { ++physical_samples; };
+  fixture.key(SDL_SCANCODE_W, true);
+  fixture.button(true);
+  platform::KeyEvent events[8]; uint32_t count = 8;
+  EXPECT(fixture.input.keyboard_data(events, &count) == 0 && count == 1);
+  SDL_Event focus{};
+  focus.type = SDL_EVENT_WINDOW_FOCUS_LOST;
+  fixture.pump.handle(focus);
+  focus.type = SDL_EVENT_WINDOW_FOCUS_GAINED;
+  fixture.pump.handle(focus);
+  fixture.key(SDL_SCANCODE_W, true);
+  fixture.button(true);
+  count = 8;
+  EXPECT(fixture.input.keyboard_data(events, &count) == 0 && count == 1);
+  platform::MouseState mouse{};
+  EXPECT(fixture.input.mouse_state(&mouse) == 0 && mouse.buttons[0] == 0x80);
+  EXPECT(physical_samples == 0);
+}
+
+// Ours (#781): exercise launch admission without launching multiplayer or a game window.
+TEST(photo_view_cli_multiplayer_never_attaches_controller) {
+  sdlfe::WatchArgs watch;
+  EXPECT(sdlfe::photo_launch_allowed(watch, false, ""));
+  EXPECT(!sdlfe::photo_launch_allowed(watch, true, ""));
+  EXPECT(!sdlfe::photo_launch_allowed(watch, false, "127.0.0.1"));
+  EXPECT(!sdlfe::photo_launch_allowed(watch, true, "127.0.0.1"));
+  for (std::string sdlfe::WatchArgs::*path : {&sdlfe::WatchArgs::arena_path,
+       &sdlfe::WatchArgs::replay_path, &sdlfe::WatchArgs::replay3d_path,
+       &sdlfe::WatchArgs::benchmark_path}) {
+    watch.*path = "authored launch";
+    EXPECT(!sdlfe::photo_launch_allowed(watch, false, ""));
+    (watch.*path).clear();
+  }
 }

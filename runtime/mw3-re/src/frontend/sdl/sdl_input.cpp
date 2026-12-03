@@ -983,6 +983,7 @@ int32_t SdlInput::joystick_set_deadzone(uint32_t ofs, uint32_t dz) {
 }
 
 void SdlInput::focus_gained(uint64_t ns) {
+  if (photo_input_enabled) restore_photo_focus_input(); // Ours (#781): also covers checked focus.
   focused_ = true;
   if (held_at_loss_) released_ = false, activation_guard_ = true, gained_ns_ = ns;  // ours
   held_at_loss_ = false;
@@ -990,6 +991,7 @@ void SdlInput::focus_gained(uint64_t ns) {
 }
 
 void SdlInput::focus_lost() {
+  if (photo_input_enabled) clear_photo_focus_input(); // Ours (#781): checked focus can bypass events.
   nudges_ = 0;
   held_at_loss_ = win_ && mission_ && !released_;
   activation_guard_ = false;
@@ -1031,11 +1033,51 @@ void SdlInput::discard_loading_input() {
   controller_state_ = {};
 }
 
+void SdlInput::clear_photo_focus_input() {
+  // Ours (#781): old holds cannot establish physical state after an unfocused release.
+  // Remember only whether a photo transition needs a fresh sample on regain.
+  photo_focus_recovery_ = photo_focus_recovery_ || photo_quarantine_ || photo_blocked_buttons_ ||
+      std::any_of(std::begin(photo_blocked_keys_), std::end(photo_blocked_keys_),
+                  [](bool blocked) { return blocked; });
+  std::fill(std::begin(photo_keys_), std::end(photo_keys_), false);
+  std::fill(std::begin(photo_blocked_keys_), std::end(photo_blocked_keys_), false);
+  photo_buttons_ = photo_blocked_buttons_ = 0;
+  photo_release_event_ = false;
+}
+
+void SdlInput::restore_photo_focus_input() {
+  if (!photo_focus_recovery_) return;
+  photo_focus_recovery_ = false;
+  bool physical_keys[SDL_SCANCODE_COUNT] = {};
+  int count = 0;
+  const bool* keyboard = SDL_GetKeyboardState(&count);
+  for (int scan = 0; keyboard && scan < count && scan < SDL_SCANCODE_COUNT; ++scan)
+    physical_keys[scan] = keyboard[scan];
+  uint32_t physical_buttons = SDL_GetMouseState(nullptr, nullptr);
+  if (photo_focus_state) photo_focus_state(physical_keys, &physical_buttons);
+  // Ours (#781): a transition while unfocused may have recorded more stale events.
+  // Replace that history instead of merging it into the fresh physical sample.
+  std::fill(std::begin(photo_keys_), std::end(photo_keys_), false);
+  std::fill(std::begin(photo_blocked_keys_), std::end(photo_blocked_keys_), false);
+  photo_buttons_ = 0;
+  photo_release_event_ = false;
+  // Ours (#781): an actual hold across the focus boundary still needs a release,
+  // including synthesized non-repeat keydowns SDL may send while reacquiring focus.
+  for (int scan = 0; scan < SDL_SCANCODE_COUNT; ++scan) {
+    const uint8_t dik = dik_from_scancode(static_cast<SDL_Scancode>(scan));
+    if (dik && physical_keys[scan]) photo_blocked_keys_[dik] = true;
+  }
+  photo_blocked_buttons_ = physical_buttons;
+}
+
 // Ours (#781): observe even events consumed by overlays or the photo controller.
 // This records physical releases only; it never changes the shared dispatch order.
 void SdlInput::observe_photo_input(const SDL_Event& event) {
   if (!photo_input_enabled) return;
   photo_release_event_ = false;
+  // Ours (#781): observe lifecycle even when an earlier overlay consumes it.
+  if (event.type == SDL_EVENT_WINDOW_FOCUS_LOST) clear_photo_focus_input();
+  if (event.type == SDL_EVENT_WINDOW_FOCUS_GAINED) restore_photo_focus_input();
   if (event.type == SDL_EVENT_KEY_DOWN || event.type == SDL_EVENT_KEY_UP) {
     const uint8_t scan = dik_from_scancode(event.key.scancode);
     photo_keys_[scan] = event.type == SDL_EVENT_KEY_DOWN;

@@ -3568,16 +3568,10 @@ void draw_frozen_hud_primitive(ztwod::Object2D &object) {
         return;
     if (auto *font_text = dynamic_cast<ztwod::FontText *>(&object)) {
         if (font_text->needs_render != 0) {
-            // Render and blit via a local copy so lazy FontText rendering never
-            // mutates the live HUD object's needs_render or cached texture pointer.
+            // Ours (#781): the copy constructor acquires its own font and clears image.
+            // Normal destruction releases both rendered image and font without touching
+            // the live HUD. Per-draw ownership avoids caching borrowed mission objects.
             ztwod::FontText frozen_copy(*font_text);
-            // The implicit copy borrows the live font and cached image. Give
-            // rendering its own image and prevent destruction of the borrowed font.
-            frozen_copy.image = nullptr;
-            struct BorrowedFontScope {
-                ztwod::FontText &copy;
-                ~BorrowedFontScope() { copy.hfont = copy.named = 0; }
-            } borrowed_font{frozen_copy};
             frozen_copy.draw();
             return;
         }

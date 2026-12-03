@@ -14,6 +14,7 @@
 #include "gamez/zutil/ztimer.h"
 #include "mech3/app_engine.h"
 #include "mech3/app_states.h"
+#include "frontend/sdl/watch_launch.h"
 
 namespace sdlfe {
 namespace {
@@ -28,6 +29,12 @@ bool input_event(Uint32 type) {
          (type >= SDL_EVENT_GAMEPAD_AXIS_MOTION && type <= SDL_EVENT_GAMEPAD_BUTTON_UP);
 }
 
+}
+
+// Ours (#781): excluded launches retain their existing input interceptors and clocks.
+bool photo_launch_allowed(const WatchArgs& watch, bool network_host, const std::string& network_join) {
+  return watch.arena_path.empty() && watch.replay_path.empty() && watch.replay3d_path.empty() &&
+         !watch.benchmark_run && watch.benchmark_path.empty() && !network_host && network_join.empty();
 }
 
 // Textures remain alive through presentation. Evict only at the next frame boundary.
@@ -71,6 +78,7 @@ bool PhotoModeView::mission_eligible() const {
 void PhotoModeView::clear_input() {
   std::fill(std::begin(held_), std::end(held_), false);
   pending_ = {};
+  camera_changed_ = false; // Ours (#781): no deferred action survives focus loss or exit.
   last_ns_ = 0;
 }
 void PhotoModeView::leave() {
@@ -122,6 +130,8 @@ void PhotoModeView::capture() {
 bool PhotoModeView::handle(const SDL_Event& event) {
   if (event.type == SDL_EVENT_WINDOW_FOCUS_LOST || event.type == SDL_EVENT_WINDOW_FOCUS_GAINED) {
     focused_ = event.type == SDL_EVENT_WINDOW_FOCUS_GAINED;
+    // Ours (#781): releases while unfocused will never clear these hotkey edges.
+    std::fill(std::begin(swallowed_), std::end(swallowed_), false);
     clear_input();
     return false;
   }
@@ -137,6 +147,7 @@ bool PhotoModeView::handle(const SDL_Event& event) {
     if (!session_ && !mission_eligible()) return false;
     const auto& keys = input_.photo_hotkeys();
     const unsigned dik = dik_from_scancode(scan);
+    if (down && input_.photo_key_blocked(dik)) return true; // Ours (#781): held across focus regain.
     const unsigned mods = modifiers(event.key.mod);
     const bool photo_key = dik == keys.photo.scan && mods == keys.photo.mods;
     const bool capture_key = dik == keys.screenshot.scan && mods == keys.screenshot.mods;
@@ -172,11 +183,11 @@ bool PhotoModeView::handle(const SDL_Event& event) {
         input_.reserve_photo_key(static_cast<uint8_t>(dik));
         leave();
         break;
-      case SDL_SCANCODE_C: camera_.toggle_mode(); break;
+      case SDL_SCANCODE_C: camera_.toggle_mode(); camera_changed_ = true; break;
       case SDL_SCANCODE_TAB:
-      case SDL_SCANCODE_RIGHTBRACKET: camera_.cycle_target(1); break;
-      case SDL_SCANCODE_LEFTBRACKET: camera_.cycle_target(-1); break;
-      case SDL_SCANCODE_R: camera_.reset(); break;
+      case SDL_SCANCODE_RIGHTBRACKET: camera_.cycle_target(1); camera_changed_ = true; break;
+      case SDL_SCANCODE_LEFTBRACKET: camera_.cycle_target(-1); camera_changed_ = true; break;
+      case SDL_SCANCODE_R: camera_.reset(); camera_changed_ = true; break;
       case SDL_SCANCODE_H: mech3::states().core.photo_mode.toggle_hud_shown(); break;
       case SDL_SCANCODE_F1: legend_ = !legend_; break;
       case SDL_SCANCODE_EQUALS:
@@ -216,8 +227,18 @@ void PhotoModeView::update() {
   int left, top, width, height;
   renderer_.viewport(&left, &top, &width, &height);
   if (input_.window) SDL_GetWindowSizeInPixels(input_.window, &width, &height);
-  const float aspect = height > 0 ? float(width) / float(height) : 1.0f;
-  mech3::states().core.photo_mode.set_pose(camera_.update(pending_, seconds), aspect);
+  // Ours (#781): viewport() reports logical coordinates, while both renderers
+  // fit the 3D pixel target to the effective frame shape in the actual window.
+  const auto fitted = fit_rect(float(width), float(height), input_.effective_shape());
+  const float aspect = fitted.h > 0 ? fitted.w / fitted.h : 1.0f;
+  const bool timed_camera_input = seconds > 0 && (pending_.forward || pending_.right ||
+      pending_.up || pending_.look_right || pending_.look_down || pending_.roll || pending_.fov);
+  const bool camera_input = camera_changed_ || timed_camera_input || pending_.look_dx ||
+      pending_.look_dy || pending_.fov_steps;
+  const auto pose = camera_.update(pending_, seconds);
+  // Ours (#781): untouched frames retain exact entry matrices/FOV, including zoom.
+  if (camera_input) mech3::states().core.photo_mode.set_pose(pose, aspect);
+  camera_changed_ = false;
   pending_ = {};
 }
 

@@ -47,6 +47,11 @@ void apply_borrowed_photo_camera(zcls::Node *camera_node, const PhotoMode &photo
         return;
     }
 
+    // Ours (#781): custom poses are world-space even for a torso-parented cockpit.
+    // Borrow only the raw parent count, restored by PhotoDrawScope. Leave parent
+    // arrays, child arrays and scene lists untouched; no relink callbacks run.
+    camera_node->put<int32_t>(0x54, 0);
+    camera_data->put<uint32_t>(0x10, camera_data->get<uint32_t>(0x10) | 4u);
     const photo::Pose pose = photo_mode.pose();
     zcls::camera_set_rotation(camera_node, -pose.pitch, pose.yaw + kPi, pose.roll);
     zcls::camera_set_position(camera_node, pose.eye[0], pose.eye[1], pose.eye[2]);
@@ -195,6 +200,25 @@ void draw_photo_software(Engine &engine, Handle vehicle, bool cockpit_view, bool
     }
 }
 
+// Ours (#781): mirror draw_doubled's view-window switch. Both rectangles take
+// the same extent, so the existing scale factors stay valid and need no update.
+void set_photo_view_window(Engine &engine, Handle rectangle) {
+    const Handle data = engine.field32(engine.player_view(), 0x8);
+    for (int coordinate = 0; coordinate < 4; ++coordinate) {
+        const uint32_t value = engine.field32(rectangle, 4 * coordinate);
+        engine.set_field32(data, 0x8 + 4 * coordinate, value);
+        engine.set_field32(data, 0x18 + 4 * coordinate, value);
+    }
+    engine.set_field8(data, 0x28, 0);
+    const int32_t left = static_cast<int32_t>(engine.field32(data, 0x8));
+    const int32_t top = static_cast<int32_t>(engine.field32(data, 0xc));
+    const int32_t right = static_cast<int32_t>(engine.field32(data, 0x10));
+    const int32_t bottom = static_cast<int32_t>(engine.field32(data, 0x14));
+    const Handle window = engine.field32(data, 0x4);
+    engine.window_set_size(window, right - left, bottom - top);
+    engine.window_set_origin(window, left, top);
+}
+
 void draw_photo_doubled(Engine &engine, Handle vehicle, bool cockpit_view, bool hud_shown) {
     const Handle render_rectangle = engine.render_rect();
     const Handle display_rectangle = engine.display_rect();
@@ -231,9 +255,11 @@ void draw_photo_doubled(Engine &engine, Handle vehicle, bool cockpit_view, bool 
     engine.view_camera_refresh(engine.player_view());
     engine.scene_set_scale_b(2.0f);
     engine.scene_end(scene);
+    set_photo_view_window(engine, window_rectangle); // Ours (#781): present at the doubled size.
     engine.window_apply(engine.field32(engine.field32(engine.player_view(), 0x4), 0x38));
     engine.scene_set_scale(0, 1.0f);
     engine.scene_present();
+    set_photo_view_window(engine, render_rectangle); // Ours (#781): subsequent draws use render size.
     engine.scene_reset();
     engine.video_unlock();
     if (hud_shown) {
