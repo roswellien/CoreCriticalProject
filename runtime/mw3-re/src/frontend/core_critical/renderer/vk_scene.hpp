@@ -188,6 +188,24 @@ struct ModelInstance {
   std::array<float, 4> geometry_fog0{}, geometry_fog1{};
   float geometry_near{};
 };
+// The view a GPU model draw was recorded with, as the camera-to-world rows a
+// TL draw carries in Tl::camera_world. Haze and sky shading take the eye
+// position from that matrix's translation. ModelInstance::camera is
+// model-to-camera instead: its translation is the model's origin as seen from
+// the camera, so reading it as the eye pointed the haze and sun glow of a
+// whole frame in a direction that changed with which draw came first.
+// Returns nothing for a degenerate transform, which then gives no eye.
+inline std::optional<std::array<float, 12>> model_camera_world(const ModelInstance &model) {
+  try {
+    if (model.has_world_to_camera &&
+        mw34::tiled::matches_model_camera(model.world_to_camera, model.sun_world, model.camera))
+      return mw34::tiled::inverse_affine(model.world_to_camera);
+    // Camera to world = model to world after camera to model.
+    return mw34::tiled::compose_affine(model.sun_world, mw34::tiled::inverse_affine(model.camera));
+  } catch (const std::exception &) {
+    return std::nullopt;
+  }
+}
 struct ModelPush {
   Push base;
   std::array<float, 12> camera;
@@ -3522,11 +3540,10 @@ private:
           if (d.sun_tl)
             current = d.sun_tl;
           else if (d.model && (d.model->world || d.model->sun_eligible)) {
-            if (!current || std::memcmp(current->camera_world.data(),
-                                        d.model->camera.data(),
-                                        sizeof(d.model->camera)) != 0) {
+            const auto eye = model_camera_world(*d.model);
+            if (eye && (!current || current->camera_world != *eye)) {
               auto tl = std::make_shared<mw34::sun::Tl>();
-              tl->camera_world = d.model->camera;
+              tl->camera_world = *eye;
               tl->projection = d.model->projection;
               current = std::move(tl);
             }
@@ -3540,11 +3557,10 @@ private:
           if (d.sun_tl)
             current = d.sun_tl;
           else if (d.model && (d.model->world || d.model->sun_eligible)) {
-            if (!current || std::memcmp(current->camera_world.data(),
-                                        d.model->camera.data(),
-                                        sizeof(d.model->camera)) != 0) {
+            const auto eye = model_camera_world(*d.model);
+            if (eye && (!current || current->camera_world != *eye)) {
               auto tl = std::make_shared<mw34::sun::Tl>();
-              tl->camera_world = d.model->camera;
+              tl->camera_world = *eye;
               tl->projection = d.model->projection;
               current = std::move(tl);
             }
@@ -3559,9 +3575,11 @@ private:
           break;
         }
         if (d.model && (d.model->world || d.model->sun_eligible)) {
-          skyEye = d.model->camera;
-          skyEyeValid = true;
-          break;
+          if (const auto eye = model_camera_world(*d.model)) {
+            skyEye = *eye;
+            skyEyeValid = true;
+            break;
+          }
         }
       }
     }

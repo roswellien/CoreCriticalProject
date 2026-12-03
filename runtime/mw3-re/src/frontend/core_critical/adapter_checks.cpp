@@ -5127,6 +5127,7 @@ int main(int argc, char **argv) {
       check_radial_world_visibility();
       check_radial_model_views(window, backend);
       check_campaign_fog_color();
+      check_model_sky_eye();
       check_distance_fog(window, backend);
       check_owned_rigid_capture(window, backend);
       check_strict_geometry(window, backend);
