@@ -5700,6 +5700,8 @@ TEST(mission_c1m1_hud_zoom_drawn_headless) {
 // sees its own exact scale, grown once a step.
 TEST(mission_c1m1_hud_zoom_opens_between_steps_headless) {
   if (!have_game()) return;
+  // The blend between fixed steps: nothing to check when each frame is a step.
+  if (!mech3::fixed_step_enabled()) return;
   SavedMounts keep;
   zutl::mounts() = zutl::Mounts{};
   zutl::mount(MW3_GAME_DIR);
@@ -5837,7 +5839,10 @@ TEST(mission_c1m1_hud_zoom_opens_between_steps_headless) {
     mech3::HudTarget& t = h.target;
     const ztwod::Rect full = z.rect;
     const float cx = (full.left + full.right) * 0.5f, cy = (full.top + full.bottom) * 0.5f;
-    const float reach = static_cast<float>(full.right - full.left);  // past the window's edge
+    // Corners outside the drawn circle (radius a quarter of the width), and
+    // the two slanted edges crossing it (0.4 / sqrt 5 of the width from the
+    // center), so the round cut keeps visible pieces of lines.
+    const float reach = static_cast<float>(full.right - full.left) * 0.4f;
     const float corners[3][2] = {{cx, cy - reach}, {cx - reach, cy + reach}, {cx + reach, cy + reach}};
     t.triangle_in_zoom = true;
     t.triangle_round = round;
@@ -5853,13 +5858,16 @@ TEST(mission_c1m1_hud_zoom_opens_between_steps_headless) {
     if (!rect_followed) ++triangle_cut_wrong;
     if (round) {
       const float radius = (drawn.right - drawn.left) * 0.5f + 1.5f;
+      int visible = 0;
       for (ztwod::Line2D& l : t.lines) {
         if (l.flags & ztwod::kHidden) continue;
+        ++visible;
         const float ends[2][2] = {{static_cast<float>(l.get_x()), static_cast<float>(l.get_y())},
                                   {static_cast<float>(l.end_x), static_cast<float>(l.end_y)}};
         for (const auto& e : ends)
           if (std::hypot(e[0] - cx, e[1] - cy) > radius) ++triangle_cut_wrong;
       }
+      if (visible < 2) ++triangle_cut_wrong;  // the two slanted edges cross the circle
     }
     t.cut_back();
     z.rect = full;

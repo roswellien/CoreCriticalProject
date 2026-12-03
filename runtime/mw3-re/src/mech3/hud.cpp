@@ -2977,7 +2977,9 @@ void HudZoomWindow::update(float dt) {
 }
 
 void HudZoomWindow::grow(float dt) {
-  if (hud_in_steps()) zoom_before_step = zoom;  // ours (#715): the drawn scale's other end
+  // Ours (#715): the drawn scale's other end. Kept in both modes, so it is the
+  // scale before the latest grow whether that ran in a step or a frame.
+  zoom_before_step = zoom;
   const bool hidden = (flags & ztwod::kHidden) != 0;
   zoom -= dt * (hidden ? 7.0f : -4.8f);
   if (zoom > 1.0f) zoom = 1.0f;
