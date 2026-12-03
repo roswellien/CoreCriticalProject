@@ -3005,16 +3005,23 @@ void HudZoomWindow::step_done(uint32_t step_number) {
 
 void HudZoomWindow::draw_begin(float alpha) {
   draw_end();  // a blend left open (its draw_end missed) never becomes the step's state
-  // Shut at both ends of the blend: nothing is drawn (draw3d returns while
-  // hidden at scale 0), so there is nothing to size.
-  const bool shut_at_both_ends = (flags & ztwod::kHidden) && zoom == 0.0f && zoom_before_step == 0.0f;
-  if (shut_at_both_ends) return;
-  zoom_exact = zoom;
-  drawing_blended = true;
   // Not stepped on the latest step (the view just came back to this mech, or
   // the fixed step just came back on): its two ends are out of date until its
   // next step, so it is drawn at its own size, unblended.
   const bool current_with_the_steps = last_step_number == hud_step_number() && !left_steps;
+  // The step that found the window shut, right after one that still sized it:
+  // the rect lags the scale by a step (follow runs before grow), so its last
+  // size (0.07 of full) has not been shrunk to nothing yet. Drawn shrinking
+  // from that size to 0 over this interval, so the window doesn't vanish
+  // from a few pixels. This draws one interval past the step where the
+  // original stops drawing it; the steps' own state is untouched.
+  const bool closing_tail = current_with_the_steps && rect_zoom_current == 0.0f && rect_zoom_previous > 0.0f;
+  // Shut at both ends of the blend: nothing is drawn (draw3d returns while
+  // hidden at scale 0), so there is nothing to size.
+  const bool shut_at_both_ends = (flags & ztwod::kHidden) && zoom == 0.0f && zoom_before_step == 0.0f;
+  if (shut_at_both_ends && !closing_tail) return;
+  zoom_exact = zoom;
+  drawing_blended = true;
   if (!current_with_the_steps) alpha = 1.0f;  // the reader blend below: the exact scale
   const float drawn_rect_zoom = current_with_the_steps
                                     ? rect_zoom_previous + (rect_zoom_current - rect_zoom_previous) * alpha
@@ -3024,6 +3031,9 @@ void HudZoomWindow::draw_begin(float alpha) {
   // The draw's other readers of the scale (the light at full size, the early
   // returns while shut) see the blend of grow's two step values.
   zoom = zoom_before_step + (zoom_exact - zoom_before_step) * alpha;
+  // In the closing tail both of grow's ends are 0, which would skip the draw;
+  // the draw follows the shrinking rect instead, reaching 0 at the next step.
+  if (shut_at_both_ends) zoom = drawn_rect_zoom;
 }
 
 void HudZoomWindow::draw_end() {

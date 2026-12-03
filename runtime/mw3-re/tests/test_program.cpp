@@ -5819,6 +5819,33 @@ TEST(mission_c1m1_hud_zoom_opens_between_steps_headless) {
     z.draw_end();
     const bool put_back = same_rect(z.rect, step_rect) && z.zoom == 0.7f && !z.drawing_blended;
     if (!blended_to_another_size || !put_back) ++missed_step_blends;
+    // Closing: the step that finds the window shut still has the last size the
+    // rect lagged at (0.07), so it is drawn shrinking from that to nothing, and
+    // nothing at the step's end; a step after that draws nothing at all.
+    const auto kept_flags = z.flags;
+    const float kept_zoom_before_step = z.zoom_before_step;
+    z.flags |= ztwod::kHidden;
+    z.zoom = 0.07f;
+    z.follow(z.rect_args[0] + z.base_w / 2, z.rect_args[1] + z.base_h / 2);  // the last sized step
+    const int32_t last_sized_width = z.rect.right - z.rect.left;
+    z.left_steps = false, z.shut_this_step = false;
+    z.last_step_number = mech3::hud_step_number();
+    z.zoom = 0.0f, z.zoom_before_step = 0.0f;
+    z.rect_zoom_previous = 0.07f, z.rect_zoom_current = 0.0f;
+    z.draw_begin(0.5f);
+    const bool tail_drawn = z.drawing_blended && z.zoom > 0.0f && z.zoom < 0.07f &&
+                            z.rect.right - z.rect.left < last_sized_width;
+    z.draw_end();
+    z.draw_begin(1.0f);
+    const bool gone_at_step = z.zoom == 0.0f;
+    z.draw_end();
+    z.rect_zoom_previous = 0.0f;
+    z.draw_begin(0.5f);
+    const bool nothing_after = !z.drawing_blended && z.zoom == 0.0f;
+    z.draw_end();
+    if (!tail_drawn || !gone_at_step || !nothing_after) ++missed_step_blends;
+    z.flags = kept_flags;
+    z.zoom_before_step = kept_zoom_before_step;
     z.zoom_exact = kept_zoom_exact;
     // Back at full size: this check runs only while the window is fully open
     // (zoom and zoom_before_step 1), so follow at scale 1 from its own last
