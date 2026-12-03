@@ -1550,6 +1550,13 @@ public:
   }
 
   void capture_next(const char *path) override { capture_path_ = path; }
+  // Ours (#781): detail time belongs to presentation, never the held guest timer.
+  void set_photo_time_hold(bool held) override {
+    if (benchmark_run_ && benchmark_run_->armed()) return;
+    const double wall_seconds = bridge_config_.detail_fixed_time ? 0.0 :
+        std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    photo_detail_time_.hold(held, wall_seconds);
+  }
   void viewport(int *x, int *y, int *width, int *height) const override {
     *x = viewport_[0];
     *y = viewport_[1];
@@ -2412,7 +2419,16 @@ private:
     flush();
     complete_local_light_packets();
     const auto capture = [&] { renderer_->capture_fullres_bgra(bgra, w, h); };
-    if (worker_)
+    // Ours (#781): optional PNG failures must not poison the render-worker queue.
+    // Keep legacy BMP and held-frame exception behavior on the original branch.
+    if (png_readback_ && worker_) {
+      std::exception_ptr failure;
+      worker_->call([&] {
+        try { capture(); }
+        catch (...) { failure = std::current_exception(); }
+      });
+      if (failure) std::rethrow_exception(failure);
+    } else if (worker_)
       worker_->call(capture);
     else
       capture();
@@ -2485,6 +2501,20 @@ private:
 #include "frame_presentation.inc"
 
 private:
+  // Ours (#781): retain the existing output-size resolve while containing optional
+  // readback errors inside the worker job. The borrow never outlives read_back().
+  bool read_png_pixels(std::vector<uint32_t>* pixels, int* width, int* height) override {
+    png_readback_ = true;
+    try {
+      const bool captured = read_back(pixels, width, height);
+      png_readback_ = false;
+      return captured;
+    } catch (...) {
+      png_readback_ = false;
+      throw;
+    }
+  }
+
   // Makes a texture slot and uploads its first pixels; create_texture is the
   // game's entry point, this one also says what the texture holds.
   int32_t create_sourced_texture(int width, int height, const uint8_t *rgba,
@@ -2756,8 +2786,16 @@ private:
       apply_pending_test_switches();
     }
     scene_.detail_settings = surface_detail_settings();
-    scene_.detail_time = mw34::detail::presentation_time(
-        detail_frame_++, bridge_config_.detail_fixed_time, benchmark_time_);
+    // Ours (#781): benchmark playback retains its original timestamp/counter path.
+    if (benchmark_time_ || (benchmark_run_ && benchmark_run_->armed())) {
+      scene_.detail_time = mw34::detail::presentation_time(
+          detail_frame_++, bridge_config_.detail_fixed_time, benchmark_time_);
+    } else if (photo_detail_time_.held()) {
+      scene_.detail_time = photo_detail_time_.sample(0.0);
+    } else {
+      scene_.detail_time = photo_detail_time_.sample(mw34::detail::presentation_time(
+          detail_frame_++, bridge_config_.detail_fixed_time, benchmark_time_));
+    }
     if (scene_.width) {
       return;
     }
@@ -3530,6 +3568,8 @@ private:
   mw34::timing::ProducerResourceTiming producer_resource_timing_{};
   std::uint64_t render_ticks_{}, transport_ticks_{};
   std::uint64_t detail_frame_{};
+  sdlfe::PhotoDetailTime photo_detail_time_;  // Ours (#781): renderer-owned hold/rebase
+  bool png_readback_{};  // Ours (#781): producer-only capture exception policy
   std::uint64_t worker_render_ticks_{}, worker_present_ticks_{};
   std::uint64_t gpu_sharp_draws_{}, render_calls_{};
   std::uint64_t prepared_emit_ticks_{}, append_ticks_{};

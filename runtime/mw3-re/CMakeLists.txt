@@ -867,6 +867,7 @@ if(SDL3_FOUND)
     src/frontend/sdl/editor_context.cpp
     src/frontend/sdl/editor_forms_imgui.cpp
     src/frontend/sdl/sdl_render3d.cpp
+    src/frontend/sdl/screenshot.cpp  # Ours (#781): owned PNG publication
     src/frontend/sdl/sdl_sound.cpp
     src/frontend/sdl/sdl_vfw.cpp
     src/frontend/sdl/net_enet.cpp
@@ -1096,6 +1097,7 @@ if(SDL3_FOUND)
       tests/test_sdl_new_world.cpp
       tests/test_win_cmdline.cpp
       tests/test_log_start.cpp
+      tests/test_screenshot.cpp  # Ours (#781): authored pixels and real writer failures
       src/frontend/sdl/sdl_update.cpp
       src/frontend/sdl/sdl_restart.cpp
       src/frontend/sdl/crash_report.cpp
