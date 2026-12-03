@@ -1314,6 +1314,7 @@ public:
         environment_.get(), lighting_id);
     const bool profile_active =
         campaign_enabled_ && resolved.has_profile && resolved.environment;
+    lighting_.hemisphere_base_ambient = lighting_.ambient;
     const bool sun_test_applied = mw34::sun::apply_test_override(
         lighting_, sun_test_, lighting_id, profile_active);
     lighting_.hemisphere = mw34::sun::hemisphere_mission_requested(
