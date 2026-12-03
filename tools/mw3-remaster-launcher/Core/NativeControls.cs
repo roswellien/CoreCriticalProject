@@ -73,11 +73,40 @@ public static class NativeControls
             new ControllerProfiles(dataRoot).Load(), log, runtime);
 
     /// <param name="runtime">The staged runtime's contract; without one (older callers, tests) the runtime is
-    /// taken to read input bindings v1 only, so no lancemate rows are written.</param>
+    /// taken to read input bindings v1 only, so no lancemate or photo rows are written.</param>
     internal static string? PrepareLaunch(string dataRoot, string writeDirectory, string gameDirectory,
         LauncherSettings settings, ControlProfile? profile, ControllerProfile controllerProfile, Action<string> log,
         Mw3ReRuntimeContract? runtime = null)
     {
+        if (runtime?.SupportsPhotoHotkeys != true && profile != null)
+        {
+            // Old readers reserve F9/F11 in physical rows as well as rejecting HOTKEY rows.
+            var reservedCombo = profile.Bindings.Values.Any(binding => (binding.Combos ?? []).Any(combo =>
+                combo.Inputs.Any(input => input.Kind == ControlComboInputKind.Key && input.Code is 0x43 or 0x57)));
+            var reservedLancemate = runtime?.SupportsInputKeyRows == true &&
+                profile.LancemateBindings?.Values.Any(binding =>
+                    (binding.Primary & 255) is 0x43 or 0x57 || (binding.Secondary & 255) is 0x43 or 0x57) == true;
+            if (reservedCombo || reservedLancemate)
+                throw new InvalidDataException("F9/F11 input rows need a newer MW3-RE runtime. Change them in Controls or update MW3-RE.");
+        }
+        // Ours (#781): imported game-map clashes keep runtime priority, but conflicting sidecar rows
+        // would fail the reader. Check those before changing the profile's settings files.
+        if (runtime?.SupportsPhotoHotkeys == true && profile != null)
+        {
+            var hotkeys = profile.PhotoHotkeys ?? new();
+            foreach (var action in PhotoHotkeys.Actions)
+            {
+                var key = hotkeys.Get(action.Name);
+                var comboClash = profile.Bindings.Values.Any(binding =>
+                    (binding.Combos ?? []).Any(combo => PhotoHotkeys.ComboUses(combo, key)));
+                var lancemateClash = profile.LancemateBindings?.Values.Any(binding =>
+                    binding.Primary == key || binding.Secondary == key) == true;
+                if (comboClash || lancemateClash)
+                    throw new InvalidDataException("Photo keys conflict with input rows. Change them in Controls before launching.");
+            }
+            if (ControlProfiles.PhotoConflicts(profile).Count > 0)
+                log("Photo keys overlap game controls; photo keys take priority in missions. Change them in Controls.");
+        }
         var settingsPath = Path.Combine(writeDirectory, "settings.reg");
         var restorePath = Path.Combine(writeDirectory, RestoreFile);
         var settingsText = File.Exists(settingsPath) ? ReadSettings(settingsPath) : "";
@@ -171,6 +200,8 @@ public static class NativeControls
             log("Applied launcher key and mouse bindings to MW3-RE's per-profile controls files.");
         }
 
+        if (inputProfile?.PhotoHotkeys is { IsDefault: false } && runtime?.SupportsPhotoHotkeys != true)
+            log("Saved photo keys need a newer MW3-RE runtime; this launch keeps the runtime defaults.");
         var inputPath = ExportInputBindings(writeDirectory, inputProfile, runtime, out var bindingCount);
         var jumpJetsState = jumpJets.HasValue ? (jumpJets.Value ? "enabled" : "disabled") : "use game setting";
         log($"Applied {bindingCount} extended MW3-RE input binding(s). MW2JJets: {jumpJetsState}.");
@@ -188,7 +219,9 @@ public static class NativeControls
         // picks; the controls screen says so.
         var lancemateRows = profile != null && runtime?.SupportsInputKeyRows == true &&
             ControlProfiles.HasCustomLancemateKeys(profile);
-        if (profile == null || !(ControlProfiles.UsesExtendedInputBindings(profile) || lancemateRows))
+        // Ours (#781): older readers reject HOTKEY rows. Rebuild or remove the session file on every launch.
+        var photoRows = profile?.PhotoHotkeys is { IsDefault: false } && runtime?.SupportsPhotoHotkeys == true;
+        if (profile == null || !(ControlProfiles.UsesExtendedInputBindings(profile) || lancemateRows || photoRows))
         {
             PackStorage.EnsureNoLinks(path);
             PackStorage.EnsureNoLinks(path + ".previous");
@@ -220,6 +253,13 @@ public static class NativeControls
             }
         }
         if (lancemateRows) count += AppendLancemateRows(text, profile.LancemateBindings!);
+        if (photoRows)
+            foreach (var action in PhotoHotkeys.Actions)
+            {
+                var key = profile.PhotoHotkeys!.Get(action.Name);
+                text.Append(CultureInfo.InvariantCulture, $"HOTKEY {action.Name} {(key >> 8) & 7} K:{key & 255:X2}\n");
+                count++;
+            }
         ControlProfiles.AtomicWrite(path, text.ToString());
         return path;
     }

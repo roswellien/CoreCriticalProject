@@ -33,12 +33,12 @@ static class ControlProfileChecks
             Check(doc.ActiveId == null && doc.Profiles.Count == 2, "Optional layouts missing or auto-enabled");
             var mw5 = doc.Profiles.Single(p => p.Id == ControlPresets.Mw5Id);
             var defaults = doc.Profiles.Single(p => p.Id == Mw3DefaultControls.Id);
-            Check(defaults.Bindings.Count == 105 && ControlProfiles.Conflicts(defaults).Count == 0, "MW3 defaults incomplete or conflicting");
+            Check(defaults.Bindings.Count == 105 && GameConflicts(defaults).Count == 0, "MW3 defaults incomplete or conflicting");
             Check(defaults.Bindings["CMD_THROTTLE_UP"].Primary == 0xc8 && defaults.Bindings["CMD_THROTTLE1"].Primary == 2 &&
                 defaults.Bindings["CMD_THROTTLE0"].Primary == 11 && defaults.Bindings["CMD_TRIGGER1"].Primary == 0x39 &&
                 defaults.Bindings["CMD_TRIGGER1"].Mouse == 1 && defaults.Bindings["CMD_TRIGGER1"].Joystick == 1 &&
                 defaults.Bindings["CMD_CENTER_TORSO"].Primary == 0x435, "Original MW3 defaults changed");
-            Check(mw5.Bindings.Count == 105 && ControlProfiles.Conflicts(mw5).Count == 0, "MW5 layout incomplete or conflicting");
+            Check(mw5.Bindings.Count == 105 && GameConflicts(mw5).Count == 0, "MW5 layout incomplete or conflicting");
             Check(mw5.Bindings["CMD_FREELOOK"].Primary == 0 && mw5.Bindings["CMD_FREELOOK"].Mouse == 2 &&
                 !mw5.Bindings.Values.Any(b => b.Primary == 0x26 || b.Secondary == 0x26),
                 "MW5-style freelook conflicts with the default L headlight toggle");
@@ -69,6 +69,7 @@ static class ControlProfileChecks
                 "Unexpected MW5-style directional combos.");
             CheckLegacyMigration(Path.Combine(root, "migration"));
             CheckLancemateBindings(Path.Combine(root, "lancemates"));
+            CheckPhotoHotkeys(Path.Combine(root, "photo"));
             CheckComboValidation();
             CheckProfileBudget(Path.Combine(root, "full"));
             mw5.Name = "Edited MW5"; mw5.Bindings["CMD_THROTTLE_UP"].Primary = 0;
@@ -88,7 +89,7 @@ static class ControlProfileChecks
                 "Existing library did not gain the optional MW3 default safely");
             var p = ControlProfiles.ImportRegistry(text);
             Check(p.Bindings.Count == 105 && p.Bindings.Values.All(b => b.Primary == 0x1e && b.Secondary == 0x21e && b.Mouse == 2 && b.Joystick == 5), "Button packing changed");
-            Check(ControlProfiles.Conflicts(p).Count == 3, "Shared keys and mouse inputs not detected");
+            Check(GameConflicts(p).Count == 3, "Shared keys and mouse inputs not detected");
             var copy = ControlProfiles.Clone(p, "Independent");
             copy.Bindings["CMD_THROTTLE_UP"].Primary = 0;
             Check(p.Bindings["CMD_THROTTLE_UP"].Primary == 0x1e && copy.Id != p.Id, "Layouts share mutable bindings");
@@ -235,6 +236,7 @@ static class ControlProfileChecks
                 profile => profile.Bindings["CMD_RETICULE_ZOOM"].Mouse = 0,
                 profile => profile.Bindings["CMD_JJ_LEFT"].Combos = [Chord(KeyInput(0x1e), KeyInput(0x39))],
                 profile => profile.Mw2JumpJets = false,
+                profile => profile.PhotoHotkeys!.Photo = 0x23b,
                 profile => // #693: a lancemate key moved
                 {
                     ControlProfiles.EnsureLancemateBindings(profile);
@@ -282,7 +284,7 @@ static class ControlProfileChecks
         var doc = new ControlDocument { Profiles = [profile] };
         manual.Combos = [Chord(MouseInput(1), KeyInput(0x39)), Chord(KeyInput(0x58), KeyInput(0x39))];
         ControlProfiles.Validate(doc);
-        Check(ControlProfiles.Conflicts(profile).Count == 0,
+        Check(GameConflicts(profile).Count == 0,
             "Distinct overlapping combos or overlapping single inputs conflict.");
         var copy = ControlProfiles.Clone(profile, "Independent combos");
         var copiedCombo = copy.Bindings["CMD_JJ_LEFT"].Combos[0];
@@ -296,11 +298,11 @@ static class ControlProfileChecks
         var reversed = Chord(forward.Combos[0].Inputs.AsEnumerable().Reverse().ToArray());
         reversed.Suppress = false;
         manual.Combos = [reversed];
-        Check(ControlProfiles.Conflicts(profile).Count == 1, "Reordered combo conflict was hidden.");
+        Check(GameConflicts(profile).Count == 1, "Reordered combo conflict was hidden.");
         Invalid(() => ControlProfiles.Validate(doc));
         manual.Combos = null;
         forward.Combos.Add(reversed);
-        Check(ControlProfiles.Conflicts(profile).Count == 1, "Duplicate combo within one action was hidden.");
+        Check(GameConflicts(profile).Count == 1, "Duplicate combo within one action was hidden.");
         Invalid(() => ControlProfiles.Validate(doc));
         forward.Combos.RemoveAt(1);
         foreach (var mouse in Enumerable.Range(1, 7))
@@ -308,7 +310,7 @@ static class ControlProfileChecks
             var fixture = Mw3DefaultControls.Create();
             fixture.Bindings["CMD_TRIGGER1"].Mouse = mouse;
             fixture.Bindings["CMD_FIREMODE"].Mouse = mouse;
-            Check(ControlProfiles.Conflicts(fixture).Any(conflict =>
+            Check(GameConflicts(fixture).Any(conflict =>
                 conflict.StartsWith(ControlKeys.MouseLabel(mouse) + ": ", StringComparison.Ordinal)),
                 "A duplicate mouse binding was missed.");
             var mouseDoc = new ControlDocument { Profiles = [fixture] };
@@ -324,9 +326,7 @@ static class ControlProfileChecks
             new[] { MouseInput(6), MouseInput(7) },
             new[] { KeyInput(0), MouseInput(1) },
             new[] { KeyInput(0x439), MouseInput(1) },
-            new[] { KeyInput(0x43), MouseInput(1) },
             new[] { KeyInput(0x44), MouseInput(1) },
-            new[] { KeyInput(0x57), MouseInput(1) },
             new[] { KeyInput(1), MouseInput(0) },
             new[] { KeyInput(1), MouseInput(8) },
             new[] { KeyInput(1), new ControlComboInput((ControlComboInputKind)7, 1) }
@@ -439,7 +439,7 @@ static class ControlProfileChecks
         bad.LancemateBindings!["CMD_LANCE_SELECT1"].Mouse = 2;
         Invalid(() => ControlProfiles.Validate(new() { Profiles = new() { bad } }));
         bad = ControlProfiles.Clone(loaded, "Bad");
-        bad.LancemateBindings!["CMD_LANCE_SELECT1"].Primary = 0x57; // F11, the game's own
+        bad.LancemateBindings!["CMD_LANCE_SELECT1"].Primary = 0x44; // F10 stays reserved
         Invalid(() => ControlProfiles.Validate(new() { Profiles = new() { bad } }));
         bad = ControlProfiles.Clone(loaded, "Bad");
         bad.LancemateBindings!.Remove("CMD_LANCE_SELECT4");
@@ -465,8 +465,8 @@ static class ControlProfileChecks
     private static void CheckLancemateClashes()
     {
         var profile = Mw3DefaultControls.Create(); // THROTTLE1-4 and the lancemates on 1-4
-        Check(ControlProfiles.Conflicts(profile).Count == 0 && ControlPresets.Mw5() is var mw5 &&
-            ControlProfiles.Conflicts(mw5).Count == 0, "Lancemates on the presets' or weapon groups' keys reported as clashes");
+        Check(GameConflicts(profile).Count == 0 && ControlPresets.Mw5() is var mw5 &&
+            GameConflicts(mw5).Count == 0, "Lancemates on the presets' or weapon groups' keys reported as clashes");
         Check(ControlProfiles.KeyClash(profile, "CMD_LANCE_SELECT1", 0x0a) == null, "Lancemate refused THROTTLE9's key");
         Check(ControlProfiles.KeyClash(profile, "CMD_LANCE_SELECT1", 0x03)?.Name == "CMD_LANCE_SELECT2",
             "Two lancemates may share a key");
@@ -479,7 +479,7 @@ static class ControlProfileChecks
             "Two original commands may share a key");
         // 1 on THROTTLE1, lancemate 1 and the fire button: reported, though the first two may share.
         profile.Bindings["CMD_TRIGGER1"].Primary = 0x02;
-        Check(ControlProfiles.Conflicts(profile).Count == 1 && ControlProfiles.Conflicts(profile)[0].Contains("Select lancemate 1"),
+        Check(GameConflicts(profile).Count == 1 && GameConflicts(profile)[0].Contains("Select lancemate 1"),
             "A permitted pair hid a clash");
         profile.Bindings["CMD_TRIGGER1"].Primary = trigger;
         profile.Bindings["CMD_WEPGRP_1"].Mouse = 5;
@@ -490,6 +490,82 @@ static class ControlProfileChecks
     private static ControlComboInput KeyInput(int scan) => new(ControlComboInputKind.Key, scan);
     private static ControlComboInput MouseInput(int mouse) => new(ControlComboInputKind.Mouse, mouse);
     private static ControlCombo Chord(params ControlComboInput[] inputs) => new() { Inputs = [.. inputs] };
+
+    private static IReadOnlyList<string> GameConflicts(ControlProfile profile) =>
+        ControlProfiles.Conflicts(profile).Where(row => !row.StartsWith("Photo mode: ", StringComparison.Ordinal) &&
+            !row.StartsWith("Screenshot: ", StringComparison.Ordinal)).ToArray();
+
+    // Ours (#781): old profiles retain their game map; photo keys are separate frontend settings.
+    private static void CheckPhotoHotkeys(string root)
+    {
+        var store = new ControlProfiles(root);
+        var profile = Mw3DefaultControls.Create();
+        var original = ControlProfiles.Preset(profile);
+        profile.PhotoHotkeys = null;
+        var doc = new ControlDocument { Profiles = [profile], ActiveId = profile.Id };
+        store.Save(doc);
+        profile = store.LoadForLaunch().Profiles.Single();
+        Check(profile.PhotoHotkeys is { Photo: 0x57, Screenshot: 0x43, IsDefault: true }, "Old profile lost photo defaults");
+        Check(profile.Bindings.Count == 105 && ControlProfiles.Preset(profile) == original, "Photo migration changed game commands");
+        // A partial optional section retains the other key's default.
+        var path = Path.Combine(root, "controls", "mw3", "profiles.json");
+        var saved = JsonNode.Parse(File.ReadAllText(path));
+        saved["Profiles"][0]["PhotoHotkeys"] = new JsonObject { ["Photo"] = 0x23b };
+        File.WriteAllText(path, saved.ToJsonString());
+        Check(store.LoadForLaunch().Profiles[0].PhotoHotkeys is { Photo: 0x23b, Screenshot: 0x43 }, "Partial photo defaults wrong");
+
+        Check(ControlProfiles.KeyConflict(profile, "CMD_TRIGGER1", 0x57) == "Photo mode", "Game key took photo key");
+        Check(ControlProfiles.KeyConflict(profile, "CMD_LANCE_SELECT1", 0x43) == "Screenshot", "Lancemate took screenshot key");
+        Check(ControlProfiles.KeyConflict(profile, "PHOTO", 0x43) == "Screenshot", "Photo keys may share a key");
+        Check(ControlProfiles.KeyConflict(profile, "PHOTO", profile.Bindings["CMD_TRIGGER1"].Primary) != null, "Photo took a game key");
+        Check(ControlProfiles.KeyConflict(profile, "PHOTO", 2) != null, "Throttle/lancemate sharing hid photo conflict");
+
+        profile.Bindings["CMD_DIRECT_PAUSE"].Primary = 0;
+        profile.Bindings["CMD_DIRECT_POCKET"].Primary = 0;
+        profile.PhotoHotkeys.Photo = 0x23b;
+        profile.PhotoHotkeys.Screenshot = 0x63c;
+        Check(ControlProfiles.KeyConflict(profile, "CMD_TRIGGER1", 0x57) == null &&
+            ControlProfiles.KeyConflict(profile, "CMD_TRIGGER1", 0x43) == null, "Moved photo keys still reserve F9/F11");
+        Check(ControlKeys.Capture(Key.F11, ModifierKeys.None) == 0x57 &&
+            ControlKeys.CapturePhysical(Key.F9) == 0x43 && ControlKeys.Capture(Key.F9, ModifierKeys.Shift) == 0x443,
+            "F9/F11 capture still reserved");
+        foreach (var capture in new Action[] { () => ControlKeys.Capture(Key.F10, ModifierKeys.None), () => ControlKeys.CapturePhysical(Key.F10) })
+        {
+            try { capture(); throw new Exception("F10 captured"); }
+            catch (InvalidOperationException) { }
+        }
+
+        var combo = Chord(KeyInput(0x9d), KeyInput(0x3b), MouseInput(1));
+        Check(ControlProfiles.PhotoComboConflict(profile, combo) == "Photo mode", "Combo may use photo key");
+        profile.Bindings["CMD_TRIGGER1"].Combos = [combo];
+        Check(ControlProfiles.KeyConflict(profile, "PHOTO", 0x23b) != null && ControlProfiles.PhotoConflicts(profile).Count == 1,
+            "Photo assignment ignored modified combo use");
+        Check(!PhotoHotkeys.ComboUses(Chord(KeyInput(0x2a), KeyInput(0x3b)), 0x23b) &&
+            PhotoHotkeys.ComboUses(Chord(KeyInput(0x57), KeyInput(0x1e)), 0x57), "Combo modifiers differ from runtime");
+        profile.Bindings["CMD_TRIGGER1"].Combos = null;
+        profile.Bindings["CMD_TRIGGER1"].Secondary = 0x23b;
+        Check(ControlProfiles.PhotoConflicts(profile).Count == 1, "Secondary key conflict hidden");
+        // Imported conflicts survive load/save and are reported; never rewrite the game key.
+        store.Save(new ControlDocument { Profiles = [profile] });
+        var loaded = store.LoadForLaunch().Profiles[0];
+        Check(loaded.PhotoHotkeys.Photo == 0x23b && loaded.Bindings["CMD_TRIGGER1"].Secondary == 0x23b &&
+            ControlProfiles.Conflicts(loaded).Any(row => row.Contains("Photo mode")), "Imported conflict silently rewritten");
+        var clone = ControlProfiles.Clone(loaded, "Independent photo keys");
+        clone.PhotoHotkeys.Photo = 0x13b;
+        Check(loaded.PhotoHotkeys.Photo == 0x23b && clone.PhotoHotkeys.Screenshot == 0x63c, "Clone shares photo settings");
+        ControlProfiles.ResetToOriginal(clone, Mw3DefaultControls.Create());
+        Check(clone.PhotoHotkeys.IsDefault, "Reset kept custom photo keys");
+        foreach (var key in new[] { 0, -1, 0x100, 0x800, 0x44, 0x244, 0x43 })
+        {
+            var bad = ControlProfiles.Clone(profile, "Bad photo key");
+            bad.PhotoHotkeys.Photo = key;
+            if (key == 0x43) bad.PhotoHotkeys.Screenshot = key;
+            Invalid(() => ControlProfiles.Validate(new ControlDocument { Profiles = [bad] }));
+        }
+        Check(ControlProfiles.Preset(profile).Contains("CMD_TRIGGER1") && !ControlProfiles.Preset(profile).Contains("HOTKEY"),
+            "Photo keys leaked into game preset");
+        Console.WriteLine("Photo profile defaults, round-trip, clone, reset, conflicts and key reuse checks passed.");
+    }
 
     private static void Check(bool value, string message)
     {

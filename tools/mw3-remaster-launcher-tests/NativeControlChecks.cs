@@ -24,6 +24,7 @@ internal static class NativeControlChecks
                 "Reading launch controls seeded or changed the user's controls library.");
             CheckExtendedBindings(Path.Combine(root, "extended"), game);
             CheckLancemateRows(Path.Combine(root, "lancemates"), game);
+            CheckPhotoRows(Path.Combine(root, "photo"), game);
             CheckGameOptions(Path.Combine(root, "jump-jets"), game);
 
             var originalMap = "hex:" + string.Join(',', Enumerable.Repeat("00", 167 * sizeof(uint)));
@@ -203,7 +204,7 @@ internal static class NativeControlChecks
             ["dependencies"] = new JsonArray(),
             ["files"] = pins,
             ["provenance"] = new JsonObject { ["source_commit"] = new string('a', 40), ["build_id"] = "authored-build", ["builder"] = "fixture" },
-            ["capabilities"] = new JsonObject { ["input-bindings"] = versions }
+            ["capabilities"] = inputBindings.Length == 0 ? new JsonObject() : new JsonObject { ["input-bindings"] = versions }
         };
         File.WriteAllText(Path.Combine(root, "runtime.json"), GameRunner.SerializeLaunchProfile(descriptor));
         return Mw3ReRuntimeContract.ReadStructure(root);
@@ -270,6 +271,72 @@ internal static class NativeControlChecks
         Check(v1Rows.Contains("MOUSE ", StringComparison.Ordinal) && !v1Rows.Contains("KEY ", StringComparison.Ordinal),
             "v1 runtime lost extended rows or got lancemate rows");
         Check(Rows(Prepare(mw5, v2)).EndsWith("KEY 167 0 K:3B\n", StringComparison.Ordinal), "v2 runtime missing lancemate rows");
+    }
+
+    // Ours (#781): exercise the real launch projection, including an upgrade followed by a downgrade.
+    private static void CheckPhotoRows(string root, string game)
+    {
+        var write = Path.Combine(root, "write");
+        Directory.CreateDirectory(write);
+        var v3 = AuthoredRuntime(Path.Combine(root, "v3"), 1, 2, 3);
+        var older = new[] { AuthoredRuntime(Path.Combine(root, "v1"), 1),
+            AuthoredRuntime(Path.Combine(root, "v2"), 1, 2), AuthoredRuntime(Path.Combine(root, "unknown")), null };
+        Check(v3.SupportsPhotoHotkeys && older.All(runtime => runtime?.SupportsPhotoHotkeys != true), "Photo capability wrong");
+        var profile = Mw3DefaultControls.Create();
+        profile.PhotoHotkeys = new();
+        var store = new ControlProfiles(root);
+        var log = new List<string>();
+        string Prepare(Mw3ReRuntimeContract runtime)
+        {
+            store.Save(new ControlDocument { Profiles = [profile], ActiveId = profile.Id });
+            return NativeControls.PrepareLaunch(root, write, game, new LauncherSettings(), log.Add, runtime);
+        }
+        var input = Path.Combine(write, "mw3-input.txt");
+        Check(Prepare(v3) == null && !File.Exists(input), "Default photo keys created a needless file");
+        profile.PhotoHotkeys.Photo = 0x23b;
+        profile.PhotoHotkeys.Screenshot = 0x63c;
+        const string expected = "CC_MW3_INPUT_V1\nHOTKEY PHOTO 2 K:3B\nHOTKEY SCREENSHOT 6 K:3C\n";
+        Check(Prepare(v3) == input && File.ReadAllText(input) == expected, "Photo-only export grammar wrong");
+        var saved = File.ReadAllBytes(Path.Combine(root, "controls", "mw3", "profiles.json"));
+        foreach (var runtime in older)
+        {
+            Prepare(v3);
+            File.WriteAllText(input + ".previous", expected);
+            log.Clear();
+            Check(Prepare(runtime) == null && !File.Exists(input) && !File.Exists(input + ".previous"), "Downgrade retained photo rows");
+            Check(log.Any(line => line.Contains("photo keys need a newer")), "Unsupported custom photo keys not reported");
+            Check(File.ReadAllBytes(Path.Combine(root, "controls", "mw3", "profiles.json")).SequenceEqual(saved), "Downgrade rewrote saved keys");
+            // Existing extended rows survive downgrade, with photo rows removed.
+            profile.Bindings["CMD_TRIGGER1"].Mouse = 5;
+            Check(Prepare(v3) == input && File.ReadAllText(input).Contains("HOTKEY PHOTO"), "Mixed file omitted photo rows");
+            Check(Prepare(runtime) == input && !File.ReadAllText(input).Contains("HOTKEY") && File.ReadAllText(input).Contains("MOUSE "),
+                "Downgrade lost v1 rows or kept photo rows");
+            profile.Bindings["CMD_TRIGGER1"].Mouse = 1;
+        }
+        profile.LancemateBindings!["CMD_LANCE_SELECT1"].Primary = 0x3d;
+        Check(Prepare(v3) == input && File.ReadAllText(input).Contains("KEY 167 0 K:3D\nHOTKEY PHOTO"), "Mixed lancemate/photo export wrong");
+        profile.LancemateBindings["CMD_LANCE_SELECT1"].Primary = 0x23b;
+        var settingsBefore = File.ReadAllBytes(Path.Combine(write, "settings.reg"));
+        try { Prepare(v3); throw new Exception("Conflicting photo/lancemate layout exported"); }
+        catch (InvalidDataException error) when (error.Message.Contains("Photo keys conflict")) { }
+        Check(File.ReadAllBytes(Path.Combine(write, "settings.reg")).SequenceEqual(settingsBefore), "Conflict changed game settings before failing");
+        profile.LancemateBindings["CMD_LANCE_SELECT1"].Primary = 2;
+        profile.Bindings["CMD_TRIGGER1"].Combos = [new ControlCombo
+        {
+            Inputs = [new(ControlComboInputKind.Key, 0x43), new(ControlComboInputKind.Mouse, 1)]
+        }];
+        Check(Prepare(v3) == input && File.ReadAllText(input).Contains("K:0x43"), "Rebound screenshot key prevented F9 combo reuse");
+        foreach (var runtime in older)
+        {
+            try { Prepare(runtime); throw new Exception("Old reader received a reserved F9 combo"); }
+            catch (InvalidDataException error) when (error.Message.Contains("F9/F11 input rows")) { }
+        }
+        profile.Bindings["CMD_TRIGGER1"].Combos = null;
+        profile.LancemateBindings["CMD_LANCE_SELECT1"].Primary = 0x57;
+        Check(Prepare(v3) == input && File.ReadAllText(input).Contains("KEY 167 0 K:57"), "Rebound photo key prevented F11 lancemate reuse");
+        try { Prepare(older[1]); throw new Exception("Old reader received a reserved F11 lancemate row"); }
+        catch (InvalidDataException error) when (error.Message.Contains("F9/F11 input rows")) { }
+        Console.WriteLine("Photo capability v1/v2/v3/unknown, downgrade cleanup and photo-only exports passed.");
     }
 
     private static void CheckExtendedBindings(string root, string game)
