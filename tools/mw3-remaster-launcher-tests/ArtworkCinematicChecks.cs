@@ -223,13 +223,12 @@ static class ArtworkCinematicChecks
         var c1m1Path = Path.GetFullPath(Path.Combine(c1m1.DirectoryPath, "cinematics/media/c1m1.mp4"));
         var c4winPath = Path.GetFullPath(Path.Combine(c4win.DirectoryPath, "cinematics/media/c4win.mp4"));
         lines.Clear();
-        if (!NativeGameRunner.HdMovieArguments(new[] { backup.DirectoryPath, c1m1.DirectoryPath, c4win.DirectoryPath }, true, lines.Add)
+        if (!NativeGameRunner.HdMovieArguments(new[] { c4win.DirectoryPath, c1m1.DirectoryPath, backup.DirectoryPath }, true, lines.Add)
                 .SequenceEqual(new[] { "--hd-movie", "intro", backupPath, "--hd-movie", "c1m1", c1m1Path,
                     "--hd-movie", "c4win", c4winPath }) || lines.Count != 0)
             throw new Exception("Mission and ending HD clips were not passed in the runtime's movie order.");
-        if (NativeGameRunner.CheckedHdMovies.Count != 19 ||
-            NativeGameRunner.CheckedHdMovies.Any(name => name != name.ToLowerInvariant()) ||
-            NativeGameRunner.CheckedHdMovies.Distinct().Count() != NativeGameRunner.CheckedHdMovies.Count)
-            throw new Exception("CheckedHdMovies must list the 19 shipped movies, each one distinct and lower case.");
+        if (!NativeGameRunner.CheckedHdMovies.SequenceEqual(new[] { "intro", "campaign", "c1", "c1m1", "c1m2", "c1m3", "c1m4",
+                "c2", "c2m1", "c2m2", "c2m3", "c2m4", "c3", "c3m1", "c3m2", "c3m4", "c3m5", "c3m6", "c4win" }))
+            throw new Exception("CheckedHdMovies must list exactly the 19 shipped movies, in the runtime's order.");
     }
 }

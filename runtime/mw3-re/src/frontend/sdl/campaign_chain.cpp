@@ -1,6 +1,7 @@
 #include "frontend/sdl/campaign_chain.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <functional>
@@ -69,6 +70,11 @@ std::string store_line(const mech3::Store& st) {
   std::snprintf(buf, sizeof buf, "%d mechs %d units in %zu", mechs, units, st.items.size());
   return buf;
 }
+// Ours (#787): the wall-clock limit on one movie reporting "playing"
+// (movie_running) in --campaign-chain. The longest shipped movie is 204 s and
+// a mission block's two movies about 104 s, so 600 s is far above any real
+// movie; only a stalled one reaches it.
+constexpr std::chrono::seconds kMaxMovieWallClock{600};
 }  // namespace
 
 namespace {
@@ -528,8 +534,25 @@ void CampaignChain::frame() {
   // Ours (#787): while a movie plays (GameEngine::movie_running) a hidden run
   // flips thousands of frames a second and an HD movie adds its own flips, so
   // those frames are not counted and the stuck check cannot fire; the state's
-  // own triggers wait the movie out.
-  if (!e_.movie_running()) ++frames_in_state_;
+  // own triggers wait the movie out. A movie that stalls while still reporting
+  // "playing" would never trip that check, so the movie is also limited by
+  // wall-clock time: kMaxMovieWallClock above, far above the longest shipped
+  // movie.
+  if (e_.movie_running()) {
+    if (!in_movie_) {
+      in_movie_ = true;
+      movie_since_ = std::chrono::steady_clock::now();
+    } else if (std::chrono::steady_clock::now() - movie_since_ > kMaxMovieWallClock) {
+      const auto* ms = dynamic_cast<const mech3::State*>(now);
+      std::printf("mw3: chain stuck in a movie in %s\n", ms ? ms->name() : "?");
+      done_ = true;
+      return;
+    }
+  } else {
+    in_movie_ = false;
+    movie_since_ = {};
+    ++frames_in_state_;
+  }
   if (now == &st.main && mech3::main_menu() && frames_in_state_ == 30) {
     if (wins_ > 0 && !after_credits_) {  // the main menu's enter should have pressed CREDITS
       std::printf("mw3: chain main menu after %d wins without the credits\n", wins_);
