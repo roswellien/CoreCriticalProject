@@ -368,6 +368,7 @@ void usage() {
       "    [--cc-model-materials CHASSIS LOD BWSFM1]...\n"
       "    [--cc-model-normals CHASSIS LOD BWNRM2]... [--cc-lighting off|flat|normal] [--cc-sun AZIMUTH ELEVATION]\n"
       "    [--cc-sun-test STRENGTH AMBIENT DISC_DEGREES (strength 0..4, ambient 0..1, disc 0..10)]\n"
+      "    [--cc-hemisphere on|off]\n"
       "    [--cc-dynamic-lighting 0|1] [--cc-sun-shadows 0|1]\n"
       "    [--cc-water-detail 0|1] [--cc-cloud-detail 0|1]\n"
       "    [--cc-effect-lights CATALOG] [--cc-fixture-lights 0|1]\n"
@@ -678,6 +679,17 @@ bool parse(int argc, char** argv, Args& a) {
       a.cc_assets.sun_test_strength = argv[++i];
       a.cc_assets.sun_test_ambient = argv[++i];
       a.cc_assets.sun_test_disc_degrees = argv[++i];
+    } else if (s == "--cc-hemisphere") {
+      if (!next(1)) {
+        std::fprintf(stderr, "--cc-hemisphere supports on or off\n");
+        return false;
+      }
+      const std::string value = argv[++i];
+      if (value != "on" && value != "off") {
+        std::fprintf(stderr, "--cc-hemisphere supports on or off\n");
+        return false;
+      }
+      a.cc_assets.hemisphere = value == "on";
     } else if (s == "--cc-dynamic-lighting" && next(1)) {
       const std::string value = argv[++i];
       if (value != "0" && value != "1") {

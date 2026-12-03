@@ -28,6 +28,7 @@
 #include "renderer/campaign_environment_policy.hpp"
 #include "renderer/campaign_lighting.hpp"
 #include "renderer/campaign_sun_settings.hpp"
+#include "renderer/terrain_albedo.hpp"
 #include "renderer/effect_light_observations.hpp"
 #include "renderer/effect_lighting_stage.inc"
 #include "renderer/material_normals.hpp"
@@ -4320,6 +4321,90 @@ void check_hemisphere_interior() {
   std::fprintf(stderr, "check_hemisphere_interior: passed\n");
 }
 
+void check_hemisphere_sealed_missions() {
+  using namespace mw34::campaign;
+  mw34::sun::Settings base{};
+  base.enabled = true;
+  require(mw34::sun::hemisphere_mission_requested(true, true, "c1m1") &&
+              !mw34::sun::hemisphere_mission_requested(false, true, "c1m1") &&
+              !mw34::sun::hemisphere_mission_requested(true, false, "c1m1"),
+          "Hemisphere mission admission must require the flag and a campaign profile");
+  for (const char *mission_id : {"c2m2", "c2m4", "c3m5"}) {
+    require(sealed_mission(mission_id), "Sealed hemisphere fixture must use a sealed id");
+    auto settings = mission_sun_settings(base, resolve_mission_lighting(mission_id),
+                                         true, false, nullptr, mission_id);
+    // An outdoor sky and known albedo isolate identity protection from the
+    // Interior-source gate, including packs that try to reopen a sealed map.
+    settings.sky_source = static_cast<float>(SkySource::ClearDay);
+    settings.ground_albedo_known = true;
+    settings.ground_albedo = {.25f, .50f, .75f};
+    settings.hemisphere = mw34::sun::hemisphere_mission_requested(true, true, mission_id);
+    mw34::sun::hemisphere_colours(settings);
+    const auto uniform = mw34::sun::uniform({}, settings);
+    const std::array<float, 4> flat_ambient{
+        settings.ambient * settings.ambient_color[0],
+        settings.ambient * settings.ambient_color[1],
+        settings.ambient * settings.ambient_color[2], 0.f};
+    require(!settings.hemisphere && uniform.hemisphere == std::array<float, 4>{} &&
+                uniform.ambient == flat_ambient,
+            "All three sealed ids must retain flat ambient with the flag on");
+  }
+  std::fprintf(stderr, "check_hemisphere_sealed_missions: passed\n");
+}
+
+void check_hemisphere_albedo() {
+  mw34::sun::TerrainAlbedo measurement;
+  // RGBA8 red occupies the low byte. The black texel has zero alpha so the
+  // fixture also pins that albedo averaging does not use coverage weighting.
+  const std::vector<std::uint32_t> first_pixels{0xffff0a80u, 0x00000000u};
+  const std::vector<std::uint32_t> second_pixels{0xff0a80ffu};
+  unsigned texture_reads = 0;
+  const auto pixels = [&](int handle) -> const std::vector<std::uint32_t> & {
+    ++texture_reads;
+    require(handle == 1 || handle == 2, "Down-facing texture must never contribute");
+    return handle == 1 ? first_pixels : second_pixels;
+  };
+  const std::array<float, 3> origin{};
+  measurement.add_triangle(1, origin, {0.f, 0.f, 8.f}, {10.f, 0.f, 0.f});
+  require(measurement.area() == 40. && !measurement.freeze(pixels) &&
+              !measurement.frozen() && texture_reads == 0 && measurement.frames() == 1,
+          "Albedo must not read texels or freeze below the projected-area threshold");
+  measurement.add_triangle(3, origin, {100.f, 0.f, 0.f}, {0.f, 0.f, 100.f});
+  measurement.add_triangle(3, origin, {0.f, 0.f, 8.f}, {10.f, 20.f, 0.f});
+  measurement.add_triangle(3, origin, origin, origin);
+  require(measurement.area() == 40. && measurement.texture_count() == 1,
+          "Down-facing, steep and degenerate triangles must contribute no area");
+  // The slope has 120 square units of horizontal area and 144.22 of surface
+  // area: a 1:3 weight distinguishes projection from full triangle area.
+  measurement.add_triangle(2, origin, {0.f, 0.f, 8.f}, {30.f, 20.f, 0.f});
+  require(measurement.area() == 160. && measurement.texture_count() == 2 &&
+              measurement.freeze(pixels) && measurement.frozen(),
+          "Sufficient up-facing projected area must freeze the two-texture average");
+  // Independent IEC sRGB values: 128/255 -> .21586050011389926 and
+  // 10/255 -> .003035269835488375 (the linear segment).
+  const std::array<double, 3> expected{
+      (.21586050011389926 * .5 + 3.) / 4.,
+      (.003035269835488375 * .5 + 3. * .21586050011389926) / 4.,
+      (.5 + 3. * .003035269835488375) / 4.};
+  for (unsigned channel = 0; channel < 3; ++channel)
+    require(std::abs(measurement.albedo()[channel] - expected[channel]) < 1e-6,
+            "Albedo must average linear texels, then weight each texture by projected area");
+  const auto frozen_albedo = measurement.albedo();
+  const unsigned reads_at_freeze = texture_reads;
+  measurement.add_triangle(2, origin, {0.f, 0.f, 100.f}, {100.f, 0.f, 0.f});
+  require(!measurement.freeze(pixels) && measurement.area() == 160. &&
+              measurement.albedo() == frozen_albedo && texture_reads == reads_at_freeze,
+          "Frozen albedo must neither rescan texels nor accept later geometry");
+  mw34::sun::TerrainAlbedo boundary;
+  boundary.add_triangle(1, origin, {0.f, 0.f, 10.f}, {20.f, 0.f, 0.f});
+  require(boundary.area() == mw34::sun::TerrainAlbedo::minimum_area &&
+              !boundary.freeze(pixels),
+          "Albedo freeze requires area strictly above the threshold");
+  boundary.add_triangle(1, origin, {0.f, 0.f, 1.f}, {1.f, 0.f, 0.f});
+  require(boundary.freeze(pixels), "Albedo must freeze once the threshold is crossed");
+  std::fprintf(stderr, "check_hemisphere_albedo: passed\n");
+}
+
 void check_hemisphere_display_ambient() {
   using namespace mw34::campaign;
   mw34::sun::Settings base{};
@@ -4740,6 +4825,8 @@ void check_campaign_lighting_and_policy() {
   }
   check_hemisphere_colours();
   check_hemisphere_interior();
+  check_hemisphere_sealed_missions();
+  check_hemisphere_albedo();
   check_hemisphere_display_ambient();
   check_hemisphere_uniform_layout();
   const std::pair<std::string_view, float> sdr_missions[] = {

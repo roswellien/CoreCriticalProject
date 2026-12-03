@@ -25,6 +25,7 @@
 
 #include "frontend/sdl/arena_benchmark.h"
 #include "renderer/campaign_sun_settings.hpp"
+#include "renderer/terrain_albedo.hpp"
 #include "renderer/effect_light_observations.hpp"
 #include "renderer/flare_alpha.hpp"
 #include "renderer/effect_lighting_stage.inc"
@@ -525,6 +526,7 @@ public:
         base_lighting_(lighting_), campaign_enabled_(assets.lighting != "off"),
         sun_explicit_(assets.sun_explicit),
         sun_test_(parse_sun_test(assets)),
+        hemisphere_requested_(assets.hemisphere),
         environment_(assets.environment),
         bridge_config_(configure_bridge(backend, quality, assets)),
         benchmark_run_(assets.benchmark_run),
@@ -1256,11 +1258,18 @@ public:
   // canonical mission ID and the resolved campaign lighting/policy. Unknown or
   // failed identities clear any prior state (no stale profile).
   void mission_scene_changed(const ::platform::MissionIdentity& identity, bool world_loaded) override {
+    hemisphere_log_no_terrain();
+    terrain_albedo_ = {};
+    hemisphere_logged_ = false;
+    hemisphere_measuring_ = false;
     mission_world_loaded_ = world_loaded;
     mission_changed(identity);
   }
   void mission_changed(const ::platform::MissionIdentity &identity) override {
     VisualFloatScope fp_guard;
+    if (identity.world_index != current_mission_identity_.world_index ||
+        identity.number != current_mission_identity_.number)
+      hemisphere_log_no_terrain();
     // Drop unsubmitted CPU work before the old drain path can publish it. The
     // metadata notification restores identity after invalidation; a detached
     // renderer must never touch another receiver's queue.
@@ -1301,6 +1310,33 @@ public:
         campaign_enabled_ && resolved.has_profile && resolved.environment;
     const bool sun_test_applied = mw34::sun::apply_test_override(
         lighting_, sun_test_, lighting_id, profile_active);
+    lighting_.hemisphere = mw34::sun::hemisphere_mission_requested(
+        hemisphere_requested_, profile_active, lighting_id);
+    if (hemisphere_requested_) {
+      hemisphere_lighting_id_ = lighting_id;
+      const char *off_reason = nullptr;
+      if (!lighting_.enabled)
+        off_reason = "lighting-off";
+      else if (!profile_active)
+        off_reason = "no-profile";
+      else if (mw34::campaign::sealed_mission(lighting_id) ||
+               lighting_.sky_source ==
+                   static_cast<float>(mw34::campaign::SkySource::Interior))
+        off_reason = "interior";
+      else if (!mission_world_loaded_)
+        off_reason = "no-terrain";
+      hemisphere_measuring_ = !off_reason && mission_world_loaded_;
+      if (off_reason && !hemisphere_logged_) {
+        MW3_LOG(I, "[HEMISPHERE] id=%s off reason=%s\n",
+                lighting_id.empty() ? "(empty)" : lighting_id.c_str(), off_reason);
+        hemisphere_logged_ = true;
+      }
+      if (terrain_albedo_.frozen()) {
+        lighting_.ground_albedo = terrain_albedo_.albedo();
+        lighting_.ground_albedo_known = true;
+      }
+    }
+    mw34::sun::hemisphere_colours(lighting_);
     display_hdr_ = window_hdr_enabled();
     if (sun_test_.enabled) {
       const auto displayed_mission_lighting =
@@ -1438,6 +1474,7 @@ public:
   }
 
   ~FrameRenderer() override {
+    hemisphere_log_no_terrain();
     try {
       detach_editor();
     } catch (...) {
@@ -1853,6 +1890,8 @@ public:
     flush();
     complete_local_light_packets();
     local_active_ = false;
+    if (hemisphere_requested_)
+      hemisphere_finish_frame();
   }
 
   void draw(Primitive primitive, const TLVertex *vertices, int count,
@@ -2228,6 +2267,49 @@ private:
         }
         if (apply_sun_lighting)
           draw.sun_tl = capture_tl_view();
+        if (hemisphere_requested_ && hemisphere_measuring_ &&
+            !terrain_albedo_.frozen() && !lab_preview_lighting_ &&
+            apply_sun_lighting && !hud && !depth_only &&
+            primitive != Primitive::kPoints && projection.near_z > 0 &&
+            projection.fx_near > 0 && projection.fy_near > 0) {
+          // Original TL positions precede viewport scaling. Reversed depth,
+          // not texture RHW, inverts the same projection as sun_tl.vert.
+          // Only three positions live on the stack; no vertex buffer is copied.
+          const auto world_position = [&](const TLVertex &vertex) {
+            const std::array<double, 3> camera_position{
+                (double(vertex.sx) - projection.cx) /
+                    (double(projection.fx_near) * vertex.sz),
+                (double(vertex.sy) - projection.cy) /
+                    (double(projection.fy_near) * vertex.sz),
+                double(projection.near_z) / vertex.sz};
+            std::array<float, 3> world{};
+            const auto &camera_world = draw.sun_tl->camera_world;
+            for (unsigned axis = 0; axis < 3; ++axis)
+              world[axis] = float(camera_world[axis * 4] * camera_position[0] +
+                  camera_world[axis * 4 + 1] * camera_position[1] +
+                  camera_world[axis * 4 + 2] * camera_position[2] +
+                  camera_world[axis * 4 + 3]);
+            return world;
+          };
+          const auto measure_triangle = [&](int first, int second, int third) {
+            if (!(vertices[first].sz > 0) || !(vertices[second].sz > 0) ||
+                !(vertices[third].sz > 0))
+              return;
+            // Native backface() uses (v0-v1) x (v2-v1). Reverse its
+            // clockwise order for the helper's right-handed edge cross.
+            terrain_albedo_.add_triangle(state.texture,
+                world_position(vertices[first]), world_position(vertices[third]),
+                world_position(vertices[second]));
+          };
+          if (primitive == Primitive::kFan) {
+            for (int index = 1; index + 1 < count; ++index)
+              measure_triangle(0, index, index + 1);
+          } else if (primitive == Primitive::kStrip) {
+            for (int index = 0; index + 2 < count; ++index)
+              measure_triangle(index + (index & 1), index + 1 - (index & 1),
+                               index + 2);
+          }
+        }
         const auto &proj = projection;
         if (lighting_.normals && apply_sun_lighting) {
           draw.surface_parameters =
@@ -2734,6 +2816,44 @@ private:
   bool window_hdr_enabled() const {
     return SDL_GetBooleanProperty(SDL_GetWindowProperties(window_),
                                   SDL_PROP_WINDOW_HDR_ENABLED_BOOLEAN, false);
+  }
+
+  void hemisphere_log_no_terrain() {
+    if (hemisphere_requested_ && hemisphere_measuring_ && !hemisphere_logged_) {
+      MW3_LOG(I, "[HEMISPHERE] id=%s off reason=no-terrain\n",
+              hemisphere_lighting_id_.empty() ? "(empty)" :
+                  hemisphere_lighting_id_.c_str());
+      hemisphere_logged_ = true;
+    }
+  }
+
+  void hemisphere_finish_frame() {
+    if (!hemisphere_measuring_ || lab_preview_lighting_ || terrain_albedo_.frozen())
+      return;
+    VisualFloatScope float_scope;
+    if (!terrain_albedo_.freeze([&](int handle) -> const std::vector<std::uint32_t> & {
+          return textures_.at(handle).pixels;
+        }))
+      return;
+    // Settings are shared with the render worker. Finish every packet using
+    // flat fill before publishing the measured colours for subsequent frames.
+    drain();
+    lighting_.ground_albedo = terrain_albedo_.albedo();
+    lighting_.ground_albedo_known = true;
+    lighting_.hemisphere = true;
+    mw34::sun::hemisphere_colours(lighting_);
+    renderer_->update_lighting_settings(display_lighting());
+    const auto displayed = display_lighting();
+    MW3_LOG(I,
+            "[HEMISPHERE] id=%s albedo=(%.4f,%.4f,%.4f) textures=%zu area=%.4f "
+            "sky=(%.4f,%.4f,%.4f) ground=(%.4f,%.4f,%.4f)\n",
+            hemisphere_lighting_id_.empty() ? "(empty)" : hemisphere_lighting_id_.c_str(),
+            lighting_.ground_albedo[0], lighting_.ground_albedo[1],
+            lighting_.ground_albedo[2], terrain_albedo_.texture_count(), terrain_albedo_.area(),
+            displayed.hemisphere_sky[0], displayed.hemisphere_sky[1],
+            displayed.hemisphere_sky[2], displayed.hemisphere_ground[0],
+            displayed.hemisphere_ground[1], displayed.hemisphere_ground[2]);
+    hemisphere_logged_ = true;
   }
 
   mw34::sun::Settings display_lighting() const {
@@ -3480,6 +3600,11 @@ private:
   const mw34::sun::Settings base_lighting_;
   const bool campaign_enabled_, sun_explicit_;
   const mw34::sun::TestOverride sun_test_;
+  const bool hemisphere_requested_;
+  // Producer-owned handles and areas; texels are borrowed only at frame freeze.
+  mw34::sun::TerrainAlbedo terrain_albedo_;
+  std::string hemisphere_lighting_id_;
+  bool hemisphere_measuring_{}, hemisphere_logged_{};
   bool lab_preview_lighting_{};
   std::shared_ptr<const ::platform::prepared::EnvironmentSelection>
       environment_;
