@@ -653,3 +653,54 @@ TEST(photo_input_controller_requires_real_neutral_after_quarantine) {
   SDL_DetachVirtualJoystick(identifier);
   SDL_QuitSubSystem(SDL_INIT_GAMEPAD);
 }
+
+// Ours (#781): a stick's throttle rests wherever the player left it, never at
+// the centre. Photo mode must give it back unchanged and must not wait for it
+// to be centred before the stick's buttons work again.
+TEST(photo_input_stick_throttle_keeps_its_reading_and_never_holds_the_release_gate) {
+  EXPECT(SDL_InitSubSystem(SDL_INIT_JOYSTICK | SDL_INIT_GAMEPAD));
+  SDL_VirtualJoystickDesc descriptor;
+  SDL_INIT_INTERFACE(&descriptor);
+  descriptor.type = SDL_JOYSTICK_TYPE_FLIGHT_STICK;
+  descriptor.naxes = 6;
+  descriptor.nbuttons = 12;
+  descriptor.nhats = 1;
+  descriptor.name = "mw3 photo quarantine stick";
+  const auto identifier = SDL_AttachVirtualJoystick(&descriptor);
+  SDL_Joystick* stick = SDL_OpenJoystick(identifier);  // the test's handle, to move it
+  EXPECT(stick != nullptr);
+  if (!stick) {
+    if (identifier) SDL_DetachVirtualJoystick(identifier);
+    SDL_QuitSubSystem(SDL_INIT_JOYSTICK | SDL_INIT_GAMEPAD);
+    return;
+  }
+  {
+    SdlInput input;
+    input.joystick_want = descriptor.name;  // the virtual stick, not a real device plugged in
+    acquire(input, Input::kJoystick);
+    for (uint32_t axis = 0; axis < 6; ++axis) input.joystick_set_range(4 * axis, -1000, 1000);
+    EXPECT(SDL_SetJoystickVirtualAxis(stick, 2, 16384));  // Z, the throttle, at three quarters
+    EXPECT(SDL_SetJoystickVirtualButton(stick, 0, true));
+    platform::JoyState joystick;
+    EXPECT(input.joystick_state(&joystick) == 0);
+    const int32_t throttle = joystick.z;
+    EXPECT(throttle > 400 && joystick.buttons[0] == 0x80);
+    input.set_photo_quarantine(true);
+    input.joystick_state(&joystick);
+    EXPECT(joystick.z == throttle && joystick.buttons[0] == 0);
+    input.set_photo_quarantine(false);
+    for (int sample = 0; sample < 3; ++sample) {
+      input.joystick_state(&joystick);
+      EXPECT(joystick.z == throttle);    // no jump to half throttle on return to play
+      EXPECT(joystick.buttons[0] == 0);  // held through the exit: not a press
+    }
+    EXPECT(SDL_SetJoystickVirtualButton(stick, 0, false));
+    input.joystick_state(&joystick);  // released, the throttle still off centre: the gate opens
+    EXPECT(SDL_SetJoystickVirtualButton(stick, 0, true));
+    input.joystick_state(&joystick);
+    EXPECT(joystick.buttons[0] == 0x80 && joystick.z == throttle);
+  }
+  SDL_CloseJoystick(stick);
+  SDL_DetachVirtualJoystick(identifier);
+  SDL_QuitSubSystem(SDL_INIT_JOYSTICK | SDL_INIT_GAMEPAD);
+}

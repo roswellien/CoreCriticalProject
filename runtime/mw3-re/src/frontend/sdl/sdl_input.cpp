@@ -800,14 +800,6 @@ int32_t SdlInput::joystick_state(platform::JoyState* out) {
     if (!unplugged_) return kNotAcquired;
     if (controller_config_) controller_state_.update(*controller_config_, ControllerSample{});
     neutral(out);
-    // Ours (#781): an unplugged throttle's legacy retained value is not neutral.
-    if (photo_quarantine_ || photo_joystick_gate_) {
-      int32_t* axes[8] = {&out->x, &out->y, &out->z, &out->rx, &out->ry, &out->rz,
-                          &out->slider[0], &out->slider[1]};
-      for (int axis = 0; axis < 8; ++axis)
-        if (slot_[axis] >= 0)
-          *axes[axis] = static_cast<int32_t>(std::lround((range_[axis][0] + range_[axis][1]) * 0.5));
-    }
     return acquired_[kJoystick] ? 0 : kNotAcquired;
   }
   SDL_UpdateJoysticks();  // Poll (IDirectInputDevice2 +0x64)
@@ -889,8 +881,8 @@ int32_t SdlInput::joystick_state(platform::JoyState* out) {
     for (size_t b = 1; b < down.size(); ++b) down[b] = (out->buttons[b - 1] & 0x80) != 0;
     lancemate_joy_gate_.observe(down);
   }
-  // Ours (#781): raw device polling bypasses SDL events. Require a neutral
-  // sample after exit before any held button, hat or axis can reach the game.
+  // Ours (#781): raw device polling bypasses SDL events. Require a released
+  // sample after exit before any held button or hat can reach the game as a press.
   if (photo_quarantine_ || photo_joystick_gate_) {
     bool released = true;
     if (pad_) {
@@ -902,7 +894,13 @@ int32_t SdlInput::joystick_state(platform::JoyState* out) {
       for (int button = 0; button < SDL_GAMEPAD_BUTTON_COUNT; ++button)
         if (SDL_GetGamepadButton(pad_, static_cast<SDL_GamepadButton>(button))) released = false;
     }
-    for (int i = 0; i < 8; ++i) {
+    // Only a gamepad's axes are held centred and must come back to the centre:
+    // its sticks and triggers spring back, and its profile turns them into
+    // commands. A stick's axes are places, not presses, and some never rest at
+    // the centre (a throttle, a HOTAS's dials): waiting for those kept the whole
+    // stick dead after photo mode, and reading the throttle as centred changed
+    // the mech's speed. They keep their readings, as before photo mode opened.
+    for (int i = 0; pad_ && i < 8; ++i) {
       if (slot_[i] < 0) continue;
       const double middle = (range_[i][0] + range_[i][1]) * 0.5;
       const double tolerance = (range_[i][1] - range_[i][0]) * 0.05;
