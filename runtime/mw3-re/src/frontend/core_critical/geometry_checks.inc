@@ -156,6 +156,22 @@ void check_model_sky_eye() {
             require(std::abs((*view)[axis * 4 + 2] - back[axis * 4 + 2]) < 1e-5f,
                     "GPU model draw's view direction is not the camera's");
     }
+    // A recorded world-to-camera that does not match this draw (a billboard's
+    // altered orientation, for example) is ignored in favour of the draw's own rows.
+    model.world_to_camera = yaw_rows(10.f, {5.f, 5.f, 5.f});
+    model.has_world_to_camera = true;
+    const auto mismatched = vk::model_camera_world(model);
+    require(mismatched.has_value() && std::abs((*mismatched)[3] - eye[0]) < 1e-3f &&
+                std::abs((*mismatched)[11] - eye[2]) < 1e-3f,
+            "A mismatched recorded camera replaced the draw's own view");
+    // A TL view built from the model keeps its projection, with the GPU model's
+    // -0.5 pixel-centre offset taken back out.
+    model.projection = {1.f, 400.f, 400.f, 479.5f, 359.5f, 1200.f};
+    const auto tl_view = vk::model_tl_view(model);
+    require(tl_view.has_value() && tl_view->projection[3] == 480.f &&
+                tl_view->projection[4] == 360.f && tl_view->projection[1] == 400.f &&
+                tl_view->projection[5] == 1200.f,
+            "GPU model draw's TL view kept the model pixel-centre offset");
     model.camera = {};
     model.has_world_to_camera = false;
     require(!vk::model_camera_world(model).has_value(),

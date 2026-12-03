@@ -206,6 +206,20 @@ inline std::optional<std::array<float, 12>> model_camera_world(const ModelInstan
     return std::nullopt;
   }
 }
+// The same view as a TL draw would carry it. GPU model projections keep a
+// -0.5 pixel-centre offset that TL coordinates already include, so the TL
+// camera reconstruction needs the exact centre back (as prepared_draw.hpp does).
+inline std::optional<mw34::sun::Tl> model_tl_view(const ModelInstance &model) {
+  const auto camera_world = model_camera_world(model);
+  if (!camera_world)
+    return std::nullopt;
+  mw34::sun::Tl view;
+  view.camera_world = *camera_world;
+  view.projection = model.projection;
+  view.projection[3] += .5f;
+  view.projection[4] += .5f;
+  return view;
+}
 struct ModelPush {
   Push base;
   std::array<float, 12> camera;
@@ -3423,6 +3437,9 @@ private:
         break;
       }
       if (!camera && d.model && sun_lit(d)) {
+        // Known issue (#785 follow-up): these are model-to-camera rows, not the
+        // camera-to-world view the region centre expects. A correct view makes
+        // GPU-only mech batches self-shadow, which needs separate tuning.
         model_cam.camera_world = d.model->camera;
         model_cam.projection = d.model->projection;
         camera = &model_cam;
@@ -3540,34 +3557,24 @@ private:
           if (d.sun_tl)
             current = d.sun_tl;
           else if (d.model && (d.model->world || d.model->sun_eligible)) {
-            const auto eye = model_camera_world(*d.model);
-            if (eye && (!current || current->camera_world != *eye)) {
-              auto tl = std::make_shared<mw34::sun::Tl>();
-              tl->camera_world = *eye;
-              tl->projection = d.model->projection;
-              current = std::move(tl);
-            }
+            const auto model_view = model_tl_view(*d.model);
+            if (model_view && (!current || current->camera_world != model_view->camera_world ||
+                               current->projection != model_view->projection))
+              current = std::make_shared<mw34::sun::Tl>(*model_view);
           }
           view[o.index] = current;
         }
-      current.reset();
-      for (auto o = s.order.rbegin(); o != s.order.rend(); ++o)
-        if (!o->clear) {
-          const auto &d = s.draws[o->index];
-          if (d.sun_tl)
-            current = d.sun_tl;
-          else if (d.model && (d.model->world || d.model->sun_eligible)) {
-            const auto eye = model_camera_world(*d.model);
-            if (eye && (!current || current->camera_world != *eye)) {
-              auto tl = std::make_shared<mw34::sun::Tl>();
-              tl->camera_world = *eye;
-              tl->projection = d.model->projection;
-              current = std::move(tl);
-            }
-          }
-          if (!view[o->index])
-            view[o->index] = current;
+      // Only draws before the first receiver are still empty. The next receiver
+      // after each of them is that first receiver, whose view the pass above set.
+      std::shared_ptr<const mw34::sun::Tl> first_view;
+      for (const auto &o : s.order)
+        if (!o.clear && view[o.index]) {
+          first_view = view[o.index];
+          break;
         }
+      for (const auto &o : s.order)
+        if (!o.clear && !view[o.index])
+          view[o.index] = first_view;
       for (const auto &d : s.draws) {
         if (d.sun_tl) {
           skyEye = d.sun_tl->camera_world;
