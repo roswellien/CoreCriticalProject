@@ -1,4 +1,5 @@
 #pragma once
+#include <algorithm>
 #include <cstdint>
 #include <functional>
 #include <map>
@@ -625,7 +626,11 @@ class GameEngine : public Engine {
   void movie_cd_pending_step();
   // Ours (#787): the movie scripts a caller last found playing (more than one could be alive), so a scripted run can tell a long movie from a stuck state.
   std::set<Handle> movies_running_;
-  bool movie_running() const { return !movies_running_.empty(); }
+  // A script freed without movie_delete no longer resolves (handles are never reused, forget_object), so it does not count.
+  bool movie_running() const {
+    return std::any_of(movies_running_.begin(), movies_running_.end(),
+                       [this](Handle h) { return object_of(h) != nullptr; });
+  }
   Handle wait_new(int32_t steps, int32_t passes) override;
   void wait_start() override;
   uint32_t wait_poll() override;
