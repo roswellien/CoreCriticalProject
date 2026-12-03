@@ -236,7 +236,11 @@ std::string PhotoModeView::hotkey_name(unsigned scan, unsigned mods) const {
 }
 
 bool PhotoModeView::overlay_visible() const {
-  return !renderer_.png_capture_pending() && legend_ && (session_ || !status_.empty());
+  // F1 hides the key list inside photo mode. A screenshot result during ordinary play
+  // is still shown, so a hidden key list never silently swallows "Saved ...".
+  const bool key_list_visible = session_ && legend_;
+  const bool play_status_visible = !session_ && !status_.empty();
+  return !renderer_.png_capture_pending() && (key_list_visible || play_status_visible);
 }
 
 void PhotoModeView::text(const std::string& line, float top) {

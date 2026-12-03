@@ -166,7 +166,8 @@ class CoreState : public State {
   // False with the fixed step: world_tick and the arena's tick have run in
   // the steps already, not in the drawing paths.
   bool world_tick_in_draw_ = true;
-  // Ours (#781): lives with the mission; no frontend entry is attached yet.
+  // Ours (#781): lives with the mission. The SDL front end (photo_mode_view.cpp) enters
+  // and leaves it; leave() retires it when the mission ends.
   PhotoMode photo_mode;
 };
 
