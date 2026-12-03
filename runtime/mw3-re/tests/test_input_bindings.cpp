@@ -566,3 +566,90 @@ TEST(extended_sdl_input_cli_rejects_invalid_arguments_and_files) {
   run({missing.c_str()}, 1, "Cannot open MW3 input bindings:");
   run({invalid.c_str()}, 1, "Invalid MW3 input number: 8");
 }
+
+// Ours (#781): photo gates must not change the existing combo/text modifier rules.
+TEST(photo_input_modifier_polling_preserves_unopened_behavior_and_release_gates) {
+  const SDL_Keymod previous_modifiers = SDL_GetModState();
+  SdlInput input;
+  input.photo_input_enabled = true;
+  acquire(input, Input::kKeyboard);
+  acquire(input, Input::kMouse);
+  input.set_input_bindings(fixture("photo-modifier.txt",
+      "CC_MW3_INPUT_V1\nCOMBO 63 1 2 K:2a M:5\n"));
+  SDL_SetModState(SDL_KMOD_LSHIFT);
+  key(input, SDL_SCANCODE_LSHIFT, true, SDL_KMOD_LSHIFT);
+  button(input, SDL_BUTTON_X2, true);
+  poll(input);
+  EXPECT(input.key_suppressed(0x2a));
+  sdlfe::SdlZinHost host(&input);
+  uint8_t keyboard[256] = {};
+  EXPECT(host.keyboard_state(keyboard));
+  EXPECT(keyboard[0x10] == 0x80); // A combo never changed text's modifier polling before photo.
+  input.set_photo_quarantine(true);
+  EXPECT(host.keyboard_state(keyboard) && keyboard[0x10] == 0);
+  input.set_photo_quarantine(false);
+  EXPECT(host.keyboard_state(keyboard) && keyboard[0x10] == 0);
+  SDL_Event release{};
+  release.type = SDL_EVENT_KEY_UP;
+  release.key.scancode = SDL_SCANCODE_LSHIFT;
+  input.observe_photo_input(release);
+  input.on_event(release);
+  key(input, SDL_SCANCODE_LSHIFT, true, SDL_KMOD_LSHIFT);
+  EXPECT(host.keyboard_state(keyboard) && keyboard[0x10] == 0x80);
+  SDL_SetModState(previous_modifiers);
+}
+
+// Ours (#781): a physical pad held through photo exit cannot reopen its own gate.
+TEST(photo_input_controller_requires_real_neutral_after_quarantine) {
+  EXPECT(SDL_InitSubSystem(SDL_INIT_GAMEPAD));
+  SDL_VirtualJoystickDesc descriptor;
+  SDL_INIT_INTERFACE(&descriptor);
+  descriptor.type = SDL_JOYSTICK_TYPE_GAMEPAD;
+  descriptor.naxes = SDL_GAMEPAD_AXIS_COUNT;
+  descriptor.nbuttons = SDL_GAMEPAD_BUTTON_COUNT;
+  descriptor.name = "mw3 photo quarantine pad";
+  const auto identifier = SDL_AttachVirtualJoystick(&descriptor);
+  SDL_Gamepad* pad = SDL_OpenGamepad(identifier);
+  EXPECT(pad != nullptr);
+  if (!pad) {
+    if (identifier) SDL_DetachVirtualJoystick(identifier);
+    SDL_QuitSubSystem(SDL_INIT_GAMEPAD);
+    return;
+  }
+  {
+    SdlInput input;
+    input.joystick_disabled = true;
+    input.controller_profile_path = virtual_pad_profile(identifier, pad, "photo-pad.txt", 61);
+    acquire(input, Input::kJoystick);
+    platform::JoyState joystick;
+    input.joystick_state(&joystick);
+    auto* raw = SDL_GetGamepadJoystick(pad);
+    EXPECT(SDL_SetJoystickVirtualAxis(raw, SDL_GAMEPAD_AXIS_LEFTX, 24000));
+    EXPECT(SDL_SetJoystickVirtualButton(raw, SDL_GAMEPAD_BUTTON_SOUTH, true));
+    input.set_photo_quarantine(true);
+    for (int sample = 0; sample < 3; ++sample) {
+      EXPECT(input.joystick_state(&joystick) == 0);
+      EXPECT(joystick.buttons[0] == 0 && joystick.x == 32768);
+      EXPECT(input.command_state(61) == 0);
+    }
+    input.set_photo_quarantine(false);
+    for (int sample = 0; sample < 3; ++sample) {
+      input.joystick_state(&joystick);
+      EXPECT(joystick.buttons[0] == 0 && joystick.x == 32768);
+      EXPECT(input.command_state(61) == 0);
+    }
+    EXPECT(SDL_SetJoystickVirtualButton(raw, SDL_GAMEPAD_BUTTON_SOUTH, false));
+    // Button release alone must not admit a physically held axis.
+    input.joystick_state(&joystick);
+    EXPECT(joystick.x == 32768);
+    EXPECT(SDL_SetJoystickVirtualAxis(raw, SDL_GAMEPAD_AXIS_LEFTX, 0));
+    input.joystick_state(&joystick);
+    input.joystick_state(&joystick); // neutral sample rearms the controller profile
+    EXPECT(SDL_SetJoystickVirtualButton(raw, SDL_GAMEPAD_BUTTON_SOUTH, true));
+    input.joystick_state(&joystick);
+    EXPECT(joystick.buttons[0] == 0x80 && input.command_state(61) == zin::kPressed);
+  }
+  SDL_CloseGamepad(pad);
+  SDL_DetachVirtualJoystick(identifier);
+  SDL_QuitSubSystem(SDL_INIT_GAMEPAD);
+}

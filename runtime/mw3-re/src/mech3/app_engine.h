@@ -397,6 +397,8 @@ class GameEngine : public Engine {
   void decals_set_mode(int32_t v) override;  // 0x00501f90
   void decals_shutdown() override;           // 0x00502020
   void missions_shutdown() override;  // 0x004844b0: mech3::close_mechlib
+  // Ours (#781): attached mission frontend draws after game layers, before capture/present.
+  std::function<void()> photo_pre_present;
   std::function<void(int frame)> on_present;  // after each frame shown (the 2D or the 3D)
   // Ours (#485, docs/fixed-step.md), for tests timed in the game's ticks: set
   // when an engine is made, that engine's on_present runs after each mission
@@ -421,6 +423,7 @@ class GameEngine : public Engine {
 
   GameEngine(const Platform& p, std::string command_line);
   ~GameEngine() override;
+  bool photo_network_on() const { return network_on_; }  // Ours (#781): eligibility only.
   PhotoMode* photo_mode() const { return photo_mode_; }  // Ours (#781): null while inactive.
 
   // The not-ported calls: logged the first time each key is reached.

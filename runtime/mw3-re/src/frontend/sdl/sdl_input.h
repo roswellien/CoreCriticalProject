@@ -155,6 +155,13 @@ class SdlInput : public platform::Input {
 
   // From the message pump: every SDL input event passes through here.
   void on_event(const SDL_Event& e);
+  // Ours (#781): observation never dispatches input; the pump keeps its event order.
+  void observe_photo_input(const SDL_Event& event);
+  void set_photo_quarantine(bool active);
+  void reserve_photo_key(uint8_t scan);
+  bool photo_quarantined() const { return photo_quarantine_; }
+  bool photo_key_blocked(uint32_t scan) const { return scan < 256 && photo_blocked_keys_[scan]; }
+  bool photo_input_enabled = false;
   void discard_loading_input();  // Clear transients without changing capture or acquisition.
 
   // The keys held now, by DIK code (kept from the events, for tools).
@@ -169,6 +176,13 @@ class SdlInput : public platform::Input {
   static constexpr uint32_t kBufferSize = 0x80;  // DIPROP_BUFFERSIZE (0x0051a170)
 
  private:
+  // Ours (#781): release gates survive both transitions and focus changes.
+  bool photo_quarantine_ = false;
+  bool photo_release_event_ = false;
+  bool photo_keys_[256] = {};
+  bool photo_blocked_keys_[256] = {};
+  uint32_t photo_buttons_ = 0, photo_blocked_buttons_ = 0;
+  bool photo_joystick_gate_ = false;
   void capture(bool on);
   int axis_count() const;
   bool open_joystick();

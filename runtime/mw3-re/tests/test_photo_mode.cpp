@@ -39,6 +39,7 @@
 #include "mech3/player_view.h"
 #include "platform/silent_sound.h"
 #include "program_harness.h"
+#include "mech3/entity_classes.h"
 
 // Ours (#781): exercise the real lifecycle/timer and sound ownership with an
 // explicitly advanced wall clock. No frontend, original media or sleep is used.
@@ -1349,4 +1350,75 @@ TEST(photo_mode_mission_c1m1_determinism_with_inserted_session_headless) {
     EXPECT(baseline.has_camera && with_photo.has_camera);
     EXPECT(!baseline.nodes.empty());
     EXPECT(snapshots_bit_identical(baseline, with_photo, false));
+}
+
+// Ours (#781): every required live eligibility fact is independently necessary.
+TEST(photo_mode_entry_eligibility_rejects_every_excluded_boundary) {
+    mech3::PhotoEligibility facts;
+    facts.core_state = facts.mission = facts.player = facts.view = facts.camera = true;
+    for (int kind : {1, 2, 4}) {
+        facts.game_type = kind;
+        EXPECT(mech3::photo_eligible(facts));
+    }
+    for (int kind : {-1, 0, 3, 5}) {
+        facts.game_type = kind;
+        EXPECT(!mech3::photo_eligible(facts));
+    }
+    facts.game_type = 1;
+    for (bool mech3::PhotoEligibility::* required : {
+             &mech3::PhotoEligibility::core_state, &mech3::PhotoEligibility::mission,
+             &mech3::PhotoEligibility::player, &mech3::PhotoEligibility::view,
+             &mech3::PhotoEligibility::camera}) {
+        facts.*required = false;
+        EXPECT(!mech3::photo_eligible(facts));
+        facts.*required = true;
+    }
+    for (bool mech3::PhotoEligibility::* excluded : {
+             &mech3::PhotoEligibility::multiplayer, &mech3::PhotoEligibility::network_active,
+             &mech3::PhotoEligibility::session_open, &mech3::PhotoEligibility::excluded_launch}) {
+        facts.*excluded = true;
+        EXPECT(!mech3::photo_eligible(facts));
+        facts.*excluded = false;
+    }
+}
+
+TEST(photo_mode_target_snapshot_orders_player_mechs_vehicles_and_objects) {
+    Fixture fixture;
+    struct Facts : mech3::EntityFacts {
+        std::vector<uint32_t> handles;
+        mech3::EntityClass class_of(uint32_t object) override {
+            for (size_t index = 0; index < handles.size(); ++index) {
+                if (handles[index] != object) continue;
+                if (index == 0) return mech3::EntityClass::plain;
+                if (index == 1 || index == 4) return mech3::EntityClass::mech;
+                if (index == 2) return mech3::EntityClass::vehicle;
+                return mech3::EntityClass::target;
+            }
+            return mech3::EntityClass::none;
+        }
+        const char* pilot_name(uint32_t) override { return "fixture"; }
+        const char* player_name() override { return "player"; }
+        uint32_t player_vehicle() override { return handles[4]; }
+        uint8_t target_e8(uint32_t) override { return 0; }
+        void place(uint32_t object, float output[3]) override {
+            output[0] = float(object); output[1] = 2; output[2] = 3;
+        }
+        void target_centre(uint32_t object, float output[3]) override { place(object, output); }
+    } facts;
+    int objects[5] = {};
+    for (int& object : objects) facts.handles.push_back(fixture.engine.handle_of(&object));
+    auto* previous = &mech3::entity_facts();
+    mech3::set_entity_facts(&facts);
+    std::vector<uint32_t> candidates = facts.handles;
+    candidates.push_back(facts.handles[1]);
+    candidates.push_back(0);
+    const auto targets = mech3::photo_target_snapshot(fixture.engine, facts.handles[4], candidates);
+    EXPECT(targets.size() == 4); // hidden target and duplicate are omitted
+    if (targets.size() == 4) {
+        EXPECT(targets[0].position.centre[0] == float(facts.handles[4]));
+        EXPECT(targets[1].position.centre[0] == float(facts.handles[1]));
+        EXPECT(targets[2].position.centre[0] == float(facts.handles[2]));
+        EXPECT(targets[3].position.centre[0] == float(facts.handles[0]));
+    }
+    mech3::set_entity_facts(previous);
 }

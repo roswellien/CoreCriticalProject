@@ -1,17 +1,36 @@
 #pragma once
 #include <cstdint>
 #include <memory>
+#include <string>
+#include <vector>
 
 #include "mech3/photo_camera.h"
 
 // Ours (#781): the mission owns the photo session, its held game clock and
-// borrowed sound/view state. No frontend attaches or enters it yet. enter()
-// acquires a session; exit() restores play; teardown() retires without playback.
+// borrowed sound/view state. The optional frontend calls enter() to acquire a session;
+// exit() restores play; teardown() retires without playback.
 // All calls are synchronous on the game thread and write no files.
 namespace mech3 {
 
 class CoreState;
 class GameEngine;
+
+// Ours (#781): value-only eligibility facts and target snapshots are testable
+// without SDL. No target retains a mission handle beyond its entry snapshot.
+struct PhotoEligibility {
+    bool core_state = false, mission = false, player = false, view = false, camera = false;
+    int game_type = -1;
+    bool multiplayer = false, network_active = false, session_open = false, excluded_launch = false;
+};
+bool photo_eligible(const PhotoEligibility &facts);
+bool photo_mission_eligible(GameEngine &engine);
+struct PhotoTarget {
+    photo::Target position;
+    std::string name;
+};
+std::vector<PhotoTarget> photo_targets(GameEngine &engine);
+std::vector<PhotoTarget> photo_target_snapshot(GameEngine &engine, uint32_t player,
+                                              const std::vector<uint32_t> &objects);
 
 class PhotoMode {
   public:

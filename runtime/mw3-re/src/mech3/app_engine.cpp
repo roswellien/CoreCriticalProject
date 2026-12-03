@@ -916,7 +916,10 @@ void GameEngine::video_flip(int32_t, int32_t, int32_t, int32_t) {
     return;
   }
   if (held_) drop_held();
-  if ((scene_drawn_ || layer_drawn_) && p_.render) p_.render->present();
+  if ((scene_drawn_ || layer_drawn_) && p_.render) {
+    if (photo_pre_present) photo_pre_present();  // Ours (#781): capture omits frontend text.
+    p_.render->present();
+  }
   else if (p_.screen) {
     p_.screen->finish_menu_observation();
     p_.screen->present_16(buffer_.data(), width_, height_, width_ * 2, true);

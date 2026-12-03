@@ -989,6 +989,7 @@ if(SDL3_FOUND)
       src/frontend/sdl/replay_view.cpp
       src/frontend/sdl/replay_ui.cpp
       src/frontend/sdl/replay3d_view.cpp
+      src/frontend/sdl/photo_mode_view.cpp  # Ours (#781): mission photo controls
       src/frontend/sdl/arena_camera_view.cpp  # ours (#529): the watched arena's spectator camera
       src/frontend/sdl/watch_launch.cpp
     )
@@ -1093,6 +1094,9 @@ if(SDL3_FOUND)
       tests/main.cpp
       tests/test_sdl_frontend.cpp
       tests/test_input_bindings.cpp
+      tests/test_photo_mode_view.cpp  # Ours (#781): actual pump/controller regression
+      src/frontend/sdl/photo_mode_view.cpp
+      src/frontend/sdl/replay_ui.cpp
       tests/test_loading.cpp
       tests/test_sdl_new_world.cpp
       tests/test_win_cmdline.cpp

@@ -1,6 +1,8 @@
 #include "mech3/photo_mode.h"
 
 #include <cmath>
+#include <algorithm>
+#include <cstdio>
 #include <cstring>
 #include <optional>
 
@@ -16,6 +18,10 @@
 #include "mech3/app_view.h"
 #include "mech3/fixed_step.h"
 #include "mech3/player_view.h"
+#include "mech3/entity_classes.h"
+#include "mech3/sensors.h"
+#include "mech3/pilot.h"
+#include "mech3/options.h"
 
 namespace mech3 {
 
@@ -47,6 +53,67 @@ struct PhotoMode::Snapshot {
     bool cd_paused = false;
     bool sounds_stopped = false;
 };
+
+// Ours (#781): evaluate live facts on each entry/capture, never cached menu state.
+bool photo_eligible(const PhotoEligibility &facts) {
+    const bool single_player_kind = facts.game_type == kCampaign ||
+        facts.game_type == kInstantAction || facts.game_type == kTraining;
+    return facts.core_state && facts.mission && facts.player && facts.view && facts.camera &&
+        single_player_kind && !facts.multiplayer && !facts.network_active &&
+        !facts.session_open && !facts.excluded_launch;
+}
+
+bool photo_mission_eligible(GameEngine &engine) {
+    const auto *running = app_if_any();
+    PhotoEligibility facts;
+    facts.core_state = running && running->current() == &states().core;
+    if (!facts.core_state) return false;
+    facts.mission = running->mission_started_ != 0;
+    facts.player = mission_player_mech() != nullptr;
+    facts.view = program_view() != nullptr;
+    const auto *camera = static_cast<const zcls::Node *>(engine.object_of(engine.mission_camera()));
+    facts.camera = camera && camera->data && camera->cls() == 1;
+    facts.game_type = mission_game_type();
+    facts.multiplayer = options().multiplayer || engine.photo_network_on();
+    facts.network_active = znet::active();
+    facts.session_open = znet::session().open;
+    return photo_eligible(facts);
+}
+
+std::vector<PhotoTarget> photo_targets(GameEngine &engine) {
+    return photo_target_snapshot(engine, engine.handle_of(mission_player_mech()), ai::entity_list());
+}
+
+std::vector<PhotoTarget> photo_target_snapshot(GameEngine &engine, uint32_t player,
+                                              const std::vector<uint32_t> &objects) {
+    std::vector<PhotoTarget> targets;
+    std::vector<Handle> seen;
+    const auto append = [&](Handle object) {
+        if (!object || !engine.object_of(object) ||
+            std::find(seen.begin(), seen.end(), object) != seen.end() || entity_hidden(object)) return;
+        const auto kind = entity_facts().class_of(object);
+        if (kind == EntityClass::none) return;
+        PhotoTarget target;
+        entity_centre(object, target.position.centre);
+        for (float coordinate : target.position.centre) if (!std::isfinite(coordinate)) return;
+        const char *name = entity_name(object);
+        target.name = name && *name ? name : "Mission object";
+        if (target.name.size() > 160) target.name.resize(160);
+        seen.push_back(object);
+        targets.push_back(std::move(target));
+    };
+    append(player);
+    for (int group = 0; group < 3; ++group) {
+        for (Handle object : objects) {
+            const auto kind = entity_facts().class_of(object);
+            const bool mech = kind == EntityClass::mech || kind == EntityClass::net_mech;
+            const bool vehicle = kind == EntityClass::vehicle || kind == EntityClass::vehicle_base;
+            if ((group == 0 && mech) || (group == 1 && vehicle) ||
+                (group == 2 && !mech && !vehicle)) append(object);
+        }
+    }
+    return targets;
+}
 
 PhotoMode::PhotoMode() = default;
 PhotoMode::~PhotoMode() { teardown(); }
@@ -138,6 +205,8 @@ bool PhotoMode::enter(GameEngine &engine, CoreState &mission) {
     engine.photo_mode_ = this;
     state_ = State::kFrozen;
     hold_clock();
+    std::printf("mw3: photo enter step=%u total_scaled=%.9g total_raw=%.9g\n", snapshot_->step,
+                snapshot_->timer.total_scaled, snapshot_->timer.total_raw);
     return true;
 }
 
@@ -217,6 +286,8 @@ void PhotoMode::release_audio(bool resume) {
 void PhotoMode::exit() {
     if (state_ != State::kFrozen)
         return;
+    std::printf("mw3: photo leave step=%u total_scaled=%.9g total_raw=%.9g\n", zcls::frames().step,
+                ztimer::state().total_scaled, ztimer::state().total_raw);
     restore_view();
     release_audio(true);
     if (snapshot_) {
@@ -235,6 +306,9 @@ void PhotoMode::exit() {
 void PhotoMode::teardown() {
     if (!snapshot_)
         return;
+    if (state_ == State::kFrozen)
+        std::printf("mw3: photo leave step=%u total_scaled=%.9g total_raw=%.9g\n", zcls::frames().step,
+                    ztimer::state().total_scaled, ztimer::state().total_raw);
     // Retirement happens before resources go away; replaying voices or music
     // now would start sounds whose mission is being destroyed.
     restore_view();
