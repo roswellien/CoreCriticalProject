@@ -4215,6 +4215,154 @@ void check_prepared(SDL_Window *window, sdlfe::RendererBackend backend,
 #include "prepared_gpu_checks.inc"
 #include "ultrawide_checks.inc"
 
+void check_hemisphere_colours() {
+  using namespace mw34::campaign;
+  // c1m1: w = (30 - 7) / 25 = .92, sky mix = .15 + .3 * .92 = .426.
+  // c1m2: w = (30 - 25) / 25 = .2, sky mix = .15 + .3 * .2 = .21.
+  // Neutral sun RGB is (1, .96, .86); expected values use double arithmetic
+  // from the authored mission inputs, independently of the tint helper.
+  const std::array<double, 3> dusk_tint{
+      .42 + (1.0 - .42) * .426,
+      .32 + (.45 / .96 - .32) * .426,
+      .55 + (.20 / .86 - .55) * .426};
+  const std::array<double, 3> night_tint{
+      .18 + (.46 - .18) * .21,
+      .22 + (.56 / .96 - .22) * .21,
+      .32 + (.74 / .86 - .32) * .21};
+  const double dusk_luminance = .2126 * .42 + .7152 * .32 + .0722 * .55;
+  const double night_luminance = .2126 * .18 + .7152 * .22 + .0722 * .32;
+  const double dusk_scale = dusk_luminance /
+      (.2126 * dusk_tint[0] + .7152 * dusk_tint[1] + .0722 * dusk_tint[2]);
+  const double night_scale = night_luminance /
+      (.2126 * night_tint[0] + .7152 * night_tint[1] + .0722 * night_tint[2]);
+  // sin(7 degrees) = .12186934340514748; sin(25 degrees) = .42261826174069944.
+  // Albedo (.25, .50, .75) is linear; the moderate #760 levels feed both fills.
+  const struct {
+    const char *mission_id;
+    mw34::sun::TestOverride test_override;
+    std::array<double, 3> sky, ground;
+    double up_luminance;
+  } cases[] = {
+      {"c1m1", {true, 1.80f, .15f, 2.f},
+       {.15 * dusk_tint[0] * dusk_scale, .15 * dusk_tint[1] * dusk_scale,
+        .15 * dusk_tint[2] * dusk_scale},
+       {.25 * (1.0 * 1.80 * .12186934340514748 + .15 * .42),
+        .50 * (.45 * 1.80 * .12186934340514748 + .15 * .32),
+        .75 * (.20 * 1.80 * .12186934340514748 + .15 * .55)},
+       .15 * dusk_luminance},
+      {"c1m2", {true, .60f, .09f, 2.f},
+       {.09 * night_tint[0] * night_scale, .09 * night_tint[1] * night_scale,
+        .09 * night_tint[2] * night_scale},
+       {.25 * (.46 * .60 * .42261826174069944 + .09 * .18),
+        .50 * (.56 * .60 * .42261826174069944 + .09 * .22),
+        .75 * (.74 * .60 * .42261826174069944 + .09 * .32)},
+       .09 * night_luminance}};
+  mw34::sun::Settings base{};
+  base.enabled = true;
+  const std::array<float, 12> identity_normal{
+      1.f, 0.f, 0.f, 0.f, 0.f, 1.f, 0.f, 0.f, 0.f, 0.f, 1.f, 0.f};
+  for (const auto &test : cases) {
+    auto settings = mission_sun_settings(base, resolve_mission_lighting(test.mission_id),
+                                         true, false, nullptr, test.mission_id);
+    require(mw34::sun::apply_test_override(settings, test.test_override,
+                                           test.mission_id, true),
+            "Hemisphere check must use the mission's test override");
+    settings.hemisphere = true;
+    settings.ground_albedo_known = true;
+    settings.ground_albedo = {.25f, .50f, .75f};
+    mw34::sun::hemisphere_colours(settings);
+    require(settings.hemisphere, "Outdoor known-albedo fill must remain enabled");
+    const auto uniform = mw34::sun::uniform(identity_normal, settings);
+    for (unsigned channel = 0; channel < 3; ++channel) {
+      require(std::abs(settings.hemisphere_sky[channel] - test.sky[channel]) < 1e-6 &&
+                  std::abs(settings.hemisphere_ground[channel] - test.ground[channel]) < 1e-6,
+              "Hemisphere colours differ from hand-computed c1m1/c1m2 values");
+      require(uniform.ambient[channel] == settings.hemisphere_sky[channel] &&
+                  uniform.hemisphere[channel] == settings.hemisphere_ground[channel],
+              "Hemisphere uniform must carry sky and ground without rescaling");
+    }
+    require(uniform.ambient[3] == 0.f && uniform.hemisphere[3] == 1.f,
+            "Hemisphere packing must preserve ambient debug state and enable the fill");
+    const double up_luminance = .2126 * uniform.ambient[0] +
+        .7152 * uniform.ambient[1] + .0722 * uniform.ambient[2];
+    require(std::abs(up_luminance - test.up_luminance) < 1e-6,
+            "Up-facing hemisphere luminance must equal the flat ambient");
+  }
+  std::fprintf(stderr, "check_hemisphere_colours: passed\n");
+}
+
+void check_hemisphere_interior() {
+  using namespace mw34::campaign;
+  mw34::sun::Settings base{};
+  base.enabled = true;
+  for (const char *mission_id : {"c1m1", "c2m2", "c2m4", "c3m5"}) {
+    auto settings = mission_sun_settings(base, resolve_mission_lighting(mission_id),
+                                         true, false, nullptr, mission_id);
+    // An outdoor profile with an Interior source isolates the source gate
+    // from the sealed missions' zero directional strength.
+    if (std::string_view(mission_id) == "c1m1")
+      settings.sky_source = static_cast<float>(SkySource::Interior);
+    require(settings.sky_source == static_cast<float>(SkySource::Interior),
+            "Interior hemisphere check requires an Interior sky source");
+    settings.hemisphere = true;
+    settings.ground_albedo_known = true;
+    settings.ground_albedo = {.25f, .50f, .75f};
+    mw34::sun::hemisphere_colours(settings);
+    const auto uniform = mw34::sun::uniform({}, settings);
+    const std::array<float, 4> expected_ambient{
+        settings.ambient * settings.ambient_color[0],
+        settings.ambient * settings.ambient_color[1],
+        settings.ambient * settings.ambient_color[2], 0.f};
+    require(!settings.hemisphere && uniform.ambient == expected_ambient &&
+                uniform.hemisphere == std::array<float, 4>{},
+            "Interior and sealed missions must keep flat ambient with the request on");
+  }
+  std::fprintf(stderr, "check_hemisphere_interior: passed\n");
+}
+
+void check_hemisphere_display_ambient() {
+  using namespace mw34::campaign;
+  mw34::sun::Settings base{};
+  base.enabled = true;
+  const std::pair<const char *, float> cases[] = {{"c1m1", 1.f}, {"c1m2", 1.4f}};
+  for (const auto &[mission_id, multiplier] : cases) {
+    auto settings = mission_sun_settings(base, resolve_mission_lighting(mission_id),
+                                         true, false, nullptr, mission_id);
+    settings.hemisphere = true;
+    settings.ground_albedo_known = true;
+    settings.ground_albedo = {.25f, .50f, .75f};
+    mw34::sun::hemisphere_colours(settings);
+    const auto sdr = mw34::sun::display_ambient(settings, true, false);
+    const auto hdr = mw34::sun::display_ambient(settings, true, true);
+    const auto lighting_off = mw34::sun::display_ambient(settings, false, false);
+    for (unsigned channel = 0; channel < 3; ++channel) {
+      require(sdr.hemisphere_sky[channel] ==
+                  settings.hemisphere_sky[channel] * 1.2f * multiplier &&
+                  sdr.hemisphere_ground[channel] ==
+                  settings.hemisphere_ground[channel] * 1.2f * multiplier,
+              "SDR must apply both ambient factors to sky and ground fill");
+    }
+    require(sdr.ambient == settings.ambient * 1.2f * multiplier &&
+                sdr.sdr_shadow_lift == .78f &&
+                sdr.sdr_extra_shadow_lift == settings.sdr_extra_shadow_lift,
+            "Hemisphere SDR gain must retain the existing flat-ambient and shadow lifts");
+    require(hdr.hemisphere_sky == settings.hemisphere_sky &&
+                hdr.hemisphere_ground == settings.hemisphere_ground &&
+                hdr.ambient == settings.ambient &&
+                lighting_off.hemisphere_sky == settings.hemisphere_sky &&
+                lighting_off.hemisphere_ground == settings.hemisphere_ground,
+            "HDR and lighting-off must retain both authored hemisphere colours");
+  }
+  std::fprintf(stderr, "check_hemisphere_display_ambient: passed\n");
+}
+
+void check_hemisphere_uniform_layout() {
+  require(sizeof(mw34::sun::Uniform) == 1072 &&
+              offsetof(mw34::sun::Uniform, hemisphere) == 1056,
+          "Hemisphere ground fill must append one std140 vec4 to the sun uniform");
+  std::fprintf(stderr, "check_hemisphere_uniform_layout: passed\n");
+}
+
 void check_campaign_lighting_and_policy() {
   using namespace mw34::campaign;
   mw34::sun::Settings base{};
@@ -4274,7 +4422,12 @@ void check_campaign_lighting_and_policy() {
              a.night_world_gain == b.night_world_gain &&
              a.sdr_shadow_lift == b.sdr_shadow_lift &&
              a.sdr_extra_shadow_lift == b.sdr_extra_shadow_lift &&
-             a.sdr_ambient_multiplier == b.sdr_ambient_multiplier;
+             a.sdr_ambient_multiplier == b.sdr_ambient_multiplier &&
+             a.hemisphere == b.hemisphere &&
+             a.ground_albedo_known == b.ground_albedo_known &&
+             a.ground_albedo == b.ground_albedo &&
+             a.hemisphere_sky == b.hemisphere_sky &&
+             a.hemisphere_ground == b.hemisphere_ground;
     };
     auto same_all_settings = [&](const mw34::sun::Settings &a,
                                  const mw34::sun::Settings &b) {
@@ -4301,7 +4454,8 @@ void check_campaign_lighting_and_policy() {
              a.geometry_fog1 == b.geometry_fog1 &&
              a.tiled_lights == b.tiled_lights &&
              a.pom_params == b.pom_params && a.pom_uv == b.pom_uv &&
-             a.pom_atlas == b.pom_atlas && a.pom_policy == b.pom_policy;
+             a.pom_atlas == b.pom_atlas && a.pom_policy == b.pom_policy &&
+             a.hemisphere == b.hemisphere;
     };
 
     const auto default_uniform = mw34::sun::uniform(identity_normal, base);
@@ -4482,6 +4636,9 @@ void check_campaign_lighting_and_policy() {
                   c1m1_plain.sdr_ambient_multiplier == 1.f &&
                   c1m1_plain.disc_width == 0.f,
               "c1m1 no-override settings drifted from expected baseline");
+      mw34::sun::hemisphere_colours(c1m1_plain);
+      require(!c1m1_plain.hemisphere,
+              "Flag-off c1m1 must retain flat ambient after derivation");
       const auto u = mw34::sun::uniform(identity_normal, c1m1_plain);
       const double az_rad = 245.0 * pi / 180.0;
       const double el_rad = 7.0 * pi / 180.0;
@@ -4513,8 +4670,8 @@ void check_campaign_lighting_and_policy() {
                   u.geometry_fog0 == zero4 && u.geometry_fog1 == zero4 &&
                   u.tiled_lights == zero_u4 && u.pom_params == zero4 &&
                   u.pom_uv == zero4 && u.pom_atlas == zero4 &&
-                  u.pom_policy == zero_u4,
-              "c1m1 no-override uniform drifted from expected baseline");
+                  u.pom_policy == zero_u4 && u.hemisphere == zero4,
+              "c1m1 flag-off uniform drifted from expected baseline");
     }
 
     // CoreCriticalAssets emptiness and configure_bridge() --cc-sun-test validation.
@@ -4581,6 +4738,10 @@ void check_campaign_lighting_and_policy() {
       }
     }
   }
+  check_hemisphere_colours();
+  check_hemisphere_interior();
+  check_hemisphere_display_ambient();
+  check_hemisphere_uniform_layout();
   const std::pair<std::string_view, float> sdr_missions[] = {
       {"c1m2", 1.4f},      {"c1m3", 11.023497f}, {"c2m2", 1.4f}, {"c2m4", 1.4f},
       {"c3m5", 6.025114f}, {"c3m6", 1.4f},       {"c4m1", 1.4f}, {"c4m2", 1.4f}};
