@@ -309,6 +309,7 @@ add_library(mw3core STATIC
   src/mech3/arena_catalog.cpp
   src/mech3/arena.cpp
   src/mech3/arena_camera.cpp  # ours (#529): spectator camera motion
+  src/mech3/photo_camera.cpp  # Ours (#781): pure detached photo-camera math
   src/mech3/arena_log.cpp
   src/mech3/zai_repair.cpp
   src/mech3/zai_node.cpp
@@ -755,6 +756,7 @@ add_executable(mw3tests
   tests/test_hunt.cpp
   tests/test_arena.cpp
   tests/test_arena_camera.cpp
+  tests/test_photo_camera.cpp
   tests/test_arena_benchmark.cpp
   tests/test_replay.cpp
   tests/test_replay_game.cpp
