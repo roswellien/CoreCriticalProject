@@ -525,7 +525,11 @@ void CampaignChain::frame() {
   mech3::States& st = mech3::states();
   const zgame::State* now = app_.current();
   if (now != last_state_) last_state_ = now, frames_in_state_ = 0;
-  ++frames_in_state_;
+  // Ours (#787): while a movie plays (GameEngine::movie_running) a hidden run
+  // flips thousands of frames a second and an HD movie adds its own flips, so
+  // those frames are not counted and the stuck check cannot fire; the state's
+  // own triggers wait the movie out.
+  if (!e_.movie_running()) ++frames_in_state_;
   if (now == &st.main && mech3::main_menu() && frames_in_state_ == 30) {
     if (wins_ > 0 && !after_credits_) {  // the main menu's enter should have pressed CREDITS
       std::printf("mw3: chain main menu after %d wins without the credits\n", wins_);

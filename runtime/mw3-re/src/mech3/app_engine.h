@@ -622,6 +622,9 @@ class GameEngine : public Engine {
   const void* movie_cd_pending_ = nullptr;  // the state a resume waits on (the next pass's)
   void movie_cd_resume(Handle m);
   void movie_cd_pending_step();
+  // Ours (#787): the movie script a caller last found playing (0: none), so a scripted run can tell a long movie from a stuck state.
+  Handle movie_running_ = 0;
+  bool movie_running() const { return movie_running_ != 0; }
   Handle wait_new(int32_t steps, int32_t passes) override;
   void wait_start() override;
   uint32_t wait_poll() override;
