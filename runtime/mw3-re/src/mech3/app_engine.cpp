@@ -285,6 +285,7 @@ GameEngine::GameEngine(const Platform& p, std::string command_line)
 }
 
 GameEngine::~GameEngine() {
+  if (photo_mode_) photo_mode_->teardown();  // Ours (#781): the engine may retire before its mission state.
   if (steps_present_) after_each_step() = nullptr;
   if (p_.screen) p_.screen->cancel_menu_observation();
   game_box() = nullptr;  // ours (upgrades/game_boxes.h): the game's box is gone with the engine
@@ -1222,7 +1223,10 @@ void* GameEngine::object_of(Handle h) const {
   return objects_[h - 0x00100001u];
 }
 
-void GameEngine::sound_update(int32_t a, int32_t b) { zsnd::frame(a, b); }
+void GameEngine::sound_update(int32_t a, int32_t b) {
+  if (photo_mode_ && photo_mode_->frozen()) return;  // Ours (#781): stopped mission voices stay stopped.
+  zsnd::frame(a, b);
+}
 Handle GameEngine::sound_find(const char* name) { return handle_of(zsnd::find(name)); }
 void GameEngine::sound_play(Handle s, float v) {
   if (auto* o = static_cast<zsnd::Object*>(object_of(s))) zsnd::play(o, v);

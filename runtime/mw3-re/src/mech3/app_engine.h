@@ -79,6 +79,7 @@ struct Platform {
 class ActionGame;
 class MultiplayerGame;
 class GameEngine;
+class PhotoMode;  // Ours (#781): mission-owned, borrowed only during its lifecycle.
 class MenuScreen;
 class QuitBox;
 class MenuState;
@@ -420,6 +421,7 @@ class GameEngine : public Engine {
 
   GameEngine(const Platform& p, std::string command_line);
   ~GameEngine() override;
+  PhotoMode* photo_mode() const { return photo_mode_; }  // Ours (#781): null while inactive.
 
   // The not-ported calls: logged the first time each key is reached.
   uint32_t unported(const char* key, std::initializer_list<Arg> args) override;
@@ -731,6 +733,8 @@ class GameEngine : public Engine {
                           kGrabs = 0x00010100;  // the fade's stills, 0x10 apart
 
  private:
+  friend class PhotoMode;  // Ours (#781): only the mission lifecycle may register a clock hold.
+  PhotoMode* photo_mode_ = nullptr;
   // The 2D buffer at the canvas (w x h), the viewport, the window at the 3D frame (video_open, video_set_mode).
   void screen_size(int32_t w, int32_t h, int32_t frame_w, int32_t frame_h);
   Platform p_;

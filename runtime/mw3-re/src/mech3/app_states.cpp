@@ -931,6 +931,7 @@ bool CoreState::draw_doubled(Handle veh, bool flag) {
 
 // Mech3.exe 1.2 @ 0x00481fc0
 void CoreState::leave() {
+  photo_mode.teardown();  // Ours (#781): release borrowed sound before mission resources retire.
   Engine& en = e();
   en.mouse_set_accel(1.3f, 1.3f);
   en.set_screen_mode(en.menu_vmode());  // 5 (ours: the wide canvas with wide_menus)

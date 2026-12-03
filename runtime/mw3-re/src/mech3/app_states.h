@@ -4,6 +4,7 @@
 
 #include "gamez/zgame/zgameapp.h"
 #include "mech3/app_hooks.h"
+#include "mech3/photo_mode.h"
 
 // The game states the app's stack runs (docs/game-loop.md). The static objects
 // at 0x00608e70..0x00608f58 are picked by Mech3App::state(n) (0x00482970).
@@ -163,6 +164,8 @@ class CoreState : public State {
   // False with the fixed step: world_tick and the arena's tick have run in
   // the steps already, not in the drawing paths.
   bool world_tick_in_draw_ = true;
+  // Ours (#781): lives with the mission; no frontend entry is attached yet.
+  PhotoMode photo_mode;
 };
 
 // 10, unnamed (0x00608ea0, vtable 0x005c40a0): a list of the 0xa7 input
