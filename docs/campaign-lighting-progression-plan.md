@@ -48,6 +48,8 @@ The campaign opens at dusk, moves into early night under slight moonlight, deepe
 
 Direction bearings below are HUD compass headings, `bearing = (azimuth + 270) mod 360`. The [HUD compass notes](../runtime/mw3-re/docs/hud.md) say real maps turn the compass by half a circle, and a #755 capture confirmed it on c1m1: with the light at azimuth 293 the disc sat dead ahead at heading 203. For `#755`, `--cc-sun-test` is a temporary launch-time override; built-in mission intensities remain unchanged and permanent table values await owner selection.
 
+`--cc-hemisphere on` (#780, test flag, off by default) replaces the flat ambient fill with light from the sky above and light bounced off the ground below, blended by which way each pixel faces. Neither colour is authored. The sky colour is the mission ambient tinted like the sky dome, at the flat ambient's brightness. The ground colour is the terrain's average colour, measured from up-facing surfaces on the first frames of each mission, lit by the sun or moon on open ground plus the ambient. It works with `--cc-sun-test`, so a stronger sun or moon also brightens the bounce from below. Interior missions (c2m2, c2m4, c3m5 and Interior skies) keep the flat fill. The log line `[HEMISPHERE]` gives the measured terrain colour and both fill colours, or why the fill is off.
+
 ### Mission 1 — Dropzone (`c1m1`)
 
 - **Time of day:** Dusk (Late Twilight). The sky is a deep, bruised purple fading into low amber on the horizon. Long, dramatic shadows stretch across the terrain.
