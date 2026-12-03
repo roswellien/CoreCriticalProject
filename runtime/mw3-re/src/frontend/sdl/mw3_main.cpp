@@ -368,7 +368,7 @@ void usage() {
       "    [--cc-model-materials CHASSIS LOD BWSFM1]...\n"
       "    [--cc-model-normals CHASSIS LOD BWNRM2]... [--cc-lighting off|flat|normal] [--cc-sun AZIMUTH ELEVATION]\n"
       "    [--cc-sun-test STRENGTH AMBIENT DISC_DEGREES (strength 0..4, ambient 0..1, disc 0..10)]\n"
-      "    [--cc-hemisphere on|off]\n"
+      "    [--cc-hemisphere on|off] [--cc-hemisphere-gains SKY GROUND (each 0..8)]\n"
       "    [--cc-dynamic-lighting 0|1] [--cc-sun-shadows 0|1]\n"
       "    [--cc-water-detail 0|1] [--cc-cloud-detail 0|1]\n"
       "    [--cc-effect-lights CATALOG] [--cc-fixture-lights 0|1]\n"
@@ -690,6 +690,25 @@ bool parse(int argc, char** argv, Args& a) {
         return false;
       }
       a.cc_assets.hemisphere = value == "on";
+    } else if (s == "--cc-hemisphere-gains") {
+      if (!next(2)) {
+        std::fprintf(stderr, "--cc-hemisphere-gains takes two numbers from 0 to 8\n");
+        return false;
+      }
+      float gains[2]{};
+      for (float &gain : gains) {
+        const char *value = argv[++i];
+        char *end = nullptr;
+        const double parsed = std::strtod(value, &end);
+        if (end == value || *end != '\0' || !std::isfinite(parsed) ||
+            parsed < 0.0 || parsed > 8.0) {
+          std::fprintf(stderr, "--cc-hemisphere-gains takes two numbers from 0 to 8\n");
+          return false;
+        }
+        gain = static_cast<float>(parsed);
+      }
+      a.cc_assets.hemisphere_sky_gain = gains[0];
+      a.cc_assets.hemisphere_ground_gain = gains[1];
     } else if (s == "--cc-dynamic-lighting" && next(1)) {
       const std::string value = argv[++i];
       if (value != "0" && value != "1") {

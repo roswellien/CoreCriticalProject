@@ -81,6 +81,7 @@ struct CoreCriticalAssets {
   bool sun_explicit = false;
   std::string lighting = "off", sun_azimuth = "45", sun_elevation = "35";
   bool hemisphere = false;
+  float hemisphere_sky_gain = 1.f, hemisphere_ground_gain = 1.f;
   bool sun_test_explicit = false;
   std::string sun_test_strength = "0", sun_test_ambient = "0",
               sun_test_disc_degrees = "0";
@@ -96,6 +97,7 @@ struct CoreCriticalAssets {
   bool empty() const {
     return environment_packs.empty() && !environment_packs_explicit &&
            !environment && !sun_explicit && !sun_test_explicit && !hemisphere &&
+           hemisphere_sky_gain == 1.f && hemisphere_ground_gain == 1.f &&
            !sun_shadows_explicit && !dynamic_lighting_explicit && !water_detail_explicit &&
            !cloud_detail_explicit && !effect_lights && !fixture_lights &&
            !mech_headlights && effect_light_catalog.empty() &&

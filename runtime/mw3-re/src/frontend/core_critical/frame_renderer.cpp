@@ -527,6 +527,8 @@ public:
         sun_explicit_(assets.sun_explicit),
         sun_test_(parse_sun_test(assets)),
         hemisphere_requested_(assets.hemisphere),
+        hemisphere_sky_gain_(assets.hemisphere_sky_gain),
+        hemisphere_ground_gain_(assets.hemisphere_ground_gain),
         environment_(assets.environment),
         bridge_config_(configure_bridge(backend, quality, assets)),
         benchmark_run_(assets.benchmark_run),
@@ -1314,11 +1316,12 @@ public:
         environment_.get(), lighting_id);
     const bool profile_active =
         campaign_enabled_ && resolved.has_profile && resolved.environment;
-    lighting_.hemisphere_base_ambient = lighting_.ambient;
     const bool sun_test_applied = mw34::sun::apply_test_override(
         lighting_, sun_test_, lighting_id, profile_active);
     lighting_.hemisphere = mw34::sun::hemisphere_mission_requested(
         hemisphere_requested_, profile_active, lighting_id);
+    lighting_.hemisphere_sky_gain = hemisphere_sky_gain_;
+    lighting_.hemisphere_ground_gain = hemisphere_ground_gain_;
     if (hemisphere_requested_) {
       hemisphere_lighting_id_ = lighting_id;
       const char *off_reason = nullptr;
@@ -2851,18 +2854,22 @@ private:
     lighting_.ground_albedo = terrain_albedo_.albedo();
     lighting_.ground_albedo_known = true;
     lighting_.hemisphere = true;
+    lighting_.hemisphere_sky_gain = hemisphere_sky_gain_;
+    lighting_.hemisphere_ground_gain = hemisphere_ground_gain_;
     mw34::sun::hemisphere_colours(lighting_);
     const auto displayed = display_lighting();
     renderer_->update_lighting_settings(displayed);
     MW3_LOG(I,
             "[HEMISPHERE] id=%s albedo=(%.4f,%.4f,%.4f) textures=%zu area=%.4f "
-            "sky=(%.4f,%.4f,%.4f) ground=(%.4f,%.4f,%.4f)\n",
+            "sky=(%.4f,%.4f,%.4f) ground=(%.4f,%.4f,%.4f) "
+            "sky_gain=%.4f ground_gain=%.4f\n",
             hemisphere_lighting_id_.empty() ? "(empty)" : hemisphere_lighting_id_.c_str(),
             lighting_.ground_albedo[0], lighting_.ground_albedo[1],
             lighting_.ground_albedo[2], terrain_albedo_.texture_count(), terrain_albedo_.area(),
             displayed.hemisphere_sky[0], displayed.hemisphere_sky[1],
             displayed.hemisphere_sky[2], displayed.hemisphere_ground[0],
-            displayed.hemisphere_ground[1], displayed.hemisphere_ground[2]);
+            displayed.hemisphere_ground[1], displayed.hemisphere_ground[2],
+            lighting_.hemisphere_sky_gain, lighting_.hemisphere_ground_gain);
     hemisphere_logged_ = true;
   }
 
@@ -3611,6 +3618,7 @@ private:
   const bool campaign_enabled_, sun_explicit_;
   const mw34::sun::TestOverride sun_test_;
   const bool hemisphere_requested_;
+  const float hemisphere_sky_gain_, hemisphere_ground_gain_;
   // Producer-owned handles and areas; texels are borrowed only at frame freeze.
   mw34::sun::TerrainAlbedo terrain_albedo_;
   std::string hemisphere_lighting_id_;

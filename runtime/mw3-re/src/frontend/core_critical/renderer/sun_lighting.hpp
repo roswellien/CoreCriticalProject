@@ -59,8 +59,7 @@ struct Settings {
   // Derived colours include ambient strength; display_ambient applies SDR gain.
   bool hemisphere{};
   bool ground_albedo_known{};
-  // Preserve mission ambient before the sun test; negative falls back to ambient.
-  float hemisphere_base_ambient{-1.f};
+  float hemisphere_sky_gain{1.f}, hemisphere_ground_gain{1.f};
   std::array<float, 3> ground_albedo{}, hemisphere_sky{}, hemisphere_ground{};
 };
 
@@ -144,10 +143,6 @@ inline void hemisphere_colours(Settings &settings) {
     settings.hemisphere = false;
     return;
   }
-  const float base_ambient = settings.hemisphere_base_ambient >= 0.f
-      ? settings.hemisphere_base_ambient : settings.ambient;
-  // Owner-requested contrast value under evaluation, not a measured quantity.
-  constexpr float hemisphere_sky_gain = 1.5f;
   const auto tint = atmosphere_tints(settings).sky;
   const float ambient_luminance = .2126f * settings.ambient_color[0] +
       .7152f * settings.ambient_color[1] + .0722f * settings.ambient_color[2];
@@ -157,12 +152,18 @@ inline void hemisphere_colours(Settings &settings) {
   const float sky_scale = sky_luminance > 0.f ? ambient_luminance / sky_luminance : 0.f;
   constexpr double radians = 3.14159265358979323846 / 180;
   const float sun_height = std::fmax(float(std::sin(settings.elevation * radians)), 0.f);
+  // A strong test sun or moon should brighten directly lit surfaces, not light
+  // every shaded side from below (owner request, 2026-12-03). This is a tuning
+  // value, not a measured quantity.
+  constexpr float hemisphere_bounce_strength_cap = 1.0f;
+  const float bounce_strength = std::fmin(settings.strength, hemisphere_bounce_strength_cap);
   for (unsigned channel = 0; channel < 3; ++channel) {
     settings.hemisphere_sky[channel] =
-        tint[channel] * sky_scale * base_ambient * hemisphere_sky_gain;
-    settings.hemisphere_ground[channel] = settings.ground_albedo[channel] *
-        (settings.color[channel] * settings.strength * sun_height +
-         base_ambient * settings.ambient_color[channel]);
+        settings.hemisphere_sky_gain * tint[channel] * sky_scale * settings.ambient;
+    settings.hemisphere_ground[channel] =
+        settings.hemisphere_ground_gain * settings.ground_albedo[channel] *
+        (settings.color[channel] * bounce_strength * sun_height +
+         settings.ambient * settings.ambient_color[channel]);
   }
 }
 

@@ -4237,30 +4237,39 @@ void check_hemisphere_colours() {
   const double night_scale = night_luminance /
       (.2126 * night_tint[0] + .7152 * night_tint[1] + .0722 * night_tint[2]);
   // sin(7 degrees) = .12186934340514748; sin(25 degrees) = .42261826174069944.
-  // Albedo (.25, .50, .75) is linear. Mission ambient is .25/.14;
-  // moderate #760 strengths feed the bounce, and sky has the owner's 1.5 gain.
+  // Albedo (.25, .50, .75) is linear; test ambient feeds both fills.
+  // The c1m1 strength of 1.80 caps at 1.0 for the bounce.
   const struct {
     const char *mission_id;
     mw34::sun::TestOverride test_override;
+    float sky_gain, ground_gain;
     std::array<double, 3> sky, ground;
     double up_luminance;
   } cases[] = {
-      {"c1m1", {true, 1.80f, .15f, 2.f},
-       {.25 * dusk_tint[0] * dusk_scale * 1.5,
-        .25 * dusk_tint[1] * dusk_scale * 1.5,
-        .25 * dusk_tint[2] * dusk_scale * 1.5},
-       {.25 * (1.0 * 1.80 * .12186934340514748 + .25 * .42),
-        .50 * (.45 * 1.80 * .12186934340514748 + .25 * .32),
-        .75 * (.20 * 1.80 * .12186934340514748 + .25 * .55)},
-       .25 * dusk_luminance * 1.5},
-      {"c1m2", {true, .60f, .09f, 2.f},
-       {.14 * night_tint[0] * night_scale * 1.5,
-        .14 * night_tint[1] * night_scale * 1.5,
-        .14 * night_tint[2] * night_scale * 1.5},
-       {.25 * (.46 * .60 * .42261826174069944 + .14 * .18),
-        .50 * (.56 * .60 * .42261826174069944 + .14 * .22),
-        .75 * (.74 * .60 * .42261826174069944 + .14 * .32)},
-       .14 * night_luminance * 1.5}};
+      {"c1m1", {true, 1.80f, .15f, 2.f}, 1.f, 1.f,
+       {1.0 * dusk_tint[0] * dusk_scale * .15,
+        1.0 * dusk_tint[1] * dusk_scale * .15,
+        1.0 * dusk_tint[2] * dusk_scale * .15},
+       {1.0 * .25 * (1.0 * 1.0 * .12186934340514748 + .15 * .42),
+        1.0 * .50 * (.45 * 1.0 * .12186934340514748 + .15 * .32),
+        1.0 * .75 * (.20 * 1.0 * .12186934340514748 + .15 * .55)},
+       .15 * dusk_luminance},
+      {"c1m2", {true, .60f, .09f, 2.f}, 1.f, 1.f,
+       {1.0 * night_tint[0] * night_scale * .09,
+        1.0 * night_tint[1] * night_scale * .09,
+        1.0 * night_tint[2] * night_scale * .09},
+       {1.0 * .25 * (.46 * .60 * .42261826174069944 + .09 * .18),
+        1.0 * .50 * (.56 * .60 * .42261826174069944 + .09 * .22),
+        1.0 * .75 * (.74 * .60 * .42261826174069944 + .09 * .32)},
+       .09 * night_luminance},
+      {"c1m1", {true, 1.80f, .15f, 2.f}, .5f, .25f,
+       {.5 * dusk_tint[0] * dusk_scale * .15,
+        .5 * dusk_tint[1] * dusk_scale * .15,
+        .5 * dusk_tint[2] * dusk_scale * .15},
+       {.25 * .25 * (1.0 * 1.0 * .12186934340514748 + .15 * .42),
+        .25 * .50 * (.45 * 1.0 * .12186934340514748 + .15 * .32),
+        .25 * .75 * (.20 * 1.0 * .12186934340514748 + .15 * .55)},
+       .5 * .15 * dusk_luminance}};
   mw34::sun::Settings base{};
   base.enabled = true;
   const std::array<float, 12> identity_normal{
@@ -4268,11 +4277,12 @@ void check_hemisphere_colours() {
   for (const auto &test : cases) {
     auto settings = mission_sun_settings(base, resolve_mission_lighting(test.mission_id),
                                          true, false, nullptr, test.mission_id);
-    settings.hemisphere_base_ambient = settings.ambient;
     require(mw34::sun::apply_test_override(settings, test.test_override,
                                            test.mission_id, true),
             "Hemisphere check must use the mission's test override");
     settings.hemisphere = true;
+    settings.hemisphere_sky_gain = test.sky_gain;
+    settings.hemisphere_ground_gain = test.ground_gain;
     settings.ground_albedo_known = true;
     settings.ground_albedo = {.25f, .50f, .75f};
     mw34::sun::hemisphere_colours(settings);
@@ -4291,42 +4301,59 @@ void check_hemisphere_colours() {
     const double up_luminance = .2126 * uniform.ambient[0] +
         .7152 * uniform.ambient[1] + .0722 * uniform.ambient[2];
     require(std::abs(up_luminance - test.up_luminance) < 1e-6,
-            "Up-facing hemisphere luminance must be 1.5 times the mission ambient");
+            "Up-facing hemisphere luminance must follow test ambient and sky gain");
   }
   {
     auto settings = mission_sun_settings(base, resolve_mission_lighting("c1m1"),
                                          true, false, nullptr, "c1m1");
-    settings.hemisphere_base_ambient = settings.ambient;
     settings.hemisphere = true;
     settings.ground_albedo_known = true;
     settings.ground_albedo = {.25f, .50f, .75f};
     mw34::sun::hemisphere_colours(settings);
     const auto before_override = settings;
-    require(mw34::sun::apply_test_override(settings, {true, 2.20f, .05f, 4.f},
+    require(mw34::sun::apply_test_override(settings, {true, 5.20f, .005f, 4.f},
                                            "c1m1", true),
             "Low-ambient hemisphere check must apply the sun test override");
     mw34::sun::hemisphere_colours(settings);
-    const std::array<double, 3> ambient_ground{
+    const std::array<double, 3> original_sky{
+        dusk_tint[0] * dusk_scale * .25,
+        dusk_tint[1] * dusk_scale * .25,
+        dusk_tint[2] * dusk_scale * .25};
+    const std::array<double, 3> overridden_sky{
+        dusk_tint[0] * dusk_scale * .005,
+        dusk_tint[1] * dusk_scale * .005,
+        dusk_tint[2] * dusk_scale * .005};
+    const std::array<double, 3> original_ambient_ground{
         .25 * .25 * .42, .50 * .25 * .32, .75 * .25 * .55};
-    const std::array<double, 3> original_bounce{
-        .25 * 1.0 * 1.40 * .12186934340514748,
-        .50 * .45 * 1.40 * .12186934340514748,
-        .75 * .20 * 1.40 * .12186934340514748};
-    const std::array<double, 3> overridden_bounce{
-        .25 * 1.0 * 2.20 * .12186934340514748,
-        .50 * .45 * 2.20 * .12186934340514748,
-        .75 * .20 * 2.20 * .12186934340514748};
-    require(settings.ambient == .05f && settings.strength == 2.20f &&
-                settings.hemisphere_base_ambient == .25f &&
-                settings.hemisphere_sky == before_override.hemisphere_sky,
-            "Low test ambient must leave the mission-based hemisphere sky unchanged");
+    const std::array<double, 3> overridden_ambient_ground{
+        .25 * .005 * .42, .50 * .005 * .32, .75 * .005 * .55};
+    // Both the original 1.40 sun and the test 5.20 sun cap at 1.0.
+    const std::array<double, 3> capped_bounce{
+        .25 * 1.0 * 1.0 * .12186934340514748,
+        .50 * .45 * 1.0 * .12186934340514748,
+        .75 * .20 * 1.0 * .12186934340514748};
+    require(settings.ambient == .005f && settings.strength == 5.20f,
+            "Hemisphere fill must use the low test ambient and strong test sun");
     for (unsigned channel = 0; channel < 3; ++channel) {
+      require(std::abs(before_override.hemisphere_sky[channel] -
+                       original_sky[channel]) < 1e-6 &&
+                  std::abs(settings.hemisphere_sky[channel] -
+                           overridden_sky[channel]) < 1e-6 &&
+                  settings.hemisphere_sky[channel] < before_override.hemisphere_sky[channel],
+              "Low test ambient must lower the hemisphere sky");
       require(std::abs(before_override.hemisphere_ground[channel] -
-                       original_bounce[channel] - ambient_ground[channel]) < 1e-6 &&
+                       capped_bounce[channel] - original_ambient_ground[channel]) < 1e-6 &&
                   std::abs(settings.hemisphere_ground[channel] -
-                           overridden_bounce[channel] - ambient_ground[channel]) < 1e-6,
-              "Ground ambient must stay unchanged while bounce follows test strength");
+                           capped_bounce[channel] - overridden_ambient_ground[channel]) < 1e-6 &&
+                  settings.hemisphere_ground[channel] < before_override.hemisphere_ground[channel],
+              "Low test ambient must lower ground ambient while bounce stays capped");
     }
+    auto unit_strength = settings;
+    unit_strength.strength = 1.f;
+    mw34::sun::hemisphere_colours(unit_strength);
+    require(unit_strength.hemisphere_ground == settings.hemisphere_ground &&
+                unit_strength.hemisphere_sky == settings.hemisphere_sky,
+            "Strength 5.2 must give the same hemisphere bounce as strength 1.0");
   }
   std::fprintf(stderr, "check_hemisphere_colours: passed\n");
 }
@@ -4566,7 +4593,8 @@ void check_campaign_lighting_and_policy() {
              a.sdr_ambient_multiplier == b.sdr_ambient_multiplier &&
              a.hemisphere == b.hemisphere &&
              a.ground_albedo_known == b.ground_albedo_known &&
-             a.hemisphere_base_ambient == b.hemisphere_base_ambient &&
+             a.hemisphere_sky_gain == b.hemisphere_sky_gain &&
+             a.hemisphere_ground_gain == b.hemisphere_ground_gain &&
              a.ground_albedo == b.ground_albedo &&
              a.hemisphere_sky == b.hemisphere_sky &&
              a.hemisphere_ground == b.hemisphere_ground;
@@ -4599,6 +4627,17 @@ void check_campaign_lighting_and_policy() {
              a.pom_atlas == b.pom_atlas && a.pom_policy == b.pom_policy &&
              a.hemisphere == b.hemisphere;
     };
+
+    require(base.hemisphere_sky_gain == 1.f && base.hemisphere_ground_gain == 1.f,
+            "Hemisphere gains must default to one");
+    auto changed_gain = base;
+    changed_gain.hemisphere_sky_gain = .5f;
+    require(!same_all_settings(base, changed_gain),
+            "Settings equality must detect a changed sky gain");
+    changed_gain = base;
+    changed_gain.hemisphere_ground_gain = .25f;
+    require(!same_all_settings(base, changed_gain),
+            "Settings equality must detect a changed ground gain");
 
     const auto default_uniform = mw34::sun::uniform(identity_normal, base);
     require(default_uniform.color[3] == 0.f,
@@ -4819,8 +4858,15 @@ void check_campaign_lighting_and_policy() {
     // CoreCriticalAssets emptiness and configure_bridge() --cc-sun-test validation.
     {
       const sdlfe::CoreCriticalAssets default_assets{};
-      require(default_assets.empty(),
-              "Default CoreCriticalAssets must remain empty");
+      require(default_assets.empty() && default_assets.hemisphere_sky_gain == 1.f &&
+                  default_assets.hemisphere_ground_gain == 1.f,
+              "Default CoreCriticalAssets must remain empty with unit hemisphere gains");
+      auto gain_assets = default_assets;
+      gain_assets.hemisphere_sky_gain = .5f;
+      require(!gain_assets.empty(), "A sky gain override must make assets non-empty");
+      gain_assets = default_assets;
+      gain_assets.hemisphere_ground_gain = .25f;
+      require(!gain_assets.empty(), "A ground gain override must make assets non-empty");
       sdlfe::CoreCriticalAssets explicit_zero_assets{};
       explicit_zero_assets.sun_test_explicit = true;
       explicit_zero_assets.sun_test_strength = "0";
