@@ -567,6 +567,7 @@ class GameEngine : public Engine {
   void model_purge(int32_t models, int32_t materials) override;  // 0x005394c0: zmod::models_purge
   void weather_rect(int32_t i, Handle rect) override;  // 0x005a6790: the overlay's rect slot (weather.md)
   void weather_tick(float dt) override;               // 0x005a67c0: the rain and snow
+  void weather_draw_photo() override; // Ours (#781): draw frozen weather streaks only.
   // The lens flares around the Direct3D frame (render.md, Lens flares).
   void scene_begin_3d() override;                       // 0x00567570: the flare list cleared
   Handle scene_begin() override;                        // 0x005674d0: its count (the frame's first)
@@ -659,6 +660,11 @@ class GameEngine : public Engine {
   void hud_in_steps(bool in_steps) override;
   void hud_step() override;
   void hud_draw() override;    // 0x0040e4b0: the game editor's frame (game_editor)
+  void hud_draw_photo() override; // Ours (#781): draw frozen HUD primitives without updates.
+  void
+  hud_draw3d_photo() override;    // Ours (#781): draw frozen HUD 3D panels and MFD/TARGET subviews.
+  void hud_zoom_photo() override; // Ours (#781): draw frozen reticle zoom subview.
+  zcls::Node *photo_camera_node() override;        // Ours (#781): borrowed mission camera node.
   Handle pilot_hud(Handle data) override;          // 0x00430aa0 on the MechData
   void hud_static(Handle hud, float dt) override;  // 0x0043cd20
   void hud_zoom_pass(Handle hud, float dt) override;  // 0x00444230: the reticle's zoom window's 3D pass

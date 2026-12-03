@@ -12,6 +12,8 @@ int msvc_rand();  // 0..32767, same sequence as MSVCRT for the same seed
 
 uint32_t msvc_rand_state(); // Read-only state for bounded simulation-invariance
                             // checks; does not advance RNG.
+// Ours (#781): read-only drawn-frame RNG state for photo-mode invariance tests.
+uint32_t msvc_drawn_rand_state();
 
 // The game seeds from the clock (time(), as the exe at 0x00501ab0, 0x00508fc0
 // and 0x0049aca0), so no two runs draw alike. For the tests only (the
@@ -33,6 +35,22 @@ class DrawnFrameRandom {
 
  private:
   bool was_drawn_frame_;
+};
+
+// Ours (#781): while alive, photo-frame drawing cannot advance either the
+// simulation RNG or the ordinary drawn-frame RNG. Restores both states and the
+// active-stream selection on scope exit, including exceptional exits.
+class PhotoFrameRandom {
+  public:
+    PhotoFrameRandom();
+    ~PhotoFrameRandom();
+    PhotoFrameRandom(const PhotoFrameRandom &) = delete;
+    PhotoFrameRandom &operator=(const PhotoFrameRandom &) = delete;
+
+  private:
+    uint32_t saved_seed_;
+    uint32_t saved_drawn_frame_seed_;
+    bool saved_in_drawn_frame_;
 };
 
 }  // namespace crt

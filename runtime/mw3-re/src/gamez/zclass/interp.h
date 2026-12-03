@@ -1,4 +1,5 @@
 #pragma once
+#include <memory>
 
 // Ours (#485, runtime/mw3-re/docs/fixed-step.md): drawing between simulation
 // steps. With the fixed 1/30 s step a fast monitor draws several frames per
@@ -59,6 +60,27 @@ void clear(bool keep_drawn_cameras = false);
 // The blend of two 3x4 transforms (rows right, up, forward, then the position)
 // at t in 0..1, as `apply` does it; for the tests.
 void blend_matrix(const float from[12], const float to[12], float t, float out[12]);
+
+// Ours (#781): true only while a PhotoDrawScope is active on the game thread.
+// Shared render code uses this for photo-only early-outs so inactive play stays identical.
+bool photo_drawing();
+
+// Ours (#781): RAII scope for frozen photo-frame drawing. Snapshots scene,
+// camera, node, light, zone, view/projection, fog, culling and interpolation
+// state BEFORE applying entry_alpha, then strictly restores all borrowed state
+// (including transforms moved during drawing) on scope exit or exception.
+class PhotoDrawScope {
+  public:
+    explicit PhotoDrawScope(float entry_alpha);
+    ~PhotoDrawScope();
+    PhotoDrawScope(const PhotoDrawScope &) = delete;
+    PhotoDrawScope &operator=(const PhotoDrawScope &) = delete;
+
+  private:
+    struct SavedState;
+    void restore_state() noexcept;
+    std::unique_ptr<SavedState> saved_;
+};
 
 }  // namespace interp
 }  // namespace zcls

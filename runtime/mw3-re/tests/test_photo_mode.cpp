@@ -6,27 +6,46 @@
 #include <vector>
 
 #include "check.h"
+#include "crt/msvc_rand.h"
 #include "gamez/zclass/camera.h"
 #include "gamez/zclass/cls_data.h"
+#include "gamez/zclass/cls_node.h"
 #include "gamez/zclass/interp.h"
+#include "gamez/zclass/list.h"
 #include "gamez/zclass/object3d.h"
+#include "gamez/zimage/zimg_library.h"
+#include "gamez/zmath/zmth_matrix.h"
+#include "gamez/zmodel/gmod_cull.h"
+#include "gamez/zmodel/gmod_draw.h"
+#include "gamez/zmodel/gmod_matl.h"
+#include "gamez/zmodel/gmod_puff.h"
+#include "gamez/zmodel/gmod_init.h"
+#include "gamez/zreader/zreader.h"
 #include "gamez/zsound/zsnd.h"
 #include "gamez/zsound/zsnd_cd.h"
+#include "gamez/ztwod/twod_weather.h"
 #include "gamez/zutil/ztimer.h"
 #include "mech3/app.h"
 #include "mech3/app_engine.h"
 #include "mech3/app_mech.h"
 #include "mech3/app_states.h"
 #include "mech3/app_view.h"
+#include "mech3/arena.h"
 #include "mech3/fixed_step.h"
+#include "mech3/hud.h"
+#include "mech3/message_panel.h"
+#include "mech3/mission.h"
+#include "mech3/options.h"
 #include "mech3/player_view.h"
+#include "platform/silent_sound.h"
+#include "program_harness.h"
 
 // Ours (#781): exercise the real lifecycle/timer and sound ownership with an
 // explicitly advanced wall clock. No frontend, original media or sleep is used.
 namespace {
 bool near(float actual, float expected) { return std::fabs(actual - expected) < 0.00001f; }
 
-struct FakeClock : platform::Clock {
+struct PhotoTestClock : platform::Clock {
     uint32_t milliseconds = 1000;
     uint32_t samples = 0;
     uint32_t ticks_ms() override {
@@ -113,13 +132,13 @@ struct Fixture {
     mech3::Mech3App *previous_app = mech3::app_if_any();
     mech3::Handle saved_script = mech3::globals().script;
     std::list<zsnd::GroupVoice *> *saved_groups = zsnd::state().playing;
-    FakeClock clock;
+    PhotoTestClock clock;
     RecordingMusic music;
     RecordingEngine engine;
     mech3::Mech3App application;
     mech3::CoreState mission;
 
-    static mech3::Platform platform(FakeClock &clock, RecordingMusic &music) {
+    static mech3::Platform platform(PhotoTestClock &clock, RecordingMusic &music) {
         mech3::Platform parts;
         parts.clock = &clock;
         parts.music = &music;
@@ -403,4 +422,931 @@ TEST(photo_mode_teardown_and_failed_partial_entry_release_owned_resources) {
         EXPECT(fixture.engine.calls ==
                std::vector<std::string>({"snapshot", "stop", "take", "resume", "release"}));
     }
+}
+
+namespace {
+
+// Ours (#781): records frame-level simulation vs draw calls for frozen photo frames.
+struct DrawRecordingEngine : RecordingEngine {
+    std::vector<std::string> frame_calls;
+    mech3::Handle fake_view = 0x300000;
+    mech3::Handle fake_target = 0x301000;
+    mech3::Handle fake_cam_mode = 0x302000;
+    mech3::Handle fake_veh_node = 0x303000;
+    mech3::Handle fake_cockpit_node = 0x304000;
+    mech3::Handle fake_arm_node = 0x305000;
+    mech3::Handle fake_msg_box = 0x306000;
+    int32_t global_light = 1;
+    bool observe_camera_in_world_draw = false;
+    float observed_cam_pos[3] = {};
+    float observed_cam_rot[3] = {};
+    float observed_cam_fov[2] = {};
+    float observed_actual_fov[2] = {};
+    int32_t observed_forced_zone = -1;
+
+    explicit DrawRecordingEngine(const mech3::Platform &platform) : RecordingEngine(platform) {
+        poke32(0x5f4c8c, fake_view);
+        poke32(fake_view + 0x64, fake_target);
+        poke32(fake_view + 0x58, fake_cam_mode);
+        poke32(fake_cam_mode + 0x04, 1); // cockpit camera mode
+    }
+
+    // Skipped simulation/update hooks:
+    void frame_keys_begin() override { frame_calls.emplace_back("frame_keys_begin"); }
+    void input_poll(uint8_t) override { frame_calls.emplace_back("input_poll"); }
+    void lists_update() override { frame_calls.emplace_back("lists_update"); }
+    void sound_update(int32_t, int32_t) override { frame_calls.emplace_back("sound_update"); }
+    void sensors_update() override { frame_calls.emplace_back("sensors_update"); }
+    void missions_update(uint32_t, float) override { frame_calls.emplace_back("missions_update"); }
+    void pilot_update(mech3::Handle, float) override { frame_calls.emplace_back("pilot_update"); }
+    void camera_update() override { frame_calls.emplace_back("camera_update"); }
+    void arena_tick() override { frame_calls.emplace_back("arena_tick"); }
+    void hud_step() override { frame_calls.emplace_back("hud_step"); }
+    void hud_update() override { frame_calls.emplace_back("hud_update"); }
+    void hud_draw() override { frame_calls.emplace_back("hud_draw"); }
+    void hud_static(mech3::Handle, float) override { frame_calls.emplace_back("hud_static"); }
+    void hud_zoom_pass(mech3::Handle, float) override { frame_calls.emplace_back("hud_zoom_pass"); }
+    void update_shadows() override { frame_calls.emplace_back("update_shadows"); }
+    void weather_tick(float) override { frame_calls.emplace_back("weather_tick"); }
+
+    // Kept draw/present hooks:
+    void render_set_target(mech3::Handle, mech3::Handle, mech3::Handle, mech3::Handle) override {
+        frame_calls.emplace_back("render_set_target");
+    }
+    void video_clear_b(mech3::Handle) override { frame_calls.emplace_back("video_clear_b"); }
+    void scene_begin_3d() override { frame_calls.emplace_back("scene_begin_3d"); }
+    mech3::Handle scene_begin() override {
+        frame_calls.emplace_back("scene_begin");
+        return 1;
+    }
+    void weather_rect(int32_t, mech3::Handle) override { frame_calls.emplace_back("weather_rect"); }
+    void weather_draw_photo() override {
+        frame_calls.emplace_back("weather_draw_photo");
+        // Exercise RNG inside photo draw so removing PhotoFrameRandom is caught.
+        (void)crt::msvc_rand();
+    }
+    void hud_draw_photo() override { frame_calls.emplace_back("hud_draw_photo"); }
+    void hud_draw3d_photo() override { frame_calls.emplace_back("hud_draw3d_photo"); }
+    void hud_zoom_photo() override { frame_calls.emplace_back("hud_zoom_photo"); }
+    void video_begin_3d() override { frame_calls.emplace_back("video_begin_3d"); }
+    void video_end_3d() override { frame_calls.emplace_back("video_end_3d"); }
+    void video_begin_scene() override { frame_calls.emplace_back("video_begin_scene"); }
+    void video_draw_3d() override { frame_calls.emplace_back("video_draw_3d"); }
+    void video_end_scene() override { frame_calls.emplace_back("video_end_scene"); }
+    void view_camera_refresh(mech3::Handle) override {
+        frame_calls.emplace_back("view_camera_refresh");
+    }
+    void camera_draw_scene(mech3::Handle, mech3::Handle) override {
+        frame_calls.emplace_back("camera_draw_scene");
+    }
+    void view_draw_node(mech3::Handle, mech3::Handle part, mech3::Handle) override {
+        if (part == fake_cockpit_node)
+            frame_calls.emplace_back("draw_cockpit_torso");
+        else
+            frame_calls.emplace_back("draw_cockpit_arm");
+    }
+    void video_flip(int32_t, int32_t, int32_t, int32_t) override {
+        frame_calls.emplace_back("video_flip");
+    }
+    mech3::Handle vehicle_node(mech3::Handle) override { return fake_veh_node; }
+    mech3::Handle cockpit_node(mech3::Handle) override { return fake_cockpit_node; }
+    mech3::Handle arm_node(mech3::Handle, int32_t) override { return fake_arm_node; }
+    void node_set_active(mech3::Handle node, int32_t on) override {
+        if (node == fake_veh_node)
+            frame_calls.emplace_back(on ? "exterior_active_1" : "exterior_active_0");
+    }
+    void node_set_shadow(mech3::Handle, int32_t) override {}
+    int32_t model_global_light() override { return global_light; }
+    void model_set_global_light(int32_t on) override { global_light = on; }
+
+    uint32_t vcall(mech3::Handle obj, uint32_t slot, std::initializer_list<mech3::Arg>) override {
+        if (obj == fake_target && slot == 0x50)
+            return fake_target;
+        if (obj == fake_target && slot == 0xe4) {
+            frame_calls.emplace_back("target_vt_e4");
+            return 0;
+        }
+        if (obj == fake_msg_box && slot == 0x00) {
+            frame_calls.emplace_back("message_box_update");
+            return 0;
+        }
+        if (obj == fake_view && slot == 0x04) {
+            frame_calls.emplace_back("world_draw");
+            // Exercise RNG inside photo world draw so removing PhotoFrameRandom is caught.
+            (void)crt::msvc_rand();
+            if (observe_camera_in_world_draw) {
+                zcls::Node *cam = photo_camera_node();
+                if (cam && cam->data && cam->cls() == 1) {
+                    const auto *d = static_cast<const zcls::Camera *>(cam->data);
+                    for (int i = 0; i < 3; ++i) {
+                        observed_cam_pos[i] = d->get<float>(0x14 + 4 * i);
+                        observed_cam_rot[i] = d->get<float>(0x20 + 4 * i);
+                    }
+                    observed_cam_fov[0] = d->get<float>(0xe0);
+                    observed_cam_fov[1] = d->get<float>(0xe4);
+                    observed_actual_fov[0] = d->get<float>(0xe8);
+                    observed_actual_fov[1] = d->get<float>(0xec);
+                    observed_forced_zone = d->get<int32_t>(0x1e0);
+                }
+            }
+            return 0;
+        }
+        return 0;
+    }
+};
+
+bool has_call(const std::vector<std::string> &calls, const char *name) {
+    for (const std::string &c : calls)
+        if (c == name)
+            return true;
+    return false;
+}
+
+} // namespace
+
+// Ours (#781): frozen photo frames bypass all simulation/input/sound/shadow/HUD
+// updates while preserving render target setup, world/weather/HUD drawing,
+// present, RNG state, and borrowed camera restoration.
+TEST(photo_mode_frame_bypasses_simulation_and_keeps_drawing_and_present) {
+    ztimer::State saved_timer = ztimer::state();
+    zsnd_cd::State saved_cd = zsnd_cd::state();
+    mech3::FixedStep saved_fixed_step = mech3::mission_fixed_step();
+    zcls::Frames saved_frames = zcls::frames();
+    mech3::Mech3App *previous_app = mech3::app_if_any();
+    mech3::Handle saved_script = mech3::globals().script;
+    std::list<zsnd::GroupVoice *> *saved_groups = zsnd::state().playing;
+
+    PhotoTestClock clock;
+    RecordingMusic music;
+    mech3::Platform parts;
+    parts.clock = &clock;
+    parts.music = &music;
+    DrawRecordingEngine engine(parts);
+    mech3::Mech3App application(&engine);
+    mech3::CoreState mission;
+    mech3::set_app(&application);
+    application.activate();
+    mission.renderer_ = mech3::CoreState::kHardware;
+    mission.message_box_ = engine.fake_msg_box;
+    zsnd::state().playing = new std::list<zsnd::GroupVoice *>;
+    zsnd_cd::state() = zsnd_cd::State{};
+
+    zcls::interp::clear();
+    zcls::Node *camera = zcls::camera_create();
+    EXPECT(camera != nullptr);
+    if (!camera)
+        return;
+    // Set up two camera records to verify entry captures the displayed (interpolated) pose.
+    zcls::camera_set_position(camera, 10.0f, 20.0f, 30.0f);
+    zcls::camera_set_rotation(camera, 0.2f, 1.0f, 0.1f);
+    zcls::camera_set_fov_angles(camera, 1.30f, 0.95f);
+    zcls::interp::record();
+    zcls::camera_set_position(camera, 14.0f, 24.0f, 34.0f);
+    zcls::camera_set_rotation(camera, 0.4f, 1.4f, 0.3f);
+    zcls::interp::record();
+    auto *cam_data = static_cast<zcls::Camera *>(camera->data);
+    cam_data->put<int32_t>(0x1e0, 1); // forced zone mode on before entry
+    // Ours (#781): gameplay zoom divisors must not rescale an explicit photo FOV.
+    zcls::camera_set_fov(camera, 2.0f, 2.0f);
+    const zcls::Camera original_camera = *cam_data;
+
+    engine.set_mission_view(engine.fake_view, engine.handle_of(camera));
+    mech3::mission_fixed_step().reset();
+    mech3::mission_fixed_step().feed(0.0166666667); // alpha == 0.5
+    const float alpha = mech3::mission_fixed_step().alpha();
+    EXPECT(near(alpha, 0.5f));
+
+    crt::msvc_srand(42);
+    (void)crt::msvc_rand();
+    const uint32_t sim_rng_before = crt::msvc_rand_state();
+    const uint32_t drawn_rng_before = crt::msvc_drawn_rand_state();
+
+    EXPECT(mission.photo_mode.enter(engine, mission));
+    // Default entry pose must come from the displayed (alpha=0.5 interpolated) camera.
+    const mech3::photo::Pose entry = mission.photo_mode.entry_pose();
+    EXPECT(near(entry.eye[0], 12.0f) && near(entry.eye[1], 22.0f) && near(entry.eye[2], 32.0f));
+    EXPECT(near(entry.roll, 0.2f));
+    EXPECT(near(entry.vertical_fov_degrees, 0.475f * 180.0f / 3.14159265f));
+    // Exact simulation camera must remain restored immediately after enter().
+    EXPECT(std::memcmp(cam_data->raw, original_camera.raw, sizeof original_camera.raw) == 0);
+
+    // Frame 1: default pose (no setter used), HUD shown.
+    engine.observe_camera_in_world_draw = true;
+    mission.world_tick_in_draw_ = true;
+    EXPECT(!mission.update());
+    EXPECT(!mission.world_tick_in_draw_);
+    // Exact entry interpolated pose & FOV preserved when no pose setter was called, and +0x1e0
+    // cleared.
+    EXPECT(near(engine.observed_cam_pos[0], 12.0f) && near(engine.observed_cam_pos[1], 22.0f) &&
+           near(engine.observed_cam_pos[2], 32.0f));
+    EXPECT(near(engine.observed_cam_rot[0], 0.3f) && near(engine.observed_cam_rot[1], 1.2f) &&
+           near(engine.observed_cam_rot[2], 0.2f));
+    EXPECT(near(engine.observed_cam_fov[0], 1.30f) && near(engine.observed_cam_fov[1], 0.95f));
+    EXPECT(engine.observed_forced_zone == 0);
+    // Camera data and both RNG states strictly restored after frame.
+    EXPECT(std::memcmp(cam_data->raw, original_camera.raw, sizeof original_camera.raw) == 0);
+    EXPECT(crt::msvc_rand_state() == sim_rng_before);
+    EXPECT(crt::msvc_drawn_rand_state() == drawn_rng_before);
+
+    // Assert every skipped simulation/update call is absent.
+    for (const char *skipped :
+         {"frame_keys_begin", "input_poll", "lists_update", "sound_update", "sensors_update",
+          "missions_update", "pilot_update", "camera_update", "arena_tick", "hud_step",
+          "hud_update", "hud_draw", "hud_static", "hud_zoom_pass", "update_shadows", "weather_tick",
+          "target_vt_e4", "message_box_update"}) {
+        EXPECT(!has_call(engine.frame_calls, skipped));
+    }
+    // Assert required draw/present calls remain, with exterior active and HUD/cockpit/subviews
+    // drawn.
+    for (const char *kept :
+         {"render_set_target", "scene_begin_3d", "scene_begin", "exterior_active_1", "world_draw",
+          "hud_zoom_photo", "weather_draw_photo", "draw_cockpit_torso", "draw_cockpit_arm",
+          "hud_draw3d_photo", "hud_draw_photo", "video_flip"}) {
+        EXPECT(has_call(engine.frame_calls, kept));
+    }
+    EXPECT(!has_call(engine.frame_calls, "exterior_active_0"));
+
+    // Frame 2: custom pose + aspect and HUD hidden.
+    engine.frame_calls.clear();
+    mech3::photo::Pose moved;
+    moved.eye[0] = 50.0f;
+    moved.eye[1] = 60.0f;
+    moved.eye[2] = 70.0f;
+    moved.pitch = 0.25f;
+    moved.yaw = 0.5f;
+    moved.roll = -0.15f;
+    moved.vertical_fov_degrees = 45.0f;
+    mission.photo_mode.set_pose(moved, 16.0f / 9.0f);
+    mission.photo_mode.set_hud_shown(false);
+    EXPECT(!mission.photo_mode.hud_shown());
+    EXPECT(!mission.update());
+    EXPECT(near(engine.observed_cam_pos[0], 50.0f) && near(engine.observed_cam_pos[1], 60.0f) &&
+           near(engine.observed_cam_pos[2], 70.0f));
+    EXPECT(near(engine.observed_cam_rot[0], -0.25f));
+    EXPECT(near(engine.observed_cam_rot[1], 0.5f + 3.14159265f));
+    EXPECT(near(engine.observed_cam_rot[2], -0.15f));
+    constexpr float kDegToRad = 3.14159265358979323846f / 180.0f;
+    const float expected_h_rad =
+        mech3::photo::horizontal_fov_degrees(45.0f, 16.0f / 9.0f) * kDegToRad;
+    EXPECT(near(engine.observed_cam_fov[0], expected_h_rad));
+    EXPECT(near(engine.observed_cam_fov[1], 45.0f * kDegToRad));
+    EXPECT(near(engine.observed_actual_fov[0], expected_h_rad));
+    EXPECT(near(engine.observed_actual_fov[1], 45.0f * kDegToRad));
+    EXPECT(engine.observed_forced_zone == 0);
+    // HUD, subviews and cockpit passes omitted when HUD hidden, while world/weather/present stay.
+    EXPECT(!has_call(engine.frame_calls, "hud_zoom_photo"));
+    EXPECT(!has_call(engine.frame_calls, "hud_draw3d_photo"));
+    EXPECT(!has_call(engine.frame_calls, "hud_draw_photo"));
+    EXPECT(!has_call(engine.frame_calls, "draw_cockpit_torso"));
+    EXPECT(!has_call(engine.frame_calls, "draw_cockpit_arm"));
+    EXPECT(has_call(engine.frame_calls, "world_draw"));
+    EXPECT(has_call(engine.frame_calls, "weather_draw_photo"));
+    EXPECT(has_call(engine.frame_calls, "video_flip"));
+    EXPECT(std::memcmp(cam_data->raw, original_camera.raw, sizeof original_camera.raw) == 0);
+    EXPECT(crt::msvc_rand_state() == sim_rng_before);
+    EXPECT(crt::msvc_drawn_rand_state() == drawn_rng_before);
+
+    // Ours (#781): the other presentation paths retain world/weather/present
+    // submission with the same simulation bypass and strict camera restoration.
+    for (const int renderer : {mech3::CoreState::kSoftware, mech3::CoreState::kDoubled}) {
+        mission.renderer_ = renderer;
+        engine.frame_calls.clear();
+        EXPECT(!mission.update());
+        EXPECT(has_call(engine.frame_calls, "world_draw"));
+        EXPECT(has_call(engine.frame_calls, "weather_draw_photo"));
+        EXPECT(has_call(engine.frame_calls, "video_flip"));
+        EXPECT(!has_call(engine.frame_calls, "frame_keys_begin"));
+        EXPECT(!has_call(engine.frame_calls, "lists_update"));
+        EXPECT(!has_call(engine.frame_calls, "arena_tick"));
+        EXPECT(!has_call(engine.frame_calls, "hud_update"));
+        EXPECT(!has_call(engine.frame_calls, "hud_draw_photo"));
+        EXPECT(std::memcmp(cam_data->raw, original_camera.raw, sizeof original_camera.raw) == 0);
+        EXPECT(crt::msvc_rand_state() == sim_rng_before);
+        EXPECT(crt::msvc_drawn_rand_state() == drawn_rng_before);
+    }
+    mission.renderer_ = mech3::CoreState::kHardware;
+
+    // Resume transition frame also goes through draw_photo_frame (no simulation yet).
+    mission.photo_mode.exit();
+    EXPECT(mission.photo_mode.state() == mech3::PhotoMode::State::kResumeTransition);
+    EXPECT(mission.photo_mode.hud_shown());
+    engine.frame_calls.clear();
+    EXPECT(!mission.update());
+    EXPECT(!has_call(engine.frame_calls, "frame_keys_begin"));
+    EXPECT(!has_call(engine.frame_calls, "lists_update"));
+    EXPECT(has_call(engine.frame_calls, "world_draw"));
+    EXPECT(has_call(engine.frame_calls, "video_flip"));
+
+    mission.photo_mode.teardown();
+    engine.set_mission_view(0, 0);
+    zcls::interp::clear();
+    zcls::node_delete(camera);
+    delete zsnd::state().playing;
+    zsnd::state().playing = saved_groups;
+    mech3::set_app(previous_app);
+    mech3::globals().script = saved_script;
+    ztimer::set_clock(nullptr);
+    ztimer::state() = saved_timer;
+    mech3::sync_frame_step(saved_timer.dt, saved_timer.total_scaled);
+    zsnd_cd::state() = saved_cd;
+    mech3::mission_fixed_step() = saved_fixed_step;
+    zcls::frames() = saved_frames;
+}
+
+// Ours (#781): weather_draw_photo, material_cycle and particle_draw keep all
+// frozen buffers, clocks, texture cycles and particle cursors intact.
+TEST(photo_mode_weather_material_and_particle_guards_preserve_frozen_state) {
+    // 1. Weather draw-only guard.
+    const ztwod::WeatherState saved_weather = ztwod::weather_state();
+    ztwod::Rain rain(4);
+    rain.show_for(2.0f);
+    rain.flags |= ztwod::kDirty;
+    ztwod::weather_layer().add(&rain);
+    ztwod::Rect rect{0, 0, 640, 480};
+    const ztwod::Rect *saved_rect0 = ztwod::weather_layer().rects[0];
+    ztwod::weather_rect(0, &rect);
+    const ztwod::WeatherClock clock_before = ztwod::weather_state().rain;
+    const auto streaks_before = rain.streaks;
+    const auto pos0_before = rain.pos[0];
+    const auto pos1_before = rain.pos[1];
+    const int32_t cur_before = rain.cur;
+    const int32_t next_before = rain.next;
+    const uint32_t flags_before = rain.flags;
+    const float timer_before = rain.timer;
+    const ztwod::Rect *obj_rect_before = rain.rect;
+
+    ztwod::weather_draw_photo();
+
+    EXPECT(std::memcmp(&ztwod::weather_state().rain, &clock_before, sizeof clock_before) == 0);
+    EXPECT(std::memcmp(rain.streaks.data(), streaks_before.data(),
+                       streaks_before.size() * sizeof(ztwod::WeatherStreak)) == 0);
+    EXPECT(rain.pos[0] == pos0_before && rain.pos[1] == pos1_before);
+    EXPECT(rain.cur == cur_before && rain.next == next_before);
+    EXPECT(rain.flags == flags_before && rain.timer == timer_before);
+    EXPECT(rain.rect == obj_rect_before);
+    ztwod::weather_layer().remove(&rain);
+    ztwod::weather_rect(0, saved_rect0);
+    ztwod::weather_state() = saved_weather;
+
+    // 2. Material cycle guard.
+    zimg::TextureEntry tex0{};
+    zimg::TextureEntry tex1{};
+    zimg::TextureEntry *tex_list[2] = {&tex0, &tex1};
+    zmod::Cycle cycle{};
+    cycle.looping = 1;
+    cycle.frame = 0;
+    cycle.index = 0.0f;
+    cycle.speed = 10.0f;
+    cycle.texture_count = 2;
+    cycle.textures = tex_list;
+    zmod::Material mat{};
+    mat.flags = 5;
+    mat.texture = &tex0;
+    mat.cycle = &cycle;
+    const uint32_t saved_frame = zcls::frames().frame;
+    zcls::frames().frame = 5;
+    {
+        zcls::interp::PhotoDrawScope scope(0.0f);
+        zmod::material_cycle(mat);
+    }
+    EXPECT(mat.texture == &tex0);
+    EXPECT(cycle.frame == 0 && cycle.index == 0.0f);
+    zcls::frames().frame = saved_frame;
+
+    // 3. Particle key-cursor guard.
+    zmod::Particle particle{};
+    particle.pos[0] = 0.0f;
+    particle.pos[1] = 0.0f;
+    particle.pos[2] = -10.0f;
+    particle.size = 1.0f;
+    particle.age = 0.8f;
+    particle.life = 1.0f;
+    particle.inv_life = 1.0f;
+    particle.near_start = 0.0f;
+    particle.near_end = 0.0f;
+    particle.far_start = 1000.0f;
+    particle.far_end = 1000.0f;
+    particle.growth = {{0.0f, 1.0f}, {0.5f, 2.0f}, {1.0f, 3.0f}};
+    particle.growth_at = 0;
+    particle.colors = {{255.0f, 255.0f, 255.0f, 1.0f, 0.0f}, {255.0f, 255.0f, 255.0f, 0.5f, 0.5f}};
+    particle.color_at = 0;
+    particle.textures = {{0.0f, &tex0}, {0.5f, &tex1}};
+    particle.texture_at = 0;
+    const float camera_transform[12] = {1, 0, 0, 0, 1, 0, 0, 0, -1, 0, 0, 0};
+    zcls::Node *particle_camera = zcls::camera_create();
+    zcls::camera_set_clip(particle_camera, 1.0f, 100.0f);
+    zcls::camera_set_fov_angles(particle_camera, 1.0f, 1.0f);
+    const zmth::View previous_view = zmth::view();
+    zcls::Camera *previous_cull_camera = zmod::walk_state().camera;
+    zmth::Mat34 camera_matrix;
+    zmth::push(&camera_matrix);
+    zcls::camera_update(particle_camera);
+    zmth::pop();
+    zmod::walk_state().camera = static_cast<zcls::Camera *>(particle_camera->data);
+    // The unguarded draw reaches all three later keys; the photo draw must undo them.
+    zmod::particle_draw(particle, camera_transform, 1.0f, 100.0f);
+    EXPECT(particle.growth_at == 1 && particle.color_at == 1 && particle.texture_at == 1);
+    particle.growth_at = particle.color_at = particle.texture_at = 0;
+    {
+        zcls::interp::PhotoDrawScope scope(0.0f);
+        zmod::particle_draw(particle, camera_transform, 1.0f, 100.0f);
+    }
+    zmth::view() = previous_view;
+    zmod::walk_state().camera = previous_cull_camera;
+    zcls::node_delete(particle_camera);
+    EXPECT(particle.growth_at == 0);
+    EXPECT(particle.color_at == 0);
+    EXPECT(particle.texture_at == 0);
+}
+
+// Ours (#781): a lazy text copy must not free its live image or borrowed font.
+TEST(photo_mode_lazy_text_keeps_borrowed_resources) {
+    struct ResourceHost : ztwod::Host {
+        int freed_images = 0;
+        int released_fonts = 0;
+        int blits = 0;
+        void blit(zimg::Texture *, int32_t, int32_t, int32_t, const ztwod::Rect *) override {
+            ++blits;
+        }
+        uint32_t unported(const char *, std::initializer_list<zgame::Arg>) override { return 0; }
+        void texture_free(zimg::Texture *) override { ++freed_images; }
+        void font_release(ztwod::Handle) override { ++released_fonts; }
+    } recording_host;
+    ztwod::Host *previous_host = &ztwod::host();
+    ztwod::set_host(&recording_host);
+    {
+        ztwod::FontText text(nullptr, 0, 0);
+        zimg::Texture image{};
+        text.image = &image;
+        text.hfont = 7;
+        text.named = 9;
+        text.needs_render = 1;
+        mech3::draw_frozen_hud_primitive(text);
+        EXPECT(text.image == &image);
+        EXPECT(text.hfont == 7 && text.named == 9 && text.needs_render == 1);
+        EXPECT(recording_host.freed_images == 0);
+        EXPECT(recording_host.released_fonts == 0);
+        // The fixture borrows these sentinels; they are not real host resources.
+        text.image = nullptr;
+        text.hfont = text.named = 0;
+    }
+    {
+        // Ours (#781): blinking objects retain their off/on phase and timer.
+        zimg::Texture image{};
+        ztwod::FlashImage blinking_image(0);
+        blinking_image.image = &image;
+        blinking_image.owned = 0;
+        blinking_image.on = 1;
+        blinking_image.mode = 1;
+        blinking_image.phase = -1;
+        blinking_image.timer = 0.125f;
+        const int before_blits = recording_host.blits;
+        mech3::draw_frozen_hud_primitive(blinking_image);
+        EXPECT(recording_host.blits == before_blits);
+        blinking_image.phase = 1;
+        mech3::draw_frozen_hud_primitive(blinking_image);
+        EXPECT(recording_host.blits == before_blits + 1);
+        EXPECT(blinking_image.timer == 0.125f);
+        blinking_image.image = nullptr;
+
+        ztwod::Text blinking_text;
+        blinking_text.image = &image;
+        blinking_text.text[0] = 'x';
+        blinking_text.text[1] = 0;
+        blinking_text.needs_render = 0;
+        blinking_text.flash_on = 1;
+        blinking_text.flash_mode = 1;
+        blinking_text.phase = -1;
+        blinking_text.flash_timer = 0.125f;
+        mech3::draw_frozen_hud_primitive(blinking_text);
+        EXPECT(recording_host.blits == before_blits + 1);
+        blinking_text.phase = 1;
+        mech3::draw_frozen_hud_primitive(blinking_text);
+        EXPECT(recording_host.blits == before_blits + 2);
+        EXPECT(blinking_text.flash_timer == 0.125f);
+        blinking_text.image = nullptr;
+    }
+    ztwod::set_host(previous_host);
+}
+
+// Ours (#781): Hud::draw_photo preserves lazy FontText (needs_render) and Image
+// queued draws while invoking mode-3 armor bars, radar map/contacts, and message panel.
+TEST(photo_mode_hud_frozen_producers_and_lazy_text_preserved) {
+    struct FrozenHudTestHooks : mech3::HudHooks {
+        int nav_photo_calls = 0;
+        int map_photo_calls = 0;
+        int blip_photo_calls = 0;
+        int nav_update_calls = 0;
+        int map_update_calls = 0;
+        uint32_t unported(const char *, std::initializer_list<zgame::Arg>) override { return 0; }
+        zrdr::Node *load_hud_zrd() override { return nullptr; }
+        const char *message(int32_t) override { return ""; }
+        void player_camera_clip(float *near_z, float *far_z) override {
+            *near_z = 1.0f;
+            *far_z = 800.0f;
+        }
+        int32_t saved_mfd_mode() override { return 3; }
+        int32_t saved_target_mode() override { return 0; }
+        uint32_t multiplayer_game() override { return 0; }
+        bool title_flag() override { return false; }
+        bool title_mp_off() override { return true; }
+        bool mech_dead(mech3::Mech *) override { return false; }
+        void nav_list_update(uint32_t, float) override { ++nav_update_calls; }
+        void nav_list_draw_photo(uint32_t) override { ++nav_photo_calls; }
+        void *radar_map() override { return reinterpret_cast<void *>(0x1234); }
+        void map_update(void *, float) override { ++map_update_calls; }
+        void map_draw_photo(void *) override { ++map_photo_calls; }
+        const ztwod::Rect *map_rect(void *) override {
+            static ztwod::Rect bounds{0, 0, 640, 480};
+            return &bounds;
+        }
+        bool map_point(void *, const float[3], int32_t out[2]) override {
+            out[0] = 100;
+            out[1] = 100;
+            return true;
+        }
+        float mech_sensor_range(mech3::Mech *) override { return 500.0f; }
+        int32_t mech_contact_count(mech3::Mech *) override { return 1; }
+        void *mech_contact(mech3::Mech *, int32_t) override {
+            return reinterpret_cast<void *>(0x2000);
+        }
+        bool contact_on_radar(void *) override { return true; }
+        void *slot_contact(void *) override { return reinterpret_cast<void *>(0x2000); }
+        void *contact_vehicle(void *) override { return reinterpret_cast<void *>(0x2004); }
+        void object_position(void *, float out[3]) override { out[0] = out[1] = out[2] = 0.0f; }
+        uint32_t object_team(void *) override { return 1; }
+        uint32_t mech_allies(mech3::Mech *) override { return 1; }
+        uint32_t mech_enemies(mech3::Mech *) override { return 2; }
+        void *object_blip(void *, int32_t) override { return reinterpret_cast<void *>(0x3000); }
+        void blip_draw_photo(void *, int32_t, int32_t) override { ++blip_photo_calls; }
+        void *network_marker() override { return nullptr; }
+        bool radar_shot(int32_t, float[3], bool *) override { return false; }
+        int32_t mine_count() override { return 0; }
+    };
+
+    // Ours (#781): this fixture tests producers and retained HUD state without a framebuffer.
+    struct FrozenHudHost : ztwod::Host {
+        uint32_t unported(const char *, std::initializer_list<zgame::Arg>) override { return 0; }
+        int primitive_calls = 0;
+        int triangle_calls = 0;
+        void blit(zimg::Texture *, int32_t, int32_t, int32_t, const ztwod::Rect *) override {
+            ++primitive_calls;
+        }
+        void line(int32_t, int32_t, int32_t, int32_t, uint32_t) override { ++primitive_calls; }
+        void line_dashed(int32_t, int32_t, int32_t, int32_t, uint32_t, int32_t) override {
+            ++primitive_calls;
+        }
+        void line_list(const int32_t *points, int32_t count, const ztwod::Rect *,
+                       uint32_t) override {
+            ++primitive_calls;
+            if (count == 3 && points[0] != points[2])
+                ++triangle_calls;
+        }
+        void circle(int32_t, int32_t, int32_t, uint32_t, const ztwod::Rect *) override {
+            ++primitive_calls;
+        }
+        void circle_noisy(int32_t, int32_t, int32_t, uint32_t, float,
+                          const ztwod::Rect *) override {
+            ++primitive_calls;
+        }
+        void polygon(const float *, int32_t, uint32_t, int32_t) override { ++primitive_calls; }
+    } test_host;
+    ztwod::Host *previous_host = &ztwod::host();
+    ztwod::set_host(&test_host);
+    mech3::HudHooks *previous_hooks = &mech3::hud_hooks();
+    FrozenHudTestHooks test_hooks;
+    mech3::set_hud_hooks(&test_hooks);
+
+    mech3::Hud hud(reinterpret_cast<mech3::Mech *>(0x1000));
+    hud.active = 1;
+    hud.mfd.mode = 3;
+    hud.radar.flags &= ~ztwod::kHidden;
+    hud.radar.active = 1;
+    hud.radar.radius = 50;
+    // Set lazy FontText::needs_render and Image::queued to verify neither is mutated.
+    hud.timer.needs_render = 1;
+    zimg::Texture *saved_timer_image = hud.timer.image;
+    zimg::Texture dummy_tex{};
+    hud.compass.flags &= ~ztwod::kHidden;
+    hud.compass.frame.image = &dummy_tex;
+    hud.compass.frame.owned = 0;
+    hud.compass.frame.queued = 1;
+    hud.compass.frame.queue[0] = {1, 10, 20, {0, 0, 8, 8}};
+
+    hud.draw_photo();
+
+    EXPECT(test_host.primitive_calls > 0);
+    EXPECT(test_hooks.nav_photo_calls == 1);
+    EXPECT(test_hooks.map_photo_calls == 1);
+    EXPECT(test_hooks.blip_photo_calls == 1);
+    EXPECT(test_hooks.nav_update_calls == 0);
+    EXPECT(test_hooks.map_update_calls == 0);
+    EXPECT(hud.timer.needs_render == 1);
+    EXPECT(hud.timer.image == saved_timer_image);
+    EXPECT(hud.compass.frame.queued == 1);
+    EXPECT(hud.compass.frame.queue[0].count == 1);
+
+    // Ours (#781): selected contacts must emit transformed triangle vertices.
+    hud.target.target = reinterpret_cast<void *>(0x4000);
+    hud.draw_photo();
+    EXPECT(test_host.triangle_calls > 0);
+    EXPECT(test_hooks.blip_photo_calls == 1);
+    EXPECT(hud.compass.frame.queue[0].count == 1);
+    hud.target.target = nullptr;
+
+    hud.compass.frame.image = nullptr;
+    ztwod::set_host(previous_host);
+    mech3::set_hud_hooks(previous_hooks);
+}
+
+namespace {
+
+struct NodeSnapshot {
+    zcls::Node *node = nullptr;
+    uint8_t raw[sizeof(zcls::Node::raw)] = {};
+    uint8_t object3d_raw[sizeof(zcls::Object3d::raw)] = {};
+};
+
+struct MissionSnapshot {
+    uint32_t step = 0;
+    float total_scaled = 0.0f;
+    float total_raw = 0.0f;
+    float step_total_scaled = 0.0f;
+    float step_total_raw = 0.0f;
+    float elapsed = 0.0f;
+    uint32_t sim_rng = 0;
+    uint32_t drawn_rng = 0;
+    int32_t zone_mode = 0;
+    uint8_t zone_list[4] = {};
+    bool has_camera = false;
+    uint8_t camera_node_raw[sizeof(zcls::Node::raw)] = {};
+    uint8_t camera_data_raw[sizeof(zcls::Camera::raw)] = {};
+    std::vector<NodeSnapshot> nodes;
+};
+
+MissionSnapshot capture_mission_snapshot(mech3::GameEngine &engine,
+                                         const mech3::CoreState &mission) {
+    MissionSnapshot snap;
+    snap.step = zcls::frames().step;
+    snap.total_scaled = ztimer::state().total_scaled;
+    snap.total_raw = ztimer::state().total_raw;
+    snap.step_total_scaled = mission.step_total_scaled_;
+    snap.step_total_raw = mission.step_total_raw_;
+    snap.elapsed = mission.elapsed_;
+    snap.sim_rng = crt::msvc_rand_state();
+    snap.drawn_rng = crt::msvc_drawn_rand_state();
+    snap.zone_mode = zmod::zones().mode;
+    std::memcpy(snap.zone_list, zmod::zones().list, sizeof snap.zone_list);
+
+    zcls::Node *cam = engine.photo_camera_node();
+    if (cam && cam->data && cam->cls() == 1) {
+        snap.has_camera = true;
+        std::memcpy(snap.camera_node_raw, cam->raw, sizeof snap.camera_node_raw);
+        std::memcpy(snap.camera_data_raw, static_cast<const zcls::Camera *>(cam->data)->raw,
+                    sizeof snap.camera_data_raw);
+    }
+
+    // Sample up to 16 live Object3d nodes (transforms, flags, caches, bounds).
+    for (zcls::ListItem *item = zcls::list_head(zcls::kAllNodes); item && snap.nodes.size() < 16;
+         item = item->next) {
+        zcls::Node *n = item->node;
+        if (!n || n->cls() != 5 || !n->data)
+            continue;
+        NodeSnapshot &ns = snap.nodes.emplace_back();
+        ns.node = n;
+        std::memcpy(ns.raw, n->raw, sizeof ns.raw);
+        std::memcpy(ns.object3d_raw, static_cast<const zcls::Object3d *>(n->data)->raw,
+                    sizeof ns.object3d_raw);
+    }
+    return snap;
+}
+
+bool snapshots_bit_identical(const MissionSnapshot &a, const MissionSnapshot &b,
+                             bool require_exact_wall_totals) {
+    if (a.step != b.step)
+        return false;
+    if (std::memcmp(&a.step_total_scaled, &b.step_total_scaled, sizeof a.step_total_scaled) != 0)
+        return false;
+    if (std::memcmp(&a.step_total_raw, &b.step_total_raw, sizeof a.step_total_raw) != 0)
+        return false;
+    if (std::memcmp(&a.total_scaled, &b.total_scaled, sizeof a.total_scaled) != 0)
+        return false;
+    if (std::memcmp(&a.elapsed, &b.elapsed, sizeof a.elapsed) != 0)
+        return false;
+    if (require_exact_wall_totals &&
+        std::memcmp(&a.total_raw, &b.total_raw, sizeof a.total_raw) != 0) {
+        return false;
+    }
+    if (a.sim_rng != b.sim_rng || a.drawn_rng != b.drawn_rng)
+        return false;
+    if (a.zone_mode != b.zone_mode || std::memcmp(a.zone_list, b.zone_list, 4) != 0)
+        return false;
+    if (a.has_camera != b.has_camera)
+        return false;
+    if (a.has_camera) {
+        if (std::memcmp(a.camera_node_raw, b.camera_node_raw, sizeof a.camera_node_raw) != 0)
+            return false;
+        if (std::memcmp(a.camera_data_raw, b.camera_data_raw, sizeof a.camera_data_raw) != 0)
+            return false;
+    }
+    if (a.nodes.size() != b.nodes.size())
+        return false;
+    for (size_t i = 0; i < a.nodes.size(); ++i) {
+        if (std::memcmp(a.nodes[i].raw, b.nodes[i].raw, sizeof a.nodes[i].raw) != 0)
+            return false;
+        if (std::memcmp(a.nodes[i].object3d_raw, b.nodes[i].object3d_raw,
+                        sizeof a.nodes[i].object3d_raw) != 0)
+            return false;
+    }
+    return true;
+}
+
+// Clock with a 250 ms tick so ztimer clamps every live frame to exact max_dt,
+// eliminating float32 wall-clock ULP drift across two-run determinism comparisons.
+struct SteppingClock : platform::Clock {
+    uint32_t now = 0;
+    uint32_t ticks_ms() override { return now += 250; }
+};
+
+struct FixedSeedGuard {
+    std::optional<uint32_t> saved = crt::rand_fixed_seed();
+    explicit FixedSeedGuard(uint32_t seed) {
+        crt::rand_fixed_seed() = seed;
+        crt::msvc_srand(seed);
+    }
+    ~FixedSeedGuard() { crt::rand_fixed_seed() = saved; }
+};
+
+MissionSnapshot run_c1m1_headless(const char *write_name, uint32_t seed, bool insert_photo,
+                                  int total_live_frames, int photo_at_frame, int photo_frames,
+                                  bool *all_frozen_identical, bool *resumed_after_photo) {
+    // Ours (#781): native frame counters span missions; each deterministic run
+    // needs the same initial counter, including node update stamps.
+    struct FrameCounterScope {
+        zcls::Frames saved = zcls::frames();
+        FrameCounterScope() { zcls::frames() = {}; }
+        ~FrameCounterScope() { zcls::frames() = saved; }
+    } frame_counters;
+    SavedMounts keep;
+    zutl::mounts() = zutl::Mounts{};
+    zutl::mount(MW3_GAME_DIR);
+    zutl::set_write_dir(temp_dir(write_name));
+    mech3::reset_states();
+    reset_process_state();
+    mech3::missions() = mech3::Missions{};
+    mech3::options() = mech3::Options{};
+    FixedSeedGuard seed_guard(seed);
+
+    FakeWindow window;
+    FakeAlert alert;
+    SteppingClock clock;
+    FakeScreen screen;
+    platform::SilentSoundOutput sound;
+    mech3::MountFiles files;
+    mech3::Platform p;
+    p.window = &window;
+    p.alert = &alert;
+    p.clock = &clock;
+    p.movie_clock = &fast_movie_clock();
+    p.screen = &screen;
+    p.sound = &sound;
+    p.files = &files;
+
+    MissionSnapshot final_snapshot;
+    bool frozen_ok = true;
+    bool resumed_ok = false;
+    {
+        mech3::GameEngine engine(p, "mech3.exe -nofmv");
+        engine.quiet = true;
+        mech3::Mech3App app(&engine);
+        mech3::set_app(&app);
+        EXPECT(app.init_instance());
+        EXPECT(!mech3::arena::arena_headless());
+        mech3::GameEngine::Launch l; // c1m1 campaign mission
+        engine.set_launch(l);
+        app.post_intro_ = &mech3::states().load;
+
+        int live_frames = 0;
+        int frozen_drawn = 0;
+        bool in_photo = false;
+        bool waiting_transition = false;
+        MissionSnapshot entry_snapshot;
+        bool done = false;
+
+        engine.on_present = [&](int) {
+            if (app.current() != &mech3::states().core)
+                return;
+            mech3::CoreState &core = mech3::states().core;
+            if (in_photo) {
+                ++frozen_drawn;
+                const MissionSnapshot after = capture_mission_snapshot(engine, core);
+                if (!snapshots_bit_identical(entry_snapshot, after, true))
+                    frozen_ok = false;
+                if (frozen_drawn < photo_frames) {
+                    mech3::photo::Pose moved = core.photo_mode.entry_pose();
+                    moved.eye[0] += static_cast<float>(frozen_drawn) * 1.5f;
+                    moved.eye[1] += 3.0f;
+                    moved.eye[2] -= static_cast<float>(frozen_drawn) * 0.75f;
+                    moved.yaw += static_cast<float>(frozen_drawn) * 0.05f;
+                    moved.pitch = 0.1f;
+                    moved.roll = (frozen_drawn % 2 == 0) ? 0.08f : -0.08f;
+                    moved.vertical_fov_degrees = 50.0f + static_cast<float>(frozen_drawn % 20);
+                    core.photo_mode.set_pose(moved, 4.0f / 3.0f);
+                    core.photo_mode.set_hud_shown((frozen_drawn % 2) == 0);
+                } else {
+                    core.photo_mode.exit();
+                    const MissionSnapshot on_exit = capture_mission_snapshot(engine, core);
+                    if (!snapshots_bit_identical(entry_snapshot, on_exit, true))
+                        frozen_ok = false;
+                    in_photo = false;
+                    waiting_transition = true;
+                }
+                return;
+            }
+            if (waiting_transition) {
+                // Transition frame is excluded from N live simulation frames.
+                waiting_transition = false;
+                return;
+            }
+            ++live_frames;
+            if (insert_photo && live_frames == photo_at_frame) {
+                // Capture the baseline snapshot BEFORE PhotoMode::enter() so enter()
+                // itself is verified to preserve all simulation/camera/RNG state.
+                entry_snapshot = capture_mission_snapshot(engine, core);
+                if (core.photo_mode.enter(engine, core)) {
+                    const MissionSnapshot after_enter = capture_mission_snapshot(engine, core);
+                    if (!snapshots_bit_identical(entry_snapshot, after_enter, true))
+                        frozen_ok = false;
+                    in_photo = true;
+                    mech3::photo::Pose moved = core.photo_mode.entry_pose();
+                    moved.eye[1] += 2.0f;
+                    core.photo_mode.set_pose(moved, 4.0f / 3.0f);
+                    core.photo_mode.set_hud_shown(false);
+                } else {
+                    frozen_ok = false;
+                }
+                return;
+            }
+            if (live_frames >= total_live_frames) {
+                final_snapshot = capture_mission_snapshot(engine, core);
+                resumed_ok = final_snapshot.step > entry_snapshot.step &&
+                             final_snapshot.total_scaled > entry_snapshot.total_scaled;
+                done = true;
+            }
+        };
+
+        CountingPump pump;
+        pump.limit = 1500;
+        pump.stop = [&] { return done; };
+        app.run(pump);
+        EXPECT(done);
+        mech3::missions().cleanup(false);
+        app.stop_game();
+        app.exit_instance();
+        mech3::set_app(nullptr);
+    }
+    zrdr::close_archives(true);
+    mech3::reset_states();
+    reset_process_state();
+    mech3::missions() = mech3::Missions{};
+    mech3::options() = mech3::Options{};
+    if (all_frozen_identical)
+        *all_frozen_identical = frozen_ok;
+    if (resumed_after_photo)
+        *resumed_after_photo = resumed_ok;
+    return final_snapshot;
+}
+
+} // namespace
+
+// Ours (#781): real headless c1m1 mission (real render_world, no GPU) verifying
+// bit-identical snapshot across 32 frozen frames with moved pose + HUD toggling,
+// exit, and resumed gameplay.
+TEST(photo_mode_mission_c1m1_frozen_frames_preserve_state_headless) {
+    if (!have_game())
+        return;
+    bool all_frozen_identical = false;
+    bool resumed_after_photo = false;
+    const MissionSnapshot final_snap = run_c1m1_headless(
+        "photo_c1m1_frozen", 781u, true, 20, 10, 32, &all_frozen_identical, &resumed_after_photo);
+    EXPECT(all_frozen_identical);
+    EXPECT(resumed_after_photo);
+    EXPECT(final_snap.has_camera);
+    EXPECT(!final_snap.nodes.empty());
+}
+
+// Ours (#781): two fixed-seed headless c1m1 runs of the same N simulation frames,
+// one with a 30-frame photo session inserted, must reach identical final state.
+TEST(photo_mode_mission_c1m1_determinism_with_inserted_session_headless) {
+    if (!have_game())
+        return;
+    const MissionSnapshot baseline =
+        run_c1m1_headless("photo_c1m1_det_base", 781u, false, 20, 0, 0, nullptr, nullptr);
+    bool frozen_ok = false;
+    const MissionSnapshot with_photo =
+        run_c1m1_headless("photo_c1m1_det_photo", 781u, true, 20, 10, 30, &frozen_ok, nullptr);
+    EXPECT(frozen_ok);
+    EXPECT(baseline.has_camera && with_photo.has_camera);
+    EXPECT(!baseline.nodes.empty());
+    EXPECT(snapshots_bit_identical(baseline, with_photo, false));
 }

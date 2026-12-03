@@ -60,6 +60,7 @@
 #include "gamez/zrender/zrndr_span.h"
 #include "gamez/zrender/zrndr_flare.h"
 #include "gamez/ztwod/twod.h"
+#include "gamez/ztwod/twod_weather.h"
 #include "platform/platform.h"
 #include "gamez/zrender/zrndr_blit.h"
 #include "gamez/zsound/zsnd.h"
@@ -1111,6 +1112,14 @@ void GameEngine::hud_step() { program_hud_step(frame_dt()); }
 void GameEngine::hud_draw() {
   mods_edit_frame();  // ours: MODS's EDIT opens the editor on the mission's first frame
   editor_frame();
+}
+// Ours (#781): frozen photo-frame draw entry points (no simulation, editor or motion updates).
+void GameEngine::hud_draw_photo() { program_hud_draw_photo(); }
+void GameEngine::hud_draw3d_photo() { program_hud_draw3d_photo(); }
+void GameEngine::hud_zoom_photo() { program_hud_zoom_photo(); }
+void GameEngine::weather_draw_photo() { ztwod::weather_draw_photo(); }
+zcls::Node *GameEngine::photo_camera_node() {
+    return static_cast<zcls::Node *>(object_of(camera_));
 }
 Handle GameEngine::pilot_hud(Handle data) { return handle_of(program_pilot_hud(object_of(data))); }
 void GameEngine::hud_static(Handle hud, float dt) { program_hud_static(object_of(hud), dt); }

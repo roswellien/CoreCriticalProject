@@ -141,6 +141,8 @@ class CoreState : public State {
   bool draw_software(Handle veh, bool flag);  // 0x00481290
   bool draw_doubled(Handle veh, bool flag);   // 0x00481a10
   bool draw_hardware(Handle veh, bool flag);  // 0x00481790
+  // Ours (#781): frozen photo-frame draw path in app_photo.cpp.
+  bool draw_photo_frame();
   // Ours (#485, docs/fixed-step.md): frame()'s simulation half, as one
   // variable step or as fixed 1/30 s steps, and the fixed step's restart.
   bool poll_and_run_lists(bool replay);  // false: a 3D replay that has stopped

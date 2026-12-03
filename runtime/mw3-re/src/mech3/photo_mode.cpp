@@ -1,8 +1,12 @@
 #include "mech3/photo_mode.h"
 
+#include <cmath>
+#include <cstring>
 #include <optional>
 
 #include "gamez/zclass/cls_data.h"
+#include "gamez/zclass/interp.h"
+#include "gamez/zmath/zmth_matrix.h"
 #include "gamez/zsound/zsnd_cd.h"
 #include "gamez/zutil/ztimer.h"
 #include "mech3/app.h"
@@ -29,6 +33,14 @@ struct PhotoMode::Snapshot {
     std::optional<PlayerView> view_state;
     zcls::Node *camera = nullptr;
     std::optional<zcls::Camera> camera_state;
+    photo::Pose entry_pose;
+    photo::Pose draw_pose;
+    bool has_custom_pose = false;
+    float draw_aspect = 0.0f;
+    float entry_fov_h_rad = 0.0f;
+    float entry_fov_v_rad = 0.0f;
+    bool has_entry_fov = false;
+    bool hud_shown = true;
     Handle sounds = 0;
     Handle groups = 0;
     int cd_mode = zsnd_cd::Stopped;
@@ -57,6 +69,42 @@ bool PhotoMode::enter(GameEngine &engine, CoreState &mission) {
     saved->camera = static_cast<zcls::Node *>(engine.object_of(engine.mission_camera()));
     if (saved->camera && saved->camera->data && saved->camera->cls() == 1) {
         saved->camera_state = *static_cast<zcls::Camera *>(saved->camera->data);
+        // Capture the displayed (interpolated) entry camera pose at entry_alpha
+        // inside a strictly restoring photo draw scope so simulation state stays untouched.
+        zcls::interp::PhotoDrawScope displayed_scope(saved->alpha);
+        const auto *displayed = static_cast<const zcls::Camera *>(saved->camera->data);
+        constexpr float kPi = 3.14159265358979323846f;
+        constexpr float kRadiansToDegrees = 180.0f / kPi;
+        const uint32_t camera_flags = displayed->get<uint32_t>(0x10);
+        if (camera_flags & 2u) {
+            saved->entry_pose.eye[0] = displayed->get<float>(0xa4);
+            saved->entry_pose.eye[1] = displayed->get<float>(0xa8);
+            saved->entry_pose.eye[2] = displayed->get<float>(0xac);
+            float euler[3] = {};
+            zmth::Mat34 matrix;
+            std::memcpy(matrix.m, displayed->raw + 0x44, sizeof matrix.m);
+            zmth::matrix_to_euler(matrix, euler);
+            saved->entry_pose.pitch = -euler[0];
+            saved->entry_pose.yaw = euler[1] - kPi;
+            saved->entry_pose.roll = euler[2];
+        } else {
+            saved->entry_pose.eye[0] = displayed->get<float>(0x14);
+            saved->entry_pose.eye[1] = displayed->get<float>(0x18);
+            saved->entry_pose.eye[2] = displayed->get<float>(0x1c);
+            saved->entry_pose.pitch = -displayed->get<float>(0x20);
+            saved->entry_pose.yaw = displayed->get<float>(0x24) - kPi;
+            saved->entry_pose.roll = displayed->get<float>(0x28);
+        }
+        const float horizontal_fov_radians = displayed->get<float>(0xe8);
+        const float vertical_fov_radians = displayed->get<float>(0xec);
+        if (std::isfinite(horizontal_fov_radians) && std::isfinite(vertical_fov_radians) &&
+            horizontal_fov_radians > 0.0f && vertical_fov_radians > 0.0f) {
+            saved->entry_fov_h_rad = horizontal_fov_radians;
+            saved->entry_fov_v_rad = vertical_fov_radians;
+            saved->has_entry_fov = true;
+            saved->entry_pose.vertical_fov_degrees = vertical_fov_radians * kRadiansToDegrees;
+        }
+        saved->draw_pose = saved->entry_pose;
     }
     saved->cd_mode = zsnd_cd::state().mode;
     engine_ = &engine;
@@ -171,6 +219,12 @@ void PhotoMode::exit() {
         return;
     restore_view();
     release_audio(true);
+    if (snapshot_) {
+        snapshot_->draw_pose = snapshot_->entry_pose;
+        snapshot_->has_custom_pose = false;
+        snapshot_->draw_aspect = 0.0f;
+        snapshot_->hud_shown = true;
+    }
     state_ = State::kResumeTransition;
     resume_sampled_ = false;
     // Rebase immediately as well as on the transition timer pass: no interval
@@ -201,5 +255,47 @@ void PhotoMode::detach() {
 
 float PhotoMode::entry_alpha() const { return snapshot_ ? snapshot_->alpha : 0; }
 uint32_t PhotoMode::entry_step() const { return snapshot_ ? snapshot_->step : 0; }
+
+photo::Pose PhotoMode::entry_pose() const {
+    return snapshot_ ? snapshot_->entry_pose : photo::Pose{};
+}
+
+photo::Pose PhotoMode::pose() const { return snapshot_ ? snapshot_->draw_pose : photo::Pose{}; }
+
+void PhotoMode::set_pose(const photo::Pose &pose, float aspect) {
+    if (!snapshot_)
+        return;
+    snapshot_->draw_pose = pose;
+    snapshot_->draw_aspect = aspect;
+    snapshot_->has_custom_pose = true;
+}
+
+bool PhotoMode::has_custom_pose() const { return snapshot_ && snapshot_->has_custom_pose; }
+
+float PhotoMode::draw_aspect() const { return snapshot_ ? snapshot_->draw_aspect : 0.0f; }
+
+bool PhotoMode::entry_fov_radians(float *horizontal_radians, float *vertical_radians) const {
+    if (!snapshot_ || !snapshot_->has_entry_fov)
+        return false;
+    if (horizontal_radians)
+        *horizontal_radians = snapshot_->entry_fov_h_rad;
+    if (vertical_radians)
+        *vertical_radians = snapshot_->entry_fov_v_rad;
+    return true;
+}
+
+bool PhotoMode::hud_shown() const { return snapshot_ ? snapshot_->hud_shown : true; }
+
+void PhotoMode::set_hud_shown(bool shown) {
+    if (snapshot_)
+        snapshot_->hud_shown = shown;
+}
+
+bool PhotoMode::toggle_hud_shown() {
+    if (!snapshot_)
+        return true;
+    snapshot_->hud_shown = !snapshot_->hud_shown;
+    return snapshot_->hud_shown;
+}
 
 } // namespace mech3

@@ -523,6 +523,12 @@ void CoreState::restart_fixed_step(bool resuming) {
 }
 
 bool CoreState::frame() {
+    // Ours (#781): frozen and resume-transition frames bypass all simulation,
+    // input, action lists, sound updates and HUD/message-box updates.
+    if (photo_mode.state() != PhotoMode::State::kInactive) {
+        world_tick_in_draw_ = false;
+        return draw_photo_frame();
+    }
   Engine& en = e();
   en.frame_keys_begin();  // ours (#485): the presses polled in this frame's steps
   elapsed_ = en.frame_dt() + elapsed_;
