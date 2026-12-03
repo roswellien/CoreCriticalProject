@@ -152,18 +152,15 @@ inline void hemisphere_colours(Settings &settings) {
   const float sky_scale = sky_luminance > 0.f ? ambient_luminance / sky_luminance : 0.f;
   constexpr double radians = 3.14159265358979323846 / 180;
   const float sun_height = std::fmax(float(std::sin(settings.elevation * radians)), 0.f);
-  // A strong test sun or moon should brighten directly lit surfaces, not light
-  // every shaded side from below (owner request, 2026-12-03). This is a tuning
-  // value, not a measured quantity.
-  constexpr float hemisphere_bounce_strength_cap = 1.0f;
-  const float bounce_strength = std::fmin(settings.strength, hemisphere_bounce_strength_cap);
+  // Flat ground reflects direct sun at sin(elevation) and the whole sky by its
+  // albedo. Ground gain 1 is physical; a brighter sky also raises the bounce.
   for (unsigned channel = 0; channel < 3; ++channel) {
     settings.hemisphere_sky[channel] =
         settings.hemisphere_sky_gain * tint[channel] * sky_scale * settings.ambient;
     settings.hemisphere_ground[channel] =
         settings.hemisphere_ground_gain * settings.ground_albedo[channel] *
-        (settings.color[channel] * bounce_strength * sun_height +
-         settings.ambient * settings.ambient_color[channel]);
+        (settings.color[channel] * settings.strength * sun_height +
+         settings.hemisphere_sky[channel]);
   }
 }
 
