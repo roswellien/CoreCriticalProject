@@ -3,6 +3,7 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <set>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -622,9 +623,9 @@ class GameEngine : public Engine {
   const void* movie_cd_pending_ = nullptr;  // the state a resume waits on (the next pass's)
   void movie_cd_resume(Handle m);
   void movie_cd_pending_step();
-  // Ours (#787): the movie script a caller last found playing (0: none), so a scripted run can tell a long movie from a stuck state.
-  Handle movie_running_ = 0;
-  bool movie_running() const { return movie_running_ != 0; }
+  // Ours (#787): the movie scripts a caller last found playing (more than one could be alive), so a scripted run can tell a long movie from a stuck state.
+  std::set<Handle> movies_running_;
+  bool movie_running() const { return !movies_running_.empty(); }
   Handle wait_new(int32_t steps, int32_t passes) override;
   void wait_start() override;
   uint32_t wait_poll() override;
