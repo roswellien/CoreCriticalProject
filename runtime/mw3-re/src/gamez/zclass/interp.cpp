@@ -611,24 +611,55 @@ struct SavedCameraRecordFlags {
     bool blended = false;
 };
 
+// The bytes of a node's class data that a draw can change, and how many there
+// are. Empty for a class whose data the frozen draw leaves alone.
+struct ClassData {
+    uint8_t *bytes = nullptr;
+    size_t size = 0;
+};
+
+ClassData class_data_of(Node *node) {
+    if (!node->data)
+        return {};
+    switch (node->cls()) {
+    case 1:
+        return {static_cast<Camera *>(node->data)->raw, sizeof(Camera::raw)};
+    case 2:
+        // HUD subviews change fog values and pending fog bits. Preserve the
+        // world data itself as well as the pushed renderer fog.
+        return {static_cast<World *>(node->data)->raw, sizeof(World::raw)};
+    case 5:
+        return {static_cast<Object3d *>(node->data)->raw, sizeof(Object3d::raw)};
+    case 8:
+        return {static_cast<Animate *>(node->data)->raw, sizeof(Animate::raw)};
+    case 9:
+        return {static_cast<Light *>(node->data)->raw, sizeof(Light::raw)};
+    default:
+        return {};
+    }
+}
+
+// One record per node, every frozen frame (10,800 nodes in c1m1), so it holds
+// only what every node has. The class data differs in size by class (0x90 bytes
+// for an object3d, 0x1e8 for a camera) and is kept end to end in
+// SavedState::class_data: a record with room for every class was 1.7 KB, 18 MB
+// to fill and copy back for each frame drawn.
 struct SavedNodeState {
     Node *node = nullptr;
     uint64_t life = 0;
-    uint8_t raw[sizeof(Node::raw)] = {};
-    bool has_world = false;
-    uint8_t world_raw[sizeof(World::raw)] = {};
-    bool has_object3d = false;
-    uint8_t object3d_raw[sizeof(Object3d::raw)] = {};
-    bool has_camera = false;
-    uint8_t camera_raw[sizeof(Camera::raw)] = {};
-    Node *camera_nodes[4] = {};
-    bool has_light = false;
-    uint8_t light_raw[sizeof(Light::raw)] = {};
-    bool has_animate = false;
-    uint8_t animate_raw[sizeof(Animate::raw)] = {};
+    uint8_t raw[sizeof(Node::raw)];
+    int32_t data_class = 0;  // the class whose data was saved; 0 for none
+    size_t data_offset = 0;  // where it starts in SavedState::class_data
     zmod::Model *model = nullptr;
     uint32_t model_flags = 0;
     float model_morph_factor = 0.0f;
+};
+
+// A camera's four node pointers (+0x00..+0x0c) live beside its raw bytes.
+struct SavedCameraNodes {
+    Node *camera_node = nullptr;
+    uint64_t life = 0;
+    Node *nodes[4] = {};
 };
 
 struct SavedModelLight {
@@ -655,6 +686,8 @@ struct PhotoDrawScope::SavedState {
     std::vector<SavedRecordFlags> record_flags;
     std::vector<SavedCameraRecordFlags> camera_record_flags;
     std::vector<SavedNodeState> nodes;
+    std::vector<uint8_t> class_data;
+    std::vector<SavedCameraNodes> camera_nodes;
     std::vector<SavedModelLight> model_lights;
     UpdateHooks update_hooks;
     SegmentOptions segment_options;
@@ -704,6 +737,14 @@ PhotoDrawScope::PhotoDrawScope(float entry_alpha) : saved_(std::make_unique<Save
             {&rec, rec.applied, rec.has_previous, rec.blended});
     }
 
+    // Sized before filling: growing these a step at a time copied the records
+    // several times over. Most nodes are object3ds, so that is the size guessed.
+    size_t node_count = 0;
+    for (ListItem *item = list_head(kAllNodes); item; item = item->next)
+        if (item->node)
+            ++node_count;
+    saved_state.nodes.reserve(node_count);
+    saved_state.class_data.reserve(node_count * sizeof(Object3d::raw));
     for (ListItem *item = list_head(kAllNodes); item; item = item->next) {
         Node *node = item->node;
         if (!node)
@@ -712,30 +753,20 @@ PhotoDrawScope::PhotoDrawScope(float entry_alpha) : saved_(std::make_unique<Save
         entry.node = node;
         entry.life = node->fixture_life;
         std::memcpy(entry.raw, node->raw, sizeof entry.raw);
-        if (node->cls() == 2 && node->data) {
-            // Ours (#781): HUD subviews change fog values and pending fog bits.
-            // Preserve the world data itself as well as the pushed renderer fog.
-            entry.has_world = true;
-            std::memcpy(entry.world_raw, static_cast<const World *>(node->data)->raw,
-                        sizeof entry.world_raw);
-        } else if (node->cls() == 5 && node->data) {
-            entry.has_object3d = true;
-            std::memcpy(entry.object3d_raw, static_cast<const Object3d *>(node->data)->raw,
-                        sizeof entry.object3d_raw);
-        } else if (node->cls() == 1 && node->data) {
-            const auto *cam = static_cast<const Camera *>(node->data);
-            entry.has_camera = true;
-            std::memcpy(entry.camera_raw, cam->raw, sizeof entry.camera_raw);
+        const ClassData class_data = class_data_of(node);
+        if (class_data.size) {
+            entry.data_class = node->cls();
+            entry.data_offset = saved_state.class_data.size();
+            saved_state.class_data.insert(saved_state.class_data.end(), class_data.bytes,
+                                          class_data.bytes + class_data.size);
+        }
+        if (entry.data_class == 1) {
+            SavedCameraNodes &saved_camera = saved_state.camera_nodes.emplace_back();
+            saved_camera.camera_node = node;
+            saved_camera.life = node->fixture_life;
+            const auto *camera_data = static_cast<const Camera *>(node->data);
             for (int i = 0; i < 4; ++i)
-                entry.camera_nodes[i] = cam->nodes[i];
-        } else if (node->cls() == 9 && node->data) {
-            entry.has_light = true;
-            std::memcpy(entry.light_raw, static_cast<const Light *>(node->data)->raw,
-                        sizeof entry.light_raw);
-        } else if (node->cls() == 8 && node->data) {
-            entry.has_animate = true;
-            std::memcpy(entry.animate_raw, static_cast<const Animate *>(node->data)->raw,
-                        sizeof entry.animate_raw);
+                saved_camera.nodes[i] = camera_data->nodes[i];
         }
         if (node->model) {
             entry.model = node->model;
@@ -807,29 +838,26 @@ void PhotoDrawScope::restore_state() noexcept {
         if (!node || node->fixture_life != entry.life)
             continue;
         std::memcpy(node->raw, entry.raw, sizeof entry.raw);
-        if (entry.has_world && node->cls() == 2 && node->data) {
-            std::memcpy(static_cast<World *>(node->data)->raw, entry.world_raw,
-                        sizeof entry.world_raw);
-        } else if (entry.has_object3d && node->cls() == 5 && node->data) {
-            std::memcpy(static_cast<Object3d *>(node->data)->raw, entry.object3d_raw,
-                        sizeof entry.object3d_raw);
-        } else if (entry.has_camera && node->cls() == 1 && node->data) {
-            auto *camera_data = static_cast<Camera *>(node->data);
-            std::memcpy(camera_data->raw, entry.camera_raw, sizeof entry.camera_raw);
-            for (int i = 0; i < 4; ++i)
-                camera_data->nodes[i] = entry.camera_nodes[i];
-        } else if (entry.has_light && node->cls() == 9 && node->data) {
-            std::memcpy(static_cast<Light *>(node->data)->raw, entry.light_raw,
-                        sizeof entry.light_raw);
-        } else if (entry.has_animate && node->cls() == 8 && node->data) {
-            std::memcpy(static_cast<Animate *>(node->data)->raw, entry.animate_raw,
-                        sizeof entry.animate_raw);
+        // Only into data of the class it was read from, and of that size.
+        const ClassData class_data = class_data_of(node);
+        if (entry.data_class != 0 && node->cls() == entry.data_class && class_data.size) {
+            std::memcpy(class_data.bytes, saved_state.class_data.data() + entry.data_offset,
+                        class_data.size);
         }
         if (entry.model) {
             std::memcpy(entry.model->header + 8, &entry.model_flags, sizeof entry.model_flags);
             std::memcpy(entry.model->header + 0x24, &entry.model_morph_factor,
                         sizeof entry.model_morph_factor);
         }
+    }
+
+    for (const SavedCameraNodes &saved_camera : saved_state.camera_nodes) {
+        Node *node = saved_camera.camera_node;
+        if (node->fixture_life != saved_camera.life || node->cls() != 1 || !node->data)
+            continue;
+        auto *camera_data = static_cast<Camera *>(node->data);
+        for (int i = 0; i < 4; ++i)
+            camera_data->nodes[i] = saved_camera.nodes[i];
     }
 
     // Restore model lights in reverse so shared models keep the first-captured state.
