@@ -1,7 +1,7 @@
 #include "renderer_bridge_config.hpp"
-#include "campaign_environment_policy.hpp"
 
 #pragma once
+#include "campaign_environment_policy.hpp"
 #include <array>
 #include <cmath>
 #include <cstddef>

@@ -4402,6 +4402,23 @@ void check_hemisphere_albedo() {
           "Albedo freeze requires area strictly above the threshold");
   boundary.add_triangle(1, origin, {0.f, 0.f, 1.f}, {1.f, 0.f, 0.f});
   require(boundary.freeze(pixels), "Albedo must freeze once the threshold is crossed");
+  // A texture released after it was drawn returns no texels. It must be left
+  // out of the average, not block every later freeze attempt.
+  const std::vector<std::uint32_t> released_pixels;
+  const auto pixels_with_release = [&](int handle) -> const std::vector<std::uint32_t> & {
+    return handle == 4 ? released_pixels : second_pixels;
+  };
+  mw34::sun::TerrainAlbedo released;
+  released.add_triangle(4, origin, {0.f, 0.f, 10.f}, {30.f, 0.f, 0.f});
+  require(!released.freeze(pixels_with_release) && !released.frozen(),
+          "Released textures alone must not freeze an albedo");
+  released.add_triangle(2, origin, {0.f, 0.f, 10.f}, {30.f, 0.f, 0.f});
+  const std::array<double, 3> second_texture_linear{1., .21586050011389926,
+                                                    .003035269835488375};
+  require(released.freeze(pixels_with_release), "A released texture must not block the freeze");
+  for (unsigned channel = 0; channel < 3; ++channel)
+    require(std::abs(released.albedo()[channel] - second_texture_linear[channel]) < 1e-6,
+            "A released texture's area must not dilute the remaining textures' average");
   std::fprintf(stderr, "check_hemisphere_albedo: passed\n");
 }
 

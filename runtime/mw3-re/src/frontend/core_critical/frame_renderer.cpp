@@ -1267,9 +1267,15 @@ public:
   }
   void mission_changed(const ::platform::MissionIdentity &identity) override {
     VisualFloatScope fp_guard;
+    // A terrain colour belongs to one mission. mission_scene_changed() resets it
+    // on every load, restarts included; this covers a direct identity change.
     if (identity.world_index != current_mission_identity_.world_index ||
-        identity.number != current_mission_identity_.number)
+        identity.number != current_mission_identity_.number) {
       hemisphere_log_no_terrain();
+      terrain_albedo_ = {};
+      hemisphere_logged_ = false;
+      hemisphere_measuring_ = false;
+    }
     // Drop unsubmitted CPU work before the old drain path can publish it. The
     // metadata notification restores identity after invalidation; a detached
     // renderer must never touch another receiver's queue.
@@ -2271,7 +2277,10 @@ private:
             !terrain_albedo_.frozen() && !lab_preview_lighting_ &&
             apply_sun_lighting && !hud && !depth_only &&
             primitive != Primitive::kPoints && projection.near_z > 0 &&
-            projection.fx_near > 0 && projection.fy_near > 0) {
+            projection.fx_near > 0 && projection.fy_near > 0 &&
+            viewport[2] > 0 && viewport[3] > 0) {
+          // Same gate as capture_tl_view(): otherwise camera_world is its
+          // identity fallback and the positions would not be world space.
           // Original TL positions precede viewport scaling. Reversed depth,
           // not texture RHW, inverts the same projection as sun_tl.vert.
           // Only three positions live on the stack; no vertex buffer is copied.
@@ -2842,8 +2851,8 @@ private:
     lighting_.ground_albedo_known = true;
     lighting_.hemisphere = true;
     mw34::sun::hemisphere_colours(lighting_);
-    renderer_->update_lighting_settings(display_lighting());
     const auto displayed = display_lighting();
+    renderer_->update_lighting_settings(displayed);
     MW3_LOG(I,
             "[HEMISPHERE] id=%s albedo=(%.4f,%.4f,%.4f) textures=%zu area=%.4f "
             "sky=(%.4f,%.4f,%.4f) ground=(%.4f,%.4f,%.4f)\n",

@@ -55,10 +55,14 @@ public:
     if (total_area_ <= minimum_area)
       return false;
     std::array<double, 3> weighted_colour{};
+    // A texture released since it was drawn has no texels left. Leave it out
+    // rather than fail: a failure here would repeat on every later frame.
+    double measured_area = 0.;
     for (const auto &[texture, projected_area] : projected_areas_) {
       const auto &texels = pixels(texture);
       if (texels.empty())
-        return false;
+        continue;
+      measured_area += projected_area;
       std::array<double, 3> linear_sum{};
       for (std::uint32_t texel : texels) {
         for (unsigned channel = 0; channel < 3; ++channel) {
@@ -74,8 +78,10 @@ public:
       for (unsigned channel = 0; channel < 3; ++channel)
         weighted_colour[channel] += linear_sum[channel] * texture_weight;
     }
+    if (measured_area <= minimum_area)
+      return false;
     for (unsigned channel = 0; channel < 3; ++channel)
-      albedo_[channel] = float(weighted_colour[channel] / total_area_);
+      albedo_[channel] = float(weighted_colour[channel] / measured_area);
     frozen_ = true;
     return true;
   }
