@@ -176,7 +176,7 @@ static class ArtworkCinematicChecks
             var mp4=new byte[24];mp4[3]=24;Encoding.ASCII.GetBytes("ftypisom").CopyTo(mp4,4);
             var bonus=manager.InstallPack(Cinema("test.bonus",null,mp4));
             if(CinematicPack.Library(new[]{bonus.DirectoryPath,movie.DirectoryPath}).Single().Id!="scene") throw new Exception("Cinematic library selection failed.");
-            CheckUpscaledCutscenes(manager, bonus.DirectoryPath, movie.DirectoryPath, (id, content) => Cinema(id, null, content, "intro"), mp4);
+            CheckUpscaledCutscenes(manager, bonus.DirectoryPath, movie.DirectoryPath, (id, clip, content) => Cinema(id, null, content, clip), mp4);
             File.AppendAllText(Path.Combine(movie.DirectoryPath,"cinematics/media/scene.avi"),"tampered");
             Reject(()=>CinematicPack.Apply(Profile(),new[]{movie.DirectoryPath},session,Path.GetDirectoryName(original)!));
             Console.WriteLine("Artwork/cinematic install, priority, disable, corruption, identity collision, runtime, trigger and format checks passed.");
@@ -184,15 +184,16 @@ static class ArtworkCinematicChecks
         finally { Directory.Delete(root,true); }
     }
 
-    // The "Upscaled cutscenes" setting (#625): only checked movies with an HD library clip are passed,
-    // only to runtimes that take --hd-movie, and a damaged clip is refused.
+    // The "Upscaled cutscenes" setting (#625): each shipped movie that has an HD library clip is
+    // passed, in CheckedHdMovies order, only to runtimes that take --hd-movie, and a damaged clip
+    // is refused.
     static void CheckUpscaledCutscenes(PackManager manager, string unrelatedLibrary, string replacementPack,
-        Func<string, byte[], string> introPack, byte[] mp4)
+        Func<string, string, byte[], string> libraryPack, byte[] mp4)
     {
         var lines = new List<string>();
         if (NativeGameRunner.HdMovieArguments(new[] { unrelatedLibrary, replacementPack }, true, lines.Add).Count != 0 || lines.Count != 0)
             throw new Exception("A pack without an HD intro produced HD movie arguments.");
-        var intro = manager.InstallPack(introPack("test.hd-intro", mp4));
+        var intro = manager.InstallPack(libraryPack("test.hd-intro", "intro", mp4));
         var clipPath = Path.GetFullPath(Path.Combine(intro.DirectoryPath, "cinematics/media/intro.mp4"));
         var arguments = NativeGameRunner.HdMovieArguments(new[] { unrelatedLibrary, intro.DirectoryPath }, true, lines.Add);
         if (!arguments.SequenceEqual(new[] { "--hd-movie", "intro", clipPath }) || lines.Count != 0)
@@ -200,7 +201,7 @@ static class ArtworkCinematicChecks
         if (NativeGameRunner.HdMovieArguments(new[] { intro.DirectoryPath }, false, lines.Add).Count != 0 ||
             !lines.Single().Contains("does not support HD movies"))
             throw new Exception("A runtime without the hd-movie capability was given HD movie arguments.");
-        var backup = manager.InstallPack(introPack("test.hd-intro-backup", mp4));
+        var backup = manager.InstallPack(libraryPack("test.hd-intro-backup", "intro", mp4));
         File.AppendAllText(clipPath, "tampered");
         try
         {
@@ -217,5 +218,17 @@ static class ArtworkCinematicChecks
         if (!NativeGameRunner.HdMovieArguments(new[] { intro.DirectoryPath, backup.DirectoryPath }, true, lines.Add)
                 .SequenceEqual(new[] { "--hd-movie", "intro", backupPath }) || lines.Count != 1)
             throw new Exception("A damaged higher-priority pack hid a valid HD intro in a later pack.");
+        var c1m1 = manager.InstallPack(libraryPack("test.hd-c1m1", "c1m1", mp4));
+        var c4win = manager.InstallPack(libraryPack("test.hd-c4win", "c4win", mp4));
+        var c1m1Path = Path.GetFullPath(Path.Combine(c1m1.DirectoryPath, "cinematics/media/c1m1.mp4"));
+        var c4winPath = Path.GetFullPath(Path.Combine(c4win.DirectoryPath, "cinematics/media/c4win.mp4"));
+        lines.Clear();
+        if (!NativeGameRunner.HdMovieArguments(new[] { c4win.DirectoryPath, c1m1.DirectoryPath, backup.DirectoryPath }, true, lines.Add)
+                .SequenceEqual(new[] { "--hd-movie", "intro", backupPath, "--hd-movie", "c1m1", c1m1Path,
+                    "--hd-movie", "c4win", c4winPath }) || lines.Count != 0)
+            throw new Exception("Mission and ending HD clips were not passed in the runtime's movie order.");
+        if (!NativeGameRunner.CheckedHdMovies.SequenceEqual(new[] { "intro", "campaign", "c1", "c1m1", "c1m2", "c1m3", "c1m4",
+                "c2", "c2m1", "c2m2", "c2m3", "c2m4", "c3", "c3m1", "c3m2", "c3m4", "c3m5", "c3m6", "c4win" }))
+            throw new Exception("CheckedHdMovies must list exactly the 19 shipped movies, in the runtime's order.");
     }
 }
