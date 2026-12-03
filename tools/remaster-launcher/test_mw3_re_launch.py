@@ -1316,7 +1316,7 @@ class NativePreviewPlanTests(unittest.TestCase):
                 skipped = [item for item in result["skipped_packs"]
                            if item.get("feature") == "mech_normal_maps"]
                 self.assertEqual(len(skipped), 1)
-                self.assertIn("need normal lighting", skipped[0]["reason"])
+                self.assertIn("requires normal lighting", skipped[0]["reason"])
 
     def test_surface_detail_does_not_relax_the_pom_lighting_requirement(self):
         request = self.request(water_detail=True)

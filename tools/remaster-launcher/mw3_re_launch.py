@@ -996,7 +996,7 @@ def plan_launch(request):
         })
     if mech_normals_skipped:
         skipped.append({"root": str(runtime), "feature": "mech_normal_maps",
-                        "reason": "mech normal maps need normal lighting"})
+                        "reason": "mech normal maps requires normal lighting"})
     overridden_models = []
     if preview is not None:
         # Schema 4 is the launcher's explicit selection boundary, even when no
