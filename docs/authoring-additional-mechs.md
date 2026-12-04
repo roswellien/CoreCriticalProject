@@ -1,10 +1,10 @@
 # How to add a mech to MW3 with an asset pack
 
-This is the maintained modder how-to for adding a selectable chassis through
-Core Critical. Start with a portable project, build a data-only `.mw3pack`,
-install it through the launcher and test it in Instant Action. A mech within
-the runtime's supported content contract needs no per-mech source registration
-or hard-coded numeric ID.
+Start with the [current modder guide](modding/index.md) for the schema 3
+mod-engine route, a verified stock-model example and the missing public HD export
+steps. This page retains the older schema 2 additional-chassis authoring contract
+and prototype evidence. Its prepared projects and capability requirements are
+not interchangeable with a schema 3 gameplay pack.
 
 The [Atlas worked example](atlas-asset-pack-authoring.md) records the ongoing
 Pirate's Moon port, its exact commands, demonstrated behavior and unfinished

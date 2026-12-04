@@ -2427,3 +2427,91 @@ details p {
         padding-inline: 10px;
     }
 }
+
+/* Modder documentation inherits the overview reading layout. Wide examples and
+   reference tables scroll within the article instead of widening a phone page. */
+.modder-guide .page-banner > p {
+    margin: 0 0 18px;
+    font-size: 16px;
+}
+.guide-index a[aria-current="page"] {
+    color: var(--amber);
+}
+.guide-article > h2 {
+    margin-top: 48px;
+    scroll-margin-top: 100px;
+}
+.guide-article > h2:first-child {
+    margin-top: 0;
+}
+.guide-article code {
+    font-size: 0.88em;
+    overflow-wrap: anywhere;
+}
+.guide-article pre {
+    max-width: 100%;
+    overflow-x: auto;
+    padding: 22px;
+    margin-block: 24px;
+    border: 1px solid var(--rule);
+    background: #111615;
+    line-height: 1.6;
+    font-size: 15px;
+}
+.guide-article pre code {
+    font-size: inherit;
+    overflow-wrap: normal;
+}
+.guide-table {
+    max-width: 100%;
+    overflow-x: auto;
+    margin-block: 28px;
+}
+.guide-table table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 17px;
+    line-height: 1.6;
+}
+.guide-table th,
+.guide-table td {
+    padding: 14px 16px;
+    border-bottom: 1px solid var(--rule);
+    text-align: left;
+    vertical-align: top;
+    min-width: 150px;
+}
+.guide-table th {
+    color: var(--ink);
+}
+.guide-table td {
+    color: #d4d4cd;
+}
+.guide-article pre:focus-visible,
+.guide-table:focus-visible {
+    outline: 2px solid var(--amber);
+    outline-offset: 5px;
+}
+.guide-pagination {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    gap: 24px;
+    padding-bottom: 48px;
+}
+.guide-pagination a {
+    padding-block: 12px;
+    color: var(--amber);
+}
+@media (max-width: 760px) {
+    .guide-index a {
+        padding-block: 10px;
+    }
+    .guide-article pre {
+        padding: 16px;
+    }
+    .guide-pagination {
+        flex-direction: column;
+        gap: 8px;
+    }
+}

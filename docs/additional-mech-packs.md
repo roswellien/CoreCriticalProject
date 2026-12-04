@@ -1,5 +1,9 @@
 # Additional mech packs
 
+For current schema 3 authoring and public-tool limitations, read the
+[modder guide](modding/index.md). The schema 2 prototype records below retain
+their original scope and do not establish a public custom-model export workflow.
+
 Statistics and named-variant reference:
 [Marauder statistics and MW3 mapping](archive/marauder-stats-reference-2026-10-25.md).
 

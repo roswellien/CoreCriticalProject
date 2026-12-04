@@ -1,5 +1,10 @@
 # Make a pack that adds a mech
 
+For the public-facing walkthrough, verified local build, model/skin requirements
+and current authoring-tool limits, start with the
+[modder guide](../../modding/index.md). This page retains the small contract
+fixture example; its `gameplay-only` fixture does not include a playable definition.
+
 This guide walks through making a content pack that adds a mech variant to MechWarrior 3,
 from an empty folder to a `.mw3pack` file you can check and install in the launcher.
 
@@ -339,10 +344,12 @@ Two more things to watch for once the pack is built:
 
 ## What does not work yet
 
-- **An HD model of your own for a new mech:** A mech that borrows a stock model (such as
-  `model=thor`) is drawn with that stock mech's HD model today. The runtime lists a
-  pack's `visuals` in its content report but does not yet use them in game, so a pack
-  cannot yet bring its own HD model.
+- **Exporting an HD model of your own:** The runtime binds schema 3 model/skin
+  visuals from `visuals.txt`, but the pack builder does not convert Blender/GLB/FBX
+  artwork to prepared payloads or check its skeleton. See the current
+  [model requirements](../../modding/models.md) and
+  [unsupported authoring steps](../../modding/limits.md). A variant using
+  `model=thor` shares the Thor's HD model and skins.
 - **Third-party feeds:** The launcher does not yet support adding third-party feed
   addresses (contract 5 is still a draft). Distribute your `.mw3pack` file directly;
   players install it from the file by hand, and the launcher labels it `no update source`

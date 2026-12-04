@@ -1,5 +1,9 @@
 # Raven model port: local motion prototype
 
+For the current pack workflow and public authoring limitations, start with the
+[modder guide](modding/index.md). The local model-port evidence below does not
+provide a general Blender-to-pack exporter.
+
 Issue [#133](https://github.com/roswellien/MW3Recomp-Private/issues/133),
 2026-10-30. An assembled MW5 Raven RVN-3L now follows original MW3 Owens and
 Strider motion through the existing donor retarget solver in offline previews.

@@ -4,6 +4,7 @@ import re
 import shutil
 from tools.render_mechlab import render_site
 from tools.render_media import render_media
+from tools.render_modding import render_guide
 from tools.social_meta import add_social_tags
 from tools.sync_mechlab import read_notes
 
@@ -19,6 +20,7 @@ repository_root = ROOT.parent
 notes = read_notes(repository_root / "docs" / "mechlab", repository_root)
 render_site(ROOT, OUT, notes)
 render_media(ROOT, OUT)
+render_guide(ROOT, OUT, repository_root / "docs" / "modding")
 # Alias /studio/ to studio-tour.html as well for direct access
 studio_dir = OUT / "studio"
 studio_dir.mkdir(exist_ok=True)

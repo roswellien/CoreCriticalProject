@@ -18,6 +18,12 @@ The equivalent command from the repository root is `python website/build.py`.
 The build reads public dated notes from `docs/mechlab/` in this repository and
 generates the homepage updates, `news.html`, dated `updates/` pages and `feed.xml`.
 It also generates the media gallery from the metadata in `website/data/`.
+The mech authoring guide is rendered from `docs/modding/` into `dist/modding/`.
+Edit those Markdown pages, not the generated HTML. Its renderer uses the shared
+reading-page frame and supports fenced code, flat lists, tables, headings, bold,
+code spans and links. Guide-local `.md` links become `.html` links; raw HTML is
+escaped. Keep a blank line between blocks. Check the renderer and local links with
+`python -m unittest discover -s website/tests -p "test_*.py"` from the repository root.
 Original footage remains at the already-published URLs in
 `data/media-assets.json`; the build does not download or package it.
 

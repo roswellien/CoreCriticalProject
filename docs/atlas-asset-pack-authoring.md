@@ -1,5 +1,9 @@
 # Pirate's Moon Atlas asset-pack prototype
 
+The [current modder guide](modding/index.md) covers schema 3 and the verified
+stock-model build. This page retains the schema 2 Atlas prototype and its
+developer conversion requirements; it is not a general custom-model tutorial.
+
 Start with [How to add a mech with an asset pack](authoring-additional-mechs.md)
 for the reusable workflow and pack README template. This page is its ongoing
 Atlas worked example and compatibility record.
