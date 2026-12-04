@@ -34,6 +34,32 @@ def attach(root, operation, ambient=None):
 
 
 class MissionLightingTests(unittest.TestCase):
+    def test_approved_outdoor_defaults_match_pack_and_code(self):
+        # Independent owner-approved values from the 2026-12-04 tuning session.
+        expected = {
+            'c1m1': (3.20, .40), 'c1m2': (.90, .16), 'c1m3': (.50, .45),
+            'c1m4': (2.15, .42), 'c2m1': (2.50, .39), 'c2m3': (1.26, .65),
+            'c3m1': (1.80, .32), 'c3m2': (1.78, .42), 'c3m3': (2.41, .43),
+            'c3m4': (.99, .27), 'c3m6': (.90, .25), 'c4m1': (.30, .31),
+            'c4m2': (.60, .38), 'c4m3': (.75, .35), 'c4m4': (2.40, .34),
+            'c4m5': (2.89, .35), 'c4m6': (2.64, .39), 't1m1': (2.40, .40),
+            't1m2': (2.30, .42), 't1m3': (.65, .60), 't1m4': (2.65, .40),
+        }
+        self.assertEqual(set(expected), {
+            ident for ident, settings in AUTHORED.items() if not settings['is_interior']
+        })
+        header = (Path(__file__).resolve().parents[2] /
+                  'runtime/mw3-re/src/frontend/core_critical/renderer/campaign_lighting.hpp')
+        lines = header.read_text(encoding='utf-8').splitlines()
+        for ident, (sun, fill) in expected.items():
+            with self.subTest(mission=ident):
+                self.assertEqual(AUTHORED[ident]['sun_strength'], sun)
+                self.assertEqual(AUTHORED[ident]['ambient_strength'], fill)
+                start = next(index for index, line in enumerate(lines)
+                             if line.strip() == '{"' + ident + '",')
+                self.assertEqual(float(lines[start + 9].strip().split('f')[0]), sun)
+                self.assertEqual(float(lines[start + 11].strip().split('f')[0]), fill)
+
     def test_current_authored_values_and_wire(self):
         for operation in ('operation1','operation2','operation3','operation4'):
             validate(dict(schema_version=1,missions={key:AUTHORED[key] for key in MISSIONS[operation]},maps={}),operation)

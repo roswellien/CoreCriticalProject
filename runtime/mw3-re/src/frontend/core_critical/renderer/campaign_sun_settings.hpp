@@ -32,6 +32,7 @@ mission_sun_settings(const sun::Settings &base,
   result.strength = mission.policy.suppress_sun ? 0.f : profile.sun_strength;
   result.ambient_color = profile.ambient_color;
   result.ambient = profile.ambient_strength;
+  result.disc_width = mission.policy.suppress_sun ? 0.f : profile.disc_width;
   result.night_world_gain = profile.night_world_gain;
   const std::string_view id = profile.id;
   result.sdr_extra_shadow_lift = mission_id == "c1m2" ? .9f : 0.f;

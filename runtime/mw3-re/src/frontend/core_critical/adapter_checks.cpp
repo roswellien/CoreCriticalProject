@@ -4524,6 +4524,39 @@ void check_campaign_lighting_and_policy() {
   using namespace mw34::campaign;
   mw34::sun::Settings base{};
   base.enabled = true;
+  // Owner-approved outdoor defaults, tuned with hemisphere gains 1/1 on 2026-12-04.
+  const struct {
+    const char *id;
+    float sun, fill;
+  } defaults[] = {
+      {"c1m1", 3.20f, .40f}, {"c1m2", .90f, .16f}, {"c1m3", .50f, .45f},
+      {"c1m4", 2.15f, .42f}, {"c2m1", 2.50f, .39f}, {"c2m3", 1.26f, .65f},
+      {"c3m1", 1.80f, .32f}, {"c3m2", 1.78f, .42f}, {"c3m3", 2.41f, .43f},
+      {"c3m4", .99f, .27f}, {"c3m6", .90f, .25f}, {"c4m1", .30f, .31f},
+      {"c4m2", .60f, .38f}, {"c4m3", .75f, .35f}, {"c4m4", 2.40f, .34f},
+      {"c4m5", 2.89f, .35f}, {"c4m6", 2.64f, .39f}, {"t1m1", 2.40f, .40f},
+      {"t1m2", 2.30f, .42f}, {"t1m3", .65f, .60f}, {"t1m4", 2.65f, .40f}};
+  for (const auto &expected : defaults) {
+    const auto resolved = resolve_mission_lighting(expected.id);
+    const auto settings = mission_sun_settings(base, resolved, true, false,
+                                              nullptr, expected.id);
+    require(resolved.environment &&
+                resolved.environment->sun_strength == expected.sun &&
+                resolved.environment->ambient_strength == expected.fill &&
+                resolved.environment->disc_width == 4.f &&
+                settings.strength == expected.sun && settings.ambient == expected.fill &&
+                settings.disc_width == 4.f,
+            "Outdoor profile and effective default sun, fill or disc mismatched");
+    platform::prepared::EnvironmentSelection pack{};
+    pack.mission_ambient.emplace(expected.id,
+        platform::prepared::MissionAmbientOverride{
+            resolved.environment->ambient_color, expected.fill});
+    const auto packed = mission_sun_settings(base, resolved, true, false,
+                                            &pack, expected.id);
+    require(packed.strength == settings.strength && packed.ambient == settings.ambient &&
+                packed.disc_width == settings.disc_width,
+            "Matching pack fill must retain the outdoor defaults");
+  }
   const auto sdr = mw34::sun::display_ambient(base, true, false);
   require(sdr.ambient == base.ambient * 1.2f && sdr.color == base.color &&
               sdr.strength == base.strength && sdr.sdr_shadow_lift == .78f,
@@ -4719,7 +4752,7 @@ void check_campaign_lighting_and_policy() {
               "c1m1 should accept test override in transition sequence");
       const auto r2 = resolve_mission_lighting("c1m2");
       auto s2 = mission_sun_settings(base, r2, true, false, nullptr, "c1m2");
-      require(s2.disc_width == 0.f &&
+      require(s2.disc_width == 4.f &&
                   mw34::sun::apply_test_override(s2, test_override, "c1m2",
                                                  true) &&
                   s2.disc_width == test_override.disc_width,
@@ -4778,10 +4811,10 @@ void check_campaign_lighting_and_policy() {
                   c1m1_plain.weather_enabled && c1m1_plain.azimuth == 245.f &&
                   c1m1_plain.elevation == 7.f &&
                   c1m1_plain.color == std::array<float, 3>{1.f, .45f, .20f} &&
-                  c1m1_plain.strength == 1.40f &&
+                  c1m1_plain.strength == 3.20f &&
                   c1m1_plain.ambient_color ==
                       std::array<float, 3>{.42f, .32f, .55f} &&
-                  c1m1_plain.ambient == .25f &&
+                  c1m1_plain.ambient == .40f &&
                   c1m1_plain.normal_strength == 1.f &&
                   c1m1_plain.ground_normal_strength == 1.f &&
                   c1m1_plain.shadow_range == 200.f &&
@@ -4817,8 +4850,9 @@ void check_campaign_lighting_and_policy() {
                   c1m1_plain.sdr_shadow_lift == 0.f &&
                   c1m1_plain.sdr_extra_shadow_lift == 0.f &&
                   c1m1_plain.sdr_ambient_multiplier == 1.f &&
-                  c1m1_plain.disc_width == 0.f,
+                  c1m1_plain.disc_width == 4.f,
               "c1m1 no-override settings drifted from expected baseline");
+      c1m1_plain.hemisphere = false;
       mw34::sun::hemisphere_colours(c1m1_plain);
       require(!c1m1_plain.hemisphere,
               "Flag-off c1m1 must retain flat ambient after derivation");
@@ -4827,16 +4861,17 @@ void check_campaign_lighting_and_policy() {
       const double el_rad = 7.0 * pi / 180.0;
       const std::array<float, 4> expected_direction{
           float(std::cos(el_rad) * std::cos(az_rad)), float(std::sin(el_rad)),
-          float(std::cos(el_rad) * std::sin(az_rad)), 1.40f};
+          float(std::cos(el_rad) * std::sin(az_rad)), 3.20f};
       const std::array<float, 4> expected_ambient{
-          .25f * .42f, .25f * .32f, .25f * .55f, 0.f};
+          .40f * .42f, .40f * .32f, .40f * .55f, 0.f};
       const std::array<float, 4> zero4{};
       const std::array<float, 12> zero12{};
       const std::array<std::uint32_t, 4> zero_u4{};
       const std::array<std::array<float, 4>, 32> zero_regions{};
       require(u.normal == identity_normal &&
                   u.direction == expected_direction &&
-                  u.color == std::array<float, 4>{1.f, .45f, .20f, 0.f} &&
+                  u.color == std::array<float, 4>{1.f, .45f, .20f,
+                                                   float(4.0 * pi / 180.0 * .5)} &&
                   u.ambient == expected_ambient && u.projection == zero4 &&
                   u.extra == std::array<float, 4>{0.f, 1.f, 0.f, 0.f} &&
                   u.surface_parameters == zero4 && u.surface_eye == zero4 &&
@@ -4860,9 +4895,16 @@ void check_campaign_lighting_and_policy() {
     // CoreCriticalAssets emptiness and configure_bridge() --cc-sun-test validation.
     {
       const sdlfe::CoreCriticalAssets default_assets{};
-      require(default_assets.empty() && default_assets.hemisphere_sky_gain == 1.f &&
+      require(default_assets.empty() && default_assets.hemisphere &&
+                  default_assets.hemisphere_sky_gain == 1.f &&
                   default_assets.hemisphere_ground_gain == 1.f,
               "Default CoreCriticalAssets must remain empty with unit hemisphere gains");
+      auto off_assets = default_assets;
+      off_assets.hemisphere = false;
+      require(!off_assets.empty() &&
+                  !mw34::sun::hemisphere_mission_requested(
+                      off_assets.hemisphere, true, "c1m1"),
+              "Explicit hemisphere off must remain an effective override");
       auto gain_assets = default_assets;
       gain_assets.hemisphere_sky_gain = .5f;
       require(!gain_assets.empty(), "A sky gain override must make assets non-empty");
@@ -4962,10 +5004,10 @@ void check_campaign_lighting_and_policy() {
               packed_interior.strength == 0.f,
           "Hangar SDR ambient did not scale the pack override or gained directional light");
   const auto bridgehead = mission_sun_settings(base, resolve_mission_lighting("c1m3"), true, false);
-  require(bridgehead.strength == .4875f, "Bridgehead moonlight intensity changed");
+  require(bridgehead.strength == .50f, "Bridgehead moonlight intensity changed");
   const auto training = resolve_mission_lighting("t1m1");
   const auto lit = mission_sun_settings(base, training, true, false);
-  require(lit.azimuth == 95.f && lit.elevation == 6.f && lit.strength == 1.05f,
+  require(lit.azimuth == 95.f && lit.elevation == 6.f && lit.strength == 2.40f,
           "Training lighting was not applied");
   const auto manual = mission_sun_settings(base, training, true, true);
   require(manual.azimuth == 45.f && manual.elevation == 35.f,
@@ -5039,7 +5081,7 @@ void check_campaign_lighting_and_policy() {
                 c1m1_overridden.elevation == 7.0f &&
                 c1m1_overridden.color ==
                     std::array<float, 3>{1.0f, 0.45f, 0.2f} &&
-                c1m1_overridden.strength == 1.4f &&
+                c1m1_overridden.strength == 3.20f &&
                 c1m1_overridden.night_world_gain == 1.0f &&
                 !c1m1_overridden.suppress_sky,
             "c1m1 pack ambient override or untouched directional/policy fields "
@@ -5050,18 +5092,18 @@ void check_campaign_lighting_and_policy() {
                 c1m1_manual.elevation == base.elevation &&
                 c1m1_manual.ambient_color ==
                     std::array<float, 3>{0.18f, 0.22f, 0.32f} &&
-                c1m1_manual.ambient == 0.14f && c1m1_manual.strength == 1.4f,
+                c1m1_manual.ambient == 0.14f && c1m1_manual.strength == 3.20f,
             "Explicit sun angles with pack ambient override failed");
     const auto c1m2_builtin =
         resolve_sequence(platform::make_mission_identity(1, 0, 2, true), true);
     require(c1m2_builtin.ambient_color ==
                     std::array<float, 3>{0.18f, 0.22f, 0.32f} &&
-                c1m2_builtin.ambient == 0.14f &&
+                c1m2_builtin.ambient == 0.16f &&
                 c1m2_builtin.azimuth == 65.0f &&
                 c1m2_builtin.elevation == 25.0f &&
                 c1m2_builtin.color ==
                     std::array<float, 3>{0.46f, 0.56f, 0.74f} &&
-                c1m2_builtin.strength == 0.34f &&
+                c1m2_builtin.strength == 0.90f &&
                 c1m2_builtin.night_world_gain == 0.24f &&
                 !c1m2_builtin.suppress_sky,
             "Absent c1m2 pack entry did not restore c1m2 built-in ambient and "
@@ -5072,14 +5114,14 @@ void check_campaign_lighting_and_policy() {
     require(c1m1_distinct.ambient_color ==
                     std::array<float, 3>{0.85f, 0.65f, 0.35f} &&
                 c1m1_distinct.ambient == 0.45f &&
-                c1m1_distinct.strength == 1.4f,
+                c1m1_distinct.strength == 3.20f,
             "Adjusted c1m1 pack ambient override was not applied");
     const auto c1m2_after_distinct =
         resolve_sequence(platform::make_mission_identity(1, 0, 2, true), true);
     require(c1m2_after_distinct.ambient_color ==
                     std::array<float, 3>{0.18f, 0.22f, 0.32f} &&
-                c1m2_after_distinct.ambient == 0.14f &&
-                c1m2_after_distinct.strength == 0.34f,
+                c1m2_after_distinct.ambient == 0.16f &&
+                c1m2_after_distinct.strength == 0.90f,
             "Transition to absent c1m2 leaked previous c1m1 pack ambient");
     for (const auto invalid_identity :
          {platform::MissionIdentity{},
@@ -5266,7 +5308,7 @@ void check_campaign_lighting_and_policy() {
   const auto *t1m1 = find_builtin_environment("t1m1");
   require(t1m1 && t1m1->azimuth == 95.0f && t1m1->elevation == 6.0f,
           "t1m1 sun angle mismatch");
-  require(t1m1->sun_strength == 1.05f && t1m1->fog_distance == 1100.0f,
+  require(t1m1->sun_strength == 2.40f && t1m1->fog_distance == 1100.0f,
           "t1m1 metrics mismatch");
 
   const auto *t1m2 = find_builtin_environment("t1m2");
@@ -5280,7 +5322,7 @@ void check_campaign_lighting_and_policy() {
   const auto *c1m1 = find_builtin_environment("c1m1");
   require(c1m1 && c1m1->azimuth == 245.0f && c1m1->elevation == 7.0f,
           "c1m1 sun angle mismatch");
-  require(c1m1->sun_strength == 1.40f && c1m1->shadow_range == 300.0f,
+  require(c1m1->sun_strength == 3.20f && c1m1->shadow_range == 300.0f,
           "c1m1 metrics mismatch");
 
   const auto *c1m2 = find_builtin_environment("c1m2");
@@ -5308,7 +5350,7 @@ void check_campaign_lighting_and_policy() {
 
   const auto *c4m6 = find_builtin_environment("c4m6");
   require(c4m6 && c4m6->azimuth == 110.0f && c4m6->elevation == 28.0f &&
-              c4m6->sun_strength == 1.45f,
+              c4m6->sun_strength == 2.64f,
           "c4m6 metrics mismatch");
 
   std::fprintf(stderr, "check_campaign_lighting_and_policy: passed (24 mission "
