@@ -18,6 +18,7 @@
 #include "gamez/zmodel/gmod_cull.h"
 #include "gamez/zmodel/gmod_fog.h"
 #include "gamez/zrender/zrndr_fog.h"
+#include "gamez/zvideo/zvid_ddd3d.h"
 
 // #485 (docs/fixed-step.md): frames drawn between simulation steps blend each
 // moved node, and the simulation only ever sees the exact transforms.
@@ -601,5 +602,97 @@ TEST(interp_photo_horizon_child_placed_and_culled_at_borrowed_camera) {
     zcls::node_delete(horizon_node);
     zcls::node_delete(camera_node);
     zcls::node_delete(window_node);
+    zcls::node_delete(world_node);
+}
+
+namespace {
+bool g_sky_seen = false;
+int g_dome_draws = 0;
+void note_sky_marker(zcls::Node *) {
+    ++g_dome_draws;
+    g_sky_seen = zvid::draw_state().native_sky;
+}
+
+zcls::Node *make_world_node() {
+    zcls::Node *world_node = zcls::node_alloc();
+    world_node->put<int32_t>(0x34, 2);
+    auto *world_data = new zcls::World{};
+    std::memset(world_data->raw, 0, sizeof world_data->raw);
+    world_node->data = world_data;
+    return world_node;
+}
+
+zcls::Node *make_camera(zcls::Node *world_node) {
+    zcls::Node *camera_node = zcls::camera_create();
+    zcls::camera_set_world(camera_node, world_node);
+    return camera_node;
+}
+}  // namespace
+
+// The HUD's zoom window camera has no horizon of its own, but its walk of the
+// world still draws the player camera's `horizon` dome. That dome must reach
+// the renderer marked as sky, or the Core Critical range fade drops it and the
+// main picture shows through the zoom window's sky. A camera on another world
+// must not borrow it.
+TEST(scene_walk_zoom_camera_marks_the_world_horizon_as_sky) {
+    zcls::interp::clear();
+    zcls::update_changed();
+    zcls::Node *world_node = make_world_node();
+    zcls::Node *other_world_node = make_world_node();
+    zcls::Node *player_camera = make_camera(world_node);
+    zcls::Node *zoom_camera = make_camera(world_node);
+    zcls::Node *other_world_camera = make_camera(other_world_node);
+
+    // The dome and one piece of it, both active and tree-valid.
+    zcls::Node *horizon_node = zcls::object3d_create();
+    zcls::Node *dome_piece = zcls::object3d_create();
+    zcls::node_link(horizon_node, dome_piece);
+    float identity_matrix[12] = {1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0};
+    zcls::object3d_set_matrix(horizon_node, identity_matrix);
+    zcls::object3d_set_matrix(dome_piece, identity_matrix);
+    zcls::update_changed();
+    for (zcls::Node *node : {horizon_node, dome_piece})
+        node->set_flags(node->flags() | 0x80004u);
+    zcls::camera_set_horizon(player_camera, horizon_node);
+
+    // The walk's pre-draw hook (node +0x2c bit 0x20) reads the sky marker
+    // while the dome piece is drawn.
+    dome_piece->put<uint32_t>(0x2c, dome_piece->get<uint32_t>(0x2c) | 0x20u);
+    zcls::SceneWalk &walk = zcls::scene_walk();
+    auto *const saved_pre = walk.pre;
+    walk.pre = note_sky_marker;
+    const bool saved_sky = zvid::draw_state().native_sky;
+    zvid::set_native_sky(false);
+
+    // The walk as each camera's draw runs it (render_world sets the walk's
+    // camera), with no cull pass: mode 1 as a node without siblings gets.
+    auto *const saved_camera = walk.camera;
+    auto sky_seen_from = [&](zcls::Node *camera_node) {
+        g_sky_seen = false;
+        walk.camera = static_cast<zcls::Camera *>(camera_node->data);
+        zmth::Mat34 top;
+        zmth::push(&top);
+        zmth::load_identity();
+        const int draws_before = g_dome_draws;
+        zcls::render_node(horizon_node, 1);
+        zmth::pop();
+        EXPECT(g_dome_draws == draws_before + 1);
+        return g_sky_seen;
+    };
+    EXPECT(sky_seen_from(player_camera));
+    EXPECT(sky_seen_from(zoom_camera));
+    EXPECT(!sky_seen_from(other_world_camera));
+    EXPECT(!zvid::draw_state().native_sky);
+
+    walk.pre = saved_pre;
+    walk.camera = saved_camera;
+    zvid::set_native_sky(saved_sky);
+    zcls::interp::clear();
+    zcls::node_delete(dome_piece);
+    zcls::node_delete(horizon_node);
+    zcls::node_delete(other_world_camera);
+    zcls::node_delete(zoom_camera);
+    zcls::node_delete(player_camera);
+    zcls::node_delete(other_world_node);
     zcls::node_delete(world_node);
 }

@@ -1180,6 +1180,25 @@ int camera_matrices(Node* node, Camera* d, const float* offset) {
   return 0;
 }
 
+// Ours (#815): the node this walk draws as its sky, for the renderer's sky marker
+// only (nothing is drawn differently). MW3 gives only the player's camera a
+// horizon (0x0040aca0); the HUD's zoom and TARGET cameras (0x004b5150) have
+// none, yet their walk of the same world draws that `horizon` dome too, as a
+// direct child of the world, where the player's camera last moved it
+// (render.md, The sky). Unmarked, the renderer took those polygons for
+// distant terrain and its range fade dropped them, so the main picture
+// showed through the zoom window's sky. A camera without its own horizon
+// takes the horizon of another camera on its world.
+static Node* walk_sky_node(const Camera* camera) {
+  if (camera->nodes[2]) return camera->nodes[2];
+  for (ListItem* item = list_head(kCameras); item; item = item->next) {
+    const Camera* other = item->node ? cam_of(item->node) : nullptr;
+    const bool same_world = other && other->nodes[0] == camera->nodes[0];
+    if (same_world && other->nodes[2]) return other->nodes[2];
+  }
+  return nullptr;
+}
+
 // Mech3.exe 1.2 @ 0x004f5910. EDX is not a mode the callers choose: every
 // caller leaves its child (or cell node) count there, so a node is culled
 // only when it has a sibling; the world's own children get 2 (0x004f6c29).
@@ -1187,7 +1206,7 @@ void render_node(Node* node, int32_t siblings) {
   FixtureWalkScope fixture_scope(node);
   if (!zmod::zone_visible(node->raw[0x30])) return;
   if ((nu(node, 0x2c) & 0x20) && g_walk.pre) g_walk.pre(node);
-  const bool horizon = g_walk.camera && node == g_walk.camera->nodes[2];
+  const bool horizon = g_walk.camera && node == walk_sky_node(g_walk.camera);
   const bool previous_sky = horizon && zvid::set_native_sky(true);
   switch (node->cls()) {
     case 1: render_camera(node, siblings); break;
