@@ -191,6 +191,10 @@ class AnnouncementTests(unittest.TestCase):
         da.guard_event(event, env)
         ref = {"ref": "refs/tags/v1.0.59-preview", "object": {"type": "commit", "sha": SHA}}
         da.check_observer_tag(upstream, HINT["tag"], Mock(return_value=ref))
+        tag_read = Mock(return_value=ref)
+        da.check_observer_tag(upstream, HINT["tag"], tag_read, token="fixture-token")
+        tag_headers = tag_read.call_args.kwargs["headers"]
+        self.assertEqual(tag_headers["Authorization"], "Bearer fixture-token")
         da.check_observer_tag(
             {**upstream, "head_branch": None}, HINT["tag"], Mock(return_value=ref)
         )
