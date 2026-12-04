@@ -426,30 +426,8 @@ public sealed class NativeGameRunner
                 Log($"{line} [launcher elapsed {launchClock.ElapsedMilliseconds} ms]"), session,
                 capturedBaseline => baseline = capturedBaseline, extraArguments);
             PublishLog();
-            async Task<int> ObserveSessionExitAsync()
-            {
-                try
-                {
-                    var exit = await NativeGameSession.WaitForCompletionAsync(process, Log, replacement =>
-                    {
-                        LastFirstFrameMilliseconds = null;
-                        if (string.IsNullOrWhiteSpace(settings.ModularContentProfile))
-                            _ = ObserveReadinessAsync(replacement, Path.Combine(session, "native-ready"), Log,
-                                milliseconds => LastFirstFrameMilliseconds = milliseconds);
-                    }, () => LastRestartReplacementMissing = true).ConfigureAwait(false);
-                    // Copy the game's own log on every exit, not only crashes: a session that
-                    // ran out of video memory can recover and exit cleanly, and Export Report
-                    // reads this copy, so without it a clean exit exports no game log at all.
-                    PlaytestDiagnostics.CollectNativeSessionArtifacts(baseline, session);
-                    return exit;
-                }
-                finally
-                {
-                    gate.Dispose();
-                }
-            }
-
-            LastSessionCompletion = ObserveSessionExitAsync();
+            ObserveSession(process, string.IsNullOrWhiteSpace(settings.ModularContentProfile)
+                ? Path.Combine(session, "native-ready") : null, Log, gate, baseline, session);
             return process;
         }
         catch (Exception error)
@@ -459,6 +437,49 @@ public sealed class NativeGameRunner
             PublishLog();
             throw;
         }
+    }
+
+    private void ObserveSession(Process process, string? readyFile, Action<string> log,
+        FileStream gate, NativeSessionDiagnosticsBaseline? baseline, string session)
+    {
+        CancellationTokenSource? readinessCancellation = null;
+        Task readiness = Task.CompletedTask;
+        void ObserveProcess(Process observed)
+        {
+            LastFirstFrameMilliseconds = null;
+            if (readyFile == null) return;
+            readinessCancellation = new CancellationTokenSource();
+            readiness = ObserveReadinessAsync(observed, readyFile, log,
+                milliseconds => LastFirstFrameMilliseconds = milliseconds, readinessCancellation.Token);
+        }
+        async Task StopReadinessAsync()
+        {
+            if (readinessCancellation == null) return;
+            readinessCancellation.Cancel();
+            await readiness.ConfigureAwait(false);
+            readinessCancellation.Dispose();
+            readinessCancellation = null;
+        }
+        async Task<int> ObserveSessionExitAsync()
+        {
+            try
+            {
+                ObserveProcess(process);
+                var exit = await NativeGameSession.WaitForCompletionAsync(process, log, ObserveProcess,
+                    () => LastRestartReplacementMissing = true, StopReadinessAsync).ConfigureAwait(false);
+                // Copy the game's own log on every exit, not only crashes: a session that
+                // ran out of video memory can recover and exit cleanly, and Export Report
+                // reads this copy, so without it a clean exit exports no game log at all.
+                PlaytestDiagnostics.CollectNativeSessionArtifacts(baseline, session);
+                return exit;
+            }
+            finally
+            {
+                try { await StopReadinessAsync().ConfigureAwait(false); }
+                finally { gate.Dispose(); }
+            }
+        }
+        LastSessionCompletion = ObserveSessionExitAsync();
     }
 
     private Process Start(LauncherSettings settings, IEnumerable<string> activeModDirs, Action<string> log, string session,
@@ -612,8 +633,6 @@ public sealed class NativeGameRunner
         process.BeginOutputReadLine();
         process.BeginErrorReadLine();
         log("MW3-RE PID " + process.Id);
-        _ = ObserveReadinessAsync(process, readyFile, log,
-            milliseconds => LastFirstFrameMilliseconds = milliseconds);
         return process;
     }
 
@@ -695,15 +714,16 @@ public sealed class NativeGameRunner
     /// stdout to its own log) until the main menu is on screen, logging timings and progress.
     /// </summary>
     public static async Task ObserveReadinessAsync(Process process, string readyFile, Action<string> log,
-        Action<long>? onFirstFrame = null)
+        Action<long>? onFirstFrame = null, CancellationToken cancellation = default)
     {
         var clock = Stopwatch.StartNew();
         string lastStatus = "";
         bool shown = false, menu = false;
         try
         {
+            cancellation.ThrowIfCancellationRequested();
             var startedUtc = process.StartTime.ToUniversalTime();
-            while (!process.HasExited)
+            while (!cancellation.IsCancellationRequested && !process.HasExited)
             {
                 string status = "";
                 try
@@ -713,36 +733,45 @@ public sealed class NativeGameRunner
                     {
                         using var stream = new FileStream(path, FileMode.Open, FileAccess.Read,
                             FileShare.ReadWrite | FileShare.Delete);
-                        if (stream.Length <= 4096) status = await new StreamReader(stream).ReadToEndAsync();
+                        if (stream.Length <= 4096)
+                            status = await new StreamReader(stream).ReadToEndAsync(cancellation).ConfigureAwait(false);
                     }
                 }
                 catch (IOException) { } // The atomic writer may be replacing the status.
+                // Restart children reuse these paths. Snapshot all markers before checking
+                // exit, so a child cannot supply a new marker between that check and a read.
+                var frameReady = !shown && File.Exists(readyFile) &&
+                    File.GetLastWriteTimeUtc(readyFile) >= startedUtc;
+                var menuReady = !menu && File.Exists(readyFile + ".menu") &&
+                    File.GetLastWriteTimeUtc(readyFile + ".menu") >= startedUtc;
+                // A read may finish after exit/cancellation, when a child already owns these
+                // paths. Never publish its markers as progress from the departed process.
+                if (cancellation.IsCancellationRequested || process.HasExited) return;
                 if (status != lastStatus)
                 {
                     log(status.Length == 0 ? "Native progress: idle" : "Native progress: " + status);
                     lastStatus = status;
                 }
-                // Restart children reuse these paths. Old markers must not declare the new
-                // process ready before it actually presents a frame or reaches the menu.
-                if (!shown && File.Exists(readyFile) && File.GetLastWriteTimeUtc(readyFile) >= startedUtc)
+                if (frameReady)
                 {
                     shown = true;
                     var firstFrameMilliseconds = clock.ElapsedMilliseconds;
                     onFirstFrame?.Invoke(firstFrameMilliseconds);
                     log($"Native first frame: {firstFrameMilliseconds} ms after process start");
                 }
-                if (!menu && File.Exists(readyFile + ".menu") &&
-                    File.GetLastWriteTimeUtc(readyFile + ".menu") >= startedUtc)
+                if (menuReady)
                 {
                     menu = true;
                     log($"Native menu ready: {clock.ElapsedMilliseconds} ms after process start");
                     return;  // Startup is over; later mission loads show in the game itself.
                 }
-                await Task.Delay(100);
+                await Task.Delay(100, cancellation).ConfigureAwait(false);
             }
         }
-        catch (Exception error) when (error is IOException or UnauthorizedAccessException or
-            InvalidOperationException or ObjectDisposedException)
+        catch (OperationCanceledException) when (cancellation.IsCancellationRequested) { }
+        catch (ObjectDisposedException) { } // Session teardown can close the observed handle.
+        catch (InvalidOperationException) { } // Process.Close/Dispose can also detach its process.
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
         {
             log("Native readiness observation ended: " + error.Message);
         }

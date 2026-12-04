@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.IO;
+using System.Reflection;
 using MW3RemasterLauncher.Core;
 
 namespace MW3RemasterLauncherTests;
@@ -12,8 +13,18 @@ public static class NativeSessionChecks
         string role, string writeDirectory, string readyFile)
     {
         var start = new ProcessStartInfo(executable) { UseShellExecute = false, CreateNoWindow = true };
-        foreach (var argument in new[] { "--native-session-fixture", root, restarts.ToString(), finalExit.ToString(),
-            role, "--write-dir", writeDirectory, "--ready-file", readyFile }) start.ArgumentList.Add(argument);
+        foreach (var argument in new[] { "--native-session-fixture", root, restarts.ToString(), finalExit.ToString(), role })
+            start.ArgumentList.Add(argument);
+        if (role != "missing-write-dir")
+        {
+            start.ArgumentList.Add("--write-dir");
+            start.ArgumentList.Add(writeDirectory);
+        }
+        if (role != "modular-follow")
+        {
+            start.ArgumentList.Add("--ready-file");
+            start.ArgumentList.Add(readyFile);
+        }
         return start;
     }
 
@@ -26,8 +37,13 @@ public static class NativeSessionChecks
         var remaining = int.Parse(arguments[2]);
         var finalExit = int.Parse(arguments[3]);
         var role = arguments[4];
-        var write = arguments[6];
-        var ready = arguments[8];
+        string Option(string name, string fallback)
+        {
+            var index = Array.IndexOf(arguments, name);
+            return index >= 0 ? arguments[index + 1] : fallback;
+        }
+        var write = Option("--write-dir", Path.Combine(root, "write profile"));
+        var ready = Option("--ready-file", Path.Combine(root, "unique session", "native-ready"));
         Directory.CreateDirectory(Path.Combine(root, "started"));
         File.WriteAllText(Path.Combine(root, "started", Environment.ProcessId.ToString()), role);
         Console.WriteLine("Native session fixture PID " + Environment.ProcessId);
@@ -37,7 +53,7 @@ public static class NativeSessionChecks
         if (remaining == 0) return finalExit;
 
         var executable = Environment.ProcessPath!;
-        var nextRole = "replacement";
+        var nextRole = role == "modular-follow" ? role : "replacement";
         if (role == "wrong-ready") ready += "-other-session";
         if (role == "wrong-write") write += "-other-profile";
         if (role == "wrong-executable") executable = Path.Combine(root, "other-install", Path.GetFileName(executable));
@@ -74,10 +90,16 @@ public static class NativeSessionChecks
             (Name: "failure", Restarts: 0, FinalExit: 7, Expected: 7, Followed: 0, Missing: false),
             (Name: "exit-93", Restarts: 0, FinalExit: 93, Expected: 0, Followed: 0, Missing: true),
             (Name: "follow", Restarts: 1, FinalExit: 0, Expected: 0, Followed: 1, Missing: false),
+            (Name: "modular-follow", Restarts: 1, FinalExit: 0, Expected: 0, Followed: 1, Missing: false),
+            (Name: "missing-write-dir", Restarts: 0, FinalExit: 93, Expected: 0, Followed: 0, Missing: true),
+            (Name: "executable-identity", Restarts: 1, FinalExit: 0, Expected: 0, Followed: 1, Missing: false),
+            (Name: "runner-gate", Restarts: 3, FinalExit: 0, Expected: 0, Followed: 3, Missing: false),
             (Name: "final-failure", Restarts: 1, FinalExit: 7, Expected: 7, Followed: 1, Missing: false),
             (Name: "inherited-output", Restarts: 1, FinalExit: 7, Expected: 7, Followed: 1, Missing: false),
             (Name: "chain", Restarts: 3, FinalExit: 0, Expected: 0, Followed: 3, Missing: false),
             (Name: "readiness", Restarts: 0, FinalExit: 0, Expected: 0, Followed: 0, Missing: false),
+            (Name: "readiness-cancel", Restarts: 0, FinalExit: 0, Expected: 0, Followed: 0, Missing: false),
+            (Name: "readiness-disposed", Restarts: 0, FinalExit: 0, Expected: 0, Followed: 0, Missing: false),
             (Name: "wrong-ready", Restarts: 1, FinalExit: 0, Expected: 0, Followed: 0, Missing: true),
             (Name: "wrong-write", Restarts: 1, FinalExit: 0, Expected: 0, Followed: 0, Missing: true),
             (Name: "wrong-executable", Restarts: 1, FinalExit: 0, Expected: 0, Followed: 0, Missing: true),
@@ -90,6 +112,7 @@ public static class NativeSessionChecks
         {
             var root = Path.Combine(Path.GetTempPath(), "MW3-native-session-" + Guid.NewGuid().ToString("N"));
             Directory.CreateDirectory(root);
+            Directory.CreateDirectory(Path.Combine(root, "started"));
             var write = Path.Combine(root, "write profile");
             var ready = Path.Combine(root, "unique session", "native-ready");
             if (row.Name == "readiness")
@@ -126,6 +149,7 @@ public static class NativeSessionChecks
             }
             Process sibling = null;
             Task<int> completion = null;
+            NativeGameRunner runner = null;
             try
             {
                 await WaitUntil(() => File.Exists(Path.Combine(root, "started", initial.Id.ToString())), "Initial process did not start");
@@ -135,8 +159,30 @@ public static class NativeSessionChecks
                     sibling = Process.Start(Command(Environment.ProcessPath!, root, 0, 0, "sibling", write, ready));
                     await WaitUntil(() => File.Exists(Path.Combine(root, "started", sibling.Id.ToString())), "Sibling did not start");
                 }
-                completion = NativeGameSession.WaitForCompletionAsync(initial, logs.Enqueue,
-                    process => followed.Enqueue(process.Id), () => missing = true);
+                if (row.Name == "executable-identity")
+                    // Simulate a lexical launch alias: identity must come from the live handle.
+                    initial.StartInfo.FileName = Path.Combine(root, "launch-alias.exe");
+                if (row.Name == "runner-gate")
+                {
+                    runner = new NativeGameRunner(root, root);
+                    var gate = GameUpdateGate.Acquire(root);
+                    void Log(string line)
+                    {
+                        logs.Enqueue(line);
+                        const string prefix = "Following restarted MW3-RE PID ";
+                        if (line.StartsWith(prefix)) followed.Enqueue(int.Parse(line[prefix.Length..].TrimEnd('.')));
+                    }
+                    // Exercise the production session owner with real processes, without the
+                    // unrelated game-install/planner prerequisites of Launch.
+                    typeof(NativeGameRunner).GetMethod("ObserveSession", BindingFlags.Instance | BindingFlags.NonPublic)!
+                        .Invoke(runner, new object[] { initial, ready, (Action<string>)Log, gate, null, root });
+                    completion = runner.LastSessionCompletion;
+                    Assert(completion != null && !completion.IsCompleted, "runner-gate: initial session was not tracked");
+                    AssertGateHeld(root);
+                }
+                else
+                    completion = NativeGameSession.WaitForCompletionAsync(initial, logs.Enqueue,
+                        process => followed.Enqueue(process.Id), () => missing = true);
                 if (row.Name == "readiness")
                 {
                     var frames = 0;
@@ -150,12 +196,35 @@ public static class NativeSessionChecks
                     File.WriteAllText(ready + ".menu", "");
                     await readiness.WaitAsync(TimeSpan.FromSeconds(3));
                 }
+                if (row.Name is "readiness-cancel" or "readiness-disposed")
+                {
+                    using var cancellation = new CancellationTokenSource();
+                    using var observed = Process.GetProcessById(initial.Id);
+                    var frames = 0;
+                    if (row.Name == "readiness-disposed") observed.Dispose();
+                    var readiness = NativeGameRunner.ObserveReadinessAsync(observed, ready, logs.Enqueue,
+                        _ => Interlocked.Increment(ref frames), cancellation.Token);
+                    cancellation.Cancel();
+                    await readiness.WaitAsync(TimeSpan.FromSeconds(2));
+                    Directory.CreateDirectory(Path.GetDirectoryName(ready)!);
+                    File.WriteAllText(ready, "");
+                    File.WriteAllText(ready + ".status", "next process status");
+                    File.WriteAllText(ready + ".menu", "");
+                    await Task.Delay(200);
+                    Assert(frames == 0 && logs.IsEmpty, row.Name + ": observer did not stop quietly before new markers");
+                }
+                var closeClock = Stopwatch.StartNew();
                 File.WriteAllText(Path.Combine(root, "release-" + initial.Id), "");
                 for (var index = 0; index < row.Followed; index++)
                 {
                     await WaitUntil(() => followed.Count > index || completion.IsCompleted, "Replacement was not followed");
                     Assert(followed.Count > index, row.Name + ": session ended before following replacement");
                     Assert(!completion.IsCompleted, row.Name + ": session completed while the replacement was alive");
+                    if (runner != null)
+                    {
+                        Assert(ReferenceEquals(completion, runner.LastSessionCompletion), "runner-gate: completion task changed");
+                        AssertGateHeld(root);
+                    }
                     // The observer owns this handle; the test only releases the controlled fixture.
                     File.WriteAllText(Path.Combine(root, "release-" + followed.ToArray()[index]), "");
                 }
@@ -165,6 +234,18 @@ public static class NativeSessionChecks
                 Assert(exit == row.Expected, row.Name + $": expected exit {row.Expected}, got {exit}");
                 Assert(followed.Count == row.Followed, row.Name + ": attached to an unrelated process");
                 Assert(missing == row.Missing, row.Name + ": incorrect missing-replacement outcome");
+                if (row.Name == "missing-write-dir")
+                {
+                    Assert(closeClock.Elapsed < TimeSpan.FromSeconds(2), "missing-write-dir: discovery waited instead of skipping");
+                    Assert(logs.Any(line => line.Contains("no --write-dir")) && !logs.Any(line => line.Contains("within 5 seconds")),
+                        "missing-write-dir: misleading discovery log");
+                }
+                if (runner != null)
+                {
+                    using var releasedGate = GameUpdateGate.Acquire(root);
+                    Assert(!runner.LastRestartReplacementMissing, "runner-gate: followed replacement reported missing");
+                    Assert(!logs.Any(line => line.Contains("Native readiness observation ended")), "runner-gate: noisy observer teardown");
+                }
                 if (row.Missing)
                     Assert(logs.Any(line => line.Contains("closing the session normally")), row.Name + ": missing quiet-close log");
                 if (row.Name.StartsWith("wrong-") || row.Name == "missing-ready")
@@ -196,6 +277,13 @@ public static class NativeSessionChecks
                 Directory.Delete(root, true);
             }
         }
+    }
+
+    private static void AssertGateHeld(string root)
+    {
+        try { using var unexpected = GameUpdateGate.Acquire(root); }
+        catch (InvalidOperationException) { return; }
+        throw new Exception("runner-gate: update gate released while the session was alive");
     }
 
     private static void Assert(bool condition, string message)

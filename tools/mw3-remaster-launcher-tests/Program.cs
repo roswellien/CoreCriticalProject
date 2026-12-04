@@ -3,7 +3,7 @@ using MW3RemasterLauncher.Core;
 using System.Text.Json.Nodes;
 using MW3RemasterLauncherTests;
 
-if (args.Length == 9 && args[0] == "--native-session-fixture")
+if (args.Length is 5 or 7 or 9 && args[0] == "--native-session-fixture")
 {
     Environment.ExitCode = await NativeSessionChecks.RunFixture(args);
     return;

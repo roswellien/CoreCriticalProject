@@ -16,9 +16,10 @@ public static class NativeGameSession
     public const int StartedAgainExitCode = 93;
 
     public static async Task<int> WaitForCompletionAsync(Process initial, Action<string> log,
-        Action<Process>? onRestart = null, Action? onRestartNotFound = null)
+        Action<Process>? onRestart = null, Action? onRestartNotFound = null,
+        Func<Task>? onProcessExited = null)
     {
-        var executable = Path.GetFullPath(initial.StartInfo.FileName);
+        var executable = InitialExecutable(initial);
         var arguments = initial.StartInfo.ArgumentList.ToArray();
         var writeDirectory = ArgumentValue(arguments, "--write-dir");
         var readyFile = ArgumentValue(arguments, "--ready-file");
@@ -31,6 +32,8 @@ public static class NativeGameSession
                 // PID while it is held. A matching parent thus identifies this actual session.
                 _ = current.Handle;
                 var exit = await WaitForProcessExitAsync(current).ConfigureAwait(false);
+                // Stop and join per-process observers before discovery or handle disposal.
+                if (onProcessExited != null) await onProcessExited().ConfigureAwait(false);
                 if (exit != StartedAgainExitCode)
                 {
                     // Drain the original readers only after the whole session ends. A console
@@ -45,7 +48,10 @@ public static class NativeGameSession
                     writeDirectory, readyFile, log)).ConfigureAwait(false);
                 if (replacement == null)
                 {
-                    log("MW3-RE restart replacement was not found within 5 seconds; closing the session normally.");
+                    // An unverified child may still own the original output pipes. Skip the
+                    // reader drain here so quiet close cannot hang on that child's lifetime.
+                    var discovery = string.IsNullOrEmpty(writeDirectory) ? "" : " within 5 seconds";
+                    log($"MW3-RE restart replacement was not found{discovery}; closing the session normally.");
                     onRestartNotFound?.Invoke();
                     return 0;
                 }
@@ -58,8 +64,26 @@ public static class NativeGameSession
         }
         finally
         {
-            if (current != initial) current.Dispose();
+            try
+            {
+                if (onProcessExited != null) await onProcessExited().ConfigureAwait(false);
+            }
+            finally { if (current != initial) current.Dispose(); }
         }
+    }
+
+    private static string InitialExecutable(Process initial)
+    {
+        try
+        {
+            if (initial.MainModule?.FileName is string executable) return Path.GetFullPath(executable);
+        }
+        catch (Exception error) when (error is InvalidOperationException or Win32Exception or
+            NotSupportedException or UnauthorizedAccessException)
+        {
+            // A fast exit or restricted module query can leave only the original launch path.
+        }
+        return Path.GetFullPath(initial.StartInfo.FileName);
     }
 
     private static async Task<int> WaitForProcessExitAsync(Process process)
@@ -100,16 +124,16 @@ public static class NativeGameSession
                 {
                     using (child)
                     {
-                        var commandLine = child["CommandLine"] as string;
-                        if (string.IsNullOrEmpty(commandLine)) continue;
-                        var arguments = SplitCommandLine(commandLine);
-                        if (!SamePath(ArgumentValue(arguments, "--write-dir"), writeDirectory) ||
-                            (readyFile != null && !SamePath(ArgumentValue(arguments, "--ready-file"), readyFile)))
-                            continue;
-
                         Process? candidate = null;
                         try
                         {
+                            var commandLine = child["CommandLine"] as string;
+                            if (string.IsNullOrEmpty(commandLine)) continue;
+                            var arguments = SplitCommandLine(commandLine);
+                            if (!SamePath(ArgumentValue(arguments, "--write-dir"), writeDirectory) ||
+                                (readyFile != null && !SamePath(ArgumentValue(arguments, "--ready-file"), readyFile)))
+                                continue;
+
                             candidate = Process.GetProcessById(checked((int)(uint)child["ProcessId"]));
                             _ = candidate.Handle;
                             // Recheck the live handle, not just a possibly stale WMI row. Creation
@@ -125,7 +149,7 @@ public static class NativeGameSession
                             }
                         }
                         catch (Exception error) when (error is ArgumentException or InvalidOperationException or
-                            Win32Exception or NotSupportedException)
+                            Win32Exception or NotSupportedException or UnauthorizedAccessException or ManagementException)
                         {
                             lastFailure = error.Message; // It may have closed while being inspected.
                         }
