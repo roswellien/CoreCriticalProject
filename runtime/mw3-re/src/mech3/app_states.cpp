@@ -523,6 +523,12 @@ void CoreState::restart_fixed_step(bool resuming) {
 }
 
 bool CoreState::frame() {
+    // Ours (#781): frozen and resume-transition frames bypass all simulation,
+    // input, action lists, sound updates and HUD/message-box updates.
+    if (photo_mode.state() != PhotoMode::State::kInactive) {
+        world_tick_in_draw_ = false;
+        return draw_photo_frame();
+    }
   Engine& en = e();
   en.frame_keys_begin();  // ours (#485): the presses polled in this frame's steps
   elapsed_ = en.frame_dt() + elapsed_;
@@ -931,6 +937,7 @@ bool CoreState::draw_doubled(Handle veh, bool flag) {
 
 // Mech3.exe 1.2 @ 0x00481fc0
 void CoreState::leave() {
+  photo_mode.teardown();  // Ours (#781): release borrowed sound before mission resources retire.
   Engine& en = e();
   en.mouse_set_accel(1.3f, 1.3f);
   en.set_screen_mode(en.menu_vmode());  // 5 (ours: the wide canvas with wide_menus)

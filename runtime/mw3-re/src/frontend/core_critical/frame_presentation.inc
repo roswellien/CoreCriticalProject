@@ -27,6 +27,8 @@ void present() override {
     }
   }
   if (!resident_width_) {
+    // Ours (#781): never substitute the previous resident image for a missing frame.
+    if (png_capture_pending()) fail_png_capture("Screenshot has no completed Vulkan frame");
     reject("no resident frame");
     return;
   }
@@ -35,6 +37,12 @@ void present() override {
     if (benchmark) return;
     save_capture();
     return;
+  }
+  // Ours (#781): read_back serializes after this frame's submitted packets and resolves
+  // to output size. Only owned pixels leave the producer; presentation still follows.
+  if (png_capture_pending()) {
+    if (benchmark) fail_png_capture("Screenshot capture is unavailable during benchmark playback");
+    else capture_png_frame();
   }
   const auto window_state =
       window_state_tracker_

@@ -81,7 +81,7 @@
                     <RadioButton x:Name="TabGraphics" Content="GRAPHICS &amp; DISPLAY" Style="{StaticResource NavTabStyle}" Checked="Tab_Checked" />
                     <Button Content="CONTROLS" Click="OpenControls" Style="{StaticResource SecondaryButton}" Padding="12,8" Margin="4,6" />
                     <RadioButton x:Name="TabMods" Content="MODS &amp; PACKS" Style="{StaticResource NavTabStyle}" Checked="Tab_Checked" />
-                    <RadioButton x:Name="TabPhotoReplay" Content="PHOTO &amp; REPLAY" Style="{StaticResource NavTabStyle}" Checked="Tab_Checked" />
+                    <RadioButton x:Name="TabPhotoReplay" Content="PHOTO MODE" Style="{StaticResource NavTabStyle}" Checked="Tab_Checked" />
                     <RadioButton x:Name="TabSettings" Content="SETTINGS &amp; STEAM" Style="{StaticResource NavTabStyle}" Checked="Tab_Checked" />
                 </WrapPanel>
             </Border>
@@ -204,7 +204,7 @@
                                 <Border Background="#1C2220" BorderBrush="{StaticResource BrushRule}" BorderThickness="1" CornerRadius="3" Padding="12" Margin="0,10,0,0">
                                     <StackPanel>
                                         <TextBlock Text="QUICK LAUNCH TIP:" FontFamily="{StaticResource FontDisplay}" FontSize="11" Foreground="{StaticResource BrushAmber}" Margin="0,0,0,4" />
-                                        <TextBlock Text="Press F11 during missions for Photo Mode &amp; Free Cam. Press Shift + F11 for Replay timeline rewind. Press F9 for Screenshot." FontSize="12" Foreground="{StaticResource BrushMuted}" TextWrapping="Wrap" />
+                                        <TextBlock Text="F11 opens photo mode in single-player missions. F9 saves a PNG. Change these defaults in Controls." FontSize="12" Foreground="{StaticResource BrushMuted}" TextWrapping="Wrap" />
                                     </StackPanel>
                                 </Border>
                             </StackPanel>
@@ -579,38 +579,38 @@
                     <Border Background="{StaticResource BrushGroundCard}" BorderBrush="{StaticResource BrushRule}" BorderThickness="1" CornerRadius="4" Padding="24">
                         <ScrollViewer VerticalScrollBarVisibility="Auto">
                             <StackPanel MaxWidth="720" HorizontalAlignment="Left">
-                                <TextBlock Text="PHOTO &amp; REPLAY MODE CHEAT SHEET" FontFamily="{StaticResource FontHeader}" FontSize="18" Foreground="{StaticResource BrushAmber}" Margin="0,0,0,16" />
-                                <TextBlock Text="Capture cinematic screenshots and video recordings from any camera angle, playback speed, or mission moment." FontSize="13" Foreground="{StaticResource BrushMuted}" Margin="0,0,0,20" />
+                                <TextBlock Text="PHOTO MODE" FontFamily="{StaticResource FontHeader}" FontSize="18" Foreground="{StaticResource BrushAmber}" Margin="0,0,0,16" />
+                                <TextBlock Text="Freeze a single-player mission, frame a shot and save a PNG." FontSize="13" Foreground="{StaticResource BrushMuted}" Margin="0,0,0,20" />
 
                                 <Border Background="#1C2220" BorderBrush="{StaticResource BrushRule}" BorderThickness="1" CornerRadius="4" Padding="16" Margin="0,0,0,16">
                                     <StackPanel>
-                                        <TextBlock Text="INSTANT REPLAY &amp; SCREENSHOT OPTIONS" FontFamily="{StaticResource FontDisplay}" FontSize="13" Foreground="{StaticResource BrushAmber}" Margin="0,0,0,10" />
-                                        <CheckBox x:Name="ChkInstantReplay" Content="Enable 60s Instant Replay Background Buffer (Press F10 in game to save clip)" Margin="0,0,0,8" Checked="SettingControl_Changed" Unchecked="SettingControl_Changed" />
-                                        <TextBlock Text="Off by default. Enabling the rolling 60-second video buffer has a 30–35% performance impact; the actual cost varies by system and scene. Press F10 to save a clip to local/replays/." FontSize="11" Foreground="{StaticResource BrushMuted}" TextWrapping="Wrap" />
+                                        <TextBlock Text="PHOTO KEYS" FontFamily="{StaticResource FontDisplay}" FontSize="13" Foreground="{StaticResource BrushAmber}" Margin="0,0,0,10" />
+                                        <CheckBox Visibility="Collapsed" x:Name="ChkInstantReplay" Content="Replay buffer unavailable" Margin="0,0,0,8" Checked="SettingControl_Changed" Unchecked="SettingControl_Changed" />
+                                        <TextBlock Text="F11 and F9 are defaults. Change them in Controls. Custom photo keys need a newer MW3-RE runtime; Controls shows support. F10 is reserved for later replay clips." FontSize="11" Foreground="{StaticResource BrushMuted}" TextWrapping="Wrap" />
                                     </StackPanel>
                                 </Border>
 
                                 <Border Background="#1C2220" BorderBrush="{StaticResource BrushRule}" BorderThickness="1" CornerRadius="4" Padding="16" Margin="0,0,0,16">
                                     <StackPanel>
-                                        <TextBlock Text="CORE MODE CONTROLS" FontFamily="{StaticResource FontDisplay}" FontSize="13" Foreground="{StaticResource BrushAmber}" Margin="0,0,0,10" />
-                                        <TextBlock Text="• F11: Toggle Photo Mode (freezes action, detaches camera into 6-DOF Free Cam)&#x0a;• Shift + F11: Toggle In-Engine Rewind Replay (scrub timeline, slow-mo, rewind, free cam)&#x0a;• F10: Instant Replay (saves the last 60s of gameplay as an MP4 clip to local/replays/)&#x0a;• F9: Save Lossless PNG Screenshot to local/screenshots/ (no in-game conflicts)&#x0a;• Shift + F9: Start / Stop Continuous 60 FPS MP4 Video Recording to local/videos/&#x0a;• C: Cycle Camera Mode (Free-Fly Cam → Orbit Target Cam → Dolly Spline → Cockpit)&#x0a;• H: Toggle HUD &amp; Cockpit (renders player exterior mech for clean action shots)&#x0a;• F1: Show / Hide on-screen status legend (auto-excluded from screenshots/video)&#x0a;• ESC: Exit Photo Mode / Free Cam / Replay and return to live gameplay"
-                                                   FontSize="13" Foreground="{StaticResource BrushInk}" LineHeight="22" />
+                                        <TextBlock Text="PHOTO MODE" FontFamily="{StaticResource FontDisplay}" FontSize="13" Foreground="{StaticResource BrushAmber}" Margin="0,0,0,10" />
+                                        <TextBlock Text="F11: Enter or leave photo mode in Campaign, Instant Action or Training.&#x0a;Esc: Leave photo mode.&#x0a;C: Switch free / orbit camera.&#x0a;H: Toggle HUD and cockpit.&#x0a;F1: Toggle the key list and status."
+                                                   FontSize="13" Foreground="{StaticResource BrushInk}" LineHeight="22" TextWrapping="Wrap" />
                                     </StackPanel>
                                 </Border>
 
                                 <Border Background="#1C2220" BorderBrush="{StaticResource BrushRule}" BorderThickness="1" CornerRadius="4" Padding="16" Margin="0,0,0,16">
                                     <StackPanel>
-                                        <TextBlock Text="CAMERA NAVIGATION (FREE CAM &amp; ORBIT)" FontFamily="{StaticResource FontDisplay}" FontSize="13" Foreground="{StaticResource BrushAmber}" Margin="0,0,0,10" />
-                                        <TextBlock Text="• WASD: Move forward/backward/strafe (adjust orbit radius in Orbit Mode)&#x0a;• Q / E (or Space / Ctrl): Elevate camera up and down&#x0a;• Mouse: Look (yaw / pitch)&#x0a;• Mouse Wheel: Telephoto / Wide-angle FOV zoom (Shift + Wheel scales speed)&#x0a;• Tab: Cycle Orbit target through all friendly &amp; enemy mechs in the mission"
-                                                   FontSize="13" Foreground="{StaticResource BrushInk}" LineHeight="22" />
+                                        <TextBlock Text="CAMERA CONTROLS" FontFamily="{StaticResource FontDisplay}" FontSize="13" Foreground="{StaticResource BrushAmber}" Margin="0,0,0,10" />
+                                        <TextBlock Text="W/A/S/D: Fly; W/S changes orbit radius. Q/E: Down/up.&#x0a;Mouse or arrows: Look. Z/X: Roll.&#x0a;PgUp/PgDn or wheel: Change FOV (10-120 degrees).&#x0a;Shift / Ctrl: Fast / slow. + / -: Change fly speed.&#x0a;R: Reset roll and entry FOV.&#x0a;Tab or ]: Next target. [: Previous target."
+                                                   FontSize="13" Foreground="{StaticResource BrushInk}" LineHeight="22" TextWrapping="Wrap" />
                                     </StackPanel>
                                 </Border>
 
                                 <Border Background="#1C2220" BorderBrush="{StaticResource BrushRule}" BorderThickness="1" CornerRadius="4" Padding="16">
                                     <StackPanel>
-                                        <TextBlock Text="TIMELINE &amp; CAPTURE" FontFamily="{StaticResource FontDisplay}" FontSize="13" Foreground="{StaticResource BrushAmber}" Margin="0,0,0,10" />
-                                        <TextBlock Text="• Space: Pause / Resume replay or simulation&#x0a;• Left / Right: Scrub backward / forward (Shift + Left/Right scrubs 5s)&#x0a;• 1..6: Playback speeds (0.1x, 0.25x, 0.5x, 1.0x, 2.0x, 4.0x)&#x0a;• F9: Save Lossless PNG Screenshot to local/screenshots/&#x0a;• Shift + F9: Start / Stop 60 FPS MP4 Video Recording to local/videos/&#x0a;• F10: Save Last 60 Seconds Instant Replay Clip to local/replays/"
-                                                   FontSize="13" Foreground="{StaticResource BrushInk}" LineHeight="22" />
+                                        <TextBlock Text="SCREENSHOTS" FontFamily="{StaticResource FontDisplay}" FontSize="13" Foreground="{StaticResource BrushAmber}" Margin="0,0,0,10" />
+                                        <TextBlock Text="F9: Save a PNG during normal mission play or photo mode.&#x0a;Saved beneath the writable profile in screenshots/.&#x0a;The key list and status are left out of screenshots."
+                                                   FontSize="13" Foreground="{StaticResource BrushInk}" LineHeight="22" TextWrapping="Wrap" />
                                     </StackPanel>
                                 </Border>
                             </StackPanel>

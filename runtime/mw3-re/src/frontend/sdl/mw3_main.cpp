@@ -164,6 +164,7 @@ extern "C" const char mw3_version_tag[] = "MW3-PROGRAM-VERSION:" MW3_VERSION;
 #include "mech3/app_engine.h"
 #include "mech3/app_hud.h"
 #include "mech3/arena.h"
+#include "frontend/sdl/photo_mode_view.h"
 #include "platform/render3d.h"
 #include "mech3/options.h"
 #include "mech3/app_keys.h"
@@ -3037,6 +3038,26 @@ int run(const Args& a, platform::VideoForWindows* vfw) {
         sdlfe::SdlPump& pump;
         ~WatchDetach() { sdlfe::watch_detach(pump); }
       } watch_detach{pump};
+      // Ours (#781): excluded launch modes retain their existing interceptors and clocks.
+      std::unique_ptr<sdlfe::PhotoModeView> photo_view;
+      if (sdlfe::photo_launch_allowed(a.watch, a.net_host, a.net_join)) {
+        photo_view = std::make_unique<sdlfe::PhotoModeView>(engine, input, *window.render(), a.write_dir);
+        pump.intercept = [&](const SDL_Event& event) { return photo_view->handle(event); };
+        pump.photo_idle = [&] { photo_view->update(); };
+        engine.photo_pre_present = [&] { photo_view->pre_present(); };
+      }
+      // The interceptor above refers to photo_view, which is destroyed right after this
+      // guard; clear it here too so no late event can reach a destroyed controller.
+      struct PhotoDetach {
+        mech3::GameEngine& engine;
+        sdlfe::SdlPump& pump;
+        bool attached;
+        ~PhotoDetach() {
+          engine.photo_pre_present = {};
+          pump.photo_idle = {};
+          if (attached) pump.intercept = nullptr;
+        }
+      } photo_detach{engine, pump, photo_view != nullptr};
       auto* strict_run = a.watch.benchmark_run && a.watch.benchmark_run->strict()
           ? a.watch.benchmark_run.get() : nullptr;
       const auto wait_for_strict_shutdown = [&] {
