@@ -7,6 +7,9 @@ public sealed class PackContentRow(PackManifest? manifest, ContentSource? source
 {
     public event PropertyChangedEventHandler? PropertyChanged;
     public PackManifest? Manifest { get; } = manifest;
+    public string RowId => (source?.IsPlayerMod == true ? "player-mod:" : "pack:") + (Manifest?.Id ?? source?.Id);
+    public bool IsActive { get; set; } = source?.Used == true;
+    public bool IsExpanded { get; set; }
     public string Name => source?.Name ?? Manifest?.Name ?? "";
     public string Version => source?.Version ?? Manifest?.Version ?? "";
     public string Category => source?.IsPlayerMod == true ? "Player's own mods (read-only)" : Manifest?.Category ?? "Reported packs";

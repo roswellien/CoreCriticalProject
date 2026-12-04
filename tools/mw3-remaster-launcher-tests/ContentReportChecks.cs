@@ -7,7 +7,11 @@ using System.Text.Json.Nodes;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Controls.Primitives;
+using System.Windows.Automation;
+using System.Windows.Automation.Peers;
+using System.Windows.Automation.Provider;
 using System.Windows.Media;
+using System.Windows.Media.Imaging;
 using System.Windows.Threading;
 using MW3RemasterLauncher;
 using MW3RemasterLauncher.Core;
@@ -590,7 +594,25 @@ public static class ContentReportChecks
         }
     }
 
-    private static void Window(string root)
+    public static void RunPackRows(string root) => Window(Path.GetFullPath(root), packRowsOnly: true);
+
+    private static MethodInfo WindowMethod(string name)
+    {
+        var method = typeof(MainWindow).GetMethod(name, BindingFlags.Instance | BindingFlags.NonPublic);
+        Assert(method != null, "Missing MainWindow private method: " + name);
+        return method;
+    }
+
+    private static T WindowField<T>(MainWindow window, string name)
+    {
+        var field = typeof(MainWindow).GetField(name, BindingFlags.Instance | BindingFlags.NonPublic);
+        Assert(field != null, "Missing MainWindow private field: " + name);
+        var value = field.GetValue(window);
+        Assert(value is T, "MainWindow private field " + name + " must contain a " + typeof(T).Name + ".");
+        return (T)value;
+    }
+
+    private static void Window(string root, bool packRowsOnly = false)
     {
         Exception failure = null;
         var thread = new Thread(() =>
@@ -599,9 +621,9 @@ public static class ContentReportChecks
             var window = new MainWindow(root) { ShowInTaskbar = false, ShowActivated = false };
             var flags = BindingFlags.Instance | BindingFlags.NonPublic;
             // Opening the real surface needs no startup discovery, media, runtime or network.
-            var loaded = typeof(MainWindow).GetMethod("MainWindow_Loaded", flags)!;
+            var loaded = WindowMethod("MainWindow_Loaded");
             window.Loaded -= loaded.CreateDelegate<RoutedEventHandler>(window);
-            var manager = (PackManager)typeof(MainWindow).GetField("_packMgr", flags)!.GetValue(window)!;
+            var manager = WindowField<PackManager>(window, "_packMgr");
             typeof(PackEntryTicks).GetField("gameIsRunning", flags)!.SetValue(manager.EntryTicks,
                 (Func<bool>)(() => false));
             manager.Packs.Add(new PackManifest
@@ -620,6 +642,11 @@ public static class ContentReportChecks
                 {
                     ((UIElement)window.FindName("ViewPlay")).Visibility = Visibility.Collapsed;
                     ((UIElement)window.FindName("ViewMods")).Visibility = Visibility.Visible;
+                    if (packRowsOnly)
+                    {
+                        await PackRows(root);
+                        return;
+                    }
                     await manager.RefreshContentReportAsync();
                     await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
                     var list = (ListView)window.FindName("ListPacks");
@@ -673,13 +700,33 @@ public static class ContentReportChecks
                     });
                     var activeRefresh = manager.RefreshContentReportAsync();
                     await started.Task;
-                    var preparing = typeof(MainWindow).GetMethod("SetLaunchPreparing", flags)!;
+                    var preparing = WindowMethod("SetLaunchPreparing");
                     preparing.Invoke(window, [true]);
                     await activeRefresh;
                     Assert(manager.ContentReportState.Report == null && manager.ContentReportState.Reason.Contains("Close the game"),
                         "Launch preparation did not cancel the active report.");
                     preparing.Invoke(window, [false]);
                     await VisualsControls(window, manager, document);
+                    manager.ConfigureContentReport(_ => Task.FromResult(new ContentReportResult(Parse(document), "")));
+                    await manager.RefreshContentReportAsync();
+                    await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+                    var sharedPacks = manager.Packs.ToArray();
+                    var sharedReport = manager.ContentReportState;
+                    var sharedRows = list.ItemsSource;
+                    var sharedHeight = window.Height;
+                    var sharedVirtualizing = VirtualizingPanel.GetIsVirtualizing(list);
+                    await PackRows();
+                    Assert(manager.Packs.SequenceEqual(sharedPacks)
+                        && ReferenceEquals(manager.ContentReportState, sharedReport)
+                        && ReferenceEquals(list.ItemsSource, sharedRows)
+                        && window.Height == sharedHeight
+                        && VirtualizingPanel.GetIsVirtualizing(list) == sharedVirtualizing,
+                        "PackRows changed the shared content-report window or manager.");
+                    await manager.RefreshContentReportAsync();
+                    await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+                    Assert(((TextBlock)window.FindName("TxtContentReportStatus")).Text.Contains("pack-visuals-unknown"),
+                        "PackRows replaced the shared content-report configuration.");
+                    Console.WriteLine("PASS: PackRows preserved the shared window, packs and report configuration.");
                     await LegacySelectionControls(window, manager);
                     Console.WriteLine("PASS: Mods & Packs opened using only a temporary library and injected report.");
                 }
@@ -725,6 +772,293 @@ public static class ContentReportChecks
             manager.SuspendContentReport("Fixture finished.");
         }
         Console.WriteLine("PASS: Legacy checkbox updates the displayed selection before the async report completes.");
+    }
+
+    private static async Task PackRows(string captureRoot = null)
+    {
+        // Row fixtures write settings and install packs as well as changing UI state.
+        // Give them their own data root and surface so later shared checks are unaffected.
+        var temporary = Directory.CreateTempSubdirectory("MW3PackRows-");
+        MainWindow window = null;
+        try
+        {
+            window = new MainWindow(temporary.FullName) { ShowInTaskbar = false, ShowActivated = false };
+            window.Loaded -= WindowMethod("MainWindow_Loaded").CreateDelegate<RoutedEventHandler>(window);
+            var manager = WindowField<PackManager>(window, "_packMgr");
+            var running = typeof(PackEntryTicks).GetField("gameIsRunning", BindingFlags.Instance | BindingFlags.NonPublic);
+            Assert(running != null, "Missing PackEntryTicks private field: gameIsRunning");
+            running.SetValue(manager.EntryTicks, (Func<bool>)(() => false));
+            ((UIElement)window.FindName("ViewPlay")).Visibility = Visibility.Collapsed;
+            ((UIElement)window.FindName("ViewMods")).Visibility = Visibility.Visible;
+            window.Show();
+            await PackRowContents(window, manager, captureRoot);
+        }
+        finally
+        {
+            try
+            {
+                window?.Close();
+                // Closing cancels the report and queues one last row rebuild.
+                // Drain it while the fixture's installed-pack directories still exist.
+                await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+            }
+            finally { temporary.Delete(recursive: true); }
+        }
+    }
+
+    private static async Task PackRowContents(MainWindow window, PackManager manager, string captureRoot)
+    {
+        manager.SuspendContentReport("Isolated pack row presentation check.");
+        manager.ConfigureContentReport(_ => Task.FromResult(new ContentReportResult(null,
+            "Isolated pack row presentation check.")));
+        if (captureRoot != null) window.Height = 1400;
+        manager.Packs.Clear();
+        for (var index = 0; index < 17; index++)
+        {
+            manager.Packs.Add(new PackManifest
+            {
+                Id = "row-" + index,
+                Name = index == 0 ? "Example Stripe" : "Example Mech " + index,
+                Version = "1.2.3",
+                Category = index < 4 ? "Mech Skins" : "Mechs",
+                Description = "Authored fixture description for expandable pack details.",
+                Author = "Launcher test fixture",
+                IsEnabled = index % 2 == 0
+            });
+        }
+        var refresh = WindowMethod("DisplayPackRows");
+        refresh.Invoke(window, null);
+        await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+        var list = (ListView)window.FindName("ListPacks");
+        VirtualizingPanel.SetIsVirtualizing(list, false);
+        window.UpdateLayout();
+        var items = Descendants<ListViewItem>(list).ToArray();
+        Assert(items.Length == 17, "The compact list must retain all 17 packs.");
+        Assert(Descendants<TextBlock>(list).Any(text => text.Text == "Mech Skins" && text.IsVisible)
+            && Descendants<TextBlock>(list).Any(text => text.Text == "Mechs" && text.IsVisible),
+            "Compact rows lost their category headings.");
+        T Control<T>(ListViewItem item, string name) where T : FrameworkElement =>
+            Descendants<T>(item).Single(element => element.Name == name);
+        foreach (var item in items)
+        {
+            var row = (PackContentRow)item.DataContext;
+            var arrow = Control<ToggleButton>(item, "PackDetailsToggle");
+            var details = Control<Grid>(item, "PackDetails");
+            var status = Control<TextBlock>(item, "PackStatus");
+            Assert(arrow.IsChecked == false && details.Visibility == Visibility.Collapsed
+                && (string)arrow.Content == "\u25BC" && AutomationProperties.GetName(arrow) == "Show details for " + row.Name,
+                "Pack details must start collapsed with an accessible down arrow.");
+            Assert(arrow.Focusable && arrow.IsTabStop && arrow.IsEnabled
+                && arrow.Cursor == System.Windows.Input.Cursors.Hand,
+                "The details arrow must be reachable by keyboard.");
+            Assert(Control<TextBlock>(item, "PackName").Text == row.Name
+                && Control<TextBlock>(item, "PackVersion").Text == " - " + row.Version + " - ",
+                "The summary must use the existing card's display name and version.");
+            Assert(status.Text == (row.IsEnabled ? "Enabled" : "Disabled")
+                && ((SolidColorBrush)status.Foreground).Color ==
+                    (row.IsEnabled ? Colors.LightGreen : Colors.LightCoral),
+                "Pack enabled/disabled text or colour is incorrect.");
+        }
+        void Capture(string name)
+        {
+            if (captureRoot == null) return;
+            Directory.CreateDirectory(captureRoot);
+            var image = new RenderTargetBitmap((int)window.ActualWidth, (int)window.ActualHeight,
+                96, 96, PixelFormats.Pbgra32);
+            image.Render(window);
+            var encoder = new PngBitmapEncoder();
+            encoder.Frames.Add(BitmapFrame.Create(image));
+            using var file = File.Create(Path.Combine(captureRoot, name));
+            encoder.Save(file);
+        }
+        var first = items[0];
+        var toggle = Control<ToggleButton>(first, "PackDetailsToggle");
+        var card = Control<Grid>(first, "PackDetails");
+        var checkbox = Control<CheckBox>(first, "PackEnabled");
+        // The real enable handler must still save the tick without opening the card.
+        checkbox.IsChecked = false;
+        checkbox.RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
+        await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+        window.UpdateLayout();
+        first = Descendants<ListViewItem>(list).First();
+        card = Control<Grid>(first, "PackDetails");
+        checkbox = Control<CheckBox>(first, "PackEnabled");
+        Assert(!manager.Packs[0].IsEnabled && card.Visibility == Visibility.Collapsed
+            && Control<TextBlock>(first, "PackStatus").Text == "Disabled"
+            && ((SolidColorBrush)Control<TextBlock>(first, "PackStatus").Foreground).Color == Colors.LightCoral,
+            "Disabling a pack changed expansion or left stale status text/colour.");
+        var dataRoot = WindowField<string>(window, "_dataRoot");
+        Assert(!new SettingsManager(dataRoot, dataRoot).Current.ActivePacks.Contains("row-0"),
+            "The existing enable handler did not save the selection.");
+        checkbox.IsChecked = true;
+        checkbox.RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
+        await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+        window.UpdateLayout();
+        items = Descendants<ListViewItem>(list).ToArray();
+        first = items[0];
+        toggle = Control<ToggleButton>(first, "PackDetailsToggle");
+        card = Control<Grid>(first, "PackDetails");
+        Assert(manager.Packs[0].IsEnabled && Control<TextBlock>(first, "PackStatus").Text == "Enabled"
+            && ((SolidColorBrush)Control<TextBlock>(first, "PackStatus").Foreground).Color == Colors.LightGreen
+            && card.Visibility == Visibility.Collapsed, "Enabling a pack did not update its compact status.");
+        Assert(new SettingsManager(dataRoot, dataRoot).Current.ActivePacks.Contains("row-0"),
+            "Enabling a pack did not persist the existing selection.");
+        first.IsSelected = true;
+        Assert(card.Visibility == Visibility.Collapsed, "Selecting a pack line opened its card.");
+        var peer = new ToggleButtonAutomationPeer(toggle);
+        var provider = (IToggleProvider)peer.GetPattern(PatternInterface.Toggle);
+        provider.Toggle();
+        window.UpdateLayout();
+        Assert(card.IsVisible && (string)toggle.Content == "\u25B2"
+            && peer.GetName() == "Hide details for Example Stripe", "The arrow did not open details accessibly.");
+        Assert(Descendants<TextBlock>(card).Any(text => text.IsVisible && text.Text.Contains("Authored fixture"))
+            && Descendants<Button>(card).Count(button => button.IsVisible) == 4,
+            "Expanded details lost the description or order/reset/remove actions.");
+        Assert(items.Skip(1).All(item => Control<Grid>(item, "PackDetails").Visibility == Visibility.Collapsed),
+            "Expanding one pack opened another pack.");
+        refresh.Invoke(window, null);
+        await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+        window.UpdateLayout();
+        first = Descendants<ListViewItem>(list).First();
+        toggle = Control<ToggleButton>(first, "PackDetailsToggle");
+        card = Control<Grid>(first, "PackDetails");
+        Assert(toggle.IsChecked == true && card.IsVisible,
+            "An open card collapsed during a row rebuild.");
+        peer = new ToggleButtonAutomationPeer(toggle);
+        provider = (IToggleProvider)peer.GetPattern(PatternInterface.Toggle);
+        provider.Toggle();
+        window.UpdateLayout();
+        Assert(card.Visibility == Visibility.Collapsed && peer.GetName() == "Show details for Example Stripe",
+            "The arrow did not collapse the card again.");
+        Console.WriteLine("PASS: 17 compact pack rows, category headings, collapsed defaults, accessible " +
+            "expand/collapse, independent selection and live enabled/disabled text/colour.");
+
+        manager.Packs.Clear();
+        var visuals = manager.InstallPack(PackVisualsListChecks.Archive(dataRoot, "row-visuals"));
+        var gameplay = manager.InstallPack(PackVisualsListChecks.Archive(dataRoot, "row-gameplay",
+            gameplay: true, visuals: false));
+        foreach (var tick in manager.ReadEntryTicks(gameplay))
+            manager.EntryTicks.SetTick(gameplay, tick.Entry, false);
+        manager.SetVisualsEnabled(visuals, false);
+        manager.SuspendContentReport("Pack rows with no runtime report.");
+        // Keep report completion from rebuilding the list: dialog-close and Visuals refresh
+        // must work on their own, even if the runtime cannot supply a report.
+        manager.ConfigureContentReport(async token =>
+        {
+            await Task.Delay(Timeout.Infinite, token);
+            return new ContentReportResult(null, "Unavailable fixture report.");
+        });
+        refresh.Invoke(window, null);
+        await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+        window.UpdateLayout();
+        ListViewItem Row(string id) => Descendants<ListViewItem>(list).Single(item =>
+            ((PackContentRow)item.DataContext).RowId == id);
+        void Status(string id, bool active, string check)
+        {
+            var item = Row(id);
+            var status = Control<TextBlock>(item, "PackStatus");
+            Assert(status.Visibility == Visibility.Visible
+                && status.Text == (active ? "Enabled" : "Disabled")
+                && ((SolidColorBrush)status.Foreground).Color ==
+                    (active ? Colors.LightGreen : Colors.LightCoral), check);
+            Assert(Control<CheckBox>(item, "PackEnabled").Visibility == Visibility.Collapsed,
+                "A non-legacy row exposed a legacy checkbox: " + id);
+            Console.WriteLine("PASS: " + check);
+        }
+        Status("pack:row-visuals", false, "Schema 3 Visuals off status.");
+        Status("pack:row-gameplay", false, "Schema 3 gameplay unticked status.");
+        Control<ToggleButton>(Row("pack:row-visuals"), "PackDetailsToggle").IsChecked = true;
+        foreach (var enabled in new[] { true, false })
+        {
+            var box = Descendants<CheckBox>(Row("pack:row-visuals")).Single(control =>
+                (string)control.Content == "Visuals");
+            box.IsChecked = enabled;
+            box.RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
+            window.UpdateLayout();
+            Status("pack:row-visuals", enabled, "Schema 3 Visuals " + (enabled ? "on" : "off") + " status.");
+            Assert(Control<Grid>(Row("pack:row-visuals"), "PackDetails").IsVisible,
+                "Changing Visuals collapsed the open card.");
+        }
+        Control<ToggleButton>(Row("pack:row-gameplay"), "PackDetailsToggle").IsChecked = true;
+        foreach (var ticked in new[] { true, false })
+        {
+            Exception dialogFailure = null;
+            _ = window.Dispatcher.BeginInvoke(new Action(() =>
+            {
+                var dialog = window.OwnedWindows.OfType<PackEntriesWindow>().Single();
+                try
+                {
+                    dialog.UpdateLayout();
+                    var box = Descendants<CheckBox>(dialog).Single(control => (string)control.ToolTip == "ia");
+                    box.IsChecked = ticked;
+                    box.RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
+                }
+                catch (Exception error) { dialogFailure = error; }
+                finally { dialog.Close(); }
+            }), DispatcherPriority.ApplicationIdle);
+            Descendants<Button>(Row("pack:row-gameplay")).Single(button =>
+                (string)button.Content == "Gameplay entries...").RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
+            if (dialogFailure != null) throw dialogFailure;
+            window.UpdateLayout();
+            Assert(manager.ContentReportState.Report == null, "Dialog check unexpectedly had a report.");
+            Status("pack:row-gameplay", ticked,
+                "Schema 3 gameplay " + (ticked ? "ticked" : "unticked") + " status after dialog close without report.");
+            Assert(Control<Grid>(Row("pack:row-gameplay"), "PackDetails").IsVisible,
+                "Closing gameplay entries collapsed its card.");
+        }
+        manager.SuspendContentReport("Read-only row fixtures.");
+        var reportDocument = Example();
+        var sources = new JsonArray();
+        foreach (var playerMod in new[] { true, false })
+        foreach (var used in new[] { true, false })
+        {
+            var source = reportDocument["sources"]![2]!.DeepClone();
+            source["id"] = (playerMod ? "player" : "reported") + (used ? "-used" : "-unused");
+            source["name"] = (playerMod ? "Player mod" : "Reported pack") + (used ? " in use" : " unused");
+            source["origin"] = playerMod ? "player-mod" : "pack";
+            source["used"] = used;
+            source.AsObject().Remove("version");
+            sources.Add(source);
+        }
+        reportDocument["sources"] = sources;
+        manager.ConfigureContentReport(_ => Task.FromResult(new ContentReportResult(Parse(reportDocument), "")));
+        await manager.RefreshContentReportAsync();
+        await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+        window.UpdateLayout();
+        foreach (var playerMod in new[] { true, false })
+        foreach (var used in new[] { true, false })
+        {
+            var id = (playerMod ? "player-mod:player" : "pack:reported") + (used ? "-used" : "-unused");
+            Status(id, used, (playerMod ? "Read-only player mod" : "Report-only pack") +
+                (used ? " used" : " not used") + " status.");
+            Assert(Control<TextBlock>(Row(id), "PackVersion").Text == " - ",
+                "An empty version left a double separator: " + id);
+            Assert(Descendants<Button>(Row(id)).All(button => !button.IsVisible || !button.IsEnabled),
+                "A read-only source exposed a mutation action.");
+        }
+        // Both captures include schema 3 and read-only sources, including empty versions.
+        foreach (PackContentRow row in list.Items) row.IsExpanded = false;
+        refresh.Invoke(window, null);
+        await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+        window.UpdateLayout();
+        Capture("pack-rows-collapsed.png");
+        Control<ToggleButton>(Row("pack:row-visuals"), "PackDetailsToggle").IsChecked = true;
+        window.UpdateLayout();
+        Capture("pack-rows-expanded.png");
+
+        // Store an open card in the transient set before changing libraries, so the
+        // switch check catches a missing clear rather than passing with an empty set.
+        refresh.Invoke(window, null);
+        await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+        var games = (ComboBox)window.FindName("CmbPackGame");
+        games.SelectedValue = "mw3pm";
+        games.SelectedValue = GameCatalog.Mw3;
+        await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+        window.UpdateLayout();
+        Assert(Control<ToggleButton>(Row("pack:row-visuals"), "PackDetailsToggle").IsChecked == false
+            && Descendants<ToggleButton>(list).Where(button => button.Name == "PackDetailsToggle")
+            .All(button => button.IsChecked == false), "A library switch retained expanded cards.");
+        Console.WriteLine("PASS: library switch clears transient pack expansion.");
     }
 
     private static async Task VisualsControls(MainWindow window, PackManager manager,
