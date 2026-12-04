@@ -241,9 +241,10 @@ def _visual_problems(
     problems = []
     has_gameplay = "gameplay" in manifest
     # Contract 4: inside one pack a model is keyed by target and lod, a skin by
-    # target and name; a second binding with the same key is a duplicate.
+    # target, name and LOD (no lod covers both); a second binding with an
+    # occupied key is a duplicate.
     seen_model_keys: set[tuple[str, Any]] = set()
-    seen_skin_keys: set[tuple[str, Any]] = set()
+    seen_skin_keys: set[tuple[str, Any, int]] = set()
     seen_hud_profile = False
     for index, visual in enumerate(manifest.get("visuals", [])):
         is_typed_hud = _is_typed_hud(visual)
@@ -298,12 +299,21 @@ def _visual_problems(
                 problems.append(Problem("visual-duplicate-binding", message))
             seen_model_keys.add(key)
         elif kind == "skin":
-            key = (target, visual.get("name"))
-            if key in seen_skin_keys:
-                name = visual.get("name")
-                message = f"visual {index}: {target} already has a skin named {name!r}"
+            # Contract 4: a skin is keyed by target, name and LOD. A binding
+            # without lod occupies both LODs, so it overlaps any other binding
+            # of the same target and name, whatever the array order; one repeated
+            # binding is reported exactly once.
+            name = visual.get("name")
+            occupied_lods = (0, 1) if "lod" not in visual else (visual["lod"],)
+            repeated = any((target, name, lod) in seen_skin_keys for lod in occupied_lods)
+            if repeated:
+                message = (
+                    f"visual {index}: {target} already has a skin named {name!r} "
+                    "on an overlapping LOD"
+                )
                 problems.append(Problem("visual-duplicate-binding", message))
-            seen_skin_keys.add(key)
+            for lod in occupied_lods:
+                seen_skin_keys.add((target, name, lod))
         for role, path in sorted(files.items()):
             if path not in file_table:
                 message = f"visual {index}, {role}: {path} is not listed in files"

@@ -380,13 +380,7 @@ bool action_lineup(bool launch) {
       create_controlled_vehicle(def, "mobilehq", text, r);
     }
   }
-  // The paint: the player's (0..7, put back in range), the enemies' the one before.
-  int32_t paint = static_cast<int32_t>(h.field32(h.action_slot(g, 0), 0x10));
-  if (paint > 7 || paint < 0) {
-    paint = paint > 7 ? 7 : 0;
-    h.slot_set_paint(h.action_slot(g, 0), paint);
-  }
-  const int32_t enemy_paint = (paint + 7) % 8;
+  // Each AI slot wears its own skin choice from its roster slot.
   for (int32_t i = 1; i <= static_cast<int32_t>(h.field32(g, 0x7c)); ++i) {
     const bool ally = h.action_ally(g, i);
     if (ally && !launch) continue;  // a new wave: the enemies only
@@ -439,9 +433,7 @@ bool action_lineup(bool launch) {
       if (!m) continue;
       const Handle dfn = h.mech_dfn(h.mech_roster(m));
       h.mech_set_config(m, h.field32(slot, 0x08));
-      const int32_t p = ally ? paint : enemy_paint;
-      const int32_t skins = h.dfn_skin_count(dfn);
-      h.mech_set_skin(m, p < skins && p >= 0 ? h.dfn_skin(dfn, p) : 0);
+      h.mech_set_skin(m, h.roster_slot_skin(slot, dfn));  // each slot its own choice
       h.slot_set_mech(slot, m);
     } else if (!h.field32(have, 0x37c)) {  // a mech without controls: new ones, placed again
       const Handle net = action_net(ally, r);
@@ -471,8 +463,8 @@ bool action_lineup(bool launch) {
 // Mech3.exe 1.2 @ 0x0049e5e0: at a campaign's launch, each lancemate slot
 // after the player's (vt+0x34 from 1, vt+0x38 of them, up to the first
 // none): its record (+0x14) made an AI mech of the slot's mech (+0x04) on
-// the player's own net, then the slot's loadout (+0x08) and the paint of the
-// player's slot (+0x10) put on it. A slot without a mech (-1) leaves its
+// the player's own net, then the slot's loadout (+0x08) and its own skin
+// choice (slot +0x10) put on it. A slot without a mech (-1) leaves its
 // record's triggers to the player (0x0049e540). docs/mission-start.md section 12.
 bool launch_lancemates() {
   PlayerHooks& h = *g_hooks;
@@ -482,7 +474,6 @@ bool launch_lancemates() {
   h.aiv_count();  // 0x004decf0 on [0x0060b5e0]; its answer unused
   const Handle campaign = h.campaign();
   const ai::AivRecord* first = campaign ? h.aiv_read(rec, 0, &name) : nullptr;
-  const int32_t paint = static_cast<int32_t>(h.field32(h.game_slot(0), 0x10));
   if (!campaign || !first) return false;
   const int32_t n = h.campaign_slot_count(campaign);
   for (int32_t i = 1; i < n;) {
@@ -503,8 +494,7 @@ bool launch_lancemates() {
     if (!m) continue;
     h.mech_set_config(m, h.field32(slot, 0x08));
     const Handle dfn = h.mech_dfn(h.mech_roster(m));
-    const int32_t skins = h.dfn_skin_count(dfn);
-    h.mech_set_skin(m, paint < skins && paint >= 0 ? h.dfn_skin(dfn, paint) : 0);
+    h.mech_set_skin(m, h.roster_slot_skin(slot, dfn));  // each slot its own choice
   }
   return true;
 }

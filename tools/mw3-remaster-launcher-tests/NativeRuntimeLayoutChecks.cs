@@ -715,7 +715,8 @@ static class NativeRuntimeLayoutChecks
             "--assets", "F:/Mods Pack/alpha", "--assets", "F:/Mods/é" };
         if (!planned["ok"]!.GetValue<bool>() ||
             !planned["argv"]!.AsArray().Select(value => value!.GetValue<string>()).SequenceEqual(expected) ||
-            planned["working_directory"]!.GetValue<string>() != Path.GetDirectoryName(contract.Executable))
+            planned["working_directory"]!.GetValue<string>() != Path.GetDirectoryName(contract.Executable) ||
+            planned["environment"]!["MW34_PHOTO_REPLAY_DIR"] != null)
             throw new Exception("Actual Python argv did not preserve the typed native request.");
         if (Directory.Exists(expectedWrite)) throw new Exception("Planning unexpectedly created a write directory.");
         Console.WriteLine("Typed native JSON -> isolated actual Python argv planner passed; no game process.");
@@ -1311,6 +1312,8 @@ static class NativeRuntimeLayoutChecks
             throw new Exception("An inactive extended layout required the extended capability.");
 
         var supported = ReadContract(2, 1);
+        if (supported.SupportsPhotoHotkeys)
+            throw new Exception("Input bindings v2 incorrectly admits photo hotkeys.");
         Select(ControlPresets.Mw5());
         headlights.Save(new HeadlightBinding { Key = 0, Mouse = 7 });
         var extendedResult = Prepare(supported, lighting: true, enabled: true);
@@ -1318,6 +1321,24 @@ static class NativeRuntimeLayoutChecks
             extendedResult.Headlight != headlightPath || !File.Exists(inputPath) ||
             File.ReadAllText(headlightPath) != "CC_MW3_HEADLIGHTS_V2\n0 -1 7\n")
             throw new Exception("An admitted runtime did not receive its extended input and headlight sidecars.");
+
+        // Ours (#781): native launch keeps its write profile and gates HOTKEY rows independently.
+        var photo = Mw3DefaultControls.Create();
+        photo.PhotoHotkeys = new PhotoHotkeys { Photo = 0x23b, Screenshot = 0x63c };
+        Select(photo);
+        var photoRuntime = ReadContract(1, 2, 3);
+        var photoResult = Prepare(photoRuntime, lighting: false, enabled: false);
+        if (!photoRuntime.SupportsPhotoHotkeys || photoResult.Input != inputPath ||
+            File.ReadAllText(inputPath) != "CC_MW3_INPUT_V1\nHOTKEY PHOTO 2 K:3B\nHOTKEY SCREENSHOT 6 K:3C\n")
+            throw new Exception("Native launch lost its capability-3 photo-only sidecar.");
+        foreach (var runtime in new[] { ReadContract(1), ReadContract(1, 2), ReadContract() })
+        {
+            var result = Prepare(runtime, lighting: false, enabled: false);
+            if (runtime.SupportsPhotoHotkeys || result.Input != null || File.Exists(inputPath) ||
+                layouts.LoadForLaunch().Profiles.Single().PhotoHotkeys!.Photo != 0x23b)
+                throw new Exception("Native launch downgrade kept photo rows or discarded saved keys.");
+        }
+        Console.WriteLine("Native launch photo capability and downgrade checks passed.");
     }
 
     private static JsonNode RunMw3RePlanner(string json)

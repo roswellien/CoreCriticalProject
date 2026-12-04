@@ -256,6 +256,8 @@ class SdlPump : public platform::MessagePump {
   // Ours (#289): a layer ahead of the game's input (mw3 --replay3d's
   // controls), after the editor's; true when it took the event.
   std::function<bool(const SDL_Event&)> intercept;
+  // Ours (#781): optional photo camera wall-clock update before the next game frame.
+  std::function<void()> photo_idle;
 
   void handle(const SDL_Event& e);  // public for the tests
 

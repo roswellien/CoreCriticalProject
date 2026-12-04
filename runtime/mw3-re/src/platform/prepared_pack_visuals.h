@@ -67,12 +67,16 @@ void register_pack_visuals(const std::string &library, const std::vector<std::st
                            const std::map<std::string, int> &selection_lines = {}) {
     const bool stale =
         std::any_of(configured_skin_catalog()->begin(), configured_skin_catalog()->end(),
-                    [](const auto &skin) { return bool(skin.pack_files); });
+                    [](const auto &skin) {
+                        return bool(skin.pack_files[0]) || bool(skin.pack_files[1]);
+                    });
     if (ids.empty() && !stale)
         return;
     auto catalog = *configured_skin_catalog();
     catalog.erase(std::remove_if(catalog.begin(), catalog.end(),
-                                 [](const auto &skin) { return bool(skin.pack_files); }),
+                                 [](const auto &skin) {
+                                     return bool(skin.pack_files[0]) || bool(skin.pack_files[1]);
+                                 }),
                   catalog.end());
     if (stale)
         configured_skin_catalog() = std::make_shared<const SkinCatalog>(catalog);
@@ -85,6 +89,7 @@ void register_pack_visuals(const std::string &library, const std::vector<std::st
     std::map<std::pair<std::string, std::string>, std::string> owners;
     for (const auto &model : assets.models)
         owners.emplace(std::make_pair(model.chassis, model.lod), "explicit --cc-model");
+    std::map<size_t, std::array<std::string, 2>> skin_owners;
     PackVisualBudget budget;
     for (auto binding : select_pack_visuals(library, ids, mounted_mod_roots, log, selection_lines)) {
         auto &visual = binding.visual;
@@ -124,16 +129,19 @@ void register_pack_visuals(const std::string &library, const std::vector<std::st
                                      visual.files.at("textures"), std::move(source)});
             owners.emplace(key, binding.pack);
         } else {
-            const auto duplicate =
-                std::find_if(catalog.begin(), catalog.end(), [&](const auto &skin) {
-                    return skin.chassis == model && skin.name == visual.name;
-                });
-            if (duplicate != catalog.end()) {
+            auto found = std::find_if(catalog.begin(), catalog.end(), [&](const auto &skin) {
+                return skin.chassis == model && skin.name == visual.name;
+            });
+            std::array<bool, 2> wins{};
+            for (int slot = 0; slot != 2; ++slot)
+                wins[slot] = (visual.lod == -1 || visual.lod == slot) &&
+                             (found == catalog.end() || found->textures[slot].empty());
+            if (!wins[0] && !wins[1]) {
                 log.push_back("Pack visuals " + binding.pack + ": skin " + visual.name +
-                              " skipped; first model/name selection wins");
+                              " skipped; first model/name/LOD selection wins");
                 continue;
             }
-            if (catalog.size() >= 128) {
+            if (found == catalog.end() && catalog.size() >= 128) {
                 log.push_back("Pack visuals " + binding.pack + ": skin " + visual.name +
                               " skipped; 128-skin catalogue limit exceeded");
                 continue;
@@ -141,12 +149,36 @@ void register_pack_visuals(const std::string &library, const std::vector<std::st
             const bool has_normals = visual.files.erase("normals") != 0;
             if (!admit_pack_visual(binding, budget, log))
                 continue;
-            const auto &texture = visual.files.at("textures");
-            const auto id = binding.pack + ":" + model + ":" + std::to_string(catalog.size());
-            catalog.push_back({id, visual.name, model, {texture, texture}, binding.files});
+            if (found == catalog.end()) {
+                const auto id = binding.pack + ":" + model + ":" + std::to_string(catalog.size());
+                catalog.push_back({id, visual.name, model, {}, {}});
+                found = std::prev(catalog.end());
+            }
+            const auto index = static_cast<size_t>(found - catalog.begin());
+            for (int slot = 0; slot != 2; ++slot) {
+                if (wins[slot]) {
+                    found->textures[slot] = visual.files.at("textures");
+                    found->pack_files[slot] = binding.files;
+                    skin_owners[index][slot] = binding.pack;
+                }
+            }
             if (has_normals)
                 log.push_back("Pack visuals " + binding.pack + ": skin " + visual.name +
                               " normals ignored; catalogue has no per-skin normal slot");
+        }
+    }
+    // Fallback must wait until later packs have offered their unclaimed LODs.
+    for (const auto &[index, packs] : skin_owners) {
+        auto &skin = catalog[index];
+        for (int slot = 0; slot != 2; ++slot) {
+            if (skin.textures[slot].empty()) {
+                const int source = 1 - slot;
+                skin.textures[slot] = skin.textures[source];
+                skin.pack_files[slot] = skin.pack_files[source];
+                log.push_back("visual-skin-lod-fallback: " + mech3::skin_lod_fallback_message(
+                    skin.chassis, slot, packs[source]));
+                break;
+            }
         }
     }
     // Preserve explicit identities, pack priority and manifest order verbatim.

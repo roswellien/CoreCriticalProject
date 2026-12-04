@@ -15,6 +15,7 @@
 #include "mech3/mod_rows_file.h"
 #include "mech3/mech_objective.h"
 #include "mech3/mech_reader.h"
+#include "mech3/mech_skin.h"
 #include "mech3/pilot.h"
 #include "gamez/zutil/zfix.h"
 #include "upgrades/mods/loadout_fallback.h"
@@ -454,6 +455,8 @@ GameSlot::~GameSlot() {
 void GameSlot::copy_from(const GameSlot& s) {
   mech = s.mech;
   skin = s.skin;
+  skin_choice = s.skin_choice;
+  action_position = s.action_position;
   x0c = 0;
   x14 = s.x14;
   set_config(s.config);
@@ -461,6 +464,17 @@ void GameSlot::copy_from(const GameSlot& s) {
     config->modified = 1;
     pilot_hooks().config_recount(*config);
   }
+}
+
+// Native-only: an explicit choice wins; otherwise the legacy integer skin is
+// used only when it names a native row, else the set's default.
+Skin* GameSlot::selected_skin(const SkinSet& skins) const {
+  if (!skin_choice.empty()) return skins.resolve_selection(skin_choice);
+  if (skin >= 0 && static_cast<size_t>(skin) < skins.skins.size() &&
+      skins.skins[skin] != nullptr && skins.skins[skin]->prepared_skin_index >= 0) {
+    return skins.skins[skin];
+  }
+  return skins.resolve_selection({});
 }
 
 // Mech3.exe 1.2 @ 0x00433df0
@@ -501,6 +515,8 @@ void GameSlot::save(Pilot& p) {
 // Mech3.exe 1.2 @ 0x00433f80. A configuration read replaces the one held
 // without deleting it (a leak in the exe; deleted here).
 void GameSlot::load(Pilot& p) {
+  skin_choice.clear();  // native-only: a read slot starts without a choice
+  action_position = -1;
   rd(p.file, &mech, 4);
   mech = rows_file::mech(mech);  // ours (mod_rows_file.h)
   rd(p.file, &x14, 4);
@@ -817,6 +833,8 @@ GameSlot* ActionGame::add(int32_t mech, uint8_t s, const Config* config, int32_t
   GameSlot& g = lineup[count++];
   g.x0c = 0;          // 0x00433ee0
   g.mech = mech;      // 0x005a2ba0
+  g.skin_choice.clear();  // native-only: a reused slot starts stock
+  g.action_position = -1;
   g.set_config(config);
   g.skin = paint;     // 0x005a2b90
   return &g;
@@ -855,6 +873,7 @@ void ActionGame::save() {
 // Mech3.exe 1.2 @ 0x00436cc0
 void ActionGame::load() {
   Game::load();
+  lineup_skins = {};
   std::FILE* f = pilot->file;
   int32_t* stats[8] = {&player_kills, &lancemate_kills, &enemy_kills, &attack_wins,
                        &attack_losses, &defend_wins, &defend_losses, &waves};
@@ -900,6 +919,8 @@ void MultiplayerGame::save() {
 // Mech3.exe 1.2 @ 0x004357d0
 void MultiplayerGame::load() {
   Game::load();
+  // The old lobby saved its team/player colour in this field.
+  slot.skin = 0;
   std::FILE* f = pilot->file;
   rd(f, &kills, 4);
   rd(f, &deaths, 4);

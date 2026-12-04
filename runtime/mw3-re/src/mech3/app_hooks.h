@@ -629,6 +629,8 @@ class Engine : public zgame::AppHooks {
   // objects' update and draw, the rain and snow (0x005a67c0).
   virtual void weather_rect(int32_t i, Handle rect) { unported("0x005a6790", {i, rect}); }
   virtual void weather_tick(float dt) { unported("0x005a67c0", {zgame::bits(dt)}); }
+  // Ours (#781): draw-only weather entry point over frozen streak buffers.
+  virtual void weather_draw_photo() {}
   virtual void lists_update() { unported("0x004f7d80", {}); }
   virtual void view_reset(Handle view) { unported("0x0040ad90", {view}); }
   virtual void view_draw_node(Handle cam, Handle node, Handle world) { unported("0x004f73f0", {cam, node, world}); }
@@ -688,6 +690,11 @@ class Engine : public zgame::AppHooks {
   virtual void hud_in_steps(bool in_steps) { (void)in_steps; }
   virtual void hud_step() {}
   virtual void hud_draw() { unported("0x0040e4b0", {}); }
+  // Ours (#781): draw-only HUD entry points and mission camera node for frozen photo frames.
+  virtual void hud_draw_photo() {}
+  virtual void hud_draw3d_photo() {}
+  virtual void hud_zoom_photo() {}
+  virtual zcls::Node *photo_camera_node() { return nullptr; }
   virtual void shadows_reset() { unported("0x004e6900", {}); }
   virtual void ai_on() { unported("0x004ea740", {}); }  // the AI switch on (ai::ai_switch_on)
   virtual void reader_close_archives(int32_t all) { unported("0x005573d0", {all}); }

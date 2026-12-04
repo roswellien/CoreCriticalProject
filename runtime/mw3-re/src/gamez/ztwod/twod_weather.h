@@ -122,6 +122,8 @@ WeatherLayer& weather_layer();
 void weather_tint(uint16_t colour, double alpha);  // 0x005a6730 -> 0x005a6620
 void weather_rect(int32_t i, const Rect* r);  // 0x005a6790 -> 0x005a66b0: i < 2 only
 void weather_tick(float dt);                  // 0x005a67c0 -> 0x005a6600: the layer's update
+// Ours (#781): draw frozen weather streaks without motion, resets, swaps or clock mutation.
+void weather_draw_photo();
 
 // What the update asks of the engine. Unset: zClass's (the camera node's
 // world place and angles, 0x004ed530 / 0x004ed5d0) and the display's rect
