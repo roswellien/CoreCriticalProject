@@ -562,6 +562,11 @@ class HudReticle : public ztwod::Image {
   // the place out from the same integers, so the round trip is exact.
   void draw_at(float fx, float fy);
   void draw_back();
+  // Where the zoom window looks while draw_at has moved the reticle: along
+  // aim's ray through the drawn place, unprojected with the drawn camera, at
+  // the step's aim distance. No world query, so what the step hit stays its
+  // aim; only the zoom window's look follows the reticle each frame.
+  void drawn_aim_point(float out[3]);
   // The step's place (place's px, py) while draw_at has moved it.
   bool drawn_moved = false;
   int32_t step_x = 0, step_y = 0;

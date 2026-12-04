@@ -664,3 +664,58 @@ TEST(resolution_hud_reticle_drawn_place_is_put_back) {
   for (auto it = hooks.nodes.rbegin(); it != hooks.nodes.rend(); ++it)
     EXPECT(zcls::node_delete(*it) == 0);
 }
+
+namespace {
+// A pinhole camera at the origin looking down +z: a render-space point at
+// depth 1/s[2] lands at (x * depth, y * depth, depth).
+struct PinholeHooks : HudZoomProjectionHooks {
+  int prepared = 0;
+  void view_prepare() override { ++prepared; }
+  void unproject_world(const float s[3], float out[3]) override {
+    const float depth = 1.0f / s[2];
+    out[0] = s[0] * depth, out[1] = s[1] * depth, out[2] = depth;
+  }
+};
+}  // namespace
+
+// #751: in torso mode the zoom window looked at the step's hit point, so its
+// view moved at the step rate while the reticle round it moved every frame.
+// It now looks along the ray through the drawn reticle at the step's aim
+// distance, and the step's aim (what the weapons use) is left alone.
+TEST(resolution_hud_zoom_looks_through_the_drawn_reticle) {
+  ResolutionStateGuard state;
+  zfix::options().any_resolution = true;
+  mech3::options().screen_w = 3440;
+  mech3::options().screen_h = 1440;
+  mech3::set_vmode(mech3::kCustomVMode);
+  PinholeHooks hooks;
+  HudZoomProjectionHost host;
+  mech3::set_hud_hooks(&hooks);
+  ztwod::set_host(&host);
+  {
+    mech3::HudReticle reticle("ret_on", "ret_off");
+    reticle.set_pos(300, 200);
+    reticle.aim_distance = 120.0f;
+    reticle.aim_point[0] = 7.0f;
+
+    reticle.draw_at(0.5f, -0.25f);
+    float right[3];
+    reticle.drawn_aim_point(right);
+    reticle.draw_at(-0.5f, -0.25f);
+    float left[3];
+    reticle.drawn_aim_point(left);
+    reticle.draw_back();
+
+    EXPECT(hooks.prepared == 2);
+    // Each look is on its own ray, 120 from that ray's point at depth 1.
+    for (const float* look : {right, left}) {
+      const float near_x = look[0] / look[2], near_y = look[1] / look[2];
+      const float dx = look[0] - near_x, dy = look[1] - near_y, dz = look[2] - 1.0f;
+      EXPECT(std::fabs(std::sqrt(dx * dx + dy * dy + dz * dz) - 120.0f) < 0.01f);
+    }
+    EXPECT(right[0] > left[0]);  // the look followed the reticle across the screen
+    EXPECT(reticle.aim_distance == 120.0f && reticle.aim_point[0] == 7.0f);
+  }
+  for (auto it = hooks.nodes.rbegin(); it != hooks.nodes.rend(); ++it)
+    EXPECT(zcls::node_delete(*it) == 0);
+}

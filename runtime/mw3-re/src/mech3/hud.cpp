@@ -1656,6 +1656,26 @@ void HudReticle::draw_at(float fx, float fy) {
   zoom.follow(get_x(), get_y());
 }
 
+void HudReticle::drawn_aim_point(float out[3]) {
+  HudHooks& k = *g_hooks;
+  float s[3] = {static_cast<float>(get_x()), static_cast<float>(get_y()), 0.0f};
+  screen_to_render(s);
+  float near_z = 0.0f, far_z = 0.0f;
+  k.player_camera_clip(&near_z, &far_z);
+  k.view_prepare();  // the drawn camera: interp::apply has placed it
+  float near_point[3], far_point[3];
+  s[2] = 1.0f / near_z;
+  k.unproject_world(s, near_point);
+  s[2] = 1.0f / far_z;
+  k.unproject_world(s, far_point);
+  const float ray[3] = {far_point[0] - near_point[0], far_point[1] - near_point[1],
+                        far_point[2] - near_point[2]};
+  const float ray_length = std::sqrt(ray[0] * ray[0] + ray[1] * ray[1] + ray[2] * ray[2]);
+  // aim_distance is measured from the near point, as aim measures it.
+  const float scale = ray_length > 0.0f ? aim_distance / ray_length : 0.0f;
+  for (int i = 0; i < 3; ++i) out[i] = near_point[i] + ray[i] * scale;
+}
+
 void HudReticle::draw_back() {
   if (!drawn_moved) return;
   drawn_moved = false;

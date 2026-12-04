@@ -278,13 +278,20 @@ bool next_reticle(const MechControls& controls, const zin::MouseInfo& next, floa
   return true;
 }
 
-// Only the reticle's place (and the zoom window round it) is drawn live; its
-// aim, colour and the weapons stay the step's. live_view_after_draw puts it back.
+// Only the reticle's place, the zoom window round it and where that window
+// looks are drawn live; its aim, colour and the weapons stay the step's.
+// live_view_after_draw puts them back. The look replaces the cockpit path's
+// turned step point: it goes through the moved reticle in the drawn camera,
+// so it covers the camera's turn too.
 void draw_reticle_live(void* screen, bool live_reticle, float x, float y) {
   if (!screen || !live_reticle) return;
   HudReticle& reticle = static_cast<Hud*>(screen)->reticle;
   reticle.draw_at(x, y);
   g_moved_reticle = &reticle;
+  float zoom_look[3];
+  reticle.drawn_aim_point(zoom_look);
+  HudZoomWindow::set_drawn_aim(zoom_look);
+  g_zoom_aim_set = true;
 }
 
 void pitch_and_yaw(const float q[4], float* pitch, float* yaw) {

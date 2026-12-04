@@ -280,8 +280,10 @@ Experimental, #751 stage 1 (a draft test build, not merged or released):
   draw-only, through `interp`, so `--step-log` is the same with it on or off.
   In torso mode (MouseMode 2) the mouse moves the reticle, not the torso: the
   reticle and the zoom window round it are drawn where the next read leaves
-  the mouse (`HudReticle::draw_at`, put back before restore), while its aim,
-  colour and the weapons stay the step's.
+  the mouse (`HudReticle::draw_at`, put back before restore), and the zoom
+  window looks along the ray through it, at the step's aim distance
+  (`HudReticle::drawn_aim_point`); what the aim hit, its colour and the weapons
+  stay the step's.
   In the other cameras on the player's mech (tether and the rest) the torso
   and reticle are drawn live and the camera keeps the blend.
   It stands aside (the blend as above) for a camera on anything but the
