@@ -64,6 +64,15 @@ bool open(Archive& a, const char* path) {
   return read_table(a);
 }
 
+bool open_resolved(Archive& a, const std::string& host_path) {
+  a.file = zutl::open_host_file(host_path, "rb");
+  if (!a.file) return false;
+  a.path = strdup(host_path.c_str());
+  // Archive owns both: destroy closes the file and frees the path/table on
+  // success too, including when load_motion returns a valid fallback motion.
+  return read_table(a);
+}
+
 // Mech3.exe 1.2 @ 0x005767b0
 bool read_table(Archive& a) {
   const int64_t size = file_size(a.file);

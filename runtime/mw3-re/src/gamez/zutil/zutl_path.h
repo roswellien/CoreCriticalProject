@@ -85,6 +85,8 @@ std::string find(const char* path);          // the host path in the first mount
 std::vector<std::string> find_all(const char* path);
 bool exists(const char* path);
 std::FILE* open(const char* path, const char* mode);  // reads search the mounts; writes go to the write dir
+// Already-resolved UTF-8 host paths only; no logical-name lookup or confinement check.
+std::FILE* open_host_file(const std::string& path, const char* mode);
 std::string write_path(const char* path);    // the host path a write of `path` goes to
 // FIX (A) for FindFirstFileA / FindNextFileA: the files (not folders) a game
 // pattern ("keys\\*.zrd"; * and ? in the last part, any case) matches in the

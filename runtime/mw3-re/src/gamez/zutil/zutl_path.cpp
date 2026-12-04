@@ -10,6 +10,16 @@
 
 namespace zutl {
 
+std::FILE* open_host_file(const std::string& path, const char* mode) {
+#if defined(_WIN32)
+  std::wstring wide_mode;
+  for (const char* c = mode; *c; ++c) wide_mode += static_cast<wchar_t>(*c);
+  return _wfopen(std::filesystem::u8path(path).c_str(), wide_mode.c_str());
+#else
+  return std::fopen(path.c_str(), mode);
+#endif
+}
+
 namespace {
 Mounts g_mounts;
 std::shared_ptr<const BankOverrides> g_banks;
@@ -23,17 +33,6 @@ std::string bank_path_key(const std::string &path) {
     if (c >= 'A' && c <= 'Z')
       c += 'a' - 'A';
   return key;
-}
-
-std::FILE *open_host_file(const std::string &path, const char *mode) {
-#if defined(_WIN32)
-  std::wstring wide_mode;
-  for (const char *c = mode; *c; ++c)
-    wide_mode += static_cast<wchar_t>(*c);
-  return _wfopen(std::filesystem::u8path(path).c_str(), wide_mode.c_str());
-#else
-  return std::fopen(path.c_str(), mode);
-#endif
 }
 
 bool is_file(const std::string& p) {

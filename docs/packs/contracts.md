@@ -142,6 +142,14 @@ This contract defines schema version 3:
   and a `missions` entry has the form `<world>/<n>`, matching the `mission:<world>/<n>`
   target; this is what `games/mw3/mod-tools/pack_builder.py` writes.
 
+The gameplay root uses the mod engine's resource formats and lookup order. A loose
+`zbd/dfn_<name>.zrd` is text; a typed binary reader document belongs in a reader
+archive, or is supplied as the supported `zbd/reader/dfn_<name>.zrd.json` form.
+A partial `zbd/motion.zbd` supplies its own motions and falls through, by motion
+name, to later mounted copies for missing or broken entries. This fallback also
+applies in confined gameplay; it does not permit absolute or escaping paths in
+content. Neither resource lookup requires schema 2's chassis registry.
+
 Schema 2's `native_payload` is not part of schema 3. Its registries become `visuals`
 bindings.
 

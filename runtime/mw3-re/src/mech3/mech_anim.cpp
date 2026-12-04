@@ -155,7 +155,11 @@ bool load_motion(zsis::Script& s, const char* name) {
     zutl_zar::Archive a;
     zutl_zar::init(a);
     bool other_broken = false;
-    const bool ok = zutl_zar::open(a, host.c_str()) && read_from(a, s, name, &other_broken);
+    // find_all has already resolved this logical game path within the mounts.
+    // Passing its absolute host path back through zutl::open rejects it when
+    // gameplay confinement is on. Open only this resolved copy directly; keep
+    // confinement on for every name supplied by game data.
+    const bool ok = zutl_zar::open_resolved(a, host) && read_from(a, s, name, &other_broken);
     zutl_zar::destroy(a);
     broken = broken || other_broken;
     if (ok) {
