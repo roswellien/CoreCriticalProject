@@ -5,19 +5,40 @@ import copy
 import hashlib
 import json
 from pathlib import Path
+import re
 import zipfile
 
 from mission_lighting import MISSIONS, validate
 from prepared_environment_packs import select, sha, REGISTRY
 
 
-def build(roots, profile_path, output):
+def parse_version(version):
+    if not isinstance(version, str) or not re.fullmatch(r'[0-9]+\.[0-9]+\.[0-9]+', version):
+        raise ValueError('Version must be MAJOR.MINOR.PATCH (digits only)')
+    return tuple(int(part) for part in version.split('.'))
+
+
+def build(roots, profile_path, output, version, operations=None):
+    new_version = parse_version(version)
     profile_path=Path(profile_path);profile_bytes=profile_path.read_bytes()
     profile=json.loads(profile_bytes);host=profile['native'];output=Path(output)
     if output.exists():raise ValueError('Choose a fresh output directory')
     if 1 not in host.get('mission_environment_versions',[]) or sha(host['executable'])!=host['executable_sha256']:
         raise ValueError('A verified mission lighting host is required')
     selected=select([str(p) for p in roots],host)
+    if operations is not None:
+        unknown_operations = set(operations) - selected.keys()
+        if unknown_operations:
+            raise ValueError('Operations not among selected roots: ' + ', '.join(sorted(unknown_operations)))
+        selected = {operation: pack for operation, pack in selected.items() if operation in operations}
+    manifests = {}
+    # Check every included pack before creating any output, including parallel archives.
+    for operation, pack in selected.items():
+        manifest = json.loads((Path(pack['root']) / 'pack.json').read_bytes())
+        source_version = manifest.get('version')
+        if new_version <= parse_version(source_version):
+            raise ValueError(f'{operation}: version {version} must be newer than {source_version}')
+        manifests[operation] = manifest
     source=Path(__file__).with_name('mission-lighting.json');source_bytes=source.read_bytes()
     missions=json.loads(source_bytes)['missions'];output.mkdir(parents=True)
     catalog_source=Path(host['sun_preset']['source'])
@@ -28,6 +49,8 @@ def build(roots, profile_path, output):
         operation,pack=item
         data=dict(schema_version=1,missions={key:missions[key] for key in sorted(MISSIONS[operation])},maps={})
         if operation=='training':
+            # The native reader rejects Training mission keys; built-in profiles supply them.
+            data['missions'] = {}
             # Preserve the catalog's map default even when the build profile
             # happens to be running a different preview preset.
             selection=host['sun_preset'];entry=copy.deepcopy(training['maps'][selection['map']])
@@ -36,7 +59,7 @@ def build(roots, profile_path, output):
         registry=copy.deepcopy(pack['registry']);previous_lighting=registry.get('lighting');registry['lighting']='environment/lighting.json'
         generated={REGISTRY:(json.dumps(registry,indent=2)+'\n').encode(),
                    'environment/lighting.json':(json.dumps(data,indent=2)+'\n').encode()}
-        manifest=json.loads((Path(pack['root'])/'pack.json').read_bytes());manifest['version']='1.2.0' if operation=='training' else '1.1.0'
+        manifest=manifests[operation];manifest['version']=version
         if previous_lighting and previous_lighting!='environment/lighting.json':manifest['files'].pop(previous_lighting)
         manifest['native_payload']['reference_host_sha256']=host['executable_sha256']
         manifest['native_payload']['required_formats']=sorted(set(manifest['native_payload']['required_formats'])|{'MW34-lighting-v1'})
@@ -75,4 +98,6 @@ if __name__=='__main__':
     parser.add_argument('--roots',nargs='+',type=Path,required=True)
     parser.add_argument('--profile',type=Path,required=True)
     parser.add_argument('--output',type=Path,required=True)
-    args=parser.parse_args();print(json.dumps(build(args.roots,args.profile,args.output),indent=2))
+    parser.add_argument('--version',required=True)
+    parser.add_argument('--operations',nargs='+',choices=['training', 'operation1', 'operation2', 'operation3', 'operation4'])
+    args=parser.parse_args();print(json.dumps(build(args.roots,args.profile,args.output,args.version,args.operations),indent=2))
