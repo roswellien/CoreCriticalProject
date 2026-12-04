@@ -25,6 +25,10 @@ MechHudCalls& mech_hud_calls();
 Hud* pilot_hud(MechData& p);                 // 0x00430aa0: made when first asked (0x00430ad0)
 void player_frame(Mech& m);               // 0x0041ce60
 void hud_handoff(Mech& m, float dt);      // 0x0041cd40 (the mech's vt+0xe0)
+// Ours (#781): draw the viewed mech's existing HUD primitives while frozen.
+void hud_draw_photo(Mech &m);
+void hud_draw3d_photo(Mech &m);
+void hud_zoom_photo(Mech &m);
 // Ours (#485): 0x0041cd40's lock and aim once a fixed step (hud_in_steps(),
 // hud.h; hud_handoff then leaves them out).
 void hud_step(Mech& m, float dt);

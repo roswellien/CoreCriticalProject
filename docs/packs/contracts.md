@@ -11,7 +11,7 @@ changes: [Changing a contract](workstreams.md#changing-a-contract).
 | --- | --- | --- | --- |
 | [1. Pack manifest](#1-pack-manifest) | 1.3 | The fields of `pack.json` | Everyone |
 | [2. Installed layout](#2-installed-layout) | 1.1 | Where payloads sit on disk and how ticks are stored | Runtime, launcher |
-| [3. Runtime content report](#3-runtime-content-report) | 1.4 | What the runtime says it found | Launcher, Mod Studio |
+| [3. Runtime content report](#3-runtime-content-report) | 1.5 | What the runtime says it found | Launcher, Mod Studio |
 | [4. Visual binding rules](#4-visual-binding-rules) | 1.4 | How visuals find the thing they dress | Runtime, mod tools, pack authors |
 | [5. Feed format](#5-feed-format) | 0 (draft) | The catalogue a launcher downloads | Launcher, pack publishers |
 
@@ -346,10 +346,25 @@ there is no report 1.1 or 1.2 document form. Today's runtime emits report 1.4 wi
 skin inventory items, but not these HUD fields. Reader behavior and the remaining reader
 work are stated in the status above.
 
+Contract 3 version 1.5 clarifies the legacy asset boundary without changing the report document
+version. The library may contain schema 1 and 2 asset packs beside schema 3 packs.
+A well-formed JSON manifest that explicitly declares integer `schema_version: 1` or
+`2` is outside this report: omit it from `sources` without applying schema 3 checks.
+It is still not an installed schema 3 pack for `visuals.txt`, as contract 2 states.
+Unreadable or malformed JSON, repeated keys, missing or unsupported schema versions,
+and broken schema 3 manifests retain their diagnostics; never guess a legacy version.
+The launcher shows recognized legacy packs using their own manifest's name, version and
+description, and their launcher enable choice for the next launch. That choice does not
+prove runtime acceptance or a draw. Their schema 1/2 launch-planner arguments are unchanged.
+When an older runtime reports a schema 3 rejection for an installed legacy pack, the
+launcher keeps this legacy presentation. Schema 3 packs and player mods still use the
+report's acceptance and problems.
+
 ### What it holds
 
 - `report_version`, `game_id`, `runtime_version`.
-- `sources`: every pack in the library and every mod in the player's `mods\`. Each has:
+- `sources`: every schema 3 pack in the library (including broken or unrecognized
+  manifests as above) and every mod in the player's `mods\`. Each has:
   - `id`, `name`, `version`, `origin` (`pack` or `player-mod`), `location`;
   - `used`: false when an error leaves the whole source out;
   - `counts_for_multiplayer`;
