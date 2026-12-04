@@ -2511,9 +2511,11 @@ missing from every copy is not refused: the exe ran with it null, as the
 shipped Elemental does (there is no `elemental_limp`; 2026-11-02, the first
 rule refused it and the campaign's Elementals with it). A mech without its
 gaits can no longer crash (`pose_jump`, `load_animations`).
-Tests: `bounded_motion_falls_back_to_the_next_copy` (madcat_walk cut short
-in a mod: the install's frames, refused with no other copy, the mod's other
-motions its own) and `mod_broken_motion_falls_back_or_refuses_the_mech_headless`
+Tests: `bounded_motion_falls_back_to_the_next_copy` uses authored motions,
+with and without gameplay path confinement: a broken or absent motion reads
+the later mount's frames, no later copy means refusal, and the mod's other motions
+stay its own. Absolute and escaping content paths remain refused. It needs no
+game install. `mod_broken_motion_falls_back_or_refuses_the_mech_headless`
 (Instant Action in a Mad Cat: it plays on the install's walk; with an install
 of links lacking motion.zbd it is refused, no player mech, no crash; without
 the check the refusal case segfaults).
