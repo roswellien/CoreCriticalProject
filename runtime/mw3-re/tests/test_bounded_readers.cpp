@@ -857,11 +857,12 @@ TEST(bounded_motion_falls_back_to_the_next_copy) {
   std::error_code ec;
   const zutl::Mounts saved = zutl::mounts();
   const std::string wd = std::string(MW3_TEST_TMP) + "/motion_fallback";
-  const std::string install = wd + "/install";
+  const std::string install = wd + u8"/install-\u6e2c\u8a66";
   fs::remove_all(wd, ec);
-  fs::create_directories(install + "/zbd", ec);
+  // UTF-8 host paths must also work on Windows without a UTF-8 ANSI code page.
+  fs::create_directories(fs::u8path(install + "/zbd"), ec);
+  EXPECT(!ec);
   fs::create_directories(wd + "/mods/brokenwalk/zbd", ec);
-  std::ofstream(wd + "/mods/brokenwalk/mod.txt") << "name=Broken walk\n";
   // Authored single-part keys make this regression run without a game install.
   // Use different frame counts to identify which mounted copy answered.
   auto motion = [](int frames) {
@@ -878,7 +879,8 @@ TEST(bounded_motion_falls_back_to_the_next_copy) {
                                  ",\"parts\":[{\"name\":\"hip\",\"frames\":[" + keys + "]}]}", &bytes, &why));
     return bytes;
   };
-  write_all(install + "/zbd/motion.zbd", {{"madcat_walk", motion(3)}, {"stock_only", motion(4)}});
+  write_all(install + "/zbd/motion.zbd",
+            {{"madcat_walk", motion(3)}, {"stock_only", motion(4)}, {"madcat_run", motion(5)}});
   std::vector<Entry> all{{"madcat_walk", motion(2)}, {"madcat_run", motion(2)}};
   for (Entry& e : all)
     if (e.name == "madcat_walk") e.data.resize(e.data.size() / 2);  // cut short: refused
@@ -886,7 +888,9 @@ TEST(bounded_motion_falls_back_to_the_next_copy) {
   auto load = [&](bool confined, bool with_install, const char* name, uint32_t* frames) {
     zutl::mounts() = zutl::Mounts{};
     zutl::set_write_dir(wd);
-    mech3::mods_mount(wd, {"brokenwalk"}, {install});
+    // Mount directly so unrelated mod discovery's narrow filesystem calls do
+    // not mask this archive-open regression on older Windows code pages.
+    zutl::mount_mod(wd + "/mods/brokenwalk");
     if (with_install) zutl::mount(install);
     zutl::mounts().confined = confined;
     bool ok = false;
@@ -915,6 +919,7 @@ TEST(bounded_motion_falls_back_to_the_next_copy) {
     EXPECT(load(confined, true, "madcat_walk", &frames) && frames == whole);
     EXPECT(!mech3::motion_broken("madcat_walk"));
     EXPECT(load(confined, true, "stock_only", &frames) && frames == 4);
+    EXPECT(load(confined, true, "madcat_run", &frames) && frames == 2);
     EXPECT(!load(confined, false, "madcat_walk", &frames));
     EXPECT(mech3::motion_broken("madcat_walk"));
     EXPECT(load(confined, false, "madcat_run", &frames) && frames == 2);
@@ -926,6 +931,19 @@ TEST(bounded_motion_falls_back_to_the_next_copy) {
         EXPECT(forbidden == nullptr);
         if (forbidden) std::fclose(forbidden);
       }
+      // A real archive exists one level above this mount: refusal must come
+      // from confinement, not from a missing file.
+      fs::create_directories(fs::u8path(install + "/inside"), ec);
+      EXPECT(!ec);
+      zutl::mounts() = zutl::Mounts{};
+      zutl::mount(install + "/inside");
+      zutl::mounts().confined = true;
+      EXPECT(!mech3::open_motions("../zbd/motion.zbd"));
+      zsis::Script s;
+      EXPECT(!mech3::load_motion(s, "madcat_walk"));
+      mech3::script_free_parts(s);
+      mech3::close_motions();
+      EXPECT(zutl::mounts().confined);
     }
   }
   zutl::mounts() = saved;

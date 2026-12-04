@@ -159,8 +159,7 @@ bool load_motion(zsis::Script& s, const char* name) {
     // Passing its absolute host path back through zutl::open rejects it when
     // gameplay confinement is on. Open only this resolved copy directly; keep
     // confinement on for every name supplied by game data.
-    a.file = std::fopen(host.c_str(), "rb");
-    const bool ok = a.file && zutl_zar::read_table(a) && read_from(a, s, name, &other_broken);
+    const bool ok = zutl_zar::open_resolved(a, host) && read_from(a, s, name, &other_broken);
     zutl_zar::destroy(a);
     broken = broken || other_broken;
     if (ok) {
