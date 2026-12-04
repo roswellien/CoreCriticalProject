@@ -9,10 +9,17 @@
 #include "gamez/zclass/camera.h"
 #include "gamez/zclass/class.h"
 #include "gamez/zclass/cls_data.h"
+#include "gamez/zclass/cls_di.h"
 #include "gamez/zclass/cls_node.h"
 #include "gamez/zclass/list.h"
 #include "gamez/zmath/zmth_matrix.h"
+#include "gamez/zmodel/gmod_const.h"
 #include "gamez/zmodel/gmod_cull.h"
+#include "gamez/zmodel/gmod_draw.h"
+#include "gamez/zmodel/gmod_fog.h"
+#include "gamez/zmodel/gmod_init.h"
+#include "gamez/zmodel/gmod_light.h"
+#include "gamez/zrender/zrndr_fog.h"
 
 namespace zcls::interp {
 
@@ -604,6 +611,332 @@ void clear(bool keep_drawn_cameras) {
   g_step_camera_placed_last = nullptr;
   // A draw that threw between apply and restore leaves no frame half drawn here.
   set_drawing_between_steps(false);
+}
+
+// Ours (#781): photo-mode drawing guard and strict state-restoring scope.
+namespace {
+int g_photo_drawing_depth = 0;
+
+struct SavedRecordFlags {
+    Record *record = nullptr;
+    bool has_previous = false;
+    bool blended = false;
+};
+
+struct SavedCameraRecordFlags {
+    CameraRecord *record = nullptr;
+    CameraPose applied{};
+    bool has_previous = false;
+    bool blended = false;
+};
+
+// The bytes of a node's class data that a draw can change, and how many there
+// are. Empty for a class whose data the frozen draw leaves alone.
+struct ClassData {
+    uint8_t *bytes = nullptr;
+    size_t size = 0;
+};
+
+ClassData class_data_of(Node *node) {
+    if (!node->data)
+        return {};
+    switch (node->cls()) {
+    case 1:
+        return {static_cast<Camera *>(node->data)->raw, sizeof(Camera::raw)};
+    case 2:
+        // HUD subviews change fog values and pending fog bits. Preserve the
+        // world data itself as well as the pushed renderer fog.
+        return {static_cast<World *>(node->data)->raw, sizeof(World::raw)};
+    case 5:
+        return {static_cast<Object3d *>(node->data)->raw, sizeof(Object3d::raw)};
+    case 8:
+        return {static_cast<Animate *>(node->data)->raw, sizeof(Animate::raw)};
+    case 9:
+        return {static_cast<Light *>(node->data)->raw, sizeof(Light::raw)};
+    default:
+        return {};
+    }
+}
+
+// One record per node, every frozen frame (10,800 nodes in c1m1), so it holds
+// only what every node has. The class data differs in size by class (0x90 bytes
+// for an object3d, 0x1e8 for a camera) and is kept end to end in
+// SavedState::class_data: a record with room for every class was 1.7 KB, 18 MB
+// to fill and copy back for each frame drawn.
+struct SavedNodeState {
+    Node *node = nullptr;
+    uint64_t life = 0;
+    uint8_t raw[sizeof(Node::raw)];
+    int32_t data_class = 0;  // the class whose data was saved; 0 for none
+    size_t data_offset = 0;  // where it starts in SavedState::class_data
+    zmod::Model *model = nullptr;
+    uint32_t model_flags = 0;
+    float model_morph_factor = 0.0f;
+};
+
+// A camera's four node pointers (+0x00..+0x0c) live beside its raw bytes.
+struct SavedCameraNodes {
+    Node *camera_node = nullptr;
+    uint64_t life = 0;
+    Node *nodes[4] = {};
+};
+
+struct SavedModelLight {
+    zmod::Light *light = nullptr;
+    uint8_t raw[sizeof(zmod::Light::raw)] = {};
+    uint16_t color = 0;
+};
+
+struct SavedCasterSlope {
+    zmod::ShadowCaster *caster = nullptr;
+    float slope_cam[3] = {};
+};
+} // namespace
+
+struct PhotoDrawScope::SavedState {
+    std::vector<BeforeDraw> before_draw;
+    std::vector<CameraBefore> cameras_before;
+    std::vector<Node *> blended_cameras;
+    std::vector<Node *> followers;
+    std::vector<Node *> drawn_cameras;
+    std::vector<Node *> rendered_cameras_list;
+    std::vector<Node *> marked;
+    uint8_t zones_before[4] = {};
+    std::vector<SavedRecordFlags> record_flags;
+    std::vector<SavedCameraRecordFlags> camera_record_flags;
+    std::vector<SavedNodeState> nodes;
+    std::vector<uint8_t> class_data;
+    std::vector<SavedCameraNodes> camera_nodes;
+    std::vector<SavedModelLight> model_lights;
+    UpdateHooks update_hooks;
+    SegmentOptions segment_options;
+    SceneWalk scene_walk;
+    zmod::Zones zones;
+    zmod::WalkState walk_state;
+    zmod::ViewPolygon view_polygon;
+    zmod::LightList light_list;
+    zmod::Lighting lighting;
+    zmod::DrawState draw_state;
+    zmod::Fog fog;
+    zrndr::DeviceFog device_fog;
+    zrndr::FogColor fog_color;
+    zrndr::FogColor light_color;
+    zrndr::FogColor mix_color;
+    zmod::ShadowCasters shadow_casters;
+    std::vector<SavedCasterSlope> caster_slopes;
+    zmth::MatrixStack matrix_stack;
+    zmth::StackFaults stack_faults;
+    zmth::View view;
+    zmth::Projection projection;
+};
+
+bool photo_drawing() { return g_photo_drawing_depth > 0; }
+
+PhotoDrawScope::PhotoDrawScope(float entry_alpha) : saved_(std::make_unique<SavedState>()) {
+    SavedState &saved_state = *saved_;
+    saved_state.before_draw = g_before_draw;
+    saved_state.cameras_before = g_cameras_before;
+    saved_state.blended_cameras = g_blended_cameras;
+    saved_state.followers = g_followers;
+    saved_state.drawn_cameras = g_drawn_cameras;
+    saved_state.rendered_cameras_list = rendered_cameras();
+    saved_state.marked = g_marked;
+    std::memcpy(saved_state.zones_before, g_zones_before, sizeof saved_state.zones_before);
+
+    // Record in-place flags so g_records never rehashes and g_order pointers stay valid.
+    saved_state.record_flags.reserve(g_records.size());
+    for (auto &[node_key, rec] : g_records) {
+        (void)node_key;
+        saved_state.record_flags.push_back({&rec, rec.has_previous, rec.blended});
+    }
+    saved_state.camera_record_flags.reserve(g_cameras.size());
+    for (auto &[node_key, rec] : g_cameras) {
+        (void)node_key;
+        saved_state.camera_record_flags.push_back(
+            {&rec, rec.applied, rec.has_previous, rec.blended});
+    }
+
+    // Sized before filling: growing these a step at a time copied the records
+    // several times over. Most nodes are object3ds, so that is the size guessed.
+    size_t node_count = 0;
+    for (ListItem *item = list_head(kAllNodes); item; item = item->next)
+        if (item->node)
+            ++node_count;
+    saved_state.nodes.reserve(node_count);
+    saved_state.class_data.reserve(node_count * sizeof(Object3d::raw));
+    for (ListItem *item = list_head(kAllNodes); item; item = item->next) {
+        Node *node = item->node;
+        if (!node)
+            continue;
+        SavedNodeState &entry = saved_state.nodes.emplace_back();
+        entry.node = node;
+        entry.life = node->fixture_life;
+        std::memcpy(entry.raw, node->raw, sizeof entry.raw);
+        const ClassData class_data = class_data_of(node);
+        if (class_data.size) {
+            entry.data_class = node->cls();
+            entry.data_offset = saved_state.class_data.size();
+            saved_state.class_data.insert(saved_state.class_data.end(), class_data.bytes,
+                                          class_data.bytes + class_data.size);
+        }
+        if (entry.data_class == 1) {
+            SavedCameraNodes &saved_camera = saved_state.camera_nodes.emplace_back();
+            saved_camera.camera_node = node;
+            saved_camera.life = node->fixture_life;
+            const auto *camera_data = static_cast<const Camera *>(node->data);
+            for (int i = 0; i < 4; ++i)
+                saved_camera.nodes[i] = camera_data->nodes[i];
+        }
+        if (node->model) {
+            entry.model = node->model;
+            std::memcpy(&entry.model_flags, node->model->header + 8, sizeof entry.model_flags);
+            std::memcpy(&entry.model_morph_factor, node->model->header + 0x24,
+                        sizeof entry.model_morph_factor);
+            if (node->model->lights) {
+                const uint32_t light_count = node->model->count(0x20);
+                for (uint32_t i = 0; i < light_count; ++i) {
+                    SavedModelLight &saved_light = saved_state.model_lights.emplace_back();
+                    saved_light.light = &node->model->lights[i];
+                    std::memcpy(saved_light.raw, saved_light.light->raw, sizeof saved_light.raw);
+                    saved_light.color = saved_light.light->color;
+                }
+            }
+        }
+    }
+
+    saved_state.update_hooks = update_hooks();
+    saved_state.segment_options = segment_options();
+    saved_state.scene_walk = scene_walk();
+    saved_state.zones = zmod::zones();
+    saved_state.walk_state = zmod::walk_state();
+    saved_state.view_polygon = zmod::view_polygon();
+    saved_state.light_list = zmod::light_list();
+    saved_state.lighting = zmod::lighting();
+    saved_state.draw_state = zmod::draw_state();
+    saved_state.fog = zmod::fog();
+    saved_state.device_fog = zrndr::device_fog();
+    saved_state.fog_color = zrndr::fog_color();
+    saved_state.light_color = zrndr::light_color();
+    saved_state.mix_color = zrndr::mix_color();
+    saved_state.shadow_casters = zmod::shadow_casters();
+    for (zmod::ShadowCaster *caster = zmod::caster_list(); caster; caster = caster->next) {
+        SavedCasterSlope &slope = saved_state.caster_slopes.emplace_back();
+        slope.caster = caster;
+        std::memcpy(slope.slope_cam, caster->slope_cam, sizeof slope.slope_cam);
+    }
+    saved_state.matrix_stack = zmth::matrix_stack();
+    saved_state.stack_faults = zmth::stack_faults();
+    saved_state.view = zmth::view();
+    saved_state.projection = zmth::projection();
+
+    ++g_photo_drawing_depth;
+    // Ours (#781): ground/flare queries and node-to-world can settle list 7.
+    // A frozen draw must leave those pending updates for the next live step.
+    update_hooks().update_node = nullptr;
+    update_hooks().frame_update = nullptr;
+    update_hooks().pending = nullptr;
+    try {
+        apply(entry_alpha);
+    } catch (...) {
+        restore_state();
+        throw;
+    }
+}
+
+PhotoDrawScope::~PhotoDrawScope() { restore_state(); }
+
+void PhotoDrawScope::restore_state() noexcept {
+    if (!saved_)
+        return;
+    SavedState &saved_state = *saved_;
+
+    for (const SavedNodeState &entry : saved_state.nodes) {
+        Node *node = entry.node;
+        // Ours (#781): native node_alloc preserves the pool link, without setting
+        // kNodeLive. The registered lifetime identifies the same borrowed node.
+        if (!node || node->fixture_life != entry.life)
+            continue;
+        std::memcpy(node->raw, entry.raw, sizeof entry.raw);
+        // Only into data of the class it was read from, and of that size.
+        const ClassData class_data = class_data_of(node);
+        if (entry.data_class != 0 && node->cls() == entry.data_class && class_data.size) {
+            std::memcpy(class_data.bytes, saved_state.class_data.data() + entry.data_offset,
+                        class_data.size);
+        }
+        if (entry.model) {
+            std::memcpy(entry.model->header + 8, &entry.model_flags, sizeof entry.model_flags);
+            std::memcpy(entry.model->header + 0x24, &entry.model_morph_factor,
+                        sizeof entry.model_morph_factor);
+        }
+    }
+
+    for (const SavedCameraNodes &saved_camera : saved_state.camera_nodes) {
+        Node *node = saved_camera.camera_node;
+        if (node->fixture_life != saved_camera.life || node->cls() != 1 || !node->data)
+            continue;
+        auto *camera_data = static_cast<Camera *>(node->data);
+        for (int i = 0; i < 4; ++i)
+            camera_data->nodes[i] = saved_camera.nodes[i];
+    }
+
+    // Restore model lights in reverse so shared models keep the first-captured state.
+    for (auto it = saved_state.model_lights.rbegin(); it != saved_state.model_lights.rend(); ++it) {
+        if (!it->light)
+            continue;
+        std::memcpy(it->light->raw, it->raw, sizeof it->raw);
+        it->light->color = it->color;
+    }
+
+    for (const SavedCasterSlope &slope : saved_state.caster_slopes) {
+        if (slope.caster)
+            std::memcpy(slope.caster->slope_cam, slope.slope_cam, sizeof slope.slope_cam);
+    }
+
+    update_hooks() = saved_state.update_hooks;
+    segment_options() = saved_state.segment_options;
+    scene_walk() = saved_state.scene_walk;
+    zmod::zones() = saved_state.zones;
+    zmod::walk_state() = saved_state.walk_state;
+    zmod::view_polygon() = saved_state.view_polygon;
+    zmod::light_list() = saved_state.light_list;
+    zmod::lighting() = saved_state.lighting;
+    zmod::draw_state() = saved_state.draw_state;
+    zmod::fog() = saved_state.fog;
+    zmod::fog_set_on(saved_state.fog.on);
+    zrndr::device_fog() = saved_state.device_fog;
+    zrndr::fog_color() = saved_state.fog_color;
+    zrndr::light_color() = saved_state.light_color;
+    zrndr::mix_color() = saved_state.mix_color;
+    zmod::shadow_casters() = saved_state.shadow_casters;
+    zmth::matrix_stack() = saved_state.matrix_stack;
+    zmth::stack_faults() = saved_state.stack_faults;
+    zmth::view() = saved_state.view;
+    zmth::projection() = saved_state.projection;
+
+    for (const SavedRecordFlags &rec : saved_state.record_flags) {
+        rec.record->has_previous = rec.has_previous;
+        rec.record->blended = rec.blended;
+    }
+    for (const SavedCameraRecordFlags &rec : saved_state.camera_record_flags) {
+        rec.record->applied = rec.applied;
+        rec.record->has_previous = rec.has_previous;
+        rec.record->blended = rec.blended;
+    }
+    // Swap vectors in noexcept restore so no allocation can occur during unwind.
+    g_before_draw.swap(saved_state.before_draw);
+    g_cameras_before.swap(saved_state.cameras_before);
+    g_blended_cameras.swap(saved_state.blended_cameras);
+    g_followers.swap(saved_state.followers);
+    g_drawn_cameras.swap(saved_state.drawn_cameras);
+    rendered_cameras().swap(saved_state.rendered_cameras_list);
+    g_marked.swap(saved_state.marked);
+    std::memcpy(g_zones_before, saved_state.zones_before, sizeof g_zones_before);
+
+    if (g_photo_drawing_depth > 0)
+        --g_photo_drawing_depth;
+    if (g_photo_drawing_depth == 0)
+        set_drawing_between_steps(false);
+    saved_.reset();
 }
 
 }  // namespace zcls::interp

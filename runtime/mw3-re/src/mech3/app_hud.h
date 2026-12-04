@@ -14,6 +14,10 @@ void unwire_hud();
 void program_radar_light(void* mech);  // 0x0041ded0, a mech's vt+0xb8: the HUD's passive light
 void* program_hud_node_object(void* node);  // for the tests: the HUD's reticle pick (0x0040e920 through its hooks)
 void program_hud_update(float dt);
+// Ours (#781): draw frozen HUD primitives and 3D subviews without updates, aiming or editor hooks.
+void program_hud_draw_photo();
+void program_hud_draw3d_photo();
+void program_hud_zoom_photo();
 void program_hud_step(float dt);  // ours (#485): the view's mech's lock and aim once a step (hud_step)
 void program_hud_draw_begin(float alpha);  // ours (#715): the zoom window at its blended size for the draw
 void program_hud_draw_end();               // ours (#715): back as the step left it

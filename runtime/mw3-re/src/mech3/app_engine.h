@@ -1,8 +1,10 @@
 #pragma once
+#include <algorithm>
 #include <cstdint>
 #include <functional>
 #include <map>
 #include <memory>
+#include <set>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -79,6 +81,7 @@ struct Platform {
 class ActionGame;
 class MultiplayerGame;
 class GameEngine;
+class PhotoMode;  // Ours (#781): mission-owned, borrowed only during its lifecycle.
 class MenuScreen;
 class QuitBox;
 class MenuState;
@@ -396,6 +399,8 @@ class GameEngine : public Engine {
   void decals_set_mode(int32_t v) override;  // 0x00501f90
   void decals_shutdown() override;           // 0x00502020
   void missions_shutdown() override;  // 0x004844b0: mech3::close_mechlib
+  // Ours (#781): attached mission frontend draws after game layers, before capture/present.
+  std::function<void()> photo_pre_present;
   std::function<void(int frame)> on_present;  // after each frame shown (the 2D or the 3D)
   // Ours (#485, docs/fixed-step.md), for tests timed in the game's ticks: set
   // when an engine is made, that engine's on_present runs after each mission
@@ -420,6 +425,8 @@ class GameEngine : public Engine {
 
   GameEngine(const Platform& p, std::string command_line);
   ~GameEngine() override;
+  bool photo_network_on() const { return network_on_; }  // Ours (#781): eligibility only.
+  PhotoMode* photo_mode() const { return photo_mode_; }  // Ours (#781): null while inactive.
 
   // The not-ported calls: logged the first time each key is reached.
   uint32_t unported(const char* key, std::initializer_list<Arg> args) override;
@@ -565,6 +572,7 @@ class GameEngine : public Engine {
   void model_purge(int32_t models, int32_t materials) override;  // 0x005394c0: zmod::models_purge
   void weather_rect(int32_t i, Handle rect) override;  // 0x005a6790: the overlay's rect slot (weather.md)
   void weather_tick(float dt) override;               // 0x005a67c0: the rain and snow
+  void weather_draw_photo() override; // Ours (#781): draw frozen weather streaks only.
   // The lens flares around the Direct3D frame (render.md, Lens flares).
   void scene_begin_3d() override;                       // 0x00567570: the flare list cleared
   Handle scene_begin() override;                        // 0x005674d0: its count (the frame's first)
@@ -622,6 +630,13 @@ class GameEngine : public Engine {
   const void* movie_cd_pending_ = nullptr;  // the state a resume waits on (the next pass's)
   void movie_cd_resume(Handle m);
   void movie_cd_pending_step();
+  // Ours (#787): the movie scripts a caller last found playing (more than one could be alive), so a scripted run can tell a long movie from a stuck state.
+  std::set<Handle> movies_running_;
+  // A script freed without movie_delete no longer resolves (handles are never reused, forget_object), so it does not count.
+  bool movie_running() const {
+    return std::any_of(movies_running_.begin(), movies_running_.end(),
+                       [this](Handle h) { return object_of(h) != nullptr; });
+  }
   Handle wait_new(int32_t steps, int32_t passes) override;
   void wait_start() override;
   uint32_t wait_poll() override;
@@ -659,6 +674,11 @@ class GameEngine : public Engine {
   void hud_draw_begin(float alpha) override;
   void hud_draw_end() override;
   void hud_draw() override;    // 0x0040e4b0: the game editor's frame (game_editor)
+  void hud_draw_photo() override; // Ours (#781): draw frozen HUD primitives without updates.
+  void
+  hud_draw3d_photo() override;    // Ours (#781): draw frozen HUD 3D panels and MFD/TARGET subviews.
+  void hud_zoom_photo() override; // Ours (#781): draw frozen reticle zoom subview.
+  zcls::Node *photo_camera_node() override;        // Ours (#781): borrowed mission camera node.
   Handle pilot_hud(Handle data) override;          // 0x00430aa0 on the MechData
   void hud_static(Handle hud, float dt) override;  // 0x0043cd20
   void hud_zoom_pass(Handle hud, float dt) override;  // 0x00444230: the reticle's zoom window's 3D pass
@@ -733,6 +753,8 @@ class GameEngine : public Engine {
                           kGrabs = 0x00010100;  // the fade's stills, 0x10 apart
 
  private:
+  friend class PhotoMode;  // Ours (#781): only the mission lifecycle may register a clock hold.
+  PhotoMode* photo_mode_ = nullptr;
   // The 2D buffer at the canvas (w x h), the viewport, the window at the 3D frame (video_open, video_set_mode).
   void screen_size(int32_t w, int32_t h, int32_t frame_w, int32_t frame_h);
   Platform p_;

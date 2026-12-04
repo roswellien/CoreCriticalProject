@@ -149,6 +149,24 @@ Skin* SkinSet::named(const char* name) const {
   return nullptr;
 }
 
+// The model length keeps the two fields distinct even when the name contains a delimiter.
+std::string prepared_skin_selection_id(std::string_view model, std::string_view authored_name) {
+  std::string id = "prepared:" + std::to_string(model.size()) + ":";
+  id.append(model);
+  id.append(authored_name);
+  return id;
+}
+
+// Host-only: the exact nonempty selection identity, else the first valid skin.
+Skin* SkinSet::resolve_selection(std::string_view id) const {
+  if (!id.empty())
+    for (Skin* k : skins)
+      if (k && k->selection_id == id) return k;
+  for (Skin* k : skins)
+    if (k) return k;
+  return nullptr;
+}
+
 // Mech3.exe 1.2 @ 0x004752e0. A second "damage" skin replaces the first.
 bool SkinSet::add(Skin* skin) {
   if (!skin || !skin->name) return false;
@@ -325,6 +343,7 @@ Skin* Skin::clone(const Skin* d) const {
   if (entries.empty()) return nullptr;
   auto* out = new Skin(name, static_cast<uint32_t>(entries.size()));
   out->prepared_skin_index = prepared_skin_index;
+  out->selection_id = selection_id;
   for (size_t k = 0; k < entries.size(); ++k) {
     const SkinEntry* de = d && k < d->entries.size() ? d->entries[k] : nullptr;
     out->push(entries[k], g_skins.damage_mode && de && de->name);

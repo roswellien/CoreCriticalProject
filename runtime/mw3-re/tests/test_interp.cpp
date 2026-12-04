@@ -1,14 +1,23 @@
 #include <cmath>
+#include <cstring>
+#include <stdexcept>
 
 #include "check.h"
 #include "gamez/zclass/camera.h"
-#include "gamez/zclass/cls_world.h"
+#include "gamez/zclass/class.h"
 #include "gamez/zclass/cls_data.h"
+#include "gamez/zclass/cls_di.h"
 #include "gamez/zclass/cls_node.h"
+#include "gamez/zclass/cls_world.h"
 #include "gamez/zclass/interp.h"
 #include "gamez/zclass/list.h"
 #include "gamez/zclass/object3d.h"
 #include "gamez/zclass/window.h"
+#include "gamez/zmath/zmth_matrix.h"
+#include "gamez/zmodel/gmod_const.h"
+#include "gamez/zmodel/gmod_cull.h"
+#include "gamez/zmodel/gmod_fog.h"
+#include "gamez/zrender/zrndr_fog.h"
 
 // #485 (docs/fixed-step.md): frames drawn between simulation steps blend each
 // moved node, and the simulation only ever sees the exact transforms.
@@ -499,4 +508,291 @@ TEST(interp_forgotten_node_starts_fresh) {
   EXPECT(local_of(node)[9] == 3.0f);
   zcls::interp::restore();
   zcls::interp::clear();
+}
+
+// Ours (#781): PhotoDrawScope strictly restores draw-moved transforms, camera
+// data/flags/zones/caches, and node flags, unlike normal restore() which lets
+// draw-moved transforms stand. Subsequent interpolation records remain intact,
+// and exceptional exits restore all state and clear photo_drawing().
+TEST(interp_photo_draw_scope_strictly_restores_draw_moved_state_and_exceptions) {
+    zcls::interp::clear();
+    zcls::Node *obj = zcls::object3d_create();
+    zcls::Node *cam = zcls::camera_create();
+    zcls::Node *horizon = zcls::object3d_create();
+    EXPECT(obj != nullptr && cam != nullptr && horizon != nullptr);
+    if (!obj || !cam || !horizon)
+        return;
+
+    float m[12];
+    yaw_at(0, 0, m);
+    zcls::object3d_set_matrix(obj, m);
+    zcls::camera_set_position(cam, 1.0f, 2.0f, 3.0f);
+    zcls::camera_set_rotation(cam, 0.1f, 0.2f, 0.3f);
+    zcls::camera_set_horizon(cam, horizon);
+    zcls::interp::record();
+
+    yaw_at(0, 4, m);
+    zcls::object3d_set_matrix(obj, m);
+    zcls::camera_set_position(cam, 5.0f, 6.0f, 7.0f);
+    zcls::camera_set_rotation(cam, 0.3f, 0.4f, 0.5f);
+    zcls::interp::record();
+
+    auto *obj_data = static_cast<zcls::Object3d *>(obj->data);
+    auto *cam_data = static_cast<zcls::Camera *>(cam->data);
+    cam_data->put<int32_t>(0x1e0, 1);
+    const uint8_t forced_zone[4] = {1, 7, 0xff, 0xff};
+    std::memcpy(cam_data->raw + 0x1e4, forced_zone, 4);
+    std::memcpy(zmod::zones().list, forced_zone, 4);
+
+    uint8_t saved_obj_raw[sizeof(obj->raw)];
+    uint8_t saved_obj_data[sizeof(obj_data->raw)];
+    uint8_t saved_cam_raw[sizeof(cam->raw)];
+    uint8_t saved_cam_data[sizeof(cam_data->raw)];
+    std::memcpy(saved_obj_raw, obj->raw, sizeof saved_obj_raw);
+    std::memcpy(saved_obj_data, obj_data->raw, sizeof saved_obj_data);
+    std::memcpy(saved_cam_raw, cam->raw, sizeof saved_cam_raw);
+    std::memcpy(saved_cam_data, cam_data->raw, sizeof saved_cam_data);
+
+    // Ours (#781): subview fog setters dirty the world's pending state even
+    // when they put the old range back; a non-default fog type must survive.
+    zcls::Node *fog_world = zcls::node_alloc();
+    fog_world->put<int32_t>(0x34, 2);
+    auto *world_data = new zcls::World{};
+    fog_world->data = world_data;
+    world_data->put<uint32_t>(0x10, 0);
+    const zcls::World saved_world = *world_data;
+    const zcls::UpdateHooks saved_update_hooks = zcls::update_hooks();
+    const zcls::SegmentOptions saved_segment_options = zcls::segment_options();
+    zcls::ListItem *const pending_nodes = zcls::list_head(zcls::kChanged);
+    const int32_t pending_count = zcls::list_count(zcls::kChanged);
+
+    // First, verify PhotoDrawScope blends at entry_alpha and strictly restores
+    // even when drawing moves both the object and the camera and mutates zones/flags.
+    EXPECT(!zcls::interp::photo_drawing());
+    {
+        zcls::interp::PhotoDrawScope scope(0.5f);
+        EXPECT(zcls::interp::photo_drawing());
+        EXPECT(near(local_of(obj)[9], 2.0f));
+        EXPECT(zcls::update_hooks().update_node == nullptr);
+        EXPECT(zcls::update_hooks().frame_update == nullptr);
+        EXPECT(zcls::update_hooks().pending == nullptr);
+        // The real zone probe queries ground and must not consume pending nodes.
+        zcls::GroundHits hits;
+        const float probe[3] = {0.0f, 10.0f, 0.0f};
+        zcls::ground_below(fog_world, probe, &hits);
+        EXPECT(zcls::list_head(zcls::kChanged) == pending_nodes);
+        EXPECT(zcls::list_count(zcls::kChanged) == pending_count);
+        zcls::segment_options().exclude = 0x40000;
+        EXPECT(near(cam_data->get<float>(0x14), 3.0f));
+
+        // Mutate object transform, object flags/cache, node flags, camera data, zones and host
+        // pointers.
+        yaw_at(45, 99.0f, m);
+        std::memcpy(obj_data->floats(0x30), m, sizeof m);
+        obj_data->put<uint32_t>(0, obj_data->get<uint32_t>(0) ^ 0x21u);
+        obj->set_flags(obj->flags() ^ 4u);
+        cam_data->put<int32_t>(0x1e0, 0);
+        zcls::camera_set_position(cam, 100.0f, 200.0f, 300.0f);
+        zcls::camera_set_rotation(cam, -0.5f, 1.5f, 0.25f);
+        zmod::zone_reset(zmod::zones().list);
+        cam_data->nodes[2] = nullptr;
+        zcls::world_set_fog_type(fog_world, 1);
+        zcls::world_set_fog_range(fog_world, 10.0f, 20.0f);
+    }
+    EXPECT(!zcls::interp::photo_drawing());
+    EXPECT(std::memcmp(obj->raw, saved_obj_raw, sizeof saved_obj_raw) == 0);
+    EXPECT(std::memcmp(obj_data->raw, saved_obj_data, sizeof saved_obj_data) == 0);
+    EXPECT(std::memcmp(cam->raw, saved_cam_raw, sizeof saved_cam_raw) == 0);
+    EXPECT(std::memcmp(cam_data->raw, saved_cam_data, sizeof saved_cam_data) == 0);
+    EXPECT(cam_data->nodes[2] == horizon);
+    EXPECT(zcls::update_hooks().update_node == saved_update_hooks.update_node);
+    EXPECT(zcls::update_hooks().frame_update == saved_update_hooks.frame_update);
+    EXPECT(zcls::update_hooks().pending == saved_update_hooks.pending);
+    EXPECT(zcls::segment_options().exclude == saved_segment_options.exclude);
+    EXPECT(std::memcmp(world_data->raw, saved_world.raw, sizeof saved_world.raw) == 0);
+    EXPECT(std::memcmp(zmod::zones().list, forced_zone, 4) == 0);
+
+    // Subsequent normal interpolation must still work from the preserved records.
+    zcls::interp::apply(0.25f);
+    EXPECT(near(local_of(obj)[9], 1.0f));
+    EXPECT(near(cam_data->get<float>(0x14), 2.0f));
+    // Contrast with normal restore: a draw-moved transform stands on normal restore().
+    yaw_at(0, 77.0f, m);
+    std::memcpy(obj_data->floats(0x30), m, sizeof m);
+    zcls::interp::restore();
+    EXPECT(local_of(obj)[9] == 77.0f);
+
+    // Put object back and verify exceptional exit from PhotoDrawScope strictly restores,
+    // including matrix stack, renderer fog copies, and model light state.
+    std::memcpy(obj_data->raw, saved_obj_data, sizeof saved_obj_data);
+    zmod::Light model_light{};
+    const uint16_t original_light_color = 0x1234;
+    model_light.color = original_light_color;
+    const float original_light_timer = 0.25f;
+    std::memcpy(model_light.raw + 0x10, &original_light_timer, sizeof original_light_timer);
+    zmod::Model dummy_model{};
+    const uint32_t one_light = 1;
+    std::memcpy(dummy_model.header + 0x20, &one_light, sizeof one_light);
+    dummy_model.lights = &model_light;
+    obj->model = &dummy_model;
+
+    const zrndr::DeviceFog saved_device_fog = zrndr::device_fog();
+    const zrndr::FogColor saved_fog_color = zrndr::fog_color();
+    const zrndr::FogColor saved_light_color = zrndr::light_color();
+    const zrndr::FogColor saved_mix_color = zrndr::mix_color();
+    const int saved_stack_top = zmth::matrix_stack().top;
+
+    bool caught = false;
+    try {
+        zcls::interp::PhotoDrawScope scope(0.5f);
+        EXPECT(zcls::interp::photo_drawing());
+        yaw_at(0, 88.0f, m);
+        std::memcpy(obj_data->floats(0x30), m, sizeof m);
+        cam_data->put<int32_t>(0x1e0, 0);
+        model_light.color = 0x5678;
+        const float mutated_timer = 9.0f;
+        std::memcpy(model_light.raw + 0x10, &mutated_timer, sizeof mutated_timer);
+        zrndr::device_fog().color[0] = 123.0f;
+        zrndr::fog_color().packed = 0x4321;
+        zrndr::light_color().packed = 0x8765;
+        zrndr::mix_color().packed = 0x1357;
+        zmth::Mat34 leaked_matrix{};
+        zmth::push(&leaked_matrix);
+        zcls::world_set_fog_type(fog_world, 1);
+        throw std::runtime_error("simulated draw failure");
+    } catch (const std::runtime_error &) {
+        caught = true;
+    }
+    EXPECT(caught);
+    EXPECT(std::memcmp(world_data->raw, saved_world.raw, sizeof saved_world.raw) == 0);
+    EXPECT(!zcls::interp::photo_drawing());
+    EXPECT(std::memcmp(obj_data->raw, saved_obj_data, sizeof saved_obj_data) == 0);
+    EXPECT(std::memcmp(cam_data->raw, saved_cam_data, sizeof saved_cam_data) == 0);
+    EXPECT(model_light.color == original_light_color);
+    float restored_light_timer = 0.0f;
+    std::memcpy(&restored_light_timer, model_light.raw + 0x10, sizeof restored_light_timer);
+    EXPECT(restored_light_timer == original_light_timer);
+    EXPECT(std::memcmp(&zrndr::device_fog(), &saved_device_fog, sizeof saved_device_fog) == 0);
+    EXPECT(std::memcmp(&zrndr::fog_color(), &saved_fog_color, sizeof saved_fog_color) == 0);
+    EXPECT(std::memcmp(&zrndr::light_color(), &saved_light_color, sizeof saved_light_color) == 0);
+    EXPECT(std::memcmp(&zrndr::mix_color(), &saved_mix_color, sizeof saved_mix_color) == 0);
+    EXPECT(zmth::matrix_stack().top == saved_stack_top);
+
+    obj->model = nullptr;
+    zcls::node_delete(fog_world);
+    zcls::interp::clear();
+    zcls::node_delete(horizon);
+    zcls::node_delete(cam);
+    zcls::node_delete(obj);
+}
+
+// Ours (#781): photo horizon borrow must mark the follower subtree's bounds and
+// world caches stale so a child under cam->nodes[2] is placed and passes frustum
+// culling at the borrowed camera pose (and is strictly restored afterward).
+TEST(interp_photo_horizon_child_placed_and_culled_at_borrowed_camera) {
+    zcls::interp::clear();
+    zcls::update_changed();
+
+    zcls::Node *world_node = zcls::node_alloc();
+    world_node->put<int32_t>(0x34, 2);
+    auto *world_data = new zcls::World{};
+    std::memset(world_data->raw, 0, sizeof world_data->raw);
+    world_node->data = world_data;
+
+    zcls::Node *window_node = zcls::window_create();
+    zcls::window_set_origin(window_node, 0, 0);
+    zcls::window_set_size(window_node, 640, 480);
+
+    zcls::Node *camera_node = zcls::camera_create();
+    zcls::camera_set_world(camera_node, world_node);
+    zcls::camera_set_window(camera_node, window_node);
+    zcls::camera_set_clip(camera_node, 1.0f, 100.0f);
+    zcls::camera_set_fov_angles(camera_node, 1.0471976f, 0.7853982f);
+    zcls::camera_set_position(camera_node, 0.0f, 0.0f, 0.0f);
+    zcls::camera_set_rotation(camera_node, 0.0f, 0.0f, 0.0f);
+
+    zcls::Node *horizon_node = zcls::object3d_create();
+    zcls::Node *child_node = zcls::object3d_create();
+    zcls::Node *sibling_node = zcls::object3d_create();
+    zcls::node_link(horizon_node, child_node);
+    // Two children ensure draw_children passes mode == 2 (> 1) so frustum culling runs on
+    // child_node.
+    zcls::node_link(horizon_node, sibling_node);
+    horizon_node->set_flags(horizon_node->flags() | 0x80004u | 0x100u);
+    child_node->set_flags(child_node->flags() | 0x80004u | 0x100u);
+    sibling_node->set_flags(sibling_node->flags() & ~4u);
+
+    const float unit_box[6] = {-1.0f, -1.0f, -1.0f, 1.0f, 1.0f, 1.0f};
+    std::memcpy(horizon_node->raw + 0x74, unit_box, sizeof unit_box);
+    std::memcpy(child_node->raw + 0x74, unit_box, sizeof unit_box);
+
+    auto *horizon_data = static_cast<zcls::Object3d *>(horizon_node->data);
+    auto *child_data = static_cast<zcls::Object3d *>(child_node->data);
+    float identity_matrix[12] = {1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0};
+    zcls::object3d_set_matrix(horizon_node, identity_matrix);
+    identity_matrix[11] = -10.0f; // 10 units in front of horizon along -Z
+    zcls::object3d_set_matrix(child_node, identity_matrix);
+    zcls::update_changed();
+
+    // Ours (#781): authored fixture bounds replace the absent model bounds;
+    // update_changed() clears the box bit on model-free nodes.
+    horizon_node->set_flags(horizon_node->flags() | 0x100u);
+    child_node->set_flags(child_node->flags() | 0x100u);
+    std::memcpy(horizon_node->raw + 0x74, unit_box, sizeof unit_box);
+    std::memcpy(child_node->raw + 0x74, unit_box, sizeof unit_box);
+
+    // Populate clean world caches and bounding spheres at the original origin (0, 0, -10).
+    std::memcpy(horizon_data->floats(0x60), horizon_data->floats(0x30), 48);
+    std::memcpy(child_data->floats(0x60), child_data->floats(0x30), 48);
+    horizon_data->put<uint32_t>(0, horizon_data->get<uint32_t>(0) & ~0x20u);
+    child_data->put<uint32_t>(0, child_data->get<uint32_t>(0) & ~0x20u);
+    const float old_sphere_center[3] = {0.0f, 0.0f, -10.0f};
+    const float old_sphere_radius = 2.0f;
+    std::memcpy(horizon_node->raw + 0x64, old_sphere_center, sizeof old_sphere_center);
+    std::memcpy(horizon_node->raw + 0x70, &old_sphere_radius, sizeof old_sphere_radius);
+    std::memcpy(child_node->raw + 0x64, old_sphere_center, sizeof old_sphere_center);
+    std::memcpy(child_node->raw + 0x70, &old_sphere_radius, sizeof old_sphere_radius);
+    horizon_node->put<uint32_t>(0x2c, horizon_node->get<uint32_t>(0x2c) & ~1u);
+    child_node->put<uint32_t>(0x2c, child_node->get<uint32_t>(0x2c) & ~1u);
+    horizon_node->set_flags(horizon_node->flags() & ~0x80000000u);
+    child_node->set_flags(child_node->flags() & ~0x80000000u);
+
+    static_cast<zcls::Camera *>(camera_node->data)->nodes[2] = horizon_node;
+
+    uint8_t saved_horizon_raw[sizeof(horizon_node->raw)];
+    uint8_t saved_horizon_data[sizeof(horizon_data->raw)];
+    uint8_t saved_child_raw[sizeof(child_node->raw)];
+    uint8_t saved_child_data[sizeof(child_data->raw)];
+    std::memcpy(saved_horizon_raw, horizon_node->raw, sizeof saved_horizon_raw);
+    std::memcpy(saved_horizon_data, horizon_data->raw, sizeof saved_horizon_data);
+    std::memcpy(saved_child_raw, child_node->raw, sizeof saved_child_raw);
+    std::memcpy(saved_child_data, child_data->raw, sizeof saved_child_data);
+
+    EXPECT(zcls::list_head(zcls::kChanged) == nullptr);
+    {
+        zcls::interp::PhotoDrawScope scope(0.0f);
+        // Borrow camera far from the old origin so a stale sphere at (0,0,-10) would be culled.
+        zcls::camera_set_position(camera_node, 500.0f, 0.0f, 500.0f);
+        zcls::camera_set_rotation(camera_node, 0.0f, 0.0f, 0.0f);
+        EXPECT(zcls::render_subtree(camera_node, horizon_node, 1) == 0);
+        // List 7 must remain untouched while the child is placed and drawn at (500, 0, 490).
+        EXPECT(zcls::list_head(zcls::kChanged) == nullptr);
+        EXPECT((child_node->flags() & 0x80000000u) != 0);
+        EXPECT(near(child_data->floats(0x60)[9], 500.0f));
+        EXPECT(near(child_data->floats(0x60)[10], 0.0f));
+        EXPECT(near(child_data->floats(0x60)[11], 490.0f));
+    }
+    EXPECT(zcls::list_head(zcls::kChanged) == nullptr);
+    EXPECT(std::memcmp(horizon_node->raw, saved_horizon_raw, sizeof saved_horizon_raw) == 0);
+    EXPECT(std::memcmp(horizon_data->raw, saved_horizon_data, sizeof saved_horizon_data) == 0);
+    EXPECT(std::memcmp(child_node->raw, saved_child_raw, sizeof saved_child_raw) == 0);
+    EXPECT(std::memcmp(child_data->raw, saved_child_data, sizeof saved_child_data) == 0);
+
+    zcls::interp::clear();
+    zcls::node_delete(sibling_node);
+    zcls::node_delete(child_node);
+    zcls::node_delete(horizon_node);
+    zcls::node_delete(camera_node);
+    zcls::node_delete(window_node);
+    zcls::node_delete(world_node);
 }

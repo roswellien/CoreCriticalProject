@@ -389,5 +389,6 @@ for (const std::string name : {"explicit", "contract", "logs", "limits"}) {
         size_regression();
     reset_catalog();
 }
-if (!rework_case.empty() && rework_case.rfind("review", 0) != 0)
+if (!rework_case.empty() && rework_case.rfind("review", 0) != 0 &&
+    rework_case.rfind("skin_lod_", 0) != 0)
     return;

@@ -16,6 +16,9 @@
 // each member's offset in the original's 0x22e40-byte object.
 namespace mech3 {
 
+// Ours (#781): draw a frozen primitive, preserving lazy text ownership and image queues.
+void draw_frozen_hud_primitive(ztwod::Object2D &object);
+
 struct Mech;
 class Hud;
 struct Objectives;
@@ -293,6 +296,9 @@ class HudRadar : public ztwod::FilledBox {
   void set_heading(const float* v);  // 0x0043f2d0: the mech's facing, a red line over the mission map
   void update(float dt) override;    // +0x24  0x0043dd00 (part 1: the radar; the contacts part 2)
   void update_contacts(float dt, float noise_px);  // 0x0043dd00 from 0x0043e445: the contacts, the projectiles, the network's
+  // Ours (#781): draw frozen radar, map, contacts, marker and projectiles without mutating state.
+  void draw_photo();
+  void draw_contacts_photo(float static_px);
   uint16_t x58 = 0;                  // +0x58
   uint16_t zoomed = 0;               // +0x5a
   uint8_t active = 0;                // +0x5c the mission map shown (the radar over it)
@@ -507,6 +513,8 @@ class HudZoomWindow : public HudZoomView {
   // +0x28 0x00442f50: the zoom's 3D pass (hud.md section 23). Direct3D only
   // (the software path is not ported, CLAUDE.md Rendering).
   void draw3d(float dt) override;
+  // Ours (#781): draw frozen zoom subview without re-placing camera or mutating text.
+  void draw3d_photo();
   // Its zView's vt+0x04 (vtable 0x005c0600: 0x00443320, not zView's
   // 0x004b52c0): the camera drawn with the world's fog pushed back, its near
   // range half way to its far, then restored.
@@ -762,6 +770,8 @@ class HudHooks : public zgame::Unported {
   virtual bool hud_sound_playing(int32_t channel) { return unported("0x0041e800", {channel}) != 0; }
   virtual void hud_sound_play(int32_t channel) { unported("0x0041e770", {channel}); }
   virtual void nav_list_update(uint32_t nav, float dt) { unported("nav.vt+0x24", {nav, zgame::bits(dt)}); }
+  // Ours (#781): draw frozen mode-3 armor bars without Object2D::update().
+  virtual void nav_list_draw_photo(uint32_t nav) { (void)nav; }
   virtual void network_hud() {
     if (unported("peek32", {0x609980})) unported("0x00479ed0", {});
   }
@@ -980,6 +990,8 @@ class HudHooks : public zgame::Unported {
     return (ok & 0xff) != 0;
   }
   virtual void map_update(void* map, float dt) { unported("map.vt+0x24", {id(map), zgame::bits(dt)}); }
+  // Ours (#781): draw frozen mission map without Image::update().
+  virtual void map_draw_photo(void *map) { (void)map; }
   virtual float mech_sensor_range(Mech* m) { return zgame::from_bits(unported("peek32", {id(m) + 0x9c})); }
   virtual uint8_t mech_bc(Mech* m) { return static_cast<uint8_t>(unported("peek8", {id(m) + 0xbc})); }
   virtual void mech_orientation(Mech* m, float q[4]) {
@@ -1029,6 +1041,11 @@ class HudHooks : public zgame::Unported {
   virtual void* object_blip(void* o, int32_t kind) { return ptr(unported("obj.vt+0x3c", {id(o), static_cast<uint32_t>(kind)})); }
   virtual void blip_place(void* b, int32_t x, int32_t y) { unported("blip.vt+0xc", {id(b), static_cast<uint32_t>(x), static_cast<uint32_t>(y)}); }
   virtual void blip_draw(void* b) { unported("blip.vt+0x4", {id(b)}); }
+  // Ours (#781): draw a radar blip at (x, y) while restoring shared blip image state.
+  virtual void blip_draw_photo(void *b, int32_t x, int32_t y) {
+      blip_place(b, x, y);
+      blip_draw(b);
+  }
   virtual void* network_marker() {
     const uint32_t net = unported("peek32", {0x609980});
     if (!net) return nullptr;
@@ -1149,6 +1166,11 @@ class Hud : public ztwod::Layer {
   bool power_down();             // 0x0043bb20: true when it was on
   void power_up(uint8_t saved);  // 0x0043bb50
   void update(float dt) override;    // +0x00  0x0043c820: the HUD's frame
+  // Ours (#781): draw existing frozen HUD primitives without Object2D::update,
+  // aiming, missile lock, zoom growth, radar stepping or timed-object changes.
+  void draw_photo();
+  void draw3d_photo();
+  void draw_zoom_photo();
   // Ours (#485): update's missile lock (the reticle's aim state, its timers),
   // once a fixed step while hud_in_steps(); update then leaves it out.
   void lock_step(float dt);

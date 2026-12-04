@@ -27,8 +27,23 @@ int msvc_rand() {
 }
 
 uint32_t msvc_rand_state() { return g_seed; }
+uint32_t msvc_drawn_rand_state() { return g_drawn_frame_seed; }
 
 DrawnFrameRandom::DrawnFrameRandom() : was_drawn_frame_(g_in_drawn_frame) { g_in_drawn_frame = true; }
 DrawnFrameRandom::~DrawnFrameRandom() { g_in_drawn_frame = was_drawn_frame_; }
+
+// Ours (#781): draw from the drawn-frame stream while frozen, then restore
+// both RNG states and the selected stream so repeated photo frames leave no trace.
+PhotoFrameRandom::PhotoFrameRandom()
+    : saved_seed_(g_seed), saved_drawn_frame_seed_(g_drawn_frame_seed),
+      saved_in_drawn_frame_(g_in_drawn_frame) {
+    g_in_drawn_frame = true;
+}
+
+PhotoFrameRandom::~PhotoFrameRandom() {
+    g_seed = saved_seed_;
+    g_drawn_frame_seed = saved_drawn_frame_seed_;
+    g_in_drawn_frame = saved_in_drawn_frame_;
+}
 
 }  // namespace crt

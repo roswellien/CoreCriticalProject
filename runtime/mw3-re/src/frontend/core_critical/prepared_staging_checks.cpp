@@ -2164,6 +2164,8 @@ int main() {
             else if (selected == "pack_visuals_contract") check_pack_visuals("contract");
             else if (selected == "pack_visuals_logs") check_pack_visuals("logs");
             else if (selected == "pack_visuals_limits") check_pack_visuals("limits");
+            else if (selected.rfind("pack_visuals_skin_lod_", 0) == 0)
+                check_pack_visuals(selected.substr(std::string("pack_visuals_").size()));
             else if (selected.rfind("pack_visuals_review", 0) == 0)
                 check_pack_visuals(selected.substr(std::string("pack_visuals_").size()));
             else require(false, "Unknown prepared staging MW3_TEST name");

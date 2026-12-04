@@ -360,10 +360,10 @@ const auto run_review_case = [&](int finding) {
         require(platform::prepared::configured_skin_catalog()->size() == 1 &&
                     platform::prepared::configured_skin_catalog()->front().textures[0] ==
                         review_path("skin-first", "skin.tex") &&
-                    log_count(messages, "first model/name selection wins") == 1,
+                    log_count(messages, "first model/name/LOD selection wins") == 1,
                 "Skin conflict did not keep first file and name loser once");
         auto explicit_catalog = *platform::prepared::configured_skin_catalog();
-        explicit_catalog.front().pack_files.reset();
+        explicit_catalog.front().pack_files = {};
         explicit_catalog.front().textures = {review_path("skin-second", "other.tex"),
                                              review_path("skin-second", "other.tex")};
         platform::prepared::configured_skin_catalog() =

@@ -807,6 +807,8 @@ public static class PackVisualsListChecks
     {
         var manager = Manager(root);
         var installed = manager.InstallPack(Archive(root, "visual"));
+        Assert(NativeGameRunner.GameplayLaunchArguments(root).SequenceEqual(new[] { "--launcher-ticks",
+                "--pack-library", manager.ModsRoot }), "launcher PLAY did not select saved gameplay ticks");
         Assert(NativeGameRunner.HasInstalledRuntimePack(root, out var library)
             && library == manager.ModsRoot &&
             NativeGameRunner.PackLibraryArguments(root).SequenceEqual(new[] { "--pack-library",
@@ -823,6 +825,8 @@ public static class PackVisualsListChecks
         }
         Assert(NativeGameRunner.PackLibraryArguments(root).Count == 0,
             "legacy sections enabled pack-library arguments");
+        Assert(NativeGameRunner.GameplayLaunchArguments(root).SequenceEqual(new[] { "--launcher-ticks" }),
+            "launcher tick policy must also work with local mods and no schema 3 packs");
     }
 
     public static void WriteFixture(string root)

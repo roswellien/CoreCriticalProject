@@ -9,6 +9,7 @@
 
 #include "crt/msvc_math.h"
 #include "gamez/zclass/cls_node.h"
+#include "gamez/zclass/interp.h"
 #include "gamez/zerror/zerr.h"
 #include "gamez/zimage/zimg_library.h"
 #include "gamez/zimage/zimg_texture.h"
@@ -846,6 +847,8 @@ float normalize(float v[3]) {
 // int(index) % count, then advance by speed * dt; a non-looping cycle stops on
 // its last texture.
 void material_cycle(Material& mat) {
+  // Ours (#781): preserve frozen material texture pointer and cycle counters during photo draws.
+  if (zcls::interp::photo_drawing()) return;
   Cycle* c = mat.cycle;
   if (!c) {
     zerr::report(0x200, "C:\\zipper\\GameZMech3\\zModel\\gmod_matl.c", 0x6f6,
