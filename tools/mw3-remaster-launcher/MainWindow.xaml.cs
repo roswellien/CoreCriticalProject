@@ -1076,7 +1076,9 @@ namespace MW3RemasterLauncher
                 RecordSessionExit(context, exit);
                 // Read before ResetNativeLaunchControls allows a new launch, which resets it.
                 var sessionFolder = PlaytestDiagnostics.SessionFolder(context.LaunchLog);
-                var playProblems = exit == 0 && sessionFolder != null
+                // With no verified replacement there is no final game exit to report. The
+                // restart itself must close quietly even if its old log contains warnings.
+                var playProblems = exit == 0 && !_nativeGameRunner.LastRestartReplacementMissing && sessionFolder != null
                     ? GameProblemsLog.PlayProblems(sessionFolder, _nativeGameRunner.LastFirstFrameMilliseconds)
                     : Array.Empty<string>();
                 ResetNativeLaunchControls();

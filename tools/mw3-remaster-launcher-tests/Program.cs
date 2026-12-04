@@ -3,6 +3,17 @@ using MW3RemasterLauncher.Core;
 using System.Text.Json.Nodes;
 using MW3RemasterLauncherTests;
 
+if (args.Length is 5 or 7 or 9 && args[0] == "--native-session-fixture")
+{
+    Environment.ExitCode = await NativeSessionChecks.RunFixture(args);
+    return;
+}
+if (args.Length is 1 or 2 && args[0] == "--native-session-only")
+{
+    await NativeSessionChecks.Run(args.Length == 2 ? args[1] : null);
+    return;
+}
+
 // Manual check (#503): run one AI Arena match through the launcher's own catalog,
 // validation and native launch path, with the player's saved settings and packs.
 // Usage: --run-arena-match SETUP.ccarena.json LAUNCHER_DIR
@@ -482,6 +493,7 @@ MusicPackChecks.Run();
 GraphicsPreferencesChecks.Run();
 ArtworkCinematicChecks.Run();
 PlaytestSupportChecks.Run();
+await NativeSessionChecks.Run();
 GameInstallationChecks.Run();
 GameValidatorChecks.Run();
 OriginalSupportChecks.Run();
