@@ -128,6 +128,23 @@ class AnnouncementTests(unittest.TestCase):
         with self.assertRaises(da.ChangelogError):
             da.public_blurb("Click www.example.com for a copy of the installer.")
 
+    def test_release_read_sends_the_workflow_token_when_there_is_one(self):
+        hint = {"id": 531, "tag": ""}
+        for token, expected_authorization in (("fixture-token", "Bearer fixture-token"), ("", None)):
+            with (
+                patch.object(
+                    da, "read_json", side_effect=[release(), {"signed": "fixture"}]
+                ) as get,
+                patch.object(da, "verified_catalog", return_value=catalog()),
+                patch.object(da.dt, "datetime", wraps=dt.datetime) as clock,
+            ):
+                clock.now.return_value = NOW
+                da.get_announcement(hint, "", dry=True, token=token)
+                release_headers = get.call_args_list[0].kwargs["headers"]
+                self.assertEqual(release_headers.get("Authorization"), expected_authorization)
+                # The signed feed is not GitHub's: the token must never be sent there.
+                self.assertNotIn("headers", get.call_args_list[1].kwargs)
+
     def test_manual_dry_qualifies_without_webhook_or_reservation(self):
         with tempfile.TemporaryDirectory() as directory:
             event = Path(directory) / "event.json"
