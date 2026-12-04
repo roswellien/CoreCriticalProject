@@ -8,7 +8,6 @@ explicit read-only checker input and is never a copy/export source.
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import os
 import shutil
@@ -28,8 +27,7 @@ def _refuse(message: str) -> None:
 
 def _snapshot(folder: Path) -> dict[str, str]:
     return {
-        name: hashlib.sha256((folder / name).read_bytes()).hexdigest()
-        for name in pack_builder._pack_files(folder)
+        name: pack_builder._file_sha256(folder / name) for name in pack_builder._pack_files(folder)
     }
 
 
@@ -90,7 +88,9 @@ def build_complete_mech(
         ]
         try:
             environment = os.environ.copy()
-            environment["TEMP"] = environment["TMP"] = str(Path(temporary).resolve())
+            environment["TEMP"] = environment["TMP"] = environment["TMPDIR"] = str(
+                Path(temporary).resolve()
+            )
             result = subprocess.run(
                 command,
                 check=False,

@@ -5,12 +5,14 @@ import importlib.util
 import json
 import os
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
 import unittest
 import zipfile
 from pathlib import Path
+from unittest.mock import patch
 
 TOOLS = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(TOOLS))
@@ -32,6 +34,187 @@ class CompleteMechBuilderTests(unittest.TestCase):
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
         return module
+
+    def test_snapshot_streams_files(self):
+        data = b"authored payload" * 100000
+        (self.root / "large.bin").write_bytes(data)
+        with patch.object(Path, "read_bytes", side_effect=AssertionError("whole-file read")):
+            self.assertEqual(
+                self.builder()._snapshot(self.root),
+                {"large.bin": hashlib.sha256(data).hexdigest()},
+            )
+
+    @unittest.skipUnless(
+        os.environ.get("MW3_COMPLETE_RUNTIME") and os.environ.get("MW3_COMPLETE_STOCK"),
+        "requires the built native checker and admitted stock",
+    )
+    def test_review_resource_ownership(self):
+        # Renamed fixtures prove short model prefixes are allowed while global
+        # names outside their exact namespaces remain unavailable to authors.
+        cases = [
+            ("tho", "sound", "thor_voice"),
+            ("tho", "image", "thor_icon"),
+            ("tho", "effect", "thor_destroy"),
+            ("soil", "model", ""),
+            ("mech", "sound", "mech_engine"),
+            ("mech", "effect", "mech_splash"),
+            ("bastion", "image", "icon_bastion_blue"),
+            ("bastion", "sound", "bastiondefault_extra"),
+            ("bastion", "effect", "bastionDefault_extra"),
+            ("bastion", "motion", "thor_walk"),
+            ("bastion", "voice-set", "unused"),
+            ("bastion", "voice-set", "common"),
+            ("bastion", "soil-set", "menu"),
+            ("bastion", "soil-set", "common"),
+            ("bastion", "effect-set", "unused"),
+            ("bastion", "unused-sound", "bastion_unused"),
+            ("bastion", "unused-image", "bastion_unused"),
+            ("bastion", "sound", "bastion_unused_alias"),
+            ("bastion", "image", "bastion_unused_alias"),
+        ]
+        builder = self.builder()
+        for index, (model, kind, name) in enumerate(cases):
+            with self.subTest(model=model, kind=kind, name=name):
+                source = self.root / f"source-{index}"
+                shutil.copytree(TOOLS.parents[2] / "tests/fixtures/complete-mech", source)
+                for path in sorted(source.rglob("*"), reverse=True):
+                    if path.is_file() and path.suffix in (".json", ".txt", ".zrd"):
+                        path.write_bytes(path.read_bytes().replace(b"bastion", model.encode()))
+                    if "bastion" in path.name:
+                        path.rename(path.with_name(path.name.replace("bastion", model)))
+                mod = source / "payload/mod"
+                registry = mod / "zbd/named-overlays.json"
+                overlays = json.loads(registry.read_text())
+                if index == 0:
+                    definition = mod / "zbd/dfn_tho.zrd"
+                    definition.write_bytes(
+                        definition.read_bytes().replace(
+                            b'"canned" (',
+                            b'"motion" ("walk" ("anim" ("tho_custom_walk"))) "canned" (',
+                        )
+                    )
+                    (mod / "zbd/motion/tho_walk.json").rename(
+                        mod / "zbd/motion/tho_custom_walk.json"
+                    )
+                    overlays["sounds"].append(
+                        {"name": "tho_tone", "set": "common", "file": "audio/voice.wav"}
+                    )
+                    effect_path = mod / "zbd/anim/tho_grass.json"
+                    effect = json.loads(effect_path.read_text())
+                    effect["static_sounds"] = [{"name": "tho_tone", "pad": None}]
+                    effect_path.write_text(json.dumps(effect))
+                    registry.write_text(json.dumps(overlays))
+                    builder.build_complete_mech(
+                        source,
+                        self.root / "valid-tho",
+                        native_runtime=Path(os.environ["MW3_COMPLETE_RUNTIME"]),
+                        stock_root=Path(os.environ["MW3_COMPLETE_STOCK"]),
+                    )
+                if kind in ("sound", "image", "unused-sound", "unused-image"):
+                    sound = kind.endswith("sound")
+                    record = {
+                        "name": name,
+                        "file": "audio/voice.wav" if sound else "icons/red.zimg",
+                    }
+                    if sound:
+                        record["set"] = "mech"
+                    if kind.startswith("unused-"):
+                        original = mod / record["file"]
+                        record["file"] = "audio/unused.wav" if sound else "icons/unused.zimg"
+                        shutil.copyfile(original, mod / record["file"])
+                    overlays["sounds" if sound else "images"].append(record)
+                elif kind == "effect-set":
+                    overlays["sounds"].append(
+                        {"name": "bastion_tone", "set": name, "file": "audio/voice.wav"}
+                    )
+                    path = mod / "zbd/anim/bastion_grass.json"
+                    effect = json.loads(path.read_text())
+                    effect["static_sounds"] = [{"name": "bastion_tone", "pad": None}]
+                    path.write_text(json.dumps(effect))
+                elif kind.endswith("-set"):
+                    overlays["sounds"][0 if kind == "voice-set" else 1]["set"] = name
+                elif kind == "effect":
+                    effect = json.loads((mod / f"zbd/anim/{model}_grass.json").read_text())
+                    effect["anim_name"] = name
+                    (mod / f"zbd/anim/{model}_extra.json").write_text(json.dumps(effect))
+                elif kind == "motion":
+                    definition = mod / f"zbd/dfn_{model}.zrd"
+                    definition.write_bytes(
+                        definition.read_bytes().replace(
+                            b'"canned" (', b'"motion" ("walk" ("anim" ("thor_walk"))) "canned" ('
+                        )
+                    )
+                    (mod / f"zbd/motion/{model}_walk.json").rename(
+                        mod / "zbd/motion/thor_walk.json"
+                    )
+                registry.write_text(json.dumps(overlays))
+                output = self.root / f"refused-{index}"
+                expected = "cannot replace"
+                if kind == "model":
+                    expected = "stock soil namespace"
+                elif kind == "effect-set":
+                    expected = "requires a loaded mech/common set"
+                elif kind.endswith("-set"):
+                    expected = "requires a loaded mech set"
+                elif "unused" in name:
+                    expected = "unreferenced named overlay"
+                with self.assertRaisesRegex(pack_builder.PackBuildError, expected):
+                    builder.build_complete_mech(
+                        source,
+                        output,
+                        native_runtime=Path(os.environ["MW3_COMPLETE_RUNTIME"]),
+                        stock_root=Path(os.environ["MW3_COMPLETE_STOCK"]),
+                    )
+                self.assertEqual(list(output.glob("*.mw3pack")), [])
+
+    @unittest.skipUnless(
+        os.environ.get("MW3_COMPLETE_RUNTIME") and os.environ.get("MW3_COMPLETE_STOCK"),
+        "requires the built native checker and admitted stock",
+    )
+    def test_stock_motion_collision_and_mixed_case_worlds(self):
+        stock = self.root / "stock"
+        shutil.copytree(Path(os.environ["MW3_COMPLETE_STOCK"]), stock)
+        zbd = next(path for path in stock.iterdir() if path.name.lower() == "zbd")
+        # Change letters through an intermediate name on case-insensitive hosts.
+        for world in list(zbd.iterdir()):
+            if not world.is_dir():
+                continue
+            for path in list(world.iterdir()):
+                if path.name.lower() == "anim.zbd":
+                    temporary = path.with_name("rename-bank")
+                    path.rename(temporary)
+                    temporary.rename(path.with_name("ANIM.ZBD"))
+            temporary = world.with_name(world.name + "-rename")
+            world.rename(temporary)
+            temporary.rename(world.with_name(world.name.upper()))
+        zbd.rename(stock / "rename-zbd")
+        (stock / "rename-zbd").rename(stock / "ZBD")
+        runtime = Path(os.environ["MW3_COMPLETE_RUNTIME"])
+        source = TOOLS.parents[2] / "tests/fixtures/complete-mech"
+        builder = self.builder()
+        archive = builder.build_complete_mech(
+            source, self.root / "mixed-case", native_runtime=runtime, stock_root=stock
+        )
+        self.assertTrue(archive.is_file())
+        # Reserve a valid admitted bank entry even when no stock share uses it.
+        bank = stock / "ZBD/motion.zbd"
+        data = bytearray(bank.read_bytes())
+        version, count = struct.unpack_from("<II", data, len(data) - 8)
+        self.assertEqual(version, 1)
+        table = len(data) - 8 - count * 148
+        renamed = False
+        for index in range(count):
+            offset = table + index * 148 + 8
+            if data[offset : offset + 64].split(b"\0", 1)[0].lower() == b"thor_walk":
+                data[offset : offset + 64] = b"bastion_walk".ljust(64, b"\0")
+                renamed = True
+        self.assertTrue(renamed, "stock must contain Thor's walk motion")
+        bank.write_bytes(data)
+        with self.assertRaisesRegex(pack_builder.PackBuildError, "stock/global motion"):
+            builder.build_complete_mech(
+                source, self.root / "motion-collision", native_runtime=runtime, stock_root=stock
+            )
+        self.assertEqual(list((self.root / "motion-collision").glob("*.mw3pack")), [])
 
     def test_incomplete_mech_is_refused_without_an_archive(self):
         source = self.root / "source"
@@ -99,9 +282,13 @@ class CompleteMechBuilderTests(unittest.TestCase):
             if p.is_file()
         }
         before, stock_before = snapshot(source), snapshot(stock)
-        archive = builder.build_complete_mech(
-            source, self.root / "good", native_runtime=runtime, stock_root=stock
-        )
+        with patch.object(subprocess, "run", wraps=subprocess.run) as native_run:
+            archive = builder.build_complete_mech(
+                source, self.root / "good", native_runtime=runtime, stock_root=stock
+            )
+            environment = native_run.call_args_list[0].kwargs["env"]
+            self.assertEqual(environment.get("TMPDIR"), environment["TEMP"])
+            self.assertEqual(environment["TMP"], environment["TEMP"])
         second = builder.build_complete_mech(
             source, self.root / "repeat", native_runtime=runtime, stock_root=stock
         )

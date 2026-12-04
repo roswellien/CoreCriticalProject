@@ -1,5 +1,6 @@
 #include "upgrades/mods/mech_source.h"
 
+#include <algorithm>
 #include <cmath>
 #include <fstream>
 #include <memory>
@@ -22,6 +23,7 @@
 #include "gamez/zreader/zreader.h"
 #include "gamez/zsiscript/si_script_json.h"
 #include "gamez/zsound/zsnd.h"
+#include "gamez/zutil/zutl_zar.h"
 #include "gamez/zutil/zutl_zip.h"
 #include "mech3/mech_anim.h"
 #include "mech3/mech_config.h"
@@ -294,14 +296,39 @@ struct Context {
     std::map<std::string, WeaponLab> weapons;
     std::set<std::string> absent_services;
     std::map<std::string, bool> checked_sounds;
+    std::set<std::string> stock_sounds, stock_sound_sets, stock_motions, stock_effect_names;
+    std::set<std::string> used_sounds, used_images;
     std::vector<std::string> *notes;
 
     void note(const std::string &kind, const std::string &name, const std::string &origin) {
         notes->push_back(roster + " " + kind + " " + name + " <- " + origin);
     }
-    bool own_sound(const std::string &name) {
+    bool model_resource(const std::string &name, bool sound = false) const {
+        if (name.rfind(model_name + "_", 0) == 0)
+            return true;
+        for (int i = 0; i < 11; ++i) {
+            std::string suffix = soil_name(i);
+            suffix[0] = char(suffix[0] - 'a' + 'A');
+            const auto soil = model_name + suffix;
+            if (name == (sound ? content_io::lower(soil) : soil))
+                return true;
+        }
+        return false;
+    }
+    void motion_name(const std::string &name) const {
+        require(name.rfind(model_name + "_", 0) == 0 &&
+                    !stock_motions.count(content_io::lower(name)),
+                "complete source cannot replace a stock/global motion: " + name);
+    }
+    bool own_sound(const std::string &name, bool mech_only = false) {
         for (const auto &sound : overlays.sounds)
             if (sound->name == content_io::lower(name)) {
+                // Voice and steps use mech. Effect sounds may also use common;
+                // both sets are loaded in every admitted mission world.
+                require(stock_sound_sets.count(sound->set) &&
+                            (sound->set == "mech" || (!mech_only && sound->set == "common")),
+                        name + ": own sound requires a loaded " +
+                            (mech_only ? "mech set" : "mech/common set"));
                 const auto bytes = read_named_resource(*sound, true);
                 if (opened_files)
                     opened_files->insert(
@@ -310,6 +337,7 @@ struct Context {
                 wave.bytes.assign(bytes.begin(), bytes.end());
                 require(zsnd::wave_parse(wave) && wave.has_format && !zsnd::wave_broken(wave),
                         name + ": own WAV failed native decoding");
+                used_sounds.insert(sound->name);
                 return true;
             }
         return false;
@@ -325,6 +353,7 @@ struct Context {
                     file.file ? zimg::read_texture(file.file, int64_t(bytes.size())) : nullptr;
                 require(texture != nullptr, name + ": own image failed native decoding");
                 zimg::free_texture(texture);
+                used_images.insert(image.name);
                 return true;
             }
         return false;
@@ -443,6 +472,50 @@ struct Context {
         zrdr::state() = std::move(saved);
         return result;
     }
+    void reserve_stock_names() {
+        auto reader = stock_reader("zbd/sounds.zrd");
+        require(bool(reader), "stock sound definitions missing");
+        auto saved = std::move(zsnd::state());
+        const auto saved_hooks = zsnd::hooks();
+        zsnd::state() = {};
+        zsnd::hooks() = {};
+        zsnd::read_syntax2(reader.get(), nullptr, 0);
+        for (const auto *set : zsnd::state().sets) {
+            stock_sound_sets.insert(set->name);
+            for (const auto &sound : set->sounds)
+                if (sound.name)
+                    stock_sounds.insert(content_io::lower(sound.name));
+        }
+        if (zsnd::state().groups)
+            for (const auto *group : *zsnd::state().groups)
+                if (group->name)
+                    stock_sounds.insert(content_io::lower(group->name));
+        zsnd::free_groups(nullptr);
+        for (auto *set : zsnd::state().sets)
+            delete set;
+        zsnd::state() = std::move(saved);
+        zsnd::hooks() = saved_hooks;
+
+        StockReadScope scope(stocks);
+        // Reserve even unused stock entries: overlay admission must not depend
+        // on which stock motion happens to be referenced by this recipe.
+        for (const auto &stock : stocks) {
+            const auto path = zutl::any_case(stock, "zbd/motion.zbd");
+            if (path.empty())
+                continue;
+            zutl_zar::Archive archive;
+            zutl_zar::init(archive);
+            const bool opened = zutl_zar::open_resolved(archive, path);
+            if (opened)
+                for (int i = 0; i < archive.count; ++i) {
+                    const auto &name = archive.entries[i].name;
+                    const auto end = std::find(std::begin(name), std::end(name), '\0');
+                    stock_motions.insert(content_io::lower(std::string(std::begin(name), end)));
+                }
+            zutl_zar::destroy(archive);
+            require(opened, "stock motion bank unreadable");
+        }
+    }
     void weapon(const std::string &name) {
         const auto key = content_io::lower(name);
         if (weapons.count(key))
@@ -525,7 +598,7 @@ struct Context {
         const auto found = shares.find(kind + "/" + slot);
         const bool own = kind == "motion"   ? fs::exists(root / ("zbd/motion/" + name + ".json"))
                          : kind == "effect" ? effects.count(name) != 0
-                         : kind == "voice"  ? own_sound(name)
+                         : kind == "voice"  ? own_sound(name, true)
                                             : own_image(name);
         require(!(own && found != shares.end()),
                 kind + "." + slot + ": both own and shared: " + name);
@@ -536,6 +609,7 @@ struct Context {
                     name + ": shared effect has missing stock world nodes");
         if (kind == "motion") {
             if (own) {
+                motion_name(name);
                 auto action = own_motion(root, name, nodes);
                 for (const char *leg : {"lthigh", "rthigh", "lcalf", "rcalf"})
                     require(action->find_part(leg, true),
@@ -644,6 +718,7 @@ std::string check_mech_source(const fs::path &source, const std::vector<std::str
                 "unsupported mech source version");
         c.roster = identifier(c.recipe["roster"], 40);
         c.model_name = identifier(c.recipe["model"]);
+        require(c.model_name != "soil", "model collides with the stock soil namespace");
         c.payload = source / "payload";
         const auto manifest = document(read(c.payload, "pack.json", 1024 * 1024));
         require(manifest.at("schema_version") == 3, "payload requires schema 3");
@@ -715,14 +790,19 @@ std::string check_mech_source(const fs::path &source, const std::vector<std::str
         if (fs::exists(c.root / kNamedOverlayFile))
             require(!c.overlays.sounds.empty() || !c.overlays.images.empty(),
                     "invalid named overlays");
+        c.reserve_stock_names();
         for (const auto &sound : c.overlays.sounds)
-            require(sound->name.rfind(c.model_name, 0) == 0 ||
-                        sound->name == "mech_" + c.model_name,
-                    "complete source cannot replace another mech/global sound: " + sound->name);
-        for (const auto &image : c.overlays.images)
-            require(image.name.rfind(c.model_name, 0) == 0 ||
-                        image.name.rfind("icon_" + c.roster + "_", 0) == 0,
+            require(
+                (c.model_resource(sound->name, true) || sound->name == "mech_" + c.model_name) &&
+                    !c.stock_sounds.count(sound->name),
+                "complete source cannot replace another mech/global sound: " + sound->name);
+        for (const auto &image : c.overlays.images) {
+            bool icon = false;
+            for (const char *colour : {"red", "green", "yellow", "grey"})
+                icon |= image.name == "icon_" + c.roster + "_" + colour;
+            require(image.name.rfind(c.model_name + "_", 0) == 0 || icon,
                     "complete source cannot replace another mech/global image: " + image.name);
+        }
         {
             StockReadScope stock_scope(stocks);
             for (const auto &stock : stocks) {
@@ -731,13 +811,17 @@ std::string check_mech_source(const fs::path &source, const std::vector<std::str
                 size_t worlds = 0;
                 for (const auto &entry : fs::directory_iterator(fs::u8path(folder))) {
                     require(++worlds <= 256, "stock world count limit");
-                    if (!entry.is_directory() ||
-                        zutl::any_case(entry.path().u8string(), "anim.zbd").empty())
+                    if (!entry.is_directory())
+                        continue;
+                    const auto bank = zutl::any_case(entry.path().u8string(), "anim.zbd");
+                    if (bank.empty())
                         continue;
                     const auto world = content_io::lower(entry.path().filename().string());
                     if (!c.stock_effects.count(world)) {
                         auto &defs = c.stock_effects[world];
-                        const auto logical = "zbd/" + world + "/anim.zbd";
+                        const auto logical = fs::u8path(bank)
+                                                 .lexically_relative(fs::u8path(stock))
+                                                 .generic_u8string();
                         const auto bytes = read(fs::u8path(stock), logical, 64 * 1024 * 1024);
                         std::vector<anim_defs::DefSpan> spans;
                         require(
@@ -750,6 +834,7 @@ std::string check_mech_source(const fs::path &source, const std::vector<std::str
                             const auto &span = spans[i];
                             const auto name =
                                 bytes.substr(span.at, bytes.find('\0', span.at) - span.at);
+                            c.stock_effect_names.insert(content_io::lower(name));
                             std::vector<uint8_t> def(bytes.begin() + span.at,
                                                      bytes.begin() + span.at + span.size);
                             std::string missing;
@@ -887,6 +972,7 @@ std::string check_mech_source(const fs::path &source, const std::vector<std::str
             const char *override_name = zrdr::get_string(block, "anim");
             const auto name =
                 override_name ? std::string(override_name) : c.model_name + "_" + gait;
+            c.motion_name(name);
             auto animation = own_motion(c.root, name, close->nodes);
             motion(*animation, distant->nodes, name);
             float transition[2] = {bounds.at(gait).first, bounds.at(gait).second};
@@ -954,7 +1040,9 @@ std::string check_mech_source(const fs::path &source, const std::vector<std::str
                 std::string key;
                 const auto text = read(c.root, "zbd/anim/" + name);
                 const auto doc = document(text);
-                require(doc.at("anim_name").get<std::string>().rfind(c.model_name, 0) == 0,
+                const auto effect_name = doc.at("anim_name").get<std::string>();
+                require(c.model_resource(effect_name) &&
+                            !c.stock_effect_names.count(content_io::lower(effect_name)),
                         "complete source cannot replace a stock/global effect");
                 require(doc.at("sequences").is_array() && !doc.at("sequences").empty(),
                         "required authored effects must have executable sequences");
@@ -1090,7 +1178,7 @@ std::string check_mech_source(const fs::path &source, const std::vector<std::str
             suffix[0] = char(suffix[0] - 'a' + 'A');
             const auto own_name = c.model_name + suffix, fallback = "soil" + suffix;
             const bool own =
-                kind == "sound" ? c.own_sound(own_name) : c.effects.count(own_name) != 0;
+                kind == "sound" ? c.own_sound(own_name, true) : c.effects.count(own_name) != 0;
             if (origin == "own")
                 require(own, "missing own soil " + kind + "/" + own_name);
             else {
@@ -1105,10 +1193,9 @@ std::string check_mech_source(const fs::path &source, const std::vector<std::str
             c.note("soil." + kind, slot, origin == "own" ? "payload" : origin + " " + fallback);
         }
         require(c.used_services == c.services, "unused/untraversed stock service declaration");
-        for (const auto &sound : c.overlays.sounds)
-            c.own_sound(sound->name);
-        for (const auto &image : c.overlays.images)
-            c.own_image(image.name);
+        require(c.used_sounds.size() == c.overlays.sounds.size() &&
+                    c.used_images.size() == c.overlays.images.size(),
+                "unreferenced named overlay entry");
         read(c.payload, "LICENSE.txt", 1024 * 1024);
         for (const auto &entry : fs::recursive_directory_iterator(c.payload))
             if (entry.is_regular_file())
