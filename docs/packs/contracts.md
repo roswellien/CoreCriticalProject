@@ -151,6 +151,14 @@ name, to later mounted copies for missing or broken entries. This fallback also
 applies in confined gameplay; it does not permit absolute or escaping paths in
 content. Neither resource lookup requires schema 2's chassis registry.
 
+The generic builder and pack check do not validate a new mech's complete resource
+closure. An accepted archive does not prove that its definition, both base LODs,
+cockpit, motions, effects, rig, firepoints and UI/audio references resolve. Exact
+stock sharing for synthesized per-model resources is not a supported declaration
+in named overlays v1. The [issue 808 design stop](mech-resource-closure-design.md)
+records the missing checks and proposed runtime sharing boundary; its source
+recipe and alias format are proposals, not additions to this contract.
+
 Schema 2's `native_payload` is not part of schema 3. Its registries become `visuals`
 bindings.
 

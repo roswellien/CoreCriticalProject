@@ -516,6 +516,15 @@ Initialize accepts the unpacked folder in fact needs a run of zStudio on Owen's 
 
 ## New mechs and weapons (after PM, items 1 and 2, 2026-11-08)
 
+Complete-mech validation is not part of the generic schema 3 pack check. Gaits
+can explicitly name another motion with `anim`; one-shot motions and model-derived
+effect/voice names have no equivalent per-resource stock-sharing declaration.
+The [issue 808 design stop](../../../docs/packs/mech-resource-closure-design.md)
+lists the full resource inventory and proposed work. It does not introduce new
+mod keys or establish a donor-free playable fixture. Individual effect JSON can
+already use the compiled-definition merge described under "Animations a def at a
+time" below; copied whole-world animation banks are not required by that route.
+
 **A new mech.** `mech=` in mod.txt, one line a mech:
 
 ```
