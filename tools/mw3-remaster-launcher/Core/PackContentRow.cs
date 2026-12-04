@@ -1,8 +1,11 @@
+using System.ComponentModel;
+
 namespace MW3RemasterLauncher.Core;
 
 /// <summary>Report rows stay visible even when launcher manifest discovery refused a source.</summary>
-public sealed class PackContentRow(PackManifest? manifest, ContentSource? source)
+public sealed class PackContentRow(PackManifest? manifest, ContentSource? source) : INotifyPropertyChanged
 {
+    public event PropertyChangedEventHandler? PropertyChanged;
     public PackManifest? Manifest { get; } = manifest;
     public string RowId => (source?.IsPlayerMod == true ? "player-mod:" : "pack:") + (Manifest?.Id ?? source?.Id);
     public bool IsActive { get; set; } = source?.Used == true;
@@ -20,7 +23,13 @@ public sealed class PackContentRow(PackManifest? manifest, ContentSource? source
     public bool IsEnabled
     {
         get => Manifest?.IsEnabled == true;
-        set { if (CanManage) Manifest!.IsEnabled = value; }
+        set
+        {
+            if (!CanManage || Manifest!.IsEnabled == value) return;
+            Manifest.IsEnabled = value;
+            PropertyChanged?.Invoke(this, new(nameof(IsEnabled)));
+            PropertyChanged?.Invoke(this, new(nameof(ReportDetails)));
+        }
     }
     public string RuntimeLabel
     {
@@ -31,16 +40,32 @@ public sealed class PackContentRow(PackManifest? manifest, ContentSource? source
             return "";
         }
     }
-    public string ReportDetails => source?.Details ?? (Manifest?.SchemaVersion == 3
-        ? "No runtime report for this pack. Its content and acceptance are unknown." : "");
+    public string ReportDetails
+    {
+        get
+        {
+            if (CanEnableLegacy && Manifest!.HasExplicitLegacySchema)
+            {
+                var selection = IsEnabled ? "Enabled for next launch." : "Disabled for next launch.";
+                return selection + " Runtime usage is not reported for legacy asset packs.";
+            }
+            if (source != null) return source.Details;
+            if (Manifest?.SchemaVersion == 3)
+                return "No runtime report for this pack. Its content and acceptance are unknown.";
+            return "";
+        }
+    }
 
     public static IReadOnlyList<PackContentRow> Build(IEnumerable<PackManifest> packs, ContentReport? report)
     {
         var installed = packs.ToList();
         var sources = report?.Sources ?? [];
-        // Keep the player's priority order while taking all schema 3 content from the report.
+        // Legacy assets use the launch planner, outside the schema 3 report contract.
+        // Older runtimes may report false schema 3 errors for them; keep their own metadata.
         var rows = installed.Select(pack => new PackContentRow(pack,
-            sources.FirstOrDefault(source => !source.IsPlayerMod && source.Id == pack.Id))).ToList();
+            !pack.HasExplicitLegacySchema
+                ? sources.FirstOrDefault(source => !source.IsPlayerMod && source.Id == pack.Id)
+                : null)).ToList();
         foreach (var source in sources)
         {
             if (source.IsPlayerMod || installed.All(pack => pack.Id != source.Id)) rows.Add(new(null, source));

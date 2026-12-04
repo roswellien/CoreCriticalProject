@@ -1222,6 +1222,71 @@ TEST(content_report_visuals_file_installed_classification) {
     }
 }
 
+TEST(pack_manifest_legacy_assets_are_not_usable) {
+    Library test;
+    for (const int schema : {1, 2}) {
+        const auto folder = test.library / ("legacy" + std::to_string(schema));
+        put(folder / "pack.json", Json({{"schema_version", schema}}).dump());
+        const auto manifest = mech3::read_pack_manifest(folder.generic_string());
+        EXPECT(!manifest.installed);
+        EXPECT(manifest.problems.empty());
+        EXPECT(!manifest.usable());
+    }
+}
+
+TEST(content_report_legacy_lookalikes_remain_diagnostic) {
+    for (const auto *text : {"{\"schema_version\":\"2\"}", "{\"schema_version\":2.0}",
+                             "{\"schema_version\":3,\"schema_version\":2}"}) {
+        Library test;
+        const auto folder = test.library / "lookalike";
+        put(folder / "pack.json", text);
+        const auto manifest = mech3::read_pack_manifest(folder.generic_string());
+        EXPECT(manifest.installed);
+        EXPECT(!manifest.usable());
+        bool invalid = false;
+        for (const auto &problem : manifest.problems)
+            invalid = invalid || problem.code == "manifest-invalid";
+        EXPECT(invalid);
+        const auto report = Json::parse(test.report());
+        EXPECT(report["sources"].size() == 1);
+        if (report["sources"].size() == 1) {
+            EXPECT(source(report, "lookalike")["used"] == false);
+            EXPECT(has_code(source(report, "lookalike"), "manifest-invalid"));
+        }
+    }
+}
+
+TEST(content_report_mixed_legacy_and_runtime_packs) {
+    Library test;
+    for (const int schema : {1, 2}) {
+        const std::string id = "com.corecritical.legacy" + std::to_string(schema);
+        const Json manifest = {{"schema_version", schema}, {"game_id", "mw3"}, {"id", id},
+                               {"name", "Legacy prepared mech"}, {"version", "0.1.2-preview"},
+                               {"description", "Legacy asset pack"},
+                               {"native_payload", {{"profile", "prepared-native-v1"},
+                                                   {"registry", "models/models.json"},
+                                                   {"path_base", "pack-root"}}},
+                               {"files", Json::object()}};
+        put(test.library / id / "pack.json", manifest.dump());
+    }
+    test.pack("valid", {{"visuals", Json::array({skin()})}}, {{"stripe.txt", "texture"}});
+    test.pack("broken", {{"typo", true}}, {});
+    put(test.library / "malformed/pack.json", "{\"schema_version\":2,");
+    const auto before = snapshot(test.root);
+    const auto report = Json::parse(test.report());
+    EXPECT(report["sources"].size() == 3);
+    for (const auto &item : report["sources"])
+        EXPECT(item["id"].get<std::string>().find("com.corecritical.legacy") == std::string::npos);
+    EXPECT(source(report, "valid")["used"] == true);
+    EXPECT(source(report, "valid")["problems"].empty());
+    EXPECT(source(report, "broken")["used"] == false);
+    EXPECT(has_code(source(report, "broken"), "manifest-unknown-field"));
+    EXPECT(source(report, "malformed")["used"] == false);
+    EXPECT(has_code(source(report, "malformed"), "manifest-invalid"));
+    EXPECT(report["problems"].empty());
+    EXPECT(snapshot(test.root) == before);
+}
+
 TEST(content_report_visuals_file_incomplete_library_walk) {
     for (const bool linked : {true, false}) {
         Library test;

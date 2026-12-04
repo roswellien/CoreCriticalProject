@@ -104,6 +104,7 @@
 #include "frontend/sdl/run_log.h"
 #include "frontend/sdl/sdl_restart.h"
 #include "upgrades/mods/entry_run.h"
+#include "upgrades/mods/entry_pilots.h"
 #include "upgrades/mods/ia_mods_menu.h"
 #include "upgrades/mods/save_mods.h"
 #include "upgrades/valve_map/valve_map.h"
@@ -253,6 +254,7 @@ struct Args {
   // Its screen opened at once (upgrades/mods/entry_run.h), a plain start with MODS open, and a start made by
   // the program itself (sdl_restart.h): no intro movies.
   bool entry_play = false, entry_ia = false, entry_mp = false, open_mods = false, open_ia = false, open_mp = false, restarted = false;
+  bool launcher_ticks = false, launcher_stock = false, open_campaign = false, open_training = false;
   std::string check_mod;  // --check-mod DIR
   std::string valve_map;  // --valve-map DIR with --mission (ours, upgrades/valve_map): the mission's valve map as DIR/<mission>.md
   std::string mod_report;  // --mod-report DIR (ours, upgrades/mods/mod_report.h): the check as sentences
@@ -382,6 +384,7 @@ void usage() {
       "    [--cc-controller FILE] (launcher-exported controller profile)\n"
       "    [--cc-input FILE] (launcher-exported extended mouse and combo bindings)\n"
       "    [--pack-library DIR] (the library's visuals.txt selects the packs' visuals, first listed wins)\n"
+      "    [--launcher-ticks] (load saved IA/MP gameplay ticks at the normal main menu)\n"
       "    [--content-report --install DIR --write-dir DIR --pack-library DIR] (JSON inventory, then exit)\n"
       "    [--windowed] [--cc-vulkan | --cc-vulkan-wsi] [--cc-aa MODE] [--cc-af LEVEL] [--original] [--import | --no-import] [--no-launcher] [--debug-camera] [--wide-menus | --no-wide-menus] [--mod NAME]... [--no-mods] [--mods] [--entry ID [--entry-play | --entry-ia | --entry-mission WORLD N [--edit]]] [--entry-pilot NAME] [--open-mods [--mods-entry ID] | --open-ia] [--check-mod DIR] [--mod-report DIR] [--build-anim DIR] [--make-starter mech|weapon|translation|mission|salvage] [--reference FILE] [--editor-guide FILE] [--pick PATH] [--save-pick PATH] [--patch ZIP|DIR] [--vfw-helper EXE | --no-vfw-helper] [--hd-movie NAME PATH]... [--briefing c1m2] [--click N[:M]] [--click-at X,Y@N]... [--mouse-at X,Y@N[c]]... [--then ...] [--click-players X,Y@N/P]... [--click-sessions X,Y@N/S]... [--click-return X,Y@N]... [--walk] [--tap DIK@N[:M]]... [--frames N] [--frame-ms N] [--variable-step] [--step-log FILE] [--frame-times N] [--seed N] [--window WxH] [--nosound] [--hidden] [--verbose]\n"
       "    [--benchmark DEF.json --benchmark-scene ID --benchmark-out DIR]\n"
@@ -433,6 +436,10 @@ bool parse(int argc, char** argv, Args& a) {
     else if (s == "--open-mods") a.open_mods = true;
     else if (s == "--open-ia") a.open_ia = true;
     else if (s == "--restarted") a.restarted = true;
+    else if (s == "--launcher-ticks") a.launcher_ticks = true;
+    else if (s == "--launcher-stock") a.launcher_stock = true;
+    else if (s == "--open-campaign") a.open_campaign = true;
+    else if (s == "--open-training") a.open_training = true;
     else if (s == "--mods") a.list_mods = true;
     else if (s == "--check-mod" && next(1)) a.check_mod = argv[++i];
     else if (s == "--valve-map" && next(1)) a.valve_map = argv[++i];
@@ -1407,6 +1414,11 @@ int program(int argc, char** argv) {
   // or cannot be played: the plain start, said.
   if (!a.write_dir.empty())
     for (const std::string& line : mech3::entries_migrate(a.write_dir)) std::printf("mw3: %s\n", line.c_str());
+  mech3::launcher_run().enabled = a.launcher_ticks && !a.entry_play && a.entry_test_world.empty() &&
+      (a.entry.empty() || a.entry == mech3::kIaEntry || a.entry == mech3::kMpEntry);
+  if (mech3::launcher_run().enabled && a.entry.empty() && !a.launcher_stock &&
+      !a.no_mods && !a.mods_given)
+    a.entry = mech3::launcher_start_entry(a.write_dir);
   if (!a.entry.empty()) {
     const std::vector<mech3::CampaignEntry> all = mech3::campaign_entries(a.write_dir);
     const mech3::CampaignEntry* e = mech3::find_entry(all, a.entry);
@@ -1425,10 +1437,16 @@ int program(int argc, char** argv) {
       mech3::set_pilots_folder(mech3::entry_pilots_folder(e->id));
       mech3::set_configs_folder(mech3::entry_configs_folder(e->id));
       std::printf("mw3: entry %s (%s): %zu mods\n", e->id.c_str(), e->name.c_str(), a.mods.size());
+      if (mech3::launcher_run().enabled) {
+        mech3::entry_run().id = e->id;
+        a.open_ia = a.open_ia || a.entry_ia;
+        a.open_mp = a.open_mp || a.entry_mp;
+        std::printf("mw3: launcher ticks mounted for %s; normal main menu\n", e->id.c_str());
+      }
       // Its screen alone (--entry-play, --entry-ia): the main menu opens it and its BACK leaves.
       const bool test = !a.entry_test_world.empty();
       const bool mp = a.entry_mp || e->kind == mech3::CampaignEntry::kMultiplayer;
-      if (a.entry_play || a.entry_ia || mp || test) {
+      if (!mech3::launcher_run().enabled && (a.entry_play || a.entry_ia || mp || test)) {
         mech3::EntryRun& run = mech3::entry_run();
         const bool ia = a.entry_ia || e->kind == mech3::CampaignEntry::kInstantAction;
         run.screen = test ? (a.entry_edit ? mech3::EntryRun::kEdit : mech3::EntryRun::kTest) : ia ? mech3::EntryRun::kInstantAction : mp ? mech3::EntryRun::kMultiplayer : mech3::EntryRun::kPlay;
@@ -1568,6 +1586,7 @@ int program(int argc, char** argv) {
   }
   mech3::mods_menu_write_dir() = a.write_dir;  // the MODS screen's (ours)
   mech3::mods_menu_mounted() = a.mods;
+  mech3::launcher_run().mounted = a.mods;
   if (!a.patch.empty()) {
     const mech3::setup::Result r = mech3::setup::apply_patch(a.patch, a.write_dir, nullptr);
     if (a.verbose) std::printf("%s", r.detail.c_str());
@@ -2789,6 +2808,43 @@ int run(const Args& a, platform::VideoForWindows* vfw) {
         return true;
       };
       if (a.restarted) app.lobby_flow_ = 1;  // ours (sdl_restart.h): the program's own start again, no intro movies
+      if (mech3::launcher_run().enabled) {
+        mech3::launcher_run().select = [&app, wd = a.write_dir](mech3::LauncherRun::Mode mode) {
+          const bool ia = mode == mech3::LauncherRun::kInstantAction;
+          const bool mp = mode == mech3::LauncherRun::kMultiplayer;
+          const std::string id = ia ? mech3::kIaEntry : mp ? mech3::kMpEntry : "";
+          std::vector<std::string> wanted;
+          if (!id.empty()) {
+            std::string why;
+            wanted = mech3::launcher_mode_mounts(wd, id, why);
+            if (!why.empty())
+              std::printf("mw3: launcher mode %s: %s; opening plain instead\n", id.c_str(), why.c_str());
+          }
+          if (!mech3::launcher_mode_restart(mech3::launcher_run().mounted, wanted)) {
+            // Empty ticks use the main game's pilots, just as a plain start does.
+            mech3::launcher_select_pilots(app.engine(), wanted.empty() ? "" : id);
+            return false;
+          }
+          sdlfe::RestartTo to;
+          to.launcher_stock = wanted.empty();
+          if (wanted.empty()) {
+            to.open_ia = ia;
+            to.open_mp = mp;
+          } else {
+            to.entry = id;
+            to.screen = ia ? sdlfe::RestartTo::kInstantAction : sdlfe::RestartTo::kMultiplayer;
+          }
+          to.open_campaign = mode == mech3::LauncherRun::kCampaign;
+          to.open_training = mode == mech3::LauncherRun::kTraining;
+          std::printf("mw3: launcher mode %s: starting again with %zu mods\n",
+                      id.empty() ? "stock" : id.c_str(), wanted.size());
+          sdlfe::restart_ask(to);
+          app.replace(app.state(4), 0);
+          return true;
+        };
+      }
+      if (a.open_training) app.set_reopen_training(1);
+      mech3::launcher_run().open_campaign = a.open_campaign;
       // Ours (upgrades/mods/entry_run.h): the entry left: the game closed as QUIT closes it, then started again on MODS.
       if (mech3::entry_run().screen != mech3::EntryRun::kNone)
         mech3::entry_run().leave = [&app] {
@@ -2814,6 +2870,7 @@ int run(const Args& a, platform::VideoForWindows* vfw) {
         std::printf("mw3: Instant Action's MODS: starting again %s%s%s\n", into_entry ? "into entry ia" : "plain, on Instant Action",
                     pilot.empty() ? "" : ", pilot ", pilot.c_str());
         sdlfe::RestartTo to;
+        to.launcher_stock = mech3::launcher_run().enabled && !into_entry;
         to.pilot = pilot;
         if (into_entry) to.entry = mech3::kIaEntry, to.screen = sdlfe::RestartTo::kInstantAction;
         else to.open_ia = true;
@@ -2826,6 +2883,7 @@ int run(const Args& a, platform::VideoForWindows* vfw) {
         std::printf("mw3: multiplayer's MODS: starting again %s%s%s\n", into_entry ? "into entry mp" : "plain, on multiplayer",
                     pilot.empty() ? "" : ", pilot ", pilot.c_str());
         sdlfe::RestartTo to;
+        to.launcher_stock = mech3::launcher_run().enabled && !into_entry;
         to.pilot = pilot;
         if (into_entry) to.entry = mech3::kMpEntry, to.screen = sdlfe::RestartTo::kMultiplayer;
         else to.open_mp = true;

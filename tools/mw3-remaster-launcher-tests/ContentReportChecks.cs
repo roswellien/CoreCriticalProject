@@ -377,6 +377,116 @@ public static class ContentReportChecks
             "Cancelled refresh started a process.");
     }
 
+    private static void MixedPackLibrary(string root)
+    {
+        var manager = new PackManager(root, entryTicks: new PackEntryTicks(root, gameIsRunning: () => false));
+        var legacyFolder = Path.Combine(manager.ModsRoot, "com.corecritical.fixture");
+        Directory.CreateDirectory(Path.Combine(legacyFolder, "models"));
+        File.WriteAllText(Path.Combine(legacyFolder, "models/models.json"), "{}");
+        File.WriteAllText(Path.Combine(legacyFolder, "pack.json"), """
+            {"schema_version":2,"game_id":"mw3","id":"com.corecritical.fixture",
+             "name":"Legacy fixture mech","version":"0.1.2-preview","author":"Fixture author",
+             "category":"Mechs","description":"Legacy prepared asset description.",
+             "native_payload":{"profile":"prepared-native-v1","registry":"models/models.json",
+               "path_base":"pack-root","required_formats":["BWMESH4","BWTEX1"],
+               "required_capabilities":{"prepared-mechs":1}},"provides":{"mechs":["fixture"]},
+             "files":{"models/models.json":{"bytes":2,
+               "sha256":"44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a"}}}
+            """);
+        var fixture = Path.Combine(PackContractChecks.FindRepositoryRoot(), "tests/fixtures/packs/valid/gameplay-only");
+        var runtimeFolder = Path.Combine(manager.ModsRoot, "example-gameplay");
+        foreach (var file in Directory.GetFiles(fixture, "*", SearchOption.AllDirectories))
+        {
+            var destination = Path.Combine(runtimeFolder, Path.GetRelativePath(fixture, file));
+            Directory.CreateDirectory(Path.GetDirectoryName(destination)!);
+            File.Copy(file, destination);
+        }
+
+        foreach (var enabled in new[] { false, true })
+        {
+            manager.RefreshPacks(enabled ? ["com.corecritical.fixture"] : []);
+            Assert(manager.Packs.Count == 2 && manager.DiscoveryErrors.Count == 0,
+                "Mixed legacy/runtime library did not discover both manifests.");
+            foreach (var olderRuntime in new[] { false, true })
+            {
+                var document = Example();
+                var runtimeSource = document["sources"]![0]!.DeepClone();
+                runtimeSource["id"] = "example-gameplay";
+                runtimeSource["name"] = "Runtime reported name";
+                runtimeSource["version"] = "1.2.3";
+                runtimeSource["adds"] = new JsonObject();
+                var sources = new JsonArray(runtimeSource);
+                if (olderRuntime)
+                {
+                    var legacySource = runtimeSource.DeepClone();
+                    legacySource["id"] = "com.corecritical.fixture";
+                    legacySource["name"] = "";
+                    legacySource["version"] = "";
+                    legacySource["used"] = false;
+                    legacySource["problems"] = new JsonArray(new JsonObject
+                    { ["code"] = "manifest-unknown-field", ["severity"] = "error",
+                        ["message"] = "A manifest object has an unknown field.", ["file"] = "pack.json" });
+                    sources.Add(legacySource);
+                }
+                document["sources"] = sources;
+                var rows = PackContentRow.Build(manager.Packs, Parse(document));
+                Assert(rows.Count == 2, "Legacy compatibility created a duplicate or lost a runtime pack.");
+                var legacy = rows.Single(row => row.Manifest?.SchemaVersion == 2);
+                Assert(legacy.Name == "Legacy fixture mech" && legacy.Version == "0.1.2-preview" &&
+                    legacy.Description == "Legacy prepared asset description." && legacy.Author == "Fixture author",
+                    "A legacy card lost its installed manifest metadata.");
+                Assert(legacy.CanEnableLegacy && legacy.IsEnabled == enabled &&
+                    legacy.ReportDetails.StartsWith(enabled ? "Enabled for next launch." : "Disabled for next launch.") &&
+                    legacy.ReportDetails.Contains("not reported") && !legacy.ReportDetails.Contains("manifest-unknown-field") &&
+                    !legacy.ReportDetails.Contains("Used by the game") && !legacy.ReportDetails.Contains("Not used by the game") &&
+                    legacy.RuntimeLabel == legacy.Manifest!.RuntimeLabel,
+                    "A legacy card claimed runtime acceptance or lost its launch selection.");
+                var runtime = rows.Single(row => row.Manifest?.SchemaVersion == 3);
+                Assert(runtime.Name == "Runtime reported name" && runtime.Version == "1.2.3" &&
+                    runtime.ReportDetails.StartsWith("Used by the game"), "A schema 3 card stopped using the report.");
+                runtimeSource["used"] = false;
+                runtimeSource["problems"] = new JsonArray(new JsonObject
+                { ["code"] = "manifest-unknown-field", ["severity"] = "error",
+                    ["message"] = "A manifest object has an unknown field.", ["file"] = "pack.json" });
+                runtime = PackContentRow.Build(manager.Packs, Parse(document)).Single(row => row.Manifest?.SchemaVersion == 3);
+                Assert(runtime.ReportDetails.StartsWith("Not used by the game") &&
+                    runtime.ReportDetails.Contains("error [manifest-unknown-field]"), "A real schema 3 error was hidden.");
+            }
+            var unavailable = PackContentRow.Build(manager.Packs, null);
+            Assert(unavailable.Single(row => row.Manifest?.SchemaVersion == 2).IsEnabled == enabled &&
+                unavailable.Single(row => row.Manifest?.SchemaVersion == 3).ReportDetails.Contains("unknown"),
+                "An unavailable report changed pack selection or claimed runtime acceptance.");
+        }
+        Console.WriteLine("PASS: Mixed schema 2/3 library preserves metadata, selection and runtime errors.");
+
+        var missingFolder = Path.Combine(manager.ModsRoot, "missing-schema");
+        Directory.CreateDirectory(missingFolder);
+        File.WriteAllText(Path.Combine(missingFolder, "pack.json"), """
+            {"game_id":"mw3","id":"missing-schema","name":"Missing schema","version":"1.0.0","files":{}}
+            """);
+        foreach (var enabled in new[] { false, true })
+        {
+            manager.RefreshPacks(enabled ? ["missing-schema"] : []);
+            var manifest = manager.Packs.Single(pack => pack.Id == "missing-schema");
+            Assert(manifest.SchemaVersion == 1 && manifest.IsEnabled == enabled && manager.DiscoveryErrors.Count == 0,
+                "Missing schema changed discovery or launch selection compatibility.");
+            var document = Example();
+            var reported = document["sources"]![0]!.DeepClone();
+            reported["id"] = "missing-schema";
+            reported["used"] = false;
+            reported["problems"] = new JsonArray(new JsonObject
+            { ["code"] = "manifest-invalid", ["severity"] = "error",
+                ["message"] = "A manifest object is missing a required field.", ["file"] = "pack.json" });
+            document["sources"] = new JsonArray(reported);
+            var rows = PackContentRow.Build(manager.Packs, Parse(document));
+            var row = rows.Single(item => item.Manifest == manifest);
+            Assert(rows.Count == manager.Packs.Count && row.CanEnableLegacy &&
+                row.ReportDetails.Contains("error [manifest-invalid]") && !row.ReportDetails.Contains("legacy asset packs"),
+                "A missing schema_version hid the runtime's genuine manifest-invalid diagnostic.");
+        }
+        Console.WriteLine("PASS: Missing schema_version retains its runtime error and existing launch selection.");
+    }
+
     private static async Task Lifecycle(string root)
     {
         var running = false;
@@ -617,6 +727,7 @@ public static class ContentReportChecks
                     Assert(((TextBlock)window.FindName("TxtContentReportStatus")).Text.Contains("pack-visuals-unknown"),
                         "PackRows replaced the shared content-report configuration.");
                     Console.WriteLine("PASS: PackRows preserved the shared window, packs and report configuration.");
+                    await LegacySelectionControls(window, manager);
                     Console.WriteLine("PASS: Mods & Packs opened using only a temporary library and injected report.");
                 }
                 catch (Exception error) { failure = error; }
@@ -626,6 +737,41 @@ public static class ContentReportChecks
         });
         thread.SetApartmentState(ApartmentState.STA); thread.Start(); thread.Join();
         if (failure != null) throw new Exception("Content report window failed.", failure);
+    }
+
+    private static async Task LegacySelectionControls(MainWindow window, PackManager manager)
+    {
+        manager.Packs.Clear();
+        manager.Packs.Add(new PackManifest { Id = "legacy-selection", Name = "Legacy selection", SchemaVersion = 2, IsEnabled = false });
+        manager.ConfigureContentReport(_ => Task.FromResult(new ContentReportResult(null, "Fixture report unavailable.")));
+        await manager.RefreshContentReportAsync();
+        await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+        window.UpdateLayout();
+        var list = (ListView)window.FindName("ListPacks");
+        var pending = new TaskCompletionSource<ContentReportResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        manager.ConfigureContentReport(_ => { started.TrySetResult(); return pending.Task; });
+        try
+        {
+            foreach (var enabled in new[] { true, false })
+            {
+                var checkbox = Descendants<CheckBox>(list).Single(box => box.Visibility == Visibility.Visible);
+                checkbox.IsChecked = enabled;
+                checkbox.RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
+                await started.Task.WaitAsync(TimeSpan.FromSeconds(3));
+                await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+                var selection = enabled ? "Enabled for next launch." : "Disabled for next launch.";
+                Assert(!pending.Task.IsCompleted && manager.Packs[0].IsEnabled == enabled &&
+                    Descendants<TextBlock>(list).Any(block => block.Text.StartsWith(selection)),
+                    "Legacy selection text stayed stale while the runtime report was pending: " + selection);
+            }
+        }
+        finally
+        {
+            pending.TrySetResult(new ContentReportResult(null, "Fixture report completed."));
+            manager.SuspendContentReport("Fixture finished.");
+        }
+        Console.WriteLine("PASS: Legacy checkbox updates the displayed selection before the async report completes.");
     }
 
     private static async Task PackRows(string captureRoot = null)
@@ -1092,6 +1238,7 @@ public static class ContentReportChecks
         }
         try
         {
+            MixedPackLibrary(Path.Combine(temporary.FullName, "mixed"));
             await Check(() => FollowUpRegressions(Path.Combine(temporary.FullName, "follow-up")));
             await Check(() => Processes(temporary.FullName));
             var lifecycle = Path.Combine(temporary.FullName, "lifecycle"); Directory.CreateDirectory(lifecycle);

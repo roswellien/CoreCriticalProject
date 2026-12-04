@@ -226,10 +226,16 @@ public sealed class NativeGameRunner
     };
 
     /// <summary>
-    /// Movies whose HD clips have been checked against the runtime (INTRO, #559). The others keep
-    /// playing the original until each one's timing is checked; add them here as they are.
+    /// The 19 movies MechWarrior 3 1.2 plays (the runtime's shape table,
+    /// runtime/mw3-re/src/mech3/movie_shape_table.cpp), each checked with its HD clip against the
+    /// runtime (#559 for the intro, #787 for the others). A movie not listed keeps playing the
+    /// original.
     /// </summary>
-    public static readonly IReadOnlyList<string> CheckedHdMovies = new[] { "intro" };
+    public static readonly IReadOnlyList<string> CheckedHdMovies = new[]
+    {
+        "intro", "campaign", "c1", "c1m1", "c1m2", "c1m3", "c1m4", "c2", "c2m1", "c2m2", "c2m3", "c2m4",
+        "c3", "c3m1", "c3m2", "c3m4", "c3m5", "c3m6", "c4win"
+    };
 
     /// <summary>
     /// The <c>--hd-movie NAME PATH</c> pairs for the "Upscaled cutscenes" setting (#625): each checked
@@ -304,6 +310,9 @@ public sealed class NativeGameRunner
             return new[] { "--pack-library", folder };
         return Array.Empty<string>();
     }
+
+    public static IReadOnlyList<string> GameplayLaunchArguments(string dataRoot) =>
+        new[] { "--launcher-ticks" }.Concat(PackLibraryArguments(dataRoot)).ToArray();
 
     /// <summary>Project saved choices and prepared inputs; the planner applies shadow dependencies.</summary>
     public static Mw3RePlanningOptions PlanningOptionsForSettings(LauncherSettings settings,
@@ -556,8 +565,9 @@ public sealed class NativeGameRunner
         }
 
         var packLibraryArguments = PackLibraryArguments(_dataRoot);
+        argv.Add("--launcher-ticks");
         argv.AddRange(packLibraryArguments);
-        if (packLibraryArguments.Count > 0)
+        if (packLibraryArguments.Count == 2)
             log("Pack library enabled for schema 3 content packs: " + packLibraryArguments[1]);
 
         var start = new ProcessStartInfo(argv[0])

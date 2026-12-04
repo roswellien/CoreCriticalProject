@@ -1155,14 +1155,40 @@ void GameEngine::lab_slot_drop_config(Handle slot, Handle store) {
   if (auto* s = static_cast<GameSlot*>(object_of(slot))) s->set_config(nullptr, store_of(store), true);
 }
 void GameEngine::lab_slot_set_mech(Handle slot, int32_t mech) {
-  if (auto* s = static_cast<GameSlot*>(object_of(slot))) s->mech = mech;
+  auto* s = static_cast<GameSlot*>(object_of(slot));
+  if (!s || s->mech == mech) return;
+  s->mech = mech;
+  s->skin = 0;
+  s->skin_choice.clear();
+  if (Pilot* p = current_pilot()) {
+    if (ActionGame* game = p->action(); game && s->action_position >= 0) {
+      game->lineup_skins[static_cast<size_t>(s->action_position)] = {mech_name(mech), {}};
+      p->dirty = 1;
+    }
+  }
 }
 int32_t GameEngine::lab_slot_skin(Handle slot) {
   const auto* s = static_cast<const GameSlot*>(object_of(slot));
-  return s ? s->skin : 0;
+  const auto* dfn = s ? mech_dfn(s->mech) : nullptr;
+  if (!dfn || !dfn->skins) return 0;
+  const auto& skins = dfn->skins->skins;
+  const auto found = std::find(skins.begin(), skins.end(), s->selected_skin(*dfn->skins));
+  return found == skins.end() ? 0 : static_cast<int32_t>(found - skins.begin());
 }
-void GameEngine::lab_slot_set_skin(Handle slot, int32_t skin) {
-  if (auto* s = static_cast<GameSlot*>(object_of(slot))) s->skin = skin;
+void GameEngine::lab_slot_set_skin(Handle slot, int32_t row) {
+  auto* s = static_cast<GameSlot*>(object_of(slot));
+  const auto* dfn = s ? mech_dfn(s->mech) : nullptr;
+  if (!dfn || !dfn->skins || row < 0 || row >= static_cast<int32_t>(dfn->skins->skins.size())) return;
+  const Skin* skin = dfn->skins->skins[static_cast<size_t>(row)];
+  if (!skin) return;
+  s->skin_choice = row == 0 ? std::string{} : skin->selection_id;
+  s->skin = skin->prepared_skin_index >= 0 ? row : 0;
+  if (Pilot* p = current_pilot()) {
+    if (ActionGame* game = p->action(); game && s->action_position >= 0) {
+      game->lineup_skins[static_cast<size_t>(s->action_position)] = {mech_name(s->mech), s->skin_choice};
+    }
+    p->dirty = 1;
+  }
 }
 Handle GameEngine::lab_slot_cfg(Handle slot) {
   const auto* s = static_cast<const GameSlot*>(object_of(slot));
