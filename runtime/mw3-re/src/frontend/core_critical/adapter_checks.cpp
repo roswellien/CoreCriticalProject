@@ -4647,8 +4647,12 @@ void check_campaign_lighting_and_policy() {
             "other uniform fields");
 
     const mw34::sun::TestOverride test_override{true, 2.25f, 0.45f, 3.5f};
-    for (const std::string_view accepted_id : {"c1m1", "c1m2"}) {
+    for (const auto &profile : builtin_mission_database()) {
+      const std::string_view accepted_id = profile.id;
       const auto resolved = resolve_mission_lighting(accepted_id);
+      if (resolved.policy.inside || resolved.policy.suppress_sun) {
+        continue;
+      }
       const auto before =
           mission_sun_settings(base, resolved, true, false, nullptr,
                                std::string(accepted_id));
@@ -4661,7 +4665,7 @@ void check_campaign_lighting_and_policy() {
                   after.disc_width == test_override.disc_width &&
                   same_other_settings(before, after),
               "Test override must replace only strength, ambient and "
-              "disc_width on c1m1/c1m2");
+              "disc_width on every profiled outdoor mission");
     }
 
     const mw34::sun::TestOverride disabled_override{false, 2.25f, 0.45f, 3.5f};
@@ -4683,7 +4687,7 @@ void check_campaign_lighting_and_policy() {
                   same_all_settings(lighting_off, lighting_off_before),
               "Disabled lighting must not accept test override");
       for (const std::string_view rejected_id :
-           {"", "unknown", "t1m1", "c1m3", "c2m2", "c2m4", "c3m5"}) {
+           {"", "unknown", "c2m2", "c2m4", "c3m5"}) {
         const auto resolved = resolve_mission_lighting(rejected_id);
         const auto before =
             mission_sun_settings(base, resolved, true, false, nullptr,
@@ -4695,6 +4699,15 @@ void check_campaign_lighting_and_policy() {
                     same_all_settings(candidate, before),
                 "Unsupported mission id must ignore test override");
       }
+      auto interior_mission = resolve_mission_lighting("c1m1");
+      interior_mission.policy = resolve_environment_policy("c1m1", true);
+      const auto interior_before = mission_sun_settings(
+          base, interior_mission, true, false, nullptr, "c1m1");
+      auto interior = interior_before;
+      require(!mw34::sun::apply_test_override(interior, test_override, "c1m1",
+                                             true) &&
+                  same_all_settings(interior, interior_before),
+              "Interior policy on an outdoor id must ignore test override");
     }
 
     // Fresh mission resolution across transitions must never leak disc_width.

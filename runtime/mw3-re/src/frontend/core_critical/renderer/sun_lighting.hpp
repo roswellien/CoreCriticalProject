@@ -75,10 +75,11 @@ inline bool apply_test_override(Settings &settings,
                                 const TestOverride &override,
                                 std::string_view lighting_id,
                                 bool profile_active) {
-  const bool supported_mission =
-      lighting_id == "c1m1" || lighting_id == "c1m2";
+  // Every outdoor mission's sun and fill are tuned with this flag;
+  // interiors have no sun.
   if (!override.enabled || !profile_active || !settings.enabled ||
-      !supported_mission) {
+      campaign::sealed_mission(lighting_id) ||
+      settings.sky_source == static_cast<float>(campaign::SkySource::Interior)) {
     return false;
   }
   settings.strength = override.strength;
