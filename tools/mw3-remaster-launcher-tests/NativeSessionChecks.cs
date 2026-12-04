@@ -1,0 +1,205 @@
+using System.Collections.Concurrent;
+using System.Diagnostics;
+using System.IO;
+using MW3RemasterLauncher.Core;
+
+namespace MW3RemasterLauncherTests;
+
+/// <summary>Real Windows child processes exercise discovery, ownership and session completion.</summary>
+public static class NativeSessionChecks
+{
+    private static ProcessStartInfo Command(string executable, string root, int restarts, int finalExit,
+        string role, string writeDirectory, string readyFile)
+    {
+        var start = new ProcessStartInfo(executable) { UseShellExecute = false, CreateNoWindow = true };
+        foreach (var argument in new[] { "--native-session-fixture", root, restarts.ToString(), finalExit.ToString(),
+            role, "--write-dir", writeDirectory, "--ready-file", readyFile }) start.ArgumentList.Add(argument);
+        return start;
+    }
+
+    // The same executable starts its replacement before returning 93, just like restart_into.
+    // Each process waits for the test to release it; a lost observer cannot accidentally pass
+    // because the replacement happened to finish before the assertion.
+    public static async Task<int> RunFixture(string[] arguments)
+    {
+        var root = arguments[1];
+        var remaining = int.Parse(arguments[2]);
+        var finalExit = int.Parse(arguments[3]);
+        var role = arguments[4];
+        var write = arguments[6];
+        var ready = arguments[8];
+        Directory.CreateDirectory(Path.Combine(root, "started"));
+        File.WriteAllText(Path.Combine(root, "started", Environment.ProcessId.ToString()), role);
+        Console.WriteLine("Native session fixture PID " + Environment.ProcessId);
+        await WaitUntil(() => File.Exists(Path.Combine(root, "release-" + Environment.ProcessId)),
+            "Fixture was not released", TimeSpan.FromSeconds(30));
+        if (File.Exists(Path.Combine(root, "cleanup"))) return 0;
+        if (remaining == 0) return finalExit;
+
+        var executable = Environment.ProcessPath!;
+        var nextRole = "replacement";
+        if (role == "wrong-ready") ready += "-other-session";
+        if (role == "wrong-write") write += "-other-profile";
+        if (role == "wrong-executable") executable = Path.Combine(root, "other-install", Path.GetFileName(executable));
+        var start = Command(executable, root, remaining - 1, finalExit, nextRole, write, ready);
+        if (role == "missing-ready")
+        {
+            start.ArgumentList.RemoveAt(start.ArgumentList.Count - 1);
+            start.ArgumentList.RemoveAt(start.ArgumentList.Count - 1);
+            // Keep the fixture's positional inputs, but make the option fail exact-token matching.
+            start.ArgumentList.Add("--other-ready-file");
+            start.ArgumentList.Add(ready);
+        }
+        using var child = Process.Start(start)!;
+        await WaitUntil(() => File.Exists(Path.Combine(root, "started", child.Id.ToString())),
+            "Replacement did not start");
+        return NativeGameSession.StartedAgainExitCode;
+    }
+
+    private static async Task WaitUntil(Func<bool> condition, string failure, TimeSpan? timeout = null)
+    {
+        var clock = Stopwatch.StartNew();
+        while (!condition())
+        {
+            if (clock.Elapsed > (timeout ?? TimeSpan.FromSeconds(15))) throw new Exception(failure);
+            await Task.Delay(25);
+        }
+    }
+
+    public static async Task Run(string only = null)
+    {
+        var cases = new[]
+        {
+            (Name: "clean", Restarts: 0, FinalExit: 0, Expected: 0, Followed: 0, Missing: false),
+            (Name: "failure", Restarts: 0, FinalExit: 7, Expected: 7, Followed: 0, Missing: false),
+            (Name: "exit-93", Restarts: 0, FinalExit: 93, Expected: 0, Followed: 0, Missing: true),
+            (Name: "follow", Restarts: 1, FinalExit: 0, Expected: 0, Followed: 1, Missing: false),
+            (Name: "final-failure", Restarts: 1, FinalExit: 7, Expected: 7, Followed: 1, Missing: false),
+            (Name: "inherited-output", Restarts: 1, FinalExit: 7, Expected: 7, Followed: 1, Missing: false),
+            (Name: "chain", Restarts: 3, FinalExit: 0, Expected: 0, Followed: 3, Missing: false),
+            (Name: "readiness", Restarts: 0, FinalExit: 0, Expected: 0, Followed: 0, Missing: false),
+            (Name: "wrong-ready", Restarts: 1, FinalExit: 0, Expected: 0, Followed: 0, Missing: true),
+            (Name: "wrong-write", Restarts: 1, FinalExit: 0, Expected: 0, Followed: 0, Missing: true),
+            (Name: "wrong-executable", Restarts: 1, FinalExit: 0, Expected: 0, Followed: 0, Missing: true),
+            (Name: "missing-ready", Restarts: 1, FinalExit: 0, Expected: 0, Followed: 0, Missing: true),
+            (Name: "wrong-parent", Restarts: 0, FinalExit: 93, Expected: 0, Followed: 0, Missing: true)
+        };
+        if (only != null && !cases.Any(row => row.Name == only))
+            throw new ArgumentException("Unknown native session case: " + only);
+        foreach (var row in cases.Where(row => only == null || row.Name == only))
+        {
+            var root = Path.Combine(Path.GetTempPath(), "MW3-native-session-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(root);
+            var write = Path.Combine(root, "write profile");
+            var ready = Path.Combine(root, "unique session", "native-ready");
+            if (row.Name == "readiness")
+            {
+                Directory.CreateDirectory(Path.GetDirectoryName(ready)!);
+                foreach (var path in new[] { ready, ready + ".menu", ready + ".status" })
+                {
+                    File.WriteAllText(path, "old process status");
+                    File.SetLastWriteTimeUtc(path, DateTime.UtcNow.AddMinutes(-1));
+                }
+            }
+            if (row.Name == "wrong-executable")
+            {
+                var other = Directory.CreateDirectory(Path.Combine(root, "other-install")).FullName;
+                foreach (var file in Directory.GetFiles(AppContext.BaseDirectory))
+                    File.Copy(file, Path.Combine(other, Path.GetFileName(file)));
+            }
+            var logs = new ConcurrentQueue<string>();
+            var followed = new ConcurrentQueue<int>();
+            var missing = false;
+            var command = Command(Environment.ProcessPath!, root, row.Restarts, row.FinalExit, row.Name, write, ready);
+            if (row.Name == "inherited-output")
+            {
+                command.RedirectStandardOutput = true;
+                command.RedirectStandardError = true;
+            }
+            using var initial = Process.Start(command)!;
+            if (row.Name == "inherited-output")
+            {
+                initial.OutputDataReceived += (_, line) => { if (line.Data != null) logs.Enqueue(line.Data); };
+                initial.ErrorDataReceived += (_, line) => { if (line.Data != null) logs.Enqueue(line.Data); };
+                initial.BeginOutputReadLine();
+                initial.BeginErrorReadLine();
+            }
+            Process sibling = null;
+            Task<int> completion = null;
+            try
+            {
+                await WaitUntil(() => File.Exists(Path.Combine(root, "started", initial.Id.ToString())), "Initial process did not start");
+                if (row.Name == "wrong-parent")
+                {
+                    // Same executable, profile and marker, but started by this test, not the game.
+                    sibling = Process.Start(Command(Environment.ProcessPath!, root, 0, 0, "sibling", write, ready));
+                    await WaitUntil(() => File.Exists(Path.Combine(root, "started", sibling.Id.ToString())), "Sibling did not start");
+                }
+                completion = NativeGameSession.WaitForCompletionAsync(initial, logs.Enqueue,
+                    process => followed.Enqueue(process.Id), () => missing = true);
+                if (row.Name == "readiness")
+                {
+                    var frames = 0;
+                    var readiness = NativeGameRunner.ObserveReadinessAsync(initial, ready, logs.Enqueue,
+                        _ => Interlocked.Increment(ref frames));
+                    await Task.Delay(250);
+                    Assert(frames == 0 && !readiness.IsCompleted && !logs.Any(line => line.Contains("old process status")),
+                        "readiness: stale restart markers claimed progress, first frame or menu");
+                    File.WriteAllText(ready, "");
+                    await WaitUntil(() => frames == 1, "readiness: fresh first frame was missed");
+                    File.WriteAllText(ready + ".menu", "");
+                    await readiness.WaitAsync(TimeSpan.FromSeconds(3));
+                }
+                File.WriteAllText(Path.Combine(root, "release-" + initial.Id), "");
+                for (var index = 0; index < row.Followed; index++)
+                {
+                    await WaitUntil(() => followed.Count > index || completion.IsCompleted, "Replacement was not followed");
+                    Assert(followed.Count > index, row.Name + ": session ended before following replacement");
+                    Assert(!completion.IsCompleted, row.Name + ": session completed while the replacement was alive");
+                    // The observer owns this handle; the test only releases the controlled fixture.
+                    File.WriteAllText(Path.Combine(root, "release-" + followed.ToArray()[index]), "");
+                }
+                await WaitUntil(() => completion.IsCompleted || followed.Count > row.Followed, "Session did not finish");
+                Assert(followed.Count == row.Followed, row.Name + ": attached to an unrelated process");
+                var exit = await completion.WaitAsync(TimeSpan.FromSeconds(15));
+                Assert(exit == row.Expected, row.Name + $": expected exit {row.Expected}, got {exit}");
+                Assert(followed.Count == row.Followed, row.Name + ": attached to an unrelated process");
+                Assert(missing == row.Missing, row.Name + ": incorrect missing-replacement outcome");
+                if (row.Missing)
+                    Assert(logs.Any(line => line.Contains("closing the session normally")), row.Name + ": missing quiet-close log");
+                if (row.Name.StartsWith("wrong-") || row.Name == "missing-ready")
+                {
+                    Assert(Directory.GetFiles(Path.Combine(root, "started")).Length == 2,
+                        row.Name + ": unrelated fixture was not actually running");
+                }
+                Console.WriteLine("PASS native session: " + row.Name);
+            }
+            finally
+            {
+                // Only our fixtures see these files. Release all of them even after a failed
+                // assertion; never enumerate or terminate other mw3.exe processes.
+                File.WriteAllText(Path.Combine(root, "cleanup"), "");
+                foreach (var file in Directory.GetFiles(Path.Combine(root, "started")))
+                    File.WriteAllText(Path.Combine(root, "release-" + Path.GetFileName(file)), "");
+                if (completion != null) try { await completion.WaitAsync(TimeSpan.FromSeconds(15)); } catch { }
+                await initial.WaitForExitAsync();
+                if (sibling != null) { await sibling.WaitForExitAsync(); sibling.Dispose(); }
+                foreach (var file in Directory.GetFiles(Path.Combine(root, "started")))
+                {
+                    try
+                    {
+                        using var fixture = Process.GetProcessById(int.Parse(Path.GetFileName(file)));
+                        await fixture.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(5));
+                    }
+                    catch (ArgumentException) { } // Already closed.
+                }
+                Directory.Delete(root, true);
+            }
+        }
+    }
+
+    private static void Assert(bool condition, string message)
+    {
+        if (!condition) throw new Exception(message);
+    }
+}

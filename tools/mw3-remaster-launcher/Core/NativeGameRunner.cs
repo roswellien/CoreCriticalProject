@@ -92,6 +92,7 @@ public sealed class NativeGameRunner
     /// </summary>
     public long? LastFirstFrameMilliseconds { get; private set; }
     public Task<int>? LastSessionCompletion { get; private set; }
+    public bool LastRestartReplacementMissing { get; private set; }
 
     public static Mw3ReWindowMode WindowModeForSettings(string savedWindowMode) => savedWindowMode switch
     {
@@ -414,6 +415,7 @@ public sealed class NativeGameRunner
         LastRuntimeVersion = null;
         LastFirstFrameMilliseconds = null;
         LastSessionCompletion = null;
+        LastRestartReplacementMissing = false;
         NativeSessionDiagnosticsBaseline? baseline = null;
         // Keep updates and pack changes out of the active MW3-RE session.
         var gate = GameUpdateGate.Acquire(_dataRoot);
@@ -428,7 +430,13 @@ public sealed class NativeGameRunner
             {
                 try
                 {
-                    var exit = await GameRunner.WaitForCompletionAsync(process).ConfigureAwait(false);
+                    var exit = await NativeGameSession.WaitForCompletionAsync(process, Log, replacement =>
+                    {
+                        LastFirstFrameMilliseconds = null;
+                        if (string.IsNullOrWhiteSpace(settings.ModularContentProfile))
+                            _ = ObserveReadinessAsync(replacement, Path.Combine(session, "native-ready"), Log,
+                                milliseconds => LastFirstFrameMilliseconds = milliseconds);
+                    }, () => LastRestartReplacementMissing = true).ConfigureAwait(false);
                     // Copy the game's own log on every exit, not only crashes: a session that
                     // ran out of video memory can recover and exit cleanly, and Export Report
                     // reads this copy, so without it a clean exit exports no game log at all.
@@ -694,13 +702,14 @@ public sealed class NativeGameRunner
         bool shown = false, menu = false;
         try
         {
+            var startedUtc = process.StartTime.ToUniversalTime();
             while (!process.HasExited)
             {
                 string status = "";
                 try
                 {
                     var path = readyFile + ".status";
-                    if (File.Exists(path))
+                    if (File.Exists(path) && File.GetLastWriteTimeUtc(path) >= startedUtc)
                     {
                         using var stream = new FileStream(path, FileMode.Open, FileAccess.Read,
                             FileShare.ReadWrite | FileShare.Delete);
@@ -713,14 +722,17 @@ public sealed class NativeGameRunner
                     log(status.Length == 0 ? "Native progress: idle" : "Native progress: " + status);
                     lastStatus = status;
                 }
-                if (!shown && File.Exists(readyFile))
+                // Restart children reuse these paths. Old markers must not declare the new
+                // process ready before it actually presents a frame or reaches the menu.
+                if (!shown && File.Exists(readyFile) && File.GetLastWriteTimeUtc(readyFile) >= startedUtc)
                 {
                     shown = true;
                     var firstFrameMilliseconds = clock.ElapsedMilliseconds;
                     onFirstFrame?.Invoke(firstFrameMilliseconds);
                     log($"Native first frame: {firstFrameMilliseconds} ms after process start");
                 }
-                if (!menu && File.Exists(readyFile + ".menu"))
+                if (!menu && File.Exists(readyFile + ".menu") &&
+                    File.GetLastWriteTimeUtc(readyFile + ".menu") >= startedUtc)
                 {
                     menu = true;
                     log($"Native menu ready: {clock.ElapsedMilliseconds} ms after process start");
