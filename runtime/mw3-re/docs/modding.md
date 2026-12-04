@@ -259,6 +259,31 @@ images, sounds, music and movies do not count, so a translation or a
 texture pack never blocks a game; with none on either side nothing changes.
 The block's layout: multiplayer-port.md, the mods check.
 
+**Adding named voices and icons without copying shared banks.** A mounted mod
+may hold `zbd/named-overlays.json`, with the closed version-1 format and bounds in
+[the pack contract](../../../docs/packs/contracts.md#additive-named-sounds-and-images).
+This is an additive alternative to replacing all of `sounds.zrd` or `rimage.zbd`.
+Each enabled mod contributes only its named records; first enabled mod wins per
+name, then normal stock lookup. A new mech supplies `mech_<model>` in sound set
+`mech` and four `icon_<roster>_{red,green,yellow,grey}` images. Resource paths are
+relative to that mod's root and cannot escape it or search another mount.
+
+Sound records attach to existing sets and share their lazy load/unload lifecycle;
+version 1 adds no sets or groups. Image records use bounded native `.zimg`
+records with owned inline palettes, not bank-global palettes. Sound shutdown
+and image-library retirement release metadata. Already returned images retain
+their owned buffers until freed by their consumer. Reordering uses the existing
+restart/remount boundary. Invalid registry/media input is refused with a log line;
+a failed winning lazy resource cannot silently reveal a lower-priority copy.
+
+The pack builder validates registry shape, duplicate names, confinement, declared
+resources and bounded media. Runtime checks these again, including after a file
+changes before lazy load. The exception to the cosmetic hash rule above is the
+new **sound definitions**: their canonical records count in both saved and mounted
+gameplay hashes. Icon entries/pixels and WAV samples do not; changing only those
+cannot cause a multiplayer mismatch. This format is separate from named HD HUD
+artwork, which replaces artwork at existing native slots.
+
 **Mods in multiplayer (Owen, 2026-11-11: "make mods only work if they both
 have the same mods").** The multiplayer screen has a MODS button (ours, beside
 the session list; the line under it says "MODS: off" or "MODS: 2 on"). Its

@@ -14,6 +14,7 @@ import json
 import os
 import shutil
 import stat
+import struct
 import sys
 import tempfile
 import unittest
@@ -102,6 +103,80 @@ class PackBuilderTests(unittest.TestCase):
         self.addCleanup(self.temporary.cleanup)
         self.root = Path(self.temporary.name)
         self.output = self.root / "out"
+
+
+    def named_source(self, name: str) -> Path:
+        registry = {"version": 1, "sounds": [{"name": f"mech_{name}", "set": "mech",
+                    "file": "audio/voice.wav", "voice": True}], "images": [
+                    {"name": f"icon_{name}_{color}", "file": "icons/own.zimg"}
+                    for color in ("red", "green", "yellow", "grey")]}
+        source = write_source(self.root / name, {
+            "schema_version": 3, "game_id": "mw3", "id": name, "name": name,
+            "version": "0.1.0", "gameplay": {"root": "mod"}}, {
+            "mod/mod.txt": f"name={name}\n",
+            "mod/zbd/named-overlays.json": json.dumps(registry)})
+        wave = struct.pack("<4sI4s4sIHHIIHH4sI", b"RIFF", 38, b"WAVE", b"fmt ", 16,
+                           1, 1, 8000, 8000, 1, 8, b"data", 2) + bytes([31, 31])
+        image = struct.pack("<IHHIHHBBH", 9, 1, 1, 0, 1, 0, 0, 255, 0xf800)
+        for relative, data in {"audio/voice.wav": wave, "icons/own.zimg": image}.items():
+            file = source / "mod" / relative
+            file.parent.mkdir(parents=True, exist_ok=True)
+            file.write_bytes(data)
+        return source
+
+    def test_named_overlay_packs_build_independently_and_check_clean(self) -> None:
+        for name in ("alpha", "beta"):
+            source = self.named_source(name)
+            before = tree_digest(source)
+            archive = pack_builder.build_pack(source, self.output)
+            extracted = unpack(archive, self.root / f"unpacked-{name}")
+            self.assertEqual(check_pack.check_pack(extracted), [])
+            registry = json.loads((extracted / "mod/zbd/named-overlays.json").read_text())
+            self.assertEqual([row["name"] for row in registry["sounds"]], [f"mech_{name}"])
+            self.assertEqual(len(registry["images"]), 4)
+            self.assertEqual(tree_digest(source), before)
+
+    def test_named_overlay_invalid_sources_produce_no_archive(self) -> None:
+        source = self.named_source("alpha")
+        registry_file = source / "mod/zbd/named-overlays.json"
+        good = registry_file.read_text()
+        invalid = ["{", " " * 1_048_577,
+                   good.replace('"version": 1', '"version": 2'),
+                   good.replace('"version": 1', '"version": true'),
+                   good.replace('"version": 1', '"version": 1, "version": 1'),
+                   good.replace("icon_alpha_red", "icon_alpha_green"),
+                   good.replace('"voice": true', '"voice": 1'),
+                   good.replace("mech_alpha", "MECH_ALPHA")]
+        for file in ("../out.wav", "/out.wav", "C:/out.wav", "audio//voice.wav", "audio/con.wav",
+                     "audio/./voice.wav", "audio/voice..wav/", "audio/missing.wav"):
+            invalid.append(good.replace("audio/voice.wav", file))
+        many = json.loads(good)
+        many["sounds"] *= 257
+        invalid.append(json.dumps(many))
+        for index, raw in enumerate(invalid):
+            with self.subTest(case=index):
+                registry_file.write_text(raw)
+                with self.assertRaises(pack_builder.PackBuildError) as raised:
+                    pack_builder.build_pack(source, self.output)
+                self.assertIn("named-overlay-invalid", {p.code for p in raised.exception.problems})
+                self.assertEqual(written_archives(self.output), [])
+        registry_file.write_text(good)
+        image = source / "mod/icons/own.zimg"
+        wave = source / "mod/audio/voice.wav"
+        for file in (image, wave):
+            original = file.read_bytes()
+            bad = [b"bad", original + b"extra"]
+            if file == image:
+                # Matching-length bad index and a forbidden global palette.
+                bad.extend([original[:16] + b"\x01" + original[17:], b"\x19" + original[1:]])
+            bad.append(bytes(8 * 1024 * 1024 + 1))
+            for raw in bad:
+                with self.subTest(file=file.name, size=len(raw)):
+                    file.write_bytes(raw)
+                    with self.assertRaises(pack_builder.PackBuildError):
+                        pack_builder.build_pack(source, self.output)
+                    self.assertEqual(written_archives(self.output), [])
+            file.write_bytes(original)
 
     def test_valid_example_packs_build_unpack_and_check_clean(self) -> None:
         for fixture in sorted((EXAMPLES / "valid").iterdir()):

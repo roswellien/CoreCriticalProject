@@ -56,6 +56,7 @@ launcher use the same codes, so a pack author sees the same word everywhere.
 | `path-unsafe` | A path could leave the pack folder or is not portable | error | Pack check |
 | `payload-executable` | The pack holds a program, script or library | error | Pack check |
 | `gameplay-root-invalid` | `gameplay.root` has no `mod.txt` listed in `files` | error | Pack check |
+| `named-overlay-invalid` | A gameplay-root named registry or its declared media violates the additive overlay contract | error | Pack check |
 | `visual-target-invalid` | A visual's `target` does not follow the target grammar | error | Pack check |
 | `visual-file-undeclared` | A visual names a file that is not in `files` | error | Pack check |
 | `visual-needs-gameplay` | A visual says it needs the pack's gameplay payload and there is none | error | Pack check |
@@ -187,6 +188,76 @@ number is not assigned here. Runtime profile checks are required even with that 
   checker passes `parse_constant` and refuses them.
 - **Multiplayer.** A pack with a `gameplay` section counts toward the multiplayer match
   check. A pack with only `visuals` never does.
+
+### Additive named sounds and images
+
+A gameplay pack may declare `<gameplay.root>/zbd/named-overlays.json` and its
+referenced files in the ordinary `files` table. The builder checks these files;
+no new manifest field or schema version is needed. Visual-only packs do not mount
+this registry. The closed [version 1 schema](schemas/named-overlays-v1.schema.json)
+describes its fields. For example (paths are relative to `gameplay.root`):
+
+```json
+{
+  "version": 1,
+  "sounds": [
+    {"name": "mech_example", "set": "mech", "file": "audio/example.wav", "voice": true}
+  ],
+  "images": [
+    {"name": "icon_example_green", "file": "icons/green.zimg"}
+  ]
+}
+```
+
+Declare all four `icon_<roster>_{red,green,yellow,grey}` records for a new mech.
+Its voice is `mech_<model>`; roster and model may differ. A file may serve several
+records. These records add names without replacing `sounds.zrd` or `rimage.zbd`.
+Existing whole-bank overrides still replace whole banks.
+
+- Names use lowercase ASCII letters, digits, `_` or `-`, 1..63 characters. Set
+  names also allow uppercase and must match the stock set's case (such as `MENU`).
+  Resource paths use ASCII letters/digits, `_`, `-`, `.`, `/`, at most
+  240 characters, and all contract 1 confinement rules. No links or reparse points
+  in any path component. Resources come only from the declaring gameplay root;
+  a missing file cannot borrow another pack's resource.
+- First enabled gameplay root wins **per name**, then the existing stock bank.
+  Duplicate names within either array or duplicate JSON keys refuse the registry.
+  Reordering and remounting use the existing restart boundary. No files are deleted.
+  A malformed registry is refused as a unit with `named overlays refused` in the
+  runtime log. The checker emits `named-overlay-invalid`. A media failure after
+  registration leaves its winning name unavailable, with a diagnostic.
+- A sound extends an existing named sound set (`mech` for mech voices). An unknown
+  set refuses that sound with a diagnostic. Version 1 defines no new sets, subsets,
+  groups, search paths, device settings or callbacks. Existing groups retain their
+  ownership and resolve sound references through the ordinary name lookup. A sound
+  winner shadows stock sounds and groups through that lookup even while unloaded.
+  Optional `voice` and `looped` default false; `volume` defaults 1, finite in 0..1.
+- WAVs end in `.wav`: canonical 44-byte PCM headers, mono/stereo, 8/16-bit,
+  8000..48000 Hz, positive whole sample frames and exact RIFF/data/file sizes.
+  Additional chunks, compressed audio and cue tables are outside this version.
+  Set loading reads samples lazily, and existing set unload retires buffers/queues.
+  Metadata lives until sound sets are freed.
+- Images end in `.zimg`: one native texture record, with the 16-byte little-endian
+  header `uint32 flags; int16 width,height; uint32 auxiliary; int16 palette_count,
+  stretch`. Set RGB565 bit `0x01`; only native alpha bits `0x02`, `0x04`, `0x08`
+  may accompany it. Dimensions are 1..1024, palette count 0..256, stretch 0..3.
+  Follow with width*height RGB565 pixels (no palette), or width*height byte indices
+  (inline palette); then width*height alpha bytes when bit `0x08` is set; then
+  palette_count RGB565 colors. Exact size, valid indices, no global palette and no
+  serialized ownership flags. Pixels load lazily through the native image lookup;
+  each texture owns its buffers/palette and survives registry retirement until
+  freed normally. Native RGB555 conversion still applies. World/mech texture-bank
+  lookups do not use these records.
+- Limits: 1 MiB per JSON registry, depth 8, 256 sounds and 256 images per root,
+  8 MiB per WAV, 3,146,256 bytes per image. Across a snapshot: inspect at most 64
+  mounted mod roots, read at most 4 MiB registry text plus one bounded overflow
+  candidate, admit at most 4096 records and 64 MiB media/decoded buffer bytes.
+  Charge each record, including shared references and losing candidates. Header
+  admission precedes allocation, and lazy reads recheck paths, sizes and headers.
+- Multiplayer hashes include canonical **sound definitions** from these gameplay
+  registries. Image records, `.zimg` pixels and WAV samples remain cosmetic and
+  excluded. Mech rows and gameplay definitions retain their existing hashes.
+  Pure visual bindings remain outside gameplay matching.
 
 ### Settled questions
 

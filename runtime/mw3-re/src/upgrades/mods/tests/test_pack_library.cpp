@@ -32,6 +32,11 @@
 #include "upgrades/editor/save_as.h"
 #include "upgrades/mods/campaign_entries.h"
 #include "upgrades/mods/mods_delete.h"
+#include "upgrades/mods/named_overlays.h"
+#include "gamez/zimage/zimg_library.h"
+#include "gamez/zsound/zsnd.h"
+#include "gamez/zreader/zreader.h"
+#include "platform/silent_sound.h"
 
 namespace {
 namespace fs = std::filesystem;
@@ -1083,4 +1088,390 @@ TEST(model_library_review_json_decode_budget_counts_shared_geometry) {
                              vertices + "],\"polygons\":[],\"lights\":[]}]}";
   EXPECT(shared.size() < 1024 * 1024);
   EXPECT(!mech3::model_library_json::decoded_size(shared, &size));
+}
+
+
+namespace {
+// All bytes below are authored fixtures: no installed media and no skipped cases.
+void overlay_word(std::string& bytes, uint32_t value, size_t count = 4) {
+  for (size_t i = 0; i < count; ++i) bytes += static_cast<char>(value >> (8 * i));
+}
+std::string overlay_wave(uint8_t sample) {
+  std::string bytes = "RIFF";
+  overlay_word(bytes, 38);
+  bytes += "WAVEfmt ";
+  overlay_word(bytes, 16);
+  overlay_word(bytes, 1, 2);
+  overlay_word(bytes, 1, 2);
+  overlay_word(bytes, 8000);
+  overlay_word(bytes, 8000);
+  overlay_word(bytes, 1, 2);
+  overlay_word(bytes, 8, 2);
+  bytes += "data";
+  overlay_word(bytes, 2);
+  bytes += static_cast<char>(sample);
+  bytes += static_cast<char>(sample);
+  return bytes;
+}
+std::string overlay_image(uint16_t color, bool indexed = false) {
+  std::string bytes;
+  overlay_word(bytes, 9);  // RGB565 plus a full alpha plane, no global palette
+  overlay_word(bytes, 1, 2);
+  overlay_word(bytes, 1, 2);
+  overlay_word(bytes, 0);
+  overlay_word(bytes, indexed ? 1 : 0, 2);
+  overlay_word(bytes, 0, 2);
+  if (indexed) bytes += '\0';
+  else overlay_word(bytes, color, 2);
+  bytes += static_cast<char>(255);
+  if (indexed) overlay_word(bytes, color, 2);
+  return bytes;
+}
+std::string overlay_registry(const std::string& model, const std::string& sound = "") {
+  std::string json = "{\"version\":1,\"sounds\":[{\"name\":\"" +
+      (sound.empty() ? "mech_" + model : sound) +
+      "\",\"set\":\"mech\",\"file\":\"audio/voice.wav\",\"voice\":true}],\"images\":[";
+  for (const char* color : {"red", "green", "yellow", "grey"}) {
+    if (json.back() != '[') json += ',';
+    json += "{\"name\":\"icon_" + model + "_" + color + "\",\"file\":\"icons/own.zimg\"}";
+  }
+  return json + "]}";
+}
+struct OverlayTest {
+  PackTest pack;
+  const zimg::State images_before = zimg::state();
+  const zsnd::Hooks sound_hooks_before = zsnd::hooks();
+  platform::SilentSoundOutput output;
+  const fs::path stock = pack.root / "stock";
+  const fs::path alpha = pack.library / "alpha/mod", beta = pack.library / "beta/mod";
+  OverlayTest() {
+    for (const auto& item : std::vector<std::pair<fs::path, std::string>>{{alpha, "alpha"}, {beta, "beta"}}) {
+      manifest(item.first.parent_path(), item.second);
+      put(item.first / "mod.txt", "name=" + item.second + "\n");
+      put(item.first / mech3::kNamedOverlayFile, overlay_registry(item.second));
+      put(item.first / "audio/voice.wav", overlay_wave(item.second == "alpha" ? 31 : 63));
+      put(item.first / "icons/own.zimg", overlay_image(item.second == "alpha" ? 0xf800 : 0x7e0, true));
+    }
+    put(stock / "zbd/sounds.zrd", "\"SYNTAX\" (2) \"SOUND_PATH\" (\"zbd\") \"SETS\" "
+        "(\"mech\" ((\"mech_thor\" \"stock.wav\") (\"mech_engine\" \"stock.wav\")) "
+        "\"common\" ((\"menu_select\" \"stock.wav\")) \"MENU\" ((\"menu_upper\" \"stock.wav\"))) "
+        "\"SOUND_GROUPS\" ((\"group_stock\" (\"mech_thor\")))");
+    put(stock / "zbd/stock.wav", overlay_wave(127));
+    // Tiny stock image bank with one inline-palette texture.
+    std::string bank(24, '\0');
+    bank[4] = 1;
+    bank[12] = 1;
+    bank += std::string("icon_thor_green") + std::string(32 - 15, '\0');
+    overlay_word(bank, 64);
+    overlay_word(bank, 0xffffffff);
+    bank += overlay_image(0x1f, true);
+    put(stock / "zbd/rimage.zbd", bank);
+    zsnd::state() = {};
+    zsnd::hooks() = {};
+    zsnd::hooks().output = &output;
+    zrdr::init();
+    zimg::state().dir = "zbd/";
+    mount();
+  }
+  void mount(bool reverse = false, bool only_beta = false) {
+    zutl::mounts() = {};
+    zutl::set_write_dir(pack.write);
+    if (!only_beta) zutl::mount_mod((reverse ? beta : alpha).generic_string());
+    zutl::mount_mod((reverse && !only_beta ? alpha : beta).generic_string());
+    zutl::mount(stock.generic_string());
+    zutl::mounts().confined = true;
+  }
+  void start() {
+    EXPECT(zsnd::init(0));
+    zsnd::set_archives(0);
+    EXPECT(zsnd::load(0, "zbd/sounds.zrd", nullptr, 0));
+    zimg::register_image_library(1);
+  }
+  void stop() {
+    zsnd::shutdown();
+    zsnd::state() = {};
+    zimg::free_all(1);
+  }
+  ~OverlayTest() {
+    stop();
+    zrdr::shutdown();
+    zsnd::hooks() = sound_hooks_before;
+    zimg::state() = images_before;
+  }
+  uint16_t image(const std::string& name) {
+    auto* texture = zimg::find_in_list(1, name.c_str());
+    EXPECT(texture != nullptr);
+    if (!texture) return 0;
+    EXPECT(texture->palette_count == 1 && (texture->flags & zimg::kPaletteOwned));
+    const uint16_t color = texture->palette ? texture->palette[0] : 0;
+    EXPECT(texture->alpha && texture->alpha[0] == 255);
+    zimg::free_texture(texture);
+    return color;
+  }
+  uint8_t sample(const char* name) {
+    auto* object = zsnd::find(name);
+    EXPECT(object && object->kind == 0);
+    if (!object || object->kind != 0) return 0;
+    auto* sound = static_cast<zsnd::Sound*>(object);
+    void* data = nullptr;
+    uint32_t size = 0;
+    output.lock(sound->voice.buffer, 0, 2, &data, &size, nullptr, nullptr);
+    EXPECT(data && size == 2);
+    return data && size ? static_cast<uint8_t*>(data)[0] : 0;
+  }
+};
+} // namespace
+
+TEST(named_overlays_two_independent_mechs_coexist_with_stock) {
+  OverlayTest test;
+  test.start();
+  EXPECT(!zsnd::find("mech_alpha"));  // definitions exist, buffers are still lazy
+  EXPECT(zsnd::find_set("mech")->sounds.size() == 4);
+  zsnd::load_set("mech");
+  zsnd::load_set("common");
+  EXPECT(test.sample("mech_alpha") == 31);
+  EXPECT(test.sample("mech_beta") == 63);
+  EXPECT(test.sample("mech_thor") == 127);
+  EXPECT(test.sample("menu_select") == 127);
+  EXPECT(test.sample("mech_engine") == 127);
+  EXPECT(zsnd::find("group_stock"));
+  for (const char* color : {"red", "green", "yellow", "grey"}) {
+    EXPECT(test.image(std::string("icon_alpha_") + color) == 0xf800);
+    EXPECT(test.image(std::string("icon_beta_") + color) == 0x7e0);
+  }
+  EXPECT(test.image("icon_thor_green") == 0x1f);
+  EXPECT(!zimg::find_in_list(0, "icon_alpha_green"));
+  EXPECT(zutl::mounts().confined);
+}
+
+TEST(named_overlays_first_wins_reorder_unload_and_remount) {
+  OverlayTest test;
+  // Both collide with stock, each other, and leave independent names available.
+  auto alpha = overlay_registry("alpha", "mech_thor");
+  auto beta = overlay_registry("beta", "mech_thor");
+  const auto collide = [](std::string text) {
+    const std::string old = "icon_beta_green";
+    text.replace(text.find(old), old.size(), "icon_alpha_green");
+    return text;
+  };
+  put(test.alpha / mech3::kNamedOverlayFile, alpha);
+  put(test.beta / mech3::kNamedOverlayFile, collide(beta));
+  for (bool reverse : {false, true}) {
+    test.mount(reverse);
+    test.start();
+    zsnd::load_set("mech");
+    EXPECT(test.sample("mech_thor") == (reverse ? 63 : 31));
+    EXPECT(test.image("icon_alpha_green") == (reverse ? 0x7e0 : 0xf800));
+    EXPECT(test.image("icon_beta_red") == 0x7e0);
+    EXPECT(test.image("icon_thor_green") == 0x1f);
+    zsnd::unload_set("mech");
+    EXPECT(!zsnd::find("mech_thor"));
+    zsnd::load_set("mech");
+    EXPECT(test.sample("mech_thor") == (reverse ? 63 : 31));
+    test.stop();
+  }
+  // An already returned image owns its palette past metadata retirement.
+  test.start();
+  auto* retained = zimg::find_in_list(1, "icon_alpha_green");
+  test.stop();
+  EXPECT(retained && retained->palette && retained->palette[0] == 0x7e0);
+  zimg::free_texture(retained);
+  test.mount(false, true);
+  test.start();
+  zsnd::load_set("mech");
+  EXPECT(test.sample("mech_thor") == 63);
+  EXPECT(!zimg::find_in_list(1, "icon_alpha_red"));
+  EXPECT(test.image("icon_thor_green") == 0x1f);
+  EXPECT(fs::exists(test.alpha / "audio/voice.wav"));
+  test.stop();
+  test.mount();
+  auto group_collision = overlay_registry("alpha", "group_stock");
+  group_collision.replace(group_collision.find("icon_alpha_green"), 16, "icon_thor_green");
+  put(test.alpha / mech3::kNamedOverlayFile, group_collision);
+  test.start();
+  EXPECT(!zsnd::find("group_stock"));
+  zsnd::load_set("mech");
+  EXPECT(test.sample("group_stock") == 31);
+  EXPECT(test.image("icon_thor_green") == 0xf800);
+  zsnd::unload_set("mech");
+  EXPECT(!zsnd::find("group_stock"));
+}
+
+TEST(named_overlays_refuse_malformed_and_oversized_registries) {
+  OverlayTest test;
+  const auto good = overlay_registry("alpha");
+  std::vector<std::string> bad = {"{", std::string(1024 * 1024 + 1, ' '),
+    "{\"version\":1,\"version\":1,\"sounds\":[],\"images\":[]}",
+    "{\"version\":2,\"sounds\":[],\"images\":[]}",
+    "{\"version\":true,\"sounds\":[],\"images\":[]}",
+    "{\"version\":1,\"sounds\":[],\"images\":[],\"groups\":[]}"};
+  const auto changed = [&](const std::string& from, const std::string& to) {
+    std::string text = good;
+    text.replace(text.find(from), from.size(), to);
+    return text;
+  };
+  for (const char* path : {"../outside.wav", "/absolute.wav", "C:/outside.wav", "audio//voice.wav", "audio/./voice.wav", "audio/con.wav", "audio/voice..wav/", "audio\\voice.wav"})
+    bad.push_back(changed("audio/voice.wav", path));
+  bad.push_back(changed("icon_alpha_red", "icon_alpha_green"));
+  bad.push_back(changed("true", "12"));
+  bad.push_back(changed("mech_alpha", "MECH_ALPHA"));
+  std::string many = "{\"version\":1,\"images\":[],\"sounds\":[";
+  for (int i = 0; i < 257; ++i) {
+    if (i) many += ',';
+    many += "{\"name\":\"s" + std::to_string(i) + "\",\"set\":\"mech\",\"file\":\"audio/voice.wav\"}";
+  }
+  bad.push_back(many + "]}");
+  for (size_t i = 0; i < bad.size(); ++i) {
+    std::printf("  refusal case %zu\n", i);
+    put(test.alpha / mech3::kNamedOverlayFile, bad[i]);
+    const auto records = mech3::load_named_overlays();
+    EXPECT(records.sounds.size() == 1 && records.sounds[0]->name == "mech_beta");
+    EXPECT(records.images.size() == 4);
+  }
+  put(test.alpha / mech3::kNamedOverlayFile, changed("\"mech\"", "\"unknown\""));
+  test.start();
+  EXPECT(zsnd::find_set("mech")->sounds.size() == 3);  // stock plus beta; unknown owner refused
+  test.stop();
+  put(test.alpha / mech3::kNamedOverlayFile, changed("\"mech\"", "\"MENU\""));
+  test.start();
+  zsnd::load_set("MENU");
+  EXPECT(test.sample("mech_alpha") == 31);
+}
+
+TEST(named_overlays_lazy_media_refusal_and_palette_ownership) {
+  OverlayTest test;
+  test.start();
+  // A changed winning resource is refused, without reading another pack's WAV.
+  put(test.alpha / "audio/voice.wav", "bad");
+  zsnd::load_set("mech");
+  EXPECT(!zsnd::find("mech_alpha"));
+  EXPECT(test.sample("mech_beta") == 63);
+  EXPECT(test.sample("mech_thor") == 127);
+  const auto good = overlay_image(0xf800, true);
+  std::vector<std::string> broken;
+  broken.push_back(good.substr(0, 16));
+  auto wrong = good;
+  wrong[16] = 1;  // one-entry palette, out-of-range index
+  broken.push_back(wrong);
+  wrong = good;
+  wrong[0] |= 16;  // global palettes are forbidden, even with matching size
+  broken.push_back(wrong);
+  wrong = good;
+  wrong[4] = 0;
+  broken.push_back(wrong);
+  wrong = good;
+  wrong[13] = 2;  // more than 256 palette colors
+  broken.push_back(wrong);
+  for (const auto& bytes : broken) {
+    put(test.alpha / "icons/own.zimg", bytes);
+    EXPECT(!zimg::find_in_list(1, "icon_alpha_green"));
+    EXPECT(test.image("icon_beta_green") == 0x7e0);
+  }
+  put(test.alpha / "icons/own.zimg", good);
+  zimg::state().display_format = 5;
+  EXPECT(test.image("icon_alpha_green") == 0x7c00);
+  EXPECT(zimg::state().palettes.size() == test.images_before.palettes.size());
+  test.stop();
+  // Registration bounds are independent of lazy access bounds.
+  for (bool sound : {false, true}) {
+    const auto file = test.alpha / (sound ? "audio/voice.wav" : "icons/own.zimg");
+    put(file, sound ? overlay_wave(31) : good);
+    fs::resize_file(file, sound ? 8 * 1024 * 1024 + 1 : 4 * 1024 * 1024);
+    const auto records = mech3::load_named_overlays();
+    EXPECT(records.sounds.size() == 1 && records.sounds[0]->name == "mech_beta");
+    put(file, sound ? overlay_wave(31) : good);
+  }
+}
+
+TEST(named_overlays_multiplayer_counts_definitions_but_excludes_icons_and_samples) {
+  OverlayTest test;
+  const auto hash = [&] { return mech3::mods_gameplay_hash(test.pack.write, {"alpha", "beta"}); };
+  const auto mounted_hash = [&] {
+    const auto install = test.stock.generic_string();
+    return mech3::mods_gameplay_hash(test.pack.write, {"alpha", "beta"}, &install);
+  };
+  const uint64_t before = hash(), mounted = mounted_hash();
+  EXPECT(before != 0 && mounted != 0);
+  put(test.alpha / "icons/own.zimg", overlay_image(0xffff, true));
+  put(test.alpha / "audio/voice.wav", overlay_wave(7));
+  auto registry = overlay_registry("alpha");
+  registry.replace(registry.find("icon_alpha_red"), 14, "icon_other_red");
+  put(test.alpha / mech3::kNamedOverlayFile, registry);
+  EXPECT(hash() == before && mounted_hash() == mounted);
+  put(test.alpha / mech3::kNamedOverlayFile, overlay_registry("alpha", "mech_changed"));
+  EXPECT(hash() != before && mounted_hash() != mounted);
+  put(test.alpha / mech3::kNamedOverlayFile, "{\"version\":1,\"sounds\":[],\"images\":[]}");
+  put(test.beta / mech3::kNamedOverlayFile, "{\"version\":1,\"sounds\":[],\"images\":[]}");
+  EXPECT(hash() == 0 && mounted_hash() == 0);
+}
+
+
+TEST(named_overlays_combined_budgets_are_bounded) {
+  OverlayTest test;
+  const auto empty = std::string("{\"version\":1,\"sounds\":[],\"images\":[]}");
+  // Each registry fits 1 MiB; a fifth nearly-full registry exceeds the 4 MiB aggregate.
+  const std::string padded = empty + std::string(1024 * 1024 - empty.size(), ' ');
+  zutl::mounts() = {};
+  for (int i = 0; i < 6; ++i) {
+    const auto root = test.pack.root / ("text" + std::to_string(i));
+    put(root / mech3::kNamedOverlayFile, i < 5 ? padded : overlay_registry("alpha"));
+    put(root / "audio/voice.wav", overlay_wave(31));
+    put(root / "icons/own.zimg", overlay_image(0xf800));
+    zutl::mount_mod(root.generic_string());
+  }
+  EXPECT(mech3::load_named_overlays().sounds.empty());
+  // Individual files fit, but repeated resources still charge the aggregate.
+  std::string large;
+  overlay_word(large, 1);
+  overlay_word(large, 1024, 2);
+  overlay_word(large, 1024, 2);
+  overlay_word(large, 0);
+  overlay_word(large, 0);
+  large.resize(16 + 2 * 1024 * 1024, '\0');
+  put(test.alpha / "icons/large.zimg", large);
+  std::string json = "{\"version\":1,\"sounds\":[],\"images\":[";
+  for (int i = 0; i < 33; ++i) {
+    if (i) json += ',';
+    json += "{\"name\":\"icon" + std::to_string(i) + "\",\"file\":\"icons/large.zimg\"}";
+  }
+  put(test.alpha / mech3::kNamedOverlayFile, json + "]}");
+  test.mount();
+  auto records = mech3::load_named_overlays();
+  EXPECT(records.images.size() == 4 && records.sounds.size() == 1);
+  // Combined media ceiling across independent roots, not just within one registry.
+  const auto last = json.find(",{\"name\":\"icon16\"");
+  json.erase(last, json.size() - last);
+  json += "]}";
+  put(test.alpha / mech3::kNamedOverlayFile, json);
+  put(test.beta / mech3::kNamedOverlayFile, json);
+  put(test.beta / "icons/large.zimg", large);
+  records = mech3::load_named_overlays();
+  EXPECT(records.images.size() == 16 && records.sounds.empty());
+  // Counts also have a cross-root ceiling independent of the media byte budget.
+  std::string many = "{\"version\":1,\"sounds\":[";
+  for (int i = 0; i < 256; ++i) {
+    if (i) many += ',';
+    many += "{\"name\":\"sound" + std::to_string(i) + "\",\"set\":\"mech\",\"file\":\"voice.wav\"}";
+  }
+  many += "],\"images\":[";
+  for (int i = 0; i < 256; ++i) {
+    if (i) many += ',';
+    many += "{\"name\":\"icon" + std::to_string(i) + "\",\"file\":\"own.zimg\"}";
+  }
+  many += "]}";
+  zutl::mounts() = {};
+  for (int i = 0; i < 9; ++i) {
+    const auto root = test.pack.root / ("count" + std::to_string(i));
+    put(root / mech3::kNamedOverlayFile, many);
+    put(root / "voice.wav", overlay_wave(31));
+    put(root / "own.zimg", overlay_image(0xf800));
+    zutl::mount_mod(root.generic_string());
+  }
+  records = mech3::load_named_overlays();
+  EXPECT(records.sounds.size() == 2048 && records.images.size() == 2048);
+  // The 65th root is never inspected, even if the earlier roots have no registry.
+  zutl::mounts() = {};
+  for (int i = 0; i < 64; ++i) zutl::mount_mod((test.pack.root / ("none" + std::to_string(i))).generic_string());
+  zutl::mount_mod(test.beta.generic_string());
+  EXPECT(mech3::load_named_overlays().sounds.empty());
 }

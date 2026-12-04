@@ -500,6 +500,93 @@ def _hud_registry_problems(
     return problems
 
 
+
+def _named_overlay_problems(
+    pack_folder: Path, manifest: dict[str, Any], file_table: dict[str, Any]
+) -> list[Problem]:
+    """Validate additive gameplay-root records, never visual-only payloads."""
+    gameplay = manifest.get("gameplay")
+    if not gameplay or not path_is_safe(gameplay["root"]):
+        return []
+    root = gameplay["root"]
+    relative = f"{root}/zbd/named-overlays.json"
+    path = pack_folder / relative
+    if not path.exists() and not path.is_symlink():
+        return []
+    try:
+        _refuse_links(pack_folder, relative, "named registry")
+        if relative not in file_table:
+            raise ValueError("declare the named registry in files")
+        if path.stat().st_size > 1_048_576:
+            raise ValueError("registry exceeds 1 MiB")
+        with path.open("rb") as stream:
+            raw = stream.read(1_048_577)
+        if len(raw) > 1_048_576:
+            raise ValueError("registry exceeds 1 MiB")
+        registry = json.loads(raw.decode("utf-8"), object_pairs_hook=_reject_duplicate_keys,
+                              parse_constant=_reject_non_json_constant)
+        schema = json.loads((REPO_ROOT / "docs/packs/schemas/named-overlays-v1.schema.json").read_text())
+        violations = json_schema_subset.find_violations(registry, schema)
+        if violations:
+            raise ValueError(f"{violations[0].path}: {violations[0].message}")
+        total = 0
+        for kind in ("sounds", "images"):
+            names: set[str] = set()
+            for record in registry[kind]:
+                if record["name"] in names:
+                    raise ValueError(f"duplicate {kind} name {record['name']}")
+                names.add(record["name"])
+                resource = record["file"]
+                sound = kind == "sounds"
+                suffix = ".wav" if sound else ".zimg"
+                if not path_is_safe(resource) or not resource.endswith(suffix):
+                    raise ValueError(f"unsafe or wrong-extension {kind} resource")
+                declared = f"{root}/{resource}"
+                if declared not in file_table:
+                    raise ValueError(f"declare {declared} in files")
+                _refuse_links(pack_folder, declared, "named media")
+                media = pack_folder / declared
+                metadata = media.stat()
+                if not stat.S_ISREG(metadata.st_mode):
+                    raise ValueError("named media must be a regular file")
+                size = metadata.st_size
+                limit = 8 * 1024 * 1024 if sound else 16 + 1024 * 1024 * 3 + 512
+                if size > limit:
+                    raise ValueError("named media exceeds its file byte limit")
+                total += size
+                if total > 64 * 1024 * 1024:
+                    raise ValueError("named media exceeds 64 MiB per registry")
+                with media.open("rb") as stream:
+                    header = stream.read(44 if sound else 16)
+                    if len(header) != (44 if sound else 16):
+                        raise ValueError("truncated named media header")
+                    if sound:
+                        (riff, riff_size, wave, fmt, fmt_size, codec, channels, rate,
+                         byte_rate, align, bits, data, samples) = struct.unpack("<4sI4s4sIHHIIHH4sI", header)
+                        if not (riff == b"RIFF" and wave == b"WAVE" and fmt == b"fmt " and
+                                fmt_size == 16 and codec == 1 and data == b"data" and
+                                channels in (1, 2) and bits in (8, 16) and 8000 <= rate <= 48000 and
+                                align == channels * (bits // 8) and byte_rate == rate * align and
+                                samples > 0 and samples % align == 0 and
+                                size == 44 + samples and riff_size == size - 8):
+                            raise ValueError("supply a canonical exact-size PCM WAV")
+                    else:
+                        flags, width, height, _, palette, stretch = struct.unpack("<IHHIHH", header)
+                        if not (flags & 1 and not flags & ~15 and 1 <= width <= 1024 and
+                                1 <= height <= 1024 and palette <= 256 and stretch <= 3):
+                            raise ValueError("invalid zimg dimensions, flags, palette or stretch")
+                        pixels = width * height
+                        needed = 16 + pixels * (1 if palette else 2) + (pixels if flags & 8 else 0) + palette * 2
+                        if size != needed:
+                            raise ValueError("supply exact zimg pixels, alpha and inline palette")
+                        if palette:
+                            indices = stream.read(pixels)
+                            if len(indices) != pixels or max(indices) >= palette:
+                                raise ValueError("zimg pixel index exceeds its inline palette")
+    except (OSError, ValueError, RecursionError) as error:
+        return [Problem("named-overlay-invalid", f"{relative}: {error}")]
+    return []
+
 def check_pack(pack_folder: Path) -> list[Problem]:
     """Every contract 1 and contract 4 problem in a pack; an empty list means valid."""
     manifest_path = pack_folder / MANIFEST_NAME
@@ -530,6 +617,7 @@ def check_pack(pack_folder: Path) -> list[Problem]:
     problems += _file_table_problems(pack_folder, file_table)
     problems += _gameplay_problems(manifest, file_table)
     problems += _visual_problems(pack_folder, manifest, file_table)
+    problems += _named_overlay_problems(pack_folder, manifest, file_table)
     return problems
 
 

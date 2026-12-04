@@ -1,6 +1,7 @@
 #pragma once
 #include <cstdint>
 #include <list>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -8,6 +9,7 @@
 
 namespace zrdr { struct Node; }
 namespace zutl_zar { struct Archive; }
+namespace mech3 { struct NamedSound; }
 
 // C:\zipper\GameZMech3\zSound\: the sound effects, voices and their 3D
 // placement (docs/sound.md). The original's source files are zsnd_play.cpp,
@@ -91,6 +93,7 @@ struct Sound : Object {
   std::vector<Voice*> dups;    // +0x94 count, +0x98  duplicates, at most kMaxDuplicates
   Format formats[3];           // +0x9c  HIGH, MED, LOW
   void* user = nullptr;        // +0xcc  the load callback's result
+  std::shared_ptr<const mech3::NamedSound> overlay;  // ours: immutable owning-root metadata
 };
 
 // A named set of sounds (0x18 bytes), loaded and unloaded together.

@@ -2,12 +2,15 @@
 // DirectSound device (docs/sound.md section 1).
 #include <cstdio>
 #include <cstring>
+#include <algorithm>
+#include <set>
 
 #include "gamez/zerror/zerr.h"
 #include "gamez/zreader/zreader.h"
 #include "gamez/zsound/zsnd.h"
 #include "gamez/zsound/zsnd_cd.h"
 #include "gamez/zutil/zfix.h"
+#include "upgrades/mods/named_overlays.h"
 
 namespace zsnd {
 
@@ -59,6 +62,34 @@ void read_playback(zrdr::Node* pf, const char* key, int i) {
 }
 
 bool has(zrdr::Node* n, const char* key) { return zrdr::find(n, key) != nullptr; }
+
+void append_named_sounds() {
+  std::set<std::string> winners;
+  for (const auto& record : mech3::load_named_overlays().sounds) {
+    Set* owner = find_set(record->set.c_str());
+    if (!owner) {
+      std::printf("mw3: named sound %s refused (unknown set %s)\n", record->name.c_str(), record->set.c_str());
+      continue;
+    }
+    if (!winners.insert(record->name).second) continue;
+    // This runs before any set buffers, queues or group bindings exist. Erasing
+    // stock collisions here avoids keeping a second playable copy in another set.
+    for (Set* set : g_state.sets) {
+      auto& sounds = set->sounds;
+      sounds.erase(std::remove_if(sounds.begin(), sounds.end(), [&](const Sound& sound) {
+        return sound.name && record->name == sound.name;
+      }), sounds.end());
+    }
+    Sound sound;
+    sound.overlay = record;
+    sound.name = record->name.c_str();
+    sound.file = record->file.c_str();
+    sound.volume = record->volume;
+    sound.flags = (record->voice ? kVoice : 0) | (record->looped ? kLooped : 0);
+    owner->sounds.push_back(std::move(sound));
+    std::printf("mw3: named sound %s registered in set %s\n", record->name.c_str(), owner->name.c_str());
+  }
+}
 }  // namespace
 
 State& state() { return g_state; }
@@ -205,7 +236,10 @@ int32_t load(uint32_t window, const char* name, LoadFn fn, int32_t demo) {
   }
   int32_t syntax = 0;
   if (!zrdr::get_int(st.root, "SYNTAX", &syntax)) syntax = 1;
-  if (syntax == 2) read_syntax2(st.root, fn, demo);  // syntax 1 reads nothing here
+  if (syntax == 2) {
+    read_syntax2(st.root, fn, demo);  // syntax 1 reads nothing here
+    append_named_sounds();
+  }
   return 1;
 }
 

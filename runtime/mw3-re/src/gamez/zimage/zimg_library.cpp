@@ -12,12 +12,58 @@
 #include "gamez/zutil/zfix.h"
 #include "gamez/zutil/zutl_path.h"
 #include "platform/file_position.h"
+#include "upgrades/mods/named_overlays.h"
 
 namespace zimg {
 
 namespace {
 State g_state;
 std::vector<Library*> g_libraries[2];  // 0x006384f0 (head 0x006384f4, count 0x006384f8), 0x00638500
+std::vector<mech3::NamedResource> g_named_images;
+std::set<std::string> g_named_image_loads;
+
+Texture* load_named_image(const mech3::NamedResource& record) {
+  const auto bytes = mech3::read_named_resource(record, false);
+  const auto half = [&](size_t at) {
+    return uint16_t(static_cast<unsigned char>(bytes[at])) |
+           uint16_t(static_cast<unsigned char>(bytes[at + 1])) << 8;
+  };
+  auto* texture = static_cast<Texture*>(std::calloc(1, sizeof(Texture)));
+  if (!texture) return nullptr;
+  texture->width = static_cast<int16_t>(half(4));
+  texture->height = static_cast<int16_t>(half(6));
+  texture->width_again = texture->width;
+  texture->pixel_count = texture->width * texture->height;
+  texture->flags = static_cast<uint8_t>(bytes[0]);
+  texture->unk_08 = static_cast<uint8_t>(bytes[8]);
+  texture->palette_count = static_cast<int16_t>(half(12));
+  texture->stretch = static_cast<int16_t>(half(14));
+  size_t at = 16;
+  const size_t pixels = texture->pixel_count;
+  const size_t pixel_bytes = pixels * (texture->palette_count ? 1 : 2);
+  texture->pixels = std::malloc(pixel_bytes);
+  texture->flags |= kPixelsOwned;
+  if (texture->pixels) std::memcpy(texture->pixels, bytes.data() + at, pixel_bytes);
+  at += pixel_bytes;
+  if (texture->flags & kFullAlpha) {
+    texture->alpha = static_cast<uint8_t*>(std::malloc(pixels));
+    texture->flags |= kAlphaOwned;
+    if (texture->alpha) std::memcpy(texture->alpha, bytes.data() + at, pixels);
+    at += pixels;
+  }
+  if (texture->palette_count) {
+    const size_t palette_bytes = size_t(texture->palette_count) * 2;
+    texture->palette = static_cast<uint16_t*>(std::malloc(palette_bytes));
+    texture->flags |= kPaletteOwned;
+    if (texture->palette) std::memcpy(texture->palette, bytes.data() + at, palette_bytes);
+  }
+  if (!texture->pixels || ((texture->flags & kFullAlpha) && !texture->alpha) ||
+      (texture->palette_count && !texture->palette)) {
+    free_texture(texture);
+    return nullptr;
+  }
+  return texture;
+}
 
 bool exists(const char* name) {
   if (g_state.file_exists) return g_state.file_exists(name);
@@ -85,7 +131,11 @@ Library* new_image_library(const char* name, int32_t variant, bool r_prefix) {
 
 // Mech3.exe 1.2 @ 0x005184c0
 int32_t register_image_library(int32_t on) {
-  if (on) new_image_library("image", 0, true);
+  if (on) {
+    new_image_library("image", 0, true);
+    g_named_images = mech3::load_named_overlays().images;
+    g_named_image_loads.clear();
+  }
   return 1;
 }
 
@@ -107,6 +157,24 @@ void close(Library& lib) {
 
 // Mech3.exe 1.2 @ 0x00518d60
 Texture* find_in_list(int list, const char* name) {
+  if (list == 1 && g_state.enabled && name) {
+    for (const auto& record : g_named_images) {
+      if (crt::msvc_stricmp(record.name.c_str(), name) != 0) continue;
+      try {
+        Texture* texture = load_named_image(record);
+        if (texture && g_state.display_format == 5) {
+          if (texture->palette_count) to_555(texture->palette, texture->palette_count);
+          else to_555(static_cast<uint16_t*>(texture->pixels), texture->pixel_count);
+        }
+        if (texture && g_named_image_loads.insert(record.name).second)
+          std::printf("mw3: named image %s loaded\n", record.name.c_str());
+        return texture;
+      } catch (const std::exception& error) {
+        std::printf("mw3: named image %s refused (%s)\n", record.name.c_str(), error.what());
+        return nullptr;
+      }
+    }
+  }
   for (Library* lib : g_libraries[list])
     if (Texture* t = load(*lib, name)) return t;
   return nullptr;
@@ -406,6 +474,10 @@ void free_texture(Texture* t) {
 
 // Mech3.exe 1.2 @ 0x005186b0 (ECX the list)
 void free_all(int list) {
+  if (list == 1) {
+    g_named_images.clear();
+    g_named_image_loads.clear();
+  }
   close_all(list);
   for (Library* lib : library_list(list)) {
     std::free(lib->entries);  // 0x00518760
