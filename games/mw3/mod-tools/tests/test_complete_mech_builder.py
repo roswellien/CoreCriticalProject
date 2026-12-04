@@ -71,6 +71,10 @@ class CompleteMechBuilderTests(unittest.TestCase):
             ("bastion", "unused-image", "bastion_unused"),
             ("bastion", "sound", "bastion_unused_alias"),
             ("bastion", "image", "bastion_unused_alias"),
+            ("icon", "model", ""),
+            ("icon_thor", "image", "icon_thor_red"),
+            ("bastion", "node", "mac_trc.flt"),
+            ("bastion", "node", "foreign_print.flt"),
         ]
         builder = self.builder()
         for index, (model, kind, name) in enumerate(cases):
@@ -123,6 +127,11 @@ class CompleteMechBuilderTests(unittest.TestCase):
                         record["file"] = "audio/unused.wav" if sound else "icons/unused.zimg"
                         shutil.copyfile(original, mod / record["file"])
                     overlays["sounds" if sound else "images"].append(record)
+                    if name == "icon_thor_red":
+                        materials = mod / "zbd/mechlib/materials.json"
+                        materials.write_text(
+                            json.dumps([{"Textured": {"texture_name": name, "ptr": 0}}])
+                        )
                 elif kind == "effect-set":
                     overlays["sounds"].append(
                         {"name": "bastion_tone", "set": name, "file": "audio/voice.wav"}
@@ -147,11 +156,18 @@ class CompleteMechBuilderTests(unittest.TestCase):
                     (mod / f"zbd/motion/{model}_walk.json").rename(
                         mod / "zbd/motion/thor_walk.json"
                     )
+                elif kind == "node":
+                    for path in mod.rglob("*"):
+                        if path.is_file() and path.suffix in (".json", ".zrd"):
+                            path.write_bytes(
+                                path.read_bytes().replace(b"bastion_print.flt", name.encode())
+                            )
+                    (mod / "zbd/anim/bastion_print.flt.json").rename(mod / f"zbd/anim/{name}.json")
                 registry.write_text(json.dumps(overlays))
                 output = self.root / f"refused-{index}"
                 expected = "cannot replace"
                 if kind == "model":
-                    expected = "stock soil namespace"
+                    expected = f"stock {model} namespace"
                 elif kind == "effect-set":
                     expected = "requires a loaded mech/common set"
                 elif kind.endswith("-set"):
@@ -196,6 +212,33 @@ class CompleteMechBuilderTests(unittest.TestCase):
             source, self.root / "mixed-case", native_runtime=runtime, stock_root=stock
         )
         self.assertTrue(archive.is_file())
+        # An otherwise owned image must not shadow even an unused stock entry.
+        image_bank = stock / "ZBD/rimage.zbd"
+        original = image_bank.read_bytes()
+        data = bytearray(original)
+        self.assertGreater(struct.unpack_from("<i", data, 12)[0], 0)
+        data[24:56] = b"BASTION_STOCK_IMAGE".ljust(32, b"\0")
+        image_bank.write_bytes(data)
+        owned_source = self.root / "owned-image-source"
+        shutil.copytree(source, owned_source)
+        mod = owned_source / "payload/mod"
+        registry = mod / "zbd/named-overlays.json"
+        overlays = json.loads(registry.read_text())
+        overlays["images"].append({"name": "bastion_stock_image", "file": "icons/red.zimg"})
+        registry.write_text(json.dumps(overlays))
+        (mod / "zbd/mechlib/materials.json").write_text(
+            json.dumps([{"Textured": {"texture_name": "bastion_stock_image", "ptr": 0}}])
+        )
+        try:
+            with self.subTest(collision="stock image, case-insensitive"):
+                output = self.root / "image-collision"
+                with self.assertRaisesRegex(pack_builder.PackBuildError, "cannot replace.*image"):
+                    builder.build_complete_mech(
+                        owned_source, output, native_runtime=runtime, stock_root=stock
+                    )
+                self.assertEqual(list(output.glob("*.mw3pack")), [])
+        finally:
+            image_bank.write_bytes(original)
         # Reserve a valid admitted bank entry even when no stock share uses it.
         bank = stock / "ZBD/motion.zbd"
         data = bytearray(bank.read_bytes())
@@ -215,6 +258,31 @@ class CompleteMechBuilderTests(unittest.TestCase):
                 source, self.root / "motion-collision", native_runtime=runtime, stock_root=stock
             )
         self.assertEqual(list((self.root / "motion-collision").glob("*.mw3pack")), [])
+
+    @unittest.skipUnless(
+        os.environ.get("MW3_COMPLETE_RUNTIME") and os.environ.get("MW3_COMPLETE_STOCK"),
+        "requires the built native checker and admitted stock",
+    )
+    def test_case_mismatched_stock_root(self):
+        stock = self.root / "MixedCaseStock"
+        shutil.copytree(Path(os.environ["MW3_COMPLETE_STOCK"]), stock)
+        # Invoke the checker directly: Path.resolve in the builder can repair
+        # the caller's spelling before the native --install entry sees it.
+        result = subprocess.run(
+            [
+                os.environ["MW3_COMPLETE_RUNTIME"],
+                "--check-mech-source",
+                str(TOOLS.parents[2] / "tests/fixtures/complete-mech"),
+                "--install",
+                (stock.parent / "mIXEDcASEsTOCK").as_posix(),
+            ],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=180,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("mech-source-v1: valid", result.stdout.splitlines())
 
     def test_incomplete_mech_is_refused_without_an_archive(self):
         source = self.root / "source"

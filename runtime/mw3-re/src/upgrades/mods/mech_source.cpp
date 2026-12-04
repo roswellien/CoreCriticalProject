@@ -2,6 +2,8 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <fstream>
 #include <memory>
 #include <nlohmann-json/json.hpp>
@@ -296,7 +298,8 @@ struct Context {
     std::map<std::string, WeaponLab> weapons;
     std::set<std::string> absent_services;
     std::map<std::string, bool> checked_sounds;
-    std::set<std::string> stock_sounds, stock_sound_sets, stock_motions, stock_effect_names;
+    std::set<std::string> stock_sounds, stock_sound_sets, stock_motions, stock_effect_names,
+        stock_images;
     std::set<std::string> used_sounds, used_images;
     std::vector<std::string> *notes;
 
@@ -515,6 +518,30 @@ struct Context {
             zutl_zar::destroy(archive);
             require(opened, "stock motion bank unreadable");
         }
+        // Image lookup ignores case and overlays precede the stock image bank.
+        // Reserve its whole admitted table, including images this source never uses.
+        for (const auto &stock : stocks) {
+            StockReadScope image_scope({stock});
+            struct ImageBankLease {
+                zimg::State saved = std::move(zimg::state());
+                zimg::Library library{};
+                ~ImageBankLease() {
+                    zimg::close(library);
+                    std::free(library.entries);
+                    for (auto *palette : zimg::state().palettes)
+                        std::free(palette);
+                    zimg::state() = std::move(saved);
+                }
+            } bank;
+            zimg::state() = {};
+            zimg::state().dir = "zbd/";
+            std::snprintf(bank.library.name, sizeof bank.library.name, "image");
+            bank.library.r_prefix = true;
+            bank.library.needs_resolve = true;
+            require(zimg::open(bank.library), "stock image bank unreadable");
+            for (int i = 0; i < bank.library.header.texture_count; ++i)
+                stock_images.insert(content_io::lower(bank.library.entries[i].name));
+        }
     }
     void weapon(const std::string &name) {
         const auto key = content_io::lower(name);
@@ -719,6 +746,7 @@ std::string check_mech_source(const fs::path &source, const std::vector<std::str
         c.roster = identifier(c.recipe["roster"], 40);
         c.model_name = identifier(c.recipe["model"]);
         require(c.model_name != "soil", "model collides with the stock soil namespace");
+        require(c.model_name != "icon", "model collides with the stock icon namespace");
         c.payload = source / "payload";
         const auto manifest = document(read(c.payload, "pack.json", 1024 * 1024));
         require(manifest.at("schema_version") == 3, "payload requires schema 3");
@@ -800,13 +828,18 @@ std::string check_mech_source(const fs::path &source, const std::vector<std::str
             bool icon = false;
             for (const char *colour : {"red", "green", "yellow", "grey"})
                 icon |= image.name == "icon_" + c.roster + "_" + colour;
-            require(image.name.rfind(c.model_name + "_", 0) == 0 || icon,
+            const bool own_image =
+                image.name.rfind(c.model_name + "_", 0) == 0 && image.name.rfind("icon_", 0) != 0;
+            require((own_image || icon) && !c.stock_images.count(content_io::lower(image.name)),
                     "complete source cannot replace another mech/global image: " + image.name);
         }
         {
             StockReadScope stock_scope(stocks);
             for (const auto &stock : stocks) {
-                const auto folder = zutl::any_case(stock, "zbd");
+                const auto resolved_stock = zutl::any_case(stock, "");
+                require(!resolved_stock.empty() && fs::is_directory(fs::u8path(resolved_stock)),
+                        "stock root missing or not a directory: " + stock);
+                const auto folder = zutl::any_case(resolved_stock, "zbd");
                 require(!folder.empty(), "stock zbd folder missing");
                 size_t worlds = 0;
                 for (const auto &entry : fs::directory_iterator(fs::u8path(folder))) {
@@ -820,9 +853,10 @@ std::string check_mech_source(const fs::path &source, const std::vector<std::str
                     if (!c.stock_effects.count(world)) {
                         auto &defs = c.stock_effects[world];
                         const auto logical = fs::u8path(bank)
-                                                 .lexically_relative(fs::u8path(stock))
+                                                 .lexically_relative(fs::u8path(resolved_stock))
                                                  .generic_u8string();
-                        const auto bytes = read(fs::u8path(stock), logical, 64 * 1024 * 1024);
+                        const auto bytes =
+                            read(fs::u8path(resolved_stock), logical, 64 * 1024 * 1024);
                         std::vector<anim_defs::DefSpan> spans;
                         require(
                             anim_defs::def_spans(reinterpret_cast<const uint8_t *>(bytes.data()),
@@ -1018,6 +1052,8 @@ std::string check_mech_source(const fs::path &source, const std::vector<std::str
             for (const auto &entry : fs::directory_iterator(anim_folder)) {
                 const auto name = entry.path().filename().string();
                 if (name.size() >= 9 && name.substr(name.size() - 9) == ".flt.json") {
+                    require(name.rfind(c.model_name + "_", 0) == 0,
+                            "complete source cannot replace a stock/global effect node: " + name);
                     const auto node_doc = document(read(c.root, "zbd/anim/" + name));
                     for (const auto &mat : node_doc.at("materials"))
                         if (mat.contains("Textured"))

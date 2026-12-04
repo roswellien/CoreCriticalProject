@@ -99,9 +99,12 @@ Owned names use `<model>_...`, with only the exact synthesized exceptions:
 the eleven `<model><Soil>` names for step sounds and footprint effects. Overlay
 sound names use their registry's lowercase spelling; effect soil suffixes keep
 the native capitalization. Bare model prefixes do not establish ownership.
-The stock `soil` model namespace is reserved. Authored sounds, effects and
-motions cannot collide with admitted stock names, including unused stock entries.
-Gait `anim` overrides must also start with `<model>_`.
+The stock `soil` and `icon` model namespaces are reserved. Only the four own-roster
+icons may use `icon_` image names. Authored images, sounds, effects and motions
+cannot collide with admitted stock names, including unused stock entries; image
+collisions follow the native case-insensitive lookup. Gait `anim` overrides and
+authored effect-node filenames (`zbd/anim/<model>_<name>.flt.json`) must also start
+with `<model>_`.
 
 Owned voice and step sounds must use the `mech` set. Authored effect sounds may
 use `mech` or `common`, provided the set exists in stock `sounds.zrd`; these sets
