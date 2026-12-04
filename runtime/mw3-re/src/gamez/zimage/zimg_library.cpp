@@ -131,10 +131,11 @@ Library* new_image_library(const char* name, int32_t variant, bool r_prefix) {
 
 // Mech3.exe 1.2 @ 0x005184c0
 int32_t register_image_library(int32_t on) {
+  g_named_images.clear();
+  g_named_image_loads.clear();
   if (on) {
     new_image_library("image", 0, true);
     g_named_images = mech3::load_named_overlays().images;
-    g_named_image_loads.clear();
   }
   return 1;
 }
@@ -161,6 +162,9 @@ Texture* find_in_list(int list, const char* name) {
     for (const auto& record : g_named_images) {
       if (crt::msvc_stricmp(record.name.c_str(), name) != 0) continue;
       try {
+        // Like load(Library&, name), return a fresh caller-owned Texture. Sharing
+        // decoded buffers here would break free_texture; cache_fetch owns reuse
+        // and reference counting at the texture layer for both lookup paths.
         Texture* texture = load_named_image(record);
         if (texture && g_state.display_format == 5) {
           if (texture->palette_count) to_555(texture->palette, texture->palette_count);

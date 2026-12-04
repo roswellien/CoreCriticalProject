@@ -2,7 +2,9 @@
 #include "check.h"
 
 #include <algorithm>
+#include <cstddef>
 #include <cstring>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
@@ -34,6 +36,7 @@
 #include "upgrades/mods/mods_delete.h"
 #include "upgrades/mods/named_overlays.h"
 #include "gamez/zimage/zimg_library.h"
+#include "gamez/zimage/zimg_texture.h"
 #include "gamez/zsound/zsnd.h"
 #include "gamez/zreader/zreader.h"
 #include "platform/silent_sound.h"
@@ -1092,7 +1095,14 @@ TEST(model_library_review_json_decode_budget_counts_shared_geometry) {
 
 
 namespace {
-// All bytes below are authored fixtures: no installed media and no skipped cases.
+// All bytes below are authored fixtures: no installed media.
+// Native offsets vary with the STL/ABI (user is 0x180 on release Win64, not
+// the original's 0xcc). Pin the appended field against the native prefix.
+#if defined(_WIN64) && defined(_ITERATOR_DEBUG_LEVEL) && _ITERATOR_DEBUG_LEVEL == 0
+static_assert(offsetof(zsnd::Sound, user) == 0x180);
+#endif
+static_assert(offsetof(zsnd::Sound, overlay) == offsetof(zsnd::Sound, user) + sizeof(void*));
+
 void overlay_word(std::string& bytes, uint32_t value, size_t count = 4) {
   for (size_t i = 0; i < count; ++i) bytes += static_cast<char>(value >> (8 * i));
 }
@@ -1220,7 +1230,129 @@ struct OverlayTest {
     return data && size ? static_cast<uint8_t*>(data)[0] : 0;
   }
 };
+
+bool overlay_directory_link(const fs::path& link, const fs::path& target) {
+  std::error_code error;
+  fs::create_directory_symlink(target, link, error);
+  if (!error) return true;
+#if defined(_WIN32)
+  // Junctions need no symlink privilege and exercise the same reparse refusal.
+  const std::string command = "cmd /c mklink /J \"" + link.string() + "\" \"" + target.string() + "\" >nul";
+  if (std::system(command.c_str()) == 0) return true;
+#endif
+  std::printf("  SKIP link fixture: cannot create a directory link (%s)\n", error.message().c_str());
+  return false;
+}
 } // namespace
+
+TEST(named_overlays_trust_root_below_linked_ancestor) {
+  OverlayTest test;
+  const auto link = test.pack.root / "linked-library";
+  if (!overlay_directory_link(link, test.pack.library)) return;
+  zutl::mounts().mods = {(link / "alpha/mod").generic_string(), test.beta.generic_string()};
+  const auto records = mech3::load_named_overlays();
+  EXPECT(records.sounds.size() == 2 && records.images.size() == 8);
+  EXPECT(mech3::named_overlay_gameplay_part(link / "alpha/mod") ==
+         mech3::named_overlay_gameplay_part(test.alpha));
+  test.start();
+  zsnd::load_set("mech");
+  EXPECT(test.sample("mech_alpha") == 31);
+  EXPECT(test.image("icon_alpha_green") == 0xf800);
+  fs::remove(link);
+}
+
+TEST(named_overlays_refuse_links_inside_root) {
+  OverlayTest test;
+  const auto link = test.alpha / "linked-audio";
+  if (!overlay_directory_link(link, test.beta / "audio")) return;
+  auto registry = overlay_registry("alpha");
+  registry.replace(registry.find("audio/voice.wav"), 15, "linked-audio/voice.wav");
+  put(test.alpha / mech3::kNamedOverlayFile, registry);
+  const auto records = mech3::load_named_overlays();
+  EXPECT(records.sounds.size() == 1 && records.sounds[0]->name == "mech_beta");
+  EXPECT(records.images.size() == 4);
+  test.start();
+  zsnd::load_set("mech");
+  EXPECT(!zsnd::find("mech_alpha"));
+  EXPECT(test.sample("mech_beta") == 63 && test.sample("mech_thor") == 127);
+  EXPECT(test.image("icon_beta_green") == 0x7e0 && test.image("icon_thor_green") == 0x1f);
+  fs::remove(link);
+}
+
+TEST(named_overlays_report_conflicts_per_record) {
+  OverlayTest test;
+  fs::rename(test.beta / "audio/voice.wav", test.beta / "audio/beta.wav");
+  fs::rename(test.beta / "icons/own.zimg", test.beta / "icons/beta.zimg");
+  const auto own_files = [](std::string registry) {
+    registry.replace(registry.find("audio/voice.wav"), 15, "audio/beta.wav");
+    size_t at = 0;
+    while ((at = registry.find("icons/own.zimg", at)) != std::string::npos) {
+      registry.replace(at, 14, "icons/beta.zimg");
+      at += 15;
+    }
+    return registry;
+  };
+  put(test.beta / mech3::kNamedOverlayFile, own_files(overlay_registry("beta")));
+  auto listed = mech3::mods_list(test.pack.write, {"alpha", "beta"});
+  EXPECT(listed.size() == 2);
+  if (listed.size() != 2) return;
+  EXPECT(listed[1].shadowed.empty() && listed[1].conflicts_with.empty());
+  auto beta = overlay_registry("beta", "mech_alpha");
+  beta.replace(beta.find("icon_beta_green"), 15, "icon_alpha_green");
+  put(test.beta / mech3::kNamedOverlayFile, own_files(beta));
+  listed = mech3::mods_list(test.pack.write, {"alpha", "beta"});
+  EXPECT(contains(listed[1].shadowed, "zbd/named-overlays.json: sound mech_alpha"));
+  EXPECT(contains(listed[1].shadowed, "zbd/named-overlays.json: image icon_alpha_green"));
+  EXPECT(!contains(listed[1].shadowed, "image icon_beta_red"));
+  EXPECT(contains(listed[1].conflicts_with, "alpha"));
+}
+
+TEST(named_overlays_image_case_and_caller_ownership_match_stock) {
+  OverlayTest test;
+  auto registry = overlay_registry("alpha");
+  registry.replace(registry.find("icon_alpha_green"), 16, "icon_thor_green");
+  put(test.alpha / mech3::kNamedOverlayFile, registry);
+  test.start();
+  EXPECT(test.image("ICON_THOR_GREEN") == 0xf800);
+  auto* first = zimg::find_in_list(1, "ICON_ALPHA_RED");
+  auto* second = zimg::find_in_list(1, "icon_alpha_red");
+  EXPECT(first && second && first != second);
+  if (first && first->palette) first->palette[0] = 0;
+  EXPECT(second && second->palette && second->palette[0] == 0xf800);
+  zimg::free_texture(first);
+  zimg::free_texture(second);
+  const auto expect_cached = [](const char* name) {
+    const auto before = zimg::texture_load();
+    auto* one = zimg::cache_fetch(name);
+    auto* two = zimg::cache_fetch(name);
+    EXPECT(one && one == two);
+    zimg::cache_release(one);
+    zimg::cache_release(two);
+    zimg::texture_load() = before;
+  };
+  expect_cached("icon_alpha_red");
+  test.stop();
+  test.mount(false, true);
+  test.start();
+  EXPECT(test.image("ICON_THOR_GREEN") == 0x1f);
+  first = zimg::find_in_list(1, "icon_thor_green");
+  second = zimg::find_in_list(1, "ICON_THOR_GREEN");
+  EXPECT(first && second && first != second);
+  zimg::free_texture(first);
+  zimg::free_texture(second);
+  expect_cached("icon_thor_green");
+}
+
+TEST(named_overlays_unregister_clears_image_metadata) {
+  OverlayTest test;
+  test.start();
+  EXPECT(test.image("icon_alpha_green") == 0xf800);
+  zimg::register_image_library(0);
+  EXPECT(!zimg::find_in_list(1, "icon_alpha_green"));
+  EXPECT(test.image("icon_thor_green") == 0x1f);
+  zimg::register_image_library(1);
+  EXPECT(test.image("icon_alpha_green") == 0xf800);
+}
 
 TEST(named_overlays_two_independent_mechs_coexist_with_stock) {
   OverlayTest test;

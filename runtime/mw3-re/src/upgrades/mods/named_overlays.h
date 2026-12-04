@@ -34,4 +34,7 @@ std::string read_named_resource(const NamedResource& resource, bool sound);
 // Used by both saved and mounted multiplayer hashes. Only sound definitions
 // participate; icons and WAV sample bytes are cosmetic. Empty means no sounds.
 std::string named_overlay_gameplay_part(const std::filesystem::path& root);
+// Conflict reporting shares by sound/image name. Invalid registries retain the
+// whole-file key because their records cannot participate in additive lookup.
+std::vector<std::string> named_overlay_file_keys(const std::filesystem::path& root);
 } // namespace mech3

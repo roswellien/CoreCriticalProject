@@ -218,10 +218,15 @@ Existing whole-bank overrides still replace whole banks.
   names also allow uppercase and must match the stock set's case (such as `MENU`).
   Resource paths use ASCII letters/digits, `_`, `-`, `.`, `/`, at most
   240 characters, and all contract 1 confinement rules. No links or reparse points
-  in any path component. Resources come only from the declaring gameplay root;
+  at the gameplay root or in its relative path components. Trusted ancestors
+  above that root may be links (for example redirected profiles or mount points).
+  Resources come only from the declaring gameplay root;
   a missing file cannot borrow another pack's resource.
 - First enabled gameplay root wins **per name**, then the existing stock bank.
   Duplicate names within either array or duplicate JSON keys refuse the registry.
+  Image requests match names case-insensitively, as the stock image-bank lookup
+  does; registry names and conflict-reporting keys are lowercase, so differently
+  cased requests have the same winner. Sound names remain case-sensitive.
   Reordering and remounting use the existing restart boundary. No files are deleted.
   A malformed registry is refused as a unit with `named overlays refused` in the
   runtime log. The checker emits `named-overlay-invalid`. A media failure after
@@ -246,7 +251,11 @@ Existing whole-bank overrides still replace whole banks.
   palette_count RGB565 colors. Exact size, valid indices, no global palette and no
   serialized ownership flags. Pixels load lazily through the native image lookup;
   each texture owns its buffers/palette and survives registry retirement until
-  freed normally. Native RGB555 conversion still applies. World/mech texture-bank
+  freed normally. Like stock bank lookups, each direct image lookup decodes a
+  fresh caller-owned texture; there is no decoded library-lifetime cache. The
+  existing texture layer (`cache_fetch`/`cache_release`) shares and reference-counts
+  textures by the exact requested spelling for both stock and overlay images.
+  Native RGB555 conversion still applies. World/mech texture-bank
   lookups do not use these records.
 - Limits: 1 MiB per JSON registry, depth 8, 256 sounds and 256 images per root,
   8 MiB per WAV, 3,146,256 bytes per image. Across a snapshot: inspect at most 64

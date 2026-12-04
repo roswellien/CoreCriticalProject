@@ -13,7 +13,7 @@
         "required": ["name", "set", "file"],
         "properties": {
           "name": {"$ref": "#/$defs/name"},
-          "set": {"type": "string", "pattern": "^[A-Za-z0-9_-]{1,63}$"},
+          "set": {"type": "string", "pattern": "^[A-Za-z0-9_-]{1,63}(?![\\s\\S])"},
           "file": {"$ref": "#/$defs/path"},
           "voice": {"type": "boolean"},
           "looped": {"type": "boolean"},
@@ -34,7 +34,8 @@
     }
   },
   "$defs": {
-    "name": {"type": "string", "pattern": "^[a-z0-9_-]{1,63}$"},
-    "path": {"type": "string", "minLength": 1, "maxLength": 240, "pattern": "^[A-Za-z0-9_./-]+$"}
+    "name": {"type": "string", "pattern": "^[a-z0-9_-]{1,63}(?![\\s\\S])"},
+    "path": {"type": "string", "minLength": 1, "maxLength": 240, "pattern": "^[A-Za-z0-9_./-]+(?![\\s\\S])",
+      "description": "Relative to the declaring gameplay root; all contract 1 confinement rules in docs/packs/contracts.md also apply (including no dot components, reserved names, links or reparse points). The checker and runtime enforce these beyond this character pattern."}
   }
 }
