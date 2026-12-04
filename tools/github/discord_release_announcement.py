@@ -297,11 +297,13 @@ def read_hint(path):
     return hint
 
 
-def check_observer_tag(run, tag, request=read_json):
+def check_observer_tag(run, tag, request=read_json, token=""):
     branch = run.get("head_branch")
     if branch is not None and branch not in (tag, f"refs/tags/{tag}"):
         raise ChangelogError("Observer tag identity does not match the release hint")
-    ref = request(f"{API}/git/ref/tags/{tag}")
+    # Both tag reads go to GitHub's API, so they carry the token like the release read.
+    headers = release_request_headers(token)
+    ref = request(f"{API}/git/ref/tags/{tag}", headers=headers)
     if ref.get("ref") != f"refs/tags/{tag}":
         raise ChangelogError("Release tag could not be confirmed")
     obj = ref.get("object")
@@ -315,7 +317,7 @@ def check_observer_tag(run, tag, request=read_json):
             return
         if obj.get("type") != "tag":
             break
-        obj = request(f"{API}/git/tags/{sha}").get("object")
+        obj = request(f"{API}/git/tags/{sha}", headers=headers).get("object")
     raise ChangelogError("Release tag does not identify the observing commit")
 
 
@@ -391,8 +393,8 @@ def main(argv):
     activation_config(activation, dt.datetime.now(dt.UTC))
     hint = read_hint(Path(os.environ["RUNNER_TEMP"]) / "corecritical-release-hint" / "hint.json")
     upstream = event["workflow_run"]
-    check_observer_tag(upstream, hint["tag"])
     token = os.environ.get("GH_TOKEN", "")
+    check_observer_tag(upstream, hint["tag"], token=token)
     attempts = 5 if mode == "reserve" else 1
     name, payload = get_announcement(hint, activation, attempts=attempts, token=token)
     webhook = os.environ.get("DISCORD_CHANGELOG_WEBHOOK_URL", "")
