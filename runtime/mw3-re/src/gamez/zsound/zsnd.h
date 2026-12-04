@@ -1,6 +1,7 @@
 #pragma once
 #include <cstdint>
 #include <list>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -8,6 +9,7 @@
 
 namespace zrdr { struct Node; }
 namespace zutl_zar { struct Archive; }
+namespace mech3 { struct NamedSound; }
 
 // C:\zipper\GameZMech3\zSound\: the sound effects, voices and their 3D
 // placement (docs/sound.md). The original's source files are zsnd_play.cpp,
@@ -67,7 +69,9 @@ enum : uint32_t {
 
 using CueFn = void (*)(uint32_t index, Sound* sound);  // ECX index, EDX sound
 
-// One sound of a set (0xd0 bytes).
+// One sound of a set (0xd0 bytes in the original). The offsets below describe
+// that 32-bit layout; native STL containers and pointers change the port's size.
+// Our overlay metadata is appended after the original final field, user.
 struct Sound : Object {
   const char* file = nullptr;  // +0x04  WAV name, the reader's string
   const char* name = nullptr;  // +0x08
@@ -91,6 +95,7 @@ struct Sound : Object {
   std::vector<Voice*> dups;    // +0x94 count, +0x98  duplicates, at most kMaxDuplicates
   Format formats[3];           // +0x9c  HIGH, MED, LOW
   void* user = nullptr;        // +0xcc  the load callback's result
+  std::shared_ptr<const mech3::NamedSound> overlay;  // ours: immutable owning-root metadata
 };
 
 // A named set of sounds (0x18 bytes), loaded and unloaded together.

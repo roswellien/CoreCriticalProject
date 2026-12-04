@@ -100,6 +100,7 @@ add_library(mw3core STATIC
   src/gamez/zutil/zutl_zar.cpp
   src/gamez/zutil/zutl_zip.cpp
   src/gamez/zutil/zutl_json.cpp
+  src/upgrades/mods/named_overlays.cpp
   src/gamez/zsave/zsave.cpp
   src/gamez/zclass/camera.cpp
   src/gamez/zclass/class.cpp

@@ -6,6 +6,7 @@ Usage, from the repository root:
 The source folder holds a `pack.json` without `files` or `provides` — the builder
 writes both — plus the pack's payload files. The builder assembles a copy in a
 temporary folder, runs the contract 1 check from tools/packs/check_pack.py on it,
+including additive named sound/image registries under the gameplay root,
 and only when that check is clean writes `<id>-<version>.mw3pack` into the output
 folder (the current folder by default).
 

@@ -7,6 +7,7 @@
 #include "gamez/zsound/zsnd.h"
 #include "gamez/zutil/zutl_path.h"
 #include "gamez/zutil/zutl_zar.h"
+#include "upgrades/mods/named_overlays.h"
 
 namespace zsnd {
 
@@ -63,6 +64,7 @@ void read_alias(Wave& w, zutl_zar::Archive& a, const char* name) {
 // 0x0056ffc0: every sound of the set not loaded yet, from the open archive.
 int32_t load_from_archive(Set* set, zutl_zar::Archive& a) {
   for (Sound& s : set->sounds) {
+    if (s.overlay) continue;  // pack-owned WAVs never resolve through stock archives
     if (s.flags & kLoaded) continue;
     Wave w;
     w.path = s.file ? s.file : "";
@@ -185,6 +187,11 @@ Set* find_set(const char* name) {
 Object* find(const char* name) {
   State& st = state();
   if (!st.open || !name) return nullptr;
+  // An unloaded winning overlay must not reveal a stock group of the same name.
+  for (Set* set : st.sets)
+    for (Sound& sound : set->sounds)
+      if (sound.overlay && std::strcmp(sound.name, name) == 0)
+        return sound.voice.buffer ? &sound : nullptr;
   for (Set* s : st.sets)
     if (Sound* found = find_in_set(s, name)) return found;
   return find_group(name);
@@ -238,6 +245,22 @@ int32_t load_set(Set* set) {
   set_primary_format(&q);
   for (Sound& s : set->sounds) {
     if (s.flags & kLoaded) continue;
+    if (s.overlay) {
+      try {
+        const auto bytes = mech3::read_named_resource(*s.overlay, true);
+        Wave wave;
+        wave.path = s.overlay->file;
+        wave.bytes.assign(bytes.begin(), bytes.end());
+        wave.valid = wave_parse(wave);
+        if (wave.valid && wave.has_format && !wave_broken(wave) && create_buffer(&s, wave)) {
+          s.flags |= kLoaded;
+          std::printf("mw3: named sound %s loaded\n", s.name);
+        }
+      } catch (const std::exception& error) {
+        std::printf("mw3: named sound %s refused (%s)\n", s.name, error.what());
+      }
+      continue;
+    }
     const std::string p = path_find(s.file);
     if (p.empty()) continue;
     Wave w;

@@ -1,6 +1,7 @@
 #include "upgrades/mods/salvage_chance.h"
 #include "upgrades/mods/entry_archives.h"
 #include "upgrades/mods/mp_mods.h"
+#include "upgrades/mods/named_overlays.h"
 #include "upgrades/mods/marked_remove.h"
 #include "mech3/mods.h"
 #include "mech3/mod_install.h"
@@ -633,7 +634,7 @@ bool mod_file_is_gameplay(const std::string& rel) {
   auto starts = [&](const char* b) { return name.rfind(b, 0) == 0; };
   if (name == "mod.txt" || name == "strings.txt" || !zutl::mod_may_serve(rel)) return false;
   if (p.rfind("music/", 0) == 0 || p.rfind("video/", 0) == 0) return false;
-  if (ends(".png") || ends(".wav") || ends(".ogg") || ends(".txt") || ends(".avi")) return false;
+  if (ends(".png") || ends(".wav") || ends(".ogg") || ends(".txt") || ends(".avi") || ends(".zimg")) return false;
   if (ends(".zbd") && (starts("rimage") || starts("rmechtex") || starts("rtexture") || starts("texture") || starts("mechtex") ||
                        starts("sounds")))
     return false;
@@ -693,6 +694,15 @@ uint64_t mods_gameplay_hash(const std::string& write_dir, const std::vector<std:
     }
     for (const std::string& rel : files) {
       if (!mod_file_is_gameplay(rel)) continue;
+      if (lower(rel) == kNamedOverlayFile) {
+        const std::string bytes = named_overlay_gameplay_part(fs::path(it->path));
+        if (!bytes.empty()) {
+          any = true;
+          mix(kNamedOverlayFile, std::strlen(kNamedOverlayFile) + 1);
+          mix(bytes.data(), bytes.size());
+        }
+        continue;
+      }
       any = true;
       const std::string key = lower(rel);
       mix(key.data(), key.size() + 1);
@@ -736,6 +746,11 @@ std::vector<std::string> mod_files(const std::string& path) {
     if (f->is_regular_file(ec)) {
       const std::string rel = lower(fs::relative(f->path(), path, ec).generic_string());
       if (mod_own_file(rel)) continue;
+      if (rel == kNamedOverlayFile) {
+        const auto keys = named_overlay_file_keys(fs::path(path));
+        files.insert(files.end(), keys.begin(), keys.end());
+        continue;
+      }
       // Ours: model libraries share model entries, not the whole file. Their
       // shared headers/materials are validated/combined rather than shadowed.
       if (rel == "zbd/mechlib.zbd") {
