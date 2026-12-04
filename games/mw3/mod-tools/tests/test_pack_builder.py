@@ -15,6 +15,7 @@ import os
 import shutil
 import stat
 import struct
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -131,7 +132,7 @@ class PackBuilderTests(unittest.TestCase):
             archive = pack_builder.build_pack(source, self.output)
             extracted = unpack(archive, self.root / f"unpacked-{name}")
             self.assertEqual(check_pack.check_pack(extracted), [])
-            registry = json.loads((extracted / "mod/zbd/named-overlays.json").read_text())
+            registry = json.loads((extracted / "mod/zbd/named-overlays.json").read_text(encoding="utf-8"))
             self.assertEqual([row["name"] for row in registry["sounds"]], [f"mech_{name}"])
             self.assertEqual(len(registry["images"]), 4)
             self.assertEqual(tree_digest(source), before)
@@ -139,7 +140,7 @@ class PackBuilderTests(unittest.TestCase):
     def test_named_overlay_invalid_sources_produce_no_archive(self) -> None:
         source = self.named_source("alpha")
         registry_file = source / "mod/zbd/named-overlays.json"
-        good = registry_file.read_text()
+        good = registry_file.read_text(encoding="utf-8")
         invalid = ["{", " " * 1_048_577,
                    good.replace('"version": 1', '"version": 2'),
                    good.replace('"version": 1', '"version": true'),
@@ -155,12 +156,12 @@ class PackBuilderTests(unittest.TestCase):
         invalid.append(json.dumps(many))
         for index, raw in enumerate(invalid):
             with self.subTest(case=index):
-                registry_file.write_text(raw)
+                registry_file.write_text(raw, encoding="utf-8")
                 with self.assertRaises(pack_builder.PackBuildError) as raised:
                     pack_builder.build_pack(source, self.output)
                 self.assertIn("named-overlay-invalid", {p.code for p in raised.exception.problems})
                 self.assertEqual(written_archives(self.output), [])
-        registry_file.write_text(good)
+        registry_file.write_text(good, encoding="utf-8")
         image = source / "mod/icons/own.zimg"
         wave = source / "mod/audio/voice.wav"
         for file in (image, wave):
@@ -177,6 +178,61 @@ class PackBuilderTests(unittest.TestCase):
                         pack_builder.build_pack(source, self.output)
                     self.assertEqual(written_archives(self.output), [])
             file.write_bytes(original)
+
+    def test_named_overlay_identifiers_refuse_trailing_newlines(self) -> None:
+        source = self.named_source("alpha")
+        registry_file = source / "mod/zbd/named-overlays.json"
+        good = json.loads(registry_file.read_text(encoding="utf-8"))
+        schema = json.loads((REPO_ROOT / "docs/packs/schemas/named-overlays-v1.schema.json").read_text(encoding="utf-8"))
+        for kind, field in (("sounds", "name"), ("sounds", "set"), ("images", "name")):
+            with self.subTest(kind=kind, field=field):
+                registry = json.loads(json.dumps(good))
+                registry[kind][0][field] += "\n"
+                self.assertTrue(check_pack.json_schema_subset.find_violations(registry, schema))
+                registry_file.write_text(json.dumps(registry), encoding="utf-8")
+                with self.assertRaises(pack_builder.PackBuildError):
+                    pack_builder.build_pack(source, self.output / kind / field)
+                self.assertEqual(written_archives(self.output / kind / field), [])
+
+    def test_named_overlay_dot_only_extensions_are_refused(self) -> None:
+        source = self.named_source("alpha")
+        registry_file = source / "mod/zbd/named-overlays.json"
+        good = json.loads(registry_file.read_text(encoding="utf-8"))
+        for kind, relative, original in (("sounds", "audio/.wav", "audio/voice.wav"),
+                                         ("images", "icons/.zimg", "icons/own.zimg")):
+            with self.subTest(kind=kind):
+                registry = json.loads(json.dumps(good))
+                registry[kind][0]["file"] = relative
+                (source / "mod" / relative).write_bytes((source / "mod" / original).read_bytes())
+                registry_file.write_text(json.dumps(registry), encoding="utf-8")
+                with self.assertRaises(pack_builder.PackBuildError):
+                    pack_builder.build_pack(source, self.output / kind)
+                self.assertEqual(written_archives(self.output / kind), [])
+
+    def test_named_overlay_checker_refuses_internal_and_broken_directory_links(self) -> None:
+        source = self.named_source("alpha")
+        target = source / "mod/linked-target"
+        target.mkdir()
+        link = source / "mod/linked"
+        try:
+            os.symlink(target, link, target_is_directory=True)
+        except OSError as error:
+            if os.name != "nt":
+                self.skipTest(f"cannot create a directory link: {error}")
+            result = subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(target)],
+                                    capture_output=True, text=True)
+            if result.returncode:
+                self.skipTest(f"cannot create a junction: {result.stderr}")
+        # Explicit removal avoids following junction targets during fixture cleanup.
+        self.addCleanup(lambda: os.rmdir(link) if os.name == "nt" else link.unlink())
+        # Simulate Python 3.11, where Path.is_junction is unavailable.
+        with unittest.mock.patch.object(Path, "is_junction", return_value=False, create=True), self.assertRaises(ValueError):
+            check_pack._refuse_links(source, "mod/linked/voice.wav", "named media")
+        # A broken parent junction must not make a registry look simply absent.
+        target.rmdir()
+        manifest = {"gameplay": {"root": "mod/linked"}}
+        problems = check_pack._named_overlay_problems(source, manifest, {})
+        self.assertEqual([problem.code for problem in problems], ["named-overlay-invalid"])
 
     def test_valid_example_packs_build_unpack_and_check_clean(self) -> None:
         for fixture in sorted((EXAMPLES / "valid").iterdir()):

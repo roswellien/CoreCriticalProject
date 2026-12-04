@@ -74,6 +74,9 @@ void append_named_sounds() {
     if (!winners.insert(record->name).second) continue;
     // This runs before any set buffers, queues or group bindings exist. Erasing
     // stock collisions here avoids keeping a second playable copy in another set.
+    // load supplies only LoadFn, not a matching FreeFn. The engine callback's
+    // SoundExtra remains owned by g_extras until the explicit sound_extras_clear
+    // path, including extras for erased sounds; never guess a deallocator here.
     for (Set* set : g_state.sets) {
       auto& sounds = set->sounds;
       sounds.erase(std::remove_if(sounds.begin(), sounds.end(), [&](const Sound& sound) {

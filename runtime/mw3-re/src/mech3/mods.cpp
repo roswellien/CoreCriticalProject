@@ -746,6 +746,11 @@ std::vector<std::string> mod_files(const std::string& path) {
     if (f->is_regular_file(ec)) {
       const std::string rel = lower(fs::relative(f->path(), path, ec).generic_string());
       if (mod_own_file(rel)) continue;
+      if (rel == kNamedOverlayFile) {
+        const auto keys = named_overlay_file_keys(fs::path(path));
+        files.insert(files.end(), keys.begin(), keys.end());
+        continue;
+      }
       // Ours: model libraries share model entries, not the whole file. Their
       // shared headers/materials are validated/combined rather than shadowed.
       if (rel == "zbd/mechlib.zbd") {

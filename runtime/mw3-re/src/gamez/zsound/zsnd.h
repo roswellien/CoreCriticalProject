@@ -69,7 +69,9 @@ enum : uint32_t {
 
 using CueFn = void (*)(uint32_t index, Sound* sound);  // ECX index, EDX sound
 
-// One sound of a set (0xd0 bytes).
+// One sound of a set (0xd0 bytes in the original). The offsets below describe
+// that 32-bit layout; native STL containers and pointers change the port's size.
+// Our overlay metadata is appended after the original final field, user.
 struct Sound : Object {
   const char* file = nullptr;  // +0x04  WAV name, the reader's string
   const char* name = nullptr;  // +0x08

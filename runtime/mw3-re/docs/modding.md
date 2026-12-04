@@ -267,13 +267,19 @@ Each enabled mod contributes only its named records; first enabled mod wins per
 name, then normal stock lookup. A new mech supplies `mech_<model>` in sound set
 `mech` and four `icon_<roster>_{red,green,yellow,grey}` images. Resource paths are
 relative to that mod's root and cannot escape it or search another mount.
+Image requests use stock case-insensitive lookup; registry names and precedence
+keys remain lowercase. Sound requests remain case-sensitive. Conflict reporting
+compares individual sound/image names rather than the registry as a whole.
 
 Sound records attach to existing sets and share their lazy load/unload lifecycle;
 version 1 adds no sets or groups. Image records use bounded native `.zimg`
 records with owned inline palettes, not bank-global palettes. Sound shutdown
 and image-library retirement release metadata. Already returned images retain
 their owned buffers until freed by their consumer. Reordering uses the existing
-restart/remount boundary. Invalid registry/media input is refused with a log line;
+restart/remount boundary. Direct lookup decodes a fresh caller-owned texture,
+just like a stock bank lookup; `cache_fetch` shares textures by the exact request
+spelling and `cache_release` frees them after the last reference. Invalid
+registry/media input is refused with a log line;
 a failed winning lazy resource cannot silently reveal a lower-priority copy.
 
 The pack builder validates registry shape, duplicate names, confinement, declared

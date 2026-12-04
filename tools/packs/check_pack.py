@@ -13,6 +13,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import os
 import re
 import stat
 import struct
@@ -350,17 +351,28 @@ def _hud_binding_problems(visual: dict[str, Any], index: int) -> list[Problem]:
     return []
 
 
+def _is_link(path: Path) -> bool:
+    """Include Windows junctions, including broken ones, on Python 3.11."""
+    if path.is_symlink():
+        return True
+    if os.name == "nt":
+        try:
+            attributes = os.lstat(path).st_file_attributes
+        except FileNotFoundError:
+            return False
+        return bool(attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT)
+    return False
+
+
 def _refuse_links(pack_folder: Path, relative_path: str, what: str) -> None:
-    """Raise ValueError when a HUD file is reached through a link or leaves the pack."""
+    """Raise ValueError when a file is reached through a link or leaves the pack."""
     path = pack_folder / relative_path
     # Check every component as well as containment: a link inside the pack must
     # not turn an otherwise portable path into a different filesystem root.
     for component in (path, *path.parents):
         if component == pack_folder:
             break
-        # Path.is_junction was added after the project's Python 3.11 minimum.
-        is_junction = getattr(component, "is_junction", lambda: False)
-        if component.is_symlink() or is_junction():
+        if _is_link(component):
             raise ValueError(f"replace the {what} link with a regular file inside the pack")
     if not path.resolve().is_relative_to(pack_folder.resolve()):
         raise ValueError(f"keep the {what} inside the pack")
@@ -511,10 +523,10 @@ def _named_overlay_problems(
     root = gameplay["root"]
     relative = f"{root}/zbd/named-overlays.json"
     path = pack_folder / relative
-    if not path.exists() and not path.is_symlink():
-        return []
     try:
         _refuse_links(pack_folder, relative, "named registry")
+        if not path.exists():
+            return []
         if relative not in file_table:
             raise ValueError("declare the named registry in files")
         if path.stat().st_size > 1_048_576:
@@ -525,7 +537,7 @@ def _named_overlay_problems(
             raise ValueError("registry exceeds 1 MiB")
         registry = json.loads(raw.decode("utf-8"), object_pairs_hook=_reject_duplicate_keys,
                               parse_constant=_reject_non_json_constant)
-        schema = json.loads((REPO_ROOT / "docs/packs/schemas/named-overlays-v1.schema.json").read_text())
+        schema = json.loads((REPO_ROOT / "docs/packs/schemas/named-overlays-v1.schema.json").read_text(encoding="utf-8"))
         violations = json_schema_subset.find_violations(registry, schema)
         if violations:
             raise ValueError(f"{violations[0].path}: {violations[0].message}")
@@ -539,7 +551,7 @@ def _named_overlay_problems(
                 resource = record["file"]
                 sound = kind == "sounds"
                 suffix = ".wav" if sound else ".zimg"
-                if not path_is_safe(resource) or not resource.endswith(suffix):
+                if not path_is_safe(resource) or Path(resource).suffix != suffix:
                     raise ValueError(f"unsafe or wrong-extension {kind} resource")
                 declared = f"{root}/{resource}"
                 if declared not in file_table:

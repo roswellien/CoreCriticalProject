@@ -48,10 +48,11 @@ bool safe_path(const std::string& path) {
 
 fs::path owned_file(const fs::path& root, const std::string& relative) {
     require(safe_path(relative), "unsafe resource path");
-    // Include parent components of the trusted root: junctions must not turn a
-    // validated lexical child into a file outside its owning gameplay payload.
-    fs::path at;
-    for (const auto& part : fs::absolute(root) / fs::path(relative)) {
+    // The mounted root is the trust boundary. Its ancestors may legitimately be
+    // profile junctions or volume mounts; links at or below it are refused.
+    fs::path at = root;
+    require(!content_io::is_link(at), "resource root is a link or reparse point");
+    for (const auto& part : fs::path(relative)) {
         at /= part;
         require(!content_io::is_link(at), "resource path contains a link or reparse point");
     }
@@ -261,6 +262,23 @@ std::string named_overlay_gameplay_part(const fs::path& root) {
         // Invalid registries cannot supply gameplay records. The runtime emits
         // their admission diagnostic when it snapshots the mounted overlays.
         return {};
+    }
+}
+
+std::vector<std::string> named_overlay_file_keys(const fs::path& root) {
+    try {
+        const auto parsed = records(root, document(read_bytes(owned_file(root, kNamedOverlayFile), kRegistryLimit)), false);
+        std::vector<std::string> keys;
+        for (const auto& sound : parsed.sounds)
+            keys.push_back(std::string(kNamedOverlayFile) + ": sound " + sound->name);
+        // Registry names are lowercase; this is also the case-insensitive stock
+        // image lookup key, regardless of the caller's requested spelling.
+        for (const auto& image : parsed.images)
+            keys.push_back(std::string(kNamedOverlayFile) + ": image " + content_io::lower(image.name));
+        return keys;
+    } catch (const std::exception&) {
+        // A malformed registry cannot provide usable per-record names.
+        return {kNamedOverlayFile};
     }
 }
 } // namespace mech3
