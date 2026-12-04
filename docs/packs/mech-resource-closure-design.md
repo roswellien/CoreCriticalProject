@@ -5,6 +5,12 @@ Status: proposed, not implemented or accepted. Inspected on 2026-12-04 at
 This note does not change the schema 3 manifest or introduce a supported source
 format. Issue 808's donor-free acceptance remains open.
 
+Issue 814 now implements the separate
+[mech stock sharing v1 contract](contracts.md#explicit-mech-stock-sharing) for
+synthesized motion, effect, voice and icon slots. The observations below describe
+the inspected baseline; the complete-mech recipe, full closure validation and
+donor-free acceptance proposed here remain open.
+
 ## Why stop here
 
 The generic pack builder can currently produce a valid archive containing a new

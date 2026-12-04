@@ -48,6 +48,7 @@ struct Mounts {
   // so once it is set up a name that is absolute, holds a ':' or has a ".."
   // part finds and writes nothing (docs/assets-layer.md). Tools and tests
   // leave it off and pass host paths.
+  bool stock_only = false;  // admitted stock roots only, never cwd fallback
   bool confined = false;
 };
 Mounts& mounts();

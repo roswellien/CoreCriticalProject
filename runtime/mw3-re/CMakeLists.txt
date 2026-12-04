@@ -101,6 +101,7 @@ add_library(mw3core STATIC
   src/gamez/zutil/zutl_zip.cpp
   src/gamez/zutil/zutl_json.cpp
   src/upgrades/mods/named_overlays.cpp
+  src/upgrades/mods/mech_stock_shares.cpp
   src/gamez/zsave/zsave.cpp
   src/gamez/zclass/camera.cpp
   src/gamez/zclass/class.cpp
@@ -781,6 +782,7 @@ add_executable(mw3tests
   tests/test_fmv_stream.cpp
   tests/test_hd_movie.cpp
   tests/test_mods.cpp
+  tests/test_mech_stock_shares.cpp
   src/upgrades/mods/tests/test_pack_library.cpp
   src/upgrades/mods/tests/test_content_report.cpp
   src/upgrades/hud/test_hud_records.cpp

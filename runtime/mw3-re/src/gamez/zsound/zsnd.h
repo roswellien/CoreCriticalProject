@@ -29,6 +29,7 @@ namespace zsnd {
 
 using platform::SoundBuffer;
 
+struct Wave;
 struct Sound;
 struct Group;
 
@@ -96,6 +97,7 @@ struct Sound : Object {
   Format formats[3];           // +0x9c  HIGH, MED, LOW
   void* user = nullptr;        // +0xcc  the load callback's result
   std::shared_ptr<const mech3::NamedSound> overlay;  // ours: immutable owning-root metadata
+  std::shared_ptr<zrdr::Node> stock_definition; // stock-only reader strings, set-owned
 };
 
 // A named set of sounds (0x18 bytes), loaded and unloaded together.
@@ -304,6 +306,9 @@ void free_sets(FreeFn fn);                           // 0x0056f5c0
 Set* set_at(int32_t i);                              // 0x0056f630
 int32_t set_count();                                 // 0x0056f660
 Set* find_set(const char* name);                     // 0x0056f680
+Object* find_stock(const char* name);
+bool stock_sound_definition(const char* name, Sound* sound);
+bool read_stock_wave(const Sound& sound, Wave& wave);
 Object* find(const char* name);                      // 0x0056f6f0
 const char* name_of(Object* obj);                    // 0x0056f740
 int32_t load_set(Set* set);                          // 0x0056fbf0

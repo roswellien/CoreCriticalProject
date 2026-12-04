@@ -1,9 +1,11 @@
 #include "gamez/zeffect/zeff_anim_init.h"
 #include "gamez/zeffect/zeff_anim_json.h"
 #include "upgrades/mods/anim_defs.h"
+#include "upgrades/mods/mech_stock_shares.h"
 #include "gamez/zutil/zutl_zip.h"
 
 #include <cstdio>
+#include <map>
 #include <cstring>
 #include <string>
 #include <set>
@@ -35,6 +37,7 @@ namespace {
 const char kFile[] = "C:\\zipper\\GameZMech3\\zEffect\\zeff_anim_init.c";
 int32_t g_freed_defs = 0;  // ours: the defs anim_free_all has freed in all (the tests)
 AnimState g_anim;
+std::map<std::string, std::string> g_stock_share_names;
 AnimHooks g_hooks{};
 
 // Ours (docs/modding.md, M3): the bytes left in the file, so a count or a
@@ -227,6 +230,7 @@ void anim_allow_loading(int32_t on) { g_anim.loading = on; }
 // place; the caller (0x50ae60) ignores the result.
 int anim_read_zbd() {
   AnimState& a = g_anim;
+  g_stock_share_names.clear();
   const char* file = a.host_path.empty() ? a.path : a.host_path.c_str();
   if (!a.loading || file[0] == 0) return -1;
   // Ours (docs/modding.md, mech3ax's JSON): an enabled mod's unzbd JSON for this world, as the file it stands for;
@@ -290,6 +294,23 @@ int anim_read_zbd() {
         if (!f) return -1;
       } else if (said.insert(std::string(a.path) + why).second) {
         std::printf("mw3: mod: the animation def files for %s not merged: %s\n", a.path, why.c_str());
+      }
+    }
+  }
+  std::unique_ptr<zutl_zip::ScratchFile> shared_file;
+  if (a.host_path.empty() && !mech3::stock_share_targets("effect").empty()) {
+    std::vector<uint8_t> base;
+    char buffer[32768];
+    for (size_t got; (got = std::fread(buffer, 1, sizeof buffer, f)) > 0;) base.insert(base.end(), buffer, buffer + got);
+    platform::file_position::seek(f, 0, SEEK_SET);
+    const auto shared = mech3::anim_defs::with_stock_shares(a.path, base, &g_stock_share_names);
+    if (!g_stock_share_names.empty()) {
+      shared_file = std::make_unique<zutl_zip::ScratchFile>(shared.data(), shared.size());
+      if (!shared_file->file) { g_stock_share_names.clear(); }
+      else {
+        std::fclose(f);
+        f = zutl::open_host_file(shared_file->path.u8string(), "rb");
+        if (!f) { g_stock_share_names.clear(); return -1; }
       }
     }
   }
@@ -679,6 +700,13 @@ AnimDef* anim_find(const char* name) {
   return nullptr;
 }
 
+AnimDef* anim_find_stock(const char* name) {
+  const auto found = g_stock_share_names.find(name ? name : "");
+  if (found == g_stock_share_names.end()) return nullptr;
+  auto* def = anim_find(found->second.c_str());
+  return def && def->node && def->root && def->raw[0x98] != 4 ? def : nullptr;
+}
+
 // Mech3.exe 1.2 @ 0x0050b570: the next def after `after` (none: from index
 // 1) in use (status not 5) with HAS_CALLBACKS (+0x94 bit 0x10).
 AnimDef* anim_next_with_callbacks(AnimDef* after) {
@@ -756,6 +784,7 @@ int32_t anim_free_all() {
   a.block.put<int32_t>(0x04, 0);  // 0x0073f724: the source list, dropped at the read (none kept)
   a.block.put<int16_t>(0x08, 0);  // a word: the def count beside it (+0x0a) is the loop's
   for (int32_t i = 0; i < a.def_count(); ++i) anim_free(&a.defs[i], true);
+  g_stock_share_names.clear();
   g_freed_defs += a.def_count();
   delete[] a.defs;
   a.defs = nullptr;
