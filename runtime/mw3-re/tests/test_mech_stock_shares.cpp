@@ -462,6 +462,17 @@ TEST(stock_shares_mixed_case_roster_resolves_icons) {
     EXPECT(fixture.test.image("ICON_ALPHA_GREEN") == 0x1f);
 }
 
+TEST(stock_shares_lost_icon_target_returns_null_without_refusal_output) {
+    StockShareTest fixture;
+    fixture.mount();
+    fixture.test.start();
+    EXPECT(fixture.test.image("icon_alpha_green") == 0x1f);
+    // Release ordinary bank handles before removing the stock file on Windows.
+    zimg::close_all(1);
+    EXPECT(fs::remove(fixture.test.stock / "zbd/rimage.zbd"));
+    EXPECT(zimg::find_in_list(1, "icon_alpha_green") == nullptr);
+}
+
 TEST(stock_shares_registries_do_not_shadow_but_duplicate_rows_conflict) {
     StockShareTest fixture;
     fs::rename(fixture.test.beta / "audio/voice.wav", fixture.test.beta / "audio/beta.wav");
