@@ -1,6 +1,7 @@
 #include <cmath>
 #include <cstring>
 #include <list>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -17,6 +18,7 @@
 #include "gamez/zmath/zmth_matrix.h"
 #include "gamez/zmodel/gmod_cull.h"
 #include "gamez/zmodel/gmod_draw.h"
+#include "gamez/zmodel/gmod_light.h"
 #include "gamez/zmodel/gmod_matl.h"
 #include "gamez/zmodel/gmod_puff.h"
 #include "gamez/zmodel/gmod_init.h"
@@ -25,6 +27,7 @@
 #include "gamez/zsound/zsnd_cd.h"
 #include "gamez/ztwod/twod_weather.h"
 #include "gamez/zutil/ztimer.h"
+#include "gamez/zvideo/zvid_ddd3d.h"
 #include "mech3/app.h"
 #include "mech3/app_engine.h"
 #include "mech3/app_mech.h"
@@ -429,6 +432,7 @@ namespace {
 
 // Ours (#781): records frame-level simulation vs draw calls for frozen photo frames.
 struct DrawRecordingEngine : RecordingEngine {
+    int32_t saved_last_vmode = mech3::globals().last_vmode;
     std::vector<std::string> frame_calls;
     mech3::Handle fake_view = 0x300000;
     mech3::Handle fake_target = 0x301000;
@@ -454,6 +458,9 @@ struct DrawRecordingEngine : RecordingEngine {
     mech3::Handle fake_window_rectangle = 0x309000;
 
     explicit DrawRecordingEngine(const mech3::Platform &platform) : RecordingEngine(platform) {
+        // No screen-mode event occurred in this fixture. Keep update() from
+        // replacing the renderer explicitly selected by the test after its first draw.
+        mech3::globals().last_vmode = vmode();
         poke32(0x5f4c8c, fake_view);
         poke32(fake_view + 0x64, fake_target);
         poke32(fake_view + 0x58, fake_cam_mode);
@@ -465,6 +472,8 @@ struct DrawRecordingEngine : RecordingEngine {
         poke32(fake_window_rectangle + 0x8, 640);
         poke32(fake_window_rectangle + 0xc, 480);
     }
+
+    ~DrawRecordingEngine() override { mech3::globals().last_vmode = saved_last_vmode; }
 
     // Skipped simulation/update hooks:
     void frame_keys_begin() override { frame_calls.emplace_back("frame_keys_begin"); }
@@ -544,6 +553,8 @@ struct DrawRecordingEngine : RecordingEngine {
     void node_set_active(mech3::Handle node, int32_t on) override {
         if (node == fake_veh_node)
             frame_calls.emplace_back(on ? "exterior_active_1" : "exterior_active_0");
+        else if (node == fake_cockpit_node)
+            frame_calls.emplace_back(on ? "cockpit_active_1" : "cockpit_active_0");
     }
     void node_set_shadow(mech3::Handle, int32_t) override {}
     int32_t model_global_light() override { return global_light; }
@@ -600,6 +611,13 @@ bool has_call(const std::vector<std::string> &calls, const char *name) {
         if (c == name)
             return true;
     return false;
+}
+
+int call_index(const std::vector<std::string> &calls, const char *name) {
+    for (size_t i = 0; i < calls.size(); ++i)
+        if (calls[i] == name)
+            return static_cast<int>(i);
+    return -1;
 }
 
 } // namespace
@@ -675,14 +693,14 @@ TEST(photo_mode_frame_bypasses_simulation_and_keeps_drawing_and_present) {
     mission.world_tick_in_draw_ = true;
     EXPECT(!mission.update());
     EXPECT(!mission.world_tick_in_draw_);
-    // Exact entry interpolated pose & FOV preserved when no pose setter was called, and +0x1e0
-    // cleared.
+    // Exact entry interpolated pose, FOV, and forced-zone mode (+0x1e0) preserved
+    // when no pose setter was called.
     EXPECT(near(engine.observed_cam_pos[0], 12.0f) && near(engine.observed_cam_pos[1], 22.0f) &&
            near(engine.observed_cam_pos[2], 32.0f));
     EXPECT(near(engine.observed_cam_rot[0], 0.3f) && near(engine.observed_cam_rot[1], 1.2f) &&
            near(engine.observed_cam_rot[2], 0.2f));
     EXPECT(near(engine.observed_cam_fov[0], 1.30f) && near(engine.observed_cam_fov[1], 0.95f));
-    EXPECT(engine.observed_forced_zone == 0);
+    EXPECT(engine.observed_forced_zone == 1);
     // Camera data and both RNG states strictly restored after frame.
     EXPECT(std::memcmp(cam_data->raw, original_camera.raw, sizeof original_camera.raw) == 0);
     EXPECT(crt::msvc_rand_state() == sim_rng_before);
@@ -696,15 +714,37 @@ TEST(photo_mode_frame_bypasses_simulation_and_keeps_drawing_and_present) {
           "target_vt_e4", "message_box_update"}) {
         EXPECT(!has_call(engine.frame_calls, skipped));
     }
-    // Assert required draw/present calls remain, with exterior active and HUD/cockpit/subviews
-    // drawn.
+    // Untouched cockpit entry matches live draw_hardware: exterior hidden for the
+    // world pass, then re-enabled for the explicit cockpit subtree and arm passes.
     for (const char *kept :
-         {"render_set_target", "scene_begin_3d", "scene_begin", "exterior_active_1", "world_draw",
-          "hud_zoom_photo", "weather_draw_photo", "draw_cockpit_torso", "draw_cockpit_arm",
-          "hud_draw3d_photo", "hud_draw_photo", "video_flip"}) {
+         {"render_set_target", "scene_begin_3d", "scene_begin", "exterior_active_0", "world_draw",
+          "hud_zoom_photo", "weather_draw_photo", "exterior_active_1", "draw_cockpit_torso",
+          "draw_cockpit_arm", "hud_draw3d_photo", "hud_draw_photo", "video_flip"}) {
         EXPECT(has_call(engine.frame_calls, kept));
     }
-    EXPECT(!has_call(engine.frame_calls, "exterior_active_0"));
+    EXPECT(call_index(engine.frame_calls, "exterior_active_0") <
+           call_index(engine.frame_calls, "world_draw"));
+    EXPECT(call_index(engine.frame_calls, "world_draw") <
+           call_index(engine.frame_calls, "exterior_active_1"));
+    EXPECT(call_index(engine.frame_calls, "exterior_active_1") <
+           call_index(engine.frame_calls, "draw_cockpit_torso"));
+    EXPECT(!has_call(engine.frame_calls, "cockpit_active_0"));
+
+    // Untouched cockpit with H off hides shell, arms and HUD while keeping exterior hidden.
+    engine.frame_calls.clear();
+    mission.photo_mode.set_hud_shown(false);
+    EXPECT(!mission.update());
+    EXPECT(has_call(engine.frame_calls, "exterior_active_0"));
+    EXPECT(call_index(engine.frame_calls, "exterior_active_0") <
+           call_index(engine.frame_calls, "world_draw"));
+    EXPECT(!has_call(engine.frame_calls, "exterior_active_1"));
+    EXPECT(!has_call(engine.frame_calls, "cockpit_active_0"));
+    EXPECT(!has_call(engine.frame_calls, "draw_cockpit_torso"));
+    EXPECT(!has_call(engine.frame_calls, "draw_cockpit_arm"));
+    EXPECT(!has_call(engine.frame_calls, "hud_zoom_photo"));
+    EXPECT(!has_call(engine.frame_calls, "hud_draw3d_photo"));
+    EXPECT(!has_call(engine.frame_calls, "hud_draw_photo"));
+    EXPECT(std::memcmp(cam_data->raw, original_camera.raw, sizeof original_camera.raw) == 0);
 
     // Frame 2: custom pose + aspect and HUD hidden.
     engine.frame_calls.clear();
@@ -733,7 +773,15 @@ TEST(photo_mode_frame_bypasses_simulation_and_keeps_drawing_and_present) {
     EXPECT(near(engine.observed_actual_fov[0], expected_h_rad));
     EXPECT(near(engine.observed_actual_fov[1], 45.0f * kDegToRad));
     EXPECT(engine.observed_forced_zone == 0);
-    // HUD, subviews and cockpit passes omitted when HUD hidden, while world/weather/present stay.
+    // Custom pose shows exterior, hides attached cockpit shell/dashboard, omits explicit
+    // cockpit passes, and omits HUD when hidden.
+    EXPECT(has_call(engine.frame_calls, "exterior_active_1"));
+    EXPECT(has_call(engine.frame_calls, "cockpit_active_0"));
+    EXPECT(call_index(engine.frame_calls, "exterior_active_1") <
+           call_index(engine.frame_calls, "world_draw"));
+    EXPECT(call_index(engine.frame_calls, "cockpit_active_0") <
+           call_index(engine.frame_calls, "world_draw"));
+    EXPECT(!has_call(engine.frame_calls, "exterior_active_0"));
     EXPECT(!has_call(engine.frame_calls, "hud_zoom_photo"));
     EXPECT(!has_call(engine.frame_calls, "hud_draw3d_photo"));
     EXPECT(!has_call(engine.frame_calls, "hud_draw_photo"));
@@ -746,16 +794,34 @@ TEST(photo_mode_frame_bypasses_simulation_and_keeps_drawing_and_present) {
     EXPECT(crt::msvc_rand_state() == sim_rng_before);
     EXPECT(crt::msvc_drawn_rand_state() == drawn_rng_before);
 
+    // Custom pose with HUD on still hides cockpit shell/dashboard and draws HUD only.
+    engine.frame_calls.clear();
+    mission.photo_mode.set_hud_shown(true);
+    EXPECT(!mission.update());
+    EXPECT(has_call(engine.frame_calls, "exterior_active_1"));
+    EXPECT(has_call(engine.frame_calls, "cockpit_active_0"));
+    EXPECT(!has_call(engine.frame_calls, "exterior_active_0"));
+    EXPECT(!has_call(engine.frame_calls, "draw_cockpit_torso"));
+    EXPECT(!has_call(engine.frame_calls, "draw_cockpit_arm"));
+    EXPECT(has_call(engine.frame_calls, "hud_zoom_photo"));
+    EXPECT(has_call(engine.frame_calls, "hud_draw3d_photo"));
+    EXPECT(has_call(engine.frame_calls, "hud_draw_photo"));
+    EXPECT(std::memcmp(cam_data->raw, original_camera.raw, sizeof original_camera.raw) == 0);
+
     // Ours (#781): the other presentation paths retain world/weather/present
     // submission with the same simulation bypass and strict camera restoration.
     for (const int renderer : {mech3::CoreState::kSoftware, mech3::CoreState::kDoubled}) {
-        // Ours (#781): cover cockpit/HUD-on submission in the alternate presentation paths.
         mission.photo_mode.set_hud_shown(true);
         mission.renderer_ = renderer;
         engine.observe_doubled_window = renderer == mech3::CoreState::kDoubled;
         engine.observed_window_widths.clear();
         engine.frame_calls.clear();
         EXPECT(!mission.update());
+        EXPECT(has_call(engine.frame_calls, "exterior_active_1"));
+        EXPECT(has_call(engine.frame_calls, "cockpit_active_0"));
+        EXPECT(!has_call(engine.frame_calls, "exterior_active_0"));
+        EXPECT(!has_call(engine.frame_calls, "draw_cockpit_torso"));
+        EXPECT(!has_call(engine.frame_calls, "draw_cockpit_arm"));
         EXPECT(has_call(engine.frame_calls, "world_draw"));
         EXPECT(has_call(engine.frame_calls, "weather_draw_photo"));
         EXPECT(has_call(engine.frame_calls, "video_flip"));
@@ -775,7 +841,8 @@ TEST(photo_mode_frame_bypasses_simulation_and_keeps_drawing_and_present) {
     mission.renderer_ = mech3::CoreState::kHardware;
     engine.observe_doubled_window = false;
 
-    // Resume transition frame also goes through draw_photo_frame (no simulation yet).
+    // Resume transition frame also goes through draw_photo_frame (no simulation yet)
+    // and returns to the original cockpit visibility on the first frame.
     mission.photo_mode.exit();
     EXPECT(mission.photo_mode.state() == mech3::PhotoMode::State::kResumeTransition);
     EXPECT(mission.photo_mode.hud_shown());
@@ -783,7 +850,16 @@ TEST(photo_mode_frame_bypasses_simulation_and_keeps_drawing_and_present) {
     EXPECT(!mission.update());
     EXPECT(!has_call(engine.frame_calls, "frame_keys_begin"));
     EXPECT(!has_call(engine.frame_calls, "lists_update"));
+    EXPECT(has_call(engine.frame_calls, "exterior_active_0"));
+    EXPECT(call_index(engine.frame_calls, "exterior_active_0") <
+           call_index(engine.frame_calls, "world_draw"));
+    EXPECT(call_index(engine.frame_calls, "world_draw") <
+           call_index(engine.frame_calls, "exterior_active_1"));
+    EXPECT(call_index(engine.frame_calls, "exterior_active_1") <
+           call_index(engine.frame_calls, "draw_cockpit_torso"));
+    EXPECT(!has_call(engine.frame_calls, "cockpit_active_0"));
     EXPECT(has_call(engine.frame_calls, "world_draw"));
+    EXPECT(has_call(engine.frame_calls, "hud_draw_photo"));
     EXPECT(has_call(engine.frame_calls, "video_flip"));
 
     mission.photo_mode.teardown();
@@ -1481,6 +1557,9 @@ MissionSnapshot run_c1m1_headless(const char *write_name, uint32_t seed, bool in
                 // itself is verified to preserve all simulation/camera/RNG state.
                 entry_snapshot = capture_mission_snapshot(engine, core);
                 if (core.photo_mode.enter(engine, core)) {
+                    // The frontend snapshots body centres after entry. Its lazy centroid
+                    // cache queries must preserve this same complete mission snapshot.
+                    EXPECT(!mech3::photo_targets(engine).empty());
                     const MissionSnapshot after_enter = capture_mission_snapshot(engine, core);
                     if (!snapshots_bit_identical(entry_snapshot, after_enter, true))
                         frozen_ok = false;
@@ -1609,7 +1688,10 @@ TEST(photo_mode_target_snapshot_orders_player_mechs_vehicles_and_objects) {
         void place(uint32_t object, float output[3]) override {
             output[0] = float(object); output[1] = 2; output[2] = 3;
         }
-        void target_centre(uint32_t object, float output[3]) override { place(object, output); }
+        void target_centre(uint32_t object, float output[3]) override {
+            place(object, output);
+            output[1] += 7.0f;
+        }
     } facts;
     int objects[5] = {};
     for (int& object : objects) facts.handles.push_back(fixture.engine.handle_of(&object));
@@ -1620,6 +1702,7 @@ TEST(photo_mode_target_snapshot_orders_player_mechs_vehicles_and_objects) {
     candidates.push_back(0);
     const auto targets = mech3::photo_target_snapshot(fixture.engine, facts.handles[4], candidates);
     EXPECT(targets.size() == 4); // hidden target and duplicate are omitted
+    for (const auto &target : targets) EXPECT(target.position.centre[1] == 9.0f);
     if (targets.size() == 4) {
         EXPECT(targets[0].position.centre[0] == float(facts.handles[4]));
         EXPECT(targets[1].position.centre[0] == float(facts.handles[1]));
@@ -1627,4 +1710,413 @@ TEST(photo_mode_target_snapshot_orders_player_mechs_vehicles_and_objects) {
         EXPECT(targets[3].position.centre[0] == float(facts.handles[0]));
     }
     mech3::set_entity_facts(previous);
+}
+
+// Ours (#781): real hardware photo draw through zcls::render_world verifying
+// actual transported ProducerView camera position+rotation (entry, free, orbit,
+// resume), exterior/cockpit node visibility, and strict restoration without
+// private game assets.
+TEST(photo_mode_real_render_world_transports_camera_and_visibility_states) {
+    struct RenderStateGuard {
+        mech3::Rect old_render = mech3::render();
+        zmth::MatrixStack old_stack = zmth::matrix_stack();
+        zmth::View old_view = zmth::view();
+        zmth::Projection old_projection = zmth::projection();
+        std::unique_ptr<zcls::SceneWalk> old_walk =
+            std::make_unique<zcls::SceneWalk>(zcls::scene_walk());
+        zcls::WorldRenderHooks old_hooks = zcls::world_render_hooks();
+        zmod::WalkState old_model_walk = zmod::walk_state();
+        zmod::DrawState old_draw = zmod::draw_state();
+        zmod::Lighting old_lighting = zmod::lighting();
+        zmod::LightList old_lights = zmod::light_list();
+        zmod::Zones old_zones = zmod::zones();
+        zmod::ViewPolygon old_polygon = zmod::view_polygon();
+        platform::Render3D *old_renderer = zvid::render3d();
+        platform::DrawState old_device_draw = zvid::draw_state();
+        zvid::DeviceState old_device_state = zvid::device_state();
+        zvid::ProducerViewStateForTest old_producer = zvid::capture_producer_view_state_for_test();
+        zcls::World *world_data = nullptr;
+
+        RenderStateGuard() {
+            zvid::set_render3d(nullptr);
+            zmth::reset_stack();
+            zcls::scene_walk().reset();
+            zcls::world_render_hooks() = {};
+            zmod::walk_state() = {};
+            mech3::set_render_origin(0, 0);
+            mech3::set_render_size(640, 480);
+            zmod::draw_state().shadows = 0;
+            zmod::zones().mode = 0;
+        }
+        ~RenderStateGuard() {
+            if (world_data)
+                zmod::retire_world_lights(world_data);
+            zmth::matrix_stack() = old_stack;
+            zmth::view() = old_view;
+            zmth::projection() = old_projection;
+            zcls::scene_walk() = *old_walk;
+            zcls::world_render_hooks() = old_hooks;
+            zmod::walk_state() = old_model_walk;
+            mech3::render() = old_render;
+            zmod::draw_state() = old_draw;
+            zmod::lighting() = old_lighting;
+            zmod::light_list() = old_lights;
+            zmod::zones() = old_zones;
+            zmod::view_polygon() = old_polygon;
+            zvid::restore_producer_view_for_test(old_producer);
+            zvid::set_render3d(old_renderer);
+            zvid::draw_state() = old_device_draw;
+            zvid::device_state() = old_device_state;
+        }
+    } render_guard;
+
+    Fixture fixture;
+    zcls::interp::clear();
+
+    zcls::Node *exterior = zcls::object3d_create();
+    zcls::Node *torso = zcls::object3d_create();
+    zcls::Node *cockpit = zcls::object3d_create();
+    zcls::Node *camera = zcls::camera_create();
+    EXPECT(exterior && torso && cockpit && camera);
+    if (!exterior || !torso || !cockpit || !camera)
+        return;
+
+    zcls::node_add_child(exterior, torso);
+    zcls::node_add_child(torso, cockpit);
+    zcls::node_add_child(torso, camera);
+    zcls::node_set_active(exterior, 1);
+    zcls::node_set_active(torso, 1);
+    zcls::node_set_active(cockpit, 1);
+
+    zcls::Node window_node{}, world_node{};
+    zcls::Window window{};
+    zcls::World world{};
+    zcls::Partition partitions[25]{};
+    zcls::Partition *rows[5]{};
+    for (size_t row = 0; row < 5; ++row)
+        rows[row] = &partitions[row * 5];
+    window_node.put<int32_t>(0x34, 3);
+    window_node.data = &window;
+    window.put<int32_t>(8, 640);
+    window.put<int32_t>(12, 480);
+    world_node.put<int32_t>(0x34, 2);
+    world_node.data = &world;
+    world.rows = rows;
+    world.put(0x34, -2000.0f);
+    world.put(0x38, -2000.0f);
+    world.put(0x44, 2000.0f);
+    world.put(0x48, 2000.0f);
+    world.put(0x64, 4000.0f);
+    world.put(0x68, 4000.0f);
+    world.put(0x74, 1.0f / 4000.0f);
+    world.put(0x78, 1.0f / 4000.0f);
+    world.put<int32_t>(0x88, 1);
+    world.put<int32_t>(0x8c, 1);
+    render_guard.world_data = &world;
+
+    EXPECT(zcls::camera_set_world(camera, &world_node) == 0);
+    EXPECT(zcls::camera_set_window(camera, &window_node) == 0);
+    EXPECT(zcls::camera_set_clip(camera, 1.0f, 800.0f) == 0);
+    EXPECT(zcls::camera_set_fov_angles(camera, 1.2f, 0.9f) == 0);
+
+    const auto set_object_pose = [](zcls::Node *node, const float pos[3], const float rot[3]) {
+        zmth::Mat34 matrix;
+        const float scale[3] = {1.0f, 1.0f, 1.0f};
+        zmth::push(&matrix);
+        zmth::load_identity();
+        zmth::euler(rot, pos, scale);
+        zmth::pop();
+        zcls::object3d_set_matrix(node, matrix.m);
+    };
+    const float ext_pos_a[3] = {40.0f, 10.0f, -60.0f};
+    const float ext_rot_a[3] = {0.0f, 0.4f, 0.0f};
+    const float torso_pos_a[3] = {0.0f, 6.0f, 0.0f};
+    const float torso_rot_a[3] = {0.1f, 0.3f, 0.0f};
+    set_object_pose(exterior, ext_pos_a, ext_rot_a);
+    set_object_pose(torso, torso_pos_a, torso_rot_a);
+    zcls::camera_set_position(camera, 0.0f, 1.5f, -0.5f);
+    zcls::camera_set_rotation(camera, 0.05f, 0.0f, 0.0f);
+    zcls::interp::record();
+
+    const float ext_pos_b[3] = {44.0f, 10.0f, -56.0f};
+    const float ext_rot_b[3] = {0.0f, 0.6f, 0.0f};
+    set_object_pose(exterior, ext_pos_b, ext_rot_b);
+    zcls::interp::record();
+
+    auto *camera_data = static_cast<zcls::Camera *>(camera->data);
+    camera_data->put<int32_t>(0x1e0, 1);
+
+    // Observe the owned view at the actual device draw, after zvid binds it,
+    // rather than sampling camera fields before the world starts emitting.
+    struct PhotoDrawReceiver : platform::Render3D {
+        platform::ProducerView current{}, observed{};
+        int draws = 0;
+        platform::ProducerViewRestoreToken exchange_producer_view(
+            const platform::ProducerView &view) override {
+            platform::ProducerViewRestoreToken token{};
+            token.previous = current;
+            current = view;
+            return token;
+        }
+        void restore_producer_view(const platform::ProducerViewRestoreToken &token) noexcept override {
+            current = token.previous;
+        }
+        void draw(platform::Primitive, const platform::TLVertex *, int count,
+                  const platform::DrawState &) override {
+            EXPECT(count == 1);
+            observed = current;
+            ++draws;
+        }
+        int32_t create_texture(int, int, const uint8_t *, uint8_t) override { return 0; }
+        void release_texture(int32_t) override {}
+        void update_texture(int32_t, int, int, const uint8_t *) override {}
+        void set_viewport(int, int, int, int) override {}
+        void clear(bool, uint8_t, uint8_t, uint8_t) override {}
+        void begin_scene() override {}
+        void end_scene() override {}
+        void set_fog_color(uint8_t, uint8_t, uint8_t) override {}
+        void present() override {}
+    } receiver;
+
+    struct RealWorldPhotoEngine : DrawRecordingEngine {
+        zcls::Node *exterior_node = nullptr;
+        zcls::Node *cockpit_node_ptr = nullptr;
+        mech3::Handle exterior_handle = 0;
+        mech3::Handle cockpit_handle = 0;
+        platform::ProducerView observed_producer{};
+        PhotoDrawReceiver *receiver = nullptr;
+        bool observed_world_exterior_active = false;
+        bool observed_world_cockpit_active = false;
+        int32_t observed_world_forced_zone = -1;
+        int world_passes = 0;
+        int cockpit_draws = 0;
+        bool observed_cockpit_pass_exterior_active = false;
+        bool observed_cockpit_pass_cockpit_active = false;
+
+        explicit RealWorldPhotoEngine(const mech3::Platform &platform)
+            : DrawRecordingEngine(platform) {}
+
+        mech3::Handle vehicle_node(mech3::Handle) override { return exterior_handle; }
+        mech3::Handle cockpit_node(mech3::Handle) override { return cockpit_handle; }
+        void node_set_active(mech3::Handle node, int32_t on) override {
+            if (auto *n = static_cast<zcls::Node *>(object_of(node)))
+                zcls::node_set_active(n, on);
+        }
+        void view_draw_node(mech3::Handle, mech3::Handle part, mech3::Handle) override {
+            if (part == cockpit_handle) {
+                ++cockpit_draws;
+                observed_cockpit_pass_exterior_active = (exterior_node->flags() & 4u) != 0;
+                observed_cockpit_pass_cockpit_active = (cockpit_node_ptr->flags() & 4u) != 0;
+            }
+        }
+        uint32_t vcall(mech3::Handle obj, uint32_t slot,
+                       std::initializer_list<mech3::Arg> args) override {
+            if (obj == fake_view && slot == 0x04) {
+                if (zcls::Node *cam = photo_camera_node()) {
+                    const zvid::ProducerPurposeScope purpose(
+                        platform::ProducerPurpose::MainWorld);
+                    zcls::render_world(cam, 0);
+                }
+                return 0;
+            }
+            return DrawRecordingEngine::vcall(obj, slot, args);
+        }
+    };
+
+    RealWorldPhotoEngine engine(Fixture::platform(fixture.clock, fixture.music));
+    engine.exterior_node = exterior;
+    engine.cockpit_node_ptr = cockpit;
+    engine.receiver = &receiver;
+    zvid::set_render3d(&receiver);
+    engine.exterior_handle = engine.handle_of(exterior);
+    engine.cockpit_handle = engine.handle_of(cockpit);
+    mech3::Mech3App application(&engine);
+    mech3::set_app(&application);
+    application.activate();
+    auto &mission = fixture.mission;
+    mission.renderer_ = mech3::CoreState::kHardware;
+
+    auto &hooks = zcls::world_render_hooks();
+    hooks.ctx = &engine;
+    hooks.begin_scene = [](void *context) {
+        auto &eng = *static_cast<RealWorldPhotoEngine *>(context);
+        ++eng.world_passes;
+        const int before = eng.receiver->draws;
+        const float screen_point[3] = {320.0f, 240.0f, 0.5f};
+        zvid::draw_point(screen_point, 0xffffu, 255);
+        EXPECT(eng.receiver->draws == before + 1);
+        eng.observed_producer = eng.receiver->observed;
+        EXPECT(!eng.receiver->current.present); // binding restored after the draw
+        eng.observed_world_exterior_active = (eng.exterior_node->flags() & 4u) != 0;
+        eng.observed_world_cockpit_active = (eng.cockpit_node_ptr->flags() & 4u) != 0;
+        if (zcls::Node *cam = eng.photo_camera_node(); cam && cam->data) {
+            eng.observed_world_forced_zone =
+                static_cast<const zcls::Camera *>(cam->data)->get<int32_t>(0x1e0);
+        }
+    };
+
+    mech3::mission_fixed_step().reset();
+    mech3::mission_fixed_step().feed(0.0166666667); // alpha == 0.5
+
+    const zcls::Camera original_camera = *camera_data;
+    uint8_t saved_camera_raw[sizeof(zcls::Node::raw)];
+    uint8_t saved_exterior_raw[sizeof(zcls::Node::raw)];
+    uint8_t saved_cockpit_raw[sizeof(zcls::Node::raw)];
+    std::memcpy(saved_camera_raw, camera->raw, sizeof saved_camera_raw);
+    std::memcpy(saved_exterior_raw, exterior->raw, sizeof saved_exterior_raw);
+    std::memcpy(saved_cockpit_raw, cockpit->raw, sizeof saved_cockpit_raw);
+
+    const auto expect_restored = [&] {
+        EXPECT(std::memcmp(camera_data->raw, original_camera.raw, sizeof original_camera.raw) == 0);
+        EXPECT(std::memcmp(camera->raw, saved_camera_raw, sizeof saved_camera_raw) == 0);
+        EXPECT(std::memcmp(exterior->raw, saved_exterior_raw, sizeof saved_exterior_raw) == 0);
+        EXPECT(std::memcmp(cockpit->raw, saved_cockpit_raw, sizeof saved_cockpit_raw) == 0);
+        EXPECT((exterior->flags() & 4u) != 0);
+        EXPECT((cockpit->flags() & 4u) != 0);
+    };
+
+    const auto expected_transported_camera = [](const mech3::photo::Pose &pose) {
+        constexpr float kPi = 3.14159265358979323846f;
+        const float rot[3] = {-pose.pitch, pose.yaw + kPi, pose.roll};
+        const float scale[3] = {1.0f, 1.0f, 1.0f};
+        zmth::Mat34 world_matrix;
+        zmth::push(&world_matrix);
+        zmth::load_identity();
+        zmth::euler(rot, pose.eye, scale);
+        world_matrix = zmth::matrix_stack().matrix();
+        zmth::pop();
+        const zmth::View saved_view = zmth::view();
+        zmth::set_view(world_matrix);
+        const zmth::Mat34 transported = zmth::view().camera;
+        zmth::view() = saved_view;
+        return transported;
+    };
+
+    // Capture exact interpolated entry camera matrix for comparison.
+    zmth::Mat34 expected_entry_camera;
+    {
+        zcls::interp::PhotoDrawScope scope(mech3::mission_fixed_step().alpha());
+        zmth::Mat34 slot;
+        zmth::push(&slot);
+        zcls::camera_update(camera);
+        expected_entry_camera = zmth::view().camera;
+        zmth::pop();
+    }
+    expect_restored();
+
+    engine.set_mission_view(engine.fake_view, engine.handle_of(camera));
+    EXPECT(mission.photo_mode.enter(engine, mission));
+    expect_restored();
+
+    // 1. Untouched cockpit entry: exterior hidden during render_world, cockpit drawn explicitly,
+    //    transported ProducerView camera matches interpolated parented cockpit pose.
+    EXPECT(!mission.update());
+    EXPECT(engine.world_passes == 1);
+    EXPECT(engine.observed_producer.present);
+    EXPECT(engine.observed_producer.purpose == platform::ProducerPurpose::MainWorld);
+    EXPECT(!engine.observed_world_exterior_active);
+    EXPECT(engine.observed_world_forced_zone == 1);
+    EXPECT(engine.cockpit_draws == 1);
+    EXPECT(engine.observed_cockpit_pass_exterior_active);
+    EXPECT(engine.observed_cockpit_pass_cockpit_active);
+    for (int i = 0; i < 12; ++i)
+        EXPECT(near(engine.observed_producer.camera[i], expected_entry_camera.m[i]));
+    expect_restored();
+
+    // 2. Untouched cockpit H-off: exterior stays hidden, cockpit/HUD omitted.
+    engine.cockpit_draws = 0;
+    engine.frame_calls.clear();
+    mission.photo_mode.set_hud_shown(false);
+    EXPECT(!mission.update());
+    EXPECT(engine.world_passes == 2);
+    EXPECT(!engine.observed_world_exterior_active);
+    EXPECT(engine.cockpit_draws == 0);
+    EXPECT(!has_call(engine.frame_calls, "hud_draw_photo"));
+    expect_restored();
+
+    // 3. Free-camera custom pose with HUD on: exterior visible, attached cockpit hidden,
+    //    transported MainWorld camera position, rotation and FOV match the custom pose.
+    mech3::photo::Pose free_pose = mission.photo_mode.entry_pose();
+    free_pose.eye[0] = -25.0f;
+    free_pose.eye[1] = 35.0f;
+    free_pose.eye[2] = 90.0f;
+    free_pose.pitch = 0.22f;
+    free_pose.yaw = -0.85f;
+    free_pose.roll = 0.14f;
+    free_pose.vertical_fov_degrees = 42.0f;
+    mission.photo_mode.set_pose(free_pose, 16.0f / 9.0f);
+    mission.photo_mode.set_hud_shown(true);
+    engine.cockpit_draws = 0;
+    engine.frame_calls.clear();
+    EXPECT(!mission.update());
+    EXPECT(engine.world_passes == 3);
+    EXPECT(engine.observed_producer.present);
+    EXPECT(engine.observed_producer.purpose == platform::ProducerPurpose::MainWorld);
+    EXPECT(engine.observed_world_exterior_active);
+    EXPECT(!engine.observed_world_cockpit_active);
+    EXPECT(engine.observed_world_forced_zone == 0);
+    EXPECT(engine.cockpit_draws == 0);
+    EXPECT(has_call(engine.frame_calls, "hud_draw_photo"));
+    const zmth::Mat34 expected_free_cam = expected_transported_camera(free_pose);
+    for (int i = 0; i < 12; ++i)
+        EXPECT(near(engine.observed_producer.camera[i], expected_free_cam.m[i]));
+    constexpr float kDegToRad = 3.14159265358979323846f / 180.0f;
+    EXPECT(near(engine.observed_producer.projection.fov_v, 42.0f * kDegToRad));
+    expect_restored();
+
+    // 4. Orbit-camera custom pose with HUD off: transported MainWorld camera position+rotation
+    //    match mech3::photo::Camera in Mode::Orbit; exterior visible, cockpit hidden.
+    mech3::photo::Camera orbit_camera;
+    orbit_camera.begin(free_pose);
+    mech3::photo::Target orbit_target{};
+    orbit_target.centre[0] = 42.0f;
+    orbit_target.centre[1] = 16.0f;
+    orbit_target.centre[2] = -58.0f;
+    orbit_camera.set_targets({orbit_target});
+    orbit_camera.set_mode(mech3::photo::Mode::Orbit);
+    orbit_camera.frame_target();
+    mech3::photo::Input orbit_input{};
+    orbit_input.look_right = 1.0f;
+    orbit_input.look_down = -0.5f;
+    orbit_input.forward = 0.5f;
+    const mech3::photo::Pose orbit_pose = orbit_camera.update(orbit_input, 0.2f);
+    mission.photo_mode.set_pose(orbit_pose, 4.0f / 3.0f);
+    mission.photo_mode.set_hud_shown(false);
+    engine.cockpit_draws = 0;
+    engine.frame_calls.clear();
+    EXPECT(!mission.update());
+    EXPECT(engine.world_passes == 4);
+    EXPECT(engine.observed_world_exterior_active);
+    EXPECT(!engine.observed_world_cockpit_active);
+    EXPECT(engine.cockpit_draws == 0);
+    EXPECT(!has_call(engine.frame_calls, "hud_draw_photo"));
+    const zmth::Mat34 expected_orbit_cam = expected_transported_camera(orbit_pose);
+    for (int i = 0; i < 12; ++i)
+        EXPECT(near(engine.observed_producer.camera[i], expected_orbit_cam.m[i]));
+    expect_restored();
+
+    // 5. Leave (kResumeTransition): first frame returns to untouched cockpit visibility and pose.
+    mission.photo_mode.exit();
+    engine.cockpit_draws = 0;
+    engine.frame_calls.clear();
+    EXPECT(!mission.update());
+    EXPECT(engine.world_passes == 5);
+    EXPECT(!engine.observed_world_exterior_active);
+    EXPECT(engine.observed_world_forced_zone == 1);
+    EXPECT(engine.cockpit_draws == 1);
+    EXPECT(engine.observed_cockpit_pass_exterior_active);
+    EXPECT(engine.observed_cockpit_pass_cockpit_active);
+    EXPECT(has_call(engine.frame_calls, "hud_draw_photo"));
+    for (int i = 0; i < 12; ++i)
+        EXPECT(near(engine.observed_producer.camera[i], expected_entry_camera.m[i]));
+    expect_restored();
+
+    mission.photo_mode.teardown();
+    engine.set_mission_view(0, 0);
+    zcls::interp::clear();
+    zcls::node_delete(camera);
+    zcls::node_delete(cockpit);
+    zcls::node_delete(torso);
+    zcls::node_delete(exterior);
+    mech3::set_app(&fixture.application);
 }

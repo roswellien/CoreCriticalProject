@@ -183,10 +183,20 @@ bool PhotoModeView::handle(const SDL_Event& event) {
         input_.reserve_photo_key(static_cast<uint8_t>(dik));
         leave();
         break;
-      case SDL_SCANCODE_C: camera_.toggle_mode(); camera_changed_ = true; break;
+      case SDL_SCANCODE_C:
+        if (camera_.mode() == mech3::photo::Mode::Free) camera_.frame_target();
+        else camera_.set_mode(mech3::photo::Mode::Free);
+        camera_changed_ = true;
+        break;
       case SDL_SCANCODE_TAB:
-      case SDL_SCANCODE_RIGHTBRACKET: camera_.cycle_target(1); camera_changed_ = true; break;
-      case SDL_SCANCODE_LEFTBRACKET: camera_.cycle_target(-1); camera_changed_ = true; break;
+      case SDL_SCANCODE_RIGHTBRACKET:
+      case SDL_SCANCODE_LEFTBRACKET: {
+        const bool orbit = camera_.mode() == mech3::photo::Mode::Orbit;
+        camera_.cycle_target(scan == SDL_SCANCODE_LEFTBRACKET ? -1 : 1);
+        if (orbit) camera_.frame_target();
+        camera_changed_ = true;
+        break;
+      }
       case SDL_SCANCODE_R: camera_.reset(); camera_changed_ = true; break;
       case SDL_SCANCODE_H: mech3::states().core.photo_mode.toggle_hud_shown(); break;
       case SDL_SCANCODE_F1: legend_ = !legend_; break;

@@ -127,6 +127,21 @@ void Camera::set_mode(Mode mode) {
 
 void Camera::toggle_mode() { set_mode(mode_ == Mode::Free ? Mode::Orbit : Mode::Free); }
 
+void Camera::frame_target() {
+    if (targets_.empty()) {
+        return;
+    }
+    mode_ = Mode::Orbit;
+    orbit_radius_ = kTargetFrameRadius;
+    orbit_yaw_ = yaw_;
+    // A level orbit at the subject's base can start under nearby terrain.
+    // Framing begins above its centre; subsequent orbit input remains unrestricted.
+    orbit_pitch_ = std::max(pitch_, 0.25);
+    orbit_yaw_offset_ = orbit_pitch_offset_ = 0.0;
+    place_orbit_eye();
+    publish_pose();
+}
+
 void Camera::cycle_target(int direction) {
     if (targets_.empty()) {
         mode_ = Mode::Free;

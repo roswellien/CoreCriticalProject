@@ -279,6 +279,43 @@ TEST(photo_camera_switching_modes_and_targets_keeps_the_displayed_pose) {
     EXPECT(same_pose(camera.update({}, 0.1f), orbited));
 }
 
+TEST(photo_camera_explicit_framing_centres_each_target_outside_the_mech) {
+    Camera camera;
+    camera.begin(entry_pose());
+    camera.frame_target();
+    EXPECT(same_pose(camera.pose(), entry_pose()));
+    EXPECT(camera.mode() == Mode::Free);
+    auto targets = three_targets();
+    targets.insert(targets.begin(), Target{{7.0f, 8.0f, -9.0f}}); // coincident eye/subject
+    camera.set_targets(targets);
+    for (std::size_t index = 0; index < targets.size(); ++index) {
+        if (index != 0) camera.cycle_target(1);
+        const Pose before = camera.pose();
+        camera.frame_target();
+        const Pose framed = camera.update({}, 0.1f);
+        EXPECT(camera.mode() == Mode::Orbit);
+        EXPECT(!same_pose(framed, before));
+        EXPECT(near(camera.orbit_radius(), kTargetFrameRadius));
+        EXPECT(near(framed.yaw, entry_pose().yaw));
+        EXPECT(near(framed.pitch, 0.25f));
+        EXPECT(near(framed.roll, entry_pose().roll));
+        EXPECT(near(framed.vertical_fov_degrees, entry_pose().vertical_fov_degrees));
+        const float direction[3] = {std::cos(framed.pitch) * std::sin(framed.yaw),
+                                    -std::sin(framed.pitch),
+                                    std::cos(framed.pitch) * std::cos(framed.yaw)};
+        for (int axis = 0; axis < 3; ++axis) {
+            EXPECT(near(framed.eye[axis] + kTargetFrameRadius * direction[axis],
+                        targets[index].centre[axis]));
+        }
+    }
+    const Pose framed = camera.pose();
+    camera.set_mode(Mode::Free);
+    EXPECT(same_pose(camera.update({}, 0.1f), framed));
+    camera.set_targets({});
+    camera.frame_target();
+    EXPECT(same_pose(camera.pose(), framed));
+}
+
 TEST(photo_camera_orbit_angles_and_radius_are_controlled_not_automatic) {
     struct Case {
         float look_right;

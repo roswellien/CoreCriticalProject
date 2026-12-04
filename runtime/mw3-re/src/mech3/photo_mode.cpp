@@ -82,6 +82,9 @@ bool photo_mission_eligible(GameEngine &engine) {
 }
 
 std::vector<PhotoTarget> photo_targets(GameEngine &engine) {
+    // Centroid queries may rebuild node caches. Borrow the displayed transforms and
+    // restore those caches and pending updates just as for the frozen world draw.
+    zcls::interp::PhotoDrawScope scope(states().core.photo_mode.entry_alpha());
     return photo_target_snapshot(engine, engine.handle_of(mission_player_mech()), ai::entity_list());
 }
 
@@ -95,7 +98,9 @@ std::vector<PhotoTarget> photo_target_snapshot(GameEngine &engine, uint32_t play
         const auto kind = entity_facts().class_of(object);
         if (kind == EntityClass::none) return;
         PhotoTarget target;
-        entity_centre(object, target.position.centre);
+        // entity_centre returns the ground position for mechs and vehicles. The
+        // existing centroid query frames their body instead of their feet.
+        entity_facts().target_centre(object, target.position.centre);
         for (float coordinate : target.position.centre) if (!std::isfinite(coordinate)) return;
         const char *name = entity_name(object);
         target.name = name && *name ? name : "Mission object";

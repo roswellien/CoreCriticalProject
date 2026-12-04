@@ -60,6 +60,7 @@ constexpr float kMaximumVerticalFov = 120.0f;
 constexpr float kFovDegreesPerSecond = 45.0f;
 constexpr float kFovDegreesPerStep = 5.0f;
 constexpr float kMinimumOrbitRadius = 1.0f; // metres; prevents crossing the target and flipping
+constexpr float kTargetFrameRadius = 40.0f; // metres; clear the player mech when framing its centre
 
 // Returns degrees. A nonpositive/non-finite drawable aspect uses a square (1:1) fallback;
 // non-finite vertical FOV uses 60 degrees, and finite FOV is clamped to the photo limits.
@@ -80,6 +81,8 @@ class Camera {
     // orbit rather than jump outward.
     void set_mode(Mode mode);
     void toggle_mode();
+    // Centre the selected subject from outside the mech, with an elevated view along this heading.
+    void frame_target();
     // Signed steps wrap in both directions. Selection preserves the pose and, while
     // orbiting, derives the new radius/angles from that pose. Empty lists stay free.
     void cycle_target(int direction);

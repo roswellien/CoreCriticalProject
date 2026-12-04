@@ -36,16 +36,17 @@ void apply_borrowed_photo_camera(zcls::Node *camera_node, const PhotoMode &photo
     if (!camera_node || camera_node->cls() != 1 || !camera_node->data)
         return;
     auto *camera_data = static_cast<zcls::Camera *>(camera_node->data);
+    if (!photo_mode.has_custom_pose()) {
+        // PhotoDrawScope::apply(entry_alpha) already placed the camera at its exact
+        // displayed (interpolated) position, rotation, and FOV. Leaving them and
+        // forced-zone mode (+0x1e0) in place avoids any round-trip drift on default
+        // photo frames.
+        return;
+    }
+
     // Clear forced-zone mode (+0x1e0) so render_world's ground probe chooses the
     // detached camera's visibility zones and rebuilds culling for the new pose.
     camera_data->put<int32_t>(0x1e0, 0);
-
-    if (!photo_mode.has_custom_pose()) {
-        // PhotoDrawScope::apply(entry_alpha) already placed the camera at its exact
-        // displayed (interpolated) position, rotation, and FOV. Leaving them in place
-        // avoids any -pitch / yaw+pi round-trip drift on default photo frames.
-        return;
-    }
 
     // Ours (#781): custom poses are world-space even for a torso-parented cockpit.
     // Borrow only the raw parent count, restored by PhotoDrawScope. Leave parent
@@ -109,7 +110,30 @@ void draw_cockpit_part(Engine &engine, Handle part) {
     engine.view_draw_node(engine.field32(view, 0x4), part, engine.field32(view, 0x14));
 }
 
-void draw_photo_hardware(Engine &engine, Handle vehicle, bool cockpit_view, bool hud_shown) {
+// Borrow exterior/cockpit active flags inside PhotoDrawScope only; the scope
+// restores every node's original flags on exit without relinking the tree.
+void prepare_photo_vehicle_visibility(Engine &engine, Handle vehicle, bool cockpit_view,
+                                      bool custom_pose) {
+    if (!vehicle)
+        return;
+    const Handle exterior_node = engine.vehicle_node(vehicle);
+    if (custom_pose) {
+        if (exterior_node)
+            engine.node_set_active(exterior_node, 1);
+        // Attached cockpit shell/dashboard can be parented under the torso;
+        // hide it during exterior world passes regardless of the HUD switch.
+        if (const Handle cockpit_node = engine.cockpit_node(vehicle))
+            engine.node_set_active(cockpit_node, 0);
+    } else if (cockpit_view) {
+        // Match live draw_* paths: hide the player's exterior hull for the
+        // cockpit world pass so it does not enclose the cockpit camera.
+        if (exterior_node)
+            engine.node_set_active(exterior_node, 0);
+    }
+}
+
+void draw_photo_hardware(Engine &engine, Handle vehicle, bool cockpit_view, bool custom_pose,
+                         bool hud_shown) {
     const Handle render_rectangle = engine.render_rect();
     engine.display_rect();
     const Handle window_rectangle = engine.window_rect();
@@ -119,13 +143,7 @@ void draw_photo_hardware(Engine &engine, Handle vehicle, bool cockpit_view, bool
     const Handle depth_buffer = engine.display_depth();
     engine.render_set_target(engine.video_target(), render_rectangle, depth_buffer, back_buffer);
     engine.scene_begin_3d();
-    // Always keep the player's exterior mech visible in detached photo views;
-    // PhotoDrawScope restores the node's actual original flags afterward.
-    if (vehicle) {
-        const Handle exterior_node = engine.vehicle_node(vehicle);
-        if (exterior_node)
-            engine.node_set_active(exterior_node, 1);
-    }
+    prepare_photo_vehicle_visibility(engine, vehicle, cockpit_view, custom_pose);
     const Handle scene = engine.scene_begin();
     engine.vcall(engine.player_view(), 0x04, {});
     if (hud_shown && vehicle)
@@ -137,7 +155,9 @@ void draw_photo_hardware(Engine &engine, Handle vehicle, bool cockpit_view, bool
     engine.video_begin_scene();
     engine.video_draw_3d();
     engine.video_end_scene();
-    if (cockpit_view && hud_shown && vehicle) {
+    if (cockpit_view && !custom_pose && hud_shown && vehicle) {
+        if (const Handle exterior_node = engine.vehicle_node(vehicle))
+            engine.node_set_active(exterior_node, 1);
         {
             ScopedGlobalLightOff light_scope(engine);
             draw_cockpit_part(engine, engine.cockpit_node(vehicle));
@@ -159,7 +179,8 @@ void draw_photo_hardware(Engine &engine, Handle vehicle, bool cockpit_view, bool
     }
 }
 
-void draw_photo_software(Engine &engine, Handle vehicle, bool cockpit_view, bool hud_shown) {
+void draw_photo_software(Engine &engine, Handle vehicle, bool cockpit_view, bool custom_pose,
+                         bool hud_shown) {
     const Handle render_rectangle = engine.render_rect();
     engine.display_rect();
     const Handle window_rectangle = engine.window_rect();
@@ -168,11 +189,7 @@ void draw_photo_software(Engine &engine, Handle vehicle, bool cockpit_view, bool
     const Handle back_buffer = engine.video_back_buffer();
     const Handle depth_buffer = engine.display_depth();
     engine.render_set_target(engine.video_target(), render_rectangle, depth_buffer, back_buffer);
-    if (vehicle) {
-        const Handle exterior_node = engine.vehicle_node(vehicle);
-        if (exterior_node)
-            engine.node_set_active(exterior_node, 1);
-    }
+    prepare_photo_vehicle_visibility(engine, vehicle, cockpit_view, custom_pose);
     const Handle scene = engine.scene_begin();
     engine.vcall(engine.player_view(), 0x04, {});
     engine.scene_draw(scene);
@@ -182,7 +199,9 @@ void draw_photo_software(Engine &engine, Handle vehicle, bool cockpit_view, bool
     engine.render_flush(window_rectangle);
     engine.render_finish();
     engine.video_unlock();
-    if (cockpit_view && hud_shown && vehicle) {
+    if (cockpit_view && !custom_pose && hud_shown && vehicle) {
+        if (const Handle exterior_node = engine.vehicle_node(vehicle))
+            engine.node_set_active(exterior_node, 1);
         draw_cockpit_part(engine, engine.arm_node(vehicle, 0x394));
         draw_cockpit_part(engine, engine.arm_node(vehicle, 0x398));
         draw_cockpit_part(engine, engine.cockpit_node(vehicle));
@@ -219,7 +238,8 @@ void set_photo_view_window(Engine &engine, Handle rectangle) {
     engine.window_set_origin(window, left, top);
 }
 
-void draw_photo_doubled(Engine &engine, Handle vehicle, bool cockpit_view, bool hud_shown) {
+void draw_photo_doubled(Engine &engine, Handle vehicle, bool cockpit_view, bool custom_pose,
+                        bool hud_shown) {
     const Handle render_rectangle = engine.render_rect();
     const Handle display_rectangle = engine.display_rect();
     const Handle window_rectangle = engine.window_rect();
@@ -229,15 +249,13 @@ void draw_photo_doubled(Engine &engine, Handle vehicle, bool cockpit_view, bool 
     const Handle front_buffer = engine.video_front_buffer();
     const Handle view_rectangle = engine.field32(engine.player_view(), 0x8) + 0x8;
     engine.render_set_target(engine.video_buffer_ca0(), view_rectangle, front_buffer, back_buffer);
-    if (vehicle) {
-        const Handle exterior_node = engine.vehicle_node(vehicle);
-        if (exterior_node)
-            engine.node_set_active(exterior_node, 1);
-    }
+    prepare_photo_vehicle_visibility(engine, vehicle, cockpit_view, custom_pose);
     const Handle scene = engine.scene_begin();
     engine.vcall(engine.player_view(), 0x04, {});
     engine.scene_draw(scene);
-    if (cockpit_view && hud_shown && vehicle) {
+    if (cockpit_view && !custom_pose && hud_shown && vehicle) {
+        if (const Handle exterior_node = engine.vehicle_node(vehicle))
+            engine.node_set_active(exterior_node, 1);
         draw_cockpit_part(engine, engine.arm_node(vehicle, 0x394));
         engine.scene_draw(scene);
         draw_cockpit_part(engine, engine.arm_node(vehicle, 0x398));
@@ -287,17 +305,18 @@ bool CoreState::draw_photo_frame() {
             const Handle camera_mode = engine.field32(view, 0x58);
             cockpit_view = camera_mode && engine.field32(camera_mode, 0x4) == 1;
         }
+        const bool custom_pose = photo_mode.has_custom_pose();
         const bool hud_shown = photo_mode.hud_shown();
 
         switch (renderer_) {
         case kSoftware:
-            draw_photo_software(engine, vehicle, cockpit_view, hud_shown);
+            draw_photo_software(engine, vehicle, cockpit_view, custom_pose, hud_shown);
             break;
         case kDoubled:
-            draw_photo_doubled(engine, vehicle, cockpit_view, hud_shown);
+            draw_photo_doubled(engine, vehicle, cockpit_view, custom_pose, hud_shown);
             break;
         case kHardware:
-            draw_photo_hardware(engine, vehicle, cockpit_view, hud_shown);
+            draw_photo_hardware(engine, vehicle, cockpit_view, custom_pose, hud_shown);
             break;
         default:
             break;
