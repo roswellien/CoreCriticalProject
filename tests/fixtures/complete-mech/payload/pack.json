@@ -1,0 +1,32 @@
+{
+  "schema_version": 3,
+  "game_id": "mw3",
+  "id": "bastion-fixture",
+  "name": "Bastion authored fixture",
+  "version": "0.1.0",
+  "gameplay": {
+    "root": "mod"
+  },
+  "visuals": [
+    {
+      "target": "mech-model:bastion",
+      "kind": "model",
+      "lod": 0,
+      "needs_gameplay": true,
+      "files": {
+        "mesh": "visuals/close.bwmesh",
+        "textures": "visuals/colour.bwtex"
+      }
+    },
+    {
+      "target": "mech-model:bastion",
+      "kind": "model",
+      "lod": 1,
+      "needs_gameplay": true,
+      "files": {
+        "mesh": "visuals/distant.bwmesh",
+        "textures": "visuals/colour.bwtex"
+      }
+    }
+  ]
+}

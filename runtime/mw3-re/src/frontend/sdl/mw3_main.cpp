@@ -62,6 +62,7 @@
 //   --editor-guide FILE  the editor's guide (docs/editor-guide.md) written to FILE, from its tooltips (ours)
 //   --verbose            list every unported function reached at exit
 #include "upgrades/mods/mech_stock_shares.h"
+#include "upgrades/mods/mech_source.h"
 #include "crt/msvc_rand.h"
 #include "upgrades/mods/content_report.h"
 #include "upgrades/mods/pack_visuals_selection.h"
@@ -258,6 +259,7 @@ struct Args {
   bool entry_play = false, entry_ia = false, entry_mp = false, open_mods = false, open_ia = false, open_mp = false, restarted = false;
   bool launcher_ticks = false, launcher_stock = false, open_campaign = false, open_training = false;
   std::string check_stock_shares;
+  std::string check_mech_source;
   std::string check_mod;  // --check-mod DIR
   std::string valve_map;  // --valve-map DIR with --mission (ours, upgrades/valve_map): the mission's valve map as DIR/<mission>.md
   std::string mod_report;  // --mod-report DIR (ours, upgrades/mods/mod_report.h): the check as sentences
@@ -389,7 +391,7 @@ void usage() {
       "    [--pack-library DIR] (the library's visuals.txt selects the packs' visuals, first listed wins)\n"
       "    [--launcher-ticks] (load saved IA/MP gameplay ticks at the normal main menu)\n"
       "    [--content-report --install DIR --write-dir DIR --pack-library DIR] (JSON inventory, then exit)\n"
-      "    [--windowed] [--cc-vulkan | --cc-vulkan-wsi] [--cc-aa MODE] [--cc-af LEVEL] [--original] [--import | --no-import] [--no-launcher] [--debug-camera] [--wide-menus | --no-wide-menus] [--mod NAME]... [--no-mods] [--mods] [--entry ID [--entry-play | --entry-ia | --entry-mission WORLD N [--edit]]] [--entry-pilot NAME] [--open-mods [--mods-entry ID] | --open-ia] [--check-mod DIR] [--check-stock-shares DIR --install STOCK] [--mod-report DIR] [--build-anim DIR] [--make-starter mech|weapon|translation|mission|salvage] [--reference FILE] [--editor-guide FILE] [--pick PATH] [--save-pick PATH] [--patch ZIP|DIR] [--vfw-helper EXE | --no-vfw-helper] [--hd-movie NAME PATH]... [--briefing c1m2] [--click N[:M]] [--click-at X,Y@N]... [--mouse-at X,Y@N[c]]... [--then ...] [--click-players X,Y@N/P]... [--click-sessions X,Y@N/S]... [--click-return X,Y@N]... [--walk] [--tap DIK@N[:M]]... [--frames N] [--frame-ms N] [--variable-step] [--step-log FILE] [--frame-times N] [--seed N] [--window WxH] [--nosound] [--hidden] [--verbose]\n"
+      "    [--windowed] [--cc-vulkan | --cc-vulkan-wsi] [--cc-aa MODE] [--cc-af LEVEL] [--original] [--import | --no-import] [--no-launcher] [--debug-camera] [--wide-menus | --no-wide-menus] [--mod NAME]... [--no-mods] [--mods] [--entry ID [--entry-play | --entry-ia | --entry-mission WORLD N [--edit]]] [--entry-pilot NAME] [--open-mods [--mods-entry ID] | --open-ia] [--check-mod DIR] [--check-stock-shares DIR --install STOCK] [--check-mech-source SOURCE --install STOCK] [--mod-report DIR] [--build-anim DIR] [--make-starter mech|weapon|translation|mission|salvage] [--reference FILE] [--editor-guide FILE] [--pick PATH] [--save-pick PATH] [--patch ZIP|DIR] [--vfw-helper EXE | --no-vfw-helper] [--hd-movie NAME PATH]... [--briefing c1m2] [--click N[:M]] [--click-at X,Y@N]... [--mouse-at X,Y@N[c]]... [--then ...] [--click-players X,Y@N/P]... [--click-sessions X,Y@N/S]... [--click-return X,Y@N]... [--walk] [--tap DIK@N[:M]]... [--frames N] [--frame-ms N] [--variable-step] [--step-log FILE] [--frame-times N] [--seed N] [--window WxH] [--nosound] [--hidden] [--verbose]\n"
       "    [--benchmark DEF.json --benchmark-scene ID --benchmark-out DIR]\n"
       "    [--benchmark-strict [--benchmark-strict-capture TICK]]\n"
       "    [--arena SETUP.json --seed N --frame-ms N [--arena-record-every-update]] [--replay MATCH.jsonl] [--replay3d MATCH.jsonl]\n"
@@ -445,6 +447,7 @@ bool parse(int argc, char** argv, Args& a) {
     else if (s == "--open-training") a.open_training = true;
     else if (s == "--mods") a.list_mods = true;
     else if (s == "--check-stock-shares" && next(1)) a.check_stock_shares = argv[++i];
+    else if (s == "--check-mech-source" && next(1)) a.check_mech_source = argv[++i];
     else if (s == "--check-mod" && next(1)) a.check_mod = argv[++i];
     else if (s == "--valve-map" && next(1)) a.valve_map = argv[++i];
     else if (s == "--mod-report" && next(1)) a.mod_report = argv[++i];
@@ -1103,7 +1106,7 @@ void prepare_benchmark(Args& a, std::optional<double> process_epoch) {
       a.open_mods || a.open_ia || a.open_mp || a.debug_camera || a.fire || a.win || a.lose ||
       a.net_drive >= 0 || a.net_ahead || a.net_soak || a.net_minutes || a.net_wait ||
       a.walk || !a.taps.empty() || !a.clicks_at.empty() || !a.mouse_at.empty() ||
-      !a.install_from.empty() || !a.check_stock_shares.empty() || !a.check_mod.empty() || !a.mod_report.empty() ||
+      !a.install_from.empty() || !a.check_stock_shares.empty() || !a.check_mech_source.empty() || !a.check_mod.empty() || !a.mod_report.empty() ||
       !a.build_anim.empty() || !a.reference.empty() || !a.editor_guide.empty() ||
       !a.make_starter.empty() || a.list_mods)
     throw std::runtime_error("benchmark must be the only launch mode");
@@ -1238,6 +1241,17 @@ int program(int argc, char** argv) {
   } catch (const std::exception& error) {
     std::fprintf(stderr, "mw3: benchmark: %s\n", error.what());
     return 2;
+  }
+  if (!a.check_mech_source.empty()) {
+    if (a.install.empty()) {
+      std::fprintf(stderr, "mech-source-v1: --install STOCK is required\n");
+      return 1;
+    }
+    std::vector<std::string> notes;
+    const auto why = mech3::check_mech_source(std::filesystem::u8path(a.check_mech_source), {a.install}, &notes);
+    for (const auto& note : notes) std::printf("closure: %s\n", note.c_str());
+    std::printf("mech-source-v1: %s\n", why.empty() ? "valid" : why.c_str());
+    return why.empty() ? 0 : 1;
   }
   if (!a.check_stock_shares.empty()) {
     const auto why = mech3::check_stock_shares(std::filesystem::u8path(a.check_stock_shares), {a.install});

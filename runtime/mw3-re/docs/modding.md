@@ -532,11 +532,16 @@ without startup writes. The pack checker and builder require `--native-runtime`
 and `--stock-root` for these packs. Own resources precede declared stock-only
 shares; undeclared slots retain their existing fallback. Invalid declarations
 refuse the owning root's added mechs. Mappings count in the gameplay hash.
-The [issue 808 design stop](../../../docs/packs/mech-resource-closure-design.md)
-lists the full resource inventory and proposed work. It does not introduce new
-mod keys or establish a donor-free playable fixture. Individual effect JSON can
-already use the compiled-definition merge described under "Animations a def at a
-time" below; copied whole-world animation banks are not required by that route.
+The [complete-mech source v1 builder](../../../docs/packs/complete-mech-source.md)
+adds a build-only `mech-source.json` beside a schema 3 `payload/`. Its dedicated
+native `--check-mech-source SOURCE --install STOCK` path validates the definition,
+native constructor subtrees, both-LOD controls/firepoints, motions, effects,
+soils, sound/icons and prepared visual bindings. It preserves the conventional
+Muzzle Marker Studio FLT paths and the generic builder's existing scope. The MIT
+Bastion source fixture authors its own rig, definition, gaits, media and visuals;
+seven one-shots and 33 death/limb/landing effects explicitly share Thor. Individual
+authored effects use the compiled-definition merge described under "Animations a
+def at a time" below; no copied whole-world bank is required.
 
 **A new mech.** `mech=` in mod.txt, one line a mech:
 

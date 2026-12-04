@@ -157,9 +157,11 @@ closure. An accepted archive does not prove that its definition, both base LODs,
 cockpit, motions, effects, rig, firepoints and UI/audio references resolve. Exact
 stock sharing for synthesized per-model resources uses the separate
 [mech stock sharing v1 registry](#explicit-mech-stock-sharing). Named overlays v1
-remain closed and require local media. The [issue 808 design stop](mech-resource-closure-design.md)
-records the missing checks and proposed runtime sharing boundary; its source
-recipe and alias format are proposals, not additions to this contract.
+remain closed and require local media. Complete added mechs use the separate
+[complete-mech source v1 entry point](complete-mech-source.md), its build-only
+`mech-source.json` and schema 3 `payload/`. It validates the native dependency
+closure before invoking this generic builder. The recipe does not enter a pack
+and introduces no manifest, mod-key or runtime alias format.
 
 Schema 2's `native_payload` is not part of schema 3. Its registries become `visuals`
 bindings.
@@ -279,8 +281,9 @@ Compatibility: **mech stock sharing v1**, introduced by issue 814. Packs must se
 `min_engine_version` to the first release containing this implementation before
 shipping. That release version is not assigned by this development change; the
 native v1 capability check is required for development packaging. An older runtime
-must not be advertised as supporting these packs. This work does not close issue
-808's complete-mech authoring or donor-free acceptance gates.
+must not be advertised as supporting these packs. Stock sharing alone does not
+establish complete-mech acceptance; the [complete builder](complete-mech-source.md)
+adds that separate admission and fixture boundary.
 
 ### Additive named sounds and images
 
@@ -315,6 +318,9 @@ Existing whole-bank overrides still replace whole banks.
   above that root may be links (for example redirected profiles or mount points).
   Resources come only from the declaring gameplay root;
   a missing file cannot borrow another pack's resource.
+- Native sound lookups canonicalize ASCII case when matching named overlays,
+  including synthesized soil suffixes such as `bastionDefault`. Stock sound sets
+  and groups retain their exact native name comparison.
 - First enabled gameplay root wins **per name**, then the existing stock bank.
   Duplicate names within either array or duplicate JSON keys refuse the registry.
   Image requests match names case-insensitively, as the stock image-bank lookup

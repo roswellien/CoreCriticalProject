@@ -188,10 +188,16 @@ Set* find_set(const char* name) {
 Object* find(const char* name) {
   State& st = state();
   if (!st.open || !name) return nullptr;
+  // Overlay identifiers are canonical lowercase; native synthesized soil
+  // lookups capitalize their suffix. Normalize only this owned namespace.
+  // Stock sets and groups keep their original exact comparison below.
+  std::string canonical = name;
+  for (char& c : canonical)
+    if (c >= 'A' && c <= 'Z') c = char(c + ('a' - 'A'));
   // An unloaded winning overlay must not reveal a stock group of the same name.
   for (Set* set : st.sets)
     for (Sound& sound : set->sounds)
-      if (sound.overlay && std::strcmp(sound.name, name) == 0)
+      if (sound.overlay && std::strcmp(sound.name, canonical.c_str()) == 0)
         return sound.voice.buffer ? &sound : nullptr;
   for (Set* s : st.sets)
     if (Sound* found = find_in_set(s, name)) return found;
