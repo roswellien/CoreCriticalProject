@@ -1,15 +1,24 @@
-# Complete mech resource closure: design stop for issue 808
+# Complete mech resource closure: issue 808 design and implementation
 
-Status: proposed, not implemented or accepted. Inspected on 2026-12-04 at
+Pass 2 adds the [complete-mech source v1 builder](complete-mech-source.md), native
+closure admission and the project-authored MIT Bastion fixture. It uses the
+existing stock-sharing v1 semantics; the recipe is build-only and does not add a
+runtime alias format. Generic builds retain their earlier scope. The complete
+source contract documents supported paths, strict refusal rules, explicit common
+services/soil outcomes and the separation between admission and live acceptance.
+Evidence and coordinator-review handoff are retained in the issue 808 local report.
+
+The following proposal is the historical Pass 1 design, inspected on 2026-12-04 at
 `c4e32bdb`, including the issue 805 motion fallback and issue 807 named overlays.
-This note does not change the schema 3 manifest or introduce a supported source
-format. Issue 808's donor-free acceptance remains open.
+That pass changed no runtime or supported source format. Its observations and
+acceptance gates explain the implementation boundary; current authoring rules are
+in the v1 contract linked above.
 
 Issue 814 now implements the separate
 [mech stock sharing v1 contract](contracts.md#explicit-mech-stock-sharing) for
 synthesized motion, effect, voice and icon slots. The observations below describe
-the inspected baseline; the complete-mech recipe, full closure validation and
-donor-free acceptance proposed here remain open.
+the inspected baseline. Pass 2 implements the supported complete-source contract
+and records live fixture acceptance separately in the local report.
 
 ## Why stop here
 

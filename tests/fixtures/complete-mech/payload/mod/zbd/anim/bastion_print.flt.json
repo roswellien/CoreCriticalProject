@@ -1,0 +1,452 @@
+{
+  "nodes": [
+    {
+      "name": "bastion_print.flt",
+      "flags": {
+        "active": false,
+        "bbox_node": true,
+        "tree_valid": true
+      },
+      "update_flags": 1,
+      "zone_id": -1,
+      "model_index": 0,
+      "area_partition": null,
+      "virtual_partition": null,
+      "parent_indices": [],
+      "child_indices": [],
+      "active_bbox": "Node",
+      "node_bbox": {
+        "a": {
+          "x": -5,
+          "y": -5,
+          "z": -5
+        },
+        "b": {
+          "x": 5,
+          "y": 5,
+          "z": 5
+        }
+      },
+      "model_bbox": {
+        "a": {
+          "x": -5,
+          "y": -5,
+          "z": -5
+        },
+        "b": {
+          "x": 5,
+          "y": 5,
+          "z": 5
+        }
+      },
+      "child_bbox": {
+        "a": {
+          "x": -5,
+          "y": -5,
+          "z": -5
+        },
+        "b": {
+          "x": 5,
+          "y": 5,
+          "z": 5
+        }
+      },
+      "field192": 0,
+      "field196": 160,
+      "field200": 0,
+      "field204": 0,
+      "data": {
+        "Object3d": {
+          "opacity": null,
+          "color": null,
+          "unk": 0.0,
+          "signs": 0,
+          "transform": {
+            "RotateTranslateScale": {
+              "rotate": {
+                "x": 0,
+                "y": 0,
+                "z": 0
+              },
+              "translate": {
+                "x": 0,
+                "y": 0,
+                "z": 0
+              },
+              "scale": {
+                "x": 1,
+                "y": 1,
+                "z": 1
+              }
+            }
+          }
+        }
+      },
+      "data_ptr": 1,
+      "parent_array_ptr": 0,
+      "child_array_ptr": 0,
+      "index": 1
+    }
+  ],
+  "models": [
+    {
+      "model_type": "Default",
+      "facade_mode": "CylindricalY",
+      "flags": {
+        "lighting": true
+      },
+      "parent_count": 1,
+      "vertices": [
+        {
+          "x": -0.4,
+          "y": -0.01,
+          "z": -0.6
+        },
+        {
+          "x": 0.4,
+          "y": -0.01,
+          "z": -0.6
+        },
+        {
+          "x": 0.4,
+          "y": 0.01,
+          "z": -0.6
+        },
+        {
+          "x": -0.4,
+          "y": 0.01,
+          "z": -0.6
+        },
+        {
+          "x": -0.4,
+          "y": -0.01,
+          "z": 0.6
+        },
+        {
+          "x": 0.4,
+          "y": -0.01,
+          "z": 0.6
+        },
+        {
+          "x": 0.4,
+          "y": 0.01,
+          "z": 0.6
+        },
+        {
+          "x": -0.4,
+          "y": 0.01,
+          "z": 0.6
+        }
+      ],
+      "normals": [],
+      "morphs": [],
+      "lights": [],
+      "polygons": [
+        {
+          "flags": {},
+          "priority": 0,
+          "zone_set": [],
+          "vertex_indices": [
+            0,
+            3,
+            2,
+            1
+          ],
+          "normal_indices": null,
+          "vertex_colors": [
+            {
+              "r": 255,
+              "g": 255,
+              "b": 255
+            },
+            {
+              "r": 255,
+              "g": 255,
+              "b": 255
+            },
+            {
+              "r": 255,
+              "g": 255,
+              "b": 255
+            },
+            {
+              "r": 255,
+              "g": 255,
+              "b": 255
+            }
+          ],
+          "materials": [
+            {
+              "material_index": 0,
+              "uv_coords": null
+            }
+          ],
+          "vertex_indices_ptr": 1,
+          "normal_indices_ptr": 0,
+          "uvs_ptr": 0,
+          "vertex_colors_ptr": 1,
+          "matl_refs_ptr": 0,
+          "materials_ptr": 0
+        },
+        {
+          "flags": {},
+          "priority": 0,
+          "zone_set": [],
+          "vertex_indices": [
+            4,
+            5,
+            6,
+            7
+          ],
+          "normal_indices": null,
+          "vertex_colors": [
+            {
+              "r": 255,
+              "g": 255,
+              "b": 255
+            },
+            {
+              "r": 255,
+              "g": 255,
+              "b": 255
+            },
+            {
+              "r": 255,
+              "g": 255,
+              "b": 255
+            },
+            {
+              "r": 255,
+              "g": 255,
+              "b": 255
+            }
+          ],
+          "materials": [
+            {
+              "material_index": 0,
+              "uv_coords": null
+            }
+          ],
+          "vertex_indices_ptr": 1,
+          "normal_indices_ptr": 0,
+          "uvs_ptr": 0,
+          "vertex_colors_ptr": 1,
+          "matl_refs_ptr": 0,
+          "materials_ptr": 0
+        },
+        {
+          "flags": {},
+          "priority": 0,
+          "zone_set": [],
+          "vertex_indices": [
+            0,
+            4,
+            7,
+            3
+          ],
+          "normal_indices": null,
+          "vertex_colors": [
+            {
+              "r": 255,
+              "g": 255,
+              "b": 255
+            },
+            {
+              "r": 255,
+              "g": 255,
+              "b": 255
+            },
+            {
+              "r": 255,
+              "g": 255,
+              "b": 255
+            },
+            {
+              "r": 255,
+              "g": 255,
+              "b": 255
+            }
+          ],
+          "materials": [
+            {
+              "material_index": 0,
+              "uv_coords": null
+            }
+          ],
+          "vertex_indices_ptr": 1,
+          "normal_indices_ptr": 0,
+          "uvs_ptr": 0,
+          "vertex_colors_ptr": 1,
+          "matl_refs_ptr": 0,
+          "materials_ptr": 0
+        },
+        {
+          "flags": {},
+          "priority": 0,
+          "zone_set": [],
+          "vertex_indices": [
+            1,
+            2,
+            6,
+            5
+          ],
+          "normal_indices": null,
+          "vertex_colors": [
+            {
+              "r": 255,
+              "g": 255,
+              "b": 255
+            },
+            {
+              "r": 255,
+              "g": 255,
+              "b": 255
+            },
+            {
+              "r": 255,
+              "g": 255,
+              "b": 255
+            },
+            {
+              "r": 255,
+              "g": 255,
+              "b": 255
+            }
+          ],
+          "materials": [
+            {
+              "material_index": 0,
+              "uv_coords": null
+            }
+          ],
+          "vertex_indices_ptr": 1,
+          "normal_indices_ptr": 0,
+          "uvs_ptr": 0,
+          "vertex_colors_ptr": 1,
+          "matl_refs_ptr": 0,
+          "materials_ptr": 0
+        },
+        {
+          "flags": {},
+          "priority": 0,
+          "zone_set": [],
+          "vertex_indices": [
+            0,
+            1,
+            5,
+            4
+          ],
+          "normal_indices": null,
+          "vertex_colors": [
+            {
+              "r": 255,
+              "g": 255,
+              "b": 255
+            },
+            {
+              "r": 255,
+              "g": 255,
+              "b": 255
+            },
+            {
+              "r": 255,
+              "g": 255,
+              "b": 255
+            },
+            {
+              "r": 255,
+              "g": 255,
+              "b": 255
+            }
+          ],
+          "materials": [
+            {
+              "material_index": 0,
+              "uv_coords": null
+            }
+          ],
+          "vertex_indices_ptr": 1,
+          "normal_indices_ptr": 0,
+          "uvs_ptr": 0,
+          "vertex_colors_ptr": 1,
+          "matl_refs_ptr": 0,
+          "materials_ptr": 0
+        },
+        {
+          "flags": {},
+          "priority": 0,
+          "zone_set": [],
+          "vertex_indices": [
+            3,
+            7,
+            6,
+            2
+          ],
+          "normal_indices": null,
+          "vertex_colors": [
+            {
+              "r": 255,
+              "g": 255,
+              "b": 255
+            },
+            {
+              "r": 255,
+              "g": 255,
+              "b": 255
+            },
+            {
+              "r": 255,
+              "g": 255,
+              "b": 255
+            },
+            {
+              "r": 255,
+              "g": 255,
+              "b": 255
+            }
+          ],
+          "materials": [
+            {
+              "material_index": 0,
+              "uv_coords": null
+            }
+          ],
+          "vertex_indices_ptr": 1,
+          "normal_indices_ptr": 0,
+          "uvs_ptr": 0,
+          "vertex_colors_ptr": 1,
+          "matl_refs_ptr": 0,
+          "materials_ptr": 0
+        }
+      ],
+      "texture_scroll": {
+        "u": 0,
+        "v": 0
+      },
+      "bbox_mid": {
+        "x": 0,
+        "y": 0,
+        "z": 0
+      },
+      "bbox_diag": 0.7211795892841116,
+      "polygons_ptr": 1,
+      "vertices_ptr": 1,
+      "normals_ptr": 0,
+      "lights_ptr": 0,
+      "morphs_ptr": 0,
+      "material_refs_ptr": 0
+    }
+  ],
+  "materials": [
+    {
+      "Colored": {
+        "color": {
+          "r": 90,
+          "g": 80,
+          "b": 65
+        },
+        "alpha": 180
+      }
+    }
+  ]
+}

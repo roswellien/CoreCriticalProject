@@ -373,7 +373,7 @@ def _rename_exclusive(source: Path, destination: Path) -> None:
 
 
 def build_pack(source_folder: Path, output_dir: Path, *, native_runtime: Path | None = None,
-               stock_root: Path | None = None) -> Path:
+               stock_root: Path | None = None, temporary_dir: Path | None = None) -> Path:
     """Build the source folder's `<id>-<version>.mw3pack` inside `output_dir`.
 
     Returns the archive's path. Raises PackBuildError when the assembled pack fails
@@ -414,7 +414,7 @@ def build_pack(source_folder: Path, output_dir: Path, *, native_runtime: Path | 
     if name and (output_dir / name).exists():
         raise OutputExistsError(output_dir / name)
 
-    with tempfile.TemporaryDirectory(prefix="mw3pack-build-") as temporary:
+    with tempfile.TemporaryDirectory(prefix="mw3pack-build-", dir=temporary_dir) as temporary:
         # The source is only read; the pack with its written tables is assembled in
         # the copy, so the check sees exactly what the archive will hold.
         staging = Path(temporary) / "pack"

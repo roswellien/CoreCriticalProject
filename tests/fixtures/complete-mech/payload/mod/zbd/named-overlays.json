@@ -1,0 +1,34 @@
+{
+  "version": 1,
+  "sounds": [
+    {
+      "name": "mech_bastion",
+      "set": "mech",
+      "file": "audio/voice.wav",
+      "voice": true
+    },
+    {
+      "name": "bastiondefault",
+      "set": "mech",
+      "file": "audio/step.wav"
+    }
+  ],
+  "images": [
+    {
+      "name": "icon_bastion_red",
+      "file": "icons/red.zimg"
+    },
+    {
+      "name": "icon_bastion_green",
+      "file": "icons/green.zimg"
+    },
+    {
+      "name": "icon_bastion_yellow",
+      "file": "icons/yellow.zimg"
+    },
+    {
+      "name": "icon_bastion_grey",
+      "file": "icons/grey.zimg"
+    }
+  ]
+}

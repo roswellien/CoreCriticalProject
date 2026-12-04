@@ -1253,6 +1253,18 @@ TEST(named_overlays_first_wins_reorder_unload_and_remount) {
   EXPECT(!zsnd::find("group_stock"));
 }
 
+TEST(named_overlays_native_soil_lookup_uses_the_canonical_overlay_name) {
+  OverlayTest test;
+  put(test.alpha / mech3::kNamedOverlayFile, overlay_registry("alpha", "alphadefault"));
+  test.start();
+  zsnd::load_set("mech");
+  EXPECT(test.sample("alphaDefault") == 31);
+  EXPECT(test.sample("mech_thor") == 127); // stock lookup and bytes remain unchanged
+  EXPECT(!zsnd::find("MECH_THOR"));      // stock still uses its native exact comparison
+  zsnd::unload_set("mech");
+  EXPECT(!zsnd::find("alphaDefault"));
+}
+
 TEST(named_overlays_refuse_malformed_and_oversized_registries) {
   OverlayTest test;
   const auto good = overlay_registry("alpha");
