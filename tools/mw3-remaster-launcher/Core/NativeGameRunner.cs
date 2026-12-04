@@ -311,6 +311,9 @@ public sealed class NativeGameRunner
         return Array.Empty<string>();
     }
 
+    public static IReadOnlyList<string> GameplayLaunchArguments(string dataRoot) =>
+        new[] { "--launcher-ticks" }.Concat(PackLibraryArguments(dataRoot)).ToArray();
+
     /// <summary>Project saved choices and prepared inputs; the planner applies shadow dependencies.</summary>
     public static Mw3RePlanningOptions PlanningOptionsForSettings(LauncherSettings settings,
         Mw3ReRuntimeContract contract, int drawDistance, IReadOnlyList<string> models,
@@ -562,8 +565,9 @@ public sealed class NativeGameRunner
         }
 
         var packLibraryArguments = PackLibraryArguments(_dataRoot);
+        argv.Add("--launcher-ticks");
         argv.AddRange(packLibraryArguments);
-        if (packLibraryArguments.Count > 0)
+        if (packLibraryArguments.Count == 2)
             log("Pack library enabled for schema 3 content packs: " + packLibraryArguments[1]);
 
         var start = new ProcessStartInfo(argv[0])

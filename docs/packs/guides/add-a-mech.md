@@ -273,8 +273,8 @@ When you install a new pack with a `gameplay` section, the launcher adds
 - Every custom campaign entry present
 
 It is **never** ticked by default for the game's own campaign (**MechWarrior 3**, `mw3`).
-Starting the original campaign from the main menu plays unmodded unless you tick the pack
-for **MechWarrior 3** yourself.
+Starting the original campaign or Training from the main menu plays without gameplay
+mods. To use ticks for **MechWarrior 3**, enter that campaign through **MODS**.
 
 You can change where the pack is ticked from either side; both edit the same `mods.txt`
 files:
@@ -291,17 +291,26 @@ files:
 Once the pack includes its mech definition file (`mod/zbd/dfn_example_thor_b.zrd`) and is
 mounted for the mode you are playing:
 
-- **Instant Action:** open **Instant Action** from the main menu, click **MODS**, verify
-  the pack is ticked, and click **ACCEPT** so the game restarts with mods mounted.
+- **Instant Action:** tick the pack in the launcher, press **PLAY**, then open
+  **Instant Action** from the main menu. No in-game acceptance step is needed.
   **Example Thor B** appears in the Instant Action mech lists (for your commander mech,
   lancemates and enemies) and in the **Mech Lab** stock list and 3D view.
-- **Multiplayer:** click **MODS** on the **Multiplayer** screen and click **ACCEPT**.
+- **Multiplayer:** tick the pack for multiplayer in the launcher, press **PLAY**,
+  then open **Multiplayer**. Its saved ticks load automatically.
+  Equal IA and MP lists need no restart. Different lists switch with a quiet restart.
   **Example Thor B** is available in the multiplayer selection lists when the host and all
   joining players have the same gameplay mods enabled.
-- **Campaigns:** open **MODS** on the main menu, choose a custom campaign (or
+- **Campaigns:** the stock campaign stays stock when opened from the main menu.
+  To play a modded campaign, open **MODS** on the main menu, choose a custom campaign (or
   **MechWarrior 3** after ticking the pack for it), and click **PLAY**. **Example Thor B**
   appears in that campaign's **Mech Lab** stock list under its `tech=`, `mass=` and
   `class=`.
+
+The launcher passes `--launcher-ticks` to enable this behavior. PLAY mounts IA's
+ticks first, or MP's when IA is empty, and opens the normal main menu. With no ticks
+it starts plain. Campaign and Training restart into a plain process when needed;
+leaving them returns to a plain main menu. IA and MP still load their ticks when
+selected there. Direct command-line starts without the flag keep the old opt-in behavior.
 
 ## When it goes wrong
 
