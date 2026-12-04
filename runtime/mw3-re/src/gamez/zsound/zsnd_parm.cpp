@@ -8,6 +8,7 @@
 #include "gamez/zutil/zutl_path.h"
 #include "gamez/zutil/zutl_zar.h"
 #include "upgrades/mods/named_overlays.h"
+#include "upgrades/mods/mech_stock_shares.h"
 
 namespace zsnd {
 
@@ -64,7 +65,7 @@ void read_alias(Wave& w, zutl_zar::Archive& a, const char* name) {
 // 0x0056ffc0: every sound of the set not loaded yet, from the open archive.
 int32_t load_from_archive(Set* set, zutl_zar::Archive& a) {
   for (Sound& s : set->sounds) {
-    if (s.overlay) continue;  // pack-owned WAVs never resolve through stock archives
+    if (s.overlay || s.stock_definition) continue;  // pack-owned WAVs never resolve through stock archives
     if (s.flags & kLoaded) continue;
     Wave w;
     w.path = s.file ? s.file : "";
@@ -197,6 +198,41 @@ Object* find(const char* name) {
   return find_group(name);
 }
 
+Object* find_stock(const char* name) {
+  if (!state().open) return nullptr;
+  for (auto* set : state().sets)
+    for (auto& sound : set->sounds)
+      if (sound.stock_definition && sound.name && std::strcmp(sound.name, name) == 0)
+        return sound.voice.buffer ? &sound : nullptr;
+  return nullptr;
+}
+
+bool read_stock_wave(const Sound& sound, Wave& wave) {
+  mech3::StockReadScope scope;
+  // Use the definition's actual file and stock banks; never a mounted WAV or
+  // alias hook. The same native wave reader validates admission and playback.
+  for (const char* bank : {"zbd/soundsH.zbd", "zbd/soundsM.zbd", "zbd/soundsL.zbd"}) {
+    zutl_zar::Archive archive;
+    zutl_zar::init(archive);
+    wave = {};
+    wave.path = sound.file ? sound.file : "";
+    const auto path = mech3::stock_file(bank);
+    bool ok = !path.empty() && zutl_zar::open_resolved(archive, path) && wave_read_archive(wave, archive);
+    zutl_zar::destroy(archive);
+    if (ok && wave.valid && wave.has_format && !wave_broken(wave)) return true;
+  }
+  for (const std::string prefix : {std::string("zbd/"), std::string()}) {
+    wave = {};
+    const auto logical = prefix + (sound.file ? sound.file : "");
+    if (mech3::stock_file(logical.c_str()).empty()) continue;
+    // wave_read_file resolves through zutl::open again. Keep that lookup logical:
+    // stock-only scopes deliberately refuse absolute host paths.
+    wave.path = logical;
+    if (wave_read_file(wave) && wave.valid && wave.has_format && !wave_broken(wave)) return true;
+  }
+  return false;
+}
+
 // Mech3.exe 1.2 @ 0x0056f740
 const char* name_of(Object* obj) {
   if (!obj) return nullptr;
@@ -245,6 +281,11 @@ int32_t load_set(Set* set) {
   set_primary_format(&q);
   for (Sound& s : set->sounds) {
     if (s.flags & kLoaded) continue;
+    if (s.stock_definition) {
+      Wave wave;
+      if (read_stock_wave(s, wave) && create_buffer(&s, wave)) s.flags |= kLoaded;
+      continue;
+    }
     if (s.overlay) {
       try {
         const auto bytes = mech3::read_named_resource(*s.overlay, true);
@@ -299,7 +340,7 @@ Sound* set_sound(Set* set, int32_t i) {
 Sound* find_in_set(Set* set, const char* name) {
   if (!set) return nullptr;
   for (Sound& s : set->sounds)
-    if (s.name && std::strcmp(name, s.name) == 0 && s.voice.buffer) return &s;
+    if (!s.stock_definition && s.name && std::strcmp(name, s.name) == 0 && s.voice.buffer) return &s;
   for (Set* sub : set->subsets)
     if (Sound* found = find_in_set(sub, name)) return found;
   return nullptr;

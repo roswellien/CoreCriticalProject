@@ -1,4 +1,5 @@
 #include "mech3/mech_anim.h"
+#include "upgrades/mods/mech_stock_shares.h"
 
 #include <cmath>
 #include <cstdio>
@@ -640,6 +641,27 @@ bool MechAction::started() const { return reversed || t > 0.0f; }
 void MechAction::stop() {
   reversed = true;
   done = false;
+}
+
+// Shares read the admitted stock archive directly, independent of the open
+// mounted bank and loose motions. Returned scripts retain normal ownership.
+MechAction* load_stock_action(const char* name, uint32_t frames) {
+  StockReadScope scope;
+  zutl_zar::Archive archive;
+  zutl_zar::init(archive);
+  auto* action = new MechAction;
+  bool broken = false;
+  const std::string path = stock_file("zbd/motion.zbd");
+  action->wraps = true;
+  action->active = !path.empty() && zutl_zar::open_resolved(archive, path) && read_from(archive, *action, name, &broken);
+  zutl_zar::destroy(archive);
+  std::snprintf(action->name, sizeof action->name, "%s", name);
+  action->bind_parts(name);
+  action->bind_leg_parts();
+  if (!action->active || !action->calves[0] || !action->calves[1] || !action->thighs[0] || !action->thighs[1]) { delete action; return nullptr; }
+  action->set_fps(15.0f);
+  action->init(0.0f, frames);
+  return action;
 }
 
 // Mech3.exe 1.2 @ 0x00420d00 (0x00420df0): 15 frames a second.

@@ -522,6 +522,22 @@ Initialize accepts the unpacked folder in fact needs a run of zStudio on Owen's 
 
 ## New mechs and weapons (after PM, items 1 and 2, 2026-11-08)
 
+Complete-mech validation is not part of the generic schema 3 pack check. Gaits
+can explicitly name another motion with `anim`; one-shot motions, model-derived
+effects and voice, and roster icons can use the separate version-1
+`zbd/mech-stock-shares.json` registry documented in the
+[stock sharing contract](../../../docs/packs/contracts.md#explicit-mech-stock-sharing).
+The native `--check-stock-shares MOD --install STOCK` validates exact targets
+without startup writes. The pack checker and builder require `--native-runtime`
+and `--stock-root` for these packs. Own resources precede declared stock-only
+shares; undeclared slots retain their existing fallback. Invalid declarations
+refuse the owning root's added mechs. Mappings count in the gameplay hash.
+The [issue 808 design stop](../../../docs/packs/mech-resource-closure-design.md)
+lists the full resource inventory and proposed work. It does not introduce new
+mod keys or establish a donor-free playable fixture. Individual effect JSON can
+already use the compiled-definition merge described under "Animations a def at a
+time" below; copied whole-world animation banks are not required by that route.
+
 **A new mech.** `mech=` in mod.txt, one line a mech:
 
 ```

@@ -635,6 +635,78 @@ class PackBuilderTests(unittest.TestCase):
             },
         )
 
+    def stock_share_source(self) -> tuple[Path, Path]:
+        source = write_source(self.root / "shares", {
+            "schema_version": 3, "game_id": "mw3", "id": "shares", "name": "Shares",
+            "version": "0.1.0", "gameplay": {"root": "mod"}}, {
+            "mod/mod.txt": "name=Shares\nmech=alpha tech=clan mass=70 class=heavy model=alpha\n",
+            "mod/zbd/mech-stock-shares.json": json.dumps({"version": 1, "shares": [
+                {"mech": "alpha", "kind": "voice", "slot": "model", "stock": "mech_thor"}]})})
+        stock = self.root / "stock"
+        (stock / "zbd").mkdir(parents=True)
+        (stock / "zbd/sounds.zrd").write_text(
+            '\"SYNTAX\" (2) \"SETS\" (\"mech\" ((\"mech_thor\" \"voice.wav\")))', encoding="utf-8")
+        wave = struct.pack("<4sI4s4sIHHIIHH4sI", b"RIFF", 38, b"WAVE", b"fmt ", 16,
+                           1, 1, 8000, 8000, 1, 8, b"data", 2) + bytes([31, 31])
+        (stock / "zbd/voice.wav").write_bytes(wave)
+        return source, stock
+
+    def test_stock_shares_cannot_package_without_native_resolution(self) -> None:
+        source, _ = self.stock_share_source()
+        with self.assertRaises(pack_builder.PackBuildError) as refused:
+            pack_builder.build_pack(source, self.output)
+        self.assertEqual([p.code for p in refused.exception.problems], ["stock-share-invalid"])
+        self.assertIn("resolution not verified", str(refused.exception))
+        self.assertEqual(list(self.output.glob("*.mw3pack")), [])
+
+    @unittest.skipUnless(os.environ.get("MW3_STOCK_SHARE_RUNTIME"), "requires built native runtime")
+    def test_stock_shares_refuse_missing_or_invalid_native_inputs(self) -> None:
+        source, stock = self.stock_share_source()
+        runtime = Path(os.environ["MW3_STOCK_SHARE_RUNTIME"])
+        invalid_runtime = self.root / "invalid-runtime.exe"
+        invalid_runtime.write_bytes(b"not an executable")
+        cases = [
+            (None, stock),
+            (self.root / "missing-runtime.exe", stock),
+            (invalid_runtime, stock),
+            (runtime, None),
+            (runtime, self.root / "missing-stock"),
+        ]
+        for index, (native_runtime, stock_root) in enumerate(cases):
+            with self.subTest(native_runtime=native_runtime, stock_root=stock_root):
+                destination = self.root / f"invalid-input-{index}"
+                with self.assertRaises(pack_builder.PackBuildError) as refused:
+                    pack_builder.build_pack(source, destination,
+                                            native_runtime=native_runtime, stock_root=stock_root)
+                self.assertEqual([p.code for p in refused.exception.problems], ["stock-share-invalid"])
+                self.assertEqual(list(destination.glob("*.mw3pack")), [])
+
+    @unittest.skipUnless(os.environ.get("MW3_STOCK_SHARE_RUNTIME"), "requires built native runtime")
+    def test_stock_shares_build_and_refuse_with_real_native_readers(self) -> None:
+        source, stock = self.stock_share_source()
+        runtime = Path(os.environ["MW3_STOCK_SHARE_RUNTIME"])
+        before, stock_before = tree_digest(source), tree_digest(stock)
+        archive = pack_builder.build_pack(source, self.output, native_runtime=runtime, stock_root=stock)
+        extracted = unpack(archive, self.root / "unpacked")
+        self.assertEqual(check_pack.check_pack(extracted, native_runtime=runtime, stock_root=stock), [])
+        with zipfile.ZipFile(archive) as packed:
+            self.assertEqual(set(packed.namelist()), {"pack.json", "mod/mod.txt", "mod/zbd/mech-stock-shares.json"})
+        self.assertEqual(tree_digest(source), before)
+        self.assertEqual(tree_digest(stock), stock_before)
+        registry = source / "mod/zbd/mech-stock-shares.json"
+        good = registry.read_text(encoding="utf-8")
+        cases = ["{}", good.replace("mech_thor", "missing"), good.replace('"version": 1', '"version": 2'),
+                 good.replace('"slot": "model"', '"slot": "bad"'), good.replace('"mech": "alpha"', '"mech": "thor"')]
+        for index, bad in enumerate(cases):
+            with self.subTest(registry=bad):
+                registry.write_text(bad, encoding="utf-8")
+                destination = self.root / f"refused-{index}"
+                with self.assertRaises(pack_builder.PackBuildError) as refused:
+                    pack_builder.build_pack(source, destination, native_runtime=runtime, stock_root=stock)
+                self.assertEqual([p.code for p in refused.exception.problems], ["stock-share-invalid"])
+                self.assertEqual(list(destination.glob("*.mw3pack")), [])
+        self.assertEqual(tree_digest(stock), stock_before)
+
 
 if __name__ == "__main__":
     unittest.main()

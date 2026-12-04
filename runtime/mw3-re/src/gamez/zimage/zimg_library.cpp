@@ -1,5 +1,6 @@
 #include "gamez/zimage/zimg_library.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -13,6 +14,9 @@
 #include "gamez/zutil/zutl_path.h"
 #include "platform/file_position.h"
 #include "upgrades/mods/named_overlays.h"
+#include "upgrades/mods/mech_stock_shares.h"
+#include "mech3/mech_names.h"
+#include "upgrades/mods/content_io.h"
 
 namespace zimg {
 
@@ -157,7 +161,7 @@ void close(Library& lib) {
 }
 
 // Mech3.exe 1.2 @ 0x00518d60
-Texture* find_in_list(int list, const char* name) {
+static Texture* find_ordinary_image(int list, const char* name) {
   if (list == 1 && g_state.enabled && name) {
     for (const auto& record : g_named_images) {
       if (crt::msvc_stricmp(record.name.c_str(), name) != 0) continue;
@@ -182,6 +186,55 @@ Texture* find_in_list(int list, const char* name) {
   for (Library* lib : g_libraries[list])
     if (Texture* t = load(*lib, name)) return t;
   return nullptr;
+}
+
+Texture* load_stock_image(const char* name) {
+  mech3::StockReadScope scope;
+  const State saved = g_state;
+  g_state = {};
+  g_state.dir = "zbd/";
+  g_state.display_format = saved.display_format;
+  Library library{};
+  std::snprintf(library.name, sizeof library.name, "rimage.zbd");
+  Texture* texture = load(library, name);
+  // Header flags and the table's palette index can disagree. Refuse a missing
+  // global palette, and detach any bank palette before the temporary bank retires.
+  if (texture && (texture->flags & kGlobalPalette) && !texture->palette) {
+    free_texture(texture);
+    texture = nullptr;
+  }
+  const bool bank_palette = texture && texture->palette &&
+      std::find(g_state.palettes.begin(), g_state.palettes.end(), texture->palette) != g_state.palettes.end();
+  if (bank_palette) {
+    // Even a mismatched header must not make error cleanup free a borrowed palette.
+    texture->flags = (texture->flags | kGlobalPalette) & ~kPaletteOwned;
+    auto* palette = static_cast<uint16_t*>(std::malloc(512));
+    if (!palette) { free_texture(texture); texture = nullptr; }
+    else {
+      std::memcpy(palette, texture->palette, 512);
+      texture->palette = palette;
+      texture->flags = (texture->flags & ~kGlobalPalette) | kPaletteOwned;
+      texture->palette_count = 256;
+    }
+  }
+  close(library);
+  std::free(library.entries);
+  for (auto* palette : g_state.palettes) std::free(palette);
+  g_state = saved;
+  return texture;
+}
+
+Texture* find_in_list(int list, const char* name) {
+  if (list != 1 || !name || !g_state.enabled) return find_ordinary_image(list, name);
+  const std::string key = mech3::content_io::lower(name);
+  for (int roster = mech3::kBuiltinMechs; roster < mech3::mech_count(); ++roster)
+    for (const char* slot : {"red", "green", "yellow", "grey"}) {
+      const std::string own = "icon_" + mech3::content_io::lower(mech3::mech_name(roster)) + "_" + slot;
+      if (key != own) continue;
+      return mech3::resolve_mech_resource(roster, "icon", slot, own,
+          [](const char* resource) { return find_ordinary_image(1, resource); }, load_stock_image, nullptr);
+    }
+  return find_ordinary_image(list, name);
 }
 
 // Mech3.exe 1.2 @ 0x00518a30. Tries <name>.zbd for variant 0, else
@@ -360,7 +413,10 @@ Texture* load(Library& lib, const char* name) {
       return t;
     }
     // The original writes through t unchecked; a failed read would crash there.
+    // A mismatched table replaces an inline palette allocated by read_data.
+    if ((t->flags & kPaletteOwned) && !(t->flags & kGlobalPalette)) std::free(t->palette);
     t->palette = g_state.palettes[lib.palette_base + e.palette];
+    t->flags &= ~kPaletteOwned;
     return t;
   }
   return nullptr;

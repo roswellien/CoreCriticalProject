@@ -56,6 +56,7 @@ launcher use the same codes, so a pack author sees the same word everywhere.
 | `path-unsafe` | A path could leave the pack folder or is not portable | error | Pack check |
 | `payload-executable` | The pack holds a program, script or library | error | Pack check |
 | `gameplay-root-invalid` | `gameplay.root` has no `mod.txt` listed in `files` | error | Pack check |
+| `stock-share-invalid` | A mech stock registry or its native stock resolution is invalid or unverified | error | Pack check |
 | `named-overlay-invalid` | A gameplay-root named registry or its declared media violates the additive overlay contract | error | Pack check |
 | `visual-target-invalid` | A visual's `target` does not follow the target grammar | error | Pack check |
 | `visual-file-undeclared` | A visual names a file that is not in `files` | error | Pack check |
@@ -151,6 +152,15 @@ name, to later mounted copies for missing or broken entries. This fallback also
 applies in confined gameplay; it does not permit absolute or escaping paths in
 content. Neither resource lookup requires schema 2's chassis registry.
 
+The generic builder and pack check do not validate a new mech's complete resource
+closure. An accepted archive does not prove that its definition, both base LODs,
+cockpit, motions, effects, rig, firepoints and UI/audio references resolve. Exact
+stock sharing for synthesized per-model resources uses the separate
+[mech stock sharing v1 registry](#explicit-mech-stock-sharing). Named overlays v1
+remain closed and require local media. The [issue 808 design stop](mech-resource-closure-design.md)
+records the missing checks and proposed runtime sharing boundary; its source
+recipe and alias format are proposals, not additions to this contract.
+
 Schema 2's `native_payload` is not part of schema 3. Its registries become `visuals`
 bindings.
 
@@ -196,6 +206,81 @@ number is not assigned here. Runtime profile checks are required even with that 
   checker passes `parse_constant` and refuses them.
 - **Multiplayer.** A pack with a `gameplay` section counts toward the multiplayer match
   check. A pack with only `visuals` never does.
+
+### Explicit mech stock sharing
+
+Stock sharing v1 is `<gameplay.root>/zbd/mech-stock-shares.json`, declared in
+`files`, with the closed [schema](schemas/mech-stock-shares-v1.schema.json).
+The schema is normative format documentation; the native `--check-stock-shares`
+check is authoritative for acceptance and resource resolution. The Python tools
+invoke that check rather than validating this registry against the schema.
+It adds no fields to `pack.json`, `mod.txt` or named overlays. Example:
+
+```json
+{"version":1,"shares":[
+  {"mech":"hatamoto_chi","kind":"motion","slot":"fallf","stock":"orion_fallf"},
+  {"mech":"hatamoto_chi","kind":"effect","slot":"landing_effects","stock":"orion_landing_effects"},
+  {"mech":"hatamoto_chi","kind":"voice","slot":"model","stock":"mech_orion"},
+  {"mech":"hatamoto_chi","kind":"icon","slot":"green","stock":"icon_orion_green"}
+]}
+```
+
+The owning root must declare that added roster in `mod.txt`. A stock roster or
+another root's mech cannot receive mappings. Roster and model remain separate:
+`voice.model`, motion and effect slots expand the row's model; icons expand its
+roster. Each `(mech, kind, slot)` occurs once. No paths, wildcards, chains, global
+name replacements, automatic copies or intentional-missing declarations exist.
+
+- Slots: seven `motion` suffixes `fallf`, `fallb`, `landf`, `landb`, `getupf`,
+  `getupb`, `collapser`; `voice.model`; four `icon` colours `red`, `green`,
+  `yellow`, `grey`. `effect` slots are the eight death suffixes, `landing_effects`,
+  and `<part>_<use>` for `lthigh`, `rthigh`, `larm`, `rarm` and `destroy`,
+  `detach`, `stub`, `mdestroy`, `mdetach`, `mstub`.
+- Usable own resource wins, then the declared **stock-only** target, then the
+  family's existing fallback when there is no declaration. Collapse-left still
+  mirrors collapse-right. A missing undeclared collapse still tries `fallb`,
+  including its own share. A failed declared target refuses the mech; it never
+  falls through to an unrelated resource. Own plus shared is a deliberate
+  precedence choice, not two aliases for a global name.
+- Stock means the admitted read-only patch/install roots passed to the native
+  mount, excluding profile writes, gameplay mounts and working-directory fallback.
+  Sound definitions and WAVs, images and motions resolve from those roots even
+  when another pack replaces the target name. Effect shares retain private stock
+  `OnCall` definitions in the world's ordinary animation storage. Scene startup
+  and damage triggers are refused because duplicating them would change stock
+  behavior before the sharing mech called them. Ordinary stock lookups
+  are unchanged. A replaced whole world has no proven stock node provenance and
+  refuses effect shares. Reference-bearing stock effects also refuse a replaced
+  named dependency bank. Node/root binding is checked again in the live world;
+  name existence alone is not a successful live effect load.
+- Maximum registry size 128 KiB, nesting depth 6, 1..1024 records; no links or
+  reparse points at/below the gameplay root, duplicate JSON keys, unknown fields,
+  kinds, slots or versions. Lowercase ASCII letters/digits/`_`/`-`: roster 1..40
+  bytes, exact stock target 1..31. Expanded own motion/effect/icon names must fit
+  31 bytes, voice 63. At mount, at most 64 declaring roots and 4096 total records. These limits are checked before native lookup, never truncated.
+- Mount and `--check-mod` use the same native declaration validator. Bad registry
+  data refuses all added rows in that declaring root with roster/slot/target where
+  available. Other roots and stock rosters remain usable. Remount retires mappings;
+  images and motions remain caller-owned, stock sound metadata/buffers retire with
+  sound sets, private effects retire with the world. No pack owns stock buffers.
+- Canonical sorted declarations count in both saved and mounted gameplay hashes,
+  including icon shares; sample/pixel payload bytes remain cosmetic. Whitespace,
+  JSON field order and record order do not change a valid registry's hash.
+- Checker/builder resolution requires `--native-runtime <mw3 executable>` and
+  `--stock-root <read-only install>`. They invoke `--check-stock-shares` without
+  startup/profile writes and require its `stock-shares-v1: valid` result. An older
+  runtime, missing input, malformed registry or unresolved target refuses packaging
+  with `stock-share-invalid` and no archive. The native check reads actual motion,
+  image and sound formats and stock definitions in every admitted stock world;
+  selected-world scene binding is still a live-load check. It does not establish
+  rig compatibility, effect execution or complete-mech closure.
+
+Compatibility: **mech stock sharing v1**, introduced by issue 814. Packs must set
+`min_engine_version` to the first release containing this implementation before
+shipping. That release version is not assigned by this development change; the
+native v1 capability check is required for development packaging. An older runtime
+must not be advertised as supporting these packs. This work does not close issue
+808's complete-mech authoring or donor-free acceptance gates.
 
 ### Additive named sounds and images
 
