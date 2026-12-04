@@ -229,8 +229,12 @@ bool read_stock_wave(const Sound& sound, Wave& wave) {
   }
   for (const std::string prefix : {std::string("zbd/"), std::string()}) {
     wave = {};
-    wave.path = mech3::stock_file((prefix + (sound.file ? sound.file : "")).c_str());
-    if (!wave.path.empty() && wave_read_file(wave) && wave.valid && wave.has_format && !wave_broken(wave)) return true;
+    const auto logical = prefix + (sound.file ? sound.file : "");
+    if (mech3::stock_file(logical.c_str()).empty()) continue;
+    // wave_read_file resolves through zutl::open again. Keep that lookup logical:
+    // stock-only scopes deliberately refuse absolute host paths.
+    wave.path = logical;
+    if (wave_read_file(wave) && wave.valid && wave.has_format && !wave_broken(wave)) return true;
   }
   return false;
 }

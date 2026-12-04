@@ -704,7 +704,7 @@ AnimDef* anim_find_stock(const char* name) {
   const auto found = g_stock_share_names.find(name ? name : "");
   if (found == g_stock_share_names.end()) return nullptr;
   auto* def = anim_find(found->second.c_str());
-  return def && def->node && def->root && def->raw[0x98] != 4 ? def : nullptr;
+  return def && def->node && def->root && def->raw[0x98] != 4 && def->raw[0x98] != 5 ? def : nullptr;
 }
 
 // Mech3.exe 1.2 @ 0x0050b570: the next def after `after` (none: from index

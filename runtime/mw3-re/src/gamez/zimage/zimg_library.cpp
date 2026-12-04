@@ -1,5 +1,6 @@
 #include "gamez/zimage/zimg_library.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -196,9 +197,17 @@ Texture* load_stock_image(const char* name) {
   Library library{};
   std::snprintf(library.name, sizeof library.name, "rimage.zbd");
   Texture* texture = load(library, name);
-  // A bank palette is borrowed by stock textures. Detach it before the
-  // temporary bank retires so callers can free/cache this image normally.
-  if (texture && (texture->flags & kGlobalPalette)) {
+  // Header flags and the table's palette index can disagree. Refuse a missing
+  // global palette, and detach any bank palette before the temporary bank retires.
+  if (texture && (texture->flags & kGlobalPalette) && !texture->palette) {
+    free_texture(texture);
+    texture = nullptr;
+  }
+  const bool bank_palette = texture && texture->palette &&
+      std::find(g_state.palettes.begin(), g_state.palettes.end(), texture->palette) != g_state.palettes.end();
+  if (bank_palette) {
+    // Even a mismatched header must not make error cleanup free a borrowed palette.
+    texture->flags = (texture->flags | kGlobalPalette) & ~kPaletteOwned;
     auto* palette = static_cast<uint16_t*>(std::malloc(512));
     if (!palette) { free_texture(texture); texture = nullptr; }
     else {
@@ -220,11 +229,10 @@ Texture* find_in_list(int list, const char* name) {
   const std::string key = mech3::content_io::lower(name);
   for (int roster = mech3::kBuiltinMechs; roster < mech3::mech_count(); ++roster)
     for (const char* slot : {"red", "green", "yellow", "grey"}) {
-      const std::string own = "icon_" + std::string(mech3::mech_name(roster)) + "_" + slot;
+      const std::string own = "icon_" + mech3::content_io::lower(mech3::mech_name(roster)) + "_" + slot;
       if (key != own) continue;
-      bool refused = false;
       return mech3::resolve_mech_resource(roster, "icon", slot, own,
-          [](const char* resource) { return find_ordinary_image(1, resource); }, load_stock_image, &refused);
+          [](const char* resource) { return find_ordinary_image(1, resource); }, load_stock_image, nullptr);
     }
   return find_ordinary_image(list, name);
 }
@@ -405,7 +413,10 @@ Texture* load(Library& lib, const char* name) {
       return t;
     }
     // The original writes through t unchecked; a failed read would crash there.
+    // A mismatched table replaces an inline palette allocated by read_data.
+    if ((t->flags & kPaletteOwned) && !(t->flags & kGlobalPalette)) std::free(t->palette);
     t->palette = g_state.palettes[lib.palette_base + e.palette];
+    t->flags &= ~kPaletteOwned;
     return t;
   }
   return nullptr;

@@ -45,6 +45,7 @@ std::string stock_file(const char *logical);
 
 // All families and declaration validation use this resolution policy. A null
 // result without a declaration retains the family's original fallback.
+// Callers that only need the resource may omit the refusal output.
 template <class LoadOwn, class LoadStock>
 auto resolve_stock_share(const std::string &target, const std::string &label,
                          const std::string &own, LoadOwn load_own, LoadStock load_stock,
@@ -56,7 +57,8 @@ auto resolve_stock_share(const std::string &target, const std::string &label,
     if (!resource) {
         std::printf("mw3: stock share refused: %s -> %s: stock target unavailable\n", label.c_str(),
                     target.c_str());
-        *refused = true;
+        if (refused)
+            *refused = true;
     }
     return resource;
 }
