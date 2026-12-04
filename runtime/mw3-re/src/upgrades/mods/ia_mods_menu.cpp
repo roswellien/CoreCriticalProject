@@ -52,6 +52,8 @@ bool& mp_pilot_once() {
 namespace {
 bool inside_entry(const char* entry) {
   const EntryRun& run = entry_run();
+  if (launcher_run().enabled)
+    return run.id == entry && !launcher_run().mounted.empty();
   return run.id == entry && run.screen == (std::string(entry) == kMpEntry ? EntryRun::kMultiplayer : EntryRun::kInstantAction);
 }
 std::vector<std::string> missing_of(const std::string& write_dir, const char* entry) {

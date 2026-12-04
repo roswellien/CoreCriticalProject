@@ -535,6 +535,9 @@ void GameEngine::movie_cd_pending_step() {
 uint32_t GameEngine::movie_playing(Handle m) {
   auto* s = static_cast<zfmv::Script*>(object_of(m));
   const bool on = s && s->playing();
+  // Ours (#787): the scripts a caller last found playing (more than one could be alive).
+  if (on) movies_running_.insert(m);
+  else movies_running_.erase(m);
   if (!on) movie_cd_resume(m);
   // Ours (#559): an HD movie's 24 frames a second shown between the
   // script's 15 fps flips, each pass, when a newer one is due.
@@ -543,9 +546,11 @@ uint32_t GameEngine::movie_playing(Handle m) {
 }
 void GameEngine::movie_stop(Handle m, int32_t all) {
   if (auto* s = static_cast<zfmv::Script*>(object_of(m))) s->stop(all != 0);
+  movies_running_.erase(m);  // ours (#787): a skipped movie is no longer playing
   movie_cd_resume(m);
 }
 void GameEngine::movie_delete(Handle m) {
+  movies_running_.erase(m);  // ours (#787): a deleted movie is no longer playing
   movie_cd_resume(m);
   auto* s = static_cast<zfmv::Script*>(object_of(m));
   forget_object(s);
