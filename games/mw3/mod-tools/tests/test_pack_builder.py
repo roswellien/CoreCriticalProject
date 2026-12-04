@@ -660,6 +660,28 @@ class PackBuilderTests(unittest.TestCase):
         self.assertEqual(list(self.output.glob("*.mw3pack")), [])
 
     @unittest.skipUnless(os.environ.get("MW3_STOCK_SHARE_RUNTIME"), "requires built native runtime")
+    def test_stock_shares_refuse_missing_or_invalid_native_inputs(self) -> None:
+        source, stock = self.stock_share_source()
+        runtime = Path(os.environ["MW3_STOCK_SHARE_RUNTIME"])
+        invalid_runtime = self.root / "invalid-runtime.exe"
+        invalid_runtime.write_bytes(b"not an executable")
+        cases = [
+            (None, stock),
+            (self.root / "missing-runtime.exe", stock),
+            (invalid_runtime, stock),
+            (runtime, None),
+            (runtime, self.root / "missing-stock"),
+        ]
+        for index, (native_runtime, stock_root) in enumerate(cases):
+            with self.subTest(native_runtime=native_runtime, stock_root=stock_root):
+                destination = self.root / f"invalid-input-{index}"
+                with self.assertRaises(pack_builder.PackBuildError) as refused:
+                    pack_builder.build_pack(source, destination,
+                                            native_runtime=native_runtime, stock_root=stock_root)
+                self.assertEqual([p.code for p in refused.exception.problems], ["stock-share-invalid"])
+                self.assertEqual(list(destination.glob("*.mw3pack")), [])
+
+    @unittest.skipUnless(os.environ.get("MW3_STOCK_SHARE_RUNTIME"), "requires built native runtime")
     def test_stock_shares_build_and_refuse_with_real_native_readers(self) -> None:
         source, stock = self.stock_share_source()
         runtime = Path(os.environ["MW3_STOCK_SHARE_RUNTIME"])

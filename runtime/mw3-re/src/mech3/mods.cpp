@@ -768,6 +768,9 @@ std::vector<std::string> mod_files(const std::string& path) {
     if (f->is_regular_file(ec)) {
       const std::string rel = lower(fs::relative(f->path(), path, ec).generic_string());
       if (mod_own_file(rel)) continue;
+      // Stock shares belong to the declaring mech row. Duplicate rows are
+      // already reported by rows_taken; independent registries compose.
+      if (rel == kStockShareFile) continue;
       if (rel == kNamedOverlayFile) {
         const auto keys = named_overlay_file_keys(fs::path(path));
         files.insert(files.end(), keys.begin(), keys.end());

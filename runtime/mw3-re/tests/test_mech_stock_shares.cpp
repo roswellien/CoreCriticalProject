@@ -53,7 +53,7 @@ struct StockShareTest {
     mech3::MechDataHooks *previous_hooks = &mech3::mech_data_hooks();
     zcls::Node *box = nullptr;
     std::string motion_json;
-    StockShareTest() {
+    StockShareTest(const std::string &references = "") {
         mech3::set_mech_data_hooks(&hooks);
         mech3::mech_rows_clear();
         mech3::clear_stock_shares({test.stock.generic_string()});
@@ -113,10 +113,15 @@ struct StockShareTest {
         const std::string metadata =
             "{\"mission\":\"MwT1V12De\",\"gravity\":-9.8,\"anim_def_names\":[\"thor\",\"orion\"],"
             "\"script_names\":[],\"anim_list\":[]}";
+        auto thor_effect = share_effect_json("thor_destroy");
+        if (!references.empty()) {
+            const auto field = references.substr(0, references.find(':') + 1) + "null";
+            thor_effect.replace(thor_effect.find(field), field.size(), references);
+        }
         EXPECT(zeff::anim_from_json(
             [&](const std::string &file) {
                 return file == "metadata.json" ? metadata
-                       : file == "thor.json"   ? share_effect_json("thor_destroy")
+                       : file == "thor.json"   ? thor_effect
                        : file == "orion.json"  ? share_effect_json("orion_destroy")
                                                : std::string();
             },
@@ -412,4 +417,159 @@ TEST(stock_shares_hash_is_canonical_and_changes_for_each_mapping_or_missing_pack
     put(fixture.test.alpha / "icons/own.zimg", overlay_image(0));
     put(fixture.test.alpha / "audio/voice.wav", overlay_wave(8));
     EXPECT(hash() == before && mounted() == live);
+}
+
+TEST(stock_shares_global_palette_without_table_palette_is_refused) {
+    StockShareTest fixture;
+    auto bank = read(fixture.test.stock / "zbd/rimage.zbd");
+    bank[104] |= zimg::kGlobalPalette;
+    put(fixture.test.stock / "zbd/rimage.zbd", bank);
+    auto *texture = zimg::load_stock_image("icon_thor_green");
+    EXPECT(!texture);
+    zimg::free_texture(texture);
+}
+
+TEST(stock_shares_table_palette_without_global_flag_is_owned) {
+    StockShareTest fixture;
+    std::string bank(24, '\0');
+    bank[4] = bank[8] = bank[12] = 1;
+    bank += "icon_thor_green" + std::string(17, '\0');
+    overlay_word(bank, 576);
+    overlay_word(bank, 0);
+    overlay_word(bank, 0xf800, 2);
+    bank += std::string(510, '\0');
+    // The inline palette deliberately disagrees with the bank table's palette.
+    bank += overlay_image(0x1f, true);
+    put(fixture.test.stock / "zbd/rimage.zbd", bank);
+    auto *texture = zimg::load_stock_image("icon_thor_green");
+    EXPECT(texture && texture->palette && texture->palette_count == 256 &&
+           (texture->flags & zimg::kPaletteOwned) && !(texture->flags & zimg::kGlobalPalette));
+    if (texture && texture->palette_count == 256) {
+        EXPECT(texture->palette[0] == 0xf800);
+    } else if (texture) {
+        // Keep the failing test from freeing the old implementation's dangling bank pointer.
+        texture->palette = nullptr;
+    }
+    zimg::free_texture(texture);
+}
+
+TEST(stock_shares_mixed_case_roster_resolves_icons) {
+    StockShareTest fixture;
+    put(fixture.test.alpha / "mod.txt",
+        "name=alpha\nmech=AlPhA tech=clan mass=70 class=heavy model=alpha\n");
+    fixture.mount();
+    fixture.test.start();
+    EXPECT(fixture.test.image("ICON_ALPHA_GREEN") == 0x1f);
+}
+
+TEST(stock_shares_registries_do_not_shadow_but_duplicate_rows_conflict) {
+    StockShareTest fixture;
+    fs::rename(fixture.test.beta / "audio/voice.wav", fixture.test.beta / "audio/beta.wav");
+    fs::rename(fixture.test.beta / "icons/own.zimg", fixture.test.beta / "icons/beta.zimg");
+    const auto listed = [&] {
+        return mech3::mods_list(fixture.test.pack.write, {"alpha", "beta"});
+    };
+    auto packs = listed();
+    EXPECT(packs.size() == 2);
+    if (packs.size() != 2)
+        return;
+    for (const auto &pack : packs)
+        EXPECT(pack.shadowed.empty() && pack.conflicts_with.empty());
+    put(fixture.test.beta / "mod.txt",
+        "name=beta\nmech=alpha tech=clan mass=70 class=heavy model=beta\n");
+    packs = listed();
+    EXPECT(packs.size() == 2 && contains(packs[1].rows_taken, "mech alpha") &&
+           contains(packs[1].conflicts_with, "alpha"));
+}
+
+TEST(stock_shares_reads_ignore_bank_overrides_and_absolute_paths) {
+    StockShareTest fixture;
+    const auto replacement = fixture.test.beta / "zbd/rimage.zbd";
+    put(replacement, "replacement bank");
+    auto overrides = std::make_shared<zutl::BankOverrides>();
+    (*overrides)["zbd/rimage.zbd"] = replacement.generic_string();
+    const auto previous = zutl::set_bank_overrides(overrides);
+    EXPECT(zutl::find("zbd/rimage.zbd") == replacement.generic_string());
+    EXPECT(zutl::find("./zbd/rimage.zbd") == replacement.generic_string());
+    {
+        mech3::StockReadScope scope;
+        const auto stock = (fixture.test.stock / "zbd/rimage.zbd").generic_string();
+        EXPECT(zutl::find("zbd/rimage.zbd") == stock);
+        EXPECT(mech3::stock_file("zbd/rimage.zbd") == stock);
+        // This alias misses the direct map and reaches the normalized bank index.
+        EXPECT(fs::equivalent(zutl::find("./zbd/rimage.zbd"), stock));
+        zutl::mounts().read = {(fixture.test.stock / "zbd").generic_string()};
+        EXPECT(zutl::find("rimage.zbd") == stock);
+        EXPECT(zutl::find(replacement.generic_string().c_str()).empty());
+    }
+    EXPECT(zutl::find("zbd/rimage.zbd") == replacement.generic_string());
+    zutl::set_bank_overrides(previous);
+}
+
+TEST(stock_shares_reads_require_explicitly_admitted_roots) {
+    StockShareTest fixture;
+    mech3::clear_stock_shares({});
+    // A non-mod read mount is not evidence of an admitted stock installation.
+    EXPECT(mech3::stock_file("zbd/rimage.zbd").empty());
+    auto *image = zimg::load_stock_image("icon_thor_green");
+    EXPECT(!image);
+    zimg::free_texture(image);
+    {
+        mech3::StockReadScope admitted({fixture.test.stock.generic_string()});
+        EXPECT(!mech3::stock_file("zbd/rimage.zbd").empty());
+    }
+    EXPECT(mech3::stock_file("zbd/rimage.zbd").empty());
+}
+
+TEST(stock_shares_effects_refuse_replaced_world_nodes) {
+    StockShareTest fixture;
+    fixture.mount();
+    zeff::anim_set_zbd_path("zbd/t1/anim.zbd");
+    zeff::anim_allow_loading(1);
+    EXPECT(zeff::anim_read_zbd() == 0);
+    EXPECT(zeff::anim_find_stock("thor_destroy"));
+    for (const char *file :
+         {"zbd/t1/gamez.zbd", "zbd/t1/gamez.zip", "zbd/t1/gamez/metadata.json"}) {
+        put(fixture.test.beta / file, "replacement scene identity");
+        zeff::anim_free_all();
+        EXPECT(zeff::anim_read_zbd() == 0);
+        EXPECT(zeff::anim_find("thor_destroy") && !zeff::anim_find_stock("thor_destroy"));
+        fs::remove(fixture.test.beta / file);
+    }
+    zeff::anim_free_all();
+    EXPECT(zeff::anim_read_zbd() == 0);
+    auto *effect = zeff::anim_find_stock("thor_destroy");
+    EXPECT(effect);
+    if (effect) {
+        effect->raw[0x98] = 5;
+        EXPECT(!zeff::anim_find_stock("thor_destroy"));
+        effect->raw[0x98] = 4;
+        EXPECT(!zeff::anim_find_stock("thor_destroy"));
+        effect->raw[0x98] = 1;
+        EXPECT(zeff::anim_find_stock("thor_destroy") == effect);
+    }
+}
+
+TEST(stock_shares_reference_effects_refuse_replaced_named_dependencies) {
+    for (const std::string references :
+         {"\"activ_prereqs\":[{\"Animation\":{\"name\":\"orion_destroy\",\"required\":true}}]",
+          "\"anim_refs\":[{\"CallAnimation\":{\"name\":\"orion_destroy\",\"name_pad\":\"\"}}]"}) {
+        StockShareTest fixture(references);
+        fixture.mount();
+        zeff::anim_set_zbd_path("zbd/t1/anim.zbd");
+        zeff::anim_allow_loading(1);
+        EXPECT(zeff::anim_read_zbd() == 0);
+        auto *effect = zeff::anim_find_stock("thor_destroy");
+        EXPECT(effect && (effect->prereqs || effect->anim_refs));
+        auto replacement = share_effect_json("orion_destroy");
+        replacement.replace(replacement.find("0.0"), 3, "42.0");
+        put(fixture.test.beta / "zbd/anim/dependency.json", replacement);
+        zeff::anim_free_all();
+        EXPECT(zeff::anim_read_zbd() == 0);
+        auto *dependency = zeff::anim_find("orion_destroy");
+        EXPECT(dependency && dependency->get<float>(0xac) == 42.0f);
+        EXPECT(!zeff::anim_find_stock("thor_destroy"));
+        // Reference-free shares still get their private original definition.
+        EXPECT(zeff::anim_find_stock("orion_destroy"));
+    }
 }

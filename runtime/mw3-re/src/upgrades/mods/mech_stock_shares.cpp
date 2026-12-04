@@ -59,13 +59,9 @@ bool slot_valid(const std::string &kind, const std::string &slot) {
 std::vector<std::string> stock_roots() {
     if (zutl::mounts().stock_only)
         return zutl::mounts().read;
-    if (!g_stock_roots.empty())
-        return g_stock_roots;
-    std::vector<std::string> roots;
-    for (const auto &root : zutl::mounts().read)
-        if (!zutl::is_mod_dir(root))
-            roots.push_back(root);
-    return roots;
+    // General read mounts can contain authored assets or merged mod entries.
+    // Only the caller's admitted patch/install roots establish stock provenance.
+    return g_stock_roots;
 }
 } // namespace
 

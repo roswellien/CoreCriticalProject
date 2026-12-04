@@ -211,6 +211,9 @@ number is not assigned here. Runtime profile checks are required even with that 
 
 Stock sharing v1 is `<gameplay.root>/zbd/mech-stock-shares.json`, declared in
 `files`, with the closed [schema](schemas/mech-stock-shares-v1.schema.json).
+The schema is normative format documentation; the native `--check-stock-shares`
+check is authoritative for acceptance and resource resolution. The Python tools
+invoke that check rather than validating this registry against the schema.
 It adds no fields to `pack.json`, `mod.txt` or named overlays. Example:
 
 ```json
