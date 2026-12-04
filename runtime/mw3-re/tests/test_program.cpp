@@ -5836,6 +5836,7 @@ TEST(mission_c1m1_hud_zoom_opens_between_steps_headless) {
     const bool tail_drawn = z.drawing_blended && z.zoom > 0.0f && z.zoom < 0.07f &&
                             z.rect.right - z.rect.left < last_sized_width;
     z.draw_end();
+    const bool tail_put_back = z.zoom == 0.0f && !z.drawing_blended && z.rect.right - z.rect.left == last_sized_width;
     z.draw_begin(1.0f);
     const bool gone_at_step = z.zoom == 0.0f;
     z.draw_end();
@@ -5843,7 +5844,7 @@ TEST(mission_c1m1_hud_zoom_opens_between_steps_headless) {
     z.draw_begin(0.5f);
     const bool nothing_after = !z.drawing_blended && z.zoom == 0.0f;
     z.draw_end();
-    if (!tail_drawn || !gone_at_step || !nothing_after) ++missed_step_blends;
+    if (!tail_drawn || !tail_put_back || !gone_at_step || !nothing_after) ++missed_step_blends;
     z.flags = kept_flags;
     z.zoom_before_step = kept_zoom_before_step;
     z.zoom_exact = kept_zoom_exact;
