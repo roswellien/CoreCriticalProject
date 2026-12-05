@@ -45,8 +45,10 @@ public sealed class NativeGameRunner
     }
 
     public const string ProfileId = "native-preview";
+    // Every game's save folder, the standard profile's and each modular content profile's (ModProfiles.Launch).
+    public static string ProfilesRoot(string dataRoot) => Path.GetFullPath(Path.Combine(dataRoot, "mw3-re", "profiles"));
     public static string StandardWriteDirectory(string dataRoot) =>
-        Path.GetFullPath(Path.Combine(dataRoot, "mw3-re", "profiles", ProfileId));
+        Path.GetFullPath(Path.Combine(ProfilesRoot(dataRoot), ProfileId));
 
     public ProcessStartInfo ContentReportCommand(string gameDirectory, string packLibrary)
     {

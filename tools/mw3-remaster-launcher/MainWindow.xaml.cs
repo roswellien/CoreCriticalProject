@@ -1026,6 +1026,29 @@ namespace MW3RemasterLauncher
                 return;
             }
 
+            // A game the launcher lost track of (a restart it could not follow) may still be running:
+            // a second one would start beside it.
+            IReadOnlyList<int> running;
+            try
+            {
+                running = await System.Threading.Tasks.Task.Run(() =>
+                    NativeGameSession.RunningGames(NativeGameRunner.ProfilesRoot(_dataRoot)));
+            }
+            catch (Exception error) when (error is System.Management.ManagementException or
+                System.Runtime.InteropServices.COMException or UnauthorizedAccessException)
+            {
+                // The check is a guard, not a requirement: a PC where it cannot look still plays.
+                Debug.WriteLine("Running-game check failed: " + error.Message);
+                running = Array.Empty<int>();
+            }
+            if (running.Count > 0)
+            {
+                MessageBox.Show(this, "MechWarrior 3 is still running (process " + string.Join(", ", running) +
+                    "). Switch to it with Alt+Tab, or close it, before starting another.",
+                    "Game already running", MessageBoxButton.OK, MessageBoxImage.Information);
+                return;
+            }
+
             try
             {
                 SettingControl_Changed(sender, e);

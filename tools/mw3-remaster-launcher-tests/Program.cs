@@ -513,6 +513,7 @@ GraphicsPreferencesChecks.Run();
 ArtworkCinematicChecks.Run();
 PlaytestSupportChecks.Run();
 await NativeSessionChecks.Run();
+await NativeSessionChecks.RunRunningGames();
 GameInstallationChecks.Run();
 GameValidatorChecks.Run();
 OriginalSupportChecks.Run();

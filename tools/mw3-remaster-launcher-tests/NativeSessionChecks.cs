@@ -279,6 +279,46 @@ public static class NativeSessionChecks
         }
     }
 
+    // PLAY's guard (NativeGameSession.RunningGames): a game on a save folder under the profiles folder is
+    // found while it runs, whoever started it; a content report and a game on another folder are not; and
+    // neither is found once it has ended.
+    public static async Task RunRunningGames()
+    {
+        var root = Path.Combine(Path.GetTempPath(), "MW3-running-games-" + Guid.NewGuid().ToString("N"));
+        var profiles = Path.Combine(root, "profiles");
+        Directory.CreateDirectory(Path.Combine(root, "started"));
+        var game = Command(Environment.ProcessPath!, root, 0, 0, "running-game",
+            Path.Combine(profiles, "native-preview"), Path.Combine(root, "session", "native-ready"));
+        // Nine arguments, as the fixture entry accepts: the ready file's pair swapped for the report's flag.
+        var report = Command(Environment.ProcessPath!, root, 0, 0, "running-report",
+            Path.Combine(profiles, "native-preview"), Path.Combine(root, "session", "native-ready"));
+        report.ArgumentList.RemoveAt(report.ArgumentList.Count - 1);
+        report.ArgumentList.RemoveAt(report.ArgumentList.Count - 1);
+        report.ArgumentList.Add("--content-report");
+        report.ArgumentList.Add("json");
+        using var gameProcess = Process.Start(game)!;
+        using var reportProcess = Process.Start(report)!;
+        try
+        {
+            await WaitUntil(() => File.Exists(Path.Combine(root, "started", gameProcess.Id.ToString())) &&
+                File.Exists(Path.Combine(root, "started", reportProcess.Id.ToString())), "Running-game fixtures did not start");
+            var running = NativeGameSession.RunningGames(profiles);
+            Assert(running.Contains(gameProcess.Id), "running games: the game under the profiles folder was not found");
+            Assert(!running.Contains(reportProcess.Id), "running games: a content report was taken for a game");
+            Assert(!NativeGameSession.RunningGames(Path.Combine(root, "other")).Contains(gameProcess.Id),
+                "running games: a game on another folder was found");
+        }
+        finally
+        {
+            foreach (var process in new[] { gameProcess, reportProcess })
+                File.WriteAllText(Path.Combine(root, "release-" + process.Id), "");
+            await gameProcess.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(15));
+            await reportProcess.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(15));
+        }
+        Assert(!NativeGameSession.RunningGames(profiles).Contains(gameProcess.Id), "running games: an ended game was still found");
+        Directory.Delete(root, true);
+    }
+
     private static void AssertGateHeld(string root)
     {
         try { using var unexpected = GameUpdateGate.Acquire(root); }
