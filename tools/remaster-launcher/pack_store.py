@@ -32,13 +32,19 @@ import sys
 import tempfile
 import zipfile
 
-from compression import zstd
-
 INDEX_NAME = "mw3pack-store.json"
 BLOB_PREFIX = "blobs/"
 BLOB_SUFFIX = ".zst"
 BANK_FORMAT = "ZBD-texture-v1"
 COMPRESSION_LEVEL = 19
+# Limits shared with the launcher: they mirror
+# tools/mw3-remaster-launcher/Core/PackStoreContainer.cs, and a pack breaking
+# them would pass here and be refused at install.
+MAX_MEMBERS = 65535  # Most members a zip holds without zip64.
+MAX_INDEX_BYTES = 8 * 1024 * 1024  # Bounds the index JSON read; a part entry is ~90 bytes.
+# Uncompressed part data waiting to be compressed and written at once; this
+# bounds the builder's memory, the launcher does not care.
+MAX_PENDING_BYTES = 512 * 1024 * 1024
 
 
 def split_bank(path: Path) -> list[tuple[int, int]]:
@@ -76,6 +82,10 @@ def write_store(archive_path: Path, manifest_bytes: bytes, sources: dict[str, Pa
     its files table to the source file to pack. Each unique part is compressed
     once into a blobs/<sha256>.zst member, so files sharing content share blobs.
     """
+    # Imported here so the module's constants and is_store load on Python 3.11,
+    # which has no compression.zstd.
+    from compression import zstd
+
     manifest = json.loads(manifest_bytes)
     files = manifest.get("files")
     if not isinstance(files, dict):
@@ -90,12 +100,14 @@ def write_store(archive_path: Path, manifest_bytes: bytes, sources: dict[str, Pa
     archive_path = Path(archive_path)
     index_files: dict[str, list[dict]] = {}
     seen_hashes: set[str] = set()
-    pending: deque[tuple[str, Future[bytes]]] = deque()
+    pending: deque[tuple[str, int, Future[bytes]]] = deque()
+    pending_bytes = 0
     blob_count = 0
     # zstd compression releases the GIL, so a few worker threads compress while
     # the calling thread reads sources and writes the zip. Capping the in-flight
-    # parts at workers * 2 keeps only a few part buffers alive at once instead of
-    # one per file.
+    # parts at workers * 2 by count and at MAX_PENDING_BYTES by uncompressed
+    # bytes keeps a bounded amount of part data alive at once instead of one
+    # buffer per file; a single part can be over 200 MB.
     workers = min(8, (os.cpu_count() or 1) + 4)
 
     def compress_part(data: bytes) -> bytes:
@@ -103,12 +115,13 @@ def write_store(archive_path: Path, manifest_bytes: bytes, sources: dict[str, Pa
 
     def write_oldest_blob(archive: zipfile.ZipFile) -> None:
         # Only the calling thread touches the zip; workers just compress parts.
-        nonlocal blob_count
-        part_hash, future = pending.popleft()
+        nonlocal blob_count, pending_bytes
+        part_hash, part_length, future = pending.popleft()
         compressed = future.result()
         member_name = BLOB_PREFIX + part_hash + BLOB_SUFFIX
         archive.writestr(member_name, compressed, compress_type=zipfile.ZIP_STORED)
         blob_count += 1
+        pending_bytes -= part_length
 
     with zipfile.ZipFile(
         archive_path, "w", compression=zipfile.ZIP_DEFLATED, allowZip64=True
@@ -129,6 +142,11 @@ def write_store(archive_path: Path, manifest_bytes: bytes, sources: dict[str, Pa
                 index_parts = []
                 with source.open("rb") as stream:
                     for offset, length in parts:
+                        if length == 0:
+                            # A texture bank entry may be empty; the launcher
+                            # refuses a part of 0 bytes, and skipping it changes
+                            # nothing in the rebuilt file.
+                            continue
                         stream.seek(offset)
                         data = stream.read(length)
                         if len(data) != length:
@@ -139,8 +157,13 @@ def write_store(archive_path: Path, manifest_bytes: bytes, sources: dict[str, Pa
                         index_parts.append({"blob": part_hash, "bytes": length})
                         if part_hash not in seen_hashes:
                             seen_hashes.add(part_hash)
-                            pending.append((part_hash, executor.submit(compress_part, data)))
-                        while len(pending) >= workers * 2:
+                            pending.append(
+                                (part_hash, length, executor.submit(compress_part, data))
+                            )
+                            pending_bytes += length
+                        while len(pending) >= workers * 2 or (
+                            pending_bytes > MAX_PENDING_BYTES and len(pending) > 1
+                        ):
                             write_oldest_blob(archive)
                 if file_size != entry["bytes"] or file_hash.hexdigest() != entry["sha256"]:
                     raise ValueError("Source changed during packaging")
@@ -152,6 +175,10 @@ def write_store(archive_path: Path, manifest_bytes: bytes, sources: dict[str, Pa
 
         index = {"schema_version": 1, "files": index_files}
         index_bytes = json.dumps(index, sort_keys=True, separators=(",", ":")).encode()
+        if len(index_bytes) > MAX_INDEX_BYTES:
+            raise ValueError("Store index is too large for the launcher")
+        if blob_count + 2 > MAX_MEMBERS:
+            raise ValueError("Too many members for the launcher")
         archive.writestr(INDEX_NAME, index_bytes)
     return blob_count
 
@@ -160,12 +187,19 @@ def read_store(archive_path: Path) -> tuple[dict, int]:
     """Verify a store container and return (pack.json dict, blob member count).
 
     The archive must contain exactly pack.json, the index and the blobs the
-    index references. Every part is decompressed one blob at a time (a whole
-    file is never held in memory), checked against the index, and fed into its
-    file's running hash, which is finally checked against pack.json.
+    index references. Every part is decompressed one blob at a time (only one
+    blob is held in memory at a time, never a whole multi-part file), checked
+    against the index, and fed into its file's running hash, which is finally
+    checked against pack.json.
     """
+    # Imported here so the module's constants and is_store load on Python 3.11,
+    # which has no compression.zstd.
+    from compression import zstd
+
     with zipfile.ZipFile(archive_path) as archive:
         names = archive.namelist()
+        if len(names) > MAX_MEMBERS:
+            raise ValueError("Too many members for the launcher")
         if len(names) != len(set(names)):
             raise ValueError("Archive closure failure")
         name_set = set(names)
@@ -173,6 +207,8 @@ def read_store(archive_path: Path) -> tuple[dict, int]:
             raise ValueError("Archive closure failure")
         manifest = json.loads(archive.read("pack.json"))
         files = manifest["files"]
+        if archive.getinfo(INDEX_NAME).file_size > MAX_INDEX_BYTES:
+            raise ValueError("Store index is too large for the launcher")
         index = json.loads(archive.read(INDEX_NAME))
         if index.get("schema_version") != 1:
             raise ValueError("Unsupported store index schema version")
@@ -182,12 +218,31 @@ def read_store(archive_path: Path) -> tuple[dict, int]:
         referenced_hashes: set[str] = set()
         for parts in index_files.values():
             for part in parts:
-                referenced_hashes.add(part["blob"])
+                if not isinstance(part, dict):
+                    raise ValueError("Invalid store part")
+                blob = part.get("blob")
+                byte_count = part.get("bytes")
+                if (
+                    not isinstance(blob, str)
+                    or len(blob) != 64
+                    or any(character not in "0123456789abcdef" for character in blob)
+                    or not isinstance(byte_count, int)
+                    or isinstance(byte_count, bool)
+                    or byte_count < 1
+                ):
+                    raise ValueError("Invalid store part")
+                referenced_hashes.add(blob)
         expected_names = {"pack.json", INDEX_NAME}
         for part_hash in referenced_hashes:
             expected_names.add(BLOB_PREFIX + part_hash + BLOB_SUFFIX)
         if name_set != expected_names:
             raise ValueError("Archive closure failure")
+        # Blobs are already zstd-compressed, so the format stores them without
+        # zip compression; the launcher refuses anything else.
+        for part_hash in referenced_hashes:
+            member_name = BLOB_PREFIX + part_hash + BLOB_SUFFIX
+            if archive.getinfo(member_name).compress_type != zipfile.ZIP_STORED:
+                raise ValueError("Store blob must not be zip-compressed")
 
         # One blob can back many parts; hash it against its name only once, but
         # every file's running hash still includes its content.
@@ -219,6 +274,24 @@ def read_store(archive_path: Path) -> tuple[dict, int]:
     return manifest, len(referenced_hashes)
 
 
+def read_file(archive: zipfile.ZipFile, packed_path: str) -> bytes:
+    """Return one packed file of an open store container.
+
+    Only pack.json is a real member in a store container; every other packed
+    path is the concatenation of its index parts' decompressed blobs.
+    """
+    # Imported here so the module's constants and is_store load on Python 3.11,
+    # which has no compression.zstd.
+    from compression import zstd
+
+    index = json.loads(archive.read(INDEX_NAME))
+    content = bytearray()
+    for part in index["files"][packed_path]:
+        blob_member = BLOB_PREFIX + part["blob"] + BLOB_SUFFIX
+        content.extend(zstd.decompress(archive.read(blob_member)))
+    return bytes(content)
+
+
 def is_store(archive_path: Path) -> bool:
     """Return True when the zip is a store container (it has the index member)."""
     with zipfile.ZipFile(archive_path) as archive:
@@ -244,10 +317,21 @@ def convert(zip_pack_path: Path, output_path: Path) -> int:
             raise ValueError("Input pack has no pack.json member")
         manifest_bytes = archive.read("pack.json")
         files = json.loads(manifest_bytes)["files"]
+        for packed_path in files:
+            # Each path is joined onto the temporary folder below, so an
+            # absolute path, a backslash or a ".." or empty segment would
+            # write outside it.
+            if (
+                Path(packed_path).is_absolute()
+                or "\\" in packed_path
+                or any(segment in ("", "..") for segment in packed_path.split("/"))
+            ):
+                raise ValueError("Unsafe path in pack.json: " + packed_path)
         missing = [name for name in files if name not in member_names]
         if missing:
             raise ValueError("Input pack is missing members: " + ", ".join(sorted(missing)))
         temporary_folder = Path(tempfile.mkdtemp(dir=output_path.parent))
+        partial_path = output_path.parent / (output_path.name + ".partial")
         try:
             sources: dict[str, Path] = {}
             for packed_path in sorted(files):
@@ -256,11 +340,13 @@ def convert(zip_pack_path: Path, output_path: Path) -> int:
                 with archive.open(packed_path) as member, extracted.open("wb") as stream:
                     shutil.copyfileobj(member, stream)
                 sources[packed_path] = extracted
-            partial_path = output_path.parent / (output_path.name + ".partial")
             blob_count = write_store(partial_path, manifest_bytes, sources)
             read_store(partial_path)
             os.replace(partial_path, output_path)
         finally:
+            # A failed write_store or read_store must not leave the .partial
+            # file next to the output.
+            partial_path.unlink(missing_ok=True)
             shutil.rmtree(temporary_folder, ignore_errors=True)
     return blob_count
 

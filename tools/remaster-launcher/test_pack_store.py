@@ -9,10 +9,16 @@ from pathlib import Path
 import struct
 import tempfile
 import unittest
+from unittest import mock
 import zipfile
 
-from compression import zstd
+try:
+    from compression import zstd
+except ImportError:
+    # Python older than 3.14 has no compression.zstd; the test classes skip then.
+    zstd = None
 
+import pack_store
 from pack_store import (
     BANK_FORMAT,
     BLOB_PREFIX,
@@ -21,6 +27,7 @@ from pack_store import (
     convert,
     is_store,
     main,
+    read_file,
     read_store,
     split_bank,
     write_store,
@@ -103,6 +110,7 @@ def make_sources(root):
     return files, sources, manifest_bytes
 
 
+@unittest.skipUnless(zstd, "needs Python 3.14 compression.zstd")
 class PackStoreTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
@@ -116,28 +124,42 @@ class PackStoreTests(unittest.TestCase):
         blob_count = write_store(archive_path, manifest_bytes, sources)
         return files, sources, manifest_bytes, archive_path, blob_count
 
-    def rewrite_archive(self, source_path, tag, changes=None, extra=None):
+    def rewrite_archive(self, source_path, tag, changes=None, extra=None, compress_types=None):
         """Copy a zip member by member with replacements, drops and additions.
 
         changes maps a member name to replacement bytes (None drops the member);
-        extra maps new member names to bytes.
+        extra maps new member names to bytes; compress_types maps a member name
+        to the zip compression to write it with (default ZIP_STORED).
         """
         changes = changes or {}
         extra = extra or {}
+        compress_types = compress_types or {}
         destination = self.root / ("broken-" + tag + ".mw3pack")
         with zipfile.ZipFile(source_path) as archive:
             members = [(info.filename, archive.read(info.filename)) for info in archive.infolist()]
         with zipfile.ZipFile(destination, "w") as archive:
             for name, data in members:
-                if name not in changes:
-                    archive.writestr(name, data)
-                    continue
-                replacement = changes[name]
-                if replacement is not None:
-                    archive.writestr(name, replacement)
+                if name in changes:
+                    data = changes[name]
+                    if data is None:
+                        continue
+                compress_type = compress_types.get(name, zipfile.ZIP_STORED)
+                archive.writestr(name, data, compress_type=compress_type)
             for name, data in extra.items():
-                archive.writestr(name, data)
+                compress_type = compress_types.get(name, zipfile.ZIP_STORED)
+                archive.writestr(name, data, compress_type=compress_type)
         return destination
+
+    def rewrite_first_part(self, archive_path, tag, **part_changes):
+        """Copy the store with the first index part of the first file changed."""
+        with zipfile.ZipFile(archive_path) as archive:
+            index = json.loads(archive.read(INDEX_NAME))
+        first_with_parts = next(
+            packed_path for packed_path in sorted(index["files"]) if index["files"][packed_path]
+        )
+        index["files"][first_with_parts][0].update(part_changes)
+        index_bytes = json.dumps(index, sort_keys=True, separators=(",", ":")).encode()
+        return self.rewrite_archive(archive_path, tag, changes={INDEX_NAME: index_bytes})
 
     def test_write_store_stores_each_unique_part_once(self):
         _files, _sources, _manifest, archive_path, blob_count = self.make_store()
@@ -208,13 +230,19 @@ class PackStoreTests(unittest.TestCase):
 
     def test_write_store_rejects_reserved_and_mismatched_inputs(self):
         _files, sources, manifest_bytes, _archive, _count = self.make_store()
+        reserved_source = self.root / "sources" / "reserved.bin"
+        reserved_source.write_bytes(b"x")
         for reserved in (INDEX_NAME, "MW3PACK-STORE.JSON", "blobs/x", "BLOBS/x"):
             bad = json.loads(manifest_bytes)
             bad["files"][reserved] = {"bytes": 1, "sha256": "0" * 64, "format": "raw"}
+            # A matching source keeps the sources check from also passing, so
+            # only the reserved-name error can fire.
+            bad_sources = dict(sources)
+            bad_sources[reserved] = reserved_source
             bad_bytes = json.dumps(bad, sort_keys=True, separators=(",", ":")).encode()
             with self.subTest(reserved=reserved):
-                with self.assertRaises(ValueError):
-                    write_store(self.root / "bad.mw3pack", bad_bytes, sources)
+                with self.assertRaisesRegex(ValueError, "reserved"):
+                    write_store(self.root / "bad.mw3pack", bad_bytes, bad_sources)
         trimmed = dict(sources)
         trimmed.pop(sorted(trimmed)[0])
         with self.assertRaises(ValueError):
@@ -224,6 +252,60 @@ class PackStoreTests(unittest.TestCase):
         changed_bytes = json.dumps(changed, sort_keys=True, separators=(",", ":")).encode()
         with self.assertRaisesRegex(ValueError, "Source changed"):
             write_store(self.root / "bad.mw3pack", changed_bytes, sources)
+
+    def test_read_store_rejects_a_zip_compressed_blob(self):
+        _files, _sources, _manifest, archive_path, _count = self.make_store()
+        with zipfile.ZipFile(archive_path) as archive:
+            blob_name = next(
+                name for name in archive.namelist() if name.startswith(BLOB_PREFIX)
+            )
+        broken = self.rewrite_archive(
+            archive_path, "deflated-blob", compress_types={blob_name: zipfile.ZIP_DEFLATED}
+        )
+        with self.assertRaisesRegex(ValueError, "must not be zip-compressed"):
+            read_store(broken)
+
+    def test_read_store_rejects_a_zero_byte_part(self):
+        _files, _sources, _manifest, archive_path, _count = self.make_store()
+        broken = self.rewrite_first_part(archive_path, "zero-part-bytes", bytes=0)
+        with self.assertRaisesRegex(ValueError, "Invalid store part"):
+            read_store(broken)
+
+    def test_read_store_rejects_an_uppercase_blob_hash(self):
+        _files, _sources, _manifest, archive_path, _count = self.make_store()
+        broken = self.rewrite_first_part(archive_path, "uppercase-blob-hash", blob="A" * 64)
+        with self.assertRaisesRegex(ValueError, "Invalid store part"):
+            read_store(broken)
+
+    def test_write_store_skips_zero_length_parts(self):
+        _files, sources, manifest_bytes = make_sources(self.root)
+        # bank_entries never yields a zero-length entry today, so pad the split
+        # with one to prove write_store drops it instead of writing a 0-byte
+        # part (the launcher refuses those).
+        real_split_bank = pack_store.split_bank
+
+        def padded_split_bank(path):
+            parts = list(real_split_bank(path))
+            offset, length = parts[-1]
+            return parts + [(offset + length, 0)]
+
+        with mock.patch.object(pack_store, "split_bank", padded_split_bank):
+            archive_path = self.root / "pack.mw3pack"
+            blob_count = write_store(archive_path, manifest_bytes, sources)
+        self.assertEqual(blob_count, EXPECTED_BLOBS)
+        with zipfile.ZipFile(archive_path) as archive:
+            index = json.loads(archive.read(INDEX_NAME))
+            for parts in index["files"].values():
+                for part in parts:
+                    self.assertGreaterEqual(part["bytes"], 1)
+        _manifest, read_blobs = read_store(archive_path)
+        self.assertEqual(read_blobs, EXPECTED_BLOBS)
+
+    def test_read_file_returns_each_packed_file(self):
+        files, _sources, _manifest, archive_path, _count = self.make_store()
+        with zipfile.ZipFile(archive_path) as archive:
+            for packed_path, data in files.items():
+                self.assertEqual(read_file(archive, packed_path), data)
 
     def test_split_bank_covers_the_bank_exactly(self):
         files, sources, _manifest = make_sources(self.root)
@@ -285,7 +367,54 @@ class PackStoreTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             convert(archive_path, self.root / "again.mw3pack")
 
+    def test_convert_rejects_unsafe_manifest_paths(self):
+        files, _sources, base_manifest_bytes = make_sources(self.root)
+        manifest = json.loads(base_manifest_bytes)
+        escape = "../escape.bin"
+        manifest["files"][escape] = {
+            "bytes": 1,
+            "sha256": hashlib.sha256(b"x").hexdigest(),
+            "format": "raw",
+        }
+        manifest_bytes = json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode()
+        zip_pack = self.root / "input.mw3pack"
+        with zipfile.ZipFile(zip_pack, "w", zipfile.ZIP_DEFLATED) as archive:
+            archive.writestr("pack.json", manifest_bytes)
+            for packed_path, data in files.items():
+                archive.writestr(packed_path, data)
+            archive.writestr(escape, b"x")
+        output = self.root / "output.mw3pack"
+        with self.assertRaisesRegex(ValueError, "Unsafe path"):
+            convert(zip_pack, output)
+        self.assertFalse(output.exists())
+        self.assertFalse((self.root / "output.mw3pack.partial").exists())
+        remaining = sorted(path.name for path in self.root.iterdir())
+        self.assertEqual(remaining, ["input.mw3pack", "sources"])
 
+    def test_convert_removes_the_partial_file_when_packaging_fails(self):
+        files, _sources, manifest_bytes = make_sources(self.root)
+        zip_pack = self.root / "input.mw3pack"
+        with zipfile.ZipFile(zip_pack, "w", zipfile.ZIP_DEFLATED) as archive:
+            archive.writestr("pack.json", manifest_bytes)
+            for packed_path, data in files.items():
+                archive.writestr(packed_path, data)
+        output = self.root / "output.mw3pack"
+        partial_path = self.root / "output.mw3pack.partial"
+
+        def failing_write_store(archive_path, _manifest_bytes, _sources):
+            Path(archive_path).write_bytes(b"a few bytes of partial output")
+            raise ValueError("simulated packaging failure")
+
+        with mock.patch("pack_store.write_store", new=failing_write_store):
+            with self.assertRaisesRegex(ValueError, "simulated packaging failure"):
+                convert(zip_pack, output)
+        self.assertFalse(output.exists())
+        self.assertFalse(partial_path.exists())
+        remaining = sorted(path.name for path in self.root.iterdir())
+        self.assertEqual(remaining, ["input.mw3pack", "sources"])
+
+
+@unittest.skipUnless(zstd, "needs Python 3.14 compression.zstd")
 class BuilderArchiveTests(unittest.TestCase):
     """The environment pack builder writes and verifies both container layouts."""
 

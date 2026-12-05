@@ -84,21 +84,6 @@ def write_archive(path, stage, sources, manifest, container):
         raise ValueError('Unknown pack container: ' + repr(container))
 
 
-def _read_store_file(archive, packed_path):
-    """Rebuild one packed file of a store container from its blob parts.
-
-    Only pack.json is a real zip member in a store container; every other
-    packed path is the concatenation of its index parts' decompressed blobs.
-    """
-    from compression import zstd
-    index = json.loads(archive.read('mw3pack-store.json'))
-    content = bytearray()
-    for part in index['files'][packed_path]:
-        blob_member = 'blobs/' + part['blob'] + '.zst'
-        content.extend(zstd.decompress(archive.read(blob_member)))
-    return bytes(content)
-
-
 def verify_archive(path):
     with zipfile.ZipFile(path) as archive:
         names=archive.namelist();manifest=json.loads(archive.read('pack.json'));files=manifest['files']
@@ -108,7 +93,7 @@ def verify_archive(path):
             # is rebuilt from the index because it is not a zip member there.
             import pack_store
             pack_store.read_store(path)
-            registry_raw=_read_store_file(archive,REGISTRY)
+            registry_raw=pack_store.read_file(archive,REGISTRY)
         else:
             if len(names)!=len(set(names)) or set(names)!={'pack.json',*files}:raise ValueError('Archive closure failure')
             for name,pin in files.items():
