@@ -264,8 +264,9 @@ static unsigned leading_full_clear(const Scene &scene) {
 }
 void destroy_world_target() {
   destroy_range_backdrops();
-  destroy_range_image(zoom_main_depth_);
-  zoom_depth_saved_ = false;
+  destroy_range_image(zoom_main_depth_.depth);
+  destroy_range_image(zoom_pass_depth_.depth);
+  reset_zoom_flare_depth();
   destroy_flare_sky_targets();
   if (reconstructionFramebuffer)
     f.vkDestroyFramebuffer(device, reconstructionFramebuffer, nullptr);

@@ -208,8 +208,10 @@ struct ProgramHudHooks : HudHooks {
   void world_push_fog(uint32_t w) override {
     if (zcls::Node* wn = node(w)) zcls::world_push_fog(wn);
   }
-  void preserve_zoom_depth(bool save) override {
-    if (auto* renderer = zvid::render3d()) renderer->preserve_zoom_depth(save);
+  void capture_zoom_flare_depth(bool before_zoom, int32_t x, int32_t y,
+                                int32_t width, int32_t height) override {
+    if (auto* renderer = zvid::render3d())
+      renderer->capture_zoom_flare_depth(before_zoom, {x, y, width, height});
   }
   void mask_fan(const float* xyz, int32_t count) override { ++fans, zvid::clear_fan(xyz, count); }
   int fans = 0;  // for the reports

@@ -21,21 +21,28 @@ struct FlareSkyTarget {
 };
 std::array<FlareSkyTarget, 2> flare_sky_targets_{};
 unsigned flare_sky_target_{};
-Image zoom_main_depth_;
-bool zoom_depth_saved_{};
+struct ZoomDepthSnapshot {
+  Image depth;
+  VkExtent2D extent{};
+};
+ZoomDepthSnapshot zoom_main_depth_, zoom_pass_depth_;
+std::array<float, 4> flare_zoom_bounds_{};
+bool flare_zoom_started_{}, flare_zoom_ready_{};
 
-void transfer_zoom_depth(bool save) {
-  if (!depthImage.image || target_frontend || (!save && !zoom_depth_saved_))
-    return;
-  // The pass keeps its color, but its depth and the round mask belong to the
-  // zoom camera. Copy at output resolution in case zoom changes world targets.
-  select_world_target(false, false);
+void copy_zoom_flare_depth(ZoomDepthSnapshot &snapshot) {
+  // Keep the active raster and depth values that gameplay would use with
+  // flares disabled. Visibility can map the copy to a later output raster.
   settle();
-  if (!zoom_main_depth_.image)
-    image(zoom_main_depth_.image, zoom_main_depth_.memory, zoom_main_depth_.view, rw, rh,
-          VK_FORMAT_D32_SFLOAT, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
-                                  VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+  auto &depth = snapshot.depth;
+  if (snapshot.extent.width != rw || snapshot.extent.height != rh)
+    destroy_range_image(depth);
+  if (!depth.image) {
+    image(depth.image, depth.memory, depth.view, rw, rh, VK_FORMAT_D32_SFLOAT,
+          VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+              VK_IMAGE_USAGE_SAMPLED_BIT,
           VK_IMAGE_ASPECT_DEPTH_BIT);
+    snapshot.extent = {rw, rh};
+  }
   check(f.vkResetCommandPool(device, commandPool, 0), "reset zoom depth pool");
   VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
   begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
@@ -45,27 +52,22 @@ void transfer_zoom_depth(bool save) {
   constexpr auto all = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
   constexpr auto source = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
   constexpr auto destination = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+  constexpr auto sampled = VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
   constexpr auto aspect = VK_IMAGE_ASPECT_DEPTH_BIT;
   const auto live_layout = in_attachment_layout ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL
                                                 : source;
-  const auto live_transfer_layout = save ? source : destination;
-  const auto live_transfer_access = save ? VK_ACCESS_TRANSFER_READ_BIT : VK_ACCESS_TRANSFER_WRITE_BIT;
-  barrier(depthImage.image, live_layout, live_transfer_layout, VK_ACCESS_MEMORY_WRITE_BIT,
-          live_transfer_access, all, transfer, aspect);
-  if (save) {
-    barrier(zoom_main_depth_.image, VK_IMAGE_LAYOUT_UNDEFINED, destination, 0,
-            VK_ACCESS_TRANSFER_WRITE_BIT, transfer, transfer, aspect);
-  } else {
-    barrier(zoom_main_depth_.image, destination, source, VK_ACCESS_TRANSFER_WRITE_BIT,
-            VK_ACCESS_TRANSFER_READ_BIT, transfer, transfer, aspect);
-  }
+  barrier(depthImage.image, live_layout, source, VK_ACCESS_MEMORY_WRITE_BIT,
+          VK_ACCESS_TRANSFER_READ_BIT, all, transfer, aspect);
+  barrier(depth.image, VK_IMAGE_LAYOUT_UNDEFINED, destination, 0,
+          VK_ACCESS_TRANSFER_WRITE_BIT, all, transfer, aspect);
   VkImageCopy copy{};
   copy.srcSubresource = copy.dstSubresource = {aspect, 0, 0, 1};
   copy.extent = {rw, rh, 1};
-  f.vkCmdCopyImage(cmd, save ? depthImage.image : zoom_main_depth_.image, source,
-                  save ? zoom_main_depth_.image : depthImage.image, destination, 1, &copy);
-  barrier(depthImage.image, live_transfer_layout, live_layout, live_transfer_access,
+  f.vkCmdCopyImage(cmd, depthImage.image, source, depth.image, destination, 1, &copy);
+  barrier(depthImage.image, source, live_layout, VK_ACCESS_TRANSFER_READ_BIT,
           VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT, transfer, all, aspect);
+  barrier(depth.image, destination, sampled, VK_ACCESS_TRANSFER_WRITE_BIT,
+          VK_ACCESS_SHADER_READ_BIT, transfer, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, aspect);
   check(f.vkEndCommandBuffer(cmd), "end zoom depth copy");
   check(f.vkResetFences(device, 1, &fence), "reset zoom depth fence");
   VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};
@@ -73,7 +75,10 @@ void transfer_zoom_depth(bool save) {
   submit.pCommandBuffers = &cmd;
   check(f.vkQueueSubmit(queue, 1, &submit, fence), "submit zoom depth copy");
   scene_pending = true;
-  zoom_depth_saved_ = save;
+}
+
+void reset_zoom_flare_depth() noexcept {
+  flare_zoom_started_ = flare_zoom_ready_ = false;
 }
 
 VkImageUsageFlags lens_flare_depth_usage() const {
@@ -186,7 +191,8 @@ void record_flare_sky_depth(const Scene &scene, const std::vector<FlareSkyDraw> 
 struct FlarePush {
   std::uint32_t count, has_sky;
   float weight;
-  std::uint32_t pad{};
+  std::uint32_t has_zoom;
+  alignas(16) std::array<float, 4> zoom_bounds;
 };
 
 void init_lens_flare() try {
@@ -196,14 +202,16 @@ void init_lens_flare() try {
       {2, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
       {3, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1,
        VK_SHADER_STAGE_COMPUTE_BIT | VK_SHADER_STAGE_VERTEX_BIT, nullptr},
-      {4, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_VERTEX_BIT, nullptr}};
+      {4, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_VERTEX_BIT, nullptr},
+      {5, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+      {6, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr}};
   VkDescriptorSetLayoutCreateInfo set_info{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
-  set_info.bindingCount = 5;
+  set_info.bindingCount = unsigned(std::size(bindings));
   set_info.pBindings = bindings;
   check(f.vkCreateDescriptorSetLayout(device, &set_info, nullptr, &flare_set_layout_),
         "lens flare set layout");
   constexpr VkDescriptorPoolSize sizes[] = {
-      {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 2}, {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 3}};
+      {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 4}, {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 3}};
   VkDescriptorPoolCreateInfo pool{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
   pool.maxSets = 1;
   pool.poolSizeCount = 2;
@@ -313,31 +321,35 @@ void destroy_lens_flare() {
   flare_history_ready_ = false;
 }
 
-void bind_lens_flare_inputs(VkImageView sky_view) {
+void bind_lens_flare_inputs(VkImageView sky_view, bool has_zoom) {
   constexpr auto sampled = VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
   const auto nearest = sampler((3U << 4) | (3U << 8));
+  const auto main_view = has_zoom ? zoom_main_depth_.depth.view : depthImage.view;
+  const auto zoom_view = has_zoom ? zoom_pass_depth_.depth.view : depthImage.view;
   const VkDescriptorImageInfo images[] = {{nearest, depthImage.view, sampled},
-                                         {nearest, sky_view, sampled}};
+                                         {nearest, sky_view, sampled},
+                                         {nearest, main_view, sampled},
+                                         {nearest, zoom_view, sampled}};
   const VkDescriptorBufferInfo buffers[] = {
       {flare_sources_.buffer, 0, VK_WHOLE_SIZE},
       {flare_history_.buffer, 0, VK_WHOLE_SIZE},
       {flare_sprites_.buffer, 0, VK_WHOLE_SIZE}};
-  VkWriteDescriptorSet writes[5]{};
-  for (unsigned i = 0; i < 5; ++i) {
+  VkWriteDescriptorSet writes[7]{};
+  for (unsigned i = 0; i < std::size(writes); ++i) {
     auto &write = writes[i];
     write.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
     write.dstSet = flare_set_;
     write.dstBinding = i;
     write.descriptorCount = 1;
-    if (i < 2) {
+    if (i < 2 || i >= 5) {
       write.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-      write.pImageInfo = &images[i];
+      write.pImageInfo = &images[i < 2 ? i : i - 3];
     } else {
       write.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
       write.pBufferInfo = &buffers[i - 2];
     }
   }
-  f.vkUpdateDescriptorSets(device, 5, writes, 0, nullptr);
+  f.vkUpdateDescriptorSets(device, unsigned(std::size(writes)), writes, 0, nullptr);
 }
 
 void render_lens_flare(const mw34::flare::Frame &frame) {
@@ -383,7 +395,8 @@ void render_lens_flare(const mw34::flare::Frame &frame) {
 
   const auto &sky = flare_sky_targets_[flare_sky_target_].depth;
   const bool has_sky = sky.view && frame.world_view && flare_sky_generation_ == frame.world_view;
-  bind_lens_flare_inputs(has_sky ? sky.view : depthImage.view);
+  const bool has_zoom = flare_zoom_ready_;
+  bind_lens_flare_inputs(has_sky ? sky.view : depthImage.view, has_zoom);
   check(f.vkResetCommandPool(device, commandPool, 0), "reset lens flare pool");
   VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
   begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
@@ -408,7 +421,8 @@ void render_lens_flare(const mw34::flare::Frame &frame) {
   f.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, flare_compute_);
   f.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, flare_layout_,
                            0, 1, &flare_set_, 0, nullptr);
-  const FlarePush push{std::uint32_t(samples.size()), std::uint32_t(has_sky), frame.weight};
+  const FlarePush push{std::uint32_t(samples.size()), std::uint32_t(has_sky), frame.weight,
+                       std::uint32_t(has_zoom), flare_zoom_bounds_};
   f.vkCmdPushConstants(cmd, flare_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), &push);
   f.vkCmdDispatch(cmd, (push.count + 31) / 32, 1, 1);
   history.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;

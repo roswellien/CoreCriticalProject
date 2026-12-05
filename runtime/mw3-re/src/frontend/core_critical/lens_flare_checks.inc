@@ -124,7 +124,7 @@ void check_lens_flare_depth() {
   constexpr unsigned width = 128, height = 96;
   std::uint64_t generation = 0;
   enum class SkyPackets { single, split, range_only_after_sky, dome, horizon, clear_only, stale };
-  enum class PostWorld { none, zoom, zoom_and_cockpit };
+  enum class PostWorld { none, zoom, zoom_and_cockpit, round_zoom, round_zoom_and_cockpit };
   const auto draw = [&](vk::Renderer &target, unsigned blocked, bool lamp, bool reset,
                         float weight, SkyPackets sky_packets = SkyPackets::single,
                         flare::Point uv = {.5f, .5f},
@@ -222,27 +222,42 @@ void check_lens_flare_depth() {
       target.render(tint, false, false);
     }
     if (post_world != PostWorld::none) {
-      // Zoom writes nearer depth over the sun, then a black cockpit strut
-      // at the same screen position tests the restored main camera depth.
+      // Zoom writes nearer depth over the sun. A round window clears it again.
+      // Any cockpit strut draws over the depth left by the selected zoom shape.
       auto occluder = overlay;
       occluder.hud = false;
       auto &draw = occluder.draws.front();
       draw.key.zwrite = true;
       draw.scissor.offset.x = 3 * width / 8;
+      constexpr std::array<float, 4> zoom_bounds{.375f, 0.f, .625f, 1.f};
       draw.producer_view = sky.producer_view;
       draw.producer_view.purpose = ::platform::ProducerPurpose::WorldZoom;
       draw.producer_view.producer_generation++;
-      auto near_vertices = std::array<::platform::TLVertex, 6>{};
-      std::copy_n(vertices, near_vertices.size(), near_vertices.begin());
-      for (auto &vertex : near_vertices)
-        vertex.sz = .8f;
-      const auto *near_bytes = reinterpret_cast<const unsigned char *>(near_vertices.data());
-      occluder.vertices.assign(near_bytes, near_bytes + sizeof(near_vertices));
-      target.preserve_zoom_depth(true);
+      const auto set_depth = [&](float depth) {
+        std::array<::platform::TLVertex, 6> near_vertices;
+        std::copy_n(vertices, near_vertices.size(), near_vertices.begin());
+        for (auto &vertex : near_vertices)
+          vertex.sz = depth;
+        const auto *near_bytes = reinterpret_cast<const unsigned char *>(near_vertices.data());
+        occluder.vertices.assign(near_bytes, near_bytes + sizeof(near_vertices));
+      };
+      set_depth(.8f);
+      target.capture_zoom_flare_depth(true, zoom_bounds);
       target.render(occluder, false, false);
-      target.preserve_zoom_depth(false);
-      if (post_world == PostWorld::zoom_and_cockpit) {
+      if (post_world == PostWorld::round_zoom || post_world == PostWorld::round_zoom_and_cockpit) {
+        vk::Scene clear_zoom{};
+        clear_zoom.width = width;
+        clear_zoom.height = height;
+        clear_zoom.has_depth = true;
+        clear_zoom.clears.push_back({2, {}, 0, {draw.scissor}});
+        clear_zoom.order.push_back({true, 0});
+        target.render(clear_zoom, false, false);
+      }
+      target.capture_zoom_flare_depth(false, zoom_bounds);
+      if (post_world == PostWorld::zoom_and_cockpit ||
+          post_world == PostWorld::round_zoom_and_cockpit) {
         draw.producer_view = {};
+        set_depth(.875f);
         target.render(occluder, false, false);
       }
     }
@@ -269,6 +284,22 @@ void check_lens_flare_depth() {
     require(w == target.sample_grid().x * output_width && h == output_height &&
                 pixels.size() == std::size_t(w) * h * 4,
             "Lens flare output did not retain the render raster");
+    if (post_world != PostWorld::none) {
+      vk::Scene readback{};
+      readback.width = width;
+      readback.height = height;
+      readback.color.resize(width * height);
+      readback.depth.resize(width * height);
+      target.fetch_resident(readback);
+      float expected = .875f;
+      if (post_world == PostWorld::zoom)
+        expected = .8f;
+      else if (post_world == PostWorld::round_zoom)
+        expected = 0.f;
+      const auto stored = std::uint16_t(std::lround(expected * 65535.f));
+      require(readback.depth[width * (height / 2) + width / 2] == stored,
+              "Lens flare changed live depth inside the zoom window");
+    }
     const auto red = [&](unsigned x, unsigned y) {
       return int(pixels[(std::size_t(y) * w + x) * 4 + 2]);
     };
@@ -330,6 +361,15 @@ void check_lens_flare_depth() {
   require(draw(fxaa, 0, false, true, 1.f, SkyPackets::single, {.5f, .5f},
                PostWorld::zoom_and_cockpit) == 0,
           "Cockpit geometry drawn after zoom failed to occlude the sun");
+  require(draw(fxaa, 0, false, true, 1.f, SkyPackets::single, {.5f, .5f},
+               PostWorld::round_zoom) > 20,
+          "Round zoom hid an unobstructed main-world sun");
+  require(draw(fxaa, width, false, true, 1.f, SkyPackets::single, {.5f, .5f},
+               PostWorld::round_zoom) == 0,
+          "Round zoom's depth clear exposed a sun occluded by the main world");
+  require(draw(fxaa, 0, false, true, 1.f, SkyPackets::single, {.5f, .5f},
+               PostWorld::round_zoom_and_cockpit) == 0,
+          "Cockpit geometry inside the round zoom failed to occlude the sun");
 
   config.world_scale_percent = 75;
   config.remaster_width = 640;
@@ -414,6 +454,41 @@ void check_lens_flare_host(SDL_Window *window, sdlfe::RendererBackend backend) {
   require(scene_order == "BTE", "Original flare stage did not bracket its transparent flush");
 
   require(SDL_SetWindowSize(window, 128, 96), "Could not size the lens flare fixture");
+  {
+    sdlfe::CoreCriticalQuality quality;
+    quality.antialiasing = "fxaa";
+    auto renderer = make_check_renderer(window, backend, quality);
+    renderer->set_viewport(0, 0, 128, 96);
+    std::vector<std::uint32_t> pixels;
+    int w = 0, h = 0;
+    const auto draw_world = [&] {
+      renderer->clear(true, 0, 0, 0);
+      quad(*renderer, 16, 80, .5f, 0xffffffff, {});
+      renderer->end_scene();
+    };
+    const auto read_world = [&] {
+      require(renderer->read_back(&pixels, &w, &h), "FXAA fixture did not read back");
+      return renderer->quality_statistics().fxaa_passes;
+    };
+
+    renderer->begin_gameplay_world();
+    renderer->abandon_producer_work();
+    renderer->reset_producer_work();
+    draw_world();
+    require(read_world() == 1, "Producer recovery left the renderer in the gameplay world");
+
+    renderer->begin_gameplay_world();
+    renderer->reset_producer_work();
+    draw_world();
+    require(read_world() == 2, "Producer reset skipped implicit world FXAA");
+
+    renderer->reset_scene_resources();
+    renderer->begin_gameplay_world();
+    draw_world();
+    require(read_world() == 2, "Renderer replacement lost the gameplay world phase");
+    renderer->end_gameplay_world();
+    require(read_world() == 3, "Gameplay world did not finish after renderer replacement");
+  }
   struct FlareCase {
     bool dynamic_lighting, override_explicit, override_value, enabled;
   };

@@ -1461,7 +1461,7 @@ void HudZoomWindow::draw3d(float dt) {
   h.camera_window_rect(view.camera, &x, &y, &w, &ht);
   const ztwod::Rect r{x, y, x + w - 1, y + ht - 1};
   if (ztwod::host().video_mode() != 0) {  // without a device, the software path (not ported)
-    h.preserve_zoom_depth(true);
+    h.capture_zoom_flare_depth(true, x, y, w, ht);
     if (round) {
       const float hw = static_cast<float>(w) * 0.5f, hh = static_cast<float>(ht) * 0.5f;  // 0x005c00f4
       const float cx = static_cast<float>(x) + hw, cy = static_cast<float>(y) + hh;
@@ -1489,7 +1489,7 @@ void HudZoomWindow::draw3d(float dt) {
       h.dirty_rect(&r);
       render_view(dt);
     }
-    h.preserve_zoom_depth(false);
+    h.capture_zoom_flare_depth(false, x, y, w, ht);
   }
   h.node_set_active(me, true);
 }
@@ -3660,7 +3660,7 @@ void HudZoomWindow::draw3d_photo() {
     hooks.camera_window_rect(view.camera, &x, &y, &width, &height);
     const ztwod::Rect area{x, y, x + width - 1, y + height - 1};
     if (ztwod::host().video_mode() != 0) {
-        hooks.preserve_zoom_depth(true);
+        hooks.capture_zoom_flare_depth(true, x, y, width, height);
         if (round) {
             const float half_width = static_cast<float>(width) * 0.5f;
             const float half_height = static_cast<float>(height) * 0.5f;
@@ -3693,7 +3693,7 @@ void HudZoomWindow::draw3d_photo() {
             hooks.dirty_rect(&area);
             render_view(0.0f);
         }
-        hooks.preserve_zoom_depth(false);
+        hooks.capture_zoom_flare_depth(false, x, y, width, height);
     }
 }
 

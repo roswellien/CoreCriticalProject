@@ -7,19 +7,27 @@ void present() override {
     if (benchmark) benchmark->invalidate(benchmark->next_frame(playback_time.value_or(0)), reason);
   };
   if (benchmark && (!playback_time || !window_bound_ || !worker_ || !native_wsi_)) {
+    discard_gameplay_frame();
     reject("presentation outside the benchmark resident worker path");
     return;
   }
   if (benchmark && (benchmark->failed() ||
-                    (!benchmark->strict() && benchmark->elapsed() >= benchmark->scene.end())))
+                    (!benchmark->strict() && benchmark->elapsed() >= benchmark->scene.end()))) {
+    discard_gameplay_frame();
     return;
+  }
   mw34::timing::PresentBoundaryScope<mw34::timing::ProducerResourceTiming>
       producer_timing_scope(producer_resource_timing_);
   if (editor_source_ || editor_present_active_) require_editor_producer();
   flush();
   complete_local_light_packets();
-  if (std::exchange(gameplay_frame_, false))
-    submit_renderer_step([this] { renderer_->reset_gameplay_world(); });
+  if (gameplay_frame_) {
+    submit_renderer_step([this] {
+      renderer_->end_gameplay_world();
+      renderer_->reset_gameplay_world();
+    });
+    gameplay_frame_ = false;
+  }
   // Retire one active-to-closed transition even during a capture/hidden frame.
   // Peek cannot create a CPU context or admit filesystem paths.
   if (editor_present_active_) {

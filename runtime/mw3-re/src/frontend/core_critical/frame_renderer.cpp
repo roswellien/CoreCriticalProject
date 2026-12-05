@@ -1790,9 +1790,12 @@ public:
 
   void begin_gameplay_world() override {
     require_producer_live();
+    // A scene reset retires the backend at the next extent check.
+    if (reset_pending_)
+      ensure_extent();
     pending_flare_view_.reset();
-    gameplay_frame_ = true;
     submit_renderer_step([this] { renderer_->begin_gameplay_world(); });
+    gameplay_frame_ = true;
   }
 
   void end_gameplay_world() override {
@@ -1805,12 +1808,20 @@ public:
     submit_renderer_step([this] { renderer_->end_gameplay_world(); });
   }
 
-  void preserve_zoom_depth(bool save) override {
-    if (!pending_flare_view_ || producer_failed_)
+  void capture_zoom_flare_depth(bool before_zoom, const ::platform::ProducerRect &rect) override {
+    if (!gameplay_frame_ || !pending_flare_view_ || producer_failed_ ||
+        rect.width <= 0 || rect.height <= 0)
       return;
+    const auto &canvas = pending_flare_view_->view.canvas;
+    const auto first =
+        mw34::flare::framebuffer_point({float(rect.x), float(rect.y)}, canvas, {1, 1});
+    const auto last = mw34::flare::framebuffer_point(
+        {float(rect.x) + rect.width, float(rect.y) + rect.height}, canvas, {1, 1});
+    const std::array<float, 4> bounds{first.x, first.y, last.x, last.y};
     flush();
     complete_local_light_packets();
-    submit_renderer_step([this, save] { renderer_->preserve_zoom_depth(save); });
+    submit_renderer_step(
+        [this, before_zoom, bounds] { renderer_->capture_zoom_flare_depth(before_zoom, bounds); });
   }
 
   void draw(Primitive primitive, const TLVertex *vertices, int count,
@@ -1952,6 +1963,19 @@ private:
     return {{std::int32_t(left), std::int32_t(top)},
             {std::uint32_t(right - left), std::uint32_t(bottom - top)}};
   }
+  void discard_gameplay_frame() noexcept {
+    if (!std::exchange(gameplay_frame_, false))
+      return;
+    if (worker_) {
+      try {
+        worker_->drain();
+      } catch (...) {
+        // A failed worker has stopped executing jobs. It retains the error
+        // for the next submission or wait.
+      }
+    }
+    renderer_->reset_gameplay_world();
+  }
   void clear_producer_work(bool failed) noexcept {
     const auto previous_view = producer_view_;
     scene_ = {};
@@ -1965,6 +1989,7 @@ private:
     suppress_model_draws_ = false;
     local_active_ = false;
     producer_view_ = {};
+    discard_gameplay_frame();
     reset_lens_flare_history();
     resident_width_ = resident_height_ = 0;
     if (producer_reset_generation_ == std::numeric_limits<std::uint64_t>::max())

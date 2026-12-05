@@ -1246,7 +1246,7 @@ public:
   void begin_gameplay_world() {
     gameplay_phase_ = GameplayPhase::world;
     quality_world_dirty = false;
-    zoom_depth_saved_ = false;
+    reset_zoom_flare_depth();
   }
   void end_gameplay_world() {
     if (gameplay_phase_ != GameplayPhase::world)
@@ -1254,10 +1254,9 @@ public:
     gameplay_phase_ = GameplayPhase::hud;
     finish_world();
   }
-  void reset_gameplay_world() {
-    end_gameplay_world();
+  void reset_gameplay_world() noexcept {
     gameplay_phase_ = GameplayPhase::implicit;
-    zoom_depth_saved_ = false;
+    reset_zoom_flare_depth();
   }
   // Called before the performance overlay/presentation if no HUD followed the
   // world.
@@ -1291,9 +1290,22 @@ public:
   void draw_lens_flares(const mw34::flare::Frame &frame) {
     render_lens_flare(frame);
   }
-  void preserve_zoom_depth(bool save) {
-    if (gameplay_phase_ == GameplayPhase::world && bridge_config.lens_flare)
-      transfer_zoom_depth(save);
+  void capture_zoom_flare_depth(bool before_zoom, const std::array<float, 4> &bounds) {
+    if (gameplay_phase_ != GameplayPhase::world || !bridge_config.lens_flare)
+      return;
+    if (before_zoom)
+      reset_zoom_flare_depth();
+    if (!depthImage.image || target_frontend)
+      return;
+    if (before_zoom) {
+      copy_zoom_flare_depth(zoom_main_depth_);
+      flare_zoom_bounds_ = bounds;
+      flare_zoom_started_ = true;
+    } else if (flare_zoom_started_) {
+      copy_zoom_flare_depth(zoom_pass_depth_);
+      flare_zoom_ready_ = true;
+      flare_zoom_started_ = false;
+    }
   }
   void prepare_canvas_textures(const std::vector<TextureRef> &references) {
       // No commands reference these allocations yet. Settle earlier GPU work
