@@ -44,16 +44,20 @@ requirements to evaluate and implement, not claims about current capabilities.
 
 ## Operation 1 — The Beachhead (Tropical/Coastal Basin)
 
-The campaign opens at dusk, moves into pitch black, and concludes under a dense, foggy morning dawn.
+The campaign opens at dusk, moves into early night under slight moonlight, deepens into midnight, and concludes under a dense, foggy morning dawn.
+
+Direction bearings below are HUD compass headings, `bearing = (azimuth + 270) mod 360`. The [HUD compass notes](../runtime/mw3-re/docs/hud.md) say real maps turn the compass by half a circle, and a #755 capture confirmed it on c1m1: with the light at azimuth 293 the disc sat dead ahead at heading 203. For `#755`, `--cc-sun-test` is a temporary launch-time override; built-in mission intensities remain unchanged and permanent table values await owner selection.
 
 ### Mission 1 — Dropzone (`c1m1`)
 
 - **Time of day:** Dusk (Late Twilight). The sky is a deep, bruised purple fading into low amber on the horizon. Long, dramatic shadows stretch across the terrain.
+- **Direction:** Azimuth 245°, elevation 7° (compass bearing about 155°, south-south-east).
 - **Weather:** Clear but humid. The ocean air creates a slight atmospheric haze that scatters the light of low-angle weapon trails.
 
 ### Mission 2 — Beachhead (`c1m2`)
 
-- **Time of day:** Nightfall / Early Night. Pitch black overhead, but the environment is artificially illuminated by burning drop-pod wreckage, distant base searchlights, and defensive flares.
+- **Time of day:** Nightfall / Early Night. Slight moonlight overhead, with the environment artificially illuminated by burning drop-pod wreckage, distant base searchlights, and defensive flares.
+- **Direction:** Azimuth 65°, elevation 25° (compass bearing about 335°, north-north-west, opposite the c1m1 sunset).
 - **Weather:** Light coastal drizzle. Rain drops should catch the glare of lasers, and the damp ground should provide sharp, wet reflections from explosions.
 
 ### Mission 3 — Bridgehead (`c1m3`)
