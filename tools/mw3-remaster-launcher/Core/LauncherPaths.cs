@@ -30,6 +30,13 @@ public static class LauncherPaths
         return Path.Combine(systemDrive, "Games", "Core Critical", GameFolderName);
     }
 
+    /// <summary>Visible pack library beside the suggested game folder.</summary>
+    public static string SuggestedPackDirectory(string? applicationDirectory = null)
+    {
+        var gameDirectory = SuggestedGameDirectory(applicationDirectory);
+        return Path.Combine(Path.GetDirectoryName(gameDirectory)!, "Packs");
+    }
+
     public static string? LatestLaunchLog(string? dataRoot = null)
     {
         var sessions = Path.Combine(dataRoot ?? DataRoot, "sessions");

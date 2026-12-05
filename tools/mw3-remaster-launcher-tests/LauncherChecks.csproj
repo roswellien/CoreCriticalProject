@@ -3,5 +3,6 @@
   <ItemGroup><ProjectReference Include="../mw3-remaster-launcher/MW3RemasterLauncher.csproj" /></ItemGroup>
   <ItemGroup>
     <None Include="../remaster-launcher/mw3_re_launch.py;../remaster-launcher/prepared_skin_packs.py;../remaster-launcher/prepared_mech_packs.py;../remaster-launcher/content_capabilities.py;../remaster-launcher/native_assets.py;../remaster-launcher/legacy_content_capabilities.json" Link="%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="../benchmark/fixtures/report-totals.json" Link="report-totals.json" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 </Project>

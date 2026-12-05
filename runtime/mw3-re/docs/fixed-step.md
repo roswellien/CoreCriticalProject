@@ -136,7 +136,12 @@ before its first zoom pass. The window's size is blended the same way
 (`Hud::draw_begin` and `draw_end`, around the draw in `CoreState::frame`): its
 rectangle is drawn at the blend of the sizes its last two steps set, which also
 sizes its light, text and frame and the cut of TARGET's triangle at its edge,
-then the step's own size is set again. The lock, the bracket and the lead circle
+then the step's own size is set again. Its place and the reticle's are blended
+too (#860): the mouse moves the reticle once a step (`HudReticle::place`), so
+drawn at the step's place the reticle and the window hopped at 30 Hz across a
+world drawn at the frame rate. Both are drawn at the blend of their last two
+step places and put back after the draw; a window reopened after a shut step
+starts at its new place. The lock, the bracket and the lead circle
 stay once a step. Other cameras a draw moves (the
 debug and arena cameras, the HUD's MFD views, which draw one model, not the
 world) keep their new place, as before; none of them is prepared for the steps.
