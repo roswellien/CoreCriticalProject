@@ -26,7 +26,7 @@ class Mw3ReLaunchPlanTests(unittest.TestCase):
             "executable": "C:/Runtime/bin/mw3.exe", "game_dir": "D:/Original MW3",
             "write_dir": "E:/Data/mw3-re/profiles/default", "renderer": "vulkan-wsi",
             "width": 1280, "height": 720, "aa": "2", "af": 8, "window_mode": "windowed",
-            "render_thread": True, "lighting": "normal", "flare_style": "modern",
+            "render_thread": True, "lighting": "normal",
             "assets": ["F:/Mods Pack/alpha", "F:/Mods/é"],
         }
 
@@ -38,8 +38,6 @@ class Mw3ReLaunchPlanTests(unittest.TestCase):
         plan = self.planner()
         valid = self.request()
         for key in valid:
-            if key == "flare_style":
-                continue
             missing = dict(valid)
             del missing[key]
             with self.subTest(missing=key), self.assertRaises(ValueError):
@@ -50,7 +48,6 @@ class Mw3ReLaunchPlanTests(unittest.TestCase):
             ("height", 479), ("height", 4321), ("af", True), ("af", 3), ("af", 32),
             ("render_thread", 1), ("aa", 2), ("aa", "msaa4"), ("window_mode", "maximized"),
             ("lighting", "unknown"), ("assets", ()), ("assets", [True]), ("assets", ["F:/a"] * 129),
-            ("flare_style", "smooth"), ("flare_style", True),
             ("extra", "no-silent-verbosity-option"),
         ]:
             request = dict(valid, **{key: value})
@@ -230,19 +227,26 @@ class Mw3ReLaunchPlanTests(unittest.TestCase):
                     self.assertEqual(args[args.index("--cc-render-thread") + 1], "0")
                     self.assertNotIn("--nosound", args)
 
-    def test_flare_style_is_validated_and_defaults_to_modern(self):
+    def test_retired_flare_preferences_are_ignored(self):
         plan = self.planner()
-        for style in ("modern", "original"):
-            request = dict(self.request(), flare_style=style)
-            args = plan(request)["argv"]
-            self.assertEqual(args[args.index("--cc-flare-style") + 1], style)
-        for invalid in ("smooth", "", True, None):
-            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
-                plan(dict(self.request(), flare_style=invalid))
-        legacy_wire = self.request()
-        del legacy_wire["flare_style"]
-        args = plan(legacy_wire)["argv"]
-        self.assertEqual(args[args.index("--cc-flare-style") + 1], "modern")
+        for schema in (2, 3, 4):
+            request = dict(self.request(), schema_version=schema)
+            if schema == 4:
+                request["preview"] = {}
+            expected = plan(request)
+            self.assertTrue(expected["ok"])
+            self.assertNotIn("--cc-lens-flare", expected["argv"])
+            self.assertNotIn("--cc-flare-style", expected["argv"])
+            for field, value in (("flare_style", "original"), ("lens_flare", True)):
+                with self.subTest(schema=schema, field=field):
+                    self.assertEqual(plan({**request, field: value}), expected)
+            for style in ("modern", "original", None):
+                for value in (True, False, "on", 0, None):
+                    legacy = dict(request, flare_style=style, lens_flare=value)
+                    before = copy.deepcopy(legacy)
+                    with self.subTest(schema=schema, style=style, value=value):
+                        self.assertEqual(plan(legacy), expected)
+                        self.assertEqual(legacy, before)
 
     def test_all_path_components_precede_normalization(self):
         plan = self.planner()
@@ -303,7 +307,7 @@ class Mw3ReLaunchPlanTests(unittest.TestCase):
             "argv": ["C:/Runtime/bin/mw3.exe", "--install", "D:/Original MW3", "--write-dir",
                      "E:/Data/mw3-re/profiles/default", "--cc-vulkan-wsi", "--window", "1280x720",
                      "--windowed", "--cc-aa", "ssaa2", "--cc-af", "8", "--cc-render-thread", "1",
-                     "--cc-lighting", "normal", "--cc-flare-style", "modern",
+                     "--cc-lighting", "normal",
                      "--assets", "F:/Mods Pack/alpha", "--assets", "F:/Mods/é"],
             "working_directory": "C:\\Runtime\\bin",
             "skipped_features": [{
@@ -588,7 +592,7 @@ class NativePreviewPlanTests(unittest.TestCase):
         argv = result["argv"]
         tail_start = argv.index("--cc-dynamic-lighting")
         self.assertEqual(argv[argv.index("--cc-lighting") + 2:tail_start],
-                         ["--cc-flare-style", "modern"])
+                         [])
         self.assertEqual(argv[tail_start:], [
             "--cc-dynamic-lighting", "0", "--cc-sun-shadows", "0", "--cc-water-detail", "0",
             "--cc-cloud-detail", "0", "--cc-pom", "1", "--cc-environment-packs-explicit",
@@ -1297,6 +1301,26 @@ class NativePreviewPlanTests(unittest.TestCase):
         for field, value in (("water_detail", 1), ("cloud_detail", "true")):
             with self.subTest(field=field), self.assertRaisesRegex(ValueError, "must be Boolean"):
                 self.plan(self.request(**{field: value}))
+
+    def test_mech_normal_maps_level_reaches_the_runtime_under_normal_lighting(self):
+        # #771: each saved level becomes --cc-mech-normals; no field means no flag.
+        for level in ("off", "light", "normal", "strong", "ultra"):
+            with self.subTest(level=level):
+                argv = self.plan(self.request(mech_normal_maps=level))["argv"]
+                self.assertEqual(argv[argv.index("--cc-mech-normals") + 1], level)
+        self.assertNotIn("--cc-mech-normals", self.plan(self.request())["argv"])
+        for bad in ("12x", "Light", 1):
+            with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "mech normal maps must be"):
+                self.plan(self.request(mech_normal_maps=bad))
+        for lighting in ("off", "flat"):
+            with self.subTest(lighting=lighting):
+                result = self.plan(dict(self.request(mech_normal_maps="ultra"),
+                                        lighting=lighting, visuals={"pom": False}))
+                self.assertNotIn("--cc-mech-normals", result["argv"])
+                skipped = [item for item in result["skipped_packs"]
+                           if item.get("feature") == "mech_normal_maps"]
+                self.assertEqual(len(skipped), 1)
+                self.assertIn("requires normal lighting", skipped[0]["reason"])
 
     def test_surface_detail_does_not_relax_the_pom_lighting_requirement(self):
         request = self.request(water_detail=True)

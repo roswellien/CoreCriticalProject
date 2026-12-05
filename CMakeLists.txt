@@ -132,6 +132,10 @@ if(BUILD_TESTING)
     endif()
 
     find_package(Python3 3.11 REQUIRED COMPONENTS Interpreter)
+    add_test(NAME firepoint_studio
+        COMMAND "${Python3_EXECUTABLE}" -B -m unittest discover
+            -s games/mw3/mod-tools/muzzle-marker-studio/tests -p test_firepoint_pack.py -v)
+    set_tests_properties(firepoint_studio PROPERTIES WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}")
     add_test(NAME installed_runtime_preparation
         COMMAND "${Python3_EXECUTABLE}" -B
             "${PROJECT_SOURCE_DIR}/tools/remaster-launcher/test_installed_runtime.py")
@@ -172,6 +176,10 @@ if(BUILD_TESTING)
         COMMAND "${Python3_EXECUTABLE}" -B -m unittest discover
             -s games/mw3/mod-tools/tests -p test_complete_mech_builder.py -v)
     set_tests_properties(complete_mech_source_builder PROPERTIES WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}")
+    add_test(NAME mech_model_converter
+        COMMAND "${Python3_EXECUTABLE}" -B -m unittest discover
+            -s games/mw3/mod-tools/tests -p test_mech_model_converter.py -v)
+    set_tests_properties(mech_model_converter PROPERTIES WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}")
     add_test(NAME pirates_moon_target_isolation
         COMMAND "${Python3_EXECUTABLE}" -B -m unittest discover -s tests -p test_pirates_moon.py -v)
     set_tests_properties(pirates_moon_target_isolation PROPERTIES WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}")

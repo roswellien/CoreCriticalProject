@@ -38,7 +38,7 @@ constexpr uint32_t kActive = 4;
 // every renderer clears it on the nodes it walks, as do the line queries. The
 // original's one draw after each frame cleared it, so each frame's moves marked
 // the children again; here each step clears it (settle_world_caches) and
-// `restore` gives back what the draws cleared, so how many frames are drawn
+// `restore` gives back the marks as found, so how many frames are drawn
 // between two steps (none below 30 fps) never changes what a move marks.
 constexpr uint32_t kChangedMark = 0x2000000;
 constexpr std::size_t kMatrixBytes = 12 * sizeof(float);
@@ -206,6 +206,12 @@ uint8_t g_zones_before[4];  // the zone list the weapons' casts read (zmod::zone
 // rendered_cameras, which a pause menu's own drawing may add to.
 std::vector<Node*> g_drawn_cameras;
 StepCamera g_step_camera;
+// The step camera the last step placed, or null (#715). While the zoom window is
+// shut the camera keeps its old pose, which `record` still takes each step; the
+// first step that places it again is a cut, not a move to blend across. Kept as
+// the camera, not a flag: when the view moves to another mech whose window is
+// open, its camera is a different one, so that is a cut too.
+Node* g_step_camera_placed_last = nullptr;
 // The nodes that had kChangedMark when the draw began.
 std::vector<Node*> g_marked;
 
@@ -412,6 +418,7 @@ void settle_world_caches() {
   update_changed();
   for (ListItem* item = list_head(kAllNodes); item; item = item->next) {
     Node* node = item->node;
+    if (!node) continue;
     // The draw's clear of the changed mark (kChangedMark), once a step: on
     // every active node in the world tree, as the original's draw walked them.
     const uint32_t flags = node->flags();
@@ -458,13 +465,24 @@ void prepare_cameras() {
   // It is placed in turn, after the cameras before it are prepared: it takes
   // the player camera's zone as that camera's preparing just left it. The
   // weapons' zone list is the last prepared camera's, as in the draw.
-  const bool step_camera_usable =
-      steps_place && on_camera_list(steps_place) && is_live_camera(steps_place);
+  // A step camera with no placer (#703) is never placed, so never prepared.
+  const bool step_camera_usable = steps_place && g_step_camera.place && on_camera_list(steps_place) &&
+                                  is_live_camera(steps_place);
   steps_place_at = std::min(steps_place_at, cameras.size());
+  bool placed = false;
   for (size_t i = 0; i <= cameras.size(); ++i) {
-    if (i == steps_place_at && step_camera_usable && g_step_camera.place()) camera_prepare(steps_place);
+    if (i == steps_place_at && step_camera_usable && g_step_camera.place()) {
+      placed = true;
+      camera_prepare(steps_place);
+    }
     if (i < cameras.size()) camera_prepare(cameras[i]);
   }
+  const bool just_opened = placed && g_step_camera_placed_last != steps_place;
+  if (just_opened) {
+    auto found = g_cameras.find(steps_place);
+    if (found != g_cameras.end()) found->second.has_previous = false;  // this step's `record` takes both ends
+  }
+  g_step_camera_placed_last = placed ? steps_place : nullptr;
 }
 
 void apply(float alpha) {
@@ -479,12 +497,10 @@ void apply(float alpha) {
   g_marked.clear();
   for (ListItem* item = list_head(kAllNodes); item; item = item->next) {
     Node* node = item->node;
+    if (!node) continue;
     if (node->flags() & kChangedMark) g_marked.push_back(node);
     if (is_live_camera(node)) {
       keep_camera(node);
-      apply_camera(node, alpha);
-      CameraBefore& c = g_cameras_before.back();
-      c.posed = read_camera(node, &c.left);
       continue;
     }
     if (!is_live_object3d(node)) continue;
@@ -519,6 +535,12 @@ void apply(float alpha) {
     b.blended = true;
     r.blended = true;
     mark_sphere_stale(node);
+  }
+  // Blending a parented camera marks its children. Take every node's snapshot
+  // first, so neither their marks nor their cache flags include apply's changes.
+  for (CameraBefore& c : g_cameras_before) {
+    apply_camera(c.node, alpha);
+    c.posed = read_camera(c.node, &c.left);
   }
 }
 
@@ -555,14 +577,20 @@ void restore() {
     data->put<uint32_t>(kFlagsOffset, b.data_flags);
   }
   g_before_draw.clear();
-  // The draw's renderers cleared the mark on what they walked; the steps do that.
+  // Undo marks added by apply or a trailing cockpit horizon_follow as well as
+  // marks cleared by the renderers. A leaked mark with a restored clean cache
+  // makes the next move skip that child in node_mark_unk25.
+  for (ListItem* item = list_head(kAllNodes); item; item = item->next)
+    if (Node* node = item->node) node->set_flags(node->flags() & ~kChangedMark);
   for (Node* node : g_marked) node->set_flags(node->flags() | kChangedMark);
   g_marked.clear();
   restore_cameras();
+  g_followers.clear();
   set_drawing_between_steps(false);
 }
 
 void forget(const Node* node) {
+  if (g_step_camera_placed_last == node) g_step_camera_placed_last = nullptr;  // its slot may be reused
   g_records.erase(node);
   g_order.clear();
   g_cameras.erase(node);
@@ -590,6 +618,7 @@ void clear(bool keep_drawn_cameras) {
   if (!keep_drawn_cameras) g_drawn_cameras.clear();
   g_marked.clear();
   g_before_draw.clear();
+  g_step_camera_placed_last = nullptr;
   // A draw that threw between apply and restore leaves no frame half drawn here.
   set_drawing_between_steps(false);
 }

@@ -576,14 +576,28 @@ bool CoreState::frame() {
   // Ours (#485): drawn between the last two steps, then the exact transforms
   // back. A hidden arena run draws no world (app_mission.cpp), so none of it.
   const bool blend = fixed && !arena::arena_headless();
-  if (blend) zcls::interp::apply(mission_fixed_step().alpha());
-  switch (renderer_) {
-    case kSoftware: stop = draw_software(veh, flag); break;
-    case kDoubled: stop = draw_doubled(veh, flag); break;
-    case kHardware: stop = draw_hardware(veh, flag); break;
-    default: break;  // the original calls through a null object here
+  const float alpha = blend ? mission_fixed_step().alpha() : 0.0f;
+  {
+    // The exact state back however the draw ends, a throw included, so no
+    // blended camera, transform or zoom window size outlives the draw.
+    struct BlendedDrawScope {
+      Engine* engine;
+      ~BlendedDrawScope() {
+        if (!engine) return;
+        engine->hud_draw_end();
+        zcls::interp::restore();
+      }
+    };
+    if (blend) zcls::interp::apply(alpha);
+    BlendedDrawScope blended_draw{blend ? &en : nullptr};  // from here, even if hud_draw_begin throws
+    if (blend) en.hud_draw_begin(alpha);  // ours (#715): the zoom window's size, as apply did the cameras
+    switch (renderer_) {
+      case kSoftware: stop = draw_software(veh, flag); break;
+      case kDoubled: stop = draw_doubled(veh, flag); break;
+      case kHardware: stop = draw_hardware(veh, flag); break;
+      default: break;  // the original calls through a null object here
+    }
   }
-  if (blend) zcls::interp::restore();
   if (stop) {
     if (en.vcall(en.field32(en.pilot(), 0x6c), 0x2c, {}) != 3) return true;
     en.message_box_quit_prompt(message_box_);
@@ -802,6 +816,7 @@ bool CoreState::draw_hardware(Handle veh, bool flag) {
   // let go again by a later step of the same frame (three or more steps).
   if ((en.key_state(1) & 3) || en.key_pressed_this_frame(1)) {
     if (flag && veh) en.node_set_active(en.vehicle_node(veh), 1);
+    en.end_gameplay_world();
     return true;
   }
   if (world_tick_in_draw_) world_tick(en);
@@ -827,6 +842,7 @@ bool CoreState::draw_hardware(Handle veh, bool flag) {
     en.camera_draw_scene(en.field32(en.field32(en.player_view(), 0x4), 0x38), scene);
     en.node_set_shadow(mech_torso(en, veh), 0);
   }
+  en.end_gameplay_world();
   en.vcall(en.field32(en.player_view(), 0x64), 0xe4, {zgame::bits(en.frame_dt())});
   en.video_begin_3d();
   hud(en);

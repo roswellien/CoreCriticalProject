@@ -744,7 +744,13 @@ uint32_t GameEngine::key_state(int32_t key) { return zin::key_state(key); }
 void GameEngine::input_clear() { zin::kbd_reset(); }
 void GameEngine::input_reset() { zin::reset(); }
 void GameEngine::model_purge(int32_t models, int32_t materials) { zmod::models_purge(models != 0, materials != 0); }
-void GameEngine::scene_begin_3d() { zrndr::flares_clear(); }
+void GameEngine::scene_begin_3d() {
+  zrndr::flares_clear();
+  if (auto* renderer = zvid::render3d()) renderer->begin_gameplay_world();
+}
+void GameEngine::end_gameplay_world() {
+  if (auto* renderer = zvid::render3d()) renderer->end_gameplay_world();
+}
 Handle GameEngine::scene_begin() { return static_cast<Handle>(zrndr::flare_count()); }
 void GameEngine::input_capture() { zin::mouse_use(); }
 void GameEngine::input_release() { zin::mouse_unuse(); }
@@ -1112,6 +1118,8 @@ void GameEngine::hud_update() {
 }
 void GameEngine::hud_in_steps(bool in_steps) { set_hud_in_steps(in_steps); }
 void GameEngine::hud_step() { program_hud_step(frame_dt()); }
+void GameEngine::hud_draw_begin(float alpha) { program_hud_draw_begin(alpha); }
+void GameEngine::hud_draw_end() { program_hud_draw_end(); }
 void GameEngine::hud_draw() {
   mods_edit_frame();  // ours: MODS's EDIT opens the editor on the mission's first frame
   editor_frame();

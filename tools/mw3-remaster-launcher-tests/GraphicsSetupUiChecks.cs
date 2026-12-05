@@ -16,10 +16,13 @@ static class GraphicsSetupUiChecks
 
     public static void RunControlsUi(string root) => RunWithWpfApp(app => ExecuteControlsUi(app, root));
 
-    public static void RunControlsAndHeadlights(string headlightsRoot, string controlsRoot) => RunWithWpfApp(app =>
+    // The default run's UI checks share one application: a process can create only one.
+    public static void RunControlsHeadlightsAndPackFolder(string headlightsRoot, string controlsRoot,
+        string packFolderRoot) => RunWithWpfApp(app =>
     {
         ExecuteHeadlights(app, headlightsRoot);
         ExecuteControlsUi(app, controlsRoot);
+        PackLibraryChecks.ExecuteFolderUi(packFolderRoot);
     });
 
     private static void RunWithWpfApp(Action<App> body)
@@ -71,6 +74,25 @@ static class GraphicsSetupUiChecks
             Check(!panel.Read().UpscaledCutscenes, "Upscaled cutscenes checkbox did not reach graphics preferences.");
             panel.Load(new LauncherSettings { DynamicLighting = true, Headlights = true, UpscaledCutscenes = false });
             Check(cutscenes.IsChecked == false, "Saved Upscaled cutscenes choice did not load.");
+            var mechNormals = (ComboBox)panel.FindName("ComboMechNormalMaps");
+            panel.Load(new LauncherSettings { DynamicLighting = true, Headlights = true });
+            Check(panel.Read().MechNormalMaps == "light", "Mech normal maps must default to Light (2x).");
+            panel.Load(new LauncherSettings { DynamicLighting = true, Headlights = true, MechNormalMaps = "ultra" });
+            Check((mechNormals.SelectedItem as ComboBoxItem)?.Tag?.ToString() == "ultra" &&
+                  panel.Read().MechNormalMaps == "ultra", "Saved mech normal map level did not load.");
+            mechNormals.SelectedItem = mechNormals.Items.OfType<ComboBoxItem>().Single(item => (string)item.Tag == "off");
+            Check(panel.Read().MechNormalMaps == "off", "Mech normal maps dropdown did not reach graphics preferences.");
+            // #771: an unknown saved level must stay refused after an unrelated change,
+            // never silently become Light.
+            panel.Load(new LauncherSettings { DynamicLighting = true, Headlights = true, MechNormalMaps = "12x" });
+            Check(mechNormals.SelectedItem is null, "Unknown saved mech normal map level was shown as a level.");
+            vsync.IsChecked = !(vsync.IsChecked == true);
+            var unknownRefused = false;
+            try { panel.Read(); }
+            catch (InvalidOperationException error) { unknownRefused = error.Message.Contains("mech normal map level"); }
+            Check(unknownRefused, "Unknown saved mech normal map level was saved after another change.");
+            mechNormals.SelectedItem = mechNormals.Items.OfType<ComboBoxItem>().Single(item => (string)item.Tag == "normal");
+            Check(panel.Read().MechNormalMaps == "normal", "Picking a level did not clear the unknown saved level.");
             var master = (CheckBox)panel.FindName("ChkHeadlights");
             var dynamicLighting = (CheckBox)panel.FindName("ChkDynamicLighting");
             Check(master.IsEnabled && master.IsChecked == true && panel.Read().Headlights,
@@ -364,16 +386,6 @@ static class GraphicsSetupUiChecks
 
     public static void Run(string root,string game)
     {
-        var flareStyleReviewCases = new[]
-        {
-            (Value: "modern", Expected: "Lens flare alpha: Smooth"),
-            (Value: "original", Expected: "Lens flare alpha: Original"),
-            (Value: "future", Expected: "Lens flare alpha: Invalid (future)")
-        };
-        foreach (var (value, expected) in flareStyleReviewCases)
-            if (GameSetupWindow.LensFlareStyleReviewText(value) != expected)
-                throw new Exception($"Lens flare review text for '{value}' was not '{expected}'");
-
         root=Path.GetFullPath(root);Directory.CreateDirectory(root);
         var manager=new SettingsManager(root,root);
         manager.Current.GamePath=Path.GetFullPath(game);
@@ -384,6 +396,9 @@ static class GraphicsSetupUiChecks
             var app=new App(false);app.InitializeComponent();
             var window=new MainWindow(root){ShowActivated=false,ShowInTaskbar=false,
                 WindowStartupLocation=WindowStartupLocation.Manual,Left=-10000,Top=100,Height=1050};
+            // The setup wizard offers this folder. The data folder itself means "no change";
+            // without it the check would create the real suggested Packs folder on this machine.
+            window.DefaultPackFolder=()=>root;
             var timer=new DispatcherTimer{Interval=TimeSpan.FromMilliseconds(100)};
             var ticks=0;var phase=0;
             timer.Tick+=(_,_)=>{
@@ -393,8 +408,12 @@ static class GraphicsSetupUiChecks
                         var setup=app.Windows.OfType<GameSetupWindow>().FirstOrDefault();
                         if(setup==null)return;
                         var panel=(GraphicsPreferencesPanel)setup.FindName("SetupGraphics");
-                        panel.Load(new LauncherSettings { FlareStyle="original" });
-                        if(panel.Read().FlareStyle!="original")throw new Exception("Lens flare style selection was not displayed");
+                        panel.Load(new LauncherSettings());
+                        if(panel.FindName("ComboFlareStyle") != null ||
+                           panel.FindName("ChkLensFlare") != null ||
+                           LogicalChildren<CheckBox>(panel).Any(checkBox =>
+                               Equals(checkBox.Content, "Sun lens flare")))
+                            throw new Exception("Retired lens flare control is still displayed");
                         if(panel.Read().DynamicLighting||panel.Read().Shadows)throw new Exception("Fresh setup lighting is not stock");
                         var before=File.ReadAllBytes(manager.SettingsPath);
                         var next=(Button)setup.FindName("ContinueButton");
@@ -415,10 +434,10 @@ static class GraphicsSetupUiChecks
                             throw new Exception("Game files did not advance to graphics");
                         panel.Load(new LauncherSettings{Width=2560,Height=1440,WindowMode="windowed",
                             AntiAliasing="4",AnisotropicFiltering=8,DrawDistance=2400,FogDistance=0,
-                            DynamicLighting=true,Shadows=true,FlareStyle="original"});
+                            DynamicLighting=true,Shadows=true});
                         var selected=panel.Read();
                         if(selected.Width!=2560||selected.WindowMode!="windowed"||
-                           selected.AntiAliasing!="4"||selected.DrawDistance!=2400||selected.FlareStyle!="original"||
+                           selected.AntiAliasing!="4"||selected.DrawDistance!=2400||
                            selected.AnisotropicFiltering!=8||!selected.DynamicLighting||!selected.Shadows)
                             throw new Exception("Setup controls do not capture all graphics choices");
                         next.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
@@ -440,13 +459,14 @@ static class GraphicsSetupUiChecks
                         ((GraphicsPreferencesPanel)finish.FindName("SetupGraphics")).Load(
                             new LauncherSettings{Width=2560,Height=1440,WindowMode="windowed",
                                 AntiAliasing="4",AnisotropicFiltering=8,DrawDistance=2400,FogDistance=0,
-                                DynamicLighting=true,Shadows=true,FlareStyle="original"});
+                                DynamicLighting=true,Shadows=true});
                         next.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
                         finish.UpdateLayout();Capture(finish,Path.Combine(root,"setup-optional-packs.png"));
                         next.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
                         if(((Grid)finish.FindName("ReviewStep")).Visibility!=Visibility.Visible || finish.GameDirectory!=null ||
                            !((TextBlock)finish.FindName("ReviewGraphics")).Text.Contains("2560 × 1440") ||
-                           !((TextBlock)finish.FindName("ReviewGraphics")).Text.Contains("Lens flare alpha: Original") ||
+                           ((TextBlock)finish.FindName("ReviewGraphics")).Text.Contains("Sun lens flare:") ||
+                           ((TextBlock)finish.FindName("ReviewGraphics")).Text.Contains("Lens flare alpha:") ||
                            !((TextBlock)finish.FindName("ReviewPacks")).Text.Contains("stock content"))
                             throw new Exception("Review did not show the selected choices before installation");
                         finish.UpdateLayout();Capture(finish,Path.Combine(root,"setup-review.png"));
@@ -458,7 +478,7 @@ static class GraphicsSetupUiChecks
                         if(app.Windows.OfType<GameSetupWindow>().Any())return;
                         var completed=new SettingsManager(root,root).Current;
                         var expected=new GraphicsPreferences(2560,1440,"windowed","4",8,
-                            2400,true,true,FlareStyle:"original");
+                            2400,true,true);
                         if(!completed.InitialSetupCompleted||GraphicsPreferences.From(completed)!=expected)
                             throw new Exception("Successful setup did not save all first-launch graphics choices");
                         var actual=(GraphicsPreferencesPanel)window.FindName("DisplayGraphics");

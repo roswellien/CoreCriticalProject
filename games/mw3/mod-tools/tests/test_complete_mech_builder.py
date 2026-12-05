@@ -542,6 +542,74 @@ class CompleteMechBuilderTests(unittest.TestCase):
         self.assertEqual(snapshot(source), before)
         self.assertEqual(snapshot(stock), stock_before)
 
+    @unittest.skipUnless(
+        os.environ.get("MW3_COMPLETE_RUNTIME") and os.environ.get("MW3_COMPLETE_STOCK"),
+        "requires the built native checker and admitted stock",
+    )
+    def test_native_leg_topology(self):
+        source = self.root / "source"
+        shutil.copytree(TOOLS.parents[2] / "tests/fixtures/complete-mech", source)
+        runtime = Path(os.environ["MW3_COMPLETE_RUNTIME"])
+        stock = Path(os.environ["MW3_COMPLETE_STOCK"])
+        builder = self.builder()
+        # Both LODs use authored hip-frame targets, like the stock Orion.
+        builder.build_complete_mech(
+            source, self.root / "good", native_runtime=runtime, stock_root=stock
+        )
+        for lod, suffix in enumerate(("", "_1")):
+            path = source / f"payload/mod/zbd/mechlib/mech_bastion{suffix}.flt.json"
+            original = path.read_bytes()
+            for case, message in (
+                ("missing", "missing part/control lfoot"),
+                ("unrelated", "lfoot must have parent hip"),
+                ("calf-parent", "lfoot must have parent hip"),
+                ("crossed-calf", "lcalf must have parent lthigh"),
+                ("cycle", "loop in child_indices"),
+                ("zero-thigh", "zero-length leg segments"),
+                ("lateral-thigh", "zero-length leg segments"),
+                ("zero-calf", "zero-length leg segments"),
+            ):
+                with self.subTest(lod=lod, case=case):
+                    tree = json.loads(original)
+                    nodes = tree["nodes"]
+                    indices = {node["name"]: i for i, node in enumerate(nodes)}
+                    foot = nodes[indices["lfoot"]]
+                    calf = nodes[indices["lcalf"]]
+                    if case == "missing":
+                        foot["name"] = "missingfoot"
+                    elif case in ("unrelated", "calf-parent", "crossed-calf"):
+                        child = calf if case == "crossed-calf" else foot
+                        parent = {
+                            "unrelated": "torso",
+                            "calf-parent": "lcalf",
+                            "crossed-calf": "rthigh",
+                        }[case]
+                        index = indices[child["name"]]
+                        nodes[child["parent_indices"][0]]["child_indices"].remove(index)
+                        child["parent_indices"] = [indices[parent]]
+                        nodes[indices[parent]]["child_indices"].append(index)
+                    elif case == "cycle":
+                        foot["child_indices"].append(indices["hip"])
+                    else:
+                        child = foot if case == "zero-calf" else calf
+                        position = {
+                            "zero-thigh": (0, 0, 0),
+                            "lateral-thigh": (1, 0, 0),
+                            "zero-calf": (-1, -2.5, 0.2),
+                        }[case]
+                        transform = child["data"]["Object3d"]["transform"]
+                        transform["RotateTranslateScale"]["translate"] = dict(zip("xyz", position))
+                    path.write_text(json.dumps(tree))
+                    try:
+                        output = self.root / f"invalid-{lod}-{case}"
+                        with self.assertRaisesRegex(pack_builder.PackBuildError, message):
+                            builder.build_complete_mech(
+                                source, output, native_runtime=runtime, stock_root=stock
+                            )
+                        self.assertEqual(list(output.glob("*.mw3pack")), [])
+                    finally:
+                        path.write_bytes(original)
+
 
 if __name__ == "__main__":
     unittest.main()

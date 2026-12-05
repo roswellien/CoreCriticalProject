@@ -1482,6 +1482,17 @@ int render_scene(Node* world, Node* camera_node, Camera* cam) {
   return render_world_children(world);
 }
 
+void mark_subtree_stale(Node* node) {
+  if (!node) return;
+  set_nu(node, 0x2c, nu(node, 0x2c) | 1u);
+  if (node->cls() == 5 && node->data) {
+    auto* object_data = static_cast<Object3d*>(node->data);
+    object_data->put<uint32_t>(0, object_data->get<uint32_t>(0) | 0x20u);
+  }
+  for (int32_t i = 0; i < node->child_count(); ++i)
+    mark_subtree_stale(node->children[i]);
+}
+
 // Mech3.exe 1.2 @ 0x004f6d40. The horizon node (camera +8) is moved to the
 // camera's position; the XZ one (+0xc, unused by the game) keeps its own y.
 // Either runs the frame update of changed nodes (0x004f7f70).
@@ -1492,17 +1503,6 @@ void horizon_follow() {
       // without enqueueing list 7, calling frame_update(), or triggering fixture
       // revision callbacks. Mark the entire follower subtree's bounds and world
       // caches stale so descendants are placed and culled at the borrowed pose.
-      auto mark_subtree_stale = [](auto &self, Node *current) -> void {
-          if (!current)
-              return;
-          set_nu(current, 0x2c, nu(current, 0x2c) | 1u);
-          if (current->cls() == 5 && current->data) {
-              auto *object_data = static_cast<Object3d *>(current->data);
-              object_data->put<uint32_t>(0, object_data->get<uint32_t>(0) | 0x20u);
-          }
-          for (int32_t i = 0; i < current->child_count(); ++i)
-              self(self, current->children[i]);
-      };
       auto borrow_translation = [&](Node *node, float x, float y, float z) {
           if (!node || node->cls() != 5 || !node->data)
               return;
@@ -1513,7 +1513,7 @@ void horizon_follow() {
           if ((flags & 8u) && (nonzero(x) || nonzero(y) || nonzero(z)))
               flags &= ~8u;
           object_data->put<uint32_t>(0, flags | 0x20u);
-          mark_subtree_stale(mark_subtree_stale, node);
+          mark_subtree_stale(node);
       };
       if (cam->nodes[2]) {
           borrow_translation(cam->nodes[2], cam->get<float>(0x2c), cam->get<float>(0x30),
@@ -1645,8 +1645,10 @@ int render_subtree(Node* camera_node, Node* node, int32_t hw,
 
 // Mech3.exe 1.2 @ 0x004f7350
 int camera_draw_flares(Camera* cam, int32_t from) {
+  const auto& hooks = zrndr::flare_hooks();
+  const bool host_active = hooks.host_active && hooks.host_active();
   if (g_hooks.begin_scene) g_hooks.begin_scene(g_hooks.ctx);
-  const int32_t n = zrndr::flares_pick(from);
+  const int32_t n = host_active ? 0 : zrndr::flares_pick(from);
   for (int32_t i = 0; i < n; ++i) {
     const zrndr::Flare* f = zrndr::flare_picked(i);
     SegmentOptions& o = segment_options();
@@ -1660,6 +1662,7 @@ int camera_draw_flares(Camera* cam, int32_t from) {
   }
   if (g_hooks.flush_transparent) g_hooks.flush_transparent(g_hooks.ctx);
   if (g_hooks.end_scene) g_hooks.end_scene(g_hooks.ctx);
+  if (host_active && hooks.frame) hooks.frame();
   return 0;
 }
 
@@ -1756,9 +1759,13 @@ int render_world(Node* camera_node, int32_t after) {
   }
   g_walk.lod_level = 0;
   camera_zones(cam, world);
+  const int32_t first_flare = zrndr::flare_count();
   if (g_hooks.begin_scene) g_hooks.begin_scene(g_hooks.ctx);
+  const auto flare_view = zrndr::flare_hooks().world
+      ? zvid::capture_producer_view() : platform::ProducerView{};
   render_scene(world, camera_node, g_walk.camera);
   if (g_hooks.puffers) g_hooks.puffers(g_hooks.ctx);
+  const int32_t end_flare = zrndr::flare_count();
   producer_view.end_emission();
   zmth::pop();
   if (g_hooks.flush_transparent) g_hooks.flush_transparent(g_hooks.ctx);
@@ -1767,6 +1774,7 @@ int render_world(Node* camera_node, int32_t after) {
   if (g_hooks.flush_overlay) g_hooks.flush_overlay(g_hooks.ctx);
   if (g_hooks.draw_quad) g_hooks.draw_quad(g_hooks.ctx);
   if (g_hooks.end_scene) g_hooks.end_scene(g_hooks.ctx);
+  if (zrndr::flare_hooks().world) zrndr::flare_hooks().world(flare_view, first_flare, end_flare);
   // With more than one camera, the window's polygon list (+0x40, 0x34
   // each, +0xe0 count with bit 31 on) gives the rects to repaint.
   if (list_count(kCameras) <= 1) return 0;
