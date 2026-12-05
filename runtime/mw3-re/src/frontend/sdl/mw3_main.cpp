@@ -375,7 +375,11 @@ void usage() {
       "    [--cc-environment-pack DIR]... [--cc-environment-packs-explicit]\n"
       "    [--cc-model-materials CHASSIS LOD BWSFM1]...\n"
       "    [--cc-model-normals CHASSIS LOD BWNRM2]... [--cc-lighting off|flat|normal] [--cc-sun AZIMUTH ELEVATION]\n"
-      "    [--cc-sun-test STRENGTH AMBIENT DISC_DEGREES (strength 0..4, ambient 0..1, disc 0 or 0.01..10)]\n"
+      "    [--cc-sun-test STRENGTH AMBIENT DISC_DEGREES (every outdoor mission; strength 0..4, ambient 0..1, disc 0 or 0.01..10)]\n"
+      "    [--cc-hemisphere on|off] [--cc-hemisphere-gains SKY GROUND (each 0..8)]\n"
+#ifdef MW3_GAME_DIR
+      "    [--cc-display-mode hdr|sdr|auto (lighting capture diagnostic)]\n"
+#endif
       "    [--cc-dynamic-lighting 0|1] [--cc-sun-shadows 0|1]\n"
       "    [--cc-water-detail 0|1] [--cc-cloud-detail 0|1]\n"
       "    [--cc-effect-lights CATALOG] [--cc-fixture-lights 0|1]\n"
@@ -716,6 +720,52 @@ bool parse(int argc, char** argv, Args& a) {
       a.cc_assets.sun_test_strength = argv[++i];
       a.cc_assets.sun_test_ambient = argv[++i];
       a.cc_assets.sun_test_disc_degrees = argv[++i];
+    } else if (s == "--cc-display-mode") {
+#ifdef MW3_GAME_DIR
+      const std::string_view value = next(1) ? argv[++i] : "";
+      if (value == "hdr") a.cc_assets.display_mode = sdlfe::DisplayMode::hdr;
+      else if (value == "sdr") a.cc_assets.display_mode = sdlfe::DisplayMode::sdr;
+      else if (value == "auto") a.cc_assets.display_mode = sdlfe::DisplayMode::automatic;
+      else {
+        std::fprintf(stderr, "--cc-display-mode supports hdr, sdr or auto\n");
+        return false;
+      }
+#else
+      std::fprintf(stderr, "--cc-display-mode requires a development build\n");
+      return false;
+#endif
+    } else if (s == "--cc-hemisphere") {
+      if (!next(1)) {
+        std::fprintf(stderr, "--cc-hemisphere supports on or off\n");
+        return false;
+      }
+      const std::string value = argv[++i];
+      if (value != "on" && value != "off") {
+        std::fprintf(stderr, "--cc-hemisphere supports on or off\n");
+        return false;
+      }
+      a.cc_assets.hemisphere_explicit = true;
+      a.cc_assets.hemisphere = value == "on";
+    } else if (s == "--cc-hemisphere-gains") {
+      if (!next(2)) {
+        std::fprintf(stderr, "--cc-hemisphere-gains takes two numbers from 0 to 8\n");
+        return false;
+      }
+      float gains[2]{};
+      for (float &gain : gains) {
+        const char *value = argv[++i];
+        char *end = nullptr;
+        const double parsed = std::strtod(value, &end);
+        if (end == value || *end != '\0' || !std::isfinite(parsed) ||
+            parsed < 0.0 || parsed > 8.0) {
+          std::fprintf(stderr, "--cc-hemisphere-gains takes two numbers from 0 to 8\n");
+          return false;
+        }
+        gain = static_cast<float>(parsed);
+      }
+      a.cc_assets.hemisphere_gains_explicit = true;
+      a.cc_assets.hemisphere_sky_gain = gains[0];
+      a.cc_assets.hemisphere_ground_gain = gains[1];
     } else if (s == "--cc-dynamic-lighting" && next(1)) {
       const std::string value = argv[++i];
       if (value != "0" && value != "1") {

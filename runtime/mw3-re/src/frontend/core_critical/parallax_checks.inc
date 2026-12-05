@@ -452,7 +452,7 @@ void shader_layout(const std::uint32_t *words, std::size_t count) {
     at += length;
   }
   require(block != 0, "POM production shader has no SunLighting block");
-  std::array<unsigned, 35> offsets;
+  std::array<unsigned, 36> offsets;
   offsets.fill(UINT32_MAX);
   for (std::size_t at = 5; at < count;) {
     const auto length = words[at] >> 16, opcode = words[at] & 65535;
@@ -468,12 +468,13 @@ void shader_layout(const std::uint32_t *words, std::size_t count) {
   }
 }
 void uniform_layout_and_rgba16_roundtrip() {
-  require(sizeof(mw34::sun::Uniform) == 1056 && alignof(mw34::sun::Uniform) == 16 &&
+  require(sizeof(mw34::sun::Uniform) == 1072 && alignof(mw34::sun::Uniform) == 16 &&
       offsetof(mw34::sun::Uniform, tiled_lights) == 976 &&
       offsetof(mw34::sun::Uniform, pom_params) == 992 &&
       offsetof(mw34::sun::Uniform, pom_uv) == 1008 &&
       offsetof(mw34::sun::Uniform, pom_atlas) == 1024 &&
-      offsetof(mw34::sun::Uniform, pom_policy) == 1040,
+      offsetof(mw34::sun::Uniform, pom_policy) == 1040 &&
+      offsetof(mw34::sun::Uniform, hemisphere) == 1056,
       "POM host uniform layout changed");
   for (const auto module : {std::pair{effect_scene_frag_spv, std::size(effect_scene_frag_spv)},
       std::pair{sun_model_vert_spv, std::size(sun_model_vert_spv)},

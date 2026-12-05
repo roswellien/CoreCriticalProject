@@ -9,13 +9,13 @@
         0.45,
         0.2
       ],
-      "sun_strength": 1.4,
+      "sun_strength": 3.20,
       "ambient_color": [
         0.42,
         0.32,
         0.55
       ],
-      "ambient_strength": 0.25,
+      "ambient_strength": 0.40,
       "night_world_gain": 1.0,
       "sky_tint": [
         0.65,
@@ -66,20 +66,20 @@
       "env_lights": []
     },
     "c1m2": {
-      "azimuth": 210.0,
+      "azimuth": 65.0,
       "elevation": 25.0,
       "sun_color": [
-        0.35,
-        0.45,
-        0.65
+        0.46,
+        0.56,
+        0.74
       ],
-      "sun_strength": 0.28,
+      "sun_strength": 0.90,
       "ambient_color": [
         0.18,
         0.22,
         0.32
       ],
-      "ambient_strength": 0.14,
+      "ambient_strength": 0.16,
       "night_world_gain": 0.24,
       "sky_tint": [
         0.08,
@@ -214,17 +214,17 @@
       "azimuth": 180.0,
       "elevation": 40.0,
       "sun_color": [
-        0.2,
-        0.28,
-        0.45
+        0.36,
+        0.45,
+        0.63
       ],
-      "sun_strength": 0.18,
+      "sun_strength": 0.50,
       "ambient_color": [
         0.12,
         0.15,
         0.22
       ],
-      "ambient_strength": 0.1,
+      "ambient_strength": 0.45,
       "night_world_gain": 0.2,
       "sky_tint": [
         0.05,
@@ -282,13 +282,13 @@
         0.78,
         0.68
       ],
-      "sun_strength": 1.2,
+      "sun_strength": 2.15,
       "ambient_color": [
         0.55,
         0.62,
         0.75
       ],
-      "ambient_strength": 0.32,
+      "ambient_strength": 0.42,
       "night_world_gain": 1.0,
       "sky_tint": [
         0.58,
@@ -346,13 +346,13 @@
         0.88,
         0.65
       ],
-      "sun_strength": 1.35,
+      "sun_strength": 2.50,
       "ambient_color": [
         0.7,
         0.72,
         0.8
       ],
-      "ambient_strength": 0.28,
+      "ambient_strength": 0.39,
       "night_world_gain": 1.0,
       "sky_tint": [
         0.75,
@@ -474,13 +474,13 @@
         0.82,
         0.58
       ],
-      "sun_strength": 1.15,
+      "sun_strength": 1.26,
       "ambient_color": [
         0.58,
         0.46,
         0.32
       ],
-      "ambient_strength": 0.24,
+      "ambient_strength": 0.65,
       "night_world_gain": 1.0,
       "sky_tint": [
         0.62,
@@ -602,13 +602,13 @@
         0.98,
         0.92
       ],
-      "sun_strength": 1.7,
+      "sun_strength": 1.80,
       "ambient_color": [
         0.85,
         0.68,
         0.58
       ],
-      "ambient_strength": 0.36,
+      "ambient_strength": 0.32,
       "night_world_gain": 1.0,
       "sky_tint": [
         0.85,
@@ -666,13 +666,13 @@
         0.88,
         0.72
       ],
-      "sun_strength": 1.4,
+      "sun_strength": 1.78,
       "ambient_color": [
         0.68,
         0.55,
         0.45
       ],
-      "ambient_strength": 0.28,
+      "ambient_strength": 0.42,
       "night_world_gain": 1.0,
       "sky_tint": [
         0.8,
@@ -730,13 +730,13 @@
         0.32,
         0.12
       ],
-      "sun_strength": 1.5,
+      "sun_strength": 2.41,
       "ambient_color": [
         0.58,
         0.32,
         0.38
       ],
-      "ambient_strength": 0.3,
+      "ambient_strength": 0.43,
       "night_world_gain": 1.0,
       "sky_tint": [
         2.6,
@@ -794,13 +794,13 @@
         0.42,
         0.18
       ],
-      "sun_strength": 0.9,
+      "sun_strength": 0.99,
       "ambient_color": [
         0.32,
         0.25,
         0.42
       ],
-      "ambient_strength": 0.2,
+      "ambient_strength": 0.27,
       "night_world_gain": 1.0,
       "sky_tint": [
         0.45,
@@ -999,17 +999,17 @@
       "azimuth": 140.0,
       "elevation": 38.0,
       "sun_color": [
-        0.48,
-        0.58,
-        0.85
+        0.5,
+        0.6,
+        0.86
       ],
-      "sun_strength": 0.42,
+      "sun_strength": 0.90,
       "ambient_color": [
         0.22,
         0.26,
         0.38
       ],
-      "ambient_strength": 0.2,
+      "ambient_strength": 0.25,
       "night_world_gain": 0.26,
       "sky_tint": [
         0.12,
@@ -1063,17 +1063,17 @@
       "azimuth": 180.0,
       "elevation": 20.0,
       "sun_color": [
-        0.1,
-        0.1,
-        0.1
+        0.31,
+        0.37,
+        0.5
       ],
-      "sun_strength": 0.05,
+      "sun_strength": 0.30,
       "ambient_color": [
         0.35,
         0.14,
         0.05
       ],
-      "ambient_strength": 0.3,
+      "ambient_strength": 0.31,
       "night_world_gain": 0.22,
       "sky_tint": [
         0.08,
@@ -1188,17 +1188,17 @@
       "azimuth": 75.0,
       "elevation": 12.0,
       "sun_color": [
-        0.25,
-        0.32,
-        0.45
+        0.37,
+        0.46,
+        0.63
       ],
-      "sun_strength": 0.2,
+      "sun_strength": 0.60,
       "ambient_color": [
         0.15,
         0.18,
         0.25
       ],
-      "ambient_strength": 0.15,
+      "ambient_strength": 0.38,
       "night_world_gain": 0.22,
       "sky_tint": [
         0.08,
@@ -1297,13 +1297,13 @@
         0.75,
         0.95
       ],
-      "sun_strength": 0.8,
+      "sun_strength": 0.75,
       "ambient_color": [
         0.28,
         0.32,
         0.42
       ],
-      "ambient_strength": 0.2,
+      "ambient_strength": 0.35,
       "night_world_gain": 0.8,
       "sky_tint": [
         0.38,
@@ -1361,13 +1361,13 @@
         0.65,
         0.45
       ],
-      "sun_strength": 1.35,
+      "sun_strength": 2.40,
       "ambient_color": [
         0.65,
         0.45,
         0.55
       ],
-      "ambient_strength": 0.32,
+      "ambient_strength": 0.34,
       "night_world_gain": 1.0,
       "sky_tint": [
         0.85,
@@ -1425,7 +1425,7 @@
         0.82,
         0.45
       ],
-      "sun_strength": 1.65,
+      "sun_strength": 2.89,
       "ambient_color": [
         0.72,
         0.68,
@@ -1489,13 +1489,13 @@
         0.95,
         0.88
       ],
-      "sun_strength": 1.45,
+      "sun_strength": 2.64,
       "ambient_color": [
         0.78,
         0.82,
         0.92
       ],
-      "ambient_strength": 0.35,
+      "ambient_strength": 0.39,
       "night_world_gain": 1.0,
       "sky_tint": [
         0.65,
@@ -1553,13 +1553,13 @@
         0.65,
         0.45
       ],
-      "sun_strength": 1.05,
+      "sun_strength": 2.40,
       "ambient_color": [
         0.65,
         0.45,
         0.55
       ],
-      "ambient_strength": 0.42,
+      "ambient_strength": 0.40,
       "night_world_gain": 1.0,
       "sky_tint": [
         0.85,
@@ -1617,13 +1617,13 @@
         0.82,
         0.45
       ],
-      "sun_strength": 1.0,
+      "sun_strength": 2.30,
       "ambient_color": [
         0.72,
         0.68,
         0.6
       ],
-      "ambient_strength": 0.48,
+      "ambient_strength": 0.42,
       "night_world_gain": 1.0,
       "sky_tint": [
         0.82,
@@ -1687,7 +1687,7 @@
         0.76,
         0.85
       ],
-      "ambient_strength": 0.55,
+      "ambient_strength": 0.60,
       "night_world_gain": 0.2,
       "sky_tint": [
         0.64,
@@ -1745,13 +1745,13 @@
         0.45,
         0.2
       ],
-      "sun_strength": 1.15,
+      "sun_strength": 2.65,
       "ambient_color": [
         0.42,
         0.32,
         0.55
       ],
-      "ambient_strength": 0.43,
+      "ambient_strength": 0.40,
       "night_world_gain": 1.0,
       "sky_tint": [
         0.65,

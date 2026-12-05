@@ -11,6 +11,42 @@ The [2026-10-18 plan](archive/campaign-lighting-progression-plan-2026-10-18-supe
 is retained as a historical reference; its conflicting timings and environments
 no longer govern implementation.
 
+## Approved outdoor defaults — 2026-12-04
+
+The owner approved these realistic sun/fill defaults after tuning with
+`--cc-sun-test SUN FILL 4`, `--cc-hemisphere on` and
+`--cc-hemisphere-gains 1 1`. Day maps were held to about **1.35x the previous
+brightness**. These values now apply without test flags: hemisphere fill defaults
+on with gains 1/1, and every outdoor profile uses a 4-degree sun/moon disc.
+`--cc-hemisphere off` still selects flat fill. Sealed missions and Interior skies
+remain excluded, and the existing SDR night boost is unchanged.
+
+Fill is `Settings::ambient`. Both the built-in profile and the new environment
+pack's `ambient_strength` use the values below, so installing the new pack does
+not change the default fill. Existing packs retain their authored overrides
+until updated. This records owner-approved tuning, not new automated visual
+validation.
+Rebuild the pre-#782 environment packs with the approved ambient values and require the
+new runtime for those packs so their ambient override matches the runtime's sun strength.
+
+| Mission | Sun | Fill | Mission | Sun | Fill |
+| --- | --- | --- | --- | --- | --- |
+| c1m1 | 3.20 | 0.40 | c3m2 | 1.78 | 0.42 |
+| c1m2 | 0.90 | 0.16 | c3m3 | 2.41 | 0.43 |
+| c1m3 | 0.50 | 0.45 | c3m4 | 0.99 | 0.27 |
+| c1m4 | 2.15 | 0.42 | c3m6 | 0.90 | 0.25 |
+| c2m1 | 2.50 | 0.39 | c4m1 | 0.30 | 0.31 |
+| c2m3 | 1.26 | 0.65 | c4m2 | 0.60 | 0.38 |
+| c3m1 | 1.80 | 0.32 | c4m3 | 0.75 | 0.35 |
+| t1m1 | 2.40 | 0.40 | c4m4 | 2.40 | 0.34 |
+| t1m2 | 2.30 | 0.42 | c4m5 | 2.89 | 0.35 |
+| t1m3 | 0.65 | 0.60 | c4m6 | 2.64 | 0.39 |
+| t1m4 | 2.65 | 0.40 | | | |
+
+Previously mission resolution left `Settings::disc_width` at its zero-degree
+base default. The 4-degree value is now part of the outdoor code profiles;
+sealed profiles keep zero, and unknown missions keep the configured base state.
+
 ## Scope and campaign order
 
 | Operation | User's operation label | Mission map IDs | Lighting progression |
@@ -46,7 +82,9 @@ requirements to evaluate and implement, not claims about current capabilities.
 
 The campaign opens at dusk, moves into early night under slight moonlight, deepens into midnight, and concludes under a dense, foggy morning dawn.
 
-Direction bearings below are HUD compass headings, `bearing = (azimuth + 270) mod 360`. The [HUD compass notes](../runtime/mw3-re/docs/hud.md) say real maps turn the compass by half a circle, and a #755 capture confirmed it on c1m1: with the light at azimuth 293 the disc sat dead ahead at heading 203. For `#755`, `--cc-sun-test` is a temporary launch-time override; built-in mission intensities remain unchanged and permanent table values await owner selection.
+Direction bearings below are HUD compass headings, `bearing = (azimuth + 270) mod 360`. The [HUD compass notes](../runtime/mw3-re/docs/hud.md) say real maps turn the compass by half a circle, and a #755 capture confirmed it on c1m1: with the light at azimuth 293 the disc sat dead ahead at heading 203. For `#755`, `--cc-sun-test` remains a temporary launch-time override for every outdoor mission's sun and fill; interiors have no sun to tune. The approved defaults are recorded in the 2026-12-04 table above.
+
+Hemisphere fill (#780, on by default; `--cc-hemisphere off` disables it) replaces the flat ambient fill with light from the sky above and light bounced off the ground below, blended by which way each pixel faces. Neither colour is authored. The sky colour is the mission ambient tinted like the sky dome, at the flat ambient's brightness. The ground colour is the terrain's average colour, measured from up-facing surfaces on the first frames of each mission, lit by the sun or moon on open ground plus the ambient. It works with `--cc-sun-test`, so a stronger sun or moon also brightens the bounce from below. Interior missions (c2m2, c2m4, c3m5 and Interior skies) keep the flat fill. The log line `[HEMISPHERE]` gives the measured terrain colour and both fill colours, or why the fill is off.
 
 ### Mission 1 — Dropzone (`c1m1`)
 

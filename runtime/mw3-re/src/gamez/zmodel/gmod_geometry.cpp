@@ -321,6 +321,8 @@ std::size_t preflight_rigid_source_bytes(const Model &model) {
                       "Retained geometry byte count overflow");
     add_checked_bytes(retained_bytes, polygon_count, sizeof(cc::geometry::Range),
                       "Retained geometry byte count overflow");
+    add_checked_bytes(retained_bytes, polygon_count, sizeof(cc::geometry::PolygonSpan),
+                      "Retained geometry byte count overflow");
     add_checked_bytes(retained_bytes, polygon_count, sizeof(cc::geometry::Material),
                       "Retained geometry byte count overflow");
     add_checked_bytes(retained_bytes, polygon_count, sizeof(const Material *),

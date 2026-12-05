@@ -1,6 +1,7 @@
 #include "renderer_bridge_config.hpp"
 
 #pragma once
+#include "campaign_environment_policy.hpp"
 #include <array>
 #include <cmath>
 #include <cstddef>
@@ -51,9 +52,16 @@ struct Settings {
   float sdr_shadow_lift{0.f};
   float sdr_extra_shadow_lift{0.f};
   float sdr_ambient_multiplier{1.f};
+  bool sdr_shadow_lift_enabled{true};
   // Opt-in sun/moon disc angular diameter in degrees; 0 disables the disc and
   // keeps the legacy 3x3 shadow filter.
   float disc_width{0.f};
+  // Terrain albedo is linear RGB and may feed the fill only after measurement.
+  // Derived colours include ambient strength; display_ambient applies SDR gain.
+  bool hemisphere{};
+  bool ground_albedo_known{};
+  float hemisphere_sky_gain{1.f}, hemisphere_ground_gain{1.f};
+  std::array<float, 3> ground_albedo{}, hemisphere_sky{}, hemisphere_ground{};
 };
 
 struct TestOverride {
@@ -68,10 +76,11 @@ inline bool apply_test_override(Settings &settings,
                                 const TestOverride &override,
                                 std::string_view lighting_id,
                                 bool profile_active) {
-  const bool supported_mission =
-      lighting_id == "c1m1" || lighting_id == "c1m2";
+  // Every outdoor mission's sun and fill are tuned with this flag;
+  // interiors have no sun.
   if (!override.enabled || !profile_active || !settings.enabled ||
-      !supported_mission) {
+      campaign::sealed_mission(lighting_id) ||
+      settings.sky_source == static_cast<float>(campaign::SkySource::Interior)) {
     return false;
   }
   settings.strength = override.strength;
@@ -100,28 +109,87 @@ inline float mech_normal_strength(const std::string &level) {
   if (level == "ultra") return 1.f;
   throw std::invalid_argument("Unknown mech normal map level: " + level);
 }
+inline constexpr float sdr_base_ambient_gain = 1.2f;
+
 inline Settings display_ambient(Settings settings, bool lighting_mode_enabled, bool hdr_enabled) {
     if (settings.enabled && lighting_mode_enabled && !hdr_enabled) {
-        settings.ambient *= 1.2f;
+        settings.ambient *= sdr_base_ambient_gain;
         settings.ambient *= settings.sdr_ambient_multiplier;
-        settings.sdr_shadow_lift = .78f;
+        if (settings.hemisphere) {
+            for (unsigned channel = 0; channel < 3; ++channel) {
+                const float original_sky = settings.hemisphere_sky[channel];
+                settings.hemisphere_sky[channel] *= sdr_base_ambient_gain;
+                settings.hemisphere_sky[channel] *= settings.sdr_ambient_multiplier;
+                // The SDR fill gain changes sky irradiance and its reflection.
+                // Direct sunlight reflected from the ground uses the same energy as HDR.
+                settings.hemisphere_ground[channel] +=
+                    settings.hemisphere_ground_gain * settings.ground_albedo[channel] *
+                    (settings.hemisphere_sky[channel] - original_sky);
+            }
+        }
+        settings.sdr_shadow_lift = settings.sdr_shadow_lift_enabled ? .78f : 0.f;
     }
     return settings;
 }
 
+struct AtmosphereTints {
+  float low_sun_weight{};
+  std::array<float, 3> haze{}, sky{};
+};
+// Keep the dome and fill on the same tint arithmetic, including its float order.
+inline AtmosphereTints atmosphere_tints(const Settings &settings) {
+  // Low-sun weight: 0 at 30 degrees and above, 1 at 5 degrees and below.
+  const float low_sun_weight =
+      std::fmin(1.f, std::fmax(0.f, (30.f - settings.elevation) / 25.f));
+  constexpr std::array<float, 3> neutral{1, .96f, .86f};
+  std::array<float, 3> normalised_sun{}, haze{}, sky{};
+  for (unsigned channel = 0; channel < 3; ++channel)
+    normalised_sun[channel] = settings.color[channel] / neutral[channel];
+  const float haze_mix = .3f + .55f * low_sun_weight;
+  const float sky_mix = .15f + .3f * low_sun_weight;
+  for (unsigned channel = 0; channel < 3; ++channel) {
+    haze[channel] = settings.ambient_color[channel] +
+        (normalised_sun[channel] - settings.ambient_color[channel]) * haze_mix;
+    sky[channel] = settings.ambient_color[channel] +
+        (normalised_sun[channel] - settings.ambient_color[channel]) * sky_mix;
+  }
+  return {low_sun_weight, haze, sky};
+}
+
+inline void hemisphere_colours(Settings &settings) {
+  if (!settings.enabled || !settings.hemisphere || !settings.ground_albedo_known ||
+      settings.sky_source == static_cast<float>(campaign::SkySource::Interior)) {
+    settings.hemisphere = false;
+    return;
+  }
+  const auto tint = atmosphere_tints(settings).sky;
+  const float ambient_luminance = .2126f * settings.ambient_color[0] +
+      .7152f * settings.ambient_color[1] + .0722f * settings.ambient_color[2];
+  const float sky_luminance =
+      .2126f * tint[0] + .7152f * tint[1] + .0722f * tint[2];
+  // A black ambient and black sun need no normalisation, and must stay finite.
+  const float sky_scale = sky_luminance > 0.f ? ambient_luminance / sky_luminance : 0.f;
+  constexpr double radians = 3.14159265358979323846 / 180;
+  const float sun_height = std::fmax(float(std::sin(settings.elevation * radians)), 0.f);
+  // Flat ground reflects direct sun at sin(elevation) and the whole sky by its
+  // albedo. Ground gain 1 is physical; a brighter sky also raises the bounce.
+  for (unsigned channel = 0; channel < 3; ++channel) {
+    settings.hemisphere_sky[channel] =
+        settings.hemisphere_sky_gain * tint[channel] * sky_scale * settings.ambient;
+    settings.hemisphere_ground[channel] =
+        settings.hemisphere_ground_gain * settings.ground_albedo[channel] *
+        (settings.color[channel] * settings.strength * sun_height +
+         settings.hemisphere_sky[channel]);
+  }
+}
+
 inline void atmosphere(Settings &s) {
   const bool automatic = true;
-  // Low-sun weight: 0 at 30 degrees and above, 1 at 5 degrees and below.
-  const float w = std::fmin(1.f, std::fmax(0.f, (30.f - s.elevation) / 25.f));
+  auto tints = atmosphere_tints(s);
+  const float w = tints.low_sun_weight;
+  auto &haze = tints.haze;
+  const auto &sky = tints.sky;
   constexpr std::array<float, 3> neutral{1, .96f, .86f};
-  std::array<float, 3> sun{}, haze{}, sky{};
-  for (unsigned i = 0; i < 3; ++i)
-    sun[i] = s.color[i] / neutral[i];
-  const float hm = .3f + .55f * w, sm = .15f + .3f * w;
-  for (unsigned i = 0; i < 3; ++i) {
-    haze[i] = s.ambient_color[i] + (sun[i] - s.ambient_color[i]) * hm;
-    sky[i] = s.ambient_color[i] + (sun[i] - s.ambient_color[i]) * sm;
-  }
   // Haze keeps the original fog brightness (luminance-normalised tint), dimmed
   // slightly at low sun.
   const float lum = .2126f * haze[0] + .7152f * haze[1] + .0722f * haze[2];
@@ -242,12 +310,15 @@ struct alignas(16) Uniform {
   // Separate from surface_parameters so relief never enables the BRDF path.
   std::array<float, 4> pom_params{}, pom_uv{}, pom_atlas{};
   std::array<std::uint32_t, 4> pom_policy{};
+  // Appended std140 vec4: ground fill RGB, w = 1 when hemisphere fill is active.
+  std::array<float, 4> hemisphere{};
 };
-static_assert(sizeof(Uniform) == 1056 && alignof(Uniform) == 16);
+static_assert(sizeof(Uniform) == 1072 && alignof(Uniform) == 16);
 static_assert(offsetof(Uniform, pom_params) == 992);
 static_assert(offsetof(Uniform, pom_uv) == 1008);
 static_assert(offsetof(Uniform, pom_atlas) == 1024);
 static_assert(offsetof(Uniform, pom_policy) == 1040);
+static_assert(offsetof(Uniform, hemisphere) == 1056);
 static_assert(offsetof(Uniform, tiled_lights) == 976);
 static_assert(offsetof(Uniform, surface_parameters) == 128);
 static_assert(offsetof(Uniform, surface_eye) == 144);
@@ -268,6 +339,11 @@ inline Uniform uniform(const std::array<float, 12> &normal, const Settings &s) {
              float(s.disc_width * radians * 0.5)};
   u.ambient = {s.ambient * s.ambient_color[0], s.ambient * s.ambient_color[1],
                s.ambient * s.ambient_color[2], 0.f};
+  if (s.hemisphere) {
+    u.ambient = {s.hemisphere_sky[0], s.hemisphere_sky[1], s.hemisphere_sky[2], 0.f};
+    u.hemisphere = {s.hemisphere_ground[0], s.hemisphere_ground[1],
+                    s.hemisphere_ground[2], 1.f};
+  }
   u.extra = {0, s.normal_strength, s.shadow_debug ? 1.f : 0.f, 0};
   u.sky_tint = {s.sky_tint[0], s.sky_tint[1], s.sky_tint[2], s.sky_source};
   u.sky_glow = {s.glow_color[0], s.glow_color[1], s.glow_color[2],

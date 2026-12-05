@@ -31,6 +31,7 @@ layout(set=1,binding=0,std140) uniform SunLighting {
  uvec4 tiledLights;
  vec4 pomParams; vec4 pomUV; vec4 pomAtlas;
  uvec4 pomPolicy;
+ vec4 hemisphere;
 } sun;
 #ifdef MW34_EFFECT_LIGHTING
 struct EffectLight {vec4 start;vec4 end;vec4 color;};
@@ -488,7 +489,14 @@ void shadeScene() {
     }
     float direct=max(dot(n,sun.direction.xyz),0.0);
     if(sun.shadowParams.x>0.5&&direct>0.0)direct*=sunShadow(N);
-    vec3 illumination=sun.ambient.rgb+sun.sunColor.rgb*sun.direction.w*direct;
+    // World Y is up; use the mapped normal so the fill follows surface detail.
+    vec3 illumination;
+    if(sun.hemisphere.w>0.5){
+        vec3 fill=mix(sun.hemisphere.rgb,sun.ambient.rgb,0.5+0.5*n.y);
+        illumination=fill+sun.sunColor.rgb*sun.direction.w*direct;
+    }else{
+        illumination=sun.ambient.rgb+sun.sunColor.rgb*sun.direction.w*direct;
+    }
 #ifdef MW34_EFFECT_LIGHTING
     // Original blended sprites retain their emission. Local lights use true
     // world positions, distinct from inverse-transpose normal coordinates.
