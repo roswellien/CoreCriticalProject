@@ -431,6 +431,14 @@ static class PackLibraryChecks
         Assert(!redacted.Contains(packFolder) && redacted.StartsWith("Loaded "),
             "A report still shows the custom pack folder path: " + redacted);
 
+        // The settings block of a report must not carry the folder either.
+        var reportSettingsMethod = typeof(PlaytestDiagnostics).GetMethod("ReportSettings",
+            BindingFlags.Static | BindingFlags.NonPublic);
+        Assert(reportSettingsMethod != null, "Missing PlaytestDiagnostics.ReportSettings.");
+        var reportedSettings = JsonSerializer.Serialize(reportSettingsMethod!.Invoke(null, new object[] { settings }));
+        Assert(!reportedSettings.Contains("report-packs"),
+            "The settings block of a report names the custom pack folder: " + reportedSettings);
+
         // A damaged setting such as "." is not a folder. Redacting it would replace every
         // full stop in the report.
         foreach (var damagedSetting in new[] { ".", "mods" })
@@ -493,6 +501,7 @@ static class PackLibraryChecks
         CheckFailedChangeWithOldFolderGone(Path.Combine(root, "b3"));
         CheckStartupWithUnreadableFolder(Path.Combine(root, "b4"));
         CheckFailedChangeKeepsPacksOff(Path.Combine(root, "b5"));
+        CheckStartupWithBlockedModsFolder(Path.Combine(root, "b7"));
         CheckMissingFolderFailedChoiceThenRetry(Path.Combine(root, "d5"));
         CheckChangeAdoptsPacksAndReturnsToDefault(Path.Combine(root, "b6"));
         CheckStartWithoutPacksKeepsFirstRunState(Path.Combine(root, "c2"));
@@ -936,6 +945,34 @@ static class PackLibraryChecks
             var saved = folderCase.SavedSettings();
             Assert(saved.PackFolder == unreadableFolder && saved.ActivePacks.Contains(FixturePackId),
                 "Startup with an unreadable folder changed the saved folder or selection.");
+        }
+        finally
+        {
+            CloseWindow(folderCase);
+        }
+    }
+
+    // (b7) A saved folder whose "mods" entry is a file cannot hold a pack library. It is
+    // there, so the launcher reports the reason instead of asking where the folder went.
+    private static void CheckStartupWithBlockedModsFolder(string caseRoot)
+    {
+        var blockedFolder = Path.Combine(caseRoot, "blocked");
+        Directory.CreateDirectory(blockedFolder);
+        File.WriteAllText(Path.Combine(blockedFolder, "mods"), "not a folder");
+        var folderCase = PrepareCase(caseRoot, blockedFolder, installFixture: false);
+        // No missing-folder choice is given, so the prompt opening would fail this check.
+        OpenWindow(folderCase);
+        try
+        {
+            var window = folderCase.Window;
+            Assert(folderCase.Prompts.Count == 0, "A folder that exists was reported as not found.");
+            Assert(folderCase.Messages.Count == 1 && folderCase.Messages[0].Contains(blockedFolder),
+                "Startup did not report the unusable pack folder with one message.");
+            Assert(!WindowPackManager(window).IsAvailable && RunnerHasPacksOff(window),
+                "Packs stayed on with an unusable pack folder.");
+            var saved = folderCase.SavedSettings();
+            Assert(saved.PackFolder == blockedFolder && saved.ActivePacks.Contains(FixturePackId),
+                "Startup with an unusable folder changed the saved folder or selection.");
         }
         finally
         {

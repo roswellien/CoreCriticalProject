@@ -149,6 +149,8 @@ public partial class MainWindow
     {
         _packsUnavailable = unavailable;
         _nativeGameRunner.PacksOffForSession = unavailable;
+        // A notice about updates for packs that are no longer listed would mislead.
+        if (unavailable) ForgetPackUpdateNotice();
     }
 
     /// <summary>Shows the shared refusal and returns true while this session has no packs.</summary>
@@ -165,7 +167,10 @@ public partial class MainWindow
     /// </summary>
     private void ResolveMissingPackFolder()
     {
-        while (_packLocation.IsCustom && !_packLocation.IsAvailable)
+        // The prompt is for a folder that is missing. A folder that is there but cannot be
+        // used (_packFolderProblem) is reported with its reason by ReadPacksAtStartup instead;
+        // "not found" would be wrong, and Retry could never help.
+        while (_packLocation.IsCustom && !_packLocation.IsAvailable && _packFolderProblem == null)
         {
             var choice = ChoosePackFolderMissing(_packLocation.Root);
             switch (choice)
@@ -198,7 +203,9 @@ public partial class MainWindow
     /// </summary>
     private void ReadPacksAtStartup()
     {
-        if (_packsUnavailable) return;
+        // Packs are already off and there is nothing to explain: the player chose to start
+        // without them.
+        if (_packsUnavailable && _packFolderProblem == null) return;
         var settings = _settingsMgr.Current;
         var selectionWasMade = settings.PackSelectionInitialized || settings.ActivePacks.Count > 0;
         if (TryReadPacks(selectionWasMade ? settings.ActivePacks : null)) return;
@@ -368,15 +375,18 @@ public partial class MainWindow
     /// </summary>
     private bool RestorePreviousPackFolder(bool sessionHadNoPacks)
     {
+        // Only a problem of the previous folder itself is kept. The reason the new folder
+        // failed belongs to that folder and has already been shown.
+        string? previousFolderProblem = null;
         if (!sessionHadNoPacks)
         {
             BuildPackManagers();
             if (TryReadPacks(_settingsMgr.Current.ActivePacks)) return true;
+            previousFolderProblem = _packFolderProblem;
         }
 
-        var problem = _packFolderProblem;
         BuildPackManagers(libraryIsUnusable: true);
-        _packFolderProblem = problem;
+        _packFolderProblem = previousFolderProblem;
         SetPacksUnavailable(true);
         return false;
     }

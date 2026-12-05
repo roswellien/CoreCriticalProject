@@ -519,12 +519,14 @@ OriginalSupportChecks.Run();
 PlayerRegistryChecks.Run();
 ControlProfileChecks.Run();
 NativeControlChecks.Run();
-var tempUi = Directory.CreateTempSubdirectory("MW3LauncherUi-");
+// Short names: the pack folder checks build folder paths that must stay within
+// PackLibrary.MaxRootLength even when the Windows user name is long.
+var tempUi = Directory.CreateTempSubdirectory("LUi-");
 try
 {
     var tempHeadlights = tempUi.CreateSubdirectory("headlights");
     var tempControls = tempUi.CreateSubdirectory("controls");
-    var tempPackFolder = tempUi.CreateSubdirectory("pack-folder");
+    var tempPackFolder = tempUi.CreateSubdirectory("pf");
     GraphicsSetupUiChecks.RunControlsHeadlightsAndPackFolder(tempHeadlights.FullName, tempControls.FullName,
         tempPackFolder.FullName);
 }

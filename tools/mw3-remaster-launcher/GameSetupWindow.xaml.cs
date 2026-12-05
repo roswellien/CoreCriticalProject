@@ -73,7 +73,8 @@ public partial class GameSetupWindow : Window
             return false;
         }
 
-        var noFolderChosenYet = string.IsNullOrEmpty(settings.PackFolder);
+        // Ask the resolver, not the raw setting: it also treats a value of only spaces as not set.
+        var noFolderChosenYet = !location.IsCustom;
         PackFolderPath.Text = noFolderChosenYet ? suggestedFolder : location.Root;
         return true;
     }
