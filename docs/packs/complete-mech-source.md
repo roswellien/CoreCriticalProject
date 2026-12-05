@@ -73,7 +73,11 @@ Admission checks:
   remain directly editable. Definition text is `zbd/dfn_<roster>.zrd`; typed
   reader JSON is `zbd/reader/dfn_<roster>.zrd.json`. Supplying both is ambiguous.
 - Native FLT topology, indices, finite transforms, Object3d classes, unique
-  controls and real leg lengths. The constructor clones the library root's first
+  controls and real leg lengths. Each native model has at most 1,024 vertices
+  and 1,024 normals, including unused entries, matching the draw and projected
+  shadow workspaces. HD replacement does not bypass native shadow casting.
+  Split dense base geometry into bounded drawable children under its existing
+  controls; this requires no animation change. The constructor clones the library root's first
   child as the instance, and its first child as the distance render root; required
   controls must survive those actual subtrees. Parts follow the native hip,
   torso and arm/hand hierarchy. Thighs are children of `hip`, calves of their

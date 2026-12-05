@@ -178,7 +178,7 @@ if(BUILD_TESTING)
     set_tests_properties(complete_mech_source_builder PROPERTIES WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}")
     add_test(NAME mech_model_converter
         COMMAND "${Python3_EXECUTABLE}" -B -m unittest discover
-            -s games/mw3/mod-tools/tests -p test_mech_model_converter.py -v)
+            -s games/mw3/mod-tools/tests -p "test_mech_*.py" -v)
     set_tests_properties(mech_model_converter PROPERTIES WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}")
     add_test(NAME pirates_moon_target_isolation
         COMMAND "${Python3_EXECUTABLE}" -B -m unittest discover -s tests -p test_pirates_moon.py -v)

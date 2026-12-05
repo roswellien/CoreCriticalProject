@@ -23,6 +23,7 @@
 #include "gamez/zeffect/zeff_anim_json.h"
 #include "gamez/zimage/zimg_library.h"
 #include "gamez/zmodel/gmod_const.h"
+#include "gamez/zmodel/gmod_draw.h"
 #include "gamez/zreader/zreader.h"
 #include "gamez/zsiscript/si_script_json.h"
 #include "gamez/zsound/zsnd.h"
@@ -107,6 +108,13 @@ struct Tree {
 };
 void inventory(Tree &tree, zcls::Node *node) {
     require(node && node->cls() == 5 && node->data, "rig requires Object3d transforms");
+    // HD replacement does not bypass native projected shadows. Both paths
+    // transform the complete model into DrawBuffers' fixed-size workspaces.
+    if (node->model)
+        require(node->model->count(0x14) <= zmod::kModelVerts &&
+                    node->model->count(0x18) <= zmod::kModelVerts,
+                std::string(node->name()) +
+                    ": native model exceeds the 1024-vertex/normal draw workspace");
     require(tree.nodes.emplace(node->name(), node).second,
             std::string("duplicate rig/control/firepoint name: ") + node->name());
     const auto *matrix = zcls::object3d_matrix(node);

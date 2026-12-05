@@ -109,6 +109,9 @@ class FakeRuntime:
                 "install_dir": Path(install_dir),
                 "write_dir": write_dir,
                 "write_dir_exists": write_dir.is_dir(),
+                "ia_ticks": (write_dir / "campaigns/ia/mods.txt").read_text(encoding="utf-8")
+                if (write_dir / "campaigns/ia/mods.txt").is_file()
+                else None,
                 "pack_library": pack_library,
                 "library_files": sorted(
                     path.relative_to(pack_library).as_posix()
@@ -204,6 +207,41 @@ class PackCheckerTests(unittest.TestCase):
     def test_the_contract_check_is_imported_not_copied(self) -> None:
         self.assertIs(pack_checker.check_pack, check_pack)
 
+    def test_stock_shares_use_the_supplied_native_runtime_and_install(self) -> None:
+        pack = copy_pack(EXAMPLES / "valid/gameplay-only", self.root / "shares")
+        registry = pack / "mod/zbd/mech-stock-shares.json"
+        registry.parent.mkdir(parents=True, exist_ok=True)
+        registry.write_text('{"version":1,"shares":[]}', encoding="utf-8")
+        manifest_path = pack / "pack.json"
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        manifest["files"]["mod/zbd/mech-stock-shares.json"] = {
+            "sha256": hashlib.sha256(registry.read_bytes()).hexdigest(),
+            "bytes": registry.stat().st_size,
+        }
+        manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+        report = FakeRuntime(output=json.dumps(make_report(manifest["id"])))
+        for accepted in (True, False):
+            with self.subTest(accepted=accepted):
+                native = subprocess.CompletedProcess(
+                    [],
+                    0 if accepted else 1,
+                    stdout="stock-shares-v1: valid\n" if accepted else "stock target missing\n",
+                    stderr="",
+                )
+                with unittest.mock.patch.object(
+                    check_pack.subprocess, "run", return_value=native
+                ) as run:
+                    exit_code, output = self.run_checker(self.runtime_arguments(pack), report)
+                self.assertEqual(exit_code, 0 if accepted else 1, output)
+                self.assertEqual(len(run.call_args_list), 1)
+                command = run.call_args.args[0]
+                self.assertEqual(command[0], str(Path("mw3").resolve()))
+                self.assertEqual(command[-1], str(self.install.resolve()))
+                self.assertIn("--check-stock-shares", command)
+        exit_code, output = self.run_checker([str(pack)])
+        self.assertEqual(exit_code, 1)
+        self.assertIn("resolution not verified", output)
+
     def test_valid_example_packs_pass_and_print_the_report(self) -> None:
         for fixture in sorted((EXAMPLES / "valid").iterdir()):
             with self.subTest(pack=fixture.name):
@@ -243,6 +281,10 @@ class PackCheckerTests(unittest.TestCase):
                 self.assertEqual(call["runtime_exe"], "mw3")
                 self.assertEqual(call["install_dir"], self.install)
                 self.assertTrue(call["write_dir_exists"])
+                manifest = json.loads((pack / "pack.json").read_text(encoding="utf-8"))
+                self.assertEqual(
+                    call["ia_ticks"], f"mod={manifest['id']}\n" if "gameplay" in manifest else None
+                )
                 self.assertIn(f"{pack_id}/pack.json", call["library_files"])
                 # The temporary folder was removed once the check ended.
                 self.assertFalse(call["pack_library"].exists())

@@ -48,6 +48,49 @@ class CompleteMechBuilderTests(unittest.TestCase):
         os.environ.get("MW3_COMPLETE_RUNTIME") and os.environ.get("MW3_COMPLETE_STOCK"),
         "requires the built native checker and admitted stock",
     )
+    def test_native_model_draw_workspace(self):
+        source = self.root / "workspace-source"
+        shutil.copytree(TOOLS.parents[2] / "tests/fixtures/complete-mech", source)
+        runtime = Path(os.environ["MW3_COMPLETE_RUNTIME"])
+        stock = Path(os.environ["MW3_COMPLETE_STOCK"])
+        builder = self.builder()
+        for suffix in ("", "_1", "_hud"):
+            path = source / f"payload/mod/zbd/mechlib/mech_bastion{suffix}.flt.json"
+            original = path.read_bytes()
+            for field in ("vertices", "normals"):
+                with self.subTest(lod=suffix, field=field):
+                    value = json.loads(original)
+                    values = value["models"][0][field]
+                    sample = values[0] if values else {"x": 0, "y": 0, "z": 1}
+                    values.extend([sample] * (1024 - len(values)))
+                    path.write_text(json.dumps(value), encoding="utf-8")
+                    # Exact boundary is safe; unused entries still count toward
+                    # the native transform workspace, just as used ones do.
+                    builder.build_complete_mech(
+                        source,
+                        self.root / f"boundary{suffix}-{field}",
+                        native_runtime=runtime,
+                        stock_root=stock,
+                    )
+                    values.append(sample)
+                    path.write_text(json.dumps(value), encoding="utf-8")
+                    output = self.root / f"overflow{suffix}-{field}"
+                    try:
+                        with self.assertRaisesRegex(pack_builder.PackBuildError, "draw workspace"):
+                            builder.build_complete_mech(
+                                source,
+                                output,
+                                native_runtime=runtime,
+                                stock_root=stock,
+                            )
+                        self.assertEqual(list(output.glob("*.mw3pack")), [])
+                    finally:
+                        path.write_bytes(original)
+
+    @unittest.skipUnless(
+        os.environ.get("MW3_COMPLETE_RUNTIME") and os.environ.get("MW3_COMPLETE_STOCK"),
+        "requires the built native checker and admitted stock",
+    )
     def test_review_resource_ownership(self):
         # Renamed fixtures prove short model prefixes are allowed while global
         # names outside their exact namespaces remain unavailable to authors.
