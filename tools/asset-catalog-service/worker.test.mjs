@@ -15,7 +15,9 @@ const env = {
     PACKS: {
         async head(name) {
             requestedKeys.push(name);
-            return name === key ? { size: data.length, etag: "fixture", httpEtag: '"fixture"' } : null;
+            return name === key
+                ? { size: data.length, etag: "fixture", httpEtag: '"fixture"' }
+                : null;
         },
         async get(name, options) {
             assert.equal(name, key);
@@ -108,7 +110,12 @@ test("strong validator range resume, changed validator restart, and invalid rang
 test("a replaced object between HEAD and GET is refused", async () => {
     const changed = {
         ...env,
-        PACKS: { ...env.PACKS, async get() { return { etag: "other" }; } },
+        PACKS: {
+            ...env.PACKS,
+            async get() {
+                return { etag: "other" };
+            },
+        },
     };
     assert.equal((await worker.fetch(request(), changed)).status, 503);
 });

@@ -11,7 +11,8 @@
 
 // One release folder, one archive. Each part starts with a letter or digit, so "." and ".."
 // can never be a whole segment, and "%" is not allowed, so encoded separators can't sneak in.
-const PACK_PATH = /^\/packs\/([A-Za-z0-9][A-Za-z0-9._-]{0,63})\/([A-Za-z0-9][A-Za-z0-9._-]{0,127}\.mw3pack)$/;
+const PACK_PATH =
+    /^\/packs\/([A-Za-z0-9][A-Za-z0-9._-]{0,63})\/([A-Za-z0-9][A-Za-z0-9._-]{0,127}\.mw3pack)$/;
 
 export default {
     async fetch(request, env) {
