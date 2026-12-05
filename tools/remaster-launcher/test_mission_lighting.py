@@ -123,10 +123,43 @@ class MissionLightingTests(unittest.TestCase):
             packs, profile, _, _ = self.repackage_fixture(
                 root, {'training': '1.1.4', 'operation1': '1.2.1'})
             for version in ('1.2.0', '1.2.1', '1.1.4', '1.2', 'v1.3.0', '1.3.0-beta',
-                            '1.3.0.0', '1.3.-1', '１.3.0', '1.3.0\n'):
+                            '1.3.0.0', '1.3.-1', '2147483648.0.0', '1.2147483648.0',
+                            '1.3.2147483648', '１.3.0', '1.3.0\n'):
                 with self.subTest(version=version):
                     with self.assertRaises(ValueError):
                         build(packs, profile, root / 'output', version)
+                    self.assertFalse((root / 'output').exists())
+
+    def test_repackage_rejects_missing_sun_map_before_writing(self):
+        from repackage_environment_lighting import build
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            packs, profile, host, _ = self.repackage_fixture(
+                root, {'training': '1.1.4', 'operation1': '1.2.1'})
+            host['sun_preset']['map'] = 'MISSING MAP'
+            profile.write_text(json.dumps(dict(native=host)))
+            with self.assertRaisesRegex(ValueError, 'MISSING MAP'):
+                build(packs, profile, root / 'output', '1.3.0')
+            self.assertFalse((root / 'output').exists())
+
+    def test_repackage_unreadable_source_version_names_pack(self):
+        from repackage_environment_lighting import build
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            packs, profile, _, _ = self.repackage_fixture(root, {'operation1': '1.2.1'})
+            manifest_path = packs[0] / 'pack.json'
+            manifest = json.loads(manifest_path.read_text())
+            for source_version in (None, 'bad-version', '1.2', '1.2.2147483648'):
+                with self.subTest(source_version=source_version):
+                    if source_version is None:
+                        manifest.pop('version', None)
+                    else:
+                        manifest['version'] = source_version
+                    manifest_path.write_text(json.dumps(manifest))
+                    with self.assertRaises(ValueError) as caught:
+                        build(packs, profile, root / 'output', '1.3.0')
+                    self.assertEqual(str(caught.exception),
+                                     f'operation1: unreadable source version {source_version!r}')
                     self.assertFalse((root / 'output').exists())
 
     def test_repackaged_training_uses_map_and_builtin_missions(self):

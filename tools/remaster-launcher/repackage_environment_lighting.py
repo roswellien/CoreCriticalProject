@@ -15,7 +15,31 @@ from prepared_environment_packs import select, sha, REGISTRY
 def parse_version(version):
     if not isinstance(version, str) or not re.fullmatch(r'[0-9]+\.[0-9]+\.[0-9]+', version):
         raise ValueError('Version must be MAJOR.MINOR.PATCH (digits only)')
-    return tuple(int(part) for part in version.split('.'))
+    components = tuple(int(part) for part in version.split('.'))
+    # The launcher uses System.Version, whose components must fit an Int32.
+    if any(component > 2147483647 for component in components):
+        raise ValueError('Version components must be in 0..2147483647')
+    return components
+
+
+def prepare_catalogs(selected, missions, training, host):
+    catalogs = {}
+    for operation in selected:
+        if operation == 'training':
+            # The native reader rejects Training mission keys; built-in profiles supply them.
+            pack_missions = {}
+            map_name = host['sun_preset']['map']
+            if map_name not in training['maps']:
+                raise ValueError(f'Training sun preset map missing from catalog: {map_name}')
+            # Preserve the catalog default even when the host uses a preview preset.
+            maps = {map_name: copy.deepcopy(training['maps'][map_name])}
+        else:
+            pack_missions = {key: missions[key] for key in sorted(MISSIONS[operation])}
+            maps = {}
+        data = dict(schema_version=1, missions=pack_missions, maps=maps)
+        validate(data, operation)
+        catalogs[operation] = data
+    return catalogs
 
 
 def build(roots, profile_path, output, version, operations=None):
@@ -36,26 +60,29 @@ def build(roots, profile_path, output, version, operations=None):
     for operation, pack in selected.items():
         manifest = json.loads((Path(pack['root']) / 'pack.json').read_bytes())
         source_version = manifest.get('version')
-        if new_version <= parse_version(source_version):
+        try:
+            parsed_source_version = parse_version(source_version)
+        except ValueError as error:
+            raise ValueError(f'{operation}: unreadable source version {source_version!r}') from error
+        if new_version <= parsed_source_version:
             raise ValueError(f'{operation}: version {version} must be newer than {source_version}')
+        previous_lighting = pack['registry'].get('lighting')
+        if previous_lighting and previous_lighting != 'environment/lighting.json':
+            if previous_lighting not in manifest['files']:
+                raise ValueError(
+                    f'{operation}: old lighting path {previous_lighting!r} is missing from file table')
         manifests[operation] = manifest
     source=Path(__file__).with_name('mission-lighting.json');source_bytes=source.read_bytes()
-    missions=json.loads(source_bytes)['missions'];output.mkdir(parents=True)
+    missions=json.loads(source_bytes)['missions']
     catalog_source=Path(host['sun_preset']['source'])
     if not catalog_source.is_absolute():catalog_source=Path(__file__).resolve().parents[2]/catalog_source
     catalog_bytes=catalog_source.read_bytes();training=json.loads(catalog_bytes)
+    catalogs = prepare_catalogs(selected, missions, training, host)
+    output.mkdir(parents=True)
 
     def package(item):
         operation,pack=item
-        data=dict(schema_version=1,missions={key:missions[key] for key in sorted(MISSIONS[operation])},maps={})
-        if operation=='training':
-            # The native reader rejects Training mission keys; built-in profiles supply them.
-            data['missions'] = {}
-            # Preserve the catalog's map default even when the build profile
-            # happens to be running a different preview preset.
-            selection=host['sun_preset'];entry=copy.deepcopy(training['maps'][selection['map']])
-            data['maps']={selection['map']:entry}
-        validate(data,operation)
+        data = catalogs[operation]
         registry=copy.deepcopy(pack['registry']);previous_lighting=registry.get('lighting');registry['lighting']='environment/lighting.json'
         generated={REGISTRY:(json.dumps(registry,indent=2)+'\n').encode(),
                    'environment/lighting.json':(json.dumps(data,indent=2)+'\n').encode()}
@@ -99,5 +126,5 @@ if __name__=='__main__':
     parser.add_argument('--profile',type=Path,required=True)
     parser.add_argument('--output',type=Path,required=True)
     parser.add_argument('--version',required=True)
-    parser.add_argument('--operations',nargs='+',choices=['training', 'operation1', 'operation2', 'operation3', 'operation4'])
+    parser.add_argument('--operations',nargs='+',choices=sorted(MISSIONS))
     args=parser.parse_args();print(json.dumps(build(args.roots,args.profile,args.output,args.version,args.operations),indent=2))
