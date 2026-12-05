@@ -655,17 +655,73 @@
                                 </StackPanel>
                             </Border>
 
-                            <Border Background="#1C2220" BorderBrush="{StaticResource BrushRule}" BorderThickness="1" CornerRadius="4" Padding="16" Margin="0,0,0,20">
+                            <Border IsVisibleChanged="BenchmarkPanel_IsVisibleChanged" Background="#1C2220" BorderBrush="{StaticResource BrushRule}" BorderThickness="1" CornerRadius="4" Padding="16" Margin="0,0,0,20">
                                 <StackPanel>
                                     <TextBlock Text="GRAPHICS BENCHMARK" FontFamily="{StaticResource FontDisplay}" FontSize="13" Foreground="{StaticResource BrushAmber}" Margin="0,0,0,6" />
-                                    <TextBlock Text="Replays four arena battles with your current graphics settings and active packs, then shows average FPS, 1% low and frame-time p95/p99. The first run prepares the replays from your MechWarrior 3 install, which takes several extra minutes. Keep the game window in front until it closes: switching apps stops the run."
+                                    <TextBlock Text="Replays four arena battles and shows a score, average FPS and 1% low for each scene. The first run prepares the replays from your MechWarrior 3 install, which takes several extra minutes. Keep the game window in front until it closes: switching to another app stops the run without a score."
                                                FontSize="12" Foreground="{StaticResource BrushMuted}" TextWrapping="Wrap" Margin="0,0,0,14" />
+                                    <StackPanel Margin="0,0,0,14">
+                                        <RadioButton x:Name="RadioBenchmarkCurrent" GroupName="BenchmarkMode" Content="Current launcher settings" IsChecked="True" Margin="0,0,0,4" Foreground="{StaticResource BrushInk}" FontSize="13" Cursor="Hand" />
+                                        <RadioButton x:Name="RadioBenchmarkStock" GroupName="BenchmarkMode" Content="Stock settings" Margin="0,0,0,6" Foreground="{StaticResource BrushInk}" FontSize="13" Cursor="Hand" />
+                                        <TextBlock Text="Stock plays the original game's look at your resolution: no packs or upgraded models, and dynamic lighting, shadows, headlights and detail effects off." FontSize="11" Foreground="{StaticResource BrushMuted}" TextWrapping="Wrap" />
+                                    </StackPanel>
                                     <WrapPanel>
                                         <Button x:Name="BtnRunBenchmark" Content="Run Benchmark" Style="{StaticResource SecondaryButton}" Click="BtnRunBenchmark_Click" Margin="0,0,12,0" />
                                         <Button x:Name="BtnCancelBenchmark" Content="Cancel" Style="{StaticResource SecondaryButton}" Click="BtnCancelBenchmark_Click" Visibility="Collapsed" />
                                     </WrapPanel>
                                     <TextBlock x:Name="TxtBenchmarkStatus" FontSize="12" Foreground="{StaticResource BrushMuted}" TextWrapping="Wrap" Margin="0,12,0,0" Visibility="Collapsed" />
-                                    <TextBlock x:Name="TxtBenchmarkResult" FontFamily="Consolas" FontSize="12" Foreground="{StaticResource BrushInk}" TextWrapping="Wrap" Margin="0,8,0,0" Visibility="Collapsed" />
+                                    <Border x:Name="BorderBenchmarkCard" Visibility="Collapsed" BorderBrush="{StaticResource BrushRule}" BorderThickness="1" CornerRadius="4" Padding="14" Margin="0,14,0,0" Background="{StaticResource BrushGroundCard}">
+                                        <StackPanel>
+                                            <StackPanel x:Name="PanelBenchmarkResults" Visibility="Collapsed">
+                                                <TextBlock Text="LATEST RESULT" FontFamily="{StaticResource FontDisplay}" FontSize="12" Foreground="{StaticResource BrushAmber}" Margin="0,0,0,8" />
+                                                <StackPanel Orientation="Horizontal">
+                                                    <StackPanel Margin="0,0,24,0">
+                                                        <TextBlock Text="SCORE" FontSize="10" Foreground="{StaticResource BrushMuted}" />
+                                                        <TextBlock x:Name="TxtBenchmarkScore" FontFamily="{StaticResource FontDisplay}" FontSize="30" Foreground="{StaticResource BrushInk}" />
+                                                    </StackPanel>
+                                                    <StackPanel Margin="0,0,24,0">
+                                                        <TextBlock Text="AVERAGE FPS" FontSize="10" Foreground="{StaticResource BrushMuted}" />
+                                                        <TextBlock x:Name="TxtBenchmarkAverageFps" FontSize="16" Foreground="{StaticResource BrushInk}" />
+                                                    </StackPanel>
+                                                    <StackPanel>
+                                                        <TextBlock Text="AVERAGE 1% LOW" FontSize="10" Foreground="{StaticResource BrushMuted}" />
+                                                        <TextBlock x:Name="TxtBenchmarkAverageLow" FontSize="16" Foreground="{StaticResource BrushInk}" />
+                                                    </StackPanel>
+                                                </StackPanel>
+                                                <Grid Margin="0,14,0,4">
+                                                    <Grid.ColumnDefinitions>
+                                                        <ColumnDefinition Width="*" />
+                                                        <ColumnDefinition Width="90" />
+                                                        <ColumnDefinition Width="90" />
+                                                    </Grid.ColumnDefinitions>
+                                                    <TextBlock Grid.Column="0" Text="Scene" FontSize="11" Foreground="{StaticResource BrushMuted}" />
+                                                    <TextBlock Grid.Column="1" Text="Avg FPS" FontSize="11" Foreground="{StaticResource BrushMuted}" HorizontalAlignment="Right" />
+                                                    <TextBlock Grid.Column="2" Text="1% low" FontSize="11" Foreground="{StaticResource BrushMuted}" HorizontalAlignment="Right" />
+                                                </Grid>
+                                                <ItemsControl x:Name="ListBenchmarkScenes">
+                                                    <ItemsControl.ItemTemplate>
+                                                        <DataTemplate>
+                                                            <Grid>
+                                                                <Grid.ColumnDefinitions>
+                                                                    <ColumnDefinition Width="*" />
+                                                                    <ColumnDefinition Width="90" />
+                                                                    <ColumnDefinition Width="90" />
+                                                                </Grid.ColumnDefinitions>
+                                                                <TextBlock Grid.Column="0" Text="{Binding Label}" FontSize="12" />
+                                                                <TextBlock Grid.Column="1" Text="{Binding AverageFps}" FontFamily="Consolas" FontSize="12" HorizontalAlignment="Right" />
+                                                                <TextBlock Grid.Column="2" Text="{Binding LowOnePercentFps}" FontFamily="Consolas" FontSize="12" HorizontalAlignment="Right" />
+                                                            </Grid>
+                                                        </DataTemplate>
+                                                    </ItemsControl.ItemTemplate>
+                                                </ItemsControl>
+                                                <TextBlock x:Name="TxtBenchmarkDetails" FontSize="12" Foreground="{StaticResource BrushMuted}" TextWrapping="Wrap" Margin="0,10,0,0" />
+                                                <TextBlock x:Name="TxtBenchmarkChange" FontSize="12" Foreground="{StaticResource BrushMuted}" TextWrapping="Wrap" Margin="0,4,0,0" Visibility="Collapsed" />
+                                                <TextBlock x:Name="TxtBenchmarkReferenceNote" FontSize="12" Foreground="{StaticResource BrushMuted}" TextWrapping="Wrap" Margin="0,4,0,0" Visibility="Collapsed" />
+                                                <Button x:Name="BtnBenchmarkHistory" Content="Results History" Style="{StaticResource SecondaryButton}" HorizontalAlignment="Left" Margin="0,12,0,0" Click="BtnBenchmarkHistory_Click" />
+                                            </StackPanel>
+                                            <TextBlock x:Name="TxtBenchmarkEmpty" Text="No benchmark results yet. Run the benchmark to see your score here." FontSize="12" Foreground="{StaticResource BrushMuted}" TextWrapping="Wrap" Visibility="Collapsed" />
+                                        </StackPanel>
+                                    </Border>
                                 </StackPanel>
                             </Border>
 
