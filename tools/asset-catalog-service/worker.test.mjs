@@ -52,6 +52,7 @@ test("serves a pack archive with its filename and a strong validator", async () 
 test("only .mw3pack archives directly under one packs/ release folder are reachable", async () => {
     requestedKeys.length = 0;
     for (const target of [
+        "/packs",
         "/packs/",
         "/packs/operation1.mw3pack",
         "/packs/2026-10-21-r1/index.html",
@@ -100,10 +101,24 @@ test("strong validator range resume, changed validator restart, and invalid rang
     assert.equal(restarted.status, 200);
     assert.deepEqual(new Uint8Array(await restarted.arrayBuffer()), data);
 
-    for (const range of [`bytes=${data.length}-`, "bytes=0-3", "bytes=-4", "items=0-"]) {
-        const refused = await worker.fetch(request(path, { headers: { Range: range } }), env);
-        assert.equal(refused.status, 416, range);
-        assert.equal(refused.headers.get("Content-Range"), `bytes */${data.length}`);
+    const beyond = await worker.fetch(
+        request(path, { headers: { Range: `bytes=${data.length}-` } }),
+        env,
+    );
+    assert.equal(beyond.status, 416);
+    assert.equal(beyond.headers.get("Content-Range"), `bytes */${data.length}`);
+
+    // Other range forms aren't supported; they are ignored and the whole body is sent.
+    for (const range of ["bytes=0-3", "bytes=-4", "items=0-", "bytes=0-,5-"]) {
+        for (const method of ["GET", "HEAD"]) {
+            const whole = await worker.fetch(
+                request(path, { method, headers: { Range: range } }),
+                env,
+            );
+            assert.equal(whole.status, 200, `${method} ${range}`);
+            assert.equal(whole.headers.get("Content-Length"), String(data.length));
+            assert.equal(whole.headers.get("Content-Range"), null);
+        }
     }
 });
 

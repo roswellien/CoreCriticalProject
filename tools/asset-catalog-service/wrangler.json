@@ -7,7 +7,7 @@
   "assets": {
     "directory": "./assets",
     "binding": "ASSETS",
-    "run_worker_first": ["/packs/*"]
+    "run_worker_first": ["/packs", "/packs/*"]
   },
   "r2_buckets": [
     {

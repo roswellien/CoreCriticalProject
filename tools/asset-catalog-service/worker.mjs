@@ -17,7 +17,9 @@ const PACK_PATH =
 export default {
     async fetch(request, env) {
         const path = new URL(request.url).pathname;
-        if (!path.startsWith("/packs/")) return env.ASSETS.fetch(request);
+        // The bare folder is handled here too, so it never reaches static assets.
+        const packRoute = path === "/packs" || path.startsWith("/packs/");
+        if (!packRoute) return env.ASSETS.fetch(request);
 
         const headers = { "X-Content-Type-Options": "nosniff", "Cache-Control": "no-store" };
         if (!["GET", "HEAD"].includes(request.method))
@@ -47,11 +49,13 @@ export default {
         const requestedRange = request.headers.get("Range");
         const ifRange = request.headers.get("If-Range");
         // A changed object (If-Range mismatch) gets the whole body, so a stale partial file
-        // restarts instead of being stitched to different bytes.
-        if (requestedRange && (!ifRange || ifRange === info.httpEtag)) {
-            const rangeMatch = /^bytes=(\d+)-$/.exec(requestedRange);
-            const offset = rangeMatch ? Number(rangeMatch[1]) : NaN;
-            if (!Number.isSafeInteger(offset) || offset < 0 || offset >= info.size) {
+        // restarts instead of being stitched to different bytes. Only the open-ended form the
+        // launcher sends ("bytes=N-") is honoured; any other Range is ignored and the whole body
+        // is sent (RFC 9110 allows that), so browsers and download managers still work.
+        const rangeMatch = requestedRange ? /^bytes=(\d+)-$/.exec(requestedRange) : null;
+        if (rangeMatch && (!ifRange || ifRange === info.httpEtag)) {
+            const offset = Number(rangeMatch[1]);
+            if (!Number.isSafeInteger(offset) || offset >= info.size) {
                 responseHeaders.set("Content-Range", `bytes */${info.size}`);
                 responseHeaders.set("Cache-Control", "no-store");
                 return new Response(null, { status: 416, headers: responseHeaders });
