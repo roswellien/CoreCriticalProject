@@ -9,17 +9,34 @@ This folder is the starting point for anyone working on that system.
 - [Contracts](contracts.md): the five written agreements every part is built against.
 - [Workstreams](workstreams.md): who owns which folders, what depends on what, and the
   rules for changing a contract.
+- [Make a pack that adds a mech](guides/add-a-mech.md): a step-by-step guide for modders.
+- [Modular HUD design](hud-design.md): proposed named artwork, layout and data-only elements.
 
-Status on 2026-11-28: contracts 1, 3 and 4 are at version 1.1 and contract 2 at
-version 1.0, with schema files, example packs and a pack check for contract 1 and
-contract 4's kind table. Also built: the pack builder, schema 3 install and uninstall
-from a file in the launcher, the runtime reading gameplay payloads from the pack library,
-and pack skins keyed by model name. "What exists today" below describes the systems
-before that work and is kept as the starting point it was written from.
+Status on 2026-12-02: contract 1 is at version 1.3, contract 2 at 1.1, contract 3 at
+1.5 and contract 4 at 1.4. The Python pack check and the launcher's install check enforce typed HUD
+bindings, registry schemas, catalogue names, MW3H-v1 resources and byte limits, with
+authored examples and temporary limit tests. The runtime can read and resolve named HUD
+records, and the GPU HUD can look up and draw named artwork when given the resolved
+winners. Nothing selects packs or supplies those winners at start yet, so nothing is
+drawn from packs at startup, and the contextual report is pending. Also built: the base
+pack check and visual kind table, the pack builder, schema 3 install and uninstall from a
+file, runtime gameplay payload discovery, visual declaration discovery, the runtime
+binding HD models and skins from
+the packs listed in `visuals.txt`, content report 1.4 and skins keyed by model name.
+"What exists today" below is kept as the starting point it was written from.
 
 ## Decisions
 
 The owner made these on 2026-11-27. Treat them as settled.
+
+Owner update, 2026-12-01 (issue 761): launcher PLAY loads the ticked packs before
+Instant Action or multiplayer is played. There is no in-game ACCEPT step. The normal
+main menu opens. Each mode keeps its own ordered ticks; equal lists reuse the mounts,
+and different lists switch automatically with a quiet restart when entering that mode.
+PLAY passes `--launcher-ticks`: it mounts IA's saved ticks first, or MP's when IA is
+empty. With both empty, startup stays plain. Starting the stock campaign or Training
+uses a plain process when needed; leaving them returns to a plain main menu. Choosing
+IA or MP there loads its ticks again when needed. No gameplay ticks are combined or changed.
 
 1. **One pack, two possible payloads.** The asset pack is the only thing a player
    downloads, updates or installs. A pack may carry a gameplay payload, a visual payload,
@@ -31,9 +48,12 @@ The owner made these on 2026-11-27. Treat them as settled.
    dynamic lights, environments, UI artwork, music and cinematics stay as prepared
    payloads.
 4. **Where a newly installed gameplay pack is on by default:** Instant Action, multiplayer
-   and custom campaigns. Never the game's own campaign, unless the player ticks it there.
+   and custom campaigns. Launcher PLAY keeps the game's own campaign stock.
+   An explicitly modded campaign can still be played through the in-game MODS screen.
 5. **Where a player turns a pack on or off:** in the launcher and on the in-game MODS
    screen. Both read and write the runtime's own tick files, so they cannot disagree.
+   Which packs' visuals are on is a separate list the launcher writes (`visuals.txt`,
+   contract 2), and the MODS screen does not change it yet.
 6. **A new mech always has an original-format base model**, borrowed from a stock mech or
    shipped by the pack. The HD model sits on top. A mech with only an HD model is not
    allowed, because it would vanish for players with HD visuals off and would break
@@ -66,7 +86,9 @@ Documented in [modding.md](../../runtime/mw3-re/docs/modding.md), with every key
   (`campaign=`) and text (`strings.txt`). `needs=` and `conflicts=` warn and never block.
 - Mods are ticked per campaign entry and for Instant Action and multiplayer. Each entry
   keeps its ticks in `<write dir>\campaigns\<id>\mods.txt`
-  (`runtime/mw3-re/src/upgrades/mods/campaign_entries.cpp`). A plain start mounts no mod.
+  (`runtime/mw3-re/src/upgrades/mods/campaign_entries.cpp`). Launcher PLAY loads the
+  saved ticks automatically; a direct start without `--launcher-ticks` keeps the
+  existing opt-in behavior (`--entry`, `--mod` or in-game ACCEPT).
 - Saves record added mechs and weapons by name, and the multiplayer lobby compares a hash
   of the mounted gameplay files.
 
@@ -146,7 +168,8 @@ It is done when all of these hold, on a normal install with HD visuals on:
 4. A second pack that adds a different mech can be on at the same time (gap 1).
 5. A skin from the pack is listed for the mech and is drawn (gap 2).
 6. The game's own campaign started from the main menu is unchanged.
-7. Turning the pack off in the launcher shows it off on the in-game MODS screen, and the
-   other way round.
+7. Changing the pack's gameplay ticks in the launcher shows on the in-game MODS
+   screen, and the other way round. Which packs' visuals are on is set in the launcher
+   only.
 8. Uninstalling the pack leaves a saved pilot loadable, with a plain message about the
    missing mech.

@@ -1,0 +1,152 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "hud-artwork-v1.schema.json",
+  "title": "Named HUD artwork registry, schema version 1",
+  "description": "Artwork only. Contract 4 also requires resource and duplicate-name checks.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "profile",
+    "artwork"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": 1
+    },
+    "profile": {
+      "const": "modular-hud-v1"
+    },
+    "artwork": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 98,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "name",
+          "image"
+        ],
+        "properties": {
+          "name": {
+            "$ref": "#/$defs/artwork_name"
+          },
+          "image": {
+            "type": "string",
+            "minLength": 6,
+            "maxLength": 240,
+            "pattern": "^(?:(?!(?:[Cc][Oo][Nn](?:[Ii][Nn]\\$|[Oo][Uu][Tt]\\$)?|[Pp][Rr][Nn]|[Aa][Uu][Xx]|[Nn][Uu][Ll]|[Cc][Oo][Mm][0-9]|[Ll][Pp][Tt][0-9])(?:[.]|/|$))[^/\\\\\\x00-\\x1f\\x7f<>:\"|?*]*[^/\\\\\\x00-\\x1f\\x7f<>:\"|?*. ]/)*(?!(?:[Cc][Oo][Nn](?:[Ii][Nn]\\$|[Oo][Uu][Tt]\\$)?|[Pp][Rr][Nn]|[Aa][Uu][Xx]|[Nn][Uu][Ll]|[Cc][Oo][Mm][0-9]|[Ll][Pp][Tt][0-9])(?:[.]|/|$))[^/\\\\\\x00-\\x1f\\x7f<>:\"|?*]+[.]rgba(?![\\s\\S])",
+            "description": "Pack-root .rgba path. The typed checker must also enforce contract 1 filesystem rules."
+          }
+        }
+      }
+    }
+  },
+  "$defs": {
+    "artwork_name": {
+      "type": "string",
+      "maxLength": 64,
+      "enum": [
+        "compass/frame",
+        "compass/tape",
+        "coolant/frame",
+        "damage/background/blue",
+        "damage/background/green",
+        "damage/background/red",
+        "damage/ctorso/black",
+        "damage/ctorso/blue",
+        "damage/ctorso/green",
+        "damage/ctorso/red",
+        "damage/ctorso/yellow",
+        "damage/head/black",
+        "damage/head/blue",
+        "damage/head/green",
+        "damage/head/red",
+        "damage/head/yellow",
+        "damage/larm/black",
+        "damage/larm/blue",
+        "damage/larm/green",
+        "damage/larm/red",
+        "damage/larm/yellow",
+        "damage/lleg/black",
+        "damage/lleg/blue",
+        "damage/lleg/green",
+        "damage/lleg/red",
+        "damage/lleg/yellow",
+        "damage/ltorso/black",
+        "damage/ltorso/blue",
+        "damage/ltorso/green",
+        "damage/ltorso/red",
+        "damage/ltorso/yellow",
+        "damage/rarm/black",
+        "damage/rarm/blue",
+        "damage/rarm/green",
+        "damage/rarm/red",
+        "damage/rarm/yellow",
+        "damage/rleg/black",
+        "damage/rleg/blue",
+        "damage/rleg/green",
+        "damage/rleg/red",
+        "damage/rleg/yellow",
+        "damage/rtorso/black",
+        "damage/rtorso/blue",
+        "damage/rtorso/green",
+        "damage/rtorso/red",
+        "damage/rtorso/yellow",
+        "heat/arrow",
+        "heat/bar",
+        "heat/meter",
+        "jump-fuel/frame",
+        "radar/blip/mech/ally",
+        "radar/blip/mech/enemy",
+        "radar/blip/mech/other",
+        "radar/blip/target/ally",
+        "radar/blip/target/enemy",
+        "radar/blip/target/other",
+        "radar/blip/turret/ally",
+        "radar/blip/turret/enemy",
+        "radar/blip/turret/other",
+        "radar/blip/vehicle/ally",
+        "radar/blip/vehicle/enemy",
+        "radar/blip/vehicle/other",
+        "reticle/cant",
+        "reticle/off",
+        "reticle/on",
+        "reticle/over",
+        "speed/frame",
+        "status/light/green",
+        "status/light/red",
+        "status/light/yellow",
+        "target/arrow/ally/down",
+        "target/arrow/ally/left",
+        "target/arrow/ally/right",
+        "target/arrow/ally/up",
+        "target/arrow/enemy/down",
+        "target/arrow/enemy/left",
+        "target/arrow/enemy/right",
+        "target/arrow/enemy/up",
+        "target/arrow/other/down",
+        "target/arrow/other/left",
+        "target/arrow/other/right",
+        "target/arrow/other/up",
+        "waypoint/arrow/down",
+        "waypoint/arrow/left",
+        "waypoint/arrow/right",
+        "waypoint/arrow/up",
+        "waypoint/dock-arrow/down",
+        "waypoint/dock-arrow/left",
+        "waypoint/dock-arrow/right",
+        "waypoint/dock-arrow/up",
+        "waypoint/dock-icon",
+        "waypoint/icon",
+        "weapons/chain",
+        "weapons/select",
+        "zoom/cant",
+        "zoom/off",
+        "zoom/on",
+        "zoom/over"
+      ]
+    }
+  }
+}

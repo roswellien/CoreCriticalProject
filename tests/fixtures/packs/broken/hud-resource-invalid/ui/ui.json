@@ -1,0 +1,9 @@
+{
+  "schema_version": 2,
+  "payload_profile": "prepared-ui-v1",
+  "kind": "menu",
+  "sprites": {
+    "3ef3aac7c18e8f06": "ui/sprites/3ef3aac7c18e8f06.rgba"
+  },
+  "background": null
+}

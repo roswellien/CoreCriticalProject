@@ -71,7 +71,8 @@ python -B tools/benchmark/run.py --launcher-runtime $launcher --game-dir $game `
 
 Use a fresh output root for another run. The suite plays the four scenes once each, in
 the order of `fixtures/suite-benchmark.json`, and writes each scene's `summary.json` and
-`frames.csv` plus one `suite.json`.
+`frames.csv` plus one `suite.json`. Sun glare and lamp glows follow the effective
+Dynamic Lighting setting; there is no separate flare override in benchmark runs.
 
 ## Launcher Run benchmark button
 
@@ -91,7 +92,7 @@ The player picks one of two modes; `run.py` takes the same choice as `--mode`:
   upgraded models, skins or normal maps. Lighting and parallax are off, as are dynamic
   lighting, shadows, headlights, water detail and cloud detail. Anti-aliasing is off,
   anisotropic filtering is 1, the draw range is the original 800 with the game's own fog,
-  and flares use the original style. The night scene (c4mp2) gets no forced headlights
+  and sun glare and lamp glows are off with dynamic lighting. The night scene (c4mp2) gets no forced headlights
   in this mode, so it is dark.
 
 Both modes replay the same frozen logs.

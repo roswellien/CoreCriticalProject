@@ -51,7 +51,7 @@ class PreparedModels {
                             const std::vector<PreparedMaterialBinding> &materials = {});
     bool empty() const { return models_.empty(); }
     struct LoadedAssets {
-        std::size_t lods{}, normals{}, materials{}, skins{};
+        std::size_t lods{}, normals{}, materials{}, skins{}, pack_lods{};
     };
     LoadedAssets loaded_assets() const;
     std::uint64_t surface_decoded_bytes() const { return surface_budget_->used(); }
@@ -83,13 +83,15 @@ class PreparedModels {
 
   private:
     struct Model {
-        std::string source_asset;
+        std::string source_asset, pack;
         bool distance_lod{};
+        mutable bool disabled{};
         mutable bool warned_cross_lod_fallback{};
         mutable bool logged_guard_clearance{};
         mutable bool warned_skin_fallback{};
         mutable std::set<int32_t> logged_skins;
         std::map<int32_t, std::string> skins;
+        std::map<int32_t, std::shared_ptr<const ::platform::prepared::PackFileSet>> skin_sources;
         mutable std::set<int32_t> failed_skins;
         ::platform::prepared::Mesh mesh;
         ::platform::prepared::Textures textures;
@@ -97,6 +99,11 @@ class PreparedModels {
         std::shared_ptr<::mw34::materials::SurfaceMaterialPack> surface_materials;
         std::vector<std::shared_ptr<const ::mw34::materials::HeightBinding>> height_bindings;
     };
+    void disable_pack_model(const Model &, const std::exception &) const;
+    PreparedModelDraw draw_impl(const ::platform::ModelDrawContext &, bool, bool) const;
+    std::optional<::platform::prepared::Matrix> donor_headlight_socket_impl(
+        const ::platform::ModelDrawContext &, const std::string &,
+        std::vector<std::uintptr_t> *) const;
     const Model *model_for_asset(const std::string &source_asset) const;
     ::platform::prepared::Textures named_;
     std::vector<Model> models_;

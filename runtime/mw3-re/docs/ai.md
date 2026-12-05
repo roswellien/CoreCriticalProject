@@ -2842,7 +2842,11 @@ in the mode; `MechControls` gained the slots below):
 - **Its keys** (primary vt+0x1c 0x46a860; nothing while powered down):
   0x1b..0x1e pick lancemates 1..4 (the panel's 0x469060: a unit's +0x30
   bit 1 toggled, its vt+0x44 / +0x48), 0x1f..0x23 nothing, the rest the
-  player's (0x4274d0).
+  player's (0x4274d0). FIX (bug, #693): with fixes on, the lancemate select
+  commands 167..170 pick instead, and 0x1b..0x23 and the weapon groups
+  0x2c..0x30 do nothing (the groups not passed on to the mech either), so
+  moving the throttle presets no longer loses the picks (controls.md, The
+  lancemate select commands).
 - **The orders to those picked** (item L4c3, `pocket_order` in
   `mech3/lance_orders`): any lance order but 2 given in the mode goes to
   every unit on the panel (its +0x53c list, +0x70 of them) that is picked

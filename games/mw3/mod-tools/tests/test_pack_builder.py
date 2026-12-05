@@ -14,6 +14,8 @@ import json
 import os
 import shutil
 import stat
+import struct
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -102,6 +104,135 @@ class PackBuilderTests(unittest.TestCase):
         self.addCleanup(self.temporary.cleanup)
         self.root = Path(self.temporary.name)
         self.output = self.root / "out"
+
+
+    def named_source(self, name: str) -> Path:
+        registry = {"version": 1, "sounds": [{"name": f"mech_{name}", "set": "mech",
+                    "file": "audio/voice.wav", "voice": True}], "images": [
+                    {"name": f"icon_{name}_{color}", "file": "icons/own.zimg"}
+                    for color in ("red", "green", "yellow", "grey")]}
+        source = write_source(self.root / name, {
+            "schema_version": 3, "game_id": "mw3", "id": name, "name": name,
+            "version": "0.1.0", "gameplay": {"root": "mod"}}, {
+            "mod/mod.txt": f"name={name}\n",
+            "mod/zbd/named-overlays.json": json.dumps(registry)})
+        wave = struct.pack("<4sI4s4sIHHIIHH4sI", b"RIFF", 38, b"WAVE", b"fmt ", 16,
+                           1, 1, 8000, 8000, 1, 8, b"data", 2) + bytes([31, 31])
+        image = struct.pack("<IHHIHHBBH", 9, 1, 1, 0, 1, 0, 0, 255, 0xf800)
+        for relative, data in {"audio/voice.wav": wave, "icons/own.zimg": image}.items():
+            file = source / "mod" / relative
+            file.parent.mkdir(parents=True, exist_ok=True)
+            file.write_bytes(data)
+        return source
+
+    def test_named_overlay_packs_build_independently_and_check_clean(self) -> None:
+        for name in ("alpha", "beta"):
+            source = self.named_source(name)
+            before = tree_digest(source)
+            archive = pack_builder.build_pack(source, self.output)
+            extracted = unpack(archive, self.root / f"unpacked-{name}")
+            self.assertEqual(check_pack.check_pack(extracted), [])
+            registry = json.loads((extracted / "mod/zbd/named-overlays.json").read_text(encoding="utf-8"))
+            self.assertEqual([row["name"] for row in registry["sounds"]], [f"mech_{name}"])
+            self.assertEqual(len(registry["images"]), 4)
+            self.assertEqual(tree_digest(source), before)
+
+    def test_named_overlay_invalid_sources_produce_no_archive(self) -> None:
+        source = self.named_source("alpha")
+        registry_file = source / "mod/zbd/named-overlays.json"
+        good = registry_file.read_text(encoding="utf-8")
+        invalid = ["{", " " * 1_048_577,
+                   good.replace('"version": 1', '"version": 2'),
+                   good.replace('"version": 1', '"version": true'),
+                   good.replace('"version": 1', '"version": 1, "version": 1'),
+                   good.replace("icon_alpha_red", "icon_alpha_green"),
+                   good.replace('"voice": true', '"voice": 1'),
+                   good.replace("mech_alpha", "MECH_ALPHA")]
+        for file in ("../out.wav", "/out.wav", "C:/out.wav", "audio//voice.wav", "audio/con.wav",
+                     "audio/./voice.wav", "audio/voice..wav/", "audio/missing.wav"):
+            invalid.append(good.replace("audio/voice.wav", file))
+        many = json.loads(good)
+        many["sounds"] *= 257
+        invalid.append(json.dumps(many))
+        for index, raw in enumerate(invalid):
+            with self.subTest(case=index):
+                registry_file.write_text(raw, encoding="utf-8")
+                with self.assertRaises(pack_builder.PackBuildError) as raised:
+                    pack_builder.build_pack(source, self.output)
+                self.assertIn("named-overlay-invalid", {p.code for p in raised.exception.problems})
+                self.assertEqual(written_archives(self.output), [])
+        registry_file.write_text(good, encoding="utf-8")
+        image = source / "mod/icons/own.zimg"
+        wave = source / "mod/audio/voice.wav"
+        for file in (image, wave):
+            original = file.read_bytes()
+            bad = [b"bad", original + b"extra"]
+            if file == image:
+                # Matching-length bad index and a forbidden global palette.
+                bad.extend([original[:16] + b"\x01" + original[17:], b"\x19" + original[1:]])
+            bad.append(bytes(8 * 1024 * 1024 + 1))
+            for raw in bad:
+                with self.subTest(file=file.name, size=len(raw)):
+                    file.write_bytes(raw)
+                    with self.assertRaises(pack_builder.PackBuildError):
+                        pack_builder.build_pack(source, self.output)
+                    self.assertEqual(written_archives(self.output), [])
+            file.write_bytes(original)
+
+    def test_named_overlay_identifiers_refuse_trailing_newlines(self) -> None:
+        source = self.named_source("alpha")
+        registry_file = source / "mod/zbd/named-overlays.json"
+        good = json.loads(registry_file.read_text(encoding="utf-8"))
+        schema = json.loads((REPO_ROOT / "docs/packs/schemas/named-overlays-v1.schema.json").read_text(encoding="utf-8"))
+        for kind, field in (("sounds", "name"), ("sounds", "set"), ("images", "name")):
+            with self.subTest(kind=kind, field=field):
+                registry = json.loads(json.dumps(good))
+                registry[kind][0][field] += "\n"
+                self.assertTrue(check_pack.json_schema_subset.find_violations(registry, schema))
+                registry_file.write_text(json.dumps(registry), encoding="utf-8")
+                with self.assertRaises(pack_builder.PackBuildError):
+                    pack_builder.build_pack(source, self.output / kind / field)
+                self.assertEqual(written_archives(self.output / kind / field), [])
+
+    def test_named_overlay_dot_only_extensions_are_refused(self) -> None:
+        source = self.named_source("alpha")
+        registry_file = source / "mod/zbd/named-overlays.json"
+        good = json.loads(registry_file.read_text(encoding="utf-8"))
+        for kind, relative, original in (("sounds", "audio/.wav", "audio/voice.wav"),
+                                         ("images", "icons/.zimg", "icons/own.zimg")):
+            with self.subTest(kind=kind):
+                registry = json.loads(json.dumps(good))
+                registry[kind][0]["file"] = relative
+                (source / "mod" / relative).write_bytes((source / "mod" / original).read_bytes())
+                registry_file.write_text(json.dumps(registry), encoding="utf-8")
+                with self.assertRaises(pack_builder.PackBuildError):
+                    pack_builder.build_pack(source, self.output / kind)
+                self.assertEqual(written_archives(self.output / kind), [])
+
+    def test_named_overlay_checker_refuses_internal_and_broken_directory_links(self) -> None:
+        source = self.named_source("alpha")
+        target = source / "mod/linked-target"
+        target.mkdir()
+        link = source / "mod/linked"
+        try:
+            os.symlink(target, link, target_is_directory=True)
+        except OSError as error:
+            if os.name != "nt":
+                self.skipTest(f"cannot create a directory link: {error}")
+            result = subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(target)],
+                                    capture_output=True, text=True)
+            if result.returncode:
+                self.skipTest(f"cannot create a junction: {result.stderr}")
+        # Explicit removal avoids following junction targets during fixture cleanup.
+        self.addCleanup(lambda: os.rmdir(link) if os.name == "nt" else link.unlink())
+        # Simulate Python 3.11, where Path.is_junction is unavailable.
+        with unittest.mock.patch.object(Path, "is_junction", return_value=False, create=True), self.assertRaises(ValueError):
+            check_pack._refuse_links(source, "mod/linked/voice.wav", "named media")
+        # A broken parent junction must not make a registry look simply absent.
+        target.rmdir()
+        manifest = {"gameplay": {"root": "mod/linked"}}
+        problems = check_pack._named_overlay_problems(source, manifest, {})
+        self.assertEqual([problem.code for problem in problems], ["named-overlay-invalid"])
 
     def test_valid_example_packs_build_unpack_and_check_clean(self) -> None:
         for fixture in sorted((EXAMPLES / "valid").iterdir()):
@@ -503,6 +634,78 @@ class PackBuilderTests(unittest.TestCase):
                 "campaigns": ["Backslash Campaign"],
             },
         )
+
+    def stock_share_source(self) -> tuple[Path, Path]:
+        source = write_source(self.root / "shares", {
+            "schema_version": 3, "game_id": "mw3", "id": "shares", "name": "Shares",
+            "version": "0.1.0", "gameplay": {"root": "mod"}}, {
+            "mod/mod.txt": "name=Shares\nmech=alpha tech=clan mass=70 class=heavy model=alpha\n",
+            "mod/zbd/mech-stock-shares.json": json.dumps({"version": 1, "shares": [
+                {"mech": "alpha", "kind": "voice", "slot": "model", "stock": "mech_thor"}]})})
+        stock = self.root / "stock"
+        (stock / "zbd").mkdir(parents=True)
+        (stock / "zbd/sounds.zrd").write_text(
+            '\"SYNTAX\" (2) \"SETS\" (\"mech\" ((\"mech_thor\" \"voice.wav\")))', encoding="utf-8")
+        wave = struct.pack("<4sI4s4sIHHIIHH4sI", b"RIFF", 38, b"WAVE", b"fmt ", 16,
+                           1, 1, 8000, 8000, 1, 8, b"data", 2) + bytes([31, 31])
+        (stock / "zbd/voice.wav").write_bytes(wave)
+        return source, stock
+
+    def test_stock_shares_cannot_package_without_native_resolution(self) -> None:
+        source, _ = self.stock_share_source()
+        with self.assertRaises(pack_builder.PackBuildError) as refused:
+            pack_builder.build_pack(source, self.output)
+        self.assertEqual([p.code for p in refused.exception.problems], ["stock-share-invalid"])
+        self.assertIn("resolution not verified", str(refused.exception))
+        self.assertEqual(list(self.output.glob("*.mw3pack")), [])
+
+    @unittest.skipUnless(os.environ.get("MW3_STOCK_SHARE_RUNTIME"), "requires built native runtime")
+    def test_stock_shares_refuse_missing_or_invalid_native_inputs(self) -> None:
+        source, stock = self.stock_share_source()
+        runtime = Path(os.environ["MW3_STOCK_SHARE_RUNTIME"])
+        invalid_runtime = self.root / "invalid-runtime.exe"
+        invalid_runtime.write_bytes(b"not an executable")
+        cases = [
+            (None, stock),
+            (self.root / "missing-runtime.exe", stock),
+            (invalid_runtime, stock),
+            (runtime, None),
+            (runtime, self.root / "missing-stock"),
+        ]
+        for index, (native_runtime, stock_root) in enumerate(cases):
+            with self.subTest(native_runtime=native_runtime, stock_root=stock_root):
+                destination = self.root / f"invalid-input-{index}"
+                with self.assertRaises(pack_builder.PackBuildError) as refused:
+                    pack_builder.build_pack(source, destination,
+                                            native_runtime=native_runtime, stock_root=stock_root)
+                self.assertEqual([p.code for p in refused.exception.problems], ["stock-share-invalid"])
+                self.assertEqual(list(destination.glob("*.mw3pack")), [])
+
+    @unittest.skipUnless(os.environ.get("MW3_STOCK_SHARE_RUNTIME"), "requires built native runtime")
+    def test_stock_shares_build_and_refuse_with_real_native_readers(self) -> None:
+        source, stock = self.stock_share_source()
+        runtime = Path(os.environ["MW3_STOCK_SHARE_RUNTIME"])
+        before, stock_before = tree_digest(source), tree_digest(stock)
+        archive = pack_builder.build_pack(source, self.output, native_runtime=runtime, stock_root=stock)
+        extracted = unpack(archive, self.root / "unpacked")
+        self.assertEqual(check_pack.check_pack(extracted, native_runtime=runtime, stock_root=stock), [])
+        with zipfile.ZipFile(archive) as packed:
+            self.assertEqual(set(packed.namelist()), {"pack.json", "mod/mod.txt", "mod/zbd/mech-stock-shares.json"})
+        self.assertEqual(tree_digest(source), before)
+        self.assertEqual(tree_digest(stock), stock_before)
+        registry = source / "mod/zbd/mech-stock-shares.json"
+        good = registry.read_text(encoding="utf-8")
+        cases = ["{}", good.replace("mech_thor", "missing"), good.replace('"version": 1', '"version": 2'),
+                 good.replace('"slot": "model"', '"slot": "bad"'), good.replace('"mech": "alpha"', '"mech": "thor"')]
+        for index, bad in enumerate(cases):
+            with self.subTest(registry=bad):
+                registry.write_text(bad, encoding="utf-8")
+                destination = self.root / f"refused-{index}"
+                with self.assertRaises(pack_builder.PackBuildError) as refused:
+                    pack_builder.build_pack(source, destination, native_runtime=runtime, stock_root=stock)
+                self.assertEqual([p.code for p in refused.exception.problems], ["stock-share-invalid"])
+                self.assertEqual(list(destination.glob("*.mw3pack")), [])
+        self.assertEqual(tree_digest(stock), stock_before)
 
 
 if __name__ == "__main__":

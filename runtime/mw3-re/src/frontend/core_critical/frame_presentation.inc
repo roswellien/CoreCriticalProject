@@ -1,21 +1,33 @@
 void present() override {
+  if (bridge_config_.lens_flare && !std::exchange(flare_world_drawn_, false))
+    reset_lens_flare_history();
   auto* benchmark = benchmark_run_ && benchmark_run_->armed() ? benchmark_run_ : nullptr;
   const auto playback_time = std::exchange(benchmark_time_, std::nullopt);
   const auto reject = [&](const char* reason) {
     if (benchmark) benchmark->invalidate(benchmark->next_frame(playback_time.value_or(0)), reason);
   };
   if (benchmark && (!playback_time || !window_bound_ || !worker_ || !native_wsi_)) {
+    discard_gameplay_frame();
     reject("presentation outside the benchmark resident worker path");
     return;
   }
   if (benchmark && (benchmark->failed() ||
-                    (!benchmark->strict() && benchmark->elapsed() >= benchmark->scene.end())))
+                    (!benchmark->strict() && benchmark->elapsed() >= benchmark->scene.end()))) {
+    discard_gameplay_frame();
     return;
+  }
   mw34::timing::PresentBoundaryScope<mw34::timing::ProducerResourceTiming>
       producer_timing_scope(producer_resource_timing_);
   if (editor_source_ || editor_present_active_) require_editor_producer();
   flush();
   complete_local_light_packets();
+  if (gameplay_frame_) {
+    submit_renderer_step([this] {
+      renderer_->end_gameplay_world();
+      renderer_->reset_gameplay_world();
+    });
+    gameplay_frame_ = false;
+  }
   // Retire one active-to-closed transition even during a capture/hidden frame.
   // Peek cannot create a CPU context or admit filesystem paths.
   if (editor_present_active_) {
@@ -27,6 +39,8 @@ void present() override {
     }
   }
   if (!resident_width_) {
+    // Ours (#781): never substitute the previous resident image for a missing frame.
+    if (png_capture_pending()) fail_png_capture("Screenshot has no completed Vulkan frame");
     reject("no resident frame");
     return;
   }
@@ -35,6 +49,12 @@ void present() override {
     if (benchmark) return;
     save_capture();
     return;
+  }
+  // Ours (#781): read_back serializes after this frame's submitted packets and resolves
+  // to output size. Only owned pixels leave the producer; presentation still follows.
+  if (png_capture_pending()) {
+    if (benchmark) fail_png_capture("Screenshot capture is unavailable during benchmark playback");
+    else capture_png_frame();
   }
   const auto window_state =
       window_state_tracker_
@@ -76,7 +96,7 @@ void present() override {
     window_bound_ = renderer_->presents != before;
     presented_frames_ += renderer_->presents - before;
     if (window_bound_ && !presented_) {
-      std::fprintf(stderr, "%s first frame: %s (upload)\n", driver_name(),
+      MW3_LOG(I, "%s first frame: %s (upload)\n", driver_name(),
                    renderer_->device_name.c_str());
       sdlfe::mark_ready();
     }
@@ -168,7 +188,7 @@ void present() override {
     }
   }
   if (!reported_resident_ && resident_draws_.load()) {
-    std::fprintf(stderr, "%s resident frame: %llu Vulkan draws\n",
+    MW3_LOG(I, "%s resident frame: %llu Vulkan draws\n",
                  driver_name(),
                  static_cast<unsigned long long>(resident_draws_.load()));
     reported_resident_ = true;

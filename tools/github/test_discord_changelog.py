@@ -219,6 +219,121 @@ class ChangelogTests(unittest.TestCase):
                 send.assert_not_called()
                 self.assertIn("Dry run", output.getvalue())
 
+    def test_queue_accepts_exactly_one_owner_payload_for_today(self):
+        def record(day=DAY, author=dc.QUEUE_OWNER_ID, value=None):
+            if value is None:
+                value = {"version": "1.0.62-preview", "updates": ["Fixed X"], "known_issues": []}
+            return {
+                "user": {"id": author}, "author_association": "OWNER",
+                "body": f"<!-- corecritical-discord-nightly:{day} -->\n" + json.dumps(value),
+                "created_at": f"{day}T19:00:00Z",
+            }
+
+        today = record()
+        result = dc.staged_inputs([record("2026-11-25"), today, record(author=123)], DAY)
+        self.assertEqual(result["version"], "1.0.62-preview")
+        self.assertTrue(result["live"])
+        self.assertIsNone(dc.staged_inputs([record(value={"skip": True})], DAY))
+        for comments in (
+            [], [today, today], [record(author=123)], [record("2026-11-25")],
+            [{**today, "created_at": f"{DAY}T04:00:00Z"}], [{**today, "created_at": None}],
+            [record(value={"skip": 1})], [record(value={"version": "1.0.62-preview"})],
+            [record(value={"version": "invalid", "updates": ["x"], "known_issues": []})],
+            [record("2026-11-25")] * 99 + [today],
+        ):
+            with self.subTest(count=len(comments)), self.assertRaises(dc.ChangelogError):
+                dc.staged_inputs(comments, DAY)
+
+    def test_collection_requires_locked_issue(self):
+        env = {
+            "GITHUB_EVENT_NAME": "schedule", "GITHUB_REPOSITORY": dc.REPO,
+            "GITHUB_REF": dc.REF, "GITHUB_RUN_ATTEMPT": "1", "GH_TOKEN": "fixture",
+        }
+        request = Mock(return_value={"locked": False})
+        with self.assertRaisesRegex(dc.ChangelogError, "must be locked"):
+            dc.collect_nightly(DAY, env, request)
+        request.assert_called_once()
+        request = Mock(side_effect=[{"locked": True}, [{
+            "user": {"id": dc.QUEUE_OWNER_ID}, "author_association": "OWNER",
+            "created_at": f"{DAY}T19:00:00Z",
+            "body": f"<!-- corecritical-discord-nightly:{DAY} -->\n" + json.dumps({"skip": True}),
+        }]])
+        self.assertIsNone(dc.collect_nightly(DAY, env, request))
+        self.assertIn(f"/issues/{dc.QUEUE_ISSUE}/comments?", request.call_args.args[0])
+
+    def test_only_explicit_rate_limit_retries_and_rechecks_destination(self):
+        request = Mock(side_effect=[listing(42), TARGET, dc.DiscordRateLimit(1.5), listing(42), TARGET, RECEIPT])
+        sleep = Mock()
+        self.assertTrue(dc.send_once(NAME, DAY, "42", "token", WEBHOOK, {}, request, lambda: DAY, sleep))
+        sleep.assert_called_once_with(1.75)
+        self.assertEqual(request.call_count, 6)
+        request = Mock(side_effect=[listing(42), TARGET, dc.DiscordRateLimit(1.5), listing(42), TARGET, dc.DiscordRateLimit(1.5)])
+        with self.assertRaisesRegex(dc.ChangelogError, "both attempts"):
+            dc.send_once(NAME, DAY, "42", "token", WEBHOOK, {}, request, lambda: DAY, Mock())
+        self.assertEqual(request.call_count, 6)
+
+    def test_rate_limit_header_is_scoped_and_bounded(self):
+        for url, headers, expected in (
+            (WEBHOOK + "?wait=true", {"Retry-After": "1.5"}, dc.DiscordRateLimit),
+            (WEBHOOK, {"Retry-After": "999"}, dc.ChangelogError),
+            ("https://api.github.com/example", {"Retry-After": "1.5"}, dc.ChangelogError),
+        ):
+            with patch.object(dc.urllib.request, "build_opener") as build:
+                build.return_value.open.side_effect = urllib.error.HTTPError(url, 429, url, headers, None)
+                with self.assertRaises(expected) as caught:
+                    dc.read_json(url, payload={})
+                self.assertIs(type(caught.exception), expected)
+                self.assertNotIn(url, str(caught.exception))
+
+    def test_collect_dry_validates_without_webhook_or_reservation(self):
+        env = {
+            "GITHUB_EVENT_NAME": "schedule", "GITHUB_REPOSITORY": dc.REPO,
+            "GITHUB_REF": dc.REF, "GITHUB_RUN_ATTEMPT": "1",
+        }
+        response = {**grouped(updates=["Fixed X"]), "live": True}
+        with (
+            patch.dict(dc.os.environ, env, clear=True),
+            patch.object(dc, "today_mountain", return_value=DAY),
+            patch.object(dc, "collect_nightly", return_value=response),
+            patch.object(dc, "check_webhook") as webhook,
+            patch.object(dc, "reservations") as reservation,
+            patch.object(dc, "action_output") as output,
+        ):
+            dc.main(["sender", "collect"])
+            webhook.assert_not_called()
+            reservation.assert_not_called()
+            self.assertEqual(output.call_args_list[0].args, ("ready", "true"))
+            self.assertEqual(json.loads(output.call_args_list[1].args[1]), response)
+
+    def test_nightly_context_requires_activation_and_first_run(self):
+        env = {
+            "GITHUB_EVENT_NAME": "schedule", "GITHUB_REPOSITORY": dc.REPO,
+            "GITHUB_REF": dc.REF, "GITHUB_RUN_ATTEMPT": "1", "NIGHTLY_LIVE": "true",
+        }
+        dc.check_live_context({"live": True}, env)
+        for wrong in ({"NIGHTLY_LIVE": ""}, {"GITHUB_RUN_ATTEMPT": "2"}, {"GITHUB_EVENT_NAME": "push"}):
+            with self.assertRaises(dc.ChangelogError):
+                dc.check_live_context({"live": True}, {**env, **wrong})
+
+    def test_scheduled_recovery_skips_existing_reservation(self):
+        data = {**grouped(updates=["Fixed X"]), "live": True}
+        env = {
+            "GITHUB_EVENT_NAME": "schedule", "GITHUB_REPOSITORY": dc.REPO, "GITHUB_REF": dc.REF,
+            "GITHUB_RUN_ATTEMPT": "1", "NIGHTLY_LIVE": "true", "NIGHTLY_INPUTS": json.dumps(data),
+        }
+        with (
+            patch.dict(dc.os.environ, env, clear=True),
+            patch.object(dc, "today_mountain", return_value=DAY),
+            patch.object(dc, "reservations", return_value=[42]),
+            patch.object(dc, "check_webhook") as check_webhook,
+            patch.object(dc, "send_once") as send,
+            patch.object(dc, "action_output") as output,
+        ):
+            dc.main(["sender", "reserve"])
+            check_webhook.assert_not_called()
+            send.assert_not_called()
+            output.assert_called_once_with("send", "false")
+
     def test_mountain_date_in_winter_and_summer(self):
         datetime = dt.datetime
         for month, date in ((1, "2026-01-14"), (7, "2026-07-14")):

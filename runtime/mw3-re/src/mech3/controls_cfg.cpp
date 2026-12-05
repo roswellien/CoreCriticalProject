@@ -8,6 +8,7 @@
 #include "crt/msvc_string.h"
 #include "gamez/zinput/zinput.h"
 #include "gamez/zreader/zreader.h"
+#include "gamez/zutil/zfix.h"
 #include "gamez/zutil/zutl_msg.h"
 #include "gamez/zutil/zutl_path.h"
 #include "mech3/options.h"
@@ -309,6 +310,10 @@ void controls_load(const char* path) {
       zrdr::Node* e = &keys->list[i];
       const char* name = entry_name(e);
       if (!name) continue;
+      // FIX (bug): a name the game doesn't know was added as command 0, whose
+      // binding took its keys from the commands that had them (a launcher's
+      // CMD_LANCE_SELECT1 stripped 1 from THROTTLE1). Skipped (docs/fixes.md).
+      if (zfix::options().fixed && g_setup.names.find(name) == g_setup.names.end()) continue;
       const int32_t cmd = controls_command(name);
       const uint32_t keya = controls_read_binding(e, "keya");
       const uint32_t keyb = controls_read_binding(e, "keyb");

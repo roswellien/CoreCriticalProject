@@ -3,12 +3,36 @@ using MW3RemasterLauncher.Core;
 using System.Text.Json.Nodes;
 using MW3RemasterLauncherTests;
 
+if (args.Length is 5 or 7 or 9 && args[0] == "--native-session-fixture")
+{
+    Environment.ExitCode = await NativeSessionChecks.RunFixture(args);
+    return;
+}
+if (args.Length is 1 or 2 && args[0] == "--native-session-only")
+{
+    await NativeSessionChecks.Run(args.Length == 2 ? args[1] : null);
+    return;
+}
+
 // Manual check (#503): run one AI Arena match through the launcher's own catalog,
 // validation and native launch path, with the player's saved settings and packs.
 // Usage: --run-arena-match SETUP.ccarena.json LAUNCHER_DIR
 if (args.Length == 3 && args[0] == "--run-arena-match")
 {
     await ArenaSetupChecks.RunManualMatch(args[1], args[2]);
+    return;
+}
+
+// Manual check (#521): read a game's mw3.log the way a playtest report does, to see
+// the header the game's lines fill and the health lines the upload leads with.
+// Usage: --read-game-log MW3_LOG
+if (args.Length == 2 && args[0] == "--read-game-log")
+{
+    var header = ReportHeader.Build(args[1], Array.Empty<PackManifest>(), Array.Empty<string>(), Array.Empty<string>());
+    Console.WriteLine(System.Text.Json.JsonSerializer.Serialize(header,
+        new System.Text.Json.JsonSerializerOptions(System.Text.Json.JsonSerializerDefaults.Web) { WriteIndented = true }));
+    foreach (var line in GameProblemsLog.LastHealthLines(File.ReadAllText(args[1]), 20))
+        Console.WriteLine(line);
     return;
 }
 
@@ -48,9 +72,20 @@ if (args.Length == 2 && args[0] == "--pack-contract-codes")
     Console.WriteLine(System.Text.Json.JsonSerializer.Serialize(codes));
     return;
 }
+if (args.Length is 1 or 2 && args[0] == "--pack-visuals-only")
+{
+    PackVisualsListChecks.Run(args.Length == 2 ? args[1] : null);
+    return;
+}
+if (args.Length == 2 && args[0] == "--pack-visuals-fixture")
+{
+    PackVisualsListChecks.WriteFixture(args[1]);
+    return;
+}
 if (args.Length == 1 && args[0] == "--pack-storage-only") { PackStorageChecks.Run(); return; }
 if (args.Length == 1 && args[0] == "--pack-entry-ticks-only") { PackEntryTickChecks.Run(); return; }
 if (args.Length == 1 && args[0] == "--content-report-only") { await ContentReportChecks.Run(); return; }
+if (args.Length == 2 && args[0] == "--check-pack-rows") { ContentReportChecks.RunPackRows(args[1]); return; }
 if (args.Length == 1 && args[0] == "--pack-schema-embedded-only") { PackContractChecks.CheckEmbeddedSchema(); return; }
 if(args.Length==1 && args[0]=="--pack-contracts-only") { PackContractChecks.Run(); return; }
 
@@ -423,7 +458,7 @@ if (args.Length == 3 && args[0] == "--export-current-report")
     var currentSettings = new SettingsManager(args[1]);
     var currentPacks = new PackManager(LauncherPaths.DataRoot);
     currentPacks.RefreshPacks(currentSettings.Current.ActivePacks);
-    PlaytestDiagnostics.Export(args[2], currentSettings.Current, currentPacks.Packs,
+    ReportExport.Export(args[2], currentSettings.Current, currentPacks.Packs,
         LauncherPaths.LatestLaunchLog(), args[1]);
     Console.WriteLine("Local support export passed: " + args[2]);
     return;
@@ -458,6 +493,7 @@ MusicPackChecks.Run();
 GraphicsPreferencesChecks.Run();
 ArtworkCinematicChecks.Run();
 PlaytestSupportChecks.Run();
+await NativeSessionChecks.Run();
 GameInstallationChecks.Run();
 GameValidatorChecks.Run();
 OriginalSupportChecks.Run();

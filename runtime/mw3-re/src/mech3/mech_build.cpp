@@ -189,6 +189,9 @@ void mech_rebuild(Mech& m, int32_t roster, const char* name) {
   char nm[64] = {}, skin[64] = {};
   if (name) std::snprintf(nm, sizeof nm, "%s", name);
   if (const auto* old = static_cast<const Skin*>(m.decals); old && old->name) std::snprintf(skin, sizeof skin, "%s", old->name);
+  // Saved before the release below: the stable identity keeps same-name skins apart.
+  std::string skin_id;
+  if (const auto* old = static_cast<const Skin*>(m.decals)) skin_id = old->selection_id;
   if (!cfg) cfg = mech_data_config(*data, 0);  // 0x00432950
   if (ctl && cfg) {
     m.release();
@@ -197,7 +200,13 @@ void mech_rebuild(Mech& m, int32_t roster, const char* name) {
     mech_construct(m, data, ctl, cfg, nm);
   }
   const MechDfn* dfn = g_hooks->dfn(m.pilot ? m.pilot->roster : roster);  // 0x004846a0
-  mech_set_skin(m, dfn && dfn->skins ? dfn->skins->named(skin) : nullptr);  // 0x00475b00, 0x00414390
+  Skin* pick = nullptr;
+  if (dfn && dfn->skins) {
+    if (m.pilot && m.pilot->roster != own) pick = dfn->skins->resolve_selection({});
+    else if (!skin_id.empty()) pick = dfn->skins->resolve_selection(skin_id);
+    else pick = dfn->skins->named(skin);  // legacy: an old skin with no identity, 0x00475b00
+  }
+  mech_set_skin(m, pick);  // 0x00414390
   m.hud_fall = &m == world().mission_player ? 0 : 1;  // 0x0041ca30(0)
 }
 

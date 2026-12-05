@@ -2,12 +2,14 @@
 // differential test cannot reach (the original crashes or hangs there).
 #include <cstdio>
 #include <cstring>
+#include <algorithm>
 #include <array>
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
 #include <sstream>
 #include <string>
+#include <vector>
 
 #include "check.h"
 #include "frontend/sdl/input_bindings.h"
@@ -60,7 +62,8 @@ class SettingsMapHost final : public zin::Host {
 };
 
 constexpr int kZoomLock = 0x15, kNextWeapon = 0x25, kPreviousWeapon = 0x26;
-std::array<int, 167> calls{};
+constexpr int kLanceSelect1 = 167;  // the first command past the saved map (#693)
+std::array<int, 167 + zin::kExtraCommands> calls{};
 void count_command(int32_t cmd) { ++calls[cmd]; }
 
 class ScopedInput final : public platform::Input {
@@ -104,13 +107,14 @@ class ScopedInput final : public platform::Input {
   int32_t joystick_state(platform::JoyState*) override { return 0; }
   bool command_has_extended_binding(int32_t cmd) const override { return cmd == 0x3d && extended_fire; }
   bool extended_command_pressed(int32_t cmd) const override {
-    return weapon_edges && (cmd == kNextWeapon || cmd == kPreviousWeapon);
+    return (weapon_edges && (cmd == kNextWeapon || cmd == kPreviousWeapon)) ||
+           (lancemate_edge && cmd == kLanceSelect1);
   }
   uint32_t command_state(int32_t cmd) override { return cmd == kNextWeapon ? overlay : 0; }
   bool key_suppressed(uint32_t scan) const override { return suppress && scan == 0x11; }
   bool mouse_suppressed(int32_t id) const override { return suppress && id == 3; }
 
-  bool extended_fire = false, weapon_edges = false, suppress = false;
+  bool extended_fire = false, weapon_edges = false, lancemate_edge = false, suppress = false;
   bool saw_text = false, saw_enabled = false;
   uint32_t overlay = 0;
   platform::MouseState mouse{}, snapshot_mouse{};
@@ -330,6 +334,10 @@ TEST(zreader_text_files) {
 }
 
 TEST(controls_input_file_format) {
+  // Ours (#781): frontend rows do not change original or extra command dimensions.
+  static_assert(sdlfe::InputBindingConfig::kOriginalCommands == 167);
+  static_assert(zin::kExtraCommands == 4);
+  static_assert(sdlfe::InputBindingConfig::kCommandCount == 171);
   const auto config = read_fixture("\r\n CC_MW3_INPUT_V1\r\nMOUSE 1 4\nMOUSE 166 5\n"
                                    "MOUSE 37 6\nMOUSE 38 7\nCOMBO 13 1 2 K:11 K:0x39\r\n"
                                    "COMBO 15 0 3 M:1 K:01 K:FF");
@@ -348,7 +356,7 @@ TEST(controls_input_file_format) {
                               "#comment\nCC_MW3_INPUT_V1"})
     EXPECT(rejects([&] { read_fixture(invalid); }));
   for (const auto* row : {
-           "#comment", "KEY 1 4", "MOUSE", "MOUSE 1", "MOUSE 0 4", "MOUSE 167 4", "MOUSE -1 4",
+           "#comment", "KEY 1 4", "MOUSE", "MOUSE 1", "MOUSE 0 4", "MOUSE 171 4", "MOUSE -1 4",
            "MOUSE +1 4", "MOUSE 4294967296 4", "MOUSE 1x 4", "MOUSE 1 3", "MOUSE 1 8",
            "MOUSE 1 5x", "MOUSE 1 4 extra", "MOUSE 1\n4", "MOUSE 1 4\nMOUSE 2 4",
            "COMBO 0 1 2 M:1 M:2", "COMBO 167 1 2 M:1 M:2", "COMBO 1 2 2 M:1 M:2",
@@ -367,6 +375,232 @@ TEST(controls_input_file_format) {
   }
   EXPECT(read_fixture(rows).binding_count() == 64);
   EXPECT(rejects([&] { read_fixture(rows + "COMBO 2 0 2 M:4 M:5"); }));
+
+  // Ours (#781): each omitted frontend row retains its own default in V1.
+  using Config = sdlfe::InputBindingConfig;
+  for (const Config& defaults : {Config{}, read_fixture(kInputHeader), config}) {
+    const auto& hotkeys = defaults.photo_hotkeys();
+    EXPECT(hotkeys.photo.scan == 0x57 && hotkeys.photo.mods == 0);
+    EXPECT(hotkeys.screenshot.scan == 0x43 && hotkeys.screenshot.mods == 0);
+  }
+  const auto photo_only = read_fixture(kInputHeader + "HOTKEY PHOTO 4 K:0x58\n");
+  EXPECT(photo_only.photo_hotkeys().photo.scan == 0x58 &&
+         photo_only.photo_hotkeys().photo.mods == 4);
+  EXPECT(photo_only.photo_hotkeys().screenshot.scan == 0x43 &&
+         photo_only.photo_hotkeys().screenshot.mods == 0);
+  EXPECT(photo_only.binding_count() == 0 && photo_only.mouse_wheel_mask() == 0);
+  for (int command = 0; command < 171; ++command) EXPECT(!photo_only.has_command_binding(command));
+  const auto screenshot_only = read_fixture(kInputHeader + "HOTKEY SCREENSHOT 2 K:58\n");
+  EXPECT(screenshot_only.photo_hotkeys().photo.scan == 0x57 &&
+         screenshot_only.photo_hotkeys().photo.mods == 0);
+  EXPECT(screenshot_only.photo_hotkeys().screenshot.scan == 0x58 &&
+         screenshot_only.photo_hotkeys().screenshot.mods == 2);
+  for (unsigned modifiers = 0; modifiers <= 7; ++modifiers) {
+    const auto custom = read_fixture(kInputHeader + "HOTKEY PHOTO " + std::to_string(modifiers) +
+                                     " K:58\nHOTKEY SCREENSHOT 0 K:3B\n");
+    EXPECT(custom.photo_hotkeys().photo.scan == 0x58 && custom.photo_hotkeys().photo.mods == modifiers);
+    EXPECT(custom.photo_hotkeys().screenshot.scan == 0x3b);
+  }
+  for (const auto* row : {
+           "HOTKEY", "HOTKEY PHOTO", "HOTKEY PHOTO 0", "HOTKEY UNKNOWN 0 K:58",
+           "HOTKEY photo 0 K:58", "HOTKEY PHOTO NONE", "HOTKEY PHOTO -1 K:58",
+           "HOTKEY PHOTO +1 K:58", "HOTKEY PHOTO 8 K:58", "HOTKEY PHOTO 1x K:58",
+           "HOTKEY PHOTO 4294967296 K:58", "HOTKEY PHOTO 0 M:4", "HOTKEY PHOTO 0 K:0",
+           "HOTKEY PHOTO 0 K:100", "HOTKEY PHOTO 0 K:0x", "HOTKEY PHOTO 0 K:1g",
+           "HOTKEY PHOTO 0 K:44", "HOTKEY SCREENSHOT 7 K:44", "HOTKEY PHOTO 0 K:58 extra",
+           "HOTKEY SCREENSHOT 0 K:58\r", "HOTKEY PHOTO 0 K:58\nHOTKEY PHOTO 0 K:58",
+           "HOTKEY SCREENSHOT 0 K:58\nHOTKEY SCREENSHOT 2 K:3B",
+           "HOTKEY PHOTO 0 K:43", "HOTKEY SCREENSHOT 0 K:57",
+           "HOTKEY PHOTO 2 K:58\nHOTKEY SCREENSHOT 2 K:58"})
+    EXPECT(rejects([&] { read_fixture(kInputHeader + row); }));
+
+  // The final configuration determines conflicts, regardless of row order.
+  struct ConflictCase { const char* hotkey; const char* binding; const char* message; };
+  for (const ConflictCase conflict : {
+           ConflictCase{"HOTKEY PHOTO 0 K:02\n", "", "PHOTO hotkey conflicts with lancemate"},
+           ConflictCase{"HOTKEY SCREENSHOT 4 K:58\n", "KEY 167 4 K:58\n",
+                        "SCREENSHOT hotkey conflicts with lancemate"},
+           ConflictCase{"HOTKEY PHOTO 2 K:58\n", "COMBO 13 1 2 K:1D K:58\n",
+                        "PHOTO hotkey conflicts with game combo"},
+           ConflictCase{"HOTKEY SCREENSHOT 6 K:58\n", "COMBO 13 0 3 K:58 K:9D K:36\n",
+                        "SCREENSHOT hotkey conflicts with game combo"},
+           ConflictCase{"HOTKEY PHOTO 1 K:58\n", "COMBO 13 0 3 K:B8 M:1 K:58\n",
+                        "PHOTO hotkey conflicts with game combo"}}) {
+    for (bool hotkey_first : {false, true}) {
+      try {
+        read_fixture(kInputHeader + (hotkey_first ? std::string(conflict.hotkey) + conflict.binding
+                                                 : std::string(conflict.binding) + conflict.hotkey));
+        EXPECT(false);
+      } catch (const std::runtime_error& error) {
+        EXPECT(std::string(error.what()).find(conflict.message) != std::string::npos);
+      }
+    }
+  }
+  const auto mixed = read_fixture(kInputHeader + "COMBO 13 1 2 K:43 M:1\nKEY 167 0 K:57\n"
+                                  "JOY 168 3\nMOUSE 169 6\nHOTKEY PHOTO 0 K:58\n"
+                                  "HOTKEY SCREENSHOT 4 K:58\nKEY 170 NONE\n");
+  EXPECT(mixed.binding_count() == 4 && mixed.mouse_wheel_mask() == 1);
+  EXPECT(mixed.lancemate_keys(0).keys[0].scan == 0x57);
+  // Sharing a scan with different explicit modifiers is not the same binding.
+  EXPECT(read_fixture(kInputHeader + "HOTKEY PHOTO 2 K:58\nKEY 167 4 K:58\n"
+                       "COMBO 13 0 2 K:58 K:38\n").binding_count() == 2);
+}
+
+// #693: KEY, JOY and MOUSE rows for the lancemate select commands 167-170.
+TEST(controls_input_lancemate_rows) {
+  using Config = sdlfe::InputBindingConfig;
+  auto key_is = [](const Config& config, size_t index, size_t k, unsigned scan, unsigned mods) {
+    const Config::LancemateKeys keys = config.lancemate_keys(index);
+    return k < keys.count && keys.keys[k].scan == scan && keys.keys[k].mods == mods;
+  };
+  // No file rows, or an old file: each lancemate keeps its default 1 to 4.
+  for (const Config& config : {Config{}, read_fixture(kInputHeader + "MOUSE 37 6")}) {
+    for (size_t i = 0; i < Config::kLancemates; ++i) {
+      EXPECT(config.lancemate_keys(i).count == 1 &&
+             key_is(config, i, 0, static_cast<unsigned>(0x02 + i), 0));
+      EXPECT(config.lancemate_joystick_button(i) == 0);
+    }
+    for (int cmd = 167; cmd <= 170; ++cmd) EXPECT(!config.has_command_binding(cmd));
+  }
+  const auto config = read_fixture(kInputHeader +
+                                   "KEY 167 0 K:3B\nKEY 167 4 K:0x02\nKEY 168 NONE\n"
+                                   "JOY 169 3\nMOUSE 170 6\nMOUSE 27 6\n");
+  EXPECT(config.lancemate_keys(0).count == 2 && key_is(config, 0, 0, 0x3b, 0) && key_is(config, 0, 1, 0x02, 4));
+  EXPECT(config.lancemate_keys(1).count == 0);                // KEY NONE: no default
+  EXPECT(key_is(config, 2, 0, 0x04, 0) && key_is(config, 3, 0, 0x05, 0));  // defaults kept
+  EXPECT(config.lancemate_joystick_button(2) == 3);
+  EXPECT(config.mouse_wheel_mask() == 1);  // the lancemate's wheel and THROTTLE1's share button 6
+  EXPECT(config.binding_count() == 5);     // NONE is not a binding
+  for (int cmd : {167, 169, 170}) EXPECT(config.has_command_binding(cmd));
+  EXPECT(!config.has_command_binding(168));
+  for (const auto* row : {
+           "KEY 166 0 K:02", "JOY 166 3", "KEY 171 0 K:02", "COMBO 167 0 2 M:1 K:02",
+           "KEY 167", "KEY 167 8 K:02", "KEY 167 0 K:0", "KEY 167 0 K:0x100", "KEY 167 0 M:4",
+           "KEY 167 0 K:0x43", "KEY 167 0 K:0x44", "KEY 167 0 K:0x57", "KEY 167 0 K:02 extra",
+           "KEY 167 0 K:02\nKEY 167 0 K:03\nKEY 167 0 K:04", "KEY 167 NONE\nKEY 167 0 K:02",
+           "KEY 167 0 K:02\nKEY 167 NONE", "KEY 167 NONE\nKEY 167 NONE", "JOY 167 0", "JOY 167 16",
+           "JOY 167 3\nJOY 167 4", "MOUSE 167 3", "MOUSE 167 6\nMOUSE 168 6", "TAP 167 1",
+           "JOY 167 3\nJOY 168 3", "KEY 167 0 K:3B\nKEY 167 0 K:3B", "KEY 167 0 K:3B\nKEY 168 0 K:3B",
+           "KEY 168 0 K:02"})  // key 1 is lancemate 1's default
+    EXPECT(rejects([&] { read_fixture(kInputHeader + row); }));
+}
+
+TEST(controls_input_lancemate_presses) {
+  using State = sdlfe::InputBindingState;
+  const auto config = read_fixture(kInputHeader + "KEY 167 4 K:3B\nMOUSE 168 5\nMOUSE 27 5\nJOY 169 3\n");
+  State state;
+  State::KeyPresses presses{};
+  // Bit m is a press made with modifiers m; Shift alone is 4.
+  presses[0x3b] = 1u << 0;  // F1 with no modifier: not Shift+F1
+  presses[0x04] = 1u << 4;  // Shift+3: not plain 3
+  state.evaluate_lancemate_keys(config, presses, true);
+  EXPECT(!state.lancemate_key_pressed(167) && !state.lancemate_key_pressed(169));
+  presses[0x3b] |= 1u << 4;  // Shift+F1
+  presses[0x05] = 1u << 0;   // plain 4: lancemate 4's default
+  state.evaluate_lancemate_keys(config, presses, true);
+  EXPECT(state.lancemate_key_pressed(167) && state.lancemate_key_pressed(170));
+  state.evaluate_lancemate_keys(config, presses, false);
+  EXPECT(!state.lancemate_key_pressed(167));
+  EXPECT(!state.lancemate_key_pressed(166) && !state.lancemate_key_pressed(171));
+
+  // Mouse button 5 picks lancemate 2 and is THROTTLE1's too; joystick button 3 lancemate 3.
+  State::Keys keys{};
+  State::Buttons buttons{};
+  State::JoyButtons joy{};
+  buttons[5] = true;
+  joy[3] = true;
+  state.evaluate(config, keys, buttons, false, true, joy);
+  EXPECT(state.extended_command_pressed(168) && state.extended_command_pressed(27));
+  EXPECT(state.extended_command_pressed(169));
+  state.evaluate(config, keys, buttons, false, true, joy);  // held: no new press
+  EXPECT(!state.extended_command_pressed(168) && !state.extended_command_pressed(169));
+}
+
+TEST(controls_input_lancemate_chords_and_resets) {
+  using State = sdlfe::InputBindingState;
+  const auto config = read_fixture(kInputHeader + "COMBO 13 1 2 K:11 K:02\nCOMBO 13 1 2 K:11 M:5\n"
+                                   "MOUSE 168 5\nJOY 169 3\n");
+  State state;
+  State::Keys keys{};
+  State::Buttons buttons{};
+  State::JoyButtons joy{};
+  State::KeyPresses presses{};
+  // W+1 is a suppressing chord: 1 doesn't pick lancemate 1 while it's held.
+  keys[0x11] = keys[0x02] = true;
+  presses[0x02] = 1u << 0;
+  state.evaluate(config, keys, buttons, false, true, joy);
+  state.evaluate_lancemate_keys(config, presses, true);
+  EXPECT(!state.lancemate_key_pressed(167));
+  keys = {};
+
+  // W+Mouse 5, then W let go with Mouse 5 still held: no new press of lancemate 2.
+  keys[0x11] = true;
+  buttons[5] = true;
+  state.evaluate(config, keys, buttons, false, true, joy);
+  EXPECT(!state.extended_command_pressed(168));
+  keys[0x11] = false;
+  state.evaluate(config, keys, buttons, false, true, joy);
+  EXPECT(!state.extended_command_pressed(168));
+  buttons[5] = false;
+
+}
+
+// #693: the host reads the joystick for the lancemates from the game's
+// previous read, so after a reset or an unplug that read may be stale. Each
+// poll here is the host's order: the stale read (apply), evaluate, then the
+// game's fresh read (observe).
+TEST(controls_input_lancemate_joystick_needs_a_fresh_release) {
+  using State = sdlfe::InputBindingState;
+  const auto config = read_fixture(kInputHeader + "JOY 169 3\n");
+  State::Keys keys{};
+  State::Buttons buttons{};
+  // fresh: the game's read after evaluate, 1 down, 0 up, -1 none (unplugged:
+  // the read returns centered without sampling the buttons).
+  auto run = [&](State& state, sdlfe::JoyReleaseGate& gate, bool stale, int fresh) {
+    State::JoyButtons joy{};
+    joy[3] = stale;
+    gate.apply(joy);
+    state.evaluate(config, keys, buttons, false, true, joy);
+    if (fresh >= 0) {
+      State::JoyButtons now{};
+      now[3] = fresh == 1;
+      gate.observe(now);
+    }
+    return state.extended_command_pressed(169);
+  };
+  // Up before loading, pressed during it and held after: no pick until let go.
+  {
+    State state;
+    sdlfe::JoyReleaseGate gate;
+    state.reset_transients();
+    gate.block_all();
+    EXPECT(!run(state, gate, false, 1));  // the stale read had it up
+    EXPECT(!run(state, gate, true, 1));   // still held
+    EXPECT(!run(state, gate, true, 0));   // let go
+    EXPECT(!run(state, gate, false, 1));
+    EXPECT(run(state, gate, true, 1));    // a new press
+  }
+  // Held, unplugged, plugged back in with it up: the stale "down" picks nothing.
+  {
+    State state;
+    sdlfe::JoyReleaseGate gate;
+    EXPECT(run(state, gate, true, 1));
+    gate.block_all();                      // unplugged
+    EXPECT(!run(state, gate, false, -1));  // a poll while unplugged
+    EXPECT(!run(state, gate, true, 0));    // back: the stale read says down
+    EXPECT(!run(state, gate, false, 1));
+    EXPECT(run(state, gate, true, 1));     // a real press
+  }
+  // Held, focus lost, let go while away: nothing on return.
+  {
+    State state;
+    sdlfe::JoyReleaseGate gate;
+    EXPECT(run(state, gate, true, 1));
+    state.reset_transients();
+    gate.block_all();
+    EXPECT(!run(state, gate, true, 0));
+    EXPECT(!run(state, gate, false, 0));
+  }
 }
 
 TEST(controls_input_chords_share_one_snapshot) {
@@ -458,7 +692,8 @@ TEST(controls_input_callback_registration_and_dispatch) {
     zin::poll(true);
     EXPECT(zin::command(kZoomLock) == zin::kReleased);
   }
-  EXPECT(zin::set_callback(-1, count_command) == 0 && zin::set_callback(167, count_command) == 0);
+  EXPECT(zin::set_callback(-1, count_command) == 0);
+  EXPECT(zin::set_callback(167 + zin::kExtraCommands, count_command) == 0);
   EXPECT(zin::set_callback(kNextWeapon, count_command) && zin::set_callback(kPreviousWeapon, count_command));
   input.weapon_edges = true;
   zin::poll(false);
@@ -485,6 +720,53 @@ TEST(controls_input_callback_registration_and_dispatch) {
   zin::set_callback(kNextWeapon, [](int32_t) { zin::pop_map(); });
   zin::poll(true);
   EXPECT(zin::current_map() == zin::state().base.get() && calls[kPreviousWeapon] == 1);
+
+  // A device callback (the mouse read's) can pop and free the map too: the
+  // extended dispatch after it must not read the freed map.
+  zin::push_map(nullptr);
+  zin::bind_mouse(3, kZoomLock);
+  zin::set_callback(kZoomLock, [](int32_t) { zin::pop_map(); });
+  input.mouse.buttons[2] = 0x80;
+  zin::poll(true);
+  input.mouse.buttons[2] = 0;
+  EXPECT(zin::current_map() == zin::state().base.get());
+}
+
+// #693: the commands past the saved map take a callback (only with fixes on),
+// fire it from the input bindings file's press, and never touch `bindings`.
+TEST(controls_input_extra_commands_have_callbacks_but_no_saved_keys) {
+  ScopedInput input;
+  const std::vector<uint32_t> saved(zin::state().map->bindings, zin::state().map->bindings + 167);
+  zfix::set_all(false);
+  EXPECT(zin::set_callback(kLanceSelect1, count_command) == 0);
+  zfix::set_all(true);
+  EXPECT(zin::set_callback(kLanceSelect1, count_command) == 1);
+  input.lancemate_edge = true;
+  zin::poll(true);
+  EXPECT(calls[kLanceSelect1] == 1);
+  zin::bind(kLanceSelect1, "CMD_LANCE_SELECT1", 0x02, 0, 1, 1);  // ignored: no saved slot
+  EXPECT(std::equal(saved.begin(), saved.end(), zin::state().map->bindings));
+  zin::push_map(nullptr);  // a pushed copy keeps the callback
+  zin::poll(true);
+  EXPECT(calls[kLanceSelect1] == 2);
+  zin::pop_map();
+  zin::map_reset(true);
+  zin::poll(true);
+  EXPECT(calls[kLanceSelect1] == 2);
+}
+
+TEST(controls_cfg_skips_an_unknown_command_name) {
+  for (bool fixed : {true, false}) {
+    fresh();
+    mech3::controls_set_defaults();
+    zfix::set_all(fixed);
+    write("keys\\unknown.zrd", "( KEYS ( 3 (CMD_THROTTLE1 keya(0x02)) (CMD_LANCE_SELECT1 keya(0x02)) ) )\n");
+    mech3::controls_load("keys\\unknown.zrd");
+    // The original binds the unknown name's 1 to command 0, which takes it
+    // from THROTTLE1; fixed, the row is skipped and THROTTLE1 keeps 1.
+    EXPECT(zin::key1_of(0x1b) == (fixed ? 0x02u : 0u));
+    zfix::set_all(true);
+  }
 }
 
 TEST(controls_input_suppresses_only_constituent_sources) {

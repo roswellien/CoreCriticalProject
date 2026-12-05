@@ -423,6 +423,13 @@ class Engine : public zgame::AppHooks {
   // Input (zInput).
   virtual void input_poll(uint8_t a) { unported("0x0051b360", {a}); }
   virtual uint32_t key_state(int32_t key) { return unported("0x0051a9b0", {key}); }  // a DIK code's state, zin::key_state
+  // Ours (#485, docs/fixed-step.md): a plain key (a DIK code below 0x100)
+  // pressed afresh (state 1) at any input poll since the mission frame began
+  // (frame_keys_begin). A mission polls once per 1/30 s step, so a drawn frame
+  // follows none, one or several polls; the drawn frame's one-shot checks (the
+  // quit box) see each press once. Here, key_state's own 1.
+  virtual bool key_pressed_this_frame(int32_t key) { return key_state(key) == 1; }
+  virtual void frame_keys_begin() {}
   virtual void input_clear() { unported("0x0051a300", {}); }
   virtual void input_reset() { unported("0x0051b1c0", {}); }
   virtual void input_capture() { unported("0x0051b310", {}); }
@@ -622,6 +629,8 @@ class Engine : public zgame::AppHooks {
   // objects' update and draw, the rain and snow (0x005a67c0).
   virtual void weather_rect(int32_t i, Handle rect) { unported("0x005a6790", {i, rect}); }
   virtual void weather_tick(float dt) { unported("0x005a67c0", {zgame::bits(dt)}); }
+  // Ours (#781): draw-only weather entry point over frozen streak buffers.
+  virtual void weather_draw_photo() {}
   virtual void lists_update() { unported("0x004f7d80", {}); }
   virtual void view_reset(Handle view) { unported("0x0040ad90", {view}); }
   virtual void view_draw_node(Handle cam, Handle node, Handle world) { unported("0x004f73f0", {cam, node, world}); }
@@ -646,6 +655,7 @@ class Engine : public zgame::AppHooks {
   virtual void model_set_global_light(int32_t on) { unported("0x00526a70", {on}); }
   virtual Handle scene_begin() { return unported("0x005674d0", {}); }
   virtual void scene_begin_3d() { unported("0x00567570", {}); }
+  virtual void end_gameplay_world() {}
   virtual void scene_draw(Handle s) { unported("0x00567580", {s}); }
   virtual void scene_end(Handle s) { unported("0x005675e0", {s}); }
   virtual void scene_set_scale(int32_t a, float v) { unported("0x005674e0", {a, zgame::bits(v)}); }
@@ -674,7 +684,18 @@ class Engine : public zgame::AppHooks {
     return nullptr;
   }
   virtual void hud_update() { unported("0x0040fac0", {}); }
+  // Ours (#485, docs/fixed-step.md): with the fixed step, the part of the
+  // HUD's frame that is simulation, the viewed mech's missile lock and its
+  // arms aimed at the reticle's point (0x0041cd40), runs once a step
+  // (hud_step) instead of in hud_update. `in_steps` false puts it back there.
+  virtual void hud_in_steps(bool in_steps) { (void)in_steps; }
+  virtual void hud_step() {}
   virtual void hud_draw() { unported("0x0040e4b0", {}); }
+  // Ours (#781): draw-only HUD entry points and mission camera node for frozen photo frames.
+  virtual void hud_draw_photo() {}
+  virtual void hud_draw3d_photo() {}
+  virtual void hud_zoom_photo() {}
+  virtual zcls::Node *photo_camera_node() { return nullptr; }
   virtual void shadows_reset() { unported("0x004e6900", {}); }
   virtual void ai_on() { unported("0x004ea740", {}); }  // the AI switch on (ai::ai_switch_on)
   virtual void reader_close_archives(int32_t all) { unported("0x005573d0", {all}); }

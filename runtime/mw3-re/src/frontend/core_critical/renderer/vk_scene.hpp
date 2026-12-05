@@ -1,4 +1,7 @@
 #include "depth_transfer.hpp"
+#include "device_diagnostics.hpp"
+#include "frontend/sdl/game_health.h"
+#include "frontend/sdl/log.h"
 #include "sky_backdrop.hpp"
 // Vulkan scene renderer for the Direct3D 6 provider (adapted from
 // tools/vulkan-probe/replay.cpp). The provider records a scene
@@ -34,9 +37,14 @@
 #include "frontend_canvas.hpp"
 #include "fxaa_frag.h"
 #include "fxaa_vert.h"
+#include "lens_flare.hpp"
+#include "lens_flare_frag.h"
+#include "lens_flare_vert.h"
+#include "lens_flare_visibility_comp.h"
 #include "geometry/resource.hpp"
 #include "launcher_display.hpp"
 #include "light_cull_tiled_comp.h"
+#include "test_gpu_hang_comp.h"
 #include "menu_ripple_frag.h"
 #include "model_scene_vert.h"
 #include "native_geometry_vert.h"
@@ -383,7 +391,7 @@ public:
       if (pair.current && pair.current->mode < 32)
         mode_mask |= 1U << pair.current->mode;
     }
-    std::fprintf(stderr,
+    MW3_LOG(I,
                  "Camera history frame=%llu views=%zu pairs=%u mode_mask=%x "
                  "reset=%s rejected=%s mismatch=%s\n",
                  (unsigned long long)frame, camera_history.pairs().size(),
@@ -1235,11 +1243,29 @@ public:
   mw34::display::Samples sample_grid() const {
     return {quality_settings.samples_x, quality_settings.samples_y};
   }
+  void begin_gameplay_world() {
+    if (!bridge_config.lens_flare)
+      return;
+    gameplay_phase_ = GameplayPhase::world;
+    quality_world_dirty = false;
+    reset_zoom_flare_depth();
+  }
+  void end_gameplay_world() {
+    if (gameplay_phase_ != GameplayPhase::world)
+      return;
+    gameplay_phase_ = GameplayPhase::hud;
+    finish_world();
+  }
+  void reset_gameplay_world() noexcept {
+    gameplay_phase_ = GameplayPhase::implicit;
+    reset_zoom_flare_depth();
+  }
   // Called before the performance overlay/presentation if no HUD followed the
   // world.
   void finish_world() {
     select_world_target(false, false);
-    if (!fxaa_enabled() || !quality_world_dirty || !colorImage.image)
+    if (gameplay_phase_ == GameplayPhase::world ||
+        !fxaa_enabled() || !quality_world_dirty || !colorImage.image)
       return;
     settle();
     check(f.vkResetCommandPool(device, commandPool, 0), "reset quality pool");
@@ -1258,6 +1284,31 @@ public:
     scene_pending = true;
   }
   std::uint64_t fxaa_passes{}, af_samplers{}, mip_levels_uploaded{}, menu_ripple_passes{};
+  void set_lens_flare_sky(bool enabled) {
+    flare_sky_requested_ = enabled && bridge_config.lens_flare;
+    flare_sky_generation_ = 0;
+    flare_history_ready_ = false;
+  }
+  void draw_lens_flares(const mw34::flare::Frame &frame) {
+    render_lens_flare(frame);
+  }
+  void capture_zoom_flare_depth(bool before_zoom, const std::array<float, 4> &bounds) {
+    if (gameplay_phase_ != GameplayPhase::world || !bridge_config.lens_flare)
+      return;
+    if (before_zoom)
+      reset_zoom_flare_depth();
+    if (!depthImage.image || target_frontend)
+      return;
+    if (before_zoom) {
+      copy_zoom_flare_depth(zoom_main_depth_);
+      flare_zoom_bounds_ = bounds;
+      flare_zoom_started_ = true;
+    } else if (flare_zoom_started_) {
+      copy_zoom_flare_depth(zoom_pass_depth_);
+      flare_zoom_ready_ = true;
+      flare_zoom_started_ = false;
+    }
+  }
   void prepare_canvas_textures(const std::vector<TextureRef> &references) {
       // No commands reference these allocations yet. Settle earlier GPU work
       // before resizing shared staging storage or replacing an image.
@@ -1704,6 +1755,9 @@ public:
     }
     if (!device)
       init();
+    // #521: at most once a second; every frame renders here, shown or not. After
+    // init(), so the first snapshot sees the heaps and the test hang has a device.
+    refresh_health_snapshot();
     if (s.width != width || s.height != height || scale_req != scale ||
         s.frontend_canvas != target_frontend)
       target(s.width, s.height, s.frontend_canvas);
@@ -1794,10 +1848,11 @@ private:
       // A depth-only frame may retain full-resolution HUD color. Reduce
       // only when a full color clear replaces every retained pixel.
       const auto cleared = leading_full_clear(s);
-      if (!s.hud && !reduced_world_active && !s.draws.empty() &&
+      if (gameplay_phase_ == GameplayPhase::implicit &&
+          !s.hud && !reduced_world_active && !s.draws.empty() &&
           fxaa_enabled() && !retained_color_warning) {
-        std::fprintf(
-            stderr,
+        MW3_LOG(
+            I,
             "World resolution: non-reconstructed submissions retain output "
             "resolution; "
             "world FXAA applies separately to reconstructed opaque batches\n");
@@ -2064,28 +2119,31 @@ private:
                            z = matrix[row * 4 + 2];
               return std::sqrt(x * x + y * y + z * z);
             };
-            std::fprintf(stderr,
-                         "Tiled lights: affine all-light fallback draw=%zu source=%s "
-                         "model_id=",
-                         at, d.model ? "model" : "TL");
-            if (d.model)
-              std::fprintf(stderr, "%llu", static_cast<unsigned long long>(d.model->geometry->key));
-            else
-              std::fprintf(stderr, "none");
-            std::fprintf(stderr,
-                         " model_name=unavailable scale=(%.6g,%.6g,%.6g) "
-                         "translation=(%.6g,%.6g,%.6g) matrix=[",
-                         matrix_scale(0), matrix_scale(1), matrix_scale(2), matrix[3], matrix[7],
-                         matrix[11]);
-            for (unsigned element = 0; element < matrix.size(); ++element)
-              std::fprintf(stderr, "%s%.6g", element ? "," : "", matrix[element]);
-            if (d.model) {
-              std::fprintf(stderr, "] camera=[");
-              for (unsigned element = 0; element < d.model->camera.size(); ++element)
-                std::fprintf(stderr, "%s%.6g", element ? "," : "",
-                             d.model->camera[element]);
+            // One log line is built from pieces, so it goes out in a single MW3_LOG call.
+            char number[48];
+            const std::string model_id =
+                d.model ? std::to_string(static_cast<unsigned long long>(d.model->geometry->key))
+                        : std::string("none");
+            std::string matrix_text;
+            for (unsigned element = 0; element < matrix.size(); ++element) {
+              std::snprintf(number, sizeof number, "%s%.6g", element ? "," : "", matrix[element]);
+              matrix_text += number;
             }
-            std::fprintf(stderr, "] reason=%s\n", reason);
+            if (d.model) {
+              matrix_text += "] camera=[";
+              for (unsigned element = 0; element < d.model->camera.size(); ++element) {
+                std::snprintf(number, sizeof number, "%s%.6g", element ? "," : "",
+                              d.model->camera[element]);
+                matrix_text += number;
+              }
+            }
+            MW3_LOG(W,
+                    "Tiled lights: affine all-light fallback draw=%zu source=%s "
+                    "model_id=%s model_name=unavailable scale=(%.6g,%.6g,%.6g) "
+                    "translation=(%.6g,%.6g,%.6g) matrix=[%s] reason=%s\n",
+                    at, d.model ? "model" : "TL", model_id.c_str(), matrix_scale(0),
+                    matrix_scale(1), matrix_scale(2), matrix[3], matrix[7], matrix[11],
+                    matrix_text.c_str(), reason);
           };
           if (!mw34::tiled::try_affine_camera_or_all_lights(
                   camera, tiledDrawViews[at], allEffectLights, tiledAffineFallbackReported,
@@ -2123,7 +2181,7 @@ private:
             // Preserve this exact draw's lighting when the tiled optimization is full.
             tiledDrawViews[at] = allEffectLights;
             if (!tiledOverflowReported) {
-              std::fprintf(stderr, "Tiled lights: GPU all-light overflow path; "
+              MW3_LOG(W, "Tiled lights: GPU all-light overflow path; "
                                    "views=%zu bytes=%llu range=%llu\n",
                            budget.views, static_cast<unsigned long long>(budget.used),
                            static_cast<unsigned long long>(budget.range));
@@ -2482,14 +2540,18 @@ private:
     }
     if (recording_backdrop) {
       barrier(recording_backdrop->color.image, VK_IMAGE_LAYOUT_UNDEFINED,
-              VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, 0,
+              VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+              0,
               VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
-              VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+              VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+              VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
               VK_IMAGE_ASPECT_COLOR_BIT);
       barrier(range_backdrop_depth.image, VK_IMAGE_LAYOUT_UNDEFINED,
-              VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, 0,
+              VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+              0,
               VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
-              VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT,
+              VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+              VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
               VK_IMAGE_ASPECT_DEPTH_BIT);
     } else if (!upload_in) {
       // Keep the resident content: from the layout the previous scene left
@@ -2550,7 +2612,8 @@ private:
     }
     in_attachment_layout = true;
     // Apply world AA before the first HUD pass so text and overlays stay sharp.
-    if ((s.hud || (s.guest_surface_write && worldColor.image)) &&
+    if (gameplay_phase_ == GameplayPhase::implicit &&
+        (s.hud || (s.guest_surface_write && worldColor.image)) &&
         quality_world_dirty && fxaa_enabled())
       record_fxaa();
     if (!recording_backdrop && (!world_scene_prepared || !world_shadow_recorded)) {
@@ -2571,6 +2634,11 @@ private:
     VkDeviceSize zero = 0;
     f.vkCmdBindVertexBuffers(cmd, 0, 1, &vertexBuffer.buffer, &zero);
     VkBuffer boundVertices = vertexBuffer.buffer;
+    const bool capture_flare_sky = flare_sky_requested_ && !recording_backdrop &&
+        reconstruction_stage == ReconstructionStage::normal && rgba && s.has_depth &&
+        !s.hud && !s.frontend_canvas && !s.guest_surface_write && !s.pom_diagnostic_mode;
+    std::vector<FlareSkyDraw> flare_sky_draws;
+    std::uint64_t flare_sky_generation = 0;
     // Coalesce only adjacent complete TL triangle lists. All effective
     // GPU inputs must match bit-for-bit; never cross clears or model draws.
     // The shaders use vertex attributes, not primitive/draw IDs.
@@ -2663,10 +2731,10 @@ private:
 
       const VkPipelineLayout layout =
           (model || lit) ? modelLayout : pipelineLayout;
-      f.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
-                          pipeline(d.key, model, d.model && d.model->world, lit,
-                                   d.model && d.model->gpu_vertices,
-                                   (d.push.mode[3] & 0x80000000U) != 0));
+      const auto draw_pipeline = pipeline(d.key, model, d.model && d.model->world, lit,
+                                         d.model && d.model->gpu_vertices,
+                                         (d.push.mode[3] & 0x80000000U) != 0);
+      f.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, draw_pipeline);
       f.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0,
                                 1, &drawSets[o.index], 0, nullptr);
       if (lit) {
@@ -2770,6 +2838,14 @@ private:
                              VK_SHADER_STAGE_VERTEX_BIT |
                                  VK_SHADER_STAGE_FRAGMENT_BIT,
                              0, sizeof(tl), &tl);
+        if (capture_flare_sky && (d.native_sky || d.sky == 1 || d.sky == 2) &&
+            d.key.zenable && d.key.zwrite &&
+            view.present && view.purpose == ::platform::ProducerPurpose::MainWorld &&
+            view.producer_generation &&
+            (!flare_sky_generation || flare_sky_generation == view.producer_generation)) {
+          flare_sky_generation = view.producer_generation;
+          flare_sky_draws.push_back({tl, draw_pipeline, o.index, vertexCount, lit});
+        }
       }
       if (d.model && !d.model->geometry->indices.empty())
         f.vkCmdDrawIndexed(cmd, vertexCount, 1, d.first, 0, 0);
@@ -2785,15 +2861,24 @@ private:
       }
     }
     f.vkCmdEndRenderPass(cmd);
-    if (recording_backdrop)
+    if (!flare_sky_draws.empty())
+      record_flare_sky_depth(s, flare_sky_draws, flare_sky_generation,
+                             drawSets, drawNormalSets, sunSet);
+    if (recording_backdrop) {
       barrier(recording_backdrop->color.image, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
               VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
               VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
               VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_IMAGE_ASPECT_COLOR_BIT);
+    }
     const bool writes_color =
         std::any_of(s.draws.begin(), s.draws.end(),
                     [](const Draw &draw) { return !draw.depth_only; });
-    if (!s.hud && writes_color && (!worldColor.image || reduced_world_active))
+    // Tint and weather can be tagged as HUD by legacy draw state. The native
+    // gameplay boundary includes them and excludes even depth-tested HUD panels.
+    if (!recording_backdrop && writes_color &&
+        (gameplay_phase_ == GameplayPhase::world ||
+         (gameplay_phase_ == GameplayPhase::implicit &&
+          !s.hud && (!worldColor.image || reduced_world_active))))
       quality_world_dirty = true;
     if (reduced_world_active)
       ++reduced_world_scenes;
@@ -3130,6 +3215,7 @@ private:
     VkDeviceSize memory_offset{}, memory_size{}, memory_alignment{1};
   };
 #include "tiled_light_gpu.inc"
+#include "gpu_hang_test.inc"
   struct Image {
     VkImage image{};
     VkDeviceMemory memory{};
@@ -3359,7 +3445,7 @@ private:
     check(f.vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &gi, nullptr,
                                       &shadowPipeline),
           "sun shadow pipeline");
-    std::fprintf(stderr,
+    MW3_LOG(I,
                  "Sun shadows: %ux%u %s map, range +-%.1f, receiver bias %.3f, "
                  "darkness %.2f, %s PCF; GPU replacement models cast\n",
                  size, size, format == VK_FORMAT_D32_SFLOAT ? "D32" : "D16",
@@ -3437,7 +3523,7 @@ private:
                                 ? nullptr
                                 : bridge_config.sun_shadow_audit.c_str();
         audit && std::strtoull(audit, nullptr, 10) == sun_shadow_scenes) {
-      std::fprintf(stderr,
+      MW3_LOG(I,
                    "Sun shadow audit scene %llu camera %.2f %.2f %.2f\n",
                    (unsigned long long)sun_shadow_scenes, m[3], m[7], m[11]);
       for (const auto &d : s.draws) {
@@ -3452,7 +3538,7 @@ private:
             lo[r] = std::min(lo[r], x);
             hi[r] = std::max(hi[r], x);
           }
-        std::fprintf(stderr,
+        MW3_LOG(I,
                      "  caster key %016llx verts %zu world x %.2f..%.2f y "
                      "%.2f..%.2f z %.2f..%.2f\n",
                      (unsigned long long)d.model->geometry->key,
@@ -3466,8 +3552,8 @@ private:
     }
     if (frame.active &&
         (sun_shadow_scenes < 3 || sun_shadow_scenes % 600 == 0)) {
-      std::fprintf(
-          stderr,
+      MW3_LOG(
+          I,
           "Sun shadow scene %llu: camera %.2f %.2f %.2f forward %.3f %.3f, "
           "casters %zu (%u ahead, %u outside region), texel %.4f\n",
           (unsigned long long)sun_shadow_scenes, m[3], m[7], m[11], fx, fz,
@@ -3475,13 +3561,13 @@ private:
       // Projection contract: screen = centre + scale * camera.xy / camera.z for
       // both receiver kinds.
       const auto &tp = camera->projection;
-      std::fprintf(stderr, "  TL receivers: scale %.3f %.3f centre %.2f %.2f\n",
+      MW3_LOG(I, "  TL receivers: scale %.3f %.3f centre %.2f %.2f\n",
                    double(tp[1]) * tp[0], double(tp[2]) * tp[0], tp[3], tp[4]);
       for (const auto &d : s.draws)
         if (d.model && !d.model->world && sun_lit(d)) {
           const auto &p = d.model->projection;
           const auto &w = d.model->sun_world;
-          std::fprintf(stderr,
+          MW3_LOG(I,
                        "  GPU model: scale %.3f %.3f centre %.2f %.2f, camera "
                        "origin %.2f %.2f %.2f, world origin %.2f %.2f %.2f\n",
                        double(p[1]) * p[0], double(p[2]) * p[0], p[3], p[4],
@@ -3767,6 +3853,8 @@ private:
   VkPipeline qualityPipeline{};
   VkShaderModule qualityVert{}, qualityFrag{};
   bool quality_world_dirty{};
+  enum class GameplayPhase { implicit, world, hud };
+  GameplayPhase gameplay_phase_{GameplayPhase::implicit};
   // Render scale (lazy residency on the presenter device): the target images
   // are rw x rh = round(width/height * scale); guest-resolution staging images
   // (colorLo/depthLo) carry uploads and copy-backs through blits. scale_req is
@@ -3854,6 +3942,17 @@ private:
   PFN_vkGetBufferMemoryRequirements2 buffer_memory_requirements2_{};
   PFN_vkGetPhysicalDeviceMemoryProperties2 memory_properties2_{};
   bool memory_budget_supported_{};
+  // #521: once-per-session report state. FrameRenderer hands every Renderer it
+  // builds the same session (set_health_session); a Renderer made on its own
+  // (checks, tools) uses its own.
+  sdlfe::HealthSession own_health_session_;
+  sdlfe::HealthSession *health_session_{&own_health_session_};
+  // The health line's renderer figures, refreshed by the render thread at most
+  // once a second and read by the producer thread.
+  mutable std::mutex health_mutex_;
+  sdlfe::HealthSnapshot health_snapshot_{};
+  std::chrono::steady_clock::time_point health_refreshed_at_{};
+  DeviceFaultInfoFn device_fault_info_{};
   bool preload_active_{};
   // Opt-in CPU scopes distinguish producer work, driver allocation, command
   // recording and fence completion; allocation scopes nest inside resource scopes.
@@ -3981,18 +4080,115 @@ private:
         continue;
       VkDeviceSize driver_usage = 0, driver_budget = 0;
       if (heap_budget(heap, driver_usage, driver_budget))
-        std::fprintf(stderr,
+        MW3_LOG(W,
                      "mw3: video memory full: %s %llu bytes; game %.0f MiB in %zu allocations; "
                      "driver usage %.0f of budget %.0f MiB (heap %u)\n",
                      kind, (unsigned long long)bytes, tracked_heap_bytes(heap) / mib,
                      memory_allocations_.size(), driver_usage / mib, driver_budget / mib, heap);
       else
-        std::fprintf(stderr,
+        MW3_LOG(W,
                      "mw3: video memory full: %s %llu bytes; game %.0f MiB in %zu allocations; "
                      "driver figures unavailable (heap %u)\n",
                      kind, (unsigned long long)bytes, tracked_heap_bytes(heap) / mib,
                      memory_allocations_.size(), heap);
     }
+  }
+  // A play-time allocation that didn't fit (#496, #521): the existing log line,
+  // then once per session the per-heap table, and a health event the launcher
+  // reads. Both failure paths call this one function so they can't drift apart.
+  void note_allocation_failure(const char *kind, VkDeviceSize bytes) {
+    log_video_memory_full(kind, bytes);
+    if (!health_session_->memory_table_printed.exchange(true)) {
+      print_memory_table(stdout, memory_report());  // facts beside the warning: level I
+      ++health_session_->memory_table_log_count;
+    }
+    const double now = sdlfe::process_seconds();
+    if (health_session_->limiter.allow(sdlfe::HealthEvent::alloc_failed, now)) {
+      MW3_LOG(W, "%s\n", sdlfe::format_alloc_failed_event(kind, bytes, now).c_str());
+      std::fflush(stdout);
+    }
+  }
+  // The setup facts the launcher puts in a report's header (#521), on stdout,
+  // once per session: every mission start builds a new Renderer and runs init().
+  void print_renderer_header_once() {
+    if (health_session_->renderer_header_printed.exchange(true))
+      return;
+    VkPhysicalDeviceProperties properties{};
+    f.vkGetPhysicalDeviceProperties(gpu, &properties);
+    sdlfe::print_lines(stdout, sdlfe::renderer_header_lines(properties.deviceName, properties.apiVersion,
+                                                            properties.vendorID, properties.driverVersion,
+                                                            memory_report()));
+  }
+  // #521 device fault report. check() is static and is where every VkResult
+  // passes, so the renderer to report from is registered here: set when its
+  // device is made, cleared (only if still its own) at shutdown. With several
+  // live devices it names the newest, which is exact with the game's one.
+  static std::atomic<Renderer *> &fault_owner() {
+    static std::atomic<Renderer *> owner{nullptr};
+    return owner;
+  }
+  static std::atomic<bool> &fault_reported() {
+    static std::atomic<bool> reported{false};
+    return reported;
+  }
+  // Prints the driver's fault report once per process, on the first lost device.
+  // With no registered device (a lost device during vkCreateDevice, or after
+  // shutdown) there is nothing to ask, and the once flag stays free for a
+  // later real loss.
+  static void report_device_fault_once() noexcept {
+    Renderer *owner = fault_owner().load();
+    if (!owner || !owner->device || fault_reported().exchange(true))
+      return;
+    sdlfe::log::line(sdlfe::log::Level::error, "mw3: graphics device lost; the driver's fault report follows\n");
+    print_device_fault(stderr, owner->device, owner->device_fault_info_);
+  }
+#ifdef VK_EXT_DEVICE_FAULT_EXTENSION_NAME
+  VkPhysicalDeviceFaultFeaturesEXT device_fault_features_{
+      VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FAULT_FEATURES_EXT};
+  // True when the device reports VK_EXT_device_fault's deviceFault feature.
+  bool device_fault_supported(PFN_vkGetInstanceProcAddr get) {
+    auto features2 = reinterpret_cast<PFN_vkGetPhysicalDeviceFeatures2>(
+        get(instance, "vkGetPhysicalDeviceFeatures2"));
+    if (!features2)
+      features2 = reinterpret_cast<PFN_vkGetPhysicalDeviceFeatures2>(
+          get(instance, "vkGetPhysicalDeviceFeatures2KHR"));
+    if (!features2)
+      return false;
+    VkPhysicalDeviceFaultFeaturesEXT fault{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FAULT_FEATURES_EXT};
+    VkPhysicalDeviceFeatures2 features{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+    features.pNext = &fault;
+    features2(gpu, &features);
+    device_fault_features_.deviceFault = fault.deviceFault;
+    device_fault_features_.deviceFaultVendorBinary = VK_FALSE;
+    return fault.deviceFault == VK_TRUE;
+  }
+#endif
+  // Called by the render thread as each frame renders: copies the heap figures
+  // and memory trouble counts for the health line, at most once a second.
+  void refresh_health_snapshot() {
+    hang_gpu_if_due();
+    const auto now = std::chrono::steady_clock::now();
+    if (now - health_refreshed_at_ < std::chrono::seconds(1))
+      return;
+    health_refreshed_at_ = now;
+    sdlfe::HealthSnapshot snapshot;
+    for (const auto &heap : memory_report()) {
+      if (snapshot.heap_count == snapshot.heaps.size())
+        break;
+      snapshot.heaps[snapshot.heap_count++] = heap;
+    }
+    if (bridge_config.test_vram_budget_mb)  // test switch: a small budget a normal mission crosses
+      for (std::size_t i = 0; i < snapshot.heap_count; ++i)
+        if (snapshot.heaps[i].device_local) {
+          snapshot.heaps[i].budget_bytes = std::uint64_t(bridge_config.test_vram_budget_mb) * 1024 * 1024;
+          snapshot.heaps[i].driver_figures = true;
+        }
+    snapshot.mem_recoveries = memory_pressure.recoveries;
+    snapshot.models_skipped = memory_pressure.model_omissions;
+    snapshot.textures_swapped = memory_pressure.texture_substitutions;
+    snapshot.preload_stops = memory_pressure.preload_stops;
+    std::lock_guard lock(health_mutex_);
+    health_snapshot_ = snapshot;
   }
   // Frees model buffers no frame has used for min_age_frames, once the GPU is
   // done with them. Their ModelGeometry keeps vertices and indices in system
@@ -4061,7 +4257,7 @@ private:
     }
     const VkDeviceSize model_bytes = VkDeviceSize(g.vertices.size()) * sizeof(ModelVertex) +
                                      VkDeviceSize(g.indices.size()) * sizeof(std::uint32_t);
-    log_video_memory_full("model", model_bytes);
+    note_allocation_failure("model", model_bytes);
     free_unused_resources();
     try {
       ModelBuffer &b = model_buffer(g);
@@ -4177,8 +4373,8 @@ private:
       // destroy() clears the age; keep this frame's texture out of the freeing below.
       c.last_used_frame = render_frame_;
     }
-    log_video_memory_full("texture base level",
-                          mw34::texture_staging::staged_bytes(t.width, t.height, pack));
+    note_allocation_failure("texture base level",
+                            mw34::texture_staging::staged_bytes(t.width, t.height, pack));
     free_unused_resources();
     try {
       create_once();
@@ -4484,7 +4680,7 @@ public:
     require_preload();
     flush_preload();
     if (gpu_resource_timing_.enabled)
-      std::fprintf(stderr,
+      MW3_LOG(I,
                    "[PRELOAD_PROFILE] geometry_us=%llu hash_us=%llu image_us=%llu "
                    "staging_us=%llu record_us=%llu flush_us=%llu budget_us=%llu allocate_us=%llu "
                    "wait_us=%llu submit_us=%llu\n",
@@ -4672,6 +4868,40 @@ public:
     return found != textures.end() && !found->second.valid;
   }
   std::size_t video_memory_full_log_count() const { return video_memory_full_log_count_; }
+  // #521: the session this Renderer reports into; set before init().
+  void set_health_session(sdlfe::HealthSession &session) { health_session_ = &session; }
+  // For checks: the device fault report's registration.
+  static Renderer *device_fault_owner_for_test() { return fault_owner().load(); }
+  bool device_fault_enabled_for_test() const { return device_fault_info_ != DeviceFaultInfoFn{}; }
+  // #521 test switch MW3_TEST_DEVICE_LOST: from this long after the call, the
+  // next present first submits a compute dispatch that never ends, so the GPU
+  // timeout resets the driver and the game takes its real lost-device path.
+  void hang_gpu_after(std::chrono::steady_clock::duration delay) {
+    hang_gpu_at_ = std::chrono::steady_clock::now() + delay;
+  }
+  sdlfe::HealthSession &health_session() const { return *health_session_; }
+  // Each heap's size and use: the driver's figures where VK_EXT_memory_budget
+  // gives them, the game's tracked allocations otherwise. The one budget read.
+  std::vector<sdlfe::HeapFigures> memory_report() const {
+    std::vector<sdlfe::HeapFigures> heaps;
+    for (unsigned heap = 0; heap < memory.memoryHeapCount; ++heap) {
+      sdlfe::HeapFigures report;
+      report.index = heap;
+      report.size_bytes = memory.memoryHeaps[heap].size;
+      report.device_local = memory.memoryHeaps[heap].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT;
+      VkDeviceSize used = 0, budget = 0;
+      report.driver_figures = heap_budget(heap, used, budget);
+      report.used_bytes = report.driver_figures ? used : tracked_heap_bytes(heap);
+      report.budget_bytes = report.driver_figures ? budget : 0;
+      heaps.push_back(report);
+    }
+    return heaps;
+  }
+  // The render thread's latest health figures (refresh_health_snapshot).
+  sdlfe::HealthSnapshot health_snapshot() const {
+    std::lock_guard lock(health_mutex_);
+    return health_snapshot_;
+  }
   std::uint64_t render_frame() const { return render_frame_; }
   void free_unused_model_buffers_for_test(std::uint64_t min_age_frames) {
     free_unused_model_buffers(min_age_frames);
@@ -4730,6 +4960,8 @@ public:
 
 private:
   static void check(VkResult r, const char *what) {
+    if (r == VK_ERROR_DEVICE_LOST)
+      report_device_fault_once();
     if (r != VK_SUCCESS)
       throw std::runtime_error(std::string("Vulkan scene renderer: ") + what +
                                " failed (" + std::to_string(int(r)) + ")");
@@ -4852,7 +5084,8 @@ private:
       f.vkGetPhysicalDeviceProperties(g, &p);
       for (unsigned i = 0; i < n; ++i)
         if (q[i].queueCount && (q[i].queueFlags & VK_QUEUE_GRAPHICS_BIT) &&
-            (!effects_settings.enabled || (q[i].queueFlags & VK_QUEUE_COMPUTE_BIT))) {
+            (!(effects_settings.enabled || bridge_config.lens_flare) ||
+             (q[i].queueFlags & VK_QUEUE_COMPUTE_BIT))) {
           if (forPresent && !bridge_requested) {
             VkBool32 ok = VK_FALSE;
             VkSurfaceCapabilitiesKHR c{};
@@ -4910,6 +5143,9 @@ private:
     if ((depthProperties.optimalTilingFeatures & depthNeed) != depthNeed)
       throw std::runtime_error("GPU does not support required 32-bit "
                                "floating-point depth attachments and blits");
+    if (bridge_config.lens_flare &&
+        !(depthProperties.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT))
+      throw std::runtime_error("GPU cannot sample the depth attachment for lens flares");
     VkFormatProperties cp{};
     f.vkGetPhysicalDeviceFormatProperties(gpu, VK_FORMAT_R5G6B5_UNORM_PACK16,
                                           &cp);
@@ -4989,6 +5225,15 @@ private:
           memory_budget_supported_ = true;
           deviceExtensions.push_back(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
         }
+#ifdef VK_EXT_DEVICE_FAULT_EXTENSION_NAME
+        // #521: the driver's own account of a lost device, where it has one.
+        if (!std::strcmp(p.extensionName, VK_EXT_DEVICE_FAULT_EXTENSION_NAME) &&
+            device_fault_supported(get)) {
+          deviceExtensions.push_back(VK_EXT_DEVICE_FAULT_EXTENSION_NAME);
+          device_fault_features_.pNext = const_cast<void *>(dci.pNext);
+          dci.pNext = &device_fault_features_;
+        }
+#endif
         if (!std::strcmp(p.extensionName, swapExt)) {
           bool native_surface_supported = false;
 #if defined(_WIN32)
@@ -5026,6 +5271,12 @@ private:
     dci.enabledExtensionCount = unsigned(deviceExtensions.size());
     dci.ppEnabledExtensionNames = deviceExtensions.data();
     check(f.vkCreateDevice(gpu, &dci, nullptr, &device), "create device");
+#ifdef VK_EXT_DEVICE_FAULT_EXTENSION_NAME
+    if (device_fault_features_.deviceFault)
+      device_fault_info_ = reinterpret_cast<PFN_vkGetDeviceFaultInfoEXT>(
+          f.vkGetDeviceProcAddr(device, "vkGetDeviceFaultInfoEXT"));
+#endif
+    fault_owner().store(this);
 #define MW34_VK_DLOAD(n)                                                       \
   f.n = reinterpret_cast<PFN_##n>(f.vkGetDeviceProcAddr(device, #n));          \
   if (!f.n)                                                                    \
@@ -5141,8 +5392,8 @@ private:
       dxgi.attach(device, identity, family, f.vkGetDeviceProcAddr,
                   limits.imageFormatProperties.maxExtent);
       presentable = true;
-      std::fprintf(
-          stderr,
+      MW3_LOG(
+          I,
           "Presentation bridge: Vulkan/DXGI on %s; adapter LUID matched\n",
           device_name.c_str());
     }
@@ -5277,8 +5528,8 @@ private:
         pli.setLayoutCount = 3;
         pli.pSetLayouts = sets.data();
         const auto &sun = lighting_settings;
-        std::fprintf(
-            stderr,
+        MW3_LOG(
+            I,
             "Per-pixel lighting: world +Y up, azimuth %.3f elevation %.3f "
             "strength %.3f ambient %.3f\n",
             double(sun.azimuth), double(sun.elevation), double(sun.strength),
@@ -5352,8 +5603,8 @@ private:
       init_shadow();
       init_fixture_shadow();
       const auto &sun = lighting_settings;
-      std::fprintf(
-          stderr,
+      MW3_LOG(
+          I,
           "Sun colour %.3f %.3f %.3f, ambient tint %.3f %.3f %.3f; sky tint "
           "%.3f %.3f %.3f (%s), haze %s %.3f %.3f %.3f\n",
           sun.color[0], sun.color[1], sun.color[2], sun.ambient_color[0],
@@ -5377,8 +5628,8 @@ private:
       aa_name = "2-sample SSAA";
     if (fxaa_enabled() || anisotropy() > 1 || grid.x > 1 ||
         bridge_config.draw_distance != zcls::kDefaultVisualFar)
-      std::fprintf(
-          stderr,
+      MW3_LOG(
+          I,
           "Remaster quality: %s, %ux AF, samplerAnisotropy %u, draw distance %u "
           "(fog start %.0f), GPU %s\n",
           aa_name, anisotropy(), enabled.samplerAnisotropy,
@@ -5393,13 +5644,14 @@ private:
       for (unsigned i = 0; i < memory.memoryHeapCount; ++i)
         if (memory.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT)
           local_bytes += memory.memoryHeaps[i].size;
-      std::fprintf(stderr,
+      MW3_LOG(I,
                    "Playtest GPU: vendor=%04x device=%04x driver_raw=%08x "
                    "vulkan_api=%08x device_local_heap_MiB=%llu\n",
                    diagnostic_props.vendorID, diagnostic_props.deviceID,
                    diagnostic_props.driverVersion, diagnostic_props.apiVersion,
                    (unsigned long long)(local_bytes / 1048576));
     }
+    print_renderer_header_once();
     pool(256);
     // 1x1 opaque white texture for draws without a texture (D3DTA_TEXTURE then
     // reads 1.0).
@@ -5482,7 +5734,7 @@ private:
     if (b.buffer && bridge_config.buffer_reserve && reserve_hint)
       size = mw34::allocation::stream_capacity(size);
     if (b.buffer && bridge_config.buffer_growth_trace)
-      std::fprintf(stderr,
+      MW3_LOG(I,
                    "Buffer growth: present=%llu previous=%llu requested=%llu capacity=%llu\n",
                    (unsigned long long)(presents + 1), (unsigned long long)b.size,
                    (unsigned long long)requested,
@@ -5541,7 +5793,7 @@ private:
     if (b.buffer && bridge_config.buffer_reserve && reserve_hint)
       size = mw34::allocation::stream_capacity(size);
     if (b.buffer && bridge_config.buffer_growth_trace)
-      std::fprintf(stderr,
+      MW3_LOG(I,
                    "Buffer growth: present=%llu previous=%llu requested=%llu capacity=%llu\n",
                    (unsigned long long)(presents + 1), (unsigned long long)b.size,
                    (unsigned long long)requested,
@@ -5817,8 +6069,8 @@ private:
         rh > limits.limits.maxFramebufferHeight)
       throw std::runtime_error(
           "Requested resolution and SSAA exceed GPU target limits");
-    std::fprintf(
-        stderr,
+    MW3_LOG(
+        I,
         "Display target: output %ux%u, raster %ux%u, SSAA %ux%u, frontend %u\n",
         remaster_width(), remaster_height(), rw, rh, samples.x, samples.y,
         unsigned(target_frontend));
@@ -5841,7 +6093,8 @@ private:
     image(depthImage.image, depthImage.memory, depthImage.view, rw, rh,
           VK_FORMAT_D32_SFLOAT,
           VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
-              VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+              VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+              lens_flare_depth_usage(),
           VK_IMAGE_ASPECT_DEPTH_BIT);
     const std::array<VkImageView, 2> views{colorImage.view, depthImage.view};
     VkFramebufferCreateInfo fi{};
@@ -6415,7 +6668,7 @@ private:
       static bool told = false;
       if (!told) {
         told = true;
-        std::fprintf(stderr, "Vsync off: present mode %s\n",
+        MW3_LOG(I, "Vsync off: present mode %s\n",
                      sc.presentMode == VK_PRESENT_MODE_IMMEDIATE_KHR
                          ? "IMMEDIATE"
                      : sc.presentMode == VK_PRESENT_MODE_MAILBOX_KHR
@@ -6471,6 +6724,11 @@ private:
   // image/buffer handles precede their backing memory; the loader is released
   // last.
   void shutdown() {
+    // #521: stop being the renderer a lost device reports from, before anything
+    // is torn down. Only this renderer's own registration is cleared, so an old
+    // renderer's teardown never clears a newer one's.
+    Renderer *self = this;
+    fault_owner().compare_exchange_strong(self, nullptr);
 #if defined(_WIN32)
     editor_retire_for_shutdown();
 #endif
@@ -6483,14 +6741,14 @@ private:
     }
     f.vkDeviceWaitIdle(device);
     if (coverage_scenes)
-      std::fprintf(
-          stderr,
+      MW3_LOG(
+          I,
           "World reconstruction: %llu opaque scenes, %llu coverage draws\n",
           (unsigned long long)coverage_scenes,
           (unsigned long long)coverage_draws);
     collect_profile_queries();
     if (profile_queries) {
-      std::fprintf(stderr,
+      MW3_LOG(I,
                    "GPU scene profile (includes warmup/inline quality; "
                    "excludes separate "
                    "quality/presentation): "
@@ -6502,15 +6760,16 @@ private:
       profile_queries = VK_NULL_HANDLE;
     }
     if (profile_cpu)
-      std::fprintf(
-          stderr, "CPU scene wait profile (includes warmup): %.4f ms\n",
+      MW3_LOG(
+          I, "CPU scene wait profile (includes warmup): %.4f ms\n",
           double(profile_wait_ticks) * 1000.0 / SDL_GetPerformanceFrequency());
-    std::fprintf(stderr,
+    MW3_LOG(I,
                  "Submission: %llu logical draws, %llu GPU draws, %llu "
                  "adjacent TL draws combined\n",
                  (unsigned long long)draws, (unsigned long long)submitted_draws,
                  (unsigned long long)combined_draws);
     destroy_menu_ripple_pipeline();
+    destroy_lens_flare();
     if (qualityPipeline)
       f.vkDestroyPipeline(device, qualityPipeline, nullptr);
     if (qualityLayout)
@@ -6532,12 +6791,13 @@ private:
       }
     model_buffers.clear();
     if (emission_draw_records)
-      std::fprintf(stderr,
+      MW3_LOG(I,
                    "Draw emission storage: %llu draw records, %llu payloads, "
                    "Draw size %zu bytes\n",
                    (unsigned long long)emission_draw_records,
                    (unsigned long long)emission_payloads, sizeof(Draw));
     destroy_tiled();
+    destroy_gpu_hang();
     for (auto &[k, t] : textures)
       destroy(t);
     for (auto &[key, cached] : height_images)
@@ -6577,7 +6837,7 @@ private:
         release_memory(device, b->memory, nullptr);
       }
     if (worldColor.image) {
-      std::fprintf(stderr,
+      MW3_LOG(I,
                    "World resolution: reduced scenes %llu, promotions %llu\n",
                    (unsigned long long)reduced_world_scenes,
                    (unsigned long long)world_promotions);
@@ -6649,6 +6909,7 @@ private:
 #include "menu_ripple_stage.inc"
 #include "quality_stage.inc"
 #include "range_backdrop.inc"
+#include "lens_flare_stage.inc"
 #include "texture_formats.inc"
 #include "world_resolution_stage.inc"
 };

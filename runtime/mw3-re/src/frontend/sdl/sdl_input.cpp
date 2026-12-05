@@ -367,11 +367,12 @@ void SdlInput::poll_controller() {
   for (size_t i = 0; i < sample.buttons.size(); ++i)
     sample.buttons[i] = SDL_GetGamepadButton(pad_, static_cast<SDL_GamepadButton>(i));
   sample.connected = SDL_GamepadConnected(pad_);
-  sample.focused = focused_ && !muted();
+  sample.focused = focused_ && !muted() && !photo_quarantine_ && !photo_joystick_gate_;  // Ours (#781)
   controller_state_.update(*controller_config_, sample);
 }
 
 uint32_t SdlInput::command_state(int32_t command) {
+  if (photo_quarantine_) return 0;  // Ours (#781): controller commands cannot bypass quarantine.
   const auto index = static_cast<size_t>(command);
   uint32_t state = 0;
   if (controller_config_ && (joy_ || unplugged_) && index < controller_state_.actions.size())
@@ -389,6 +390,11 @@ bool SdlInput::set_input_bindings(const std::string& path, size_t* count_out) {
   return true;
 }
 
+// Ours (#781): one configuration owns both game bindings and frontend settings.
+const InputBindingConfig::PhotoHotkeys& SdlInput::photo_hotkeys() const {
+  return input_config_.photo_hotkeys();
+}
+
 void SdlInput::set_headlight_wheel(uint32_t mask) {
   mask &= 3u;
   if (headlight_wheel_mask_ == mask) return;
@@ -399,7 +405,10 @@ void SdlInput::set_headlight_wheel(uint32_t mask) {
 
 void SdlInput::reset_extended_input() {
   input_poll_eligible_ = false;
+  lancemate_keys_eligible_ = false;
+  lancemate_presses_.fill(0);
   input_state_.reset_transients();
+  lancemate_joy_gate_.block_all();
   wheel_pending_.fill(0);
   wheel_frac_up_ = wheel_frac_down_ = 0;
 }
@@ -430,10 +439,13 @@ void SdlInput::route_wheel(bool eligible) {
 
 void SdlInput::begin_poll(bool text_entry, bool commands_enabled) {
   refresh();
-  const bool ready = focused_ && !muted();
+  const bool ready = focused_ && !muted() && !photo_quarantine_;  // Ours (#781)
   const bool mouse_ready = ready && acquired_[kMouse];
   const bool keyboard_ready = ready && acquired_[kKeyboard];
   input_poll_eligible_ = (mouse_ready || keyboard_ready) && commands_enabled && !text_entry;
+  // evaluate() drops its edges while commands are off (text entry, a map
+  // disabled); a button held through that needs a release once they're back.
+  if (!input_poll_eligible_) lancemate_joy_gate_.block_all();
   if (mouse_ready) route_wheel(input_poll_eligible_);
   InputBindingState::Buttons buttons{};
   if (mouse_ready) {
@@ -443,11 +455,24 @@ void SdlInput::begin_poll(bool text_entry, bool commands_enabled) {
   }
   InputBindingState::Keys keys{};
   if (keyboard_ready) std::copy(std::begin(held_), std::end(held_), keys.begin());
-  input_state_.evaluate(input_config_, keys, buttons, text_entry, input_poll_eligible_);
+  // The game's joystick buttons as its last read saw them (DirectInput's
+  // numbering, 1 to 15), for a lancemate's JOY row.
+  InputBindingState::JoyButtons joy{};
+  if (joy_ && acquired_[kJoystick])
+    for (size_t b = 1; b < joy.size(); ++b) joy[b] = (last_.buttons[b - 1] & 0x80) != 0;
+  lancemate_joy_gate_.apply(joy);
+  input_state_.evaluate(input_config_, keys, buttons, text_entry, input_poll_eligible_, joy);
+  // #693: the lancemate keys need keyboard focus only, not the mouse: a player
+  // who let the mouse go in a window still picks lancemates, as the throttle
+  // presets' keys did.
+  lancemate_keys_eligible_ = focused_ && acquired_[kKeyboard] && commands_enabled && !text_entry && !photo_quarantine_;  // Ours (#781)
+  input_state_.evaluate_lancemate_keys(input_config_, lancemate_presses_, lancemate_keys_eligible_);
+  lancemate_presses_.fill(0);
 }
 
 bool SdlInput::key_suppressed(uint32_t scan) const {
-  return input_poll_eligible_ && input_state_.key_suppressed(scan);
+  return photo_quarantine_ || photo_key_blocked(scan) ||
+         (input_poll_eligible_ && input_state_.key_suppressed(scan));  // Ours (#781)
 }
 
 bool SdlInput::mouse_suppressed(int32_t id) const {
@@ -455,7 +480,10 @@ bool SdlInput::mouse_suppressed(int32_t id) const {
 }
 
 bool SdlInput::extended_command_pressed(int32_t command) const {
-  return input_poll_eligible_ && input_state_.extended_command_pressed(command);
+  if (command < 0) return false;
+  const auto cmd = static_cast<unsigned>(command);
+  const bool by_key = lancemate_keys_eligible_ && input_state_.lancemate_key_pressed(cmd);
+  return by_key || (input_poll_eligible_ && input_state_.extended_command_pressed(cmd));
 }
 
 bool SdlInput::mouse_input_down(int32_t mouse_id) const {
@@ -542,6 +570,7 @@ int32_t SdlInput::unacquire(Device d) {
 }
 
 int32_t SdlInput::keyboard_data(platform::KeyEvent* out, uint32_t* count) {
+  if (photo_quarantine_) { *count = 0; return 0; }  // Ours (#781)
   if (!opened_[kKeyboard] || !acquired_[kKeyboard]) return *count = 0, kNotAcquired;
   uint32_t n = 0;
   while (n < *count && !keys_.empty()) out[n++] = keys_.front(), keys_.pop_front();
@@ -730,7 +759,7 @@ int32_t SdlInput::mouse_state(platform::MouseState* out) {
   refresh();
   latched_[4] = 0;
   if (!opened_[kMouse] || !acquired_[kMouse]) return lost_[kMouse] ? kInputLost : kNotAcquired;
-  if (muted()) {  // let go in a mission: no motion, no buttons
+  if (muted() || photo_quarantine_) {  // Ours (#781): no motion or buttons while frozen
     *out = platform::MouseState{};
     dx_ = dy_ = dz_ = 0;
     return 0;
@@ -843,6 +872,51 @@ int32_t SdlInput::joystick_state(platform::JoyState* out) {
     const int nb = SDL_GetNumJoystickButtons(joy_);
     for (int i = 0; i < 128 && i < nb; ++i) out->buttons[i] = SDL_GetJoystickButton(joy_, i) ? 0x80 : 0;
   }
+  // A fresh read, gamepad or stick: a button seen up may pick a lancemate
+  // again (#693). Only while focused: a button let go unfocused (a full
+  // screen focus loss FocusWatch found, polls still running) and pressed
+  // again before the focus is back would otherwise pick on return.
+  if (focused_) {
+    InputBindingState::JoyButtons down{};
+    for (size_t b = 1; b < down.size(); ++b) down[b] = (out->buttons[b - 1] & 0x80) != 0;
+    lancemate_joy_gate_.observe(down);
+  }
+  // Ours (#781): raw device polling bypasses SDL events. Require a released
+  // sample after exit before any held button or hat can reach the game as a press.
+  if (photo_quarantine_ || photo_joystick_gate_) {
+    bool released = true;
+    if (pad_) {
+      for (int axis = 0; axis < SDL_GAMEPAD_AXIS_COUNT; ++axis) {
+        const int value = SDL_GetGamepadAxis(pad_, static_cast<SDL_GamepadAxis>(axis));
+        const bool trigger = axis >= SDL_GAMEPAD_AXIS_LEFT_TRIGGER;
+        if ((trigger && value > 1638) || (!trigger && std::abs(value) > 1638)) released = false;
+      }
+      for (int button = 0; button < SDL_GAMEPAD_BUTTON_COUNT; ++button)
+        if (SDL_GetGamepadButton(pad_, static_cast<SDL_GamepadButton>(button))) released = false;
+    }
+    // Only a gamepad's axes are held centred and must come back to the centre:
+    // its sticks and triggers spring back, and its profile turns them into
+    // commands. A stick's axes are places, not presses, and some never rest at
+    // the centre (a throttle, a HOTAS's dials): waiting for those kept the whole
+    // stick dead after photo mode, and reading the throttle as centred changed
+    // the mech's speed. They keep their readings, as before photo mode opened.
+    for (int i = 0; pad_ && i < 8; ++i) {
+      if (slot_[i] < 0) continue;
+      const double middle = (range_[i][0] + range_[i][1]) * 0.5;
+      const double tolerance = (range_[i][1] - range_[i][0]) * 0.05;
+      if (std::abs(*axes[i] - middle) > tolerance) released = false;
+      *axes[i] = static_cast<int32_t>(std::lround(middle));
+    }
+    for (auto& button : out->buttons) {
+      if (button) released = false;
+      button = 0;
+    }
+    for (auto& hat : out->pov) {
+      if (hat != 0xffffffffu) released = false;
+      hat = 0xffffffffu;
+    }
+    if (!photo_quarantine_ && released) photo_joystick_gate_ = false;
+  }
   last_ = *out;
   return acquired_[kJoystick] ? 0 : kNotAcquired;
 }
@@ -909,6 +983,7 @@ int32_t SdlInput::joystick_set_deadzone(uint32_t ofs, uint32_t dz) {
 }
 
 void SdlInput::focus_gained(uint64_t ns) {
+  if (photo_input_enabled) restore_photo_focus_input(); // Ours (#781): also covers checked focus.
   focused_ = true;
   if (held_at_loss_) released_ = false, activation_guard_ = true, gained_ns_ = ns;  // ours
   held_at_loss_ = false;
@@ -916,6 +991,7 @@ void SdlInput::focus_gained(uint64_t ns) {
 }
 
 void SdlInput::focus_lost() {
+  if (photo_input_enabled) clear_photo_focus_input(); // Ours (#781): checked focus can bypass events.
   nudges_ = 0;
   held_at_loss_ = win_ && mission_ && !released_;
   activation_guard_ = false;
@@ -957,7 +1033,111 @@ void SdlInput::discard_loading_input() {
   controller_state_ = {};
 }
 
+void SdlInput::clear_photo_focus_input() {
+  // Ours (#781): old holds cannot establish physical state after an unfocused release.
+  // Remember only whether a photo transition needs a fresh sample on regain.
+  photo_focus_recovery_ = photo_focus_recovery_ || photo_quarantine_ || photo_blocked_buttons_ ||
+      std::any_of(std::begin(photo_blocked_keys_), std::end(photo_blocked_keys_),
+                  [](bool blocked) { return blocked; });
+  std::fill(std::begin(photo_keys_), std::end(photo_keys_), false);
+  std::fill(std::begin(photo_blocked_keys_), std::end(photo_blocked_keys_), false);
+  photo_buttons_ = photo_blocked_buttons_ = 0;
+  photo_release_event_ = false;
+}
+
+void SdlInput::restore_photo_focus_input() {
+  if (!photo_focus_recovery_) return;
+  photo_focus_recovery_ = false;
+  bool physical_keys[SDL_SCANCODE_COUNT] = {};
+  int count = 0;
+  const bool* keyboard = SDL_GetKeyboardState(&count);
+  for (int scan = 0; keyboard && scan < count && scan < SDL_SCANCODE_COUNT; ++scan)
+    physical_keys[scan] = keyboard[scan];
+  uint32_t physical_buttons = SDL_GetMouseState(nullptr, nullptr);
+  if (photo_focus_state) photo_focus_state(physical_keys, &physical_buttons);
+  // Ours (#781): a transition while unfocused may have recorded more stale events.
+  // Replace that history instead of merging it into the fresh physical sample.
+  std::fill(std::begin(photo_keys_), std::end(photo_keys_), false);
+  std::fill(std::begin(photo_blocked_keys_), std::end(photo_blocked_keys_), false);
+  photo_buttons_ = 0;
+  photo_release_event_ = false;
+  // Ours (#781): an actual hold across the focus boundary still needs a release,
+  // including synthesized non-repeat keydowns SDL may send while reacquiring focus.
+  for (int scan = 0; scan < SDL_SCANCODE_COUNT; ++scan) {
+    const uint8_t dik = dik_from_scancode(static_cast<SDL_Scancode>(scan));
+    if (dik && physical_keys[scan]) photo_blocked_keys_[dik] = true;
+  }
+  photo_blocked_buttons_ = physical_buttons;
+}
+
+// Ours (#781): observe even events consumed by overlays or the photo controller.
+// This records physical releases only; it never changes the shared dispatch order.
+void SdlInput::observe_photo_input(const SDL_Event& event) {
+  if (!photo_input_enabled) return;
+  photo_release_event_ = false;
+  // Ours (#781): observe lifecycle even when an earlier overlay consumes it.
+  if (event.type == SDL_EVENT_WINDOW_FOCUS_LOST) clear_photo_focus_input();
+  if (event.type == SDL_EVENT_WINDOW_FOCUS_GAINED) restore_photo_focus_input();
+  if (event.type == SDL_EVENT_KEY_DOWN || event.type == SDL_EVENT_KEY_UP) {
+    const uint8_t scan = dik_from_scancode(event.key.scancode);
+    photo_keys_[scan] = event.type == SDL_EVENT_KEY_DOWN;
+    if (event.type == SDL_EVENT_KEY_UP) {
+      photo_release_event_ = photo_blocked_keys_[scan];
+      photo_blocked_keys_[scan] = false;
+    }
+  }
+  if (event.type == SDL_EVENT_MOUSE_BUTTON_DOWN || event.type == SDL_EVENT_MOUSE_BUTTON_UP) {
+    const uint32_t mask = SDL_BUTTON_MASK(event.button.button);
+    if (event.type == SDL_EVENT_MOUSE_BUTTON_DOWN) photo_buttons_ |= mask;
+    else {
+      photo_release_event_ = (photo_blocked_buttons_ & mask) != 0;
+      photo_buttons_ &= ~mask;
+      photo_blocked_buttons_ &= ~mask;
+    }
+  }
+}
+
+void SdlInput::reserve_photo_key(uint8_t scan) {
+  photo_blocked_keys_[scan] = true;
+  held_[scan] = false;
+  keys_.erase(std::remove_if(keys_.begin(), keys_.end(), [scan](const platform::KeyEvent& key) {
+    return key.ofs == scan;
+  }), keys_.end());
+}
+
+void SdlInput::set_photo_quarantine(bool active) {
+  if (photo_quarantine_ == active) return;
+  for (size_t scan = 0; scan < 256; ++scan)
+    photo_blocked_keys_[scan] = photo_blocked_keys_[scan] || held_[scan] || photo_keys_[scan];
+  photo_blocked_buttons_ |= photo_buttons_ | SDL_GetMouseState(nullptr, nullptr);
+  photo_joystick_gate_ = true;
+  discard_loading_input();
+  zin::reset();
+  // reset() retains legacy wheel/button quirks; transitions require no pending edges.
+  auto& state = zin::state();
+  state.mouse_cur = state.mouse_prev = state.mouse_read = {};
+  state.joy = state.joy_prev = state.joy_read = {};
+  state.frac_x = state.frac_y = 0;
+  state.mouse.dx = state.mouse.dy = state.mouse.dz = 0;
+  state.mouse.fdx = state.mouse.fdy = state.mouse.fdz = 0;
+  state.mouse.left = state.mouse.right = state.mouse.middle = 0;
+  state.frame_key = 0;
+  state.modifiers = 0;
+  for (auto& key : state.keys) key.state = 0;
+  state.pressed.clear();
+  state.event_count = 0;
+  photo_quarantine_ = active;
+}
+
 void SdlInput::on_event(const SDL_Event& e) {
+  // Ours (#781): lifecycle/device events continue through the existing handlers.
+  if (photo_release_event_) { photo_release_event_ = false; return; }
+  if (photo_quarantine_ && ((e.type >= SDL_EVENT_KEY_DOWN && e.type <= SDL_EVENT_TEXT_EDITING_CANDIDATES) ||
+      (e.type >= SDL_EVENT_MOUSE_MOTION && e.type <= SDL_EVENT_MOUSE_WHEEL))) return;
+  if ((e.type == SDL_EVENT_KEY_DOWN || e.type == SDL_EVENT_KEY_UP) &&
+      photo_blocked_keys_[dik_from_scancode(e.key.scancode)]) return;
+  if ((e.type == SDL_EVENT_MOUSE_BUTTON_DOWN || e.type == SDL_EVENT_MOUSE_BUTTON_UP) &&
+      (photo_blocked_buttons_ & SDL_BUTTON_MASK(e.button.button))) return;
   switch (e.type) {
     case SDL_EVENT_JOYSTICK_REMOVED:  // ours (W54): centred until it is back
       if (joy_ && e.jdevice.which == id_) {
@@ -965,6 +1145,7 @@ void SdlInput::on_event(const SDL_Event& e) {
         if (pad_) SDL_CloseGamepad(pad_), pad_was_ = true;
         else SDL_CloseJoystick(joy_), pad_was_ = false;
         pad_ = nullptr, joy_ = nullptr, unplugged_ = true;
+        lancemate_joy_gate_.block_all();  // its last read is stale once it's back (#693)
         if (controller_config_) controller_state_.update(*controller_config_, ControllerSample{});
       }
       break;
@@ -996,6 +1177,12 @@ void SdlInput::on_event(const SDL_Event& e) {
       if (!dik) break;
       if (down && e.key.repeat) break;  // DirectInput reports a held key once
       held_[dik] = down;
+      if (down) {  // #693: latched for the lancemate keys with the modifiers held
+        const SDL_Keymod mod = e.key.mod;
+        const unsigned mods = ((mod & SDL_KMOD_ALT) ? 1u : 0u) | ((mod & SDL_KMOD_CTRL) ? 2u : 0u) |
+                              ((mod & SDL_KMOD_SHIFT) ? 4u : 0u);
+        lancemate_presses_[dik] = static_cast<uint8_t>(lancemate_presses_[dik] | 1u << mods);
+      }
       if (!acquired_[kKeyboard]) break;
       if (keys_.size() >= kBufferSize) {
         overflow_ = true;  // DirectInput keeps the oldest and drops the rest
@@ -1124,10 +1311,15 @@ uint32_t SdlZinHost::map_virtual_key(uint32_t scan) {
 // VK_SHIFT, VK_CONTROL, VK_MENU held (0x80), VK_CAPITAL and VK_NUMLOCK toggled (1).
 bool SdlZinHost::keyboard_state(uint8_t* st) {
   std::memset(st, 0, 256);
+  if (input_ && input_->photo_quarantined()) return true;  // Ours (#781)
   const SDL_Keymod m = SDL_GetModState();
-  if (m & SDL_KMOD_SHIFT) st[0x10] = 0x80;
-  if (m & SDL_KMOD_CTRL) st[0x11] = 0x80;
-  if (m & SDL_KMOD_ALT) st[0x12] = 0x80;
+  // Ours (#781): polling modifiers must obey the same post-exit release gates.
+  const auto visible = [&](SDL_Keymod modifier, uint32_t scan) {
+    return (m & modifier) && (!input_ || !input_->photo_key_blocked(scan));
+  };
+  if (visible(SDL_KMOD_LSHIFT, 0x2a) || visible(SDL_KMOD_RSHIFT, 0x36)) st[0x10] = 0x80;
+  if (visible(SDL_KMOD_LCTRL, 0x1d) || visible(SDL_KMOD_RCTRL, 0x9d)) st[0x11] = 0x80;
+  if (visible(SDL_KMOD_LALT, 0x38) || visible(SDL_KMOD_RALT, 0xb8)) st[0x12] = 0x80;
   if (m & SDL_KMOD_CAPS) st[0x14] = 1;
   if (m & SDL_KMOD_NUM) st[0x90] = 1;
 #if defined(__APPLE__)

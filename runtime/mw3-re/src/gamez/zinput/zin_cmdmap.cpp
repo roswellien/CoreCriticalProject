@@ -109,7 +109,7 @@ void map_create(CmdMap* m, int32_t count, const char* name) {
     block = m->own_bindings.data();
   }
   m->bindings = block;
-  m->callbacks.assign(static_cast<size_t>(count), nullptr);
+  m->callbacks.assign(static_cast<size_t>(count + kExtraCommands), nullptr);
   m->names.assign(static_cast<size_t>(count), std::string());
   map_clear(m, true);
 }
@@ -127,6 +127,8 @@ void map_clear(CmdMap* m, bool callbacks) {
     m->bindings[i] = pack(0, 0, 0, 0);
     if (callbacks) m->callbacks[i] = nullptr;
   }
+  if (callbacks)  // ours (#693): the extra commands' callbacks too
+    for (size_t i = static_cast<size_t>(m->count); i < m->callbacks.size(); ++i) m->callbacks[i] = nullptr;
   map_rebuild(m);
 }
 
@@ -163,6 +165,7 @@ int32_t key_command(int32_t key) {
 // The key taken from the command that had it, and the command's old key let go.
 void bind_key1(uint32_t key, int32_t cmd) {
   CmdMap* m = cur();
+  if (cmd >= m->count) return;  // ours (#693): an extra command has no saved keys
   if (key != 0) {
     m->bindings[m->key1_cmd(key)] &= 0xfffff800;
     m->key1_cmd(key) = cmd;
@@ -176,6 +179,7 @@ void bind_key1(uint32_t key, int32_t cmd) {
 // Mech3.exe 1.2 @ 0x0051c040
 void bind_key2(uint32_t key, int32_t cmd) {
   CmdMap* m = cur();
+  if (cmd >= m->count) return;  // ours (#693), as bind_key1
   if (key != 0) {
     m->bindings[m->key2_cmd(key)] &= 0xffc007ff;
     m->key2_cmd(key) = cmd;
@@ -189,6 +193,7 @@ void bind_key2(uint32_t key, int32_t cmd) {
 // Mech3.exe 1.2 @ 0x0051c0b0
 void bind_joy(uint32_t b, int32_t cmd) {
   CmdMap* m = cur();
+  if (cmd >= m->count) return;  // ours (#693), as bind_key1
   if (b != 0) {
     m->bindings[m->joy_cmd(b)] &= 0xfc3fffff;
     m->joy_cmd(b) = cmd;
@@ -202,6 +207,7 @@ void bind_joy(uint32_t b, int32_t cmd) {
 // Mech3.exe 1.2 @ 0x0051c120
 void bind_mouse(uint32_t b, int32_t cmd) {
   CmdMap* m = cur();
+  if (cmd >= m->count) return;  // ours (#693), as bind_key1
   if (b != 0) {
     m->bindings[m->mouse_cmd(b)] &= 0xf3ffffff;
     m->mouse_cmd(b) = cmd;
@@ -214,6 +220,7 @@ void bind_mouse(uint32_t b, int32_t cmd) {
 
 // Mech3.exe 1.2 @ 0x0051c190
 void bind(int32_t cmd, const char* name, uint32_t key1, uint32_t key2, uint32_t joy, uint32_t mouse) {
+  if (cmd >= cur()->count) return;  // ours (#693): no saved slot or name past the map
   if (name && *name) cur()->names[cmd] = copy_name(name, 0x4f);
   bind_key1(key1, cmd);
   bind_key2(key2, cmd);
@@ -245,7 +252,15 @@ void joy_callbacks() {
 // Each key takes its first thunk (0x0051a9c0). In fixed mode mouse and
 // extended commands can own callbacks independently of the keyboard.
 uint32_t set_callback(int32_t cmd, CommandCallback cb) {
-  if (!cur() || cmd < 0 || cmd >= cur()->count) return 0;
+  if (!cur() || cmd < 0) return 0;
+  if (cmd >= cur()->count) {
+    // Ours (#693): an extra command (zinput.h) has no keys in the saved map,
+    // so `bindings[cmd]` is never read; the input bindings file's rows fire it.
+    const bool extra = static_cast<size_t>(cmd) < cur()->callbacks.size();
+    if (!zfix::options().fixed || !extra) return 0;
+    cur()->callbacks[cmd] = cb;
+    return 1;
+  }
   const uint32_t k1 = key1_of(cmd), k2 = key2_of(cmd);
   if (!zfix::options().fixed && k1 == 0 && k2 == 0) return 0;
   cur()->callbacks[cmd] = cb;

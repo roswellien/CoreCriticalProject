@@ -17,7 +17,7 @@ static class PackStorageChecks
         Directory.CreateDirectory(root);
         try
         {
-            var manager = new PackManager(root);
+            var manager = new PackManager(root, entryTicks: new PackEntryTicks(root, gameIsRunning: () => false));
             var archive = Path.Combine(root, "authored.mw3pack");
             void Build(string id = "test.mech", string member = "payload/mesh.bin", bool corrupt = false, int schema = 2, string version = "1.0.0")
             {

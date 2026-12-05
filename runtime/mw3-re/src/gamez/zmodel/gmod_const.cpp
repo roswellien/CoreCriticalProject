@@ -31,6 +31,7 @@ using zgeo::X;
 namespace {
 const char kFile[] = "C:\\zipper\\GameZMech3\\zModel\\gmod_const.c";
 ModelPool g_pool;
+uint64_t next_light_life = 1;
 
 template <typename T>
 T* read_array(std::FILE* f, uint32_t count, uint32_t size, bool* ok,
@@ -154,6 +155,7 @@ int read_model_data(std::FILE* f, Model& m, zcls::ZbdReadContext* proof) {
   if (static_cast<int32_t>(lights) > 0) {
     if (proof) { proof->span(f, std::uint64_t(lights) * 0x4c); proof->allocate(std::uint64_t(lights) * sizeof(Light)); }
     m.lights = static_cast<Light*>(std::calloc(lights, sizeof(Light)));
+    m.light_life = next_light_life++;
     if (proof) proof->own_malloc(m.lights);
     for (uint32_t i = 0; i < lights; ++i)
       if (std::fread(m.lights[i].raw, 0x4c, 1, f) != 1) {
@@ -357,6 +359,7 @@ Model* model_copy(const Model& m, int32_t own_materials, int32_t shared) {
   put32(h, 0x20, lights);
   if (lights) {
     c->lights = static_cast<Light*>(std::malloc(lights * sizeof(Light)));
+    c->light_life = next_light_life++;
     for (uint32_t i = 0; i < lights; ++i) {
       c->lights[i] = m.lights[i];
       int32_t n;
@@ -1042,7 +1045,9 @@ float scroll_step(float d, float lo, float hi) {
 // nothing on its axis.
 int model_scroll_tick(Model* m) {
   if (!m) return -1;
-  const uint32_t frame = zcls::frames().frame;
+  // Ours (#485): a script action, run once a simulation step with the step's
+  // dt, so its once-only mark counts steps (docs/fixed-step.md).
+  const uint32_t frame = zcls::frames().step;
   if (hget<uint32_t>(*m, 0x30) == frame) return 0;
   hput<uint32_t>(*m, 0x30, frame);
   const float su = hget<float>(*m, 0x28), sv = hget<float>(*m, 0x2c);

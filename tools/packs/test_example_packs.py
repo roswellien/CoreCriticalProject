@@ -11,8 +11,10 @@ from __future__ import annotations
 import json
 import shutil
 import tempfile
+import time
 import unittest
 from pathlib import Path
+from typing import Any
 
 import check_pack
 import fill_file_table
@@ -39,10 +41,30 @@ class ExamplePacks(unittest.TestCase):
         self.assertEqual(broken_folders, sorted(self.expected["broken"]))
 
     def test_valid_packs_have_no_problems(self) -> None:
+        manifest_schema = read_json(SCHEMAS / "pack-manifest-v3.schema.json")
+        hud_binding_schema = {
+            "$ref": "#/$defs/hud_visual",
+            "$defs": manifest_schema["$defs"],
+        }
+        hud_registry_schema = read_json(SCHEMAS / "hud-artwork-v1.schema.json")
         for name in self.expected["valid"]:
             with self.subTest(pack=name):
-                problems = check_pack.check_pack(EXAMPLES / "valid" / name)
+                folder = EXAMPLES / "valid" / name
+                problems = check_pack.check_pack(folder)
                 self.assertEqual([problem.line() for problem in problems], [])
+                # Keep the shared schemas and valid examples checked directly as
+                # well as through the checker's typed HUD profile dispatch.
+                manifest = read_json(folder / "pack.json")
+                for binding in manifest.get("visuals", []):
+                    if "hud_profile" not in binding.get("options", {}):
+                        continue
+                    self.assertEqual(
+                        json_schema_subset.find_violations(binding, hud_binding_schema), []
+                    )
+                    registry = read_json(folder / binding["files"]["registry"])
+                    self.assertEqual(
+                        json_schema_subset.find_violations(registry, hud_registry_schema), []
+                    )
 
     def test_each_broken_pack_breaks_only_its_own_rule(self) -> None:
         for name, entry in self.expected["broken"].items():
@@ -60,12 +82,62 @@ class ExamplePacks(unittest.TestCase):
         report = read_json(EXAMPLES / "example-content-report.json")
         self.assertEqual(json_schema_subset.find_violations(report, schema), [])
 
+    def test_example_hud_content_report_matches_its_schema(self) -> None:
+        # The version 1.3 example is a separate file so readers written against the
+        # version 1.0 example, such as the launcher's tests, keep their fixed input.
+        schema = read_json(SCHEMAS / "content-report-v1.schema.json")
+        report = read_json(EXAMPLES / "example-content-report-hud.json")
+        self.assertEqual(report["report_version"], "1.3")
+        self.assertEqual(json_schema_subset.find_violations(report, schema), [])
+
     def test_content_report_schema_rejects_an_unknown_severity(self) -> None:
         schema = read_json(SCHEMAS / "content-report-v1.schema.json")
         report = read_json(EXAMPLES / "example-content-report.json")
         report["sources"][1]["problems"][0]["severity"] = "fatal"
         keywords = [v.keyword for v in json_schema_subset.find_violations(report, schema)]
         self.assertEqual(keywords, ["enum"])
+
+    def test_example_skin_lod_report_matches_its_schema_and_bindings(self) -> None:
+        schema = read_json(SCHEMAS / "content-report-v1.schema.json")
+        report = read_json(EXAMPLES / "example-content-report-skin-lod.json")
+        self.assertEqual(report["report_version"], "1.4")
+        self.assertEqual(json_schema_subset.find_violations(report, schema), [])
+        self.assertEqual(len(report["sources"]), 2)
+        for source, folder in zip(report["sources"], ["gameplay-and-visuals", "visuals-only"]):
+            with self.subTest(pack=folder):
+                manifest = read_json(EXAMPLES / "valid" / folder / "pack.json")
+                self.assertEqual(source["id"], manifest["id"])
+                expected_items = []
+                for skin in manifest["visuals"]:
+                    if skin["kind"] != "skin":
+                        continue
+                    lods = [skin["lod"]] if "lod" in skin else [0, 1]
+                    for lod in lods:
+                        expected_items.append({
+                            "name": skin["name"],
+                            "lod": lod,
+                            "target": skin["target"],
+                            "kind": "skin",
+                            "used": True,
+                        })
+                self.assertEqual(source["adds"]["skins"], expected_items)
+
+    def test_skin_lod_report_rejects_invalid_lods(self) -> None:
+        schema = read_json(SCHEMAS / "content-report-v1.schema.json")
+        for lod in [-1, 2, True, "0", None, 0.0]:
+            with self.subTest(lod=lod):
+                report = read_json(EXAMPLES / "example-content-report-skin-lod.json")
+                report["sources"][0]["adds"]["skins"][0]["lod"] = lod
+                violations = json_schema_subset.find_violations(report, schema)
+                self.assertEqual([v.keyword for v in violations],
+                                 ["enum" if type(lod) is int else "type"])
+
+        for kind in ["mechs", "weapons", "maps", "missions", "campaigns", "visuals"]:
+            with self.subTest(kind=kind):
+                report = read_json(EXAMPLES / "example-content-report-skin-lod.json")
+                report["sources"][0]["adds"][kind] = [{"name": "fixture", "lod": 0}]
+                violations = json_schema_subset.find_violations(report, schema)
+                self.assertEqual([v.keyword for v in violations], ["additionalProperties"])
 
 
 def base_manifest(visuals: list[dict]) -> dict:
@@ -78,6 +150,11 @@ def base_manifest(visuals: list[dict]) -> dict:
         "version": "1.0.0",
         "visuals": visuals,
     }
+
+
+# Sentinel for "leave the lod field out of the visual"; None itself is one of
+# the invalid lod values the schema rejects.
+ABSENT = object()
 
 
 class VisualKindRules(unittest.TestCase):
@@ -105,6 +182,19 @@ class VisualKindRules(unittest.TestCase):
     def codes_for(self, manifest: dict, payloads: dict[str, bytes]) -> list[str]:
         problems = check_pack.check_pack(self.build_pack(manifest, payloads))
         return [problem.code for problem in problems]
+
+    def skin(self, name: str = "Example Stripe", lod: Any = ABSENT,
+             target: str = "mech-model:thor") -> dict:
+        """A skin visual; lod ABSENT leaves the field out, any other value is written."""
+        visual = {
+            "target": target,
+            "kind": "skin",
+            "name": name,
+            "files": {"textures": "visuals/stripe.bwtex"},
+        }
+        if lod is not ABSENT:
+            visual["lod"] = lod
+        return visual
 
     def test_kind_not_allowed_for_its_target(self) -> None:
         visuals = [
@@ -232,6 +322,54 @@ class VisualKindRules(unittest.TestCase):
         codes = self.codes_for(base_manifest(visuals), payloads)
         self.assertEqual(codes, ["visual-duplicate-binding"])
 
+    def test_skin_lod_shapes_are_valid(self) -> None:
+        # Absent lod means both LODs; explicit 0 and 1, in either order, are one
+        # binding per LOD and never overlap each other.
+        payloads = {"visuals/stripe.bwtex": b"placeholder textures"}
+        for lods in [(ABSENT,), (0,), (1,), (0, 1), (1, 0)]:
+            with self.subTest(lods=lods):
+                visuals = [self.skin(lod=lod) for lod in lods]
+                self.assertEqual(self.codes_for(base_manifest(visuals), payloads), [])
+
+    def test_skin_lod_overlaps_are_duplicates(self) -> None:
+        # Each pair repeats one occupied LOD of the same target and name; a
+        # no-lod binding overlaps both, in either array order.
+        payloads = {"visuals/stripe.bwtex": b"placeholder textures"}
+        overlaps = [
+            (ABSENT, ABSENT),
+            (0, 0),
+            (1, 1),
+            (ABSENT, 0),
+            (0, ABSENT),
+            (ABSENT, 1),
+            (1, ABSENT),
+        ]
+        for lods in overlaps:
+            with self.subTest(lods=lods):
+                visuals = [self.skin(lod=lod) for lod in lods]
+                codes = self.codes_for(base_manifest(visuals), payloads)
+                self.assertEqual(codes, ["visual-duplicate-binding"])
+
+    def test_skin_lod_distinct_names_and_targets_are_independent(self) -> None:
+        payloads = {"visuals/stripe.bwtex": b"placeholder textures"}
+        visuals = [
+            self.skin(name="Alpha", lod=0),
+            self.skin(name="Beta", lod=0),
+            self.skin(name="Alpha", lod=0, target="mech-model:atlas"),
+            self.skin(name="Alpha", lod=1),
+        ]
+        self.assertEqual(self.codes_for(base_manifest(visuals), payloads), [])
+
+    def test_skin_lod_must_be_a_proper_zero_or_one(self) -> None:
+        # The schema's lod enum is type-strict, so every non-integer or
+        # out-of-range value is manifest-invalid before the key checks run.
+        payloads = {"visuals/stripe.bwtex": b"placeholder textures"}
+        for lod in (-1, 2, True, "0", None, 0.0):
+            with self.subTest(lod=lod):
+                visuals = [self.skin(lod=lod)]
+                codes = self.codes_for(base_manifest(visuals), payloads)
+                self.assertEqual(codes, ["manifest-invalid"])
+
     def test_two_models_with_different_lods_are_valid(self) -> None:
         visuals = [
             {
@@ -319,6 +457,80 @@ class SchemaSubset(unittest.TestCase):
             with self.subTest(path=path):
                 self.assertFalse(check_pack.path_is_safe(path))
         self.assertTrue(check_pack.path_is_safe("mod/zbd/dfn_example.zrd"))
+
+
+class UniqueItems(unittest.TestCase):
+    """The uniqueItems keyword: which items count as equal, and the cost on a long array.
+
+    Two items are equal exactly when _same_json_value says so, which is what the
+    check has always used: the top-level comparison is type-strict (true is not 1,
+    1 is not 1.0), while inside a container Python's == applies (so [1] equals
+    [1.0]). The tests pin those rules so the faster lookup cannot change them.
+    """
+
+    def violations_for(self, items: list) -> list[str]:
+        schema = {"type": "array", "uniqueItems": True}
+        violations = json_schema_subset.find_violations(items, schema)
+        return [violation.message for violation in violations]
+
+    def test_which_items_repeat_an_earlier_one(self) -> None:
+        # Each row: the array, and the indexes reported as repeating an earlier item.
+        cases = [
+            (["a", "b", "a"], [2]),
+            ([1, 2, 1, 2], [2, 3]),
+            ([1.5, 1.5], [1]),
+            ([None, None], [1]),
+            ([[1, 2], [1, 2]], [1]),
+            # Object member order does not matter, and neither does nesting depth.
+            ([{"a": 1, "b": 2}, {"b": 2, "a": 1}], [1]),
+            ([{"a": [1, {"b": 2}]}, {"a": [1, {"b": 2}]}], [1]),
+            # Inside a container, 1 == 1.0 and true == 1, as Python's == says.
+            ([[1], [1.0]], [1]),
+            ([{"a": 1}, {"a": 1.0}], [1]),
+            ([[True], [1]], [1]),
+            # At the top level the comparison is type-strict, so these are not repeats.
+            ([1, 1.0, True], []),
+            (["1", 1], []),
+            ([[1], [2]], []),
+            ([{"a": 1}, {"a": 2}], []),
+        ]
+        for items, expected_indexes in cases:
+            with self.subTest(items=items):
+                expected = [f"item {index} repeats an earlier item" for index in expected_indexes]
+                self.assertEqual(self.violations_for(items), expected)
+
+    def test_a_long_array_of_distinct_strings_validates_quickly(self) -> None:
+        # A content report's ticked_for list can hold 50,000 entries; comparing
+        # every pair at that size takes minutes, one pass a fraction of a second.
+        items = [f"entry-{number}" for number in range(50_000)]
+        items.append("entry-0")  # one repeat at the very end, found in the same pass
+        started = time.monotonic()
+        messages = self.violations_for(items)
+        elapsed = time.monotonic() - started
+        self.assertEqual(messages, ["item 50000 repeats an earlier item"])
+        # The bound is generous so a slow machine cannot fail the test, but the
+        # pairwise code needs minutes here, so it still catches a quadratic check.
+        self.assertLess(elapsed, 5.0)
+
+    def test_a_value_that_cannot_be_hashed_still_gets_the_pairwise_check(self) -> None:
+        # find_violations can be handed values json never produces; an unhashable
+        # one falls back to comparing every pair instead of raising.
+        self.assertEqual(self.violations_for([{1}, {1}]), ["item 1 repeats an earlier item"])
+
+    def test_deeply_nested_items_still_get_the_pairwise_check(self) -> None:
+        # Building a key for a value nested hundreds deep runs out of stack. The
+        # check must fall back, not raise: the pairwise comparison handles this depth.
+        for opening, closing in (("[", "]"), ('{"a":', "}")):
+            with self.subTest(opening=opening):
+                text = opening * 500 + "0" + closing * 500
+                items = [json.loads(text), json.loads(text)]
+                self.assertEqual(self.violations_for(items), ["item 1 repeats an earlier item"])
+
+    def test_negative_zero_repeats_zero(self) -> None:
+        # -0.0 and 0.0 are equal numbers of one type, so the second is a repeat. A key
+        # that told them apart would lose this.
+        self.assertEqual(self.violations_for([0.0, -0.0]), ["item 1 repeats an earlier item"])
+        self.assertEqual(self.violations_for([[0.0], [-0.0]]), ["item 1 repeats an earlier item"])
 
 
 if __name__ == "__main__":

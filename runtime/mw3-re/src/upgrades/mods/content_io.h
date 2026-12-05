@@ -24,6 +24,11 @@ constexpr size_t kDirectoryLimit = 65536;
 constexpr size_t kSourceTextLimit = 16 * 1024 * 1024;
 constexpr size_t kSourceMetadataLimit = 131072;
 
+inline bool pack_id_valid(const std::string &id) {
+    return !id.empty() && id.size() <= 40 && id.front() != '_' && id.front() != '-' &&
+           id.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789_-") == std::string::npos;
+}
+
 struct Limit : std::runtime_error {
     using std::runtime_error::runtime_error;
 };

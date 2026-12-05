@@ -81,6 +81,8 @@ Mesh read_mesh(std::istream &input);
 Textures read_textures(std::istream &input);
 Normals read_normals(std::istream &input, const Textures &textures);
 void validate_bindings(const Mesh &mesh, const Textures &textures);
+// BWMESH4's native mech solver contract, shared by load and authoring admission.
+void validate_mech_rig(const Mesh &mesh);
 mw34::materials::SurfaceMaterialPack
 validate_surface_materials(std::istream &input, const std::string &expected_asset_id,
                            uint64_t expected_mesh_uv_hash,

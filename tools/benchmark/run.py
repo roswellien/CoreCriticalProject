@@ -90,7 +90,6 @@ OPTIONS = {
     "fog-distance": "FogDistance",
     "resolution": "Resolution",
     "window-mode": "WindowMode",
-    "flare-style": "FlareStyle",
     "render-thread": "RenderThread",
     "headlights": "Headlights",
     "dynamic-lighting": "DynamicLighting",
@@ -172,7 +171,7 @@ def apply_mode(settings, mode):
         applied["DrawDistance"] = 800
         # None makes the planner add no fog option, so the game uses its own fog.
         applied["FogDistance"] = None
-        applied["FlareStyle"] = "original"
+        # Sun glare and lamp glows follow Dynamic Lighting, which TOGGLES turns off.
     return applied
 
 
@@ -234,7 +233,6 @@ def build_launch(
         "window_mode": WINDOW_MODES[settings["WindowMode"]],
         "render_thread": True,
         "lighting": mode["lighting"],
-        "flare_style": settings["FlareStyle"],
         "disk_cache": False,
         "assets": [],
         "visuals": {"pom": mode["pom"]},

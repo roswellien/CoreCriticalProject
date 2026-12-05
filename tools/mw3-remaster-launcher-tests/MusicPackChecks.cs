@@ -43,7 +43,7 @@ static class MusicPackChecks
                 try { action(); } catch (InvalidDataException) { return; }
                 throw new Exception("Invalid soundtrack was accepted.");
             }
-            var manager = new PackManager(root);
+            var manager = new PackManager(root, entryTicks: new PackEntryTicks(root, gameIsRunning: () => false));
             var first = manager.InstallPack(Archive("test.music.first"));
             var second = manager.InstallPack(Archive("test.music.second"));
             manager.RefreshPacks(new List<string> { first.Id, second.Id });

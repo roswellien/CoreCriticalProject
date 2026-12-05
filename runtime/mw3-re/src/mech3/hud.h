@@ -16,6 +16,9 @@
 // each member's offset in the original's 0x22e40-byte object.
 namespace mech3 {
 
+// Ours (#781): draw a frozen primitive, preserving lazy text ownership and image queues.
+void draw_frozen_hud_primitive(ztwod::Object2D &object);
+
 struct Mech;
 class Hud;
 struct Objectives;
@@ -293,6 +296,9 @@ class HudRadar : public ztwod::FilledBox {
   void set_heading(const float* v);  // 0x0043f2d0: the mech's facing, a red line over the mission map
   void update(float dt) override;    // +0x24  0x0043dd00 (part 1: the radar; the contacts part 2)
   void update_contacts(float dt, float noise_px);  // 0x0043dd00 from 0x0043e445: the contacts, the projectiles, the network's
+  // Ours (#781): draw frozen radar, map, contacts, marker and projectiles without mutating state.
+  void draw_photo();
+  void draw_contacts_photo(float static_px);
   uint16_t x58 = 0;                  // +0x58
   uint16_t zoomed = 0;               // +0x5a
   uint8_t active = 0;                // +0x5c the mission map shown (the radar over it)
@@ -465,6 +471,10 @@ class HudZoomWindow : public HudZoomView {
   void show_for(float seconds) override;  // +0x60  0x004438d0: the view's, its text hidden
   void hide() override;              // +0x64  0x00443880
   void update(float dt) override;    // +0x24  0x00442e30: the scale grows (shown) or shrinks
+  // Ours (#485): update's scale part alone. With the fixed step it runs once a
+  // step (Hud::lock_step), as the steps size the window from it (follow), and
+  // update leaves it out.
+  void grow(float dt);
   void set_rect(int32_t px, int32_t py, int32_t w, int32_t h);  // 0x004438f0: scaled by the zoom, kept on screen
   void set_view_rect(int32_t* px, int32_t* py, int32_t* w, int32_t* h);  // 0x0043fa40: 2 pixels inside the display
   void follow(int32_t px, int32_t py);  // 0x00443660: centred on the reticle, when shown or scaled
@@ -477,9 +487,15 @@ class HudZoomWindow : public HudZoomView {
   // reticle's aim point, in its zone; the text (distance, the aimed object's
   // name). Nothing while hidden with no scale.
   void place_camera();
+  // Ours (#485): place_camera's camera part alone (its place, angles and zone),
+  // which each fixed step runs from the exact scene (program_place_step_camera).
+  // False, and nothing placed, while hidden with no scale: no draw shows it.
+  bool place_camera_pose();
   // +0x28 0x00442f50: the zoom's 3D pass (hud.md section 23). Direct3D only
   // (the software path is not ported, CLAUDE.md Rendering).
   void draw3d(float dt) override;
+  // Ours (#781): draw frozen zoom subview without re-placing camera or mutating text.
+  void draw3d_photo();
   // Its zView's vt+0x04 (vtable 0x005c0600: 0x00443320, not zView's
   // 0x004b52c0): the camera drawn with the world's fog pushed back, its near
   // range half way to its far, then restored.
@@ -524,9 +540,15 @@ class HudReticle : public ztwod::Image {
   float aim_distance = 0.0f;         // +0x924 to the aim point from the near plane (0x00444690)
   zwep::HitRecord hit{};             // +0x928 what the aim hit (its node 0: nothing)
   int32_t lock = 0;                  // +0x950 the missile lock: 0 none, 1 acquiring, 2 waiting, 3 locked, 4 lost
-  float lock_timer = 0.0f;           // +0x954 0.6 after a reset ([0x005e3a0c]); counts down in update
+  float lock_timer = 0.0f;           // +0x954 0.6 after a reset ([0x005e3a0c]); counts down in lock_tick
   float locked_for = 0.0f;           // ours: seconds the lock (state 3) has held, for the shots' log
+  // Ours (#485): `state` as the last step's aim state left it, before the
+  // step's reset to 5: what the zoom window's light (update -> zoom.update)
+  // read in the exe's frame. 0 to 3 like the light's images; 0 as `state`
+  // starts, for a frame drawn before the first step.
+  int32_t state_seen = 0;
   void aim_state(bool over);         // 0x00443d20: the lock and the reticle's image
+  void lock_tick(float dt);          // ours (#485): update's lock timers, on their own
   void* source = nullptr;            // +0x958 (not set by the constructor)
 };
 
@@ -706,6 +728,8 @@ class HudHooks : public zgame::Unported {
   virtual bool hud_sound_playing(int32_t channel) { return unported("0x0041e800", {channel}) != 0; }
   virtual void hud_sound_play(int32_t channel) { unported("0x0041e770", {channel}); }
   virtual void nav_list_update(uint32_t nav, float dt) { unported("nav.vt+0x24", {nav, zgame::bits(dt)}); }
+  // Ours (#781): draw frozen mode-3 armor bars without Object2D::update().
+  virtual void nav_list_draw_photo(uint32_t nav) { (void)nav; }
   virtual void network_hud() {
     if (unported("peek32", {0x609980})) unported("0x00479ed0", {});
   }
@@ -769,6 +793,8 @@ class HudHooks : public zgame::Unported {
     unported("0x004f2440", {world, zgame::bits(near_range), zgame::bits(far_range)});
   }
   virtual void world_push_fog(uint32_t world) { unported("0x004f1df0", {world}); }
+  virtual void capture_zoom_flare_depth(bool /*before_zoom*/, int32_t /*x*/, int32_t /*y*/,
+                                        int32_t /*width*/, int32_t /*height*/) {}
   virtual void mask_fan(const float* xyz, int32_t count) {
     for (int32_t i = 0; i < count; ++i)
       unported("[0x0072f3ac]", {zgame::bits(xyz[3 * i]), zgame::bits(xyz[3 * i + 1]), zgame::bits(xyz[3 * i + 2])});
@@ -924,6 +950,8 @@ class HudHooks : public zgame::Unported {
     return (ok & 0xff) != 0;
   }
   virtual void map_update(void* map, float dt) { unported("map.vt+0x24", {id(map), zgame::bits(dt)}); }
+  // Ours (#781): draw frozen mission map without Image::update().
+  virtual void map_draw_photo(void *map) { (void)map; }
   virtual float mech_sensor_range(Mech* m) { return zgame::from_bits(unported("peek32", {id(m) + 0x9c})); }
   virtual uint8_t mech_bc(Mech* m) { return static_cast<uint8_t>(unported("peek8", {id(m) + 0xbc})); }
   virtual void mech_orientation(Mech* m, float q[4]) {
@@ -973,6 +1001,11 @@ class HudHooks : public zgame::Unported {
   virtual void* object_blip(void* o, int32_t kind) { return ptr(unported("obj.vt+0x3c", {id(o), static_cast<uint32_t>(kind)})); }
   virtual void blip_place(void* b, int32_t x, int32_t y) { unported("blip.vt+0xc", {id(b), static_cast<uint32_t>(x), static_cast<uint32_t>(y)}); }
   virtual void blip_draw(void* b) { unported("blip.vt+0x4", {id(b)}); }
+  // Ours (#781): draw a radar blip at (x, y) while restoring shared blip image state.
+  virtual void blip_draw_photo(void *b, int32_t x, int32_t y) {
+      blip_place(b, x, y);
+      blip_draw(b);
+  }
   virtual void* network_marker() {
     const uint32_t net = unported("peek32", {0x609980});
     if (!net) return nullptr;
@@ -1062,6 +1095,12 @@ ztwod::Rect& triangle_rect();
 ztwod::Rect& radar_rect();     // [0x005e39c8] the radar's polylines' clip (0x0043dd00)  // [0x005e39d8] TARGET's triangle's clip (0x00440510)
 void set_hud_hooks(HudHooks* h);
 
+// Ours (#485, docs/fixed-step.md): set while the fixed step runs the HUD's
+// simulation, the missile lock (Hud::lock_step) and the arms' aim (hud_step),
+// once a step; the drawn frame's HUD update then leaves both out.
+void set_hud_in_steps(bool in_steps);
+bool hud_in_steps();
+
 // The timer (+0x18410): a FontText "00:00:00.00" at (0x244, 0x0f) in
 // mech_string, set as it is made (vtable 0x005bc598, FontText's slots).
 class HudTimer : public ztwod::FontText {
@@ -1083,6 +1122,14 @@ class Hud : public ztwod::Layer {
   bool power_down();             // 0x0043bb20: true when it was on
   void power_up(uint8_t saved);  // 0x0043bb50
   void update(float dt) override;    // +0x00  0x0043c820: the HUD's frame
+  // Ours (#781): draw existing frozen HUD primitives without Object2D::update,
+  // aiming, missile lock, zoom growth, radar stepping or timed-object changes.
+  void draw_photo();
+  void draw3d_photo();
+  void draw_zoom_photo();
+  // Ours (#485): update's missile lock (the reticle's aim state, its timers),
+  // once a fixed step while hud_in_steps(); update then leaves it out.
+  void lock_step(float dt);
   void draw3d(float dt);             // 0x0043c6b0: the Direct3D pass (from the mech's 0x0041cd90)
   void data_update(float dt);        // 0x0043c390: the game's numbers into the pieces (from 0x0040f8d0)
   void reset();                      // 0x0043be10

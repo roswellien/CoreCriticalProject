@@ -234,9 +234,26 @@ void PocketControls::keys(float dt) {
 void PocketControls::command(int32_t cmd) {
   Mech* m = owner;
   if (!m || m->is_powered_down()) return;
-  if (cmd >= 0x1b && cmd <= 0x1e) {
-    if (g_calls.panel_pick) g_calls.panel_pick(*this, cmd - 0x1a);
-    else if (panel) static_cast<PocketPanel*>(panel)->pick(cmd - 0x1a);
+  auto pick = [&](int32_t unit) {  // 1-based, as the original's cmd - 0x1a
+    if (g_calls.panel_pick) g_calls.panel_pick(*this, unit);
+    else if (panel) static_cast<PocketPanel*>(panel)->pick(unit);
+  };
+  if (zfix::options().fixed) {
+    // FIX (bug, #693): the original picks lancemates with the throttle
+    // presets 0x1b-0x1e, so a player who moved those keys lost the picks,
+    // with nothing on the controls screen saying the two were tied. The
+    // lancemate select commands 167-170 pick instead, and the presets do
+    // nothing here, as presets 5-9 already did; nor do the weapon groups
+    // (0x2c-0x30), so a layout with groups on 1-5 picks without switching
+    // groups (docs/fixes.md).
+    constexpr int32_t kLanceSelect1 = 167, kLanceSelect4 = 170;
+    if (cmd >= kLanceSelect1 && cmd <= kLanceSelect4) {
+      pick(cmd - kLanceSelect1 + 1);
+      return;
+    }
+    if ((cmd >= 0x1b && cmd <= 0x23) || (cmd >= 0x2c && cmd <= 0x30)) return;
+  } else if (cmd >= 0x1b && cmd <= 0x1e) {
+    pick(cmd - 0x1a);
     return;
   }
   if (cmd >= 0x1f && cmd <= 0x23) return;

@@ -37,6 +37,16 @@ class SdlTwodHost : public ztwod::Host {
   zimg::Texture* image_get(const char* name) override;
   zimg::Texture* image_release(zimg::Texture* image) override;
   void image_path(const char* path) override;
+  // Ours (named HUD artwork seam): the lifetime steps around the name table.
+  // image_get's loads go through made(), which clears any stale metadata at a
+  // reused address before the name is recorded; generated images
+  // (HudPanel::set_size, FontText, cursor buffers) allocate directly and never
+  // pass made(), so they never acquire a name, and every free path clears it,
+  // so a reused address starts unnamed. free_image() frees and clears the name.
+  // Public so the lifetime seam is testable without an image library; the game
+  // paths call them internally.
+  void free_image(zimg::Texture* image);
+  zimg::Texture* made(zimg::Texture* image);
   // fonts.zrd's WINDOWS_FONTS by name (zimg_winfonts.cpp 0x00517280..0x00517680).
   Handle font_find(const char* name) override;
   ztwod::NamedFont font_fields(Handle font) override;
@@ -180,8 +190,6 @@ class SdlTwodHost : public ztwod::Host {
   std::map<std::string, Cached> images_;
   std::set<std::string> missing_;  // the names already reported
   std::set<zimg::Texture*> freed_;   // freed through image_release, until the address is reused
-  void free_image(zimg::Texture* image);
-  zimg::Texture* made(zimg::Texture* image);
   uint32_t buttons_ = 0;
   bool ttf_ok_ = false;
 };

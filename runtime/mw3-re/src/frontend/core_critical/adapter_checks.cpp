@@ -1,5 +1,6 @@
 #include "frame_renderer.hpp"
 #include "prepared_models.hpp"
+#include "renderer/device_diagnostics.hpp"
 
 #include "frontend/sdl/sdl_child.h"
 #include "frontend/sdl/sdl_platform.h"
@@ -37,7 +38,8 @@
 #include "renderer/surface_detail_bindings.hpp"
 #include "renderer/surface_materials.hpp"
 #include "renderer/vk_scene.hpp"
-#include "renderer/flare_alpha.hpp"
+#include "renderer/lens_flare.hpp"
+#include "gamez/zrender/zrndr_flare.h"
 #include "platform/sha256.hpp"
 #include <sstream>
 #include <limits>
@@ -95,6 +97,75 @@ void require(bool condition, const char *message) {
   if (!condition) {
     throw std::runtime_error(message);
   }
+}
+
+// #521: the device fault report's printing, against a fake driver entry point
+// (no GPU, no lost device), so every answer a driver can give is covered.
+#ifdef VK_EXT_DEVICE_FAULT_EXTENSION_NAME
+struct FakeFault {
+  VkResult first = VK_SUCCESS, second = VK_SUCCESS;
+  std::uint32_t addresses = 0, vendors = 0;
+};
+FakeFault fake_fault;
+VKAPI_ATTR VkResult VKAPI_CALL fake_fault_info(VkDevice, VkDeviceFaultCountsEXT *counts,
+                                                 VkDeviceFaultInfoEXT *info) {
+  if (!info) {
+    counts->addressInfoCount = fake_fault.addresses;
+    counts->vendorInfoCount = fake_fault.vendors;
+    return fake_fault.first;
+  }
+  std::snprintf(info->description, VK_MAX_DESCRIPTION_SIZE, "page fault");
+  for (std::uint32_t i = 0; i < counts->addressInfoCount; ++i)
+    info->pAddressInfos[i] = {VK_DEVICE_FAULT_ADDRESS_TYPE_READ_INVALID_EXT, 0x1000u * (i + 1), 16};
+  for (std::uint32_t i = 0; i < counts->vendorInfoCount; ++i) {
+    info->pVendorInfos[i] = {};
+    std::snprintf(info->pVendorInfos[i].description, VK_MAX_DESCRIPTION_SIZE, "vendor %u", i);
+  }
+  return fake_fault.second;
+}
+#endif
+
+std::vector<std::string> device_fault_lines(VkDevice device, mw34::vkscene::DeviceFaultInfoFn fn) {
+  std::FILE *out = std::tmpfile();
+  require(out != nullptr, "Device fault print check could not open a temporary file");
+  mw34::vkscene::print_device_fault(out, device, fn);
+  std::rewind(out);
+  std::vector<std::string> lines;
+  char line[512];
+  while (std::fgets(line, sizeof line, out)) {
+    std::string text(line);
+    if (!text.empty() && text.back() == '\n')
+      text.pop_back();
+    lines.push_back(text);
+  }
+  std::fclose(out);
+  return lines;
+}
+
+void check_device_fault_print() {
+  const auto unsupported = device_fault_lines(VK_NULL_HANDLE, {});
+  require(unsupported.size() == 1 && unsupported[0] == "mw3: device fault: not supported",
+          "A device without VK_EXT_device_fault did not print only 'not supported'");
+#ifdef VK_EXT_DEVICE_FAULT_EXTENSION_NAME
+  const auto device = reinterpret_cast<VkDevice>(std::uintptr_t{1});  // never dereferenced by the fake
+  fake_fault = {VK_SUCCESS, VK_SUCCESS, 1, 1};
+  const auto full = device_fault_lines(device, fake_fault_info);
+  require(full.size() == 3 && full[0] == "mw3: device fault: page fault; 1 addresses, 1 vendor faults" &&
+              full[1].find("address=0x0000000000001000") != std::string::npos &&
+              full[2].find("vendor 0") != std::string::npos,
+          "A device fault report did not print its description, address and vendor lines");
+  fake_fault = {VK_SUCCESS, VK_INCOMPLETE, 2, 0};
+  const auto incomplete = device_fault_lines(device, fake_fault_info);
+  require(!incomplete.empty() && incomplete[0].ends_with("(incomplete)"),
+          "An incomplete device fault report did not say so");
+  fake_fault = {VK_SUCCESS, VK_SUCCESS, 40, 40};
+  require(device_fault_lines(device, fake_fault_info).size() == 1 + 32,
+          "A device fault report printed more than 32 detail lines");
+  fake_fault = {VK_ERROR_UNKNOWN, VK_SUCCESS, 0, 0};
+  const auto failed = device_fault_lines(device, fake_fault_info);
+  require(failed.size() == 1 && failed[0] == "mw3: device fault: query failed (-13)",
+          "A failed device fault query did not print one 'query failed' line");
+#endif
 }
 
 #include "local_light_checks.inc"
@@ -3480,6 +3551,59 @@ void check_prepared(SDL_Window *window, sdlfe::RendererBackend backend,
               "A texture that didn't fit did not draw once its pixels came back");
     }
     {
+      // #521: two textures that don't fit (three failed allocations): the
+      // per-heap memory table prints once for the session, and every heap's
+      // reported use fits its size.
+      auto twice = play_texture_fault(3, 0);
+      const auto first = twice->create_texture(2, 2, native_pixels, 1);
+      const auto second = twice->create_texture(2, 2, native_pixels, 1);
+      draw_texture(*twice, first);
+      draw_texture(*twice, second);
+      std::size_t heaps = 0;
+      const auto within = memory_report_heaps_within_size(*twice, heaps);
+      require(memory_table_log_count(*twice) == 1 && heaps > 0 && within == heaps,
+              "Two play allocation failures did not print the memory table exactly once");
+    }
+    {
+      // #521: the device fault report follows the live renderer. Destroying an
+      // older one leaves the newer registered; destroying that clears it. The
+      // report never throws, with or without VK_EXT_device_fault (asked on a
+      // working device, the driver may answer with an error, printed as one line).
+      auto older = play_texture_fault(0, 0);
+      draw_texture(*older, -1);
+      auto newer = play_texture_fault(0, 0);
+      draw_texture(*newer, -1);
+      require(is_device_fault_owner(*newer), "The newest renderer is not the device fault owner");
+      std::printf("Device fault report: VK_EXT_device_fault %s\n",
+                  device_fault_enabled(*newer) ? "on" : "not supported");
+      older.reset();
+      require(is_device_fault_owner(*newer), "Destroying an older renderer cleared the newer one's registration");
+      newer.reset();
+      require(!any_device_fault_owner(), "Destroying the last renderer left a device fault owner");
+      check_device_fault_print();
+    }
+    {
+      // #521: a scene reset builds a new backend Renderer, which reports into
+      // the same session, so the setup header block printed once stays printed.
+      // Its one recovered allocation stays in the health line's session total.
+      auto resets = play_texture_fault(1, 0);
+      draw_texture(*resets, resets->create_texture(2, 2, native_pixels, 1));
+      const auto session = health_session_of(*resets);
+      require(renderer_header_printed(*resets), "The first renderer did not print the setup header");
+      resets->reset_scene_resources();
+      draw_texture(*resets, -1);
+      require(health_session_of(*resets) == session && renderer_header_printed(*resets),
+              "A scene reset's new renderer did not keep the session's header state");
+      sdlfe::HealthSnapshot totals;
+      require(resets->health(totals) && totals.mem_recoveries == 1,
+              "The health line's memory recoveries did not survive a scene reset");
+      auto fresh = play_texture_fault(0, 0);
+      draw_texture(*fresh, -1);
+      require(health_session_of(*fresh) != session && renderer_header_printed(*fresh),
+              "A second frame renderer did not get its own session");
+      std::puts("#521 health session, memory table and device fault checks passed");
+    }
+    {
       // (f) Only textures unused past the age limit are freed, and a freed one
       // draws its pixels again on its next use.
       auto aging = play_texture_fault(0, 0);
@@ -3704,51 +3828,9 @@ void check_prepared(SDL_Window *window, sdlfe::RendererBackend backend,
   require(renderer->asset_statistics().named_textures == 2,
           "Named texture replacement was not recorded");
 
-  constexpr unsigned flare_size = 64;
-  std::vector<uint8_t> flare_source(flare_size * flare_size * 4, 255);
-  for (unsigned y = 0; y < flare_size; ++y)
-    for (unsigned x = 0; x < flare_size; ++x)
-      flare_source[(std::size_t(y) * flare_size + x) * 4 + 3] =
-          uint8_t((x * 3 + y * 5) % 256);
-  const auto named_uploads_before_flare =
-      renderer->asset_statistics().named_textures;
-  const auto flare = renderer->create_named_texture(
-      "lflare2", flare_size, flare_size, flare_source.data(), 1);
-  auto flare_state = cc_mw3_re::testing::named_texture_state(*renderer, flare);
-  require(flare_state.generated_rgba && flare_state.width == flare_size &&
-              flare_state.height == flare_size &&
-              flare_state.source_width == flare_size &&
-              flare_state.source_height == flare_size,
-          "Generated flare did not retain its source dimensions");
-  const auto first_generation_pixels = flare_state.pixels;
-  renderer->update_texture(flare, flare_size, flare_size, flare_source.data());
-  flare_state = cc_mw3_re::testing::named_texture_state(*renderer, flare);
-  require(flare_state.generated_rgba && flare_state.width == flare_size &&
-              flare_state.height == flare_size &&
-              flare_state.source_width == flare_size &&
-              flare_state.source_height == flare_size &&
-              flare_state.pixels == first_generation_pixels,
-          "Generated flare reload changed dimensions or pixels");
-  bool rejected_changed_flare_source = false;
-  try {
-    renderer->update_texture(flare, flare_size + 1, flare_size,
-                             flare_source.data());
-  } catch (const std::runtime_error &error) {
-    rejected_changed_flare_source =
-        std::string_view(error.what()) ==
-        "Generated flare reload changed its source dimensions";
-  }
-  require(rejected_changed_flare_source,
-          "Generated flare reload did not reject changed source dimensions");
-  require(renderer->asset_statistics().named_textures ==
-              named_uploads_before_flare,
-          "Generated flare was counted as a prepared replacement upload");
-  renderer->release_texture(flare);
-
   // The 16-bit format the frontend tags a named texture's texels with (#518),
   // on creation and on reload, under each upload key the game sets: a pack
-  // replacement is RGB565 only where the game texture was opaque (key format
-  // 1), and a generated flare is drawn in 8 bits whatever the key says.
+  // replacement is RGB565 only where the game texture was opaque (key format 1).
   const auto keyed_tags = [&](const char *name, unsigned size, const uint8_t *source) {
     std::vector<mw34::texture_staging::Pack16> tags;
     for (std::uint32_t key_format = 1; key_format <= 3; ++key_format) {
@@ -3769,9 +3851,7 @@ void check_prepared(SDL_Window *window, sdlfe::RendererBackend backend,
                                     Pack16::none, Pack16::none},
             "A pack replacement was tagged with a 16-bit format other than RGB565 under an "
             "opaque game texture's key");
-    require(keyed_tags("lflare2", flare_size, flare_source.data()) ==
-                std::vector<Pack16>(6, Pack16::none),
-            "A generated flare was tagged with a 16-bit format");
+
   }
   // A pack replacement stored at 16 bits keeps exactly the pack's own RGB565
   // colors: its RGBA8 copy, staged as the renderer stages it, gives back the
@@ -3806,29 +3886,6 @@ void check_prepared(SDL_Window *window, sdlfe::RendererBackend backend,
     require(stored == std::vector<std::uint16_t>{first_color, second_color},
             "A pack replacement stored at 16 bits did not keep the pack's own RGB565 colors");
   }
-
-  auto original_flare_assets = sdlfe::CoreCriticalAssets{};
-  original_flare_assets.flare_style = "original";
-  auto original_flare_renderer =
-      make_check_renderer(window, backend, {}, original_flare_assets);
-  const auto original_flare = original_flare_renderer->create_named_texture(
-      "lflare2", flare_size, flare_size, flare_source.data(), 1);
-  auto original_flare_state = cc_mw3_re::testing::named_texture_state(
-      *original_flare_renderer, original_flare);
-  std::vector<uint32_t> original_flare_pixels(flare_size * flare_size);
-  std::memcpy(original_flare_pixels.data(), flare_source.data(),
-              flare_source.size());
-  require(!original_flare_state.generated_rgba &&
-              original_flare_state.pixels == original_flare_pixels,
-          "Original flare style changed uploaded source bytes");
-  original_flare_renderer->update_texture(
-      original_flare, flare_size, flare_size, flare_source.data());
-  original_flare_state = cc_mw3_re::testing::named_texture_state(
-      *original_flare_renderer, original_flare);
-  require(!original_flare_state.generated_rgba &&
-              original_flare_state.pixels == original_flare_pixels,
-          "Original flare reload generated or changed source bytes");
-  original_flare_renderer->release_texture(original_flare);
 
   renderer->reset_scene_resources();
   matrix[2] = matrix[9] = matrix[11] = 0;
@@ -4091,6 +4148,7 @@ void check_prepared(SDL_Window *window, sdlfe::RendererBackend backend,
 #include "platform_checks.inc"
 #include "prepared_gpu_checks.inc"
 #include "ultrawide_checks.inc"
+#include "lens_flare_checks.inc"
 
 void check_campaign_lighting_and_policy() {
   using namespace mw34::campaign;
@@ -4641,7 +4699,7 @@ void check_renderer_bridge_config() {
   local_light_assets.headlight_bindings = "headlights.txt";
   auto local_light_config = cc_mw3_re::configure_bridge(
       sdlfe::RendererBackend::core_critical_wsi, {}, local_light_assets);
-  require(local_light_config.sun && local_light_config.effect_lights &&
+  require(local_light_config.lens_flare && local_light_config.sun && local_light_config.effect_lights &&
               local_light_config.fixture_lights &&
               local_light_config.mech_headlights &&
               local_light_config.effect_light_catalog == "effects.bin" &&
@@ -4698,6 +4756,8 @@ void check_renderer_bridge_config() {
   shadow_assets.geometry = "gpu";
   auto diagnostic_shadows = cc_mw3_re::configure_bridge(
       sdlfe::RendererBackend::core_critical_wsi, {}, shadow_assets);
+  require(diagnostic_shadows.lens_flare,
+          "Lens flare did not follow diagnostic dynamic lighting");
   require(diagnostic_shadows.sun_shadows,
           "MW34_SUN_SHADOWS diagnostic setting was not read");
   shadow_assets.sun_shadows_explicit = true;
@@ -4732,11 +4792,15 @@ void check_renderer_bridge_config() {
   shadow_assets = {};
   const auto shadows_without_sun = cc_mw3_re::configure_bridge(
       sdlfe::RendererBackend::core_critical_wsi, {}, shadow_assets);
+  require(!shadows_without_sun.lens_flare,
+          "Lens flare remained enabled after implicit local lights were disabled");
   require(!shadows_without_sun.sun && !shadows_without_sun.sun_shadows,
           "diagnostic sun shadows remained enabled without sun lighting");
   local_light_assets.dynamic_lighting = false;
   auto disabled_light_config = cc_mw3_re::configure_bridge(
       sdlfe::RendererBackend::core_critical_wsi, {}, local_light_assets);
+  require(!disabled_light_config.lens_flare,
+          "Explicit dynamic lighting off retained lens flare despite diagnostic lights");
   require(disabled_light_config.sun && !disabled_light_config.effect_lights &&
               !disabled_light_config.fixture_lights &&
               !disabled_light_config.mech_headlights &&
@@ -4766,6 +4830,23 @@ void check_renderer_bridge_config() {
       mw34::effects::settings(no_sun_light_config, false);
   require(!no_sun_effect_settings.enabled && !no_sun_effect_settings.fixtures,
           "local-light settings enabled effects without the sun pipeline");
+  for (const char *name : {"MW34_EFFECT_LIGHTS", "MW34_FIXTURE_LIGHTS", "MW34_MECH_HEADLIGHTS"})
+    local_light_test_env(name, "0");
+  const auto default_flare_config = cc_mw3_re::configure_bridge(
+      sdlfe::RendererBackend::core_critical_wsi, {}, {});
+  require(!default_flare_config.lens_flare,
+          "Default dynamic lighting off must leave lens flare off");
+  for (unsigned source = 0; source < 3; ++source) {
+    sdlfe::CoreCriticalAssets implicit_light_assets;
+    implicit_light_assets.lighting = "normal";
+    implicit_light_assets.effect_lights = source == 0;
+    implicit_light_assets.fixture_lights = source == 1;
+    implicit_light_assets.mech_headlights = source == 2;
+    const auto implicit_light_config = cc_mw3_re::configure_bridge(
+        sdlfe::RendererBackend::core_critical_wsi, {}, implicit_light_assets);
+    require(implicit_light_config.lens_flare,
+            "Lens flare did not follow an implicit dynamic light source");
+  }
   require(cfg_dxgi.shadow_batch == false, "shadow_batch propagation mismatch");
 
   auto cfg_wsi = cc_mw3_re::configure_bridge(
@@ -4865,7 +4946,7 @@ int main(int argc, char **argv) {
   bool geometry_check = false, ultrawide_check = false;
   bool native_wsi = false, quality_check = false, prepared_check = false, material_check = false,
        scene_bindings_check = false, pom_check = false, producer_view_check = false,
-       menu_ripple_check = false;
+       menu_ripple_check = false, lens_flare_check = false;
   sdlfe::CoreCriticalQuality quality;
   for (int i = 1; i < argc; ++i) {
     const std::string_view option(argv[i]);
@@ -4873,6 +4954,8 @@ int main(int argc, char **argv) {
       threaded_checks = true;
     else if (option == "--menu-ripple")
         menu_ripple_check = true;
+    else if (option == "--lens-flare")
+      lens_flare_check = true;
     else if (option == "--wsi")
       native_wsi = true;
     else if (option == "--prepared")
@@ -4896,7 +4979,7 @@ int main(int argc, char **argv) {
     } else {
         std::fprintf(
             stderr, "usage: mw3ccvulkan_checks [--wsi] "
-                    "[--menu-ripple|--prepared|--materials|--scene-bindings|--producer-view|--pom] "
+                    "[--menu-ripple|--lens-flare|--prepared|--materials|--scene-bindings|--producer-view|--pom] "
                     "[--quality MODE]\n");
         return 1;
     }
@@ -4988,7 +5071,11 @@ int main(int argc, char **argv) {
     const auto backend = native_wsi
                              ? sdlfe::RendererBackend::core_critical_wsi
                              : sdlfe::RendererBackend::core_critical_dxgi;
-    if (menu_ripple_check)
+    if (lens_flare_check) {
+      check_lens_flare_policy();
+      check_lens_flare_depth();
+      check_lens_flare_host(window, backend);
+    } else if (menu_ripple_check)
         check_menu_ripple_gpu(window, backend);
     else if (producer_view_check)
         check_producer_views(window, backend);

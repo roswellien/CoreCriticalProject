@@ -58,8 +58,12 @@ void MainMenuButton::on_left_up() {
     if (const Handle s = mods_menu_state()) e_.push_state(s, 0);
     return;
   }
-  // Ours (Owen, 2026-11-11, playtest W9): INSTANT ACTION on a plain run opens unmodded, whatever ticks the
-  // last session left: mods are turned on by the player each time, on its MODS screen (ia_mods.h).
+  if (LauncherRun& run = launcher_run(); run.enabled && run.select) {
+    if (kind == kInstantAction && run.select(LauncherRun::kInstantAction)) return;
+    if (kind == kMultiplayer && run.select(LauncherRun::kMultiplayer)) return;
+    if (kind == kNewCampaign && run.select(LauncherRun::kCampaign)) return;
+    if (kind == kTraining && run.select(LauncherRun::kTraining)) return;
+  }
   if (enabled) {
     Control::on_left_up();
     notify(1, 0);

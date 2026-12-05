@@ -42,7 +42,11 @@ class InstalledPreparationTests(unittest.TestCase):
         import stage_mw3_re_runtime as producer
 
         repo_caps = producer._source_capabilities(Path(__file__).resolve().parents[2])
-        self.assertEqual(repo_caps, producer._DEFAULT_CAPABILITIES + (
+        # This repo reads lancemate rows and wires the photo controller (#781).
+        repo_defaults = tuple(
+            (name, (1, 2, 3) if name == "input-bindings" else versions)
+            for name, versions in producer._DEFAULT_CAPABILITIES)
+        self.assertEqual(repo_caps, repo_defaults + (
             ("prepared-mechs", (1,)), ("mesh-payload", (1, 2, 3, 4, 5, 6, 7)),
             ("normal-map", (1, 2, 3)), ("surface-materials", (1,)),
             ("environment-resources", (1,)), ("c1-height-stream", (1,)), ("hd-movie", (1,)),
@@ -88,6 +92,48 @@ class InstalledPreparationTests(unittest.TestCase):
             (capable_source / "runtime/mw3-re/src/mech3/hd_movie_mf.cpp").write_text("// decoder\n", encoding="utf-8")
             self.assertEqual(producer._source_capabilities(capable_source),
                              producer._DEFAULT_CAPABILITIES + (("hd-movie", (1,)),))
+            # Input bindings v2 needs both the lancemate row parser and the SDL host's key read.
+            sdl = capable_source / "runtime/mw3-re/src/frontend/sdl"
+            (sdl / "input_bindings.h").write_text("void read_lancemate_binding(\n", encoding="utf-8")
+            self.assertIn(("input-bindings", (1,)), producer._source_capabilities(capable_source))
+            (sdl / "sdl_input.cpp").write_text("evaluate_lancemate_keys(\n", encoding="utf-8")
+            self.assertIn(("input-bindings", (1, 2)), producer._source_capabilities(capable_source))
+
+    def test_photo_capability_requires_parser_and_live_controller_wiring(self):
+        import stage_mw3_re_runtime as producer
+
+        # Ours (#781): each missing integration link keeps the staged runtime at v2.
+        files = {
+            "frontend/sdl/input_bindings.h": 'if (kind == "HOTKEY")\nvoid read_photo_hotkey(\nvoid read_lancemate_binding(\n',
+            "frontend/sdl/sdl_input.h": "photo_hotkeys() const\n",
+            "frontend/sdl/sdl_input.cpp": "evaluate_lancemate_keys(\ninput_config_.photo_hotkeys()\n",
+            "frontend/sdl/photo_mode_view.cpp": "input_.photo_hotkeys()\nPhotoModeView::pre_present()\n",
+            "frontend/sdl/mw3_main.cpp": "--cc-input\ninput.set_input_bindings(\nstd::make_unique<sdlfe::PhotoModeView>\n"
+                "return photo_view->handle(event);\nphoto_view->update();\nphoto_view->pre_present();\n",
+            "platform/render3d.h": "CC_MW3_HEADLIGHTS_V2\n",
+        }
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            runtime = root / "runtime/mw3-re"
+            for name, text in files.items():
+                path = runtime / "src" / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(text, encoding="utf-8")
+            cmake = runtime / "CMakeLists.txt"
+            cmake.write_text("src/frontend/sdl/photo_mode_view.cpp\n", encoding="utf-8")
+            self.assertIn(("input-bindings", (1, 2, 3)), producer._source_capabilities(root))
+            for name, text in files.items():
+                path = runtime / "src" / name
+                for marker in text.splitlines():
+                    with self.subTest(file=name, missing=marker):
+                        path.write_text(text.replace(marker, ""), encoding="utf-8")
+                        self.assertNotIn(("input-bindings", (1, 2, 3)), producer._source_capabilities(root))
+                        path.write_text(text, encoding="utf-8")
+            cmake.write_text("", encoding="utf-8")
+            self.assertIn(("input-bindings", (1, 2)), producer._source_capabilities(root))
+            # Parser-only photo additions never advertise a working controller.
+            (runtime / "src/frontend/sdl/photo_mode_view.cpp").unlink()
+            self.assertIn(("input-bindings", (1, 2)), producer._source_capabilities(root))
 
     def test_sdl3_sound_recipe_pins_version_and_enables_selected_sdk(self):
         import stage_mw3_re_runtime as producer
@@ -314,7 +360,7 @@ def native_stage_tests(inputs):
                 argv=[str(self.output / "bin/mw3.exe"), "--install", str(game), "--write-dir", expected_write,
                       "--cc-vulkan-wsi", "--window", "1280x720", "--windowed", "--cc-aa", "fxaa",
                       "--cc-af", "16", "--cc-render-thread", "1", "--cc-lighting", "off",
-                      "--cc-flare-style", "modern", "--cc-vsync", "0"],
+                      "--cc-vsync", "0"],
                 skipped_features=[{
                     "feature": "Indeo movies",
                     "reason": "No original Ir50_32.dll passed the launcher's identity check; movie playback will use the existing imported-file fallback.",

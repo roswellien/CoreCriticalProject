@@ -7,8 +7,10 @@
 #include <string>
 #include <vector>
 
+#include "frontend/sdl/game_health.h"
 #include "frontend/sdl/sdl_fit.h"
 #include "platform/render3d.h"
+#include "frontend/sdl/screenshot.h"  // Ours (#781): owned PNG request/results
 
 // platform::Render3D on SDL3's GPU API (docs/render.md section 4): the
 // original's D3DTLVERTEX draws collected over a scene, fans and strips turned
@@ -19,6 +21,7 @@
 // SPIR-V and DXIL come with the Windows build.
 namespace platform::prepared {
 struct EnvironmentSelection;
+struct PackModelSource;
 }
 
 namespace sdlfe {
@@ -46,6 +49,8 @@ struct CoreCriticalQuality {
 
 struct PreparedModelBinding {
   std::string chassis, lod, mesh, textures;
+  // Ours (#682): origin belongs to this binding, never inferred from its paths.
+  std::shared_ptr<const platform::prepared::PackModelSource> pack_source;
 };
 struct PreparedNormalBinding {
   std::string chassis, lod, path;
@@ -63,7 +68,7 @@ struct CoreCriticalAssets {
   std::shared_ptr<const platform::prepared::EnvironmentSelection> environment;
   bool render_thread = false;
   benchmark::Run* benchmark_run = nullptr;
-  std::string flare_style = "modern";
+  bool lens_flare_explicit = false, lens_flare = false;
   bool pom = false;
   unsigned pom_quality = 0; // 0 = off, 1 = low, 2 = high
   std::string geometry = "legacy";
@@ -93,7 +98,7 @@ struct CoreCriticalAssets {
            !mech_headlights && effect_light_catalog.empty() &&
            stock_headlights.empty() && headlight_bindings.empty() &&
            !render_thread && !pom && pom_quality == 0 && geometry == "legacy" && !geometry_debug_normals &&
-           flare_style == "modern" &&
+           !lens_flare_explicit &&
            textures.empty() && models.empty() && normals.empty() &&
            materials.empty() && skins.empty() && skin_catalog.empty() &&
            lighting == "off" && sun_azimuth == "45" &&
@@ -104,6 +109,9 @@ struct CoreCriticalAssets {
 class FrameRenderer : public platform::Render3D {
  public:
   virtual bool ok() const = 0;
+  // #521: the renderer's figures for the minute health line, read on the
+  // producer thread without waiting for the GPU. False when the backend has none.
+  virtual bool health(sdlfe::HealthSnapshot&) { return false; }
   virtual void benchmark_load() {}
   virtual bool benchmark_ready() { return false; }
   virtual bool wait_benchmark_present(double) { return false; }
@@ -120,6 +128,14 @@ class FrameRenderer : public platform::Render3D {
   // Backends without world-light snapshots retain their existing scene behavior.
   virtual void begin_canvas_scene() { begin_scene(); }
   virtual void capture_next(const char* bmp_path) = 0;
+  // Ours (#781): query before submitting photo legend/status; only the capture frame
+  // omits them. A finished result must be consumed before another request is admitted.
+  ScreenshotStatus request_png_capture(ScreenshotRequest request) {
+    return png_capture_.request(std::move(request));
+  }
+  bool png_capture_pending() const { return png_capture_.needs_pixels(); }
+  std::optional<ScreenshotResult> take_png_capture_result() { return png_capture_.take_result(); }
+  virtual void set_photo_time_hold(bool) {}
   virtual void flush() = 0;
   // Optional canvases must discover deferred texture allocation failures before
   // submitting draws, so their CPU fallback can still use the render worker.
@@ -129,6 +145,17 @@ class FrameRenderer : public platform::Render3D {
   virtual void prepare_canvas_textures(const std::vector<int32_t> &) {}
   virtual void viewport(int* x, int* y, int* w, int* h) const = 0;
   virtual void set_shape(const FrameShape* shape) = 0;
+
+ protected:
+  // Ours (#781): readback stays on the producer; encoding receives owned pixels only.
+  void capture_png_frame();
+  void fail_png_capture(std::string error) { png_capture_.fail(std::move(error)); }
+  virtual bool read_png_pixels(std::vector<uint32_t>* pixels, int* width, int* height) {
+    return read_back(pixels, width, height);
+  }
+
+ private:
+  ScreenshotCapture png_capture_;
 };
 
 class SdlRender3D : public FrameRenderer {
@@ -173,6 +200,8 @@ class SdlRender3D : public FrameRenderer {
   std::function<void(SDL_GPUCommandBuffer*, SDL_GPUTexture*, Uint32, Uint32)> overlay;
 
  private:
+  // Ours (#781): PNG download checks GPU failures without altering legacy BMP readback.
+  bool read_png_pixels(std::vector<uint32_t>* pixels, int* width, int* height) override;
   // False when the staging buffer could not be created or mapped; nothing was uploaded then.
   bool upload(SDL_GPUTexture* t, int width, int height, const uint8_t* rgba);
   struct Run {

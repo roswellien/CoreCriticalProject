@@ -530,14 +530,15 @@ the program measures none of them: the table has them).
 `mw3 --hd-movie NAME PATH` plays an HD MP4 (H.264 and AAC, such as the
 1280x960, 24 fps cinematics pack) wherever a script plays the movie `NAME`
 (the AVI's file name, lower case: `intro`). It is a developer option for
-now; only INTRO has been checked, and only on Windows, whose own Media
-Foundation decodes it (`mech3/hd_movie_mf.cpp`). Other builds have no
-decoder and play the original.
+now; all 19 shipped movies have been checked with the 960p24 pack's clips
+(INTRO in #559, the other 18 in #787), and only on Windows, whose own
+Media Foundation decodes it (`mech3/hd_movie_mf.cpp`). Other builds have
+no decoder and play the original.
 
 The launcher passes it from its Graphics setting "Upscaled cutscenes" (#625,
-on by default): for each movie in `NativeGameRunner.CheckedHdMovies` (only
-`intro` so far) that an enabled cinematics pack has an HD library clip for,
-and only to a runtime whose descriptor advertises the `hd-movie` v1
+on by default): for each movie in `NativeGameRunner.CheckedHdMovies` (the
+19 shipped movies) that an enabled cinematics pack has an HD library clip
+for, and only to a runtime whose descriptor advertises the `hd-movie` v1
 capability (`stage_mw3_re_runtime.py` adds it when the source has the option
 and the Windows decoder).
 
@@ -595,3 +596,13 @@ the sound's edit list read from MP4s built in memory),
 `resolution_hd_movie_frame_keeps_the_movies_shape` (`test_resolution.cpp`)
 and `mw3hd_movie_checks` (Windows: a 2 s H.264/AAC clip made by Media
 Foundation's encoders and decoded back; "not run" without the encoders).
+
+#787 checked the other 18 with the 960p24 pack's clips: each drew its
+original's frame count with `--movie` and ended, and the three two-movie
+blocks (`c1m1`, `c2m1`, `c3m1`) played both HD clips in order. Real-time
+shots at 3440x1440 (SDL's dummy audio device in place of `--nosound`, so
+the sound cursor runs at wall-clock speed and nothing is heard) showed
+each clip's own picture at the frame asked for, `c4win` letterboxed to
+frame 1022 and then whole. With `--nosound` the debug clock runs a movie
+far faster than the decoder, so a shot there shows the newest picture
+decoded so far, not the frame asked for.

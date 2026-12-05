@@ -181,7 +181,9 @@ check and install, as its IMPORT would (`mods_take_incoming`); started alone, it
 the game's own box says what was done. An installer or a modded game folder of the other game goes the
 same way (it was refused before).
 
-**Enabling.** Since mods by campaign (below, step 2b) a plain start mounts no
+**Enabling.** Launcher PLAY loads the packs ticked for Instant Action and
+multiplayer before they are played; no in-game ACCEPT is needed. The stock
+campaign and Training stay stock. A direct start without `--launcher-ticks` still mounts no
 mods: a mod is ticked for a campaign entry (`campaigns\<id>\mods.txt`, the
 same lines) and mounted when that entry is played from MODS; `--mod NAME`
 still mounts one for a single run. Before that, and still the lines' form:
@@ -257,6 +259,37 @@ images, sounds, music and movies do not count, so a translation or a
 texture pack never blocks a game; with none on either side nothing changes.
 The block's layout: multiplayer-port.md, the mods check.
 
+**Adding named voices and icons without copying shared banks.** A mounted mod
+may hold `zbd/named-overlays.json`, with the closed version-1 format and bounds in
+[the pack contract](../../../docs/packs/contracts.md#additive-named-sounds-and-images).
+This is an additive alternative to replacing all of `sounds.zrd` or `rimage.zbd`.
+Each enabled mod contributes only its named records; first enabled mod wins per
+name, then normal stock lookup. A new mech supplies `mech_<model>` in sound set
+`mech` and four `icon_<roster>_{red,green,yellow,grey}` images. Resource paths are
+relative to that mod's root and cannot escape it or search another mount.
+Image requests use stock case-insensitive lookup; registry names and precedence
+keys remain lowercase. Sound requests remain case-sensitive. Conflict reporting
+compares individual sound/image names rather than the registry as a whole.
+
+Sound records attach to existing sets and share their lazy load/unload lifecycle;
+version 1 adds no sets or groups. Image records use bounded native `.zimg`
+records with owned inline palettes, not bank-global palettes. Sound shutdown
+and image-library retirement release metadata. Already returned images retain
+their owned buffers until freed by their consumer. Reordering uses the existing
+restart/remount boundary. Direct lookup decodes a fresh caller-owned texture,
+just like a stock bank lookup; `cache_fetch` shares textures by the exact request
+spelling and `cache_release` frees them after the last reference. Invalid
+registry/media input is refused with a log line;
+a failed winning lazy resource cannot silently reveal a lower-priority copy.
+
+The pack builder validates registry shape, duplicate names, confinement, declared
+resources and bounded media. Runtime checks these again, including after a file
+changes before lazy load. The exception to the cosmetic hash rule above is the
+new **sound definitions**: their canonical records count in both saved and mounted
+gameplay hashes. Icon entries/pixels and WAV samples do not; changing only those
+cannot cause a multiplayer mismatch. This format is separate from named HD HUD
+artwork, which replaces artwork at existing native slots.
+
 **Mods in multiplayer (Owen, 2026-11-11: "make mods only work if they both
 have the same mods").** The multiplayer screen has a MODS button (ours, beside
 the session list; the line under it says "MODS: off" or "MODS: 2 on"). Its
@@ -264,8 +297,8 @@ screen is Instant Action's: tick the mods, ACCEPT, and the game starts again
 inside multiplayer's own entry (`mp`, `--entry mp --entry-mp`) with those
 mods mounted and the same pilot, on the multiplayer screen again. ALL OFF and
 ACCEPT starts it again plain. The ticks are remembered
-(`campaigns/mp/mods.txt`); MULTIPLAYER on the main menu of a plain start
-still mounts nothing. The host hosts with what it has on; a joiner needs the
+(`campaigns/mp/mods.txt`). Launcher PLAY uses these ticks automatically. A
+direct start without the launcher policy still mounts nothing. The host hosts with what it has on; a joiner needs the
 same mods with the same files and is otherwise turned back to the multiplayer
 screen with what differs, mod by mod (`upgrades/mods/mp_mods.h`): "You do not
 have: X.", "Your copy of Y differs from the host's.", "The host does not
@@ -488,6 +521,27 @@ scenery's) is refused too ("needs each campaign's original world and animation p
 Initialize accepts the unpacked folder in fact needs a run of zStudio on Owen's PC.
 
 ## New mechs and weapons (after PM, items 1 and 2, 2026-11-08)
+
+Complete-mech validation is not part of the generic schema 3 pack check. Gaits
+can explicitly name another motion with `anim`; one-shot motions, model-derived
+effects and voice, and roster icons can use the separate version-1
+`zbd/mech-stock-shares.json` registry documented in the
+[stock sharing contract](../../../docs/packs/contracts.md#explicit-mech-stock-sharing).
+The native `--check-stock-shares MOD --install STOCK` validates exact targets
+without startup writes. The pack checker and builder require `--native-runtime`
+and `--stock-root` for these packs. Own resources precede declared stock-only
+shares; undeclared slots retain their existing fallback. Invalid declarations
+refuse the owning root's added mechs. Mappings count in the gameplay hash.
+The [complete-mech source v1 builder](../../../docs/packs/complete-mech-source.md)
+adds a build-only `mech-source.json` beside a schema 3 `payload/`. Its dedicated
+native `--check-mech-source SOURCE --install STOCK` path validates the definition,
+native constructor subtrees, both-LOD controls/firepoints, motions, effects,
+soils, sound/icons and prepared visual bindings. It preserves the conventional
+Muzzle Marker Studio FLT paths and the generic builder's existing scope. The MIT
+Bastion source fixture authors its own rig, definition, gaits, media and visuals;
+seven one-shots and 33 death/limb/landing effects explicitly share Thor. Individual
+authored effects use the compiled-definition merge described under "Animations a
+def at a time" below; no copied whole-world bank is required.
 
 **A new mech.** `mech=` in mod.txt, one line a mech:
 
@@ -839,11 +893,22 @@ Tests: `sdl_restart_args_are_the_starts_own`,
 `sdl_program_restarts_into_and_out_of_an_entry` (one process: into Instant
 Action's entry, CANCEL, MODS), `campaign_entry_keeps_its_own_saved_loadouts`.
 
-### A plain start is the original (step 2b)
+### Direct starts and launcher starts
 
-- **The flip** (mw3_main.cpp): a start without `--entry` mounts no mods,
+- **Direct starts** (mw3_main.cpp): without the launcher policy, a start without `--entry` mounts no mods,
   whatever mw3.cfg's `mod=` lines say (they were moved to the entries once,
   `entries_migrate`). `--mod NAME` still mounts for one run (checks, modders).
+- **Launcher PLAY** passes `--launcher-ticks`. It mounts IA's saved ticks at
+  startup, or MP's if IA is empty, and opens the normal main menu. No ticks means
+  a plain start. IA and MP keep separate pilot and loadout folders even when
+  their equal ordered mounts share one process. Different mounts switch with a
+  quiet restart on mode selection. Main-menu campaign and Training use no
+  gameplay mods: `--launcher-stock` skips automatic startup mounts in the new
+  process, and `--open-campaign` or `--open-training` opens the chosen screen.
+  Leaving either returns to a plain main menu; selecting IA or MP there loads
+  its ticks when needed. These internal destinations are removed on the next
+  restart, while `--launcher-ticks` is retained. Explicit campaigns from MODS
+  keep their existing entry behavior.
 - **The run's entry** (`current_entry`, campaign_entries.h): `--entry`'s,
   else the game's own campaign. Everything that used to turn a mod on through
   mw3.cfg writes that entry's ticks instead (`entry_mods_on`,
@@ -1103,24 +1168,29 @@ Action takes mods from its own screen, not from MODS's list.
   left starts again plain on Instant Action (`--open-ia`: the main menu
   presses INSTANT ACTION at once, the app's reopen flag). ALL OFF is ALL OFF
   then ACCEPT.
-- **Leaving** modded Instant Action by its pilot screen's CANCEL starts again
+- **Leaving a direct entry start's** modded Instant Action by its pilot screen's CANCEL starts again
   on the main menu of a plain run (no `--open-mods`: the player came from the
   main menu).
-- **A plain start is unmodded** (Owen, 2026-11-11, playtest W9: "mods
-  should be disabled when you open the game, and you should enable them if
-  you want to play modded"). INSTANT ACTION on the main menu of a plain run
-  opens the original at once, "MODS: off", whatever the last session
-  ticked: the first version started the program again into the entry
-  ("straight in", `ia_straight_in`, gone). The ticks are remembered as
-  ticks: Instant Action's MODS screen opens with them ticked and says
-  "Ticked last time. ACCEPT starts the game again with them."; ACCEPT with
-  any ticked starts again into the entry, with none (or ALL OFF) it stays
-  the original and goes back. A ticked mod gone: the list shows which
-  (`ia_mods_missing`), and ACCEPT refuses until it is turned off or
-  imported again.
+  In a launcher start, CANCEL returns to the same main menu with mounts intact.
+- **Launcher starts load the ticks** (owner decision, 2026-12-01, issue 761).
+  PLAY opens the normal main menu with the selected gameplay packs mounted.
+  Open INSTANT ACTION or MULTIPLAYER to use their mechs immediately. There is no
+  MODS -> ACCEPT step. The two modes keep their own ordered ticks; a different
+  list switches automatically on entering that mode. Equal lists reuse the
+  mounts. Choosing the stock campaign or Training starts a plain process
+  when needed, so installed gameplay packs cannot change them. Leaving them
+  returns to a plain main menu.
+  The earlier W9 rule (2026-11-11) applies only to direct starts without the
+  launcher policy: ticks are remembered but must be accepted there. The in-game
+  MODS screens still edit the same tick files as the launcher. Unchanged ticks
+  already mounted need no restart; changed ticks may require one. A missing mod
+  opens that mode plain (restarting plain if necessary), so its own MODS screen
+  remains reachable. The missing mod stays listed and must be unticked or installed again.
 - **The tab's hover line** (`ActionScreen::update`, ours): with the mouse
   over MODS, two rows under the mission's box say "Play Instant Action with
-  mods. The game starts again to load them."
+  mods. The game starts again to load them." In a launcher run with mods already
+  mounted, it says "Play Instant Action with mods. These mods are on now."
+  Multiplayer's tab follows the same rule and adds "Everyone needs the same mods."
 - **No mods at all** (playtest W6): ALL OFF is not shown (it was a second
   way out of the screen) and the note says "No mods yet. Get one on the
   main menu: MODS, then IMPORT."
@@ -1287,7 +1357,7 @@ one ends:
 - `CreateProcessW` with no inherited handles, the same working directory and
   environment, made suspended;
 - the log: with no console stdout and stderr are `<write dir>\mw3.log`
-  (`log_to_file`), and the next start renames that file and opens a new one.
+  (`RunLog`, which reopens them onto that file when the run ends), and the next start renames that file and opens a new one.
   So this process writes its last line ("starting again as process N: ..."),
   closes stdout and stderr, and only then lets the new process run
   (`ResumeThread`); the new one cannot reach the log while the old one holds
@@ -1304,7 +1374,7 @@ one ends:
   program with nothing open. When they are a console or a pipe (a
   developer's run, a test reading the output) they are left, so the output
   still shows; neither holds a log;
-- the new start's side (`log_to_file`, `frontend/sdl/log_start`): with that
+- the new start's side (`RunLog::open`, `frontend/sdl/log_start`): with that
   fix the move still went through only at the second try on the PC (50 ms
   later), so something holds the old log for a moment after the new process
   runs. The new start is therefore safe against it, whatever it is: it is
@@ -2468,9 +2538,11 @@ missing from every copy is not refused: the exe ran with it null, as the
 shipped Elemental does (there is no `elemental_limp`; 2026-11-02, the first
 rule refused it and the campaign's Elementals with it). A mech without its
 gaits can no longer crash (`pose_jump`, `load_animations`).
-Tests: `bounded_motion_falls_back_to_the_next_copy` (madcat_walk cut short
-in a mod: the install's frames, refused with no other copy, the mod's other
-motions its own) and `mod_broken_motion_falls_back_or_refuses_the_mech_headless`
+Tests: `bounded_motion_falls_back_to_the_next_copy` uses authored motions,
+with and without gameplay path confinement: a broken or absent motion reads
+the later mount's frames, no later copy means refusal, and the mod's other motions
+stay its own. Absolute and escaping content paths remain refused. It needs no
+game install. `mod_broken_motion_falls_back_or_refuses_the_mech_headless`
 (Instant Action in a Mad Cat: it plays on the install's walk; with an install
 of links lacking motion.zbd it is refused, no player mech, no crash; without
 the check the refusal case segfaults).

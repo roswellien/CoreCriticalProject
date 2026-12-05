@@ -10,7 +10,8 @@ public sealed record ContentReportResult(ContentReport? Report, string Reason)
 {
     public string Status => Report == null
         ? "The game's content report is not available: " + Reason
-        : "Content reported by the game (runtime " + Report.RuntimeVersion + ").";
+        : "Content reported by the game (runtime " + Report.RuntimeVersion + ")." +
+            (Reason.Length == 0 ? "" : " " + Reason);
 }
 
 /// <summary>Contract 3 document. Validation happens before any field reaches the interface.</summary>
@@ -50,24 +51,34 @@ public sealed class ContentReport
 
     private static void CheckDisplaySafety(JsonElement value, bool isLocation = false)
     {
+        // Keep string safety in step with content_report.cpp display_safe_skin_name.
         if (value.ValueKind == JsonValueKind.Object)
         {
             var names = new HashSet<string>(StringComparer.Ordinal);
             foreach (var property in value.EnumerateObject())
             {
                 if (!names.Add(property.Name)) throw new InvalidDataException("Repeated report field.");
-                CheckDisplaySafety(property.Value, property.Name == "location");
+                if (property.Name == "file")
+                {
+                    // Pack paths allow punctuation that the free-text path detector rejects.
+                    if (!PackCheck.PathIsSafe(property.Value.GetString()!))
+                        throw new InvalidDataException("The report contains an unsafe file path.");
+                }
+                else CheckDisplaySafety(property.Value, property.Name == "location");
             }
         }
         else if (value.ValueKind == JsonValueKind.Array)
         {
             foreach (var item in value.EnumerateArray()) CheckDisplaySafety(item);
         }
-        else if (value.ValueKind == JsonValueKind.String && !isLocation &&
-            (Path.IsPathRooted(value.GetString()!) || Regex.IsMatch(value.GetString()!,
-                @"[a-zA-Z]:[\\/]|\\\\|file:[\\/]+|(?<![a-zA-Z0-9_:/\\-])/\S", RegexOptions.IgnoreCase)))
+        else if (value.ValueKind == JsonValueKind.String && !isLocation)
         {
-            throw new InvalidDataException("The report contains an absolute path outside location.");
+            var text = value.GetString()!;
+            if (text.Any(char.IsControl))
+                throw new InvalidDataException("The report contains a control character outside location.");
+            if (Path.IsPathRooted(text) || Regex.IsMatch(text,
+                @"[a-zA-Z]:[\\/]|\\\\|file:[\\/]+|(?<![a-zA-Z0-9_:/\\-])/\S", RegexOptions.IgnoreCase))
+                throw new InvalidDataException("The report contains an absolute path outside location.");
         }
     }
 
@@ -85,12 +96,13 @@ public sealed class ContentReport
 
     public IReadOnlyList<PackCampaignEntry> Entries()
     {
-        var entries = new Dictionary<string, PackCampaignEntry>(StringComparer.Ordinal)
+        var entries = new Dictionary<string, PackCampaignEntry>(StringComparer.OrdinalIgnoreCase)
         {
             ["mw3"] = new("mw3", "MechWarrior 3"),
             ["ia"] = new("ia", "Instant Action"),
             ["mp"] = new("mp", "Multiplayer")
         };
+        var namedEntries = new HashSet<string>(entries.Keys, StringComparer.OrdinalIgnoreCase);
         foreach (var source in Sources)
         {
             foreach (var entry in source.TickedFor) entries.TryAdd(entry, new(entry, entry));
@@ -105,7 +117,9 @@ public sealed class ContentReport
                 var title = name;
                 if (campaign.TryGetProperty("title", out var titleValue) && titleValue.GetString()!.Length > 0)
                     title = titleValue.GetString()!;
-                entries[name] = new(name, title);
+                // Built-in names are fixed. Preserve the first spelling and label when
+                // multiple report IDs refer to the same Windows tick folder.
+                if (namedEntries.Add(name)) entries[name] = new(name, title);
             }
         }
         return entries.Values.ToArray();
@@ -142,13 +156,15 @@ public sealed class ContentSource(JsonElement document)
                 foreach (var item in kind.Value.EnumerateArray())
                 {
                     itemCount++;
-                    var text = kind.Name + ": " + item.GetProperty("name").GetString();
+                    var name = item.GetProperty("name").GetString()!;
+                    var text = kind.Name + ": " + name;
+                    if (kind.Name == "skins" && item.TryGetProperty("lod", out var lod))
+                        text += " (LOD " + lod.GetInt32() + ")";
                     if (item.TryGetProperty("title", out var title)) text += " — " + title.GetString();
                     if (item.TryGetProperty("target", out var target)) text += " → " + target.GetString();
                     if (item.TryGetProperty("kind", out var itemKind)) text += " (" + itemKind.GetString() + ")";
                     if (item.TryGetProperty("used", out var used) && !used.GetBoolean()) text += " — NOT USED";
                     lines.Add(text);
-                    var name = item.GetProperty("name").GetString()!;
                     if (kind.Name == "campaigns" && !OwnsCampaignEntry(name))
                         lines.Add("Report problem: campaign entry '" + name + "' does not belong to source '" +
                             Id + "' and is not offered as a gameplay entry.");
@@ -164,6 +180,7 @@ public sealed class ContentSource(JsonElement document)
 /// <summary>Runs only the report command. The deadline also bounds injected or older runtimes.</summary>
 public sealed class ContentReportReader
 {
+    private sealed class OutputTooLargeException : IOException;
     public const int MaxDocumentCharacters = 4 * 1024 * 1024;
     private readonly Func<ProcessStartInfo, CancellationToken, Task<ContentReportProcessResult>> runner;
     private readonly TimeSpan timeout;
@@ -198,6 +215,7 @@ public sealed class ContentReportReader
             return new(null, cancellationToken.IsCancellationRequested ? "Refresh was cancelled." : "The report command timed out.");
         }
         catch (JsonException) { return new(null, "The report command returned malformed JSON."); }
+        catch (OutputTooLargeException) { return new(null, "The report command output is too large."); }
         catch (Exception)
         {
             // OS errors and stderr can include absolute machine paths. Keep them out of the UI.
@@ -205,7 +223,8 @@ public sealed class ContentReportReader
         }
     }
 
-    private static async Task<string> ReadBoundedAsync(StreamReader stream, CancellationToken token)
+    private static async Task<string> ReadBoundedAsync(StreamReader stream, CancellationToken token,
+        Action stopProcess)
     {
         var result = new System.Text.StringBuilder();
         var buffer = new char[4096];
@@ -213,7 +232,11 @@ public sealed class ContentReportReader
         while ((count = await stream.ReadAsync(buffer.AsMemory(), token).ConfigureAwait(false)) > 0)
         {
             if (result.Length + count > MaxDocumentCharacters)
-                throw new InvalidDataException("The report command output is too large.");
+            {
+                // Do not wait for a writer that can block on a pipe we stopped draining.
+                stopProcess();
+                throw new OutputTooLargeException();
+            }
             result.Append(buffer, 0, count);
         }
         return result.ToString();
@@ -224,26 +247,24 @@ public sealed class ContentReportReader
         using var process = new Process { StartInfo = start };
         token.ThrowIfCancellationRequested();
         process.Start();
-        using var cancellation = token.Register(() =>
+        void StopProcess()
         {
             try { if (!process.HasExited) process.Kill(entireProcessTree: true); }
             catch (InvalidOperationException) { }
             catch (System.ComponentModel.Win32Exception) { }
             catch (AggregateException) { }
-        });
+        }
+        using var cancellation = token.Register(StopProcess);
         try
         {
-            var output = ReadBoundedAsync(process.StandardOutput, token);
-            var errors = ReadBoundedAsync(process.StandardError, token);
+            var output = ReadBoundedAsync(process.StandardOutput, token, StopProcess);
+            var errors = ReadBoundedAsync(process.StandardError, token, StopProcess);
             await Task.WhenAll(output, errors, process.WaitForExitAsync(token)).ConfigureAwait(false);
             return new(process.ExitCode, await output.ConfigureAwait(false));
         }
         finally
         {
-            try { if (!process.HasExited) process.Kill(entireProcessTree: true); }
-            catch (InvalidOperationException) { }
-            catch (System.ComponentModel.Win32Exception) { }
-            catch (AggregateException) { }
+            StopProcess();
         }
     }
 }

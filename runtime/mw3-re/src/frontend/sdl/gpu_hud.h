@@ -1,7 +1,9 @@
 #pragma once
+#include <cstdint>
 #include <map>
 #include <set>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "gamez/zrender/zrndr_blit.h"
@@ -28,6 +30,36 @@ struct HudOptions {
   // HD menu stage D (menu_sprites.h). Also off when MW3_HD_MENU_SPRITES=0.
   bool menu_sprites = true;
 };
+// Named-artwork selection input (issue 732 task 5 seam). Task 6 builds this
+// value from HudResolution/HudWinner/candidates and the originals/charged
+// images; nothing reads visuals.txt or supplies it at startup yet.
+struct HudNamedCandidate {
+  std::string key;     // public catalogue name (contract 4's catalogue)
+  std::string path;    // filesystem path, used only to open the image
+  std::string image_path;  // pack-relative path, shared with legacy charge labels
+  size_t binding = 0;  // the binding's manifest visual index
+  bool valid = false;  // registry-level validation already passed
+};
+struct HudLegacyBindingInput {
+  size_t binding = 0;  // the binding's manifest visual index
+  // Already-decoded legacy artwork (the value seam), each with its image path
+  // label in `image_paths` (required when artwork is nonempty): the pack's
+  // source plus that path is the shared charge/cache key across named and
+  // legacy records. First identity wins within the pack's ordered bindings.
+  platform::HudArtwork artwork;
+  std::map<uint64_t, std::string> image_paths;
+};
+struct HudSelectedPackInput {
+  std::string source;  // pack id / source identity
+  std::vector<HudNamedCandidate> named;       // named candidates (charged by public name)
+  std::vector<HudLegacyBindingInput> legacy;  // legacy bindings (ascending binding index)
+};
+struct HudArtworkSelection {
+  std::vector<HudSelectedPackInput> packs;  // selected packs, in order
+  // Optional tightening of the combined decoded-image ceiling (contract 4),
+  // clamped to platform::kHudDecodeLimitBytes; the default is that ceiling.
+  uint64_t decoded_limit_bytes = platform::kHudDecodeLimitBytes;
+};
 // An instance-owned HUD draw list. The original canvas remains a CPU shadow
 // for native reads; display uses owned GPU images and ordered primitives.
 class GpuHud final : public zrndr::DrawObserver {
@@ -48,7 +80,12 @@ class GpuHud final : public zrndr::DrawObserver {
     std::map<std::string, uint64_t> shadow_reasons;
   };
 
-  GpuHud(FrameRenderer& renderer, const HudOptions& options);
+  // `selection` is the ordered named-artwork value input (task 5 seam). The
+  // default is empty: no pack artwork, only the standalone HudOptions::artwork
+  // roots. The mode check runs before any decode, so original mode never
+  // decodes anything.
+  GpuHud(FrameRenderer& renderer, const HudOptions& options,
+         const HudArtworkSelection& selection = {});
   ~GpuHud() override;
   void begin(const uint16_t* target, int width, int height, int pitch, int output_height);
   // Records menu coverage without uploading textures or submitting GPU draws.
@@ -101,6 +138,20 @@ class GpuHud final : public zrndr::DrawObserver {
   void register_menu_artwork(uint64_t identity,
                              std::shared_ptr<const platform::HudImage> image);
 
+  // hud-redundant evidence for task 6: a named record that won a draw over a
+  // matching legacy record in the same pack, with the actual key, source and
+  // binding indices.
+  struct HudRedundantWin {
+    std::string key;
+    std::string source;
+    size_t binding = 0;
+    size_t legacy_binding = 0;
+  };
+  const std::vector<HudRedundantWin>& redundant_named_wins() const { return redundant_wins_; }
+  // Bytes charged so far against the combined decoded-image ceiling
+  // (standalone roots, named records and legacy bindings together).
+  uint64_t decoded_bytes() const { return decoded_bytes_; }
+
  private:
   // HD menu stage D state for the current frame; begin_frame resets it.
   struct MenuPresentation {
@@ -130,6 +181,37 @@ class GpuHud final : public zrndr::DrawObserver {
     uint64_t hash;
     std::shared_ptr<const platform::HudImage> image;
   };
+  // The processed selection input: named candidates with their decoded image
+  // (null: invalid or undecodable, falls through) and budget-filtered legacy
+  // bindings, sorted by public name and binding index respectively.
+  struct NamedReady {
+    std::string key;
+    size_t binding = 0;
+    std::shared_ptr<const platform::HudImage> image;
+  };
+  struct LegacyReady {
+    std::string source;
+    size_t binding = 0;
+    platform::HudArtwork artwork;
+  };
+  struct PackReady {
+    std::string source;
+    std::vector<NamedReady> named;
+    std::vector<LegacyReady> legacy;
+  };
+  std::vector<PackReady> packs_ready_;
+  using ImageKey = std::pair<std::string, std::string>;
+  // Charge key plus the filesystem path actually opened.
+  using NamedCacheKey = std::pair<ImageKey, std::string>;
+  std::map<NamedCacheKey, std::shared_ptr<const platform::HudImage>> named_cache_;
+  bool has_pack_legacy_ = false;
+  // Pack/source + image path accepted into the combined byte charge, shared
+  // by named and legacy records (one charge per distinct path, losers too).
+  std::set<ImageKey> charged_paths_;
+  std::map<std::string, std::string> native_to_key_;
+  uint64_t decoded_bytes_ = 0;
+  uint64_t decode_limit_ = platform::kHudDecodeLimitBytes;
+  std::vector<HudRedundantWin> redundant_wins_;
   struct Command {
     int texture;
     unsigned first, count;
@@ -141,6 +223,24 @@ class GpuHud final : public zrndr::DrawObserver {
   void begin_frame(const uint16_t* target, int width, int height, int pitch, int output_height,
                    bool observation_only, bool menu_mode = false,
                    bool skip_background_source = false);
+  // Named-artwork seam: a resolved named candidate or legacy image for one
+  // mission draw, in pack order (named for the native name, then that pack's
+  // matching legacy bindings). Null when nothing in any pack matches.
+  std::shared_ptr<const platform::HudImage> lookup_pack_artwork(const zimg::Texture* source,
+                                                                 uint64_t identity);
+  // Decodes one pack/source+image path once (failures cached too) against the
+  // remaining combined decode budget.
+  std::shared_ptr<const platform::HudImage> decode_named(const std::string& source,
+                                                       const HudNamedCandidate& candidate);
+  // Charges one already-decoded image against the combined budget, keyed by
+  // pack/source + image path and shared with the named records: an already
+  // charged path is accepted without charging again, a malformed value is
+  // never accepted, and an overbudget value is excluded (never inserted, so
+  // it cannot be accepted later — the budget only shrinks).
+  bool charge_image_path(const std::string& source, const std::string& path,
+                         const std::shared_ptr<const platform::HudImage>& image);
+  void record_redundant(const std::string& key, const std::string& source, size_t binding,
+                        size_t legacy_binding);
   void evict_old_resources();
   void remove_resolved_cache_entry(const platform::HudImage* image);
   bool position(const uint16_t* pointer, int& x, int& y) const;

@@ -37,7 +37,12 @@
 //                        campaign_chain.h): N missions won, shots in --write-dir
 //   --frame-ms N         each frame shown is N ms on the game's clock, however
 //                        fast it is drawn (ours: scripted runs keep their timing);
-//                        with the network on, no faster than the wall clock
+//                        with the network on, no faster than the wall clock; a
+//                        mission still runs its fixed 1/30 s steps underneath (#485)
+//   --variable-step      one simulation step per frame drawn with the frame's own
+//                        time, as before the fixed step (ours, #485, docs/fixed-step.md)
+//   --step-log FILE      one line set per simulation step: a hash of every object's
+//                        transform and each vehicle's place (ours, #485)
 //   --seed N             rand seeded with N where the game seeds it from the clock (ours)
 //   --window WxH         window size (default 1280x960; with any_resolution the
 //                        frame's shape, and a given size pillarboxes the frame)
@@ -56,11 +61,15 @@
 //   --reference FILE     the modding reference (docs/modding-reference.md) written to FILE (ours)
 //   --editor-guide FILE  the editor's guide (docs/editor-guide.md) written to FILE, from its tooltips (ours)
 //   --verbose            list every unported function reached at exit
+#include "upgrades/mods/mech_stock_shares.h"
+#include "upgrades/mods/mech_source.h"
 #include "crt/msvc_rand.h"
 #include "upgrades/mods/content_report.h"
+#include "upgrades/mods/pack_visuals_selection.h"
 #include "light_invariance.h"
 #include "platform/prepared_visuals.h"
 #include "platform/prepared_skins.h"
+#include "platform/prepared_pack_visuals.h"
 #include "platform/derived_cache.hpp"
 #include "platform/loading.hpp"
 #include "frontend/sdl/sdl_loading.h"
@@ -97,10 +106,12 @@
 #include "frontend/sdl/run_log.h"
 #include "frontend/sdl/sdl_restart.h"
 #include "upgrades/mods/entry_run.h"
+#include "upgrades/mods/entry_pilots.h"
 #include "upgrades/mods/ia_mods_menu.h"
 #include "upgrades/mods/save_mods.h"
 #include "upgrades/valve_map/valve_map.h"
 #include "frontend/sdl/sdl_child.h"
+#include "frontend/sdl/game_health.h"
 #include "frontend/sdl/sdl_focus.h"
 #include "frontend/sdl/launcher.h"
 #include "frontend/sdl/watch_launch.h"
@@ -116,6 +127,8 @@
 #include "mech3/game_editor.h"
 #include "mech3/mp_connect.h"
 #include "mech3/options_menu.h"
+#include "mech3/fixed_step.h"
+#include "mech3/step_log.h"
 #include "mech3/game_setup.h"
 #include "frontend/sdl/sdl_force.h"
 #include "frontend/sdl/sdl_input.h"
@@ -153,6 +166,7 @@ extern "C" const char mw3_version_tag[] = "MW3-PROGRAM-VERSION:" MW3_VERSION;
 #include "mech3/app_engine.h"
 #include "mech3/app_hud.h"
 #include "mech3/arena.h"
+#include "frontend/sdl/photo_mode_view.h"
 #include "platform/render3d.h"
 #include "mech3/options.h"
 #include "mech3/app_keys.h"
@@ -184,9 +198,10 @@ void log_loop_exception(std::exception_ptr failure) noexcept {
   try {
     std::rethrow_exception(failure);
   } catch (const std::exception& error) {
-    std::fprintf(stderr, "mw3: game loop exception (%s): %s\n", typeid(error).name(), error.what());
+    sdlfe::log::line(sdlfe::log::Level::error, "mw3: game loop exception (%s): %s\n", typeid(error).name(),
+                     error.what());
   } catch (...) {
-    std::fprintf(stderr, "mw3: game loop exception (non-standard C++ exception)\n");
+    sdlfe::log::line(sdlfe::log::Level::error, "mw3: game loop exception (non-standard C++ exception)\n");
   }
   std::fflush(stderr);
 }
@@ -230,7 +245,7 @@ struct Args {
   // Mods (ours, docs/modding.md): --mod NAME (repeatable, this run's list),
   // else mw3.cfg's mod= lines, in order; --no-mods none; --mods lists them.
   std::vector<std::string> mods, cfg_mods;
-  std::string pack_library;  // launcher-owned gameplay payloads, read as mods
+  std::string pack_library;  // launcher-owned gameplay payloads, read as mods; its visuals.txt selects pack visuals
   bool mods_given = false, no_mods = false, list_mods = false;
   // --entry ID (ours, upgrades/mods/campaign_entries.h): a MODS campaign entry's mods and pilots for this run.
   std::string entry;
@@ -242,6 +257,9 @@ struct Args {
   // Its screen opened at once (upgrades/mods/entry_run.h), a plain start with MODS open, and a start made by
   // the program itself (sdl_restart.h): no intro movies.
   bool entry_play = false, entry_ia = false, entry_mp = false, open_mods = false, open_ia = false, open_mp = false, restarted = false;
+  bool launcher_ticks = false, launcher_stock = false, open_campaign = false, open_training = false;
+  std::string check_stock_shares;
+  std::string check_mech_source;
   std::string check_mod;  // --check-mod DIR
   std::string valve_map;  // --valve-map DIR with --mission (ours, upgrades/valve_map): the mission's valve map as DIR/<mission>.md
   std::string mod_report;  // --mod-report DIR (ours, upgrades/mods/mod_report.h): the check as sentences
@@ -291,6 +309,7 @@ struct Args {
   std::string modes;          // --action-chain all / c2 / c2:4 (ours, modes_chain.h)
   bool arena_record_every_update = false;
   int frame_ms = 0;           // --frame-ms N: each frame shown N ms on the game's clock (ours)
+  std::string step_log;       // --step-log FILE: one record per simulation step (ours, #485, step_log.h)
   int64_t seed = -1;          // --seed N: rand seeded with N wherever the game seeds it from the clock (ours)
   int win = 0;  // --win N (ours): the mission won N frames in, by its Exit Mission
   int lose = 0;  // --lose N (ours): the mission aborted N frames in, a failure
@@ -365,13 +384,15 @@ void usage() {
       "    [--cc-geometry legacy|partial|gpu|cpu-reference] [--cc-geometry-debug normals]\n"
       "    [--cc-render-thread 0|1] [--cc-pom off|low|high|0|1 (default off; requires Core Critical Vulkan and --cc-lighting normal)]\n"
       "    [--cc-draw-distance 800|1200|1600|2400|3200 (default 800)]\n"
-      "    [--cc-flare-style modern|original (default modern)]\n"
+      "    [--cc-lens-flare 0|1 (development override; default follows dynamic lighting)]\n"
+      "    [--cc-flare-style VALUE (deprecated, ignored)]\n"
       "    [--cc-vsync 0|1 (default 1)]\n"
       "    [--cc-controller FILE] (launcher-exported controller profile)\n"
       "    [--cc-input FILE] (launcher-exported extended mouse and combo bindings)\n"
-      "    [--pack-library DIR] (installed packs' read-only gameplay mods)\n"
+      "    [--pack-library DIR] (the library's visuals.txt selects the packs' visuals, first listed wins)\n"
+      "    [--launcher-ticks] (load saved IA/MP gameplay ticks at the normal main menu)\n"
       "    [--content-report --install DIR --write-dir DIR --pack-library DIR] (JSON inventory, then exit)\n"
-      "    [--windowed] [--cc-vulkan | --cc-vulkan-wsi] [--cc-aa MODE] [--cc-af LEVEL] [--original] [--import | --no-import] [--no-launcher] [--debug-camera] [--wide-menus | --no-wide-menus] [--mod NAME]... [--no-mods] [--mods] [--entry ID [--entry-play | --entry-ia | --entry-mission WORLD N [--edit]]] [--entry-pilot NAME] [--open-mods [--mods-entry ID] | --open-ia] [--check-mod DIR] [--mod-report DIR] [--build-anim DIR] [--make-starter mech|weapon|translation|mission|salvage] [--reference FILE] [--editor-guide FILE] [--pick PATH] [--save-pick PATH] [--patch ZIP|DIR] [--vfw-helper EXE | --no-vfw-helper] [--hd-movie NAME PATH]... [--briefing c1m2] [--click N[:M]] [--click-at X,Y@N]... [--mouse-at X,Y@N[c]]... [--then ...] [--click-players X,Y@N/P]... [--click-sessions X,Y@N/S]... [--click-return X,Y@N]... [--walk] [--tap DIK@N[:M]]... [--frames N] [--frame-ms N] [--frame-times N] [--seed N] [--window WxH] [--nosound] [--hidden] [--verbose]\n"
+      "    [--windowed] [--cc-vulkan | --cc-vulkan-wsi] [--cc-aa MODE] [--cc-af LEVEL] [--original] [--import | --no-import] [--no-launcher] [--debug-camera] [--wide-menus | --no-wide-menus] [--mod NAME]... [--no-mods] [--mods] [--entry ID [--entry-play | --entry-ia | --entry-mission WORLD N [--edit]]] [--entry-pilot NAME] [--open-mods [--mods-entry ID] | --open-ia] [--check-mod DIR] [--check-stock-shares DIR --install STOCK] [--check-mech-source SOURCE --install STOCK] [--mod-report DIR] [--build-anim DIR] [--make-starter mech|weapon|translation|mission|salvage] [--reference FILE] [--editor-guide FILE] [--pick PATH] [--save-pick PATH] [--patch ZIP|DIR] [--vfw-helper EXE | --no-vfw-helper] [--hd-movie NAME PATH]... [--briefing c1m2] [--click N[:M]] [--click-at X,Y@N]... [--mouse-at X,Y@N[c]]... [--then ...] [--click-players X,Y@N/P]... [--click-sessions X,Y@N/S]... [--click-return X,Y@N]... [--walk] [--tap DIK@N[:M]]... [--frames N] [--frame-ms N] [--variable-step] [--step-log FILE] [--frame-times N] [--seed N] [--window WxH] [--nosound] [--hidden] [--verbose]\n"
       "    [--benchmark DEF.json --benchmark-scene ID --benchmark-out DIR]\n"
       "    [--benchmark-strict [--benchmark-strict-capture TICK]]\n"
       "    [--arena SETUP.json --seed N --frame-ms N [--arena-record-every-update]] [--replay MATCH.jsonl] [--replay3d MATCH.jsonl]\n"
@@ -381,6 +402,7 @@ void usage() {
 
 bool parse(int argc, char** argv, Args& a) {
   bool later = false;
+  bool deprecated_flare_style = false;
   for (int i = 1; i < argc; ++i) {
     const std::string s = argv[i];
     auto next = [&](int n) { return i + n < argc; };
@@ -400,7 +422,7 @@ bool parse(int argc, char** argv, Args& a) {
     else if (s == "--write-dir" && next(1)) a.write_dir = argv[++i];
     else if (s == "--pack-library") {
       if (!next(1) || !argv[i + 1][0] || std::string(argv[i + 1]).rfind("--", 0) == 0) {
-        std::fprintf(stderr, "mw3: --pack-library requires a folder\n");
+        MW3_LOG(E, "mw3: --pack-library requires a folder\n");
         return false;
       }
       a.pack_library = argv[++i];
@@ -421,7 +443,13 @@ bool parse(int argc, char** argv, Args& a) {
     else if (s == "--open-mods") a.open_mods = true;
     else if (s == "--open-ia") a.open_ia = true;
     else if (s == "--restarted") a.restarted = true;
+    else if (s == "--launcher-ticks") a.launcher_ticks = true;
+    else if (s == "--launcher-stock") a.launcher_stock = true;
+    else if (s == "--open-campaign") a.open_campaign = true;
+    else if (s == "--open-training") a.open_training = true;
     else if (s == "--mods") a.list_mods = true;
+    else if (s == "--check-stock-shares" && next(1)) a.check_stock_shares = argv[++i];
+    else if (s == "--check-mech-source" && next(1)) a.check_mech_source = argv[++i];
     else if (s == "--check-mod" && next(1)) a.check_mod = argv[++i];
     else if (s == "--valve-map" && next(1)) a.valve_map = argv[++i];
     else if (s == "--mod-report" && next(1)) a.mod_report = argv[++i];
@@ -481,6 +509,8 @@ bool parse(int argc, char** argv, Args& a) {
     else if (s == "--campaign-chain" && next(1)) a.chain = argv[++i];
     else if (s == "--action-chain" && next(1)) a.modes = argv[++i];
     else if (s == "--frame-ms" && next(1)) a.frame_ms = std::atoi(argv[++i]);
+    else if (s == "--step-log" && next(1)) a.step_log = argv[++i];
+    else if (s == "--variable-step") mech3::set_fixed_step_enabled(false);
     else if (s == "--seed" && next(1)) {
       const char* value = argv[++i];
       char* end = nullptr;
@@ -584,11 +614,23 @@ bool parse(int argc, char** argv, Args& a) {
     }
     else if (s == "--cc-aa" && next(1)) a.quality.antialiasing = argv[++i];
     else if (s == "--cc-af" && next(1)) a.quality.anisotropy = argv[++i];
-    else if (s == "--cc-flare-style" && next(1)) {
-      a.cc_assets.flare_style = argv[++i];
-      if (a.cc_assets.flare_style != "modern" && a.cc_assets.flare_style != "original") {
-        std::fprintf(stderr, "--cc-flare-style supports modern or original\n");
+    else if (s == "--cc-lens-flare") {
+      if (!next(1) || (std::string_view(argv[i + 1]) != "0" && std::string_view(argv[i + 1]) != "1")) {
+        std::fprintf(stderr, "--cc-lens-flare supports 0 or 1\n");
         return false;
+      }
+      a.cc_assets.lens_flare_explicit = true;
+      a.cc_assets.lens_flare = std::string_view(argv[++i]) == "1";
+    }
+    else if (s == "--cc-flare-style") {
+      if (!next(1) || !argv[i + 1][0] || argv[i + 1][0] == '-') {
+        std::fprintf(stderr, "mw3: --cc-flare-style requires a value\n");
+        return false;
+      }
+      ++i;
+      if (!deprecated_flare_style) {
+        std::fprintf(stderr, "mw3: --cc-flare-style is deprecated and ignored\n");
+        deprecated_flare_style = true;
       }
     }
     else if (s == "--cc-draw-distance") {
@@ -891,16 +933,33 @@ std::unique_ptr<platform::loading::Session> startup_loading;
 std::function<void()> g_net_pass;
 void net_log(uint32_t from, const uint8_t* m, size_t size) {
   const uint16_t type = static_cast<uint16_t>(m[0] | m[1] << 8);
+  // Peers choose names and chat text; a line break in either would start a log line with
+  // no "mw3: network:" prefix, which report redaction (PlaytestDiagnostics) can't see.
+  const auto one_line = [](const char* text, size_t length) {
+    std::string out(text, length);
+    for (char& c : out)
+      if (static_cast<unsigned char>(c) < 0x20 || c == 0x7f) c = '?';
+    return out;
+  };
   const char* name = znet::player_name(from);
-  const std::string who = std::to_string(from) + (name ? std::string(" (") + name + ")" : std::string());
+  const std::string who =
+      std::to_string(from) + (name ? std::string(" (") + one_line(name, std::strlen(name)) + ")" : std::string());
   switch (type) {
     case 0x3: std::printf("mw3: network: player %s joined\n", who.c_str()); break;
     case 0x6: std::printf("mw3: network: player %s left\n", who.c_str()); break;
     case 0x7: std::printf("mw3: network: we were kicked out\n"); break;
     case 0xd: std::printf("mw3: network: player %s is the host\n", who.c_str()); break;
-    case 0xc: std::printf("mw3: network: error: %.*s\n", static_cast<int>(size > 4 ? size - 5 : 0), m + 4); break;
+    case 0xc: {
+      const std::string error = one_line(reinterpret_cast<const char*>(m + 4), size > 4 ? size - 5 : 0);
+      std::printf("mw3: network: error: %s\n", error.c_str());
+      break;
+    }
     case 0x1f:
-      if (size > 8) std::printf("mw3: network: player %s says \"%.*s\"\n", who.c_str(), static_cast<int>(strnlen(reinterpret_cast<const char*>(m + 8), size - 8)), m + 8);
+      if (size > 8) {
+        const char* chat = reinterpret_cast<const char*>(m + 8);
+        const std::string said = one_line(chat, strnlen(chat, size - 8));
+        std::printf("mw3: network: player %s says \"%s\"\n", who.c_str(), said.c_str());
+      }
       break;
     default: break;
   }
@@ -1061,7 +1120,7 @@ void prepare_benchmark(Args& a, std::optional<double> process_epoch) {
       a.open_mods || a.open_ia || a.open_mp || a.debug_camera || a.fire || a.win || a.lose ||
       a.net_drive >= 0 || a.net_ahead || a.net_soak || a.net_minutes || a.net_wait ||
       a.walk || !a.taps.empty() || !a.clicks_at.empty() || !a.mouse_at.empty() ||
-      !a.install_from.empty() || !a.check_mod.empty() || !a.mod_report.empty() ||
+      !a.install_from.empty() || !a.check_stock_shares.empty() || !a.check_mech_source.empty() || !a.check_mod.empty() || !a.mod_report.empty() ||
       !a.build_anim.empty() || !a.reference.empty() || !a.editor_guide.empty() ||
       !a.make_starter.empty() || a.list_mods)
     throw std::runtime_error("benchmark must be the only launch mode");
@@ -1141,6 +1200,21 @@ bool watched_arena(const Args& a) { return !a.watch.arena_path.empty() && !a.hid
 
 namespace {
 int program(int argc, char** argv);
+
+// The display facts the launcher puts in a report's header (#521). Read once
+// the window is shown, which applies fullscreen (before that it's a hidden
+// 1280x960 window); a hidden run reports itself as hidden.
+void print_display_header(const sdlfe::SdlWindow& window, bool hidden) {
+  int width = 0, height = 0;
+  SDL_GetWindowSizeInPixels(window.sdl(), &width, &height);
+  const char* mode = hidden ? "hidden" : window.fullscreen() ? "borderless" : "windowed";
+  const SDL_DisplayMode* display = SDL_GetCurrentDisplayMode(SDL_GetDisplayForWindow(window.sdl()));
+  const int refresh_hz = display ? int(display->refresh_rate + 0.5f) : 0;
+  // The same window property the renderer reads for its own HDR choice.
+  const bool hdr = SDL_GetBooleanProperty(SDL_GetWindowProperties(window.sdl()), SDL_PROP_WINDOW_HDR_ENABLED_BOOLEAN,
+                                          false);
+  sdlfe::print_lines(stdout, sdlfe::display_header_lines(width, height, mode, refresh_hz, hdr));
+}
 }
 
 // Ours (sdl_restart.h): the run, then, when it asked, the program again into
@@ -1165,6 +1239,7 @@ int program(int argc, char** argv) {
   const int report_status = mech3::content_report_command(argc, argv, MW3_VERSION);
   if (report_status >= 0) return report_status;
   const auto process_epoch = sdlfe::benchmark::process_creation_epoch();
+  sdlfe::process_seconds();  // fixes the origin of every health line's t= (#521)
   if (sdlfe::crash_box_main(argc, argv)) return 0;
   // In order with the log on stderr. Windows' CRT has no line buffering (and takes size 0 as
   // an invalid argument): unbuffered there.
@@ -1180,6 +1255,22 @@ int program(int argc, char** argv) {
   } catch (const std::exception& error) {
     std::fprintf(stderr, "mw3: benchmark: %s\n", error.what());
     return 2;
+  }
+  if (!a.check_mech_source.empty()) {
+    if (a.install.empty()) {
+      std::fprintf(stderr, "mech-source-v1: --install STOCK is required\n");
+      return 1;
+    }
+    std::vector<std::string> notes;
+    const auto why = mech3::check_mech_source(std::filesystem::u8path(a.check_mech_source), {a.install}, &notes);
+    for (const auto& note : notes) std::printf("closure: %s\n", note.c_str());
+    std::printf("mech-source-v1: %s\n", why.empty() ? "valid" : why.c_str());
+    return why.empty() ? 0 : 1;
+  }
+  if (!a.check_stock_shares.empty()) {
+    const auto why = mech3::check_stock_shares(std::filesystem::u8path(a.check_stock_shares), {a.install});
+    std::printf("stock-shares-v1: %s\n", why.empty() ? "valid" : why.c_str());
+    return why.empty() ? 0 : 1;
   }
   mech3::mods_pack_library() = a.pack_library;
   if (a.cc_assets.skin_catalog.empty())
@@ -1247,13 +1338,11 @@ int program(int argc, char** argv) {
     if (ec) std::fprintf(stderr, "mw3: cannot make the write dir %s: %s\n", a.write_dir.c_str(), ec.message().c_str());
   }
   // Everything printed from here also goes to <write dir>/mw3.log, the last
-  // start's kept as mw3.old.log (ours): with no console (the Windows package
-  // build) stdout and stderr go to the file (log_to_file), else they are
-  // copied to it (run_log.h).
+  // start's kept as mw3.old.log (ours), each line stamped with its time and
+  // level, problems also in mw3-problems.log (run_log.h). With no console (the
+  // launcher's runs) the files are the only output.
   sdlfe::RunLog run_log;
-  if (sdlfe::log_to_file(a.write_dir))
-    std::printf("mw3 (MechWarrior 3 rebuild) %s: %s\n", MW3_VERSION, argc > 1 ? "started with arguments" : "started");
-  else if (!a.write_dir.empty() && run_log.open(a.write_dir))
+  if (!a.write_dir.empty() && run_log.open(a.write_dir))
     std::printf("mw3 (MechWarrior 3 rebuild) %s, log %s\n", MW3_VERSION, run_log.path().c_str());
   std::printf("mw3: timing log-open at %lld ms since process start\n",
               platform::loading::since_process_start_ms());
@@ -1362,6 +1451,11 @@ int program(int argc, char** argv) {
   // or cannot be played: the plain start, said.
   if (!a.write_dir.empty())
     for (const std::string& line : mech3::entries_migrate(a.write_dir)) std::printf("mw3: %s\n", line.c_str());
+  mech3::launcher_run().enabled = a.launcher_ticks && !a.entry_play && a.entry_test_world.empty() &&
+      (a.entry.empty() || a.entry == mech3::kIaEntry || a.entry == mech3::kMpEntry);
+  if (mech3::launcher_run().enabled && a.entry.empty() && !a.launcher_stock &&
+      !a.no_mods && !a.mods_given)
+    a.entry = mech3::launcher_start_entry(a.write_dir);
   if (!a.entry.empty()) {
     const std::vector<mech3::CampaignEntry> all = mech3::campaign_entries(a.write_dir);
     const mech3::CampaignEntry* e = mech3::find_entry(all, a.entry);
@@ -1380,10 +1474,16 @@ int program(int argc, char** argv) {
       mech3::set_pilots_folder(mech3::entry_pilots_folder(e->id));
       mech3::set_configs_folder(mech3::entry_configs_folder(e->id));
       std::printf("mw3: entry %s (%s): %zu mods\n", e->id.c_str(), e->name.c_str(), a.mods.size());
+      if (mech3::launcher_run().enabled) {
+        mech3::entry_run().id = e->id;
+        a.open_ia = a.open_ia || a.entry_ia;
+        a.open_mp = a.open_mp || a.entry_mp;
+        std::printf("mw3: launcher ticks mounted for %s; normal main menu\n", e->id.c_str());
+      }
       // Its screen alone (--entry-play, --entry-ia): the main menu opens it and its BACK leaves.
       const bool test = !a.entry_test_world.empty();
       const bool mp = a.entry_mp || e->kind == mech3::CampaignEntry::kMultiplayer;
-      if (a.entry_play || a.entry_ia || mp || test) {
+      if (!mech3::launcher_run().enabled && (a.entry_play || a.entry_ia || mp || test)) {
         mech3::EntryRun& run = mech3::entry_run();
         const bool ia = a.entry_ia || e->kind == mech3::CampaignEntry::kInstantAction;
         run.screen = test ? (a.entry_edit ? mech3::EntryRun::kEdit : mech3::EntryRun::kTest) : ia ? mech3::EntryRun::kInstantAction : mp ? mech3::EntryRun::kMultiplayer : mech3::EntryRun::kPlay;
@@ -1496,12 +1596,34 @@ int program(int argc, char** argv) {
   if (!a.mods.empty())
     for (const std::string& line : mech3::mods_mount(a.write_dir, a.mods, {patch_dir, a.install}))
       std::printf("mw3: %s\n", line.c_str());
+  // Ours (#682, #710): populate existing prepared options before definitions
+  // load. The library's visuals.txt, read once here, selects the packs, first
+  // listed wins; registration still waits for actual mod mounts, as
+  // needs_gameplay compares mounted roots, not requested ticks.
+  std::vector<std::string> visual_log;
+  mech3::PackVisualsSelection selection;
+  if (!a.pack_library.empty()) {
+    selection = mech3::read_pack_visuals_selection(a.pack_library);
+    for (const auto& problem : selection.problems) {
+      std::string where = problem.file;
+      if (problem.line > 0)
+        where += ":" + std::to_string(problem.line);
+      visual_log.push_back(problem.code + ": Pack visuals: " + problem.message +
+                           (where.empty() ? std::string() : " (" + where + ")"));
+    }
+  }
+  platform::prepared::register_pack_visuals(a.pack_library, selection.ids,
+                                          zutl::mounts().mods, a.cc_assets, visual_log,
+                                          a.backend != sdlfe::RendererBackend::sdl,
+                                          selection.first_lines);
+  platform::prepared::log_pack_visuals(visual_log);
   if (!a.entry.empty()) {  // a saved game records its entry, bases and ticks (upgrades/mods/save_mods.h)
     const std::vector<mech3::CampaignEntry> all = mech3::campaign_entries(a.write_dir);
     if (const mech3::CampaignEntry* e = mech3::find_entry(all, a.entry)) mech3::save_entry_set(a.write_dir, *e);
   }
   mech3::mods_menu_write_dir() = a.write_dir;  // the MODS screen's (ours)
   mech3::mods_menu_mounted() = a.mods;
+  mech3::launcher_run().mounted = a.mods;
   if (!a.patch.empty()) {
     const mech3::setup::Result r = mech3::setup::apply_patch(a.patch, a.write_dir, nullptr);
     if (a.verbose) std::printf("%s", r.detail.c_str());
@@ -1711,7 +1833,7 @@ int program(int argc, char** argv) {
     result = run(a, vfw.get());
     std::printf("mw3: closed, result %d\n", result);
   } catch (const std::exception& error) {
-    std::fprintf(stderr, "mw3: rendering failed: %s\n", error.what());
+    sdlfe::log::line(sdlfe::log::Level::error, "mw3: rendering failed: %s\n", error.what());
     if (a.watch.benchmark_run) a.watch.benchmark_run->invalidate({}, error.what());
   }
   if (auto& benchmark = a.watch.benchmark_run) {
@@ -1859,6 +1981,10 @@ int run(const Args& a, platform::VideoForWindows* vfw) {
   // A network run's frames keep the wall clock too: the peers' packets come in
   // real time, and a build that draws fast ran its game clock far ahead of them.
   clock.paced = clock.frame_ms > 0 && (a.net_host || !a.net_join.empty() || a.net_port >= 0 || !a.net_lan.empty() || a.net_soak);
+  if (!a.step_log.empty() && !mech3::step_log_open(a.step_log)) {
+    std::fprintf(stderr, "mw3: --step-log: cannot write %s\n", a.step_log.c_str());
+    return 1;
+  }
   // --seed: every srand(time()) takes N instead (with --frame-ms a run repeats).
   if (a.seed >= 0) {
     crt::rand_fixed_seed() = static_cast<uint32_t>(a.seed);
@@ -2018,6 +2144,31 @@ int run(const Args& a, platform::VideoForWindows* vfw) {
                   (unsigned long long)SDL_GetPerformanceFrequency());
       std::fflush(stdout);
     }
+    // #521: the minute health line and health events for playtest reports,
+    // always on. Per frame it is one clock read and a ring write; a line is
+    // printed once a minute of play, never per frame.
+    // Test switch (spec section 4): one stall of this many ms, 30 s into the first mission.
+    const int test_stall_ms = [] {
+      const char* v = std::getenv("MW3_TEST_STALL_MS");
+      return v ? std::max(0, std::atoi(v)) : 0;
+    }();
+    if (test_stall_ms) std::printf("mw3: test switch MW3_TEST_STALL_MS=%d\n", test_stall_ms);
+    sdlfe::HealthHooks health_hooks;
+    health_hooks.now = [] { return sdlfe::process_seconds(); };
+    health_hooks.in_mission = [&input] { return input.in_mission && input.in_mission(); };
+    health_hooks.window_ready = [&window, hidden = a.hidden] {
+      return hidden || !(SDL_GetWindowFlags(window.sdl()) & SDL_WINDOW_HIDDEN);
+    };
+    health_hooks.print_display_header = [&window, hidden = a.hidden] { print_display_header(window, hidden); };
+    health_hooks.renderer = [&window](sdlfe::HealthSnapshot& s) {
+      return window.render() && window.render()->health(s);
+    };
+    health_hooks.ram_mib = [] { return uint64_t(sdlfe::resident_kb() / 1024); };
+    health_hooks.stall = [](int ms) { SDL_Delay(Uint32(ms)); };
+    health_hooks.print = [](const std::string& line) { std::printf("%s\n", line.c_str()); };
+    health_hooks.flush = [] { std::fflush(stdout); };
+    sdlfe::HealthReporter health(std::move(health_hooks), test_stall_ms);
+    auto report_health = [&health](bool drew_scene) { health.frame(drew_scene); };
     uint64_t frame_last = 0;
     auto record_frame_time = [&](int frame) {
       if (a.frame_times <= 0 || frame < a.frame_times) return;
@@ -2185,6 +2336,7 @@ int run(const Args& a, platform::VideoForWindows* vfw) {
         }
         // Counted from the first frame with the scene: then every frame shown
         // (the pause and end screens draw none, and --frames must still end the run).
+        report_health(engine.drew_scene());
         if (!a.shot_any && !engine.drew_scene() && shots == 0) return;
         ++shots;
         record_frame_time(shots);
@@ -2407,6 +2559,7 @@ int run(const Args& a, platform::VideoForWindows* vfw) {
     if (!debug && !launch)
       engine.on_present = [&](int) {
         ++menu_frames;
+        report_health(engine.drew_scene());
         if (app.current() == &mech3::states().main) sdlfe::mark_menu_ready();
         record_frame_time(menu_frames);
         if (chain) chain->frame();
@@ -2692,6 +2845,43 @@ int run(const Args& a, platform::VideoForWindows* vfw) {
         return true;
       };
       if (a.restarted) app.lobby_flow_ = 1;  // ours (sdl_restart.h): the program's own start again, no intro movies
+      if (mech3::launcher_run().enabled) {
+        mech3::launcher_run().select = [&app, wd = a.write_dir](mech3::LauncherRun::Mode mode) {
+          const bool ia = mode == mech3::LauncherRun::kInstantAction;
+          const bool mp = mode == mech3::LauncherRun::kMultiplayer;
+          const std::string id = ia ? mech3::kIaEntry : mp ? mech3::kMpEntry : "";
+          std::vector<std::string> wanted;
+          if (!id.empty()) {
+            std::string why;
+            wanted = mech3::launcher_mode_mounts(wd, id, why);
+            if (!why.empty())
+              std::printf("mw3: launcher mode %s: %s; opening plain instead\n", id.c_str(), why.c_str());
+          }
+          if (!mech3::launcher_mode_restart(mech3::launcher_run().mounted, wanted)) {
+            // Empty ticks use the main game's pilots, just as a plain start does.
+            mech3::launcher_select_pilots(app.engine(), wanted.empty() ? "" : id);
+            return false;
+          }
+          sdlfe::RestartTo to;
+          to.launcher_stock = wanted.empty();
+          if (wanted.empty()) {
+            to.open_ia = ia;
+            to.open_mp = mp;
+          } else {
+            to.entry = id;
+            to.screen = ia ? sdlfe::RestartTo::kInstantAction : sdlfe::RestartTo::kMultiplayer;
+          }
+          to.open_campaign = mode == mech3::LauncherRun::kCampaign;
+          to.open_training = mode == mech3::LauncherRun::kTraining;
+          std::printf("mw3: launcher mode %s: starting again with %zu mods\n",
+                      id.empty() ? "stock" : id.c_str(), wanted.size());
+          sdlfe::restart_ask(to);
+          app.replace(app.state(4), 0);
+          return true;
+        };
+      }
+      if (a.open_training) app.set_reopen_training(1);
+      mech3::launcher_run().open_campaign = a.open_campaign;
       // Ours (upgrades/mods/entry_run.h): the entry left: the game closed as QUIT closes it, then started again on MODS.
       if (mech3::entry_run().screen != mech3::EntryRun::kNone)
         mech3::entry_run().leave = [&app] {
@@ -2717,6 +2907,7 @@ int run(const Args& a, platform::VideoForWindows* vfw) {
         std::printf("mw3: Instant Action's MODS: starting again %s%s%s\n", into_entry ? "into entry ia" : "plain, on Instant Action",
                     pilot.empty() ? "" : ", pilot ", pilot.c_str());
         sdlfe::RestartTo to;
+        to.launcher_stock = mech3::launcher_run().enabled && !into_entry;
         to.pilot = pilot;
         if (into_entry) to.entry = mech3::kIaEntry, to.screen = sdlfe::RestartTo::kInstantAction;
         else to.open_ia = true;
@@ -2729,6 +2920,7 @@ int run(const Args& a, platform::VideoForWindows* vfw) {
         std::printf("mw3: multiplayer's MODS: starting again %s%s%s\n", into_entry ? "into entry mp" : "plain, on multiplayer",
                     pilot.empty() ? "" : ", pilot ", pilot.c_str());
         sdlfe::RestartTo to;
+        to.launcher_stock = mech3::launcher_run().enabled && !into_entry;
         to.pilot = pilot;
         if (into_entry) to.entry = mech3::kMpEntry, to.screen = sdlfe::RestartTo::kMultiplayer;
         else to.open_mp = true;
@@ -2810,8 +3002,9 @@ int run(const Args& a, platform::VideoForWindows* vfw) {
           try {
             r->detach_editor();
           } catch (...) {
-            std::fprintf(stderr, "mw3: editor detach failed; terminating before CPU owner destruction\n");
-            std::fflush(stderr);
+            sdlfe::log::line(sdlfe::log::Level::error,
+                             "mw3: editor detach failed; terminating before CPU owner destruction\n");
+            sdlfe::log::drain();  // into mw3.log before _Exit (log.h)
             std::_Exit(3);
           }
         }
@@ -2881,6 +3074,26 @@ int run(const Args& a, platform::VideoForWindows* vfw) {
         sdlfe::SdlPump& pump;
         ~WatchDetach() { sdlfe::watch_detach(pump); }
       } watch_detach{pump};
+      // Ours (#781): excluded launch modes retain their existing interceptors and clocks.
+      std::unique_ptr<sdlfe::PhotoModeView> photo_view;
+      if (sdlfe::photo_launch_allowed(a.watch, a.net_host, a.net_join)) {
+        photo_view = std::make_unique<sdlfe::PhotoModeView>(engine, input, *window.render(), a.write_dir);
+        pump.intercept = [&](const SDL_Event& event) { return photo_view->handle(event); };
+        pump.photo_idle = [&] { photo_view->update(); };
+        engine.photo_pre_present = [&] { photo_view->pre_present(); };
+      }
+      // The interceptor above refers to photo_view, which is destroyed right after this
+      // guard; clear it here too so no late event can reach a destroyed controller.
+      struct PhotoDetach {
+        mech3::GameEngine& engine;
+        sdlfe::SdlPump& pump;
+        bool attached;
+        ~PhotoDetach() {
+          engine.photo_pre_present = {};
+          pump.photo_idle = {};
+          if (attached) pump.intercept = nullptr;
+        }
+      } photo_detach{engine, pump, photo_view != nullptr};
       auto* strict_run = a.watch.benchmark_run && a.watch.benchmark_run->strict()
           ? a.watch.benchmark_run.get() : nullptr;
       const auto wait_for_strict_shutdown = [&] {
@@ -2903,6 +3116,7 @@ int run(const Args& a, platform::VideoForWindows* vfw) {
         // Leave renderer resources to process teardown.
         std::fflush(stdout);
         std::fflush(stderr);
+        sdlfe::log::drain();  // the last lines into mw3.log before _Exit (log.h)
         std::_Exit(1);
       };
       try {
@@ -2924,9 +3138,10 @@ int run(const Args& a, platform::VideoForWindows* vfw) {
         std::sort(s.begin(), s.end());
         double sum = 0;
         for (double v : s) sum += v;
-        auto at = [&](double q) { return s[std::min(s.size() - 1, static_cast<size_t>(q * s.size()))]; };
+        // The one percentile rule the arena benchmark and the health line use (#521).
+        auto at = [&](std::size_t percent) { return sdlfe::nearest_rank(s, percent); };
         std::printf("mw3: frame times over %zu frames: mean %.4f ms, median %.4f, p95 %.4f, p99 %.4f, max %.4f\n",
-                    s.size(), sum / s.size(), at(0.5), at(0.95), at(0.99), s.back());
+                    s.size(), sum / s.size(), at(50), at(95), at(99), s.back());
       }
     }
     light_trace.finish();
