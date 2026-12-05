@@ -286,5 +286,59 @@ class PackStoreTests(unittest.TestCase):
             convert(archive_path, self.root / "again.mw3pack")
 
 
+class BuilderArchiveTests(unittest.TestCase):
+    """The environment pack builder writes and verifies both container layouts."""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+
+    def test_write_archive_supports_zip_and_store(self):
+        # Imported here: the builder pulls in heavy sibling modules (numpy, PIL).
+        import build_environment_packs
+        import pack_store
+
+        _files, sources, manifest_bytes = make_sources(self.root)
+        # verify_archive also reads the registry member, so this fixture adds
+        # one at the builder's REGISTRY path with a matching manifest entry.
+        registry_bytes = json.dumps({"schema_version": 2, "fixture": "builder"}).encode()
+        manifest = json.loads(manifest_bytes)
+        manifest["files"][build_environment_packs.REGISTRY] = {
+            "bytes": len(registry_bytes),
+            "sha256": hashlib.sha256(registry_bytes).hexdigest(),
+            "format": "json",
+        }
+        manifest_bytes = json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode()
+        registry_source = self.root / "sources" / build_environment_packs.REGISTRY
+        registry_source.parent.mkdir(parents=True, exist_ok=True)
+        registry_source.write_bytes(registry_bytes)
+        sources[build_environment_packs.REGISTRY] = registry_source
+        stage = self.root / "stage"
+        stage.mkdir()
+        (stage / "pack.json").write_bytes(manifest_bytes)
+
+        zip_path = self.root / "zip.mw3pack"
+        store_path = self.root / "store.mw3pack"
+        build_environment_packs.write_archive(zip_path, stage, sources, manifest, "zip")
+        build_environment_packs.write_archive(store_path, stage, sources, manifest, "store")
+
+        # Both containers pass the builder's own archive verification.
+        self.assertEqual(build_environment_packs.verify_archive(zip_path), manifest)
+        self.assertEqual(build_environment_packs.verify_archive(store_path), manifest)
+        with zipfile.ZipFile(zip_path) as archive:
+            zip_manifest_bytes = archive.read("pack.json")
+        with zipfile.ZipFile(store_path) as archive:
+            store_manifest_bytes = archive.read("pack.json")
+        self.assertEqual(zip_manifest_bytes, manifest_bytes)
+        self.assertEqual(store_manifest_bytes, manifest_bytes)
+        self.assertFalse(pack_store.is_store(zip_path))
+        self.assertTrue(pack_store.is_store(store_path))
+        with self.assertRaises(ValueError):
+            build_environment_packs.write_archive(
+                self.root / "bad.mw3pack", stage, sources, manifest, "tar"
+            )
+
+
 if __name__ == "__main__":
     unittest.main()
