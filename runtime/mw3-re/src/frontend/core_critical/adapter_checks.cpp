@@ -4523,9 +4523,12 @@ void check_hemisphere_display_ambient() {
   using namespace mw34::campaign;
   mw34::sun::Settings base{};
   base.enabled = true;
-  const std::pair<const char *, float> cases[] = {
-      {"c1m1", 1.f}, {"c1m2", 1.4f}, {"c1m3", 11.023497f}};
-  for (const auto &[mission_id, multiplier] : cases) {
+  const struct {
+    const char *mission_id;
+    float multiplier;
+    float shadow_lift;
+  } cases[] = {{"c1m1", 1.f, .78f}, {"c1m2", .8333333f, 0.f}, {"c1m3", .8333333f, 0.f}};
+  for (const auto &[mission_id, multiplier, shadow_lift] : cases) {
     auto settings = mission_sun_settings(base, resolve_mission_lighting(mission_id),
                                          true, false, nullptr, mission_id);
     settings.hemisphere = true;
@@ -4547,12 +4550,12 @@ void check_hemisphere_display_ambient() {
                   settings.hemisphere_sky[channel] * 1.2f * multiplier &&
                   std::abs(sdr.hemisphere_ground[channel] -
                            (direct_only.hemisphere_ground[channel] + sky_bounce)) < 1e-6f,
-              "SDR must boost sky fill and its bounce while preserving direct sun bounce");
+              "SDR must scale sky fill and its bounce while preserving direct sun bounce");
     }
     require(sdr.ambient == settings.ambient * 1.2f * multiplier &&
-                sdr.sdr_shadow_lift == .78f &&
+                sdr.sdr_shadow_lift == shadow_lift &&
                 sdr.sdr_extra_shadow_lift == settings.sdr_extra_shadow_lift,
-            "Hemisphere SDR gain must retain the existing flat-ambient and shadow lifts");
+            "Hemisphere SDR must apply the calibrated flat ambient gain and shadow lift");
     require(hdr.hemisphere_sky == settings.hemisphere_sky &&
                 hdr.hemisphere_ground == settings.hemisphere_ground &&
                 hdr.ambient == settings.ambient &&
@@ -4663,6 +4666,7 @@ void check_campaign_lighting_and_policy() {
              a.sdr_shadow_lift == b.sdr_shadow_lift &&
              a.sdr_extra_shadow_lift == b.sdr_extra_shadow_lift &&
              a.sdr_ambient_multiplier == b.sdr_ambient_multiplier &&
+             a.sdr_shadow_lift_enabled == b.sdr_shadow_lift_enabled &&
              a.hemisphere == b.hemisphere &&
              a.ground_albedo_known == b.ground_albedo_known &&
              a.hemisphere_sky_gain == b.hemisphere_sky_gain &&
@@ -4836,15 +4840,16 @@ void check_campaign_lighting_and_policy() {
                       c1m2_before.night_world_gain &&
                   c1m2_overridden.ambient_color == c1m2_before.ambient_color &&
                   c1m2_overridden.sdr_extra_shadow_lift == .9f &&
-                  c1m2_overridden.sdr_ambient_multiplier == 1.4f,
+                  c1m2_overridden.sdr_ambient_multiplier == .8333333f &&
+                  !c1m2_overridden.sdr_shadow_lift_enabled,
               "c1m2 override altered preserved mission fields or SDR tuning");
       const auto c1m2_sdr =
           mw34::sun::display_ambient(c1m2_overridden, true, false);
       const auto c1m2_hdr =
           mw34::sun::display_ambient(c1m2_overridden, true, true);
-      require(std::abs(c1m2_sdr.ambient -
-                       (test_override.ambient * 1.2f * 1.4f)) < 1e-6f &&
-                  c1m2_hdr.ambient == test_override.ambient,
+      require(std::abs(c1m2_sdr.ambient - test_override.ambient) < 1e-6f &&
+                  c1m2_hdr.ambient == test_override.ambient &&
+                  c1m2_sdr.sdr_shadow_lift == 0.f,
               "c1m2 override SDR/HDR ambient scaling mismatched");
     }
 
@@ -4949,6 +4954,11 @@ void check_campaign_lighting_and_policy() {
                   default_assets.hemisphere_sky_gain == 1.f &&
                   default_assets.hemisphere_ground_gain == 1.f,
               "Default CoreCriticalAssets must remain empty with unit hemisphere gains");
+      for (const auto mode : {sdlfe::DisplayMode::hdr, sdlfe::DisplayMode::sdr}) {
+        auto display_assets = default_assets;
+        display_assets.display_mode = mode;
+        require(!display_assets.empty(), "Forced display lighting requires Core Critical");
+      }
       auto explicit_defaults = default_assets;
       explicit_defaults.hemisphere_explicit = true;
       require(!explicit_defaults.empty(), "Explicit hemisphere on requires Core Critical");
@@ -5045,17 +5055,23 @@ void check_campaign_lighting_and_policy() {
   check_hemisphere_albedo();
   check_hemisphere_display_ambient();
   check_hemisphere_uniform_layout();
-  const std::pair<std::string_view, float> sdr_missions[] = {
-      {"c1m2", 1.4f},      {"c1m3", 11.023497f}, {"c2m2", 1.4f}, {"c2m4", 1.4f},
-      {"c3m5", 6.025114f}, {"c3m6", 1.4f},       {"c4m1", 1.4f}, {"c4m2", 1.4f}};
-  for (const auto &[id, multiplier] : sdr_missions) {
+  const struct {
+    std::string_view id;
+    float multiplier;
+    float shadow_lift;
+  } sdr_missions[] = {
+      {"c1m2", .8333333f, 0.f}, {"c1m3", .8333333f, 0.f}, {"c2m2", 1.4f, .78f},
+      {"c2m4", 1.4f, .78f}, {"c3m5", .4636f, .78f}, {"c3m6", .8333333f, 0.f},
+      {"c4m1", .2717f, .78f}, {"c4m2", .1237f, .78f}};
+  for (const auto &[id, multiplier, shadow_lift] : sdr_missions) {
       const auto mission = resolve_mission_lighting(id);
       const auto authored = mission_sun_settings(base, mission, true, false);
-      const auto boosted = mw34::sun::display_ambient(authored, true, false);
-      require(std::abs(boosted.ambient - authored.ambient * 1.2f * multiplier) < 1e-6f &&
-                  boosted.ambient_color == authored.ambient_color &&
-                  boosted.strength == authored.strength,
-              "Night or interior mission did not receive extra SDR ambient");
+      const auto adjusted = mw34::sun::display_ambient(authored, true, false);
+      require(std::abs(adjusted.ambient - authored.ambient * 1.2f * multiplier) < 1e-6f &&
+                  adjusted.sdr_shadow_lift == shadow_lift &&
+                  adjusted.ambient_color == authored.ambient_color &&
+                  adjusted.strength == authored.strength,
+              "Night or interior mission did not receive its calibrated SDR ambient");
       require(mw34::sun::display_ambient(authored, true, true).ambient == authored.ambient &&
                   mw34::sun::display_ambient(authored, false, false).ambient == authored.ambient,
               "Extra SDR ambient reached HDR or lighting-off mode");
@@ -5069,7 +5085,7 @@ void check_campaign_lighting_and_policy() {
   const auto packed_interior = mission_sun_settings(base, resolve_mission_lighting("c3m5"), true,
                                                     false, &low_light_pack, "c3m5");
   require(std::abs(mw34::sun::display_ambient(packed_interior, true, false).ambient -
-                   (.25f * 1.2f * 6.025114f)) < 1e-6f &&
+                   (.25f * 1.2f * .4636f)) < 1e-6f &&
               packed_interior.strength == 0.f,
           "Hangar SDR ambient did not scale the pack override or gained directional light");
   const auto bridgehead = mission_sun_settings(base, resolve_mission_lighting("c1m3"), true, false);
@@ -5818,6 +5834,22 @@ void check_renderer_bridge_config() {
   std::fprintf(stderr, "check_renderer_bridge_config: passed\n");
 }
 
+void check_display_lighting_mode(SDL_Window *window) {
+  const auto properties = SDL_GetWindowProperties(window);
+  const auto hdr_property = SDL_PROP_WINDOW_HDR_ENABLED_BOOLEAN;
+  const bool original_hdr = SDL_GetBooleanProperty(properties, hdr_property, false);
+  for (const bool window_hdr : {false, true}) {
+    require(SDL_SetBooleanProperty(properties, hdr_property, window_hdr),
+            "Cannot set the display lighting fixture window property");
+    require(sdlfe::lighting_uses_hdr(window, sdlfe::DisplayMode::automatic) == window_hdr &&
+                sdlfe::lighting_uses_hdr(window, sdlfe::DisplayMode::hdr) &&
+                !sdlfe::lighting_uses_hdr(window, sdlfe::DisplayMode::sdr),
+            "Display lighting mode did not honor the automatic or forced choice");
+  }
+  require(SDL_SetBooleanProperty(properties, hdr_property, original_hdr),
+          "Cannot restore the display lighting fixture window property");
+}
+
 int main(int argc, char **argv) {
   bool geometry_check = false, ultrawide_check = false;
   bool native_wsi = false, quality_check = false, prepared_check = false, material_check = false,
@@ -5875,6 +5907,7 @@ int main(int argc, char **argv) {
     check_renderer_bridge_config();
     cc_mw3_re::platform::run_platform_checks();
     require(window != nullptr, SDL_GetError());
+    check_display_lighting_mode(window);
     if (native_wsi) {
       auto *invalid =
           SDL_CreateWindow("Non-Vulkan window", 32, 32, SDL_WINDOW_HIDDEN);

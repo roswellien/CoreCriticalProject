@@ -503,6 +503,7 @@ public:
         native_wsi_(backend == sdlfe::RendererBackend::core_critical_wsi),
         quality_(parse_quality(quality)), lighting_(parse_lighting(assets)),
         base_lighting_(lighting_), campaign_enabled_(assets.lighting != "off"),
+        display_mode_(assets.display_mode),
         sun_explicit_(assets.sun_explicit),
         sun_test_(parse_sun_test(assets)),
         hemisphere_requested_(assets.hemisphere),
@@ -1330,7 +1331,7 @@ public:
       }
     }
     mw34::sun::hemisphere_colours(lighting_);
-    display_hdr_ = window_hdr_enabled();
+    display_hdr_ = sdlfe::lighting_uses_hdr(window_, display_mode_);
     if (sun_test_.enabled) {
       const auto displayed_mission_lighting =
           mw34::sun::display_ambient(lighting_, campaign_enabled_, display_hdr_);
@@ -1984,7 +1985,7 @@ private:
     ensure_extent();
     // Cleanup once per scene instead of scanning the preloaded cache per draw.
     prune_native_geometry();
-    const bool hdr_enabled = window_hdr_enabled();
+    const bool hdr_enabled = sdlfe::lighting_uses_hdr(window_, display_mode_);
     if (hdr_enabled != display_hdr_) {
       drain();
       display_hdr_ = hdr_enabled;
@@ -2852,11 +2853,6 @@ private:
       ++prepared_batches_;
     }
   }
-  bool window_hdr_enabled() const {
-    return SDL_GetBooleanProperty(SDL_GetWindowProperties(window_),
-                                  SDL_PROP_WINDOW_HDR_ENABLED_BOOLEAN, false);
-  }
-
   void hemisphere_log_no_terrain() {
     if (hemisphere_requested_ && hemisphere_measuring_ && !hemisphere_logged_) {
       MW3_LOG(I, "[HEMISPHERE] id=%s off reason=no-terrain\n",
@@ -2929,7 +2925,9 @@ private:
       renderer_->detach_editor();
       editor_present_active_ = false;
     }
-    display_hdr_ = window_hdr_enabled();
+    display_hdr_ = sdlfe::lighting_uses_hdr(window_, display_mode_);
+    if (display_mode_ != sdlfe::DisplayMode::automatic)
+      MW3_LOG(I, "Core lighting: capture display override hdr=%d\n", display_hdr_ ? 1 : 0);
     auto source = native_wsi_ ? sdl_surface(window_, window_state_tracker_)
                               : vk::Renderer::WindowSurface{};
     renderer_ = std::make_unique<vk::Renderer>(
@@ -3658,7 +3656,9 @@ private:
   mw34::sun::Settings lighting_;
   bool display_hdr_ = false;
   const mw34::sun::Settings base_lighting_;
-  const bool campaign_enabled_, sun_explicit_;
+  const bool campaign_enabled_;
+  const sdlfe::DisplayMode display_mode_;
+  const bool sun_explicit_;
   const mw34::sun::TestOverride sun_test_;
   const bool hemisphere_requested_;
   const float hemisphere_sky_gain_, hemisphere_ground_gain_;

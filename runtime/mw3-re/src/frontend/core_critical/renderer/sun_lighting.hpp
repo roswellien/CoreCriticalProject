@@ -52,6 +52,7 @@ struct Settings {
   float sdr_shadow_lift{0.f};
   float sdr_extra_shadow_lift{0.f};
   float sdr_ambient_multiplier{1.f};
+  bool sdr_shadow_lift_enabled{true};
   // Opt-in sun/moon disc angular diameter in degrees; 0 disables the disc and
   // keeps the legacy 3x3 shadow filter.
   float disc_width{0.f};
@@ -97,14 +98,16 @@ inline std::array<float, 3> fog_color(const Settings &settings,
     authored[channel] = std::fmin(1.f, authored[channel] * settings.haze_scale[channel]);
   return authored;
 }
+inline constexpr float sdr_base_ambient_gain = 1.2f;
+
 inline Settings display_ambient(Settings settings, bool lighting_mode_enabled, bool hdr_enabled) {
     if (settings.enabled && lighting_mode_enabled && !hdr_enabled) {
-        settings.ambient *= 1.2f;
+        settings.ambient *= sdr_base_ambient_gain;
         settings.ambient *= settings.sdr_ambient_multiplier;
         if (settings.hemisphere) {
             for (unsigned channel = 0; channel < 3; ++channel) {
                 const float original_sky = settings.hemisphere_sky[channel];
-                settings.hemisphere_sky[channel] *= 1.2f;
+                settings.hemisphere_sky[channel] *= sdr_base_ambient_gain;
                 settings.hemisphere_sky[channel] *= settings.sdr_ambient_multiplier;
                 // The SDR fill gain changes sky irradiance and its reflection.
                 // Direct sunlight reflected from the ground uses the same energy as HDR.
@@ -113,7 +116,7 @@ inline Settings display_ambient(Settings settings, bool lighting_mode_enabled, b
                     (settings.hemisphere_sky[channel] - original_sky);
             }
         }
-        settings.sdr_shadow_lift = .78f;
+        settings.sdr_shadow_lift = settings.sdr_shadow_lift_enabled ? .78f : 0.f;
     }
     return settings;
 }

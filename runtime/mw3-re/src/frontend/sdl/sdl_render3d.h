@@ -62,6 +62,16 @@ struct PreparedSkinBinding {
   std::string chassis, lod, path;
   int32_t index{};
 };
+enum class DisplayMode { automatic, hdr, sdr };
+
+// The renderer uses the window's HDR state for lighting compensation. Capture
+// runs can override that decision without changing the presentation format.
+inline bool lighting_uses_hdr(SDL_Window* window, DisplayMode mode) {
+  if (mode != DisplayMode::automatic) return mode == DisplayMode::hdr;
+  return SDL_GetBooleanProperty(SDL_GetWindowProperties(window),
+                                SDL_PROP_WINDOW_HDR_ENABLED_BOOLEAN, false);
+}
+
 struct CoreCriticalAssets {
   std::vector<std::string> environment_packs;
   bool environment_packs_explicit = false;
@@ -80,6 +90,7 @@ struct CoreCriticalAssets {
   std::vector<PreparedSkinBinding> skins;
   std::string skin_catalog;
   bool sun_explicit = false;
+  DisplayMode display_mode = DisplayMode::automatic;
   std::string lighting = "off", sun_azimuth = "45", sun_elevation = "35";
   bool hemisphere_explicit = false, hemisphere = true;
   bool hemisphere_gains_explicit = false;
@@ -99,6 +110,7 @@ struct CoreCriticalAssets {
   bool empty() const {
     return environment_packs.empty() && !environment_packs_explicit &&
            !environment && !sun_explicit && !sun_test_explicit &&
+           display_mode == DisplayMode::automatic &&
            !hemisphere_explicit && hemisphere && !hemisphere_gains_explicit &&
            hemisphere_sky_gain == 1.f && hemisphere_ground_gain == 1.f &&
            !sun_shadows_explicit && !dynamic_lighting_explicit && !water_detail_explicit &&

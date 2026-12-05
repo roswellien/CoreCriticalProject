@@ -36,14 +36,24 @@ mission_sun_settings(const sun::Settings &base,
   result.night_world_gain = profile.night_world_gain;
   const std::string_view id = profile.id;
   result.sdr_extra_shadow_lift = mission_id == "c1m2" ? .9f : 0.f;
-  result.sdr_ambient_multiplier = mission.policy.inside || id == "c1m2" || id == "c1m3" ||
-                                          id == "c3m6" || id == "c4m1" || id == "c4m2"
-                                      ? 1.4f
-                                      : 1.f;
-  if (id == "c1m3")
-    result.sdr_ambient_multiplier = 11.023497f;
-  else if (id == "c3m5")
-    result.sdr_ambient_multiplier = 6.025114f;
+  result.sdr_ambient_multiplier = mission.policy.inside ? 1.4f : 1.f;
+  // Baseline camera at frame 450 (960x720), central mean luma on a 0-255 scale.
+  if (id == "c1m2" || id == "c1m3" || id == "c3m6") {
+    // HDR references are 11.914 (Beachhead), 9.932 (Bridgehead), and 24.007 (Comm Array).
+    // Shadow lift overshot these references at zero fill. Preserve HDR fill by canceling
+    // the base SDR ambient gain and bypass both stages of the SDR shadow curve.
+    result.sdr_ambient_multiplier = 1.f / sun::sdr_base_ambient_gain;
+    result.sdr_shadow_lift_enabled = false;
+  } else if (id == "c3m5") {
+    // Underground Hangar's HDR mean luma was 3.083.
+    result.sdr_ambient_multiplier = .4636f;
+  } else if (id == "c4m1") {
+    // Caldera's HDR mean luma was 9.212.
+    result.sdr_ambient_multiplier = .2717f;
+  } else if (id == "c4m2") {
+    // Fortress's HDR mean luma was 11.130.
+    result.sdr_ambient_multiplier = .1237f;
+  }
   result.suppress_sky = mission.policy.suppress_sky;
   result.sky_source = static_cast<float>(mission.policy.sky_source);
   result.sky_tint = profile.sky_tint;
