@@ -103,8 +103,8 @@ internal static class PackStoreContainer
                     ((member.ExternalAttributes >> 16) & 0xF000) == 0xA000 ||
                     (member.ExternalAttributes & (int)FileAttributes.ReparsePoint) != 0)
                     throw new InvalidDataException("Unexpected, duplicate or linked store member.");
-                // Blobs are stored, not deflated: requiring it keeps the bytes fed to the
-                // zstd decoder bounded by the archive's real size, so a tiny deflated member
+                // Blobs are stored, not deflated: requiring it keeps the bytes one part feeds
+                // the zstd decoder bounded by the member's real size, so a tiny deflated member
                 // cannot expand into a huge decoder input.
                 if (member.FullName.StartsWith("blobs/", StringComparison.Ordinal) &&
                     member.CompressedLength != member.Length)
@@ -114,11 +114,24 @@ internal static class PackStoreContainer
             if (!expectedMembers.SetEquals(members.Keys))
                 throw new InvalidDataException("Missing store blob.");
 
+            // Many parts may name one blob, and a blob may carry padding the decoder skips,
+            // so the bytes the decoder reads are not bounded by the archive's size. Add up
+            // what every part will read and hold it to the expanded-size ceiling; real packs
+            // read about 1 GB.
+            long decoderInputBytes = 0;
             var result = new Dictionary<string, List<Part>>(StringComparer.Ordinal);
             foreach (var (path, parts) in fileParts)
             {
-                result.Add(path, parts.Select(part =>
-                    new Part(members["blobs/" + part.Hash + ".zst"], part.Bytes)).ToList());
+                var resolvedParts = new List<Part>();
+                foreach (var part in parts)
+                {
+                    var blob = members["blobs/" + part.Hash + ".zst"];
+                    if (blob.CompressedLength > PackStorage.MaxExpandedBytes - decoderInputBytes)
+                        throw new InvalidDataException("Store blobs exceed the read limit.");
+                    decoderInputBytes += blob.CompressedLength;
+                    resolvedParts.Add(new Part(blob, part.Bytes));
+                }
+                result.Add(path, resolvedParts);
             }
             return result;
         }
@@ -146,6 +159,8 @@ internal static class PackStoreContainer
                     using var input = part.Entry.Open();
                     using var decoder = new DecompressionStream(input);
                     // Apply the limit before reading the frame header or allocating its window.
+                    // 27 is also ZstdSharp's default; setting it keeps the ceiling from moving
+                    // with the library.
                     decoder.SetParameter(ZSTD_dParameter.ZSTD_d_windowLogMax, MaxWindowLog);
                     long remaining = part.Bytes;
                     int count;

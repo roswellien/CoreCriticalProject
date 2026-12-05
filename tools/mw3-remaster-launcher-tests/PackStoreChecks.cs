@@ -172,6 +172,18 @@ static class PackStoreChecks
         return frame;
     }
 
+    private static byte[] PaddedFrame(byte value, int paddingBytes)
+    {
+        // A skippable frame (magic 0x184D2A50, then its length) that the decoder reads and
+        // discards, followed by a one-byte frame: a large blob that decodes to one byte.
+        var frame = RawRepeatedFrame(value, 1);
+        var blob = new byte[8 + paddingBytes + frame.Length];
+        BinaryPrimitives.WriteUInt32LittleEndian(blob, 0x184D2A50);
+        BinaryPrimitives.WriteInt32LittleEndian(blob.AsSpan(4), paddingBytes);
+        frame.CopyTo(blob, 8 + paddingBytes);
+        return blob;
+    }
+
     public static void Run()
     {
         var root = Path.Combine(Path.GetTempPath(), "MW3 store checks " +
@@ -274,7 +286,21 @@ static class PackStoreChecks
                     value.FirstPart(WindowPath)["bytes"] = content.Length;
                     value.Blobs.Add(hash, RawRepeatedFrame(0x41, 512));
                     value.DeflatedBlobs.Add(hash);
-                }, "must not be zip-compressed")
+                }, "must not be zip-compressed"),
+                ("repeated padded blob", value =>
+                {
+                    // 90,000 one-byte parts all name one blob of about 200 KB, so a small
+                    // archive would make the decoder read about 18 GB, past the 16 GiB limit.
+                    // The index stays under its own 8 MiB limit at about 87 bytes a part.
+                    const int partCount = 90000;
+                    var hash = value.FirstPart(WindowPath)["blob"].GetValue<string>();
+                    value.Files[WindowPath] = Enumerable.Repeat((byte)0x41, partCount).ToArray();
+                    var parts = new JsonArray();
+                    for (var number = 0; number < partCount; number++)
+                        parts.Add(new JsonObject { ["blob"] = hash, ["bytes"] = 1 });
+                    value.IndexFiles[WindowPath] = parts;
+                    value.Blobs[hash] = PaddedFrame(0x41, paddingBytes: 200000);
+                }, "Store blobs exceed the read limit")
             };
             foreach (var (name, damage, reason) in cases)
             {
