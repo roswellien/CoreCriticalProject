@@ -38,7 +38,8 @@
 #include "renderer/surface_detail_bindings.hpp"
 #include "renderer/surface_materials.hpp"
 #include "renderer/vk_scene.hpp"
-#include "renderer/flare_alpha.hpp"
+#include "renderer/lens_flare.hpp"
+#include "gamez/zrender/zrndr_flare.h"
 #include "platform/sha256.hpp"
 #include <sstream>
 #include <limits>
@@ -3827,51 +3828,9 @@ void check_prepared(SDL_Window *window, sdlfe::RendererBackend backend,
   require(renderer->asset_statistics().named_textures == 2,
           "Named texture replacement was not recorded");
 
-  constexpr unsigned flare_size = 64;
-  std::vector<uint8_t> flare_source(flare_size * flare_size * 4, 255);
-  for (unsigned y = 0; y < flare_size; ++y)
-    for (unsigned x = 0; x < flare_size; ++x)
-      flare_source[(std::size_t(y) * flare_size + x) * 4 + 3] =
-          uint8_t((x * 3 + y * 5) % 256);
-  const auto named_uploads_before_flare =
-      renderer->asset_statistics().named_textures;
-  const auto flare = renderer->create_named_texture(
-      "lflare2", flare_size, flare_size, flare_source.data(), 1);
-  auto flare_state = cc_mw3_re::testing::named_texture_state(*renderer, flare);
-  require(flare_state.generated_rgba && flare_state.width == flare_size &&
-              flare_state.height == flare_size &&
-              flare_state.source_width == flare_size &&
-              flare_state.source_height == flare_size,
-          "Generated flare did not retain its source dimensions");
-  const auto first_generation_pixels = flare_state.pixels;
-  renderer->update_texture(flare, flare_size, flare_size, flare_source.data());
-  flare_state = cc_mw3_re::testing::named_texture_state(*renderer, flare);
-  require(flare_state.generated_rgba && flare_state.width == flare_size &&
-              flare_state.height == flare_size &&
-              flare_state.source_width == flare_size &&
-              flare_state.source_height == flare_size &&
-              flare_state.pixels == first_generation_pixels,
-          "Generated flare reload changed dimensions or pixels");
-  bool rejected_changed_flare_source = false;
-  try {
-    renderer->update_texture(flare, flare_size + 1, flare_size,
-                             flare_source.data());
-  } catch (const std::runtime_error &error) {
-    rejected_changed_flare_source =
-        std::string_view(error.what()) ==
-        "Generated flare reload changed its source dimensions";
-  }
-  require(rejected_changed_flare_source,
-          "Generated flare reload did not reject changed source dimensions");
-  require(renderer->asset_statistics().named_textures ==
-              named_uploads_before_flare,
-          "Generated flare was counted as a prepared replacement upload");
-  renderer->release_texture(flare);
-
   // The 16-bit format the frontend tags a named texture's texels with (#518),
   // on creation and on reload, under each upload key the game sets: a pack
-  // replacement is RGB565 only where the game texture was opaque (key format
-  // 1), and a generated flare is drawn in 8 bits whatever the key says.
+  // replacement is RGB565 only where the game texture was opaque (key format 1).
   const auto keyed_tags = [&](const char *name, unsigned size, const uint8_t *source) {
     std::vector<mw34::texture_staging::Pack16> tags;
     for (std::uint32_t key_format = 1; key_format <= 3; ++key_format) {
@@ -3892,9 +3851,7 @@ void check_prepared(SDL_Window *window, sdlfe::RendererBackend backend,
                                     Pack16::none, Pack16::none},
             "A pack replacement was tagged with a 16-bit format other than RGB565 under an "
             "opaque game texture's key");
-    require(keyed_tags("lflare2", flare_size, flare_source.data()) ==
-                std::vector<Pack16>(6, Pack16::none),
-            "A generated flare was tagged with a 16-bit format");
+
   }
   // A pack replacement stored at 16 bits keeps exactly the pack's own RGB565
   // colors: its RGBA8 copy, staged as the renderer stages it, gives back the
@@ -3929,29 +3886,6 @@ void check_prepared(SDL_Window *window, sdlfe::RendererBackend backend,
     require(stored == std::vector<std::uint16_t>{first_color, second_color},
             "A pack replacement stored at 16 bits did not keep the pack's own RGB565 colors");
   }
-
-  auto original_flare_assets = sdlfe::CoreCriticalAssets{};
-  original_flare_assets.flare_style = "original";
-  auto original_flare_renderer =
-      make_check_renderer(window, backend, {}, original_flare_assets);
-  const auto original_flare = original_flare_renderer->create_named_texture(
-      "lflare2", flare_size, flare_size, flare_source.data(), 1);
-  auto original_flare_state = cc_mw3_re::testing::named_texture_state(
-      *original_flare_renderer, original_flare);
-  std::vector<uint32_t> original_flare_pixels(flare_size * flare_size);
-  std::memcpy(original_flare_pixels.data(), flare_source.data(),
-              flare_source.size());
-  require(!original_flare_state.generated_rgba &&
-              original_flare_state.pixels == original_flare_pixels,
-          "Original flare style changed uploaded source bytes");
-  original_flare_renderer->update_texture(
-      original_flare, flare_size, flare_size, flare_source.data());
-  original_flare_state = cc_mw3_re::testing::named_texture_state(
-      *original_flare_renderer, original_flare);
-  require(!original_flare_state.generated_rgba &&
-              original_flare_state.pixels == original_flare_pixels,
-          "Original flare reload generated or changed source bytes");
-  original_flare_renderer->release_texture(original_flare);
 
   renderer->reset_scene_resources();
   matrix[2] = matrix[9] = matrix[11] = 0;
@@ -4214,6 +4148,7 @@ void check_prepared(SDL_Window *window, sdlfe::RendererBackend backend,
 #include "platform_checks.inc"
 #include "prepared_gpu_checks.inc"
 #include "ultrawide_checks.inc"
+#include "lens_flare_checks.inc"
 
 void check_campaign_lighting_and_policy() {
   using namespace mw34::campaign;
@@ -5111,7 +5046,7 @@ void check_renderer_bridge_config() {
   local_light_assets.headlight_bindings = "headlights.txt";
   auto local_light_config = cc_mw3_re::configure_bridge(
       sdlfe::RendererBackend::core_critical_wsi, {}, local_light_assets);
-  require(local_light_config.sun && local_light_config.effect_lights &&
+  require(local_light_config.lens_flare && local_light_config.sun && local_light_config.effect_lights &&
               local_light_config.fixture_lights &&
               local_light_config.mech_headlights &&
               local_light_config.effect_light_catalog == "effects.bin" &&
@@ -5168,6 +5103,8 @@ void check_renderer_bridge_config() {
   shadow_assets.geometry = "gpu";
   auto diagnostic_shadows = cc_mw3_re::configure_bridge(
       sdlfe::RendererBackend::core_critical_wsi, {}, shadow_assets);
+  require(diagnostic_shadows.lens_flare,
+          "Lens flare did not follow diagnostic dynamic lighting");
   require(diagnostic_shadows.sun_shadows,
           "MW34_SUN_SHADOWS diagnostic setting was not read");
   shadow_assets.sun_shadows_explicit = true;
@@ -5202,11 +5139,15 @@ void check_renderer_bridge_config() {
   shadow_assets = {};
   const auto shadows_without_sun = cc_mw3_re::configure_bridge(
       sdlfe::RendererBackend::core_critical_wsi, {}, shadow_assets);
+  require(!shadows_without_sun.lens_flare,
+          "Lens flare remained enabled after implicit local lights were disabled");
   require(!shadows_without_sun.sun && !shadows_without_sun.sun_shadows,
           "diagnostic sun shadows remained enabled without sun lighting");
   local_light_assets.dynamic_lighting = false;
   auto disabled_light_config = cc_mw3_re::configure_bridge(
       sdlfe::RendererBackend::core_critical_wsi, {}, local_light_assets);
+  require(!disabled_light_config.lens_flare,
+          "Explicit dynamic lighting off retained lens flare despite diagnostic lights");
   require(disabled_light_config.sun && !disabled_light_config.effect_lights &&
               !disabled_light_config.fixture_lights &&
               !disabled_light_config.mech_headlights &&
@@ -5236,6 +5177,23 @@ void check_renderer_bridge_config() {
       mw34::effects::settings(no_sun_light_config, false);
   require(!no_sun_effect_settings.enabled && !no_sun_effect_settings.fixtures,
           "local-light settings enabled effects without the sun pipeline");
+  for (const char *name : {"MW34_EFFECT_LIGHTS", "MW34_FIXTURE_LIGHTS", "MW34_MECH_HEADLIGHTS"})
+    local_light_test_env(name, "0");
+  const auto default_flare_config = cc_mw3_re::configure_bridge(
+      sdlfe::RendererBackend::core_critical_wsi, {}, {});
+  require(!default_flare_config.lens_flare,
+          "Default dynamic lighting off must leave lens flare off");
+  for (unsigned source = 0; source < 3; ++source) {
+    sdlfe::CoreCriticalAssets implicit_light_assets;
+    implicit_light_assets.lighting = "normal";
+    implicit_light_assets.effect_lights = source == 0;
+    implicit_light_assets.fixture_lights = source == 1;
+    implicit_light_assets.mech_headlights = source == 2;
+    const auto implicit_light_config = cc_mw3_re::configure_bridge(
+        sdlfe::RendererBackend::core_critical_wsi, {}, implicit_light_assets);
+    require(implicit_light_config.lens_flare,
+            "Lens flare did not follow an implicit dynamic light source");
+  }
   require(cfg_dxgi.shadow_batch == false, "shadow_batch propagation mismatch");
 
   auto cfg_wsi = cc_mw3_re::configure_bridge(
@@ -5335,7 +5293,7 @@ int main(int argc, char **argv) {
   bool geometry_check = false, ultrawide_check = false;
   bool native_wsi = false, quality_check = false, prepared_check = false, material_check = false,
        scene_bindings_check = false, pom_check = false, producer_view_check = false,
-       menu_ripple_check = false;
+       menu_ripple_check = false, lens_flare_check = false;
   sdlfe::CoreCriticalQuality quality;
   for (int i = 1; i < argc; ++i) {
     const std::string_view option(argv[i]);
@@ -5343,6 +5301,8 @@ int main(int argc, char **argv) {
       threaded_checks = true;
     else if (option == "--menu-ripple")
         menu_ripple_check = true;
+    else if (option == "--lens-flare")
+      lens_flare_check = true;
     else if (option == "--wsi")
       native_wsi = true;
     else if (option == "--prepared")
@@ -5366,7 +5326,7 @@ int main(int argc, char **argv) {
     } else {
         std::fprintf(
             stderr, "usage: mw3ccvulkan_checks [--wsi] "
-                    "[--menu-ripple|--prepared|--materials|--scene-bindings|--producer-view|--pom] "
+                    "[--menu-ripple|--lens-flare|--prepared|--materials|--scene-bindings|--producer-view|--pom] "
                     "[--quality MODE]\n");
         return 1;
     }
@@ -5458,7 +5418,11 @@ int main(int argc, char **argv) {
     const auto backend = native_wsi
                              ? sdlfe::RendererBackend::core_critical_wsi
                              : sdlfe::RendererBackend::core_critical_dxgi;
-    if (menu_ripple_check)
+    if (lens_flare_check) {
+      check_lens_flare_policy();
+      check_lens_flare_depth();
+      check_lens_flare_host(window, backend);
+    } else if (menu_ripple_check)
         check_menu_ripple_gpu(window, backend);
     else if (producer_view_check)
         check_producer_views(window, backend);

@@ -4,6 +4,7 @@
 #include <vector>
 
 #include "mech3/menu_widgets.h"
+#include "mech3/pilot.h"
 
 // The Action screen (docs/menus.md, The Action screen): Instant Action's
 // setup after the pilot screen, ACTIONDIALOG of the main menu's dialog.zrd.
@@ -52,8 +53,10 @@ class LineupCycle : public ActionCycle {
  public:
   explicit LineupCycle(Engine& e) : ActionCycle(e) {}
   bool read_control(zrdr::Node* node, ztwod::Dialog* dialog) override;  // +0x84  0x00489580
+  void step(int32_t by) override;
 
   int32_t offset_x = 0, offset_y = 0;  // +0x42c, +0x430
+  int32_t skin_position = -1;
 };
 
 // ALLY_LIST (vtable 0x005c5918, 0x00489620), five of them: the commander's
@@ -106,6 +109,7 @@ class ActionScreen : public MenuScreen {
   void show_wave(int32_t wave);      // 0x0048a810: the enemies of the wave (0-based), fixed
   void show_custom();                // 0x0048a930: every mech for each enemy, chosen
   void keep_lineup();                // inline in 0x00489390 and 0x0048a140: the choices into [0x00605820..]
+  void lineup_chassis_changed(int32_t position);
 
   ActionCycle worlds;                // +0x111ec  DATABASE_LIST (c1..c4, 0xe33..0xe36)
   ScenarioList scenarios;            // +0x11618  SCENARIO_LIST
@@ -141,6 +145,23 @@ class ActionScreen : public MenuScreen {
   std::unique_ptr<ModsTab> mods_tab;
   // Ours, for the checks (playtest W6): the width the screen's images show, all added, logged as it changes.
   int32_t pictures_wide = -1;
+
+ private:
+  LineupCycle* lineup_cycle(int32_t position);
+  int32_t lineup_mech(int32_t position);
+  void apply_slot_skin(ActionGame& game, GameSlot& slot, int32_t position);
+  void restore_lineup_skin_mechs(int32_t begin, int32_t end);
+  void refresh_paint_units();
+  void refresh_skin_choices();
+  void keep_skin_choice();
+
+  struct PaintControls {
+    explicit PaintControls(Engine& e) : unit(e), skin(e) {}
+    ActionCycle unit, skin;
+    ztwod::Text unit_label, skin_label;
+  };
+  std::unique_ptr<PaintControls> paint_;
+  ActionGame::LineupSkins draft_skin_choices_{};
 };
 
 }  // namespace mech3

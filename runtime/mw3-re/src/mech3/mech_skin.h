@@ -1,6 +1,8 @@
 #pragma once
 #include <cstdint>
 #include <list>
+#include <string>
+#include <string_view>
 #include <vector>
 
 namespace zrdr { struct Node; }
@@ -39,6 +41,9 @@ struct Skin {                      // 0x18 bytes
   // original skins, or a negative catalogue identity (platform/prepared_skins.h). The
   // prepared-model renderer reads it from the node to pick the matching texture set.
   int32_t prepared_skin_index = 0;
+  // Host-only: the stable selection identity (native definition skin or catalogue
+  // entry), kept by clone and used to reselect the skin on a mech rebuild.
+  std::string selection_id;
   Skin(const char* name, uint32_t count);              // 0x00473e50
   void add_entry(const char* name, const char* alt);   // 0x00474000
   Skin* derive(const char* name, const char* suffix);  // 0x00474500
@@ -62,12 +67,16 @@ struct Skin {                      // 0x18 bytes
   void apply(void* node, Skin* to) const;
 };
 
+std::string prepared_skin_selection_id(std::string_view model, std::string_view authored_name);
+
 struct SkinSet {                   // 0x14 bytes
   std::vector<Skin*> skins;        // +0x04  every skin but "damage", in file order
   Skin* damage = nullptr;          // +0x10
   explicit SkinSet(int32_t count); // 0x00474f60
   bool add(Skin* skin);            // 0x004752e0
   Skin* named(const char* name) const;  // 0x00475b00
+  // Host-only: the skin with that exact nonempty selection_id, else the first valid skin, else null.
+  Skin* resolve_selection(std::string_view id) const;
   ~SkinSet();                      // 0x004751a0
   // 0x00475520: with HOLES, the damage skin loaded (cached images) once and
   // every skin's entries linked to it; the damage skin, else null.

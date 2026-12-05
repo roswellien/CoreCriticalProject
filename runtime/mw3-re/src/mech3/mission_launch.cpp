@@ -34,6 +34,13 @@ void set_launch_spectator(bool spectator) { g_spectator = spectator; }
 bool launch_spectator() { return g_spectator; }
 
 ai::AivRecord* LaunchHooks::aiv_read_named(ai::AivRecord& rec, const char* name) { return rec.read_named(name); }
+// The legacy raw row: the slot's +0x10 skin index into the definition's
+// skins, bounds-checked; null out of range (or for a null row entry).
+Skin* LaunchHooks::slot_skin(Handle slot, const SkinSet& skins) {
+  const int32_t skin = static_cast<int32_t>(field32(slot, 0x10));
+  const int32_t n = static_cast<int32_t>(skins.skins.size());
+  return skin < n && skin >= 0 && skins.skins[skin] ? skins.skins[skin] : nullptr;
+}
 void LaunchHooks::mech_attach_view(Mech& m) { unported("0x0041ce30", {mech_build_hooks().ref(&m)}); }
 void LaunchHooks::pilot_set_mech(Handle pilot, Mech& m) {
   unported("0x004782c0", {low(pilot), mech_build_hooks().ref(&m)});
@@ -135,12 +142,10 @@ bool launch_player() {
     b.message_box(0xf30, mech_name(index));
     return false;
   }
-  const int32_t skin = static_cast<int32_t>(h.field32(slot, 0x10));
-  // The slot's skin (+0x10) of the definition's; a definition without skins
+  // The slot's selected skin of the definition's; a definition without skins
   // reads through null in the exe (every shipped one has them).
   if (const SkinSet* skins = b.dfn(m->pilot->roster)->skins) {
-    const int32_t n = static_cast<int32_t>(skins->skins.size());
-    if (skin < n && skin >= 0 && skins->skins[skin]) mech_set_skin(*m, skins->skins[skin]);
+    if (Skin* skin = h.slot_skin(slot, *skins)) mech_set_skin(*m, skin);
   }
   // The team masks, as player.cpp sets them (0x0049f924).
   m->team = 1u << (team & 31);
