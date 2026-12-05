@@ -415,6 +415,11 @@ public sealed class NativeGameRunner
     public Process Launch(LauncherSettings settings, IEnumerable<string> activeModDirs, Action<string>? log = null,
         IReadOnlyList<string>? extraArguments = null)
     {
+        // Every launch (PLAY, arena matches, replays) comes through here: never a second game beside one the
+        // launcher lost track of, for example after a restart it could not follow (issue 854). Checked before
+        // anything of this launch exists, so a refused launch leaves no session folder.
+        var running = RunningGamesOrNone(_dataRoot, log);
+        if (running.Count > 0) throw new InvalidOperationException(GameAlreadyRunningMessage(running));
         var session = Path.Combine(_dataRoot, "sessions", Guid.NewGuid().ToString("N"));
         // Guards the pending-log buffer shared by process reader threads and the launch thread.
         var logLock = new object();
@@ -457,10 +462,6 @@ public sealed class NativeGameRunner
         LastSessionCompletion = null;
         LastRestartReplacementMissing = false;
         NativeSessionDiagnosticsBaseline? baseline = null;
-        // Every launch (PLAY, arena matches, replays) comes through here: never a second game beside one the
-        // launcher lost track of, for example after a restart it could not follow (issue 854).
-        var running = RunningGamesOrNone(_dataRoot, Log);
-        if (running.Count > 0) throw new InvalidOperationException(GameAlreadyRunningMessage(running));
         // Keep updates and pack changes out of the active MW3-RE session.
         var gate = GameUpdateGate.Acquire(_dataRoot);
         try

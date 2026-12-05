@@ -285,7 +285,8 @@ public static class NativeSessionChecks
     public static async Task RunRunningGames()
     {
         var root = Path.Combine(Path.GetTempPath(), "MW3-running-games-" + Guid.NewGuid().ToString("N"));
-        var profiles = Path.Combine(root, "profiles");
+        // root stands for the launcher's data folder, so NativeGameRunner.Launch sees the same profiles.
+        var profiles = NativeGameRunner.ProfilesRoot(root);
         Directory.CreateDirectory(Path.Combine(root, "started"));
         var game = Command(Environment.ProcessPath!, root, 0, 0, "running-game",
             Path.Combine(profiles, "native-preview"), Path.Combine(root, "session", "native-ready"));
@@ -307,6 +308,12 @@ public static class NativeSessionChecks
             Assert(!running.Contains(reportProcess.Id), "running games: a content report was taken for a game");
             Assert(!NativeGameSession.RunningGames(Path.Combine(root, "other")).Contains(gameProcess.Id),
                 "running games: a game on another folder was found");
+            // Every launch is refused while it runs, before anything of the launch is made.
+            var refused = false;
+            try { new NativeGameRunner(AppContext.BaseDirectory, root).Launch(new LauncherSettings(), Array.Empty<string>()); }
+            catch (InvalidOperationException error) { refused = error.Message.Contains("still running"); }
+            Assert(refused, "running games: Launch did not refuse while a game was running");
+            Assert(!Directory.Exists(Path.Combine(root, "sessions")), "running games: a refused launch made a session folder");
         }
         finally
         {

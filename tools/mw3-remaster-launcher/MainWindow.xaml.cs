@@ -1033,9 +1033,19 @@ namespace MW3RemasterLauncher
             // not SetLaunchPreparing, which would also suspend the content report with nothing to bring it back.
             _launchPreparing = true;
             BtnLaunchGame.IsEnabled = false;
-            var running = await System.Threading.Tasks.Task.Run(() =>
-                NativeGameRunner.RunningGamesOrNone(_dataRoot, line => Debug.WriteLine(line)));
-            _launchPreparing = false;
+            IReadOnlyList<int> running;
+            try
+            {
+                running = await System.Threading.Tasks.Task.Run(() =>
+                    NativeGameRunner.RunningGamesOrNone(_dataRoot, line => Debug.WriteLine(line)));
+            }
+            catch (Exception error)
+            {
+                // Whatever went wrong, PLAY must not stay disabled: the guard is skipped, and Launch checks again.
+                Debug.WriteLine("Running-game check failed: " + error.Message);
+                running = Array.Empty<int>();
+            }
+            finally { _launchPreparing = false; }
             if (running.Count > 0)
             {
                 BtnLaunchGame.IsEnabled = true;
