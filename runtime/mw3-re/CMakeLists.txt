@@ -1002,6 +1002,9 @@ if(SDL3_FOUND)
     add_test(NAME mw3_lens_flare_cli
              COMMAND "${CMAKE_COMMAND}" "-DMW3=$<TARGET_FILE:mw3>"
                      -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_lens_flare_cli.cmake")
+    add_test(NAME mw3_sun_test_cli
+             COMMAND "${CMAKE_COMMAND}" "-DMW3=$<TARGET_FILE:mw3>"
+                     -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_sun_test_cli.cmake")
     if(MSVC)
       target_compile_options(mw3text PRIVATE /EHsc)
       target_compile_options(mw3 PRIVATE /EHsc)

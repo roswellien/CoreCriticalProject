@@ -135,6 +135,7 @@
 #include "frontend/sdl/sdl_music.h"
 #include "frontend/sdl/sdl_platform.h"
 #include "frontend/sdl/draw_distance_option.h"
+#include "frontend/sdl/sun_test_option.h"
 #include "frontend/sdl/sdl_sound.h"
 #include "frontend/sdl/sdl_twod_host.h"
 #include "frontend/sdl/sdl_vfw.h"
@@ -374,7 +375,7 @@ void usage() {
       "    [--cc-environment-pack DIR]... [--cc-environment-packs-explicit]\n"
       "    [--cc-model-materials CHASSIS LOD BWSFM1]...\n"
       "    [--cc-model-normals CHASSIS LOD BWNRM2]... [--cc-lighting off|flat|normal] [--cc-sun AZIMUTH ELEVATION]\n"
-      "    [--cc-sun-test STRENGTH AMBIENT DISC_DEGREES (every outdoor mission; strength 0..4, ambient 0..1, disc 0..10)]\n"
+      "    [--cc-sun-test STRENGTH AMBIENT DISC_DEGREES (every outdoor mission; strength 0..4, ambient 0..1, disc 0 or 0.01..10)]\n"
       "    [--cc-hemisphere on|off] [--cc-hemisphere-gains SKY GROUND (each 0..8)]\n"
       "    [--cc-dynamic-lighting 0|1] [--cc-sun-shadows 0|1]\n"
       "    [--cc-water-detail 0|1] [--cc-cloud-detail 0|1]\n"
@@ -697,10 +698,8 @@ bool parse(int argc, char** argv, Args& a) {
       a.cc_assets.sun_explicit = true;
       a.cc_assets.sun_azimuth = argv[++i], a.cc_assets.sun_elevation = argv[++i];
     } else if (s == "--cc-sun-test") {
-      if (!next(3)) {
-        std::fprintf(stderr,
-                     "mw3: --cc-sun-test requires STRENGTH AMBIENT DISC_DEGREES "
-                     "(strength 0..4, ambient 0..1, disc 0..10)\n");
+      if (!next(3) || !sdlfe::parse_sun_test_values({argv[i + 1], argv[i + 2], argv[i + 3]})) {
+        std::fprintf(stderr, "mw3: %s\n", sdlfe::sun_test_usage);
         return false;
       }
       a.cc_assets.sun_test_explicit = true;
