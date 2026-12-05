@@ -392,6 +392,7 @@ void usage() {
       "    [--cc-draw-distance 800|1200|1600|2400|3200 (default 800)]\n"
       "    [--cc-lens-flare 0|1 (development override; default follows dynamic lighting)]\n"
       "    [--cc-flare-style VALUE (deprecated, ignored)]\n"
+      "    [--cc-mech-normals off|light|normal|strong|ultra (default light)]\n"
       "    [--cc-vsync 0|1 (default 1)]\n"
       "    [--cc-controller FILE] (launcher-exported controller profile)\n"
       "    [--cc-input FILE] (launcher-exported extended mouse and combo bindings)\n"
@@ -637,6 +638,16 @@ bool parse(int argc, char** argv, Args& a) {
       if (!deprecated_flare_style) {
         std::fprintf(stderr, "mw3: --cc-flare-style is deprecated and ignored\n");
         deprecated_flare_style = true;
+      }
+    }
+    else if (s == "--cc-mech-normals" && next(1)) {
+      a.cc_assets.mech_normals = argv[++i];
+      const auto &level = a.cc_assets.mech_normals;
+      const bool known_level = level == "off" || level == "light" || level == "normal" ||
+                               level == "strong" || level == "ultra";
+      if (!known_level) {
+        std::fprintf(stderr, "--cc-mech-normals supports off, light, normal, strong or ultra\n");
+        return false;
       }
     }
     else if (s == "--cc-draw-distance") {

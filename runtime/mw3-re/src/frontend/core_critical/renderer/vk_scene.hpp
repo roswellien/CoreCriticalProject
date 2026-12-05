@@ -192,6 +192,38 @@ struct ModelInstance {
   std::array<float, 4> geometry_fog0{}, geometry_fog1{};
   float geometry_near{};
 };
+// The view a GPU model draw was recorded with, as the camera-to-world rows a
+// TL draw carries in Tl::camera_world. Haze and sky shading take the eye
+// position from that matrix's translation. ModelInstance::camera is
+// model-to-camera instead: its translation is the model's origin as seen from
+// the camera, so reading it as the eye pointed the haze and sun glow of a
+// whole frame in a direction that changed with which draw came first.
+// Returns nothing for a degenerate transform, which then gives no eye.
+inline std::optional<std::array<float, 12>> model_camera_world(const ModelInstance &model) {
+  try {
+    if (model.has_world_to_camera &&
+        mw34::tiled::matches_model_camera(model.world_to_camera, model.sun_world, model.camera))
+      return mw34::tiled::inverse_affine(model.world_to_camera);
+    // Camera to world = model to world after camera to model.
+    return mw34::tiled::compose_affine(model.sun_world, mw34::tiled::inverse_affine(model.camera));
+  } catch (const std::exception &) {
+    return std::nullopt;
+  }
+}
+// The same view as a TL draw would carry it. GPU model projections keep a
+// -0.5 pixel-centre offset that TL coordinates already include, so the TL
+// camera reconstruction needs the exact centre back (as prepared_draw.hpp does).
+inline std::optional<mw34::sun::Tl> model_tl_view(const ModelInstance &model) {
+  const auto camera_world = model_camera_world(model);
+  if (!camera_world)
+    return std::nullopt;
+  mw34::sun::Tl view;
+  view.camera_world = *camera_world;
+  view.projection = model.projection;
+  view.projection[3] += .5f;
+  view.projection[4] += .5f;
+  return view;
+}
 struct ModelPush {
   Push base;
   std::array<float, 12> camera;
@@ -232,7 +264,17 @@ struct Draw {
   std::shared_ptr<const mw34::materials::HeightBinding> height_binding;
   bool geometry_debug_normals{};
   ::platform::ProducerView producer_view{};
+  // #771: a prepared (replacement) mech draw. Legacy and cpu-reference geometry
+  // emit these as TL draws with no model, so this flag is what tells them apart
+  // from world draws when choosing the mech or the ground normal strength.
+  bool prepared_model{};
 };
+// True when a draw's normal map uses the mech normal strength rather than the
+// ground strength: prepared mech draws on any geometry path, and non-world
+// GPU model draws.
+inline bool uses_mech_normals(const Draw &d) {
+  return d.prepared_model || (d.model && !d.model->world);
+}
 struct Clear {
   unsigned flags;
   float color[4];
@@ -2228,14 +2270,17 @@ private:
             u.world = instance.sun_world;
             u.geometry_fog0 = instance.geometry_fog0;
             u.geometry_fog1 = instance.geometry_fog1;
-            if (instance.world)
-              u.extra[1] = environment.ground_normal_strength;
+            u.extra[1] = uses_mech_normals(draw) ? environment.normal_strength
+                                                 : environment.ground_normal_strength;
           } else {
             const auto &light = *draw.sun_tl;
             u = mw34::sun::uniform(light.camera_world, environment);
             u.projection = {light.projection[1], light.projection[2],
                             light.projection[3], light.projection[4]};
-            u.extra = {light.projection[0], environment.ground_normal_strength,
+            const float tl_normal_strength = uses_mech_normals(draw)
+                                                 ? environment.normal_strength
+                                                 : environment.ground_normal_strength;
+            u.extra = {light.projection[0], tl_normal_strength,
                        environment.shadow_debug ? 1.f : 0.f, 1};
           }
           if (draw.geometry_debug_normals)
@@ -2366,9 +2411,9 @@ private:
       for (size_t i = 0; i < s.draws.size(); ++i) {
         const auto &d = s.draws[i];
         const auto &normal_settings = environment;
-        const float normal_strength =
-            d.model && !d.model->world ? normal_settings.normal_strength
-                                       : normal_settings.ground_normal_strength;
+        const float normal_strength = uses_mech_normals(d)
+                                          ? normal_settings.normal_strength
+                                          : normal_settings.ground_normal_strength;
         const bool normal_active =
             (normal_strength > 0 ||
              mw34::detail::enabled(d.detail_role, s.detail_settings));
@@ -3480,6 +3525,9 @@ private:
         break;
       }
       if (!camera && d.model && sun_lit(d)) {
+        // Known issue (#785 follow-up): these are model-to-camera rows, not the
+        // camera-to-world view the region centre expects. A correct view makes
+        // GPU-only mech batches self-shadow, which needs separate tuning.
         model_cam.camera_world = d.model->camera;
         model_cam.projection = d.model->projection;
         camera = &model_cam;
@@ -3597,36 +3645,24 @@ private:
           if (d.sun_tl)
             current = d.sun_tl;
           else if (d.model && (d.model->world || d.model->sun_eligible)) {
-            if (!current || std::memcmp(current->camera_world.data(),
-                                        d.model->camera.data(),
-                                        sizeof(d.model->camera)) != 0) {
-              auto tl = std::make_shared<mw34::sun::Tl>();
-              tl->camera_world = d.model->camera;
-              tl->projection = d.model->projection;
-              current = std::move(tl);
-            }
+            const auto model_view = model_tl_view(*d.model);
+            if (model_view && (!current || current->camera_world != model_view->camera_world ||
+                               current->projection != model_view->projection))
+              current = std::make_shared<mw34::sun::Tl>(*model_view);
           }
           view[o.index] = current;
         }
-      current.reset();
-      for (auto o = s.order.rbegin(); o != s.order.rend(); ++o)
-        if (!o->clear) {
-          const auto &d = s.draws[o->index];
-          if (d.sun_tl)
-            current = d.sun_tl;
-          else if (d.model && (d.model->world || d.model->sun_eligible)) {
-            if (!current || std::memcmp(current->camera_world.data(),
-                                        d.model->camera.data(),
-                                        sizeof(d.model->camera)) != 0) {
-              auto tl = std::make_shared<mw34::sun::Tl>();
-              tl->camera_world = d.model->camera;
-              tl->projection = d.model->projection;
-              current = std::move(tl);
-            }
-          }
-          if (!view[o->index])
-            view[o->index] = current;
+      // Only draws before the first receiver are still empty. The next receiver
+      // after each of them is that first receiver, whose view the pass above set.
+      std::shared_ptr<const mw34::sun::Tl> first_view;
+      for (const auto &o : s.order)
+        if (!o.clear && view[o.index]) {
+          first_view = view[o.index];
+          break;
         }
+      for (const auto &o : s.order)
+        if (!o.clear && !view[o.index])
+          view[o.index] = first_view;
       for (const auto &d : s.draws) {
         if (d.sun_tl) {
           skyEye = d.sun_tl->camera_world;
@@ -3634,9 +3670,11 @@ private:
           break;
         }
         if (d.model && (d.model->world || d.model->sun_eligible)) {
-          skyEye = d.model->camera;
-          skyEyeValid = true;
-          break;
+          if (const auto eye = model_camera_world(*d.model)) {
+            skyEye = *eye;
+            skyEyeValid = true;
+            break;
+          }
         }
       }
     }

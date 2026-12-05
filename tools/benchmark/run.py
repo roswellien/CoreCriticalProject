@@ -82,6 +82,7 @@ OPTIONS = {
     "fog-distance": "FogDistance",
     "resolution": "Resolution",
     "window-mode": "WindowMode",
+    "mech-normals": "MechNormalMaps",
     "render-thread": "RenderThread",
     "headlights": "Headlights",
     "dynamic-lighting": "DynamicLighting",
@@ -129,6 +130,8 @@ def effective_settings(saved, overrides):
         "PresentMode": "immediate",
         "DiskCache": False,
     }
+    # Play saves this level since #771; older settings files load it as Light, like the launcher.
+    settings.setdefault("MechNormalMaps", "light")
     for key, expected in mandatory.items():
         if key in overrides and overrides[key] is not None and overrides[key] != expected:
             raise ValueError(f"Benchmark requires {key}={expected}")
@@ -177,6 +180,7 @@ def build_launch(
         headlights=settings["Headlights"] and settings["DynamicLighting"],
         water_detail=settings["WaterDetail"],
         cloud_detail=settings["CloudDetail"],
+        mech_normal_maps=settings.get("MechNormalMaps", "light"),
         stock_headlight_catalog=str(launcher_runtime / "resources" / "stock-headlights.bin"),
         headlight_bindings=str(data_root / "mw3-re/profiles/native-preview/mw3-headlights.txt"),
     )
@@ -293,6 +297,9 @@ def run_scene(
         toggles[flag] = flag in argv and argv[argv.index(flag) + 1] == "1"
     for flag in ("--cc-effect-lights", "--cc-mech-headlights"):
         toggles[flag] = flag in argv
+    # A level, not an on/off switch; None means the planner sent no flag.
+    mech_normals = "--cc-mech-normals"
+    toggles[mech_normals] = argv[argv.index(mech_normals) + 1] if mech_normals in argv else None
     print("Resolved Play features:\n" + json.dumps(toggles, indent=2), flush=True)
     return launch_scene(plan)
 

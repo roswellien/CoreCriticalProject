@@ -147,32 +147,55 @@ void check_scene_bindings(SDL_Window *window, sdlfe::RendererBackend backend) {
             "Scene binding visible prepared oracle is empty");
     require(renderer->asset_statistics().normal_draws > 0,
             "Scene binding fixture did not reach normal lighting");
+    // Draws the same prepared panel in a separate renderer built from `variant`
+    // and returns its pixels, so lighting and mech-normal controls can be
+    // compared with the oracle above.
+    auto render_variant = [&](const sdlfe::CoreCriticalAssets &variant) {
+      auto control = make_check_renderer(window, backend, {}, variant);
+      control->mission_changed({5, 1});
+      control->set_viewport(0, 0, 64, 64);
+      zvid::set_render3d(control.get());
+      control->clear(true, 0, 0, 0);
+      control->begin_scene();
+      if (std::string_view(mode) == "legacy") {
+        control->begin_model_draw(context);
+        require(control->replaces_model_geometry(),
+                "Scene binding response control was not admitted");
+        control->end_model_draw();
+      } else {
+        require(control->submit_prepared_geometry(context, {}) ==
+                    cc::geometry::Submission::submitted,
+                "CPU-reference response control was not admitted");
+      }
+      control->end_scene();
+      std::vector<uint32_t> pixels;
+      int width = 0, height = 0;
+      require(control->read_back(&pixels, &width, &height) && width == 64 &&
+                  height == 64 && pixels.size() == 64 * 64,
+              "Scene binding response control readback failed");
+      zvid::set_render3d(renderer.get());
+      return pixels;
+    };
     {
       auto flat_assets = assets;
       flat_assets.lighting = "flat";
-      auto flat = make_check_renderer(window, backend, {}, flat_assets);
-      flat->mission_changed({5, 1});
-      flat->set_viewport(0, 0, 64, 64);
-      zvid::set_render3d(flat.get());
-      flat->clear(true, 0, 0, 0);
-      flat->begin_scene();
-      if (std::string_view(mode) == "legacy") {
-        flat->begin_model_draw(context);
-        require(flat->replaces_model_geometry(),
-                "Flat Scene binding response control was not admitted");
-        flat->end_model_draw();
-      } else {
-        require(flat->submit_prepared_geometry(context, {}) ==
-                    cc::geometry::Submission::submitted,
-                "Flat CPU-reference response control was not admitted");
-      }
-      flat->end_scene();
-      std::vector<uint32_t> pixels;
-      int width = 0, height = 0;
-      require(flat->read_back(&pixels, &width, &height) && width == 64 &&
-                  height == 64 && pixels != expected,
+      require(render_variant(flat_assets) != expected,
               "Authored normal map did not change visible pixel response");
-      zvid::set_render3d(renderer.get());
+      ++scenarios;
+    }
+    {
+      // #771: this panel is a prepared draw with no model on both routes, so
+      // only the prepared_model flag gives it the mech strength. If any of the
+      // vk_scene strength choices fell back to the ground strength (1.0), Off
+      // and Ultra would draw the same pixels, and so would Light and Ultra.
+      auto off_assets = assets;
+      off_assets.mech_normals = "off";
+      auto ultra_assets = assets;
+      ultra_assets.mech_normals = "ultra";
+      const auto off = render_variant(off_assets);
+      const auto ultra = render_variant(ultra_assets);
+      require(off != ultra, "Mech normal map level did not change the prepared mech draw");
+      require(ultra != expected, "Default Light mech normal level drew the same pixels as Ultra");
       ++scenarios;
     }
 
@@ -373,6 +396,6 @@ void check_scene_bindings(SDL_Window *window, sdlfe::RendererBackend backend) {
   if (!failures.empty())
     throw std::runtime_error("Scene binding scenarios failed: " +
                              failures.front());
-  require(scenarios == 13, "Scene binding fixture lost a scenario");
+  require(scenarios == 15, "Scene binding fixture lost a scenario");
   std::fprintf(stderr, "scene-bindings: scenarios=%u passed\n", scenarios);
 }

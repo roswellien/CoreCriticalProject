@@ -5850,6 +5850,45 @@ void check_display_lighting_mode(SDL_Window *window) {
           "Cannot restore the display lighting fixture window property");
 }
 
+// #771: the launcher's mech normal map levels map to fixed fractions of the
+// approved bake, and only mech draws take the mech strength. Legacy and
+// cpu-reference prepared draws have no model, so the prepared_model flag must
+// select it; world and plain TL draws keep the ground strength.
+void check_mech_normal_levels() {
+  const std::pair<const char *, float> levels[] = {
+      {"off", 0.f}, {"light", 1.f / 6.f}, {"normal", 1.f / 3.f},
+      {"strong", 2.f / 3.f}, {"ultra", 1.f}};
+  for (const auto &[level, strength] : levels)
+    require(mw34::sun::mech_normal_strength(level) == strength,
+            "Mech normal map level has the wrong strength");
+  bool rejected = false;
+  try {
+    mw34::sun::mech_normal_strength("12x");
+  } catch (const std::invalid_argument &) {
+    rejected = true;
+  }
+  require(rejected, "Unknown mech normal map level was accepted");
+
+  using mw34::vkscene::Draw;
+  using mw34::vkscene::ModelInstance;
+  using mw34::vkscene::uses_mech_normals;
+  Draw prepared_tl{};
+  prepared_tl.sun_tl = std::make_shared<mw34::sun::Tl>();
+  prepared_tl.prepared_model = true;
+  require(uses_mech_normals(prepared_tl), "Prepared TL mech draw used the ground strength");
+  Draw plain_tl{};
+  plain_tl.sun_tl = std::make_shared<mw34::sun::Tl>();
+  require(!uses_mech_normals(plain_tl), "Non-prepared TL draw used the mech strength");
+  Draw world_model{};
+  auto world_instance = std::make_shared<ModelInstance>();
+  world_instance->world = true;
+  world_model.model = world_instance;
+  require(!uses_mech_normals(world_model), "World model draw used the mech strength");
+  Draw mech_model{};
+  mech_model.model = std::make_shared<ModelInstance>();
+  require(uses_mech_normals(mech_model), "GPU mech model draw used the ground strength");
+}
+
 int main(int argc, char **argv) {
   bool geometry_check = false, ultrawide_check = false;
   bool native_wsi = false, quality_check = false, prepared_check = false, material_check = false,
@@ -5905,6 +5944,7 @@ int main(int argc, char **argv) {
     check_native_fixture_core();
     check_native_fixture_sources_core();
     check_renderer_bridge_config();
+    check_mech_normal_levels();
     cc_mw3_re::platform::run_platform_checks();
     require(window != nullptr, SDL_GetError());
     check_display_lighting_mode(window);
@@ -6001,6 +6041,7 @@ int main(int argc, char **argv) {
       check_radial_world_visibility();
       check_radial_model_views(window, backend);
       check_campaign_fog_color();
+      check_model_sky_eye();
       check_distance_fog(window, backend);
       check_owned_rigid_capture(window, backend);
       check_strict_geometry(window, backend);

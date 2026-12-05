@@ -206,6 +206,12 @@ uint8_t g_zones_before[4];  // the zone list the weapons' casts read (zmod::zone
 // rendered_cameras, which a pause menu's own drawing may add to.
 std::vector<Node*> g_drawn_cameras;
 StepCamera g_step_camera;
+// The step camera the last step placed, or null (#715). While the zoom window is
+// shut the camera keeps its old pose, which `record` still takes each step; the
+// first step that places it again is a cut, not a move to blend across. Kept as
+// the camera, not a flag: when the view moves to another mech whose window is
+// open, its camera is a different one, so that is a cut too.
+Node* g_step_camera_placed_last = nullptr;
 // The nodes that had kChangedMark when the draw began.
 std::vector<Node*> g_marked;
 
@@ -459,13 +465,24 @@ void prepare_cameras() {
   // It is placed in turn, after the cameras before it are prepared: it takes
   // the player camera's zone as that camera's preparing just left it. The
   // weapons' zone list is the last prepared camera's, as in the draw.
-  const bool step_camera_usable =
-      steps_place && on_camera_list(steps_place) && is_live_camera(steps_place);
+  // A step camera with no placer (#703) is never placed, so never prepared.
+  const bool step_camera_usable = steps_place && g_step_camera.place && on_camera_list(steps_place) &&
+                                  is_live_camera(steps_place);
   steps_place_at = std::min(steps_place_at, cameras.size());
+  bool placed = false;
   for (size_t i = 0; i <= cameras.size(); ++i) {
-    if (i == steps_place_at && step_camera_usable && g_step_camera.place()) camera_prepare(steps_place);
+    if (i == steps_place_at && step_camera_usable && g_step_camera.place()) {
+      placed = true;
+      camera_prepare(steps_place);
+    }
     if (i < cameras.size()) camera_prepare(cameras[i]);
   }
+  const bool just_opened = placed && g_step_camera_placed_last != steps_place;
+  if (just_opened) {
+    auto found = g_cameras.find(steps_place);
+    if (found != g_cameras.end()) found->second.has_previous = false;  // this step's `record` takes both ends
+  }
+  g_step_camera_placed_last = placed ? steps_place : nullptr;
 }
 
 void apply(float alpha) {
@@ -573,6 +590,7 @@ void restore() {
 }
 
 void forget(const Node* node) {
+  if (g_step_camera_placed_last == node) g_step_camera_placed_last = nullptr;  // its slot may be reused
   g_records.erase(node);
   g_order.clear();
   g_cameras.erase(node);
@@ -600,6 +618,7 @@ void clear(bool keep_drawn_cameras) {
   if (!keep_drawn_cameras) g_drawn_cameras.clear();
   g_marked.clear();
   g_before_draw.clear();
+  g_step_camera_placed_last = nullptr;
   // A draw that threw between apply and restore leaves no frame half drawn here.
   set_drawing_between_steps(false);
 }

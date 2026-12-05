@@ -98,6 +98,17 @@ inline std::array<float, 3> fog_color(const Settings &settings,
     authored[channel] = std::fmin(1.f, authored[channel] * settings.haze_scale[channel]);
   return authored;
 }
+// #771: the launcher's mech normal map levels, as a fraction of the approved
+// 12x-equivalent bake (Blender strength 10.20). "ultra" is today's full look;
+// "light" (2x) is the default.
+inline float mech_normal_strength(const std::string &level) {
+  if (level == "off") return 0.f;
+  if (level == "light") return 1.f / 6.f;
+  if (level == "normal") return 1.f / 3.f;
+  if (level == "strong") return 2.f / 3.f;
+  if (level == "ultra") return 1.f;
+  throw std::invalid_argument("Unknown mech normal map level: " + level);
+}
 inline constexpr float sdr_base_ambient_gain = 1.2f;
 
 inline Settings display_ambient(Settings settings, bool lighting_mode_enabled, bool hdr_enabled) {
