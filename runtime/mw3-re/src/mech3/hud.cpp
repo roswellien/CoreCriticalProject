@@ -2988,6 +2988,15 @@ void HudZoomWindow::grow(float dt) {
   else if (zoom < 0.0f) zoom = 0.0f;
 }
 
+namespace {
+// Ours (#860): a screen place `alpha` of the way from one step's to the
+// next's, to the nearest pixel.
+int32_t blend_place(int32_t from, int32_t to, float alpha) {
+  const float blended = static_cast<float>(from) + static_cast<float>(to - from) * alpha;
+  return static_cast<int32_t>(std::lround(blended));
+}
+}  // namespace
+
 void HudZoomWindow::step_done(uint32_t step_number) {
   // A step whose follow found the window shut (hidden at scale 0) counts as
   // size 0, so reopening blends up from nothing, not from the size it had when
@@ -2998,6 +3007,14 @@ void HudZoomWindow::step_done(uint32_t step_number) {
   // nothing ran outside the steps in between (the view on another mech, the
   // fixed step off). Otherwise its last value is out of date: a cut.
   const bool stepped_just_before = step_number == last_step_number + 1 && !left_steps;
+  // The place blends only from a step that showed the window: while it was
+  // shut, follow left rect_args where the window last closed, and reopening
+  // must not slide it in from there (ours, #860).
+  const bool place_continues = stepped_just_before && rect_zoom_current > 0.0f;
+  for (int i = 0; i < 2; ++i) {
+    rect_xy_previous[i] = place_continues ? rect_xy_current[i] : rect_args[i];
+    rect_xy_current[i] = rect_args[i];
+  }
   rect_zoom_previous = stepped_just_before ? rect_zoom_current : this_step;
   rect_zoom_current = this_step;
   last_step_number = step_number;
@@ -3029,7 +3046,14 @@ void HudZoomWindow::draw_begin(float alpha) {
                                     ? rect_zoom_previous + (rect_zoom_current - rect_zoom_previous) * alpha
                                     : rect_zoom_used;  // the size the window has now
   zoom = drawn_rect_zoom;
-  set_rect(rect_args[0], rect_args[1], rect_args[2], rect_args[3]);
+  // Ours (#860): at the blend of its last two step places too, so the window
+  // follows a mouse-driven reticle at the frame rate.
+  int32_t drawn_x = rect_args[0], drawn_y = rect_args[1];
+  if (current_with_the_steps) {
+    drawn_x = blend_place(rect_xy_previous[0], rect_xy_current[0], alpha);
+    drawn_y = blend_place(rect_xy_previous[1], rect_xy_current[1], alpha);
+  }
+  set_rect(drawn_x, drawn_y, rect_args[2], rect_args[3]);
   // The draw's other readers of the scale (the light at full size, the early
   // returns while shut) see the blend of grow's two step values.
   zoom = zoom_before_step + (zoom_exact - zoom_before_step) * alpha;
@@ -3043,6 +3067,37 @@ void HudZoomWindow::draw_end() {
   zoom = rect_zoom_used;  // the scale the last step's set_rect call used: the rect as the step left it
   set_rect(rect_args[0], rect_args[1], rect_args[2], rect_args[3]);
   zoom = zoom_exact;
+  drawing_blended = false;
+}
+
+void HudReticle::step_done(uint32_t step_number) {
+  // As the zoom window's: a step after one outside the steps (follow set
+  // left_steps) or after a gap is a cut, drawn where it is.
+  const bool stepped_just_before = step_number == last_step_number + 1 && !zoom.left_steps;
+  for (int i = 0; i < 2; ++i) {
+    const int32_t now = i == 0 ? x : y;
+    step_xy_previous[i] = stepped_just_before ? step_xy_current[i] : now;
+    step_xy_current[i] = now;
+  }
+  last_step_number = step_number;
+}
+
+void HudReticle::draw_begin(float alpha) {
+  draw_end();  // a blend left open never becomes the step's state
+  if (last_step_number != hud_step_number() || zoom.left_steps) return;  // out of date: drawn where it is
+  xy_exact[0] = x, xy_exact[1] = y;
+  drawing_blended = true;
+  // The raw corner, not set_pos: set_pos centres on the image, which the
+  // step's place already did.
+  x = blend_place(step_xy_previous[0], step_xy_current[0], alpha);
+  y = blend_place(step_xy_previous[1], step_xy_current[1], alpha);
+  dirty();
+}
+
+void HudReticle::draw_end() {
+  if (!drawing_blended) return;
+  x = xy_exact[0], y = xy_exact[1];
+  dirty();
   drawing_blended = false;
 }
 
@@ -3670,12 +3725,14 @@ void Hud::lock_step(float dt) {
   // from (follow) and TARGET projects through: grown or shrunk here, where
   // the exe's reticle update did it, between the aim state and the lock timer.
   reticle.zoom.grow(dt);
+  reticle.step_done(hud_step_number());  // ours (#860): this step's place, before the window clears left_steps
   reticle.zoom.step_done(hud_step_number());  // ours (#715): this step's size, for drawing between steps
   reticle.lock_tick(dt);
   reticle.state = 5;
 }
 
 void Hud::draw_begin(float alpha) {
+  reticle.draw_begin(alpha);
   reticle.zoom.draw_begin(alpha);
   target.cut_to_drawn_window(reticle.zoom);
 }
@@ -3683,6 +3740,7 @@ void Hud::draw_begin(float alpha) {
 void Hud::draw_end() {
   target.cut_back();
   reticle.zoom.draw_end();
+  reticle.draw_end();
 }
 
 // Ours (#781): draw frozen HUD primitives without Object2D::update(), timed
