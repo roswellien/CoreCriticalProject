@@ -378,6 +378,32 @@ def _owner(index, bones):
     raise ConversionError(f"bone {label} has no owning control")
 
 
+def write_textures(materials, used, base, bindings, *, glb=None, budget=None, originals=None):
+    """Encode BWTEX1 with explicit batch order, sharing the converter's RGB565 writer.
+
+    Legacy cache tags are opaque. Preserve their entire original image record
+    only when name, dimensions and packed pixels are unchanged.
+    """
+    require(0 < len(bindings) <= 256, "textures", "invalid batch count")
+    require(
+        all(type(i) is int and 0 <= i < len(used) for i in bindings),
+        "textures",
+        "invalid material binding",
+    )
+    images = _textures(materials, used, Path(base), glb, budget)
+    if originals is not None:
+        require(len(originals) == len(images), "textures", "original material count mismatch")
+        for index, (image, original) in enumerate(zip(images, originals)):
+            if image[:40] == original[:40] and image[48:] == original[48:]:
+                images[index] = original
+    return (
+        b"BWTEX1\0\0"
+        + struct.pack("<II", len(bindings), len(images))
+        + struct.pack(f"<{len(bindings)}I", *bindings)
+        + b"".join(images)
+    )
+
+
 def _lod(project, lod, scene, base, glb, budget=None):
     context = f"LOD {lod}"
     fields(scene, ["version", "objects"], [], context)
@@ -553,10 +579,14 @@ def _lod(project, lod, scene, base, glb, budget=None):
         mesh.extend(b"".join(packed for _, packed in corners))
         mesh.extend(struct.pack(f"<{len(corners)}I", *(index for index, _ in corners)))
     used = sorted({key[2] for key, _ in batches})
-    images = _textures(project["materials"], used, base, glb, budget)
-    textures = bytearray(b"BWTEX1\0\0" + struct.pack("<II", len(batches), len(images)))
-    textures.extend(struct.pack(f"<{len(batches)}I", *(used.index(key[2]) for key, _ in batches)))
-    textures.extend(b"".join(images))
+    textures = write_textures(
+        project["materials"],
+        used,
+        base,
+        [used.index(key[2]) for key, _ in batches],
+        glb=glb,
+        budget=budget,
+    )
     require(
         len(mesh) <= 512 * 1024 * 1024 and len(textures) <= 512 * 1024 * 1024,
         context,

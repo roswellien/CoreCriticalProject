@@ -14,26 +14,38 @@ TEST(prepared_skin_index_follows_instance_clone_and_both_lods) {
     uint8_t value;
     ~RestoreDamage() { mech3::skin_globals().damage_mode = value; }
   } restore{old_damage};
-  mech3::SkinSet skins(2);
-  for (const char* name : {"primary", "alternate"}) {
-    auto* skin = new mech3::Skin(name, 1);
-    skin->add_entry("authored", nullptr);
-    EXPECT(skins.add(skin));
+  for (bool textureless : {false, true}) {
+    mech3::SkinSet skins(2);
+    for (const char* name : {"primary", "alternate"}) {
+      auto* skin = new mech3::Skin(name, textureless ? 0 : 1);
+      if (!textureless) skin->add_entry("authored", nullptr);
+      EXPECT(skins.add(skin));
+    }
+    const int32_t alternate_index = textureless ? -2 : 1;
+    if (textureless) {
+      skins.skins[0]->selection_id = "native:authored:0:primary";
+      skins.skins[1]->selection_id = mech3::prepared_skin_selection_id("authored", "alternate");
+      skins.skins[1]->prepared_skin_index = alternate_index;
+    }
+    zcls::Node close{}, distance{}, untouched{}, child{};
+    zcls::Node* children[]{&child};
+    close.children = children;
+    close.put<int32_t>(0x5c, 1);
+    void* active = skins.mech_skin(0, &close);
+    EXPECT(active != nullptr);
+    if (!active) continue;
+    EXPECT(skins.set_mech_skin(&active, &close, &distance, skins.skins[1]));
+    EXPECT(close.prepared_skin_index == alternate_index && child.prepared_skin_index == alternate_index);
+    EXPECT(distance.prepared_skin_index == alternate_index && untouched.prepared_skin_index == 0);
+    EXPECT(static_cast<mech3::Skin*>(active)->prepared_skin_index == alternate_index);
+    // The Lab uses the same apply path on a cloned tree without a mission actor.
+    static_cast<mech3::Skin*>(active)->apply(&close, skins.skins[0]);
+    EXPECT(close.prepared_skin_index == 0 && child.prepared_skin_index == 0);
+    delete static_cast<mech3::Skin*>(active);
   }
-  zcls::Node close{}, distance{}, untouched{}, child{};
-  zcls::Node* children[]{&child};
-  close.children = children;
-  close.put<int32_t>(0x5c, 1);
-  void* active = skins.mech_skin(0, &close);
-  EXPECT(active != nullptr);
-  EXPECT(skins.set_mech_skin(&active, &close, &distance, skins.skins[1]));
-  EXPECT(close.prepared_skin_index == 1 && child.prepared_skin_index == 1);
-  EXPECT(distance.prepared_skin_index == 1 && untouched.prepared_skin_index == 0);
-  EXPECT(static_cast<mech3::Skin*>(active)->prepared_skin_index == 1);
-  // The Lab uses the same apply path on a cloned tree without a mission actor.
-  static_cast<mech3::Skin*>(active)->apply(&close, skins.skins[0]);
-  EXPECT(close.prepared_skin_index == 0 && child.prepared_skin_index == 0);
-  delete static_cast<mech3::Skin*>(active);
+  // An unregistered empty native skin retains the original clone refusal.
+  mech3::Skin unregistered("empty", 0);
+  EXPECT(unregistered.clone(nullptr) == nullptr);
   std::unique_ptr<zcls::Node, int (*)(zcls::Node*)> source(zcls::object3d_create(), zcls::tree_destroy);
   std::unique_ptr<zcls::Node, int (*)(zcls::Node*)> copy(zcls::object3d_create(), zcls::tree_destroy);
   EXPECT(source && copy);
