@@ -672,6 +672,8 @@ class GameEngine : public Engine {
   void hud_update() override;  // 0x0040fac0: the HUD frame, its parts in the exe's order
   void hud_in_steps(bool in_steps) override;
   void hud_step() override;
+  void hud_draw_begin(float alpha) override;
+  void hud_draw_end() override;
   void hud_draw() override;    // 0x0040e4b0: the game editor's frame (game_editor)
   void hud_draw_photo() override; // Ours (#781): draw frozen HUD primitives without updates.
   void

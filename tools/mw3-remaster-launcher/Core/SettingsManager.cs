@@ -37,6 +37,9 @@ namespace MW3RemasterLauncher.Core
         public bool CloudDetail { get; set; } = true;
         // Opt-in parallax occlusion mapping quality ("off", "low", "high"). Default off until approved.
         public string PomQuality { get; set; } = "off";
+        // Mech normal map strength ("off", "light", "normal", "strong", "ultra"); #771.
+        // Light (2x) is the default; settings saved before this option load as Light.
+        public string MechNormalMaps { get; set; } = "light";
         // Remembers full environment pack hashes under the profile's cache folder so the next
         // launch skips re-hashing unchanged packs. Off (or MW3_DISK_CACHE=0) hashes every start.
         public bool LoadCache { get; set; } = true;
@@ -49,6 +52,8 @@ namespace MW3RemasterLauncher.Core
         public bool AutomaticCrashReports { get; set; } = false;
         public int ReplayVideoSettingsVersion { get; set; } = 0;
         public List<string> ActivePacks { get; set; } = new();
+        // Empty keeps the legacy pack root under the launcher data folder.
+        public string PackFolder { get; set; } = string.Empty;
         public string ModularContentProfile { get; set; } = string.Empty;
         public string ModularContentTool { get; set; } = string.Empty;
         public string ModularContentStore { get; set; } = string.Empty;

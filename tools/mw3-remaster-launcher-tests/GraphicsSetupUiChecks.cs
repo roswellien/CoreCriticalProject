@@ -16,10 +16,13 @@ static class GraphicsSetupUiChecks
 
     public static void RunControlsUi(string root) => RunWithWpfApp(app => ExecuteControlsUi(app, root));
 
-    public static void RunControlsAndHeadlights(string headlightsRoot, string controlsRoot) => RunWithWpfApp(app =>
+    // The default run's UI checks share one application: a process can create only one.
+    public static void RunControlsHeadlightsAndPackFolder(string headlightsRoot, string controlsRoot,
+        string packFolderRoot) => RunWithWpfApp(app =>
     {
         ExecuteHeadlights(app, headlightsRoot);
         ExecuteControlsUi(app, controlsRoot);
+        PackLibraryChecks.ExecuteFolderUi(packFolderRoot);
     });
 
     private static void RunWithWpfApp(Action<App> body)
@@ -71,6 +74,25 @@ static class GraphicsSetupUiChecks
             Check(!panel.Read().UpscaledCutscenes, "Upscaled cutscenes checkbox did not reach graphics preferences.");
             panel.Load(new LauncherSettings { DynamicLighting = true, Headlights = true, UpscaledCutscenes = false });
             Check(cutscenes.IsChecked == false, "Saved Upscaled cutscenes choice did not load.");
+            var mechNormals = (ComboBox)panel.FindName("ComboMechNormalMaps");
+            panel.Load(new LauncherSettings { DynamicLighting = true, Headlights = true });
+            Check(panel.Read().MechNormalMaps == "light", "Mech normal maps must default to Light (2x).");
+            panel.Load(new LauncherSettings { DynamicLighting = true, Headlights = true, MechNormalMaps = "ultra" });
+            Check((mechNormals.SelectedItem as ComboBoxItem)?.Tag?.ToString() == "ultra" &&
+                  panel.Read().MechNormalMaps == "ultra", "Saved mech normal map level did not load.");
+            mechNormals.SelectedItem = mechNormals.Items.OfType<ComboBoxItem>().Single(item => (string)item.Tag == "off");
+            Check(panel.Read().MechNormalMaps == "off", "Mech normal maps dropdown did not reach graphics preferences.");
+            // #771: an unknown saved level must stay refused after an unrelated change,
+            // never silently become Light.
+            panel.Load(new LauncherSettings { DynamicLighting = true, Headlights = true, MechNormalMaps = "12x" });
+            Check(mechNormals.SelectedItem is null, "Unknown saved mech normal map level was shown as a level.");
+            vsync.IsChecked = !(vsync.IsChecked == true);
+            var unknownRefused = false;
+            try { panel.Read(); }
+            catch (InvalidOperationException error) { unknownRefused = error.Message.Contains("mech normal map level"); }
+            Check(unknownRefused, "Unknown saved mech normal map level was saved after another change.");
+            mechNormals.SelectedItem = mechNormals.Items.OfType<ComboBoxItem>().Single(item => (string)item.Tag == "normal");
+            Check(panel.Read().MechNormalMaps == "normal", "Picking a level did not clear the unknown saved level.");
             var master = (CheckBox)panel.FindName("ChkHeadlights");
             var dynamicLighting = (CheckBox)panel.FindName("ChkDynamicLighting");
             Check(master.IsEnabled && master.IsChecked == true && panel.Read().Headlights,
@@ -374,6 +396,9 @@ static class GraphicsSetupUiChecks
             var app=new App(false);app.InitializeComponent();
             var window=new MainWindow(root){ShowActivated=false,ShowInTaskbar=false,
                 WindowStartupLocation=WindowStartupLocation.Manual,Left=-10000,Top=100,Height=1050};
+            // The setup wizard offers this folder. The data folder itself means "no change";
+            // without it the check would create the real suggested Packs folder on this machine.
+            window.DefaultPackFolder=()=>root;
             var timer=new DispatcherTimer{Interval=TimeSpan.FromMilliseconds(100)};
             var ticks=0;var phase=0;
             timer.Tick+=(_,_)=>{

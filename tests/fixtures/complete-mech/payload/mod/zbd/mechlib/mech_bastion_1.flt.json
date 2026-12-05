@@ -198,7 +198,9 @@
       "child_indices": [
         3,
         9,
-        10
+        10,
+        13,
+        14
       ],
       "active_bbox": "Node",
       "node_bbox": {
@@ -1016,9 +1018,7 @@
       "parent_indices": [
         9
       ],
-      "child_indices": [
-        13
-      ],
+      "child_indices": [],
       "active_bbox": "Node",
       "node_bbox": {
         "a": {
@@ -1107,9 +1107,7 @@
       "parent_indices": [
         10
       ],
-      "child_indices": [
-        14
-      ],
+      "child_indices": [],
       "active_bbox": "Node",
       "node_bbox": {
         "a": {
@@ -1196,7 +1194,7 @@
       "area_partition": null,
       "virtual_partition": null,
       "parent_indices": [
-        11
+        2
       ],
       "child_indices": [
         15,
@@ -1259,9 +1257,9 @@
                 "z": 0
               },
               "translate": {
-                "x": 0,
-                "y": -2.0,
-                "z": -0.4
+                "x": -1,
+                "y": -4.5,
+                "z": -0.2
               },
               "scale": {
                 "x": 1,
@@ -1290,7 +1288,7 @@
       "area_partition": null,
       "virtual_partition": null,
       "parent_indices": [
-        12
+        2
       ],
       "child_indices": [
         19,
@@ -1353,9 +1351,9 @@
                 "z": 0
               },
               "translate": {
-                "x": 0,
-                "y": -2.0,
-                "z": -0.4
+                "x": 1,
+                "y": -4.5,
+                "z": -0.2
               },
               "scale": {
                 "x": 1,

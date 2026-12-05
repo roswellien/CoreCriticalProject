@@ -690,6 +690,10 @@ class Engine : public zgame::AppHooks {
   // (hud_step) instead of in hud_update. `in_steps` false puts it back there.
   virtual void hud_in_steps(bool in_steps) { (void)in_steps; }
   virtual void hud_step() {}
+  // Ours (#715): around a frame drawn between fixed steps, the zoom window at
+  // the blend of its last two step sizes (alpha 0..1), then back as the step left it.
+  virtual void hud_draw_begin(float alpha) { (void)alpha; }
+  virtual void hud_draw_end() {}
   virtual void hud_draw() { unported("0x0040e4b0", {}); }
   // Ours (#781): draw-only HUD entry points and mission camera node for frozen photo frames.
   virtual void hud_draw_photo() {}
