@@ -507,9 +507,10 @@ class ConverterTests(unittest.TestCase):
             launches.append(command)
             if "--version" in command:
                 return subprocess.CompletedProcess(command, 0, "Blender 5.2.2\n", "")
-            self.assertLess(
-                command.index("--offline-mode"), command.index(str(self.root / "scene.blend"))
-            )
+            # The converter passes Blender the resolved scene path. On Windows the
+            # temporary root can be an 8.3 short path (RUNNER~1), so compare resolved.
+            scene_argument = str((self.root / "scene.blend").resolve())
+            self.assertLess(command.index("--offline-mode"), command.index(scene_argument))
             Path(command[-1]).write_text(json.dumps(self.scene))
             return subprocess.CompletedProcess(command, 0)
 
