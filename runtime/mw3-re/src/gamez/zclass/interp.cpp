@@ -520,6 +520,9 @@ void apply(float alpha) {
     r.blended = true;
     mark_sphere_stale(node);
   }
+  // Followers move to the drawn camera in horizon_follow, after these snapshots.
+  // Even an unmoved child's valid cache can belong to a different camera place.
+  for (Node* follower : g_followers) mark_subtree_stale(follower);
 }
 
 void restore() {
@@ -559,6 +562,9 @@ void restore() {
   for (Node* node : g_marked) node->set_flags(node->flags() | kChangedMark);
   g_marked.clear();
   restore_cameras();
+  // Restoring the follower's local pose must not revive a descendant cache from
+  // another camera place. The next draw or exact step rebuilds this subtree.
+  for (Node* follower : g_followers) mark_subtree_stale(follower);
   set_drawing_between_steps(false);
 }
 

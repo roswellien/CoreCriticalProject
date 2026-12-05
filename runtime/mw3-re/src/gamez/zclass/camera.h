@@ -137,6 +137,10 @@ int pick_cells_virtual(Node* world, Camera* camera);  // 0x004f61b0
 int render_cells(Node* world, Node* camera_node, Camera* camera);  // 0x004f6720
 int render_world_children(Node* world);            // 0x004f6c00
 int render_scene(Node* world, Node* camera_node, Camera* camera);  // 0x004f6c50
+// Camera followers move per draw between fixed steps; their descendants must
+// rebuild world caches and culling bounds from the camera used for that draw.
+// Also used when photo mode borrows a follower's pose without queuing updates.
+void mark_subtree_stale(Node* node);
 void horizon_follow();                             // 0x004f6d40
 // 0x004f73f0 (ECX camera node, EDX node; hw): one subtree through the camera,
 // in a scene of its own (the cockpit and the arms over the world). The

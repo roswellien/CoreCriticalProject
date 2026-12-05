@@ -224,6 +224,88 @@ TEST(interp_a_step_placed_camera_never_keeps_a_draws_place) {
   zcls::node_destroy(other);
 }
 
+// Ours (#823): an unmoved sun can have a clean world cache from another camera
+// place. Both sides of a draw must invalidate it, even without a recorded move.
+TEST(interp_horizon_child_never_keeps_a_cache_from_another_camera_place) {
+  constexpr uint32_t kWorldStale = 0x20, kSphereStale = 1;
+  zcls::interp::clear();
+  zcls::Node* camera = zcls::camera_create();
+  zcls::Node* horizon = zcls::object3d_create();
+  zcls::Node* sun = zcls::object3d_create();
+  EXPECT(camera != nullptr && horizon != nullptr && sun != nullptr);
+  if (!camera || !horizon || !sun) {
+    if (sun) zcls::node_delete(sun);
+    if (horizon) zcls::node_delete(horizon);
+    if (camera) zcls::node_delete(camera);
+    return;
+  }
+  zcls::node_link(horizon, sun);
+  for (zcls::Node* node : {horizon, sun}) node->set_flags(node->flags() | 0x80004u);
+  auto* camera_data = static_cast<zcls::Camera*>(camera->data);
+  auto* horizon_data = static_cast<zcls::Object3d*>(horizon->data);
+  auto* sun_data = static_cast<zcls::Object3d*>(sun->data);
+  camera_data->nodes[2] = horizon;  // camera +0x08: the horizon and its sun child
+  zcls::camera_set_rotation(camera, 0.0f, 0.0f, 0.0f);
+  zcls::object3d_set_translation(horizon, -20.0f, 0.0f, 0.0f);
+  zcls::object3d_set_translation(sun, 2.0f, 3.0f, -10.0f);
+  zcls::interp::settle_world_caches();
+  EXPECT((sun_data->get<uint32_t>(0) & kWorldStale) == 0);
+  EXPECT(near(sun_data->floats(0x60)[9], -18.0f));
+  sun->put<uint32_t>(0x2c, sun->get<uint32_t>(0x2c) & ~kSphereStale);
+
+  // Reproduce the defect: only the camera moves in these records; the sun's
+  // local and clean world cache stay unchanged at the old camera place.
+  zcls::camera_set_position(camera, 0.0f, 0.0f, 0.0f);
+  zcls::interp::record();
+  zcls::camera_set_position(camera, 10.0f, 0.0f, 0.0f);
+  zcls::interp::record();
+  zcls::interp::apply(0.5f);
+  EXPECT(near(camera_data->get<float>(0x14), 5.0f));
+  // These checks precede horizon_follow: ordinary draw placement cannot hide
+  // a missing apply-side mark_subtree_stale(follower).
+  EXPECT((sun_data->get<uint32_t>(0) & kWorldStale) != 0);
+  EXPECT((sun->get<uint32_t>(0x2c) & kSphereStale) != 0);
+
+  zcls::Camera* saved_camera = zcls::scene_walk().camera;
+  zcls::scene_walk().camera = camera_data;
+  zmth::Mat34 scratch;
+  zmth::push(&scratch);
+  EXPECT(zcls::camera_matrices(camera, camera_data, nullptr) == 0);
+  zcls::horizon_follow();
+  zcls::update_changed();
+  zmth::load_identity();
+  EXPECT(zcls::node_to_world(sun, 1) == 0);
+  EXPECT((sun_data->get<uint32_t>(0) & kWorldStale) == 0);
+  EXPECT(near(sun_data->floats(0x60)[9], 7.0f));
+  EXPECT(near(sun_data->floats(0x60)[10], 3.0f));
+  EXPECT(near(sun_data->floats(0x60)[11], -10.0f));
+  sun->put<uint32_t>(0x2c, sun->get<uint32_t>(0x2c) & ~kSphereStale);  // the draw refreshed its sphere
+  zcls::interp::restore();
+  EXPECT(near(camera_data->get<float>(0x14), 10.0f));
+  EXPECT(near(horizon_data->floats(0x30)[9], -20.0f));
+  // Restore copies the old cache and flags back, so its own invalidation is
+  // needed even when apply correctly invalidated the cache before the draw.
+  EXPECT((sun_data->get<uint32_t>(0) & kWorldStale) != 0);
+  EXPECT((sun->get<uint32_t>(0x2c) & kSphereStale) != 0);
+
+  // The next step prepares the exact camera, then settles the world caches.
+  EXPECT(zcls::camera_matrices(camera, camera_data, nullptr) == 0);
+  zcls::horizon_follow();
+  zcls::interp::settle_world_caches();
+  EXPECT(near(horizon_data->floats(0x30)[9], 10.0f));
+  EXPECT((sun_data->get<uint32_t>(0) & kWorldStale) == 0);
+  for (int i = 9; i < 12; ++i)
+    EXPECT(near(sun_data->floats(0x60)[i], horizon_data->floats(0x30)[i] + local_of(sun)[i]));
+  zmth::pop();
+  zcls::scene_walk().camera = saved_camera;
+  zcls::interp::clear();
+  camera_data->nodes[2] = nullptr;
+  zcls::node_unlink(horizon, sun);
+  zcls::node_delete(sun);
+  zcls::node_delete(horizon);
+  zcls::node_delete(camera);
+}
+
 // A node drawn at a blended place gets its sphere-stale bit (+0x2c bit 0)
 // before and after each draw, so every draw between two steps works out its
 // sphere from its own place; a node not blended keeps the bit as it was.
