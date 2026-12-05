@@ -20,13 +20,15 @@ public static class PackLibrary
             return new PackLibraryLocation(dataRoot, false, true);
         }
 
-        var root = Path.GetFullPath(settings.PackFolder);
+        var root = settings.PackFolder;
         try
         {
+            root = Path.GetFullPath(root);
             PackStorage.EnsureNoLinks(root);
             return new PackLibraryLocation(root, true, Directory.Exists(root));
         }
-        catch (Exception error) when (error is IOException or InvalidDataException or UnauthorizedAccessException)
+        catch (Exception error) when (error is IOException or InvalidDataException or UnauthorizedAccessException or
+            ArgumentException or NotSupportedException)
         {
             return new PackLibraryLocation(root, true, false);
         }

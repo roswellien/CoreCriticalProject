@@ -1,6 +1,10 @@
 using System.IO;
+using System.IO.Compression;
 using System.Security.AccessControl;
+using System.Security.Cryptography;
 using System.Security.Principal;
+using System.Text;
+using System.Text.Json;
 using MW3RemasterLauncher.Core;
 using MW3RemasterLauncherTests;
 
@@ -16,7 +20,9 @@ static class PackLibraryChecks
             CheckSuggestions(root);
             CheckChoices(root);
             CheckNormalization(root);
-            Console.WriteLine("Pack library resolution, folder choice and normalization checks passed.");
+            CheckManagerRoots(root);
+            CheckUnavailable(root);
+            Console.WriteLine("Pack library resolution, folder choice, manager roots and unavailable checks passed.");
         }
         finally
         {
@@ -44,6 +50,11 @@ static class PackLibraryChecks
         Assert(PackLibrary.Resolve(settings, dataRoot) == new PackLibraryLocation(missingRoot, true, false),
             "Missing custom folder was available.");
         Assert(!Directory.Exists(Path.GetDirectoryName(missingRoot)), "Custom resolution created a folder.");
+
+        settings.PackFolder = "damaged\0pack-folder";
+        Assert(PackLibrary.Resolve(settings, dataRoot) ==
+            new PackLibraryLocation(settings.PackFolder, true, false),
+            "Damaged custom setting did not retain its raw text as unavailable.");
         Directory.Delete(customRoot);
     }
 
@@ -184,6 +195,133 @@ static class PackLibraryChecks
             "MW3 library layout changed.");
         Assert(PackLibrary.ModsRoot(customRoot, "mw4") == Path.Combine(customRoot, "games", "mw4", "mods"),
             "Second-game library layout changed.");
+    }
+
+    private static void CheckManagerRoots(string root)
+    {
+        var dataRoot = Path.Combine(root, "manager-data");
+        var libraryRoot = Path.Combine(root, "manager-library");
+        var ticks = new PackEntryTicks(dataRoot, gameIsRunning: () => false);
+        var manager = new PackManager(dataRoot, entryTicks: ticks, packLibraryRoot: libraryRoot);
+        Assert(manager.IsAvailable && manager.ModsRoot == Path.Combine(libraryRoot, "mods"),
+            "Manager did not use the separate library root.");
+        Assert(ReferenceEquals(manager.EntryTicks, ticks), "Manager replaced the supplied entry ticks.");
+        var defaultTicksManager = new PackManager(dataRoot, packLibraryRoot: libraryRoot);
+        Assert(defaultTicksManager.EntryTicks.WriteDirectory == ticks.WriteDirectory,
+            "Separate library root changed the entry-tick write directory.");
+        Assert(new PackManager(dataRoot).ModsRoot == Path.Combine(dataRoot, "mods"),
+            "Legacy constructor changed its library root.");
+
+        var archive = Path.Combine(root, "authored.mw3pack");
+        BuildPreparedPack(archive);
+        var installed = manager.InstallPack(archive);
+        var expectedPackRoot = Path.Combine(libraryRoot, "mods", "library-fixture");
+        Assert(installed.DirectoryPath == expectedPackRoot &&
+            File.ReadAllText(Path.Combine(expectedPackRoot, "payload", "mesh.bin")) == "authored mesh",
+            "Fixture pack was not installed in the separate library.");
+        manager.RefreshPacks();
+        Assert(manager.Packs.Single().Id == installed.Id,
+            "Refresh did not discover the fixture in the separate library.");
+        Assert(!Directory.EnumerateFileSystemEntries(Path.Combine(dataRoot, "mods")).Any(),
+            "Separate-library installation wrote into the legacy store.");
+
+        // Prepared schema 2 packs are currently supported only for MW3. Check the
+        // second game's manager path without claiming it can install this fixture.
+        var secondGame = new PackManager(dataRoot, "mw4", packLibraryRoot: libraryRoot);
+        Assert(secondGame.ModsRoot == Path.Combine(libraryRoot, "games", "mw4", "mods"),
+            "Second-game manager did not use its store inside the separate library.");
+        Assert(!Directory.Exists(Path.Combine(dataRoot, "games")),
+            "Second-game manager created its store in the data root.");
+
+        manager.InstallPack(PackVisualsListChecks.Archive(root, "library-visual"));
+        Assert(NativeGameRunner.PackLibraryArguments(libraryRoot).SequenceEqual(
+            new[] { "--pack-library", manager.ModsRoot }),
+            "Native pack-library arguments did not name the separate library's mods folder.");
+        Assert(NativeGameRunner.GameplayLaunchArguments(libraryRoot).SequenceEqual(
+            new[] { "--launcher-ticks", "--pack-library", manager.ModsRoot }),
+            "Gameplay arguments did not use the separate library.");
+        Assert(NativeGameRunner.PackLibraryArguments(dataRoot).Count == 0,
+            "Native arguments found the separate library through the data root.");
+    }
+
+    private static void BuildPreparedPack(string archive)
+    {
+        var content = Encoding.UTF8.GetBytes("authored mesh");
+        var registry = Encoding.UTF8.GetBytes(
+            """{"schema_version":2,"payload_profile":"prepared-native-v1","models":[{"environment":{"MW34_ORION_MESH":"payload/mesh.bin"}}]}""");
+        var files = new Dictionary<string, object>();
+        foreach (var (name, bytes) in new[] { ("payload/mesh.bin", content), ("models/models.json", registry) })
+        {
+            files[name] = new
+            {
+                bytes = bytes.Length,
+                sha256 = Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant()
+            };
+        }
+        using var zip = ZipFile.Open(archive, ZipArchiveMode.Create);
+        void Write(string name, byte[] bytes)
+        {
+            using var stream = zip.CreateEntry(name).Open();
+            stream.Write(bytes);
+        }
+        Write("pack.json", JsonSerializer.SerializeToUtf8Bytes(new
+        {
+            schema_version = 2,
+            id = "library-fixture",
+            version = "1.0.0",
+            name = "Authored fixture",
+            native_payload = new
+            {
+                profile = "prepared-native-v1",
+                registry = "models/models.json",
+                path_base = "pack-root"
+            },
+            files
+        }));
+        Write("payload/mesh.bin", content);
+        Write("models/models.json", registry);
+    }
+
+    private static void CheckUnavailable(string root)
+    {
+        var dataRoot = Path.Combine(root, "unavailable-data");
+        var manager = PackManager.CreateUnavailable(dataRoot);
+        const string reason = "The pack folder is not available. Choose a folder on the MODS & PACKS tab.";
+        Assert(!manager.IsAvailable && manager.ModsRoot == string.Empty,
+            "Unavailable manager exposed an available library root.");
+        var pack = new PackManifest { Id = "absent", SchemaVersion = 3, Gameplay = new() };
+        var entry = new PackCampaignEntry("mw3", "MechWarrior 3");
+        void Refuses(Action action)
+        {
+            try { action(); }
+            catch (InvalidOperationException error)
+            {
+                Assert(error.Message == reason, "Unavailable operation used a different refusal message.");
+                return;
+            }
+            throw new Exception("Unavailable manager accepted a pack operation.");
+        }
+
+        Refuses(() => manager.InstallPack("missing.mw3pack"));
+        Refuses(() => manager.InstallPackAsync("missing.mw3pack").GetAwaiter().GetResult());
+        Refuses(() => manager.UninstallPack(pack));
+        Refuses(() => manager.RollbackPack(pack));
+        Refuses(() => manager.SetVisualsEnabled(pack, true));
+        Refuses(() => manager.SetEntryTick(pack, entry, true));
+        Refuses(() => manager.MovePriority(pack, 1));
+        Refuses(() => { _ = manager.Visuals; });
+
+        manager.Packs.Add(pack);
+        manager.RefreshPacks(new List<string> { pack.Id });
+        manager.RefreshVisualsSelection();
+        Assert(manager.Packs.Count == 0 && manager.InspectConflicts().Count == 0 &&
+            manager.ReadEntryTicks(pack).Count == 0 && !manager.IsPackActive(pack),
+            "Unavailable manager listed or inspected pack content.");
+        manager.ConfigureContentReport(_ => throw new Exception("Unavailable report reader ran."));
+        manager.RefreshContentReportAsync().GetAwaiter().GetResult();
+        Assert(manager.ContentReportState.Report == null && manager.ContentReportState.Reason == reason,
+            "Unavailable manager did not suspend its content report with the shared reason.");
+        Assert(!Directory.Exists(dataRoot), "Unavailable manager created a data or pack folder.");
     }
 
     private static void Assert(bool condition, string message)

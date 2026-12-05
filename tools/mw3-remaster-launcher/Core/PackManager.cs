@@ -26,8 +26,19 @@ namespace MW3RemasterLauncher.Core
     {
         private readonly string _modsRoot;
         private readonly string _dataRoot;
+        private const string UnavailableMessage =
+            "The pack folder is not available. Choose a folder on the MODS & PACKS tab.";
+        private readonly PackVisualsList? _visuals;
         public PackEntryTicks EntryTicks { get; }
-        public PackVisualsList Visuals { get; }
+        public PackVisualsList Visuals
+        {
+            get
+            {
+                RequireLibrary();
+                return _visuals!;
+            }
+        }
+        public bool IsAvailable { get; }
         public string VisualsStatus { get; private set; } = "";
         public string GameId { get; }
         private readonly ObservableCollection<PackManifest> _packs = new();
@@ -58,6 +69,11 @@ namespace MW3RemasterLauncher.Core
 
         public async System.Threading.Tasks.Task RefreshContentReportAsync()
         {
+            if (!IsAvailable)
+            {
+                SuspendContentReport(UnavailableMessage);
+                return;
+            }
             var generation = reportGeneration;
             System.Threading.CancellationTokenSource? cancellation = null;
             ContentReportResult result;
@@ -114,22 +130,48 @@ namespace MW3RemasterLauncher.Core
 
         public void SetEntryTick(PackManifest pack, PackCampaignEntry entry, bool ticked)
         {
+            RequireLibrary();
             EntryTicks.SetTick(pack, entry, ticked);
             _ = RefreshContentReportAsync();
         }
 
-        public PackManager(string basePath, string gameId = GameCatalog.Mw3, PackEntryTicks? entryTicks = null)
+        public PackManager(string basePath, string gameId = GameCatalog.Mw3,
+            PackEntryTicks? entryTicks = null, string? packLibraryRoot = null)
+            : this(basePath, gameId, entryTicks, packLibraryRoot, isAvailable: true)
+        {
+        }
+
+        public static PackManager CreateUnavailable(string basePath, string gameId = GameCatalog.Mw3)
+        {
+            return new PackManager(basePath, gameId, null, null, isAvailable: false);
+        }
+
+        private PackManager(string basePath, string gameId, PackEntryTicks? entryTicks,
+            string? packLibraryRoot, bool isAvailable)
         {
             _dataRoot = Path.GetFullPath(basePath);
             EntryTicks = entryTicks ?? new PackEntryTicks(basePath);
             GameId = GameCatalog.Get(gameId).Id;
-            _modsRoot = Path.GetFullPath(Path.Combine(GameCatalog.PackBase(basePath, GameId), "mods"));
-            Visuals = new PackVisualsList(_modsRoot, EntryTicks);
+            IsAvailable = isAvailable;
+            if (!IsAvailable)
+            {
+                _modsRoot = string.Empty;
+                // Visuals access is refused rather than constructing a list with an empty root.
+                SuspendContentReport(UnavailableMessage);
+                return;
+            }
+            _modsRoot = PackLibrary.ModsRoot(packLibraryRoot ?? basePath, GameId);
+            _visuals = new PackVisualsList(_modsRoot, EntryTicks);
             PackStorage.EnsureNoLinks(_modsRoot);
             if (!Directory.Exists(_modsRoot))
             {
                 Directory.CreateDirectory(_modsRoot);
             }
+        }
+
+        private void RequireLibrary()
+        {
+            if (!IsAvailable) throw new InvalidOperationException(UnavailableMessage);
         }
 
         /// <summary>Rescan directories/archives, then restore the requested enabled order.</summary>
@@ -138,7 +180,7 @@ namespace MW3RemasterLauncher.Core
         {
             _packs.Clear();
             DiscoveryErrors.Clear();
-            if (!Directory.Exists(_modsRoot)) return;
+            if (!IsAvailable || !Directory.Exists(_modsRoot)) return;
 
             using var storageLock = PackStorage.Lock(_modsRoot);
             PackStorage.Recover(_modsRoot);
@@ -218,6 +260,7 @@ namespace MW3RemasterLauncher.Core
         public PackManifest InstallPack(string archivePath, bool autoDeleteSource = false,
             IProgress<PackInstallProgress>? progress = null)
         {
+            RequireLibrary();
             if (!File.Exists(archivePath))
             {
                 throw new FileNotFoundException("Asset pack file not found", archivePath);
@@ -230,6 +273,7 @@ namespace MW3RemasterLauncher.Core
         public async System.Threading.Tasks.Task<PackManifest> InstallPackAsync(string archivePath,
             IProgress<PackInstallProgress>? progress = null)
         {
+            RequireLibrary();
             var manifest = await System.Threading.Tasks.Task.Run(() => InstallStoredPack(archivePath, progress));
             return RegisterInstalled(manifest, archivePath, false);
         }
@@ -316,7 +360,7 @@ namespace MW3RemasterLauncher.Core
 
         public void RefreshVisualsSelection()
         {
-            if (GameId != GameCatalog.Mw3) return;
+            if (!IsAvailable || GameId != GameCatalog.Mw3) return;
             ApplyPackOrder(OrderVisualSlots(_packs, ReadVisualsSelection(_packs)));
         }
 
@@ -357,6 +401,7 @@ namespace MW3RemasterLauncher.Core
 
         public void SetVisualsEnabled(PackManifest pack, bool enabled)
         {
+            RequireLibrary();
             if (GameId != GameCatalog.Mw3 || !_packs.Contains(pack) || !pack.HasVisuals)
                 throw new InvalidOperationException("This installed pack has no visuals section.");
             Visuals.RequireGameClosed();
@@ -408,6 +453,7 @@ namespace MW3RemasterLauncher.Core
         public IReadOnlyList<PackEntryTick> ReadEntryTicks(PackManifest pack)
         {
             EntryWarnings.Clear();
+            if (!IsAvailable) return [];
             return ReadEntryTicks(pack, EntryWarnings);
         }
 
@@ -454,6 +500,7 @@ namespace MW3RemasterLauncher.Core
         /// <remarks>Only launcher-owned discovered state is intended; caller paths are not validated here.</remarks>
         public bool UninstallPack(PackManifest pack)
         {
+            RequireLibrary();
             if (pack == null) return false;
             EntryWarnings.Clear();
 
@@ -496,6 +543,7 @@ namespace MW3RemasterLauncher.Core
         /// <summary>Swap with the retained previous version without changing enabled order.</summary>
         public void RollbackPack(PackManifest pack)
         {
+            RequireLibrary();
             EntryTicks.RequireGameClosed();
             using var gate = GameUpdateGate.Acquire(_dataRoot);
             EntryTicks.RequireGameClosed();
@@ -532,6 +580,7 @@ namespace MW3RemasterLauncher.Core
         /// <summary>Move a discovered pack by an index offset and renumber display priorities.</summary>
         public void MovePriority(PackManifest pack, int direction)
         {
+            RequireLibrary();
             if (!_packs.Contains(pack)) return;
             if (GameId != GameCatalog.Mw3)
             {
@@ -591,6 +640,7 @@ namespace MW3RemasterLauncher.Core
         /// ticks.</summary>
         public bool IsPackActive(PackManifest pack)
         {
+            if (!IsAvailable) return false;
             if (pack.SchemaVersion != 3) return pack.IsEnabled;
             return pack.VisualsEnabled || (pack.HasGameplay &&
                 ReadEntryTicks(pack, new List<PackEntryWarning>()).Any(tick => tick.IsTicked));
@@ -600,6 +650,7 @@ namespace MW3RemasterLauncher.Core
         public List<PackConflict> InspectConflicts()
         {
             var conflicts = new List<PackConflict>();
+            if (!IsAvailable) return conflicts;
             RefreshVisualsSelection();
             var activePacks = _packs.Where(IsPackActive).ToList();
             var claimedFiles = new Dictionary<string, PackManifest>(StringComparer.OrdinalIgnoreCase);
