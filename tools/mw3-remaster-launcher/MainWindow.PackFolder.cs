@@ -23,6 +23,9 @@ public partial class MainWindow
     public Func<string> DefaultPackFolder = () => LauncherPaths.SuggestedPackDirectory();
     public Action<string, string> ShowPackFolderMessage = null!;
 
+    private const string PackFolderBusyText =
+        "The pack folder cannot be changed while the game is starting or running, or while a pack " +
+        "is being installed. Try again when that has finished.";
     private const string PacksOffText = "Pack folder not available — packs are off for this session";
 
     // Set when the player chose "Start without packs". While it is set, the saved pack
@@ -169,7 +172,13 @@ public partial class MainWindow
 
     private void BtnChangePackFolder_Click(object sender, RoutedEventArgs e)
     {
-        if (_nativeSessionActive || _assetInstallActive || _launchPreparing) return;
+        var launcherIsBusy = _nativeSessionActive || _assetInstallActive || _launchPreparing;
+        if (launcherIsBusy)
+        {
+            // Say why nothing happens; a button that silently ignores a click looks broken.
+            ShowPackFolderMessage(PackFolderBusyText, "Cannot change pack folder");
+            return;
+        }
         var chosenFolder = PickPackFolder();
         if (chosenFolder == null) return;
         if (!IsAcceptablePackFolder(chosenFolder)) return;

@@ -860,7 +860,9 @@ namespace MW3RemasterLauncher
 
         private async void ShowGameSetup()
         {
-            if (_nativeSessionActive || _assetInstallActive) return;
+            // Setup can change the game folder and the pack folder, so it also waits for a
+            // launch that is still being prepared with the current ones.
+            if (_nativeSessionActive || _assetInstallActive || _launchPreparing) return;
             var setup = new GameSetupWindow(_settingsMgr.Current.GamePath, _settingsMgr.Current, _dataRoot,
                 DefaultPackFolder()) { Owner = this };
             if (setup.ShowDialog() != true || setup.GameDirectory == null) return;

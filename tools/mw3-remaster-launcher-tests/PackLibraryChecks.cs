@@ -633,6 +633,18 @@ static class PackLibraryChecks
                 folderCase.Confirmations.Add(message);
                 return confirmChange;
             };
+
+            // While a launch is being prepared the button explains why it does nothing.
+            var launchPreparing = typeof(MainWindow).GetField("_launchPreparing",
+                BindingFlags.Instance | BindingFlags.NonPublic);
+            Assert(launchPreparing != null, "MainWindow no longer has the _launchPreparing field.");
+            launchPreparing!.SetValue(window, true);
+            ClickButton(window, "BtnChangePackFolder");
+            Assert(folderCase.Messages.Count == 1 && folderCase.Confirmations.Count == 0,
+                "Change Folder during launch preparation did not explain itself, or went on to confirm.");
+            launchPreparing.SetValue(window, false);
+            folderCase.Messages.Clear();
+
             ClickButton(window, "BtnChangePackFolder");
             Assert(folderCase.Confirmations.Count == 1, "Change Folder did not ask for confirmation.");
             Assert(folderCase.Confirmations[0].Contains(newFolder) &&
