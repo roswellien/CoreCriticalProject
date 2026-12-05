@@ -278,7 +278,6 @@ public partial class MainWindow
             var speed = new TransferSpeed();
             var downloadProgress = ProgressFor<UpdateTransferProgress>(started,
                 value => ShowTransfer(value, speed, bar, status));
-            var installProgress = ProgressFor<PackInstallProgress>(started, ShowInstall);
             try
             {
                 var order = _settingsMgr.Current.ActivePacks.ToList();
@@ -291,7 +290,10 @@ public partial class MainWindow
                 cancellation.Token.ThrowIfCancellationRequested();
 
                 // From here on the work can't be cancelled, so mark the install before it starts.
+                // A new operation number drops download reports still queued for the window.
                 transfer = null;
+                var installStarted = ++operation;
+                var installProgress = ProgressFor<PackInstallProgress>(installStarted, ShowInstall);
                 BeginInstall();
                 var pack = await Task.Run(() =>
                     service.InstallDownloadedUpdate(choice.Release.Id, archive, installProgress));
@@ -378,7 +380,7 @@ public partial class MainWindow
     }
 
     /// <summary>
-    /// Measures the transfer rate over each 0.2 s display interval and smooths it, so the
+    /// Measures the transfer rate over each display interval (at least 0.15 s) and smooths it, so the
     /// estimate neither jitters nor jumps when reports arrive in bursts.
     /// </summary>
     private sealed class TransferSpeed
@@ -401,7 +403,9 @@ public partial class MainWindow
                 return true;
             }
             var elapsed = now - _windowStartSeconds;
-            if (elapsed < 0.2) return false;
+            // Reports already arrive about every 0.2 s; a slightly shorter window keeps dispatch
+            // jitter from dropping every other one.
+            if (elapsed < 0.15) return false;
             var measured = (bytes - _windowBytes) / elapsed;
             BytesPerSecond = BytesPerSecond <= 0 ? measured : BytesPerSecond * 0.7 + measured * 0.3;
             _windowBytes = bytes;
@@ -422,7 +426,7 @@ public partial class MainWindow
         if (!speed.Sample(value.Bytes) || value.Total <= 0) return;
         bar.IsIndeterminate = false;
         bar.Value = value.Bytes * 100.0 / value.Total;
-        var rate = speed.BytesPerSecond > 0 ? $" · {FormatDownloadSize((long)speed.BytesPerSecond)}/s" : "";
+        var rate = speed.BytesPerSecond >= 1024 ? $" · {FormatDownloadSize((long)speed.BytesPerSecond)}/s" : "";
         status.Text = $"Downloading {FormatDownloadSize(value.Bytes)} of {FormatDownloadSize(value.Total)}{rate}";
     }
 
