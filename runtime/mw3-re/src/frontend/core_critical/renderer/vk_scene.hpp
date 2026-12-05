@@ -3531,30 +3531,25 @@ private:
     // nearby receiver, often a mech, so they say nothing about whether this
     // batch holds the world.
     using Anchor = mw34::sun::ShadowAnchor;
-    const auto choice = Anchor::choose_view(s.draws.size(), [&](std::size_t at) {
-      const auto &d = s.draws[at];
-      if (!sun_lit(d) || d.sky)
-        return Anchor::DrawRole::none;
-      if (d.sun_tl)
-        return Anchor::DrawRole::tl_receiver;
-      if (d.model)
-        return d.model->world ? Anchor::DrawRole::gpu_world : Anchor::DrawRole::gpu_object;
-      return Anchor::DrawRole::none;
-    });
-    Anchor::Batch batch = choice.batch;
+    // Views of the model draws asked about, kept so the chosen one is not
+    // computed twice.
+    std::map<std::size_t, std::optional<mw34::sun::Tl>> model_views;
+    const auto choice = Anchor::choose_view(
+        s.draws.size(),
+        [&](std::size_t at) {
+          const auto &d = s.draws[at];
+          return Anchor::role_for(sun_lit(d), d.sky, d.sun_tl != nullptr, d.model != nullptr,
+                                  d.model && d.model->world);
+        },
+        [&](std::size_t at) {
+          const auto &view = model_views[at] = model_tl_view(*s.draws[at].model);
+          return view.has_value();
+        });
+    const Anchor::Batch batch = choice.batch;
     const mw34::sun::Tl *camera = nullptr;
-    std::optional<mw34::sun::Tl> model_view;
     if (choice.draw != Anchor::kNoDraw) {
       const auto &chosen = s.draws[choice.draw];
-      if (chosen.sun_tl) {
-        camera = chosen.sun_tl.get();
-      } else {
-        model_view = model_tl_view(*chosen.model);
-        if (model_view)
-          camera = &*model_view;
-        else
-          batch = Anchor::Batch::no_view;  // a degenerate transform gives no camera
-      }
+      camera = chosen.sun_tl ? chosen.sun_tl.get() : &*model_views.at(choice.draw);
     }
     // See shadow_anchor.hpp for why objects-only batches (the damage
     // schematic's mech, or the player's mech in a scene of its own) reuse

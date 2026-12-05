@@ -45,17 +45,38 @@ public:
     std::size_t draw = kNoDraw;  // the draw whose camera the batch uses
   };
 
+  // One draw's role from what the renderer knows about it. sky is the role
+  // apply_atmosphere gave the draw (0 for none); such draws carry a view
+  // borrowed from a nearby receiver, often a mech, so they are ignored.
+  static DrawRole role_for(bool lit, unsigned sky, bool has_tl_view, bool is_model,
+                           bool is_world_model) {
+    if (!lit || sky != 0)
+      return DrawRole::none;
+    if (has_tl_view)
+      return DrawRole::tl_receiver;
+    if (is_model)
+      return is_world_model ? DrawRole::gpu_world : DrawRole::gpu_object;
+    return DrawRole::none;
+  }
+
   // The first TL receiver wins wherever it is; otherwise the first GPU world
-  // draw, then the first GPU object draw. role_of(i) gives draw i's role.
-  template <class RoleOf> static ViewChoice choose_view(std::size_t count, RoleOf role_of) {
+  // draw with a usable view, then the first GPU object draw with one.
+  // role_of(i) gives draw i's role; model_view_ok(i) says whether GPU model
+  // draw i has a usable camera (a degenerate transform has none), and is
+  // asked only for model draws that could still be chosen.
+  template <class RoleOf, class ModelViewOk>
+  static ViewChoice choose_view(std::size_t count, RoleOf role_of, ModelViewOk model_view_ok) {
     ViewChoice world_model, object_model;
     for (std::size_t i = 0; i < count; ++i) {
       const DrawRole role = role_of(i);
       if (role == DrawRole::tl_receiver)
         return {Batch::world, i};
-      if (role == DrawRole::gpu_world && world_model.draw == kNoDraw)
+      const bool world_candidate = role == DrawRole::gpu_world && world_model.draw == kNoDraw;
+      const bool object_candidate = role == DrawRole::gpu_object &&
+                                    world_model.draw == kNoDraw && object_model.draw == kNoDraw;
+      if (world_candidate && model_view_ok(i))
         world_model = {Batch::world, i};
-      if (role == DrawRole::gpu_object && object_model.draw == kNoDraw)
+      if (object_candidate && model_view_ok(i))
         object_model = {Batch::objects_only, i};
     }
     return world_model.draw != kNoDraw ? world_model : object_model;

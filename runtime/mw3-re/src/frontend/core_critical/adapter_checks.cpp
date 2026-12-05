@@ -5857,9 +5857,31 @@ void check_shadow_anchor() {
   using Role = Anchor::DrawRole;
   using Batch = Anchor::Batch;
   using Action = Anchor::Action;
-  const auto choose_from = [](std::vector<Role> roles) {
-    return Anchor::choose_view(roles.size(), [&](std::size_t at) { return roles[at]; });
+  // degenerate: draws whose model transform gives no usable camera.
+  const auto choose_from = [](std::vector<Role> roles, std::vector<std::size_t> degenerate = {}) {
+    return Anchor::choose_view(
+        roles.size(), [&](std::size_t at) { return roles[at]; },
+        [&](std::size_t at) {
+          require(roles[at] == Role::gpu_world || roles[at] == Role::gpu_object,
+                  "Shadow view asked for the camera of a draw that is not a GPU model");
+          return std::find(degenerate.begin(), degenerate.end(), at) == degenerate.end();
+        });
   };
+
+  // The renderer's per-draw classification: unlit and sky/haze draws (any sky
+  // role, including a TL view apply_atmosphere borrowed) say nothing.
+  require(Anchor::role_for(false, 0, true, false, false) == Role::none,
+          "An unlit TL draw counted for the shadow view");
+  require(Anchor::role_for(true, 3, true, false, false) == Role::none,
+          "A haze draw with a borrowed view counted as a world receiver");
+  require(Anchor::role_for(true, 1, true, false, false) == Role::none,
+          "A sky draw counted as a world receiver");
+  require(Anchor::role_for(true, 0, true, false, false) == Role::tl_receiver,
+          "A lit TL draw did not count as a world receiver");
+  require(Anchor::role_for(true, 0, false, true, true) == Role::gpu_world,
+          "A lit GPU world draw did not count as one");
+  require(Anchor::role_for(true, 0, false, true, false) == Role::gpu_object,
+          "A lit GPU object draw did not count as one");
 
   // View choice: a TL receiver anywhere wins; otherwise a GPU world draw
   // before an earlier GPU object draw; sky/haze draws (none) never count.
@@ -5874,6 +5896,19 @@ void check_shadow_anchor() {
   view = choose_from({Role::none, Role::none});
   require(view.batch == Batch::no_view && view.draw == Anchor::kNoDraw,
           "A batch of sky/haze and unlit draws gave a shadow view");
+  // A model with a degenerate transform is skipped for the next eligible one.
+  view = choose_from({Role::gpu_object, Role::gpu_object}, {0});
+  require(view.batch == Batch::objects_only && view.draw == 1,
+          "A degenerate first object draw hid a valid second one");
+  view = choose_from({Role::gpu_world, Role::gpu_object, Role::gpu_world}, {0});
+  require(view.batch == Batch::world && view.draw == 2,
+          "A degenerate first world draw hid a valid later world draw");
+  view = choose_from({Role::gpu_world, Role::gpu_object}, {0});
+  require(view.batch == Batch::objects_only && view.draw == 1,
+          "A degenerate only world draw did not fall back to the object draw");
+  view = choose_from({Role::gpu_object, Role::gpu_world}, {0, 1});
+  require(view.batch == Batch::no_view && view.draw == Anchor::kNoDraw,
+          "A batch of degenerate models gave a shadow view");
 
   // Helper: one batch, optionally with casters in the region (map built).
   const auto batch = [](Anchor &anchor, Batch kind, bool has_casters) {
