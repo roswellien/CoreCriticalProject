@@ -1,6 +1,8 @@
 # Complete added mech source v1
 
 Use `games/mw3/mod-tools/complete_mech_builder.py` to build a complete added mech.
+Prepare its HD LOD pairs with the [mech model converter](mech-model-converter.md)
+from rigid Blender or GLB art and a versioned conversion project.
 The existing generic `pack_builder.py` retains its variant, visual-only and
 historical input contracts. Generic archive acceptance does not establish mech
 resource closure.
@@ -74,8 +76,12 @@ Admission checks:
   controls and real leg lengths. The constructor clones the library root's first
   child as the instance, and its first child as the distance render root; required
   controls must survive those actual subtrees. Parts follow the native hip,
-  torso, arm/hand and thigh/calf/foot hierarchy. Both LODs must carry every
-  definition/configuration firepoint beneath its owning part.
+  torso and arm/hand hierarchy. Thighs are children of `hip`, calves of their
+  corresponding thighs, and both foot controls are direct children of `hip`,
+  as in every stock controller (including Orion). The native solver reads and
+  writes hip-frame foot targets; calf-parented feet cannot be driven correctly
+  and are refused. Leg lengths are checked in the solver's rest frames.
+  Both LODs must carry every definition/configuration firepoint beneath its owning part.
 - Exactly two gameplay-dependent model bindings, LOD 0 and 1, using BWMESH4 and
   BWTEX1. Actual native payload readers validate indices/bindings; the shared
   prepared-mech solver validator checks required joints/references. Reference
@@ -93,6 +99,12 @@ Admission checks:
 - All payload files must have been traversed by admission. Opaque ZBD/ZIP banks,
   executable recipes and untraversed data refuse the build. License text is
   required. Authored overlays/effects cannot replace another mech's global names.
+
+Motion JSON keeps the historical Mech3AX field order: named rotation fields
+`x, y, z, w` are written in file order and read by the native sampler as
+`w, x, y, z`. To serialize native WXYZ samples, assign them to JSON XYZW fields
+in that order; identity is `{"x": 1, "y": 0, "z": 0, "w": 0}`. These field names
+are a file-format contract, not conventional quaternion component names.
 
 Owned names use `<model>_...`, with only the exact synthesized exceptions:
 `mech_<model>` for voice, `icon_<roster>_red/green/yellow/grey` for icons, and
