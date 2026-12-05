@@ -224,6 +224,177 @@ TEST(interp_a_step_placed_camera_never_keeps_a_draws_place) {
   zcls::node_destroy(other);
 }
 
+TEST(interp_parented_camera_blend_preserves_child_flags_and_world_cache) {
+  constexpr uint32_t kWorldStale = 0x20, kMark = 0x2000000;
+  zcls::interp::clear();
+  zcls::Node* parent = zcls::object3d_create();
+  zcls::Node* child = zcls::object3d_create();
+  // List 6 prepends, so the camera is visited before the child it marks.
+  zcls::Node* camera = zcls::camera_create();
+  EXPECT(parent != nullptr && child != nullptr && camera != nullptr);
+  if (!parent || !child || !camera) return;
+  zcls::node_link(parent, camera);
+  zcls::node_link(camera, child);
+  zcls::node_set_tree_valid(parent, 1);
+  zcls::object3d_set_translation(child, 2.0f, 0.0f, 0.0f);
+
+  zcls::camera_set_position(camera, 0.0f, 0.0f, 0.0f);
+  zcls::interp::settle_world_caches();
+  zcls::interp::record();
+  zcls::camera_set_position(camera, 8.0f, 0.0f, 0.0f);
+  zcls::interp::settle_world_caches();
+  zcls::interp::record();
+
+  auto* child_data = static_cast<zcls::Object3d*>(child->data);
+  const uint32_t flags_before = child_data->get<uint32_t>(0);
+  float world_before[12];
+  std::memcpy(world_before, child_data->floats(0x60), sizeof world_before);
+  EXPECT((flags_before & kWorldStale) == 0);
+  EXPECT((child->flags() & kMark) == 0);
+  EXPECT(near(world_before[9], 10.0f));
+
+  zcls::interp::apply(0.5f);
+  EXPECT(near(camera_x(camera), 4.0f));
+  EXPECT((child->flags() & kMark) != 0);
+  EXPECT((child_data->get<uint32_t>(0) & kWorldStale) != 0);
+  float world_position[3];
+  EXPECT(zcls::node_world_position(child, world_position) == 0);
+  EXPECT(near(world_position[0], 6.0f));
+  zcls::interp::restore();
+  EXPECT(child_data->get<uint32_t>(0) == flags_before);
+  EXPECT((child->flags() & kMark) == 0);
+  EXPECT(std::memcmp(child_data->floats(0x60), world_before, sizeof world_before) == 0);
+
+  zcls::camera_set_position(camera, 12.0f, 0.0f, 0.0f);
+  EXPECT((child_data->get<uint32_t>(0) & kWorldStale) != 0);
+  zcls::interp::settle_world_caches();
+  EXPECT((child_data->get<uint32_t>(0) & kWorldStale) == 0);
+  EXPECT(near(child_data->floats(0x60)[9], 14.0f));
+  zcls::interp::clear();
+  zcls::node_unlink(camera, child);
+  zcls::node_unlink(parent, camera);
+  zcls::node_delete(child);
+  zcls::node_delete(camera);
+  zcls::node_delete(parent);
+}
+
+TEST(interp_skips_unpurged_list_items) {
+  zcls::interp::clear();
+  zcls::Node* node = zcls::object3d_create();
+  EXPECT(node != nullptr);
+  if (!node) return;
+  zcls::ListItem* item = zcls::list_head(zcls::kAllNodes);
+  // Settling updates changed nodes, which would otherwise purge list 6.
+  const int32_t purge_enabled = zcls::lists().enabled;
+  zcls::lists().enabled = 0;
+  zcls::list_remove(zcls::kAllNodes, node);
+  EXPECT(item && item->node == nullptr);
+  zcls::interp::settle_world_caches();
+  zcls::interp::apply(0.5f);
+  zcls::interp::restore();
+  EXPECT(zcls::list_head(zcls::kAllNodes) == item);
+  zcls::lists().enabled = purge_enabled;
+  zcls::interp::clear();
+  zcls::node_delete(node);
+}
+
+// Ours (#823): the cockpit follows the camera again after the world pass,
+// marking the horizon subtree without walking it. Restore must undo those
+// marks so the next draw or step can invalidate its restored clean caches.
+TEST(interp_horizon_child_never_keeps_a_cache_from_another_camera_place) {
+  constexpr uint32_t kWorldStale = 0x20, kMark = 0x2000000;
+  for (int follower_slot : {2, 3}) {
+    // The real chain is horizon -> sky -> sunpoly. Also cover a group node
+    // and an inactive Object3d between the follower and its cached descendant.
+    for (int sky_kind : {0, 1, 2}) {
+      for (int draw_count : {1, 2}) {
+        zcls::interp::clear();
+        zcls::Node* camera = zcls::camera_create();
+        zcls::Node* horizon = zcls::object3d_create();
+        zcls::Node* sky = sky_kind == 1 ? zcls::node_alloc() : zcls::object3d_create();
+        zcls::Node* sun = zcls::object3d_create();
+        EXPECT(camera != nullptr && horizon != nullptr && sky != nullptr && sun != nullptr);
+        if (!camera || !horizon || !sky || !sun) return;
+        if (sky_kind == 1) sky->put<int32_t>(0x34, 6);
+        zcls::node_link(horizon, sky);
+        zcls::node_link(sky, sun);
+        for (zcls::Node* node : {horizon, sky, sun})
+          node->set_flags(node->flags() | 0x80004u);
+        if (sky_kind == 2) sky->set_flags(sky->flags() & ~4u);
+        auto* camera_data = static_cast<zcls::Camera*>(camera->data);
+        auto* horizon_data = static_cast<zcls::Object3d*>(horizon->data);
+        auto* sun_data = static_cast<zcls::Object3d*>(sun->data);
+        camera_data->nodes[follower_slot] = horizon;
+        zcls::camera_set_rotation(camera, 0.0f, 0.0f, 0.0f);
+        zcls::object3d_set_translation(horizon, -20.0f, 7.0f, 0.0f);
+        if (sky_kind != 1) zcls::object3d_set_translation(sky, 4.0f, 5.0f, 0.0f);
+        zcls::object3d_set_translation(sun, 2.0f, 3.0f, -10.0f);
+        zcls::interp::settle_world_caches();
+        const float sky_x = sky_kind == 1 ? 0.0f : 4.0f;
+        const float sky_y = sky_kind == 1 ? 0.0f : 5.0f;
+        EXPECT(near(sun_data->floats(0x60)[9], -18.0f + sky_x));
+        const uint32_t horizon_flags = horizon_data->get<uint32_t>(0);
+        const uint32_t sun_flags = sun_data->get<uint32_t>(0);
+
+        // Only the camera moves in these records; the subtree's clean world
+        // caches stay at the previous camera place until horizon_follow.
+        zcls::camera_set_position(camera, 0.0f, 8.0f, 0.0f);
+        zcls::interp::record();
+        zcls::camera_set_position(camera, 40.0f, 8.0f, 0.0f);
+        zcls::interp::record();
+        zcls::Camera* saved_camera = zcls::scene_walk().camera;
+        zcls::scene_walk().camera = camera_data;
+        zmth::Mat34 scratch;
+        zmth::push(&scratch);
+        for (int draw = 0; draw < draw_count; ++draw) {
+          const float alpha = draw == 0 ? 0.25f : 0.75f;
+          zcls::interp::apply(alpha);
+          EXPECT(zcls::camera_matrices(camera, camera_data, nullptr) == 0);
+          zcls::horizon_follow();
+          zcls::update_changed();
+          zmth::load_identity();
+          EXPECT(zcls::node_to_world(sun, 1) == 0);
+          EXPECT(near(sun_data->floats(0x60)[9], 40.0f * alpha + sky_x + 2.0f));
+          EXPECT(near(sun_data->floats(0x60)[10],
+                      (follower_slot == 2 ? 8.0f : 7.0f) + sky_y + 3.0f));
+          EXPECT(near(sun_data->floats(0x60)[11], -10.0f));
+          // The cockpit render_subtree follows again without walking the sky.
+          zcls::horizon_follow();
+          EXPECT((sun->flags() & kMark) != 0);
+          zcls::interp::restore();
+          EXPECT(near(camera_data->get<float>(0x14), 40.0f));
+          EXPECT(near(horizon_data->floats(0x30)[9], -20.0f));
+          EXPECT(horizon_data->get<uint32_t>(0) == horizon_flags);
+          EXPECT(sun_data->get<uint32_t>(0) == sun_flags);
+          EXPECT((sun->flags() & kMark) == 0);
+          EXPECT(near(sun_data->floats(0x60)[9], -18.0f + sky_x));
+        }
+        // Exercise the next step both immediately after one draw and after
+        // two consecutive draws, with no apply-side invalidation to hide a leak.
+        zcls::camera_set_position(camera, 50.0f, 8.0f, 0.0f);
+        EXPECT(zcls::camera_matrices(camera, camera_data, nullptr) == 0);
+        zcls::horizon_follow();
+        zcls::interp::settle_world_caches();
+        EXPECT((sun_data->get<uint32_t>(0) & kWorldStale) == 0);
+        EXPECT(near(sun_data->floats(0x60)[9], 52.0f + sky_x));
+        EXPECT(near(sun_data->floats(0x60)[10],
+                    (follower_slot == 2 ? 8.0f : 7.0f) + sky_y + 3.0f));
+        EXPECT(near(sun_data->floats(0x60)[11], -10.0f));
+        zmth::pop();
+        zcls::scene_walk().camera = saved_camera;
+        zcls::interp::clear();
+        camera_data->nodes[follower_slot] = nullptr;
+        zcls::node_unlink(sky, sun);
+        zcls::node_unlink(horizon, sky);
+        zcls::node_delete(sun);
+        zcls::node_delete(sky);
+        zcls::node_delete(horizon);
+        zcls::node_delete(camera);
+      }
+    }
+  }
+}
+
 // A node drawn at a blended place gets its sphere-stale bit (+0x2c bit 0)
 // before and after each draw, so every draw between two steps works out its
 // sphere from its own place; a node not blended keeps the bit as it was.
