@@ -11,18 +11,19 @@ struct RangeBackdrop {
 };
 std::array<RangeBackdrop, 2> range_backdrops{};
 RangeBackdrop *recording_backdrop{};
-bool recording_backdrop_load_{};
 unsigned range_backdrop_width{}, range_backdrop_height{};
 
+void destroy_backdrop(RangeBackdrop &sky) {
+    if (sky.framebuffer)
+        f.vkDestroyFramebuffer(device, sky.framebuffer, nullptr);
+    destroy_range_image(sky.color);
+    destroy_range_image(sky.depth);
+    sky = {};
+}
+
 void destroy_range_backdrops() {
-    for (auto &sky : range_backdrops) {
-        if (sky.framebuffer)
-            f.vkDestroyFramebuffer(device, sky.framebuffer, nullptr);
-        destroy_range_image(sky.color);
-        destroy_range_image(sky.depth);
-        sky = {};
-    }
-    flare_sky_generation_ = 0;
+    for (auto &sky : range_backdrops)
+        destroy_backdrop(sky);
     range_backdrop_width = range_backdrop_height = 0;
 }
 
@@ -38,11 +39,15 @@ void destroy_range_image(Image &image) {
 
 void ensure_range_backdrop(unsigned index, bool depth = true) {
     if (range_backdrop_width != rw || range_backdrop_height != rh) {
-        destroy_range_backdrops();
+        for (auto &sky : range_backdrops)
+            destroy_backdrop(sky);
         range_backdrop_width = rw;
         range_backdrop_height = rh;
     }
-    auto &sky = range_backdrops.at(index);
+    ensure_backdrop(range_backdrops.at(index), depth, 0);
+}
+
+void ensure_backdrop(RangeBackdrop &sky, bool depth, VkImageUsageFlags depth_usage) {
     if (!sky.color.image)
         image(sky.color.image, sky.color.memory, sky.color.view, rw, rh, VK_FORMAT_R8G8B8A8_UNORM,
               VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
@@ -52,8 +57,8 @@ void ensure_range_backdrop(unsigned index, bool depth = true) {
         return;
     if (!sky.depth.image)
         image(sky.depth.image, sky.depth.memory, sky.depth.view,
-              rw, rh, VK_FORMAT_D32_SFLOAT, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
-                  (index == 0 ? lens_flare_depth_usage() : 0),
+              rw, rh, VK_FORMAT_D32_SFLOAT,
+              VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | depth_usage,
               VK_IMAGE_ASPECT_DEPTH_BIT);
     const VkImageView views[]{sky.color.view, sky.depth.view};
     VkFramebufferCreateInfo info{VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO};
@@ -159,6 +164,55 @@ bool copy_zoom_backdrop(const Scene &scene, bool upload) {
     return true;
 }
 
+template <typename IncludeDraw>
+void replay_backdrop(Scene &original, RangeBackdrop &destination,
+                     const std::array<float, 4> &clear_color, IncludeDraw include_draw) {
+    Scene capture{};
+    capture.width = original.width;
+    capture.height = original.height;
+    capture.has_depth = true;
+    capture.detail_settings = original.detail_settings;
+    capture.detail_time = original.detail_time;
+    Clear clear{};
+    clear.flags = 3;
+    std::copy(clear_color.begin(), clear_color.end(), clear.color);
+    clear.rects.push_back({{0, 0}, {capture.width, capture.height}});
+    capture.clears.push_back(std::move(clear));
+    capture.order.push_back({true, 0});
+    for (const auto &o : original.order) {
+        if (o.clear || !include_draw(original.draws[o.index]))
+            continue;
+        auto draw = original.draws[o.index];
+        const auto offset = size_t(draw.first) * 32, size = size_t(draw.count) * 32;
+        if (offset > original.vertices.size() || size > original.vertices.size() - offset)
+            throw std::runtime_error("Backdrop TL vertex range is invalid");
+        draw.first = unsigned(capture.vertices.size() / 32);
+        draw.emission_index = mw34::submission::DrawEmissions::none;
+        capture.vertices.insert(capture.vertices.end(), original.vertices.begin() + offset,
+                                original.vertices.begin() + offset + size);
+        capture.order.push_back({false, unsigned(capture.draws.size())});
+        capture.draws.push_back(std::move(draw));
+    }
+    struct Scope {
+        Renderer &r;
+        Scene &original, &capture;
+        bool attachment, dirty;
+        Scope(Renderer &r, Scene &original, Scene &capture, RangeBackdrop &destination)
+            : r(r), original(original), capture(capture), attachment(r.in_attachment_layout),
+              dirty(r.quality_world_dirty) {
+            original.textures.swap(capture.textures);
+            r.recording_backdrop = &destination;
+        }
+        ~Scope() {
+            r.recording_backdrop = nullptr;
+            r.in_attachment_layout = attachment;
+            r.quality_world_dirty = dirty;
+            original.textures.swap(capture.textures);
+        }
+    } scope(*this, original, capture, destination);
+    render_scene(capture, false, false);
+}
+
 void capture_range_backdrops(Scene &original, bool upload) {
     for (auto &sky : range_backdrops)
         sky.view = {};
@@ -167,14 +221,12 @@ void capture_range_backdrops(Scene &original, bool upload) {
         return;
     if (copy_zoom_backdrop(original, upload))
         return;
-    // Range color needs an unambiguous background for the packet. Flare depth
-    // can replay only the main view's depth-writing sky, independent of color.
+    // Range color needs an unambiguous background for the packet.
     bool emitted = false;
     bool range_eligible = true;
     std::array<float, 4> clear_color{};
     std::array<const ::platform::ProducerView *, 2> views{};
     std::array<bool, 2> ambiguous{};
-    std::uint64_t flare_view = 0;
     for (const auto &o : original.order) {
         if (o.clear) {
             const auto &clear = original.clears[o.index];
@@ -201,9 +253,6 @@ void capture_range_backdrops(Scene &original, bool upload) {
             range_eligible = false;
             continue;
         }
-        if (flare_sky_requested_ && d.native_sky && !d.model && d.count &&
-            d.key.zenable && d.key.zwrite && id == 1)
-            flare_view = v.producer_generation;
         if (d.model || d.key.blend ||
             (views[id - 1] && !::platform::same_producer_view_bits(*views[id - 1], v)))
             ambiguous[id - 1] = true;
@@ -215,74 +264,15 @@ void capture_range_backdrops(Scene &original, bool upload) {
               return uses_world_range(original, draw) && !draw.key.blend &&
                      ::platform::same_producer_view_bits(*views[id], draw.producer_view);
             });
-        const bool for_flare = id == 0 && flare_view;
-        if (!for_range && !for_flare)
+        if (!for_range)
             continue;
         ensure_range_backdrop(id);
-        // Texture/staging flushes can split the same sky layer across packets.
-        const bool continue_flare = for_flare && !for_range && flare_sky_generation_ == flare_view;
-        Scene capture{};
-        capture.width = original.width;
-        capture.height = original.height;
-        capture.has_depth = true;
-        capture.detail_settings = original.detail_settings;
-        capture.detail_time = original.detail_time;
-        if (!continue_flare) {
-            Clear clear{};
-            clear.flags = 3;
-            std::copy(clear_color.begin(), clear_color.end(), clear.color);
-            clear.rects.push_back({{0, 0}, {capture.width, capture.height}});
-            capture.clears.push_back(std::move(clear));
-            capture.order.push_back({true, 0});
-        }
-        for (const auto &o : original.order) {
-            if (o.clear)
-                continue;
-            const auto &source = original.draws[o.index];
-            const bool range_draw = for_range &&
-                (source.native_sky || source.sky == 1 || source.sky == 2) &&
-                ::platform::same_producer_view_bits(*views[id], source.producer_view);
-            const bool flare_draw = for_flare && source.native_sky && !source.model && source.count &&
-                source.key.zenable && source.key.zwrite &&
-                source.producer_view.producer_generation == flare_view;
-            if (for_range ? !range_draw : !flare_draw)
-                continue;
-            auto draw = source;
-            const auto offset = size_t(draw.first) * 32, size = size_t(draw.count) * 32;
-            if (offset > original.vertices.size() || size > original.vertices.size() - offset)
-                throw std::runtime_error("Range backdrop TL vertex range is invalid");
-            draw.first = unsigned(capture.vertices.size() / 32);
-            draw.emission_index = mw34::submission::DrawEmissions::none;
-            capture.vertices.insert(capture.vertices.end(), original.vertices.begin() + offset,
-                                    original.vertices.begin() + offset + size);
-            capture.order.push_back({false, unsigned(capture.draws.size())});
-            capture.draws.push_back(std::move(draw));
-        }
-        range_backdrops[id].resident = false;
-        struct Scope {
-            Renderer &r;
-            Scene &original, &capture;
-            bool attachment, dirty;
-            Scope(Renderer &r, Scene &original, Scene &capture, RangeBackdrop &destination,
-                  bool load)
-                : r(r), original(original), capture(capture), attachment(r.in_attachment_layout),
-                  dirty(r.quality_world_dirty) {
-                original.textures.swap(capture.textures);
-                r.recording_backdrop = &destination;
-                r.recording_backdrop_load_ = load;
-            }
-            ~Scope() {
-                r.recording_backdrop = nullptr;
-                r.recording_backdrop_load_ = false;
-                r.in_attachment_layout = attachment;
-                r.quality_world_dirty = dirty;
-                original.textures.swap(capture.textures);
-            }
-        } scope(*this, original, capture, range_backdrops[id], continue_flare);
-        render_scene(capture, false, false);
-        if (for_range)
-            range_backdrops[id].view = *views[id];
-        if (id == 0)
-            flare_sky_generation_ = for_flare ? flare_view : 0;
+        auto &destination = range_backdrops[id];
+        destination.resident = false;
+        replay_backdrop(original, destination, clear_color, [&](const Draw &source) {
+            return (source.native_sky || source.sky == 1 || source.sky == 2) &&
+                   ::platform::same_producer_view_bits(*views[id], source.producer_view);
+        });
+        destination.view = *views[id];
     }
 }

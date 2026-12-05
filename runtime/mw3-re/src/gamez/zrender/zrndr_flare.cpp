@@ -36,7 +36,8 @@ FlareHooks& flare_hooks() {
 }
 
 // Mech3.exe 1.2 @ 0x00567420
-void flare_add(const float world[3], const float screen[3], uint32_t color, const uint8_t* light) {
+void flare_add(const float world[3], const float screen[3], uint32_t color, const uint8_t* light,
+               LampIdentity lamp) {
   Flares& f = g_flares;
   if (f.count >= Flares::kMax) return;
   Flare& r = f.list[f.count];
@@ -44,6 +45,7 @@ void flare_add(const float world[3], const float screen[3], uint32_t color, cons
   r.screen[0] = screen[0], r.screen[1] = screen[1], r.screen[2] = screen[2];
   r.color = color;
   r.light = light;
+  r.lamp = lamp;
   ++f.count;
 }
 

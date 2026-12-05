@@ -11,11 +11,22 @@ namespace platform { struct ProducerView; }
 
 namespace zrndr {
 
-struct Flare {              // 0x20 bytes (0x007fb304 + 0x20 i)
+struct LampIdentity {
+  uint64_t node_life{}, model_light_life{};
+  uint32_t light_index{}, vertex_index{};
+
+  bool operator==(const LampIdentity& other) const {
+    return node_life == other.node_life && model_light_life == other.model_light_life &&
+           light_index == other.light_index && vertex_index == other.vertex_index;
+  }
+};
+
+struct Flare {              // Guest layout: 0x20 bytes (0x007fb304 + 0x20 i)
   float world[3];           // +0x00  the light in world space (camera space by 0x0073fc00)
   float screen[3];          // +0x0c  x, y and the priority-biased depth of its point
   uint32_t color;           // +0x18  the light's colour (low word)
   const uint8_t* light;     // +0x1c  the light's +0x30: +0x0c on, +0x14 full, +0x18 gone
+  LampIdentity lamp;        // Host only. A zero node life excludes backdrop lights.
 };
 
 struct Flares {
@@ -33,7 +44,7 @@ struct FlareHooks {
   // The square each of the four goes through; unset, draw_sprite (0x00567720).
   void (*sprite)(const float screen[3], const zimg::TextureEntry* texture, float half_size, float alpha,
                  int32_t colored) = nullptr;
-  // Capture the main world's source range before zoom/cockpit passes append to the list.
+  // Composite the main world's source range after its draws and before zoom/cockpit.
   void (*world)(const platform::ProducerView& view, int32_t first, int32_t end) = nullptr;
   // Return true to take over the entire flare stage, including occlusion.
   bool (*frame)() = nullptr;
@@ -43,7 +54,8 @@ FlareHooks& flare_hooks();
 // Mech3.exe 1.2 @ 0x00567420 (ECX world point, EDX screen point, color,
 // light +0x30): one more flare, while there is room. The software path's
 // depth rescale ([0x0074a3c4], [0x0074a3c0]) is not ported.
-void flare_add(const float world[3], const float screen[3], uint32_t color, const uint8_t* light);
+void flare_add(const float world[3], const float screen[3], uint32_t color, const uint8_t* light,
+               LampIdentity lamp = {});
 int32_t flare_count();  // 0x005674d0
 void flares_clear();    // 0x00567570
 // Mech3.exe 1.2 @ 0x00567650 (ECX the first): from it on, the flares whose

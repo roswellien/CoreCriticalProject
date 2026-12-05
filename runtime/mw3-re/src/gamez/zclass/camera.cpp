@@ -1763,7 +1763,7 @@ int render_world(Node* camera_node, int32_t after) {
       ? zvid::capture_producer_view() : platform::ProducerView{};
   render_scene(world, camera_node, g_walk.camera);
   if (g_hooks.puffers) g_hooks.puffers(g_hooks.ctx);
-  if (zrndr::flare_hooks().world) zrndr::flare_hooks().world(flare_view, first_flare, zrndr::flare_count());
+  const int32_t end_flare = zrndr::flare_count();
   producer_view.end_emission();
   zmth::pop();
   if (g_hooks.flush_transparent) g_hooks.flush_transparent(g_hooks.ctx);
@@ -1772,6 +1772,7 @@ int render_world(Node* camera_node, int32_t after) {
   if (g_hooks.flush_overlay) g_hooks.flush_overlay(g_hooks.ctx);
   if (g_hooks.draw_quad) g_hooks.draw_quad(g_hooks.ctx);
   if (g_hooks.end_scene) g_hooks.end_scene(g_hooks.ctx);
+  if (zrndr::flare_hooks().world) zrndr::flare_hooks().world(flare_view, first_flare, end_flare);
   // With more than one camera, the window's polygon list (+0x40, 0x34
   // each, +0xe0 count with bit 31 on) gives the rects to repaint.
   if (list_count(kCameras) <= 1) return 0;

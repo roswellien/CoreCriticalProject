@@ -237,6 +237,9 @@ class Mw3ReLaunchPlanTests(unittest.TestCase):
             self.assertTrue(expected["ok"])
             self.assertNotIn("--cc-lens-flare", expected["argv"])
             self.assertNotIn("--cc-flare-style", expected["argv"])
+            for field, value in (("flare_style", "original"), ("lens_flare", True)):
+                with self.subTest(schema=schema, field=field):
+                    self.assertEqual(plan({**request, field: value}), expected)
             for style in ("modern", "original", None):
                 for value in (True, False, "on", 0, None):
                     legacy = dict(request, flare_style=style, lens_flare=value)

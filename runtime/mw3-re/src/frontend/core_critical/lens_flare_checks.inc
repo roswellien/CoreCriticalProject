@@ -22,7 +22,10 @@ void check_lens_flare_policy() {
   }
   assets = {};
   assets.lens_flare_explicit = true;
-  require(!assets.empty(), "An explicit flare override must require the Vulkan backend");
+  for (const bool value : {false, true}) {
+    assets.lens_flare = value;
+    require(!assets.empty(), "An explicit flare override must require the Vulkan backend");
+  }
   ::platform::ProducerView view{};
   view.canvas_available = true;
   view.canvas = {10, 20, 400, 200};
@@ -85,15 +88,18 @@ void check_lens_flare_policy() {
           "A night sky enabled sun glare even with a governed sun light");
 
   flare::LampSlots slots;
-  slots.begin_frame();
-  require(slots.touch(0) == true && slots.touch(1) == true && !slots.touch(0).has_value(),
-          "New lamp slots did not start at zero or allowed duplicates");
-  slots.finish_frame();
-  slots.begin_frame();
-  require(slots.touch(1) == false, "A continuing lamp lost its history");
-  slots.finish_frame();
-  slots.begin_frame();
-  require(slots.touch(0) == true, "A reappearing lamp reused stale visibility");
+  const zrndr::LampIdentity first{1, 1, 0, 0}, shared{2, 1, 0, 0}, chasing{2, 1, 0, 1};
+  const auto initial = slots.assign({first, shared, chasing});
+  require(initial[0].reset && initial[1].reset && initial[2].reset &&
+              initial[0].index != initial[1].index && initial[1].index != initial[2].index,
+          "Shared model lights and chasing vertices must have separate history");
+  const zrndr::LampIdentity replacement{2, 2, 0, 0};
+  const auto next = slots.assign({replacement, chasing});
+  require(next[0].reset && !next[1].reset && next[1].index == initial[2].index,
+          "A replaced model reused history or a continuing lamp lost its slot");
+  slots.assign({});
+  const auto resumed = slots.assign({first, chasing});
+  require(resumed[0].reset && resumed[1].reset, "A reappearing lamp reused stale visibility");
 }
 
 void check_lens_flare_depth() {
@@ -106,18 +112,21 @@ void check_lens_flare_depth() {
   renderer.set_lens_flare_sky(true);
   constexpr unsigned width = 128, height = 96;
   std::uint64_t generation = 0;
-  const auto draw = [&](unsigned blocked, bool lamp, bool reset, float weight) {
+  enum class SkyPackets { single, split, range_only_after_sky };
+  const auto draw = [&](vk::Renderer &target, unsigned blocked, bool lamp, bool reset,
+                        float weight, SkyPackets sky_packets = SkyPackets::single,
+                        flare::Point uv = {.5f, .5f}) {
+    const auto emission_records = target.emission_draw_records;
     vk::Scene scene{};
     scene.width = width;
     scene.height = height;
     scene.has_depth = true;
     scene.clears.push_back({3, {0, 0, 0, 1}, 0, {{{0, 0}, {width, height}}}});
     scene.order.push_back({true, 0});
-    // Sky has a nonzero reversed depth in the live renderer. A fabricated sky
-    // surface here exercises the same GPU capture and comparison, with an
-    // independent, nearer depth-only occluder covering part of the sample disc.
-    const auto corner = [](float x, float y) {
-      return ::platform::TLVertex{x, y, .1f, 1, 0xff000000, 0, 0, 0};
+    // A sun samples the reference sky at nonzero depth. A lamp samples
+    // terrain behind it, with a nearer occluder covering part of the disc.
+    const auto corner = [lamp](float x, float y) {
+      return ::platform::TLVertex{x, y, lamp ? .15f : .1f, 1, 0xff000000, 0, 0, 0};
     };
     const ::platform::TLVertex vertices[] = {
         corner(-1, -1), corner(width, -1), corner(-1, height),
@@ -133,40 +142,94 @@ void check_lens_flare_depth() {
     sky.push.mode[0] = 2;
     sky.push.mode[1] = sky.push.mode[2] = 2;
     sky.scissor = {{0, 0}, {width, height}};
-    sky.native_sky = true;
+    sky.native_sky = !lamp;
     sky.producer_view.present = true;
     sky.producer_view.purpose = ::platform::ProducerPurpose::MainWorld;
     sky.producer_view.producer_generation = ++generation;
     sky.producer_view.mission_epoch = 1;
+    if (sky_packets == SkyPackets::split)
+      sky.scissor.extent.width = 3 * width / 4;
     scene.draws.push_back(sky);
     scene.order.push_back({false, 0});
+    if (sky_packets != SkyPackets::single) {
+      target.render(scene, false, false);
+      scene.clears.clear();
+      scene.order = {{false, 0}, {false, 1}};
+      auto &later_sky = scene.draws.front();
+      later_sky.scissor = {{3 * width / 4, 0}, {width / 4, height}};
+      if (sky_packets == SkyPackets::range_only_after_sky)
+        later_sky.key.zwrite = false;
+      auto terrain = later_sky;
+      terrain.native_sky = false;
+      terrain.key.zwrite = true;
+      scene.draws.push_back(terrain);
+    }
     if (blocked) {
       scene.clears.push_back({2, {}, .8f, {{{0, 0}, {blocked, height}}}});
-      scene.order.push_back({true, 1});
+      scene.order.push_back({true, unsigned(scene.clears.size() - 1)});
     }
-    renderer.render(scene, false, false);
+    target.render(scene, false, false);
+    // Split cases submit three live draws and the existing range color backdrop.
+    const unsigned expected_records = sky_packets == SkyPackets::single ? 1 : 4;
+    require(target.emission_draw_records - emission_records == expected_records,
+            "Flare sky depth must not submit a second scene");
     flare::Frame frame;
-    frame.sources.push_back({{.5f, .5f}, {1, .8f, .5f}, lamp ? .25f : 0.f,
+    frame.sources.push_back({uv, {1, .8f, .5f}, lamp ? .25f : 0.f,
                              1, lamp ? 1U : 0U, reset});
     frame.world_view = generation;
     frame.weight = weight;
-    renderer.draw_lens_flares(frame);
+    target.draw_lens_flares(frame);
+    if (target.fxaa_enabled()) {
+      require(target.fxaa_passes == 0, "A flare ran FXAA before the 3D HUD");
+      vk::Scene panel{};
+      panel.width = width;
+      panel.height = height;
+      panel.has_depth = true;
+      panel.vertices.assign(bytes, bytes + sizeof(vertices));
+      auto draw = sky;
+      draw.native_sky = false;
+      draw.scissor.extent.width = width / 4;
+      panel.draws.push_back(draw);
+      panel.order.push_back({false, 0});
+      target.render(panel, false, false);
+      panel.hud = true;
+      target.render(panel, false, false);
+      require(target.fxaa_passes == 1, "The first HUD packet must finish world FXAA once");
+    }
     std::vector<std::uint8_t> pixels;
     unsigned w = 0, h = 0;
-    renderer.capture_fullres_bgra(pixels, w, h);
-    require(w == 2 * width && h == height && pixels.size() == std::size_t(w) * h * 4,
-            "Lens flare output did not retain the asymmetric SSAA raster");
-    return int(pixels[(std::size_t(h / 2) * w + w / 2) * 4 + 2]);
+    target.capture_fullres_bgra(pixels, w, h);
+    require(w == target.sample_grid().x * width && h == height &&
+                pixels.size() == std::size_t(w) * h * 4,
+            "Lens flare output did not retain the render raster");
+    const auto red = [&](unsigned x, unsigned y) {
+      return int(pixels[(std::size_t(y) * w + x) * 4 + 2]);
+    };
+    if (uv.x != .5f) {
+      const unsigned ghost_x = unsigned((uv.x + (.5f - uv.x) * 1.66f) * w);
+      require(red(ghost_x, h / 2 + 2) > red(ghost_x, h / 2) && red(ghost_x, h / 2 + 6) == 0,
+              "The off-center sun did not produce a ghost rim across the screen center");
+    }
+    return red(unsigned(uv.x * w), unsigned(uv.y * h));
   };
   for (const bool lamp : {false, true}) {
-    const int clear = draw(0, lamp, true, 1.f);
-    const int covered = draw(width, lamp, false, .5f);
-    const int half = draw(width / 2, lamp, true, 1.f);
-    const int hidden = draw(width, lamp, true, 1.f);
+    const int clear = draw(renderer, 0, lamp, true, 1.f);
+    const int covered = draw(renderer, width, lamp, false, .5f);
+    const int half = draw(renderer, width / 2, lamp, true, 1.f);
+    const int hidden = draw(renderer, width, lamp, true, 1.f);
     require(clear > 20 && covered > 0 && hidden == 0 &&
                 std::abs(covered * 2 - clear) <= 2 && half > clear / 3 && half < 2 * clear / 3,
             "GPU flare visibility did not respond to fractional depth coverage and history");
   }
+  for (const auto packets : {SkyPackets::split, SkyPackets::range_only_after_sky})
+    require(draw(renderer, 0, false, true, 1.f, packets) > 20,
+            "A range backdrop packet erased the main view's sky depth");
+  require(draw(renderer, 0, false, true, 1.f, SkyPackets::single, {.14f, .5f}) > 20,
+          "The off-center sun flare disappeared");
+
+  vk::Renderer fxaa(vk::Renderer::ColorTarget::rgba8, {}, {1, 1, 1, true},
+                    false, {}, false, config);
+  require(draw(fxaa, 0, true, true, 1.f) > 20, "FXAA removed the lamp flare");
 }
 
 void check_lens_flare_host(SDL_Window *window, sdlfe::RendererBackend backend) {
@@ -210,7 +273,7 @@ void check_lens_flare_host(SDL_Window *window, sdlfe::RendererBackend backend) {
   zrndr::flares().on = 1;
   const float world_point[]{0, 0, 4};
   const float screen_point[]{64, 48, .25f};
-  zrndr::flare_add(world_point, screen_point, 0xffff, light.raw + 0x30);
+  zrndr::flare_add(world_point, screen_point, 0xffff, light.raw + 0x30, {1, 1, 0, 0});
   zrndr::flare_hooks().sprite = [](const float *, const zimg::TextureEntry *, float, float, int32_t) {
     ++guest_sprites;
   };
@@ -233,6 +296,11 @@ void check_lens_flare_host(SDL_Window *window, sdlfe::RendererBackend backend) {
     assets.dynamic_lighting = test.dynamic_lighting;
     assets.lens_flare_explicit = test.override_explicit;
     assets.lens_flare = test.override_value;
+    const bool check_sun = test.dynamic_lighting && !test.override_explicit;
+    if (check_sun) {
+      assets.lighting = "flat";
+      assets.sun_explicit = assets.sun_shadows_explicit = true;
+    }
     auto renderer = make_check_renderer(window, backend, {}, assets);
     zvid::set_render3d(renderer.get());
     renderer->set_viewport(0, 0, 128, 96);
@@ -244,17 +312,55 @@ void check_lens_flare_host(SDL_Window *window, sdlfe::RendererBackend backend) {
     view.producer_generation = view.mission_epoch = 1;
     view.projection.near_z = 1;
     guest_sprites = 0;
+    zrndr::flares_clear();
+    const float left[]{32, 48, .25f}, right[]{96, 48, .25f};
+    zrndr::flare_add(world_point, left, 0xffff, light.raw + 0x30, {1, 1, 0, 0});
+    zrndr::flare_add(world_point, screen_point, 0xffff, light.raw + 0x30, {2, 1, 0, 0});
+    zrndr::flare_add(world_point, right, 0xffff, light.raw + 0x30, {2, 1, 0, 1});
     renderer->clear(true, 0, 0, 0);
-    zrndr::flare_hooks().world(view, 0, 1);
+    zrndr::flare_hooks().world(view, 0, zrndr::flare_count());
     zcls::camera_draw_flares(&camera, 0);
     std::vector<std::uint32_t> pixels;
     int w = 0, h = 0;
     require(renderer->read_back(&pixels, &w, &h), "Lens flare fixture did not read back a frame");
-    const bool lit = std::any_of(pixels.begin(), pixels.end(),
-                                 [](std::uint32_t pixel) { return (pixel & 0xffffff) != 0; });
     require(guest_sprites == 0, "A Core Critical frame emitted original flare sprites");
-    require(lit == test.enabled,
-            "The host flare did not honor dynamic lighting or the development override");
+    const auto lit_at = [&](int x, int y) {
+      return (pixels[std::size_t(y) * w + x] & 0xffffff) != 0;
+    };
+    for (const auto x : {w / 4, w / 2, 3 * w / 4}) {
+      const bool lit = lit_at(x, h / 2);
+      require(lit == test.enabled,
+              "The host flare dropped a lamp or ignored its lighting configuration");
+    }
+    if (check_sun) {
+      zcls::Node horizon{};
+      std::memcpy(horizon.raw, "horizon", sizeof("horizon"));
+      zcls::Node *parents[] = {&horizon};
+      lamp.parents = parents;
+      view.camera[6] = 1;  // Positive sun X. Zero lateral projections center it.
+      view.projection.fx_near = view.projection.fy_near = 1;
+      view.projection.cx = 64;
+      view.projection.cy = 48;
+      struct SunCase {
+        int mission;
+        const char *name;
+        bool has_horizon, visible;
+      };
+      const SunCase sun_cases[] = {{1, "sunpoly", true, true}, {1, "sunpoly", false, false},
+                                  {1, "other", true, false}, {2, "sunpoly", true, false}};
+      for (const auto &sun : sun_cases) {
+        std::memcpy(lamp.raw, sun.name, std::strlen(sun.name) + 1);
+        lamp.put<int32_t>(0x54, sun.has_horizon ? 1 : 0);
+        renderer->mission_scene_changed({0, sun.mission}, true);
+        renderer->clear(true, 0, 0, 0);
+        zrndr::flare_hooks().world(view, 0, 0);
+        require(renderer->read_back(&pixels, &w, &h), "Sun flare fixture did not read back a frame");
+        require(lit_at(w / 2, h / 2) == sun.visible,
+                "Sun glare did not follow the mission's policy and horizon ancestry");
+      }
+      lamp.put<int32_t>(0x54, 0);
+      lamp.parents = nullptr;
+    }
     zvid::set_render3d(nullptr);
   }
 }

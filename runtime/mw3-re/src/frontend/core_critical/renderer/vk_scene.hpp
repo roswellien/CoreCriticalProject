@@ -1267,7 +1267,7 @@ public:
   }
   std::uint64_t fxaa_passes{}, af_samplers{}, mip_levels_uploaded{}, menu_ripple_passes{};
   void set_lens_flare_sky(bool enabled) {
-    flare_sky_requested_ = enabled;
+    flare_sky_requested_ = enabled && bridge_config.lens_flare;
     flare_sky_generation_ = 0;
     flare_history_ready_ = false;
   }
@@ -2503,21 +2503,18 @@ private:
       }
     }
     if (recording_backdrop) {
-      const bool load = recording_backdrop_load_;
-      barrier(recording_backdrop->color.image,
-              load ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_UNDEFINED,
+      barrier(recording_backdrop->color.image, VK_IMAGE_LAYOUT_UNDEFINED,
               VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-              load ? VK_ACCESS_SHADER_READ_BIT : 0,
+              0,
               VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
-              load ? VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+              VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
               VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
               VK_IMAGE_ASPECT_COLOR_BIT);
-      barrier(recording_backdrop->depth.image,
-              load ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_UNDEFINED,
+      barrier(recording_backdrop->depth.image, VK_IMAGE_LAYOUT_UNDEFINED,
               VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
-              load ? VK_ACCESS_SHADER_READ_BIT : 0,
+              0,
               VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
-              load ? VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+              VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
               VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
               VK_IMAGE_ASPECT_DEPTH_BIT);
     } else if (!upload_in) {
@@ -2600,6 +2597,11 @@ private:
     VkDeviceSize zero = 0;
     f.vkCmdBindVertexBuffers(cmd, 0, 1, &vertexBuffer.buffer, &zero);
     VkBuffer boundVertices = vertexBuffer.buffer;
+    const bool capture_flare_sky = flare_sky_requested_ && !recording_backdrop &&
+        reconstruction_stage == ReconstructionStage::normal && rgba && s.has_depth &&
+        !s.hud && !s.frontend_canvas && !s.guest_surface_write && !s.pom_diagnostic_mode;
+    std::vector<FlareSkyDraw> flare_sky_draws;
+    std::uint64_t flare_sky_generation = 0;
     // Coalesce only adjacent complete TL triangle lists. All effective
     // GPU inputs must match bit-for-bit; never cross clears or model draws.
     // The shaders use vertex attributes, not primitive/draw IDs.
@@ -2692,10 +2694,10 @@ private:
 
       const VkPipelineLayout layout =
           (model || lit) ? modelLayout : pipelineLayout;
-      f.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
-                          pipeline(d.key, model, d.model && d.model->world, lit,
-                                   d.model && d.model->gpu_vertices,
-                                   (d.push.mode[3] & 0x80000000U) != 0));
+      const auto draw_pipeline = pipeline(d.key, model, d.model && d.model->world, lit,
+                                         d.model && d.model->gpu_vertices,
+                                         (d.push.mode[3] & 0x80000000U) != 0);
+      f.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, draw_pipeline);
       f.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0,
                                 1, &drawSets[o.index], 0, nullptr);
       if (lit) {
@@ -2799,6 +2801,13 @@ private:
                              VK_SHADER_STAGE_VERTEX_BIT |
                                  VK_SHADER_STAGE_FRAGMENT_BIT,
                              0, sizeof(tl), &tl);
+        if (capture_flare_sky && d.native_sky && d.key.zenable && d.key.zwrite &&
+            view.present && view.purpose == ::platform::ProducerPurpose::MainWorld &&
+            view.producer_generation &&
+            (!flare_sky_generation || flare_sky_generation == view.producer_generation)) {
+          flare_sky_generation = view.producer_generation;
+          flare_sky_draws.push_back({tl, draw_pipeline, o.index, vertexCount, lit});
+        }
       }
       if (d.model && !d.model->geometry->indices.empty())
         f.vkCmdDrawIndexed(cmd, vertexCount, 1, d.first, 0, 0);
@@ -2814,17 +2823,14 @@ private:
       }
     }
     f.vkCmdEndRenderPass(cmd);
+    if (!flare_sky_draws.empty())
+      record_flare_sky_depth(s, flare_sky_draws, flare_sky_generation,
+                             drawSets, drawNormalSets, sunSet);
     if (recording_backdrop) {
       barrier(recording_backdrop->color.image, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
               VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
               VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
               VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_IMAGE_ASPECT_COLOR_BIT);
-      if (flare_sky_requested_ && recording_backdrop == &range_backdrops[0])
-        barrier(recording_backdrop->depth.image, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
-                VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL,
-                VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
-                VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
-                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_IMAGE_ASPECT_DEPTH_BIT);
     }
     const bool writes_color =
         std::any_of(s.draws.begin(), s.draws.end(),

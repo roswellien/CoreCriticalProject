@@ -1,4 +1,6 @@
 void present() override {
+  if (bridge_config_.lens_flare && !std::exchange(flare_world_drawn_, false))
+    reset_lens_flare_history();
   auto* benchmark = benchmark_run_ && benchmark_run_->armed() ? benchmark_run_ : nullptr;
   const auto playback_time = std::exchange(benchmark_time_, std::nullopt);
   const auto reject = [&](const char* reason) {

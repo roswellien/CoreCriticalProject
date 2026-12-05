@@ -8,8 +8,121 @@ VkShaderModule flare_compute_shader_{}, flare_vertex_{}, flare_fragment_{};
 bool flare_history_ready_{}, flare_sky_requested_{};
 std::uint64_t flare_sky_generation_{};
 
+struct FlareSkyDraw {
+  TlPush push;
+  VkPipeline pipeline;
+  unsigned index, count;
+  bool lit;
+};
+struct FlareSkyTarget {
+  RangeBackdrop backdrop;
+  unsigned width{}, height{};
+};
+std::array<FlareSkyTarget, 2> flare_sky_targets_{};
+unsigned flare_sky_target_{};
+
 VkImageUsageFlags lens_flare_depth_usage() const {
   return bridge_config.lens_flare ? VK_IMAGE_USAGE_SAMPLED_BIT : 0;
+}
+
+void destroy_flare_sky_targets() {
+  for (auto &target : flare_sky_targets_)
+    destroy_backdrop(target.backdrop);
+  flare_sky_generation_ = 0;
+}
+
+void record_flare_sky_depth(const Scene &scene, const std::vector<FlareSkyDraw> &sky_draws,
+                           std::uint64_t generation, const std::vector<VkDescriptorSet> &materials,
+                           const std::vector<VkDescriptorSet> &normals, VkDescriptorSet sun_set) {
+  // Use the live packet's vertices and material bindings so cutouts and depth
+  // match, without submitting another scene or preparing any lighting state.
+  const unsigned target_index = reduced_world_active ? 1 : 0;
+  auto &target = flare_sky_targets_[target_index];
+  auto &sky = target.backdrop;
+  ensure_backdrop(sky, true, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                                 VK_IMAGE_USAGE_TRANSFER_DST_BIT);
+  target.width = rw;
+  target.height = rh;
+
+  constexpr auto sampled = VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
+  constexpr auto attachment = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+  constexpr auto depth_stages = VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
+                                VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
+  constexpr auto depth_access = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
+                                VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+  constexpr auto reference_stages = depth_stages | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+  constexpr auto reference_access = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT |
+                                    VK_ACCESS_SHADER_READ_BIT;
+  const bool same_view = flare_sky_generation_ == generation;
+  if (same_view && flare_sky_target_ != target_index) {
+    // Match the live target's nearest depth blit when it changes raster size
+    // between packets of the same view.
+    const auto &previous = flare_sky_targets_[flare_sky_target_];
+    const auto previous_depth = previous.backdrop.depth.image;
+    barrier(previous_depth, sampled, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, reference_access,
+            VK_ACCESS_TRANSFER_READ_BIT, reference_stages, VK_PIPELINE_STAGE_TRANSFER_BIT,
+            VK_IMAGE_ASPECT_DEPTH_BIT);
+    barrier(sky.depth.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0,
+            VK_ACCESS_TRANSFER_WRITE_BIT, reference_stages, VK_PIPELINE_STAGE_TRANSFER_BIT,
+            VK_IMAGE_ASPECT_DEPTH_BIT);
+    blit_img(previous_depth, previous.width, previous.height, sky.depth.image, rw, rh,
+             VK_IMAGE_ASPECT_DEPTH_BIT, VK_FILTER_NEAREST);
+    barrier(previous_depth, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, sampled, VK_ACCESS_TRANSFER_READ_BIT,
+            VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_IMAGE_ASPECT_DEPTH_BIT);
+    barrier(sky.depth.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, attachment,
+            VK_ACCESS_TRANSFER_WRITE_BIT, depth_access, VK_PIPELINE_STAGE_TRANSFER_BIT,
+            depth_stages, VK_IMAGE_ASPECT_DEPTH_BIT);
+  } else {
+    barrier(sky.depth.image, same_view ? sampled : VK_IMAGE_LAYOUT_UNDEFINED, attachment,
+            same_view ? reference_access : 0, depth_access, reference_stages, depth_stages,
+            VK_IMAGE_ASPECT_DEPTH_BIT);
+  }
+
+  constexpr auto color_stage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+  barrier(sky.color.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, 0,
+          VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+          color_stage, color_stage, VK_IMAGE_ASPECT_COLOR_BIT);
+  VkRenderPassBeginInfo pass{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
+  pass.renderPass = renderPass;
+  pass.framebuffer = sky.framebuffer;
+  pass.renderArea = {{0, 0}, {rw, rh}};
+  f.vkCmdBeginRenderPass(cmd, &pass, VK_SUBPASS_CONTENTS_INLINE);
+  const VkClearAttachment clears[]{{VK_IMAGE_ASPECT_COLOR_BIT, 0, {}},
+                                   {VK_IMAGE_ASPECT_DEPTH_BIT, 0, {}}};
+  const VkClearRect clear_rect{pass.renderArea, 0, 1};
+  f.vkCmdClearAttachments(cmd, same_view ? 1 : 2, clears, 1, &clear_rect);
+  const VkViewport viewport{0, 0, float(rw), float(rh), 0, 1};
+  f.vkCmdSetViewport(cmd, 0, 1, &viewport);
+  const VkDeviceSize zero = 0;
+  f.vkCmdBindVertexBuffers(cmd, 0, 1, &vertexBuffer.buffer, &zero);
+  f.vkCmdBindVertexBuffers(cmd, 2, 1, &fogBuffer.buffer, &zero);
+  for (const auto &sky_draw : sky_draws) {
+    const auto &draw = scene.draws[sky_draw.index];
+    const auto layout = sky_draw.lit ? modelLayout : pipelineLayout;
+    const auto scissor = scaled(draw.scissor);
+    f.vkCmdSetScissor(cmd, 0, 1, &scissor);
+    f.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, sky_draw.pipeline);
+    f.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout,
+                              0, 1, &materials[sky_draw.index], 0, nullptr);
+    if (sky_draw.lit) {
+      const auto offset = std::uint32_t(sky_draw.index * sunStride);
+      f.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout,
+                                1, 1, &sun_set, 1, &offset);
+      f.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout,
+                                2, 1, &normals[sky_draw.index], 0, nullptr);
+      f.vkCmdBindVertexBuffers(cmd, 1, 1, &normalBuffer.buffer, &zero);
+    }
+    f.vkCmdPushConstants(cmd, layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+                         0, sizeof(sky_draw.push), &sky_draw.push);
+    f.vkCmdDraw(cmd, sky_draw.count, 1, draw.first, 0);
+  }
+  f.vkCmdEndRenderPass(cmd);
+  barrier(sky.depth.image, attachment, sampled, VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+          VK_ACCESS_SHADER_READ_BIT, depth_stages, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+          VK_IMAGE_ASPECT_DEPTH_BIT);
+  flare_sky_target_ = target_index;
+  flare_sky_generation_ = generation;
 }
 
 struct FlarePush {
@@ -166,11 +279,23 @@ void bind_lens_flare_inputs(VkImageView sky_view) {
 void render_lens_flare(const mw34::flare::Frame &frame) {
   if (!bridge_config.lens_flare || frame.sources.empty() || !colorImage.image || target_frontend)
     return;
-  finish_world();
+  using namespace mw34::flare;
+  // Each history slot can be written by at most one compute invocation.
+  // Only slot zero can emit the five extra sun sprites.
+  std::bitset<kSourceSlots> slots;
+  if (frame.sources.size() > kSourceSlots)
+    throw std::runtime_error("Too many lens flare sources");
+  for (const auto &source : frame.sources) {
+    if (source.slot >= kSourceSlots || slots.test(source.slot))
+      throw std::runtime_error("Invalid or duplicate lens flare source slot");
+    slots.set(source.slot);
+  }
+
+  // Leave FXAA at the normal world/HUD boundary so later 3D HUD draws
+  // cannot schedule a second pass over the same world.
   settle();
   if (!flare_graphics_)
     init_lens_flare();
-  using namespace mw34::flare;
   const auto grid = sample_grid();
   const float output_w = float(rw) / grid.x, output_h = float(rh) / grid.y;
   const float short_axis = std::min(output_w, output_h);
@@ -192,9 +317,8 @@ void render_lens_flare(const mw34::flare::Frame &frame) {
   std::memcpy(flare_sources_.mapped, samples.data(), sizeof(SampleSource) * samples.size());
   std::memcpy(flare_sprites_.mapped, sprites.data(), sizeof(Sprite) * sprites.size());
 
-  const auto &sky = range_backdrops[0].depth;
-  const bool has_sky = sky.view && frame.world_view && flare_sky_generation_ == frame.world_view &&
-                       range_backdrop_width == rw && range_backdrop_height == rh;
+  const auto &sky = flare_sky_targets_[flare_sky_target_].backdrop.depth;
+  const bool has_sky = sky.view && frame.world_view && flare_sky_generation_ == frame.world_view;
   bind_lens_flare_inputs(has_sky ? sky.view : depthImage.view);
   check(f.vkResetCommandPool(device, commandPool, 0), "reset lens flare pool");
   VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
@@ -207,12 +331,13 @@ void render_lens_flare(const mw34::flare::Frame &frame) {
                                 VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
   const auto previous_depth = in_attachment_layout ? attachment : VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
   barrier(depthImage.image, previous_depth, sampled,
-          in_attachment_layout ? VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT : VK_ACCESS_TRANSFER_READ_BIT,
+          in_attachment_layout ? VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT :
+                                 VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
           VK_ACCESS_SHADER_READ_BIT,
           in_attachment_layout ? depth_stages : VK_PIPELINE_STAGE_TRANSFER_BIT,
           VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_IMAGE_ASPECT_DEPTH_BIT);
   VkMemoryBarrier history{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
-  history.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+  history.srcAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
   history.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
   f.vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT,
                          VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &history, 0, nullptr, 0, nullptr);

@@ -7,6 +7,7 @@
 #include "gamez/zclass/cls_node.h"
 #include "gamez/zclass/list.h"
 #include "gamez/zclass/cls_data.h"
+#include "gamez/zclass/interp.h"
 #include "mech3/mech.h"
 #include "gamez/zclass/visual_distance.h"
 #include "gamez/zimage/zimg_texture.h"
@@ -550,11 +551,14 @@ public:
     zrndr::flare_hooks().world = [](const ::platform::ProducerView &view,
                                    int32_t first, int32_t end) {
       if (auto *renderer = dynamic_cast<FrameRenderer *>(zvid::render3d()))
-        renderer->capture_lens_flares(view, first, end);
+        renderer->draw_world_lens_flares(view, first, end);
     };
     zrndr::flare_hooks().frame = [] {
       if (auto *renderer = dynamic_cast<FrameRenderer *>(zvid::render3d())) {
-        renderer->submit_lens_flares();
+        // The host already composited flares at the end of MainWorld. The
+        // original flare stage still owns this transparent queue drain.
+        if (!renderer->producer_failed_)
+          zvid::flush_transparent();
         return true;
       }
       return false;
@@ -640,6 +644,8 @@ public:
       // Startup runs outside the recorded window. Tick zero starts with
       // fresh observation IDs and no retained fixtures or effect lights.
       local_lights_clear();
+      reset_lens_flare_history();
+      renderer_->set_lens_flare_sky(lens_flare_sky_enabled());
     } else {
       drain();
     }
@@ -1329,6 +1335,8 @@ public:
     if (!scene_.draws.empty())
       flush();
     drain();
+    reset_lens_flare_history();
+    renderer_->set_lens_flare_sky(lens_flare_sky_enabled());
     renderer_->update_lighting_settings(display_lighting());
   }
   void set_skin_cache_budget_for_test(std::size_t bytes) const {
@@ -1927,7 +1935,7 @@ private:
     suppress_model_draws_ = false;
     local_active_ = false;
     producer_view_ = {};
-    flare_frame_ = {};
+    reset_lens_flare_history();
     resident_width_ = resident_height_ = 0;
     if (producer_reset_generation_ == std::numeric_limits<std::uint64_t>::max())
       producer_generation_exhausted_ = true;
@@ -2684,8 +2692,7 @@ private:
         display_lighting(), geometry_mode_ != cc::geometry::Mode::legacy,
         bridge_config_);
     renderer_->set_health_session(health_session_);
-    renderer_->set_lens_flare_sky(bridge_config_.lens_flare &&
-                                  (sun_glare_ || !flare_lamps_.empty()));
+    renderer_->set_lens_flare_sky(lens_flare_sky_enabled());
     renderer_->producer_view_observer = producer_observer_;
     texture_limit_ = renderer_->max_texture_dimension(native_window_);
     if (!native_wsi_ && !renderer_->dxgi_presenting()) {
@@ -3420,11 +3427,9 @@ private:
   std::string current_mission_id_;
   bool mission_world_loaded_{};
   mw34::campaign::ResolvedMissionLighting current_mission_lighting_{};
-  std::vector<std::uintptr_t> flare_lamps_;
   mw34::flare::LampSlots flare_slots_;
-  mw34::flare::Frame flare_frame_;
   std::optional<double> flare_last_time_;
-  bool sun_glare_{}, sun_visible_last_frame_{};
+  bool sun_glare_{}, sun_visible_last_frame_{}, flare_world_drawn_{};
   // Validate the original request before sanitizing or loading prepared models.
   const RendererBridgeConfig bridge_config_;
   sdlfe::benchmark::Run* benchmark_run_{};

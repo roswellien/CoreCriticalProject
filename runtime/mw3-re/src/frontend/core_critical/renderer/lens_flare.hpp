@@ -1,6 +1,7 @@
 #pragma once
 
 #include "campaign_environment_policy.hpp"
+#include "gamez/zrender/zrndr_flare.h"
 #include "platform/producer_view.h"
 
 #include <algorithm>
@@ -66,23 +67,41 @@ inline bool mission_sun_glare(bool campaign_lighting, bool has_profile,
          (sky == campaign::SkySource::ClearDay || sky == campaign::SkySource::Twilight);
 }
 
-// Lamp slot numbers are assigned from authored light identities at mission
-// load. Consecutive frames reuse history, while a reappearing light starts at 0.
 class LampSlots {
 public:
-  void begin_frame() { current_.reset(); }
-  std::optional<bool> touch(unsigned index) {
-    if (current_.test(index))
-      return {};
-    current_.set(index);
-    return !previous_.test(index);
-  }
-  void finish_frame() {
-    previous_ = current_;
+  struct Slot {
+    unsigned index{};
+    bool reset{true};
+  };
+
+  // The producer supplies up to kLampSlots distinct visible lamps. Reserve
+  // continuing lamps first so newly visible lamps cannot take their history.
+  std::array<Slot, kLampSlots> assign(const std::vector<zrndr::LampIdentity> &lamps) {
+    std::array<Slot, kLampSlots> slots{};
+    std::array<zrndr::LampIdentity, kLampSlots> current{};
+    for (unsigned i = 0; i < lamps.size(); ++i) {
+      const auto previous = std::find(previous_.begin(), previous_.end(), lamps[i]);
+      if (previous == previous_.end())
+        continue;
+      const auto index = unsigned(previous - previous_.begin());
+      slots[i] = {index, false};
+      current[index] = lamps[i];
+    }
+    unsigned free = 0;
+    for (unsigned i = 0; i < lamps.size(); ++i) {
+      if (!slots[i].reset)
+        continue;
+      while (current[free].node_life)
+        ++free;
+      slots[i].index = free;
+      current[free] = lamps[i];
+    }
+    previous_ = current;
+    return slots;
   }
 
 private:
-  std::bitset<kLampSlots> previous_, current_;
+  std::array<zrndr::LampIdentity, kLampSlots> previous_{};
 };
 
 struct Source {

@@ -261,6 +261,7 @@ static unsigned leading_full_clear(const Scene &scene) {
 }
 void destroy_world_target() {
   destroy_range_backdrops();
+  destroy_flare_sky_targets();
   if (reconstructionFramebuffer)
     f.vkDestroyFramebuffer(device, reconstructionFramebuffer, nullptr);
   reconstructionFramebuffer = {};
