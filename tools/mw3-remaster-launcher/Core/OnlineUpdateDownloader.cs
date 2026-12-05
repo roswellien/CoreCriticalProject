@@ -57,11 +57,16 @@ public sealed class OnlineUpdateDownloader : IDisposable
         return output.ToArray();
     }
 
+    /// <param name="maximumBytes">
+    /// Largest signed size this caller accepts. Runtime and launcher payloads keep the 512 MB
+    /// release limit; asset pack archives pass their own, much larger, pack limit.
+    /// </param>
     public async Task<string> DownloadAsync(string product, long sequence, ReleaseArtifact artifact,
-        IProgress<UpdateTransferProgress>? progress = null, CancellationToken cancellation = default)
+        IProgress<UpdateTransferProgress>? progress = null, CancellationToken cancellation = default,
+        long maximumBytes = ReleaseCatalog.MaximumPayloadBytes)
     {
         PackStorage.ValidateId(product);
-        if (sequence < 1 || artifact.Bytes < 1 || artifact.Bytes > ReleaseCatalog.MaximumPayloadBytes ||
+        if (sequence < 1 || artifact.Bytes < 1 || artifact.Bytes > maximumBytes ||
             artifact.Sha256.Length != 64 || !artifact.Sha256.All(Uri.IsHexDigit) ||
             artifact.Filename != Path.GetFileName(artifact.Filename))
             throw new InvalidDataException("Invalid update download identity.");

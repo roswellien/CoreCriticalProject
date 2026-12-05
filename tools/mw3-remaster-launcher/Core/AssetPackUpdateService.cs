@@ -6,7 +6,10 @@ using System.Text.Json.Nodes;
 
 namespace MW3RemasterLauncher.Core;
 
-/// <summary>Checks signed asset metadata and installs an explicitly acquired private pack.</summary>
+/// <summary>
+/// Checks signed asset metadata, downloads the signed archive for an installed pack's update and
+/// installs it. A manually saved archive can still be installed through the same checks.
+/// </summary>
 public sealed class AssetPackUpdateService : IDisposable
 {
     public const string ConfigurationFile = "asset-pack-updates.json";
@@ -64,22 +67,68 @@ public sealed class AssetPackUpdateService : IDisposable
             runtime.LegacyVersion, runtime.Bundled?.Capabilities);
     }
 
+    /// <summary>
+    /// Downloads the signed archive for one planned update, then installs it through
+    /// <see cref="InstallDownloaded"/>. The archive is fetched outside the game gate so a long
+    /// download never blocks launching; an interrupted or cancelled download keeps its partial
+    /// file and resumes on the next attempt.
+    /// </summary>
+    public async Task<PackManifest> DownloadAndInstallAsync(string id,
+        IProgress<UpdateTransferProgress>? download = null,
+        IProgress<PackInstallProgress>? install = null, CancellationToken cancellation = default)
+    {
+        var catalog = _catalog ?? throw new InvalidOperationException("Check for asset pack updates first.");
+        RequireFreshCatalog(catalog);
+        // Check applicability before a multi-GB transfer; InstallDownloaded checks it again under
+        // the game gate, because the installed packs or runtime may change during the download.
+        var runtime = ReadSelectedRuntime()
+            ?? throw new InvalidDataException("The selected runtime does not support managed asset pack updates.");
+        var release = PlannedRelease(catalog, runtime, id);
+
+        // The cache folder is already keyed by the archive SHA-256. Re-signing the catalog bumps
+        // its sequence, so a fixed sequence keeps a multi-GB partial download resumable across
+        // catalog refreshes instead of starting over.
+        const long ContentAddressedSequence = 1;
+        var archive = await _downloader.DownloadAsync(id, ContentAddressedSequence, release.Archive,
+            download, cancellation, AssetPackUpdateCatalog.MaximumArchiveBytes);
+        cancellation.ThrowIfCancellationRequested();
+
+        // Installing is not cancellable: PackStorage.Install stages and swaps atomically, and
+        // stopping it halfway would only waste the verified download.
+        var manifest = await Task.Run(() => InstallDownloaded(id, archive, install),
+            CancellationToken.None);
+        DeleteCachedArchive(archive);
+        return manifest;
+    }
+
+    /// <summary>
+    /// Removes a downloaded archive once it is installed. Pack archives are several gigabytes, and
+    /// the installed copy plus its rollback already hold everything needed.
+    /// </summary>
+    private static void DeleteCachedArchive(string archive)
+    {
+        try
+        {
+            File.Delete(archive);
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        {
+            // A leftover cache file only costs disk space; the install already succeeded.
+            System.Diagnostics.Trace.TraceWarning(
+                "Could not remove downloaded asset pack: " + error.Message);
+        }
+    }
+
     public PackManifest InstallDownloaded(string id, string archive,
         IProgress<PackInstallProgress>? progress = null)
     {
         var catalog = _catalog ?? throw new InvalidOperationException("Check for asset pack updates first.");
-        if (catalog.Document.ExpiresUtc <= DateTimeOffset.UtcNow)
-        {
-            throw new InvalidDataException("The asset pack catalog expired. Check for updates again.");
-        }
+        RequireFreshCatalog(catalog);
 
         using var gameGate = GameUpdateGate.Acquire(_dataRoot);
         var runtime = ReadSelectedRuntime()
             ?? throw new InvalidDataException("The selected runtime does not support managed asset pack updates.");
-        var release = AssetPackUpdateCatalog.Plan(catalog, ReadInstalled(), _game,
-            runtime.LegacyVersion, runtime.Bundled?.Capabilities)
-            .SingleOrDefault(item => item.Id == id)
-            ?? throw new InvalidDataException("This asset pack update is no longer applicable.");
+        var release = PlannedRelease(catalog, runtime, id);
         using (PackStorage.Lock(Path.GetDirectoryName(_watermark)!))
         {
             var latest = ReadWatermark();
@@ -94,6 +143,21 @@ public sealed class AssetPackUpdateService : IDisposable
                 new(release.Id, release.Version, release.InstalledManifestSha256s, release.Archive, native));
         }
     }
+
+    private static void RequireFreshCatalog(VerifiedAssetPackCatalog catalog)
+    {
+        if (catalog.Document.ExpiresUtc <= DateTimeOffset.UtcNow)
+        {
+            throw new InvalidDataException("The asset pack catalog expired. Check for updates again.");
+        }
+    }
+
+    private AssetPackRelease PlannedRelease(VerifiedAssetPackCatalog catalog, PackRuntime runtime,
+        string id) =>
+        AssetPackUpdateCatalog.Plan(catalog, ReadInstalled(), _game,
+            runtime.LegacyVersion, runtime.Bundled?.Capabilities)
+            .SingleOrDefault(item => item.Id == id)
+        ?? throw new InvalidDataException("This asset pack update is no longer applicable.");
 
     private PackRuntime? ReadSelectedRuntime()
     {

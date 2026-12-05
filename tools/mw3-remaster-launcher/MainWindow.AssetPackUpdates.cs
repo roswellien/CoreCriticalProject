@@ -148,33 +148,153 @@ public partial class MainWindow
     {
         var window = new Window
         {
-            Owner = this, Title = "Asset pack updates", Width = 500, SizeToContent = SizeToContent.Height,
+            Owner = this, Title = "Asset pack updates", Width = 540, SizeToContent = SizeToContent.Height,
             WindowStartupLocation = WindowStartupLocation.CenterOwner, ResizeMode = ResizeMode.NoResize
         };
         var content = new StackPanel { Margin = new Thickness(18) };
         var options = updates.Select(release =>
         {
             var installed = _packMgr.Packs.FirstOrDefault(pack => pack.Id == release.Id);
-            return new AssetPackUpdateChoice(release, $"{installed?.Name ?? release.Id} · {release.Version}");
-        }).ToArray();
+            var name = installed?.Name ?? release.Id;
+            var versions = installed == null ? release.Version : $"{installed.Version} → {release.Version}";
+            var label = $"{name} · {versions} · {FormatDownloadSize(release.Archive.Bytes)}";
+            return new AssetPackUpdateChoice(release, label);
+        }).ToList();
         var selector = new ComboBox { ItemsSource = options, DisplayMemberPath = "Label", SelectedIndex = 0 };
         var status = new TextBlock
         {
-            Text = "Download through the private playtest site, then choose the downloaded pack to install.",
+            Text = "The launcher downloads the signed update, checks it and installs it. " +
+                "A cancelled download resumes where it stopped.",
             TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 10, 0, 8)
         };
+        var bar = new ProgressBar { Height = 14, Minimum = 0, Maximum = 100, Visibility = Visibility.Collapsed,
+            Margin = new Thickness(0, 0, 0, 10) };
         var actions = new StackPanel { Orientation = Orientation.Horizontal };
-        var download = new Button { Content = "Open private download", Margin = new Thickness(0, 0, 10, 0) };
-        var install = new Button { Content = "Install downloaded update…" };
+        var update = new Button { Content = "Download and install", Margin = new Thickness(0, 0, 10, 0),
+            IsDefault = true };
+        var cancel = new Button { Content = "Cancel download", Margin = new Thickness(0, 0, 10, 0),
+            Visibility = Visibility.Collapsed };
+        var fromFile = new Button { Content = "Install from file…", Margin = new Thickness(0, 0, 10, 0) };
+        var openPage = new Button { Content = "Open download page", Visibility = Visibility.Collapsed };
         content.Children.Add(selector);
         content.Children.Add(status);
+        content.Children.Add(bar);
         content.Children.Add(actions);
-        actions.Children.Add(download);
-        actions.Children.Add(install);
+        actions.Children.Add(update);
+        actions.Children.Add(cancel);
+        actions.Children.Add(fromFile);
+        actions.Children.Add(openPage);
         window.Content = content;
-        window.Closing += (_, e) => { if (_assetInstallActive) e.Cancel = true; };
 
-        download.Click += (_, _) =>
+        CancellationTokenSource? transfer = null;
+        var closeAfterCancel = false;
+        window.Closing += (_, e) =>
+        {
+            // Installing swaps pack folders and must finish. A download can stop at any point
+            // and resumes next time, so closing cancels it and closes once it has unwound.
+            if (_assetInstallActive)
+            {
+                e.Cancel = true;
+            }
+            else if (transfer != null)
+            {
+                e.Cancel = true;
+                closeAfterCancel = true;
+                transfer.Cancel();
+            }
+        };
+
+        void SetBusy(bool busy)
+        {
+            selector.IsEnabled = update.IsEnabled = fromFile.IsEnabled = !busy && selector.SelectedIndex >= 0;
+            cancel.Visibility = busy && !_assetInstallActive ? Visibility.Visible : Visibility.Collapsed;
+            bar.Visibility = busy ? Visibility.Visible : Visibility.Collapsed;
+        }
+
+        void Installed(AssetPackUpdateChoice choice, PackManifest pack, List<string> order)
+        {
+            _packMgr.RefreshPacks(order);
+            RefreshPackLibrary();
+            UpdateSummaryDisplay();
+            options.Remove(choice);
+            selector.ItemsSource = options.ToArray();
+            selector.SelectedIndex = options.Count > 0 ? 0 : -1;
+            TxtAssetUpdateAvailability.Text = options.Count switch
+            {
+                0 => "",
+                1 => "1 installed pack has an update.",
+                _ => $"{options.Count} installed packs have updates."
+            };
+            status.Text = $"Updated {pack.Name} to {pack.Version}.";
+        }
+
+        var installProgress = new Progress<PackInstallProgress>(value =>
+        {
+            cancel.Visibility = Visibility.Collapsed;
+            bar.IsIndeterminate = value.TotalBytes <= 0;
+            if (value.TotalBytes > 0) bar.Value = value.Percent;
+            status.Text = value.TotalBytes > 0 ? $"{value.Stage} · {value.Percent:F0}%" : value.Stage;
+        });
+
+        update.Click += async (_, _) =>
+        {
+            if (selector.SelectedItem is not AssetPackUpdateChoice choice || transfer != null ||
+                _assetInstallActive) return;
+            using var cancellation = new CancellationTokenSource();
+            transfer = cancellation;
+            openPage.Visibility = Visibility.Collapsed;
+            SetBusy(true);
+            bar.IsIndeterminate = true;
+            status.Text = "Connecting…";
+            var speed = new TransferSpeed();
+            var downloadProgress = new Progress<UpdateTransferProgress>(value =>
+                ShowTransfer(value, speed, bar, status));
+            try
+            {
+                var order = _settingsMgr.Current.ActivePacks.ToList();
+                // Only the install step changes the pack folder, so only it marks the launcher
+                // busy. The update window is modal, so nothing else can start in the meantime.
+                var installStep = new Progress<PackInstallProgress>(value =>
+                {
+                    if (!_assetInstallActive)
+                    {
+                        _assetInstallActive = true;
+                        ValidateGamePath();
+                    }
+                    ((IProgress<PackInstallProgress>)installProgress).Report(value);
+                });
+                var pack = await service.DownloadAndInstallAsync(choice.Release.Id, downloadProgress,
+                    installStep, cancellation.Token);
+                Installed(choice, pack, order);
+            }
+            catch (OperationCanceledException) when (cancellation.IsCancellationRequested)
+            {
+                status.Text = "Download paused. It resumes from where it stopped next time.";
+            }
+            catch (UpdateSignInRequiredException)
+            {
+                status.Text = "This update is still on the private playtest site, which needs a browser " +
+                    "sign-in. Open the download page, save the file, then use Install from file….";
+                openPage.Visibility = Visibility.Visible;
+            }
+            catch (Exception error) { status.Text = error.Message; }
+            finally
+            {
+                transfer = null;
+                if (_assetInstallActive)
+                {
+                    _assetInstallActive = false;
+                    _assetInstallSequence++;
+                }
+                SetBusy(false);
+                ValidateGamePath();
+                if (closeAfterCancel) window.Close();
+            }
+        };
+
+        cancel.Click += (_, _) => transfer?.Cancel();
+
+        openPage.Click += (_, _) =>
         {
             if (selector.SelectedItem is not AssetPackUpdateChoice choice) return;
             try
@@ -184,38 +304,92 @@ public partial class MainWindow
             catch (Exception error) { status.Text = error.Message; }
         };
 
-        install.Click += async (_, _) =>
+        fromFile.Click += async (_, _) =>
         {
-            if (selector.SelectedItem is not AssetPackUpdateChoice choice || _assetInstallActive) return;
-            var picker = new OpenFileDialog { Filter = "MechWarrior 3 packs (*.mw3pack)|*.mw3pack" };
+            if (selector.SelectedItem is not AssetPackUpdateChoice choice || transfer != null ||
+                _assetInstallActive) return;
+            // Name the expected file so a saved archive for another pack isn't picked by mistake.
+            var picker = new OpenFileDialog
+            {
+                Title = "Choose " + choice.Release.Archive.Filename,
+                FileName = choice.Release.Archive.Filename,
+                Filter = "MechWarrior 3 packs (*.mw3pack)|*.mw3pack"
+            };
             if (picker.ShowDialog(window) != true) return;
             _assetInstallActive = true;
-            selector.IsEnabled = download.IsEnabled = install.IsEnabled = false;
-            status.Text = "Checking the downloaded archive…";
+            SetBusy(true);
+            bar.IsIndeterminate = true;
+            status.Text = "Checking the archive…";
             try
             {
                 var order = _settingsMgr.Current.ActivePacks.ToList();
-                var progress = new Progress<PackInstallProgress>(value =>
-                    status.Text = value.TotalBytes > 0 ? $"{value.Stage} · {value.Percent:F0}%" : value.Stage);
-                var pack = await Task.Run(() => service.InstallDownloaded(choice.Release.Id, picker.FileName, progress));
-                _packMgr.RefreshPacks(order);
-                RefreshPackLibrary();
-                UpdateSummaryDisplay();
-                TxtAssetUpdateAvailability.Text = "";
-                status.Text = $"Updated {pack.Name} to {pack.Version}.";
-                selector.ItemsSource = options.Where(item => item.Release.Id != choice.Release.Id).ToArray();
-                selector.SelectedIndex = 0;
+                var pack = await Task.Run(() =>
+                    service.InstallDownloaded(choice.Release.Id, picker.FileName, installProgress));
+                Installed(choice, pack, order);
             }
             catch (Exception error) { status.Text = error.Message; }
             finally
             {
                 _assetInstallActive = false;
                 _assetInstallSequence++;
-                selector.IsEnabled = download.IsEnabled = install.IsEnabled = selector.SelectedIndex >= 0;
+                SetBusy(false);
                 ValidateGamePath();
             }
         };
         window.ShowDialog();
+    }
+
+    /// <summary>Smooths the transfer rate over a few seconds so the estimate doesn't jitter.</summary>
+    private sealed class TransferSpeed
+    {
+        private readonly Stopwatch _clock = Stopwatch.StartNew();
+        private long _lastBytes = -1;
+        private double _lastSeconds;
+        private double _lastShownSeconds = -1;
+        public double BytesPerSecond { get; private set; }
+
+        /// <summary>Returns false when the screen was updated less than 0.2 s ago.</summary>
+        public bool Sample(long bytes)
+        {
+            var now = _clock.Elapsed.TotalSeconds;
+            if (_lastBytes >= 0 && now > _lastSeconds)
+            {
+                var instant = (bytes - _lastBytes) / (now - _lastSeconds);
+                BytesPerSecond = BytesPerSecond <= 0 ? instant : BytesPerSecond * 0.9 + instant * 0.1;
+            }
+            _lastBytes = bytes;
+            _lastSeconds = now;
+            if (now - _lastShownSeconds < 0.2) return false;
+            _lastShownSeconds = now;
+            return true;
+        }
+    }
+
+    private static void ShowTransfer(UpdateTransferProgress value, TransferSpeed speed, ProgressBar bar,
+        TextBlock status)
+    {
+        if (value.Phase != "Downloading")
+        {
+            bar.IsIndeterminate = value.Phase == "Verifying";
+            if (value.Phase == "Verifying") status.Text = "Checking the download against the signed catalog…";
+            return;
+        }
+        // The downloader reports every 80 KB; redrawing that often would flood the window.
+        if (!speed.Sample(value.Bytes) || value.Total <= 0) return;
+        bar.IsIndeterminate = false;
+        bar.Value = value.Bytes * 100.0 / value.Total;
+        var rate = speed.BytesPerSecond > 0 ? $" · {FormatDownloadSize((long)speed.BytesPerSecond)}/s" : "";
+        status.Text = $"Downloading {FormatDownloadSize(value.Bytes)} of {FormatDownloadSize(value.Total)}{rate}";
+    }
+
+    private static string FormatDownloadSize(long bytes)
+    {
+        const double Megabyte = 1024 * 1024;
+        const double Gigabyte = Megabyte * 1024;
+        var culture = System.Globalization.CultureInfo.CurrentCulture;
+        return bytes >= Gigabyte
+            ? (bytes / Gigabyte).ToString("F2", culture) + " GB"
+            : (bytes / Megabyte).ToString("F0", culture) + " MB";
     }
 
     private sealed record AssetPackUpdateChoice(AssetPackRelease Release, string Label);

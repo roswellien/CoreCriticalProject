@@ -11,10 +11,20 @@ static class AssetPackUpdateChecks
 {
     private static readonly JsonSerializerOptions Json = new() { PropertyNamingPolicy = JsonNamingPolicy.SnakeCaseLower };
 
-    private sealed class Feed(byte[] body) : HttpMessageHandler
+    private const string ArchiveUrl = "https://private.example.test/1.1.0.mw3pack";
+
+    /// <summary>Serves the signed catalog and, when given, the pack archive it points to.</summary>
+    private sealed class Feed(byte[] body, Func<HttpResponseMessage>? archive = null) : HttpMessageHandler
     {
+        public int ArchiveRequests;
+
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
         {
+            if (request.Method == HttpMethod.Get && archive != null && request.RequestUri?.AbsoluteUri == ArchiveUrl)
+            {
+                ArchiveRequests++;
+                return Task.FromResult(archive());
+            }
             if (request.Method != HttpMethod.Get || request.RequestUri?.AbsoluteUri != "https://updates.example.test/assets.json")
                 throw new Exception("Asset check sent an unexpected request.");
             return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent(body) });
@@ -87,7 +97,7 @@ static class AssetPackUpdateChecks
             var predecessor = File.ReadAllBytes(manifestPath);
             var installed = new InstalledAssetPack(id, GameCatalog.Mw3, "1.0.0", Sha(predecessor));
             var release = new AssetPackRelease(id, GameCatalog.Mw3, "1.1.0", "1.2.0",
-                new("https://private.example.test/1.1.0.mw3pack", "1.1.0.mw3pack",
+                new(ArchiveUrl, "1.1.0.mw3pack",
                     new FileInfo(newPath).Length, Sha(File.ReadAllBytes(newPath))), new[] { installed.ManifestSha256 });
             var document = new AssetPackCatalogDocument(1, "corecritical-asset-pack-catalog-v1", "playtest", 10,
                 now.AddMinutes(-1), now.AddDays(1), new[] { release });
@@ -151,7 +161,45 @@ static class AssetPackUpdateChecks
             File.WriteAllText(profile, supportedProfile.Replace("[2]", "[1]"));
             Reject(() => service.InstallDownloaded(id, newPath));
             File.WriteAllText(profile, supportedProfile);
-            var result = service.InstallDownloaded(id, newPath);
+            // The launcher downloads the signed archive itself. A download that disagrees with the
+            // signed hash must never install; the next attempt fetches it again from the start.
+            var archiveBytes = File.ReadAllBytes(newPath);
+            var corrupt = (byte[])archiveBytes.Clone();
+            corrupt[^1] ^= 0xff;
+            var served = corrupt;
+            var signedFeed = new Feed(Sign(document), () => new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new ByteArrayContent(served)
+            });
+            using var downloading = new AssetPackUpdateService(app, root, manager, signedFeed);
+            await downloading.CheckAsync();
+            try { await downloading.DownloadAndInstallAsync(id); throw new Exception("A corrupt download was installed."); }
+            catch (InvalidDataException) { }
+            if (PackStorage.ReadManifest(manifestPath).Version != "1.0.0")
+                throw new Exception("A rejected download changed the installed pack.");
+
+            var signIn = new Feed(Sign(document), () =>
+            {
+                var redirect = new HttpResponseMessage(HttpStatusCode.Found);
+                redirect.Headers.Location = new Uri("https://team.cloudflareaccess.com/cdn-cgi/access/login");
+                return redirect;
+            });
+            using (var protectedHost = new AssetPackUpdateService(app, root, manager, signIn))
+            {
+                await protectedHost.CheckAsync();
+                try { await protectedHost.DownloadAndInstallAsync(id); throw new Exception("Access sign-in page was accepted."); }
+                catch (UpdateSignInRequiredException) { }
+            }
+
+            served = archiveBytes;
+            var download = new List<UpdateTransferProgress>();
+            var result = await downloading.DownloadAndInstallAsync(id, new InlineProgress(download));
+            if (download.Last().Phase != "Ready" || signedFeed.ArchiveRequests != 2)
+                throw new Exception("The verified download did not report its phases or was not fetched again.");
+            var cached = Directory.EnumerateFiles(root, "1.1.0.mw3pack*", SearchOption.AllDirectories)
+                .Where(path => path.Contains("online-updates")).ToArray();
+            if (cached.Length != 0)
+                throw new Exception("The installed archive was left in the download cache: " + cached[0]);
             manager.RefreshPacks(new() { id });
             if (result.Version != "1.1.0" || manager.Packs.Single().Version != "1.1.0" ||
                 manager.GetActivePackIds().Single() != id ||
@@ -164,9 +212,14 @@ static class AssetPackUpdateChecks
             catch (InvalidDataException) { }
             if (new LauncherSettings().AutomaticAssetPackChecks)
                 throw new Exception("Asset update notifications should be opt-in.");
-            Console.WriteLine("Asset pack updates passed signature, freshness, compatibility, lineage, game exclusion, and in-place upgrade checks.");
+            Console.WriteLine("Asset pack updates passed signature, freshness, compatibility, lineage, game exclusion, download verification, and in-place upgrade checks.");
         }
         finally { PackStorage.DeleteOwnedTree(root); }
+    }
+
+    private sealed class InlineProgress(List<UpdateTransferProgress> output) : IProgress<UpdateTransferProgress>
+    {
+        public void Report(UpdateTransferProgress value) => output.Add(value);
     }
 
     private static string Sha(byte[] bytes) => Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant();
