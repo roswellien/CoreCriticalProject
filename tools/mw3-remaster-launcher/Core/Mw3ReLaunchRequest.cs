@@ -53,6 +53,11 @@ public sealed record Mw3RePreviewOptions
     public string? HeadlightBindings { get; init; }
     public string? StockEffectCatalog { get; init; }
     public string? StockHeadlightCatalog { get; init; }
+    /// <summary>
+    /// Mech normal map level ("off", "light", "normal", "strong", "ultra"), #771. Null sends no
+    /// field, so a runtime without the option keeps its own built-in strength.
+    /// </summary>
+    public string? MechNormalMaps { get; init; }
 }
 
 /// <summary>Project an integrity snapshot into wire data; only Python translates it into argv.</summary>
@@ -161,6 +166,8 @@ public static class Mw3ReLaunchRequest
                 ["stock_headlight_catalog"] = preview.StockHeadlightCatalog
             }
         };
+        if (preview.MechNormalMaps is not null)
+            ((JsonObject)request["preview"]!)["mech_normal_maps"] = preview.MechNormalMaps;
         var visuals = BuildVisuals(options);
         if (visuals != null) request["visuals"] = visuals;
         return GameRunner.SerializeLaunchProfile(request);

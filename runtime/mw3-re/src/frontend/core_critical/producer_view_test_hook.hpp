@@ -29,6 +29,7 @@ struct ProducerViewObservation {
   std::size_t upload_receipts{};
   unsigned first{}, count{}, logical_draws{};
   bool sun_tl{}, height_binding{}, combined{}, tl_combine{}, failed{};
+  bool prepared_model{}; // #771: the draw takes the mech normal strength.
 };
 
 class ProducerViewObserver {

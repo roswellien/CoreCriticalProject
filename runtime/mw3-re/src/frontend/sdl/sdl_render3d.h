@@ -69,6 +69,10 @@ struct CoreCriticalAssets {
   bool render_thread = false;
   benchmark::Run* benchmark_run = nullptr;
   bool lens_flare_explicit = false, lens_flare = false;
+  // #771: mech normal map level (off, light, normal, strong or ultra). Light is
+  // the default for both the launcher and direct runs; ultra is the full
+  // approved 12x-equivalent bake.
+  std::string mech_normals = "light";
   bool pom = false;
   unsigned pom_quality = 0; // 0 = off, 1 = low, 2 = high
   std::string geometry = "legacy";
@@ -98,7 +102,7 @@ struct CoreCriticalAssets {
            !mech_headlights && effect_light_catalog.empty() &&
            stock_headlights.empty() && headlight_bindings.empty() &&
            !render_thread && !pom && pom_quality == 0 && geometry == "legacy" && !geometry_debug_normals &&
-           !lens_flare_explicit &&
+           !lens_flare_explicit && mech_normals == "light" &&
            textures.empty() && models.empty() && normals.empty() &&
            materials.empty() && skins.empty() && skin_catalog.empty() &&
            lighting == "off" && sun_azimuth == "45" &&

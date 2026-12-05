@@ -30,9 +30,11 @@ _MAX_PREVIEW_PACKS = 64
 _MAX_REGISTRY_MODELS = 256
 _PREVIEW_FIELDS = frozenset({"draw_distance", "fog_distance", "hud", "hud_text", "geometry", "model_packs",
                              "environment_packs", "ui_packs", "skin_packs", "dynamic_lighting", "shadows",
-                             "headlights", "water_detail", "cloud_detail",
+                             "headlights", "water_detail", "cloud_detail", "mech_normal_maps",
                              "headlight_bindings", "stock_effect_catalog",
                              "stock_headlight_catalog"})
+# The runtime's --cc-mech-normals levels (#771); keep in step with mech_normal_strength().
+_PREVIEW_MECH_NORMAL_MAPS = ("off", "light", "normal", "strong", "ultra")
 # Keep the planner in step with kViewDistanceOptions; 800 is the original scenery range.
 _PREVIEW_DRAW_DISTANCES = (800, 1200, 1600, 2400, 3200)
 _PREVIEW_HUDS = ("original", "core-critical")
@@ -792,6 +794,8 @@ def _preview_choices(preview):
         "headlights": False,
         "water_detail": False,
         "cloud_detail": False,
+        # None sends no flag, so the runtime keeps its own default (Light).
+        "mech_normal_maps": None,
         "headlight_bindings": None,
         "stock_effect_catalog": None,
         "stock_headlight_catalog": None,
@@ -821,6 +825,9 @@ def _preview_choices(preview):
             raise ValueError(f"Native preview {field} selection must be Boolean")
     if choices["headlights"] and not choices["dynamic_lighting"]:
         raise ValueError("Native headlights require dynamic lighting")
+    mech_normals = choices["mech_normal_maps"]
+    if mech_normals is not None and mech_normals not in _PREVIEW_MECH_NORMAL_MAPS:
+        raise ValueError("Native mech normal maps must be off, light, normal, strong or ultra")
     for field in ("headlight_bindings", "stock_effect_catalog", "stock_headlight_catalog"):
         if choices[field] is not None:
             _windows_path(choices[field], directory=False)
@@ -969,6 +976,13 @@ def plan_launch(request):
         argv.extend(("--cc-water-detail", "1" if preview["water_detail"] else "0"))
         detail_flag_indices["cloud_detail"] = len(argv) + 1
         argv.extend(("--cc-cloud-detail", "1" if preview["cloud_detail"] else "0"))
+    # Mech normal maps exist only under normal lighting; elsewhere the choice is reported as skipped.
+    mech_normals_skipped = False
+    if preview is not None and preview["mech_normal_maps"] is not None:
+        if request["lighting"] == "normal":
+            argv.extend(("--cc-mech-normals", preview["mech_normal_maps"]))
+        else:
+            mech_normals_skipped = True
     if pom:
         argv.extend(("--cc-pom", pom_quality if pom_quality is not None else "1"))
     skipped = []
@@ -978,6 +992,9 @@ def plan_launch(request):
             "feature": choice,
             "reason": f"{choice.replace('_', ' ')} requires normal lighting",
         })
+    if mech_normals_skipped:
+        skipped.append({"root": str(runtime), "feature": "mech_normal_maps",
+                        "reason": "mech normal maps requires normal lighting"})
     overridden_models = []
     if preview is not None:
         # Schema 4 is the launcher's explicit selection boundary, even when no
