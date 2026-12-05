@@ -20,7 +20,15 @@ public static class PackLibrary
             return new PackLibraryLocation(dataRoot, false, true);
         }
 
-        var root = settings.PackFolder;
+        var root = settings.PackFolder.Trim();
+        // A hand-edited relative or blank value would resolve against the working folder,
+        // which could be the launcher's own folder. Treat it as missing so the startup
+        // prompt names it instead of using it silently.
+        if (!Path.IsPathFullyQualified(root) || IsDevicePath(root))
+        {
+            return new PackLibraryLocation(root, true, false);
+        }
+
         try
         {
             root = Path.GetFullPath(root);
@@ -41,6 +49,12 @@ public static class PackLibrary
         if (string.IsNullOrWhiteSpace(path) || !Path.IsPathFullyQualified(path))
         {
             return "Choose a full path for the pack folder.";
+        }
+        if (IsDevicePath(path))
+        {
+            // Device paths skip Windows path normalisation, so the folder comparisons below
+            // could not tell that one names the launcher, game or data folder.
+            return "Choose an ordinary folder path, such as D:\\Packs.";
         }
 
         try
@@ -89,12 +103,21 @@ public static class PackLibrary
             }
 
             // Probe the nearest existing parent rather than creating the chosen folder
-            // before the player has confirmed the change.
-            var probePath = Path.Combine(existingParent, ".pack-write-" + Guid.NewGuid().ToString("N"));
-            using (var probe = new FileStream(probePath, FileMode.CreateNew, FileAccess.Write,
-                FileShare.None, 1, FileOptions.DeleteOnClose))
+            // before the player has confirmed the change. The probe is a folder with a file
+            // in it, because that is what the launcher will create: a standard user may
+            // create folders in a drive root such as C:\ but not files.
+            var probeFolder = Path.Combine(existingParent, ".pack-write-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(probeFolder);
+            try
             {
+                var probeFile = Path.Combine(probeFolder, "probe");
+                using var probe = new FileStream(probeFile, FileMode.CreateNew, FileAccess.Write,
+                    FileShare.None, 1, FileOptions.DeleteOnClose);
                 probe.WriteByte(0);
+            }
+            finally
+            {
+                Directory.Delete(probeFolder, recursive: true);
             }
             return null;
         }
@@ -120,6 +143,13 @@ public static class PackLibrary
             return string.Empty;
         }
         return root;
+    }
+
+    /// <summary>True for device paths (\\?\ and \\.\), which Windows does not normalise.</summary>
+    private static bool IsDevicePath(string path)
+    {
+        return path.StartsWith(@"\\?\", StringComparison.Ordinal) ||
+            path.StartsWith(@"\\.\", StringComparison.Ordinal);
     }
 
     private static string NormalizePath(string path)

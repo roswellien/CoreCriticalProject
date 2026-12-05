@@ -58,6 +58,15 @@ static class PackLibraryChecks
             "Missing custom folder was available.");
         Assert(!Directory.Exists(Path.GetDirectoryName(missingRoot)), "Custom resolution created a folder.");
 
+        // A relative value would otherwise resolve against the working folder and be used.
+        foreach (var unusableSetting in new[] { "mods", ".", "   ", @"\\?\" + customRoot })
+        {
+            settings.PackFolder = unusableSetting;
+            var unusableLocation = PackLibrary.Resolve(settings, dataRoot);
+            Assert(unusableLocation.IsCustom && !unusableLocation.IsAvailable,
+                "A relative, blank or device-path setting was treated as an available folder.");
+        }
+
         settings.PackFolder = "damaged\0pack-folder";
         Assert(PackLibrary.Resolve(settings, dataRoot) ==
             new PackLibraryLocation(settings.PackFolder, true, false),
@@ -99,6 +108,7 @@ static class PackLibraryChecks
             ("relative", "relative-packs"),
             ("drive-relative", "C:relative-packs"),
             ("root-relative", @"\relative-packs"),
+            ("device path", @"\\?\" + Path.Combine(root, "device-packs")),
             ("too long", Path.Combine(root, new string('p', PackLibrary.MaxRootLength - root.Length))),
             ("application folder", applicationRoot),
             ("inside application", Path.Combine(applicationRoot, "packs")),
@@ -165,7 +175,10 @@ static class PackLibraryChecks
         var deniedSecurity = directory.GetAccessControl();
         using var identity = WindowsIdentity.GetCurrent();
         var user = identity.User ?? throw new Exception("Cannot identify the test user for the write refusal.");
-        deniedSecurity.AddAccessRule(new FileSystemAccessRule(user, FileSystemRights.CreateFiles,
+        // The launcher creates a folder and then files in it, so a parent is unwritable for it
+        // only when it allows neither.
+        deniedSecurity.AddAccessRule(new FileSystemAccessRule(user,
+            FileSystemRights.CreateFiles | FileSystemRights.CreateDirectories,
             AccessControlType.Deny));
         try
         {
@@ -249,6 +262,22 @@ static class PackLibraryChecks
             "Gameplay arguments did not use the separate library.");
         Assert(NativeGameRunner.PackLibraryArguments(dataRoot).Count == 0,
             "Native arguments found the separate library through the data root.");
+
+        // A launch resolves the saved folder, unless the session started without packs.
+        var customSettings = new LauncherSettings { PackFolder = libraryRoot };
+        var launchWithPacks = NativeGameRunner.LaunchPackLibraryArguments(customSettings, dataRoot,
+            packsOffForSession: false);
+        Assert(launchWithPacks.SequenceEqual(new[] { "--pack-library", manager.ModsRoot }),
+            "A launch did not pass the saved pack folder's library.");
+        var launchWithoutPacks = NativeGameRunner.LaunchPackLibraryArguments(customSettings, dataRoot,
+            packsOffForSession: true);
+        Assert(launchWithoutPacks.Count == 0,
+            "A launch in a session without packs passed a pack library that came back.");
+        var missingSettings = new LauncherSettings { PackFolder = Path.Combine(root, "manager-missing") };
+        var launchWithMissingFolder = NativeGameRunner.LaunchPackLibraryArguments(missingSettings, dataRoot,
+            packsOffForSession: false);
+        Assert(launchWithMissingFolder.Count == 0,
+            "A launch passed a pack library for a missing pack folder.");
     }
 
     private static void BuildPreparedPack(string archive)
@@ -629,6 +658,11 @@ static class PackLibraryChecks
             var manager = WindowPackManager(window);
             Assert(!manager.IsAvailable && manager.Packs.Count == 0, "Starting without packs listed packs.");
             Assert(PackFolderText(window) == PacksOffText, "The tab did not say packs are off.");
+            var runnerField = typeof(MainWindow).GetField("_nativeGameRunner",
+                BindingFlags.Instance | BindingFlags.NonPublic);
+            Assert(runnerField != null, "Missing MainWindow._nativeGameRunner.");
+            Assert(((NativeGameRunner)runnerField.GetValue(window)).PacksOffForSession,
+                "The game runner would still pass the pack library if the folder came back.");
             var saved = folderCase.SavedSettings();
             Assert(saved.ActivePacks.SequenceEqual(new[] { FixturePackId }) && saved.PackFolder == missingFolder,
                 "Starting without packs changed the saved pack selection or folder.");

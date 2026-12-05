@@ -120,6 +120,16 @@ public partial class MainWindow
         _settingsMgr.Save();
     }
 
+    /// <summary>
+    /// Turns the session's packs off or back on. The game runner keeps its own copy, so a
+    /// launch in a session without packs passes no pack library even if the folder returns.
+    /// </summary>
+    private void SetPacksUnavailable(bool unavailable)
+    {
+        _packsUnavailable = unavailable;
+        _nativeGameRunner.PacksOffForSession = unavailable;
+    }
+
     /// <summary>Shows the shared refusal and returns true while this session has no packs.</summary>
     private bool RefuseWhilePacksUnavailable()
     {
@@ -150,7 +160,7 @@ public partial class MainWindow
                     TryUsePackFolder(DefaultPackFolder());
                     break;
                 default:
-                    _packsUnavailable = true;
+                    SetPacksUnavailable(true);
                     UpdatePackFolderText();
                     return;
             }
@@ -204,13 +214,16 @@ public partial class MainWindow
         try
         {
             using var gameGate = GameUpdateGate.Acquire(_dataRoot);
+            // The gate covers sessions this launcher started; a game started another way, or
+            // still running after the launcher restarted, is found by its process.
+            _packMgr.EntryTicks.RequireGameClosed();
             Directory.CreateDirectory(chosenFolder);
             _settingsMgr.Current.PackFolder = PackLibrary.NormalizeForSettings(chosenFolder, _dataRoot);
             // Build before saving: if the new folder cannot hold a pack library, the saved
             // setting must still name the folder that works.
             BuildPackManagers();
             _settingsMgr.Save();
-            _packsUnavailable = false;
+            SetPacksUnavailable(false);
             return true;
         }
         catch (Exception error) when (error is InvalidOperationException or IOException or

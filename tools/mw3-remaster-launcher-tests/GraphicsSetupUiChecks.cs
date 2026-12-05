@@ -16,12 +16,6 @@ static class GraphicsSetupUiChecks
 
     public static void RunControlsUi(string root) => RunWithWpfApp(app => ExecuteControlsUi(app, root));
 
-    public static void RunControlsAndHeadlights(string headlightsRoot, string controlsRoot) => RunWithWpfApp(app =>
-    {
-        ExecuteHeadlights(app, headlightsRoot);
-        ExecuteControlsUi(app, controlsRoot);
-    });
-
     // The default run's UI checks share one application: a process can create only one.
     public static void RunControlsHeadlightsAndPackFolder(string headlightsRoot, string controlsRoot,
         string packFolderRoot) => RunWithWpfApp(app =>
