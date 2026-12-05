@@ -499,24 +499,27 @@ Both install the same folder tree; the container is only how the files travel.
 - Zip container: every file in `pack.json` `files` is a zip member with the same path.
 - Store container, which stores each texture once to make downloads smaller:
   - `pack.json` is byte-identical to the zip container's, so the installed manifest hash
-    is the same.
+    is the same. A store container needs manifest schema 2.
   - An index member `mw3pack-store.json`:
     `{"schema_version": 1, "files": {"<path>": [{"blob": "<64 lowercase hex>", "bytes": <n>}]}}`.
     Every path in `pack.json` `files` appears once; the installed file is its parts joined
     in order; an empty file has an empty list.
   - Blob members `blobs/<SHA-256 of the uncompressed part>.zst`: stored in the zip without
-    zip compression, each holding one zstd frame with its content size.
+    zip compression. The builder writes one zstd frame that records its content size; the
+    launcher accepts any zstd data that expands to exactly the part's declared bytes.
   - A texture bank (`ZBD-texture-v1`) is split into its header and table as one part and
     each entry as one part, so an entry used by several banks is stored once. Every other
     file is one part.
   - Nothing else may be in the archive.
-- The launcher treats an archive as a store container exactly when `mw3pack-store.json` is
-  present. Limits it enforces: at most 65,535 members (10,000 for the zip container), an
-  index of at most 8 MiB, at most 262,144 parts, a zstd window of at most 128 MB, and each
-  part must expand to exactly its declared bytes. The blob sizes added up over every part
-  that names them (a blob named by two parts counts twice) may be at most 16 GiB, the same
-  ceiling as the installed size. Every installed file is then checked
-  against the size and SHA-256 in `pack.json`, as for the zip container.
+- The launcher treats an archive as a store container exactly when a root member named
+  `mw3pack-store.json` is present, so a schema 1 or 3 pack carrying that name is refused.
+  Limits it enforces: at most 65,535 members (10,000 for the zip container), an index of
+  at most 8 MiB, at most 262,144 parts, a zstd window of at most 128 MiB, and each part
+  must be at least 1 byte and expand to exactly its declared bytes. The 8 MiB index limit
+  is reached first, at about 97,000 parts. The blob sizes added up over every part that
+  names them (a blob named by two parts counts twice) may be at most 16 GiB, the same
+  ceiling as the installed size. Every installed file is then checked against the size
+  and SHA-256 in `pack.json`, as for the zip container.
 - A launcher that predates the store container refuses such an archive before installing
   anything.
 - Today only `tools/remaster-launcher/build_environment_packs.py --container store` writes
