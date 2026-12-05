@@ -92,6 +92,14 @@ public sealed class NativeGameRunner
     /// </summary>
     public long? LastFirstFrameMilliseconds { get; private set; }
     public Task<int>? LastSessionCompletion { get; private set; }
+    public bool LastRestartReplacementMissing { get; private set; }
+
+    /// <summary>
+    /// Set while the player chose "Start without packs" at startup. The saved pack folder may
+    /// come back later in that session (a drive is plugged in), but the game must still start
+    /// with stock content, as the launcher shows.
+    /// </summary>
+    public bool PacksOffForSession { get; set; }
 
     public static Mw3ReWindowMode WindowModeForSettings(string savedWindowMode) => savedWindowMode switch
     {
@@ -226,10 +234,16 @@ public sealed class NativeGameRunner
     };
 
     /// <summary>
-    /// Movies whose HD clips have been checked against the runtime (INTRO, #559). The others keep
-    /// playing the original until each one's timing is checked; add them here as they are.
+    /// The 19 movies MechWarrior 3 1.2 plays (the runtime's shape table,
+    /// runtime/mw3-re/src/mech3/movie_shape_table.cpp), each checked with its HD clip against the
+    /// runtime (#559 for the intro, #787 for the others). A movie not listed keeps playing the
+    /// original.
     /// </summary>
-    public static readonly IReadOnlyList<string> CheckedHdMovies = new[] { "intro" };
+    public static readonly IReadOnlyList<string> CheckedHdMovies = new[]
+    {
+        "intro", "campaign", "c1", "c1m1", "c1m2", "c1m3", "c1m4", "c2", "c2m1", "c2m2", "c2m3", "c2m4",
+        "c3", "c3m1", "c3m2", "c3m4", "c3m5", "c3m6", "c4win"
+    };
 
     /// <summary>
     /// The <c>--hd-movie NAME PATH</c> pairs for the "Upscaled cutscenes" setting (#625): each checked
@@ -271,9 +285,9 @@ public sealed class NativeGameRunner
     /// When at least one such pack is installed, the launcher passes --pack-library &lt;folder&gt;
     /// to the native runtime (#646).
     /// </summary>
-    public static bool HasInstalledRuntimePack(string dataRoot, out string modsFolder)
+    public static bool HasInstalledRuntimePack(string packLibraryRoot, out string modsFolder)
     {
-        modsFolder = Path.GetFullPath(Path.Combine(GameCatalog.PackBase(dataRoot, GameCatalog.Mw3), "mods"));
+        modsFolder = PackLibrary.ModsRoot(packLibraryRoot, GameCatalog.Mw3);
         if (!Directory.Exists(modsFolder)) return false;
 
         foreach (var dir in Directory.GetDirectories(modsFolder))
@@ -298,11 +312,24 @@ public sealed class NativeGameRunner
         return false;
     }
 
-    public static IReadOnlyList<string> PackLibraryArguments(string dataRoot)
+    public static IReadOnlyList<string> PackLibraryArguments(string packLibraryRoot)
     {
-        if (HasInstalledRuntimePack(dataRoot, out var folder))
+        if (HasInstalledRuntimePack(packLibraryRoot, out var folder))
             return new[] { "--pack-library", folder };
         return Array.Empty<string>();
+    }
+
+    public static IReadOnlyList<string> GameplayLaunchArguments(string packLibraryRoot) =>
+        new[] { "--launcher-ticks" }.Concat(PackLibraryArguments(packLibraryRoot)).ToArray();
+
+    /// <summary>The pack-library arguments for one launch: none without packs or the folder.</summary>
+    public static IReadOnlyList<string> LaunchPackLibraryArguments(LauncherSettings settings,
+        string dataRoot, bool packsOffForSession)
+    {
+        if (packsOffForSession) return Array.Empty<string>();
+        var packLibrary = PackLibrary.Resolve(settings, dataRoot);
+        if (!packLibrary.IsAvailable) return Array.Empty<string>();
+        return PackLibraryArguments(packLibrary.Root);
     }
 
     /// <summary>Project saved choices and prepared inputs; the planner applies shadow dependencies.</summary>
@@ -312,6 +339,8 @@ public sealed class NativeGameRunner
         IReadOnlyList<string>? uiPacks = null, IReadOnlyList<string>? skinPacks = null)
     {
         var selectedUiPacks = uiPacks ?? Array.Empty<string>();
+        if (settings.MechNormalMaps is not ("off" or "light" or "normal" or "strong" or "ultra"))
+            throw new InvalidOperationException("Unknown mech normal map level: " + settings.MechNormalMaps);
         return new Mw3RePlanningOptions
         {
             Width = settings.Width,
@@ -322,12 +351,6 @@ public sealed class NativeGameRunner
             RenderThread = settings.RenderThread,
             Vsync = settings.Vsync,
             Lighting = Mw3ReLighting.Normal,
-            FlareStyle = settings.FlareStyle switch
-            {
-                "modern" => Mw3ReFlareStyle.Modern,
-                "original" => Mw3ReFlareStyle.Original,
-                _ => throw new InvalidOperationException("Unknown lens flare style: " + settings.FlareStyle)
-            },
             Pom = settings.PomQuality is "low" or "high",
             PomQuality = settings.PomQuality switch
             {
@@ -356,7 +379,9 @@ public sealed class NativeGameRunner
                 Headlights = settings.Headlights && settings.DynamicLighting,
                 HeadlightBindings = headlightBindings,
                 StockEffectCatalog = contract.FindDeclaredFile("resources/stock-effect-lights.bin"),
-                StockHeadlightCatalog = contract.FindDeclaredFile("resources/stock-headlights.bin")
+                StockHeadlightCatalog = contract.FindDeclaredFile("resources/stock-headlights.bin"),
+                // An older runtime refuses the unknown flag, so send the level only when declared.
+                MechNormalMaps = contract.SupportsMechNormalMaps ? settings.MechNormalMaps : null
             }
         };
     }
@@ -405,6 +430,7 @@ public sealed class NativeGameRunner
         LastRuntimeVersion = null;
         LastFirstFrameMilliseconds = null;
         LastSessionCompletion = null;
+        LastRestartReplacementMissing = false;
         NativeSessionDiagnosticsBaseline? baseline = null;
         // Keep updates and pack changes out of the active MW3-RE session.
         var gate = GameUpdateGate.Acquire(_dataRoot);
@@ -415,24 +441,8 @@ public sealed class NativeGameRunner
                 Log($"{line} [launcher elapsed {launchClock.ElapsedMilliseconds} ms]"), session,
                 capturedBaseline => baseline = capturedBaseline, extraArguments);
             PublishLog();
-            async Task<int> ObserveSessionExitAsync()
-            {
-                try
-                {
-                    var exit = await GameRunner.WaitForCompletionAsync(process).ConfigureAwait(false);
-                    // Copy the game's own log on every exit, not only crashes: a session that
-                    // ran out of video memory can recover and exit cleanly, and Export Report
-                    // reads this copy, so without it a clean exit exports no game log at all.
-                    PlaytestDiagnostics.CollectNativeSessionArtifacts(baseline, session);
-                    return exit;
-                }
-                finally
-                {
-                    gate.Dispose();
-                }
-            }
-
-            LastSessionCompletion = ObserveSessionExitAsync();
+            ObserveSession(process, string.IsNullOrWhiteSpace(settings.ModularContentProfile)
+                ? Path.Combine(session, "native-ready") : null, Log, gate, baseline, session);
             return process;
         }
         catch (Exception error)
@@ -442,6 +452,49 @@ public sealed class NativeGameRunner
             PublishLog();
             throw;
         }
+    }
+
+    private void ObserveSession(Process process, string? readyFile, Action<string> log,
+        FileStream gate, NativeSessionDiagnosticsBaseline? baseline, string session)
+    {
+        CancellationTokenSource? readinessCancellation = null;
+        Task readiness = Task.CompletedTask;
+        void ObserveProcess(Process observed)
+        {
+            LastFirstFrameMilliseconds = null;
+            if (readyFile == null) return;
+            readinessCancellation = new CancellationTokenSource();
+            readiness = ObserveReadinessAsync(observed, readyFile, log,
+                milliseconds => LastFirstFrameMilliseconds = milliseconds, readinessCancellation.Token);
+        }
+        async Task StopReadinessAsync()
+        {
+            if (readinessCancellation == null) return;
+            readinessCancellation.Cancel();
+            await readiness.ConfigureAwait(false);
+            readinessCancellation.Dispose();
+            readinessCancellation = null;
+        }
+        async Task<int> ObserveSessionExitAsync()
+        {
+            try
+            {
+                ObserveProcess(process);
+                var exit = await NativeGameSession.WaitForCompletionAsync(process, log, ObserveProcess,
+                    () => LastRestartReplacementMissing = true, StopReadinessAsync).ConfigureAwait(false);
+                // Copy the game's own log on every exit, not only crashes: a session that
+                // ran out of video memory can recover and exit cleanly, and Export Report
+                // reads this copy, so without it a clean exit exports no game log at all.
+                PlaytestDiagnostics.CollectNativeSessionArtifacts(baseline, session);
+                return exit;
+            }
+            finally
+            {
+                try { await StopReadinessAsync().ConfigureAwait(false); }
+                finally { gate.Dispose(); }
+            }
+        }
+        LastSessionCompletion = ObserveSessionExitAsync();
     }
 
     private Process Start(LauncherSettings settings, IEnumerable<string> activeModDirs, Action<string> log, string session,
@@ -486,6 +539,8 @@ public sealed class NativeGameRunner
             writeDirectory, validation.GameDirectory, settings, controllerProfile, log, contract);
         var options = PlanningOptionsForSettings(settings, contract, drawDistance, models,
             environments, headlightBindings, uiPacks, skinPacks);
+        if (!contract.SupportsMechNormalMaps)
+            log("Mech normal maps: this runtime has no strength setting; using its built-in strength.");
         var indeoCodec = GameInstallation.FindVerifiedIndeoCodec(validation.GameDirectory, _dataRoot);
         var request = Mw3ReLaunchRequest.Create(contract, options, validation.GameDirectory, _dataRoot,
             ProfileId, indeoCodec);
@@ -555,9 +610,10 @@ public sealed class NativeGameRunner
             log("Music pack not used for this launch: " + error.Message);
         }
 
-        var packLibraryArguments = PackLibraryArguments(_dataRoot);
+        var packLibraryArguments = LaunchPackLibraryArguments(settings, _dataRoot, PacksOffForSession);
+        argv.Add("--launcher-ticks");
         argv.AddRange(packLibraryArguments);
-        if (packLibraryArguments.Count > 0)
+        if (packLibraryArguments.Count == 2)
             log("Pack library enabled for schema 3 content packs: " + packLibraryArguments[1]);
 
         var start = new ProcessStartInfo(argv[0])
@@ -594,8 +650,6 @@ public sealed class NativeGameRunner
         process.BeginOutputReadLine();
         process.BeginErrorReadLine();
         log("MW3-RE PID " + process.Id);
-        _ = ObserveReadinessAsync(process, readyFile, log,
-            milliseconds => LastFirstFrameMilliseconds = milliseconds);
         return process;
     }
 
@@ -677,50 +731,64 @@ public sealed class NativeGameRunner
     /// stdout to its own log) until the main menu is on screen, logging timings and progress.
     /// </summary>
     public static async Task ObserveReadinessAsync(Process process, string readyFile, Action<string> log,
-        Action<long>? onFirstFrame = null)
+        Action<long>? onFirstFrame = null, CancellationToken cancellation = default)
     {
         var clock = Stopwatch.StartNew();
         string lastStatus = "";
         bool shown = false, menu = false;
         try
         {
-            while (!process.HasExited)
+            cancellation.ThrowIfCancellationRequested();
+            var startedUtc = process.StartTime.ToUniversalTime();
+            while (!cancellation.IsCancellationRequested && !process.HasExited)
             {
                 string status = "";
                 try
                 {
                     var path = readyFile + ".status";
-                    if (File.Exists(path))
+                    if (File.Exists(path) && File.GetLastWriteTimeUtc(path) >= startedUtc)
                     {
                         using var stream = new FileStream(path, FileMode.Open, FileAccess.Read,
                             FileShare.ReadWrite | FileShare.Delete);
-                        if (stream.Length <= 4096) status = await new StreamReader(stream).ReadToEndAsync();
+                        if (stream.Length <= 4096)
+                            status = await new StreamReader(stream).ReadToEndAsync(cancellation).ConfigureAwait(false);
                     }
                 }
                 catch (IOException) { } // The atomic writer may be replacing the status.
+                // Restart children reuse these paths. Snapshot all markers before checking
+                // exit, so a child cannot supply a new marker between that check and a read.
+                var frameReady = !shown && File.Exists(readyFile) &&
+                    File.GetLastWriteTimeUtc(readyFile) >= startedUtc;
+                var menuReady = !menu && File.Exists(readyFile + ".menu") &&
+                    File.GetLastWriteTimeUtc(readyFile + ".menu") >= startedUtc;
+                // A read may finish after exit/cancellation, when a child already owns these
+                // paths. Never publish its markers as progress from the departed process.
+                if (cancellation.IsCancellationRequested || process.HasExited) return;
                 if (status != lastStatus)
                 {
                     log(status.Length == 0 ? "Native progress: idle" : "Native progress: " + status);
                     lastStatus = status;
                 }
-                if (!shown && File.Exists(readyFile))
+                if (frameReady)
                 {
                     shown = true;
                     var firstFrameMilliseconds = clock.ElapsedMilliseconds;
                     onFirstFrame?.Invoke(firstFrameMilliseconds);
                     log($"Native first frame: {firstFrameMilliseconds} ms after process start");
                 }
-                if (!menu && File.Exists(readyFile + ".menu"))
+                if (menuReady)
                 {
                     menu = true;
                     log($"Native menu ready: {clock.ElapsedMilliseconds} ms after process start");
                     return;  // Startup is over; later mission loads show in the game itself.
                 }
-                await Task.Delay(100);
+                await Task.Delay(100, cancellation).ConfigureAwait(false);
             }
         }
-        catch (Exception error) when (error is IOException or UnauthorizedAccessException or
-            InvalidOperationException or ObjectDisposedException)
+        catch (OperationCanceledException) when (cancellation.IsCancellationRequested) { }
+        catch (ObjectDisposedException) { } // Session teardown can close the observed handle.
+        catch (InvalidOperationException) { } // Process.Close/Dispose can also detach its process.
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
         {
             log("Native readiness observation ended: " + error.Message);
         }

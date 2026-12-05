@@ -523,6 +523,12 @@ void CoreState::restart_fixed_step(bool resuming) {
 }
 
 bool CoreState::frame() {
+    // Ours (#781): frozen and resume-transition frames bypass all simulation,
+    // input, action lists, sound updates and HUD/message-box updates.
+    if (photo_mode.state() != PhotoMode::State::kInactive) {
+        world_tick_in_draw_ = false;
+        return draw_photo_frame();
+    }
   Engine& en = e();
   en.frame_keys_begin();  // ours (#485): the presses polled in this frame's steps
   elapsed_ = en.frame_dt() + elapsed_;
@@ -570,14 +576,28 @@ bool CoreState::frame() {
   // Ours (#485): drawn between the last two steps, then the exact transforms
   // back. A hidden arena run draws no world (app_mission.cpp), so none of it.
   const bool blend = fixed && !arena::arena_headless();
-  if (blend) zcls::interp::apply(mission_fixed_step().alpha());
-  switch (renderer_) {
-    case kSoftware: stop = draw_software(veh, flag); break;
-    case kDoubled: stop = draw_doubled(veh, flag); break;
-    case kHardware: stop = draw_hardware(veh, flag); break;
-    default: break;  // the original calls through a null object here
+  const float alpha = blend ? mission_fixed_step().alpha() : 0.0f;
+  {
+    // The exact state back however the draw ends, a throw included, so no
+    // blended camera, transform or zoom window size outlives the draw.
+    struct BlendedDrawScope {
+      Engine* engine;
+      ~BlendedDrawScope() {
+        if (!engine) return;
+        engine->hud_draw_end();
+        zcls::interp::restore();
+      }
+    };
+    if (blend) zcls::interp::apply(alpha);
+    BlendedDrawScope blended_draw{blend ? &en : nullptr};  // from here, even if hud_draw_begin throws
+    if (blend) en.hud_draw_begin(alpha);  // ours (#715): the zoom window's size, as apply did the cameras
+    switch (renderer_) {
+      case kSoftware: stop = draw_software(veh, flag); break;
+      case kDoubled: stop = draw_doubled(veh, flag); break;
+      case kHardware: stop = draw_hardware(veh, flag); break;
+      default: break;  // the original calls through a null object here
+    }
   }
-  if (blend) zcls::interp::restore();
   if (stop) {
     if (en.vcall(en.field32(en.pilot(), 0x6c), 0x2c, {}) != 3) return true;
     en.message_box_quit_prompt(message_box_);
@@ -796,6 +816,7 @@ bool CoreState::draw_hardware(Handle veh, bool flag) {
   // let go again by a later step of the same frame (three or more steps).
   if ((en.key_state(1) & 3) || en.key_pressed_this_frame(1)) {
     if (flag && veh) en.node_set_active(en.vehicle_node(veh), 1);
+    en.end_gameplay_world();
     return true;
   }
   if (world_tick_in_draw_) world_tick(en);
@@ -821,6 +842,7 @@ bool CoreState::draw_hardware(Handle veh, bool flag) {
     en.camera_draw_scene(en.field32(en.field32(en.player_view(), 0x4), 0x38), scene);
     en.node_set_shadow(mech_torso(en, veh), 0);
   }
+  en.end_gameplay_world();
   en.vcall(en.field32(en.player_view(), 0x64), 0xe4, {zgame::bits(en.frame_dt())});
   en.video_begin_3d();
   hud(en);
@@ -931,6 +953,7 @@ bool CoreState::draw_doubled(Handle veh, bool flag) {
 
 // Mech3.exe 1.2 @ 0x00481fc0
 void CoreState::leave() {
+  photo_mode.teardown();  // Ours (#781): release borrowed sound before mission resources retire.
   Engine& en = e();
   en.mouse_set_accel(1.3f, 1.3f);
   en.set_screen_mode(en.menu_vmode());  // 5 (ours: the wide canvas with wide_menus)
@@ -1152,6 +1175,11 @@ bool MainState::enter() {
     en.message_box_words(0, "First start", notes);
   }
   Mech3App& ap = a();
+  if (launcher_run().open_campaign) {
+    launcher_run().open_campaign = false;
+    // NEW CAMPAIGN opens this same pilot/campaign screen on a plain main menu.
+    en.push_state(en.peek32(menu_global(MainMenuButton::kNewCampaign)), 0);
+  }
   const bool back_to_multi = ap.multiplayer() || en.network_lobby_active();
   if (back_to_multi) en.vcall(screen_ + kButtonMulti, 0x30, {});
   entry_run().opened = back_to_multi && entry_run().screen == EntryRun::kMultiplayer;  // ours (upgrades/mods/entry_run.h)

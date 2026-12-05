@@ -9,6 +9,7 @@
 
 #include "crt/msvc_math.h"
 #include "gamez/zclass/cls_node.h"
+#include "gamez/zclass/interp.h"
 #include "gamez/zerror/zerr.h"
 #include "gamez/zimage/zimg_library.h"
 #include "gamez/zimage/zimg_texture.h"
@@ -202,7 +203,7 @@ void morph_vertices(const Model& m) {
 // +0x30 and +0x34 at the rate +0x38. A light with +0x3c also goes on the
 // lens-flare list (0x00567420) with its world point (camera space by
 // 0x0073fc00) and that screen point.
-void model_light(const float* vertex, uint32_t color, Light& l) {
+void model_light(const float* vertex, uint32_t color, Light& l, zrndr::LampIdentity lamp) {
   DrawState& s = g_state;
   zmth::MatrixStack& st = zmth::matrix_stack();
   float c[3] = {vertex[0], vertex[1], vertex[2]};
@@ -226,7 +227,7 @@ void model_light(const float* vertex, uint32_t color, Light& l) {
     float world[3];
     transform_point(c, zmth::view().camera.m, world);  // 0x00541ea8..
     if (g_hooks.flare) g_hooks.flare(g_hooks.ctx, world, screen_pt, color & 0xffff, &l);
-    else zrndr::flare_add(world, screen_pt, color & 0xffff, l.raw + 0x30);
+    else zrndr::flare_add(world, screen_pt, color & 0xffff, l.raw + 0x30, lamp);
   }
 }
 
@@ -234,15 +235,19 @@ void model_light(const float* vertex, uint32_t color, Light& l) {
 // colours, type 1 steps along its vertices drawing the previous one in the
 // second colour.
 // The test hook stands in for the draw when set.
-void light(const float* vertex, uint32_t color, Light& l) {
-  if (g_hooks.model_light) g_hooks.model_light(g_hooks.ctx, vertex, color, &l);
-  else model_light(vertex, color, l);
+void light(uint32_t vertex, uint32_t color, Light& l, zrndr::LampIdentity lamp) {
+  const float* point = vertex ? l.vertices + 3 * vertex : l.vertices;
+  lamp.vertex_index = vertex;
+  if (g_hooks.model_light) g_hooks.model_light(g_hooks.ctx, point, color, &l);
+  else model_light(point, color, l, lamp);
 }
 
-void animate_lights(Model& m) {
+void animate_lights(Model& m, const zcls::Node& node) {
   const int32_t n = field<int32_t>(m, 0x20);
+  const uint64_t node_life = zvid::draw_state().native_sky ? 0 : node.fixture_life;
   for (int32_t i = 0; i < n; ++i) {
     Light& l = m.lights[i];
+    const zrndr::LampIdentity lamp{node_life, m.light_life, uint32_t(i), 0};
     const int32_t type = light_field<int32_t>(l, 0);
     const float dt = ztimer::state().dt;
     if (type == 0) {
@@ -256,7 +261,7 @@ void animate_lights(Model& m) {
           l.color = static_cast<uint16_t>(pair >> 16);
         }
       }
-      light(l.vertices, l.color, l);
+      light(0, l.color, l, lamp);
     } else if (type == 1) {
       const float t = dt + light_field<float>(l, 0x10);
       set_light_field(l, 0x10, t);
@@ -268,8 +273,8 @@ void animate_lights(Model& m) {
       }
       const uint32_t k = light_field<uint32_t>(l, 0x14);
       const uint32_t at = k & 0xffff;
-      light(l.vertices + 3 * at, l.color, l);
-      if (at != 0) light(l.vertices + 3 * (at - 1), k >> 16, l);
+      light(at, l.color, l, lamp);
+      if (at != 0) light(at - 1, k >> 16, l, lamp);
     }
   }
 }
@@ -846,6 +851,8 @@ float normalize(float v[3]) {
 // int(index) % count, then advance by speed * dt; a non-looping cycle stops on
 // its last texture.
 void material_cycle(Material& mat) {
+  // Ours (#781): preserve frozen material texture pointer and cycle counters during photo draws.
+  if (zcls::interp::photo_drawing()) return;
   Cycle* c = mat.cycle;
   if (!c) {
     zerr::report(0x200, "C:\\zipper\\GameZMech3\\zModel\\gmod_matl.c", 0x6f6,
@@ -947,7 +954,7 @@ int32_t draw_model(zcls::Node* node, uint32_t mask) {
       for (int32_t i = 0; i < static_cast<int32_t>(k); ++i) normalize(g_buf.normals[i]);
     }
   }
-  animate_lights(m);
+  animate_lights(m, *node);
   s.clip.mask = mask;
   const bool receiver = s.shadows && (field<uint8_t>(m, 8) & 1) && !below(s.opacity, 1.0f);
   int32_t projected = 0;

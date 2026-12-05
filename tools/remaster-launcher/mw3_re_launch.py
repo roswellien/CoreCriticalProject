@@ -17,7 +17,9 @@ _FIELDS = frozenset({
     "schema_version", "engine", "runtime_root", "executable", "game_dir", "write_dir", "renderer",
     "width", "height", "aa", "af", "window_mode", "render_thread", "lighting", "assets",
 })
-_OPTIONAL_FIELDS = frozenset({"indeo_codec", "flare_style", "disk_cache", "vsync", "supports_vsync"})
+_OPTIONAL_FIELDS = frozenset({"indeo_codec", "disk_cache", "vsync", "supports_vsync"})
+# Retired request fields from older launchers are accepted but never interpreted.
+_RETIRED_FIELDS = frozenset({"flare_style", "lens_flare"})
 _AA = {"off": "off", "1": "off", "fxaa": "fxaa", "2": "ssaa2", "4": "ssaa4"}
 _MAX_JSON_BYTES = 2 * 1024 * 1024
 _MAX_JSON_DEPTH = 64
@@ -28,9 +30,11 @@ _MAX_PREVIEW_PACKS = 64
 _MAX_REGISTRY_MODELS = 256
 _PREVIEW_FIELDS = frozenset({"draw_distance", "fog_distance", "hud", "hud_text", "geometry", "model_packs",
                              "environment_packs", "ui_packs", "skin_packs", "dynamic_lighting", "shadows",
-                             "headlights", "water_detail", "cloud_detail",
+                             "headlights", "water_detail", "cloud_detail", "mech_normal_maps",
                              "headlight_bindings", "stock_effect_catalog",
                              "stock_headlight_catalog"})
+# The runtime's --cc-mech-normals levels (#771); keep in step with mech_normal_strength().
+_PREVIEW_MECH_NORMAL_MAPS = ("off", "light", "normal", "strong", "ultra")
 # Keep the planner in step with kViewDistanceOptions; 800 is the original scenery range.
 _PREVIEW_DRAW_DISTANCES = (800, 1200, 1600, 2400, 3200)
 _PREVIEW_HUDS = ("original", "core-critical")
@@ -790,6 +794,8 @@ def _preview_choices(preview):
         "headlights": False,
         "water_detail": False,
         "cloud_detail": False,
+        # None sends no flag, so the runtime keeps its own default (Light).
+        "mech_normal_maps": None,
         "headlight_bindings": None,
         "stock_effect_catalog": None,
         "stock_headlight_catalog": None,
@@ -819,6 +825,9 @@ def _preview_choices(preview):
             raise ValueError(f"Native preview {field} selection must be Boolean")
     if choices["headlights"] and not choices["dynamic_lighting"]:
         raise ValueError("Native headlights require dynamic lighting")
+    mech_normals = choices["mech_normal_maps"]
+    if mech_normals is not None and mech_normals not in _PREVIEW_MECH_NORMAL_MAPS:
+        raise ValueError("Native mech normal maps must be off, light, normal, strong or ultra")
     for field in ("headlight_bindings", "stock_effect_catalog", "stock_headlight_catalog"):
         if choices[field] is not None:
             _windows_path(choices[field], directory=False)
@@ -855,7 +864,7 @@ def plan_launch(request):
     allowed = {2: _FIELDS | _OPTIONAL_FIELDS,
                3: _FIELDS | _OPTIONAL_FIELDS | {"visuals"},
                4: _FIELDS | _OPTIONAL_FIELDS | {"visuals", "preview"}}[schema]
-    if not _FIELDS.issubset(request) or not set(request).issubset(allowed):
+    if not _FIELDS.issubset(request) or not set(request).issubset(allowed | _RETIRED_FIELDS):
         raise ValueError("Missing or unknown native request fields")
     pom = False
     pom_quality = None
@@ -889,9 +898,6 @@ def plan_launch(request):
                 disabled_detail.append(choice)
     if request["engine"] != "mw3-re" or request["renderer"] != "vulkan-wsi":
         raise ValueError("Unsupported native engine or renderer")
-    flare_style = request.get("flare_style", "modern")
-    if flare_style not in ("modern", "original"):
-        raise ValueError("Native flare style must be modern or original")
     for field, minimum, maximum in (("width", 640, 7680), ("height", 480, 4320)):
         if type(request[field]) is not int or not minimum <= request[field] <= maximum:
             raise ValueError("Unsupported native window dimensions")
@@ -942,7 +948,6 @@ def plan_launch(request):
         *_window_arguments(request["window_mode"], request["width"], request["height"]),
         "--cc-aa", _AA[request["aa"]], "--cc-af", str(request["af"]),
         "--cc-render-thread", "1" if request["render_thread"] else "0", "--cc-lighting", request["lighting"],
-        "--cc-flare-style", flare_style,
     ]
     skipped_features = []
     if supports_vsync:
@@ -971,6 +976,13 @@ def plan_launch(request):
         argv.extend(("--cc-water-detail", "1" if preview["water_detail"] else "0"))
         detail_flag_indices["cloud_detail"] = len(argv) + 1
         argv.extend(("--cc-cloud-detail", "1" if preview["cloud_detail"] else "0"))
+    # Mech normal maps exist only under normal lighting; elsewhere the choice is reported as skipped.
+    mech_normals_skipped = False
+    if preview is not None and preview["mech_normal_maps"] is not None:
+        if request["lighting"] == "normal":
+            argv.extend(("--cc-mech-normals", preview["mech_normal_maps"]))
+        else:
+            mech_normals_skipped = True
     if pom:
         argv.extend(("--cc-pom", pom_quality if pom_quality is not None else "1"))
     skipped = []
@@ -980,6 +992,9 @@ def plan_launch(request):
             "feature": choice,
             "reason": f"{choice.replace('_', ' ')} requires normal lighting",
         })
+    if mech_normals_skipped:
+        skipped.append({"root": str(runtime), "feature": "mech_normal_maps",
+                        "reason": "mech normal maps requires normal lighting"})
     overridden_models = []
     if preview is not None:
         # Schema 4 is the launcher's explicit selection boundary, even when no

@@ -83,6 +83,9 @@ void emit_gpu_prepared(const PreparedBatchDraw &source,
                             source.world, fog, {admission}, false);
     for (auto index = first; index < scene_.draws.size(); ++index) {
       auto &draw = scene_.draws[index];
+      // emit_reference_geometry pushes each draw without merging, so this loop
+      // reaches every draw the call added.
+      draw.prepared_model = true;
       apply_surface_material(draw, source, lighting_.normals, bridge_config_.parallax_materials,
                              group_load_epoch_, textures_.at(texture).version);
       draw.sampler |= 0x10000U;

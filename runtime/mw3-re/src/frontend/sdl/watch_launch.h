@@ -103,9 +103,11 @@ void start_watch_clock(const WatchArgs& w, int net_minutes);
 // --replay3d shows the game's own quit box and HUD art, so it takes the Core
 // Critical HUD (sharp art, text at the window's density) unless the player
 // chose a HUD (`mode_chosen`: --cc-hud or mw3.cfg's cc_hud=). The art is the
-// installed HUD pack, when there is one: the Core Critical launcher installs
-// it as %LOCALAPPDATA%/MW3Remaster/mods/com.mw3remaster.hud.
-void watch_default_hud(const WatchArgs& w, bool mode_chosen, HudOptions* hud);
+// installed HUD pack, when there is one: com.mw3remaster.hud in `pack_library`
+// (the --pack-library folder, which follows the launcher's pack folder
+// setting). Only when no --pack-library was given is it looked for in
+// %LOCALAPPDATA%/MW3Remaster/mods, the launcher's default.
+void watch_default_hud(const WatchArgs& w, bool mode_chosen, const std::string& pack_library, HudOptions* hud);
 
 // --arena: whether the run is over, the match decided and its fade gone
 // from the mission (`state` the app's current state).

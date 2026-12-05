@@ -5655,7 +5655,9 @@ TEST(mission_c1m1_hud_zoom_drawn_headless) {
       // Ours (#485): the window at full size picks its light from the
       // reticle's state, one of its four images, with the lock in the steps too.
       auto* h = static_cast<mech3::Hud*>(mech3::program_mech_hud(mech3::mech_mission_player()));
-      if (h && h->reticle.zoom.zoom == 1.0f) {
+      // Ours (#715): the light shows once the window is drawn at full size,
+      // both its step ends full, not the step its scale reaches 1.
+      if (h && h->reticle.zoom.zoom == 1.0f && h->reticle.zoom.zoom_before_step == 1.0f) {
         ++light_frames;
         const int32_t light = h->reticle.zoom.light.current;
         if (light < 0 || light > 3) ++lights_out_of_range;
@@ -5689,6 +5691,315 @@ TEST(mission_c1m1_hud_zoom_drawn_headless) {
               lights_out_of_range, no_gauge_seen);
   EXPECT(light_frames > 0 && lights_out_of_range == 0);
   EXPECT(no_gauge_seen >= 0 && no_gauge_seen <= 3);
+  zrdr::close_archives(true);
+  mech3::reset_states();
+  reset_process_state();
+  mech3::options() = mech3::Options{};
+}
+
+// Ours (#715): between fixed steps the zoom window is drawn at the blend of its
+// last two step sizes, so it opens smoothly at any frame rate; each step still
+// sees its own exact scale, grown once a step.
+TEST(mission_c1m1_hud_zoom_opens_between_steps_headless) {
+  if (!have_game()) return;
+  // The blend between fixed steps: nothing to check when each frame is a step.
+  if (!mech3::fixed_step_enabled()) return;
+  SavedMounts keep;
+  zutl::mounts() = zutl::Mounts{};
+  zutl::mount(MW3_GAME_DIR);
+  zutl::set_write_dir(temp_dir("mission_zoom_blend_write"));
+  mech3::reset_states();
+  reset_process_state();
+  mech3::missions() = mech3::Missions{};
+  mech3::mech_types_forget();
+  mech3::player_controls_instance() = nullptr;
+  mech3::options() = mech3::Options{};
+  struct WidthGpu : platform::Render3D {  // a device, so the Direct3D paths run
+    int32_t drawn_width = -1;  // the zoom pass's depth clear: the window as drawn
+    int32_t create_texture(int, int, const uint8_t*, uint8_t) override { return 1; }
+    void release_texture(int32_t) override {}
+    void update_texture(int32_t, int, int, const uint8_t*) override {}
+    void set_viewport(int, int, int, int) override {}
+    void clear(bool, uint8_t, uint8_t, uint8_t) override {}
+    void clear_depth_rect(int, int, int width, int) override { drawn_width = width; }
+    void begin_scene() override {}
+    void end_scene() override {}
+    void draw(platform::Primitive, const platform::TLVertex*, int, const platform::DrawState&) override {}
+    void set_fog_color(uint8_t, uint8_t, uint8_t) override {}
+    void present() override {}
+  } gpu;
+  FakeWindow window;
+  FakeAlert alert;
+  FakeClock clock;
+  FakeScreen screen;
+  platform::SilentSoundOutput sound;
+  mech3::MountFiles files;
+  mech3::Platform p;
+  p.window = &window, p.alert = &alert, p.clock = &clock, p.movie_clock = &fast_movie_clock(), p.screen = &screen, p.sound = &sound, p.files = &files;
+  p.render = &gpu;
+  struct ModeHost : ztwod::Host {
+    mech3::GameEngine* e = nullptr;
+    int32_t video_mode() override { return e->video_mode(); }
+    const char* message_text(uint32_t id) override { return e->message(static_cast<int32_t>(id)); }
+    uint32_t format_message(char* buf, uint32_t size, uint32_t id, va_list args) override {
+      const std::string t = zutl::format_message_v(static_cast<int32_t>(id), args);
+      std::snprintf(buf, size, "%s", t.c_str());
+      return static_cast<uint32_t>(t.size());
+    }
+  } host;
+  std::vector<int32_t> step_widths;   // the window's width each step leaves
+  std::vector<float> step_scales;     // its scale each step leaves
+  int drawn_between = 0;              // draws after the same step as the last draw, at another width
+  size_t last_drawn_steps = 0;
+  int32_t last_drawn_width = -1;
+  bool closed = false, shut_seen = false, reopened = false;  // shut_seen: a step left it at scale 0
+  int drawn_after_reopen = 0;
+  int shut_steps = 0;  // steps that left it at scale 0 after closing
+  int reopen_shrinks = 0;  // drawn frames after the reopening narrower than the one before
+  // A window not stepped on the step before (the view was on another mech) or
+  // run outside the steps since (fixed step off) blends from nothing out of
+  // date: its first step back has both ends at that step's size.
+  int missed_step_blends = 0;
+  auto check_missed_steps = [&](mech3::HudZoomWindow& z) {
+    struct Kept {
+      float previous, current, used;
+      bool left_steps, shut;
+      uint32_t last_step_number;
+    } const kept{z.rect_zoom_previous, z.rect_zoom_current, z.rect_zoom_used, z.left_steps, z.shut_this_step,
+                 z.last_step_number};
+    auto first_step_back = [&](uint32_t step_number, bool left_steps) {
+      z.rect_zoom_current = 0.25f;  // out of date
+      z.rect_zoom_used = 1.0f;      // this step's
+      z.left_steps = left_steps;
+      z.step_done(step_number);
+      if (z.rect_zoom_previous != 1.0f || z.rect_zoom_current != 1.0f) ++missed_step_blends;
+    };
+    first_step_back(z.last_step_number + 3, false);  // steps went to another HUD
+    first_step_back(z.last_step_number + 1, true);   // the fixed step was off
+    z.rect_zoom_current = 0.25f;
+    z.rect_zoom_used = 1.0f;
+    z.step_done(z.last_step_number + 1);  // the very next step: blended as usual
+    if (z.rect_zoom_previous != 0.25f) ++missed_step_blends;
+    // follow outside the steps (fixed step off) marks the window, so its next
+    // step is a cut; at its own last place, so its size doesn't change.
+    z.left_steps = false;
+    const bool was_in_steps = mech3::hud_in_steps();
+    mech3::set_hud_in_steps(false);
+    z.follow(z.rect_args[0] + z.base_w / 2, z.rect_args[1] + z.base_h / 2);
+    mech3::set_hud_in_steps(was_in_steps);
+    if (!z.left_steps) ++missed_step_blends;
+    auto same_rect = [](const ztwod::Rect& a, const ztwod::Rect& b) {
+      return a.left == b.left && a.top == b.top && a.right == b.right && a.bottom == b.bottom;
+    };
+    const float kept_zoom_exact = z.zoom_exact;
+    // A frame drawn before such a window's first step back: drawn at its own
+    // size, not a blend of out-of-date ends. Fully open, and part-way (sized
+    // at 0.6 by follow, as a step would).
+    auto check_own_size = [&](float scale) {
+      z.zoom = scale;
+      z.follow(z.rect_args[0] + z.base_w / 2, z.rect_args[1] + z.base_h / 2);
+      z.left_steps = false;
+      z.last_step_number = mech3::hud_step_number() - 2;  // missed the latest step
+      z.rect_zoom_previous = 0.0f, z.rect_zoom_current = 0.5f;  // out of date
+      const ztwod::Rect own = z.rect;
+      z.draw_begin(0.5f);
+      const bool drawn_at_own_size = same_rect(z.rect, own);
+      z.draw_end();
+      if (!drawn_at_own_size || z.drawing_blended) ++missed_step_blends;
+    };
+    check_own_size(1.0f);
+    check_own_size(0.6f);
+    // A window current with the steps, part-way open: the draw blends to
+    // another size, and draw_end puts the step's size and scale back exactly.
+    z.left_steps = false;
+    z.last_step_number = mech3::hud_step_number();
+    z.rect_zoom_previous = 0.3f, z.rect_zoom_current = 0.6f;  // rect_zoom_used is 0.6 from the last follow
+    const ztwod::Rect step_rect = z.rect;
+    z.zoom = 0.7f;  // the step's scale after its grow, unlike the 0.6 its set_rect used
+    z.draw_begin(0.5f);
+    const bool blended_to_another_size = !same_rect(z.rect, step_rect) && z.zoom != 0.7f;
+    z.draw_end();
+    const bool put_back = same_rect(z.rect, step_rect) && z.zoom == 0.7f && !z.drawing_blended;
+    if (!blended_to_another_size || !put_back) ++missed_step_blends;
+    // Closing: the step that finds the window shut still has the last size the
+    // rect lagged at (0.07), so it is drawn shrinking from that to nothing, and
+    // nothing at the step's end; a step after that draws nothing at all.
+    const auto kept_flags = z.flags;
+    const float kept_zoom_before_step = z.zoom_before_step;
+    z.flags |= ztwod::kHidden;
+    z.zoom = 0.07f;
+    z.follow(z.rect_args[0] + z.base_w / 2, z.rect_args[1] + z.base_h / 2);  // the last sized step
+    const int32_t last_sized_width = z.rect.right - z.rect.left;
+    z.left_steps = false, z.shut_this_step = false;
+    z.last_step_number = mech3::hud_step_number();
+    z.zoom = 0.0f, z.zoom_before_step = 0.0f;
+    z.rect_zoom_previous = 0.07f, z.rect_zoom_current = 0.0f;
+    z.draw_begin(0.5f);
+    const bool tail_drawn = z.drawing_blended && z.zoom > 0.0f && z.zoom < 0.07f &&
+                            z.rect.right - z.rect.left < last_sized_width;
+    z.draw_end();
+    const bool tail_put_back = z.zoom == 0.0f && !z.drawing_blended && z.rect.right - z.rect.left == last_sized_width;
+    z.draw_begin(1.0f);
+    const bool gone_at_step = z.zoom == 0.0f;
+    z.draw_end();
+    z.rect_zoom_previous = 0.0f;
+    z.draw_begin(0.5f);
+    const bool nothing_after = !z.drawing_blended && z.zoom == 0.0f;
+    z.draw_end();
+    if (!tail_drawn || !tail_put_back || !gone_at_step || !nothing_after) ++missed_step_blends;
+    z.flags = kept_flags;
+    z.zoom_before_step = kept_zoom_before_step;
+    z.zoom_exact = kept_zoom_exact;
+    // Back at full size: this check runs only while the window is fully open
+    // (zoom and zoom_before_step 1), so follow at scale 1 from its own last
+    // place writes the rect, light, text and box exactly as the step left them.
+    z.zoom = 1.0f;
+    z.follow(z.rect_args[0] + z.base_w / 2, z.rect_args[1] + z.base_h / 2);
+    z.rect_zoom_previous = kept.previous, z.rect_zoom_current = kept.current, z.rect_zoom_used = kept.used;
+    z.left_steps = kept.left_steps, z.shut_this_step = kept.shut, z.last_step_number = kept.last_step_number;
+  };
+  // The triangle's cut (#715): a step's triangle around the zoom window's
+  // center, larger than it, cut to the window at a smaller drawn size, then
+  // the step's cut put back. Round: the lines inside the drawn circle; box:
+  // the cut rect is the drawn one. Either way, back exactly after cut_back.
+  bool triangle_checked = false;
+  int triangle_cut_wrong = 0, triangle_not_put_back = 0;
+  auto check_triangle_cut = [&](mech3::Hud& h, bool round) {
+    mech3::HudZoomWindow& z = h.reticle.zoom;
+    mech3::HudTarget& t = h.target;
+    const ztwod::Rect full = z.rect;
+    const float cx = (full.left + full.right) * 0.5f, cy = (full.top + full.bottom) * 0.5f;
+    // Corners outside the drawn circle (radius a quarter of the width), and
+    // the two slanted edges crossing it (0.4 / sqrt 5 of the width from the
+    // center), so the round cut keeps visible pieces of lines.
+    const float reach = static_cast<float>(full.right - full.left) * 0.4f;
+    const float corners[3][2] = {{cx, cy - reach}, {cx - reach, cy + reach}, {cx + reach, cy + reach}};
+    t.triangle_in_zoom = true;
+    t.triangle_round = round;
+    std::memcpy(t.triangle_corners, corners, sizeof corners);
+    t.triangle_step_rect = full;
+    mech3::triangle_rect() = full;
+    for (int i = 0; i < 3; ++i) t.lines[i].set(1 + i, 2, 3, 4 + i), t.lines[i].show_for(-1.0f);
+    const int32_t inset = (full.right - full.left) / 4;
+    z.rect = {full.left + inset, full.top + inset, full.right - inset, full.bottom - inset};  // the drawn size
+    t.cut_to_drawn_window(z);
+    const ztwod::Rect drawn = z.rect;
+    const bool rect_followed = mech3::triangle_rect().left == drawn.left && mech3::triangle_rect().right == drawn.right;
+    if (!rect_followed) ++triangle_cut_wrong;
+    if (round) {
+      const float radius = (drawn.right - drawn.left) * 0.5f + 1.5f;
+      int visible = 0;
+      for (ztwod::Line2D& l : t.lines) {
+        if (l.flags & ztwod::kHidden) continue;
+        ++visible;
+        const float ends[2][2] = {{static_cast<float>(l.get_x()), static_cast<float>(l.get_y())},
+                                  {static_cast<float>(l.end_x), static_cast<float>(l.end_y)}};
+        for (const auto& e : ends)
+          if (std::hypot(e[0] - cx, e[1] - cy) > radius) ++triangle_cut_wrong;
+      }
+      if (visible < 2) ++triangle_cut_wrong;  // the two slanted edges cross the circle
+    }
+    t.cut_back();
+    z.rect = full;
+    if (mech3::triangle_rect().left != full.left || mech3::triangle_rect().right != full.right) ++triangle_not_put_back;
+    for (int i = 0; i < 3; ++i) {
+      ztwod::Line2D& l = t.lines[i];
+      const bool back = l.get_x() == 1 + i && l.get_y() == 2 && l.end_x == 3 && l.end_y == 4 + i && !(l.flags & ztwod::kHidden);
+      if (!back) ++triangle_not_put_back;
+    }
+    t.triangle_in_zoom = false;
+  };
+  int steps_left_blended = 0;         // steps that found a draw's blend still in place
+  bool opened = false;
+  {
+    mech3::GameEngine engine(p, "mech3.exe -nofmv");
+    engine.quiet = true;
+    host.e = &engine;
+    ztwod::set_host(&host);
+    mech3::Mech3App app(&engine);
+    mech3::set_app(&app);
+    EXPECT(app.init_instance());
+    mech3::GameEngine::Launch l;  // c1m1
+    engine.set_launch(l);
+    app.post_intro_ = &mech3::states().load;
+    auto zoom_window = []() -> mech3::HudZoomWindow* {
+      auto* h = static_cast<mech3::Hud*>(mech3::program_mech_hud(mech3::mech_mission_player()));
+      return h ? &h->reticle.zoom : nullptr;
+    };
+    mech3::after_each_step() = [&] {
+      mech3::HudZoomWindow* z = zoom_window();
+      if (!z || !opened) return;
+      if (z->drawing_blended) ++steps_left_blended;
+      step_widths.push_back(z->rect.right - z->rect.left);
+      step_scales.push_back(z->zoom);
+      if (closed && !reopened && z->zoom == 0.0f) ++shut_steps;
+      shut_seen = shut_steps >= 3;  // shut for a few steps, the closing drawn to its end
+      if (!triangle_checked && z->zoom == 1.0f && z->zoom_before_step == 1.0f) {
+        triangle_checked = true;
+        auto* h = static_cast<mech3::Hud*>(mech3::program_mech_hud(mech3::mech_mission_player()));
+        check_triangle_cut(*h, true);
+        check_triangle_cut(*h, false);
+        check_missed_steps(*z);
+      }
+    };
+    int frames = 0;
+    engine.on_present = [&](int) {
+      if (app.current() != &mech3::states().core) return;
+      ++frames;
+      if (frames == 4) mech3::program_hud_mfd_mode(2), mech3::program_hud_zoom_show(), opened = true;
+      // Shut fully, then opened again: the reopening grows from nothing,
+      // never first shrinking from the size it had while it closed.
+      if (mech3::HudZoomWindow* z = zoom_window(); z && frames == 30) z->hide(), closed = true;
+      // Opened again once steps have kept it fully shut for a while (not at a
+      // fixed frame, which depends on how much step time each headless frame runs).
+      if (shut_seen && !reopened) mech3::program_hud_zoom_show(), reopened = true, last_drawn_width = -1;
+      // on_present runs once the draw is over and the step's exact window is
+      // back; the size the zoom pass drew is its depth clear's.
+      // In render pixels (scaled from the window's), so drawn sizes are
+      // compared with each other: two draws after the same step that differ
+      // mean the size moved between steps.
+      if (gpu.drawn_width < 0) return;
+      const int32_t drawn = gpu.drawn_width;
+      gpu.drawn_width = -1;
+      if (step_widths.size() == last_drawn_steps && drawn != last_drawn_width) ++drawn_between;
+      if (reopened) ++drawn_after_reopen;
+      if (reopened && last_drawn_width >= 0 && drawn < last_drawn_width) ++reopen_shrinks;
+      last_drawn_steps = step_widths.size();
+      last_drawn_width = drawn;
+    };
+    CountingPump pump;
+    pump.stop = [&] { return frames >= 90; };
+    pump.limit = 3000;
+    app.run(pump);
+    mech3::after_each_step() = nullptr;
+    mech3::missions().cleanup(false);
+    app.stop_game();
+    app.exit_instance();
+    mech3::set_app(nullptr);
+    ztwod::set_host(nullptr);
+  }
+  // grow once a step: the scale moves by at most one step's 4.8/30 s.
+  int steps_grown_too_far = 0;
+  for (size_t i = 1; i < step_scales.size(); ++i)
+    if (step_scales[i] - step_scales[i - 1] > 4.8f / 30.0f + 1e-5f) ++steps_grown_too_far;
+  std::printf("  zoom blend: %zu steps, final scale %.2f, %d draws between step sizes, %d steps left blended, %d grown too far\n",
+              step_scales.size(), step_scales.empty() ? -1.0 : static_cast<double>(step_scales.back()), drawn_between,
+              steps_left_blended, steps_grown_too_far);
+  EXPECT(!step_scales.empty() && step_scales.back() == 1.0f);  // fully open
+  // The window takes 7 steps to open. Drawn at each step's size alone, at most
+  // the frame it first shows differs (1 seen without the blend); with it, most
+  // of the opening steps' second draws do (8 seen).
+  EXPECT(drawn_between >= 4);
+  EXPECT(steps_left_blended == 0);
+  EXPECT(steps_grown_too_far == 0);
+  std::printf("  zoom reopened: shut first %d, %d frames drawn after, %d narrower than the one before\n", shut_seen,
+              drawn_after_reopen, reopen_shrinks);
+  EXPECT(shut_seen && drawn_after_reopen >= 10 && reopen_shrinks == 0);
+  std::printf("  triangle cut: checked %d, %d cut wrong, %d not put back\n", triangle_checked, triangle_cut_wrong,
+              triangle_not_put_back);
+  EXPECT(triangle_checked && triangle_cut_wrong == 0 && triangle_not_put_back == 0);
+  std::printf("  zoom missed steps: %d wrong blends\n", missed_step_blends);
+  EXPECT(missed_step_blends == 0);
   zrdr::close_archives(true);
   mech3::reset_states();
   reset_process_state();

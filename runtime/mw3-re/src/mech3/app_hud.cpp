@@ -36,6 +36,7 @@
 #include "gamez/zrender/zrndr_tint.h"
 #include "gamez/zvideo/zvid_dd.h"
 #include "gamez/zvideo/zvid_ddd3d.h"
+#include "platform/render3d.h"
 #include "crt/msvc_math.h"
 #include "gamez/zutil/zutl_msg.h"
 #include "gamez/zutil/zutl_msgdll.h"
@@ -207,6 +208,11 @@ struct ProgramHudHooks : HudHooks {
   void world_push_fog(uint32_t w) override {
     if (zcls::Node* wn = node(w)) zcls::world_push_fog(wn);
   }
+  void capture_zoom_flare_depth(bool before_zoom, int32_t x, int32_t y,
+                                int32_t width, int32_t height) override {
+    if (auto* renderer = zvid::render3d())
+      renderer->capture_zoom_flare_depth(before_zoom, {x, y, width, height});
+  }
   void mask_fan(const float* xyz, int32_t count) override { ++fans, zvid::clear_fan(xyz, count); }
   int fans = 0;  // for the reports
   // 0x00442870 -> the zView's vt+0x04: the plain zView's (0x004b52c0) is its
@@ -265,7 +271,15 @@ struct ProgramHudHooks : HudHooks {
   void view_draw_node(void* view, uint32_t nh) override {
     const zvid::ProducerPurposeScope producer_view(platform::ProducerPurpose::WorldZoom);
     auto* v = static_cast<HudZoomView*>(view);
-    v->panel.update(0.0f);
+    // Ours (#781): during frozen photo draws, render the panel without Object2D::update(0).
+    if (zcls::interp::photo_drawing()) {
+        if (!(v->panel.flags & ztwod::kHidden) &&
+            (ztwod::host().video_mode() == 0 || v->panel.alpha == 0xff)) {
+            v->panel.draw();
+        }
+    } else {
+        v->panel.update(0.0f);
+    }
     zcls::Node* cam = node(v->view.camera);
     zcls::Node* world = cam ? zcls::camera_world(cam) : nullptr;
     if (world) zcls::world_set_fog_type(world, 0);
@@ -542,6 +556,28 @@ struct ProgramHudHooks : HudHooks {
   void map_update(void* map, float dt) override {
     if (map) static_cast<MissionMap*>(map)->update(dt);
   }
+  // Ours (#781): draw the mission map image without Image::update() or mutating queued draws.
+  void map_draw_photo(void *map) override {
+      auto *mission_map_obj = static_cast<MissionMap *>(map);
+      if (!mission_map_obj || (mission_map_obj->flags & ztwod::kHidden))
+          return;
+      const int32_t saved_queued = mission_map_obj->queued;
+      ztwod::QueuedDraw saved_queue[4]{};
+      if (saved_queued)
+          std::memcpy(saved_queue, mission_map_obj->queue, sizeof saved_queue);
+      struct QueueGuard {
+          ztwod::Image *image;
+          int32_t saved_queued;
+          const ztwod::QueuedDraw (&saved_queue)[4];
+          ~QueueGuard() {
+              if (saved_queued) {
+                  image->queued = saved_queued;
+                  std::memcpy(image->queue, saved_queue, sizeof saved_queue);
+              }
+          }
+      } guard{mission_map_obj, saved_queued, saved_queue};
+      mission_map_obj->draw();
+  }
   float mech_sensor_range(Mech* m) override { return m->sensor_range; }
   uint8_t mech_bc(Mech* m) override { return m->xbc; }
   bool mech_flag_bc4(Mech* m) override { return m && (m->xbc >> 2 & 1) != 0; }  // +0xbc bit 2: the radar amber
@@ -588,6 +624,39 @@ struct ProgramHudHooks : HudHooks {
   void blip_draw(void* b) override {
     static_cast<ztwod::Image*>(b)->draw();
     ++drawn[blip_class(b)];
+  }
+  // Ours (#781): draw a shared radar blip at (x, y) while strictly restoring its position, flags,
+  // and queue.
+  void blip_draw_photo(void *b, int32_t x, int32_t y) override {
+      auto *image = static_cast<ztwod::Image *>(b);
+      if (!image)
+          return;
+      const int32_t saved_x = image->x;
+      const int32_t saved_y = image->y;
+      const uint32_t saved_flags = image->flags;
+      const int32_t saved_queued = image->queued;
+      ztwod::QueuedDraw saved_queue[4]{};
+      if (saved_queued)
+          std::memcpy(saved_queue, image->queue, sizeof saved_queue);
+      struct BlipGuard {
+          ztwod::Image *image;
+          int32_t saved_x;
+          int32_t saved_y;
+          uint32_t saved_flags;
+          int32_t saved_queued;
+          const ztwod::QueuedDraw (&saved_queue)[4];
+          ~BlipGuard() {
+              image->x = saved_x;
+              image->y = saved_y;
+              image->flags = saved_flags;
+              if (saved_queued) {
+                  image->queued = saved_queued;
+                  std::memcpy(image->queue, saved_queue, sizeof saved_queue);
+              }
+          }
+      } guard{image, saved_x, saved_y, saved_flags, saved_queued, saved_queue};
+      image->set_pos(x, y);
+      image->draw();
   }
   int32_t drawn[5] = {}, blip_at[2] = {};  // mechs, vehicles, turrets, targets, the waypoint
   // The radar's waypoint (the mission waynet's selected point; vehicles.md,
@@ -734,6 +803,26 @@ struct ProgramHudHooks : HudHooks {
   }
   void nav_list_update(uint32_t nav, float dt) override {
     if (LanceDisplay* d = nav_of(nav)) d->update(dt);
+  }
+  // Ours (#781): draw frozen mode-3 armor bars without Object2D::update() or mutating FontText
+  // cache.
+  void nav_list_draw_photo(uint32_t nav) override {
+      LanceDisplay *display = nav_of(nav);
+      if (!display || (display->flags & ztwod::kHidden))
+          return;
+      for (LanceDisplay::Bar &bar : display->bars) {
+          if (!(bar.full.flags & ztwod::kHidden))
+              bar.full.draw();
+          if (!(bar.lost.flags & ztwod::kHidden))
+              bar.lost.draw();
+      }
+      if (!(display->line.flags & ztwod::kHidden))
+          display->line.draw();
+      for (ztwod::FontText &label : display->labels) {
+          if (label.flags & ztwod::kHidden)
+              continue;
+          draw_frozen_hud_primitive(label);
+      }
   }
   const ztwod::Rect* nav_rect(uint32_t nav) override {  // +0x1c84
     static ztwod::Rect r;
@@ -1046,8 +1135,42 @@ void* program_hud_node_object(void* node) { return hud_hooks().node_object(node)
 void program_hud_update(float dt) {
   if (Mech* m = program_view_mech()) hud_handoff(*m, dt);
 }
+// Ours (#781): frozen HUD draw entry points without hud_handoff or updates.
+void program_hud_draw_photo() {
+    if (Mech *m = program_view_mech())
+        hud_draw_photo(*m);
+}
+void program_hud_draw3d_photo() {
+    if (Mech *m = program_view_mech())
+        hud_draw3d_photo(*m);
+}
+void program_hud_zoom_photo() {
+    if (Mech *m = program_view_mech())
+        hud_zoom_photo(*m);
+}
 void program_hud_step(float dt) {
+  count_hud_step();  // ours (#715): every step, whatever the view (an arena bot's has no HUD step)
   if (Mech* m = program_view_mech()) hud_step(*m, dt);
+}
+
+// Ours (#715): the viewed mech's zoom window at its blended size for a frame
+// drawn between fixed steps, then back as the step left it. The end goes to
+// the HUD the begin went to, even if the view moved to another mech during
+// the draw, so no HUD is left at a blended size for the next step. Mechs are
+// freed between missions, never during a draw.
+namespace {
+Hud* g_blended_hud = nullptr;
+}  // namespace
+
+void program_hud_draw_begin(float alpha) {
+  Mech* m = program_view_mech();
+  g_blended_hud = m && m->pilot ? pilot_hud(*m->pilot) : nullptr;
+  if (g_blended_hud) g_blended_hud->draw_begin(alpha);
+}
+
+void program_hud_draw_end() {
+  if (g_blended_hud) g_blended_hud->draw_end();
+  g_blended_hud = nullptr;
 }
 
 // Ours (#485): the viewed mech's zoom window camera, placed in each fixed step

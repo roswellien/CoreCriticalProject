@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <stdexcept>
+#include <limits>  // Ours (#781): checked PNG transfer sizes
 
 namespace sdlfe {
 namespace {
@@ -547,8 +548,84 @@ void SdlRender3D::drop_frame() {
   held_ = nullptr, held_w_ = held_h_ = 0;
 }
 
+// Ours (#781): a failed GPU allocation/map becomes a result. The BMP readback above
+// retains its existing behavior; this path also keeps the displayed black bars.
+bool SdlRender3D::read_png_pixels(std::vector<uint32_t>* pixels, int* width, int* height) {
+  if (!frame_ || !frame_w_ || !frame_h_ ||
+      uint64_t(frame_w_) * frame_h_ > std::numeric_limits<Uint32>::max() / 4)
+    return false;
+  SDL_GPUCommandBuffer* command = SDL_AcquireGPUCommandBuffer(dev_);
+  if (!command) return false;
+  SDL_GPUTransferBufferCreateInfo info{
+      SDL_GPU_TRANSFERBUFFERUSAGE_DOWNLOAD, frame_w_ * frame_h_ * 4, 0};
+  SDL_GPUTransferBuffer* download = SDL_CreateGPUTransferBuffer(dev_, &info);
+  if (!download) {
+    SDL_CancelGPUCommandBuffer(command);
+    return false;
+  }
+  SDL_GPUCopyPass* copy = SDL_BeginGPUCopyPass(command);
+  if (!copy) {
+    SDL_CancelGPUCommandBuffer(command);
+    SDL_ReleaseGPUTransferBuffer(dev_, download);
+    return false;
+  }
+  SDL_GPUTextureRegion source{};
+  source.texture = frame_, source.w = frame_w_, source.h = frame_h_, source.d = 1;
+  SDL_GPUTextureTransferInfo destination{download, 0, 0, 0};
+  SDL_DownloadFromGPUTexture(copy, &source, &destination);
+  SDL_EndGPUCopyPass(copy);
+  SDL_GPUFence* fence = SDL_SubmitGPUCommandBufferAndAcquireFence(command);
+  const bool ready = fence && SDL_WaitForGPUFences(dev_, true, &fence, 1);
+  if (fence) SDL_ReleaseGPUFence(dev_, fence);
+  if (!ready) {
+    SDL_ReleaseGPUTransferBuffer(dev_, download);
+    return false;
+  }
+  const auto* mapped = static_cast<const uint32_t*>(
+      SDL_MapGPUTransferBuffer(dev_, download, false));
+  if (!mapped) {
+    SDL_ReleaseGPUTransferBuffer(dev_, download);
+    return false;
+  }
+  try {
+    pixels->assign(mapped, mapped + static_cast<size_t>(frame_w_) * frame_h_);
+  } catch (...) {
+    SDL_UnmapGPUTransferBuffer(dev_, download);
+    SDL_ReleaseGPUTransferBuffer(dev_, download);
+    throw;
+  }
+  SDL_UnmapGPUTransferBuffer(dev_, download);
+  SDL_ReleaseGPUTransferBuffer(dev_, download);
+  if (color_format_ == SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM ||
+      color_format_ == SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM_SRGB)
+    for (uint32_t& pixel : *pixels)
+      pixel = (pixel & 0xff00ff00u) | (pixel >> 16 & 0xffu) | (pixel & 0xffu) << 16;
+  *width = static_cast<int>(frame_w_), *height = static_cast<int>(frame_h_);
+  int output_width = 0, output_height = 0;
+  if (!SDL_GetWindowSizeInPixels(window_, &output_width, &output_height) ||
+      output_width <= 0 || output_height <= 0)
+    return false;
+  if ((output_width != *width || output_height != *height) &&
+      fit_.w == *width && fit_.h == *height) {
+    std::vector<uint32_t> output(static_cast<size_t>(output_width) * output_height, 0xff000000u);
+    const int offset_x = static_cast<int>(fit_.x), offset_y = static_cast<int>(fit_.y);
+    if (offset_x < 0 || offset_y < 0 || offset_x >= output_width || offset_y >= output_height)
+      return false;
+    for (int y = 0; y < *height && offset_y + y < output_height; ++y)
+      std::copy_n(pixels->begin() + static_cast<size_t>(y) * *width,
+                  std::min(*width, output_width - offset_x),
+                  output.begin() + static_cast<size_t>(offset_y + y) * output_width + offset_x);
+    pixels->swap(output), *width = output_width, *height = output_height;
+  }
+  return true;
+}
+
 void SdlRender3D::present() {
-  if (!frame_) return;
+  if (!frame_) {
+    // Ours (#781): a request must complete with failure even without a drawable frame.
+    if (png_capture_pending()) fail_png_capture("Screenshot has no completed SDL frame");
+    return;
+  }
   SDL_GPUCommandBuffer* cmd = SDL_AcquireGPUCommandBuffer(dev_);
   if (capture_path_) {
     SDL_SubmitGPUCommandBuffer(cmd);
@@ -572,6 +649,18 @@ void SdlRender3D::present() {
     }
     capture_path_ = nullptr;
     return;
+  }
+  // Ours (#781): PNG capture keeps the normal presentation below. Its download uses
+  // a separate command buffer, so do not hold an unsubmitted swapchain command over it.
+  if (png_capture_pending()) {
+    if (!cmd) {
+      fail_png_capture("Screenshot could not acquire an SDL command buffer");
+      return;
+    }
+    SDL_SubmitGPUCommandBuffer(cmd);
+    capture_png_frame();
+    cmd = SDL_AcquireGPUCommandBuffer(dev_);
+    if (!cmd) return;
   }
   SDL_GPUTexture* sc = nullptr;
   Uint32 w = 0, h = 0;

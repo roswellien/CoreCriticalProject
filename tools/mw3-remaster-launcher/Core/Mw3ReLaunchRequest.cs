@@ -7,7 +7,6 @@ public enum Mw3ReRenderer { VulkanWsi }
 public enum Mw3ReAntialiasing { Off, One, Fxaa, Two, Four, Eight }
 public enum Mw3ReWindowMode { Windowed, Fullscreen, Borderless }
 public enum Mw3ReLighting { Off, Flat, Normal }
-public enum Mw3ReFlareStyle { Modern, Original }
 
 /// <summary>Explicit native planning inputs, not a conversion of saved launcher settings.</summary>
 public sealed record Mw3RePlanningOptions
@@ -20,7 +19,6 @@ public sealed record Mw3RePlanningOptions
     public Mw3ReWindowMode WindowMode { get; init; } = Mw3ReWindowMode.Windowed;
     public bool RenderThread { get; init; } = true;
     public Mw3ReLighting Lighting { get; init; } = Mw3ReLighting.Off;
-    public Mw3ReFlareStyle FlareStyle { get; init; } = Mw3ReFlareStyle.Modern;
     public bool Pom { get; init; } = false;
     public string? PomQuality { get; init; } = null;
     public bool Vsync { get; init; } = false;
@@ -55,6 +53,11 @@ public sealed record Mw3RePreviewOptions
     public string? HeadlightBindings { get; init; }
     public string? StockEffectCatalog { get; init; }
     public string? StockHeadlightCatalog { get; init; }
+    /// <summary>
+    /// Mech normal map level ("off", "light", "normal", "strong", "ultra"), #771. Null sends no
+    /// field, so a runtime without the option keeps its own built-in strength.
+    /// </summary>
+    public string? MechNormalMaps { get; init; }
 }
 
 /// <summary>Project an integrity snapshot into wire data; only Python translates it into argv.</summary>
@@ -92,12 +95,6 @@ public static class Mw3ReLaunchRequest
             Mw3ReLighting.Off => "off", Mw3ReLighting.Flat => "flat", Mw3ReLighting.Normal => "normal",
             _ => throw new InvalidDataException("Unknown native lighting.")
         };
-        var flareStyle = options.FlareStyle switch
-        {
-            Mw3ReFlareStyle.Modern => "modern",
-            Mw3ReFlareStyle.Original => "original",
-            _ => throw new InvalidDataException("Unknown native flare style.")
-        };
         if (options.PomQuality is not null and not ("off" or "low" or "high"))
             throw new InvalidDataException("Unknown native POM quality.");
         if (options.Pom && options.PomQuality == "off")
@@ -107,7 +104,7 @@ public static class Mw3ReLaunchRequest
         // the planner still refuses POM without normal lighting.
         if (options.Preview != null)
             return CreatePreview(contract, options, gameDirectory, dataRoot, id, renderer, antialiasing,
-                windowMode, lighting, flareStyle, indeoCodec);
+                windowMode, lighting, indeoCodec);
         // This pinned combined runtime/planner claim is observational, not trusted execution admission.
         if (pomEnabled && (options.Lighting != Mw3ReLighting.Normal ||
             !contract.Capabilities.TryGetValue("pom", out var versions) || !versions.Contains(1) ||
@@ -124,7 +121,6 @@ public static class Mw3ReLaunchRequest
             ["af"] = options.AnisotropicFiltering, ["window_mode"] = windowMode,
             ["render_thread"] = options.RenderThread, ["vsync"] = options.Vsync,
             ["supports_vsync"] = contract.SupportsVsync, ["lighting"] = lighting,
-            ["flare_style"] = flareStyle,
             ["assets"] = new JsonArray(options.Assets.Select(asset => (JsonNode?)JsonValue.Create(asset)).ToArray())
         };
         var visuals = BuildVisuals(options);
@@ -134,7 +130,7 @@ public static class Mw3ReLaunchRequest
 
     private static string CreatePreview(Mw3ReRuntimeContract contract, Mw3RePlanningOptions options,
         string gameDirectory, string dataRoot, string id, string renderer, string antialiasing,
-        string windowMode, string lighting, string flareStyle, string? indeoCodec)
+        string windowMode, string lighting, string? indeoCodec)
     {
         var preview = options.Preview!;
         ArgumentNullException.ThrowIfNull(preview.ModelPacks);
@@ -151,7 +147,6 @@ public static class Mw3ReLaunchRequest
             ["af"] = options.AnisotropicFiltering, ["window_mode"] = windowMode,
             ["render_thread"] = options.RenderThread, ["vsync"] = options.Vsync,
             ["supports_vsync"] = contract.SupportsVsync, ["lighting"] = lighting,
-            ["flare_style"] = flareStyle,
             ["assets"] = new JsonArray(options.Assets.Select(asset => (JsonNode?)JsonValue.Create(asset)).ToArray()),
             ["preview"] = new JsonObject
             {
@@ -171,6 +166,8 @@ public static class Mw3ReLaunchRequest
                 ["stock_headlight_catalog"] = preview.StockHeadlightCatalog
             }
         };
+        if (preview.MechNormalMaps is not null)
+            ((JsonObject)request["preview"]!)["mech_normal_maps"] = preview.MechNormalMaps;
         var visuals = BuildVisuals(options);
         if (visuals != null) request["visuals"] = visuals;
         return GameRunner.SerializeLaunchProfile(request);

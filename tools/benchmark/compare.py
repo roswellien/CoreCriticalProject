@@ -304,6 +304,17 @@ def check_delta(runs, setting, dependencies):
                 )
         settings_a, settings_b = first_a["settings"], first_b["settings"]
         changed = differing_keys(settings_a, settings_b)
+        # The retired style selector and the new enable flag describe different
+        # effects. Ignore their schema change across versions, keeping exact
+        # fingerprints within each arm and normal checks within one schema.
+        flare_keys = {"flare_style_modern", "lens_flare"}
+        arm_a_flare_keys = settings_a.keys() & flare_keys
+        arm_b_flare_keys = settings_b.keys() & flare_keys
+        if (
+            arm_a_flare_keys | arm_b_flare_keys == flare_keys
+            and not arm_a_flare_keys & arm_b_flare_keys
+        ):
+            changed -= flare_keys
         undeclared = changed - allowed
         if undeclared:
             raise ValueError(
