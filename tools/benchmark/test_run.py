@@ -112,7 +112,7 @@ class BenchmarkLaunchTest(unittest.TestCase):
         self.assertEqual(preview["environment_packs"], [environment])
         self.assertEqual(preview["skin_packs"], [skin])
         self.assertEqual(preview["ui_packs"], [])
-        self.assertEqual((preview["draw_distance"], preview["fog_distance"]), (1200, 1100))
+        self.assertEqual((preview["draw_distance"], preview.get("fog_distance")), (1200, None))
         self.assertTrue(
             all(
                 preview[k]
@@ -164,7 +164,7 @@ class BenchmarkLaunchTest(unittest.TestCase):
         self.assertNotIn("lens_flare", request)
         self.assertNotIn("flare_style", request)
         preview = request["preview"]
-        self.assertEqual((preview["draw_distance"], preview["fog_distance"]), (800, 0))
+        self.assertEqual((preview["draw_distance"], preview.get("fog_distance")), (800, None))
         self.assertFalse(
             any(
                 preview[k]
@@ -178,7 +178,24 @@ class BenchmarkLaunchTest(unittest.TestCase):
             )
         )
         self.assertEqual(preview["ui_packs"], [ui])
+        self.assertTrue(preview["hud_text"])
         self.assertIn("--window", plan["argv"])
+
+    def test_current_uses_play_request_and_only_measurement_overrides(self):
+        play_request = {"schema_version": 4, "window_mode": "borderless",
+                        "preview": {"hud": "core-critical", "hud_text": True,
+                                    "ui_packs": ["ui"], "geometry": "partial"},
+                        "visuals": {"pom": True, "pom_quality": "high"},
+                        "supports_vsync": True, "disk_cache": True, "vsync": True,
+                        "render_thread": False, "write_dir": "play-profile"}
+        with (patch.dict(os.environ, {"MW3_BENCHMARK_PLAY_REQUEST": json.dumps(play_request)}),
+              patch.object(run, "plan_launch", return_value={"ok": True, "argv": ["mw3"]}) as planner):
+            self.build({})
+        expected = {**play_request, "write_dir": str(self.profile), "render_thread": True,
+                    "vsync": False, "disk_cache": False}
+        self.assertEqual(planner.call_args.args[0], expected)
+        self.assertNotIn("fog_distance", expected["preview"])
+        self.assertTrue(expected["preview"]["hud_text"])
 
     def test_mech_normal_maps_follow_the_saved_setting(self):
         # #771: no saved key means Light; a saved level and a CLI override both reach the request.
@@ -384,7 +401,7 @@ class BenchmarkLaunchTest(unittest.TestCase):
         self.assertNotIn("flare_style", request)
         preview = request["preview"]
         self.assertEqual(preview["draw_distance"], 800)
-        self.assertIsNone(preview["fog_distance"])
+        self.assertNotIn("fog_distance", preview)
         for field in (
             "dynamic_lighting",
             "shadows",

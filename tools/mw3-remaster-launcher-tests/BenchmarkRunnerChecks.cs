@@ -19,7 +19,7 @@ internal static class BenchmarkRunnerChecks
     // A small valid version 2 report carrying the given score.
     private static string SavedReportJson(int score) =>
         "{\"version\":2,\"mode\":\"current\",\"score\":" + score +
-        ",\"scenes\":[" + string.Join(",", new[] { "c1mp1", "c2mp2", "c3mp1", "c4mp2" }.Select(id => SceneJson(id, "10", "6"))) + "]" +
+        ",\"scenes\":[" + string.Join(",", new[] { "c1mp1", "c2mp2", "c3mp1", "c4mp2" }.Select(id => SceneJson(id, (score / 100.0).ToString(CultureInfo.InvariantCulture), (score / 100.0).ToString(CultureInfo.InvariantCulture)))) + "]" +
         ",\"overall\":{\"average_fps\":10,\"low_1_percent_fps\":6,\"p95_ms\":10,\"p99_ms\":12}}";
 
     private static void WriteSavedReport(string results, string folder, string reportJson)
@@ -29,8 +29,71 @@ internal static class BenchmarkRunnerChecks
         File.WriteAllText(Path.Combine(directory, "report.json"), reportJson);
     }
 
+    private static void CheckPlayRequestParity(string root)
+    {
+        var runtime = Path.Combine(root, "runtime");
+        Directory.CreateDirectory(Path.Combine(runtime, "bin"));
+        File.Copy(Path.Combine(AppContext.BaseDirectory, "LauncherChecks.exe"), Path.Combine(runtime, "bin/mw3.exe"));
+        File.WriteAllText(Path.Combine(runtime, "profile.json"), "{}");
+        var pins = new JsonObject();
+        foreach (var relative in new[] { "bin/mw3.exe", "profile.json" })
+        {
+            var bytes = File.ReadAllBytes(Path.Combine(runtime, relative));
+            pins[relative] = new JsonObject { ["bytes"] = bytes.Length,
+                ["sha256"] = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(bytes)) };
+        }
+        var descriptor = new JsonObject
+        {
+            ["schema_version"] = 2, ["engine"] = "mw3-re",
+            ["roles"] = new JsonObject { ["executable"] = "bin/mw3.exe", ["profile"] = "profile.json" },
+            ["dependencies"] = new JsonArray(), ["files"] = pins,
+            ["provenance"] = new JsonObject { ["source_commit"] = new string('a', 40),
+                ["build_id"] = "authored-build", ["builder"] = "fixture" },
+            ["capabilities"] = new JsonObject { ["mech-normal-maps"] = new JsonArray(1) }
+        };
+        File.WriteAllText(Path.Combine(runtime, "runtime.json"), descriptor.ToJsonString());
+        var contract = Mw3ReRuntimeContract.ReadStructure(runtime);
+        var ui = Path.Combine(root, "ui");
+        Directory.CreateDirectory(ui);
+        File.WriteAllText(Path.Combine(ui, "pack.json"), new JsonObject
+        {
+            ["schema_version"] = 2, ["game_id"] = "mw3", ["id"] = "fixture-ui",
+            ["files"] = new JsonObject { ["ui/ui.json"] = new JsonObject
+                { ["bytes"] = 0, ["sha256"] = new string('a', 64) } },
+            ["native_payload"] = new JsonObject { ["profile"] = "prepared-ui-v1",
+                ["registry"] = "ui/ui.json", ["path_base"] = "pack-root" }
+        }.ToJsonString());
+        foreach (var packs in new[] { Array.Empty<string>(), new[] { ui } })
+        foreach (var fog in new[] { 0, 1100, 3200 })
+        {
+            var settings = new LauncherSettings { FogDistance = fog, DrawDistance = 1600,
+                PomQuality = "high", MechNormalMaps = "ultra", RenderThread = false, Vsync = true };
+            var play = NativeGameRunner.PlanningOptionsForSettings(settings, contract, 1600,
+                Array.Empty<string>(), Array.Empty<string>(),
+                Path.Combine(root, "mw3-re/profiles/native-preview/mw3-headlights.txt"), packs);
+            var benchmark = BenchmarkRunner.PlanningOptions(settings, contract, packs, root);
+            var expected = Mw3ReLaunchRequest.Create(contract,
+                play with { RenderThread = true, Vsync = false, DiskCache = false }, root, root, "native-preview");
+            var actual = Mw3ReLaunchRequest.Create(contract, benchmark, root, root, "native-preview");
+            Check(JsonNode.DeepEquals(JsonNode.Parse(expected), JsonNode.Parse(actual)), "Current request differs from Play");
+            var preview = JsonNode.Parse(actual)!["preview"]!.AsObject();
+            Check(!preview.ContainsKey("fog_distance"), "legacy fog setting reached Current mode");
+            Check(packs.Length == 0 ? preview["hud_text"] == null : preview["hud_text"]!.GetValue<bool>(),
+                "UI packs must preserve Play HUD text");
+        }
+    }
+
     public static void Run()
     {
+        foreach (var fixture in JsonNode.Parse(File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "report-totals.json")))!.AsArray())
+        {
+            var parsed = BenchmarkRunner.ParseEvent("BENCHMARK-EVENT {\"event\":\"result\",\"report\":" + fixture!["report"]!.ToJsonString() + "}")!.Report!;
+            var expected = fixture["expected"]!;
+            Check(parsed.AverageFps == expected[0]!.GetValue<double>() &&
+                  parsed.AverageLowOnePercentFps == expected[1]!.GetValue<double>() &&
+                  parsed.Score == expected[2]!.GetValue<int>(), "shared totals fixture: " + fixture["name"]);
+        }
+
         // Diagnostic output from the planner and the game is not an event.
         Check(BenchmarkRunner.ParseEvent("{\"Width\": 1920}") == null, "plain JSON output parsed as an event");
         Check(BenchmarkRunner.ParseEvent("mw3: benchmark invalid") == null, "game text parsed as an event");
@@ -148,6 +211,7 @@ internal static class BenchmarkRunnerChecks
         try
         {
             Directory.CreateDirectory(root);
+            CheckPlayRequestParity(root);
             var work = Path.Combine(root, "work");
             var runner = new BenchmarkRunner(root, new NativeGameRunner(root, root), work);
             Check(runner.FindCoordinator() == null, "missing coordinator was reported as present");

@@ -33,7 +33,7 @@ public sealed record BenchmarkEvent(string Kind, string? Stage, string? Scene, s
 
 /// <summary>
 /// The benchmark score. The coordinator (tools/benchmark/player.py) computes it for new
-/// reports; this copy exists only so reports saved before scores existed can show one too.
+/// reports; readers recompute it from scene means so saved totals cannot distort History.
 /// </summary>
 public static class BenchmarkScore
 {
@@ -58,12 +58,14 @@ public sealed class BenchmarkRunner
     private readonly string _basePath;
     private readonly NativeGameRunner _nativeRunner;
     private readonly string _workRoot;
+    private readonly string _dataRoot;
 
-    public BenchmarkRunner(string basePath, NativeGameRunner nativeRunner, string? workRoot = null)
+    public BenchmarkRunner(string basePath, NativeGameRunner nativeRunner, string? workRoot = null, string? dataRoot = null)
     {
         _basePath = basePath;
         _nativeRunner = nativeRunner;
         _workRoot = workRoot ?? LauncherPaths.BenchmarkRoot;
+        _dataRoot = dataRoot ?? LauncherPaths.DataRoot;
     }
 
     /// <summary>The coordinator script, or null when this install does not ship the benchmark.</summary>
@@ -78,7 +80,19 @@ public sealed class BenchmarkRunner
         string workRoot, string mode) =>
         new[] { "-I", "-B", coordinator, "--runtime", runtimeRoot, "--planner-dir", plannerDirectory, "--work-root", workRoot, "--mode", mode };
 
-    public async Task<BenchmarkEvent> RunAsync(string mode, Action<BenchmarkEvent> progress, CancellationToken cancellation)
+    public static Mw3RePlanningOptions PlanningOptions(LauncherSettings settings, Mw3ReRuntimeContract contract,
+        IReadOnlyList<string> activePacks, string dataRoot)
+    {
+        var (models, environments) = NativeGameRunner.SelectPreviewPacks(activePacks);
+        return NativeGameRunner.PlanningOptionsForSettings(settings, contract,
+            NativeGameRunner.PreviewDrawDistance(settings.DrawDistance, out _), models, environments,
+            Path.Combine(dataRoot, "mw3-re/profiles/native-preview/mw3-headlights.txt"),
+            NativeGameRunner.SelectUiPacks(activePacks), NativeGameRunner.SelectSkinPacks(activePacks))
+            with { RenderThread = true, Vsync = false, DiskCache = false };
+    }
+
+    public async Task<BenchmarkEvent> RunAsync(string mode, LauncherSettings settings,
+        IReadOnlyList<string> activePacks, Action<BenchmarkEvent> progress, CancellationToken cancellation)
     {
         if (mode != CurrentMode && mode != StockMode)
             throw new ArgumentException("Unknown benchmark mode: " + mode, nameof(mode));
@@ -107,6 +121,13 @@ public sealed class BenchmarkRunner
         foreach (var argument in BuildArguments(coordinator, runtimeRoot, planner, _workRoot, mode))
             start.ArgumentList.Add(argument);
         start.Environment["PYTHONIOENCODING"] = "utf-8";
+        if (mode == CurrentMode)
+        {
+            var contract = Mw3ReRuntimeContract.ReadStructure(runtimeRoot);
+            var options = PlanningOptions(settings, contract, activePacks, _dataRoot);
+            start.Environment["MW3_BENCHMARK_PLAY_REQUEST"] = Mw3ReLaunchRequest.Create(contract, options,
+                settings.GamePath, _dataRoot, "native-preview");
+        }
 
         using var process = Process.Start(start) ?? throw new InvalidOperationException("The benchmark did not start.");
         BenchmarkEvent? final = null;
@@ -267,16 +288,14 @@ public sealed class BenchmarkRunner
         // Reports saved before modes existed were all current-settings runs.
         var mode = Text(report, "mode") ?? CurrentMode;
         var finished = Text(report, "finished");
-        var averageFps = Number(report, "average_fps") is null
-            ? MeanOf(scenes, scene => scene.AverageFps) : ValidNumber(report, "average_fps");
-        var averageLowOnePercentFps = Number(report, "average_low_1_percent_fps") is null
-            ? MeanOf(scenes, scene => scene.LowOnePercentFps) : ValidNumber(report, "average_low_1_percent_fps");
-        // Validate the scene-derived score too, even when a saved score is supplied.
-        BenchmarkScore.Compute(MeanOf(scenes, scene => scene.AverageFps), MeanOf(scenes, scene => scene.LowOnePercentFps));
+        var averageFps = MeanOf(scenes, scene => scene.AverageFps);
+        var averageLowOnePercentFps = MeanOf(scenes, scene => scene.LowOnePercentFps);
+        // Validate saved fields for corruption, but derive redundant totals from the scenes.
+        foreach (var field in new[] { "average_fps", "average_low_1_percent_fps" })
+            if (Number(report, field) is not null) ValidNumber(report, field);
         var scoreNumber = Number(report, "score");
-        var score = scoreNumber.HasValue
-            ? ValidScore(scoreNumber.Value)
-            : BenchmarkScore.Compute(averageFps, averageLowOnePercentFps);
+        if (scoreNumber.HasValue) ValidScore(scoreNumber.Value);
+        var score = BenchmarkScore.Compute(averageFps, averageLowOnePercentFps);
         int? previousScore = null;
         if (report.TryGetProperty("previous", out var earlier) && earlier.ValueKind == JsonValueKind.Object)
         {

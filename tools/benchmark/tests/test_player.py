@@ -231,7 +231,7 @@ class ReportTest(unittest.TestCase):
     def test_previous_report_skips_incomplete_and_corrupt_runs(self):
         with tempfile.TemporaryDirectory() as temporary:
             results = Path(temporary)
-            base = {"version": 1, "scenes": self.saved_scenes(), "reference_key": "k",
+            base = {"version": 2, "scenes": self.saved_scenes(), "reference_key": "k",
                     "settings_sha256": "s", "finished": "good", "overall": {}}
             (results / "0").mkdir()
             (results / "0" / "report.json").write_text(json.dumps(base))
@@ -276,41 +276,29 @@ class ReportTest(unittest.TestCase):
                 results, {"reference_key": "key", "settings_sha256": "s", "mode": "current"}
             )
             self.assertEqual(found["finished"], "1")
-            self.assertEqual(found["score"], 4000)
+            self.assertEqual(found["score"], 3500)
             self.assertEqual(found["average_fps"], 40.0)
             self.assertEqual(found["average_low_1_percent_fps"], 30.0)
 
     def test_previous_report_needs_the_same_mode(self):
-        base = {"version": 1, "scenes": self.saved_scenes(), "reference_key": "key", "settings_sha256": "s"}
+        base = {"version": 2, "scenes": self.saved_scenes(), "reference_key": "key", "settings_sha256": "s"}
         with tempfile.TemporaryDirectory() as temporary:
             results = Path(temporary)
-            # "1" is a stock report; "2" has no "mode" and predates modes.
-            for name, mode in (("1", "stock"), ("2", None)):
+            for name, mode in (("1", "stock"), ("2", "current")):
                 (results / name).mkdir()
-                earlier = {**base, "finished": name, "overall": {}}
-                if mode is not None:
-                    earlier["mode"] = mode
+                earlier = {**base, "mode": mode, "finished": name, "overall": {}}
                 (results / name / "report.json").write_text(json.dumps(earlier), encoding="utf-8")
             current = player.previous_report(results, {**base, "mode": "current"})
             self.assertEqual(current["finished"], "2")
             stock = player.previous_report(results, {**base, "mode": "stock"})
             self.assertEqual(stock["finished"], "1")
-        with tempfile.TemporaryDirectory() as temporary:
-            results = Path(temporary)
-            (results / "1").mkdir()
-            # No "mode" key: written before modes existed, so it counts as "current".
-            earlier = {**base, "finished": "1", "overall": {}}
-            (results / "1" / "report.json").write_text(json.dumps(earlier), encoding="utf-8")
-            self.assertIsNone(player.previous_report(results, {**base, "mode": "stock"}))
-            found = player.previous_report(results, {**base, "mode": "current"})
-            self.assertEqual(found["finished"], "1")
 
     def test_damaged_earlier_report_is_skipped(self):
         with tempfile.TemporaryDirectory() as temporary:
             results = Path(temporary)
             (results / "1").mkdir()
             good = {
-                "version": 1,
+                "version": 2,
                 "scenes": self.saved_scenes(),
                 "reference_key": "k",
                 "settings_sha256": "s",
@@ -325,10 +313,44 @@ class ReportTest(unittest.TestCase):
                 results, {"reference_key": "k", "settings_sha256": "s", "mode": "current"}
             )
             self.assertEqual(found["finished"], "1")
-            # A version 1 report carries no score figures yet.
+            # A missing saved score is recomputed from the scenes.
             self.assertEqual(found["score"], 3500)
             self.assertEqual(found["average_fps"], 40)
             self.assertEqual(found["average_low_1_percent_fps"], 30)
+
+    def test_real_version_one_hash_is_not_comparable_without_pack_evidence(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            suite = Path(temporary) / "suite"
+            suite.mkdir()
+            for scene in SCENES:
+                self.write_scene(suite, scene, average_fps=40, low_1_percent_fps=30,
+                                 intervals=[10.0], presents=2)
+            settings = {"Width": 1920, "ActivePacks": ["pack"]}
+            # Version 1 hashed saved settings alone (75970714), before scene pack digests.
+            legacy_hash = player.sha256_bytes(json.dumps(settings, sort_keys=True).encode("utf-8"))
+            current = player.build_report(suite, definition(), {**settings, "Mode": "current"}, "k", [])
+            self.assertNotEqual(current["settings_sha256"], legacy_hash)
+            results = Path(temporary) / "results"
+            (results / "1").mkdir(parents=True)
+            legacy = {"version": 1, "settings": settings, "settings_sha256": legacy_hash,
+                      "scenes": self.saved_scenes(), "reference_key": "k",
+                      "finished": "legacy", "overall": {}}
+            (results / "1" / "report.json").write_text(json.dumps(legacy))
+            self.assertIsNone(player.previous_report(results, current))
+            self.assertEqual(player.report_figures(legacy), (40, 30, 3500))
+
+    def test_shared_report_totals_are_recomputed_for_comparison(self):
+        fixtures = Path(__file__).resolve().parents[1] / "fixtures" / "report-totals.json"
+        for case in json.loads(fixtures.read_text()):
+            with self.subTest(case=case["name"]), tempfile.TemporaryDirectory() as temporary:
+                report = case["report"]
+                self.assertEqual(list(player.report_figures(report)), case["expected"])
+                results = Path(temporary)
+                (results / "1").mkdir()
+                (results / "1" / "report.json").write_text(json.dumps(report))
+                found = player.previous_report(results, {**report, "mode": "current"})
+                self.assertEqual([found["average_fps"], found["average_low_1_percent_fps"],
+                                  found["score"]], case["expected"])
 
     def test_focus_loss_is_classified(self):
         self.assertEqual(player.classify_failure("benchmark window lost focus"), "focus_lost")

@@ -212,9 +212,8 @@ def build_launch(
             preview[PACK_FIELDS[kind]].append(str(path))
     preview.update(
         draw_distance=settings["DrawDistance"],
-        fog_distance=settings["FogDistance"],
         hud="core-critical" if preview["ui_packs"] else None,
-        hud_text=False if preview["ui_packs"] else None,
+        hud_text=True if preview["ui_packs"] else None,
         dynamic_lighting=settings["DynamicLighting"],
         shadows=settings["Shadows"],
         headlights=settings["Headlights"] and settings["DynamicLighting"],
@@ -251,6 +250,14 @@ def build_launch(
     }
     if settings.get("PomQuality", "off") != "off":
         request["visuals"]["pom_quality"] = settings["PomQuality"]
+    play_request = os.environ.get("MW3_BENCHMARK_PLAY_REQUEST")
+    if settings["Mode"] == "current" and play_request:
+        # The launcher projects saved settings through Play's typed PlanningOptions.
+        # Only measurement controls, the fresh write profile and night lighting differ.
+        request = json.loads(play_request)
+        request.update(write_dir=str(profile), render_thread=True, vsync=False, disk_cache=False)
+        if matches[0].get("headlights"):
+            request["preview"].update(headlights=True, dynamic_lighting=True)
     plan = plan_launch(request)
     if not plan["ok"]:
         raise ValueError("; ".join(plan["reasons"]))

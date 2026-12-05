@@ -250,15 +250,12 @@ def previous_report(results, report):
                 and earlier.get("settings_sha256") == report["settings_sha256"]
             )
             if matches:
-                earlier_score = earlier.get("score")
-                earlier_average = earlier.get("average_fps")
-                earlier_low = earlier.get("average_low_1_percent_fps")
                 return {
                     "finished": earlier["finished"],
                     "overall": earlier["overall"],
-                    "score": earlier_score if earlier_score is not None else computed_score,
-                    "average_fps": earlier_average if earlier_average is not None else average,
-                    "average_low_1_percent_fps": earlier_low if earlier_low is not None else low,
+                    "score": computed_score,
+                    "average_fps": average,
+                    "average_low_1_percent_fps": low,
                 }
         except (OSError, ValueError, KeyError, AttributeError, TypeError, OverflowError):
             continue

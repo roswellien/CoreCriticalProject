@@ -9,6 +9,7 @@ public partial class MainWindow
 {
     private System.Threading.CancellationTokenSource? _benchmarkCancellation;
     private int _benchmarkCardRevision;
+    private bool _benchmarkHistoryLoading;
 
     private async void BtnRunBenchmark_Click(object sender, RoutedEventArgs e)
     {
@@ -44,9 +45,10 @@ public partial class MainWindow
         ++_benchmarkCardRevision; // Discard history snapshots started before this run.
         try
         {
-            var runner = new BenchmarkRunner(_basePath, _nativeGameRunner);
+            var runner = new BenchmarkRunner(_basePath, _nativeGameRunner, dataRoot: _dataRoot);
             var outcome = await runner.RunAsync(
                 mode,
+                _settingsMgr.Current, _packMgr.GetActivePackDirectories(),
                 // RunAsync resumes on the UI thread, so progress can update the page directly.
                 item => TxtBenchmarkStatus.Text = BenchmarkRunner.DescribeProgress(item),
                 _benchmarkCancellation.Token);
@@ -150,7 +152,24 @@ public partial class MainWindow
 
     private async void BtnBenchmarkHistory_Click(object sender, RoutedEventArgs e)
     {
-        var history = await LoadBenchmarkHistoryAsync();
-        new BenchmarkHistoryWindow(history) { Owner = this }.ShowDialog();
+        await ShowBenchmarkHistoryAsync(LoadBenchmarkHistoryAsync);
+    }
+
+    private async Task ShowBenchmarkHistoryAsync(Func<Task<IReadOnlyList<BenchmarkReport>>> load)
+    {
+        if (_benchmarkHistoryLoading || _nativeSessionActive || _benchmarkCancellation != null) return;
+        _benchmarkHistoryLoading = true;
+        var revision = _benchmarkCardRevision;
+        try
+        {
+            var history = await load();
+            // Starting a run invalidates this snapshot even if the run has already ended.
+            if (revision != _benchmarkCardRevision || _nativeSessionActive || _benchmarkCancellation != null) return;
+            new BenchmarkHistoryWindow(history) { Owner = this }.ShowDialog();
+        }
+        finally
+        {
+            _benchmarkHistoryLoading = false;
+        }
     }
 }
