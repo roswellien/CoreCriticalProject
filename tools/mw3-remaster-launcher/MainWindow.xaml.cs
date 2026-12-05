@@ -524,7 +524,16 @@ namespace MW3RemasterLauncher
             if (_isInitializing) return;
 
             var s = _settingsMgr.Current;
-            DisplayGraphics.Read().ApplyTo(s);
+            GraphicsPreferences? graphics = null;
+            try { graphics = DisplayGraphics.Read(); }
+            catch (InvalidOperationException error)
+            {
+                // Keep the saved graphics choices as they are, so a bad saved value still
+                // stops the launch, and show why instead of letting the handler crash.
+                MessageBox.Show(this, error.Message, "Graphics settings not saved", MessageBoxButton.OK,
+                    MessageBoxImage.Warning);
+            }
+            graphics?.ApplyTo(s);
 
             s.LocalCdAudio = ChkCdAudio.IsChecked == true;
             s.InstantReplay = ChkInstantReplay.IsChecked == true;
@@ -1358,7 +1367,6 @@ namespace MW3RemasterLauncher
                 AntiAliasing = settings.AntiAliasing,
                 AnisotropicFiltering = settings.AnisotropicFiltering,
                 DrawDistance = settings.DrawDistance,
-                FlareStyle = settings.FlareStyle,
                 FogDistance = settings.FogDistance,
                 LocalCdAudio = settings.LocalCdAudio,
                 InstantReplay = settings.InstantReplay,

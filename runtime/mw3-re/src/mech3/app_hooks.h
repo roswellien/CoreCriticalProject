@@ -655,6 +655,7 @@ class Engine : public zgame::AppHooks {
   virtual void model_set_global_light(int32_t on) { unported("0x00526a70", {on}); }
   virtual Handle scene_begin() { return unported("0x005674d0", {}); }
   virtual void scene_begin_3d() { unported("0x00567570", {}); }
+  virtual void end_gameplay_world() {}
   virtual void scene_draw(Handle s) { unported("0x00567580", {s}); }
   virtual void scene_end(Handle s) { unported("0x005675e0", {s}); }
   virtual void scene_set_scale(int32_t a, float v) { unported("0x005674e0", {a, zgame::bits(v)}); }
@@ -689,6 +690,10 @@ class Engine : public zgame::AppHooks {
   // (hud_step) instead of in hud_update. `in_steps` false puts it back there.
   virtual void hud_in_steps(bool in_steps) { (void)in_steps; }
   virtual void hud_step() {}
+  // Ours (#715): around a frame drawn between fixed steps, the zoom window at
+  // the blend of its last two step sizes (alpha 0..1), then back as the step left it.
+  virtual void hud_draw_begin(float alpha) { (void)alpha; }
+  virtual void hud_draw_end() {}
   virtual void hud_draw() { unported("0x0040e4b0", {}); }
   // Ours (#781): draw-only HUD entry points and mission camera node for frozen photo frames.
   virtual void hud_draw_photo() {}

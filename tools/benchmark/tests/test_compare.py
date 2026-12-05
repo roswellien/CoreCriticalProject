@@ -429,6 +429,23 @@ class ComparisonTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "c4mp2: inconsistent between-arm values"):
             compare(paths, "shadows")
 
+    def test_flare_schema_change_across_builds(self):
+        paths = self.make_block(
+            arm_settings={"A": {"flare_style_modern": "0"}, "B": {"lens_flare": "1"}}
+        )
+        self.assertEqual(compare(paths)["settings_delta"]["observed"], [])
+        self.edit_summary("B2", lambda run: run["settings"].update(lens_flare="0"))
+        with self.assertRaisesRegex(ValueError, "arm B settings drift: lens_flare"):
+            compare(paths)
+
+    def test_lens_flare_delta_within_one_schema_requires_declaration(self):
+        paths = self.make_block(arm_settings={"A": {"lens_flare": "0"}, "B": {"lens_flare": "1"}})
+        with self.assertRaisesRegex(
+            ValueError, "undeclared between-arm settings differences: lens_flare"
+        ):
+            compare(paths)
+        self.assertEqual(compare(paths, "lens_flare")["settings_delta"]["observed"], ["lens_flare"])
+
     def test_lighting_catalog_digests_can_be_declared_for_on_off_comparisons(self):
         for setting, digests, enabled in (
             ("dynamic_lighting", ["effects_catalog_sha256"], "A"),

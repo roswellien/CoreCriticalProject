@@ -50,6 +50,7 @@ class InstalledPreparationTests(unittest.TestCase):
             ("prepared-mechs", (1,)), ("mesh-payload", (1, 2, 3, 4, 5, 6, 7)),
             ("normal-map", (1, 2, 3)), ("surface-materials", (1,)),
             ("environment-resources", (1,)), ("c1-height-stream", (1,)), ("hd-movie", (1,)),
+            ("mech-normal-maps", (1,)),
         ))
         with tempfile.TemporaryDirectory() as temporary:
             old_source = Path(temporary)
@@ -98,6 +99,13 @@ class InstalledPreparationTests(unittest.TestCase):
             self.assertIn(("input-bindings", (1,)), producer._source_capabilities(capable_source))
             (sdl / "sdl_input.cpp").write_text("evaluate_lancemate_keys(\n", encoding="utf-8")
             self.assertIn(("input-bindings", (1, 2)), producer._source_capabilities(capable_source))
+            # Mech normal maps need the option, its parser assignment and the prepared-draw flag (#771).
+            main_source.write_text(main_source.read_text(encoding="utf-8")
+                                   + "--cc-mech-normals\na.cc_assets.mech_normals =\n", encoding="utf-8")
+            self.assertNotIn(("mech-normal-maps", (1,)), producer._source_capabilities(capable_source))
+            (core_critical / "renderer").mkdir()
+            (core_critical / "renderer/vk_scene.hpp").write_text("bool prepared_model{};\n", encoding="utf-8")
+            self.assertIn(("mech-normal-maps", (1,)), producer._source_capabilities(capable_source))
 
     def test_photo_capability_requires_parser_and_live_controller_wiring(self):
         import stage_mw3_re_runtime as producer
@@ -360,7 +368,7 @@ def native_stage_tests(inputs):
                 argv=[str(self.output / "bin/mw3.exe"), "--install", str(game), "--write-dir", expected_write,
                       "--cc-vulkan-wsi", "--window", "1280x720", "--windowed", "--cc-aa", "fxaa",
                       "--cc-af", "16", "--cc-render-thread", "1", "--cc-lighting", "off",
-                      "--cc-flare-style", "modern", "--cc-vsync", "0"],
+                      "--cc-vsync", "0"],
                 skipped_features=[{
                     "feature": "Indeo movies",
                     "reason": "No original Ir50_32.dll passed the launcher's identity check; movie playback will use the existing imported-file fallback.",

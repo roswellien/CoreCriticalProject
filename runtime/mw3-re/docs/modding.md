@@ -259,6 +259,37 @@ images, sounds, music and movies do not count, so a translation or a
 texture pack never blocks a game; with none on either side nothing changes.
 The block's layout: multiplayer-port.md, the mods check.
 
+**Adding named voices and icons without copying shared banks.** A mounted mod
+may hold `zbd/named-overlays.json`, with the closed version-1 format and bounds in
+[the pack contract](../../../docs/packs/contracts.md#additive-named-sounds-and-images).
+This is an additive alternative to replacing all of `sounds.zrd` or `rimage.zbd`.
+Each enabled mod contributes only its named records; first enabled mod wins per
+name, then normal stock lookup. A new mech supplies `mech_<model>` in sound set
+`mech` and four `icon_<roster>_{red,green,yellow,grey}` images. Resource paths are
+relative to that mod's root and cannot escape it or search another mount.
+Image requests use stock case-insensitive lookup; registry names and precedence
+keys remain lowercase. Sound requests remain case-sensitive. Conflict reporting
+compares individual sound/image names rather than the registry as a whole.
+
+Sound records attach to existing sets and share their lazy load/unload lifecycle;
+version 1 adds no sets or groups. Image records use bounded native `.zimg`
+records with owned inline palettes, not bank-global palettes. Sound shutdown
+and image-library retirement release metadata. Already returned images retain
+their owned buffers until freed by their consumer. Reordering uses the existing
+restart/remount boundary. Direct lookup decodes a fresh caller-owned texture,
+just like a stock bank lookup; `cache_fetch` shares textures by the exact request
+spelling and `cache_release` frees them after the last reference. Invalid
+registry/media input is refused with a log line;
+a failed winning lazy resource cannot silently reveal a lower-priority copy.
+
+The pack builder validates registry shape, duplicate names, confinement, declared
+resources and bounded media. Runtime checks these again, including after a file
+changes before lazy load. The exception to the cosmetic hash rule above is the
+new **sound definitions**: their canonical records count in both saved and mounted
+gameplay hashes. Icon entries/pixels and WAV samples do not; changing only those
+cannot cause a multiplayer mismatch. This format is separate from named HD HUD
+artwork, which replaces artwork at existing native slots.
+
 **Mods in multiplayer (Owen, 2026-11-11: "make mods only work if they both
 have the same mods").** The multiplayer screen has a MODS button (ours, beside
 the session list; the line under it says "MODS: off" or "MODS: 2 on"). Its
@@ -490,6 +521,27 @@ scenery's) is refused too ("needs each campaign's original world and animation p
 Initialize accepts the unpacked folder in fact needs a run of zStudio on Owen's PC.
 
 ## New mechs and weapons (after PM, items 1 and 2, 2026-11-08)
+
+Complete-mech validation is not part of the generic schema 3 pack check. Gaits
+can explicitly name another motion with `anim`; one-shot motions, model-derived
+effects and voice, and roster icons can use the separate version-1
+`zbd/mech-stock-shares.json` registry documented in the
+[stock sharing contract](../../../docs/packs/contracts.md#explicit-mech-stock-sharing).
+The native `--check-stock-shares MOD --install STOCK` validates exact targets
+without startup writes. The pack checker and builder require `--native-runtime`
+and `--stock-root` for these packs. Own resources precede declared stock-only
+shares; undeclared slots retain their existing fallback. Invalid declarations
+refuse the owning root's added mechs. Mappings count in the gameplay hash.
+The [complete-mech source v1 builder](../../../docs/packs/complete-mech-source.md)
+adds a build-only `mech-source.json` beside a schema 3 `payload/`. Its dedicated
+native `--check-mech-source SOURCE --install STOCK` path validates the definition,
+native constructor subtrees, both-LOD controls/firepoints, motions, effects,
+soils, sound/icons and prepared visual bindings. It preserves the conventional
+Muzzle Marker Studio FLT paths and the generic builder's existing scope. The MIT
+Bastion source fixture authors its own rig, definition, gaits, media and visuals;
+seven one-shots and 33 death/limb/landing effects explicitly share Thor. Individual
+authored effects use the compiled-definition merge described under "Animations a
+def at a time" below; no copied whole-world bank is required.
 
 **A new mech.** `mech=` in mod.txt, one line a mech:
 
@@ -2486,9 +2538,11 @@ missing from every copy is not refused: the exe ran with it null, as the
 shipped Elemental does (there is no `elemental_limp`; 2026-11-02, the first
 rule refused it and the campaign's Elementals with it). A mech without its
 gaits can no longer crash (`pose_jump`, `load_animations`).
-Tests: `bounded_motion_falls_back_to_the_next_copy` (madcat_walk cut short
-in a mod: the install's frames, refused with no other copy, the mod's other
-motions its own) and `mod_broken_motion_falls_back_or_refuses_the_mech_headless`
+Tests: `bounded_motion_falls_back_to_the_next_copy` uses authored motions,
+with and without gameplay path confinement: a broken or absent motion reads
+the later mount's frames, no later copy means refusal, and the mod's other motions
+stay its own. Absolute and escaping content paths remain refused. It needs no
+game install. `mod_broken_motion_falls_back_or_refuses_the_mech_headless`
 (Instant Action in a Mad Cat: it plays on the install's walk; with an install
 of links lacking motion.zbd it is refused, no player mech, no crash; without
 the check the refusal case segfaults).

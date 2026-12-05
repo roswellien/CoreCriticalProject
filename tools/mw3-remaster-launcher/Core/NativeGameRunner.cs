@@ -322,6 +322,8 @@ public sealed class NativeGameRunner
         IReadOnlyList<string>? uiPacks = null, IReadOnlyList<string>? skinPacks = null)
     {
         var selectedUiPacks = uiPacks ?? Array.Empty<string>();
+        if (settings.MechNormalMaps is not ("off" or "light" or "normal" or "strong" or "ultra"))
+            throw new InvalidOperationException("Unknown mech normal map level: " + settings.MechNormalMaps);
         return new Mw3RePlanningOptions
         {
             Width = settings.Width,
@@ -332,12 +334,6 @@ public sealed class NativeGameRunner
             RenderThread = settings.RenderThread,
             Vsync = settings.Vsync,
             Lighting = Mw3ReLighting.Normal,
-            FlareStyle = settings.FlareStyle switch
-            {
-                "modern" => Mw3ReFlareStyle.Modern,
-                "original" => Mw3ReFlareStyle.Original,
-                _ => throw new InvalidOperationException("Unknown lens flare style: " + settings.FlareStyle)
-            },
             Pom = settings.PomQuality is "low" or "high",
             PomQuality = settings.PomQuality switch
             {
@@ -366,7 +362,9 @@ public sealed class NativeGameRunner
                 Headlights = settings.Headlights && settings.DynamicLighting,
                 HeadlightBindings = headlightBindings,
                 StockEffectCatalog = contract.FindDeclaredFile("resources/stock-effect-lights.bin"),
-                StockHeadlightCatalog = contract.FindDeclaredFile("resources/stock-headlights.bin")
+                StockHeadlightCatalog = contract.FindDeclaredFile("resources/stock-headlights.bin"),
+                // An older runtime refuses the unknown flag, so send the level only when declared.
+                MechNormalMaps = contract.SupportsMechNormalMaps ? settings.MechNormalMaps : null
             }
         };
     }
@@ -524,6 +522,8 @@ public sealed class NativeGameRunner
             writeDirectory, validation.GameDirectory, settings, controllerProfile, log, contract);
         var options = PlanningOptionsForSettings(settings, contract, drawDistance, models,
             environments, headlightBindings, uiPacks, skinPacks);
+        if (!contract.SupportsMechNormalMaps)
+            log("Mech normal maps: this runtime has no strength setting; using its built-in strength.");
         var indeoCodec = GameInstallation.FindVerifiedIndeoCodec(validation.GameDirectory, _dataRoot);
         var request = Mw3ReLaunchRequest.Create(contract, options, validation.GameDirectory, _dataRoot,
             ProfileId, indeoCodec);

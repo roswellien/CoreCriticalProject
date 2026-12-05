@@ -100,6 +100,9 @@ add_library(mw3core STATIC
   src/gamez/zutil/zutl_zar.cpp
   src/gamez/zutil/zutl_zip.cpp
   src/gamez/zutil/zutl_json.cpp
+  src/upgrades/mods/named_overlays.cpp
+  src/upgrades/mods/mech_stock_shares.cpp
+  src/upgrades/mods/mech_source.cpp
   src/gamez/zsave/zsave.cpp
   src/gamez/zclass/camera.cpp
   src/gamez/zclass/class.cpp
@@ -783,6 +786,8 @@ add_executable(mw3tests
   tests/test_fmv_stream.cpp
   tests/test_hd_movie.cpp
   tests/test_mods.cpp
+  tests/test_mech_stock_shares.cpp
+  tests/test_complete_mech.cpp
   src/upgrades/mods/tests/test_pack_library.cpp
   src/upgrades/mods/tests/test_content_report.cpp
   src/upgrades/hud/test_hud_records.cpp
@@ -997,6 +1002,9 @@ if(SDL3_FOUND)
       src/frontend/sdl/watch_launch.cpp
     )
     target_link_libraries(mw3 PRIVATE mw3text mw3sdl mw3core SDL3::SDL3)
+    add_test(NAME mw3_lens_flare_cli
+             COMMAND "${CMAKE_COMMAND}" "-DMW3=$<TARGET_FILE:mw3>"
+                     -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_lens_flare_cli.cmake")
     if(MSVC)
       target_compile_options(mw3text PRIVATE /EHsc)
       target_compile_options(mw3 PRIVATE /EHsc)

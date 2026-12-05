@@ -1,0 +1,102 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Rigid mech model conversion project v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["version", "model", "motion_donor", "target_height", "donor_height", "normalization", "rig", "lods", "materials"],
+  "properties": {
+    "version": {"const": 1, "type": "integer"},
+    "model": {"$ref": "#/$defs/identifier"},
+    "motion_donor": {"$ref": "#/$defs/identifier"},
+    "target_height": {"type": "number", "exclusiveMinimum": 0},
+    "donor_height": {"type": "number", "exclusiveMinimum": 0},
+    "triangle_owner": {"enum": ["strict", "majority"], "default": "strict"},
+    "normalization": {
+      "type": "object", "additionalProperties": false,
+      "required": ["axes", "units", "offset"],
+      "properties": {
+        "axes": {"type": "array", "minItems": 3, "maxItems": 3, "uniqueItems": true, "items": {"enum": ["+X", "-X", "+Y", "-Y", "+Z", "-Z"]}},
+        "units": {"type": "number", "exclusiveMinimum": 0, "maximum": 10000},
+        "offset": {"$ref": "#/$defs/vec3"}
+      }
+    },
+    "rig": {
+      "type": "object", "additionalProperties": false,
+      "required": ["bones", "references", "hip_drop", "walk_x", "walk_z", "ground_reference"],
+      "properties": {
+        "bones": {
+          "type": "array", "minItems": 1, "maxItems": 256,
+          "items": {
+            "type": "object", "additionalProperties": false,
+            "required": ["name", "control", "parent", "rest"],
+            "properties": {
+              "name": {"$ref": "#/$defs/name"},
+              "control": {"anyOf": [{"const": ""}, {"$ref": "#/$defs/name"}]},
+              "parent": {"type": "integer", "minimum": -1, "maximum": 255},
+              "rest": {"$ref": "#/$defs/matrix"}
+            }
+          }
+        },
+        "references": {
+          "type": "array", "minItems": 1, "maxItems": 128,
+          "items": {
+            "type": "object", "additionalProperties": false, "required": ["name", "rest"],
+            "properties": {"name": {"$ref": "#/$defs/name"}, "rest": {"$ref": "#/$defs/matrix"}}
+          }
+        },
+        "hip_drop": {"type": "number", "minimum": 0, "maximum": 10},
+        "walk_x": {"$ref": "#/$defs/vec2"},
+        "walk_z": {"$ref": "#/$defs/vec2"},
+        "ground_reference": {"type": "boolean"}
+      }
+    },
+    "lods": {"type": "array", "minItems": 2, "maxItems": 2, "items": {"$ref": "#/$defs/lod"}},
+    "materials": {
+      "type": "object", "minProperties": 1, "maxProperties": 256,
+      "additionalProperties": {
+        "type": "object", "additionalProperties": false,
+        "oneOf": [{"required": ["image"]}, {"required": ["color"]}, {"required": ["source_base_color"]}],
+        "properties": {
+          "image": {"type": "string", "minLength": 1},
+          "color": {"type": "array", "minItems": 3, "maxItems": 3, "items": {"type": "number", "minimum": 0, "maximum": 1}},
+          "source_base_color": {"const": true},
+          "output_name": {"$ref": "#/$defs/name"}
+        }
+      }
+    }
+  },
+  "$defs": {
+    "identifier": {"type": "string", "pattern": "^[a-z][a-z0-9_]{0,14}$"},
+    "name": {"type": "string", "minLength": 1, "maxLength": 31, "pattern": "^[ -~]+$", "not": {"pattern": "[/\\\\:]"}},
+    "matrix": {"type": "array", "minItems": 16, "maxItems": 16, "items": {"type": "number"}},
+    "vec2": {"type": "array", "minItems": 2, "maxItems": 2, "items": {"type": "number"}},
+    "vec3": {"type": "array", "minItems": 3, "maxItems": 3, "items": {"type": "number"}},
+    "names": {"type": "array", "uniqueItems": true, "items": {"$ref": "#/$defs/name"}},
+    "lod": {
+      "type": "object", "additionalProperties": false,
+      "required": ["source", "parts", "controls", "emitters"],
+      "properties": {
+        "source": {"type": "string", "minLength": 1},
+        "objects": {"type": "array", "uniqueItems": true, "items": {"type": "string", "minLength": 1}},
+        "collection": {"type": "string", "minLength": 1},
+        "armature": {"type": "string", "minLength": 1},
+        "armature_world": {"$ref": "#/$defs/matrix"},
+        "height_tolerance": {"type": "number", "minimum": 0, "maximum": 0.1, "default": 0.02},
+        "controls": {"$ref": "#/$defs/names"},
+        "emitters": {"$ref": "#/$defs/names"},
+        "parts": {
+          "type": "object", "minProperties": 1,
+          "additionalProperties": {
+            "type": "object", "additionalProperties": false, "required": ["visibility"],
+            "oneOf": [{"required": ["bone"]}, {"required": ["groups"]}],
+            "properties": {
+              "bone": {"$ref": "#/$defs/name"},
+              "groups": {"type": "object", "minProperties": 1, "additionalProperties": {"$ref": "#/$defs/name"}},
+              "visibility": {"type": "object", "additionalProperties": {"$ref": "#/$defs/name"}}
+            }
+          }
+        }
+      }
+    }
+  }
+}

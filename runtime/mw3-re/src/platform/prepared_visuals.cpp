@@ -391,6 +391,25 @@ void validate_bindings(const Mesh &mesh, const Textures &textures) {
         Reader::fail("mesh/texture batch mismatch");
 }
 
+void validate_mech_rig(const Mesh &mesh) {
+    if (mesh.version != 4)
+        return;
+    std::set<std::string> bones, references;
+    for (const auto &bone : mesh.rig.bones)
+        bones.insert(bone.name);
+    for (const auto &ref : mesh.rig.references)
+        references.insert(ref.name);
+    for (const char *name : {"Pelvis", "Torso_Twist", "Upperarm_Left", "Upperarm_Right",
+                             "Forearm_Left", "Forearm_Right", "Thigh_Left", "Thigh_Right",
+                             "Calf_Left", "Calf_Right", "Foot0_Left", "Foot0_Right"})
+        if (!bones.count(name))
+            throw std::runtime_error(std::string("Prepared donor rig is missing a required joint: ") + name);
+    for (const char *name : {"hip", "torso", "larm", "rarm", "lfoot", "rfoot", "lthigh",
+                             "rthigh", "lcalf", "rcalf"})
+        if (!references.count(name))
+            throw std::runtime_error(std::string("Prepared donor rig is missing a required source reference: ") + name);
+}
+
 mw34::materials::SurfaceMaterialPack
 validate_surface_materials(std::istream &input, const std::string &expected_asset_id,
                            uint64_t expected_mesh_uv_hash,

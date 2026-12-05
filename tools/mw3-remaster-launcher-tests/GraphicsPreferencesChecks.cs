@@ -13,13 +13,13 @@ static class GraphicsPreferencesChecks
             var settings=new SettingsManager(root,root);
             if(settings.Current.InitialSetupCompleted || settings.Current.DynamicLighting || settings.Current.Shadows || settings.Current.Headlights ||
                !settings.Current.WaterDetail || !settings.Current.CloudDetail || settings.Current.DrawDistance != 800 ||
-               settings.Current.FlareStyle != "modern" || settings.Current.Vsync || !settings.Current.UpscaledCutscenes)
+               settings.Current.Vsync || !settings.Current.UpscaledCutscenes)
                 throw new Exception("Fresh setup must start with stock lighting and remain incomplete");
             settings.Current.ActivePacks.Add("test.keep-pack");
             settings.Save();
             if(new SettingsManager(root,root).Current.InitialSetupCompleted)
                 throw new Exception("Saving/cancelling defaults completed first-run setup");
-            var choice=new GraphicsPreferences(2560,1440,"windowed","4",8,1600,true,true,true,false,true,"original", Vsync: true);
+            var choice=new GraphicsPreferences(2560,1440,"windowed","4",8,1600,true,true,true,false,true, Vsync: true);
             choice.ApplyTo(settings.Current);
             settings.Current.InitialSetupCompleted=true;
             settings.Save();
@@ -35,6 +35,25 @@ static class GraphicsPreferencesChecks
             settings.Save();
             if (new SettingsManager(root, root).Current.UpscaledCutscenes)
                 throw new Exception("Turning Upscaled cutscenes off did not persist.");
+            // #771: mech normal maps default to Light, persist, and reject unknown levels.
+            if (choice.MechNormalMaps != "light" || new LauncherSettings().MechNormalMaps != "light")
+                throw new Exception("Mech normal maps must default to light.");
+            (choice with { MechNormalMaps = "strong" }).ApplyTo(settings.Current);
+            settings.Save();
+            if (new SettingsManager(root, root).Current.MechNormalMaps != "strong")
+                throw new Exception("The mech normal map level did not persist.");
+            var savedSettingsPath = Directory.GetFiles(root, "*.json", SearchOption.AllDirectories)
+                .Single(path => File.ReadAllText(path).Contains("\"MechNormalMaps\""));
+            var withoutLevel = JsonNode.Parse(File.ReadAllText(savedSettingsPath))!.AsObject();
+            withoutLevel.Remove("MechNormalMaps");
+            File.WriteAllText(savedSettingsPath, withoutLevel.ToJsonString());
+            if (new SettingsManager(root, root).Current.MechNormalMaps != "light")
+                throw new Exception("Settings saved before the mech normal maps option must load as light.");
+            var rejectedLevel = false;
+            try { (choice with { MechNormalMaps = "12x" }).Validate(); }
+            catch (InvalidOperationException) { rejectedLevel = true; }
+            if (!rejectedLevel)
+                throw new Exception("An unknown mech normal map level passed validation.");
             var headlightStore=new HeadlightBindings(root);
             if(headlightStore.Load()!=new HeadlightBinding())throw new Exception("Fresh headlight settings must default to L");
             var nativeSession=Path.Combine(root,"headlight-native");
@@ -80,19 +99,6 @@ static class GraphicsPreferencesChecks
             }
             catch(InvalidOperationException){}
             if(JsonSerializer.Serialize(loaded)!=before)throw new Exception("Failed scenery validation partially changed settings");
-            try
-            {
-                (choice with { FlareStyle = "smooth" }).ApplyTo(loaded);
-                throw new Exception("Unsupported lens flare style accepted");
-            }
-            catch(InvalidOperationException){}
-            if(JsonSerializer.Serialize(loaded)!=before)throw new Exception("Failed flare validation partially changed settings");
-            try
-            {
-                (choice with { FlareStyle = "future" }).Validate();
-                throw new Exception("Unknown lens flare style accepted");
-            }
-            catch (InvalidOperationException) { }
             var expectedDistances = new[] { 800, 1200, 1600, 2400, 3200 };
             var acceptedDistances = new List<int>();
             for (var distance = 0; distance <= NativeGameRunner.MaxDrawDistance + 1; ++distance)
@@ -124,6 +130,22 @@ static class GraphicsPreferencesChecks
                loaded.DynamicLighting || loaded.Shadows || loaded.Headlights ||
                !loaded.WaterDetail || !loaded.CloudDetail)
                 throw new Exception("Existing launcher settings were reset by setup migration");
+            foreach (var legacyStyle in new[] { "modern", "original" })
+            foreach (var legacyFlare in new[] { true, false })
+            foreach (var dynamicLighting in new[] { true, false })
+            {
+                File.WriteAllText(settings.SettingsPath, JsonSerializer.Serialize(new {
+                    FlareStyle = legacyStyle, LensFlare = legacyFlare,
+                    DynamicLighting = dynamicLighting, Width = 2560
+                }));
+                var migrated = new SettingsManager(root, root);
+                if (migrated.Current.DynamicLighting != dynamicLighting || migrated.Current.Width != 2560)
+                    throw new Exception("Retired flare settings interfered with saved preferences.");
+                migrated.Save();
+                var saved = JsonNode.Parse(File.ReadAllText(settings.SettingsPath))!.AsObject();
+                if (saved.ContainsKey("FlareStyle") || saved.ContainsKey("LensFlare"))
+                    throw new Exception("Retired flare settings must not be saved again.");
+            }
             Console.WriteLine("First-run graphics validation, persistence, cancellation marker and legacy preference preservation passed.");
         }
         finally{if(Directory.Exists(root))Directory.Delete(root,true);}

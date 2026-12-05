@@ -317,7 +317,15 @@ void shadeScene() {
             result=vec4(0.0,0.0,0.0,operation(alphaOperation).a);return;
         }
         vec3 v=skyRay();float side=skySide(v);vec3 haze=hazeColor(v),c=haze;
-        if(sun.extra.w<2.5){
+        // The original sky is a textured cloud ring plus untextured far polygons, and one
+        // of those covers the zenith (seen with MW34_SKY_DEBUG=1 on c1m1). The host routes
+        // every untextured far polygon here as the "horizon band". Procedural sources
+        // (skyTint.w 2..6) depend only on the view ray, not on cloud artwork, so the band
+        // takes the dome's formula too. Otherwise the zenith polygon stays flat haze and
+        // meets the dome's gradient at a hard polygon edge. Below horizon_low both equal
+        // the haze, so the low horizon band is unchanged.
+        bool proceduralSky=sun.skyTint.w>1.5;
+        if(sun.extra.w<2.5||proceduralSky){
             vec3 base;
             if(sun.skyTint.w>5.5){
                 // An opaque particulate canopy, not water-bearing storm clouds.

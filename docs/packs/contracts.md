@@ -56,6 +56,8 @@ launcher use the same codes, so a pack author sees the same word everywhere.
 | `path-unsafe` | A path could leave the pack folder or is not portable | error | Pack check |
 | `payload-executable` | The pack holds a program, script or library | error | Pack check |
 | `gameplay-root-invalid` | `gameplay.root` has no `mod.txt` listed in `files` | error | Pack check |
+| `stock-share-invalid` | A mech stock registry or its native stock resolution is invalid or unverified | error | Pack check |
+| `named-overlay-invalid` | A gameplay-root named registry or its declared media violates the additive overlay contract | error | Pack check |
 | `visual-target-invalid` | A visual's `target` does not follow the target grammar | error | Pack check |
 | `visual-file-undeclared` | A visual names a file that is not in `files` | error | Pack check |
 | `visual-needs-gameplay` | A visual says it needs the pack's gameplay payload and there is none | error | Pack check |
@@ -142,6 +144,25 @@ This contract defines schema version 3:
   and a `missions` entry has the form `<world>/<n>`, matching the `mission:<world>/<n>`
   target; this is what `games/mw3/mod-tools/pack_builder.py` writes.
 
+The gameplay root uses the mod engine's resource formats and lookup order. A loose
+`zbd/dfn_<name>.zrd` is text; a typed binary reader document belongs in a reader
+archive, or is supplied as the supported `zbd/reader/dfn_<name>.zrd.json` form.
+A partial `zbd/motion.zbd` supplies its own motions and falls through, by motion
+name, to later mounted copies for missing or broken entries. This fallback also
+applies in confined gameplay; it does not permit absolute or escaping paths in
+content. Neither resource lookup requires schema 2's chassis registry.
+
+The generic builder and pack check do not validate a new mech's complete resource
+closure. An accepted archive does not prove that its definition, both base LODs,
+cockpit, motions, effects, rig, firepoints and UI/audio references resolve. Exact
+stock sharing for synthesized per-model resources uses the separate
+[mech stock sharing v1 registry](#explicit-mech-stock-sharing). Named overlays v1
+remain closed and require local media. Complete added mechs use the separate
+[complete-mech source v1 entry point](complete-mech-source.md), its build-only
+`mech-source.json` and schema 3 `payload/`. It validates the native dependency
+closure before invoking this generic builder. The recipe does not enter a pack
+and introduces no manifest, mod-key or runtime alias format.
+
 Schema 2's `native_payload` is not part of schema 3. Its registries become `visuals`
 bindings.
 
@@ -187,6 +208,164 @@ number is not assigned here. Runtime profile checks are required even with that 
   checker passes `parse_constant` and refuses them.
 - **Multiplayer.** A pack with a `gameplay` section counts toward the multiplayer match
   check. A pack with only `visuals` never does.
+
+### Explicit mech stock sharing
+
+Stock sharing v1 is `<gameplay.root>/zbd/mech-stock-shares.json`, declared in
+`files`, with the closed [schema](schemas/mech-stock-shares-v1.schema.json).
+The schema is normative format documentation; the native `--check-stock-shares`
+check is authoritative for acceptance and resource resolution. The Python tools
+invoke that check rather than validating this registry against the schema.
+It adds no fields to `pack.json`, `mod.txt` or named overlays. Example:
+
+```json
+{"version":1,"shares":[
+  {"mech":"hatamoto_chi","kind":"motion","slot":"fallf","stock":"orion_fallf"},
+  {"mech":"hatamoto_chi","kind":"effect","slot":"landing_effects","stock":"orion_landing_effects"},
+  {"mech":"hatamoto_chi","kind":"voice","slot":"model","stock":"mech_orion"},
+  {"mech":"hatamoto_chi","kind":"icon","slot":"green","stock":"icon_orion_green"}
+]}
+```
+
+The owning root must declare that added roster in `mod.txt`. A stock roster or
+another root's mech cannot receive mappings. Roster and model remain separate:
+`voice.model`, motion and effect slots expand the row's model; icons expand its
+roster. Each `(mech, kind, slot)` occurs once. No paths, wildcards, chains, global
+name replacements, automatic copies or intentional-missing declarations exist.
+
+- Slots: seven `motion` suffixes `fallf`, `fallb`, `landf`, `landb`, `getupf`,
+  `getupb`, `collapser`; `voice.model`; four `icon` colours `red`, `green`,
+  `yellow`, `grey`. `effect` slots are the eight death suffixes, `landing_effects`,
+  and `<part>_<use>` for `lthigh`, `rthigh`, `larm`, `rarm` and `destroy`,
+  `detach`, `stub`, `mdestroy`, `mdetach`, `mstub`.
+- Usable own resource wins, then the declared **stock-only** target, then the
+  family's existing fallback when there is no declaration. Collapse-left still
+  mirrors collapse-right. A missing undeclared collapse still tries `fallb`,
+  including its own share. A failed declared target refuses the mech; it never
+  falls through to an unrelated resource. Own plus shared is a deliberate
+  precedence choice, not two aliases for a global name.
+- Stock means the admitted read-only patch/install roots passed to the native
+  mount, excluding profile writes, gameplay mounts and working-directory fallback.
+  Sound definitions and WAVs, images and motions resolve from those roots even
+  when another pack replaces the target name. Effect shares retain private stock
+  `OnCall` definitions in the world's ordinary animation storage. Scene startup
+  and damage triggers are refused because duplicating them would change stock
+  behavior before the sharing mech called them. Ordinary stock lookups
+  are unchanged. A replaced whole world has no proven stock node provenance and
+  refuses effect shares. Reference-bearing stock effects also refuse a replaced
+  named dependency bank. Node/root binding is checked again in the live world;
+  name existence alone is not a successful live effect load.
+- Maximum registry size 128 KiB, nesting depth 6, 1..1024 records; no links or
+  reparse points at/below the gameplay root, duplicate JSON keys, unknown fields,
+  kinds, slots or versions. Lowercase ASCII letters/digits/`_`/`-`: roster 1..40
+  bytes, exact stock target 1..31. Expanded own motion/effect/icon names must fit
+  31 bytes, voice 63. At mount, at most 64 declaring roots and 4096 total records. These limits are checked before native lookup, never truncated.
+- Mount and `--check-mod` use the same native declaration validator. Bad registry
+  data refuses all added rows in that declaring root with roster/slot/target where
+  available. Other roots and stock rosters remain usable. Remount retires mappings;
+  images and motions remain caller-owned, stock sound metadata/buffers retire with
+  sound sets, private effects retire with the world. No pack owns stock buffers.
+- Canonical sorted declarations count in both saved and mounted gameplay hashes,
+  including icon shares; sample/pixel payload bytes remain cosmetic. Whitespace,
+  JSON field order and record order do not change a valid registry's hash.
+- Checker/builder resolution requires `--native-runtime <mw3 executable>` and
+  `--stock-root <read-only install>`. They invoke `--check-stock-shares` without
+  startup/profile writes and require its `stock-shares-v1: valid` result. An older
+  runtime, missing input, malformed registry or unresolved target refuses packaging
+  with `stock-share-invalid` and no archive. The native check reads actual motion,
+  image and sound formats and stock definitions in every admitted stock world;
+  selected-world scene binding is still a live-load check. It does not establish
+  rig compatibility, effect execution or complete-mech closure.
+
+Compatibility: **mech stock sharing v1**, introduced by issue 814. Packs must set
+`min_engine_version` to the first release containing this implementation before
+shipping. That release version is not assigned by this development change; the
+native v1 capability check is required for development packaging. An older runtime
+must not be advertised as supporting these packs. Stock sharing alone does not
+establish complete-mech acceptance; the [complete builder](complete-mech-source.md)
+adds that separate admission and fixture boundary.
+
+### Additive named sounds and images
+
+A gameplay pack may declare `<gameplay.root>/zbd/named-overlays.json` and its
+referenced files in the ordinary `files` table. The builder checks these files;
+no new manifest field or schema version is needed. Visual-only packs do not mount
+this registry. The closed [version 1 schema](schemas/named-overlays-v1.schema.json)
+describes its fields. For example (paths are relative to `gameplay.root`):
+
+```json
+{
+  "version": 1,
+  "sounds": [
+    {"name": "mech_example", "set": "mech", "file": "audio/example.wav", "voice": true}
+  ],
+  "images": [
+    {"name": "icon_example_green", "file": "icons/green.zimg"}
+  ]
+}
+```
+
+Declare all four `icon_<roster>_{red,green,yellow,grey}` records for a new mech.
+Its voice is `mech_<model>`; roster and model may differ. A file may serve several
+records. These records add names without replacing `sounds.zrd` or `rimage.zbd`.
+Existing whole-bank overrides still replace whole banks.
+
+- Names use lowercase ASCII letters, digits, `_` or `-`, 1..63 characters. Set
+  names also allow uppercase and must match the stock set's case (such as `MENU`).
+  Resource paths use ASCII letters/digits, `_`, `-`, `.`, `/`, at most
+  240 characters, and all contract 1 confinement rules. No links or reparse points
+  at the gameplay root or in its relative path components. Trusted ancestors
+  above that root may be links (for example redirected profiles or mount points).
+  Resources come only from the declaring gameplay root;
+  a missing file cannot borrow another pack's resource.
+- Native sound lookups canonicalize ASCII case when matching named overlays,
+  including synthesized soil suffixes such as `bastionDefault`. Stock sound sets
+  and groups retain their exact native name comparison.
+- First enabled gameplay root wins **per name**, then the existing stock bank.
+  Duplicate names within either array or duplicate JSON keys refuse the registry.
+  Image requests match names case-insensitively, as the stock image-bank lookup
+  does; registry names and conflict-reporting keys are lowercase, so differently
+  cased requests have the same winner. Sound names remain case-sensitive.
+  Reordering and remounting use the existing restart boundary. No files are deleted.
+  A malformed registry is refused as a unit with `named overlays refused` in the
+  runtime log. The checker emits `named-overlay-invalid`. A media failure after
+  registration leaves its winning name unavailable, with a diagnostic.
+- A sound extends an existing named sound set (`mech` for mech voices). An unknown
+  set refuses that sound with a diagnostic. Version 1 defines no new sets, subsets,
+  groups, search paths, device settings or callbacks. Existing groups retain their
+  ownership and resolve sound references through the ordinary name lookup. A sound
+  winner shadows stock sounds and groups through that lookup even while unloaded.
+  Optional `voice` and `looped` default false; `volume` defaults 1, finite in 0..1.
+- WAVs end in `.wav`: canonical 44-byte PCM headers, mono/stereo, 8/16-bit,
+  8000..48000 Hz, positive whole sample frames and exact RIFF/data/file sizes.
+  Additional chunks, compressed audio and cue tables are outside this version.
+  Set loading reads samples lazily, and existing set unload retires buffers/queues.
+  Metadata lives until sound sets are freed.
+- Images end in `.zimg`: one native texture record, with the 16-byte little-endian
+  header `uint32 flags; int16 width,height; uint32 auxiliary; int16 palette_count,
+  stretch`. Set RGB565 bit `0x01`; only native alpha bits `0x02`, `0x04`, `0x08`
+  may accompany it. Dimensions are 1..1024, palette count 0..256, stretch 0..3.
+  Follow with width*height RGB565 pixels (no palette), or width*height byte indices
+  (inline palette); then width*height alpha bytes when bit `0x08` is set; then
+  palette_count RGB565 colors. Exact size, valid indices, no global palette and no
+  serialized ownership flags. Pixels load lazily through the native image lookup;
+  each texture owns its buffers/palette and survives registry retirement until
+  freed normally. Like stock bank lookups, each direct image lookup decodes a
+  fresh caller-owned texture; there is no decoded library-lifetime cache. The
+  existing texture layer (`cache_fetch`/`cache_release`) shares and reference-counts
+  textures by the exact requested spelling for both stock and overlay images.
+  Native RGB555 conversion still applies. World/mech texture-bank
+  lookups do not use these records.
+- Limits: 1 MiB per JSON registry, depth 8, 256 sounds and 256 images per root,
+  8 MiB per WAV, 3,146,256 bytes per image. Across a snapshot: inspect at most 64
+  mounted mod roots, read at most 4 MiB registry text plus one bounded overflow
+  candidate, admit at most 4096 records and 64 MiB media/decoded buffer bytes.
+  Charge each record, including shared references and losing candidates. Header
+  admission precedes allocation, and lazy reads recheck paths, sizes and headers.
+- Multiplayer hashes include canonical **sound definitions** from these gameplay
+  registries. Image records, `.zimg` pixels and WAV samples remain cosmetic and
+  excluded. Mech rows and gameplay definitions retain their existing hashes.
+  Pure visual bindings remain outside gameplay matching.
 
 ### Settled questions
 
