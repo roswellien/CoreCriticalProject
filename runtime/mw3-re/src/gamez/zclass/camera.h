@@ -13,6 +13,7 @@
 namespace zcls {
 
 struct Camera;
+class WalkSkyScope;
 
 Node* camera_create();                                             // 0x004f32e0
 int camera_set_world(Node* node, Node* world);                     // 0x004f3560  data +0
@@ -72,6 +73,7 @@ struct SceneWalk {
   void reset();
 
   Camera* camera = nullptr;        // 0x0060bb9c  the camera being drawn
+  const WalkSkyScope* sky_scope = nullptr;
   uint32_t zone = 0;               // 0x0060bb98  its zone list, as drawn
   int32_t lod_dynamic = 0;         // 0x005ea51c  CameraSetDynamicLOD
   float lod_target = 0.04f;        // 0x005ea520  frame time to hold

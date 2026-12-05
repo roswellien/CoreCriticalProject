@@ -864,6 +864,13 @@ transparent polygon, often with priority 1.
   its depth `near/z` is tiny, so with GREATEREQUAL any terrain drawn in front
   of it wins. It is drawn as a direct child of the world after the
   partition cells (section 1).
+- The HUD's zoom and TARGET cameras (0x4b5150) get no horizon of their
+  own, but their walk of the world draws the same dome where the player's
+  camera last moved it, so the zoom window shows the sky magnified. Ours
+  (#815): the port's sky marker for the Core Critical renderer
+  (`is_walk_sky_node`, `camera.cpp`) takes that borrowed dome as sky too;
+  unmarked, the renderer's range fade dropped it and the main picture
+  showed through the zoom window's sky.
 
 ## 6. Quirks and answers
 
