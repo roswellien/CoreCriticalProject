@@ -94,6 +94,18 @@ test("strong validator range resume, changed validator restart, and invalid rang
     assert.equal(resumed.headers.get("Content-Length"), String(data.length - 4));
     assert.deepEqual(new Uint8Array(await resumed.arrayBuffer()), data.slice(4));
 
+    const bare = await worker.fetch(
+        request(path, { headers: { Range: "bytes=4-", "If-Range": "fixture" } }),
+        env,
+    );
+    assert.equal(bare.status, 206);
+
+    const weak = await worker.fetch(
+        request(path, { headers: { Range: "bytes=4-", "If-Range": 'W/"fixture"' } }),
+        env,
+    );
+    assert.equal(weak.status, 200);
+
     const restarted = await worker.fetch(
         request(path, { headers: { Range: "bytes=4-", "If-Range": '"old"' } }),
         env,

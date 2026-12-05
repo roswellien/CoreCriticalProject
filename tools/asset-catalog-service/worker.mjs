@@ -53,7 +53,10 @@ export default {
         // launcher sends ("bytes=N-") is honoured; any other Range is ignored and the whole body
         // is sent (RFC 9110 allows that), so browsers and download managers still work.
         const rangeMatch = requestedRange ? /^bytes=(\d+)-$/.exec(requestedRange) : null;
-        if (rangeMatch && (!ifRange || ifRange === info.httpEtag)) {
+        // Accept the quoted header form we send and the bare form R2 reports. A weak validator
+        // (W/"...") never matches: If-Range needs a strong comparison (RFC 9110).
+        const validatorMatches = !ifRange || ifRange === info.httpEtag || ifRange === info.etag;
+        if (rangeMatch && validatorMatches) {
             const offset = Number(rangeMatch[1]);
             if (!Number.isSafeInteger(offset) || offset >= info.size) {
                 responseHeaders.set("Content-Range", `bytes */${info.size}`);
