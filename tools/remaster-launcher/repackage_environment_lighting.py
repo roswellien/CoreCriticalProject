@@ -12,13 +12,19 @@ from mission_lighting import MISSIONS, validate
 from prepared_environment_packs import select, sha, REGISTRY
 
 
-def parse_version(version):
-    if not isinstance(version, str) or not re.fullmatch(r'[0-9]+\.[0-9]+\.[0-9]+', version):
+MAX_VERSION_COMPONENT = 2_147_483_647
+LIGHTING_PATH = 'environment/lighting.json'
+
+
+def parse_version(version, *, canonical=False):
+    component_pattern = r'(?:0|[1-9][0-9]*)' if canonical else r'[0-9]+'
+    version_pattern = rf'{component_pattern}\.{component_pattern}\.{component_pattern}'
+    if not isinstance(version, str) or not re.fullmatch(version_pattern, version):
         raise ValueError('Version must be MAJOR.MINOR.PATCH (digits only)')
     components = tuple(int(part) for part in version.split('.'))
     # The launcher uses System.Version, whose components must fit an Int32.
-    if any(component > 2147483647 for component in components):
-        raise ValueError('Version components must be in 0..2147483647')
+    if any(component > MAX_VERSION_COMPONENT for component in components):
+        raise ValueError(f'Version components must be in 0..{MAX_VERSION_COMPONENT}')
     return components
 
 
@@ -42,19 +48,7 @@ def prepare_catalogs(selected, missions, training, host):
     return catalogs
 
 
-def build(roots, profile_path, output, version, operations=None):
-    new_version = parse_version(version)
-    profile_path=Path(profile_path);profile_bytes=profile_path.read_bytes()
-    profile=json.loads(profile_bytes);host=profile['native'];output=Path(output)
-    if output.exists():raise ValueError('Choose a fresh output directory')
-    if 1 not in host.get('mission_environment_versions',[]) or sha(host['executable'])!=host['executable_sha256']:
-        raise ValueError('A verified mission lighting host is required')
-    selected=select([str(p) for p in roots],host)
-    if operations is not None:
-        unknown_operations = set(operations) - selected.keys()
-        if unknown_operations:
-            raise ValueError('Operations not among selected roots: ' + ', '.join(sorted(unknown_operations)))
-        selected = {operation: pack for operation, pack in selected.items() if operation in operations}
+def prepare_manifests(selected, version, new_version):
     manifests = {}
     # Check every included pack before creating any output, including parallel archives.
     for operation, pack in selected.items():
@@ -67,11 +61,31 @@ def build(roots, profile_path, output, version, operations=None):
         if new_version <= parsed_source_version:
             raise ValueError(f'{operation}: version {version} must be newer than {source_version}')
         previous_lighting = pack['registry'].get('lighting')
-        if previous_lighting and previous_lighting != 'environment/lighting.json':
+        if previous_lighting and previous_lighting != LIGHTING_PATH:
             if previous_lighting not in manifest['files']:
                 raise ValueError(
                     f'{operation}: old lighting path {previous_lighting!r} is missing from file table')
         manifests[operation] = manifest
+    return manifests
+
+
+def build(roots, profile_path, output, version, operations=None):
+    new_version = parse_version(version, canonical=True)
+    profile_path=Path(profile_path);profile_bytes=profile_path.read_bytes()
+    profile=json.loads(profile_bytes);host=profile['native'];output=Path(output)
+    if output.exists():raise ValueError('Choose a fresh output directory')
+    if 1 not in host.get('mission_environment_versions',[]) or sha(host['executable'])!=host['executable_sha256']:
+        raise ValueError('A verified mission lighting host is required')
+    selected=select([str(p) for p in roots],host)
+    if operations is not None:
+        requested_operations = set(operations)
+        unknown_operations = requested_operations - selected.keys()
+        if unknown_operations:
+            raise ValueError('Operations not among selected roots: ' + ', '.join(sorted(unknown_operations)))
+        selected = {operation: pack for operation, pack in selected.items() if operation in requested_operations}
+    if not selected:
+        raise ValueError('At least one pack must be selected')
+    manifests = prepare_manifests(selected, version, new_version)
     source=Path(__file__).with_name('mission-lighting.json');source_bytes=source.read_bytes()
     missions=json.loads(source_bytes)['missions']
     catalog_source=Path(host['sun_preset']['source'])
@@ -83,16 +97,20 @@ def build(roots, profile_path, output, version, operations=None):
     def package(item):
         operation,pack=item
         data = catalogs[operation]
-        registry=copy.deepcopy(pack['registry']);previous_lighting=registry.get('lighting');registry['lighting']='environment/lighting.json'
+        registry = copy.deepcopy(pack['registry'])
+        previous_lighting = registry.get('lighting')
+        registry['lighting'] = LIGHTING_PATH
         generated={REGISTRY:(json.dumps(registry,indent=2)+'\n').encode(),
-                   'environment/lighting.json':(json.dumps(data,indent=2)+'\n').encode()}
-        manifest=manifests[operation];manifest['version']=version
-        if previous_lighting and previous_lighting!='environment/lighting.json':manifest['files'].pop(previous_lighting)
+                   LIGHTING_PATH:(json.dumps(data,indent=2)+'\n').encode()}
+        manifest = manifests[operation]
+        manifest['version'] = version
+        if previous_lighting and previous_lighting != LIGHTING_PATH:
+            manifest['files'].pop(previous_lighting)
         manifest['native_payload']['reference_host_sha256']=host['executable_sha256']
         manifest['native_payload']['required_formats']=sorted(set(manifest['native_payload']['required_formats'])|{'MW34-lighting-v1'})
         for name,raw in generated.items():
             manifest['files'][name]=dict(bytes=len(raw),sha256=hashlib.sha256(raw).hexdigest())
-        manifest['files']['environment/lighting.json']['format']='MW34-lighting-v1'
+        manifest['files'][LIGHTING_PATH]['format']='MW34-lighting-v1'
         path=output/(operation+'-textures-'+manifest['version']+'.mw3pack');partial=path.with_suffix('.partial')
         with zipfile.ZipFile(partial,'x',compression=zipfile.ZIP_DEFLATED,compresslevel=1,allowZip64=True) as archive:
             archive.writestr('pack.json',json.dumps(manifest,indent=2))
@@ -127,4 +145,5 @@ if __name__=='__main__':
     parser.add_argument('--output',type=Path,required=True)
     parser.add_argument('--version',required=True)
     parser.add_argument('--operations',nargs='+',choices=sorted(MISSIONS))
-    args=parser.parse_args();print(json.dumps(build(args.roots,args.profile,args.output,args.version,args.operations),indent=2))
+    args = parser.parse_args()
+    print(json.dumps(build(args.roots,args.profile,args.output,args.version,args.operations),indent=2))

@@ -106,7 +106,7 @@ class MissionLightingTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             packs, profile, host, _ = self.repackage_fixture(root, {'operation1': '1.2.1'})
-            result=build(packs,profile,root/'output','1.10.0')
+            result = build(packs, profile, root / 'output', '1.10.0')
             installed=root/'installed'
             self.assertEqual(Path(result[0]['path']).name, 'operation1-textures-1.10.0.mw3pack')
             with zipfile.ZipFile(result[0]['path']) as archive:
@@ -122,12 +122,23 @@ class MissionLightingTests(unittest.TestCase):
             root = Path(temporary)
             packs, profile, _, _ = self.repackage_fixture(
                 root, {'training': '1.1.4', 'operation1': '1.2.1'})
-            for version in ('1.2.0', '1.2.1', '1.1.4', '1.2', 'v1.3.0', '1.3.0-beta',
-                            '1.3.0.0', '1.3.-1', '2147483648.0.0', '1.2147483648.0',
-                            '1.3.2147483648', '１.3.0', '1.3.0\n'):
+            invalid_versions = [
+                ('1.2.0', 'must be newer'),
+                ('1.2.1', 'must be newer'),
+                ('1.1.4', 'must be newer'),
+            ]
+            malformed_versions = ('1.2', 'v1.3.0', '1.3.0-beta', '1.3.0.0', '1.3.-1',
+                                  '01.3.0', '1.03.0', '1.3.00', '１.3.0', '1.3.0\n')
+            invalid_versions.extend((version, 'Version must be MAJOR.MINOR.PATCH (digits only)')
+                                    for version in malformed_versions)
+            invalid_versions.extend((version, 'Version components must be in 0..2147483647')
+                                    for version in ('2147483648.0.0', '1.2147483648.0',
+                                                    '1.3.2147483648'))
+            for version, message in invalid_versions:
                 with self.subTest(version=version):
-                    with self.assertRaises(ValueError):
+                    with self.assertRaises(ValueError) as caught:
                         build(packs, profile, root / 'output', version)
+                    self.assertIn(message, str(caught.exception))
                     self.assertFalse((root / 'output').exists())
 
     def test_repackage_rejects_missing_sun_map_before_writing(self):
@@ -186,7 +197,7 @@ class MissionLightingTests(unittest.TestCase):
             packs, profile, _, _ = self.repackage_fixture(
                 root, {'training': '1.1.4', 'operation1': '1.2.1', 'operation2': '9.0.0'})
             result = build(packs, profile, root / 'output', '1.3.0',
-                           operations=['training', 'operation1'])
+                           operations=(operation for operation in ('training', 'operation1')))
             self.assertEqual({pack['operation'] for pack in result}, {'training', 'operation1'})
             self.assertEqual({path.name for path in (root / 'output').iterdir()}, {
                 'training-textures-1.3.0.mw3pack', 'operation1-textures-1.3.0.mw3pack',
@@ -199,6 +210,41 @@ class MissionLightingTests(unittest.TestCase):
                         build(packs, profile, root / 'invalid-output', '10.0.0',
                               operations=[operation])
                     self.assertFalse((root / 'invalid-output').exists())
+
+    def test_repackage_rejects_empty_operations_before_writing(self):
+        from repackage_environment_lighting import build
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            packs, profile, _, _ = self.repackage_fixture(root, {'operation1': '1.2.1'})
+            with self.assertRaisesRegex(ValueError, 'At least one pack must be selected'):
+                build(packs, profile, root / 'output', '1.3.0', operations=[])
+            self.assertFalse((root / 'output').exists())
+
+    def test_repackage_rejects_undeclared_old_lighting_before_writing(self):
+        from repackage_environment_lighting import build
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            packs, profile, _, _ = self.repackage_fixture(root, {'operation1': '1.2.1'})
+            registry_path = packs[0] / REGISTRY
+            registry = json.loads(registry_path.read_text())
+            registry['lighting'] = 'environment/old-lighting.json'
+            registry_path.write_text(json.dumps(registry))
+            manifest_path = packs[0] / 'pack.json'
+            manifest = json.loads(manifest_path.read_text())
+            manifest['files'][REGISTRY].update(bytes=registry_path.stat().st_size,
+                                               sha256=sha(registry_path))
+            manifest_path.write_text(json.dumps(manifest))
+            with self.assertRaisesRegex(ValueError, 'Undeclared or mislabeled lighting catalog'):
+                build(packs, profile, root / 'output', '1.3.0')
+            self.assertFalse((root / 'output').exists())
+
+    def test_repackage_accepts_leading_zeros_in_source_version(self):
+        from repackage_environment_lighting import build
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            packs, profile, _, _ = self.repackage_fixture(root, {'operation1': '01.02.01'})
+            result = build(packs, profile, root / 'output', '1.3.0')
+            self.assertEqual(len(result), 1)
 
     @unittest.skipUnless(sys.platform=='win32','Uses the actual installed PowerShell resolver')
     def test_training_catalog_reaches_shared_resolver(self):
