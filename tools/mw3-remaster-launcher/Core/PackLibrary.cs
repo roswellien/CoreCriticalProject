@@ -145,6 +145,39 @@ public static class PackLibrary
         return root;
     }
 
+    /// <summary>
+    /// True when any game's store in the library has an installed pack. A library that
+    /// cannot be read counts as holding packs, so callers never treat it as safe to leave.
+    /// </summary>
+    public static bool HasInstalledPack(string packLibraryRoot)
+    {
+        try
+        {
+            foreach (var game in GameCatalog.Games)
+            {
+                var modsRoot = ModsRoot(packLibraryRoot, game.Id);
+                if (!Directory.Exists(modsRoot)) continue;
+                foreach (var packDirectory in Directory.EnumerateDirectories(modsRoot))
+                {
+                    // Names starting with a dot are staging and rollback copies, not installed packs.
+                    var isStorageFolder = Path.GetFileName(packDirectory).StartsWith('.');
+                    if (!isStorageFolder && File.Exists(Path.Combine(packDirectory, "pack.json"))) return true;
+                }
+            }
+            return false;
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        {
+            return true;
+        }
+    }
+
+    /// <summary>True when two full paths name the same folder, ignoring case and a trailing slash.</summary>
+    public static bool IsSameFolder(string first, string second)
+    {
+        return SamePath(NormalizePath(first), NormalizePath(second));
+    }
+
     /// <summary>True for device paths (\\?\ and \\.\), which Windows does not normalise.</summary>
     private static bool IsDevicePath(string path)
     {

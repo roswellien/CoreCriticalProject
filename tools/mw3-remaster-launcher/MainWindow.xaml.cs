@@ -877,23 +877,14 @@ namespace MW3RemasterLauncher
             TxtMediaStatus.Text = "Original MW3 1.2 files verified.";
             ValidateGamePath();
             // The folder is switched before the selected packs install, so they land in it.
-            var currentPackRoot = Path.TrimEndingDirectorySeparator(Path.GetFullPath(_packLocation.Root));
-            var chosenPackFolder = setup.PackFolder == null ? null : Path.TrimEndingDirectorySeparator(setup.PackFolder);
-            var packFolderChanged = chosenPackFolder != null &&
-                !string.Equals(chosenPackFolder, currentPackRoot, StringComparison.OrdinalIgnoreCase);
-            if (packFolderChanged)
+            var packFolderChanged = setup.PackFolder != null &&
+                !PackLibrary.IsSameFolder(setup.PackFolder, _packLocation.Root);
+            if (packFolderChanged && !SwitchPackFolderAndRefresh(setup.PackFolder!))
             {
-                if (!SwitchPackFolder(chosenPackFolder!))
-                {
-                    // SwitchPackFolder showed why; installing into the old folder would surprise the player.
-                    TxtMediaStatus.Text = "Original files verified. The pack folder could not be changed, so no packs were installed.";
-                    ApplyUpdateNotificationPreference();
-                    return;
-                }
-                _packMgr.RefreshPacks(_settingsMgr.Current.ActivePacks);
-                SavePackSelection();
-                RefreshPackLibrary();
-                UpdateSummaryDisplay();
+                // The reason was already shown; installing into the old folder would surprise the player.
+                TxtMediaStatus.Text = "Original files verified. The pack folder could not be changed, so no packs were installed.";
+                ApplyUpdateNotificationPreference();
+                return;
             }
             if (setup.SelectedPacks.Length > 0)
             {

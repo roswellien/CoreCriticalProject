@@ -26,6 +26,7 @@ static class PackLibraryChecks
             CheckSuggestions(root);
             CheckChoices(root);
             CheckNormalization(root);
+            CheckInstalledPackDetection(root);
             CheckManagerRoots(root);
             CheckUnavailable(root);
             CheckReportRoots(root);
@@ -215,6 +216,29 @@ static class PackLibraryChecks
             "MW3 library layout changed.");
         Assert(PackLibrary.ModsRoot(customRoot, "mw4") == Path.Combine(customRoot, "games", "mw4", "mods"),
             "Second-game library layout changed.");
+    }
+
+    private static void CheckInstalledPackDetection(string root)
+    {
+        var libraryRoot = Path.Combine(root, "detect-library");
+        Assert(!PackLibrary.HasInstalledPack(libraryRoot), "A missing library reported an installed pack.");
+
+        // A rollback copy keeps its pack.json, but it is not an installed pack.
+        var rollbackCopy = Path.Combine(PackLibrary.ModsRoot(libraryRoot, GameCatalog.Mw3), ".rollback-example");
+        Directory.CreateDirectory(rollbackCopy);
+        File.WriteAllText(Path.Combine(rollbackCopy, "pack.json"), "{}");
+        Assert(!PackLibrary.HasInstalledPack(libraryRoot), "A rollback copy counted as an installed pack.");
+
+        // A pack of any game in the library counts, not only MW3's.
+        var otherGamePack = Path.Combine(PackLibrary.ModsRoot(libraryRoot, "mw4"), "example.pack");
+        Directory.CreateDirectory(otherGamePack);
+        File.WriteAllText(Path.Combine(otherGamePack, "pack.json"), "{}");
+        Assert(PackLibrary.HasInstalledPack(libraryRoot), "Another game's installed pack was not found.");
+
+        Assert(PackLibrary.IsSameFolder(libraryRoot, libraryRoot.ToUpperInvariant() + Path.DirectorySeparatorChar),
+            "Letter case or a trailing slash made the same folder look different.");
+        Assert(!PackLibrary.IsSameFolder(libraryRoot, libraryRoot + "-other"),
+            "Two different folders compared as the same folder.");
     }
 
     private static void CheckManagerRoots(string root)

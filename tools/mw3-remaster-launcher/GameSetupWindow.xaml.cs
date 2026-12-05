@@ -63,7 +63,7 @@ public partial class GameSetupWindow : Window
         // A missing saved folder, or a library that already holds packs, is changed on the
         // MODS & PACKS tab. That change is confirmed there, so the wizard never quietly
         // switches away from installed packs.
-        var lockedToCurrentFolder = !location.IsAvailable || LibraryHasInstalledPack(location.Root);
+        var lockedToCurrentFolder = !location.IsAvailable || PackLibrary.HasInstalledPack(location.Root);
         if (lockedToCurrentFolder)
         {
             PackFolderPath.Text = location.Root;
@@ -76,31 +76,6 @@ public partial class GameSetupWindow : Window
         var noFolderChosenYet = string.IsNullOrEmpty(settings.PackFolder);
         PackFolderPath.Text = noFolderChosenYet ? suggestedFolder : location.Root;
         return true;
-    }
-
-    /// <summary>True when any game's store in the library has an installed pack.</summary>
-    private static bool LibraryHasInstalledPack(string libraryRoot)
-    {
-        try
-        {
-            foreach (var game in GameCatalog.Games)
-            {
-                var modsRoot = PackLibrary.ModsRoot(libraryRoot, game.Id);
-                if (!Directory.Exists(modsRoot)) continue;
-                foreach (var packDirectory in Directory.EnumerateDirectories(modsRoot))
-                {
-                    // Names starting with a dot are staging and rollback copies, not installed packs.
-                    var isStorageFolder = Path.GetFileName(packDirectory).StartsWith('.');
-                    if (!isStorageFolder && File.Exists(Path.Combine(packDirectory, "pack.json"))) return true;
-                }
-            }
-            return false;
-        }
-        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
-        {
-            // A library that cannot be read may still hold packs; keep the folder unchanged.
-            return true;
-        }
     }
 
     /// <summary>Throws the player-facing refusal when the chosen pack folder cannot be used.</summary>

@@ -182,11 +182,22 @@ public partial class MainWindow
             "Enabled packs that are not in the new folder are switched off.";
         if (!ConfirmPackFolderChange(confirmation)) return;
 
-        if (!SwitchPackFolder(chosenFolder)) return;
+        SwitchPackFolderAndRefresh(chosenFolder);
+    }
+
+    /// <summary>
+    /// Switches to the chosen folder and shows its packs. Enabled packs that are not in the
+    /// new folder drop out of the saved selection here. Returns false, with the reason
+    /// already shown, when the folder could not be switched.
+    /// </summary>
+    private bool SwitchPackFolderAndRefresh(string chosenFolder)
+    {
+        if (!SwitchPackFolder(chosenFolder)) return false;
         _packMgr.RefreshPacks(_settingsMgr.Current.ActivePacks);
         SavePackSelection();
         RefreshPackLibrary();
         UpdateSummaryDisplay();
+        return true;
     }
 
     /// <summary>Validates and switches to a folder chosen at the missing-folder prompt.</summary>
