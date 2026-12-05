@@ -38,6 +38,9 @@ internal static class BenchmarkUiChecks
                 dismissUnexpectedDialog.Start();
                 try
                 {
+                    var startup = typeof(MainWindow).GetMethod("MainWindow_Loaded", flags)!;
+                    window.Loaded -= (RoutedEventHandler)startup.CreateDelegate(typeof(RoutedEventHandler), window);
+                    window.Show(); // WPF requires a shown owner before opening its History dialog.
                     var pending = new TaskCompletionSource<IReadOnlyList<BenchmarkReport>>();
                     var history = Load(() => pending.Task);
                     var duplicateLoaded = false;
@@ -46,7 +49,7 @@ internal static class BenchmarkUiChecks
 
                     // Exercise the actual Run handler: this authored install has no benchmark
                     // coordinator, so the run starts and ends before the History read completes.
-                    var revision = typeof(MainWindow).GetField("_benchmarkCardRevision", flags)!;
+                    var revision = typeof(MainWindow).GetField("_benchmarkRunRevision", flags)!;
                     var before = (int)revision.GetValue(window)!;
                     ((Button)window.FindName("BtnRunBenchmark")).RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
                     if ((int)revision.GetValue(window)! == before) throw new Exception("Benchmark did not start");
@@ -63,6 +66,15 @@ internal static class BenchmarkUiChecks
                     if (dialogOpened)
                         throw new Exception("History interrupted an active native session");
                     typeof(MainWindow).GetField("_nativeSessionActive", flags)!.SetValue(window, false);
+
+                    pending = new TaskCompletionSource<IReadOnlyList<BenchmarkReport>>();
+                    history = Load(() => pending.Task);
+                    typeof(MainWindow).GetMethod("RefreshBenchmarkCard", flags)!.Invoke(window, null);
+                    typeof(MainWindow).GetMethod("ShowBenchmarkReport", flags)!.Invoke(window, new object[] { null! });
+                    pending.SetResult(Array.Empty<BenchmarkReport>());
+                    await history.WaitAsync(TimeSpan.FromSeconds(5));
+                    if (!dialogOpened)
+                        throw new Exception("Card refresh discarded the requested History dialog");
                 }
                 catch (Exception error) { failure = error; }
                 finally

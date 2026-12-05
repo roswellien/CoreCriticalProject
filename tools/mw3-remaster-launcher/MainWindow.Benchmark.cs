@@ -9,6 +9,7 @@ public partial class MainWindow
 {
     private System.Threading.CancellationTokenSource? _benchmarkCancellation;
     private int _benchmarkCardRevision;
+    private int _benchmarkRunRevision;
     private bool _benchmarkHistoryLoading;
 
     private async void BtnRunBenchmark_Click(object sender, RoutedEventArgs e)
@@ -42,7 +43,8 @@ public partial class MainWindow
         TxtBenchmarkStatus.Foreground = (System.Windows.Media.Brush)FindResource("BrushMuted");
         TxtBenchmarkStatus.Text = "Starting the benchmark...";
         _benchmarkCancellation = new System.Threading.CancellationTokenSource();
-        ++_benchmarkCardRevision; // Discard history snapshots started before this run.
+        ++_benchmarkCardRevision;
+        ++_benchmarkRunRevision; // Discard history snapshots started before this run.
         try
         {
             var runner = new BenchmarkRunner(_basePath, _nativeGameRunner, dataRoot: _dataRoot);
@@ -159,12 +161,12 @@ public partial class MainWindow
     {
         if (_benchmarkHistoryLoading || _nativeSessionActive || _benchmarkCancellation != null) return;
         _benchmarkHistoryLoading = true;
-        var revision = _benchmarkCardRevision;
+        var revision = _benchmarkRunRevision;
         try
         {
             var history = await load();
             // Starting a run invalidates this snapshot even if the run has already ended.
-            if (revision != _benchmarkCardRevision || _nativeSessionActive || _benchmarkCancellation != null) return;
+            if (revision != _benchmarkRunRevision || _nativeSessionActive || _benchmarkCancellation != null) return;
             new BenchmarkHistoryWindow(history) { Owner = this }.ShowDialog();
         }
         finally

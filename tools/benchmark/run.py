@@ -254,7 +254,12 @@ def build_launch(
     if settings["Mode"] == "current" and play_request:
         # The launcher projects saved settings through Play's typed PlanningOptions.
         # Only measurement controls, the fresh write profile and night lighting differ.
-        request = json.loads(play_request)
+        try:
+            request = json.loads(play_request)
+        except json.JSONDecodeError as error:
+            raise ValueError("Invalid MW3_BENCHMARK_PLAY_REQUEST JSON") from error
+        if not isinstance(request, dict) or not isinstance(request.get("preview"), dict):
+            raise ValueError("MW3_BENCHMARK_PLAY_REQUEST must be an object with a preview object")
         request.update(write_dir=str(profile), render_thread=True, vsync=False, disk_cache=False)
         if matches[0].get("headlights"):
             request["preview"].update(headlights=True, dynamic_lighting=True)

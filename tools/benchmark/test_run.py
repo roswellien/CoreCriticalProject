@@ -197,6 +197,15 @@ class BenchmarkLaunchTest(unittest.TestCase):
         self.assertNotIn("fog_distance", expected["preview"])
         self.assertTrue(expected["preview"]["hud_text"])
 
+    def test_malformed_play_request_is_a_benchmark_error(self):
+        for value in ("{broken", "null", "[]", '{"preview": null}'):
+            with (self.subTest(value=value),
+                  patch.dict(os.environ, {"MW3_BENCHMARK_PLAY_REQUEST": value}),
+                  patch.object(run, "plan_launch") as planner,
+                  self.assertRaisesRegex(ValueError, "MW3_BENCHMARK_PLAY_REQUEST")):
+                self.build({})
+            planner.assert_not_called()
+
     def test_mech_normal_maps_follow_the_saved_setting(self):
         # #771: no saved key means Light; a saved level and a CLI override both reach the request.
         fake_plan = {"ok": True, "argv": ["installed.exe"]}
