@@ -1408,7 +1408,7 @@ int program(int argc, char** argv) {
       return 2;
     }
   }
-  sdlfe::watch_default_hud(a.watch, a.hud_mode_given || a.cfg_hud_mode, &a.hud);  // --replay3d (ours, #289)
+  sdlfe::watch_default_hud(a.watch, a.hud_mode_given || a.cfg_hud_mode, a.pack_library, &a.hud);  // --replay3d (ours, #289)
   // Ours (docs/mods-campaigns-plan.md): a plain start mounts no mods, the main menu plays the original;
   // mw3.cfg's mod= lines are only moved to the campaign entries (entries_migrate), mods mount for --entry
   // (and --mod NAME, for checks and modders).
