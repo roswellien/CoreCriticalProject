@@ -49,7 +49,7 @@ the same inputs (P2-P3) and are out of scope here.
 | Phase | Deliverable | Current runtime status |
 | --- | --- | --- |
 | P0 | SDK pin and device/context feasibility | Host-era probe only ([#97](https://github.com/roswellien/CoreCriticalProject/issues/97)). Redo against MW3-RE's Vulkan device, after the capability check. |
-| P1 | World at its own internal resolution, HUD at output resolution | Code present (`renderer/world_resolution_stage.inc`, `shaders/world_coverage.frag`) but **pinned off**: `frame_renderer.cpp` sets `world_scale_percent = 100`, because tinted world draws reuse `mode.z` for tint weight while coverage replay reads it as the alpha operation. |
+| P1 | World at its own internal resolution, HUD at output resolution | Code present (`renderer/world_resolution_stage.inc`, `shaders/world_coverage.frag`) but **pinned off**: `frame_renderer.cpp` sets `world_scale_percent = 100` (and `remaster_width`/`remaster_height = 0`), because tinted world draws reuse `mode.z` for tint weight while coverage replay reads it as the alpha operation. |
 | P2a | Camera history | `renderer/camera_history.hpp` present, but `frame_renderer.cpp` forces `config.temporal_inputs = false` and nothing calls `complete_camera_history()`. |
 | P2b | Jitter, sampled depth, camera motion for static scenery | Not implemented in MW3-RE. |
 | P3 | Motion for moving geometry and effect masks | Not started. |
@@ -82,7 +82,7 @@ Paths are under `runtime/mw3-re/src/` unless stated.
 | Frame boundary and blending | `mech3/app_states.cpp` (`CoreState::frame`: `interp::apply`, `hud_draw_begin`, draw, `interp::restore`), `gamez/zclass/interp.cpp` | One temporal update per drawn frame, with the blended camera that frame used |
 | Bridge and host frame | `frontend/core_critical/frame_renderer.cpp`, `frame_submission.inc`, `geometry_frame_adapter.inc` | Camera/view identity and per-model transforms into `Scene`; enabling P1 and P2 |
 | Vulkan renderer | `frontend/core_critical/renderer/vk_scene.hpp`, `world_resolution_stage.inc`, `camera_history.hpp`, `renderer_bridge_config.hpp` | Device features, internal resolution, depth/motion/mask images, FSR dispatch and lifecycle |
-| GPU geometry | `frontend/core_critical/renderer/geometry/`, `prepared_draw.hpp` | Previous model-to-world per stable model identity |
+| GPU geometry | `frontend/core_critical/renderer/geometry/`, `frontend/core_critical/prepared_draw.hpp`, `frontend/core_critical/prepared_gpu_adapter.inc` | Previous model-to-world per stable model identity |
 | Shaders | `frontend/core_critical/shaders/` (`sun_scene.frag`, `sun_model.vert`, `sun_world.vert`, `sun_tl.vert`, `world_coverage.frag`) and `frontend/core_critical/renderer/geometry/shaders/native_geometry.vert` | Jitter, velocity output, reactive/transparency masks |
 | HUD and zoom window | `mech3/hud.cpp`, `mech3/app_hud.cpp` | HUD composed after reconstruction at output resolution |
 | Launcher | `tools/mw3-remaster-launcher/GraphicsPreferencesPanel.xaml[.cs]`, planner in `tools/remaster-launcher/` | Capability-gated settings (P5) |
@@ -91,10 +91,10 @@ Paths are under `runtime/mw3-re/src/` unless stated.
 
 ```mermaid
 flowchart LR
-    A[Fixed steps and blended draw] --> B[World at internal resolution]
+    A[Fixed steps and blended draw] --> B[Main world and zoom pass at internal resolution]
     B --> C[Color, depth, motion and masks]
     C --> D[FSR reconstruction at output resolution]
-    D --> E[Output-resolution HUD and zoom window]
+    D --> E[Output-resolution 2D HUD]
     E --> F[Present]
     D --> G[Later: frame generation and pacing]
 ```
@@ -104,12 +104,16 @@ flowchart LR
   the camera to record, and the previous drawn frame's blended camera is the
   history. Never advance history per EndScene, batch, auxiliary view or packet.
 - **Per-view history.** The main view and the zoom window are separate views with
-  separate cameras. Mech Lab, menus, cinematics and photo mode must not
+  separate cameras. Today the zoom window's 3D view is drawn as its own world pass
+  (`zoom_pass`, `ProducerPurpose::WorldZoom` in `mech3/app_states.cpp`) before
+  `end_gameplay_world()` and the HUD; only its border and reticle are 2D HUD. Either
+  reconstruct it as a separate view with its own history, or render it at output
+  resolution without FSR (see the open questions). Mech Lab, menus, cinematics and photo mode must not
   contaminate mission history. Reset on cuts, the zoom window opening, mission and
   load transitions, pause and resume, photo mode, size or provider changes, and
   any detected loss of valid history.
-- **Three sizes.** Guest surface, internal world and output. Guest Lock/Blt/readback
-  and depth conversions keep their recovered behaviour; the FSR output is a host
+- **Three sizes.** Guest surface, internal world and output. Resident-target reads
+  (`read_back()`, `hold_frame()`) and depth conversions keep their current behaviour; the FSR output is a host
   presentation image, not the authoritative guest target.
 - **Inputs.** Sampled depth (declare orientation and projection), current-to-previous
   pixel motion, jitter with the SDK's convention, and reactive masks for
@@ -206,8 +210,9 @@ warmup. Releases follow the normal `develop` to `main` process and the
 ## Open questions
 
 - Which producers need extra previous-pose capture beyond GPU models?
-- How should the zoom window's history behave while it opens and closes (its size
-  blends over several frames)?
+- Should the zoom window's 3D pass be reconstructed as a separate view with its own
+  history, or rendered at output resolution without FSR? If reconstructed, how should
+  its history behave while it opens and closes (its size blends over several frames)?
 - What is the world colour and exposure contract with hemisphere lighting, the sun
   glare and HDR?
 - Does the integrated GPU have the budget for FSR 3 at 1080p, and does it gain more
