@@ -1413,8 +1413,9 @@ void HudZoomWindow::place_camera() {
   // Ours (#715): in a frame drawn between fixed steps (draw_begin), the steps
   // place this camera (interp::set_step_camera) and interp::apply has already
   // drawn it at the blend of its last two step poses. Placing it here again
-  // would put the step's pose back and draw the zoom window at 30 Hz.
-  if (!drawing_blended) place_camera_pose();
+  // would put the step's pose back and draw the zoom window at 30 Hz. The live
+  // view's drawn aim (#751) is the exception: places_own_camera.
+  if (places_own_camera()) place_camera_pose();
   text.show_for(-1.0f);
   float distance = hd->reticle.aim_distance;  // 0x00444690
   const char* name = nullptr;
@@ -1444,6 +1445,11 @@ float g_zoom_drawn_aim[3] = {};
 void HudZoomWindow::set_drawn_aim(const float* point) {
   g_zoom_drawn_aim_set = point != nullptr;
   if (point) g_zoom_drawn_aim[0] = point[0], g_zoom_drawn_aim[1] = point[1], g_zoom_drawn_aim[2] = point[2];
+}
+
+bool HudZoomWindow::places_own_camera() const {
+  const bool live_view_aims_it = g_zoom_drawn_aim_set;
+  return !drawing_blended || live_view_aims_it;
 }
 
 bool HudZoomWindow::place_camera_pose() {

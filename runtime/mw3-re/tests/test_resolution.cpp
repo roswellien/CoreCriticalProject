@@ -715,6 +715,21 @@ TEST(resolution_hud_zoom_looks_through_the_drawn_reticle) {
     }
     EXPECT(right[0] > left[0]);  // the look followed the reticle across the screen
     EXPECT(reticle.aim_distance == 120.0f && reticle.aim_point[0] == 7.0f);
+
+    // #715 draws the zoom camera at its step blend between steps and skips
+    // placing it; the drawn aim above is only seen if the window places its
+    // camera again in those frames, and only while the live view has set one.
+    mech3::HudZoomWindow& zoom = reticle.zoom;
+    const bool kept_blended = zoom.drawing_blended;
+    zoom.drawing_blended = false;
+    EXPECT(zoom.places_own_camera());  // a step: always
+    zoom.drawing_blended = true;
+    EXPECT(!zoom.places_own_camera());  // between steps, live view off: the step blend
+    mech3::HudZoomWindow::set_drawn_aim(right);
+    EXPECT(zoom.places_own_camera());  // between steps, live view aiming it
+    mech3::HudZoomWindow::set_drawn_aim(nullptr);
+    EXPECT(!zoom.places_own_camera());
+    zoom.drawing_blended = kept_blended;
   }
   for (auto it = hooks.nodes.rbegin(); it != hooks.nodes.rend(); ++it)
     EXPECT(zcls::node_delete(*it) == 0);

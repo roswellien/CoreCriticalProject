@@ -299,6 +299,10 @@ Experimental, #751 stage 1 (a draft test build, not merged or released):
   window looks along the ray through it, at the step's aim distance
   (`HudReticle::drawn_aim_point`); what the aim hit, its colour and the weapons
   stay the step's.
+  Between steps the zoom camera is otherwise drawn at the blend of its step
+  poses and not placed again (#715); while the live view has set its drawn
+  aim it is placed again from the drawn camera
+  (`HudZoomWindow::places_own_camera`), or it would trail the live reticle.
   In the other cameras on the player's mech (tether and the rest) the torso
   and reticle are drawn live and the camera keeps the blend.
   It stands aside (the blend as above) for a camera on anything but the

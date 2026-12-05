@@ -515,6 +515,11 @@ class HudZoomWindow : public HudZoomView {
   // the live view. Set only between interp::apply and restore, and cleared
   // before restore; null (the step's point) everywhere else.
   static void set_drawn_aim(const float* point);
+  // Whether place_camera places the camera itself. In a frame drawn between
+  // fixed steps (#715) interp::apply has already drawn it at the blend of its
+  // step poses, unless the live view set a drawn aim: then the window must
+  // turn with the live reticle, so it is placed again from the drawn camera.
+  bool places_own_camera() const;
   // +0x28 0x00442f50: the zoom's 3D pass (hud.md section 23). Direct3D only
   // (the software path is not ported, CLAUDE.md Rendering).
   void draw3d(float dt) override;
