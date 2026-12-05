@@ -36,6 +36,7 @@
 #include "gamez/zrender/zrndr_tint.h"
 #include "gamez/zvideo/zvid_dd.h"
 #include "gamez/zvideo/zvid_ddd3d.h"
+#include "platform/render3d.h"
 #include "crt/msvc_math.h"
 #include "gamez/zutil/zutl_msg.h"
 #include "gamez/zutil/zutl_msgdll.h"
@@ -206,6 +207,11 @@ struct ProgramHudHooks : HudHooks {
   }
   void world_push_fog(uint32_t w) override {
     if (zcls::Node* wn = node(w)) zcls::world_push_fog(wn);
+  }
+  void capture_zoom_flare_depth(bool before_zoom, int32_t x, int32_t y,
+                                int32_t width, int32_t height) override {
+    if (auto* renderer = zvid::render3d())
+      renderer->capture_zoom_flare_depth(before_zoom, {x, y, width, height});
   }
   void mask_fan(const float* xyz, int32_t count) override { ++fans, zvid::clear_fan(xyz, count); }
   int fans = 0;  // for the reports
@@ -1143,7 +1149,28 @@ void program_hud_zoom_photo() {
         hud_zoom_photo(*m);
 }
 void program_hud_step(float dt) {
+  count_hud_step();  // ours (#715): every step, whatever the view (an arena bot's has no HUD step)
   if (Mech* m = program_view_mech()) hud_step(*m, dt);
+}
+
+// Ours (#715): the viewed mech's zoom window at its blended size for a frame
+// drawn between fixed steps, then back as the step left it. The end goes to
+// the HUD the begin went to, even if the view moved to another mech during
+// the draw, so no HUD is left at a blended size for the next step. Mechs are
+// freed between missions, never during a draw.
+namespace {
+Hud* g_blended_hud = nullptr;
+}  // namespace
+
+void program_hud_draw_begin(float alpha) {
+  Mech* m = program_view_mech();
+  g_blended_hud = m && m->pilot ? pilot_hud(*m->pilot) : nullptr;
+  if (g_blended_hud) g_blended_hud->draw_begin(alpha);
+}
+
+void program_hud_draw_end() {
+  if (g_blended_hud) g_blended_hud->draw_end();
+  g_blended_hud = nullptr;
 }
 
 // Ours (#485): the viewed mech's zoom window camera, placed in each fixed step

@@ -285,10 +285,17 @@ public static class PlaytestDiagnostics
         return head + "...\n" + tail;
     }
 
-    /// <summary>The private folders every report redacts: the launcher, repository, game, user profile and data.</summary>
-    public static string[] ReportRoots(LauncherSettings settings, string applicationRoot) =>
-        new[] { applicationRoot, GameRunner.FindRepositoryRoot(applicationRoot) ?? "", settings.GamePath,
-            Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), LauncherPaths.DataRoot };
+    /// <summary>The private folders every report redacts: the launcher, repository, game, user profile,
+    /// data and pack folder.</summary>
+    public static string[] ReportRoots(LauncherSettings settings, string applicationRoot)
+    {
+        // Redaction replaces each root wherever it appears. A damaged pack folder setting
+        // such as "." would replace every full stop in the report, so only a full path counts.
+        var packFolder = PackLibrary.Resolve(settings, LauncherPaths.DataRoot).Root;
+        if (!Path.IsPathFullyQualified(packFolder)) packFolder = "";
+        return new[] { applicationRoot, GameRunner.FindRepositoryRoot(applicationRoot) ?? "", settings.GamePath,
+            Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), LauncherPaths.DataRoot, packFolder };
+    }
 
     public static object CreateCrashReport(LauncherSettings settings, IEnumerable<PackManifest> packs,
         string? launchLog, string applicationRoot, string? runtimeVersion = null, int? exitCode = null,

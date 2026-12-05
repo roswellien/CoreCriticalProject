@@ -20,6 +20,16 @@ revision and target triple with translated IR. Do not automatically track a
 lifter's default branch. clang-format/clang-tidy are optional developer tools;
 agree on a formatting major version before enforcing it for release builds.
 
+## Studio test dependencies
+
+The muzzle marker studio already uses NumPy for affine transforms. Its authored
+CTest fixtures use NumPy 2.2.6 (BSD-3-Clause) on CI's Python 3.11, with all release
+SHA-256 digests pinned in
+`games/mw3/mod-tools/muzzle-marker-studio/tests/requirements.txt` from the
+[PyPI release metadata](https://pypi.org/pypi/numpy/2.2.6/json). No build flags or
+game inputs are required. The studio browser fixtures also use Node.js at the
+existing version below. These dependencies are not part of the native runtime.
+
 ## Style checkers (developer tools)
 
 Used only by `tools/style/check_style.py` and the CI `style` job, never by builds or the

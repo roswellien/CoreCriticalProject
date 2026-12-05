@@ -1,6 +1,8 @@
 #include "upgrades/mods/anim_defs.h"
 
 #include <algorithm>
+#include "upgrades/mods/mech_stock_shares.h"
+#include "upgrades/mods/content_io.h"
 #include <cctype>
 #include <cstring>
 #include <filesystem>
@@ -481,6 +483,108 @@ bool def_nodes_found(const std::vector<uint8_t>& def, std::string* missing) {
   for (const std::string& n : names)
     if (!found(n)) return *missing = n, false;
   return true;
+}
+
+namespace {
+std::vector<uint8_t> stock_animation_bank(const char* world_path) {
+  StockReadScope scope;
+  const auto path = stock_file(world_path);
+  if (path.empty()) return {};
+  std::string bytes, why;
+  if (!content_io::read_text(fs::u8path(path), 64 * 1024 * 1024, &bytes, &why)) return {};
+  return {bytes.begin(), bytes.end()};
+}
+std::map<std::string, std::vector<uint8_t>> named_defs(const std::vector<uint8_t>& bank) {
+  std::map<std::string, std::vector<uint8_t>> result;
+  std::vector<DefSpan> spans;
+  if (!def_spans(bank.data(), bank.size(), &spans)) return result;
+  for (size_t i = 1; i < spans.size(); ++i) {
+    const auto& span = spans[i];
+    const uint8_t* def = bank.data() + span.at;
+    if (def[0x98] == 5 || def[0x98] == 4 || name_at(def + 0x20).empty()) continue;
+    result.emplace(name_at(def), std::vector<uint8_t>(def, def + span.size));
+  }
+  return result;
+}
+bool callable_stock_effect(const std::vector<uint8_t>& bytes) {
+  return bytes[0x99] == 3; // native activation OnCall; never register a scene trigger
+}
+} // namespace
+
+std::map<std::string, std::vector<uint8_t>> stock_share_defs(const char* world_path) {
+  auto defs = named_defs(stock_animation_bank(world_path));
+  for (auto it = defs.begin(); it != defs.end();)
+    if (!callable_stock_effect(it->second)) it = defs.erase(it);
+    else ++it;
+  return defs;
+}
+
+std::vector<uint8_t> with_stock_shares(const char* world_path, const std::vector<uint8_t>& base,
+                                     std::map<std::string, std::string>* names) {
+  names->clear();
+  const auto targets = stock_share_targets("effect");
+  if (targets.empty()) return base;
+  const auto stock = stock_animation_bank(world_path);
+  // Definitions bind to scene nodes. A replacement whole world has no proven
+  // stock node provenance, so refuse shares there rather than borrow its nodes.
+  std::string scene = zutl::host(world_path);
+  const auto slash = scene.rfind('/');
+  scene = (slash == std::string::npos ? std::string() : scene.substr(0, slash + 1)) + "gamez.zbd";
+  const auto selected = zutl::find(scene.c_str());
+  bool mod_scene = false;
+  for (size_t m = 0; m < zutl::mounts().mods.size(); ++m)
+    for (const auto& file : {scene, scene.substr(0, scene.size() - 4) + ".zip",
+                             scene.substr(0, scene.size() - 4) + "/metadata.json"})
+      mod_scene = mod_scene || !zutl::find_in_mod(m, file).empty();
+  if (mod_scene || selected.empty() || selected != stock_file(scene.c_str())) {
+    std::printf("mw3: stock effect shares refused: %s does not use the admitted stock world nodes\n", world_path);
+    return base;
+  }
+  std::vector<DefSpan> base_spans;
+  std::set<std::string> occupied;
+  if (!def_spans(base.data(), base.size(), &base_spans)) return base;
+  for (const auto& span : base_spans) occupied.insert(name_at(base.data() + span.at));
+  const auto stock_defs = named_defs(stock);
+  const auto base_defs = named_defs(base);
+  const bool dependencies_unchanged = std::all_of(stock_defs.begin(), stock_defs.end(), [&](const auto& entry) {
+    const auto found = base_defs.find(entry.first);
+    return found != base_defs.end() && found->second == entry.second;
+  });
+  std::vector<DefFile> added;
+  size_t suffix = 0;
+  for (const auto& target : targets) {
+    const auto found = stock_defs.find(target);
+    if (found == stock_defs.end()) continue;
+    auto bytes = found->second;
+    // A synthesized mech effect is explicitly called by its owner. Cloning a
+    // scene startup/damage trigger would register another global trigger and
+    // change stock behavior before that mech even uses the resource.
+    if (!callable_stock_effect(bytes)) continue;
+    // Reference-bearing defs can only borrow ordinary named dependencies when
+    // those dependencies still have the stock bytes. Never bind to a pack's
+    // replacement under a stock name. Direct target replacements are isolated
+    // below and do not affect either the stock mech or the sharing mech.
+    if ((bytes[0x110] || bytes[0x112]) && !dependencies_unchanged) {
+      std::printf("mw3: stock effect share %s refused: its named dependency bank was replaced\n", target.c_str());
+      continue;
+    }
+    std::string private_name;
+    do { private_name = "__stock_share_" + std::to_string(suffix++); } while (occupied.count(private_name));
+    occupied.insert(private_name);
+    std::fill(bytes.begin(), bytes.begin() + 32, 0);
+    std::copy(private_name.begin(), private_name.end(), bytes.begin());
+    const auto key = zeff::anim_def_key(name_at(bytes.data() + 0x20), private_name, name_at(bytes.data() + 0x44));
+    added.push_back({key, "admitted stock " + target, std::move(bytes)});
+    names->emplace(target, private_name);
+  }
+  std::string why;
+  const auto merged = with_defs(base, added, &why);
+  if (merged.empty()) {
+    std::printf("mw3: stock effect shares refused: %s\n", why.c_str());
+    names->clear();
+    return base;
+  }
+  return merged;
 }
 
 }  // namespace mech3::anim_defs

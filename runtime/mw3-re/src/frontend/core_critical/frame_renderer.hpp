@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <vector>
 
 #include "frontend/sdl/sdl_render3d.h"
@@ -26,8 +27,7 @@ struct QualityStatistics {
 };
 struct AssetStatistics {
   std::uint64_t prepared_batches{}, gpu_model_draws{}, cpu_clipped_triangles{};
-  // Prepared replacement upload events only; plain and generated named
-  // textures are excluded.
+  // Prepared replacement upload events only.
   std::uint64_t named_textures{};
   std::uint64_t geometry_uploads{};
   std::uint64_t lit_draws{}, normal_draws{};
@@ -78,7 +78,6 @@ std::unique_ptr<VulkanFrameRenderer> make_renderer(
 namespace testing {
 struct NamedTextureTestState {
   unsigned width{}, height{}, source_width{}, source_height{};
-  bool generated_rgba{};
   std::vector<std::uint32_t> pixels;
   // The 16-bit format the frontend tagged the texels with (#518).
   mw34::texture_staging::Pack16 pack16{};
@@ -99,6 +98,7 @@ StagingTestState staging_state(VulkanFrameRenderer &renderer);
 // True when the lighting the renderer submits equals its configured stock lighting
 // (no mission campaign profile applied).
 bool display_lighting_is_stock(VulkanFrameRenderer &renderer);
+std::optional<std::array<float, 3>> displayed_ground_albedo(VulkanFrameRenderer &renderer);
 // Checks only: the prepared skin cache's decoded-byte budget.
 void set_skin_cache_budget(VulkanFrameRenderer &renderer, std::size_t bytes);
 // Skin texture slots not yet released (queued stale slots and slots without an owner).

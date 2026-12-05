@@ -428,6 +428,8 @@ class HudMfd : public ztwod::Object2D {
   HudText title;                     // +0x828
 };
 
+class HudZoomWindow;
+
 // TARGET (vtable 0x005c03e8, 0x2414 bytes): an MFD for the target, with its
 // arrows, markers and three texts above it.
 class HudTarget : public HudMfd {
@@ -448,6 +450,11 @@ class HudTarget : public HudMfd {
   int32_t shown_mode() override;     // +0x80  0x004413a0: none without a live target
   void track(float dt);              // 0x00440b00: the camera, the arrow or circle, the triangle (hud.md section 14)
   void triangle(int32_t team, float dt, bool zoomed);  // 0x00440510: the three lines around the target
+  // Ours (#715): around a frame drawn between fixed steps, the step's triangle
+  // in the zoom window cut to the window as drawn (HudZoomWindow::draw_begin),
+  // then the step's cut put back. Its corners stay where the step put them.
+  void cut_to_drawn_window(const HudZoomWindow& z);
+  void cut_back();
   void draw3d(float dt) override;    // +0x28  0x00441410: mode 1 the target through the view
   ztwod::Shape shape1;               // +0xcd8
   ztwod::Line2D lines[3];            // +0xdfc (0x004400e0: all zero)
@@ -461,6 +468,18 @@ class HudTarget : public HudMfd {
   float x240c = 0.0f;                // +0x240c the new target's pulse: the triangle starts large and shrinks
   float since_set = 0.0f;            // ours: seconds since the target last changed, for the shots' log
   int32_t line_h = 0;                // +0x2410
+
+  // Ours (#715): the last step's triangle, for cut_to_drawn_window.
+  bool triangle_in_zoom = false;     // ours: this step's triangle was cut to the zoom window
+  bool triangle_round = false;       // ours: to its circle (else its rect, at draw time)
+  float triangle_corners[3][2] = {}; // ours: the corners before the cut
+  ztwod::Rect triangle_step_rect{};  // ours: the step's cut rect (g_triangle_rect)
+  struct LineState {
+    int32_t x0, y0, x1, y1;
+    bool hidden;
+  };
+  LineState triangle_step_lines[3] = {};  // ours: the step's cut lines, while the draw has others
+  bool triangle_recut = false;       // ours: between cut_to_drawn_window and cut_back
 };
 
 // The reticle's zoom window (0x00442ac0, vtable 0x005c0608): the zoom
@@ -508,6 +527,29 @@ class HudZoomWindow : public HudZoomView {
   HudLight light{4};                 // +0x630 hud_zoomoff, on, over, cant
   ztwod::Frame frame;                // +0x700 the circle
   ztwod::PolyLine box;               // +0x754 (vtable 0x005c0580)
+
+  // Ours (#715): the window drawn between fixed steps at the blend of its last
+  // two step sizes. A step sizes it (follow, from the mech update) before it
+  // grows the scale (Hud::lock_step), so the rect a step leaves uses the scale
+  // from before that step's grow: the blend is of the scale set_rect used.
+  // Called once a step from Hud::lock_step, after grow.
+  void step_done(uint32_t step_number);
+  // Around a frame drawn between steps (CoreState::frame): draw_begin sizes the
+  // window at the blend and gives the draw's other readers the blended scale;
+  // draw_end puts back exactly what the step left, by calling set_rect with the
+  // step's own inputs, never through follow's shown-or-scaled check.
+  void draw_begin(float alpha);
+  void draw_end();
+  int32_t rect_args[4] = {};         // ours: the last step's set_rect inputs (x, y, width, height)
+  float rect_zoom_used = 0.0f;       // ours: the scale that set_rect call used
+  bool shut_this_step = false;       // ours: follow found the window shut in the step now running
+  bool left_steps = false;           // ours: follow ran outside the fixed steps since the last step
+  uint32_t last_step_number = 0;     // ours: the HUD step count at this window's last step_done
+  float rect_zoom_previous = 0.0f;   // ours: rect_zoom_used as of the step before the last
+  float rect_zoom_current = 0.0f;    // ours: rect_zoom_used as of the last step
+  float zoom_before_step = 0.0f;     // ours: the scale before the last step's grow
+  float zoom_exact = 0.0f;           // ours: the step's scale, kept while the draw has the blend
+  bool drawing_blended = false;      // ours: between draw_begin and draw_end
 };
 
 // The reticle (vtable 0x005c0688, 0x95c bytes): its images by state and the
@@ -793,6 +835,8 @@ class HudHooks : public zgame::Unported {
     unported("0x004f2440", {world, zgame::bits(near_range), zgame::bits(far_range)});
   }
   virtual void world_push_fog(uint32_t world) { unported("0x004f1df0", {world}); }
+  virtual void capture_zoom_flare_depth(bool /*before_zoom*/, int32_t /*x*/, int32_t /*y*/,
+                                        int32_t /*width*/, int32_t /*height*/) {}
   virtual void mask_fan(const float* xyz, int32_t count) {
     for (int32_t i = 0; i < count; ++i)
       unported("[0x0072f3ac]", {zgame::bits(xyz[3 * i]), zgame::bits(xyz[3 * i + 1]), zgame::bits(xyz[3 * i + 2])});
@@ -1098,6 +1142,10 @@ void set_hud_hooks(HudHooks* h);
 // once a step; the drawn frame's HUD update then leaves both out.
 void set_hud_in_steps(bool in_steps);
 bool hud_in_steps();
+// Ours (#715): every fixed step counted (program_hud_step, whatever the view),
+// so a zoom window can tell whether it was stepped on the step just before.
+void count_hud_step();
+uint32_t hud_step_number();
 
 // The timer (+0x18410): a FontText "00:00:00.00" at (0x244, 0x0f) in
 // mech_string, set as it is made (vtable 0x005bc598, FontText's slots).
@@ -1128,6 +1176,10 @@ class Hud : public ztwod::Layer {
   // Ours (#485): update's missile lock (the reticle's aim state, its timers),
   // once a fixed step while hud_in_steps(); update then leaves it out.
   void lock_step(float dt);
+  // Ours (#715): around a frame drawn between fixed steps, the zoom window at
+  // its blended size, then back as the step left it (HudZoomWindow::draw_begin).
+  void draw_begin(float alpha);
+  void draw_end();
   void draw3d(float dt);             // 0x0043c6b0: the Direct3D pass (from the mech's 0x0041cd90)
   void data_update(float dt);        // 0x0043c390: the game's numbers into the pieces (from 0x0040f8d0)
   void reset();                      // 0x0043be10

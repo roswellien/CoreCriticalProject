@@ -153,6 +153,7 @@ void flush() override {
       invalidate_scene_bindings();
       return;
     }
+    hemisphere_scene_submitted_ |= !scene_.draws.empty();
     if (worker_) {
         for (const auto &draw : scene_.draws)
             if (draw.shadow_valid)
@@ -229,6 +230,7 @@ private:
       const bool initialize = pending.initialize;
       const auto packet_id = pending.producer_packet_id;
       local_lights_attach(*packet);
+      hemisphere_scene_submitted_ |= !packet->draws.empty();
       if (worker_) {
         worker_->post(
             [this, packet, initialize, packet_id] {

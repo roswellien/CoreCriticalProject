@@ -16,7 +16,6 @@ namespace MW3RemasterLauncher.Core
         public string AntiAliasing { get; set; } = "fxaa"; // "off", "fxaa", "2", "4", "8"
         public int AnisotropicFiltering { get; set; } = 16; // 1, 2, 4, 8, 16
         public int DrawDistance { get; set; } = 800; // 800, 1200, 1600, 2400, 3200
-        public string FlareStyle { get; set; } = "modern"; // "modern" or "original"
         public int FogDistance { get; set; } = 1100; // Retained for settings-file compatibility.
         public bool LocalCdAudio { get; set; } = true;
         public string MusicTrack2 { get; set; } = string.Empty;
@@ -38,6 +37,9 @@ namespace MW3RemasterLauncher.Core
         public bool CloudDetail { get; set; } = true;
         // Opt-in parallax occlusion mapping quality ("off", "low", "high"). Default off until approved.
         public string PomQuality { get; set; } = "off";
+        // Mech normal map strength ("off", "light", "normal", "strong", "ultra"); #771.
+        // Light (2x) is the default; settings saved before this option load as Light.
+        public string MechNormalMaps { get; set; } = "light";
         // Remembers full environment pack hashes under the profile's cache folder so the next
         // launch skips re-hashing unchanged packs. Off (or MW3_DISK_CACHE=0) hashes every start.
         public bool LoadCache { get; set; } = true;
@@ -50,6 +52,8 @@ namespace MW3RemasterLauncher.Core
         public bool AutomaticCrashReports { get; set; } = false;
         public int ReplayVideoSettingsVersion { get; set; } = 0;
         public List<string> ActivePacks { get; set; } = new();
+        // Empty keeps the legacy pack root under the launcher data folder.
+        public string PackFolder { get; set; } = string.Empty;
         public string ModularContentProfile { get; set; } = string.Empty;
         public string ModularContentTool { get; set; } = string.Empty;
         public string ModularContentStore { get; set; } = string.Empty;

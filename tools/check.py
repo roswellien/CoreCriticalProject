@@ -176,6 +176,8 @@ def check_build(earlier: EarlierResults) -> Result:
 
 
 def check_ctest(earlier: EarlierResults) -> Result:
+    # CTest includes the firepoint studio's Python/Node fixtures, just like the
+    # other Mod Tools suites; its Python interpreter needs the studio's NumPy.
     build = earlier.get("build")
     # After a failed build, CTest would run the binaries of an older build.
     if build is not None and build.status == FAIL:

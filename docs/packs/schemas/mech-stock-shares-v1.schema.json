@@ -1,0 +1,144 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Mech stock sharing v1 (gameplay root, native resolution required)",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "version",
+    "shares"
+  ],
+  "properties": {
+    "version": {
+      "type": "integer",
+      "const": 1
+    },
+    "shares": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 1024,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "mech",
+          "kind",
+          "slot",
+          "stock"
+        ],
+        "properties": {
+          "mech": {
+            "type": "string",
+            "pattern": "^[a-z0-9_-]{1,40}(?![\\s\\S])"
+          },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "motion",
+              "effect",
+              "voice",
+              "icon"
+            ]
+          },
+          "slot": {
+            "type": "string"
+          },
+          "stock": {
+            "type": "string",
+            "pattern": "^[a-z0-9_-]{1,31}(?![\\s\\S])"
+          }
+        },
+        "oneOf": [
+          {
+            "properties": {
+              "kind": {
+                "const": "motion"
+              },
+              "slot": {
+                "enum": [
+                  "fallf",
+                  "fallb",
+                  "landf",
+                  "landb",
+                  "getupf",
+                  "getupb",
+                  "collapser"
+                ]
+              }
+            }
+          },
+          {
+            "properties": {
+              "kind": {
+                "const": "effect"
+              },
+              "slot": {
+                "enum": [
+                  "disable",
+                  "destroy",
+                  "fwd_disable",
+                  "back_disable",
+                  "mdisable",
+                  "mdestroy",
+                  "fwd_mdisable",
+                  "back_mdisable",
+                  "landing_effects",
+                  "lthigh_destroy",
+                  "lthigh_detach",
+                  "lthigh_stub",
+                  "lthigh_mdestroy",
+                  "lthigh_mdetach",
+                  "lthigh_mstub",
+                  "rthigh_destroy",
+                  "rthigh_detach",
+                  "rthigh_stub",
+                  "rthigh_mdestroy",
+                  "rthigh_mdetach",
+                  "rthigh_mstub",
+                  "larm_destroy",
+                  "larm_detach",
+                  "larm_stub",
+                  "larm_mdestroy",
+                  "larm_mdetach",
+                  "larm_mstub",
+                  "rarm_destroy",
+                  "rarm_detach",
+                  "rarm_stub",
+                  "rarm_mdestroy",
+                  "rarm_mdetach",
+                  "rarm_mstub"
+                ]
+              }
+            }
+          },
+          {
+            "properties": {
+              "kind": {
+                "const": "voice"
+              },
+              "slot": {
+                "enum": [
+                  "model"
+                ]
+              }
+            }
+          },
+          {
+            "properties": {
+              "kind": {
+                "const": "icon"
+              },
+              "slot": {
+                "enum": [
+                  "red",
+                  "green",
+                  "yellow",
+                  "grey"
+                ]
+              }
+            }
+          }
+        ]
+      }
+    }
+  }
+}

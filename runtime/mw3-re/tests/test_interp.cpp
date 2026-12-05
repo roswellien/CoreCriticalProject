@@ -17,7 +17,9 @@
 #include "gamez/zmodel/gmod_const.h"
 #include "gamez/zmodel/gmod_cull.h"
 #include "gamez/zmodel/gmod_fog.h"
+#include "gamez/zmodel/gmod_light.h"
 #include "gamez/zrender/zrndr_fog.h"
+#include "gamez/zvideo/zvid_ddd3d.h"
 
 // #485 (docs/fixed-step.md): frames drawn between simulation steps blend each
 // moved node, and the simulation only ever sees the exact transforms.
@@ -162,11 +164,12 @@ namespace {
 zcls::Node* g_zoom_camera = nullptr;
 bool g_zoom_shows = true;
 int g_zoom_placed = 0;
+float g_zoom_x = 1.0f;  // where the next step places the zoom camera
 zcls::Node* zoom_camera() { return g_zoom_camera; }
 bool place_zoom_camera() {
   if (!g_zoom_shows) return false;
   ++g_zoom_placed;
-  zcls::camera_set_position(g_zoom_camera, 1.0f, 2.0f, 3.0f);
+  zcls::camera_set_position(g_zoom_camera, g_zoom_x, 2.0f, 3.0f);
   return true;
 }
 float camera_x(zcls::Node* camera) {
@@ -222,6 +225,369 @@ TEST(interp_a_step_placed_camera_never_keeps_a_draws_place) {
   zcls::interp::clear();
   zcls::node_destroy(zoom);
   zcls::node_destroy(other);
+}
+
+// One step of the zoom window's camera, as run_fixed_steps does it: placed by
+// prepare_cameras, then recorded.
+static void zoom_step(float x) {
+  g_zoom_x = x;
+  zcls::interp::prepare_cameras();
+  zcls::interp::record();
+}
+
+// The zoom window's camera is drawn between steps at the blend of its last two
+// step poses, as the player's is, and the step's exact pose is back after the
+// draw (#715). The window's own draw doesn't place it while drawing between
+// steps (HudZoomWindow::place_camera), so the blend stands for the whole draw.
+TEST(interp_the_step_camera_is_drawn_at_its_blend) {
+  zcls::interp::clear();
+  zcls::Node* zoom = zcls::camera_create();
+  EXPECT(zoom != nullptr);
+  if (!zoom) return;
+  g_zoom_camera = zoom;
+  g_zoom_shows = true;
+  zcls::interp::set_step_camera({&zoom_camera, &place_zoom_camera});
+  zoom_step(1.0f);
+  zoom_step(3.0f);
+  zcls::interp::apply(0.5f);
+  EXPECT(camera_x(zoom) == 2.0f);
+  zcls::interp::restore();
+  EXPECT(camera_x(zoom) == 3.0f);
+  zcls::interp::set_step_camera({});
+  zcls::interp::clear();
+  zcls::node_destroy(zoom);
+}
+
+// While the zoom window is shut its camera keeps an old pose, which the steps
+// still record; the first step that places it again is a cut, so the first draw
+// after the window opens shows the new pose, not a swing from the old one.
+TEST(interp_the_step_camera_is_not_blended_from_before_the_window_opened) {
+  zcls::interp::clear();
+  zcls::Node* zoom = zcls::camera_create();
+  EXPECT(zoom != nullptr);
+  if (!zoom) return;
+  g_zoom_camera = zoom;
+  zcls::interp::set_step_camera({&zoom_camera, &place_zoom_camera});
+  g_zoom_shows = false;
+  zcls::camera_set_position(zoom, 4.0f, 2.0f, 3.0f);
+  zoom_step(4.0f);
+  zoom_step(4.0f);
+  g_zoom_shows = true;
+  zoom_step(1.0f);
+  zcls::interp::apply(0.5f);
+  EXPECT(camera_x(zoom) == 1.0f);
+  zcls::interp::restore();
+  zoom_step(3.0f);  // the next step blends again
+  zcls::interp::apply(0.5f);
+  EXPECT(camera_x(zoom) == 2.0f);
+  zcls::interp::restore();
+  zcls::interp::set_step_camera({});
+  zcls::interp::clear();
+  zcls::node_destroy(zoom);
+}
+
+// The view moved to another mech whose zoom window is open: its zoom camera is
+// another camera, last recorded at an old pose, so its first placed step is a
+// cut too, not a swing from that old pose.
+TEST(interp_a_new_step_camera_is_not_blended_from_its_old_pose) {
+  zcls::interp::clear();
+  zcls::Node* first = zcls::camera_create();
+  zcls::Node* second = zcls::camera_create();
+  EXPECT(first != nullptr && second != nullptr);
+  if (!first || !second) return;
+  g_zoom_shows = true;
+  zcls::interp::set_step_camera({&zoom_camera, &place_zoom_camera});
+  zcls::camera_set_position(second, 4.0f, 2.0f, 3.0f);  // the other mech's zoom, left where it was
+  g_zoom_camera = first;
+  zoom_step(1.0f);
+  zoom_step(1.0f);
+  g_zoom_camera = second;  // the view moves to the other mech
+  zoom_step(1.0f);
+  zcls::interp::apply(0.5f);
+  EXPECT(camera_x(second) == 1.0f);
+  zcls::interp::restore();
+  zcls::interp::set_step_camera({});
+  zcls::interp::clear();
+  zcls::node_destroy(first);
+  zcls::node_destroy(second);
+}
+
+namespace {
+// The camera camera_prepare last worked on when the zoom camera was placed.
+const void* g_prepared_before_zoom = nullptr;
+bool place_zoom_camera_noting_order() {
+  g_prepared_before_zoom = zcls::scene_walk().camera;
+  return place_zoom_camera();
+}
+// A camera a draw would draw (camera_would_draw): a window with an area and a
+// world. Returns the two nodes to destroy after.
+struct DrawableParts {
+  zcls::Node* window;
+  zcls::Node* world;
+};
+DrawableParts make_drawable(zcls::Node* camera) {
+  DrawableParts parts{zcls::window_create(), zcls::world_create()};
+  zcls::camera_set_window(camera, parts.window);
+  zcls::camera_set_world(camera, parts.world);
+  return parts;
+}
+}  // namespace
+
+// Before a mission's first draw there is no drawn set to follow, so the steps
+// prepare the cameras on the cameras' list a draw would draw, with the zoom
+// camera second: after the first (the player view's), as the draw draws them
+// (#703). Pinned so a change to that order shows up here.
+TEST(interp_before_the_first_draw_the_step_camera_is_prepared_second) {
+  zcls::interp::clear();
+  zcls::Node* zoom = zcls::camera_create();
+  zcls::Node* other = zcls::camera_create();
+  EXPECT(zoom != nullptr && other != nullptr);
+  if (!zoom || !other) return;
+  const DrawableParts parts = make_drawable(other);
+  g_zoom_camera = zoom;
+  g_zoom_shows = true;
+  g_prepared_before_zoom = nullptr;
+  zcls::scene_walk().camera = nullptr;
+  zcls::interp::set_step_camera({&zoom_camera, &place_zoom_camera_noting_order});
+  zcls::interp::prepare_cameras();
+  EXPECT(g_prepared_before_zoom == other->data);
+  zcls::interp::set_step_camera({});
+  zcls::interp::clear();
+  zcls::node_destroy(zoom);
+  zcls::node_destroy(other);
+  zcls::node_destroy(parts.window);
+  zcls::node_destroy(parts.world);
+}
+
+// A return from the pause menu (clear(true)) keeps the cameras the last frame
+// drew, so the next step prepares them in that frame's order; a mission start
+// (clear()) forgets them, and the steps fall back to the cameras' list with the
+// zoom camera second (#703). The drawn frame here drew the zoom camera first,
+// which the fallback never does, so the two cases can't pass for each other.
+TEST(interp_clear_true_keeps_the_drawn_cameras_clear_forgets_them) {
+  zcls::interp::clear();
+  zcls::Node* zoom = zcls::camera_create();
+  zcls::Node* other = zcls::camera_create();
+  EXPECT(zoom != nullptr && other != nullptr);
+  if (!zoom || !other) return;
+  const DrawableParts parts = make_drawable(other);
+  g_zoom_camera = zoom;
+  g_zoom_shows = true;
+  zcls::interp::set_step_camera({&zoom_camera, &place_zoom_camera_noting_order});
+  auto draw_zoom_first = [&] {
+    zcls::interp::record();
+    zcls::interp::apply(0.5f);
+    zcls::rendered_cameras().push_back(zoom);
+    zcls::rendered_cameras().push_back(other);
+    zcls::interp::restore();
+  };
+  auto prepared_before_zoom = [&] {
+    zcls::scene_walk().camera = nullptr;
+    g_prepared_before_zoom = &g_prepared_before_zoom;  // not a camera: set by the placer
+    zcls::interp::prepare_cameras();
+    return g_prepared_before_zoom;
+  };
+  draw_zoom_first();
+  zcls::interp::clear(true);
+  EXPECT(prepared_before_zoom() == nullptr);  // kept: the zoom camera first
+  draw_zoom_first();
+  zcls::interp::clear();
+  EXPECT(prepared_before_zoom() == other->data);  // forgotten: the cameras' list, the zoom second
+  zcls::interp::set_step_camera({});
+  zcls::interp::clear();
+  zcls::node_destroy(zoom);
+  zcls::node_destroy(other);
+  zcls::node_destroy(parts.window);
+  zcls::node_destroy(parts.world);
+}
+
+// A step camera named with no placer (#703) is never placed, so the steps
+// never prepare it, and preparing the others doesn't call through null.
+TEST(interp_a_step_camera_without_a_placer_is_left_alone) {
+  zcls::interp::clear();
+  zcls::Node* zoom = zcls::camera_create();
+  EXPECT(zoom != nullptr);
+  if (!zoom) return;
+  g_zoom_camera = zoom;
+  g_zoom_placed = 0;
+  zcls::interp::set_step_camera({&zoom_camera, nullptr});
+  zcls::camera_set_position(zoom, 4.0f, 4.0f, 4.0f);
+  zcls::interp::prepare_cameras();
+  EXPECT(g_zoom_placed == 0 && camera_x(zoom) == 4.0f);
+  zcls::interp::set_step_camera({});
+  zcls::interp::clear();
+  zcls::node_destroy(zoom);
+}
+
+TEST(interp_parented_camera_blend_preserves_child_flags_and_world_cache) {
+  constexpr uint32_t kWorldStale = 0x20, kMark = 0x2000000;
+  zcls::interp::clear();
+  zcls::Node* parent = zcls::object3d_create();
+  zcls::Node* child = zcls::object3d_create();
+  // List 6 prepends, so the camera is visited before the child it marks.
+  zcls::Node* camera = zcls::camera_create();
+  EXPECT(parent != nullptr && child != nullptr && camera != nullptr);
+  if (!parent || !child || !camera) return;
+  zcls::node_link(parent, camera);
+  zcls::node_link(camera, child);
+  zcls::node_set_tree_valid(parent, 1);
+  zcls::object3d_set_translation(child, 2.0f, 0.0f, 0.0f);
+
+  zcls::camera_set_position(camera, 0.0f, 0.0f, 0.0f);
+  zcls::interp::settle_world_caches();
+  zcls::interp::record();
+  zcls::camera_set_position(camera, 8.0f, 0.0f, 0.0f);
+  zcls::interp::settle_world_caches();
+  zcls::interp::record();
+
+  auto* child_data = static_cast<zcls::Object3d*>(child->data);
+  const uint32_t flags_before = child_data->get<uint32_t>(0);
+  float world_before[12];
+  std::memcpy(world_before, child_data->floats(0x60), sizeof world_before);
+  EXPECT((flags_before & kWorldStale) == 0);
+  EXPECT((child->flags() & kMark) == 0);
+  EXPECT(near(world_before[9], 10.0f));
+
+  zcls::interp::apply(0.5f);
+  EXPECT(near(camera_x(camera), 4.0f));
+  EXPECT((child->flags() & kMark) != 0);
+  EXPECT((child_data->get<uint32_t>(0) & kWorldStale) != 0);
+  float world_position[3];
+  EXPECT(zcls::node_world_position(child, world_position) == 0);
+  EXPECT(near(world_position[0], 6.0f));
+  zcls::interp::restore();
+  EXPECT(child_data->get<uint32_t>(0) == flags_before);
+  EXPECT((child->flags() & kMark) == 0);
+  EXPECT(std::memcmp(child_data->floats(0x60), world_before, sizeof world_before) == 0);
+
+  zcls::camera_set_position(camera, 12.0f, 0.0f, 0.0f);
+  EXPECT((child_data->get<uint32_t>(0) & kWorldStale) != 0);
+  zcls::interp::settle_world_caches();
+  EXPECT((child_data->get<uint32_t>(0) & kWorldStale) == 0);
+  EXPECT(near(child_data->floats(0x60)[9], 14.0f));
+  zcls::interp::clear();
+  zcls::node_unlink(camera, child);
+  zcls::node_unlink(parent, camera);
+  zcls::node_delete(child);
+  zcls::node_delete(camera);
+  zcls::node_delete(parent);
+}
+
+TEST(interp_skips_unpurged_list_items) {
+  zcls::interp::clear();
+  zcls::Node* node = zcls::object3d_create();
+  EXPECT(node != nullptr);
+  if (!node) return;
+  zcls::ListItem* item = zcls::list_head(zcls::kAllNodes);
+  // Settling updates changed nodes, which would otherwise purge list 6.
+  const int32_t purge_enabled = zcls::lists().enabled;
+  zcls::lists().enabled = 0;
+  zcls::list_remove(zcls::kAllNodes, node);
+  EXPECT(item && item->node == nullptr);
+  zcls::interp::settle_world_caches();
+  zcls::interp::apply(0.5f);
+  zcls::interp::restore();
+  EXPECT(zcls::list_head(zcls::kAllNodes) == item);
+  zcls::lists().enabled = purge_enabled;
+  zcls::interp::clear();
+  zcls::node_delete(node);
+}
+
+// Ours (#823): the cockpit follows the camera again after the world pass,
+// marking the horizon subtree without walking it. Restore must undo those
+// marks so the next draw or step can invalidate its restored clean caches.
+TEST(interp_horizon_child_never_keeps_a_cache_from_another_camera_place) {
+  constexpr uint32_t kWorldStale = 0x20, kMark = 0x2000000;
+  for (int follower_slot : {2, 3}) {
+    // The real chain is horizon -> sky -> sunpoly. Also cover a group node
+    // and an inactive Object3d between the follower and its cached descendant.
+    for (int sky_kind : {0, 1, 2}) {
+      for (int draw_count : {1, 2}) {
+        zcls::interp::clear();
+        zcls::Node* camera = zcls::camera_create();
+        zcls::Node* horizon = zcls::object3d_create();
+        zcls::Node* sky = sky_kind == 1 ? zcls::node_alloc() : zcls::object3d_create();
+        zcls::Node* sun = zcls::object3d_create();
+        EXPECT(camera != nullptr && horizon != nullptr && sky != nullptr && sun != nullptr);
+        if (!camera || !horizon || !sky || !sun) return;
+        if (sky_kind == 1) sky->put<int32_t>(0x34, 6);
+        zcls::node_link(horizon, sky);
+        zcls::node_link(sky, sun);
+        for (zcls::Node* node : {horizon, sky, sun})
+          node->set_flags(node->flags() | 0x80004u);
+        if (sky_kind == 2) sky->set_flags(sky->flags() & ~4u);
+        auto* camera_data = static_cast<zcls::Camera*>(camera->data);
+        auto* horizon_data = static_cast<zcls::Object3d*>(horizon->data);
+        auto* sun_data = static_cast<zcls::Object3d*>(sun->data);
+        camera_data->nodes[follower_slot] = horizon;
+        zcls::camera_set_rotation(camera, 0.0f, 0.0f, 0.0f);
+        zcls::object3d_set_translation(horizon, -20.0f, 7.0f, 0.0f);
+        if (sky_kind != 1) zcls::object3d_set_translation(sky, 4.0f, 5.0f, 0.0f);
+        zcls::object3d_set_translation(sun, 2.0f, 3.0f, -10.0f);
+        zcls::interp::settle_world_caches();
+        const float sky_x = sky_kind == 1 ? 0.0f : 4.0f;
+        const float sky_y = sky_kind == 1 ? 0.0f : 5.0f;
+        EXPECT(near(sun_data->floats(0x60)[9], -18.0f + sky_x));
+        const uint32_t horizon_flags = horizon_data->get<uint32_t>(0);
+        const uint32_t sun_flags = sun_data->get<uint32_t>(0);
+
+        // Only the camera moves in these records; the subtree's clean world
+        // caches stay at the previous camera place until horizon_follow.
+        zcls::camera_set_position(camera, 0.0f, 8.0f, 0.0f);
+        zcls::interp::record();
+        zcls::camera_set_position(camera, 40.0f, 8.0f, 0.0f);
+        zcls::interp::record();
+        zcls::Camera* saved_camera = zcls::scene_walk().camera;
+        zcls::scene_walk().camera = camera_data;
+        zmth::Mat34 scratch;
+        zmth::push(&scratch);
+        for (int draw = 0; draw < draw_count; ++draw) {
+          const float alpha = draw == 0 ? 0.25f : 0.75f;
+          zcls::interp::apply(alpha);
+          EXPECT(zcls::camera_matrices(camera, camera_data, nullptr) == 0);
+          zcls::horizon_follow();
+          zcls::update_changed();
+          zmth::load_identity();
+          EXPECT(zcls::node_to_world(sun, 1) == 0);
+          EXPECT(near(sun_data->floats(0x60)[9], 40.0f * alpha + sky_x + 2.0f));
+          EXPECT(near(sun_data->floats(0x60)[10],
+                      (follower_slot == 2 ? 8.0f : 7.0f) + sky_y + 3.0f));
+          EXPECT(near(sun_data->floats(0x60)[11], -10.0f));
+          // The cockpit render_subtree follows again without walking the sky.
+          zcls::horizon_follow();
+          EXPECT((sun->flags() & kMark) != 0);
+          zcls::interp::restore();
+          EXPECT(near(camera_data->get<float>(0x14), 40.0f));
+          EXPECT(near(horizon_data->floats(0x30)[9], -20.0f));
+          EXPECT(horizon_data->get<uint32_t>(0) == horizon_flags);
+          EXPECT(sun_data->get<uint32_t>(0) == sun_flags);
+          EXPECT((sun->flags() & kMark) == 0);
+          EXPECT(near(sun_data->floats(0x60)[9], -18.0f + sky_x));
+        }
+        // Exercise the next step both immediately after one draw and after
+        // two consecutive draws, with no apply-side invalidation to hide a leak.
+        zcls::camera_set_position(camera, 50.0f, 8.0f, 0.0f);
+        EXPECT(zcls::camera_matrices(camera, camera_data, nullptr) == 0);
+        zcls::horizon_follow();
+        zcls::interp::settle_world_caches();
+        EXPECT((sun_data->get<uint32_t>(0) & kWorldStale) == 0);
+        EXPECT(near(sun_data->floats(0x60)[9], 52.0f + sky_x));
+        EXPECT(near(sun_data->floats(0x60)[10],
+                    (follower_slot == 2 ? 8.0f : 7.0f) + sky_y + 3.0f));
+        EXPECT(near(sun_data->floats(0x60)[11], -10.0f));
+        zmth::pop();
+        zcls::scene_walk().camera = saved_camera;
+        zcls::interp::clear();
+        camera_data->nodes[follower_slot] = nullptr;
+        zcls::node_unlink(sky, sun);
+        zcls::node_unlink(horizon, sky);
+        zcls::node_delete(sun);
+        zcls::node_delete(sky);
+        zcls::node_delete(horizon);
+        zcls::node_delete(camera);
+      }
+    }
+  }
 }
 
 // A node drawn at a blended place gets its sphere-stale bit (+0x2c bit 0)
@@ -601,5 +967,152 @@ TEST(interp_photo_horizon_child_placed_and_culled_at_borrowed_camera) {
     zcls::node_delete(horizon_node);
     zcls::node_delete(camera_node);
     zcls::node_delete(window_node);
+    zcls::node_delete(world_node);
+}
+
+namespace {
+bool g_sky_seen = false;
+bool g_sky_cache_seen = false;
+int g_sky_marker_draws = 0;
+void note_sky_marker(zcls::Node *) {
+    ++g_sky_marker_draws;
+    g_sky_seen = zvid::draw_state().native_sky;
+    g_sky_cache_seen = zcls::scene_walk().sky_scope != nullptr;
+}
+
+zcls::Node *make_world_node() {
+    zcls::Node *world_node = zcls::node_alloc();
+    world_node->put<int32_t>(0x34, 2);
+    auto *world_data = new zcls::World{};
+    std::memset(world_data->raw, 0, sizeof world_data->raw);
+    world_node->data = world_data;
+    return world_node;
+}
+
+zcls::Node *make_camera(zcls::Node *world_node) {
+    zcls::Node *camera_node = zcls::camera_create();
+    zcls::camera_set_world(camera_node, world_node);
+    return camera_node;
+}
+}  // namespace
+
+// The HUD's zoom window camera has no horizon of its own, but its walk of the
+// world still draws the player camera's `horizon` dome. That dome must reach
+// the renderer marked as sky, or the Core Critical range fade drops it and the
+// main picture shows through the zoom window's sky.
+TEST(scene_walk_zoom_camera_marks_the_world_horizon_as_sky) {
+    zcls::interp::clear();
+    zcls::update_changed();
+    zcls::Node *world_node = make_world_node();
+    zcls::world_set_origin(world_node, -50.0f, 50.0f);
+    zcls::world_set_size(world_node, 100.0f, -100.0f);
+    zcls::world_make_grid(world_node, 100.0f, -100.0f);
+    zcls::Node *other_world_node = make_world_node();
+    zcls::Node *player_camera = make_camera(world_node);
+    zcls::Node *zoom_camera = make_camera(world_node);
+    zcls::Node *other_world_camera = make_camera(other_world_node);
+    zcls::Node *secondary_camera = make_camera(world_node);
+    zcls::Node *worldless_camera = zcls::camera_create();
+    zcls::Node *worldless_donor = zcls::camera_create();
+    zcls::Node *window_node = zcls::window_create();
+    zcls::window_set_origin(window_node, 0, 0);
+    zcls::window_set_size(window_node, 640, 480);
+    for (zcls::Node *camera : {player_camera, zoom_camera, other_world_camera}) {
+        zcls::camera_set_window(camera, window_node);
+        zcls::camera_set_clip(camera, 1.0f, 100.0f);
+        zcls::camera_set_fov_angles(camera, 1.0471976f, 0.7853982f);
+    }
+
+    zcls::Node *horizon_node = zcls::object3d_create();
+    zcls::Node *secondary_horizon = zcls::object3d_create();
+    zcls::Node *ordinary_node = zcls::object3d_create();
+    zcls::Node *marker = zcls::object3d_create();
+    zcls::camera_set_horizon(player_camera, horizon_node);
+    zcls::camera_set_horizon(worldless_donor, ordinary_node);
+    zcls::world_link(world_node, horizon_node, -1, -1);
+
+    // All three roots draw a child whose pre-draw hook reads the inherited sky marker.
+    for (zcls::Node *root : {horizon_node, secondary_horizon, ordinary_node})
+        zcls::node_link(root, marker);
+    zcls::update_changed();
+    for (zcls::Node *node : {horizon_node, secondary_horizon, ordinary_node, marker}) {
+        node->set_flags(node->flags() | 0x80004u);
+        node->put<float>(0x6c, -10.0f);
+        node->put<float>(0x70, 1.0f);
+        node->put<uint32_t>(0x2c, node->get<uint32_t>(0x2c) & ~1u);
+    }
+    // Following the player camera invalidates the sphere, so give the model-free
+    // horizon bounds that keep it visible when the walk rebuilds the sphere.
+    const float horizon_bounds[6] = {-1.0f, -1.0f, -11.0f, 1.0f, 1.0f, -9.0f};
+    std::memcpy(horizon_node->raw + 0x74, horizon_bounds, sizeof horizon_bounds);
+    horizon_node->set_flags(horizon_node->flags() | 0x100u);
+    marker->put<uint32_t>(0x2c, marker->get<uint32_t>(0x2c) | 0x20u);
+    {
+        // Preserve the camera and renderer state changed by the walks.
+        zcls::interp::PhotoDrawScope restore_draw_state(0.0f);
+        zcls::SceneWalk &walk = zcls::scene_walk();
+        walk.pre = note_sky_marker;
+        walk.hidden_surface = 0;
+        zvid::set_native_sky(false);
+
+        auto check_draw = [&](zcls::Node *camera, zcls::Node *root, bool expected_sky) {
+            walk.camera = static_cast<zcls::Camera *>(camera->data);
+            zmth::Mat34 top;
+            zmth::push(&top);
+            zmth::load_identity();
+            const int before_direct = g_sky_marker_draws;
+            zcls::render_node(root, 1);
+            zmth::pop();
+            EXPECT(g_sky_marker_draws == before_direct + 1);
+            EXPECT(!g_sky_cache_seen);
+            EXPECT(g_sky_seen == expected_sky);
+            EXPECT(!zvid::draw_state().native_sky);
+
+            if (!zcls::camera_world(camera)) return;
+            const int before_cached = g_sky_marker_draws;
+            EXPECT(zcls::render_subtree(camera, root, 1) == 0);
+            EXPECT(g_sky_marker_draws == before_cached + 1);
+            EXPECT(g_sky_cache_seen);
+            EXPECT(g_sky_seen == expected_sky);
+            EXPECT(!zvid::draw_state().native_sky);
+        };
+        check_draw(zoom_camera, horizon_node, true);
+        zcls::camera_set_horizon(secondary_camera, secondary_horizon);
+        check_draw(zoom_camera, horizon_node, true);
+        check_draw(zoom_camera, secondary_horizon, true);
+        check_draw(zoom_camera, ordinary_node, false);
+        check_draw(other_world_camera, horizon_node, false);
+        check_draw(player_camera, horizon_node, true);
+        check_draw(player_camera, secondary_horizon, false);
+        check_draw(worldless_camera, ordinary_node, false);
+        zcls::camera_set_horizon(worldless_camera, horizon_node);
+        check_draw(worldless_camera, horizon_node, true);
+
+        const int before_world = g_sky_marker_draws;
+        EXPECT(zcls::render_world(zoom_camera, 0) == 0);
+        EXPECT(g_sky_marker_draws == before_world + 1);
+        EXPECT(g_sky_cache_seen);
+        EXPECT(g_sky_seen);
+        EXPECT(!zvid::draw_state().native_sky);
+
+        // Drop the fixture's light owner before the scope restores the prior light list.
+        zmod::retire_world_lights(static_cast<zcls::World *>(world_node->data));
+    }
+    zcls::interp::clear();
+    zcls::world_remove_child(world_node, horizon_node);
+    for (zcls::Node *root : {horizon_node, secondary_horizon, ordinary_node})
+        zcls::node_unlink(root, marker);
+    zcls::node_delete(marker);
+    zcls::node_delete(ordinary_node);
+    zcls::node_delete(secondary_horizon);
+    zcls::node_delete(horizon_node);
+    zcls::node_delete(worldless_donor);
+    zcls::node_delete(worldless_camera);
+    zcls::node_delete(secondary_camera);
+    zcls::node_delete(other_world_camera);
+    zcls::node_delete(zoom_camera);
+    zcls::node_delete(player_camera);
+    zcls::node_delete(window_node);
+    zcls::node_delete(other_world_node);
     zcls::node_delete(world_node);
 }
