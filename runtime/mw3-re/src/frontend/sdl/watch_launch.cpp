@@ -202,15 +202,39 @@ void start_watch_clock(const WatchArgs& w, int net_minutes) {
     mech3::missions().clock = clock_minutes * 60.0f + arena_margin, mech3::missions().clock_down = 1;
 }
 
-void watch_default_hud(const WatchArgs& w, bool mode_chosen, HudOptions* hud) {
+namespace {
+
+// The folder name the Core Critical launcher installs the HUD pack under.
+const char* const kHudPackId = "com.mw3remaster.hud";
+
+// True when `pack` is an installed HUD pack: it has the sprite art the HUD draws.
+bool has_hud_artwork(const std::filesystem::path& pack) {
+  std::error_code ec;
+  return std::filesystem::is_directory(pack / "ui/sprites", ec);
+}
+
+}  // namespace
+
+void watch_default_hud(const WatchArgs& w, bool mode_chosen, const std::string& pack_library, HudOptions* hud) {
   if (w.replay3d_path.empty() || w.benchmark_run || mode_chosen) return;
   hud->mode = "core-critical";
   if (!hud->artwork.empty()) return;
+
+  // The launcher's pack folder is a player setting, so the folder it passed as
+  // --pack-library is the one that holds the player's packs. Only that folder
+  // counts then: a HUD pack left behind in the default folder is not in use.
+  if (!pack_library.empty()) {
+    const std::filesystem::path chosen_pack = std::filesystem::path(pack_library) / kHudPackId;
+    if (has_hud_artwork(chosen_pack)) hud->artwork.push_back(chosen_pack.string());
+    return;
+  }
+
+  // Without --pack-library (a replay started by hand) fall back to the folder
+  // the launcher uses until the player chooses another one.
   const char* local = std::getenv("LOCALAPPDATA");
   if (!local) return;
-  const std::filesystem::path pack = std::filesystem::path(local) / "MW3Remaster/mods/com.mw3remaster.hud";
-  std::error_code ec;
-  if (std::filesystem::is_directory(pack / "ui/sprites", ec)) hud->artwork.push_back(pack.string());
+  const std::filesystem::path default_pack = std::filesystem::path(local) / "MW3Remaster/mods" / kHudPackId;
+  if (has_hud_artwork(default_pack)) hud->artwork.push_back(default_pack.string());
 }
 
 bool watch_run_over(const WatchArgs& w, const zgame::State* state) {

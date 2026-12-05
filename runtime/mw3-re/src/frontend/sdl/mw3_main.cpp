@@ -61,6 +61,8 @@
 //   --reference FILE     the modding reference (docs/modding-reference.md) written to FILE (ours)
 //   --editor-guide FILE  the editor's guide (docs/editor-guide.md) written to FILE, from its tooltips (ours)
 //   --verbose            list every unported function reached at exit
+#include "upgrades/mods/mech_stock_shares.h"
+#include "upgrades/mods/mech_source.h"
 #include "crt/msvc_rand.h"
 #include "upgrades/mods/content_report.h"
 #include "upgrades/mods/pack_visuals_selection.h"
@@ -256,6 +258,8 @@ struct Args {
   // the program itself (sdl_restart.h): no intro movies.
   bool entry_play = false, entry_ia = false, entry_mp = false, open_mods = false, open_ia = false, open_mp = false, restarted = false;
   bool launcher_ticks = false, launcher_stock = false, open_campaign = false, open_training = false;
+  std::string check_stock_shares;
+  std::string check_mech_source;
   std::string check_mod;  // --check-mod DIR
   std::string valve_map;  // --valve-map DIR with --mission (ours, upgrades/valve_map): the mission's valve map as DIR/<mission>.md
   std::string mod_report;  // --mod-report DIR (ours, upgrades/mods/mod_report.h): the check as sentences
@@ -380,14 +384,16 @@ void usage() {
       "    [--cc-geometry legacy|partial|gpu|cpu-reference] [--cc-geometry-debug normals]\n"
       "    [--cc-render-thread 0|1] [--cc-pom off|low|high|0|1 (default off; requires Core Critical Vulkan and --cc-lighting normal)]\n"
       "    [--cc-draw-distance 800|1200|1600|2400|3200 (default 800)]\n"
-      "    [--cc-flare-style modern|original (default modern)]\n"
+      "    [--cc-lens-flare 0|1 (development override; default follows dynamic lighting)]\n"
+      "    [--cc-flare-style VALUE (deprecated, ignored)]\n"
+      "    [--cc-mech-normals off|light|normal|strong|ultra (default light)]\n"
       "    [--cc-vsync 0|1 (default 1)]\n"
       "    [--cc-controller FILE] (launcher-exported controller profile)\n"
       "    [--cc-input FILE] (launcher-exported extended mouse and combo bindings)\n"
       "    [--pack-library DIR] (the library's visuals.txt selects the packs' visuals, first listed wins)\n"
       "    [--launcher-ticks] (load saved IA/MP gameplay ticks at the normal main menu)\n"
       "    [--content-report --install DIR --write-dir DIR --pack-library DIR] (JSON inventory, then exit)\n"
-      "    [--windowed] [--cc-vulkan | --cc-vulkan-wsi] [--cc-aa MODE] [--cc-af LEVEL] [--original] [--import | --no-import] [--no-launcher] [--debug-camera] [--wide-menus | --no-wide-menus] [--mod NAME]... [--no-mods] [--mods] [--entry ID [--entry-play | --entry-ia | --entry-mission WORLD N [--edit]]] [--entry-pilot NAME] [--open-mods [--mods-entry ID] | --open-ia] [--check-mod DIR] [--mod-report DIR] [--build-anim DIR] [--make-starter mech|weapon|translation|mission|salvage] [--reference FILE] [--editor-guide FILE] [--pick PATH] [--save-pick PATH] [--patch ZIP|DIR] [--vfw-helper EXE | --no-vfw-helper] [--hd-movie NAME PATH]... [--briefing c1m2] [--click N[:M]] [--click-at X,Y@N]... [--mouse-at X,Y@N[c]]... [--then ...] [--click-players X,Y@N/P]... [--click-sessions X,Y@N/S]... [--click-return X,Y@N]... [--walk] [--tap DIK@N[:M]]... [--frames N] [--frame-ms N] [--variable-step] [--step-log FILE] [--frame-times N] [--seed N] [--window WxH] [--nosound] [--hidden] [--verbose]\n"
+      "    [--windowed] [--cc-vulkan | --cc-vulkan-wsi] [--cc-aa MODE] [--cc-af LEVEL] [--original] [--import | --no-import] [--no-launcher] [--debug-camera] [--wide-menus | --no-wide-menus] [--mod NAME]... [--no-mods] [--mods] [--entry ID [--entry-play | --entry-ia | --entry-mission WORLD N [--edit]]] [--entry-pilot NAME] [--open-mods [--mods-entry ID] | --open-ia] [--check-mod DIR] [--check-stock-shares DIR --install STOCK] [--check-mech-source SOURCE --install STOCK] [--mod-report DIR] [--build-anim DIR] [--make-starter mech|weapon|translation|mission|salvage] [--reference FILE] [--editor-guide FILE] [--pick PATH] [--save-pick PATH] [--patch ZIP|DIR] [--vfw-helper EXE | --no-vfw-helper] [--hd-movie NAME PATH]... [--briefing c1m2] [--click N[:M]] [--click-at X,Y@N]... [--mouse-at X,Y@N[c]]... [--then ...] [--click-players X,Y@N/P]... [--click-sessions X,Y@N/S]... [--click-return X,Y@N]... [--walk] [--tap DIK@N[:M]]... [--frames N] [--frame-ms N] [--variable-step] [--step-log FILE] [--frame-times N] [--seed N] [--window WxH] [--nosound] [--hidden] [--verbose]\n"
       "    [--benchmark DEF.json --benchmark-scene ID --benchmark-out DIR]\n"
       "    [--benchmark-strict [--benchmark-strict-capture TICK]]\n"
       "    [--arena SETUP.json --seed N --frame-ms N [--arena-record-every-update]] [--replay MATCH.jsonl] [--replay3d MATCH.jsonl]\n"
@@ -397,6 +403,7 @@ void usage() {
 
 bool parse(int argc, char** argv, Args& a) {
   bool later = false;
+  bool deprecated_flare_style = false;
   for (int i = 1; i < argc; ++i) {
     const std::string s = argv[i];
     auto next = [&](int n) { return i + n < argc; };
@@ -442,6 +449,8 @@ bool parse(int argc, char** argv, Args& a) {
     else if (s == "--open-campaign") a.open_campaign = true;
     else if (s == "--open-training") a.open_training = true;
     else if (s == "--mods") a.list_mods = true;
+    else if (s == "--check-stock-shares" && next(1)) a.check_stock_shares = argv[++i];
+    else if (s == "--check-mech-source" && next(1)) a.check_mech_source = argv[++i];
     else if (s == "--check-mod" && next(1)) a.check_mod = argv[++i];
     else if (s == "--valve-map" && next(1)) a.valve_map = argv[++i];
     else if (s == "--mod-report" && next(1)) a.mod_report = argv[++i];
@@ -606,10 +615,32 @@ bool parse(int argc, char** argv, Args& a) {
     }
     else if (s == "--cc-aa" && next(1)) a.quality.antialiasing = argv[++i];
     else if (s == "--cc-af" && next(1)) a.quality.anisotropy = argv[++i];
-    else if (s == "--cc-flare-style" && next(1)) {
-      a.cc_assets.flare_style = argv[++i];
-      if (a.cc_assets.flare_style != "modern" && a.cc_assets.flare_style != "original") {
-        std::fprintf(stderr, "--cc-flare-style supports modern or original\n");
+    else if (s == "--cc-lens-flare") {
+      if (!next(1) || (std::string_view(argv[i + 1]) != "0" && std::string_view(argv[i + 1]) != "1")) {
+        std::fprintf(stderr, "--cc-lens-flare supports 0 or 1\n");
+        return false;
+      }
+      a.cc_assets.lens_flare_explicit = true;
+      a.cc_assets.lens_flare = std::string_view(argv[++i]) == "1";
+    }
+    else if (s == "--cc-flare-style") {
+      if (!next(1) || !argv[i + 1][0] || argv[i + 1][0] == '-') {
+        std::fprintf(stderr, "mw3: --cc-flare-style requires a value\n");
+        return false;
+      }
+      ++i;
+      if (!deprecated_flare_style) {
+        std::fprintf(stderr, "mw3: --cc-flare-style is deprecated and ignored\n");
+        deprecated_flare_style = true;
+      }
+    }
+    else if (s == "--cc-mech-normals" && next(1)) {
+      a.cc_assets.mech_normals = argv[++i];
+      const auto &level = a.cc_assets.mech_normals;
+      const bool known_level = level == "off" || level == "light" || level == "normal" ||
+                               level == "strong" || level == "ultra";
+      if (!known_level) {
+        std::fprintf(stderr, "--cc-mech-normals supports off, light, normal, strong or ultra\n");
         return false;
       }
     }
@@ -1100,7 +1131,7 @@ void prepare_benchmark(Args& a, std::optional<double> process_epoch) {
       a.open_mods || a.open_ia || a.open_mp || a.debug_camera || a.fire || a.win || a.lose ||
       a.net_drive >= 0 || a.net_ahead || a.net_soak || a.net_minutes || a.net_wait ||
       a.walk || !a.taps.empty() || !a.clicks_at.empty() || !a.mouse_at.empty() ||
-      !a.install_from.empty() || !a.check_mod.empty() || !a.mod_report.empty() ||
+      !a.install_from.empty() || !a.check_stock_shares.empty() || !a.check_mech_source.empty() || !a.check_mod.empty() || !a.mod_report.empty() ||
       !a.build_anim.empty() || !a.reference.empty() || !a.editor_guide.empty() ||
       !a.make_starter.empty() || a.list_mods)
     throw std::runtime_error("benchmark must be the only launch mode");
@@ -1236,6 +1267,22 @@ int program(int argc, char** argv) {
     std::fprintf(stderr, "mw3: benchmark: %s\n", error.what());
     return 2;
   }
+  if (!a.check_mech_source.empty()) {
+    if (a.install.empty()) {
+      std::fprintf(stderr, "mech-source-v1: --install STOCK is required\n");
+      return 1;
+    }
+    std::vector<std::string> notes;
+    const auto why = mech3::check_mech_source(std::filesystem::u8path(a.check_mech_source), {a.install}, &notes);
+    for (const auto& note : notes) std::printf("closure: %s\n", note.c_str());
+    std::printf("mech-source-v1: %s\n", why.empty() ? "valid" : why.c_str());
+    return why.empty() ? 0 : 1;
+  }
+  if (!a.check_stock_shares.empty()) {
+    const auto why = mech3::check_stock_shares(std::filesystem::u8path(a.check_stock_shares), {a.install});
+    std::printf("stock-shares-v1: %s\n", why.empty() ? "valid" : why.c_str());
+    return why.empty() ? 0 : 1;
+  }
   mech3::mods_pack_library() = a.pack_library;
   if (a.cc_assets.skin_catalog.empty())
     if (const char* catalog = std::getenv("MW34_ADDITIONAL_SKINS"))
@@ -1361,7 +1408,7 @@ int program(int argc, char** argv) {
       return 2;
     }
   }
-  sdlfe::watch_default_hud(a.watch, a.hud_mode_given || a.cfg_hud_mode, &a.hud);  // --replay3d (ours, #289)
+  sdlfe::watch_default_hud(a.watch, a.hud_mode_given || a.cfg_hud_mode, a.pack_library, &a.hud);  // --replay3d (ours, #289)
   // Ours (docs/mods-campaigns-plan.md): a plain start mounts no mods, the main menu plays the original;
   // mw3.cfg's mod= lines are only moved to the campaign entries (entries_migrate), mods mount for --entry
   // (and --mod NAME, for checks and modders).

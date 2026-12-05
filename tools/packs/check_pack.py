@@ -1,10 +1,11 @@
 """Check an unpacked content pack against contracts 1 and 4 (docs/packs/contracts.md).
 
 Usage, from the repository root:
-    python tools/packs/check_pack.py <pack folder>
+    python tools/packs/check_pack.py <pack folder> [--native-runtime MW3 --stock-root STOCK]
 
 Prints one line per problem, each starting with its problem code, and exits 1 when
-there is any. This checks what can be known from the pack alone. Whether a visual's
+there is any. Stock shares require the native validator and a read-only stock root; other checks
+use the pack alone. Whether a visual's
 target exists in the game is known only to the runtime (contract 3).
 """
 
@@ -12,6 +13,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+import argparse
+import subprocess
 import math
 import os
 import re
@@ -599,7 +602,34 @@ def _named_overlay_problems(
         return [Problem("named-overlay-invalid", f"{relative}: {error}")]
     return []
 
-def check_pack(pack_folder: Path) -> list[Problem]:
+def _stock_share_problems(pack_folder: Path, manifest: dict[str, Any], file_table: dict[str, Any],
+                          native_runtime: Path | None, stock_root: Path | None) -> list[Problem]:
+    gameplay = manifest.get("gameplay")
+    if not gameplay or not path_is_safe(gameplay["root"]):
+        return []
+    relative = f"{gameplay['root']}/zbd/mech-stock-shares.json"
+    try:
+        _refuse_links(pack_folder, relative, "stock shares")
+        if not (pack_folder / relative).exists():
+            return []
+        if relative not in file_table:
+            raise ValueError("declare the stock share registry in files")
+        if native_runtime is None or stock_root is None:
+            raise ValueError("stock shares require --native-runtime and --stock-root; resolution not verified")
+        command = [str(native_runtime.resolve()), "--check-stock-shares",
+                   str((pack_folder / gameplay["root"]).resolve()), "--install", str(stock_root.resolve())]
+        result = subprocess.run(command, capture_output=True, text=True, encoding="utf-8",
+                                errors="replace", timeout=60)
+        output = result.stdout + result.stderr
+        if result.returncode or "stock-shares-v1: valid" not in output.splitlines():
+            raise ValueError("native stock share validation refused: " + output[-4000:].strip())
+    except (OSError, ValueError, subprocess.TimeoutExpired) as error:
+        return [Problem("stock-share-invalid", f"{relative}: {error}")]
+    return []
+
+
+def check_pack(pack_folder: Path, *, native_runtime: Path | None = None,
+               stock_root: Path | None = None) -> list[Problem]:
     """Every contract 1 and contract 4 problem in a pack; an empty list means valid."""
     manifest_path = pack_folder / MANIFEST_NAME
     if not manifest_path.is_file():
@@ -630,14 +660,18 @@ def check_pack(pack_folder: Path) -> list[Problem]:
     problems += _gameplay_problems(manifest, file_table)
     problems += _visual_problems(pack_folder, manifest, file_table)
     problems += _named_overlay_problems(pack_folder, manifest, file_table)
+    problems += _stock_share_problems(pack_folder, manifest, file_table, native_runtime, stock_root)
     return problems
 
 
 def main(arguments: list[str]) -> int:
-    if len(arguments) != 1:
-        print(__doc__)
-        return 2
-    problems = check_pack(Path(arguments[0]))
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("pack_folder", type=Path)
+    parser.add_argument("--native-runtime", type=Path)
+    parser.add_argument("--stock-root", type=Path)
+    options = parser.parse_args(arguments)
+    problems = check_pack(options.pack_folder, native_runtime=options.native_runtime,
+                          stock_root=options.stock_root)
     for problem in problems:
         print(problem.line())
     if not problems:

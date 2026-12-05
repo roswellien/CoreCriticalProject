@@ -122,6 +122,62 @@ void check_campaign_fog_color() {
     }
 }
 
+// Haze and sky shading read the eye from a camera-to-world view. A GPU model
+// draw records model-to-camera rows, so its view must be inverted and put
+// back into the world, or the eye lands on the model's camera-space origin.
+void check_model_sky_eye() {
+    namespace vk = mw34::vkscene;
+    auto yaw_rows = [](float degrees, std::array<float, 3> translation) {
+        const float radians = degrees * 3.14159265f / 180.f;
+        const float c = std::cos(radians), s = std::sin(radians);
+        return std::array<float, 12>{c, 0, s, translation[0], 0, 1, 0, translation[1],
+                                     -s, 0, c, translation[2]};
+    };
+    const std::array<float, 3> eye{100.f, 20.f, -300.f};
+    // World to camera: move the eye to the origin, then turn the view by 60 degrees.
+    const auto turn = yaw_rows(60.f, {0, 0, 0});
+    const auto world_to_camera = mw34::tiled::compose_affine(
+        turn, std::array<float, 12>{1, 0, 0, -eye[0], 0, 1, 0, -eye[1], 0, 0, 1, -eye[2]});
+    vk::ModelInstance model;
+    model.sun_world = yaw_rows(30.f, {500.f, 0.f, 200.f});
+    model.camera = mw34::tiled::compose_affine(world_to_camera, model.sun_world);
+    for (bool recorded_world_to_camera : {false, true}) {
+        model.world_to_camera = world_to_camera;
+        model.has_world_to_camera = recorded_world_to_camera;
+        const auto view = vk::model_camera_world(model);
+        require(view.has_value(), "GPU model draw gave no camera-to-world view");
+        const std::array<float, 3> view_eye{(*view)[3], (*view)[7], (*view)[11]};
+        for (unsigned axis = 0; axis < 3; ++axis)
+            require(std::abs(view_eye[axis] - eye[axis]) < 1e-3f,
+                    "GPU model draw's haze eye is not the camera position");
+        // The camera's forward axis (0, 0, 1) must come back as the world view direction.
+        const auto back = mw34::tiled::inverse_affine(turn);
+        for (unsigned axis = 0; axis < 3; ++axis)
+            require(std::abs((*view)[axis * 4 + 2] - back[axis * 4 + 2]) < 1e-5f,
+                    "GPU model draw's view direction is not the camera's");
+    }
+    // A recorded world-to-camera that does not match this draw (a billboard's
+    // altered orientation, for example) is ignored in favour of the draw's own rows.
+    model.world_to_camera = yaw_rows(10.f, {5.f, 5.f, 5.f});
+    model.has_world_to_camera = true;
+    const auto mismatched = vk::model_camera_world(model);
+    require(mismatched.has_value() && std::abs((*mismatched)[3] - eye[0]) < 1e-3f &&
+                std::abs((*mismatched)[11] - eye[2]) < 1e-3f,
+            "A mismatched recorded camera replaced the draw's own view");
+    // A TL view built from the model keeps its projection, with the GPU model's
+    // -0.5 pixel-centre offset taken back out.
+    model.projection = {1.f, 400.f, 400.f, 479.5f, 359.5f, 1200.f};
+    const auto tl_view = vk::model_tl_view(model);
+    require(tl_view.has_value() && tl_view->projection[3] == 480.f &&
+                tl_view->projection[4] == 360.f && tl_view->projection[1] == 400.f &&
+                tl_view->projection[5] == 1200.f,
+            "GPU model draw's TL view kept the model pixel-centre offset");
+    model.camera = {};
+    model.has_world_to_camera = false;
+    require(!vk::model_camera_world(model).has_value(),
+            "A degenerate model transform produced a haze eye");
+}
+
 // Each scene samples a small patch around the given sightline. Reversed
 // depth represents forward depth; deliberately unrelated texture RHWs prove
 // the range test uses the position, including on legacy clip-fallback TL.

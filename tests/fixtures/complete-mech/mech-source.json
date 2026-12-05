@@ -1,0 +1,324 @@
+{
+  "version": 1,
+  "roster": "bastion",
+  "model": "bastion",
+  "stock_services": [
+    {
+      "kind": "sound",
+      "name": "mech_engine",
+      "source": "stock"
+    },
+    {
+      "kind": "sound",
+      "name": "mech_engine_water",
+      "source": "stock"
+    },
+    {
+      "kind": "sound",
+      "name": "mech_limp",
+      "source": "stock"
+    },
+    {
+      "kind": "sound",
+      "name": "mech_jumpjet",
+      "source": "stock"
+    },
+    {
+      "kind": "sound",
+      "name": "mech_servo",
+      "source": "stock"
+    },
+    {
+      "kind": "sound",
+      "name": "mech_heat_warning",
+      "source": "stock"
+    },
+    {
+      "kind": "sound",
+      "name": "mech_heat_warning1",
+      "source": "stock"
+    },
+    {
+      "kind": "sound",
+      "name": "mech_engine_up",
+      "source": "stock"
+    },
+    {
+      "kind": "sound",
+      "name": "mech_engine_down",
+      "source": "stock"
+    },
+    {
+      "kind": "sound",
+      "name": "mech_lockon_warning",
+      "source": "stock"
+    },
+    {
+      "kind": "sound",
+      "name": "mech_eject",
+      "source": "absent"
+    },
+    {
+      "kind": "sound",
+      "name": "mech_crouch",
+      "source": "stock"
+    },
+    {
+      "kind": "sound",
+      "name": "mech_landing",
+      "source": "stock"
+    },
+    {
+      "kind": "sound",
+      "name": "mech_collide",
+      "source": "stock"
+    },
+    {
+      "kind": "sound",
+      "name": "mech_jumpjet_start",
+      "source": "absent"
+    },
+    {
+      "kind": "sound",
+      "name": "mech_jumpjet_stop",
+      "source": "absent"
+    },
+    {
+      "kind": "sound",
+      "name": "radar_up",
+      "source": "stock"
+    },
+    {
+      "kind": "sound",
+      "name": "radar_down",
+      "source": "stock"
+    },
+    {
+      "kind": "sound",
+      "name": "mech_falling",
+      "source": "stock"
+    },
+    {
+      "kind": "sound",
+      "name": "mech_fall",
+      "source": "stock"
+    },
+    {
+      "kind": "sound",
+      "name": "mech_shutdown_warning",
+      "source": "stock"
+    },
+    {
+      "kind": "sound",
+      "name": "mech_shutdown",
+      "source": "stock"
+    },
+    {
+      "kind": "sound",
+      "name": "mech_shutdown_off",
+      "source": "stock"
+    },
+    {
+      "kind": "sound",
+      "name": "mech_zoom",
+      "source": "stock"
+    },
+    {
+      "kind": "effect",
+      "name": "mech_splash",
+      "source": "stock"
+    },
+    {
+      "kind": "effect",
+      "name": "nuke_splash",
+      "source": "stock"
+    },
+    {
+      "kind": "effect",
+      "name": "cpit_effects_explosion",
+      "source": "stock"
+    },
+    {
+      "kind": "node",
+      "name": "lleg_stub01.flt",
+      "source": "stock"
+    },
+    {
+      "kind": "node",
+      "name": "rleg_stub01.flt",
+      "source": "stock"
+    },
+    {
+      "kind": "node",
+      "name": "larm_stub01.flt",
+      "source": "stock"
+    },
+    {
+      "kind": "node",
+      "name": "rarm_stub01.flt",
+      "source": "stock"
+    },
+    {
+      "kind": "weapon",
+      "name": "mgun",
+      "source": "stock"
+    },
+    {
+      "kind": "effect",
+      "name": "mac_muz.flt",
+      "source": "stock"
+    },
+    {
+      "kind": "effect",
+      "name": "ric_yellow.flt",
+      "source": "stock"
+    },
+    {
+      "kind": "effect",
+      "name": "splash1.flt",
+      "source": "stock"
+    },
+    {
+      "kind": "node",
+      "name": "mac_trc.flt",
+      "source": "stock"
+    },
+    {
+      "kind": "sound",
+      "name": "wep_ricochet",
+      "source": "stock"
+    },
+    {
+      "kind": "sound",
+      "name": "wep_mgun_fire",
+      "source": "stock"
+    },
+    {
+      "kind": "sound",
+      "name": "wep_autocannon_name",
+      "source": "absent"
+    },
+    {
+      "kind": "sound",
+      "name": "mech_part_damage",
+      "source": "absent"
+    },
+    {
+      "kind": "sound",
+      "name": "mech_part_destroy",
+      "source": "absent"
+    }
+  ],
+  "soils": [
+    {
+      "kind": "sound",
+      "slot": "default",
+      "source": "own"
+    },
+    {
+      "kind": "sound",
+      "slot": "water",
+      "source": "stock"
+    },
+    {
+      "kind": "sound",
+      "slot": "grass",
+      "source": "stock"
+    },
+    {
+      "kind": "sound",
+      "slot": "dirt",
+      "source": "stock"
+    },
+    {
+      "kind": "sound",
+      "slot": "mud",
+      "source": "stock"
+    },
+    {
+      "kind": "sound",
+      "slot": "concrete",
+      "source": "stock"
+    },
+    {
+      "kind": "sound",
+      "slot": "snow",
+      "source": "stock"
+    },
+    {
+      "kind": "sound",
+      "slot": "mech",
+      "source": "absent"
+    },
+    {
+      "kind": "sound",
+      "slot": "lava",
+      "source": "absent"
+    },
+    {
+      "kind": "sound",
+      "slot": "silt",
+      "source": "absent"
+    },
+    {
+      "kind": "sound",
+      "slot": "noslip",
+      "source": "absent"
+    },
+    {
+      "kind": "effect",
+      "slot": "default",
+      "source": "own"
+    },
+    {
+      "kind": "effect",
+      "slot": "water",
+      "source": "own"
+    },
+    {
+      "kind": "effect",
+      "slot": "grass",
+      "source": "own"
+    },
+    {
+      "kind": "effect",
+      "slot": "dirt",
+      "source": "own"
+    },
+    {
+      "kind": "effect",
+      "slot": "mud",
+      "source": "own"
+    },
+    {
+      "kind": "effect",
+      "slot": "concrete",
+      "source": "own"
+    },
+    {
+      "kind": "effect",
+      "slot": "snow",
+      "source": "own"
+    },
+    {
+      "kind": "effect",
+      "slot": "mech",
+      "source": "own"
+    },
+    {
+      "kind": "effect",
+      "slot": "lava",
+      "source": "own"
+    },
+    {
+      "kind": "effect",
+      "slot": "silt",
+      "source": "own"
+    },
+    {
+      "kind": "effect",
+      "slot": "noslip",
+      "source": "own"
+    }
+  ]
+}

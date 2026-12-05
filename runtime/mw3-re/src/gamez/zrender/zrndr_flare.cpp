@@ -36,7 +36,8 @@ FlareHooks& flare_hooks() {
 }
 
 // Mech3.exe 1.2 @ 0x00567420
-void flare_add(const float world[3], const float screen[3], uint32_t color, const uint8_t* light) {
+void flare_add(const float world[3], const float screen[3], uint32_t color, const uint8_t* light,
+               LampIdentity lamp) {
   Flares& f = g_flares;
   if (f.count >= Flares::kMax) return;
   Flare& r = f.list[f.count];
@@ -44,6 +45,7 @@ void flare_add(const float world[3], const float screen[3], uint32_t color, cons
   r.screen[0] = screen[0], r.screen[1] = screen[1], r.screen[2] = screen[2];
   r.color = color;
   r.light = light;
+  r.lamp = lamp;
   ++f.count;
 }
 
@@ -113,17 +115,23 @@ void flare_quads(const float screen[3], float scale) {
   }
 }
 
-// Mech3.exe 1.2 @ 0x00567d30. The x87's "below" is also true for NaN.
+bool flare_scale(const Flare& r, float q, float& scale) {
+  const float d = q / r.screen[2];
+  const float full = field(r.light, 0x14), gone = field(r.light, 0x18);
+  if (d >= gone) return false;
+  // The x87's "below" is also true for NaN.
+  scale = !(d >= full) ? 1.0f : (gone - d) / (gone - full);
+  return true;
+}
+
+// Mech3.exe 1.2 @ 0x00567d30.
 void flare_draw(int32_t i) {
   const Flares& f = g_flares;
   const Flare& r = *f.picked[i];
   if (!f.on) return;
   const float q = hardware() ? zmth::projection().near_z : 1.0f;  // [0x0073fb80], else 0x005ce638
-  const float d = q / r.screen[2];
-  const float full = field(r.light, 0x14), gone = field(r.light, 0x18);
-  if (d >= gone) return;
-  const float scale = !(d >= full) ? 1.0f : (gone - d) / (gone - full);
-  flare_quads(r.screen, scale);
+  float scale;
+  if (flare_scale(r, q, scale)) flare_quads(r.screen, scale);
 }
 
 }  // namespace zrndr

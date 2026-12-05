@@ -262,7 +262,7 @@ std::string find(const char* path) {
   for (auto &c : basename)
     if (c >= 'A' && c <= 'Z')
       c += 'a' - 'A';
-  const bool selected_bank = g_banks && g_bank_names.count(basename);
+  const bool selected_bank = !g_mounts.stock_only && g_banks && g_bank_names.count(basename);
   if (selected_bank) {
     if (g_bank_index_mounts != g_mounts.read) {
       BankOverrides index;
@@ -285,7 +285,8 @@ std::string find(const char* path) {
     }
   }
 
-  if (absolute(h) || (g_mounts.read.empty() && g_mounts.write.empty())) return is_file(h) ? h : std::string{};
+  if (absolute(h)) return !g_mounts.stock_only && is_file(h) ? h : std::string{};
+  if (g_mounts.read.empty() && g_mounts.write.empty()) return !g_mounts.stock_only && is_file(h) ? h : std::string{};
   if (!g_mounts.write.empty() && is_file(join(g_mounts.write, h))) return join(g_mounts.write, h);  // what the game wrote
   for (const std::string& dir : g_mounts.read) {
     if (!g_mounts.mods.empty() && is_mod_dir(dir) && !mod_may_serve(h)) continue;
@@ -304,6 +305,7 @@ std::string find(const char* path) {
     const std::string p = in_mount(dir, h);
     if (!p.empty()) return p;
   }
+  if (g_mounts.stock_only) return {};
   return is_file(h) ? h : std::string{};  // relative to the working directory, as before
 }
 

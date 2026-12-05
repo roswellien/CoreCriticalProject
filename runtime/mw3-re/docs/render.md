@@ -114,6 +114,25 @@ Emulator check of the conventions: `tests/differential/explore/render_matrix.py`
   a full turn in c4m2 the sight line never met the cockpit's models in the
   port (its node, `mech_madcat_hud.flt`, holds no model; the canopy sits in
   its children) **[open: whether the exe's ever does]**.
+- The Core Critical Vulkan host takes over the flare pass after the cockpit
+  and before the HUD. It keeps the original transparent flush bracket and
+  restores main-camera depth after the reticle zoom, so cockpit geometry can
+  occlude the flare. The gameplay world receives FXAA at the HUD boundary.
+  The host projects the campaign sun direction from the main world's rendered camera
+  and uses the original distance fade for authored lamp glows. Sun glare
+  requires campaign lighting, a resolved profile, a `sunpoly` flare light
+  under `horizon`, and a ClearDay or Twilight sky. The GPU samples a 48-point
+  disc of reversed scene depth and preserves visibility history with a
+  70 ms time constant. A sky-only depth capture supplies the reference for
+  both native and heuristically classified sky surfaces which write depth.
+  Both flare effects follow Dynamic Lighting.
+  An explicit `--cc-dynamic-lighting 0|1` owns the choice; without it, flare
+  follows the resolved effect, fixture or mech-headlight enablement, including
+  diagnostic environment settings and the existing sun-pipeline prerequisite.
+  With no dynamic lights or explicit toggle, flare is off; default assets still
+  permit plain SDL. `--cc-lens-flare 0|1` is an explicit development override
+  which wins over either Dynamic Lighting value. It is not sent by the launcher
+  or benchmark. `--cc-flare-style` remains accepted, deprecated and ignored.
 - The frame around the scene: the back buffer's lock for 2D on top
   (0x576d00 / 0x576d60 over 0x577590 / 0x577600), the scene nesting
   (0x579af0 / 0x579b10), the colour quad (0x57dd80, [0x72f3ec] = 0x57e380,

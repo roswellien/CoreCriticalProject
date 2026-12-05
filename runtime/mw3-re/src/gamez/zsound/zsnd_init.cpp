@@ -11,6 +11,8 @@
 #include "gamez/zsound/zsnd_cd.h"
 #include "gamez/zutil/zfix.h"
 #include "upgrades/mods/named_overlays.h"
+#include "upgrades/mods/mech_stock_shares.h"
+#include "gamez/zutil/zutl_path.h"
 
 namespace zsnd {
 
@@ -242,6 +244,11 @@ int32_t load(uint32_t window, const char* name, LoadFn fn, int32_t demo) {
   if (syntax == 2) {
     read_syntax2(st.root, fn, demo);  // syntax 1 reads nothing here
     append_named_sounds();
+    if (Set* owner = find_set("mech"))
+      for (const auto& target : mech3::stock_share_targets("voice")) {
+        Sound sound;
+        if (stock_sound_definition(target.c_str(), &sound)) owner->sounds.push_back(std::move(sound));
+      }
   }
   return 1;
 }
@@ -356,6 +363,38 @@ int32_t read_syntax2(zrdr::Node* root, LoadFn fn, int32_t demo) {
   zrdr::Node* demo_groups = demo ? zrdr::find(root, "DEMO_GROUPS") : nullptr;
   if (zrdr::Node* g = zrdr::find(root, "SOUND_GROUPS")) read_groups(g, demo_groups, fn);
   return 1;
+}
+
+bool stock_sound_definition(const char* name, Sound* sound) {
+  mech3::StockReadScope scope;
+  auto readers = std::move(zrdr::state());
+  zrdr::state() = {};
+  zrdr::init();
+  if (!mech3::stock_file("zbd/reader.zbd").empty()) zrdr::open_archive("zbd/reader.zbd", false);
+  auto root = std::shared_ptr<zrdr::Node>(zrdr::load("zbd/sounds.zrd"), zrdr::free_node);
+  zrdr::shutdown();
+  zrdr::state() = std::move(readers);
+  if (!root) return false;
+  auto saved = std::move(g_state);
+  auto hooks_saved = g_hooks;
+  g_state = {};
+  g_hooks = {};
+  int syntax = 0;
+  if (zrdr::get_int(root.get(), "SYNTAX", &syntax) && syntax == 2) read_syntax2(root.get(), nullptr, 0);
+  bool found = false;
+  if (Set* set = find_set("mech"))
+    for (auto& candidate : set->sounds)
+      if (candidate.name && std::strcmp(candidate.name, name) == 0) {
+        *sound = std::move(candidate);
+        sound->stock_definition = root;
+        found = true;
+        break;
+      }
+  free_groups(nullptr);
+  for (auto* set : g_state.sets) delete set;
+  g_state = std::move(saved);
+  g_hooks = hooks_saved;
+  return found;
 }
 
 // Mech3.exe 1.2 @ 0x00571460: DirectSoundCreate, normal cooperation, the

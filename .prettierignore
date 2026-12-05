@@ -7,6 +7,8 @@ runtime/mw3-re/
 games/mw3/mod-tools/editor/web/static/js/three.min.js
 games/mw3/mod-tools/editor/web/static/js/OrbitControls.js
 games/mw3/mod-tools/editor/web/static/js/TransformControls.js
+games/mw3/mod-tools/muzzle-marker-studio/vendor/GLTFLoader.js
+games/mw3/mod-tools/muzzle-marker-studio/vendor/STLLoader.js
 tools/weapon-effects-lab/preview.html
 tools/weapon-effects-lab/comparison.html
 tools/weapon-effects-lab/sprite_lighting.html

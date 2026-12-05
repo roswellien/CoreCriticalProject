@@ -94,6 +94,13 @@ public sealed class NativeGameRunner
     public Task<int>? LastSessionCompletion { get; private set; }
     public bool LastRestartReplacementMissing { get; private set; }
 
+    /// <summary>
+    /// Set while the player chose "Start without packs" at startup. The saved pack folder may
+    /// come back later in that session (a drive is plugged in), but the game must still start
+    /// with stock content, as the launcher shows.
+    /// </summary>
+    public bool PacksOffForSession { get; set; }
+
     public static Mw3ReWindowMode WindowModeForSettings(string savedWindowMode) => savedWindowMode switch
     {
         "windowed" => Mw3ReWindowMode.Windowed,
@@ -278,9 +285,9 @@ public sealed class NativeGameRunner
     /// When at least one such pack is installed, the launcher passes --pack-library &lt;folder&gt;
     /// to the native runtime (#646).
     /// </summary>
-    public static bool HasInstalledRuntimePack(string dataRoot, out string modsFolder)
+    public static bool HasInstalledRuntimePack(string packLibraryRoot, out string modsFolder)
     {
-        modsFolder = Path.GetFullPath(Path.Combine(GameCatalog.PackBase(dataRoot, GameCatalog.Mw3), "mods"));
+        modsFolder = PackLibrary.ModsRoot(packLibraryRoot, GameCatalog.Mw3);
         if (!Directory.Exists(modsFolder)) return false;
 
         foreach (var dir in Directory.GetDirectories(modsFolder))
@@ -305,15 +312,25 @@ public sealed class NativeGameRunner
         return false;
     }
 
-    public static IReadOnlyList<string> PackLibraryArguments(string dataRoot)
+    public static IReadOnlyList<string> PackLibraryArguments(string packLibraryRoot)
     {
-        if (HasInstalledRuntimePack(dataRoot, out var folder))
+        if (HasInstalledRuntimePack(packLibraryRoot, out var folder))
             return new[] { "--pack-library", folder };
         return Array.Empty<string>();
     }
 
-    public static IReadOnlyList<string> GameplayLaunchArguments(string dataRoot) =>
-        new[] { "--launcher-ticks" }.Concat(PackLibraryArguments(dataRoot)).ToArray();
+    public static IReadOnlyList<string> GameplayLaunchArguments(string packLibraryRoot) =>
+        new[] { "--launcher-ticks" }.Concat(PackLibraryArguments(packLibraryRoot)).ToArray();
+
+    /// <summary>The pack-library arguments for one launch: none without packs or the folder.</summary>
+    public static IReadOnlyList<string> LaunchPackLibraryArguments(LauncherSettings settings,
+        string dataRoot, bool packsOffForSession)
+    {
+        if (packsOffForSession) return Array.Empty<string>();
+        var packLibrary = PackLibrary.Resolve(settings, dataRoot);
+        if (!packLibrary.IsAvailable) return Array.Empty<string>();
+        return PackLibraryArguments(packLibrary.Root);
+    }
 
     /// <summary>Project saved choices and prepared inputs; the planner applies shadow dependencies.</summary>
     public static Mw3RePlanningOptions PlanningOptionsForSettings(LauncherSettings settings,
@@ -322,6 +339,8 @@ public sealed class NativeGameRunner
         IReadOnlyList<string>? uiPacks = null, IReadOnlyList<string>? skinPacks = null)
     {
         var selectedUiPacks = uiPacks ?? Array.Empty<string>();
+        if (settings.MechNormalMaps is not ("off" or "light" or "normal" or "strong" or "ultra"))
+            throw new InvalidOperationException("Unknown mech normal map level: " + settings.MechNormalMaps);
         return new Mw3RePlanningOptions
         {
             Width = settings.Width,
@@ -332,12 +351,6 @@ public sealed class NativeGameRunner
             RenderThread = settings.RenderThread,
             Vsync = settings.Vsync,
             Lighting = Mw3ReLighting.Normal,
-            FlareStyle = settings.FlareStyle switch
-            {
-                "modern" => Mw3ReFlareStyle.Modern,
-                "original" => Mw3ReFlareStyle.Original,
-                _ => throw new InvalidOperationException("Unknown lens flare style: " + settings.FlareStyle)
-            },
             Pom = settings.PomQuality is "low" or "high",
             PomQuality = settings.PomQuality switch
             {
@@ -366,7 +379,9 @@ public sealed class NativeGameRunner
                 Headlights = settings.Headlights && settings.DynamicLighting,
                 HeadlightBindings = headlightBindings,
                 StockEffectCatalog = contract.FindDeclaredFile("resources/stock-effect-lights.bin"),
-                StockHeadlightCatalog = contract.FindDeclaredFile("resources/stock-headlights.bin")
+                StockHeadlightCatalog = contract.FindDeclaredFile("resources/stock-headlights.bin"),
+                // An older runtime refuses the unknown flag, so send the level only when declared.
+                MechNormalMaps = contract.SupportsMechNormalMaps ? settings.MechNormalMaps : null
             }
         };
     }
@@ -524,6 +539,8 @@ public sealed class NativeGameRunner
             writeDirectory, validation.GameDirectory, settings, controllerProfile, log, contract);
         var options = PlanningOptionsForSettings(settings, contract, drawDistance, models,
             environments, headlightBindings, uiPacks, skinPacks);
+        if (!contract.SupportsMechNormalMaps)
+            log("Mech normal maps: this runtime has no strength setting; using its built-in strength.");
         var indeoCodec = GameInstallation.FindVerifiedIndeoCodec(validation.GameDirectory, _dataRoot);
         var request = Mw3ReLaunchRequest.Create(contract, options, validation.GameDirectory, _dataRoot,
             ProfileId, indeoCodec);
@@ -593,7 +610,7 @@ public sealed class NativeGameRunner
             log("Music pack not used for this launch: " + error.Message);
         }
 
-        var packLibraryArguments = PackLibraryArguments(_dataRoot);
+        var packLibraryArguments = LaunchPackLibraryArguments(settings, _dataRoot, PacksOffForSession);
         argv.Add("--launcher-ticks");
         argv.AddRange(packLibraryArguments);
         if (packLibraryArguments.Count == 2)

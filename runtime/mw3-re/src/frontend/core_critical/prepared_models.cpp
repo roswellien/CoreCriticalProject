@@ -480,22 +480,7 @@ PreparedModels::PreparedModels(const sdlfe::CoreCriticalAssets &options,
         // existing adapter, a bound albedo supplies the final material color.
         for (auto &batch : model.mesh.batches)
             batch.color = 0xffffffff;
-        if (model.mesh.version == 4) {
-            const auto rig = rig_for(model.mesh.rig);
-            std::set<std::string> names;
-            for (const auto &bone : rig.bones)
-                names.insert(bone.name);
-            for (const char *name : {"Pelvis", "Torso_Twist", "Upperarm_Left", "Upperarm_Right",
-                                     "Forearm_Left", "Forearm_Right", "Thigh_Left", "Thigh_Right",
-                                     "Calf_Left", "Calf_Right", "Foot0_Left", "Foot0_Right"})
-                if (!names.count(name))
-                    throw std::runtime_error("Prepared donor rig is missing a required joint");
-            for (const char *name : {"hip", "torso", "larm", "rarm", "lfoot", "rfoot", "lthigh",
-                                     "rthigh", "lcalf", "rcalf"})
-                if (!rig.reference.count(name))
-                    throw std::runtime_error(
-                        "Prepared donor rig is missing a required source reference");
-        }
+        platform::prepared::validate_mech_rig(model.mesh);
         MW3_LOG(I, "Prepared model loaded: %s, BWMESH%u, %zu batches, %zu materials\n",
                      model.source_asset.c_str(), model.mesh.version, model.mesh.batches.size(),
                      model.textures.images.size());
