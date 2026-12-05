@@ -14,9 +14,11 @@ internal static class PackStoreContainer
     internal const int MaxMembers = 65535;
     // A part entry is about 90 bytes, so 8 MiB fits any real pack and bounds the JSON read.
     internal const int MaxIndexBytes = 8 * 1024 * 1024;
-    // Bounds the in-memory part list; the largest real pack has a few thousand parts.
+    // A part entry needs at least 85 index bytes, so the 8 MiB index limit (about 97,000
+    // parts) is reached first; this is a second guard that keeps holding if the index
+    // limit is ever raised.
     internal const int MaxParts = 262144;
-    // 2^27 is a 128 MB decoder window, the memory ceiling; level-19 frames use at most 8 MB.
+    // 2^27 is a 128 MiB decoder window, the memory ceiling; level-19 frames use at most 8 MB.
     internal const int MaxWindowLog = 27;
 
     internal sealed record Part(ZipArchiveEntry Entry, long Bytes);

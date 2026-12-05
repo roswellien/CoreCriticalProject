@@ -35,7 +35,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ZstdSharp.Port 0.9.1
-Copyright (c) Oleg Stepanischev
+Copyright (c) 2021 Oleg Stepanischev
 License: MIT (the MIT License text above applies, with this copyright notice)
 Source: https://github.com/oleg-st/ZstdSharp
 NuGet: https://www.nuget.org/packages/ZstdSharp.Port/0.9.1

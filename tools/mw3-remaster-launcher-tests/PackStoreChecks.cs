@@ -29,6 +29,12 @@ static class PackStoreChecks
 
         public HashSet<string> DeflatedBlobs { get; } = new(StringComparer.Ordinal);
 
+        // Written as the manifest's schema_version; 1 makes the archive a legacy pack.
+        public int SchemaVersion { get; set; } = 2;
+
+        // Trailing spaces appended to the index member; they keep it valid JSON.
+        public int IndexPaddingBytes { get; set; }
+
         public Fixture()
         {
             var shared = Encoding.UTF8.GetBytes("shared chunk");
@@ -74,7 +80,7 @@ static class PackStoreChecks
                 declared.Add(name, new { bytes = bytes.Length, sha256 = Hash(bytes) });
             var manifest = JsonSerializer.SerializeToUtf8Bytes(new
             {
-                schema_version = 2,
+                schema_version = SchemaVersion,
                 id = PackId,
                 version = "1.0.0",
                 name = "Store fixture",
@@ -95,7 +101,15 @@ static class PackStoreChecks
                     ["schema_version"] = 1,
                     ["files"] = IndexFiles.DeepClone()
                 };
-                WriteMember(archive, IndexName, JsonSerializer.SerializeToUtf8Bytes(index));
+                var indexBytes = JsonSerializer.SerializeToUtf8Bytes(index);
+                if (IndexPaddingBytes > 0)
+                {
+                    var padded = new byte[indexBytes.Length + IndexPaddingBytes];
+                    indexBytes.CopyTo(padded, 0);
+                    Array.Fill(padded, (byte)' ', indexBytes.Length, IndexPaddingBytes);
+                    indexBytes = padded;
+                }
+                WriteMember(archive, IndexName, indexBytes);
                 foreach (var (hash, frame) in Blobs)
                     WriteMember(archive, "blobs/" + hash + ".zst", frame,
                         DeflatedBlobs.Contains(hash) ? CompressionLevel.Optimal
@@ -250,8 +264,21 @@ static class PackStoreChecks
                     value.FirstPart(WindowPath)["blob"].GetValue<string>()), "Missing store blob"),
                 ("extra member", value => value.ExtraMembers.Add("extra.bin", new byte[1]),
                     "Unexpected, duplicate or linked store member"),
+                ("cased blob names", value =>
+                {
+                    var hash = value.FirstPart(WindowPath)["blob"].GetValue<string>();
+                    value.ExtraMembers.Add("blobs/" + hash.ToUpperInvariant() + ".zst",
+                        new byte[1]);
+                }, "Unexpected, duplicate or linked store member"),
                 ("part sum", value => value.FirstPart(WindowPath)["bytes"] = 2,
                     "Store parts do not match the declared file size"),
+                ("zero-byte part", value => value.FirstPart(WindowPath)["bytes"] = 0,
+                    "Invalid store part"),
+                ("conflicting blob sizes", value =>
+                {
+                    var parts = value.IndexFiles["payload/mesh.bin"].AsArray();
+                    parts[1]["blob"] = parts[0]["blob"].GetValue<string>();
+                }, "Conflicting store blob sizes"),
                 ("corrupted frame", value => value.Blobs[
                     value.FirstPart(WindowPath)["blob"].GetValue<string>()] = new byte[10],
                     "Invalid store zstd frame"),
@@ -260,6 +287,9 @@ static class PackStoreChecks
                     var hash = value.FirstPart(WindowPath)["blob"].GetValue<string>();
                     value.Blobs[hash] = value.Blobs[hash][..^1];
                 }, "Invalid store zstd frame"),
+                // The zstd library's default window limit is the same 2^27 value, so this
+                // case proves that such a frame is refused, not that our parameter is what
+                // refuses it.
                 ("oversized window", value => value.Blobs[
                     value.FirstPart(WindowPath)["blob"].GetValue<string>()] =
                         OversizedWindowFrame(),
@@ -275,6 +305,10 @@ static class PackStoreChecks
                 ("undeclared path", value =>
                     value.IndexFiles.Add("payload/extra.bin", new JsonArray()),
                     "Store paths do not match the manifest"),
+                ("oversized index", value => value.IndexPaddingBytes = 8 * 1024 * 1024 + 1,
+                    "Store index is too large"),
+                ("legacy schema store", value => value.SchemaVersion = 1,
+                    "Store containers require schema 2"),
                 ("deflated blob", value =>
                 {
                     var content = Enumerable.Repeat((byte)0x41, 512).ToArray();
