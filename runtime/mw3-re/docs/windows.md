@@ -51,7 +51,8 @@ and Debug, under the tracked C++17 setting; `/bigobj` is on for every MSVC
 build because a Debug `frame_renderer.cpp` passes the default section
 limit. clang-cl stays the supported route for players' builds, since only
 it rounds floats the way the Mac build does. Without libarchive found
-(`deps\archive`), the tests that export or import mod zips are left out.
+(`deps\archive`), the tests that write or read mod zips are left out, and
+the EXPORT checks expect its "cannot write archives" note instead.
 
 ## Core Critical Vulkan development backend
 
