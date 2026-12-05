@@ -1,6 +1,28 @@
 void check_lens_flare_policy() {
   namespace flare = mw34::flare;
   using mw34::campaign::resolve_mission_lighting;
+  sdlfe::CoreCriticalAssets assets;
+  require(assets.empty(), "Default flare policy must retain plain SDL compatibility");
+  assets.dynamic_lighting_explicit = true;
+  for (const bool dynamic_lighting : {false, true}) {
+    assets.dynamic_lighting = dynamic_lighting;
+    assets.lens_flare_explicit = false;
+    const auto config = cc_mw3_re::configure_bridge(
+        sdlfe::RendererBackend::core_critical_wsi, {}, assets);
+    require(config.lens_flare == dynamic_lighting,
+            "Lens flare did not follow the explicit dynamic lighting toggle");
+    for (const bool flare_override : {false, true}) {
+      assets.lens_flare_explicit = true;
+      assets.lens_flare = flare_override;
+      const auto overridden = cc_mw3_re::configure_bridge(
+          sdlfe::RendererBackend::core_critical_wsi, {}, assets);
+      require(overridden.lens_flare == flare_override,
+              "The development lens flare override did not win");
+    }
+  }
+  assets = {};
+  assets.lens_flare_explicit = true;
+  require(!assets.empty(), "An explicit flare override must require the Vulkan backend");
   ::platform::ProducerView view{};
   view.canvas_available = true;
   view.canvas = {10, 20, 400, 200};
@@ -198,9 +220,19 @@ void check_lens_flare_host(SDL_Window *window, sdlfe::RendererBackend backend) {
   require(guest_sprites == 4, "The legacy sprite fixture failed to draw without a host");
 
   require(SDL_SetWindowSize(window, 128, 96), "Could not size the lens flare fixture");
-  for (const bool enabled : {true, false}) {
+  struct FlareCase {
+    bool dynamic_lighting, override_explicit, override_value, enabled;
+  };
+  constexpr FlareCase cases[] = {{true, false, false, true},
+                                {false, false, false, false},
+                                {true, true, false, false},
+                                {false, true, true, true}};
+  for (const auto &test : cases) {
     sdlfe::CoreCriticalAssets assets;
-    assets.lens_flare = enabled;
+    assets.dynamic_lighting_explicit = true;
+    assets.dynamic_lighting = test.dynamic_lighting;
+    assets.lens_flare_explicit = test.override_explicit;
+    assets.lens_flare = test.override_value;
     auto renderer = make_check_renderer(window, backend, {}, assets);
     zvid::set_render3d(renderer.get());
     renderer->set_viewport(0, 0, 128, 96);
@@ -221,7 +253,8 @@ void check_lens_flare_host(SDL_Window *window, sdlfe::RendererBackend backend) {
     const bool lit = std::any_of(pixels.begin(), pixels.end(),
                                  [](std::uint32_t pixel) { return (pixel & 0xffffff) != 0; });
     require(guest_sprites == 0, "A Core Critical frame emitted original flare sprites");
-    require(lit == enabled, "The host flare did not honor the lens-flare flag");
+    require(lit == test.enabled,
+            "The host flare did not honor dynamic lighting or the development override");
     zvid::set_render3d(nullptr);
   }
 }

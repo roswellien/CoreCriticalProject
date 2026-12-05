@@ -4699,7 +4699,7 @@ void check_renderer_bridge_config() {
   local_light_assets.headlight_bindings = "headlights.txt";
   auto local_light_config = cc_mw3_re::configure_bridge(
       sdlfe::RendererBackend::core_critical_wsi, {}, local_light_assets);
-  require(local_light_config.sun && local_light_config.effect_lights &&
+  require(local_light_config.lens_flare && local_light_config.sun && local_light_config.effect_lights &&
               local_light_config.fixture_lights &&
               local_light_config.mech_headlights &&
               local_light_config.effect_light_catalog == "effects.bin" &&
@@ -4756,6 +4756,8 @@ void check_renderer_bridge_config() {
   shadow_assets.geometry = "gpu";
   auto diagnostic_shadows = cc_mw3_re::configure_bridge(
       sdlfe::RendererBackend::core_critical_wsi, {}, shadow_assets);
+  require(diagnostic_shadows.lens_flare,
+          "Lens flare did not follow diagnostic dynamic lighting");
   require(diagnostic_shadows.sun_shadows,
           "MW34_SUN_SHADOWS diagnostic setting was not read");
   shadow_assets.sun_shadows_explicit = true;
@@ -4790,11 +4792,15 @@ void check_renderer_bridge_config() {
   shadow_assets = {};
   const auto shadows_without_sun = cc_mw3_re::configure_bridge(
       sdlfe::RendererBackend::core_critical_wsi, {}, shadow_assets);
+  require(!shadows_without_sun.lens_flare,
+          "Lens flare remained enabled after implicit local lights were disabled");
   require(!shadows_without_sun.sun && !shadows_without_sun.sun_shadows,
           "diagnostic sun shadows remained enabled without sun lighting");
   local_light_assets.dynamic_lighting = false;
   auto disabled_light_config = cc_mw3_re::configure_bridge(
       sdlfe::RendererBackend::core_critical_wsi, {}, local_light_assets);
+  require(!disabled_light_config.lens_flare,
+          "Explicit dynamic lighting off retained lens flare despite diagnostic lights");
   require(disabled_light_config.sun && !disabled_light_config.effect_lights &&
               !disabled_light_config.fixture_lights &&
               !disabled_light_config.mech_headlights &&
@@ -4824,6 +4830,23 @@ void check_renderer_bridge_config() {
       mw34::effects::settings(no_sun_light_config, false);
   require(!no_sun_effect_settings.enabled && !no_sun_effect_settings.fixtures,
           "local-light settings enabled effects without the sun pipeline");
+  for (const char *name : {"MW34_EFFECT_LIGHTS", "MW34_FIXTURE_LIGHTS", "MW34_MECH_HEADLIGHTS"})
+    local_light_test_env(name, "0");
+  const auto default_flare_config = cc_mw3_re::configure_bridge(
+      sdlfe::RendererBackend::core_critical_wsi, {}, {});
+  require(!default_flare_config.lens_flare,
+          "Default dynamic lighting off must leave lens flare off");
+  for (unsigned source = 0; source < 3; ++source) {
+    sdlfe::CoreCriticalAssets implicit_light_assets;
+    implicit_light_assets.lighting = "normal";
+    implicit_light_assets.effect_lights = source == 0;
+    implicit_light_assets.fixture_lights = source == 1;
+    implicit_light_assets.mech_headlights = source == 2;
+    const auto implicit_light_config = cc_mw3_re::configure_bridge(
+        sdlfe::RendererBackend::core_critical_wsi, {}, implicit_light_assets);
+    require(implicit_light_config.lens_flare,
+            "Lens flare did not follow an implicit dynamic light source");
+  }
   require(cfg_dxgi.shadow_batch == false, "shadow_batch propagation mismatch");
 
   auto cfg_wsi = cc_mw3_re::configure_bridge(

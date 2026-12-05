@@ -384,7 +384,8 @@ void usage() {
       "    [--cc-geometry legacy|partial|gpu|cpu-reference] [--cc-geometry-debug normals]\n"
       "    [--cc-render-thread 0|1] [--cc-pom off|low|high|0|1 (default off; requires Core Critical Vulkan and --cc-lighting normal)]\n"
       "    [--cc-draw-distance 800|1200|1600|2400|3200 (default 800)]\n"
-      "    [--cc-lens-flare 0|1 (default 1)] [--cc-flare-style VALUE (deprecated, ignored)]\n"
+      "    [--cc-lens-flare 0|1 (development override; default follows dynamic lighting)]\n"
+      "    [--cc-flare-style VALUE (deprecated, ignored)]\n"
       "    [--cc-vsync 0|1 (default 1)]\n"
       "    [--cc-controller FILE] (launcher-exported controller profile)\n"
       "    [--cc-input FILE] (launcher-exported extended mouse and combo bindings)\n"
@@ -618,6 +619,7 @@ bool parse(int argc, char** argv, Args& a) {
         std::fprintf(stderr, "--cc-lens-flare supports 0 or 1\n");
         return false;
       }
+      a.cc_assets.lens_flare_explicit = true;
       a.cc_assets.lens_flare = std::string_view(argv[++i]) == "1";
     }
     else if (s == "--cc-flare-style") {

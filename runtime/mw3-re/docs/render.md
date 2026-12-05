@@ -121,9 +121,14 @@ Emulator check of the conventions: `tests/differential/explore/render_matrix.py`
   under `horizon`, and a ClearDay or Twilight sky. The GPU samples a 48-point
   disc of reversed scene depth and preserves visibility history with a
   70 ms time constant. A sky-only depth capture supplies the reference for
-  sky surfaces which write depth. `--cc-lens-flare 0` disables both effects.
-  The default is `1`. Older launchers can pass `--cc-flare-style`, which is
-  deprecated and ignored.
+  sky surfaces which write depth. Both effects follow Dynamic Lighting.
+  An explicit `--cc-dynamic-lighting 0|1` owns the choice; without it, flare
+  follows the resolved effect, fixture or mech-headlight enablement, including
+  diagnostic environment settings and the existing sun-pipeline prerequisite.
+  With no dynamic lights or explicit toggle, flare is off; default assets still
+  permit plain SDL. `--cc-lens-flare 0|1` is an explicit development override
+  which wins over either Dynamic Lighting value. It is not sent by the launcher
+  or benchmark. `--cc-flare-style` remains accepted, deprecated and ignored.
 - The frame around the scene: the back buffer's lock for 2D on top
   (0x576d00 / 0x576d60 over 0x577590 / 0x577600), the scene nesting
   (0x579af0 / 0x579b10), the colour quad (0x57dd80, [0x72f3ec] = 0x57e380,

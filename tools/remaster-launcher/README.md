@@ -11,11 +11,12 @@ environment resources, visible startup stages and a first-start warning. See
 [startup caching evidence](../../docs/archive/launcher-startup-cache-2026-10-22.md).
 New or changed packs still require preparation; native builds are unaffected.
 
-The Windows launcher's **Sun lens flare** setting controls both the sun glare
-and lamp glows. It is on by default, including for settings saved with either
-legacy flare style. The native planner sends `--cc-lens-flare 0|1`.
-The updated runtime accepts the deprecated `--cc-flare-style` flag for older
-launchers and ignores its value.
+The Windows launcher's **Dynamic Lighting** setting controls sun glare and
+lamp glows along with the other dynamic lighting features. There is no separate
+flare setting or flare argument in launcher plans. Saved `FlareStyle` and
+`LensFlare` settings and older request fields `flare_style` and `lens_flare`
+are tolerated and ignored. The runtime retains `--cc-lens-flare 0|1` as an
+explicit development override and accepts and ignores `--cc-flare-style`.
 
 ## Maintainer entry points
 

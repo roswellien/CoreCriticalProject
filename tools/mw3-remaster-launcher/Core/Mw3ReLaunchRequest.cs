@@ -19,7 +19,6 @@ public sealed record Mw3RePlanningOptions
     public Mw3ReWindowMode WindowMode { get; init; } = Mw3ReWindowMode.Windowed;
     public bool RenderThread { get; init; } = true;
     public Mw3ReLighting Lighting { get; init; } = Mw3ReLighting.Off;
-    public bool LensFlare { get; init; } = true;
     public bool Pom { get; init; } = false;
     public string? PomQuality { get; init; } = null;
     public bool Vsync { get; init; } = false;
@@ -117,7 +116,6 @@ public static class Mw3ReLaunchRequest
             ["af"] = options.AnisotropicFiltering, ["window_mode"] = windowMode,
             ["render_thread"] = options.RenderThread, ["vsync"] = options.Vsync,
             ["supports_vsync"] = contract.SupportsVsync, ["lighting"] = lighting,
-            ["lens_flare"] = options.LensFlare,
             ["assets"] = new JsonArray(options.Assets.Select(asset => (JsonNode?)JsonValue.Create(asset)).ToArray())
         };
         var visuals = BuildVisuals(options);
@@ -144,7 +142,6 @@ public static class Mw3ReLaunchRequest
             ["af"] = options.AnisotropicFiltering, ["window_mode"] = windowMode,
             ["render_thread"] = options.RenderThread, ["vsync"] = options.Vsync,
             ["supports_vsync"] = contract.SupportsVsync, ["lighting"] = lighting,
-            ["lens_flare"] = options.LensFlare,
             ["assets"] = new JsonArray(options.Assets.Select(asset => (JsonNode?)JsonValue.Create(asset)).ToArray()),
             ["preview"] = new JsonObject
             {

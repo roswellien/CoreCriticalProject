@@ -4,13 +4,13 @@ namespace MW3RemasterLauncher.Core;
 public sealed record GraphicsPreferences(int Width, int Height, string WindowMode,
     string AntiAliasing, int AnisotropicFiltering, int DrawDistance,
     bool DynamicLighting, bool Shadows, bool Headlights = false,
-    bool WaterDetail = true, bool CloudDetail = true, bool LensFlare = true,
+    bool WaterDetail = true, bool CloudDetail = true,
     bool LoadCache = true, bool Vsync = false, string PomQuality = "off",
     bool UpscaledCutscenes = true)
 {
     public static GraphicsPreferences From(LauncherSettings s) => new(s.Width, s.Height,
         s.WindowMode, s.AntiAliasing, s.AnisotropicFiltering, s.DrawDistance,
-        s.DynamicLighting, s.Shadows, s.Headlights, s.WaterDetail, s.CloudDetail, s.LensFlare,
+        s.DynamicLighting, s.Shadows, s.Headlights, s.WaterDetail, s.CloudDetail,
         s.LoadCache, s.Vsync, s.PomQuality, s.UpscaledCutscenes);
 
     public void Validate()
@@ -38,7 +38,6 @@ public sealed record GraphicsPreferences(int Width, int Height, string WindowMod
         s.DrawDistance=DrawDistance;
         s.DynamicLighting=DynamicLighting; s.Shadows=Shadows; s.Headlights=Headlights;
         s.WaterDetail=WaterDetail; s.CloudDetail=CloudDetail;
-        s.LensFlare=LensFlare;
         s.PomQuality=PomQuality;
         s.LoadCache=LoadCache;
         s.Vsync=Vsync;

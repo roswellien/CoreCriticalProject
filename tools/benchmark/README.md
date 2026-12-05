@@ -79,8 +79,10 @@ python @common --run-label A2 --exe $exeA --out local/benchmark/A2
 ```
 
 Use a fresh output root for another run. For a setting comparison, change that setting
-in both B commands only. For example, use `--lens-flare off` in A and
-`--lens-flare on` in B, then declare `--setting lens_flare` below.
+in both B commands only. For example, use `--cloud-detail off` in A and
+`--cloud-detail on` in B, then declare `--setting cloud_detail` below.
+Sun glare and lamp glows follow the effective Dynamic Lighting setting;
+there is no separate flare override in benchmark runs.
 The declared keys are the effective keys in `summary.json`. Repeat `--dependent KEY`
 for settings that necessarily change with the primary setting. Each arm must use
 one consistent primary value across all scenes, and the two values must differ.

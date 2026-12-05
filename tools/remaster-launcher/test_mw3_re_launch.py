@@ -26,7 +26,7 @@ class Mw3ReLaunchPlanTests(unittest.TestCase):
             "executable": "C:/Runtime/bin/mw3.exe", "game_dir": "D:/Original MW3",
             "write_dir": "E:/Data/mw3-re/profiles/default", "renderer": "vulkan-wsi",
             "width": 1280, "height": 720, "aa": "2", "af": 8, "window_mode": "windowed",
-            "render_thread": True, "lighting": "normal", "lens_flare": True,
+            "render_thread": True, "lighting": "normal",
             "assets": ["F:/Mods Pack/alpha", "F:/Mods/é"],
         }
 
@@ -38,8 +38,6 @@ class Mw3ReLaunchPlanTests(unittest.TestCase):
         plan = self.planner()
         valid = self.request()
         for key in valid:
-            if key == "lens_flare":
-                continue
             missing = dict(valid)
             del missing[key]
             with self.subTest(missing=key), self.assertRaises(ValueError):
@@ -50,7 +48,6 @@ class Mw3ReLaunchPlanTests(unittest.TestCase):
             ("height", 479), ("height", 4321), ("af", True), ("af", 3), ("af", 32),
             ("render_thread", 1), ("aa", 2), ("aa", "msaa4"), ("window_mode", "maximized"),
             ("lighting", "unknown"), ("assets", ()), ("assets", [True]), ("assets", ["F:/a"] * 129),
-            ("lens_flare", "1"), ("lens_flare", 1),
             ("extra", "no-silent-verbosity-option"),
         ]:
             request = dict(valid, **{key: value})
@@ -230,19 +227,23 @@ class Mw3ReLaunchPlanTests(unittest.TestCase):
                     self.assertEqual(args[args.index("--cc-render-thread") + 1], "0")
                     self.assertNotIn("--nosound", args)
 
-    def test_lens_flare_defaults_on_and_can_be_disabled(self):
+    def test_retired_flare_preferences_are_ignored(self):
         plan = self.planner()
-        for enabled, token in ((True, "1"), (False, "0")):
-            request = dict(self.request(), lens_flare=enabled)
-            args = plan(request)["argv"]
-            self.assertEqual(args[args.index("--cc-lens-flare") + 1], token)
-        for invalid in ("on", 0, None):
-            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
-                plan(dict(self.request(), lens_flare=invalid))
-        legacy_wire = self.request()
-        del legacy_wire["lens_flare"]
-        args = plan(legacy_wire)["argv"]
-        self.assertEqual(args[args.index("--cc-lens-flare") + 1], "1")
+        for schema in (2, 3, 4):
+            request = dict(self.request(), schema_version=schema)
+            if schema == 4:
+                request["preview"] = {}
+            expected = plan(request)
+            self.assertTrue(expected["ok"])
+            self.assertNotIn("--cc-lens-flare", expected["argv"])
+            self.assertNotIn("--cc-flare-style", expected["argv"])
+            for style in ("modern", "original", None):
+                for value in (True, False, "on", 0, None):
+                    legacy = dict(request, flare_style=style, lens_flare=value)
+                    before = copy.deepcopy(legacy)
+                    with self.subTest(schema=schema, style=style, value=value):
+                        self.assertEqual(plan(legacy), expected)
+                        self.assertEqual(legacy, before)
 
     def test_all_path_components_precede_normalization(self):
         plan = self.planner()
@@ -303,7 +304,7 @@ class Mw3ReLaunchPlanTests(unittest.TestCase):
             "argv": ["C:/Runtime/bin/mw3.exe", "--install", "D:/Original MW3", "--write-dir",
                      "E:/Data/mw3-re/profiles/default", "--cc-vulkan-wsi", "--window", "1280x720",
                      "--windowed", "--cc-aa", "ssaa2", "--cc-af", "8", "--cc-render-thread", "1",
-                     "--cc-lighting", "normal", "--cc-lens-flare", "1",
+                     "--cc-lighting", "normal",
                      "--assets", "F:/Mods Pack/alpha", "--assets", "F:/Mods/é"],
             "working_directory": "C:\\Runtime\\bin",
             "skipped_features": [{
@@ -588,7 +589,7 @@ class NativePreviewPlanTests(unittest.TestCase):
         argv = result["argv"]
         tail_start = argv.index("--cc-dynamic-lighting")
         self.assertEqual(argv[argv.index("--cc-lighting") + 2:tail_start],
-                         ["--cc-lens-flare", "1"])
+                         [])
         self.assertEqual(argv[tail_start:], [
             "--cc-dynamic-lighting", "0", "--cc-sun-shadows", "0", "--cc-water-detail", "0",
             "--cc-cloud-detail", "0", "--cc-pom", "1", "--cc-environment-packs-explicit",

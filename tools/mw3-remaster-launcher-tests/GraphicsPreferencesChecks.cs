@@ -13,13 +13,13 @@ static class GraphicsPreferencesChecks
             var settings=new SettingsManager(root,root);
             if(settings.Current.InitialSetupCompleted || settings.Current.DynamicLighting || settings.Current.Shadows || settings.Current.Headlights ||
                !settings.Current.WaterDetail || !settings.Current.CloudDetail || settings.Current.DrawDistance != 800 ||
-               !settings.Current.LensFlare || settings.Current.Vsync || !settings.Current.UpscaledCutscenes)
+               settings.Current.Vsync || !settings.Current.UpscaledCutscenes)
                 throw new Exception("Fresh setup must start with stock lighting and remain incomplete");
             settings.Current.ActivePacks.Add("test.keep-pack");
             settings.Save();
             if(new SettingsManager(root,root).Current.InitialSetupCompleted)
                 throw new Exception("Saving/cancelling defaults completed first-run setup");
-            var choice=new GraphicsPreferences(2560,1440,"windowed","4",8,1600,true,true,true,false,true,false, Vsync: true);
+            var choice=new GraphicsPreferences(2560,1440,"windowed","4",8,1600,true,true,true,false,true, Vsync: true);
             choice.ApplyTo(settings.Current);
             settings.Current.InitialSetupCompleted=true;
             settings.Save();
@@ -112,14 +112,20 @@ static class GraphicsPreferencesChecks
                !loaded.WaterDetail || !loaded.CloudDetail)
                 throw new Exception("Existing launcher settings were reset by setup migration");
             foreach (var legacyStyle in new[] { "modern", "original" })
+            foreach (var legacyFlare in new[] { true, false })
+            foreach (var dynamicLighting in new[] { true, false })
             {
-                File.WriteAllText(settings.SettingsPath, JsonSerializer.Serialize(new { FlareStyle = legacyStyle }));
-                if (!new SettingsManager(root, root).Current.LensFlare)
-                    throw new Exception("Legacy flare styles must default to lens flare on.");
-                File.WriteAllText(settings.SettingsPath,
-                    JsonSerializer.Serialize(new { FlareStyle = legacyStyle, LensFlare = false }));
-                if (new SettingsManager(root, root).Current.LensFlare)
-                    throw new Exception("The saved lens flare switch must take precedence over legacy style.");
+                File.WriteAllText(settings.SettingsPath, JsonSerializer.Serialize(new {
+                    FlareStyle = legacyStyle, LensFlare = legacyFlare,
+                    DynamicLighting = dynamicLighting, Width = 2560
+                }));
+                var migrated = new SettingsManager(root, root);
+                if (migrated.Current.DynamicLighting != dynamicLighting || migrated.Current.Width != 2560)
+                    throw new Exception("Retired flare settings interfered with saved preferences.");
+                migrated.Save();
+                var saved = JsonNode.Parse(File.ReadAllText(settings.SettingsPath))!.AsObject();
+                if (saved.ContainsKey("FlareStyle") || saved.ContainsKey("LensFlare"))
+                    throw new Exception("Retired flare settings must not be saved again.");
             }
             Console.WriteLine("First-run graphics validation, persistence, cancellation marker and legacy preference preservation passed.");
         }

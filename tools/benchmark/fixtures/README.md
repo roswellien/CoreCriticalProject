@@ -72,10 +72,11 @@ windowed, fullscreen, or borderless. Fullscreen modes use the desktop's size,
 which must match the requested resolution.
 
 Other per-run overrides are --aa, --af, --draw-distance, --fog-distance,
---lens-flare, --active-packs (comma-separated IDs in priority order), and
+--active-packs (comma-separated IDs in priority order), and
 --dynamic-lighting, --shadows, --headlights, --water-detail and --cloud-detail
-(each on or off). The render worker, Vulkan WSI, IMMEDIATE presentation,
-v-sync off and disk cache off are benchmark requirements. Updated MW3 Mechs
+(each on or off). Sun glare and lamp glows follow Dynamic Lighting. The render
+worker, Vulkan WSI, IMMEDIATE presentation, v-sync off and disk cache off are
+benchmark requirements. Updated MW3 Mechs
 takes priority over MW5 on shared chassis. The planner reports pack
 compatibility exclusions. It writes generated catalogs and the launch plan to
 the isolated profile under local/benchmark.

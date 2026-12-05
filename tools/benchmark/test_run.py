@@ -33,7 +33,6 @@ class BenchmarkLaunchTest(unittest.TestCase):
             "AnisotropicFiltering": 16,
             "DrawDistance": 1200,
             "FogDistance": 1100,
-            "LensFlare": True,
             "RenderThread": True,
             "Headlights": True,
             "DynamicLighting": True,
@@ -73,15 +72,14 @@ class BenchmarkLaunchTest(unittest.TestCase):
             settings,
         )
 
-    def test_legacy_lens_flare_styles_default_on(self):
-        del self.saved["LensFlare"]
+    def test_retired_flare_settings_are_ignored(self):
+        expected = run.effective_settings(self.saved, {})
         for style in ("modern", "original"):
-            with self.subTest(style=style):
-                self.saved["FlareStyle"] = style
-                self.assertIs(run.effective_settings(self.saved, {})["LensFlare"], True)
-                self.assertIs(
-                    run.effective_settings(self.saved, {"LensFlare": False})["LensFlare"], False
-                )
+            for enabled in (True, False):
+                with self.subTest(style=style, enabled=enabled):
+                    self.saved.update(FlareStyle=style, LensFlare=enabled)
+                    self.assertEqual(run.effective_settings(self.saved, {}), expected)
+        self.assertNotIn("lens-flare", run.OPTIONS)
 
     def test_play_fullscreen_and_active_pack_precedence(self):
         updated = "com.mw3remaster.updated-mw3-mechs"
@@ -107,6 +105,8 @@ class BenchmarkLaunchTest(unittest.TestCase):
         )
         self.assertEqual(request["game_dir"], self.saved["GamePath"])
         self.assertEqual(request["write_dir"], str(self.profile))
+        self.assertNotIn("lens_flare", request)
+        self.assertNotIn("flare_style", request)
         preview = request["preview"]
         self.assertEqual(preview["model_packs"], [first, second])
         self.assertEqual(preview["environment_packs"], [environment])
@@ -143,7 +143,6 @@ class BenchmarkLaunchTest(unittest.TestCase):
             "AnisotropicFiltering": 8,
             "DrawDistance": 800,
             "FogDistance": 0,
-            "LensFlare": False,
             "DynamicLighting": False,
             "Shadows": False,
             "Headlights": True,
@@ -159,9 +158,11 @@ class BenchmarkLaunchTest(unittest.TestCase):
             (request["width"], request["height"], request["window_mode"]), (1280, 720, "windowed")
         )
         self.assertEqual(
-            (request["aa"], request["af"], request["lens_flare"]), ("4", 8, False)
+            (request["aa"], request["af"]), ("4", 8)
         )
         self.assertEqual(request["game_dir"], "override")
+        self.assertNotIn("lens_flare", request)
+        self.assertNotIn("flare_style", request)
         preview = request["preview"]
         self.assertEqual((preview["draw_distance"], preview["fog_distance"]), (800, 0))
         self.assertFalse(

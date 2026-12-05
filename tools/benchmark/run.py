@@ -74,7 +74,7 @@ WINDOW_MODES = {
     "fullscreen_windowed": "borderless",
     "borderless": "borderless",
 }
-TOGGLES = ("DynamicLighting", "Shadows", "Headlights", "WaterDetail", "CloudDetail", "LensFlare")
+TOGGLES = ("DynamicLighting", "Shadows", "Headlights", "WaterDetail", "CloudDetail")
 OPTIONS = {
     "aa": "AntiAliasing",
     "af": "AnisotropicFiltering",
@@ -82,7 +82,6 @@ OPTIONS = {
     "fog-distance": "FogDistance",
     "resolution": "Resolution",
     "window-mode": "WindowMode",
-    "lens-flare": "LensFlare",
     "render-thread": "RenderThread",
     "headlights": "Headlights",
     "dynamic-lighting": "DynamicLighting",
@@ -96,7 +95,6 @@ OPTIONS = {
 
 def effective_settings(saved, overrides):
     settings = dict(saved)
-    settings.setdefault("LensFlare", True)
     for field, value in overrides.items():
         if value is not None:
             settings[field] = value
@@ -202,7 +200,6 @@ def build_launch(
         "window_mode": WINDOW_MODES[settings["WindowMode"]],
         "render_thread": True,
         "lighting": "normal",
-        "lens_flare": settings["LensFlare"],
         "disk_cache": False,
         "assets": [],
         "visuals": {"pom": True},
@@ -376,7 +373,6 @@ def main():
             "shadows",
             "water-detail",
             "cloud-detail",
-            "lens-flare",
         }:
             parser.add_argument(f"--{flag}", choices=("on", "off"), nargs="?", const="on")
         else:

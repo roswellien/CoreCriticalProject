@@ -3643,7 +3643,6 @@ RendererBridgeConfig configure_bridge(sdlfe::RendererBackend backend,
   config.draw_distance = quality.draw_distance;
   config.antialiasing = quality.antialiasing;
   config.anisotropy = quality.anisotropy;
-  config.lens_flare = assets.lens_flare;
   if (quality.antialiasing == "fxaa") {
     config.fxaa = true;
     config.samples_x = 1;
@@ -3704,6 +3703,15 @@ RendererBridgeConfig configure_bridge(sdlfe::RendererBackend backend,
     config.stock_headlights.clear();
     config.headlight_bindings.clear();
   }
+
+  // An explicit toggle owns the session; otherwise use the resolved local lights,
+  // including diagnostic defaults and the lighting prerequisite above.
+  const bool dynamic_lighting = assets.dynamic_lighting_explicit
+      ? assets.dynamic_lighting
+      : config.effect_lights || config.fixture_lights || config.mech_headlights;
+  config.lens_flare = assets.lens_flare_explicit ? assets.lens_flare : dynamic_lighting;
+  MW3_LOG(I, "[LENS_FLARE] enabled=%d source=%s\n", int(config.lens_flare),
+          assets.lens_flare_explicit ? "development override" : "dynamic lighting");
 
   // Other defaults
   config.fixture_shadows = false;

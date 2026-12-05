@@ -332,7 +332,6 @@ public sealed class NativeGameRunner
             RenderThread = settings.RenderThread,
             Vsync = settings.Vsync,
             Lighting = Mw3ReLighting.Normal,
-            LensFlare = settings.LensFlare,
             Pom = settings.PomQuality is "low" or "high",
             PomQuality = settings.PomQuality switch
             {
