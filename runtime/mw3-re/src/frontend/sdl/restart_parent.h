@@ -17,11 +17,12 @@ struct RestartParent {
     kEnded,          // it ended within the wait
     kClosed,         // still there after the wait: closed here
     kNotOurs,        // the id now names another program, or one started after this: left alone
-    kCouldNotClose,  // still there after the wait, and closing it failed
+    kCouldNotClose,  // still there after the wait, and closing it failed (or it stayed after being closed)
+    kCouldNotOpen,   // it could not be opened, so not told apart from one that had ended: not waited for
   };
   Outcome outcome = kGone;
   unsigned long waited_ms = 0;  // how long the wait took
-  unsigned long error = 0;      // kCouldNotClose: the system's error code
+  unsigned long error = 0;      // kCouldNotClose, kCouldNotOpen: the system's error code (0: closed but still there)
   std::string words() const;    // for the log line
 };
 

@@ -87,7 +87,39 @@ bool check_old(const std::string& dir, bool stuck, int want_outcome, int also_fi
   return true;
 }
 
-// A process id that names another program (here cmd.exe, started after this check): left running.
+// The checker run of check_later: waits for the id the check writes into `id_file`, then looks at it.
+int new_run_later(const std::string& id_file, const std::string& file) {
+  unsigned long id = 0;
+  for (int i = 0; i < 200 && id == 0; ++i) {
+    std::ifstream in(id_file);
+    in >> id;
+    if (id == 0) Sleep(50);
+  }
+  return id == 0 ? 2 : new_run(id, file);
+}
+
+// This same program, started after the run that looks at it (a reused id): left running. The checker
+// starts first and waits; the target starts second, so it was created later.
+bool check_later(const std::string& dir) {
+  const std::string file = dir + "\\later.txt", id_file = dir + "\\later-id.txt";
+  DeleteFileA(file.c_str()), DeleteFileA(id_file.c_str());
+  const HANDLE checker = start(quoted(own_path()) + " --new-later " + quoted(id_file) + " " + quoted(file));
+  if (!checker) return std::printf("could not start the checker\n"), false;
+  Sleep(200);  // the checker's creation time strictly before the target's
+  const HANDLE target = start(quoted(own_path()) + " --linger");
+  bool ok = target != nullptr;
+  if (target) std::ofstream(id_file) << GetProcessId(target) << "\n";
+  WaitForSingleObject(checker, 10000);
+  CloseHandle(checker);
+  const int outcome = outcome_in(file);
+  const bool still_running = target && WaitForSingleObject(target, 0) == WAIT_TIMEOUT;
+  if (target) TerminateProcess(target, 0), CloseHandle(target);
+  if (outcome != sdlfe::RestartParent::kNotOurs) ok = false, std::printf("later start: outcome %d, want %d\n", outcome, int{sdlfe::RestartParent::kNotOurs});
+  if (!still_running) ok = false, std::printf("later start: it was closed\n");
+  return ok;
+}
+
+// A process id that names another program (here cmd.exe): left running, whatever its age.
 bool check_not_ours(const std::string& dir) {
   const std::string file = dir + "\\other.txt";
   DeleteFileA(file.c_str());
@@ -112,6 +144,11 @@ int main(int argc, char** argv) {
   if (mode == "--old-stuck" && argc == 3) return old_run(argv[2], true);
   if (mode == "--old-quick" && argc == 3) return old_run(argv[2], false);
   if (mode == "--new" && argc == 4) return new_run(std::strtoul(argv[2], nullptr, 10), argv[3]);
+  if (mode == "--new-later" && argc == 4) return new_run_later(argv[2], argv[3]);
+  if (mode == "--linger") {
+    Sleep(30000);  // the check closes it long before
+    return 0;
+  }
   const std::string dir = std::string(MW3_TEST_TMP) + "\\restart_parent";
   CreateDirectoryA(MW3_TEST_TMP, nullptr);
   CreateDirectoryA(dir.c_str(), nullptr);
@@ -121,6 +158,7 @@ int main(int argc, char** argv) {
   // its exit code is its own.
   if (!check_old(dir, false, sdlfe::RestartParent::kEnded, sdlfe::RestartParent::kGone, 0)) ok = false;
   if (!check_not_ours(dir)) ok = false;
+  if (!check_later(dir)) ok = false;
   std::puts(ok ? "restart parent checks passed" : "restart parent checks failed");
   return ok ? 0 : 1;
 }

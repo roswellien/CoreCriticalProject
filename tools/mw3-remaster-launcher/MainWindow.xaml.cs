@@ -1026,26 +1026,21 @@ namespace MW3RemasterLauncher
                 return;
             }
 
-            // A game the launcher lost track of (a restart it could not follow) may still be running:
-            // a second one would start beside it.
-            IReadOnlyList<int> running;
-            try
-            {
-                running = await System.Threading.Tasks.Task.Run(() =>
-                    NativeGameSession.RunningGames(NativeGameRunner.ProfilesRoot(_dataRoot)));
-            }
-            catch (Exception error) when (error is System.Management.ManagementException or
-                System.Runtime.InteropServices.COMException or UnauthorizedAccessException)
-            {
-                // The check is a guard, not a requirement: a PC where it cannot look still plays.
-                Debug.WriteLine("Running-game check failed: " + error.Message);
-                running = Array.Empty<int>();
-            }
+            // A game the launcher lost track of (a restart it could not follow) may still be running: a second
+            // one would start beside it. PLAY is busy from here, so a second click while the check runs does
+            // nothing (the guard at the top reads _launchPreparing). NativeGameRunner.Launch checks again for
+            // every launch; this one only gives PLAY a plain message instead of a launch error. The flag alone,
+            // not SetLaunchPreparing, which would also suspend the content report with nothing to bring it back.
+            _launchPreparing = true;
+            BtnLaunchGame.IsEnabled = false;
+            var running = await System.Threading.Tasks.Task.Run(() =>
+                NativeGameRunner.RunningGamesOrNone(_dataRoot, line => Debug.WriteLine(line)));
+            _launchPreparing = false;
             if (running.Count > 0)
             {
-                MessageBox.Show(this, "MechWarrior 3 is still running (process " + string.Join(", ", running) +
-                    "). Switch to it with Alt+Tab, or close it, before starting another.",
-                    "Game already running", MessageBoxButton.OK, MessageBoxImage.Information);
+                BtnLaunchGame.IsEnabled = true;
+                MessageBox.Show(this, NativeGameRunner.GameAlreadyRunningMessage(running), "Game already running",
+                    MessageBoxButton.OK, MessageBoxImage.Information);
                 return;
             }
 

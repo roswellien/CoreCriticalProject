@@ -45,6 +45,29 @@ public sealed class NativeGameRunner
     }
 
     public const string ProfileId = "native-preview";
+    /// <summary>
+    /// The MW3-RE games running on this launcher's profiles (NativeGameSession.RunningGames), or none when
+    /// the PC can't be asked: the check is a guard, and a PC where it cannot look still plays.
+    /// </summary>
+    public static IReadOnlyList<int> RunningGamesOrNone(string dataRoot, Action<string>? log)
+    {
+        try
+        {
+            return NativeGameSession.RunningGames(ProfilesRoot(dataRoot));
+        }
+        catch (Exception error) when (error is System.Management.ManagementException or
+            System.Runtime.InteropServices.COMException or UnauthorizedAccessException)
+        {
+            log?.Invoke("Running-game check skipped: " + error.Message);
+            return Array.Empty<int>();
+        }
+    }
+
+    public static string GameAlreadyRunningMessage(IReadOnlyList<int> running) =>
+        "MechWarrior 3 is still running (process " + string.Join(", ", running) + "). Switch to it with Alt+Tab, " +
+        "or close it, before starting another. If it has no window, end mw3.exe with that process number in " +
+        "Task Manager's Details tab.";
+
     // Every game's save folder, the standard profile's and each modular content profile's (ModProfiles.Launch).
     public static string ProfilesRoot(string dataRoot) => Path.GetFullPath(Path.Combine(dataRoot, "mw3-re", "profiles"));
     public static string StandardWriteDirectory(string dataRoot) =>
@@ -434,6 +457,10 @@ public sealed class NativeGameRunner
         LastSessionCompletion = null;
         LastRestartReplacementMissing = false;
         NativeSessionDiagnosticsBaseline? baseline = null;
+        // Every launch (PLAY, arena matches, replays) comes through here: never a second game beside one the
+        // launcher lost track of, for example after a restart it could not follow (issue 854).
+        var running = RunningGamesOrNone(_dataRoot, Log);
+        if (running.Count > 0) throw new InvalidOperationException(GameAlreadyRunningMessage(running));
         // Keep updates and pack changes out of the active MW3-RE session.
         var gate = GameUpdateGate.Acquire(_dataRoot);
         try

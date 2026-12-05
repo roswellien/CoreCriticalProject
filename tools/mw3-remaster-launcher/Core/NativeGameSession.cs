@@ -186,15 +186,25 @@ public static class NativeGameSession
         {
             using (process)
             {
-                var id = checked((int)(uint)process["ProcessId"]);
-                if (id == Environment.ProcessId || process["CommandLine"] is not string commandLine) continue;
-                var arguments = SplitCommandLine(commandLine);
-                if (arguments.Contains("--content-report")) continue;
-                var writeDirectory = ArgumentValue(arguments, "--write-dir");
-                if (writeDirectory == null || !Path.IsPathFullyQualified(writeDirectory)) continue;
-                var insideProfiles = (Path.TrimEndingDirectorySeparator(Path.GetFullPath(writeDirectory)) +
-                    Path.DirectorySeparatorChar).StartsWith(root, StringComparison.OrdinalIgnoreCase);
-                if (insideProfiles) found.Add(id);
+                // Any program's command line may hold --write-dir: one that can't be read or split is not a game.
+                try
+                {
+                    if (process["ProcessId"] is not uint rawId || process["CommandLine"] is not string commandLine) continue;
+                    var id = checked((int)rawId);
+                    if (id == Environment.ProcessId) continue;
+                    var arguments = SplitCommandLine(commandLine);
+                    if (arguments.Contains("--content-report")) continue;
+                    var writeDirectory = ArgumentValue(arguments, "--write-dir");
+                    if (writeDirectory == null || !Path.IsPathFullyQualified(writeDirectory)) continue;
+                    var insideProfiles = (Path.TrimEndingDirectorySeparator(Path.GetFullPath(writeDirectory)) +
+                        Path.DirectorySeparatorChar).StartsWith(root, StringComparison.OrdinalIgnoreCase);
+                    if (insideProfiles) found.Add(id);
+                }
+                catch (Exception error) when (error is Win32Exception or ArgumentException or NotSupportedException or
+                    IOException or OverflowException or ManagementException)
+                {
+                    // Skipped: it may have closed while being read, or its arguments are not a path.
+                }
             }
         }
         return found;

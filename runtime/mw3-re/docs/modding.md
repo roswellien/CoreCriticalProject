@@ -1380,7 +1380,9 @@ one ends:
   runs. The new start is therefore safe against it, whatever it is: it is
   told the old process's id (`MW3_RESTARTED_FROM` in its environment, set by
   `restart_into`; not an argument, so the start's arguments are untouched),
-  waits for that process to end (2 s at most), then tries the move up to 20
+  waits for that process to end (2 s at most) and closes it if it is still
+  there (`restart_parent.h`; issue 854: a playtester had two games running
+  after a MODS restart), then tries the move up to 20
   times 50 ms apart (a first start 5 times: a quick quit and start meets the
   same). The PC's finding (`restart_check`, 2026-11-10, three runs alike):
   with the first process already ended the move still went through only at
@@ -1392,7 +1394,10 @@ one ends:
   it"). Until now the move's result was not looked at and the log opened
   with "w", so a held log was overwritten. A restarted run's log says "mw3:
   started again from process N (waited for its end, M ms); the last log
-  moved at try T".
+  moved at try T"; instead of "waited for its end" it may say "already
+  gone", "still running after the wait: closed", "the id is now another
+  program's: left alone", or why the old process could not be opened or
+  closed.
 
 Nothing waits on the old process: the launcher ends at the game's first
 frame on Windows (`Launcher::watch_game`; it stays, waiting on the process,

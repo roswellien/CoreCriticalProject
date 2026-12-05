@@ -315,8 +315,11 @@ public static class NativeSessionChecks
             await gameProcess.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(15));
             await reportProcess.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(15));
         }
-        Assert(!NativeGameSession.RunningGames(profiles).Contains(gameProcess.Id), "running games: an ended game was still found");
-        Directory.Delete(root, true);
+        try
+        {
+            Assert(!NativeGameSession.RunningGames(profiles).Contains(gameProcess.Id), "running games: an ended game was still found");
+        }
+        finally { Directory.Delete(root, true); }
     }
 
     private static void AssertGateHeld(string root)

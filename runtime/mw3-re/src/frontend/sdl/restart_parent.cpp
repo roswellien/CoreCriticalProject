@@ -22,7 +22,10 @@ std::string RestartParent::words() const {
     case kEnded: return "waited for its end";
     case kClosed: return "still running after the wait: closed";
     case kNotOurs: return "the id is now another program's: left alone";
-    case kCouldNotClose: return "still running after the wait: could not be closed (error " + std::to_string(error) + ")";
+    case kCouldNotClose:
+      if (error == 0) return "still running after the wait: closed, but still there";
+      return "still running after the wait: could not be closed (error " + std::to_string(error) + ")";
+    case kCouldNotOpen: return "could not be opened (error " + std::to_string(error) + "): not waited for";
   }
   return "?";
 }
@@ -50,7 +53,16 @@ ULONGLONG created(HANDLE process) {
 RestartParent restart_wait_parent(unsigned long pid, unsigned long wait_ms) {
   RestartParent r;
   const HANDLE p = OpenProcess(SYNCHRONIZE | PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, static_cast<DWORD>(pid));
-  if (!p) return r;  // kGone
+  if (!p) {
+    // An id no process has answers ERROR_INVALID_PARAMETER: it had ended. Anything else (access denied) is a
+    // process still there that this one can't touch, and the log says so instead of "already gone".
+    const DWORD why = GetLastError();
+    if (why != ERROR_INVALID_PARAMETER) {
+      r.outcome = RestartParent::kCouldNotOpen;
+      r.error = why;
+    }
+    return r;
+  }
   // The id may have been given to another process since: only this program's file, started before this
   // process, is the one that started it.
   const std::wstring theirs = image_of(p), ours = image_of(GetCurrentProcess());
@@ -68,11 +80,18 @@ RestartParent restart_wait_parent(unsigned long pid, unsigned long wait_ms) {
   if (waited == WAIT_OBJECT_0) {
     r.outcome = RestartParent::kEnded;
   } else if (!TerminateProcess(p, static_cast<UINT>(kStartedAgainExit))) {
-    r.outcome = RestartParent::kCouldNotClose, r.error = GetLastError();
+    const DWORD why = GetLastError();
+    // It may have ended between the wait and the close (the close then fails): that is an end, not a failure.
+    if (WaitForSingleObject(p, 0) == WAIT_OBJECT_0) {
+      r.outcome = RestartParent::kEnded;
+    } else {
+      r.outcome = RestartParent::kCouldNotClose;
+      r.error = why;
+    }
   } else {
     // TerminateProcess returns before the process is gone: its window and handles go with it.
-    WaitForSingleObject(p, 2000);
-    r.outcome = RestartParent::kClosed;
+    const bool gone = WaitForSingleObject(p, 2000) == WAIT_OBJECT_0;
+    r.outcome = gone ? RestartParent::kClosed : RestartParent::kCouldNotClose;
   }
   r.waited_ms = static_cast<unsigned long>(GetTickCount64() - t0);
   CloseHandle(p);
