@@ -1265,24 +1265,16 @@ public:
   // canonical mission ID and the resolved campaign lighting/policy. Unknown or
   // failed identities clear any prior state (no stale profile).
   void mission_scene_changed(const ::platform::MissionIdentity& identity, bool world_loaded) override {
-    hemisphere_log_no_terrain();
-    terrain_albedo_ = {};
-    hemisphere_logged_ = false;
-    hemisphere_measuring_ = false;
     mission_world_loaded_ = world_loaded;
     mission_changed(identity);
   }
   void mission_changed(const ::platform::MissionIdentity &identity) override {
     VisualFloatScope fp_guard;
-    // A terrain colour belongs to one mission. mission_scene_changed() resets it
-    // on every load, restarts included; this covers a direct identity change.
-    if (identity.world_index != current_mission_identity_.world_index ||
-        identity.number != current_mission_identity_.number) {
-      hemisphere_log_no_terrain();
-      terrain_albedo_ = {};
-      hemisphere_logged_ = false;
-      hemisphere_measuring_ = false;
-    }
+    // The same mission identity can be loaded with fresh scene resources.
+    hemisphere_log_no_terrain();
+    terrain_albedo_ = {};
+    hemisphere_logged_ = false;
+    hemisphere_measuring_ = false;
     // Drop unsubmitted CPU work before the old drain path can publish it. The
     // metadata notification restores identity after invalidation; a detached
     // renderer must never touch another receiver's queue.
@@ -1345,10 +1337,6 @@ public:
         MW3_LOG(I, "[HEMISPHERE] id=%s off reason=%s\n",
                 lighting_id.empty() ? "(empty)" : lighting_id.c_str(), off_reason);
         hemisphere_logged_ = true;
-      }
-      if (terrain_albedo_.frozen()) {
-        lighting_.ground_albedo = terrain_albedo_.albedo();
-        lighting_.ground_albedo_known = true;
       }
     }
     mw34::sun::hemisphere_colours(lighting_);
@@ -1880,11 +1868,11 @@ public:
     local_native_.clear();
   }
   void end_scene() override {
+    if (hemisphere_requested_)
+      hemisphere_finish_frame();
     flush();
     complete_local_light_packets();
     local_active_ = false;
-    if (hemisphere_requested_)
-      hemisphere_finish_frame();
   }
 
   void begin_gameplay_world() override {
@@ -1990,6 +1978,8 @@ private:
     // The scene is empty here, so releasing skin slots cannot split a draw.
     retire_skin_textures();
     complete_local_light_packets();
+    terrain_albedo_.discard_sample();
+    hemisphere_scene_submitted_ = false;
     ensure_extent();
     // Cleanup once per scene instead of scanning the preloaded cache per draw.
     prune_native_geometry();
@@ -2083,6 +2073,8 @@ private:
     scene_ = {};
     pending_local_packets_.clear();
     pending_local_bytes_ = 0;
+    terrain_albedo_.discard_sample();
+    hemisphere_scene_submitted_ = false;
     submitted_textures_.clear();
     receipts_to_restore_.clear();
     invalidate_scene_bindings();
@@ -2301,6 +2293,7 @@ private:
       const auto &tex_entry = textures_.at(state.texture);
       const auto key = tex_entry.surface_key;
       const auto epoch = tex_entry.group_load_epoch;
+      const auto texture_version = tex_entry.version;
       const auto tex_name = tex_entry.name;
       if (epoch == group_load_epoch_ && key.hash != 0) {
         const bool apply_sun_lighting = !state.blend && !state.multiply;
@@ -2324,6 +2317,7 @@ private:
           draw.sun_tl = capture_tl_view();
         if (hemisphere_requested_ && hemisphere_measuring_ &&
             !terrain_albedo_.frozen() && !lab_preview_lighting_ &&
+            producer_view_.purpose != ::platform::ProducerPurpose::WorldZoom &&
             apply_sun_lighting && !hud && !depth_only &&
             primitive != Primitive::kPoints && projection.near_z > 0 &&
             projection.fx_near > 0 && projection.fy_near > 0 &&
@@ -2355,7 +2349,7 @@ private:
               return;
             // Native backface() uses (v0-v1) x (v2-v1). Reverse its
             // clockwise order for the helper's right-handed edge cross.
-            terrain_albedo_.add_triangle(state.texture,
+            terrain_albedo_.add_triangle(state.texture, texture_version,
                 world_position(vertices[first]), world_position(vertices[third]),
                 world_position(vertices[second]));
           };
@@ -2363,9 +2357,10 @@ private:
             for (int index = 1; index + 1 < count; ++index)
               measure_triangle(0, index, index + 1);
           } else if (primitive == Primitive::kStrip) {
-            for (int index = 0; index + 2 < count; ++index)
-              measure_triangle(index + (index & 1), index + 1 - (index & 1),
-                               index + 2);
+            for (int index = 0; index + 2 < count; ++index) {
+              const auto triangle = mw34::sun::native_strip_triangle(index, count);
+              measure_triangle(triangle[0], triangle[1], triangle[2]);
+            }
           }
         }
         const auto &proj = projection;
@@ -2874,16 +2869,21 @@ private:
   }
 
   void hemisphere_finish_frame() {
-    if (!hemisphere_measuring_ || lab_preview_lighting_ || terrain_albedo_.frozen())
+    if (terrain_albedo_.frozen())
       return;
+    if (!renderer_ || producer_failed_ || !hemisphere_measuring_ ||
+        lab_preview_lighting_ || hemisphere_scene_submitted_) {
+      terrain_albedo_.discard_sample();
+      return;
+    }
     VisualFloatScope float_scope;
-    if (!terrain_albedo_.freeze([&](int handle) -> const std::vector<std::uint32_t> & {
-          return textures_.at(handle).pixels;
-        }))
+    if (!terrain_albedo_.freeze([&](int handle) -> const Texture & { return textures_.at(handle); }))
       return;
-    // Settings are shared with the render worker. Finish every packet using
-    // flat fill before publishing the measured colours for subsequent frames.
-    drain();
+    // Publish before submitting the measured world, so the fade still and its
+    // cockpit share one fill. A scene that submitted draws early keeps flat
+    // fill throughout. Drain only the worker, leaving this scene queued here.
+    if (worker_)
+      worker_->drain();
     lighting_.ground_albedo = terrain_albedo_.albedo();
     lighting_.ground_albedo_known = true;
     lighting_.hemisphere = true;
@@ -3663,7 +3663,7 @@ private:
   // Producer-owned handles and areas; texels are borrowed only at frame freeze.
   mw34::sun::TerrainAlbedo terrain_albedo_;
   std::string hemisphere_lighting_id_;
-  bool hemisphere_measuring_{}, hemisphere_logged_{};
+  bool hemisphere_measuring_{}, hemisphere_logged_{}, hemisphere_scene_submitted_{};
   bool lab_preview_lighting_{};
   std::shared_ptr<const ::platform::prepared::EnvironmentSelection>
       environment_;

@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <map>
 #include <string_view>
+#include <utility>
 
 namespace mw34::sun {
 
@@ -16,15 +17,23 @@ inline bool hemisphere_mission_requested(bool requested, bool profile_active,
   return requested && profile_active && !campaign::sealed_mission(mission_id);
 }
 
-// Producer-owned mission measurement. Texture handles own no pixels here;
-// freeze borrows each contributing texture only while computing its mean.
+// The native model path reverses the strip's vertices. Even-length strips
+// then have the opposite winding from the split triangles in gmod_draw.
+inline std::array<int, 3> native_strip_triangle(int index, int vertex_count) {
+  const int swap = (index + (vertex_count % 2 == 0)) & 1;
+  return {index + swap, index + 1 - swap, index + 2};
+}
+
+// Keep one scene's worth of projected area and freeze the first usable
+// measurement for the mission. A slot and upload version identify its texels.
 class TerrainAlbedo {
 public:
   // Squared world units: a 10-by-10 patch rejects tiny isolated triangles.
   // Partition cell dimensions are mission data, so this is a fixed area floor.
   static constexpr double minimum_area = 100.;
 
-  void add_triangle(int texture, const std::array<float, 3> &first,
+  void add_triangle(int texture, std::uint64_t version,
+                    const std::array<float, 3> &first,
                     const std::array<float, 3> &second,
                     const std::array<float, 3> &third) {
     if (frozen_)
@@ -44,24 +53,34 @@ public:
         face_normal[1] / normal_length <= .7)
       return;
     const double projected_area = face_normal[1] * .5;
-    projected_areas_[texture] += projected_area;
+    projected_areas_[{texture, version}] += projected_area;
     total_area_ += projected_area;
   }
 
-  template <class TexturePixels> bool freeze(TexturePixels pixels) {
+  void discard_sample() {
+    if (!frozen_) {
+      projected_areas_.clear();
+      total_area_ = 0.;
+    }
+  }
+
+  template <class TextureLookup> bool freeze(TextureLookup lookup_texture) {
     if (frozen_)
       return false;
-    ++frames_;
-    if (total_area_ <= minimum_area)
+    if (total_area_ <= minimum_area) {
+      discard_sample();
       return false;
+    }
     std::array<double, 3> weighted_colour{};
-    // A texture released since it was drawn has no texels left. Leave it out
-    // rather than fail: a failure here would repeat on every later frame.
     double measured_area = 0.;
-    for (const auto &[texture, projected_area] : projected_areas_) {
-      const auto &texels = pixels(texture);
-      if (texels.empty())
+    std::size_t measured_textures = 0;
+    for (const auto &[sample, projected_area] : projected_areas_) {
+      const auto &[handle, version] = sample;
+      const auto &texture = lookup_texture(handle);
+      const auto &texels = texture.pixels;
+      if (texture.version != version || texels.empty())
         continue;
+      ++measured_textures;
       measured_area += projected_area;
       std::array<double, 3> linear_sum{};
       for (std::uint32_t texel : texels) {
@@ -78,26 +97,32 @@ public:
       for (unsigned channel = 0; channel < 3; ++channel)
         weighted_colour[channel] += linear_sum[channel] * texture_weight;
     }
-    if (measured_area <= minimum_area)
+    if (measured_area <= minimum_area) {
+      discard_sample();
       return false;
+    }
     for (unsigned channel = 0; channel < 3; ++channel)
       albedo_[channel] = float(weighted_colour[channel] / measured_area);
     frozen_ = true;
+    total_area_ = measured_area;
+    measured_textures_ = measured_textures;
+    projected_areas_.clear();
     return true;
   }
 
   bool frozen() const { return frozen_; }
   const std::array<float, 3> &albedo() const { return albedo_; }
   double area() const { return total_area_; }
-  std::size_t texture_count() const { return projected_areas_.size(); }
-  unsigned frames() const { return frames_; }
+  std::size_t texture_count() const {
+    return frozen_ ? measured_textures_ : projected_areas_.size();
+  }
 
 private:
-  std::map<int, double> projected_areas_;
+  std::map<std::pair<int, std::uint64_t>, double> projected_areas_;
   double total_area_{};
+  std::size_t measured_textures_{};
   std::array<float, 3> albedo_{};
   bool frozen_{};
-  unsigned frames_{};
 };
 
 } // namespace mw34::sun

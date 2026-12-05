@@ -81,7 +81,8 @@ struct CoreCriticalAssets {
   std::string skin_catalog;
   bool sun_explicit = false;
   std::string lighting = "off", sun_azimuth = "45", sun_elevation = "35";
-  bool hemisphere = true;
+  bool hemisphere_explicit = false, hemisphere = true;
+  bool hemisphere_gains_explicit = false;
   float hemisphere_sky_gain = 1.f, hemisphere_ground_gain = 1.f;
   bool sun_test_explicit = false;
   std::string sun_test_strength = "0", sun_test_ambient = "0",
@@ -97,7 +98,8 @@ struct CoreCriticalAssets {
   // supports vertical synchronization without requiring a Core Critical Vulkan backend.
   bool empty() const {
     return environment_packs.empty() && !environment_packs_explicit &&
-           !environment && !sun_explicit && !sun_test_explicit && hemisphere &&
+           !environment && !sun_explicit && !sun_test_explicit &&
+           !hemisphere_explicit && hemisphere && !hemisphere_gains_explicit &&
            hemisphere_sky_gain == 1.f && hemisphere_ground_gain == 1.f &&
            !sun_shadows_explicit && !dynamic_lighting_explicit && !water_detail_explicit &&
            !cloud_detail_explicit && !effect_lights && !fixture_lights &&

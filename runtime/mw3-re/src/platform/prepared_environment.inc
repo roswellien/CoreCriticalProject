@@ -203,11 +203,14 @@ float env_float(const EJson &j, double min_val, double max_val) {
   return static_cast<float>(value);
 }
 bool env_region_mission(const std::string &region, const std::string &mission) {
+  if (mission.size() != 4 || mission[2] != 'm' || mission[3] < '1')
+    return false;
+  if (region == "training")
+    return mission[0] == 't' && mission[1] == '1' && mission[3] <= '4';
   if (region.size() != 10 || region.substr(0, 9) != "operation")
     return false;
   const char op = region[9];
-  return mission.size() == 4 && mission[0] == 'c' && mission[1] == op &&
-         mission[2] == 'm' && mission[3] >= '1' &&
+  return op >= '1' && op <= '4' && mission[0] == 'c' && mission[1] == op &&
          mission[3] <= (op < '3' ? '4' : '6');
 }
 void env_lighting(const efs::path &path, const std::string &region,

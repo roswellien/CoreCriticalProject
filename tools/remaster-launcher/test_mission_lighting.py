@@ -1,7 +1,9 @@
 """Pack lighting selection, validation, relocation and native wire inputs."""
+import ast
 import copy
 import json
 from pathlib import Path
+import re
 import struct
 import subprocess
 import sys
@@ -34,7 +36,7 @@ def attach(root, operation, ambient=None):
 
 
 class MissionLightingTests(unittest.TestCase):
-    def test_approved_outdoor_defaults_match_pack_and_code(self):
+    def test_approved_outdoor_defaults_match_pack(self):
         # Independent owner-approved values from the 2026-12-04 tuning session.
         expected = {
             'c1m1': (3.20, .40), 'c1m2': (.90, .16), 'c1m3': (.50, .45),
@@ -48,17 +50,31 @@ class MissionLightingTests(unittest.TestCase):
         self.assertEqual(set(expected), {
             ident for ident, settings in AUTHORED.items() if not settings['is_interior']
         })
-        header = (Path(__file__).resolve().parents[2] /
-                  'runtime/mw3-re/src/frontend/core_critical/renderer/campaign_lighting.hpp')
-        lines = header.read_text(encoding='utf-8').splitlines()
         for ident, (sun, fill) in expected.items():
             with self.subTest(mission=ident):
                 self.assertEqual(AUTHORED[ident]['sun_strength'], sun)
                 self.assertEqual(AUTHORED[ident]['ambient_strength'], fill)
-                start = next(index for index, line in enumerate(lines)
-                             if line.strip() == '{"' + ident + '",')
-                self.assertEqual(float(lines[start + 9].strip().split('f')[0]), sun)
-                self.assertEqual(float(lines[start + 11].strip().split('f')[0]), fill)
+
+    def test_all_mission_fields_match_builtin_database(self):
+        header = (Path(__file__).resolve().parents[2] /
+                  'runtime/mw3-re/src/frontend/core_critical/renderer/campaign_lighting.hpp')
+        source = header.read_text(encoding='utf-8')
+        database = source.split('static const std::vector<MissionEnvironment> db = {', 1)[1]
+        database = database.split('};', 1)[0]
+        # The authored initializer contains only strings, numbers, flags and nested lists.
+        database = re.sub(r'//[^\n]*', '', database)
+        database = re.sub(r'(?<=\d)f\b', '', database)
+        database = re.sub(r'\b(true|false)\b', lambda match: match[0].title(), database)
+        rows = ast.literal_eval('[' + database.replace('{', '[').replace('}', ']') + ']')
+        self.assertCountEqual([row[0] for row in rows], AUTHORED.keys())
+        shared_fields = [name for name, *_ in FIELDS] + ['env_lights']
+        for ident, *row in rows:
+            # Skip operation, mission number and the three descriptive strings.
+            # The optional trailing disc width has no pack field.
+            values = row[5:]
+            with self.subTest(mission=ident):
+                self.assertIn(len(values), (len(shared_fields), len(shared_fields) + 1))
+                self.assertEqual(dict(zip(shared_fields, values)), AUTHORED[ident])
 
     def test_current_authored_values_and_wire(self):
         for operation in ('operation1','operation2','operation3','operation4'):

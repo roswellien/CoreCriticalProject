@@ -717,6 +717,7 @@ bool parse(int argc, char** argv, Args& a) {
         std::fprintf(stderr, "--cc-hemisphere supports on or off\n");
         return false;
       }
+      a.cc_assets.hemisphere_explicit = true;
       a.cc_assets.hemisphere = value == "on";
     } else if (s == "--cc-hemisphere-gains") {
       if (!next(2)) {
@@ -735,6 +736,7 @@ bool parse(int argc, char** argv, Args& a) {
         }
         gain = static_cast<float>(parsed);
       }
+      a.cc_assets.hemisphere_gains_explicit = true;
       a.cc_assets.hemisphere_sky_gain = gains[0];
       a.cc_assets.hemisphere_ground_gain = gains[1];
     } else if (s == "--cc-dynamic-lighting" && next(1)) {

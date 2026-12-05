@@ -4346,27 +4346,34 @@ void check_hemisphere_albedo() {
   mw34::sun::TerrainAlbedo measurement;
   // RGBA8 red occupies the low byte. The black texel has zero alpha so the
   // fixture also pins that albedo averaging does not use coverage weighting.
-  const std::vector<std::uint32_t> first_pixels{0xffff0a80u, 0x00000000u};
-  const std::vector<std::uint32_t> second_pixels{0xff0a80ffu};
+  struct TestTexture {
+    std::uint64_t version;
+    std::vector<std::uint32_t> pixels;
+  };
+  const TestTexture first_texture{1, {0xffff0a80u, 0x00000000u}};
+  const TestTexture second_texture{1, {0xff0a80ffu}};
   unsigned texture_reads = 0;
-  const auto pixels = [&](int handle) -> const std::vector<std::uint32_t> & {
+  const auto pixels = [&](int handle) -> const TestTexture & {
     ++texture_reads;
     require(handle == 1 || handle == 2, "Down-facing texture must never contribute");
-    return handle == 1 ? first_pixels : second_pixels;
+    return handle == 1 ? first_texture : second_texture;
   };
   const std::array<float, 3> origin{};
-  measurement.add_triangle(1, origin, {0.f, 0.f, 8.f}, {10.f, 0.f, 0.f});
-  require(measurement.area() == 40. && !measurement.freeze(pixels) &&
-              !measurement.frozen() && texture_reads == 0 && measurement.frames() == 1,
-          "Albedo must not read texels or freeze below the projected-area threshold");
-  measurement.add_triangle(3, origin, {100.f, 0.f, 0.f}, {0.f, 0.f, 100.f});
-  measurement.add_triangle(3, origin, {0.f, 0.f, 8.f}, {10.f, 20.f, 0.f});
-  measurement.add_triangle(3, origin, origin, origin);
+  for (int frame = 0; frame < 4; ++frame) {
+    measurement.add_triangle(1, 1, origin, {0.f, 0.f, 8.f}, {10.f, 0.f, 0.f});
+    require(measurement.area() == 40. && !measurement.freeze(pixels) &&
+                measurement.area() == 0. && !measurement.frozen() && texture_reads == 0,
+            "Repeated sub-threshold scenes must not accumulate area or read texels");
+  }
+  measurement.add_triangle(1, 1, origin, {0.f, 0.f, 8.f}, {10.f, 0.f, 0.f});
+  measurement.add_triangle(3, 1, origin, {100.f, 0.f, 0.f}, {0.f, 0.f, 100.f});
+  measurement.add_triangle(3, 1, origin, {0.f, 0.f, 8.f}, {10.f, 20.f, 0.f});
+  measurement.add_triangle(3, 1, origin, origin, origin);
   require(measurement.area() == 40. && measurement.texture_count() == 1,
           "Down-facing, steep and degenerate triangles must contribute no area");
   // The slope has 120 square units of horizontal area and 144.22 of surface
   // area: a 1:3 weight distinguishes projection from full triangle area.
-  measurement.add_triangle(2, origin, {0.f, 0.f, 8.f}, {30.f, 20.f, 0.f});
+  measurement.add_triangle(2, 1, origin, {0.f, 0.f, 8.f}, {30.f, 20.f, 0.f});
   require(measurement.area() == 160. && measurement.texture_count() == 2 &&
               measurement.freeze(pixels) && measurement.frozen(),
           "Sufficient up-facing projected area must freeze the two-texture average");
@@ -4381,34 +4388,52 @@ void check_hemisphere_albedo() {
             "Albedo must average linear texels, then weight each texture by projected area");
   const auto frozen_albedo = measurement.albedo();
   const unsigned reads_at_freeze = texture_reads;
-  measurement.add_triangle(2, origin, {0.f, 0.f, 100.f}, {100.f, 0.f, 0.f});
+  measurement.add_triangle(2, 1, origin, {0.f, 0.f, 100.f}, {100.f, 0.f, 0.f});
   require(!measurement.freeze(pixels) && measurement.area() == 160. &&
               measurement.albedo() == frozen_albedo && texture_reads == reads_at_freeze,
           "Frozen albedo must neither rescan texels nor accept later geometry");
   mw34::sun::TerrainAlbedo boundary;
-  boundary.add_triangle(1, origin, {0.f, 0.f, 10.f}, {20.f, 0.f, 0.f});
+  boundary.add_triangle(1, 1, origin, {0.f, 0.f, 10.f}, {20.f, 0.f, 0.f});
   require(boundary.area() == mw34::sun::TerrainAlbedo::minimum_area &&
               !boundary.freeze(pixels),
           "Albedo freeze requires area strictly above the threshold");
-  boundary.add_triangle(1, origin, {0.f, 0.f, 1.f}, {1.f, 0.f, 0.f});
+  boundary.add_triangle(1, 1, origin, {0.f, 0.f, 10.f}, {21.f, 0.f, 0.f});
   require(boundary.freeze(pixels), "Albedo must freeze once the threshold is crossed");
-  // A texture released after it was drawn returns no texels. It must be left
-  // out of the average, not block every later freeze attempt.
-  const std::vector<std::uint32_t> released_pixels;
-  const auto pixels_with_release = [&](int handle) -> const std::vector<std::uint32_t> & {
-    return handle == 4 ? released_pixels : second_pixels;
+  // A released, reused or updated slot no longer owns the sampled upload.
+  const TestTexture current_upload{2, {0xff0a80ffu}};
+  const TestTexture reused_slot{3, {0xff000000u}};
+  const TestTexture released_slot{};
+  const auto current_pixels = [&](int handle) -> const TestTexture & {
+    if (handle == 2)
+      return current_upload;
+    return handle == 4 ? reused_slot : released_slot;
   };
-  mw34::sun::TerrainAlbedo released;
-  released.add_triangle(4, origin, {0.f, 0.f, 10.f}, {30.f, 0.f, 0.f});
-  require(!released.freeze(pixels_with_release) && !released.frozen(),
-          "Released textures alone must not freeze an albedo");
-  released.add_triangle(2, origin, {0.f, 0.f, 10.f}, {30.f, 0.f, 0.f});
+  mw34::sun::TerrainAlbedo changed;
+  changed.add_triangle(2, 1, origin, {0.f, 0.f, 10.f}, {30.f, 0.f, 0.f});
+  changed.add_triangle(4, 1, origin, {0.f, 0.f, 10.f}, {30.f, 0.f, 0.f});
+  changed.add_triangle(5, 1, origin, {0.f, 0.f, 10.f}, {30.f, 0.f, 0.f});
+  require(!changed.freeze(current_pixels) && changed.area() == 0.,
+          "Stale texture uploads must not satisfy the area floor");
+  changed.add_triangle(2, 1, origin, {0.f, 0.f, 10.f}, {30.f, 0.f, 0.f});
+  changed.add_triangle(2, 2, origin, {0.f, 0.f, 10.f}, {30.f, 0.f, 0.f});
   const std::array<double, 3> second_texture_linear{1., .21586050011389926,
                                                     .003035269835488375};
-  require(released.freeze(pixels_with_release), "A released texture must not block the freeze");
+  require(changed.freeze(current_pixels) && changed.texture_count() == 1 &&
+              changed.area() == 150.,
+          "Only current texture uploads must count toward frozen area");
   for (unsigned channel = 0; channel < 3; ++channel)
-    require(std::abs(released.albedo()[channel] - second_texture_linear[channel]) < 1e-6,
-            "A released texture's area must not dilute the remaining textures' average");
+    require(std::abs(changed.albedo()[channel] - second_texture_linear[channel]) < 1e-6,
+            "Stale upload area must not dilute the surviving texture average");
+
+  // Compare the original split triangle's winding against the unsplit order.
+  for (int count : {4, 5}) {
+    for (int third = count - 1; third >= 2; --third) {
+      const int odd = (count - third) & 1;
+      const std::array<int, 3> split{third - odd - 1, odd + third - 2, third};
+      require(mw34::sun::native_strip_triangle(third - 2, count) == split,
+              "Unsplit strip must preserve the native split triangle winding");
+    }
+  }
   std::fprintf(stderr, "check_hemisphere_albedo: passed\n");
 }
 
@@ -4416,7 +4441,8 @@ void check_hemisphere_display_ambient() {
   using namespace mw34::campaign;
   mw34::sun::Settings base{};
   base.enabled = true;
-  const std::pair<const char *, float> cases[] = {{"c1m1", 1.f}, {"c1m2", 1.4f}};
+  const std::pair<const char *, float> cases[] = {
+      {"c1m1", 1.f}, {"c1m2", 1.4f}, {"c1m3", 11.023497f}};
   for (const auto &[mission_id, multiplier] : cases) {
     auto settings = mission_sun_settings(base, resolve_mission_lighting(mission_id),
                                          true, false, nullptr, mission_id);
@@ -4427,12 +4453,19 @@ void check_hemisphere_display_ambient() {
     const auto sdr = mw34::sun::display_ambient(settings, true, false);
     const auto hdr = mw34::sun::display_ambient(settings, true, true);
     const auto lighting_off = mw34::sun::display_ambient(settings, false, false);
+    auto direct_only = settings;
+    direct_only.ambient = 0.f;
+    mw34::sun::hemisphere_colours(direct_only);
+    const auto direct_sdr = mw34::sun::display_ambient(direct_only, true, false);
+    require(direct_only.hemisphere_ground == direct_sdr.hemisphere_ground,
+            "SDR must preserve direct sun bounce without sky fill");
     for (unsigned channel = 0; channel < 3; ++channel) {
+      const float sky_bounce = sdr.hemisphere_sky[channel] * settings.ground_albedo[channel];
       require(sdr.hemisphere_sky[channel] ==
                   settings.hemisphere_sky[channel] * 1.2f * multiplier &&
-                  sdr.hemisphere_ground[channel] ==
-                  settings.hemisphere_ground[channel] * 1.2f * multiplier,
-              "SDR must apply both ambient factors to sky and ground fill");
+                  std::abs(sdr.hemisphere_ground[channel] -
+                           (direct_only.hemisphere_ground[channel] + sky_bounce)) < 1e-6f,
+              "SDR must boost sky fill and its bounce while preserving direct sun bounce");
     }
     require(sdr.ambient == settings.ambient * 1.2f * multiplier &&
                 sdr.sdr_shadow_lift == .78f &&
@@ -4834,6 +4867,12 @@ void check_campaign_lighting_and_policy() {
                   default_assets.hemisphere_sky_gain == 1.f &&
                   default_assets.hemisphere_ground_gain == 1.f,
               "Default CoreCriticalAssets must remain empty with unit hemisphere gains");
+      auto explicit_defaults = default_assets;
+      explicit_defaults.hemisphere_explicit = true;
+      require(!explicit_defaults.empty(), "Explicit hemisphere on requires Core Critical");
+      explicit_defaults = default_assets;
+      explicit_defaults.hemisphere_gains_explicit = true;
+      require(!explicit_defaults.empty(), "Explicit unit hemisphere gains require Core Critical");
       auto off_assets = default_assets;
       off_assets.hemisphere = false;
       require(!off_assets.empty() &&
