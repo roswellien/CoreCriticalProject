@@ -188,6 +188,10 @@ public partial class MainWindow
 
         CancellationTokenSource? transfer = null;
         var closeAfterCancel = false;
+        // Progress<T> posts to the UI thread asynchronously, so a report can arrive after the
+        // operation has finished. Each operation's callbacks remember the number it started with,
+        // and every finish bumps it, so a late report can't overwrite the final message.
+        var operation = 0;
         window.Closing += (_, e) =>
         {
             // Installing swaps pack folders and must finish. A download can stop at any point
@@ -203,22 +207,44 @@ public partial class MainWindow
                 transfer.Cancel();
             }
         };
+        selector.SelectionChanged += (_, _) => openPage.Visibility = Visibility.Collapsed;
 
         void SetBusy(bool busy)
         {
             selector.IsEnabled = update.IsEnabled = fromFile.IsEnabled = !busy && selector.SelectedIndex >= 0;
-            cancel.Visibility = busy && !_assetInstallActive ? Visibility.Visible : Visibility.Collapsed;
+            cancel.Visibility = busy && transfer != null ? Visibility.Visible : Visibility.Collapsed;
             bar.Visibility = busy ? Visibility.Visible : Visibility.Collapsed;
+        }
+
+        // Only the install step changes the pack folder, so only it marks the launcher busy.
+        // The update window is modal, so nothing else can start in the meantime.
+        void BeginInstall()
+        {
+            _assetInstallActive = true;
+            cancel.Visibility = Visibility.Collapsed;
+            bar.IsIndeterminate = true;
+            status.Text = "Installing…";
+            ValidateGamePath();
+        }
+
+        // Must run before RefreshPackLibrary, which disables the library buttons while busy.
+        void EndInstall()
+        {
+            if (!_assetInstallActive) return;
+            _assetInstallActive = false;
+            _assetInstallSequence++;
         }
 
         void Installed(AssetPackUpdateChoice choice, PackManifest pack, List<string> order)
         {
+            EndInstall();
             _packMgr.RefreshPacks(order);
             RefreshPackLibrary();
             UpdateSummaryDisplay();
             options.Remove(choice);
             selector.ItemsSource = options.ToArray();
             selector.SelectedIndex = options.Count > 0 ? 0 : -1;
+            openPage.Visibility = Visibility.Collapsed;
             TxtAssetUpdateAvailability.Text = options.Count switch
             {
                 0 => "",
@@ -228,13 +254,15 @@ public partial class MainWindow
             status.Text = $"Updated {pack.Name} to {pack.Version}.";
         }
 
-        var installProgress = new Progress<PackInstallProgress>(value =>
+        IProgress<T> ProgressFor<T>(int started, Action<T> show) =>
+            new Progress<T>(value => { if (started == operation) show(value); });
+
+        void ShowInstall(PackInstallProgress value)
         {
-            cancel.Visibility = Visibility.Collapsed;
             bar.IsIndeterminate = value.TotalBytes <= 0;
             if (value.TotalBytes > 0) bar.Value = value.Percent;
             status.Text = value.TotalBytes > 0 ? $"{value.Stage} · {value.Percent:F0}%" : value.Stage;
-        });
+        }
 
         update.Click += async (_, _) =>
         {
@@ -242,50 +270,55 @@ public partial class MainWindow
                 _assetInstallActive) return;
             using var cancellation = new CancellationTokenSource();
             transfer = cancellation;
+            var started = ++operation;
             openPage.Visibility = Visibility.Collapsed;
             SetBusy(true);
             bar.IsIndeterminate = true;
             status.Text = "Connecting…";
             var speed = new TransferSpeed();
-            var downloadProgress = new Progress<UpdateTransferProgress>(value =>
-                ShowTransfer(value, speed, bar, status));
+            var downloadProgress = ProgressFor<UpdateTransferProgress>(started,
+                value => ShowTransfer(value, speed, bar, status));
+            var installProgress = ProgressFor<PackInstallProgress>(started, ShowInstall);
             try
             {
                 var order = _settingsMgr.Current.ActivePacks.ToList();
-                // Only the install step changes the pack folder, so only it marks the launcher
-                // busy. The update window is modal, so nothing else can start in the meantime.
-                var installStep = new Progress<PackInstallProgress>(value =>
-                {
-                    if (!_assetInstallActive)
-                    {
-                        _assetInstallActive = true;
-                        ValidateGamePath();
-                    }
-                    ((IProgress<PackInstallProgress>)installProgress).Report(value);
-                });
-                var pack = await service.DownloadAndInstallAsync(choice.Release.Id, downloadProgress,
-                    installStep, cancellation.Token);
+                // Run on the thread pool: the downloader hashes the whole multi-GB archive
+                // synchronously, which would freeze this window. The Progress objects were created
+                // here, so their updates still come back to the UI thread.
+                var archive = await Task.Run(() => service.DownloadAsync(choice.Release.Id,
+                    downloadProgress, cancellation.Token), CancellationToken.None);
+                // A cancel that arrived as the download finished still wins: nothing installs.
+                cancellation.Token.ThrowIfCancellationRequested();
+
+                // From here on the work can't be cancelled, so mark the install before it starts.
+                transfer = null;
+                BeginInstall();
+                var pack = await Task.Run(() =>
+                    service.InstallDownloadedUpdate(choice.Release.Id, archive, installProgress));
+                operation++;
                 Installed(choice, pack, order);
             }
             catch (OperationCanceledException) when (cancellation.IsCancellationRequested)
             {
+                operation++;
                 status.Text = "Download paused. It resumes from where it stopped next time.";
             }
             catch (UpdateSignInRequiredException)
             {
+                operation++;
                 status.Text = "This update is still on the private playtest site, which needs a browser " +
                     "sign-in. Open the download page, save the file, then use Install from file….";
                 openPage.Visibility = Visibility.Visible;
             }
-            catch (Exception error) { status.Text = error.Message; }
+            catch (Exception error)
+            {
+                operation++;
+                status.Text = error.Message;
+            }
             finally
             {
                 transfer = null;
-                if (_assetInstallActive)
-                {
-                    _assetInstallActive = false;
-                    _assetInstallSequence++;
-                }
+                EndInstall();
                 SetBusy(false);
                 ValidateGamePath();
                 if (closeAfterCancel) window.Close();
@@ -316,22 +349,27 @@ public partial class MainWindow
                 Filter = "MechWarrior 3 packs (*.mw3pack)|*.mw3pack"
             };
             if (picker.ShowDialog(window) != true) return;
-            _assetInstallActive = true;
+            var started = ++operation;
+            var installProgress = ProgressFor<PackInstallProgress>(started, ShowInstall);
             SetBusy(true);
-            bar.IsIndeterminate = true;
+            BeginInstall();
             status.Text = "Checking the archive…";
             try
             {
                 var order = _settingsMgr.Current.ActivePacks.ToList();
                 var pack = await Task.Run(() =>
                     service.InstallDownloaded(choice.Release.Id, picker.FileName, installProgress));
+                operation++;
                 Installed(choice, pack, order);
             }
-            catch (Exception error) { status.Text = error.Message; }
+            catch (Exception error)
+            {
+                operation++;
+                status.Text = error.Message;
+            }
             finally
             {
-                _assetInstallActive = false;
-                _assetInstallSequence++;
+                EndInstall();
                 SetBusy(false);
                 ValidateGamePath();
             }
@@ -339,28 +377,35 @@ public partial class MainWindow
         window.ShowDialog();
     }
 
-    /// <summary>Smooths the transfer rate over a few seconds so the estimate doesn't jitter.</summary>
+    /// <summary>
+    /// Measures the transfer rate over each 0.2 s display interval and smooths it, so the
+    /// estimate neither jitters nor jumps when reports arrive in bursts.
+    /// </summary>
     private sealed class TransferSpeed
     {
         private readonly Stopwatch _clock = Stopwatch.StartNew();
-        private long _lastBytes = -1;
-        private double _lastSeconds;
-        private double _lastShownSeconds = -1;
+        private long _windowBytes = -1;
+        private double _windowStartSeconds;
         public double BytesPerSecond { get; private set; }
 
-        /// <summary>Returns false when the screen was updated less than 0.2 s ago.</summary>
+        /// <summary>Returns true when a new interval has passed and the screen should update.</summary>
         public bool Sample(long bytes)
         {
             var now = _clock.Elapsed.TotalSeconds;
-            if (_lastBytes >= 0 && now > _lastSeconds)
+            // A restarted transfer starts again from a lower byte count; start measuring afresh.
+            if (_windowBytes < 0 || bytes < _windowBytes)
             {
-                var instant = (bytes - _lastBytes) / (now - _lastSeconds);
-                BytesPerSecond = BytesPerSecond <= 0 ? instant : BytesPerSecond * 0.9 + instant * 0.1;
+                _windowBytes = bytes;
+                _windowStartSeconds = now;
+                BytesPerSecond = 0;
+                return true;
             }
-            _lastBytes = bytes;
-            _lastSeconds = now;
-            if (now - _lastShownSeconds < 0.2) return false;
-            _lastShownSeconds = now;
+            var elapsed = now - _windowStartSeconds;
+            if (elapsed < 0.2) return false;
+            var measured = (bytes - _windowBytes) / elapsed;
+            BytesPerSecond = BytesPerSecond <= 0 ? measured : BytesPerSecond * 0.7 + measured * 0.3;
+            _windowBytes = bytes;
+            _windowStartSeconds = now;
             return true;
         }
     }
@@ -374,7 +419,6 @@ public partial class MainWindow
             if (value.Phase == "Verifying") status.Text = "Checking the download against the signed catalog…";
             return;
         }
-        // The downloader reports every 80 KB; redrawing that often would flood the window.
         if (!speed.Sample(value.Bytes) || value.Total <= 0) return;
         bar.IsIndeterminate = false;
         bar.Value = value.Bytes * 100.0 / value.Total;
@@ -384,12 +428,13 @@ public partial class MainWindow
 
     private static string FormatDownloadSize(long bytes)
     {
-        const double Megabyte = 1024 * 1024;
+        const double Kilobyte = 1024;
+        const double Megabyte = Kilobyte * 1024;
         const double Gigabyte = Megabyte * 1024;
         var culture = System.Globalization.CultureInfo.CurrentCulture;
-        return bytes >= Gigabyte
-            ? (bytes / Gigabyte).ToString("F2", culture) + " GB"
-            : (bytes / Megabyte).ToString("F0", culture) + " MB";
+        if (bytes >= Gigabyte) return (bytes / Gigabyte).ToString("F2", culture) + " GB";
+        if (bytes >= Megabyte) return (bytes / Megabyte).ToString("F1", culture) + " MB";
+        return (bytes / Kilobyte).ToString("F0", culture) + " KB";
     }
 
     private sealed record AssetPackUpdateChoice(AssetPackRelease Release, string Label);

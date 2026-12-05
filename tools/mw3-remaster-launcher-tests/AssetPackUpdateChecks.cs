@@ -2,6 +2,7 @@ using System.IO;
 using System.IO.Compression;
 using System.Net;
 using System.Net.Http;
+using System.Net.Http.Headers;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -14,7 +15,7 @@ static class AssetPackUpdateChecks
     private const string ArchiveUrl = "https://private.example.test/1.1.0.mw3pack";
 
     /// <summary>Serves the signed catalog and, when given, the pack archive it points to.</summary>
-    private sealed class Feed(byte[] body, Func<HttpResponseMessage>? archive = null) : HttpMessageHandler
+    private sealed class Feed(byte[] body, Func<HttpRequestMessage, HttpResponseMessage>? archive = null) : HttpMessageHandler
     {
         public int ArchiveRequests;
 
@@ -23,7 +24,7 @@ static class AssetPackUpdateChecks
             if (request.Method == HttpMethod.Get && archive != null && request.RequestUri?.AbsoluteUri == ArchiveUrl)
             {
                 ArchiveRequests++;
-                return Task.FromResult(archive());
+                return Task.FromResult(archive(request));
             }
             if (request.Method != HttpMethod.Get || request.RequestUri?.AbsoluteUri != "https://updates.example.test/assets.json")
                 throw new Exception("Asset check sent an unexpected request.");
@@ -167,9 +168,13 @@ static class AssetPackUpdateChecks
             var corrupt = (byte[])archiveBytes.Clone();
             corrupt[^1] ^= 0xff;
             var served = corrupt;
-            var signedFeed = new Feed(Sign(document), () => new HttpResponseMessage(HttpStatusCode.OK)
+            var rangedRequests = 0;
+            var signedFeed = new Feed(Sign(document), request =>
             {
-                Content = new ByteArrayContent(served)
+                if (request.Headers.Range != null) rangedRequests++;
+                var reply = new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent(served) };
+                reply.Headers.ETag = new EntityTagHeaderValue("\"fixture-archive\"");
+                return reply;
             });
             using var downloading = new AssetPackUpdateService(app, root, manager, signedFeed);
             await downloading.CheckAsync();
@@ -177,8 +182,12 @@ static class AssetPackUpdateChecks
             catch (InvalidDataException) { }
             if (PackStorage.ReadManifest(manifestPath).Version != "1.0.0")
                 throw new Exception("A rejected download changed the installed pack.");
+            string[] CachedArchiveFiles() => Directory.EnumerateFiles(root, "1.1.0.mw3pack*", SearchOption.AllDirectories)
+                .Where(path => path.Contains("online-updates")).ToArray();
+            if (CachedArchiveFiles().Length != 0)
+                throw new Exception("A download that failed its hash check was left in the cache.");
 
-            var signIn = new Feed(Sign(document), () =>
+            var signIn = new Feed(Sign(document), _ =>
             {
                 var redirect = new HttpResponseMessage(HttpStatusCode.Found);
                 redirect.Headers.Location = new Uri("https://team.cloudflareaccess.com/cdn-cgi/access/login");
@@ -191,13 +200,45 @@ static class AssetPackUpdateChecks
                 catch (UpdateSignInRequiredException) { }
             }
 
-            served = archiveBytes;
+            // An interrupted download keeps its partial file. Re-signing the catalog (a new
+            // sequence for the same archive) must resume it, not start the multi-GB transfer again.
+            var interrupted = new Feed(Sign(document), _ =>
+            {
+                var reply = new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StreamContent(new InterruptedStream(archiveBytes))
+                };
+                reply.Headers.ETag = new EntityTagHeaderValue("\"fixture-archive\"");
+                return reply;
+            });
+            using (var dropped = new AssetPackUpdateService(app, root, manager, interrupted))
+            {
+                await dropped.CheckAsync();
+                try { await dropped.DownloadAsync(id); throw new Exception("An interrupted download was accepted."); }
+                catch (IOException) { }
+            }
+            var resignedDocument = document with { Sequence = 11 };
+            var resumedFeed = new Feed(Sign(resignedDocument), request =>
+            {
+                if (request.Headers.Range?.ToString() != "bytes=4-" ||
+                    request.Headers.IfRange?.ToString() != "\"fixture-archive\"")
+                    throw new Exception("The download did not resume after the catalog was re-signed.");
+                var reply = new HttpResponseMessage(HttpStatusCode.PartialContent)
+                {
+                    Content = new ByteArrayContent(archiveBytes[4..])
+                };
+                reply.Headers.ETag = new EntityTagHeaderValue("\"fixture-archive\"");
+                reply.Content.Headers.ContentRange = new ContentRangeHeaderValue(4, archiveBytes.Length - 1, archiveBytes.Length);
+                return reply;
+            });
+            using var resumed = new AssetPackUpdateService(app, root, manager, resumedFeed);
+            await resumed.CheckAsync();
             var download = new List<UpdateTransferProgress>();
-            var result = await downloading.DownloadAndInstallAsync(id, new InlineProgress(download));
-            if (download.Last().Phase != "Ready" || signedFeed.ArchiveRequests != 2)
-                throw new Exception("The verified download did not report its phases or was not fetched again.");
-            var cached = Directory.EnumerateFiles(root, "1.1.0.mw3pack*", SearchOption.AllDirectories)
-                .Where(path => path.Contains("online-updates")).ToArray();
+            var result = await resumed.DownloadAndInstallAsync(id, new InlineProgress(download));
+            if (download.Last().Phase != "Ready" || resumedFeed.ArchiveRequests != 1 ||
+                signedFeed.ArchiveRequests != 1 || rangedRequests != 0)
+                throw new Exception("The resumed download did not finish with one ranged request.");
+            var cached = CachedArchiveFiles();
             if (cached.Length != 0)
                 throw new Exception("The installed archive was left in the download cache: " + cached[0]);
             manager.RefreshPacks(new() { id });
@@ -205,8 +246,11 @@ static class AssetPackUpdateChecks
                 manager.GetActivePackIds().Single() != id ||
                 PackStorage.ReadManifest(Path.Combine(manager.ModsRoot, ".rollback-" + id, "pack.json")).Version != "1.0.0")
                 throw new Exception("Verified pack update did not preserve the installed ID, selection, and rollback.");
-            if ((await service.CheckAsync()).Count != 0)
-                throw new Exception("Already installed release was offered again.");
+            using (var afterUpdate = new AssetPackUpdateService(app, root, manager, new Feed(Sign(resignedDocument))))
+            {
+                if ((await afterUpdate.CheckAsync()).Count != 0)
+                    throw new Exception("Already installed release was offered again.");
+            }
             using var replay = new AssetPackUpdateService(app, root, manager, new Feed(Sign(document with { Sequence = 9 })));
             try { await replay.CheckAsync(); throw new Exception("Saved catalog sequence was not enforced."); }
             catch (InvalidDataException) { }
@@ -215,6 +259,16 @@ static class AssetPackUpdateChecks
             Console.WriteLine("Asset pack updates passed signature, freshness, compatibility, lineage, game exclusion, download verification, and in-place upgrade checks.");
         }
         finally { PackStorage.DeleteOwnedTree(root); }
+    }
+
+    /// <summary>Delivers four bytes, then fails like a dropped connection.</summary>
+    private sealed class InterruptedStream(byte[] bytes) : MemoryStream(bytes)
+    {
+        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellation = default)
+        {
+            if (Position >= 4) throw new IOException("Authored interrupted connection");
+            return base.ReadAsync(buffer[..Math.Min(4, buffer.Length)], cancellation);
+        }
     }
 
     private sealed class InlineProgress(List<UpdateTransferProgress> output) : IProgress<UpdateTransferProgress>

@@ -68,14 +68,27 @@ public sealed class AssetPackUpdateService : IDisposable
     }
 
     /// <summary>
-    /// Downloads the signed archive for one planned update, then installs it through
-    /// <see cref="InstallDownloaded"/>. The archive is fetched outside the game gate so a long
-    /// download never blocks launching; an interrupted or cancelled download keeps its partial
-    /// file and resumes on the next attempt.
+    /// Downloads the signed archive for one planned update, then installs it. Callers that show
+    /// the two steps separately use <see cref="DownloadAsync"/> and
+    /// <see cref="InstallDownloadedUpdate"/> instead.
     /// </summary>
     public async Task<PackManifest> DownloadAndInstallAsync(string id,
         IProgress<UpdateTransferProgress>? download = null,
         IProgress<PackInstallProgress>? install = null, CancellationToken cancellation = default)
+    {
+        var archive = await DownloadAsync(id, download, cancellation).ConfigureAwait(false);
+        cancellation.ThrowIfCancellationRequested();
+        return InstallDownloadedUpdate(id, archive, install);
+    }
+
+    /// <summary>
+    /// Downloads and verifies the signed archive for one planned update and returns its path.
+    /// The archive is fetched outside the game gate so a long download never blocks launching;
+    /// an interrupted or cancelled download keeps its partial file and resumes next time. The
+    /// size and SHA-256 are checked against the signed catalog before the path is returned.
+    /// </summary>
+    public async Task<string> DownloadAsync(string id,
+        IProgress<UpdateTransferProgress>? download = null, CancellationToken cancellation = default)
     {
         var catalog = _catalog ?? throw new InvalidOperationException("Check for asset pack updates first.");
         RequireFreshCatalog(catalog);
@@ -89,16 +102,42 @@ public sealed class AssetPackUpdateService : IDisposable
         // its sequence, so a fixed sequence keeps a multi-GB partial download resumable across
         // catalog refreshes instead of starting over.
         const long ContentAddressedSequence = 1;
-        var archive = await _downloader.DownloadAsync(id, ContentAddressedSequence, release.Archive,
-            download, cancellation, AssetPackUpdateCatalog.MaximumArchiveBytes);
-        cancellation.ThrowIfCancellationRequested();
+        // The downloader reports every 80 KB chunk, which is tens of thousands of reports for a
+        // pack; pass on at most a few per second plus every phase change.
+        var throttled = download == null ? null : new ThrottledTransferProgress(download);
+        return await _downloader.DownloadAsync(id, ContentAddressedSequence, release.Archive,
+            throttled, cancellation, AssetPackUpdateCatalog.MaximumArchiveBytes).ConfigureAwait(false);
+    }
 
-        // Installing is not cancellable: PackStorage.Install stages and swaps atomically, and
-        // stopping it halfway would only waste the verified download.
-        var manifest = await Task.Run(() => InstallDownloaded(id, archive, install),
-            CancellationToken.None);
+    /// <summary>
+    /// Installs an archive returned by <see cref="DownloadAsync"/>, then deletes it from the
+    /// download cache. Installing is not cancellable: PackStorage.Install stages and swaps
+    /// atomically, and stopping halfway would only waste the verified download.
+    /// </summary>
+    public PackManifest InstallDownloadedUpdate(string id, string archive,
+        IProgress<PackInstallProgress>? install = null)
+    {
+        var manifest = InstallDownloaded(id, archive, install);
         DeleteCachedArchive(archive);
         return manifest;
+    }
+
+    private sealed class ThrottledTransferProgress(IProgress<UpdateTransferProgress> inner)
+        : IProgress<UpdateTransferProgress>
+    {
+        private readonly System.Diagnostics.Stopwatch _clock = System.Diagnostics.Stopwatch.StartNew();
+        private string? _lastPhase;
+        private long _lastReportMilliseconds = long.MinValue / 2;
+
+        public void Report(UpdateTransferProgress value)
+        {
+            var now = _clock.ElapsedMilliseconds;
+            var phaseChanged = value.Phase != _lastPhase;
+            if (!phaseChanged && now - _lastReportMilliseconds < 200) return;
+            _lastPhase = value.Phase;
+            _lastReportMilliseconds = now;
+            inner.Report(value);
+        }
     }
 
     /// <summary>
