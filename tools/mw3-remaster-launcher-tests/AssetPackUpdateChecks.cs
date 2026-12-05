@@ -202,8 +202,12 @@ static class AssetPackUpdateChecks
 
             // An interrupted download keeps its partial file. Re-signing the catalog (a new
             // sequence for the same archive) must resume it, not start the multi-GB transfer again.
-            var interrupted = new Feed(Sign(document), _ =>
+            // Its first request is also the retry after the hash failure above, which must start
+            // from the first byte: the corrupt file was discarded, so there is nothing to resume.
+            var firstInterruptedRequestRanged = (bool?)null;
+            var interrupted = new Feed(Sign(document), request =>
             {
+                firstInterruptedRequestRanged ??= request.Headers.Range != null || request.Headers.IfRange != null;
                 var reply = new HttpResponseMessage(HttpStatusCode.OK)
                 {
                     Content = new StreamContent(new InterruptedStream(archiveBytes))
@@ -217,6 +221,8 @@ static class AssetPackUpdateChecks
                 try { await dropped.DownloadAsync(id); throw new Exception("An interrupted download was accepted."); }
                 catch (IOException) { }
             }
+            if (firstInterruptedRequestRanged != false)
+                throw new Exception("The download after a hash mismatch did not start again from the first byte.");
             var resignedDocument = document with { Sequence = 11 };
             var resumedFeed = new Feed(Sign(resignedDocument), request =>
             {
