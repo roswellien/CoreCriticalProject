@@ -45,6 +45,14 @@ the Mac's byte for byte, the `.m1v` differ by FFmpeg build but play either
 way; `--cue` on his MW3 disc image gives track02 (191.9 s) and track03
 (186.1 s).
 
+Visual Studio's own compiler (MSVC, through the "Visual Studio" CMake
+generator) also builds `mw3`, `mw3tests` and the Vulkan renderer, Release
+and Debug, under the tracked C++17 setting; `/bigobj` is on for every MSVC
+build because a Debug `frame_renderer.cpp` passes the default section
+limit. clang-cl stays the supported route for players' builds, since only
+it rounds floats the way the Mac build does. Without libarchive found
+(`deps\archive`), the tests that export or import mod zips are left out.
+
 ## Core Critical Vulkan development backend
 
 Configure the Windows x64 build with `-DMW3_CORE_CRITICAL_VULKAN=ON`,
