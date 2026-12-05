@@ -2,6 +2,7 @@
 #include "crt/msvc_rand.h"
 #include "frontend/sdl/cpu_interval.h"
 #include "frontend/sdl/log.h"
+#include "frontend/sdl/sun_test_option.h"
 #include "gamez/zclass/cls_zbd.h"
 #include "gamez/zclass/class.h"
 #include "gamez/zclass/cls_node.h"
@@ -310,22 +311,11 @@ mw34::sun::Settings parse_lighting(const sdlfe::CoreCriticalAssets &options) {
 mw34::sun::TestOverride parse_sun_test(const sdlfe::CoreCriticalAssets &options) {
   if (!options.sun_test_explicit)
     return {};
-  auto parse_value = [](const std::string &text, float low, float high) {
-    char *end = nullptr;
-    const float value = std::strtof(text.c_str(), &end);
-    if (text.empty() || end == text.c_str() || *end || !std::isfinite(value) ||
-        value < low || value > high)
-      throw std::runtime_error(
-          "Invalid --cc-sun-test value (strength 0..4, ambient 0..1, "
-          "disc diameter 0..10)");
-    return value;
-  };
-  mw34::sun::TestOverride result;
-  result.enabled = true;
-  result.strength = parse_value(options.sun_test_strength, 0.f, 4.f);
-  result.ambient = parse_value(options.sun_test_ambient, 0.f, 1.f);
-  result.disc_width = parse_value(options.sun_test_disc_degrees, 0.f, 10.f);
-  return result;
+  const auto parsed = sdlfe::parse_sun_test_values(
+      {options.sun_test_strength, options.sun_test_ambient, options.sun_test_disc_degrees});
+  if (!parsed)
+    throw std::runtime_error(sdlfe::sun_test_usage);
+  return {true, parsed->strength, parsed->ambient, parsed->disc_degrees};
 }
 
 vk::Renderer::WindowSurface
@@ -1312,7 +1302,7 @@ public:
           mw34::sun::display_ambient(lighting_, campaign_enabled_, display_hdr_);
       const char *ignored_reason = "none";
       if (!sun_test_applied) {
-        if (!lighting_.enabled)
+        if (!campaign_enabled_ || !lighting_.enabled)
           ignored_reason = "lighting-off";
         else if (!profile_active)
           ignored_reason = "inactive-profile";

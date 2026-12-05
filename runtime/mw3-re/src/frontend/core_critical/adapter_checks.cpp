@@ -4,6 +4,7 @@
 
 #include "frontend/sdl/sdl_child.h"
 #include "frontend/sdl/sdl_platform.h"
+#include "frontend/sdl/sun_test_option.h"
 #include "gamez/zclass/cls_data.h"
 #include "gamez/zclass/camera.h"
 #include "gamez/zclass/cls_world.h"
@@ -4466,10 +4467,12 @@ void check_campaign_lighting_and_policy() {
               "Explicit all-zero --cc-sun-test must make CoreCriticalAssets "
               "non-empty");
 
-      const std::array<std::array<const char *, 3>, 3> valid_triples{{
+      const std::array<std::array<const char *, 3>, 5> valid_triples{{
           {"0", "0", "0"},
           {"4", "1", "10"},
           {"1.5", "0.25", "2.5"},
+          {"+1.5", "2.5e-1", "0.01"},
+          {"-0", "-0", "-0"},
       }};
       for (const auto &triple : valid_triples) {
         sdlfe::CoreCriticalAssets assets{};
@@ -4482,19 +4485,17 @@ void check_campaign_lighting_and_policy() {
             sdlfe::CoreCriticalQuality{}, assets);
       }
 
-      const std::array<std::array<const char *, 3>, 10> invalid_triples{{
-          {"", "0.5", "1"},
-          {"nan", "0.5", "1"},
-          {"inf", "0.5", "1"},
-          {"1x", "0.5", "1"},
-          {"-0.01", "0.5", "1"},
-          {"4.01", "0.5", "1"},
-          {"1", "-0.01", "1"},
-          {"1", "1.01", "1"},
-          {"1", "0.5", "-0.01"},
-          {"1", "0.5", "10.01"},
-      }};
-      for (const auto &triple : invalid_triples) {
+      const auto zero = sdlfe::parse_sun_test_values({"-0", "-0", "-0"});
+      require(zero && zero->strength == 0.f && zero->ambient == 0.f && zero->disc_degrees == 0.f &&
+                  !std::signbit(zero->strength) && !std::signbit(zero->ambient) &&
+                  !std::signbit(zero->disc_degrees),
+              "Sun test must normalize negative zero in every slot");
+      require(!sdlfe::parse_sun_test_values({}) && !sdlfe::parse_sun_test_values({"1"}) &&
+                  !sdlfe::parse_sun_test_values({"1", "0.5"}) &&
+                  !sdlfe::parse_sun_test_values({"1", "0.5", "1", "2"}),
+              "Sun test must require exactly three values");
+
+      const auto require_invalid = [](const std::array<const char *, 3> &triple) {
         sdlfe::CoreCriticalAssets assets{};
         assets.sun_test_explicit = true;
         assets.sun_test_strength = triple[0];
@@ -4513,7 +4514,20 @@ void check_campaign_lighting_and_policy() {
         require(rejected_with_diagnostic,
                 "Invalid --cc-sun-test values must be rejected with a "
                 "--cc-sun-test diagnostic");
+      };
+      for (const char *bad : {"", "nan", "inf", "-inf", "1x", " 1", "1 ", "0x1p0", "1e-100",
+                              "1e-40", "1e100", "--mission", "-0.01", "+-0"}) {
+        for (std::size_t slot = 0; slot < 3; ++slot) {
+          std::array<const char *, 3> triple{"1", "0.5", "1"};
+          triple[slot] = bad;
+          require_invalid(triple);
+        }
       }
+      require_invalid({"4.01", "0.5", "1"});
+      require_invalid({"1", "1.01", "1"});
+      require_invalid({"1", "0.5", "10.01"});
+      require_invalid({"1", "0.5", "0.009"});
+      require_invalid({"1", "0.5", "2e-36"});
     }
   }
   const std::pair<std::string_view, float> sdr_missions[] = {

@@ -233,7 +233,7 @@ float skyDiscCoverage(vec3 ray) {
     float radius=sun.sunColor.w;
     if(radius<=0.0)return 0.0;
     float angle=acos(clamp(dot(ray,sun.direction.xyz),-1.0,1.0));
-    float edge=radius*0.10;
+    float edge=max(radius*0.10,1e-6);
     return clamp(1.0-smoothstep(radius-edge,radius+edge,angle),0.0,1.0);
 }
 vec3 skyDiscColor(vec3 ray,float visibility) {
@@ -242,6 +242,23 @@ vec3 skyDiscColor(vec3 ray,float visibility) {
     // as a bright disc and strength tuning does not alter the disc's brightness.
     vec3 discHue=sun.sunColor.rgb/max(max(sun.sunColor.r,sun.sunColor.g),max(sun.sunColor.b,1e-4));
     return discHue*(coverage*visibility);
+}
+float skyDiscVisibility(vec3 ray,bool texturedDome) {
+    if(sun.skyTint.w>1.5)return 1.0;
+
+    // The untextured band has no cloud UVs. Share the overcast transmission
+    // through the entire overlap, then ease into the dome's painted clouds.
+    const float overcastTransmission=0.25;
+    if(!texturedDome)return overcastTransmission;
+    float overlapTop=sun.skyBlend.y;
+    float transitionWidth=max(overlapTop-sun.skyBlend.x,1e-6);
+    float textureWeight=smoothstep(overlapTop,overlapTop+transitionWidth,ray.y);
+
+    // Cloud relief alpha scales relief strength, so use the raw colour luma.
+    float brightness=dot(texel.rgb,vec3(0.2126,0.7152,0.0722));
+    float cover=smoothstep(0.70,1.00,brightness);
+    float sampledTransmission=mix(1.0,overcastTransmission,cover);
+    return mix(overcastTransmission,sampledTransmission,textureWeight);
 }
 // The scene target may be RGB565: dither smooth sky/haze gradients by about
 // one 5-bit step so they do not band into visible contours.
@@ -383,25 +400,8 @@ void shadeScene() {
             }
             float l=dot(base,vec3(0.2126,0.7152,0.0722));
             base=mix(vec3(l),base,mix(sun.skyGrade.z,1.0,side))+sun.skyGlow.rgb*skyGlowAmount(v,side);
-            if(sun.sunColor.w>0.0){
-                float visibility=1.0;
-                if(sun.skyTint.w<=1.5){
-                    // Tunable artwork estimates for OriginalClouds cover from raw sampled
-                    // texel.rgb. Do not read normalMap alpha: the cloud-detail generator
-                    // writes 255 everywhere to scale relief strength, not as a cloud mask.
-                    // Measured on c1m2: the painted sky is a bright overcast deck whose
-                    // luma runs about 0.75 to 1.0, so the disc shines through it dimmed
-                    // rather than vanishing; darker wisps are thinner cloud.
-                    const float discCloudClearLuma=0.70;
-                    const float discCloudOpaqueLuma=1.00;
-                    // Share of the disc that still shows through the thickest cloud.
-                    const float discCloudMinimumTransmission=0.25;
-                    float brightness=dot(texel.rgb,vec3(0.2126,0.7152,0.0722));
-                    float cover=smoothstep(discCloudClearLuma,discCloudOpaqueLuma,brightness);
-                    visibility=mix(1.0,discCloudMinimumTransmission,cover);
-                }
-                base+=skyDiscColor(v,visibility);
-            }
+            if(sun.sunColor.w>0.0)
+                base+=skyDiscColor(v,skyDiscVisibility(v,true));
             // Elevation-only blend into the haze. Below horizon_low the dome equals the haze exactly,
             // matching the horizon band it overlaps at the same far depth.
             float f=smoothstep(sun.skyBlend.x,sun.skyBlend.y,v.y);
@@ -410,7 +410,7 @@ void shadeScene() {
         }else{
             if(sun.sunColor.w>0.0){
                 float horizonFade=smoothstep(sun.skyBlend.x,sun.skyBlend.y,v.y);
-                c+=skyDiscColor(v,1.0)*horizonFade;
+                c+=skyDiscColor(v,skyDiscVisibility(v,false))*horizonFade;
             }
             if(sun.skyBlend.w>1.99&&sun.skyBlend.w<2.99)c=vec3(clamp(v.y*2.0,0.0,1.0),side,0.0);
         }
