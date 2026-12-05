@@ -26,6 +26,8 @@ pack's `ambient_strength` use the values below, so installing the new pack does
 not change the default fill. Existing packs retain their authored overrides
 until updated. This records owner-approved tuning, not new automated visual
 validation.
+Rebuild the pre-#782 environment packs with the approved ambient values and require the
+new runtime for those packs so their ambient override matches the runtime's sun strength.
 
 | Mission | Sun | Fill | Mission | Sun | Fill |
 | --- | --- | --- | --- | --- | --- |

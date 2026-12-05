@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <vector>
 
 #include "frontend/sdl/sdl_render3d.h"
@@ -97,6 +98,7 @@ StagingTestState staging_state(VulkanFrameRenderer &renderer);
 // True when the lighting the renderer submits equals its configured stock lighting
 // (no mission campaign profile applied).
 bool display_lighting_is_stock(VulkanFrameRenderer &renderer);
+std::optional<std::array<float, 3>> displayed_ground_albedo(VulkanFrameRenderer &renderer);
 // Checks only: the prepared skin cache's decoded-byte budget.
 void set_skin_cache_budget(VulkanFrameRenderer &renderer, std::size_t bytes);
 // Skin texture slots not yet released (queued stale slots and slots without an owner).

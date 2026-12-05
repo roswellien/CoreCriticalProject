@@ -1436,6 +1436,12 @@ public:
            shown.sky_active == stock.sky_active && shown.haze_active == stock.haze_active &&
            shown.strength == stock.strength && shown.ambient == stock.ambient;
   }
+  std::optional<std::array<float, 3>> displayed_ground_albedo_for_test() const {
+    const auto shown = display_lighting();
+    if (!shown.hemisphere)
+      return std::nullopt;
+    return shown.ground_albedo;
+  }
   void reset_scene_resources() override {
     // Clear pending preload before the empty mission callback so scene teardown
     // does not warm old mission textures right before resetting them.
@@ -1858,11 +1864,16 @@ public:
     local_native_.clear();
   }
   void end_scene() override {
-    if (hemisphere_requested_)
-      hemisphere_finish_frame();
+    // If any draws have already reached the renderer, keep the same fill
+    // for the rest of this scene and publish its sample for the next one.
+    const bool publish_after_submission = hemisphere_scene_submitted_;
+    if (hemisphere_requested_ && !publish_after_submission)
+      hemisphere_finish_scene();
     flush();
     complete_local_light_packets();
     local_active_ = false;
+    if (hemisphere_requested_ && publish_after_submission)
+      hemisphere_finish_scene();
   }
 
   void begin_gameplay_world() override {
@@ -2305,10 +2316,7 @@ private:
         }
         if (apply_sun_lighting)
           draw.sun_tl = capture_tl_view();
-        if (hemisphere_requested_ && hemisphere_measuring_ &&
-            !terrain_albedo_.frozen() && !lab_preview_lighting_ &&
-            producer_view_.purpose != ::platform::ProducerPurpose::WorldZoom &&
-            apply_sun_lighting && !hud && !depth_only &&
+        if (measuring_terrain_albedo() && apply_sun_lighting && !hud && !depth_only &&
             primitive != Primitive::kPoints && projection.near_z > 0 &&
             projection.fx_near > 0 && projection.fy_near > 0 &&
             viewport[2] > 0 && viewport[3] > 0) {
@@ -2858,20 +2866,24 @@ private:
     }
   }
 
-  void hemisphere_finish_frame() {
+  bool measuring_terrain_albedo() const {
+    return hemisphere_measuring_ && !terrain_albedo_.frozen() && !lab_preview_lighting_ &&
+           producer_view_.purpose != ::platform::ProducerPurpose::WorldZoom;
+  }
+
+  void hemisphere_finish_scene() {
     if (terrain_albedo_.frozen())
       return;
     if (!renderer_ || producer_failed_ || !hemisphere_measuring_ ||
-        lab_preview_lighting_ || hemisphere_scene_submitted_) {
+        lab_preview_lighting_) {
       terrain_albedo_.discard_sample();
       return;
     }
     VisualFloatScope float_scope;
     if (!terrain_albedo_.freeze([&](int handle) -> const Texture & { return textures_.at(handle); }))
       return;
-    // Publish before submitting the measured world, so the fade still and its
-    // cockpit share one fill. A scene that submitted draws early keeps flat
-    // fill throughout. Drain only the worker, leaving this scene queued here.
+    // The backend reads mutable lighting settings when it renders packets.
+    // Finish all posted work before changing them.
     if (worker_)
       worker_->drain();
     lighting_.ground_albedo = terrain_albedo_.albedo();
@@ -4030,6 +4042,14 @@ bool testing::display_lighting_is_stock(VulkanFrameRenderer &renderer) {
     if (!typed)
         throw std::runtime_error("Renderer is not a FrameRenderer");
     return typed->display_lighting_is_stock_for_test();
+}
+
+std::optional<std::array<float, 3>> testing::displayed_ground_albedo(
+    VulkanFrameRenderer &renderer) {
+    auto *typed = dynamic_cast<FrameRenderer *>(&renderer);
+    if (!typed)
+        throw std::runtime_error("Renderer is not a FrameRenderer");
+    return typed->displayed_ground_albedo_for_test();
 }
 
 testing::NamedTextureTestState testing::named_texture_state(

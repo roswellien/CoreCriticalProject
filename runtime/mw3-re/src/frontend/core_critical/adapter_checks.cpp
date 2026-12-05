@@ -506,6 +506,87 @@ void check_menu_background_gpu(SDL_Window *window, sdlfe::RendererBackend backen
   require(SDL_SetWindowSize(window, 32, 32) && SDL_SyncWindow(window), SDL_GetError());
 }
 
+void check_hemisphere_mid_scene_flush(SDL_Window *window, sdlfe::RendererBackend backend) {
+  struct RestoreView {
+    zmth::Projection projection = zmth::projection();
+    zmth::Mat34 camera = zmth::view().camera;
+    ~RestoreView() {
+      zmth::projection() = projection;
+      zmth::view().camera = camera;
+    }
+  } restore;
+  const float world[] = {1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0};
+  const float camera[] = {1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 3, 0};
+  zmth::view().camera = {{1, 0, 0, 0, 1, 0, 0, 0, 1, 0, -3, 0}};
+  auto &projection = zmth::projection();
+  projection = {};
+  projection.near_z = 1;
+  projection.far_z = 100;
+  projection.fx_near = projection.fy_near = projection.cx = projection.cy = 16;
+  // Two draws contribute 72 square units each. Only their combined area
+  // qualifies, so losing either packet prevents publication.
+  const float positions[] = {-6, 0, 10, 6, 0, 10, -6, 0, 22};
+  const std::uint32_t corners[] = {2, 1, 0};
+  const auto resource = cc::geometry::register_resource(
+      positions, 3, nullptr, 0, {{3, corners}});
+  platform::ModelDrawContext context{};
+  context.ordinary = true;
+  context.opacity = 1;
+  context.model_to_camera = camera;
+  context.model_to_world = world;
+  context.near_z = projection.near_z;
+  context.clip_near = projection.near_z;
+  context.far_z = projection.far_z;
+  context.fx_near = context.fy_near = context.cx = context.cy = 16;
+  for (const std::string_view mode : {"legacy", "partial", "gpu", "cpu-reference"}) {
+    sdlfe::CoreCriticalAssets assets;
+    assets.lighting = "flat";
+    assets.geometry = mode;
+    assets.dynamic_lighting_explicit = true;
+    assets.dynamic_lighting = false;
+    auto renderer = make_check_renderer(window, backend, {}, assets);
+    renderer->mission_scene_changed({1, 1}, true);
+    renderer->set_viewport(0, 0, 32, 32);
+    const std::uint8_t red[] = {255, 0, 0, 255};
+    const std::uint8_t blue[] = {0, 0, 255, 255};
+    mw34::materials::set_active_surface_key({1, 1, 1, 1001});
+    const int red_texture = renderer->create_named_texture("flush-red", 1, 1, red, 1);
+    mw34::materials::set_active_surface_key({1, 1, 1, 1002});
+    const int blue_texture = renderer->create_named_texture("flush-blue", 1, 1, blue, 1);
+    mw34::materials::clear_active_surface_key();
+    const auto draw = [&](int texture) {
+      if (mode == "legacy") {
+        platform::TLVertex vertices[3]{};
+        for (int index = 0; index < 3; ++index) {
+          const auto *position = positions + 3 * index;
+          const float depth = 1.f / position[2];
+          vertices[index] = {16 + 16 * position[0] * depth, 16 + 16 * 3 * depth,
+                             depth, depth, 0xffffffff, 0, 0, 0};
+        }
+        platform::DrawState state{};
+        state.texture = texture;
+        renderer->draw(platform::Primitive::kFan, vertices, 3, state);
+      } else {
+        require(renderer->submit_model_geometry(resource, context, {{texture}}, {}) ==
+                    cc::geometry::Submission::submitted,
+                "Hemisphere fixture must use the native geometry handoff");
+      }
+    };
+    renderer->begin_scene();
+    draw(red_texture);
+    renderer->flush();
+    draw(blue_texture);
+    require(!cc_mw3_re::testing::displayed_ground_albedo(*renderer),
+            "A split scene must keep its current lighting until it ends");
+    renderer->end_scene();
+    const auto measured = cc_mw3_re::testing::displayed_ground_albedo(*renderer);
+    require(measured && std::abs((*measured)[0] - .5f) < 1e-5 &&
+                (*measured)[1] == 0 && std::abs((*measured)[2] - .5f) < 1e-5,
+            "Both sides of a mid-scene flush must contribute the same world area in every mode");
+  }
+  std::fprintf(stderr, "check_hemisphere_mid_scene_flush: passed (4 geometry modes)\n");
+}
+
 void check_scene(SDL_Window *window, sdlfe::RendererBackend backend) {
   auto renderer = make_check_renderer(window, backend);
   renderer->set_viewport(0, 0, 32, 32);
@@ -5874,9 +5955,10 @@ int main(int argc, char **argv) {
         check_menu_ripple_gpu(window, backend);
     else if (producer_view_check)
         check_producer_views(window, backend);
-    else if (scene_bindings_check)
+    else if (scene_bindings_check) {
+      check_hemisphere_mid_scene_flush(window, backend);
       check_scene_bindings(window, backend);
-    else if (pom_check) {
+    } else if (pom_check) {
       check_owned_rigid_capture(window, backend);
       check_parallax(window, backend);
     }
@@ -5920,6 +6002,7 @@ int main(int argc, char **argv) {
     } else if (quality_check)
       check_quality(window, backend, quality);
     else {
+      check_hemisphere_mid_scene_flush(window, backend);
       check_local_light_gpu(window, backend);
       check_native_fixture_gpu(window, backend);
       check_scene(window, backend);
