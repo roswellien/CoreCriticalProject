@@ -837,7 +837,10 @@ internal static class ArenaSetupChecks
         var settings = new SettingsManager(launcherDirectory, dataRoot).Current;
         // Same pack selection the main window makes at startup; without RefreshPacks the
         // manager has no packs loaded and the match would run with stock models.
-        var packManager = new PackManager(dataRoot);
+        var packLibrary = PackLibrary.Resolve(settings, dataRoot);
+        if (!packLibrary.IsAvailable)
+            throw new InvalidOperationException("The saved pack folder is not available: " + packLibrary.Root);
+        var packManager = new PackManager(dataRoot, packLibraryRoot: packLibrary.Root);
         packManager.RefreshPacks(settings.PackSelectionInitialized || settings.ActivePacks.Count > 0
             ? settings.ActivePacks : null);
         var activeDirectories = packManager.GetActivePackDirectories();

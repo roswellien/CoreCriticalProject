@@ -221,13 +221,12 @@ void watch_default_hud(const WatchArgs& w, bool mode_chosen, const std::string& 
   if (!hud->artwork.empty()) return;
 
   // The launcher's pack folder is a player setting, so the folder it passed as
-  // --pack-library is the one that holds the player's packs. Look there first.
+  // --pack-library is the one that holds the player's packs. Only that folder
+  // counts then: a HUD pack left behind in the default folder is not in use.
   if (!pack_library.empty()) {
     const std::filesystem::path chosen_pack = std::filesystem::path(pack_library) / kHudPackId;
-    if (has_hud_artwork(chosen_pack)) {
-      hud->artwork.push_back(chosen_pack.string());
-      return;
-    }
+    if (has_hud_artwork(chosen_pack)) hud->artwork.push_back(chosen_pack.string());
+    return;
   }
 
   // Without --pack-library (a replay started by hand) fall back to the folder

@@ -112,12 +112,10 @@ namespace MW3RemasterLauncher
                 MessageBox.Show(_settingsMgr.LoadWarning, "Settings recovered", MessageBoxButton.OK, MessageBoxImage.Warning);
             InitializeGamePath();
             ResolveMissingPackFolder();
-            _packMgr.RefreshPacks(_settingsMgr.Current.PackSelectionInitialized || _settingsMgr.Current.ActivePacks.Count > 0
-                ? _settingsMgr.Current.ActivePacks : null);
+            ReadPacksAtStartup();
             SavePackSelection();
             RefreshPackLibrary();
-            if (_packMgr.DiscoveryErrors.Count > 0)
-                MessageBox.Show(string.Join("\n", _packMgr.DiscoveryErrors), "Some installed packs could not be loaded", MessageBoxButton.OK, MessageBoxImage.Warning);
+            ReportUnloadedPacks();
 
             LoadSettingsIntoUi();
             UpdateSummaryDisplay();
@@ -771,6 +769,8 @@ namespace MW3RemasterLauncher
 
         private void BtnInspectConflicts_Click(object sender, RoutedEventArgs e)
         {
+            // Without packs there is nothing to compare; "no conflicts" would mislead.
+            if (RefuseWhilePacksUnavailable()) return;
             List<PackConflict> conflicts;
             try { conflicts = _packMgr.InspectConflicts(); }
             catch (Exception ex)
@@ -879,8 +879,10 @@ namespace MW3RemasterLauncher
             TxtMediaStatus.Text = "Original MW3 1.2 files verified.";
             ValidateGamePath();
             // The folder is switched before the selected packs install, so they land in it.
+            // In a session without packs the folder may have come back and be the one the
+            // wizard offered; switching to it is what turns packs on again.
             var packFolderChanged = setup.PackFolder != null &&
-                !PackLibrary.IsSameFolder(setup.PackFolder, _packLocation.Root);
+                (_packsUnavailable || !PackLibrary.IsSameFolder(setup.PackFolder, _packLocation.Root));
             if (packFolderChanged && !SwitchPackFolderAndRefresh(setup.PackFolder!))
             {
                 // The reason was already shown; installing into the old folder would surprise the player.

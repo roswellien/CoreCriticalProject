@@ -387,6 +387,9 @@ static class GraphicsSetupUiChecks
             var app=new App(false);app.InitializeComponent();
             var window=new MainWindow(root){ShowActivated=false,ShowInTaskbar=false,
                 WindowStartupLocation=WindowStartupLocation.Manual,Left=-10000,Top=100,Height=1050};
+            // The setup wizard offers this folder. The data folder itself means "no change";
+            // without it the check would create the real suggested Packs folder on this machine.
+            window.DefaultPackFolder=()=>root;
             var timer=new DispatcherTimer{Interval=TimeSpan.FromMilliseconds(100)};
             var ticks=0;var phase=0;
             timer.Tick+=(_,_)=>{

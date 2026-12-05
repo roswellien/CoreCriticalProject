@@ -18,7 +18,9 @@ static class PackLibraryChecks
 {
     public static void Run()
     {
-        var root = Path.Combine(Path.GetTempPath(), "PL-" + Guid.NewGuid().ToString("N"));
+        // A short name keeps the longest fixture path under PackLibrary.MaxRootLength even
+        // when the Windows user name, and so the temp folder, is long.
+        var root = Path.Combine(Path.GetTempPath(), "PL-" + Guid.NewGuid().ToString("N")[..8]);
         Directory.CreateDirectory(root);
         try
         {
@@ -60,13 +62,18 @@ static class PackLibraryChecks
         Assert(!Directory.Exists(Path.GetDirectoryName(missingRoot)), "Custom resolution created a folder.");
 
         // A relative value would otherwise resolve against the working folder and be used.
-        foreach (var unusableSetting in new[] { "mods", ".", "   ", @"\\?\" + customRoot })
+        foreach (var unusableSetting in new[] { "mods", ".", @"//?/C:/packs", @"\\?\" + customRoot })
         {
             settings.PackFolder = unusableSetting;
             var unusableLocation = PackLibrary.Resolve(settings, dataRoot);
             Assert(unusableLocation.IsCustom && !unusableLocation.IsAvailable,
-                "A relative, blank or device-path setting was treated as an available folder.");
+                "A relative or device-path setting was treated as an available folder.");
         }
+
+        // A value of only spaces cannot be shown or chosen again, so it means "not set".
+        settings.PackFolder = "   ";
+        Assert(PackLibrary.Resolve(settings, dataRoot) == new PackLibraryLocation(dataRoot, false, true),
+            "A setting of only spaces was not treated as the default folder.");
 
         settings.PackFolder = "damaged\0pack-folder";
         Assert(PackLibrary.Resolve(settings, dataRoot) ==
@@ -110,6 +117,11 @@ static class PackLibraryChecks
             ("drive-relative", "C:relative-packs"),
             ("root-relative", @"\relative-packs"),
             ("device path", @"\\?\" + Path.Combine(root, "device-packs")),
+            // Forward slashes and the \??\ form reach the same folders as \\?\ and \\.\ do.
+            ("device path with forward slashes", "//./" + applicationRoot.Replace('\\', '/')),
+            ("long path with forward slashes", "//?/" + gamePath.Replace('\\', '/')),
+            ("network share", @"\\server\share\packs"),
+            ("NT object path", @"\??\" + Path.Combine(root, "device-packs")),
             ("too long", Path.Combine(root, new string('p', PackLibrary.MaxRootLength - root.Length))),
             ("application folder", applicationRoot),
             ("inside application", Path.Combine(applicationRoot, "packs")),
@@ -141,6 +153,18 @@ static class PackLibraryChecks
             var refusal = Validate(choice);
             Assert(refusal == null, "Refused an acceptable choice: " + refusal);
             Assert(!Directory.Exists(choice), "Validation created the chosen folder.");
+        }
+        Assert(!Directory.EnumerateFileSystemEntries(root).Any(), "Validation left a write probe or parent folder.");
+
+        // A damaged saved game folder or pack folder names no real folder. It must not make
+        // every choice fail, or the player could never choose a working folder again.
+        var freeChoice = Path.Combine(root, "new", "packs");
+        foreach (var damagedValue in new[] { "   ", "damaged\0folder", ".", @"\\?\C:\packs" })
+        {
+            Assert(PackLibrary.ValidateChoice(freeChoice, dataRoot, applicationRoot, gamePath, damagedValue) == null,
+                "A damaged current pack folder setting refused a valid choice.");
+            Assert(PackLibrary.ValidateChoice(freeChoice, dataRoot, applicationRoot, damagedValue, currentRoot) == null,
+                "A damaged game folder setting refused a valid choice.");
         }
         Assert(!Directory.EnumerateFileSystemEntries(root).Any(), "Validation left a write probe or parent folder.");
 
@@ -400,6 +424,24 @@ static class PackLibraryChecks
         var snapshot = (LauncherSettings)snapshotMethod.Invoke(null, new object[] { settings });
         Assert(PlaytestDiagnostics.ReportRoots(snapshot, applicationRoot).Contains(packFolder),
             "The report settings snapshot dropped the custom pack folder.");
+
+        // The redaction itself, not only the list of roots: the path must leave the text.
+        var logLine = "Loaded " + Path.Combine(packFolder, "mods", "example", "pack.json");
+        var redacted = PlaytestDiagnostics.Redact(logLine, PlaytestDiagnostics.ReportRoots(settings, applicationRoot));
+        Assert(!redacted.Contains(packFolder) && redacted.StartsWith("Loaded "),
+            "A report still shows the custom pack folder path: " + redacted);
+
+        // A damaged setting such as "." is not a folder. Redacting it would replace every
+        // full stop in the report.
+        foreach (var damagedSetting in new[] { ".", "mods" })
+        {
+            var damagedRoots = PlaytestDiagnostics.ReportRoots(
+                new LauncherSettings { PackFolder = damagedSetting }, applicationRoot);
+            Assert(!damagedRoots.Contains(damagedSetting),
+                "A damaged pack folder setting became a redaction root: " + damagedSetting);
+            Assert(PlaytestDiagnostics.Redact("driver 551.23 mods", damagedRoots) == "driver 551.23 mods",
+                "A damaged pack folder setting changed unrelated report text.");
+        }
     }
 
     private const string FixturePackId = "library-fixture";
@@ -449,6 +491,12 @@ static class PackLibraryChecks
         CheckChangeFolder(Path.Combine(root, "b"));
         CheckChangeToUnreadableFolder(Path.Combine(root, "b2"));
         CheckFailedChangeWithOldFolderGone(Path.Combine(root, "b3"));
+        CheckStartupWithUnreadableFolder(Path.Combine(root, "b4"));
+        CheckFailedChangeKeepsPacksOff(Path.Combine(root, "b5"));
+        CheckMissingFolderFailedChoiceThenRetry(Path.Combine(root, "d5"));
+        CheckChangeAdoptsPacksAndReturnsToDefault(Path.Combine(root, "b6"));
+        CheckStartWithoutPacksKeepsFirstRunState(Path.Combine(root, "c2"));
+        CheckMissingFolderPrompt();
         CheckStartWithoutPacks(Path.Combine(root, "c"));
         CheckMissingFolderRetry(Path.Combine(root, "d1"));
         CheckMissingFolderChoose(Path.Combine(root, "d2"));
@@ -636,16 +684,20 @@ static class PackLibraryChecks
                 return confirmChange;
             };
 
-            // While a launch is being prepared the button explains why it does nothing.
-            var launchPreparing = typeof(MainWindow).GetField("_launchPreparing",
-                BindingFlags.Instance | BindingFlags.NonPublic);
-            Assert(launchPreparing != null, "MainWindow no longer has the _launchPreparing field.");
-            launchPreparing!.SetValue(window, true);
-            ClickButton(window, "BtnChangePackFolder");
-            Assert(folderCase.Messages.Count == 1 && folderCase.Confirmations.Count == 0,
-                "Change Folder during launch preparation did not explain itself, or went on to confirm.");
-            launchPreparing.SetValue(window, false);
-            folderCase.Messages.Clear();
+            // While a launch is being prepared, or a pack update check is open, the button
+            // explains why it does nothing. The update check holds the current pack manager.
+            foreach (var busyFlagName in new[] { "_launchPreparing", "_assetUpdateWindowOpen" })
+            {
+                var busyFlag = typeof(MainWindow).GetField(busyFlagName,
+                    BindingFlags.Instance | BindingFlags.NonPublic);
+                Assert(busyFlag != null, "MainWindow no longer has the " + busyFlagName + " field.");
+                busyFlag!.SetValue(window, true);
+                ClickButton(window, "BtnChangePackFolder");
+                Assert(folderCase.Messages.Count == 1 && folderCase.Confirmations.Count == 0,
+                    "Change Folder with " + busyFlagName + " set did not explain itself, or went on to confirm.");
+                busyFlag.SetValue(window, false);
+                folderCase.Messages.Clear();
+            }
 
             ClickButton(window, "BtnChangePackFolder");
             Assert(folderCase.Confirmations.Count == 1, "Change Folder did not ask for confirmation.");
@@ -713,6 +765,10 @@ static class PackLibraryChecks
             Assert(manager.Packs.Any(pack => pack.Id == FixturePackId),
                 "The old folder's pack is not listed after the refused change.");
             Assert(PackFolderText(window).Contains(folderCase.DataRoot), "The tab does not show the old folder.");
+            // The rows must belong to the rebuilt manager, or their buttons act on nothing.
+            var listedPacks = ListedPacks(window);
+            Assert(listedPacks.Count == 1 && manager.Packs.Contains(listedPacks[0]),
+                "The pack rows still belong to the pack manager that the failed change replaced.");
         }
         finally
         {
@@ -745,6 +801,7 @@ static class PackLibraryChecks
                 "The failed change overwrote the saved pack selection.");
             Assert(!WindowPackManager(window).IsAvailable, "Packs stayed on without a usable pack folder.");
             Assert(PackFolderText(window).Contains("not available"), "The tab does not say packs are off.");
+            Assert(ListedPacks(window).Count == 0, "The tab still lists packs although packs are off.");
             Assert(!Directory.Exists(oldFolder), "The failed change recreated the missing old folder.");
             // A launch in this session must pass no pack library, even if the drive returns.
             var runnerField = typeof(MainWindow).GetField("_nativeGameRunner",
@@ -752,6 +809,191 @@ static class PackLibraryChecks
             Assert(runnerField != null, "MainWindow no longer has the _nativeGameRunner field.");
             Assert(((NativeGameRunner)runnerField!.GetValue(window)!).PacksOffForSession,
                 "The game runner was not told that packs are off for this session.");
+        }
+        finally
+        {
+            CloseWindow(folderCase);
+        }
+    }
+
+    // (b6) Packs already in the new folder are used and stay enabled, and choosing the
+    // data folder again saves the empty setting that means "the old place".
+    private static void CheckChangeAdoptsPacksAndReturnsToDefault(string caseRoot)
+    {
+        var folderCase = PrepareCase(caseRoot, string.Empty, installFixture: true);
+        var stockedFolder = Path.Combine(caseRoot, "stocked");
+        new PackManager(folderCase.DataRoot, packLibraryRoot: stockedFolder).InstallPack(folderCase.Archive);
+        var nextFolder = stockedFolder;
+        OpenWindow(folderCase, pickFolder: () => nextFolder, confirm: true);
+        try
+        {
+            var window = folderCase.Window;
+            ClickButton(window, "BtnChangePackFolder");
+            var saved = folderCase.SavedSettings();
+            Assert(saved.PackFolder == stockedFolder, "The folder that already holds packs was not saved.");
+            Assert(saved.ActivePacks.Contains(FixturePackId),
+                "An enabled pack that is also in the new folder was switched off.");
+            var listedPacks = ListedPacks(window);
+            Assert(listedPacks.Count == 1 && listedPacks[0].DirectoryPath ==
+                Path.Combine(stockedFolder, "mods", FixturePackId),
+                "The tab does not list the pack from the new folder.");
+
+            nextFolder = folderCase.DataRoot;
+            ClickButton(window, "BtnChangePackFolder");
+            Assert(folderCase.SavedSettings().PackFolder == string.Empty,
+                "Choosing the data folder did not save the empty setting.");
+            Assert(WindowPackManager(window).ModsRoot == Path.Combine(folderCase.DataRoot, "mods"),
+                "The window did not go back to the data folder.");
+            Assert(folderCase.Messages.Count == 0, "A valid change showed a message.");
+        }
+        finally
+        {
+            CloseWindow(folderCase);
+        }
+    }
+
+    // (c2) A session without packs must not mark the pack selection as made: the first
+    // session that has packs again still applies the first-run defaults.
+    private static void CheckStartWithoutPacksKeepsFirstRunState(string caseRoot)
+    {
+        var missingFolder = Path.Combine(caseRoot, "gone", "packs");
+        var folderCase = PrepareCase(caseRoot, missingFolder, installFixture: false);
+        var settings = new SettingsManager(folderCase.DataRoot, folderCase.DataRoot);
+        settings.Current.ActivePacks = new List<string>();
+        settings.Current.PackSelectionInitialized = false;
+        settings.Current.EnvironmentPackSelectionInitialized = false;
+        settings.Save();
+        OpenWindow(folderCase, missingChoice: _ => PackFolderMissingChoice.StartWithoutPacks);
+        try
+        {
+            var saved = folderCase.SavedSettings();
+            Assert(!saved.PackSelectionInitialized && !saved.EnvironmentPackSelectionInitialized,
+                "A session without packs marked the pack selection as made.");
+        }
+        finally
+        {
+            CloseWindow(folderCase);
+        }
+    }
+
+    // (p) The real missing-folder prompt: it names the folder, each button gives its choice,
+    // and closing the window without a button means "Start without packs".
+    private static void CheckMissingFolderPrompt()
+    {
+        const string missingFolder = @"E:\Packs that went away";
+        var expectedChoices = new[]
+        {
+            PackFolderMissingChoice.Retry, PackFolderMissingChoice.Choose,
+            PackFolderMissingChoice.UseDefault, PackFolderMissingChoice.StartWithoutPacks
+        };
+        for (var buttonIndex = 0; buttonIndex < expectedChoices.Length; buttonIndex++)
+        {
+            var prompt = new PackFolderMissingWindow(missingFolder);
+            var panel = (StackPanel)prompt.Content;
+            Assert(panel.Children.OfType<TextBlock>().Any(text => text.Text == missingFolder),
+                "The missing-folder prompt does not name the folder.");
+            var buttons = panel.Children.OfType<WrapPanel>().Single().Children.OfType<Button>().ToList();
+            Assert(buttons.Count == expectedChoices.Length, "The missing-folder prompt does not have four buttons.");
+            buttons[buttonIndex].RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            Assert(prompt.Choice == expectedChoices[buttonIndex],
+                "Button " + buttons[buttonIndex].Content + " gave " + prompt.Choice + ".");
+        }
+
+        var closedPrompt = new PackFolderMissingWindow(missingFolder);
+        closedPrompt.Close();
+        Assert(closedPrompt.Choice == PackFolderMissingChoice.StartWithoutPacks,
+            "Closing the missing-folder prompt did not mean Start without packs.");
+    }
+
+    /// <summary>The installed packs shown as rows on the MODS &amp; PACKS tab.</summary>
+    private static List<PackManifest> ListedPacks(MainWindow window)
+    {
+        return ((ListView)window.FindName("ListPacks")).Items.Cast<PackContentRow>()
+            .Where(row => row.Manifest != null).Select(row => row.Manifest!).ToList();
+    }
+
+    private static bool RunnerHasPacksOff(MainWindow window)
+    {
+        var runnerField = typeof(MainWindow).GetField("_nativeGameRunner",
+            BindingFlags.Instance | BindingFlags.NonPublic);
+        Assert(runnerField != null, "MainWindow no longer has the _nativeGameRunner field.");
+        return ((NativeGameRunner)runnerField!.GetValue(window)!).PacksOffForSession;
+    }
+
+    // (b4) A saved folder that exists but cannot be read turns packs off instead of crashing.
+    private static void CheckStartupWithUnreadableFolder(string caseRoot)
+    {
+        var unreadableFolder = CreateUnreadablePackFolder(caseRoot);
+        var folderCase = PrepareCase(caseRoot, unreadableFolder, installFixture: false);
+        OpenWindow(folderCase);
+        try
+        {
+            var window = folderCase.Window;
+            Assert(folderCase.Messages.Count == 1 && folderCase.Messages[0].Contains(unreadableFolder),
+                "Startup did not report the unreadable pack folder with one message.");
+            Assert(!WindowPackManager(window).IsAvailable && RunnerHasPacksOff(window),
+                "Packs stayed on with an unreadable pack folder.");
+            var saved = folderCase.SavedSettings();
+            Assert(saved.PackFolder == unreadableFolder && saved.ActivePacks.Contains(FixturePackId),
+                "Startup with an unreadable folder changed the saved folder or selection.");
+        }
+        finally
+        {
+            CloseWindow(folderCase);
+        }
+    }
+
+    // (b5) A session started without packs stays without them when a later change fails,
+    // even if the missing folder has come back.
+    private static void CheckFailedChangeKeepsPacksOff(string caseRoot)
+    {
+        var missingFolder = Path.Combine(caseRoot, "returns-later");
+        var folderCase = PrepareCase(caseRoot, missingFolder, installFixture: false);
+        var unreadableFolder = CreateUnreadablePackFolder(caseRoot);
+        OpenWindow(folderCase, missingChoice: _ => PackFolderMissingChoice.StartWithoutPacks,
+            pickFolder: () => unreadableFolder, confirm: true);
+        try
+        {
+            var window = folderCase.Window;
+            Directory.CreateDirectory(missingFolder);
+            ClickButton(window, "BtnChangePackFolder");
+
+            Assert(folderCase.Messages.Count == 1, "The failed change was not reported with one message.");
+            Assert(!WindowPackManager(window).IsAvailable && RunnerHasPacksOff(window),
+                "A failed change turned packs back on in a session started without packs.");
+            Assert(PackFolderText(window).Contains("not available"), "The tab does not say packs are off.");
+        }
+        finally
+        {
+            CloseWindow(folderCase);
+        }
+    }
+
+    // (d5) After a failed choice at the missing-folder prompt, Retry with the folder back
+    // turns packs on again.
+    private static void CheckMissingFolderFailedChoiceThenRetry(string caseRoot)
+    {
+        var missingFolder = Path.Combine(caseRoot, "returns");
+        var folderCase = PrepareCase(caseRoot, missingFolder, installFixture: false);
+        var unreadableFolder = CreateUnreadablePackFolder(caseRoot);
+        var promptCount = 0;
+        OpenWindow(folderCase, pickFolder: () => unreadableFolder, missingChoice: folder =>
+        {
+            promptCount++;
+            if (promptCount == 1) return PackFolderMissingChoice.Choose;
+            Directory.CreateDirectory(folder);
+            return PackFolderMissingChoice.Retry;
+        });
+        try
+        {
+            var window = folderCase.Window;
+            var manager = WindowPackManager(window);
+            Assert(promptCount == 2 && folderCase.Messages.Count == 1,
+                "The failed choice was not reported once and followed by a second prompt.");
+            Assert(manager.IsAvailable && manager.ModsRoot == Path.Combine(missingFolder, "mods"),
+                "Retry did not use the returned folder.");
+            Assert(!RunnerHasPacksOff(window), "Packs stayed off although Retry found the folder.");
+            Assert(folderCase.SavedSettings().PackFolder == missingFolder, "The saved folder changed.");
         }
         finally
         {

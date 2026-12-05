@@ -66,15 +66,18 @@ public partial class MainWindow
     {
         using var cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(15));
         _assetUpdateCancellation = cancellation;
+        // The answer is about this manager's folder; it is dropped if the folder changes.
+        var checkedManager = _packMgr;
         try
         {
             var updates = await Task.Run(async () =>
             {
-                using var service = new AssetPackUpdateService(_basePath, _dataRoot, _packMgr);
+                using var service = new AssetPackUpdateService(_basePath, _dataRoot, checkedManager);
                 return await service.CheckAsync(cancellation.Token);
             }, cancellation.Token);
             if (_updateNotificationsClosed || cancellation.IsCancellationRequested ||
-                !_settingsMgr.Current.AutomaticAssetPackChecks || _assetUpdateWindowOpen) return;
+                !_settingsMgr.Current.AutomaticAssetPackChecks || _assetUpdateWindowOpen ||
+                !ReferenceEquals(checkedManager, _packMgr)) return;
             TxtAssetUpdateAvailability.Text = updates.Count switch
             {
                 0 => "",
@@ -89,8 +92,19 @@ public partial class MainWindow
         }
         finally
         {
-            _assetUpdateCancellation = null;
+            // A newer check may already have replaced this one's token.
+            if (ReferenceEquals(_assetUpdateCancellation, cancellation)) _assetUpdateCancellation = null;
         }
+    }
+
+    /// <summary>
+    /// Stops a background update check and clears its notice. Both describe the packs of
+    /// the folder that was in use before a pack folder change.
+    /// </summary>
+    private void ForgetPackUpdateNotice()
+    {
+        _assetUpdateCancellation?.Cancel();
+        TxtAssetUpdateAvailability.Text = "";
     }
 
     private async void CheckAssetPackUpdates_Click(object sender, RoutedEventArgs e)

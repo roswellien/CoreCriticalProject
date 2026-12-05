@@ -105,7 +105,8 @@ void start_watch_clock(const WatchArgs& w, int net_minutes);
 // chose a HUD (`mode_chosen`: --cc-hud or mw3.cfg's cc_hud=). The art is the
 // installed HUD pack, when there is one: com.mw3remaster.hud in `pack_library`
 // (the --pack-library folder, which follows the launcher's pack folder
-// setting), else in %LOCALAPPDATA%/MW3Remaster/mods, the launcher's default.
+// setting). Only when no --pack-library was given is it looked for in
+// %LOCALAPPDATA%/MW3Remaster/mods, the launcher's default.
 void watch_default_hud(const WatchArgs& w, bool mode_chosen, const std::string& pack_library, HudOptions* hud);
 
 // --arena: whether the run is over, the match decided and its fade gone

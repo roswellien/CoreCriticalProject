@@ -12,17 +12,20 @@ public static class PackLibrary
     // "\mods\" leaves 153 characters for <pack-id>\<file>; the longest seen is 121.
     public const int MaxRootLength = 100;
 
+    private const string DevicePathRefusal = "Choose an ordinary folder path, such as D:\\Packs.";
+
     /// <summary>Uses the legacy data root until a custom folder has been chosen.</summary>
     public static PackLibraryLocation Resolve(LauncherSettings settings, string dataRoot)
     {
-        if (string.IsNullOrEmpty(settings.PackFolder))
+        // A value of only spaces cannot be shown or chosen again, so it counts as not set.
+        if (string.IsNullOrWhiteSpace(settings.PackFolder))
         {
             return new PackLibraryLocation(dataRoot, false, true);
         }
 
         var root = settings.PackFolder.Trim();
-        // A hand-edited relative or blank value would resolve against the working folder,
-        // which could be the launcher's own folder. Treat it as missing so the startup
+        // A hand-edited relative value would resolve against the working folder, which
+        // could be the launcher's own folder. Treat it as missing so the startup
         // prompt names it instead of using it silently.
         if (!Path.IsPathFullyQualified(root) || IsDevicePath(root))
         {
@@ -32,6 +35,12 @@ public static class PackLibrary
         try
         {
             root = Path.GetFullPath(root);
+            // Forward slashes can hide a device path until Windows has normalised it, and a
+            // network share cannot be used either (see IsOnDriveLetter).
+            if (IsDevicePath(root) || !IsOnDriveLetter(root))
+            {
+                return new PackLibraryLocation(root, true, false);
+            }
             PackStorage.EnsureNoLinks(root);
             return new PackLibraryLocation(root, true, Directory.Exists(root));
         }
@@ -54,12 +63,21 @@ public static class PackLibrary
         {
             // Device paths skip Windows path normalisation, so the folder comparisons below
             // could not tell that one names the launcher, game or data folder.
-            return "Choose an ordinary folder path, such as D:\\Packs.";
+            return DevicePathRefusal;
         }
 
         try
         {
             var root = NormalizePath(path);
+            if (IsDevicePath(root))
+            {
+                return DevicePathRefusal;
+            }
+            if (!IsOnDriveLetter(root))
+            {
+                return "Choose a folder on a drive with a letter, such as D:\\Packs. Network shares " +
+                    "(\\\\server\\share) cannot be used.";
+            }
             if (root.Length > MaxRootLength)
             {
                 return $"Choose a pack folder whose path is at most {MaxRootLength} characters long.";
@@ -70,7 +88,11 @@ public static class PackLibrary
             {
                 return "Choose a pack folder outside the launcher application folder.";
             }
-            if (!string.IsNullOrEmpty(gamePath) && IsAtOrInside(root, NormalizePath(gamePath)))
+            // The saved game folder and the current pack folder can hold a damaged or
+            // hand-edited value. Such a value names no real folder, so there is nothing to
+            // compare with, and it must not make every choice fail.
+            if (TryNormalizeSavedPath(gamePath, out var normalizedGamePath) &&
+                IsAtOrInside(root, normalizedGamePath))
             {
                 return "Choose a pack folder outside the game folder.";
             }
@@ -81,8 +103,8 @@ public static class PackLibrary
                 return "Choose the data folder itself or a pack folder outside it.";
             }
 
-            var normalizedCurrentRoot = NormalizePath(currentRoot);
-            if (!SamePath(root, normalizedCurrentRoot) &&
+            if (TryNormalizeSavedPath(currentRoot, out var normalizedCurrentRoot) &&
+                !SamePath(root, normalizedCurrentRoot) &&
                 (IsAtOrInside(root, normalizedCurrentRoot) || IsAtOrInside(normalizedCurrentRoot, root)))
             {
                 return "Choose a pack folder that neither contains nor is inside the current pack folder.";
@@ -178,11 +200,51 @@ public static class PackLibrary
         return SamePath(NormalizePath(first), NormalizePath(second));
     }
 
-    /// <summary>True for device paths (\\?\ and \\.\), which Windows does not normalise.</summary>
+    /// <summary>
+    /// True for device paths, which Windows does not normalise: \\?\, \\.\ and \??\, written
+    /// with either kind of slash.
+    /// </summary>
     private static bool IsDevicePath(string path)
     {
-        return path.StartsWith(@"\\?\", StringComparison.Ordinal) ||
-            path.StartsWith(@"\\.\", StringComparison.Ordinal);
+        var withBackslashes = path.Replace('/', '\\');
+        return withBackslashes.StartsWith(@"\\?\", StringComparison.Ordinal) ||
+            withBackslashes.StartsWith(@"\\.\", StringComparison.Ordinal) ||
+            withBackslashes.StartsWith(@"\??\", StringComparison.Ordinal);
+    }
+
+    /// <summary>
+    /// True for a path that starts with a drive letter, such as D:\Packs. The game launch
+    /// script (tools/remaster-launcher/mw3_re_launch.py, _windows_path) accepts only such
+    /// paths, so a pack folder on a network share would install packs that cannot be played.
+    /// </summary>
+    private static bool IsOnDriveLetter(string normalizedPath)
+    {
+        return normalizedPath.Length >= 3 && char.IsAsciiLetter(normalizedPath[0]) &&
+            normalizedPath[1] == ':' && normalizedPath[2] == Path.DirectorySeparatorChar;
+    }
+
+    /// <summary>
+    /// Normalises a path read from saved settings. Returns false when the value is blank,
+    /// relative, a device path or not a valid path at all.
+    /// </summary>
+    private static bool TryNormalizeSavedPath(string? savedPath, out string normalized)
+    {
+        normalized = string.Empty;
+        if (string.IsNullOrWhiteSpace(savedPath) || !Path.IsPathFullyQualified(savedPath) ||
+            IsDevicePath(savedPath))
+        {
+            return false;
+        }
+
+        try
+        {
+            normalized = NormalizePath(savedPath);
+            return !IsDevicePath(normalized);
+        }
+        catch (Exception error) when (error is ArgumentException or NotSupportedException or IOException)
+        {
+            return false;
+        }
     }
 
     private static string NormalizePath(string path)

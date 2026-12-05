@@ -60,7 +60,9 @@ does not open during those times.
 The launcher refuses a folder that:
 
 - is not a full path, such as `D:\Core Critical\Packs`;
-- is a device path (one that starts with `\\?\` or `\\.\`);
+- is not on a drive with a letter: a network share (`\\server\share`) or a device
+  path (one that starts with `\\?\`, `\\.\` or `\??\`, with either kind of
+  slash). The game can only load packs from a lettered drive;
 - is longer than 100 characters;
 - contains a link or junction;
 - is the launcher's own folder or the game folder, or is inside either;
@@ -68,13 +70,21 @@ The launcher refuses a folder that:
   means the old default);
 - is inside the current pack folder, or contains it;
 - cannot be written to;
-- holds packs the launcher cannot read, for example a leftover
-  `.rollback-<name>` folder whose name is not a pack ID.
+- has a pack store the launcher cannot read, for example a `mods` entry that
+  is a link, or a leftover `.rollback-<name>` folder whose name is not a pack
+  ID.
+
+A single damaged pack does not make a folder unusable: the launcher uses the
+folder and names the packs it could not load.
 
 When a change is refused or fails, the launcher keeps using the previous
 folder. If that folder has gone missing in the meantime (an unplugged drive),
 packs are off for the rest of the session and your saved pack selection is
-kept.
+kept. A session that started without packs stays without them until the
+launcher is restarted or a folder change succeeds.
+
+If the saved folder exists at startup but cannot be read, the launcher says
+so, starts with packs off and keeps your saved pack selection.
 
 The length limit exists because the game cannot open file paths of 260
 characters or more. A 100-character folder leaves room for each pack's own

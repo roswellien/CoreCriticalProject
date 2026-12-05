@@ -187,6 +187,7 @@ if (args.Length == 1 && args[0] == "--content-only")
     PackStorageChecks.Run();
     PackContractChecks.Run();
     PackEntryTickChecks.Run();
+    PackLibraryChecks.Run();
     await ContentReportChecks.Run(openWindow: false);
     EnvironmentPackChecks.Run();
     MusicPackChecks.Run();
@@ -272,7 +273,11 @@ if (args.Length == 4 && args[0] == "--refresh-installed-mech-pack")
     }
     if (id is not ("com.mw3remaster.updated-mw3-mechs" or "com.mw3remaster.mw5-mechs"))
         throw new InvalidDataException("This repair only refreshes existing MW3 mech collections.");
-    var mods = Path.Combine(dataRoot, "mods");
+    // The packs may live in the folder the player chose, not under the data folder.
+    var repairLibrary = PackLibrary.Resolve(new SettingsManager(AppContext.BaseDirectory, dataRoot).Current, dataRoot);
+    if (!repairLibrary.IsAvailable)
+        throw new InvalidDataException("The saved pack folder is not available: " + repairLibrary.Root);
+    var mods = PackLibrary.ModsRoot(repairLibrary.Root, GameCatalog.Mw3);
     var before = Path.Combine(mods, id, "pack.json");
     if (!File.Exists(before)) throw new InvalidDataException("The target mech collection is not already installed.");
     PackStorage.EnsureNoLinks(before);
@@ -466,7 +471,10 @@ if (args.Length == 5 && (args[0] == "--install-original-source" || args[0] == "-
 if (args.Length == 3 && args[0] == "--export-current-report")
 {
     var currentSettings = new SettingsManager(args[1]);
-    var currentPacks = new PackManager(LauncherPaths.DataRoot);
+    var currentLibrary = PackLibrary.Resolve(currentSettings.Current, LauncherPaths.DataRoot);
+    var currentPacks = currentLibrary.IsAvailable
+        ? new PackManager(LauncherPaths.DataRoot, packLibraryRoot: currentLibrary.Root)
+        : PackManager.CreateUnavailable(LauncherPaths.DataRoot);
     currentPacks.RefreshPacks(currentSettings.Current.ActivePacks);
     ReportExport.Export(args[2], currentSettings.Current, currentPacks.Packs,
         LauncherPaths.LatestLaunchLog(), args[1]);
