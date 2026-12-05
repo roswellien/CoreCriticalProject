@@ -68,7 +68,7 @@ struct CoreCriticalAssets {
   std::shared_ptr<const platform::prepared::EnvironmentSelection> environment;
   bool render_thread = false;
   benchmark::Run* benchmark_run = nullptr;
-  std::string flare_style = "modern";
+  bool lens_flare_explicit = false, lens_flare = false;
   bool pom = false;
   unsigned pom_quality = 0; // 0 = off, 1 = low, 2 = high
   std::string geometry = "legacy";
@@ -98,7 +98,7 @@ struct CoreCriticalAssets {
            !mech_headlights && effect_light_catalog.empty() &&
            stock_headlights.empty() && headlight_bindings.empty() &&
            !render_thread && !pom && pom_quality == 0 && geometry == "legacy" && !geometry_debug_normals &&
-           flare_style == "modern" &&
+           !lens_flare_explicit &&
            textures.empty() && models.empty() && normals.empty() &&
            materials.empty() && skins.empty() && skin_catalog.empty() &&
            lighting == "off" && sun_azimuth == "45" &&

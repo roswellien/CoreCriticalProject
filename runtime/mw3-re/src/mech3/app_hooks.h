@@ -655,6 +655,7 @@ class Engine : public zgame::AppHooks {
   virtual void model_set_global_light(int32_t on) { unported("0x00526a70", {on}); }
   virtual Handle scene_begin() { return unported("0x005674d0", {}); }
   virtual void scene_begin_3d() { unported("0x00567570", {}); }
+  virtual void end_gameplay_world() {}
   virtual void scene_draw(Handle s) { unported("0x00567580", {s}); }
   virtual void scene_end(Handle s) { unported("0x005675e0", {s}); }
   virtual void scene_set_scale(int32_t a, float v) { unported("0x005674e0", {a, zgame::bits(v)}); }

@@ -384,7 +384,8 @@ void usage() {
       "    [--cc-geometry legacy|partial|gpu|cpu-reference] [--cc-geometry-debug normals]\n"
       "    [--cc-render-thread 0|1] [--cc-pom off|low|high|0|1 (default off; requires Core Critical Vulkan and --cc-lighting normal)]\n"
       "    [--cc-draw-distance 800|1200|1600|2400|3200 (default 800)]\n"
-      "    [--cc-flare-style modern|original (default modern)]\n"
+      "    [--cc-lens-flare 0|1 (development override; default follows dynamic lighting)]\n"
+      "    [--cc-flare-style VALUE (deprecated, ignored)]\n"
       "    [--cc-vsync 0|1 (default 1)]\n"
       "    [--cc-controller FILE] (launcher-exported controller profile)\n"
       "    [--cc-input FILE] (launcher-exported extended mouse and combo bindings)\n"
@@ -401,6 +402,7 @@ void usage() {
 
 bool parse(int argc, char** argv, Args& a) {
   bool later = false;
+  bool deprecated_flare_style = false;
   for (int i = 1; i < argc; ++i) {
     const std::string s = argv[i];
     auto next = [&](int n) { return i + n < argc; };
@@ -612,11 +614,23 @@ bool parse(int argc, char** argv, Args& a) {
     }
     else if (s == "--cc-aa" && next(1)) a.quality.antialiasing = argv[++i];
     else if (s == "--cc-af" && next(1)) a.quality.anisotropy = argv[++i];
-    else if (s == "--cc-flare-style" && next(1)) {
-      a.cc_assets.flare_style = argv[++i];
-      if (a.cc_assets.flare_style != "modern" && a.cc_assets.flare_style != "original") {
-        std::fprintf(stderr, "--cc-flare-style supports modern or original\n");
+    else if (s == "--cc-lens-flare") {
+      if (!next(1) || (std::string_view(argv[i + 1]) != "0" && std::string_view(argv[i + 1]) != "1")) {
+        std::fprintf(stderr, "--cc-lens-flare supports 0 or 1\n");
         return false;
+      }
+      a.cc_assets.lens_flare_explicit = true;
+      a.cc_assets.lens_flare = std::string_view(argv[++i]) == "1";
+    }
+    else if (s == "--cc-flare-style") {
+      if (!next(1) || !argv[i + 1][0] || argv[i + 1][0] == '-') {
+        std::fprintf(stderr, "mw3: --cc-flare-style requires a value\n");
+        return false;
+      }
+      ++i;
+      if (!deprecated_flare_style) {
+        std::fprintf(stderr, "mw3: --cc-flare-style is deprecated and ignored\n");
+        deprecated_flare_style = true;
       }
     }
     else if (s == "--cc-draw-distance") {

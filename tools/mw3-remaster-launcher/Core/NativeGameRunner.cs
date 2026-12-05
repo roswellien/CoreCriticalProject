@@ -332,12 +332,6 @@ public sealed class NativeGameRunner
             RenderThread = settings.RenderThread,
             Vsync = settings.Vsync,
             Lighting = Mw3ReLighting.Normal,
-            FlareStyle = settings.FlareStyle switch
-            {
-                "modern" => Mw3ReFlareStyle.Modern,
-                "original" => Mw3ReFlareStyle.Original,
-                _ => throw new InvalidOperationException("Unknown lens flare style: " + settings.FlareStyle)
-            },
             Pom = settings.PomQuality is "low" or "high",
             PomQuality = settings.PomQuality switch
             {

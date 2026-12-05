@@ -793,6 +793,8 @@ class HudHooks : public zgame::Unported {
     unported("0x004f2440", {world, zgame::bits(near_range), zgame::bits(far_range)});
   }
   virtual void world_push_fog(uint32_t world) { unported("0x004f1df0", {world}); }
+  virtual void capture_zoom_flare_depth(bool /*before_zoom*/, int32_t /*x*/, int32_t /*y*/,
+                                        int32_t /*width*/, int32_t /*height*/) {}
   virtual void mask_fan(const float* xyz, int32_t count) {
     for (int32_t i = 0; i < count; ++i)
       unported("[0x0072f3ac]", {zgame::bits(xyz[3 * i]), zgame::bits(xyz[3 * i + 1]), zgame::bits(xyz[3 * i + 2])});
