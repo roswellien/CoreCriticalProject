@@ -98,6 +98,12 @@ Admission checks:
   executable recipes and untraversed data refuse the build. License text is
   required. Authored overlays/effects cannot replace another mech's global names.
 
+Motion JSON keeps the historical Mech3AX field order: named rotation fields
+`x, y, z, w` are written in file order and read by the native sampler as
+`w, x, y, z`. To serialize native WXYZ samples, assign them to JSON XYZW fields
+in that order; identity is `{"x": 1, "y": 0, "z": 0, "w": 0}`. These field names
+are a file-format contract, not conventional quaternion component names.
+
 Owned names use `<model>_...`, with only the exact synthesized exceptions:
 `mech_<model>` for voice, `icon_<roster>_red/green/yellow/grey` for icons, and
 the eleven `<model><Soil>` names for step sounds and footprint effects. Overlay
