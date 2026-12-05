@@ -37,6 +37,15 @@
     "launchers/Play MW3 - Visual Map Studio.cmd",
     "launchers/Setup Mod Tools.cmd",
     "tools/release/mod-tools-requirements.txt",
-    "tools/release/setup_mod_tools.py"
+    "tools/release/setup_mod_tools.py",
+    "games/mw3/mod-tools/convert_mech_model.py",
+    "games/mw3/mod-tools/mech_model_converter/__init__.py",
+    "games/mw3/mod-tools/mech_model_converter/blender_export.py",
+    "games/mw3/mod-tools/mech_model_converter/core.py",
+    "games/mw3/mod-tools/mech_model_converter/data.py",
+    "games/mw3/mod-tools/mech_model_converter/glb.py",
+    "docs/packs/mech-model-converter.md",
+    "docs/packs/schemas/mech-model-project-v1.schema.json",
+    "games/mw3/mod-tools/tests/test_mech_model_converter.py"
   ]
 }
