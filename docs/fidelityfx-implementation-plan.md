@@ -83,7 +83,7 @@ Paths are under `runtime/mw3-re/src/` unless stated.
 | Bridge and host frame | `frontend/core_critical/frame_renderer.cpp`, `frame_submission.inc`, `geometry_frame_adapter.inc` | Camera/view identity and per-model transforms into `Scene`; enabling P1 and P2 |
 | Vulkan renderer | `frontend/core_critical/renderer/vk_scene.hpp`, `world_resolution_stage.inc`, `camera_history.hpp`, `renderer_bridge_config.hpp` | Device features, internal resolution, depth/motion/mask images, FSR dispatch and lifecycle |
 | GPU geometry | `frontend/core_critical/renderer/geometry/`, `prepared_draw.hpp` | Previous model-to-world per stable model identity |
-| Shaders | `frontend/core_critical/shaders/` (`sun_scene.frag`, `sun_model.vert`, `sun_world.vert`, `sun_tl.vert`, `native_geometry.vert`, `world_coverage.frag`) | Jitter, velocity output, reactive/transparency masks |
+| Shaders | `frontend/core_critical/shaders/` (`sun_scene.frag`, `sun_model.vert`, `sun_world.vert`, `sun_tl.vert`, `world_coverage.frag`) and `frontend/core_critical/renderer/geometry/shaders/native_geometry.vert` | Jitter, velocity output, reactive/transparency masks |
 | HUD and zoom window | `mech3/hud.cpp`, `mech3/app_hud.cpp` | HUD composed after reconstruction at output resolution |
 | Launcher | `tools/mw3-remaster-launcher/GraphicsPreferencesPanel.xaml[.cs]`, planner in `tools/remaster-launcher/` | Capability-gated settings (P5) |
 
