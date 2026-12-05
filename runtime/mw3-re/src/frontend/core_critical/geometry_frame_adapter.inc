@@ -10,14 +10,10 @@ void note_cpu_model_geometry() override {
 }
 
 void measure_native_terrain(const cc::geometry::Resource &source,
-                            const ::platform::ModelDrawContext &context,
+                            float near_plane, float far_plane,
                             const std::vector<cc::geometry::Material> &materials,
                             const ::platform::prepared::Matrix &camera,
                             const ::platform::prepared::Matrix &world) {
-  const auto *node = static_cast<const zcls::Node *>(context.node);
-  const auto *model = node ? node->model : nullptr;
-  const float near_plane = std::max(context.near_z, context.clip_near);
-  const float far_plane = context.far_z;
   for (std::size_t range_index = 0; range_index < source.ranges.size(); ++range_index) {
     const int handle = materials[range_index].texture;
     if (handle < 0)
@@ -26,15 +22,15 @@ void measure_native_terrain(const cc::geometry::Resource &source,
     if (texture.group_load_epoch != group_load_epoch_ || texture.surface_key.hash == 0)
       continue;
     const auto &range = source.ranges[range_index];
-    // Registered fans use reversed GameZ winding. For even strips, the
-    // source's split-triangle order already supplies the opposite winding.
-    bool even_strip = false;
-    if (model && model->render_geometry.get() == &source &&
-        model->polygons && range.polygon < model->count(0x10)) {
-      const auto flags = model->polygons[range.polygon].flags;
-      even_strip = (flags & 0x400) && (flags & 1) == 0;
-    }
+    std::size_t polygon_index = range.polygon;
     for (auto index = range.first; index < range.first + range.count; index += 3) {
+      if (polygon_index < source.polygon_spans.size() &&
+          index == source.polygon_spans[polygon_index].end_index)
+        ++polygon_index;
+      // Reversed GameZ corners flip fans and odd strips. The alternating
+      // triangle order cancels that flip for an even strip.
+      const bool even_strip = polygon_index < source.polygon_spans.size() &&
+                              source.polygon_spans[polygon_index].even_strip;
       const std::array triangle{source.indices[index],
                                 source.indices[index + (even_strip ? 1 : 2)],
                                 source.indices[index + (even_strip ? 2 : 1)]};
@@ -127,7 +123,8 @@ submit_model_geometry(std::shared_ptr<const cc::geometry::Resource> source,
   // Both modern emitters bypass append_draw, so sample the owned native
   // triangles at their common handoff. Fallback draws still measure via TL.
   if (lighting_.enabled && measuring_terrain_albedo())
-    measure_native_terrain(*source, context, materials, camera, world);
+    measure_native_terrain(*source, std::max(context.near_z, context.clip_near),
+                           context.far_z, materials, camera, world);
   if (geometry_mode_ == cc::geometry::Mode::cpu_reference) {
     emit_reference_geometry(*source, materials, context, camera, world, fog, admissions);
     ++geometry_statistics_.submitted_models;

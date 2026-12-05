@@ -529,6 +529,19 @@ void check_hemisphere_mid_scene_flush(SDL_Window *window, sdlfe::RendererBackend
   const std::uint32_t corners[] = {2, 1, 0};
   const auto resource = cc::geometry::register_resource(
       positions, 3, nullptr, 0, {{3, corners}});
+  // The blue packet has the same area, split between a two-sided fan and
+  // an even strip in the same draw range. Both windings must contribute.
+  const float merged_positions[] = {
+      -6, 0, 10, 0, 0, 10, -6, 0, 22,
+       0, 0, 10, 0, 0, 16,  6, 0, 10, 6, 0, 16,
+  };
+  const std::uint32_t strip_corners[] = {6, 5, 4, 3};
+  const auto merged = cc::geometry::register_resource(
+      merged_positions, 7, nullptr, 0,
+      {{3, corners, nullptr, nullptr, false, true, 0},
+       {4, strip_corners, nullptr, nullptr, true, true, 0}});
+  require(merged->ranges.size() == 1 && merged->ranges[0].count == 9,
+          "Hemisphere fixture must merge the fan and strip into one draw range");
   platform::ModelDrawContext context{};
   context.ordinary = true;
   context.opacity = 1;
@@ -554,7 +567,7 @@ void check_hemisphere_mid_scene_flush(SDL_Window *window, sdlfe::RendererBackend
     mw34::materials::set_active_surface_key({1, 1, 1, 1002});
     const int blue_texture = renderer->create_named_texture("flush-blue", 1, 1, blue, 1);
     mw34::materials::clear_active_surface_key();
-    const auto draw = [&](int texture) {
+    const auto draw = [&](int texture, const std::shared_ptr<const cc::geometry::Resource> &mesh) {
       if (mode == "legacy") {
         platform::TLVertex vertices[3]{};
         for (int index = 0; index < 3; ++index) {
@@ -567,15 +580,15 @@ void check_hemisphere_mid_scene_flush(SDL_Window *window, sdlfe::RendererBackend
         state.texture = texture;
         renderer->draw(platform::Primitive::kFan, vertices, 3, state);
       } else {
-        require(renderer->submit_model_geometry(resource, context, {{texture}}, {}) ==
+        require(renderer->submit_model_geometry(mesh, context, {{texture}}, {}) ==
                     cc::geometry::Submission::submitted,
                 "Hemisphere fixture must use the native geometry handoff");
       }
     };
     renderer->begin_scene();
-    draw(red_texture);
+    draw(red_texture, resource);
     renderer->flush();
-    draw(blue_texture);
+    draw(blue_texture, merged);
     require(!cc_mw3_re::testing::displayed_ground_albedo(*renderer),
             "A split scene must keep its current lighting until it ends");
     renderer->end_scene();
@@ -584,7 +597,8 @@ void check_hemisphere_mid_scene_flush(SDL_Window *window, sdlfe::RendererBackend
                 (*measured)[1] == 0 && std::abs((*measured)[2] - .5f) < 1e-5,
             "Both sides of a mid-scene flush must contribute the same world area in every mode");
   }
-  std::fprintf(stderr, "check_hemisphere_mid_scene_flush: passed (4 geometry modes)\n");
+  std::fprintf(stderr, "check_hemisphere_mid_scene_flush: passed (4 geometry modes, render thread %s)\n",
+               threaded_checks ? "on" : "off");
 }
 
 void check_scene(SDL_Window *window, sdlfe::RendererBackend backend) {
