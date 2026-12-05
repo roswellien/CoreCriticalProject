@@ -12,9 +12,11 @@ python games/mw3/mod-tools/convert_mech_model.py project.json local/export --ble
 
 Requires Python 3.11+ and the already hash-pinned Pillow in
 `tools/release/mod-tools-requirements.txt`. Blender is user supplied, never
-downloaded. It runs in background mode with scene auto-execution disabled and
-does not save the input. Give every rebuild a fresh output directory. Inputs
-are read-only; place derived projects, images and exports outside an original
+downloaded. Supported versions are 4.2–5.x, checked before scene loading. It runs
+in background mode with scene auto-execution disabled and `--offline-mode`
+before the scene argument, and does not save the input. Give every rebuild a
+fresh output directory. Inputs are read-only; place derived projects, images
+and exports outside an original
 installation. No profile or game directory is inferred.
 
 ## Project reference
@@ -50,9 +52,15 @@ data. Leg rest pivots must descend in +Z-up space and have nonzero lengths.
 
 GLB 2 supports scene/node matrices or TRS, triangle primitives, position,
 normal, UV0 and rigid JOINTS_0/WEIGHTS_0. Column-major matrices and top-origin
-UVs are converted once. Skin bind matrices, when present, must describe the
-rest mesh. Sparse accessors, extra influence sets, morphs, compression and
-required extensions refuse conversion. Source base color supports constants
+UVs are converted once. Skinned meshes ignore their mesh-node transform. Each
+joint world matrix multiplied by its inverse bind must be identity (within
+0.001 per element); omitted inverse binds default to identity. Posed or
+inconsistent skins refuse conversion. All joint indices and supplied inverse
+bind matrices are validated, including unused entries. POSITION, NORMAL and
+inverse binds require floats; weights require floats or normalized unsigned
+bytes/shorts, and joint indices require unsigned bytes/shorts. Sparse accessors,
+extra influence sets, morphs, compression and required extensions refuse
+conversion. Source base color supports constants
 or embedded PNG/JPEG with repeating UV0; alpha, texture transforms and other
 material inputs refuse. Explicit baked image/color assignments bypass source
 shader interpretation and are reported as such.
@@ -76,6 +84,16 @@ nonfinite/singular transforms, degenerate normals and wrong height/axes.
 Limits match the readers: 256 bones, 128 references, 256 batches/images,
 4096-square opaque textures and 512 MiB per prepared payload. Large groups split
 at 60,000 corners (triangle aligned, below 65,535). Excess batches refuse.
+Per LOD, work is also capped at 1,000,000 corners in each source/prepared
+representation, a conservative 512 MiB cumulative expansion/allocation allowance
+and 128 MiB decoded RGBA image
+data. Reservations precede expansion and decoding; shared accessors and repeated
+instances consume the same cumulative allowance. GLB traversal admits at most
+4,096 nodes, 128 levels and 4,096 primitive instances. These work budgets may
+refuse inputs below the binary format limits. Every bone/reference matrix must
+have a finite 3×3 determinant with magnitude at least `1e-12`, matching the native
+reader. Unnamed GLB materials resolve to `material_<index>`; duplicate resolved
+names refuse even with explicit project colors.
 Images become vertically flipped RGB565 with the existing SHA-256-derived
 64-bit pixel identity. No normal, alpha, emission or PBR sidecar is generated.
 
@@ -87,6 +105,12 @@ file hashes, then use `mw3.exe --check-mech-source SOURCE --install STOCK` and
 `complete_mech_builder.py`. The converter does not claim native resource closure
 from its declared donor roster. It neither reads nor packages donor media.
 
+The synthetic converter suite runs in the root CTest/`tools/check.py` checks.
+Install its existing dependency first with
+`python -m pip install --require-hashes --only-binary=:all: -r tools/release/mod-tools-requirements.txt`
+(Windows CPython 3.11–3.14 or CI's Linux x64 CPython 3.11). CI runs this install
+before CTest. Native-reader and Blender integration tests additionally require
+`MW3_CONVERTER_READER` and `MW3_CONVERTER_BLENDER`; otherwise those two tests skip.
 Synthetic tests exercise conversion and native prepared readers without game
 data. Private Raven/Hatamoto conversion, structural comparison and hidden native
 run results belong in the task's local acceptance report. Offline conversion or

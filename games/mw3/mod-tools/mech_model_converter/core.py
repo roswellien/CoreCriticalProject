@@ -7,6 +7,7 @@ and limb removal. They are deliberately separate project assignments.
 
 import hashlib
 import json
+import re
 import struct
 import subprocess
 import tempfile
@@ -14,6 +15,7 @@ from collections import Counter, defaultdict
 from pathlib import Path
 
 from .data import (
+    Budget,
     ConversionError,
     fields,
     identifier,
@@ -205,6 +207,13 @@ def _project(project):
         if "armature_world" in config:
             require("armature" in config, context, "armature_world requires armature")
             matrix(config["armature_world"], context)
+        for selector in ("collection", "armature"):
+            if selector in config:
+                require(
+                    isinstance(config[selector], str) and bool(config[selector].strip()),
+                    f"{context}.{selector}",
+                    "expected non-empty string",
+                )
         require(
             Path(config["source"]).suffix.lower() == ".blend"
             or not any(key in config for key in ("collection", "armature", "armature_world")),
@@ -284,10 +293,12 @@ def _srgb_byte(linear):
     return round(encoded * 255)
 
 
-def _textures(materials, used, base, glb):
+def _textures(materials, used, base, glb, budget=None):
     from PIL import Image
 
     images = []
+    budget = budget if budget is not None else Budget()
+    payload_size = 16 + MAX_BATCHES * 4
     for label in used:
         assignment = materials[label]
         factor = [1, 1, 1]
@@ -304,6 +315,7 @@ def _textures(materials, used, base, glb):
         else:
             factor = assignment["color"]
         if source is None:
+            budget.image(1, f"material {label}")
             # glTF factors are linear; explicit project colors are already sRGB.
             colors = [
                 _srgb_byte(v) if "source_base_color" in assignment else round(v * 255)
@@ -316,6 +328,11 @@ def _textures(materials, used, base, glb):
                     0 < decoded.width <= 4096 and 0 < decoded.height <= 4096,
                     f"material {label}",
                     "texture dimensions must be 1–4096",
+                )
+                budget.image(decoded.width * decoded.height, f"material {label}")
+                payload_size += 48 + decoded.width * decoded.height * 2
+                require(
+                    payload_size <= 512 * 1024 * 1024, label, "prepared texture exceeds 512 MiB"
                 )
                 rgba = decoded.convert("RGBA")
                 require(
@@ -352,15 +369,16 @@ def _textures(materials, used, base, glb):
 
 
 def _owner(index, bones):
+    label = bones[index]["name"]
     while index >= 0:
         bone = bones[index]
         if bone["control"]:
             return bone["control"]
         index = bone["parent"]
-    raise ConversionError("bone has no owning control")
+    raise ConversionError(f"bone {label} has no owning control")
 
 
-def _lod(project, lod, scene, base, glb):
+def _lod(project, lod, scene, base, glb, budget=None):
     context = f"LOD {lod}"
     fields(scene, ["version", "objects"], [], context)
     require(
@@ -371,6 +389,15 @@ def _lod(project, lod, scene, base, glb):
     require(
         isinstance(scene["objects"], list) and scene["objects"], context, "missing LOD geometry"
     )
+    budget = budget if budget is not None else Budget()
+    # Refuse aggregate normalized input before grouping/packing any corners.
+    for obj in scene["objects"]:
+        require(
+            isinstance(obj, dict) and isinstance(obj.get("vertices"), list),
+            context,
+            "expected triangle corners",
+        )
+        budget.corners(len(obj["vertices"]), context, "prepared")
     config, rig = project["lods"][lod], project["rig"]
     bones, references, lookup = _rig(project)
     inverses = [inverse(b["rest"]) for b in bones]
@@ -405,7 +432,8 @@ def _lod(project, lod, scene, base, glb):
         for offset in range(0, len(vertices), 3):
             corners = []
             controls = []
-            for vertex in vertices[offset : offset + 3]:
+            for corner_index, vertex in enumerate(vertices[offset : offset + 3], offset):
+                at = f"{context}, object {label}, material {material}, corner {corner_index}"
                 fields(vertex, ["position", "normal", "uv", "weights"], [], at)
                 weights = vertex["weights"]
                 require(isinstance(weights, list), at, "invalid weights")
@@ -425,14 +453,14 @@ def _lod(project, lod, scene, base, glb):
                 require(
                     len(active) <= 1,
                     at,
-                    f"corner {offset}: multi-weight skinning unsupported; author rigid parts",
+                    f"corner {corner_index}: multi-weight skinning unsupported; author rigid parts",
                 )
                 if active:
                     require(abs(active[0][1] - 1) <= 1e-6, at, "rigid weight must be one")
                 if "bone" in part:
                     bound = part["bone"]
                 else:
-                    require(len(active) == 1, at, f"corner {offset}: missing rigid binding")
+                    require(len(active) == 1, at, f"corner {corner_index}: missing rigid binding")
                     require(active[0][0] in part["groups"], at, f"unmapped group {active[0][0]}")
                     bound = part["groups"][active[0][0]]
                 index = lookup[bound]
@@ -467,6 +495,12 @@ def _lod(project, lod, scene, base, glb):
             if determinant < 0:
                 corners[1], corners[2] = corners[2], corners[1]
             grouped[control, visibility, material].extend(corners)
+            require(
+                sum((len(v) + MAX_CORNERS - 1) // MAX_CORNERS for v in grouped.values())
+                <= MAX_BATCHES,
+                at,
+                "batch limit exceeded",
+            )
     require(
         "objects" not in config or objects == set(config["objects"]),
         context,
@@ -519,7 +553,7 @@ def _lod(project, lod, scene, base, glb):
         mesh.extend(b"".join(packed for _, packed in corners))
         mesh.extend(struct.pack(f"<{len(corners)}I", *(index for index, _ in corners)))
     used = sorted({key[2] for key, _ in batches})
-    images = _textures(project["materials"], used, base, glb)
+    images = _textures(project["materials"], used, base, glb, budget)
     textures = bytearray(b"BWTEX1\0\0" + struct.pack("<II", len(batches), len(images)))
     textures.extend(struct.pack(f"<{len(batches)}I", *(used.index(key[2]) for key, _ in batches)))
     textures.extend(b"".join(images))
@@ -584,10 +618,12 @@ def convert(project_path, output, *, blender=None):
         payload = temporary / "payload"
         payload.mkdir()
         reports = []
+        blender_checked = False
         for lod, config in enumerate(project["lods"]):
             source = project_path.parent / config["source"]
             suffix = source.suffix.lower()
             try:
+                budget = Budget()
                 glb = None
                 if suffix == ".blend":
                     require(
@@ -595,6 +631,25 @@ def convert(project_path, output, *, blender=None):
                         f"LOD {lod}",
                         ".blend requires --blender PATH",
                     )
+                    if not blender_checked:
+                        version = subprocess.run(
+                            [str(Path(blender).resolve()), "--version"],
+                            capture_output=True,
+                            text=True,
+                            timeout=30,
+                            check=False,
+                        )
+                        match = re.search(
+                            r"^Blender (\d+)\.(\d+)\.\d+\b", version.stdout, re.MULTILINE
+                        )
+                        require(
+                            version.returncode == 0
+                            and match is not None
+                            and (4, 2) <= tuple(map(int, match.groups())) < (6, 0),
+                            f"LOD {lod} Blender",
+                            "supported Blender versions are 4.2–5.x",
+                        )
+                        blender_checked = True
                     intermediate = temporary / f"lod{lod}.json"
                     log = temporary / f"blender{lod}.log"
                     command = [
@@ -602,6 +657,7 @@ def convert(project_path, output, *, blender=None):
                         "--background",
                         "--factory-startup",
                         "--disable-autoexec",
+                        "--offline-mode",
                         str(source.resolve()),
                         "--python-exit-code",
                         "1",
@@ -627,7 +683,7 @@ def convert(project_path, output, *, blender=None):
                     )
                     scene = read_json(intermediate, 512 * 1024 * 1024)
                 elif suffix == ".glb":
-                    glb = Glb(source)
+                    glb = Glb(source, budget)
                     scene = glb.scene(config.get("objects"))
                 elif suffix == ".json":
                     scene = read_json(source, 512 * 1024 * 1024)
@@ -637,7 +693,7 @@ def convert(project_path, output, *, blender=None):
                         source.name,
                         f"unsupported input {suffix}; use .blend, .glb or normalized .json",
                     )
-                mesh, textures, report = _lod(project, lod, scene, project_path.parent, glb)
+                mesh, textures, report = _lod(project, lod, scene, project_path.parent, glb, budget)
             except (
                 OSError,
                 ValueError,

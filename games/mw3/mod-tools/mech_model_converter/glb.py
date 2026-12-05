@@ -2,9 +2,26 @@
 
 import io
 import json
+import math
 import struct
 
-from .data import fields, identity, matrix, multiply, normal, point, require, unique_pairs, vector
+from .data import (
+    Budget,
+    fields,
+    identity,
+    matrix,
+    multiply,
+    normal,
+    number,
+    point,
+    require,
+    unique_pairs,
+    vector,
+)
+
+MAX_NODES = 4096
+MAX_DEPTH = 128
+MAX_PRIMITIVES = 4096
 
 
 class Glb:
@@ -13,7 +30,8 @@ class Glb:
         require(type(index) is int and 0 <= index < len(values), key, "invalid index")
         return values[index]
 
-    def __init__(self, path):
+    def __init__(self, path, budget=None):
+        self.budget = budget if budget is not None else Budget()
         require(path.stat().st_size <= 512 * 1024 * 1024, path, "GLB exceeds 512 MiB")
         data = path.read_bytes()
         require(len(data) >= 20, path, "truncated GLB")
@@ -31,7 +49,11 @@ class Glb:
         require(
             [k for k, _ in chunks] == [0x4E4F534A, 0x004E4942], path, "expected JSON and BIN chunks"
         )
-        self.doc = json.loads(chunks[0][1], object_pairs_hook=unique_pairs)
+        self.doc = json.loads(
+            chunks[0][1],
+            object_pairs_hook=unique_pairs,
+            parse_constant=lambda value: number(float(value), str(path)),
+        )
         self.binary = chunks[1][1]
         require(self.doc.get("asset", {}).get("version") == "2.0", path, "unsupported glTF version")
         require(not self.doc.get("extensionsRequired"), path, "required extensions unsupported")
@@ -39,6 +61,8 @@ class Glb:
         require(
             len(buffers) == 1
             and "uri" not in buffers[0]
+            and type(buffers[0].get("byteLength")) is int
+            and buffers[0]["byteLength"] >= 0
             and 0 <= len(self.binary) - buffers[0]["byteLength"] <= 3,
             path,
             "only embedded GLB buffers supported",
@@ -62,9 +86,9 @@ class Glb:
             "bufferView",
             "out of bounds",
         )
-        return self.binary[start : start + size], view
+        return memoryview(self.binary)[start : start + size], view
 
-    def accessor(self, index, expected):
+    def accessor(self, index, expected, components=(5126,), normalized=False):
         accessor = self.item("accessors", index)
         require(
             accessor.get("type") == expected and not accessor.get("sparse"),
@@ -73,7 +97,17 @@ class Glb:
         )
         formats = {5121: "B", 5123: "H", 5125: "I", 5126: "f"}
         component = accessor["componentType"]
-        require(component in formats, f"accessor {index}", "unsupported component type")
+        require(
+            type(component) is int and component in components,
+            f"accessor {index}",
+            "unsupported component type",
+        )
+        is_normalized = accessor.get("normalized", False)
+        require(
+            type(is_normalized) is bool and is_normalized == (normalized and component != 5126),
+            f"accessor {index}",
+            "unsupported normalized component",
+        )
         width = {"SCALAR": 1, "VEC2": 2, "VEC3": 3, "VEC4": 4, "MAT4": 16}[expected]
         fmt = "<" + formats[component] * width
         size = struct.calcsize(fmt)
@@ -91,6 +125,8 @@ class Glb:
             f"accessor {index}",
             "out of bounds",
         )
+        # Includes Python row/scalar overhead and normalized conversion copies.
+        self.budget.allocate(count * (128 + width * 64), f"accessor {index}")
         values = [list(struct.unpack_from(fmt, data, offset + i * stride)) for i in range(count)]
         if accessor.get("normalized"):
             require(
@@ -145,10 +181,13 @@ class Glb:
 
     def scene(self, selected=None):
         nodes = self.doc.get("nodes", [])
+        require(len(nodes) <= MAX_NODES, "nodes", "node work budget exceeded")
+        material_names = self.material_names()
         worlds = {}
         active = set()
 
-        def visit(index, parent):
+        def visit(index, parent, depth=0):
+            require(depth < MAX_DEPTH, "node", "traversal depth exceeded")
             require(type(index) is int and 0 <= index < len(nodes), "node", "invalid node index")
             require(
                 index not in active and index not in worlds,
@@ -156,10 +195,11 @@ class Glb:
                 "cycle or shared parent",
             )
             active.add(index)
+            self.budget.allocate(1024, f"node {index}")
             node = nodes[index]
-            worlds[index] = multiply(parent, self.local(node))
+            worlds[index] = matrix(multiply(parent, self.local(node)), f"node {index} world")
             for child in node.get("children", []):
-                visit(child, worlds[index])
+                visit(child, worlds[index], depth + 1)
             active.remove(index)
 
         scene = self.item("scenes", self.doc.get("scene", 0))
@@ -167,6 +207,7 @@ class Glb:
             visit(index, identity())
         objects = []
         seen = set()
+        primitive_work = 0
         for index, transform in worlds.items():
             node = nodes[index]
             if "mesh" not in node:
@@ -185,6 +226,8 @@ class Glb:
             require(not mesh.get("weights"), label, "morph weights unsupported")
             for batch_index, primitive in enumerate(mesh["primitives"]):
                 context = f"object {label}, primitive {batch_index}"
+                primitive_work += 1
+                require(primitive_work <= MAX_PRIMITIVES, context, "primitive work budget exceeded")
                 require(
                     primitive.get("mode", 4) == 4
                     and not primitive.get("targets")
@@ -204,9 +247,17 @@ class Glb:
                     context,
                     "position, normal and UV required",
                 )
+                corner_accessor = primitive.get("indices", attributes["POSITION"])
+                corner_count = self.item("accessors", corner_accessor)["count"]
+                require(
+                    type(corner_count) is int and corner_count > 0,
+                    context,
+                    "invalid triangle indices",
+                )
+                self.budget.corners(corner_count, context)
                 positions = self.accessor(attributes["POSITION"], "VEC3")
                 normals = self.accessor(attributes["NORMAL"], "VEC3")
-                uvs = self.accessor(attributes["TEXCOORD_0"], "VEC2")
+                uvs = self.accessor(attributes["TEXCOORD_0"], "VEC2", (5121, 5123, 5126), True)
                 weights = [[] for _ in positions]
                 if "skin" in node:
                     require(
@@ -215,30 +266,64 @@ class Glb:
                         "missing skin weights",
                     )
                     skin = self.item("skins", node["skin"])
-                    joints = self.accessor(attributes["JOINTS_0"], "VEC4")
-                    influences = self.accessor(attributes["WEIGHTS_0"], "VEC4")
+                    require(not skin.get("extensions"), context, "skin extensions unsupported")
+                    joint_nodes = skin["joints"]
+                    require(
+                        isinstance(joint_nodes, list) and 0 < len(joint_nodes) <= MAX_NODES,
+                        context,
+                        "invalid skin joints",
+                    )
+                    for joint in joint_nodes:
+                        require(
+                            type(joint) is int and joint in worlds,
+                            context,
+                            "skin joint outside scene",
+                        )
+                    require(
+                        len(set(joint_nodes)) == len(joint_nodes), context, "duplicate skin joint"
+                    )
+                    if "skeleton" in skin:
+                        require(
+                            type(skin["skeleton"]) is int and skin["skeleton"] in worlds,
+                            context,
+                            "skin skeleton outside scene",
+                        )
+                    joints = self.accessor(attributes["JOINTS_0"], "VEC4", (5121, 5123))
+                    influences = self.accessor(
+                        attributes["WEIGHTS_0"], "VEC4", (5121, 5123, 5126), True
+                    )
                     require(
                         len(joints) == len(influences) == len(positions),
                         context,
                         "skin count mismatch",
                     )
-                    if "inverseBindMatrices" in skin:
-                        # This subset is a bind/rest mesh, never a silently posed skin.
-                        binds = self.accessor(skin["inverseBindMatrices"], "MAT4")
-                        require(
-                            len(binds) == len(skin["joints"]),
-                            context,
-                            "inverse bind count mismatch",
+                    binds = (
+                        self.accessor(skin["inverseBindMatrices"], "MAT4")
+                        if "inverseBindMatrices" in skin
+                        else [identity()] * len(joint_nodes)
+                    )
+                    require(len(binds) >= len(joint_nodes), context, "inverse bind count mismatch")
+                    binds = [
+                        matrix(
+                            [bind[c * 4 + r] for r in range(4) for c in range(4)],
+                            f"{context}, inverse bind {i}",
                         )
-                        for joint, bind in zip(skin["joints"], binds):
-                            require(joint in worlds, context, "skin joint outside scene")
-                            bind = [bind[c * 4 + r] for r in range(4) for c in range(4)]
-                            actual = multiply(worlds[joint], bind)
-                            require(
-                                max(abs(a - b) for a, b in zip(actual, transform)) < 1e-3,
-                                context,
-                                "posed/inconsistent skin bind matrices; export rest pose",
-                            )
+                        for i, bind in enumerate(binds)
+                    ]
+                    # glTF ignores the mesh node transform for skins. This importer
+                    # accepts rest geometry only: each joint * inverse bind must
+                    # cancel, including the specified identity default for binds.
+                    for joint, bind in zip(joint_nodes, binds):
+                        actual = multiply(worlds[joint], bind)
+                        require(
+                            all(
+                                math.isfinite(a) and abs(a - b) < 1e-3
+                                for a, b in zip(actual, identity())
+                            ),
+                            context,
+                            "posed/inconsistent skin bind matrices; export rest pose",
+                        )
+                    transform = identity()
                     for vertex, (indices, amounts) in enumerate(zip(joints, influences)):
                         for joint, amount in zip(indices, amounts):
                             require(
@@ -260,7 +345,10 @@ class Glb:
                     len(positions) == len(normals) == len(uvs), context, "attribute count mismatch"
                 )
                 indices = (
-                    [r[0] for r in self.accessor(primitive["indices"], "SCALAR")]
+                    [
+                        r[0]
+                        for r in self.accessor(primitive["indices"], "SCALAR", (5121, 5123, 5125))
+                    ]
                     if "indices" in primitive
                     else list(range(len(positions)))
                 )
@@ -270,8 +358,8 @@ class Glb:
                     context,
                     "invalid triangle indices",
                 )
-                material = self.item("materials", primitive["material"])
-                material_name = material.get("name", f"material_{primitive['material']}")
+                self.item("materials", primitive["material"])
+                material_name = material_names[primitive["material"]]
                 vertices = []
                 determinant = (
                     transform[0] * (transform[5] * transform[10] - transform[6] * transform[9])
@@ -307,8 +395,20 @@ class Glb:
             )
         return {"version": 1, "objects": objects}
 
+    def material_names(self):
+        names = [
+            m.get("name", f"material_{i}") for i, m in enumerate(self.doc.get("materials", []))
+        ]
+        require(all(isinstance(n, str) and n for n in names), "materials", "invalid material name")
+        require(len(names) == len(set(names)), "materials", "duplicate resolved material name")
+        return names
+
     def base_color(self, material_name):
-        materials = [m for m in self.doc.get("materials", []) if m.get("name") == material_name]
+        materials = [
+            m
+            for m, name in zip(self.doc.get("materials", []), self.material_names())
+            if name == material_name
+        ]
         require(len(materials) == 1, f"material {material_name}", "missing or ambiguous material")
         material = materials[0]
         fields(

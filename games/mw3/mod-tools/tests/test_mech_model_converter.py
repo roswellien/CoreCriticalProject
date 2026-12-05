@@ -13,10 +13,11 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from mech_model_converter import ConversionError, convert, core
-from mech_model_converter.data import identity, inverse, normal, normalization, point
+from mech_model_converter import ConversionError, convert, core, data, glb
+from mech_model_converter.data import identity, inverse, matrix, normal, normalization, point
 from mech_model_converter.glb import Glb
 
 
@@ -85,9 +86,9 @@ def fixture():
     return project, scene
 
 
-def glb_bytes(document, binary):
+def glb_bytes(document, binary, *, byte_length=None):
     document = copy.deepcopy(document)
-    document["buffers"] = [{"byteLength": len(binary)}]
+    document["buffers"] = [{"byteLength": len(binary) if byte_length is None else byte_length}]
     text = json.dumps(document).encode()
     text += b" " * (-len(text) % 4)
     binary += b"\0" * (-len(binary) % 4)
@@ -153,6 +154,30 @@ def glb_fixture():
     return document, bytes(binary)
 
 
+def add_accessor(document, binary, rows, kind, component=5126, normalized=False, padding=0):
+    """Append aligned authored data, optionally interleaved with unused bytes."""
+    binary += b"\0" * (-len(binary) % 4)
+    start = len(binary)
+    fmt = "<" + {5121: "B", 5123: "H", 5125: "I", 5126: "f"}[component] * len(rows[0])
+    for row in rows:
+        binary += struct.pack(fmt, *row) + b"\0" * padding
+    view = {"buffer": 0, "byteOffset": start, "byteLength": len(binary) - start}
+    if padding:
+        view["byteStride"] = struct.calcsize(fmt) + padding
+    document["bufferViews"].append(view)
+    index = len(document["accessors"])
+    document["accessors"].append(
+        {
+            "bufferView": len(document["bufferViews"]) - 1,
+            "componentType": component,
+            "count": len(rows),
+            "type": kind,
+            "normalized": normalized,
+        }
+    )
+    return index, binary
+
+
 class ConverterTests(unittest.TestCase):
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory()
@@ -206,7 +231,7 @@ class ConverterTests(unittest.TestCase):
         path = self.root / "scene.glb"
         path.write_bytes(glb_bytes(document, binary))
         scene = Glb(path).scene()
-        self.assertEqual(scene["objects"][0]["vertices"][0]["position"], [3, 0, 0])
+        self.assertEqual(scene["objects"][0]["vertices"][0]["position"], [0, 0, 0])
         self.assertEqual(scene["objects"][0]["vertices"][0]["weights"], [["artist_hip", 1]])
         self.assertEqual(scene["objects"][0]["vertices"][0]["uv"], [0, 1])
         document["nodes"][0].pop("matrix")
@@ -214,6 +239,335 @@ class ConverterTests(unittest.TestCase):
         self.project["lods"][0]["source"] = "scene.glb"
         self.project["lods"][1]["source"] = "scene.glb"
         self.assertEqual(self.run_conversion()["lods"][0]["triangles"], 1)
+
+    def load_glb(self, document, binary):
+        path = self.root / "scene.glb"
+        path.write_bytes(glb_bytes(document, binary))
+        return Glb(path)
+
+    def test_rest_skin_contract(self):
+        for mesh_x in (0, 3):
+            for joint_x in (0, 7):
+                for explicit in (False, True):
+                    with self.subTest(mesh_x=mesh_x, joint_x=joint_x, explicit=explicit):
+                        document, binary = glb_fixture()
+                        document["nodes"][0]["translation"] = [mesh_x, 0, 0]
+                        document["nodes"][1]["translation"] = [joint_x, 0, 0]
+                        if explicit:
+                            bind = identity()
+                            bind[12] = -joint_x  # glTF column-major translation
+                            index, binary = add_accessor(document, binary, [bind], "MAT4")
+                            document["skins"][0]["inverseBindMatrices"] = index
+                        model = self.load_glb(document, binary)
+                        if joint_x and not explicit:
+                            with self.assertRaisesRegex(ConversionError, "posed/inconsistent"):
+                                model.scene()
+                        else:
+                            corners = model.scene()["objects"][0]["vertices"]
+                            self.assertEqual(
+                                [v["position"] for v in corners], [[0, 0, 0], [1, 0, 2], [0, 1, 0]]
+                            )
+                            self.assertEqual(corners[0]["normal"], [1, 0, 0])
+
+    def test_inverse_bind_admission(self):
+        for slot, value, message in (
+            (1, float("nan"), "finite"),
+            (5, float("inf"), "finite"),
+            (3, 2, "affine"),
+            (0, 0, "singular"),
+        ):
+            with self.subTest(slot=slot, value=value):
+                document, binary = glb_fixture()
+                bind = identity()
+                bind[slot] = value
+                index, binary = add_accessor(document, binary, [bind], "MAT4")
+                document["skins"][0]["inverseBindMatrices"] = index
+                with self.assertRaisesRegex(ConversionError, message):
+                    self.load_glb(document, binary).scene()
+        # The spec allows excess bind records; every supplied record is validated.
+        document, binary = glb_fixture()
+        bad = identity()
+        bad[1] = float("nan")
+        index, binary = add_accessor(document, binary, [identity(), bad], "MAT4")
+        document["skins"][0]["inverseBindMatrices"] = index
+        with self.assertRaisesRegex(ConversionError, "finite"):
+            self.load_glb(document, binary).scene()
+
+    def test_skin_joint_nodes(self):
+        for joint in (-1, True, 1.0, "1", 2):
+            for explicit in (False, True):
+                with self.subTest(joint=joint, explicit=explicit):
+                    document, binary = glb_fixture()
+                    # Unused invalid joints must also refuse.
+                    document["skins"][0]["joints"] = [1, joint]
+                    if explicit:
+                        index, binary = add_accessor(document, binary, [identity()] * 2, "MAT4")
+                        document["skins"][0]["inverseBindMatrices"] = index
+                    with self.assertRaisesRegex(ConversionError, "skin joint outside scene"):
+                        self.load_glb(document, binary).scene()
+        document, binary = glb_fixture()
+        document["nodes"].append({"name": "outside"})
+        document["skins"][0]["joints"] = [1, 2]
+        with self.assertRaisesRegex(ConversionError, "skin joint outside scene"):
+            self.load_glb(document, binary).scene()
+
+    def test_attribute_storage_rules(self):
+        cases = [
+            ("POSITION", "VEC3", 5123, False, [0, 0, 0]),
+            ("NORMAL", "VEC3", 5121, True, [255, 0, 0]),
+            ("WEIGHTS_0", "VEC4", 5121, False, [1, 0, 0, 0]),
+            ("WEIGHTS_0", "VEC4", 5123, False, [1, 0, 0, 0]),
+            ("JOINTS_0", "VEC4", 5125, False, [0, 0, 0, 0]),
+            ("JOINTS_0", "VEC4", 5121, True, [0, 0, 0, 0]),
+            ("bind", "MAT4", 5123, False, identity()),
+        ]
+        for semantic, kind, component, normalized, row in cases:
+            with self.subTest(semantic=semantic, component=component, normalized=normalized):
+                document, binary = glb_fixture()
+                rows = [[int(v) for v in row]] * (1 if semantic == "bind" else 3)
+                index, binary = add_accessor(document, binary, rows, kind, component, normalized)
+                if semantic == "bind":
+                    document["skins"][0]["inverseBindMatrices"] = index
+                else:
+                    document["meshes"][0]["primitives"][0]["attributes"][semantic] = index
+                with self.assertRaisesRegex(ConversionError, "component|normalized"):
+                    self.load_glb(document, binary).scene()
+
+    def test_glb_json_admission(self):
+        document, binary = glb_fixture()
+        document["extras"] = {"unused": float("nan")}
+        with self.assertRaisesRegex(ConversionError, "finite"):
+            self.load_glb(document, binary)
+        document.pop("extras")
+        # Three padding bytes are legal; Boolean/float byteLength values are not.
+        for length in (True, float(len(binary)), -1):
+            with self.subTest(length=length):
+                path = self.root / "bad.glb"
+                path.write_bytes(glb_bytes(document, binary, byte_length=length))
+                with self.assertRaisesRegex(ConversionError, "embedded"):
+                    Glb(path)
+
+    def test_material_name_resolution(self):
+        document, binary = glb_fixture()
+        document["materials"][0].pop("name")
+        model = self.load_glb(document, binary)
+        self.assertEqual(model.scene()["objects"][0]["material"], "material_0")
+        self.assertEqual(model.base_color("material_0"), (None, [1, 1, 1]))
+        for materials in ([{"name": "paint"}] * 2, [{}, {"name": "material_0"}]):
+            for method in ("scene", "base_color"):
+                with self.subTest(materials=materials, method=method):
+                    document["materials"] = materials
+                    with self.assertRaisesRegex(ConversionError, "duplicate resolved material"):
+                        model = self.load_glb(document, binary)
+                        getattr(model, method)(*(["paint"] if method == "base_color" else []))
+
+    def test_glb_parent_trs_index_stride_and_normalized_weights(self):
+        for component, maximum in ((5121, 255), (5123, 65535)):
+            with self.subTest(component=component):
+                document, binary = glb_fixture()
+                primitive = document["meshes"][0]["primitives"][0]
+                index, binary = add_accessor(document, binary, [[0], [2], [1]], "SCALAR", 5123)
+                primitive["indices"] = index
+                index, binary = add_accessor(
+                    document, binary, [[0, 0, 0], [1, 0, 2], [0, 1, 0]], "VEC3", padding=4
+                )
+                primitive["attributes"]["POSITION"] = index
+                index, binary = add_accessor(
+                    document, binary, [[maximum, 0, 0, 0]] * 3, "VEC4", component, True
+                )
+                primitive["attributes"]["WEIGHTS_0"] = index
+                corners = self.load_glb(document, binary).scene()["objects"][0]["vertices"]
+                self.assertEqual(
+                    [v["position"] for v in corners], [[0, 0, 0], [0, 1, 0], [1, 0, 2]]
+                )
+                self.assertEqual(corners[0]["weights"], [["artist_hip", 1]])
+                document["nodes"][0].pop("skin")
+                for key in ("JOINTS_0", "WEIGHTS_0"):
+                    primitive["attributes"].pop(key)
+                document["nodes"][0].update(translation=[1, 0, 0], scale=[-2, 1, 1])
+                document["nodes"].append(
+                    {"translation": [0, 3, 0], "children": [0], "rotation": [0, 0, 1, 0]}
+                )
+                document["scenes"][0]["nodes"] = [2, 1]
+                corners = self.load_glb(document, binary).scene()["objects"][0]["vertices"]
+                # Parent rotation/translation and reflected winding both apply.
+                self.assertEqual(
+                    [v["position"] for v in corners], [[-1, 3, 0], [1, 3, 2], [-1, 2, 0]]
+                )
+                self.assertEqual(corners[0]["normal"], [1, 0, 0])
+
+    def test_native_matrix_determinant(self):
+        for field in ("bones", "references"):
+            for diagonal, accepted in (
+                ((1e-5, 1e-5, 1e-5), False),
+                ((1e-12, 1, 1), True),
+                ((-1e-12, 1, 1), True),
+                ((0.999e-12, 1, 1), False),
+                ((1e200, 1e200, 1), False),
+            ):
+                with self.subTest(field=field, diagonal=diagonal):
+                    self.project, self.scene = fixture()
+                    rest = self.project["rig"][field][0]["rest"]
+                    rest[0], rest[5], rest[10] = diagonal
+                    if accepted:
+                        core._project(self.project)
+                    else:
+                        with self.assertRaisesRegex(ConversionError, "singular"):
+                            core._project(self.project)
+        value = identity()
+        value[0], value[5], value[10] = 1e200, 1e200, 1e200
+        with self.assertRaisesRegex(ConversionError, "singular"):
+            matrix(value, "overflow determinant")
+
+    def test_cumulative_geometry_budgets(self):
+        for instances in (False, True):
+            with self.subTest(instances=instances):
+                document, binary = glb_fixture()
+                if instances:
+                    document["nodes"].append({"name": "armor2", "mesh": 0, "skin": 0})
+                    document["scenes"][0]["nodes"].append(2)
+                else:
+                    document["meshes"][0]["primitives"] *= 2
+                with (
+                    patch.object(data, "MAX_TOTAL_CORNERS", 3),
+                    patch.object(Glb, "accessor", autospec=True, side_effect=Glb.accessor) as reads,
+                    self.assertRaisesRegex(ConversionError, "cumulative corner budget"),
+                ):
+                    self.load_glb(document, binary).scene()
+                # Only the first primitive's five attributes may be expanded.
+                self.assertEqual(reads.call_count, 5)
+        document, binary = glb_fixture()
+        with (
+            patch.object(data, "MAX_ALLOCATION_BYTES", 1),
+            self.assertRaisesRegex(ConversionError, "allocation budget"),
+        ):
+            self.load_glb(document, binary).scene()
+        model = self.load_glb(document, binary)
+        with (
+            patch.object(data, "MAX_ALLOCATION_BYTES", 6000),
+            patch.object(glb.struct, "unpack_from", wraps=struct.unpack_from) as unpack,
+            self.assertRaisesRegex(ConversionError, "accessor 0: allocation budget"),
+        ):
+            model.scene()
+        unpack.assert_not_called()
+        with patch.object(data, "MAX_TOTAL_CORNERS", 3):
+            self.scene["objects"] *= 2
+            with self.assertRaisesRegex(ConversionError, "cumulative corner budget"):
+                self.run_conversion()
+
+    def test_traversal_and_primitive_work_budgets(self):
+        document, binary = glb_fixture()
+        with (
+            patch.object(glb, "MAX_NODES", 1),
+            self.assertRaisesRegex(ConversionError, "node work budget"),
+        ):
+            self.load_glb(document, binary).scene()
+        document, binary = glb_fixture()
+        document["nodes"] += [{"children": [i + 1]} for i in range(2, 132)] + [{}]
+        document["scenes"][0]["nodes"].append(2)
+        with self.assertRaisesRegex(ConversionError, "traversal depth"):
+            self.load_glb(document, binary).scene()
+        document, binary = glb_fixture()
+        document["meshes"][0]["primitives"] *= 3
+        with (
+            patch.object(glb, "MAX_PRIMITIVES", 2),
+            self.assertRaisesRegex(ConversionError, "primitive work budget"),
+        ):
+            self.load_glb(document, binary).scene()
+
+    def test_cumulative_image_budget_before_decode(self):
+        from PIL import Image
+
+        Image.new("RGB", (2, 2), (12, 34, 56)).save(self.root / "small.png")
+        materials = {label: {"image": "small.png"} for label in ("a", "b")}
+        original = Image.Image.convert
+        decodes = []
+
+        def observed(image, *args, **kwargs):
+            if args == ("RGBA",):
+                decodes.append(image.size)
+            return original(image, *args, **kwargs)
+
+        with (
+            patch.object(data, "MAX_DECODED_IMAGE_BYTES", 16),
+            patch.object(Image.Image, "convert", observed),
+            self.assertRaisesRegex(ConversionError, "decoded image budget"),
+        ):
+            core._textures(materials, ["a", "b"], self.root, None)
+        self.assertEqual(decodes, [(2, 2)])
+
+    def test_blender_launch_offline_and_version(self):
+        executable = self.root / "blender.exe"
+        executable.touch()
+        self.project["lods"][0]["source"] = "scene.blend"
+        self.write()
+        launches = []
+
+        def run(command, **kwargs):
+            launches.append(command)
+            if "--version" in command:
+                return subprocess.CompletedProcess(command, 0, "Blender 5.2.2\n", "")
+            self.assertLess(
+                command.index("--offline-mode"), command.index(str(self.root / "scene.blend"))
+            )
+            Path(command[-1]).write_text(json.dumps(self.scene))
+            return subprocess.CompletedProcess(command, 0)
+
+        with patch.object(core.subprocess, "run", run):
+            convert(self.root / "project.json", self.root / "good", blender=executable)
+        self.assertEqual(len(launches), 2)
+        for version in ("Blender 4.1.9", "Blender 6.0.0", "unexpected"):
+            with (
+                self.subTest(version=version),
+                patch.object(
+                    core.subprocess,
+                    "run",
+                    return_value=subprocess.CompletedProcess([], 0, version, ""),
+                ) as launch,
+            ):
+                with self.assertRaisesRegex(ConversionError, "supported Blender"):
+                    convert(
+                        self.root / "project.json", self.root / "unsupported", blender=executable
+                    )
+                self.assertEqual(launch.call_count, 1)
+
+    def test_diagnostics_and_additional_core_refusals(self):
+        for selector in ("collection", "armature"):
+            for value in ("", 1, []):
+                with self.subTest(selector=selector, value=value):
+                    project, _ = fixture()
+                    project["lods"][0].update(source="scene.blend", **{selector: value})
+                    with self.assertRaisesRegex(ConversionError, selector + ".*non-empty string"):
+                        core._project(project)
+        self.project["rig"]["bones"][0]["control"] = ""
+        with self.assertRaisesRegex(ConversionError, "Pelvis.*no owning control"):
+            self.run_conversion()
+        self.project, self.scene = fixture()
+        self.scene["objects"][0]["vertices"][2]["weights"] *= 2
+        with self.assertRaisesRegex(ConversionError, "corner 2: multi-weight"):
+            self.run_conversion()
+        self.project, self.scene = fixture()
+        self.project["triangle_owner"] = "majority"
+        for config in self.project["lods"]:
+            config["parts"]["armor"]["groups"].update(a="Torso_Twist", b="Upperarm_Left")
+        for vertex, group in zip(self.scene["objects"][0]["vertices"], ("artist_hip", "a", "b")):
+            vertex["weights"] = [[group, 1]]
+        with self.assertRaisesRegex(ConversionError, "ambiguous part ownership"):
+            self.run_conversion()
+        self.project, self.scene = fixture()
+        self.project["materials"]["paint"] = {"image": "fresh/future.png"}
+        with self.assertRaisesRegex(ConversionError, "output contains an input"):
+            self.run_conversion("fresh")
+
+    def test_cli_main(self):
+        import convert_mech_model
+
+        self.write()
+        args = ["convert_mech_model.py", str(self.root / "project.json"), str(self.root / "cli")]
+        with patch.object(sys, "argv", args):
+            self.assertEqual(convert_mech_model.main(), 0)
+            self.assertTrue((self.root / "cli/walker-lod1.bwmesh").is_file())
+            self.assertEqual(convert_mech_model.main(), 1)
 
     def test_project_and_geometry_refusals(self):
         # One table shares the setup while each row names a distinct refusal.
