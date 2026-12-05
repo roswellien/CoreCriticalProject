@@ -3324,6 +3324,10 @@ private:
   // Scenes since a batch with a world receiver (a TL draw or a GPU world
   // draw) was seen; ~0u before the first one. See prepare_shadow.
   unsigned scenesSinceWorldReceiver{~0u};
+  // That batch's camera, and whether that batch built a map of its own
+  // (false while it only reused one).
+  mw34::sun::Tl lastWorldCamera{};
+  bool worldReceiverBuiltMap{};
   VkImage shadowImage{};
   VkDeviceMemory shadowMemory{};
   VkImageView shadowView{};
@@ -3545,23 +3549,31 @@ private:
     }
     if (!camera && !model_view)
       return reuse();
+    if (!camera)
+      camera = &*model_view;
     if (world_receiver) {
       scenesSinceWorldReceiver = 0;
+      lastWorldCamera = *camera;
+      worldReceiverBuiltMap = false;
     } else if (scenesSinceWorldReceiver <= 8) {
       // A batch of GPU object draws alone, with the world drawn in another
       // EndScene batch: the damage schematic's mech, or in partial geometry
       // the player's mech when MW3 ends a scene between it and the terrain.
-      // It takes the latest map like any other batch without a camera
-      // reference, so the region and casters stay those the world receivers
-      // chose. Building a map from its own view would make the mech the only
-      // caster and shade it with its own shadow, which legacy (no GPU
-      // casters) never shows: in c1m1 at dusk the mech fell from 32 to 18
-      // mean brightness against legacy's 33 (#788). Scenes with no world
-      // receivers at all, such as a GPU-only view, still build their own map.
-      return reuse();
+      // When the world batch built a map, this batch takes it like any other
+      // batch without a camera reference. Building one from its own view
+      // would make the mech the only caster and shade it with its own
+      // shadow, which legacy (no GPU casters) never shows: in c1m1 at dusk
+      // the mech fell from 32 to 18 mean brightness against legacy's 33
+      // (#788). When the world batch had no casters, this batch's casters
+      // are the only ones, so it builds the map, but around the world
+      // camera; the world batch then samples it, as for Big Lake's
+      // receiver-only terrain scenes.
+      if (worldReceiverBuiltMap)
+        return reuse();
+      camera = &lastWorldCamera;
     }
-    if (!camera)
-      camera = &*model_view;
+    // Scenes with no world receivers at all, such as a GPU-only view, build
+    // their own map from their own view.
     const auto &m = camera->camera_world;
     std::array<double, 3> centre{m[3], m[7], m[11]};
     const double fx = m[2], fz = m[10], fl = std::sqrt(fx * fx + fz * fz);
@@ -3624,6 +3636,8 @@ private:
     if (frame.active) {
       lastShadowView = frame.view;
       scenesSinceShadow = 0;
+      if (world_receiver)
+        worldReceiverBuiltMap = true;
     }
     if (frame.active &&
         (sun_shadow_scenes < 3 || sun_shadow_scenes % 600 == 0)) {
