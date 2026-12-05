@@ -868,7 +868,7 @@ transparent polygon, often with priority 1.
   own, but their walk of the world draws the same dome where the player's
   camera last moved it, so the zoom window shows the sky magnified. Ours
   (#815): the port's sky marker for the Core Critical renderer
-  (`walk_sky_node`, `camera.cpp`) takes that borrowed dome as sky too;
+  (`is_walk_sky_node`, `camera.cpp`) takes that borrowed dome as sky too;
   unmarked, the renderer's range fade dropped it and the main picture
   showed through the zoom window's sky.
 

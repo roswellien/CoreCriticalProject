@@ -1187,16 +1187,65 @@ int camera_matrices(Node* node, Camera* d, const float* offset) {
 // direct child of the world, where the player's camera last moved it
 // (render.md, The sky). Unmarked, the renderer took those polygons for
 // distant terrain and its range fade dropped them, so the main picture
-// showed through the zoom window's sky. A camera without its own horizon
-// takes the horizon of another camera on its world.
-static Node* walk_sky_node(const Camera* camera) {
-  if (camera->nodes[2]) return camera->nodes[2];
+// showed through the zoom window's sky.
+template <typename Match>
+static bool visit_borrowed_horizons(const Node* world, Match match) {
   for (ListItem* item = list_head(kCameras); item; item = item->next) {
     const Camera* other = item->node ? cam_of(item->node) : nullptr;
-    const bool same_world = other && other->nodes[0] == camera->nodes[0];
-    if (same_world && other->nodes[2]) return other->nodes[2];
+    if (!other || other->nodes[0] != world) continue;
+    Node* horizon = other->nodes[2];
+    if (horizon && match(horizon)) return true;
   }
-  return nullptr;
+  return false;
+}
+
+// Keep a snapshot for the duration of the scene walk. The node hot path
+// only compares pointers, and direct draws outside the walk use live cameras.
+class WalkSkyScope {
+ public:
+  explicit WalkSkyScope(const Camera* camera) : camera_(camera), previous_(g_walk.sky_scope) {
+    const Node* world = camera->nodes[0];
+    if (world) {
+      own_horizon_ = camera->nodes[2];
+      if (!own_horizon_) {
+        visit_borrowed_horizons(world, [this](Node* horizon) {
+          borrowed_horizons_.push_back(horizon);
+          return false;
+        });
+      }
+    }
+    g_walk.sky_scope = this;
+  }
+
+  ~WalkSkyScope() { g_walk.sky_scope = previous_; }
+
+  bool applies_to(const Camera* camera) const { return camera_ == camera; }
+
+  bool contains(const Node* node) const {
+    return node == own_horizon_ ||
+           std::find(borrowed_horizons_.begin(), borrowed_horizons_.end(), node) !=
+               borrowed_horizons_.end();
+  }
+
+ private:
+  const Camera* camera_;
+  const WalkSkyScope* previous_;
+  const Node* own_horizon_ = nullptr;
+  std::vector<Node*> borrowed_horizons_;
+};
+
+static bool is_walk_sky_node(const Node* node) {
+  const Camera* camera = g_walk.camera;
+  if (!camera) return false;
+  if (g_walk.sky_scope && g_walk.sky_scope->applies_to(camera))
+    return g_walk.sky_scope->contains(node);
+
+  // Direct render_node callers can supply a camera without starting a walk.
+  const Node* world = camera->nodes[0];
+  if (!world) return false;
+  const Node* own_horizon = camera->nodes[2];
+  if (own_horizon) return node == own_horizon;
+  return visit_borrowed_horizons(world, [node](const Node* horizon) { return node == horizon; });
 }
 
 // Mech3.exe 1.2 @ 0x004f5910. EDX is not a mode the callers choose: every
@@ -1206,7 +1255,7 @@ void render_node(Node* node, int32_t siblings) {
   FixtureWalkScope fixture_scope(node);
   if (!zmod::zone_visible(node->raw[0x30])) return;
   if ((nu(node, 0x2c) & 0x20) && g_walk.pre) g_walk.pre(node);
-  const bool horizon = g_walk.camera && node == walk_sky_node(g_walk.camera);
+  const bool horizon = !zvid::draw_state().native_sky && is_walk_sky_node(node);
   const bool previous_sky = horizon && zvid::set_native_sky(true);
   switch (node->cls()) {
     case 1: render_camera(node, siblings); break;
@@ -1652,7 +1701,10 @@ int render_subtree(Node* camera_node, Node* node, int32_t hw,
   zmth::push(&m);
   zmth::load_identity();
   if (node->parent_count() == 1) node_to_world(node->parents[0], 1);
-  render_node(node, 2);
+  {
+    const WalkSkyScope sky_scope(cam);
+    render_node(node, 2);
+  }
   zmth::pop();
   if (g_hooks.flush_transparent) g_hooks.flush_transparent(g_hooks.ctx);
   if (g_hooks.flush_overlay) g_hooks.flush_overlay(g_hooks.ctx);
@@ -1782,7 +1834,10 @@ int render_world(Node* camera_node, int32_t after) {
   if (g_hooks.begin_scene) g_hooks.begin_scene(g_hooks.ctx);
   const auto flare_view = zrndr::flare_hooks().world
       ? zvid::capture_producer_view() : platform::ProducerView{};
-  render_scene(world, camera_node, g_walk.camera);
+  {
+    const WalkSkyScope sky_scope(g_walk.camera);
+    render_scene(world, camera_node, g_walk.camera);
+  }
   if (g_hooks.puffers) g_hooks.puffers(g_hooks.ctx);
   const int32_t end_flare = zrndr::flare_count();
   producer_view.end_emission();

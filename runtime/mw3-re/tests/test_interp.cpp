@@ -17,6 +17,7 @@
 #include "gamez/zmodel/gmod_const.h"
 #include "gamez/zmodel/gmod_cull.h"
 #include "gamez/zmodel/gmod_fog.h"
+#include "gamez/zmodel/gmod_light.h"
 #include "gamez/zrender/zrndr_fog.h"
 #include "gamez/zvideo/zvid_ddd3d.h"
 
@@ -971,10 +972,12 @@ TEST(interp_photo_horizon_child_placed_and_culled_at_borrowed_camera) {
 
 namespace {
 bool g_sky_seen = false;
-int g_dome_draws = 0;
+bool g_sky_cache_seen = false;
+int g_sky_marker_draws = 0;
 void note_sky_marker(zcls::Node *) {
-    ++g_dome_draws;
+    ++g_sky_marker_draws;
     g_sky_seen = zvid::draw_state().native_sky;
+    g_sky_cache_seen = zcls::scene_walk().sky_scope != nullptr;
 }
 
 zcls::Node *make_world_node() {
@@ -996,8 +999,7 @@ zcls::Node *make_camera(zcls::Node *world_node) {
 // The HUD's zoom window camera has no horizon of its own, but its walk of the
 // world still draws the player camera's `horizon` dome. That dome must reach
 // the renderer marked as sky, or the Core Critical range fade drops it and the
-// main picture shows through the zoom window's sky. A camera on another world
-// must not borrow it.
+// main picture shows through the zoom window's sky.
 TEST(scene_walk_zoom_camera_marks_the_world_horizon_as_sky) {
     zcls::interp::clear();
     zcls::update_changed();
@@ -1006,57 +1008,91 @@ TEST(scene_walk_zoom_camera_marks_the_world_horizon_as_sky) {
     zcls::Node *player_camera = make_camera(world_node);
     zcls::Node *zoom_camera = make_camera(world_node);
     zcls::Node *other_world_camera = make_camera(other_world_node);
+    zcls::Node *secondary_camera = make_camera(world_node);
+    zcls::Node *worldless_camera = zcls::camera_create();
+    zcls::Node *worldless_donor = zcls::camera_create();
+    zcls::Node *window_node = zcls::window_create();
+    zcls::window_set_origin(window_node, 0, 0);
+    zcls::window_set_size(window_node, 640, 480);
+    for (zcls::Node *camera : {player_camera, zoom_camera, other_world_camera}) {
+        zcls::camera_set_window(camera, window_node);
+        zcls::camera_set_clip(camera, 1.0f, 100.0f);
+        zcls::camera_set_fov_angles(camera, 1.0471976f, 0.7853982f);
+    }
 
-    // The dome and one piece of it, both active and tree-valid.
     zcls::Node *horizon_node = zcls::object3d_create();
-    zcls::Node *dome_piece = zcls::object3d_create();
-    zcls::node_link(horizon_node, dome_piece);
-    float identity_matrix[12] = {1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0};
-    zcls::object3d_set_matrix(horizon_node, identity_matrix);
-    zcls::object3d_set_matrix(dome_piece, identity_matrix);
-    zcls::update_changed();
-    for (zcls::Node *node : {horizon_node, dome_piece})
-        node->set_flags(node->flags() | 0x80004u);
+    zcls::Node *secondary_horizon = zcls::object3d_create();
+    zcls::Node *ordinary_node = zcls::object3d_create();
+    zcls::Node *marker = zcls::object3d_create();
     zcls::camera_set_horizon(player_camera, horizon_node);
+    zcls::camera_set_horizon(worldless_donor, ordinary_node);
 
-    // The walk's pre-draw hook (node +0x2c bit 0x20) reads the sky marker
-    // while the dome piece is drawn.
-    dome_piece->put<uint32_t>(0x2c, dome_piece->get<uint32_t>(0x2c) | 0x20u);
-    zcls::SceneWalk &walk = zcls::scene_walk();
-    auto *const saved_pre = walk.pre;
-    walk.pre = note_sky_marker;
-    const bool saved_sky = zvid::draw_state().native_sky;
-    zvid::set_native_sky(false);
+    // All three roots draw a child whose pre-draw hook reads the inherited sky marker.
+    for (zcls::Node *root : {horizon_node, secondary_horizon, ordinary_node})
+        zcls::node_link(root, marker);
+    zcls::update_changed();
+    for (zcls::Node *node : {horizon_node, secondary_horizon, ordinary_node, marker}) {
+        node->set_flags(node->flags() | 0x80004u);
+        node->put<float>(0x6c, -10.0f);
+        node->put<float>(0x70, 1.0f);
+        node->put<uint32_t>(0x2c, node->get<uint32_t>(0x2c) & ~1u);
+    }
+    marker->put<uint32_t>(0x2c, marker->get<uint32_t>(0x2c) | 0x20u);
+    {
+        // Preserve the camera and renderer state changed by render_subtree.
+        zcls::interp::PhotoDrawScope restore_draw_state(0.0f);
+        zcls::SceneWalk &walk = zcls::scene_walk();
+        walk.pre = note_sky_marker;
+        walk.hidden_surface = 0;
+        zvid::set_native_sky(false);
 
-    // The walk as each camera's draw runs it (render_world sets the walk's
-    // camera), with no cull pass: mode 1 as a node without siblings gets.
-    auto *const saved_camera = walk.camera;
-    auto sky_seen_from = [&](zcls::Node *camera_node) {
-        g_sky_seen = false;
-        walk.camera = static_cast<zcls::Camera *>(camera_node->data);
-        zmth::Mat34 top;
-        zmth::push(&top);
-        zmth::load_identity();
-        const int draws_before = g_dome_draws;
-        zcls::render_node(horizon_node, 1);
-        zmth::pop();
-        EXPECT(g_dome_draws == draws_before + 1);
-        return g_sky_seen;
-    };
-    EXPECT(sky_seen_from(player_camera));
-    EXPECT(sky_seen_from(zoom_camera));
-    EXPECT(!sky_seen_from(other_world_camera));
-    EXPECT(!zvid::draw_state().native_sky);
+        auto check_draw = [&](zcls::Node *camera, zcls::Node *root, bool expected_sky) {
+            walk.camera = static_cast<zcls::Camera *>(camera->data);
+            zmth::Mat34 top;
+            zmth::push(&top);
+            zmth::load_identity();
+            const int before_direct = g_sky_marker_draws;
+            zcls::render_node(root, 1);
+            zmth::pop();
+            EXPECT(g_sky_marker_draws == before_direct + 1);
+            EXPECT(!g_sky_cache_seen);
+            const bool direct_sky = g_sky_seen;
+            EXPECT(direct_sky == expected_sky);
+            EXPECT(!zvid::draw_state().native_sky);
 
-    walk.pre = saved_pre;
-    walk.camera = saved_camera;
-    zvid::set_native_sky(saved_sky);
+            if (!zcls::camera_world(camera)) return;
+            const int before_cached = g_sky_marker_draws;
+            EXPECT(zcls::render_subtree(camera, root, 1) == 0);
+            EXPECT(g_sky_marker_draws == before_cached + 1);
+            EXPECT(g_sky_cache_seen);
+            EXPECT(g_sky_seen == direct_sky);
+            EXPECT(!zvid::draw_state().native_sky);
+        };
+        check_draw(zoom_camera, horizon_node, true);
+        zcls::camera_set_horizon(secondary_camera, secondary_horizon);
+        check_draw(zoom_camera, horizon_node, true);
+        check_draw(zoom_camera, secondary_horizon, true);
+        check_draw(zoom_camera, ordinary_node, false);
+        check_draw(other_world_camera, horizon_node, false);
+        check_draw(player_camera, secondary_horizon, false);
+        check_draw(worldless_camera, ordinary_node, false);
+        // Drop the fixture's light owner before the scope restores the prior light list.
+        zmod::retire_world_lights(static_cast<zcls::World *>(world_node->data));
+    }
     zcls::interp::clear();
-    zcls::node_delete(dome_piece);
+    for (zcls::Node *root : {horizon_node, secondary_horizon, ordinary_node})
+        zcls::node_unlink(root, marker);
+    zcls::node_delete(marker);
+    zcls::node_delete(ordinary_node);
+    zcls::node_delete(secondary_horizon);
     zcls::node_delete(horizon_node);
+    zcls::node_delete(worldless_donor);
+    zcls::node_delete(worldless_camera);
+    zcls::node_delete(secondary_camera);
     zcls::node_delete(other_world_camera);
     zcls::node_delete(zoom_camera);
     zcls::node_delete(player_camera);
+    zcls::node_delete(window_node);
     zcls::node_delete(other_world_node);
     zcls::node_delete(world_node);
 }
