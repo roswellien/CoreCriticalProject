@@ -74,8 +74,12 @@ Admission checks:
   controls and real leg lengths. The constructor clones the library root's first
   child as the instance, and its first child as the distance render root; required
   controls must survive those actual subtrees. Parts follow the native hip,
-  torso, arm/hand and thigh/calf/foot hierarchy. Both LODs must carry every
-  definition/configuration firepoint beneath its owning part.
+  torso and arm/hand hierarchy. Thighs are children of `hip`, calves of their
+  corresponding thighs, and both foot controls are direct children of `hip`,
+  as in every stock controller (including Orion). The native solver reads and
+  writes hip-frame foot targets; calf-parented feet cannot be driven correctly
+  and are refused. Leg lengths are checked in the solver's rest frames.
+  Both LODs must carry every definition/configuration firepoint beneath its owning part.
 - Exactly two gameplay-dependent model bindings, LOD 0 and 1, using BWMESH4 and
   BWTEX1. Actual native payload readers validate indices/bindings; the shared
   prepared-mech solver validator checks required joints/references. Reference
