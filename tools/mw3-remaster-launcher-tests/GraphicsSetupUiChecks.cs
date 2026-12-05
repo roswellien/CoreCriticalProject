@@ -384,7 +384,10 @@ static class GraphicsSetupUiChecks
                         if(setup==null)return;
                         var panel=(GraphicsPreferencesPanel)setup.FindName("SetupGraphics");
                         panel.Load(new LauncherSettings());
-                        if(panel.FindName("ChkLensFlare") != null)
+                        if(panel.FindName("ComboFlareStyle") != null ||
+                           panel.FindName("ChkLensFlare") != null ||
+                           LogicalChildren<CheckBox>(panel).Any(checkBox =>
+                               Equals(checkBox.Content, "Sun lens flare")))
                             throw new Exception("Retired lens flare control is still displayed");
                         if(panel.Read().DynamicLighting||panel.Read().Shadows)throw new Exception("Fresh setup lighting is not stock");
                         var before=File.ReadAllBytes(manager.SettingsPath);
@@ -438,6 +441,7 @@ static class GraphicsSetupUiChecks
                         if(((Grid)finish.FindName("ReviewStep")).Visibility!=Visibility.Visible || finish.GameDirectory!=null ||
                            !((TextBlock)finish.FindName("ReviewGraphics")).Text.Contains("2560 × 1440") ||
                            ((TextBlock)finish.FindName("ReviewGraphics")).Text.Contains("Sun lens flare:") ||
+                           ((TextBlock)finish.FindName("ReviewGraphics")).Text.Contains("Lens flare alpha:") ||
                            !((TextBlock)finish.FindName("ReviewPacks")).Text.Contains("stock content"))
                             throw new Exception("Review did not show the selected choices before installation");
                         finish.UpdateLayout();Capture(finish,Path.Combine(root,"setup-review.png"));

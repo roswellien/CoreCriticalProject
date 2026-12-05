@@ -1789,6 +1789,9 @@ public:
   }
 
   void begin_gameplay_world() override {
+    // Only flare composition needs to defer implicit FXAA past the tint.
+    if (!bridge_config_.lens_flare)
+      return;
     require_producer_live();
     // A scene reset retires the backend at the next extent check.
     if (reset_pending_)

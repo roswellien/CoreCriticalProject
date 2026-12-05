@@ -457,7 +457,9 @@ void check_lens_flare_host(SDL_Window *window, sdlfe::RendererBackend backend) {
   {
     sdlfe::CoreCriticalQuality quality;
     quality.antialiasing = "fxaa";
-    auto renderer = make_check_renderer(window, backend, quality);
+    sdlfe::CoreCriticalAssets assets;
+    assets.lens_flare_explicit = assets.lens_flare = true;
+    auto renderer = make_check_renderer(window, backend, quality, assets);
     renderer->set_viewport(0, 0, 128, 96);
     std::vector<std::uint32_t> pixels;
     int w = 0, h = 0;
@@ -507,7 +509,10 @@ void check_lens_flare_host(SDL_Window *window, sdlfe::RendererBackend backend) {
       assets.lighting = "flat";
       assets.sun_explicit = assets.sun_shadows_explicit = true;
     }
-    auto renderer = make_check_renderer(window, backend, {}, assets);
+    sdlfe::CoreCriticalQuality quality;
+    if (!test.enabled)
+      quality.antialiasing = "fxaa";
+    auto renderer = make_check_renderer(window, backend, quality, assets);
     zvid::set_render3d(renderer.get());
     renderer->set_viewport(0, 0, 128, 96);
     renderer->mission_scene_changed({}, true);
@@ -539,6 +544,28 @@ void check_lens_flare_host(SDL_Window *window, sdlfe::RendererBackend backend) {
       const bool lit = lit_at(x, h / 2);
       require(lit == test.enabled,
               "The host flare dropped a lamp or ignored its lighting configuration");
+    }
+    if (!test.enabled) {
+      const auto before = renderer->quality_statistics().fxaa_passes;
+      renderer->begin_gameplay_world();
+      renderer->clear(true, 0, 0, 0);
+      quad(*renderer, 16, 80, .5f, 0xffffffff);
+      renderer->end_scene();
+      require(renderer->quality_statistics().fxaa_passes == before,
+              "Flare-off FXAA ran before the HUD packet");
+
+      ::platform::DrawState tint{};
+      tint.blend = tint.depth_always = true;
+      tint.depth_write = false;
+      quad(*renderer, 0, 96, 0, 0x80004000, tint);
+      renderer->end_scene();
+      require(renderer->quality_statistics().fxaa_passes == before + 1,
+              "The tint packet did not trigger implicit FXAA with the flare off");
+
+      renderer->end_gameplay_world();
+      require(renderer->read_back(&pixels, &w, &h), "Flare-off FXAA fixture did not read back");
+      require(renderer->quality_statistics().fxaa_passes == before + 1,
+              "Flare-off FXAA ran again after the tint packet");
     }
     if (check_sun) {
       zcls::Node horizon{};

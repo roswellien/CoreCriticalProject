@@ -1244,6 +1244,8 @@ public:
     return {quality_settings.samples_x, quality_settings.samples_y};
   }
   void begin_gameplay_world() {
+    if (!bridge_config.lens_flare)
+      return;
     gameplay_phase_ = GameplayPhase::world;
     quality_world_dirty = false;
     reset_zoom_flare_depth();
