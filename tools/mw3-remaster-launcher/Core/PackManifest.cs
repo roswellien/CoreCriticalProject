@@ -133,8 +133,18 @@ namespace MW3RemasterLauncher.Core
         [JsonPropertyName("game_id")]
         public string GameId { get; set; } = GameCatalog.Mw3;
 
+        // Keep historical install/selection defaults without hiding a missing-field report error.
+        private int? declaredSchemaVersion;
+
         [JsonPropertyName("schema_version")]
-        public int SchemaVersion { get; set; } = 1;
+        public int SchemaVersion
+        {
+            get => declaredSchemaVersion ?? 1;
+            set => declaredSchemaVersion = value;
+        }
+
+        [JsonIgnore]
+        public bool HasExplicitLegacySchema => declaredSchemaVersion is 1 or 2;
 
         [JsonPropertyName("native_payload")]
         public NativePackPayload? NativePayload { get; set; }

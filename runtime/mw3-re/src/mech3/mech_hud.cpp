@@ -57,6 +57,32 @@ void hud_handoff(Mech& m, float dt) {
   if (!hud_in_steps() && m.hud_fall == 0) aim_at_point(m, h->reticle.aim_point, true);
 }
 
+// Ours (#781): draw the existing HUD primitives without allocating a new HUD,
+// updating state, locking missiles, or aiming the mech.
+void hud_draw_photo(Mech &m) {
+    if (!g_calls.is_view_target || !g_calls.is_view_target(m) || !m.pilot || m.arena_bot)
+        return;
+    if (!m.pilot->x20 || !m.pilot->hud)
+        return;
+    static_cast<Hud *>(m.pilot->hud)->draw_photo();
+}
+
+void hud_draw3d_photo(Mech &m) {
+    if (!g_calls.is_view_target || !g_calls.is_view_target(m) || !m.pilot || m.arena_bot)
+        return;
+    if (!m.pilot->x20 || !m.pilot->hud)
+        return;
+    static_cast<Hud *>(m.pilot->hud)->draw3d_photo();
+}
+
+void hud_zoom_photo(Mech &m) {
+    if (!g_calls.is_view_target || !g_calls.is_view_target(m) || !m.pilot || m.arena_bot)
+        return;
+    if (!m.pilot->x20 || !m.pilot->hud)
+        return;
+    static_cast<Hud *>(m.pilot->hud)->draw_zoom_photo();
+}
+
 // Ours (#485, docs/fixed-step.md): 0x0041cd40's simulation once a 1/30 s
 // step, in its order: the missile lock, then the weapons aimed at the
 // reticle's point, the step's (player_frame's pick). Left in the drawn frame,

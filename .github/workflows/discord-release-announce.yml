@@ -25,6 +25,9 @@ jobs:
           ref: ${{ github.sha }}
           persist-credentials: false
       - name: Verify public release and signed feed without posting
+        env:
+          # Anonymous GitHub API reads from shared runner addresses are often rate limited.
+          GH_TOKEN: ${{ github.token }}
         run: python3 tools/github/discord_release_announcement.py dry
 
   announce:

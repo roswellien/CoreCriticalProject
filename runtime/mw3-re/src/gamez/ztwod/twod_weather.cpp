@@ -335,4 +335,45 @@ void weather_rect(int32_t i, const Rect* r) {
 // its +0x1ec (the timed texts' count) cleared, not ported here.
 void weather_tick(float dt) { g_layer.update(dt); }
 
+// Ours (#781): draw visible weather objects over their existing frozen streak
+// buffers without advancing WeatherClock, calling motion()/reset()/swap(), or
+// mutating Object2D dirty/timed flags or ManagerObject::rect.
+void weather_draw_photo() {
+    if (!g_layer.active)
+        return;
+    for (Object2D *o = g_layer.head; o; o = o->next) {
+        if (o->flags & kHidden)
+            continue;
+        auto *manager_object = dynamic_cast<ManagerObject *>(o);
+        const Rect *saved_rect = manager_object ? manager_object->rect : nullptr;
+        auto *weather = dynamic_cast<Weather *>(o);
+        const bool save_ramp = weather && weather->image && !weather->ramp_pixels.empty() &&
+                               weather->ramp_pixels[0] != weather->color;
+        std::vector<uint16_t> saved_ramp_pixels;
+        std::vector<uint8_t> saved_ramp_alpha;
+        if (save_ramp) {
+            saved_ramp_pixels = weather->ramp_pixels;
+            saved_ramp_alpha = weather->ramp_alpha;
+        }
+        struct RestoreGuard {
+            ManagerObject *manager_object;
+            const Rect *saved_rect;
+            Weather *weather;
+            const bool restore_ramp;
+            const std::vector<uint16_t> &saved_ramp_pixels;
+            const std::vector<uint8_t> &saved_ramp_alpha;
+            ~RestoreGuard() {
+                if (manager_object)
+                    manager_object->rect = saved_rect;
+                if (restore_ramp && weather) {
+                    weather->ramp_pixels = saved_ramp_pixels;
+                    weather->ramp_alpha = saved_ramp_alpha;
+                }
+            }
+        } guard{manager_object, saved_rect,        weather,
+                save_ramp,      saved_ramp_pixels, saved_ramp_alpha};
+        o->draw();
+    }
+}
+
 }  // namespace ztwod

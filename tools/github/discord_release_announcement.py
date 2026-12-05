@@ -297,11 +297,13 @@ def read_hint(path):
     return hint
 
 
-def check_observer_tag(run, tag, request=read_json):
+def check_observer_tag(run, tag, request=read_json, token=""):
     branch = run.get("head_branch")
     if branch is not None and branch not in (tag, f"refs/tags/{tag}"):
         raise ChangelogError("Observer tag identity does not match the release hint")
-    ref = request(f"{API}/git/ref/tags/{tag}")
+    # Both tag reads go to GitHub's API, so they carry the token like the release read.
+    headers = release_request_headers(token)
+    ref = request(f"{API}/git/ref/tags/{tag}", headers=headers)
     if ref.get("ref") != f"refs/tags/{tag}":
         raise ChangelogError("Release tag could not be confirmed")
     obj = ref.get("object")
@@ -315,7 +317,7 @@ def check_observer_tag(run, tag, request=read_json):
             return
         if obj.get("type") != "tag":
             break
-        obj = request(f"{API}/git/tags/{sha}").get("object")
+        obj = request(f"{API}/git/tags/{sha}", headers=headers).get("object")
     raise ChangelogError("Release tag does not identify the observing commit")
 
 
@@ -339,9 +341,25 @@ def send_once(name, artifact_id, token, webhook, payload, request=read_json):
     return f"https://discord.com/channels/{GUILD}/{CHANNEL}/{message}"
 
 
-def get_announcement(hint, activation, *, dry=False, attempts=1):
+def release_request_headers(token):
+    # GitHub allows only 60 anonymous API requests an hour per address, and hosted
+    # runners share addresses, so an anonymous read is often refused with HTTP 403.
+    # The workflow token has its own allowance. It cannot read draft releases, and
+    # qualify() rejects drafts anyway, so the release must still be published.
+    if not token:
+        return {}
+    return {
+        "Authorization": f"Bearer {token}",
+        "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+    }
+
+
+def get_announcement(hint, activation, *, dry=False, attempts=1, token=""):
     for attempt in range(attempts):
-        release = read_json(f"{API}/releases/{hint['id']}")
+        release = read_json(
+            f"{API}/releases/{hint['id']}", headers=release_request_headers(token)
+        )
         if not hint.get("tag"):
             tag = release.get("tag_name")
             if not isinstance(tag, str) or not TAG.fullmatch(tag):
@@ -366,7 +384,8 @@ def main(argv):
         ident = (event.get("inputs") or {}).get("release_id")
         if not isinstance(ident, str) or not re.fullmatch(r"[1-9][0-9]{0,19}", ident):
             raise ChangelogError("Provide a numeric public GitHub release ID")
-        get_announcement({"id": int(ident), "tag": ""}, "", dry=True)
+        dry_token = os.environ.get("GH_TOKEN", "")
+        get_announcement({"id": int(ident), "tag": ""}, "", dry=True, token=dry_token)
         print("Dry run: published release and signed feed agree; no message sent")
         return
     guard_event(event, os.environ)
@@ -374,9 +393,10 @@ def main(argv):
     activation_config(activation, dt.datetime.now(dt.UTC))
     hint = read_hint(Path(os.environ["RUNNER_TEMP"]) / "corecritical-release-hint" / "hint.json")
     upstream = event["workflow_run"]
-    check_observer_tag(upstream, hint["tag"])
-    name, payload = get_announcement(hint, activation, attempts=5 if mode == "reserve" else 1)
     token = os.environ.get("GH_TOKEN", "")
+    check_observer_tag(upstream, hint["tag"], token=token)
+    attempts = 5 if mode == "reserve" else 1
+    name, payload = get_announcement(hint, activation, attempts=attempts, token=token)
     webhook = os.environ.get("DISCORD_CHANGELOG_WEBHOOK_URL", "")
     if mode == "reserve":
         if reservations(name, token):

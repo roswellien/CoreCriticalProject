@@ -4,6 +4,7 @@
 #include "mech3/mission.h"
 #include "mech3/mods.h"
 
+#include <algorithm>
 #include <cctype>
 #include <iterator>
 #include <cstdio>
@@ -33,6 +34,7 @@ uint8_t g_lobby_back = 0;   // [0x006099c8]
 namespace {
 constexpr uint32_t kModsMark = 0x53444f4d;  // "MODS": our block in a player's lobby data (the mods check)
 constexpr uint32_t kUpgradesMark = 0x52475055;  // "UPGR": after it, the Upgrades page's five as bits (1.1.0 on)
+constexpr uint32_t kSkinSelectionMark = 0x314e4b53u;  // SKN1, per-mech appearance
 LobbyScreen* g_lobby = nullptr;  // [0x006099d4]
 int32_t g_order_next = 1;        // [0x005e7920]
 
@@ -152,7 +154,7 @@ bool LobbyScreen::upgrades_of(const std::vector<uint32_t>& d, uint32_t* bits) {
   return true;
 }
 
-bool LobbyScreen::mod_hashes_of(const std::vector<uint32_t>& d, std::vector<uint64_t>* hashes) {
+bool LobbyScreen::mod_hashes_of(const std::vector<uint32_t>& d, std::vector<uint64_t>* hashes, size_t* end) {
   hashes->clear();
   uint32_t bits = 0;
   if (!upgrades_of(d, &bits)) return false;
@@ -164,7 +166,13 @@ bool LobbyScreen::mod_hashes_of(const std::vector<uint32_t>& d, std::vector<uint
     const uint32_t len = std::min<uint32_t>(d[at++], 64);
     at += (len + 3) / 4;
   }
-  return mp_mods_each_get(d, at + 2, hashes);  // past the upgrades block's two words
+  at += 2;  // past the upgrades block's two words
+  if (!mp_mods_each_get(d, at, hashes)) return false;
+  if (end) {
+    if (d[at + 1] != hashes->size()) return false;
+    *end = at + 2 + 2 * hashes->size();
+  }
+  return true;
 }
 
 std::string LobbyScreen::mods_text(const std::vector<std::string>& names) {
@@ -255,7 +263,7 @@ LobbyScreen::LobbyScreen(Engine& e, Handle s)
     bind_button(&remove_team_btn, "REMOVE_TEAM_BUTTON");
     bind_button(&kick_btn, "KICK_PLAYER_BUTTON");
     bind_button(&new_team_btn, "NEW_TEAM_BUTTON");
-    bind_button(&pick_skin_btn, "PICK_SKIN_BUTTON");
+    if (bind_button(&pick_skin_btn, "PICK_SKIN_BUTTON")) pick_skin_btn.hide();
     bind_button(&kick2_btn, "KICK_PLAYER2_BUTTON");
     bind_button(&scores_list, "SCORES_LIST");
     bind_button(&teams_list, "TP_LIST");
@@ -378,6 +386,7 @@ void LobbyScreen::enter() {
     data.push_back(upgrades::bits());
     // Ours (mods in multiplayer): each of those mods' own hash, so a refusal names the mod.
     mp_mods_each_put(data, mods.hashes);
+    data.push_back(kSkinSelectionMark);
   }
   mods_checked = 0;
   znet::set_player_data(me, data.data(), static_cast<uint32_t>(data.size() * 4));
@@ -612,7 +621,6 @@ void LobbyScreen::refresh_lists() {
     }
     players_list.add(s, p.get());
   }
-  game->slot_at(0)->skin = game->net_skin(znet::local_id()) - 1;  // 0x005a2b90
   znet::GameInfo info;
   if (znet::game_info(-1, &info) && game->lobby_players.size() != info.players) {
     znet::refresh_session();  // 0x00586e10
@@ -621,16 +629,15 @@ void LobbyScreen::refresh_lists() {
 }
 
 // Mech3.exe 1.2 @ 0x004993f0: once the options are locked, READY for a
-// player with a skin (a team in team play), MECHLAB until ready; START for
+// player placed in the match, MECHLAB until ready; START for
 // the host when everyone is; ready, the lists' choices and their buttons
 // off; NEW_TEAM for the host while there are under 8 teams.
 void LobbyScreen::refresh_buttons() {
   const uint32_t me = znet::local_id();
   const bool team = multiplayer_team_play();
-  const bool placed = locked && (team ? game->lobby_team_id(me) != 0 : game->lobby_skin(me) != 0);
+  const bool placed = locked && (!team || game->lobby_team_id(me) != 0);
   set_enabled(ready_box, placed ? 1 : 0);
-  const bool in = team ? locked && game->lobby_team_id(me) != 0 : locked != 0;
-  set_enabled(mechlab_btn, in && !ready_box.checked ? 1 : 0);
+  set_enabled(mechlab_btn, placed && !ready_box.checked ? 1 : 0);
   set_enabled(start_btn, znet::is_host() && all_ready ? 1 : 0);
   if (ready_box.checked) {
     teams_list.select_index(-1);
@@ -979,6 +986,8 @@ void LobbyScreen::lock_mech() {
   };
   if (slot.mech == -1 || max_mass(slot.mech) > tons) {
     slot.mech = best;
+    slot.skin = 0;
+    slot.skin_choice.clear();
     slot.set_config(first(best));
     return;
   }
@@ -1073,11 +1082,23 @@ void LobbyScreen::start() {
   start_pending = 0;
   if (!game) return;
   if (znet::is_host()) {
-    uint8_t m[0x24] = {0x1e, 0, 0x24, 0};
+    znet::GameInfo info;
+    const bool listed = znet::game_info(-1, &info) && info.players == game->lobby_players.size();
+    game->net_skin_selection = listed && !game->lobby_players.empty() &&
+        std::all_of(game->lobby_players.begin(), game->lobby_players.end(), [&](const auto& player) {
+          const auto data = player_data(player->id);
+          std::vector<uint64_t> hashes;
+          size_t end = 0;
+          return mod_hashes_of(data, &hashes, &end) && end + 1 == data.size() && data[end] == kSkinSelectionMark;
+        });
+    uint8_t m[0x28] = {0x1e, 0, 0x24, 0};
     for (auto& p : game->lobby_players)
       if (p->order > 0 && p->order < 9) std::memcpy(m + 4 * p->order, &p->id, 4);
-    znet::send(m, sizeof m, true, 0);
-    znet::GameInfo info;
+    if (game->net_skin_selection) {
+      m[2] = 0x28;
+      std::memcpy(m + 0x24, &kSkinSelectionMark, 4);
+    }
+    znet::send(m, m[2], true, 0);
     if (znet::game_info(-1, &info)) {
       info.user[3] = 2;  // in progress
       znet::set_game_info(info);
@@ -1121,6 +1142,9 @@ void LobbyScreen::start() {
 void LobbyScreen::on_start(uint32_t from, const uint8_t* msg, size_t size) {
   LobbyScreen* l = g_lobby;
   if (!l || !l->game || size < 0x24 || from != znet::session().host_id || znet::is_host()) return;
+  uint32_t extension = 0;
+  if (size == 0x28) std::memcpy(&extension, msg + 0x24, 4);
+  l->game->net_skin_selection = extension == kSkinSelectionMark;
   for (int32_t i = 0; i < 8; ++i) {
     uint32_t id;
     std::memcpy(&id, msg + 4 + 4 * i, 4);
