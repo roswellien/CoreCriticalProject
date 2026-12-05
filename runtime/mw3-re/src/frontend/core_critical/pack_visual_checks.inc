@@ -698,8 +698,11 @@ static void check_pack_visuals(const std::string &rework_case = "") {
             write_pack("pair", Json::array({distant_skin, close})); // Array order cannot decide LOD.
             run({"pair"}, "pair", "close.bwtex", "pair", "far.bwtex");
         } else if (test_case == "legacy") {
-            write_pack("legacy", Json::array({legacy}));
-            run({"legacy"}, "legacy", "far.bwtex", "legacy", "far.bwtex");
+            // Not "legacy": the explicit-route rework fixture leaves that pack
+            // folder as a junction in this shared library, which registration
+            // must refuse. This case tests an LOD-less skin, not a linked pack.
+            write_pack("lod-legacy", Json::array({legacy}));
+            run({"lod-legacy"}, "lod-legacy", "far.bwtex", "lod-legacy", "far.bwtex");
         } else if (test_case == "fallback") {
             write_pack("close", Json::array({close}));
             run({"close"}, "close", "close.bwtex", "close", "close.bwtex", 1);
