@@ -323,7 +323,13 @@ public partial class MainWindow
                 EndInstall();
                 SetBusy(false);
                 ValidateGamePath();
-                if (closeAfterCancel) window.Close();
+                // transfer is already null, so Closing lets this close through; clearing the flag
+                // keeps a later close from being treated as another cancel request.
+                if (closeAfterCancel)
+                {
+                    closeAfterCancel = false;
+                    window.Close();
+                }
             }
         };
 
