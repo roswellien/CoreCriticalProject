@@ -15,6 +15,7 @@
   }
 
   void reset_lens_flare_history() noexcept {
+    pending_flare_view_.reset();
     flare_slots_ = {};
     flare_last_time_.reset();
     sun_visible_last_frame_ = false;
@@ -58,13 +59,20 @@
             int(sun_glare_), int(bridge_config_.lens_flare));
   }
 
-  void draw_world_lens_flares(const ::platform::ProducerView &view, int32_t first, int32_t end) {
+  void remember_lens_flare_view(const ::platform::ProducerView &view, int32_t first, int32_t end) {
     if (producer_failed_ || !lens_flare_sky_enabled() || !view.present ||
         view.purpose != ::platform::ProducerPurpose::MainWorld)
       return;
     if (!view.canvas_available || view.canvas.width <= 0 || view.canvas.height <= 0)
       return;
+    pending_flare_view_ = FlareView{view, first, end};
+  }
 
+  void draw_pending_lens_flares() {
+    const auto pending = std::exchange(pending_flare_view_, std::nullopt);
+    if (!pending || producer_failed_)
+      return;
+    const auto &[view, first, end] = *pending;
     VisualFloatScope float_scope;
     using namespace mw34::flare;
     const bool frozen = zcls::interp::photo_drawing();
@@ -132,11 +140,9 @@
     if (frame.sources.empty())
       return;
 
-    // MainWorld depth must be resident before the zoom camera can change it.
+    // Submit all remaining cockpit/transparent work before sampling live depth.
     flush();
     complete_local_light_packets();
-    if (worker_)
-      worker_->post([this, frame = std::move(frame)] { renderer_->draw_lens_flares(frame); });
-    else
-      renderer_->draw_lens_flares(frame);
+    submit_renderer_step(
+        [this, frame = std::move(frame)] { renderer_->draw_lens_flares(frame); });
   }

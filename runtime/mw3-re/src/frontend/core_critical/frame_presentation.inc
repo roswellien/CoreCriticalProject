@@ -18,6 +18,8 @@ void present() override {
   if (editor_source_ || editor_present_active_) require_editor_producer();
   flush();
   complete_local_light_packets();
+  if (std::exchange(gameplay_frame_, false))
+    submit_renderer_step([this] { renderer_->reset_gameplay_world(); });
   // Retire one active-to-closed transition even during a capture/hidden frame.
   // Peek cannot create a CPU context or admit filesystem paths.
   if (editor_present_active_) {

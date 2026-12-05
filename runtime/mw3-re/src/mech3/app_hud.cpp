@@ -36,6 +36,7 @@
 #include "gamez/zrender/zrndr_tint.h"
 #include "gamez/zvideo/zvid_dd.h"
 #include "gamez/zvideo/zvid_ddd3d.h"
+#include "platform/render3d.h"
 #include "crt/msvc_math.h"
 #include "gamez/zutil/zutl_msg.h"
 #include "gamez/zutil/zutl_msgdll.h"
@@ -206,6 +207,9 @@ struct ProgramHudHooks : HudHooks {
   }
   void world_push_fog(uint32_t w) override {
     if (zcls::Node* wn = node(w)) zcls::world_push_fog(wn);
+  }
+  void preserve_zoom_depth(bool save) override {
+    if (auto* renderer = zvid::render3d()) renderer->preserve_zoom_depth(save);
   }
   void mask_fan(const float* xyz, int32_t count) override { ++fans, zvid::clear_fan(xyz, count); }
   int fans = 0;  // for the reports

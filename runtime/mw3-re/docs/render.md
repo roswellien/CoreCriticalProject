@@ -114,14 +114,18 @@ Emulator check of the conventions: `tests/differential/explore/render_matrix.py`
   a full turn in c4m2 the sight line never met the cockpit's models in the
   port (its node, `mech_madcat_hud.flt`, holds no model; the canopy sits in
   its children) **[open: whether the exe's ever does]**.
-- The Core Critical Vulkan host takes over the flare pass before the HUD. It
-  projects the campaign sun direction from the main world's rendered camera
+- The Core Critical Vulkan host takes over the flare pass after the cockpit
+  and before the HUD. It keeps the original transparent flush bracket and
+  restores main-camera depth after the reticle zoom, so cockpit geometry can
+  occlude the flare. The gameplay world receives FXAA at the HUD boundary.
+  The host projects the campaign sun direction from the main world's rendered camera
   and uses the original distance fade for authored lamp glows. Sun glare
   requires campaign lighting, a resolved profile, a `sunpoly` flare light
   under `horizon`, and a ClearDay or Twilight sky. The GPU samples a 48-point
   disc of reversed scene depth and preserves visibility history with a
   70 ms time constant. A sky-only depth capture supplies the reference for
-  sky surfaces which write depth. Both effects follow Dynamic Lighting.
+  both native and heuristically classified sky surfaces which write depth.
+  Both flare effects follow Dynamic Lighting.
   An explicit `--cc-dynamic-lighting 0|1` owns the choice; without it, flare
   follows the resolved effect, fixture or mech-headlight enablement, including
   diagnostic environment settings and the existing sun-pipeline prerequisite.

@@ -10,6 +10,7 @@
 #include <cmath>
 #include <cstdint>
 #include <optional>
+#include <stdexcept>
 #include <vector>
 
 namespace mw34::flare {
@@ -77,6 +78,12 @@ public:
   // The producer supplies up to kLampSlots distinct visible lamps. Reserve
   // continuing lamps first so newly visible lamps cannot take their history.
   std::array<Slot, kLampSlots> assign(const std::vector<zrndr::LampIdentity> &lamps) {
+    if (lamps.size() > kLampSlots)
+      throw std::invalid_argument("Too many lens flare lamps");
+    if (std::any_of(lamps.begin(), lamps.end(), [](const auto &lamp) {
+          return lamp.node_life == 0;
+        }))
+      throw std::invalid_argument("Lens flare lamp requires a live node");
     std::array<Slot, kLampSlots> slots{};
     std::array<zrndr::LampIdentity, kLampSlots> current{};
     for (unsigned i = 0; i < lamps.size(); ++i) {

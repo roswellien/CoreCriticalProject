@@ -171,6 +171,7 @@ void draw_photo_hardware(Engine &engine, Handle vehicle, bool cockpit_view, bool
         engine.camera_draw_scene(engine.field32(engine.field32(engine.player_view(), 0x4), 0x38),
                                  scene);
     }
+    engine.end_gameplay_world();
     if (hud_shown) {
         engine.hud_draw3d_photo();
         engine.video_begin_3d();

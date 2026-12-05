@@ -16,18 +16,75 @@ struct FlareSkyDraw {
 };
 struct FlareSkyTarget {
   RangeBackdrop backdrop;
+  Image depth;
   unsigned width{}, height{};
 };
 std::array<FlareSkyTarget, 2> flare_sky_targets_{};
 unsigned flare_sky_target_{};
+Image zoom_main_depth_;
+bool zoom_depth_saved_{};
+
+void transfer_zoom_depth(bool save) {
+  if (!depthImage.image || target_frontend || (!save && !zoom_depth_saved_))
+    return;
+  // The pass keeps its color, but its depth and the round mask belong to the
+  // zoom camera. Copy at output resolution in case zoom changes world targets.
+  select_world_target(false, false);
+  settle();
+  if (!zoom_main_depth_.image)
+    image(zoom_main_depth_.image, zoom_main_depth_.memory, zoom_main_depth_.view, rw, rh,
+          VK_FORMAT_D32_SFLOAT, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
+                                  VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+          VK_IMAGE_ASPECT_DEPTH_BIT);
+  check(f.vkResetCommandPool(device, commandPool, 0), "reset zoom depth pool");
+  VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+  begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+  check(f.vkBeginCommandBuffer(cmd, &begin), "begin zoom depth copy");
+
+  constexpr auto transfer = VK_PIPELINE_STAGE_TRANSFER_BIT;
+  constexpr auto all = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+  constexpr auto source = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+  constexpr auto destination = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+  constexpr auto aspect = VK_IMAGE_ASPECT_DEPTH_BIT;
+  const auto live_layout = in_attachment_layout ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL
+                                                : source;
+  const auto live_transfer_layout = save ? source : destination;
+  const auto live_transfer_access = save ? VK_ACCESS_TRANSFER_READ_BIT : VK_ACCESS_TRANSFER_WRITE_BIT;
+  barrier(depthImage.image, live_layout, live_transfer_layout, VK_ACCESS_MEMORY_WRITE_BIT,
+          live_transfer_access, all, transfer, aspect);
+  if (save) {
+    barrier(zoom_main_depth_.image, VK_IMAGE_LAYOUT_UNDEFINED, destination, 0,
+            VK_ACCESS_TRANSFER_WRITE_BIT, transfer, transfer, aspect);
+  } else {
+    barrier(zoom_main_depth_.image, destination, source, VK_ACCESS_TRANSFER_WRITE_BIT,
+            VK_ACCESS_TRANSFER_READ_BIT, transfer, transfer, aspect);
+  }
+  VkImageCopy copy{};
+  copy.srcSubresource = copy.dstSubresource = {aspect, 0, 0, 1};
+  copy.extent = {rw, rh, 1};
+  f.vkCmdCopyImage(cmd, save ? depthImage.image : zoom_main_depth_.image, source,
+                  save ? zoom_main_depth_.image : depthImage.image, destination, 1, &copy);
+  barrier(depthImage.image, live_transfer_layout, live_layout, live_transfer_access,
+          VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT, transfer, all, aspect);
+  check(f.vkEndCommandBuffer(cmd), "end zoom depth copy");
+  check(f.vkResetFences(device, 1, &fence), "reset zoom depth fence");
+  VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+  submit.commandBufferCount = 1;
+  submit.pCommandBuffers = &cmd;
+  check(f.vkQueueSubmit(queue, 1, &submit, fence), "submit zoom depth copy");
+  scene_pending = true;
+  zoom_depth_saved_ = save;
+}
 
 VkImageUsageFlags lens_flare_depth_usage() const {
   return bridge_config.lens_flare ? VK_IMAGE_USAGE_SAMPLED_BIT : 0;
 }
 
 void destroy_flare_sky_targets() {
-  for (auto &target : flare_sky_targets_)
+  for (auto &target : flare_sky_targets_) {
     destroy_backdrop(target.backdrop);
+    destroy_range_image(target.depth);
+  }
   flare_sky_generation_ = 0;
 }
 
@@ -39,8 +96,9 @@ void record_flare_sky_depth(const Scene &scene, const std::vector<FlareSkyDraw> 
   const unsigned target_index = reduced_world_active ? 1 : 0;
   auto &target = flare_sky_targets_[target_index];
   auto &sky = target.backdrop;
-  ensure_backdrop(sky, true, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
-                                 VK_IMAGE_USAGE_TRANSFER_DST_BIT);
+  ensure_backdrop(sky, &target.depth, VK_IMAGE_USAGE_SAMPLED_BIT |
+                                     VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                                     VK_IMAGE_USAGE_TRANSFER_DST_BIT);
   target.width = rw;
   target.height = rh;
 
@@ -58,23 +116,23 @@ void record_flare_sky_depth(const Scene &scene, const std::vector<FlareSkyDraw> 
     // Match the live target's nearest depth blit when it changes raster size
     // between packets of the same view.
     const auto &previous = flare_sky_targets_[flare_sky_target_];
-    const auto previous_depth = previous.backdrop.depth.image;
+    const auto previous_depth = previous.depth.image;
     barrier(previous_depth, sampled, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, reference_access,
             VK_ACCESS_TRANSFER_READ_BIT, reference_stages, VK_PIPELINE_STAGE_TRANSFER_BIT,
             VK_IMAGE_ASPECT_DEPTH_BIT);
-    barrier(sky.depth.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0,
+    barrier(target.depth.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0,
             VK_ACCESS_TRANSFER_WRITE_BIT, reference_stages, VK_PIPELINE_STAGE_TRANSFER_BIT,
             VK_IMAGE_ASPECT_DEPTH_BIT);
-    blit_img(previous_depth, previous.width, previous.height, sky.depth.image, rw, rh,
+    blit_img(previous_depth, previous.width, previous.height, target.depth.image, rw, rh,
              VK_IMAGE_ASPECT_DEPTH_BIT, VK_FILTER_NEAREST);
     barrier(previous_depth, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, sampled, VK_ACCESS_TRANSFER_READ_BIT,
             VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_IMAGE_ASPECT_DEPTH_BIT);
-    barrier(sky.depth.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, attachment,
+    barrier(target.depth.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, attachment,
             VK_ACCESS_TRANSFER_WRITE_BIT, depth_access, VK_PIPELINE_STAGE_TRANSFER_BIT,
             depth_stages, VK_IMAGE_ASPECT_DEPTH_BIT);
   } else {
-    barrier(sky.depth.image, same_view ? sampled : VK_IMAGE_LAYOUT_UNDEFINED, attachment,
+    barrier(target.depth.image, same_view ? sampled : VK_IMAGE_LAYOUT_UNDEFINED, attachment,
             same_view ? reference_access : 0, depth_access, reference_stages, depth_stages,
             VK_IMAGE_ASPECT_DEPTH_BIT);
   }
@@ -118,7 +176,7 @@ void record_flare_sky_depth(const Scene &scene, const std::vector<FlareSkyDraw> 
     f.vkCmdDraw(cmd, sky_draw.count, 1, draw.first, 0);
   }
   f.vkCmdEndRenderPass(cmd);
-  barrier(sky.depth.image, attachment, sampled, VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+  barrier(target.depth.image, attachment, sampled, VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
           VK_ACCESS_SHADER_READ_BIT, depth_stages, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
           VK_IMAGE_ASPECT_DEPTH_BIT);
   flare_sky_target_ = target_index;
@@ -131,7 +189,7 @@ struct FlarePush {
   std::uint32_t pad{};
 };
 
-void init_lens_flare() {
+void init_lens_flare() try {
   constexpr VkDescriptorSetLayoutBinding bindings[] = {
       {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
       {1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
@@ -229,24 +287,30 @@ void init_lens_flare() {
   graphics.renderPass = renderPass;
   check(f.vkCreateGraphicsPipelines(device, pipelineCache, 1, &graphics, nullptr, &flare_graphics_),
         "lens flare draw pipeline");
+} catch (...) {
+  destroy_lens_flare();
+  throw;
 }
 
 void destroy_lens_flare() {
   if (flare_graphics_)
-    f.vkDestroyPipeline(device, flare_graphics_, nullptr);
+    f.vkDestroyPipeline(device, std::exchange(flare_graphics_, VK_NULL_HANDLE), nullptr);
   if (flare_compute_)
-    f.vkDestroyPipeline(device, flare_compute_, nullptr);
-  for (auto shader : {flare_vertex_, flare_fragment_, flare_compute_shader_})
-    if (shader)
-      f.vkDestroyShaderModule(device, shader, nullptr);
+    f.vkDestroyPipeline(device, std::exchange(flare_compute_, VK_NULL_HANDLE), nullptr);
+  for (auto *shader : {&flare_vertex_, &flare_fragment_, &flare_compute_shader_})
+    if (*shader)
+      f.vkDestroyShaderModule(device, std::exchange(*shader, VK_NULL_HANDLE), nullptr);
   if (flare_pool_)
-    f.vkDestroyDescriptorPool(device, flare_pool_, nullptr);
+    f.vkDestroyDescriptorPool(device, std::exchange(flare_pool_, VK_NULL_HANDLE), nullptr);
+  flare_set_ = VK_NULL_HANDLE;
   if (flare_layout_)
-    f.vkDestroyPipelineLayout(device, flare_layout_, nullptr);
+    f.vkDestroyPipelineLayout(device, std::exchange(flare_layout_, VK_NULL_HANDLE), nullptr);
   if (flare_set_layout_)
-    f.vkDestroyDescriptorSetLayout(device, flare_set_layout_, nullptr);
+    f.vkDestroyDescriptorSetLayout(device, std::exchange(flare_set_layout_, VK_NULL_HANDLE),
+                                   nullptr);
   for (auto *buffer : {&flare_sources_, &flare_sprites_, &flare_history_})
     destroy_buffer(*buffer);
+  flare_history_ready_ = false;
 }
 
 void bind_lens_flare_inputs(VkImageView sky_view) {
@@ -317,7 +381,7 @@ void render_lens_flare(const mw34::flare::Frame &frame) {
   std::memcpy(flare_sources_.mapped, samples.data(), sizeof(SampleSource) * samples.size());
   std::memcpy(flare_sprites_.mapped, sprites.data(), sizeof(Sprite) * sprites.size());
 
-  const auto &sky = flare_sky_targets_[flare_sky_target_].backdrop.depth;
+  const auto &sky = flare_sky_targets_[flare_sky_target_].depth;
   const bool has_sky = sky.view && frame.world_view && flare_sky_generation_ == frame.world_view;
   bind_lens_flare_inputs(has_sky ? sky.view : depthImage.view);
   check(f.vkResetCommandPool(device, commandPool, 0), "reset lens flare pool");
@@ -382,4 +446,6 @@ void render_lens_flare(const mw34::flare::Frame &frame) {
   check(f.vkQueueSubmit(queue, 1, &submit, fence), "submit lens flare");
   scene_pending = in_attachment_layout = true;
   flare_history_ready_ = true;
+  if (gameplay_phase_ == GameplayPhase::world)
+    quality_world_dirty = true;
 }

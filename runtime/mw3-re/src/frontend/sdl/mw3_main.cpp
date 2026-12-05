@@ -623,7 +623,10 @@ bool parse(int argc, char** argv, Args& a) {
       a.cc_assets.lens_flare = std::string_view(argv[++i]) == "1";
     }
     else if (s == "--cc-flare-style") {
-      if (!next(1) || std::string_view(argv[i + 1]).substr(0, 2) == "--") return false;
+      if (!next(1) || !argv[i + 1][0] || argv[i + 1][0] == '-') {
+        std::fprintf(stderr, "mw3: --cc-flare-style requires a value\n");
+        return false;
+      }
       ++i;
       if (!deprecated_flare_style) {
         std::fprintf(stderr, "mw3: --cc-flare-style is deprecated and ignored\n");

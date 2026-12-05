@@ -1645,9 +1645,10 @@ int render_subtree(Node* camera_node, Node* node, int32_t hw,
 
 // Mech3.exe 1.2 @ 0x004f7350
 int camera_draw_flares(Camera* cam, int32_t from) {
-  if (zrndr::flare_hooks().frame && zrndr::flare_hooks().frame()) return 0;
+  const auto& hooks = zrndr::flare_hooks();
+  const bool host_active = hooks.host_active && hooks.host_active();
   if (g_hooks.begin_scene) g_hooks.begin_scene(g_hooks.ctx);
-  const int32_t n = zrndr::flares_pick(from);
+  const int32_t n = host_active ? 0 : zrndr::flares_pick(from);
   for (int32_t i = 0; i < n; ++i) {
     const zrndr::Flare* f = zrndr::flare_picked(i);
     SegmentOptions& o = segment_options();
@@ -1661,6 +1662,7 @@ int camera_draw_flares(Camera* cam, int32_t from) {
   }
   if (g_hooks.flush_transparent) g_hooks.flush_transparent(g_hooks.ctx);
   if (g_hooks.end_scene) g_hooks.end_scene(g_hooks.ctx);
+  if (host_active && hooks.frame) hooks.frame();
   return 0;
 }
 

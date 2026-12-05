@@ -188,6 +188,9 @@ class Render3D {
   virtual void restore_producer_view(const ProducerViewRestoreToken&) noexcept {}
   virtual void abandon_producer_work() noexcept {}
   virtual void reset_producer_work() noexcept {}
+  virtual void begin_gameplay_world() {}
+  virtual void end_gameplay_world() {}
+  virtual void preserve_zoom_depth(bool /*save*/) {}
   // Typed mission-change callback from the native missions object. The
   // default is a no-op so renderers that do not care are unaffected.
   virtual void mission_changed(const MissionIdentity &) {}

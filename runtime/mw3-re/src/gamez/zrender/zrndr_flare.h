@@ -44,10 +44,11 @@ struct FlareHooks {
   // The square each of the four goes through; unset, draw_sprite (0x00567720).
   void (*sprite)(const float screen[3], const zimg::TextureEntry* texture, float half_size, float alpha,
                  int32_t colored) = nullptr;
-  // Composite the main world's source range after its draws and before zoom/cockpit.
+  // Keep the main view and its source range before the zoom camera draws.
   void (*world)(const platform::ProducerView& view, int32_t first, int32_t end) = nullptr;
-  // Return true to take over the entire flare stage, including occlusion.
-  bool (*frame)() = nullptr;
+  bool (*host_active)() = nullptr;
+  // Composite after the original stage's transparent queue has been submitted.
+  void (*frame)() = nullptr;
 };
 FlareHooks& flare_hooks();
 

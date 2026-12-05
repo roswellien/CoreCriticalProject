@@ -551,17 +551,14 @@ public:
     zrndr::flare_hooks().world = [](const ::platform::ProducerView &view,
                                    int32_t first, int32_t end) {
       if (auto *renderer = dynamic_cast<FrameRenderer *>(zvid::render3d()))
-        renderer->draw_world_lens_flares(view, first, end);
+        renderer->remember_lens_flare_view(view, first, end);
+    };
+    zrndr::flare_hooks().host_active = [] {
+      return dynamic_cast<FrameRenderer *>(zvid::render3d()) != nullptr;
     };
     zrndr::flare_hooks().frame = [] {
-      if (auto *renderer = dynamic_cast<FrameRenderer *>(zvid::render3d())) {
-        // The host already composited flares at the end of MainWorld. The
-        // original flare stage still owns this transparent queue drain.
-        if (!renderer->producer_failed_)
-          zvid::flush_transparent();
-        return true;
-      }
-      return false;
+      if (auto *renderer = dynamic_cast<FrameRenderer *>(zvid::render3d()))
+        renderer->draw_pending_lens_flares();
     };
   }
 
@@ -1791,6 +1788,31 @@ public:
     local_active_ = false;
   }
 
+  void begin_gameplay_world() override {
+    require_producer_live();
+    pending_flare_view_.reset();
+    gameplay_frame_ = true;
+    submit_renderer_step([this] { renderer_->begin_gameplay_world(); });
+  }
+
+  void end_gameplay_world() override {
+    if (!gameplay_frame_ || producer_failed_)
+      return;
+    // Spectator frames may skip camera_draw_flares entirely.
+    draw_pending_lens_flares();
+    flush();
+    complete_local_light_packets();
+    submit_renderer_step([this] { renderer_->end_gameplay_world(); });
+  }
+
+  void preserve_zoom_depth(bool save) override {
+    if (!pending_flare_view_ || producer_failed_)
+      return;
+    flush();
+    complete_local_light_packets();
+    submit_renderer_step([this, save] { renderer_->preserve_zoom_depth(save); });
+  }
+
   void draw(Primitive primitive, const TLVertex *vertices, int count,
             const DrawState &state) override {
     require_producer_live();
@@ -1841,6 +1863,14 @@ public:
   }
 
 private:
+  template <typename Step>
+  void submit_renderer_step(Step step) {
+    if (worker_)
+      worker_->post(std::move(step));
+    else
+      step();
+  }
+
   void begin_scene_housekeeping() {
     if (!scene_.draws.empty())
       flush();
@@ -3429,7 +3459,13 @@ private:
   mw34::campaign::ResolvedMissionLighting current_mission_lighting_{};
   mw34::flare::LampSlots flare_slots_;
   std::optional<double> flare_last_time_;
+  struct FlareView {
+    ::platform::ProducerView view;
+    int32_t first, end;
+  };
+  std::optional<FlareView> pending_flare_view_;
   bool sun_glare_{}, sun_visible_last_frame_{}, flare_world_drawn_{};
+  bool gameplay_frame_{};
   // Validate the original request before sanitizing or loading prepared models.
   const RendererBridgeConfig bridge_config_;
   sdlfe::benchmark::Run* benchmark_run_{};

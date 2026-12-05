@@ -1243,11 +1243,28 @@ public:
   mw34::display::Samples sample_grid() const {
     return {quality_settings.samples_x, quality_settings.samples_y};
   }
+  void begin_gameplay_world() {
+    gameplay_phase_ = GameplayPhase::world;
+    quality_world_dirty = false;
+    zoom_depth_saved_ = false;
+  }
+  void end_gameplay_world() {
+    if (gameplay_phase_ != GameplayPhase::world)
+      return;
+    gameplay_phase_ = GameplayPhase::hud;
+    finish_world();
+  }
+  void reset_gameplay_world() {
+    end_gameplay_world();
+    gameplay_phase_ = GameplayPhase::implicit;
+    zoom_depth_saved_ = false;
+  }
   // Called before the performance overlay/presentation if no HUD followed the
   // world.
   void finish_world() {
     select_world_target(false, false);
-    if (!fxaa_enabled() || !quality_world_dirty || !colorImage.image)
+    if (gameplay_phase_ == GameplayPhase::world ||
+        !fxaa_enabled() || !quality_world_dirty || !colorImage.image)
       return;
     settle();
     check(f.vkResetCommandPool(device, commandPool, 0), "reset quality pool");
@@ -1273,6 +1290,10 @@ public:
   }
   void draw_lens_flares(const mw34::flare::Frame &frame) {
     render_lens_flare(frame);
+  }
+  void preserve_zoom_depth(bool save) {
+    if (gameplay_phase_ == GameplayPhase::world && bridge_config.lens_flare)
+      transfer_zoom_depth(save);
   }
   void prepare_canvas_textures(const std::vector<TextureRef> &references) {
       // No commands reference these allocations yet. Settle earlier GPU work
@@ -1813,7 +1834,8 @@ private:
       // A depth-only frame may retain full-resolution HUD color. Reduce
       // only when a full color clear replaces every retained pixel.
       const auto cleared = leading_full_clear(s);
-      if (!s.hud && !reduced_world_active && !s.draws.empty() &&
+      if (gameplay_phase_ == GameplayPhase::implicit &&
+          !s.hud && !reduced_world_active && !s.draws.empty() &&
           fxaa_enabled() && !retained_color_warning) {
         MW3_LOG(
             I,
@@ -2510,7 +2532,7 @@ private:
               VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
               VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
               VK_IMAGE_ASPECT_COLOR_BIT);
-      barrier(recording_backdrop->depth.image, VK_IMAGE_LAYOUT_UNDEFINED,
+      barrier(range_backdrop_depth.image, VK_IMAGE_LAYOUT_UNDEFINED,
               VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
               0,
               VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
@@ -2576,7 +2598,8 @@ private:
     }
     in_attachment_layout = true;
     // Apply world AA before the first HUD pass so text and overlays stay sharp.
-    if ((s.hud || (s.guest_surface_write && worldColor.image)) &&
+    if (gameplay_phase_ == GameplayPhase::implicit &&
+        (s.hud || (s.guest_surface_write && worldColor.image)) &&
         quality_world_dirty && fxaa_enabled())
       record_fxaa();
     if (!recording_backdrop && (!world_scene_prepared || !world_shadow_recorded)) {
@@ -2801,7 +2824,8 @@ private:
                              VK_SHADER_STAGE_VERTEX_BIT |
                                  VK_SHADER_STAGE_FRAGMENT_BIT,
                              0, sizeof(tl), &tl);
-        if (capture_flare_sky && d.native_sky && d.key.zenable && d.key.zwrite &&
+        if (capture_flare_sky && (d.native_sky || d.sky == 1 || d.sky == 2) &&
+            d.key.zenable && d.key.zwrite &&
             view.present && view.purpose == ::platform::ProducerPurpose::MainWorld &&
             view.producer_generation &&
             (!flare_sky_generation || flare_sky_generation == view.producer_generation)) {
@@ -2835,7 +2859,12 @@ private:
     const bool writes_color =
         std::any_of(s.draws.begin(), s.draws.end(),
                     [](const Draw &draw) { return !draw.depth_only; });
-    if (!s.hud && writes_color && (!worldColor.image || reduced_world_active))
+    // Tint and weather can be tagged as HUD by legacy draw state. The native
+    // gameplay boundary includes them and excludes even depth-tested HUD panels.
+    if (!recording_backdrop && writes_color &&
+        (gameplay_phase_ == GameplayPhase::world ||
+         (gameplay_phase_ == GameplayPhase::implicit &&
+          !s.hud && (!worldColor.image || reduced_world_active))))
       quality_world_dirty = true;
     if (reduced_world_active)
       ++reduced_world_scenes;
@@ -3810,6 +3839,8 @@ private:
   VkPipeline qualityPipeline{};
   VkShaderModule qualityVert{}, qualityFrag{};
   bool quality_world_dirty{};
+  enum class GameplayPhase { implicit, world, hud };
+  GameplayPhase gameplay_phase_{GameplayPhase::implicit};
   // Render scale (lazy residency on the presenter device): the target images
   // are rw x rh = round(width/height * scale); guest-resolution staging images
   // (colorLo/depthLo) carry uploads and copy-backs through blits. scale_req is

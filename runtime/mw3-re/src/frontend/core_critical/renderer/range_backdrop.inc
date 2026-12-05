@@ -4,12 +4,13 @@
 // the resident color that is already under its scissor.
 struct RangeBackdrop {
     Image color;
-    Image depth;
     VkFramebuffer framebuffer{};
     ::platform::ProducerView view{};
     bool resident{};
 };
 std::array<RangeBackdrop, 2> range_backdrops{};
+// Replays sample only color and can reuse the same depth attachment.
+Image range_backdrop_depth;
 RangeBackdrop *recording_backdrop{};
 unsigned range_backdrop_width{}, range_backdrop_height{};
 
@@ -17,13 +18,13 @@ void destroy_backdrop(RangeBackdrop &sky) {
     if (sky.framebuffer)
         f.vkDestroyFramebuffer(device, sky.framebuffer, nullptr);
     destroy_range_image(sky.color);
-    destroy_range_image(sky.depth);
     sky = {};
 }
 
 void destroy_range_backdrops() {
     for (auto &sky : range_backdrops)
         destroy_backdrop(sky);
+    destroy_range_image(range_backdrop_depth);
     range_backdrop_width = range_backdrop_height = 0;
 }
 
@@ -39,15 +40,14 @@ void destroy_range_image(Image &image) {
 
 void ensure_range_backdrop(unsigned index, bool depth = true) {
     if (range_backdrop_width != rw || range_backdrop_height != rh) {
-        for (auto &sky : range_backdrops)
-            destroy_backdrop(sky);
+        destroy_range_backdrops();
         range_backdrop_width = rw;
         range_backdrop_height = rh;
     }
-    ensure_backdrop(range_backdrops.at(index), depth, 0);
+    ensure_backdrop(range_backdrops.at(index), depth ? &range_backdrop_depth : nullptr, 0);
 }
 
-void ensure_backdrop(RangeBackdrop &sky, bool depth, VkImageUsageFlags depth_usage) {
+void ensure_backdrop(RangeBackdrop &sky, Image *depth, VkImageUsageFlags depth_usage) {
     if (!sky.color.image)
         image(sky.color.image, sky.color.memory, sky.color.view, rw, rh, VK_FORMAT_R8G8B8A8_UNORM,
               VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
@@ -55,12 +55,12 @@ void ensure_backdrop(RangeBackdrop &sky, bool depth, VkImageUsageFlags depth_usa
               VK_IMAGE_ASPECT_COLOR_BIT);
     if (!depth || sky.framebuffer)
         return;
-    if (!sky.depth.image)
-        image(sky.depth.image, sky.depth.memory, sky.depth.view,
+    if (!depth->image)
+        image(depth->image, depth->memory, depth->view,
               rw, rh, VK_FORMAT_D32_SFLOAT,
               VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | depth_usage,
               VK_IMAGE_ASPECT_DEPTH_BIT);
-    const VkImageView views[]{sky.color.view, sky.depth.view};
+    const VkImageView views[]{sky.color.view, depth->view};
     VkFramebufferCreateInfo info{VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO};
     info.renderPass = renderPass;
     info.attachmentCount = 2;
