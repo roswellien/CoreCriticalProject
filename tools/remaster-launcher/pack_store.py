@@ -47,6 +47,22 @@ MAX_INDEX_BYTES = 8 * 1024 * 1024  # Bounds the index JSON read; a part entry is
 MAX_PENDING_BYTES = 512 * 1024 * 1024
 
 
+def _require_manifest_schema_2(manifest: dict) -> None:
+    """Raise unless the manifest declares store-container manifest schema 2.
+
+    The launcher installs a store container only for manifest schema 2, so a
+    pack with any other schema must be refused here too, not at install.
+    """
+    schema_version = manifest.get("schema_version")
+    # In Python a bool is an int, but True is not the integer 2.
+    if (
+        not isinstance(schema_version, int)
+        or isinstance(schema_version, bool)
+        or schema_version != 2
+    ):
+        raise ValueError("Store containers require manifest schema 2")
+
+
 def split_bank(path: Path) -> list[tuple[int, int]]:
     """Split a texture bank into ordered (offset, length) parts.
 
@@ -87,6 +103,9 @@ def write_store(archive_path: Path, manifest_bytes: bytes, sources: dict[str, Pa
     from compression import zstd
 
     manifest = json.loads(manifest_bytes)
+    # Refused before anything is written: the launcher installs a store
+    # container only for manifest schema 2.
+    _require_manifest_schema_2(manifest)
     files = manifest.get("files")
     if not isinstance(files, dict):
         raise ValueError("Manifest has no files table")
@@ -104,10 +123,12 @@ def write_store(archive_path: Path, manifest_bytes: bytes, sources: dict[str, Pa
     pending_bytes = 0
     blob_count = 0
     # zstd compression releases the GIL, so a few worker threads compress while
-    # the calling thread reads sources and writes the zip. Capping the in-flight
-    # parts at workers * 2 by count and at MAX_PENDING_BYTES by uncompressed
-    # bytes keeps a bounded amount of part data alive at once instead of one
-    # buffer per file; a single part can be over 200 MB.
+    # the calling thread reads sources and writes the zip. The in-flight parts
+    # are capped at workers * 2 by count and at MAX_PENDING_BYTES by uncompressed
+    # part data waiting or being compressed, which keeps a bounded amount of part
+    # data alive at once instead of one buffer per file. One part larger than
+    # the limit is still handled alone, and compressed results not yet written
+    # come on top of that bound.
     workers = min(8, (os.cpu_count() or 1) + 4)
 
     def compress_part(data: bytes) -> bytes:
@@ -147,6 +168,12 @@ def write_store(archive_path: Path, manifest_bytes: bytes, sources: dict[str, Pa
                             # refuses a part of 0 bytes, and skipping it changes
                             # nothing in the rebuilt file.
                             continue
+                        # Drain before the read, while the newest part is not
+                        # queued yet, so the uncompressed part data waiting or
+                        # being compressed stays within MAX_PENDING_BYTES; one
+                        # part larger than the limit is still handled alone.
+                        while pending and pending_bytes + length > MAX_PENDING_BYTES:
+                            write_oldest_blob(archive)
                         stream.seek(offset)
                         data = stream.read(length)
                         if len(data) != length:
@@ -161,9 +188,9 @@ def write_store(archive_path: Path, manifest_bytes: bytes, sources: dict[str, Pa
                                 (part_hash, length, executor.submit(compress_part, data))
                             )
                             pending_bytes += length
-                        while len(pending) >= workers * 2 or (
-                            pending_bytes > MAX_PENDING_BYTES and len(pending) > 1
-                        ):
+                        # Count-based bound only; the byte bound is enforced
+                        # before each read above.
+                        while len(pending) >= workers * 2:
                             write_oldest_blob(archive)
                 if file_size != entry["bytes"] or file_hash.hexdigest() != entry["sha256"]:
                     raise ValueError("Source changed during packaging")
@@ -171,7 +198,9 @@ def write_store(archive_path: Path, manifest_bytes: bytes, sources: dict[str, Pa
             while pending:
                 write_oldest_blob(archive)
         finally:
-            executor.shutdown(wait=True)
+            # After an error the queued parts must not all be compressed before
+            # the error is reported, so cancel them instead of waiting for them.
+            executor.shutdown(wait=True, cancel_futures=True)
 
         index = {"schema_version": 1, "files": index_files}
         index_bytes = json.dumps(index, sort_keys=True, separators=(",", ":")).encode()
@@ -206,6 +235,8 @@ def read_store(archive_path: Path) -> tuple[dict, int]:
         if "pack.json" not in name_set or INDEX_NAME not in name_set:
             raise ValueError("Archive closure failure")
         manifest = json.loads(archive.read("pack.json"))
+        # The launcher installs a store container only for manifest schema 2.
+        _require_manifest_schema_2(manifest)
         files = manifest["files"]
         if archive.getinfo(INDEX_NAME).file_size > MAX_INDEX_BYTES:
             raise ValueError("Store index is too large for the launcher")
@@ -298,6 +329,37 @@ def is_store(archive_path: Path) -> bool:
         return INDEX_NAME in archive.namelist()
 
 
+# Windows device names refused as a segment's name before the first dot,
+# compared without case: "con.txt" and "NUL" are both reserved.
+WINDOWS_DEVICE_NAMES = frozenset(
+    {"CON", "PRN", "AUX", "NUL"}
+    | {f"COM{digit}" for digit in range(1, 10)}
+    | {f"LPT{digit}" for digit in range(1, 10)}
+)
+
+
+def _is_safe_packed_path(path: str) -> bool:
+    """Return True when path may be joined onto the extraction folder.
+
+    This mirrors the launcher's path rule (PackStorage.ValidatePath) closely
+    enough for builder input. Refusing ":" matters beyond absolute paths:
+    Windows reads "C:x" as drive-relative, so temporary_folder / "C:x" would
+    resolve outside the temporary folder.
+    """
+    if not path or Path(path).is_absolute() or "\\" in path:
+        return False
+    for segment in path.split("/"):
+        if segment in ("", ".", ".."):
+            return False
+        if any(character in '<>:"|?*' or ord(character) < 32 for character in segment):
+            return False
+        if segment.endswith((".", " ")):
+            return False
+        if segment.split(".", 1)[0].upper() in WINDOWS_DEVICE_NAMES:
+            return False
+    return True
+
+
 def convert(zip_pack_path: Path, output_path: Path) -> int:
     """Convert a zip-container pack into a store container; return blob count.
 
@@ -316,16 +378,15 @@ def convert(zip_pack_path: Path, output_path: Path) -> int:
         if "pack.json" not in member_names:
             raise ValueError("Input pack has no pack.json member")
         manifest_bytes = archive.read("pack.json")
-        files = json.loads(manifest_bytes)["files"]
+        manifest = json.loads(manifest_bytes)
+        # Checked before the temporary folder is created, so a zip pack with
+        # another schema fails without leaving anything behind.
+        _require_manifest_schema_2(manifest)
+        files = manifest["files"]
         for packed_path in files:
-            # Each path is joined onto the temporary folder below, so an
-            # absolute path, a backslash or a ".." or empty segment would
-            # write outside it.
-            if (
-                Path(packed_path).is_absolute()
-                or "\\" in packed_path
-                or any(segment in ("", "..") for segment in packed_path.split("/"))
-            ):
+            # Each path is joined onto the temporary folder below, so anything
+            # _is_safe_packed_path refuses would write outside it.
+            if not _is_safe_packed_path(packed_path):
                 raise ValueError("Unsafe path in pack.json: " + packed_path)
         missing = [name for name in files if name not in member_names]
         if missing:

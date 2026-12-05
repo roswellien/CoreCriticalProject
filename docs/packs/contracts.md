@@ -522,9 +522,10 @@ Both install the same folder tree; the container is only how the files travel.
   and SHA-256 in `pack.json`, as for the zip container.
 - A launcher that predates the store container refuses such an archive before installing
   anything.
-- Today only `tools/remaster-launcher/build_environment_packs.py --container store` writes
-  the store container, and its default is still `zip`. The lighting repackager follows in
-  [issue 836](https://github.com/roswellien/CoreCriticalProject/issues/836).
+- Today `tools/remaster-launcher/build_environment_packs.py --container store` and
+  `tools/remaster-launcher/pack_store.py convert` (which repacks an existing zip pack) write
+  the store container, and the builder's default is still `zip`. The lighting repackager
+  follows in [issue 836](https://github.com/roswellien/CoreCriticalProject/issues/836).
 
 ### Settled questions
 

@@ -29,6 +29,9 @@ static class PackStoreChecks
 
         public HashSet<string> DeflatedBlobs { get; } = new(StringComparer.Ordinal);
 
+        // Hashes whose blob member is written twice; create mode allows duplicate entry names.
+        public HashSet<string> DuplicatedBlobs { get; } = new(StringComparer.Ordinal);
+
         // Written as the manifest's schema_version; 1 makes the archive a legacy pack.
         public int SchemaVersion { get; set; } = 2;
 
@@ -111,9 +114,15 @@ static class PackStoreChecks
                 }
                 WriteMember(archive, IndexName, indexBytes);
                 foreach (var (hash, frame) in Blobs)
-                    WriteMember(archive, "blobs/" + hash + ".zst", frame,
-                        DeflatedBlobs.Contains(hash) ? CompressionLevel.Optimal
-                            : CompressionLevel.NoCompression);
+                {
+                    var name = "blobs/" + hash + ".zst";
+                    var level = DeflatedBlobs.Contains(hash) ? CompressionLevel.Optimal
+                        : CompressionLevel.NoCompression;
+                    WriteMember(archive, name, frame, level);
+                    // ZipArchive in create mode allows two entries with one name.
+                    if (DuplicatedBlobs.Contains(hash))
+                        WriteMember(archive, name, frame, level);
+                }
             }
             else
             {
@@ -264,12 +273,9 @@ static class PackStoreChecks
                     value.FirstPart(WindowPath)["blob"].GetValue<string>()), "Missing store blob"),
                 ("extra member", value => value.ExtraMembers.Add("extra.bin", new byte[1]),
                     "Unexpected, duplicate or linked store member"),
-                ("cased blob names", value =>
-                {
-                    var hash = value.FirstPart(WindowPath)["blob"].GetValue<string>();
-                    value.ExtraMembers.Add("blobs/" + hash.ToUpperInvariant() + ".zst",
-                        new byte[1]);
-                }, "Unexpected, duplicate or linked store member"),
+                ("duplicate blob member", value => value.DuplicatedBlobs.Add(
+                    value.FirstPart(WindowPath)["blob"].GetValue<string>()),
+                    "Unexpected, duplicate or linked store member"),
                 ("part sum", value => value.FirstPart(WindowPath)["bytes"] = 2,
                     "Store parts do not match the declared file size"),
                 ("zero-byte part", value => value.FirstPart(WindowPath)["bytes"] = 0,

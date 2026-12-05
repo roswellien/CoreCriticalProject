@@ -96,7 +96,9 @@ def make_sources(root):
         source.write_bytes(data)
         sources[packed_path] = source
     manifest = {
-        "schema_version": 1,
+        # A store container needs manifest schema 2; the launcher refuses any
+        # other schema for it.
+        "schema_version": 2,
         "files": {
             packed_path: {
                 "bytes": len(data),
@@ -367,29 +369,86 @@ class PackStoreTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             convert(archive_path, self.root / "again.mw3pack")
 
-    def test_convert_rejects_unsafe_manifest_paths(self):
-        files, _sources, base_manifest_bytes = make_sources(self.root)
-        manifest = json.loads(base_manifest_bytes)
-        escape = "../escape.bin"
-        manifest["files"][escape] = {
-            "bytes": 1,
-            "sha256": hashlib.sha256(b"x").hexdigest(),
-            "format": "raw",
-        }
-        manifest_bytes = json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode()
+    def test_store_refuses_a_manifest_that_is_not_schema_2(self):
+        _files, sources, manifest_bytes = make_sources(self.root)
+        # A bool is an int in Python, but True is not the integer 2.
+        for schema in (1, True):
+            with self.subTest(schema=schema):
+                manifest = json.loads(manifest_bytes)
+                manifest["schema_version"] = schema
+                bad_bytes = json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode()
+                archive_path = self.root / "bad-schema.mw3pack"
+                with self.assertRaisesRegex(
+                    ValueError, "Store containers require manifest schema 2"
+                ):
+                    write_store(archive_path, bad_bytes, sources)
+                # write_store refuses the manifest before anything is written.
+                self.assertFalse(archive_path.exists())
+        # read_store refuses the same manifest in an otherwise valid store
+        # container, rebuilt the way the other rejection tests build archives.
+        _files, _sources, _manifest, archive_path, _count = self.make_store()
+        legacy = json.loads(manifest_bytes)
+        legacy["schema_version"] = 1
+        legacy_bytes = json.dumps(legacy, sort_keys=True, separators=(",", ":")).encode()
+        broken = self.rewrite_archive(
+            archive_path, "legacy-manifest", changes={"pack.json": legacy_bytes}
+        )
+        with self.assertRaisesRegex(ValueError, "Store containers require manifest schema 2"):
+            read_store(broken)
+
+    def test_convert_refuses_a_schema_1_zip_pack_before_extracting(self):
+        files, _sources, manifest_bytes = make_sources(self.root)
+        legacy = json.loads(manifest_bytes)
+        legacy["schema_version"] = 1
+        legacy_bytes = json.dumps(legacy, sort_keys=True, separators=(",", ":")).encode()
         zip_pack = self.root / "input.mw3pack"
         with zipfile.ZipFile(zip_pack, "w", zipfile.ZIP_DEFLATED) as archive:
-            archive.writestr("pack.json", manifest_bytes)
+            archive.writestr("pack.json", legacy_bytes)
             for packed_path, data in files.items():
                 archive.writestr(packed_path, data)
-            archive.writestr(escape, b"x")
         output = self.root / "output.mw3pack"
-        with self.assertRaisesRegex(ValueError, "Unsafe path"):
+        with self.assertRaisesRegex(ValueError, "Store containers require manifest schema 2"):
             convert(zip_pack, output)
         self.assertFalse(output.exists())
-        self.assertFalse((self.root / "output.mw3pack.partial").exists())
+        # No temporary extraction folder was left next to the output either.
         remaining = sorted(path.name for path in self.root.iterdir())
         self.assertEqual(remaining, ["input.mw3pack", "sources"])
+
+    def test_convert_rejects_unsafe_manifest_paths(self):
+        files, _sources, base_manifest_bytes = make_sources(self.root)
+        unsafe_paths = [
+            "../escape.bin",
+            "C:x",
+            "a\\b",
+            "a/./b",
+            "NUL",
+            "a/con.txt",
+            "a/b.",
+        ]
+        for unsafe in unsafe_paths:
+            with self.subTest(unsafe=unsafe):
+                manifest = json.loads(base_manifest_bytes)
+                manifest["files"][unsafe] = {
+                    "bytes": 1,
+                    "sha256": hashlib.sha256(b"x").hexdigest(),
+                    "format": "raw",
+                }
+                manifest_bytes = json.dumps(
+                    manifest, sort_keys=True, separators=(",", ":")
+                ).encode()
+                zip_pack = self.root / "input.mw3pack"
+                with zipfile.ZipFile(zip_pack, "w", zipfile.ZIP_DEFLATED) as archive:
+                    archive.writestr("pack.json", manifest_bytes)
+                    for packed_path, data in files.items():
+                        archive.writestr(packed_path, data)
+                    archive.writestr(unsafe, b"x")
+                output = self.root / "output.mw3pack"
+                with self.assertRaisesRegex(ValueError, "Unsafe path"):
+                    convert(zip_pack, output)
+                self.assertFalse(output.exists())
+                self.assertFalse((self.root / "output.mw3pack.partial").exists())
+                remaining = sorted(path.name for path in self.root.iterdir())
+                self.assertEqual(remaining, ["input.mw3pack", "sources"])
 
     def test_convert_removes_the_partial_file_when_packaging_fails(self):
         files, _sources, manifest_bytes = make_sources(self.root)
