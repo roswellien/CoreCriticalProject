@@ -38,7 +38,7 @@ constexpr uint32_t kActive = 4;
 // every renderer clears it on the nodes it walks, as do the line queries. The
 // original's one draw after each frame cleared it, so each frame's moves marked
 // the children again; here each step clears it (settle_world_caches) and
-// `restore` gives back what the draws cleared, so how many frames are drawn
+// `restore` gives back the marks as found, so how many frames are drawn
 // between two steps (none below 30 fps) never changes what a move marks.
 constexpr uint32_t kChangedMark = 0x2000000;
 constexpr std::size_t kMatrixBytes = 12 * sizeof(float);
@@ -418,6 +418,7 @@ void settle_world_caches() {
   update_changed();
   for (ListItem* item = list_head(kAllNodes); item; item = item->next) {
     Node* node = item->node;
+    if (!node) continue;
     // The draw's clear of the changed mark (kChangedMark), once a step: on
     // every active node in the world tree, as the original's draw walked them.
     const uint32_t flags = node->flags();
@@ -496,12 +497,10 @@ void apply(float alpha) {
   g_marked.clear();
   for (ListItem* item = list_head(kAllNodes); item; item = item->next) {
     Node* node = item->node;
+    if (!node) continue;
     if (node->flags() & kChangedMark) g_marked.push_back(node);
     if (is_live_camera(node)) {
       keep_camera(node);
-      apply_camera(node, alpha);
-      CameraBefore& c = g_cameras_before.back();
-      c.posed = read_camera(node, &c.left);
       continue;
     }
     if (!is_live_object3d(node)) continue;
@@ -536,6 +535,12 @@ void apply(float alpha) {
     b.blended = true;
     r.blended = true;
     mark_sphere_stale(node);
+  }
+  // Blending a parented camera marks its children. Take every node's snapshot
+  // first, so neither their marks nor their cache flags include apply's changes.
+  for (CameraBefore& c : g_cameras_before) {
+    apply_camera(c.node, alpha);
+    c.posed = read_camera(c.node, &c.left);
   }
 }
 
@@ -572,10 +577,15 @@ void restore() {
     data->put<uint32_t>(kFlagsOffset, b.data_flags);
   }
   g_before_draw.clear();
-  // The draw's renderers cleared the mark on what they walked; the steps do that.
+  // Undo marks added by apply or a trailing cockpit horizon_follow as well as
+  // marks cleared by the renderers. A leaked mark with a restored clean cache
+  // makes the next move skip that child in node_mark_unk25.
+  for (ListItem* item = list_head(kAllNodes); item; item = item->next)
+    if (Node* node = item->node) node->set_flags(node->flags() & ~kChangedMark);
   for (Node* node : g_marked) node->set_flags(node->flags() | kChangedMark);
   g_marked.clear();
   restore_cameras();
+  g_followers.clear();
   set_drawing_between_steps(false);
 }
 

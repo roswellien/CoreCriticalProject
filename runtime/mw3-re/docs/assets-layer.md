@@ -42,6 +42,8 @@ developers used both to try changes without rebuilding archives.
   Tools and tests leave it off. Tests: `mounts_confined_names_stay_inside`,
   `sdl_program_names_stay_inside_the_game_folders`. Outside it: the player's
   own command line and the disc import's `.cue` (the player's files).
+  The single direct open of a fallback `motion.zbd` uses a host path already
+  resolved by `find_all`; confinement is lexical, with pack links checked at install.
 
 Routed through it: the zArchive reader and writer (every `.zbd` archive,
 `reader.zbd`, `mechlib.zbd`, `motion.zbd`, `interp.zbd`, the saved
