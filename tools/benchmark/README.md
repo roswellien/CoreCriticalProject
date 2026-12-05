@@ -86,7 +86,9 @@ The player picks one of two modes; `run.py` takes the same choice as `--mode`:
 
 - **Current launcher settings** (`current`, the default): the coordinator reads the saved
   Play settings and active packs the same way as `run.py`, so the run uses what Play would
-  launch.
+  launch, including parallax quality (off, low or high). As in Play, lighting is normal.
+  For measurement it forces the render thread on, VSync off, immediate presentation and
+  the disk cache off. The night scene forces headlights and dynamic lighting on.
 - **Stock settings** (`stock`): the original game's look at the saved resolution and window
   mode, as a baseline for what the upgrades cost. No packs are loaded, so there are no
   upgraded models, skins or normal maps. Lighting and parallax are off, as are dynamic
@@ -108,7 +110,10 @@ run and names the folder to delete.
 The digests in `suite-benchmark.json` belong to the build that qualified the suite.
 Determinism is proven only for one build on one machine, so a different digest only
 warns. Each report is compared only with the player's own newest earlier report that
-has the same mode, KEY and effective settings.
+has the same mode, KEY and effective settings. The comparison hash includes the native
+settings and ordered pack digests recorded for every scene, so updating a pack in place
+starts a new comparison group. Older reports without this evidence remain in History,
+but the card explicitly says there is no comparable previous run.
 
 The coordinator prints progress lines that start with `BENCHMARK-EVENT ` followed by JSON.
 Results go under `results/TIMESTAMP/`, with `report.json` beside the suite output. The

@@ -198,6 +198,31 @@ class BenchmarkLaunchTest(unittest.TestCase):
                 request = planner.call_args.args[0]
                 self.assertEqual(request["preview"]["mech_normal_maps"], expected)
 
+    @unittest.skipUnless(os.name == "nt", "The Play planner needs Windows paths")
+    def test_saved_parallax_quality_reaches_the_native_arguments(self):
+        (self.root / "game").mkdir()
+        for quality in ("off", "low", "high"):
+            with self.subTest(quality=quality):
+                self.saved["PomQuality"] = quality
+                argv = self.build({})["argv"]
+                if quality == "off":
+                    self.assertNotIn("--cc-pom", argv)
+                else:
+                    self.assertEqual(argv[argv.index("--cc-pom") + 1], quality)
+        self.saved["PomQuality"] = "invalid"
+        with self.assertRaises(ValueError):
+            self.build({})
+
+    def test_stock_ignores_broken_inactive_packs_and_missing_mods(self):
+        broken = self.data / "mods" / "broken"
+        broken.mkdir()
+        (broken / "pack.json").write_text("{broken")
+        (self.root / "game").mkdir()
+        self.saved["ActivePacks"] = ["broken"]
+        with patch.object(run, "plan_launch", return_value={"ok": True, "argv": ["mw3"]}):
+            self.assertNotIn("--benchmark-pack", self.build({}, mode="stock")["argv"])
+        self.assertEqual(run.read_packs(self.root / "missing", []), [])
+
     def test_mandatory_conflicts_and_invalid_resolution_are_refused(self):
         for overrides in (
             {"RenderThread": False},

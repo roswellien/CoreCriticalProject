@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.IO;
+using System.Text.Json.Nodes;
 using MW3RemasterLauncher.Core;
 
 /// <summary>Asset-free checks for the settings page's Run benchmark button.</summary>
@@ -18,7 +19,7 @@ internal static class BenchmarkRunnerChecks
     // A small valid version 2 report carrying the given score.
     private static string SavedReportJson(int score) =>
         "{\"version\":2,\"mode\":\"current\",\"score\":" + score +
-        ",\"scenes\":[" + SceneJson("c1mp1", "10", "6") + "]" +
+        ",\"scenes\":[" + string.Join(",", new[] { "c1mp1", "c2mp2", "c3mp1", "c4mp2" }.Select(id => SceneJson(id, "10", "6"))) + "]" +
         ",\"overall\":{\"average_fps\":10,\"low_1_percent_fps\":6,\"p95_ms\":10,\"p99_ms\":12}}";
 
     private static void WriteSavedReport(string results, string folder, string reportJson)
@@ -51,14 +52,14 @@ internal static class BenchmarkRunnerChecks
             "BENCHMARK-EVENT {\"event\":\"error\",\"kind\":\"unsupported\",\"message\":\"Update Core Critical.\"}")!;
         Check(BenchmarkRunner.DescribeError(unsupported) == "Update Core Critical.", "unsupported build message");
 
-        const string Result = "BENCHMARK-EVENT {\"event\":\"result\",\"output\":\"C:/results/1\",\"report\":{" +
-            "\"gpu\":\"Test GPU\",\"reference_mismatch_scenes\":[\"c4mp2\"]," +
-            "\"scenes\":[{\"id\":\"c1mp1\",\"average_fps\":64.93,\"low_1_percent_fps\":41.2,\"p95_ms\":19.5,\"p99_ms\":24.25}]," +
+        var Result = "BENCHMARK-EVENT {\"event\":\"result\",\"output\":\"C:/results/1\",\"report\":{" +
+            "\"version\":1,\"gpu\":\"Test GPU\",\"reference_mismatch_scenes\":[\"c4mp2\"]," +
+            "\"scenes\":[" + string.Join(",", new[] { "c1mp1", "c2mp2", "c3mp1", "c4mp2" }.Select(id => SceneJson(id, "64.93", "41.2"))) + "]," +
             "\"overall\":{\"average_fps\":60,\"low_1_percent_fps\":40,\"p95_ms\":20,\"p99_ms\":25}," +
             "\"previous\":{\"finished\":\"2026-11-25T10:00:00Z\",\"overall\":{\"average_fps\":50,\"low_1_percent_fps\":35,\"p95_ms\":22,\"p99_ms\":28}}}}";
         var result = BenchmarkRunner.ParseEvent(Result)!;
         var report = result.Report!;
-        Check(report.Scenes.Count == 1 && report.Scenes[0].Name == "c1mp1" && report.Scenes[0].LowOnePercentFps == 41.2,
+        Check(report.Scenes.Count == 4 && report.Scenes[0].Name == "c1mp1" && report.Scenes[0].LowOnePercentFps == 41.2,
             "scene figures");
         Check(report.OutputDirectory == "C:/results/1" && report.Gpu == "Test GPU", "report metadata");
         Check(report.Mode == "current", "version 1 report counts as current mode");
@@ -71,6 +72,9 @@ internal static class BenchmarkRunnerChecks
         Check(BenchmarkScore.Compute(0, 0) == 0, "an empty run scores zero");
         // 12.5 is exact in binary and must round up like the coordinator does.
         Check(BenchmarkScore.Compute(0.125, 0.125) == 13, "halves round away from zero");
+
+        Check(BenchmarkScore.Compute(0.004999999999999999, 0.004999999999999999) == 1,
+            "floor expression matches Python at the floating point halfway boundary");
 
         // The four scenes tools/benchmark/tests/test_player.py pins for the coordinator.
         var sharedScenes = string.Join(",",
@@ -98,10 +102,10 @@ internal static class BenchmarkRunnerChecks
         Check(BenchmarkDisplay.SceneLabel(0, "c1mp1") == "Scene A  c1mp1", "first scene gets letter A");
         Check(BenchmarkDisplay.SceneLabel(3, "c4mp2") == "Scene D  c4mp2", "fourth scene gets letter D");
         var sceneRows = BenchmarkDisplay.SceneRows(report);
-        Check(sceneRows.Count == 1 && sceneRows[0].Label == "Scene A  c1mp1" &&
+        Check(sceneRows.Count == 4 && sceneRows[0].Label == "Scene A  c1mp1" &&
             sceneRows[0].AverageFps == "64.9" && sceneRows[0].LowOnePercentFps == "41.2",
             "scene rows format the figures with one decimal");
-        Check(BenchmarkDisplay.ChangeText(report) == null, "a report without a previous score has no comparison");
+        Check(BenchmarkDisplay.ChangeText(report)!.Contains("No comparable previous run"), "legacy comparison absence is explicit");
         var changeText = BenchmarkDisplay.ChangeText(stockResult);
         Check(changeText != null && changeText.Contains("3900") && changeText.Contains("+2.6%"),
             "comparison names the previous score and the signed change:\n" + changeText);
@@ -122,7 +126,7 @@ internal static class BenchmarkRunnerChecks
 
         // tools/benchmark/tests/test_player.py pins the same numbers for the coordinator.
         var sharedV1 = BenchmarkRunner.ParseEvent("BENCHMARK-EVENT {\"event\":\"result\",\"output\":\"C:/results/3\",\"report\":{" +
-            "\"scenes\":[" + sharedScenes + "]," +
+            "\"version\":1,\"scenes\":[" + sharedScenes + "]," +
             "\"overall\":{\"average_fps\":45,\"low_1_percent_fps\":27,\"p95_ms\":20,\"p99_ms\":25}}}")!.Report!;
         Check(sharedV1.AverageFps == 50 && sharedV1.AverageLowOnePercentFps == 30,
             "version 1 report averages match the coordinator's pinned means");
@@ -162,6 +166,36 @@ internal static class BenchmarkRunnerChecks
             Directory.CreateDirectory(Path.Combine(results, "20261128-130000"));
             Check(BenchmarkRunner.ReadReport(Path.Combine(results, "20261128-130000", "report.json")) == null,
                 "missing report file reads as null");
+            var invalidReports = new List<string>
+            {
+                "{\"version\":2,\"scenes\":[]}",
+                SavedReportJson(1).Replace("\"score\":1", "\"score\":1e300"),
+                SavedReportJson(1).Replace("\"score\":1", "\"score\":-1"),
+                SavedReportJson(1).Replace("\"score\":1", "\"score\":0.5"),
+                SavedReportJson(1).Replace("\"score\":1", "\"score\":\"bad\""),
+            };
+            foreach (var field in new[] { "id", "average_fps", "low_1_percent_fps", "p95_ms", "p99_ms" })
+            {
+                var missing = JsonNode.Parse(SavedReportJson(1))!;
+                missing["scenes"]![0]!.AsObject().Remove(field);
+                invalidReports.Add(missing.ToJsonString());
+            }
+            foreach (var value in new[] { -1.0, double.MaxValue })
+            {
+                var corrupt = JsonNode.Parse(SavedReportJson(1))!;
+                corrupt["scenes"]![0]!["average_fps"] = value;
+                invalidReports.Add(corrupt.ToJsonString());
+            }
+            var reordered = JsonNode.Parse(SavedReportJson(1))!;
+            reordered["scenes"]![0]!["id"] = "c2mp2";
+            invalidReports.Add(reordered.ToJsonString());
+            for (var index = 0; index < invalidReports.Count; index++)
+            {
+                WriteSavedReport(results, "20261129-" + index, invalidReports[index]);
+                var invalidEvent = BenchmarkRunner.ParseEvent("BENCHMARK-EVENT {\"event\":\"result\",\"report\":" + invalidReports[index] + "}");
+                Check(invalidEvent?.Kind == "error" && invalidEvent.Report == null,
+                    "incomplete or corrupt live report must fail without replacing the card");
+            }
             var history = runner.LoadHistory();
             Check(history.Count == 2, "damaged and empty result folders are skipped");
             Check(history[0].Score == 300 && history[1].Score == 100, "history is newest first");

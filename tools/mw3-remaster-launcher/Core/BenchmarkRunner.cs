@@ -39,7 +39,7 @@ public static class BenchmarkScore
 {
     /// <summary>(average FPS + average 1% low) x 50, halves rounded away from zero like the coordinator.</summary>
     public static int Compute(double averageFps, double averageLowOnePercentFps) =>
-        (int)Math.Round((averageFps + averageLowOnePercentFps) * 50, MidpointRounding.AwayFromZero);
+        checked((int)Math.Floor((averageFps + averageLowOnePercentFps) * 50 + 0.5));
 }
 
 /// <summary>
@@ -190,7 +190,7 @@ public sealed class BenchmarkRunner
             return ParseReport(document.RootElement, Path.GetDirectoryName(reportPath));
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException
-                                      or KeyNotFoundException or InvalidOperationException or FormatException)
+                                      or KeyNotFoundException or InvalidOperationException or FormatException or OverflowException)
         {
             return null;
         }
@@ -210,7 +210,14 @@ public sealed class BenchmarkRunner
         if (root.ValueKind != JsonValueKind.Object || Text(root, "event") is not { } kind) return null;
         BenchmarkReport? report = null;
         if (kind == "result")
-            report = ParseReport(root.GetProperty("report"), Text(root, "output"));
+        {
+            try { report = ParseReport(root.GetProperty("report"), Text(root, "output")); }
+            catch (Exception error) when (error is JsonException or KeyNotFoundException
+                or InvalidOperationException or FormatException or OverflowException)
+            {
+                return new BenchmarkEvent("error", null, null, "failed", "The benchmark report is incomplete or invalid.", null);
+            }
+        }
         return new BenchmarkEvent(kind, Text(root, "stage"), Text(root, "scene"), Text(root, "kind"),
             Text(root, "message"), report);
     }
@@ -219,35 +226,62 @@ public sealed class BenchmarkRunner
         element.TryGetProperty(name, out var value) && value.ValueKind == JsonValueKind.String ? value.GetString() : null;
 
     private static double? Number(JsonElement element, string name) =>
-        element.TryGetProperty(name, out var value) && value.ValueKind == JsonValueKind.Number ? value.GetDouble() : null;
+        element.TryGetProperty(name, out var value) && value.ValueKind != JsonValueKind.Null ? value.GetDouble() : null;
 
-    // Older reports carry no suite averages, so fall back to the plain mean of the scenes;
-    // return 0 when there are no scenes rather than dividing by zero.
+    // Report validation guarantees the complete suite before computing its means.
     private static double MeanOf(IReadOnlyList<BenchmarkFigures> scenes, Func<BenchmarkFigures, double> pick) =>
-        scenes.Count == 0 ? 0 : scenes.Sum(pick) / scenes.Count;
+        scenes.Sum(pick) / scenes.Count;
+
+    private static double ValidNumber(JsonElement element, string name)
+    {
+        var value = element.GetProperty(name).GetDouble();
+        if (!double.IsFinite(value) || value < 0) throw new FormatException("Invalid benchmark figure: " + name);
+        return value;
+    }
+
+    private static int ValidScore(double value)
+    {
+        if (!double.IsFinite(value) || value < 0 || value > int.MaxValue || value != Math.Floor(value))
+            throw new FormatException("Invalid benchmark score");
+        return (int)value;
+    }
 
     private static BenchmarkFigures Figures(string name, JsonElement element) => new(name,
-        element.GetProperty("average_fps").GetDouble(),
-        element.GetProperty("low_1_percent_fps").GetDouble());
+        ValidNumber(element, "average_fps"),
+        ValidNumber(element, "low_1_percent_fps"));
 
     private static BenchmarkReport ParseReport(JsonElement report, string? output)
     {
+        if (report.GetProperty("version").GetInt32() is not (1 or 2))
+            throw new FormatException("Unknown benchmark report version");
+        var expectedScenes = new[] { "c1mp1", "c2mp2", "c3mp1", "c4mp2" };
+        foreach (var scene in report.GetProperty("scenes").EnumerateArray())
+        {
+            ValidNumber(scene, "p95_ms");
+            ValidNumber(scene, "p99_ms");
+        }
         var scenes = report.GetProperty("scenes").EnumerateArray()
             .Select(scene => Figures(scene.GetProperty("id").GetString()!, scene)).ToList();
+        if (!scenes.Select(scene => scene.Name).SequenceEqual(expectedScenes))
+            throw new FormatException("Expected the four ordered benchmark scenes");
         // Reports saved before modes existed were all current-settings runs.
         var mode = Text(report, "mode") ?? CurrentMode;
         var finished = Text(report, "finished");
-        var averageFps = Number(report, "average_fps") ?? MeanOf(scenes, scene => scene.AverageFps);
-        var averageLowOnePercentFps = Number(report, "average_low_1_percent_fps") ?? MeanOf(scenes, scene => scene.LowOnePercentFps);
+        var averageFps = Number(report, "average_fps") is null
+            ? MeanOf(scenes, scene => scene.AverageFps) : ValidNumber(report, "average_fps");
+        var averageLowOnePercentFps = Number(report, "average_low_1_percent_fps") is null
+            ? MeanOf(scenes, scene => scene.LowOnePercentFps) : ValidNumber(report, "average_low_1_percent_fps");
+        // Validate the scene-derived score too, even when a saved score is supplied.
+        BenchmarkScore.Compute(MeanOf(scenes, scene => scene.AverageFps), MeanOf(scenes, scene => scene.LowOnePercentFps));
         var scoreNumber = Number(report, "score");
         var score = scoreNumber.HasValue
-            ? (int)scoreNumber.Value
+            ? ValidScore(scoreNumber.Value)
             : BenchmarkScore.Compute(averageFps, averageLowOnePercentFps);
         int? previousScore = null;
         if (report.TryGetProperty("previous", out var earlier) && earlier.ValueKind == JsonValueKind.Object)
         {
             var earlierScore = Number(earlier, "score");
-            if (earlierScore.HasValue) previousScore = (int)earlierScore.Value;
+            if (earlierScore.HasValue) previousScore = ValidScore(earlierScore.Value);
         }
         var mismatches = report.TryGetProperty("reference_mismatch_scenes", out var list)
             ? list.EnumerateArray().Select(item => item.GetString()!).ToList()
@@ -334,7 +368,8 @@ public static class BenchmarkDisplay
     public static string? ChangeText(BenchmarkReport report)
     {
         // Without a positive previous score there is nothing meaningful to compare against.
-        if (report.PreviousScore is not { } previousScore || previousScore <= 0) return null;
+        if (report.PreviousScore is not { } previousScore || previousScore <= 0)
+            return "No comparable previous run with verified effective settings and pack contents.";
         var culture = CultureInfo.InvariantCulture;
         var changePercent = (report.Score - previousScore) / (double)previousScore * 100;
         return "Previous run in this mode with the same settings: score " + previousScore.ToString(culture) +

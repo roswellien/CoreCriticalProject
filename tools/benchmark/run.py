@@ -29,7 +29,7 @@ PACK_FIELDS = {
 # player's resolution, as a baseline for what the upgrades cost: no packs, no normal-map
 # lighting, no parallax, and no lights forced on for a night scene.
 MODES = {
-    "current": {"lighting": "normal", "pom": True, "scene_lights": True},
+    "current": {"lighting": "normal", "scene_lights": True},
     "stock": {"lighting": "off", "pom": False, "scene_lights": False},
 }
 
@@ -45,6 +45,8 @@ def sha256(path):
 
 def read_packs(data_root, active):
     """Keep Play?s active pack order, with Updated MW3 wins for shared chassis."""
+    if not active:
+        return []
     installed = {}
     mod_root = (data_root / "mods").resolve(strict=True)
     if not mod_root.is_relative_to(data_root.resolve()):
@@ -91,6 +93,7 @@ OPTIONS = {
     "resolution": "Resolution",
     "window-mode": "WindowMode",
     "mech-normals": "MechNormalMaps",
+    "pom-quality": "PomQuality",
     "render-thread": "RenderThread",
     "headlights": "Headlights",
     "dynamic-lighting": "DynamicLighting",
@@ -140,6 +143,9 @@ def effective_settings(saved, overrides):
     }
     # Play saves this level since #771; older settings files load it as Light, like the launcher.
     settings.setdefault("MechNormalMaps", "light")
+    settings.setdefault("PomQuality", "off")
+    if settings["PomQuality"] not in ("off", "low", "high"):
+        raise ValueError("Unknown parallax occlusion mapping quality")
     for key, expected in mandatory.items():
         if key in overrides and overrides[key] is not None and overrides[key] != expected:
             raise ValueError(f"Benchmark requires {key}={expected}")
@@ -169,6 +175,7 @@ def apply_mode(settings, mode):
         for toggle in TOGGLES:
             applied[toggle] = False
         applied["AntiAliasing"] = "off"
+        applied["PomQuality"] = "off"
         applied["AnisotropicFiltering"] = 1
         # 800 is the original range, for which the planner adds no option.
         applied["DrawDistance"] = 800
@@ -239,9 +246,11 @@ def build_launch(
         "lighting": mode["lighting"],
         "disk_cache": False,
         "assets": [],
-        "visuals": {"pom": mode["pom"]},
+        "visuals": {"pom": settings.get("PomQuality", "off") != "off"},
         "preview": preview,
     }
+    if settings.get("PomQuality", "off") != "off":
+        request["visuals"]["pom_quality"] = settings["PomQuality"]
     plan = plan_launch(request)
     if not plan["ok"]:
         raise ValueError("; ".join(plan["reasons"]))

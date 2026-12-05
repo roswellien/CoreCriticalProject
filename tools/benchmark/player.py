@@ -156,7 +156,7 @@ def score(average_fps, average_low_1_percent_fps):
 
     Both figures count equally, so a run cannot score well on raw speed alone while it
     stutters. Halves round up; Python's round() would round them to the even neighbour,
-    and the launcher's copy of this formula rounds halves away from zero.
+    and the launcher uses the identical floor expression.
     """
     return math.floor((average_fps + average_low_1_percent_fps) * 50 + 0.5)
 
@@ -164,12 +164,14 @@ def score(average_fps, average_low_1_percent_fps):
 def build_report(suite_root, definition, settings, key, notes):
     measured_seconds = {scene["id"]: scene["measured_seconds"] for scene in definition["scenes"]}
     scenes = []
+    scene_settings = []
     intervals = []
     presents = 0
     for scene_id in measured_seconds:
         summary = json.loads((suite_root / scene_id / "summary.json").read_text(encoding="utf-8"))
         statistics = summary["statistics"]
         scenes.append({"id": scene_id, **{k: statistics[k] for k in STATISTIC_KEYS}})
+        scene_settings.append({"id": scene_id, "settings": summary["settings"]})
         intervals.extend(read_intervals(suite_root / scene_id / "frames.csv"))
         presents += summary["measured_presents"]
     overall = pooled_statistics(intervals, presents, sum(measured_seconds.values()))
@@ -178,11 +180,11 @@ def build_report(suite_root, definition, settings, key, notes):
     average_fps = sum(scene["average_fps"] for scene in scenes) / len(scenes)
     average_low_1_percent_fps = sum(scene["low_1_percent_fps"] for scene in scenes) / len(scenes)
     first = json.loads((suite_root / scenes[0]["id"] / "summary.json").read_text(encoding="utf-8"))
-    # The mode is compared on its own, so it stays out of the settings hash. Reports saved
-    # before modes existed hashed the same settings without it, and can then still match a
-    # current-settings run.
+    # Native summaries include effective per-scene settings and ordered pack digests.
+    # Older hashes lack that evidence and deliberately cannot match this format.
     settings_without_mode = {name: value for name, value in settings.items() if name != "Mode"}
-    settings_hash = sha256_bytes(json.dumps(settings_without_mode, sort_keys=True).encode("utf-8"))
+    comparison = {"settings": settings_without_mode, "scene_settings": scene_settings}
+    settings_hash = sha256_bytes(json.dumps(comparison, sort_keys=True).encode("utf-8"))
     return {
         "version": 2,
         "mode": settings["Mode"],
@@ -190,6 +192,7 @@ def build_report(suite_root, definition, settings, key, notes):
         "reference_key": key,
         "settings_sha256": settings_hash,
         "settings": settings,
+        "scene_settings": scene_settings,
         "gpu": first.get("gpu"),
         "scenes": scenes,
         "overall": {k: overall[k] for k in STATISTIC_KEYS},
@@ -198,6 +201,35 @@ def build_report(suite_root, definition, settings, key, notes):
         "score": score(average_fps, average_low_1_percent_fps),
         "reference_mismatch_scenes": notes,
     }
+
+
+def report_figures(report):
+    """Reject incomplete/corrupt saved runs before computing comparable scene means."""
+    if type(report["version"]) is not int or report["version"] not in (1, 2):
+        raise ValueError("Unknown benchmark report version")
+    scenes = report["scenes"]
+    if not isinstance(scenes, list) or [scene["id"] for scene in scenes] != list(SCENE_RECIPES):
+        raise ValueError("Expected the four ordered benchmark scenes")
+    for scene in scenes:
+        for key in STATISTIC_KEYS:
+            value = scene[key]
+            if type(value) not in (int, float) or not math.isfinite(value) or value < 0:
+                raise ValueError(f"Invalid scene statistic: {key}")
+    average = sum(scene["average_fps"] for scene in scenes) / len(scenes)
+    low = sum(scene["low_1_percent_fps"] for scene in scenes) / len(scenes)
+    computed_score = score(average, low)
+    if not 0 <= computed_score <= 2147483647:
+        raise ValueError("Benchmark score is out of range")
+    for key in ("average_fps", "average_low_1_percent_fps", "score"):
+        value = report.get(key)
+        if value is not None and (
+            type(value) not in (int, float)
+            or not math.isfinite(value)
+            or value < 0
+            or (key == "score" and (value > 2147483647 or value != int(value)))
+        ):
+            raise ValueError(f"Invalid report statistic: {key}")
+    return average, low, computed_score
 
 
 def previous_report(results, report):
@@ -209,6 +241,7 @@ def previous_report(results, report):
         # A damaged earlier report must not discard the run that just finished.
         try:
             earlier = json.loads(path.read_text(encoding="utf-8"))
+            average, low, computed_score = report_figures(earlier)
             # A report without a "mode" predates modes and counts as "current".
             earlier_mode = earlier.get("mode", "current")
             matches = (
@@ -217,14 +250,17 @@ def previous_report(results, report):
                 and earlier.get("settings_sha256") == report["settings_sha256"]
             )
             if matches:
+                earlier_score = earlier.get("score")
+                earlier_average = earlier.get("average_fps")
+                earlier_low = earlier.get("average_low_1_percent_fps")
                 return {
                     "finished": earlier["finished"],
                     "overall": earlier["overall"],
-                    "score": earlier.get("score"),
-                    "average_fps": earlier.get("average_fps"),
-                    "average_low_1_percent_fps": earlier.get("average_low_1_percent_fps"),
+                    "score": earlier_score if earlier_score is not None else computed_score,
+                    "average_fps": earlier_average if earlier_average is not None else average,
+                    "average_low_1_percent_fps": earlier_low if earlier_low is not None else low,
                 }
-        except (OSError, ValueError, KeyError, AttributeError):
+        except (OSError, ValueError, KeyError, AttributeError, TypeError, OverflowError):
             continue
     return None
 
@@ -310,6 +346,7 @@ def run(args):
         )
         return 4
     report = build_report(suite_root, definition, settings, key, notes)
+    report_figures(report)
     report["previous"] = previous_report(results, report)
     (suite_root / "report.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     emit("result", report=report, output=str(suite_root))

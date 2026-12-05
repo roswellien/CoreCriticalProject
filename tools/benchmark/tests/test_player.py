@@ -143,7 +143,8 @@ class ReportTest(unittest.TestCase):
             "p99_ms": max(intervals),
             "mean_ms": sum(intervals) / len(intervals),
         }
-        summary = {"statistics": statistics, "measured_presents": presents, "gpu": "Test GPU"}
+        summary = {"statistics": statistics, "measured_presents": presents, "gpu": "Test GPU",
+                   "settings": {"pom": "off", "packs": [{"id": "pack", "sha256": "old"}]}}
         (directory / "summary.json").write_text(json.dumps(summary), encoding="utf-8")
 
     def test_pooled_statistics_match_native_formulas(self):
@@ -159,6 +160,7 @@ class ReportTest(unittest.TestCase):
         self.assertEqual(player.score(0, 0), 0)
         # 12.5 is exact in binary and round() would give the even neighbour 12.
         self.assertEqual(player.score(0.125, 0.125), 13)
+        self.assertEqual(player.score(0.004999999999999999, 0.004999999999999999), 1)
 
     def test_report_lists_scenes_and_pooled_overall(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -178,10 +180,19 @@ class ReportTest(unittest.TestCase):
             )
             self.assertEqual(report["version"], 2)
             self.assertEqual(report["mode"], "current")
-            # The mode stays out of the hash, so a report saved before modes existed (same
-            # settings, no Mode) can still match a current-settings run.
-            settings_without_mode = json.dumps({"Width": 1}, sort_keys=True).encode("utf-8")
-            self.assertEqual(report["settings_sha256"], player.sha256_bytes(settings_without_mode))
+            comparison = {"settings": {"Width": 1}, "scene_settings": report["scene_settings"]}
+            self.assertEqual(report["settings_sha256"], player.sha256_bytes(
+                json.dumps(comparison, sort_keys=True).encode("utf-8")))
+            original_hash = report["settings_sha256"]
+            summary_path = suite / SCENES[0] / "summary.json"
+            summary = json.loads(summary_path.read_text())
+            for changed in ({"pom": "high", "packs": summary["settings"]["packs"]},
+                            {"pom": "off", "packs": [{"id": "pack", "sha256": "new"}]}):
+                summary["settings"] = changed
+                summary_path.write_text(json.dumps(summary))
+                changed_report = player.build_report(
+                    suite, definition(), {"Width": 1, "Mode": "current"}, "key", [])
+                self.assertNotEqual(changed_report["settings_sha256"], original_hash)
             self.assertEqual([scene["id"] for scene in report["scenes"]], list(SCENES))
             self.assertEqual(report["scenes"][1]["average_fps"], 50.0)
             self.assertAlmostEqual(report["overall"]["average_fps"], 16 / 120)
@@ -212,12 +223,45 @@ class ReportTest(unittest.TestCase):
             self.assertEqual(report["average_low_1_percent_fps"], 30.0)
             self.assertEqual(report["score"], 4000)
 
+    @staticmethod
+    def saved_scenes():
+        return [{"id": scene, "average_fps": 40, "low_1_percent_fps": 30,
+                 "p95_ms": 20, "p99_ms": 25} for scene in SCENES]
+
+    def test_previous_report_skips_incomplete_and_corrupt_runs(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            results = Path(temporary)
+            base = {"version": 1, "scenes": self.saved_scenes(), "reference_key": "k",
+                    "settings_sha256": "s", "finished": "good", "overall": {}}
+            (results / "0").mkdir()
+            (results / "0" / "report.json").write_text(json.dumps(base))
+            bad_reports = [{**base, "scenes": []}, {**base, "scenes": base["scenes"][:-1]},
+                           {**base, "scenes": list(reversed(base["scenes"]))},
+                           {**base, "score": 1e300}]
+            for field, value in (("average_fps", None), ("p99_ms", "bad"),
+                                 ("low_1_percent_fps", -1), ("p95_ms", float("inf"))):
+                scenes = self.saved_scenes()
+                scenes[0][field] = value
+                bad_reports.append({**base, "scenes": scenes})
+            missing = self.saved_scenes()
+            del missing[0]["average_fps"]
+            bad_reports.append({**base, "scenes": missing})
+            for index, bad in enumerate(bad_reports, start=1):
+                folder = results / str(index)
+                folder.mkdir()
+                (folder / "report.json").write_text(json.dumps(bad))
+            found = player.previous_report(results, {**base, "mode": "current"})
+            self.assertEqual(found["finished"], "good")
+            self.assertEqual(found["score"], 3500)
+
     def test_previous_report_needs_same_logs_and_settings(self):
         with tempfile.TemporaryDirectory() as temporary:
             results = Path(temporary)
             for name, key, settings in (("1", "key", "s"), ("2", "other", "s"), ("3", "key", "t")):
                 (results / name).mkdir()
                 earlier = {
+                    "version": 2,
+                    "scenes": self.saved_scenes(),
                     "reference_key": key,
                     "settings_sha256": settings,
                     "mode": "current",
@@ -237,7 +281,7 @@ class ReportTest(unittest.TestCase):
             self.assertEqual(found["average_low_1_percent_fps"], 30.0)
 
     def test_previous_report_needs_the_same_mode(self):
-        base = {"reference_key": "key", "settings_sha256": "s"}
+        base = {"version": 1, "scenes": self.saved_scenes(), "reference_key": "key", "settings_sha256": "s"}
         with tempfile.TemporaryDirectory() as temporary:
             results = Path(temporary)
             # "1" is a stock report; "2" has no "mode" and predates modes.
@@ -266,6 +310,8 @@ class ReportTest(unittest.TestCase):
             results = Path(temporary)
             (results / "1").mkdir()
             good = {
+                "version": 1,
+                "scenes": self.saved_scenes(),
                 "reference_key": "k",
                 "settings_sha256": "s",
                 "mode": "current",
@@ -280,9 +326,9 @@ class ReportTest(unittest.TestCase):
             )
             self.assertEqual(found["finished"], "1")
             # A version 1 report carries no score figures yet.
-            self.assertIsNone(found["score"])
-            self.assertIsNone(found["average_fps"])
-            self.assertIsNone(found["average_low_1_percent_fps"])
+            self.assertEqual(found["score"], 3500)
+            self.assertEqual(found["average_fps"], 40)
+            self.assertEqual(found["average_low_1_percent_fps"], 30)
 
     def test_focus_loss_is_classified(self):
         self.assertEqual(player.classify_failure("benchmark window lost focus"), "focus_lost")

@@ -1,5 +1,4 @@
 using System.Globalization;
-using System.IO;
 using System.Windows;
 using MW3RemasterLauncher.Core;
 
@@ -9,6 +8,7 @@ namespace MW3RemasterLauncher;
 public partial class MainWindow
 {
     private System.Threading.CancellationTokenSource? _benchmarkCancellation;
+    private int _benchmarkCardRevision;
 
     private async void BtnRunBenchmark_Click(object sender, RoutedEventArgs e)
     {
@@ -41,6 +41,7 @@ public partial class MainWindow
         TxtBenchmarkStatus.Foreground = (System.Windows.Media.Brush)FindResource("BrushMuted");
         TxtBenchmarkStatus.Text = "Starting the benchmark...";
         _benchmarkCancellation = new System.Threading.CancellationTokenSource();
+        ++_benchmarkCardRevision; // Discard history snapshots started before this run.
         try
         {
             var runner = new BenchmarkRunner(_basePath, _nativeGameRunner);
@@ -90,6 +91,7 @@ public partial class MainWindow
     // saved run yet.
     private void ShowBenchmarkReport(BenchmarkReport? report)
     {
+        ++_benchmarkCardRevision;
         // The card starts hidden so an empty frame doesn't flash before the saved runs load.
         BorderBenchmarkCard.Visibility = Visibility.Visible;
         if (report is null)
@@ -123,8 +125,9 @@ public partial class MainWindow
         {
             return await Task.Run(() => new BenchmarkRunner(_basePath, _nativeGameRunner).LoadHistory());
         }
-        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        catch (Exception error)
         {
+            System.Diagnostics.Debug.WriteLine("Could not load benchmark history: " + error);
             return Array.Empty<BenchmarkReport>();
         }
     }
@@ -132,7 +135,9 @@ public partial class MainWindow
     // Reloads the card from the saved history so it always shows the newest saved run.
     private async void RefreshBenchmarkCard()
     {
+        var revision = ++_benchmarkCardRevision;
         var history = await LoadBenchmarkHistoryAsync();
+        if (revision != _benchmarkCardRevision || _benchmarkCancellation != null) return;
         ShowBenchmarkReport(history.Count > 0 ? history[0] : null);
     }
 
