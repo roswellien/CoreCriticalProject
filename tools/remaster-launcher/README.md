@@ -11,6 +11,12 @@ environment resources, visible startup stages and a first-start warning. See
 [startup caching evidence](../../docs/archive/launcher-startup-cache-2026-10-22.md).
 New or changed packs still require preparation; native builds are unaffected.
 
+The Windows launcher's **Sun lens flare** setting controls both the sun glare
+and lamp glows. It is on by default, including for settings saved with either
+legacy flare style. The native planner sends `--cc-lens-flare 0|1`.
+The updated runtime accepts the deprecated `--cc-flare-style` flag for older
+launchers and ignores its value.
+
 ## Maintainer entry points
 
 Run stage_mw3_re_runtime.py --help for the required, explicit recipe-v1 inputs

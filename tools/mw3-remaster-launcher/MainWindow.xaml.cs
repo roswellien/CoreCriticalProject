@@ -1358,7 +1358,7 @@ namespace MW3RemasterLauncher
                 AntiAliasing = settings.AntiAliasing,
                 AnisotropicFiltering = settings.AnisotropicFiltering,
                 DrawDistance = settings.DrawDistance,
-                FlareStyle = settings.FlareStyle,
+                LensFlare = settings.LensFlare,
                 FogDistance = settings.FogDistance,
                 LocalCdAudio = settings.LocalCdAudio,
                 InstantReplay = settings.InstantReplay,

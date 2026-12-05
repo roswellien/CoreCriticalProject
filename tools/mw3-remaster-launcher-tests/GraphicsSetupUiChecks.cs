@@ -364,14 +364,13 @@ static class GraphicsSetupUiChecks
 
     public static void Run(string root,string game)
     {
-        var flareStyleReviewCases = new[]
+        var flareReviewCases = new[]
         {
-            (Value: "modern", Expected: "Lens flare alpha: Smooth"),
-            (Value: "original", Expected: "Lens flare alpha: Original"),
-            (Value: "future", Expected: "Lens flare alpha: Invalid (future)")
+            (Value: true, Expected: "Sun lens flare: On"),
+            (Value: false, Expected: "Sun lens flare: Off")
         };
-        foreach (var (value, expected) in flareStyleReviewCases)
-            if (GameSetupWindow.LensFlareStyleReviewText(value) != expected)
+        foreach (var (value, expected) in flareReviewCases)
+            if (GameSetupWindow.LensFlareReviewText(value) != expected)
                 throw new Exception($"Lens flare review text for '{value}' was not '{expected}'");
 
         root=Path.GetFullPath(root);Directory.CreateDirectory(root);
@@ -393,8 +392,8 @@ static class GraphicsSetupUiChecks
                         var setup=app.Windows.OfType<GameSetupWindow>().FirstOrDefault();
                         if(setup==null)return;
                         var panel=(GraphicsPreferencesPanel)setup.FindName("SetupGraphics");
-                        panel.Load(new LauncherSettings { FlareStyle="original" });
-                        if(panel.Read().FlareStyle!="original")throw new Exception("Lens flare style selection was not displayed");
+                        panel.Load(new LauncherSettings { LensFlare=false });
+                        if(panel.Read().LensFlare)throw new Exception("The disabled lens flare setting was not displayed");
                         if(panel.Read().DynamicLighting||panel.Read().Shadows)throw new Exception("Fresh setup lighting is not stock");
                         var before=File.ReadAllBytes(manager.SettingsPath);
                         var next=(Button)setup.FindName("ContinueButton");
@@ -415,10 +414,10 @@ static class GraphicsSetupUiChecks
                             throw new Exception("Game files did not advance to graphics");
                         panel.Load(new LauncherSettings{Width=2560,Height=1440,WindowMode="windowed",
                             AntiAliasing="4",AnisotropicFiltering=8,DrawDistance=2400,FogDistance=0,
-                            DynamicLighting=true,Shadows=true,FlareStyle="original"});
+                            DynamicLighting=true,Shadows=true,LensFlare=false});
                         var selected=panel.Read();
                         if(selected.Width!=2560||selected.WindowMode!="windowed"||
-                           selected.AntiAliasing!="4"||selected.DrawDistance!=2400||selected.FlareStyle!="original"||
+                           selected.AntiAliasing!="4"||selected.DrawDistance!=2400||selected.LensFlare||
                            selected.AnisotropicFiltering!=8||!selected.DynamicLighting||!selected.Shadows)
                             throw new Exception("Setup controls do not capture all graphics choices");
                         next.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
@@ -440,13 +439,13 @@ static class GraphicsSetupUiChecks
                         ((GraphicsPreferencesPanel)finish.FindName("SetupGraphics")).Load(
                             new LauncherSettings{Width=2560,Height=1440,WindowMode="windowed",
                                 AntiAliasing="4",AnisotropicFiltering=8,DrawDistance=2400,FogDistance=0,
-                                DynamicLighting=true,Shadows=true,FlareStyle="original"});
+                                DynamicLighting=true,Shadows=true,LensFlare=false});
                         next.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
                         finish.UpdateLayout();Capture(finish,Path.Combine(root,"setup-optional-packs.png"));
                         next.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
                         if(((Grid)finish.FindName("ReviewStep")).Visibility!=Visibility.Visible || finish.GameDirectory!=null ||
                            !((TextBlock)finish.FindName("ReviewGraphics")).Text.Contains("2560 × 1440") ||
-                           !((TextBlock)finish.FindName("ReviewGraphics")).Text.Contains("Lens flare alpha: Original") ||
+                           !((TextBlock)finish.FindName("ReviewGraphics")).Text.Contains("Sun lens flare: Off") ||
                            !((TextBlock)finish.FindName("ReviewPacks")).Text.Contains("stock content"))
                             throw new Exception("Review did not show the selected choices before installation");
                         finish.UpdateLayout();Capture(finish,Path.Combine(root,"setup-review.png"));
@@ -458,7 +457,7 @@ static class GraphicsSetupUiChecks
                         if(app.Windows.OfType<GameSetupWindow>().Any())return;
                         var completed=new SettingsManager(root,root).Current;
                         var expected=new GraphicsPreferences(2560,1440,"windowed","4",8,
-                            2400,true,true,FlareStyle:"original");
+                            2400,true,true,LensFlare:false);
                         if(!completed.InitialSetupCompleted||GraphicsPreferences.From(completed)!=expected)
                             throw new Exception("Successful setup did not save all first-launch graphics choices");
                         var actual=(GraphicsPreferencesPanel)window.FindName("DisplayGraphics");

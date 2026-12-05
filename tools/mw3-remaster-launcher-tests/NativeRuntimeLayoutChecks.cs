@@ -555,7 +555,7 @@ static class NativeRuntimeLayoutChecks
                     "--cc-aa", aa, "--cc-af", expected.AnisotropicFiltering.ToString(),
                     "--cc-render-thread", expected.RenderThread ? "1" : "0", "--cc-lighting",
                     original["options"]!["lighting"]!.GetValue<string>(),
-                    "--cc-flare-style", "modern" }).ToArray();
+                    "--cc-lens-flare", "1" }).ToArray();
                 if (!planned["ok"]!.GetValue<bool>() ||
                     !planned["argv"]!.AsArray().Select(value => value!.GetValue<string>()).SequenceEqual(argv) ||
                     planned["working_directory"]!.GetValue<string>() != Path.GetDirectoryName(contract.Executable))
@@ -706,12 +706,10 @@ static class NativeRuntimeLayoutChecks
         }
         Reject(() => Mw3ReLaunchRequest.Create(contract, options, "D:/Original MW3", dataRoot, "../escape"));
         Reject(() => Mw3ReLaunchRequest.Create(contract, options with { Renderer = (Mw3ReRenderer)99 }, "D:/Original MW3", dataRoot, "pilot-a"));
-        Reject(() => Mw3ReLaunchRequest.Create(contract, options with { FlareStyle = (Mw3ReFlareStyle)99 },
-            "D:/Original MW3", dataRoot, "pilot-a"));
         var planned = RunMw3RePlanner(json);
         var expected = new[] { contract.Executable, "--install", "D:/Original MW3", "--write-dir", expectedWrite,
             "--cc-vulkan-wsi", "--window", "1280x720", "--windowed", "--cc-aa", "ssaa2", "--cc-af", "8",
-            "--cc-render-thread", "0", "--cc-lighting", "normal", "--cc-flare-style", "modern",
+            "--cc-render-thread", "0", "--cc-lighting", "normal", "--cc-lens-flare", "1",
             "--assets", "F:/Mods Pack/alpha", "--assets", "F:/Mods/é" };
         if (!planned["ok"]!.GetValue<bool>() ||
             !planned["argv"]!.AsArray().Select(value => value!.GetValue<string>()).SequenceEqual(expected) ||
@@ -795,7 +793,7 @@ static class NativeRuntimeLayoutChecks
                 Width = 1280, Height = 720, WindowMode = "windowed", RenderThread = true,
                 AntiAliasing = "fxaa", AnisotropicFiltering = 16, DrawDistance = 1200,
                 DynamicLighting = true, Shadows = true,
-                WaterDetail = false, CloudDetail = false, FlareStyle = "original",
+                WaterDetail = false, CloudDetail = false, LensFlare = false,
                 PomQuality = "high"
             };
             if (new LauncherSettings().PomQuality != "off")
@@ -814,8 +812,8 @@ static class NativeRuntimeLayoutChecks
                 wire["preview"]!["water_detail"]!.GetValue<bool>() ||
                 wire["preview"]!["cloud_detail"]!.GetValue<bool>())
                 throw new Exception("Native preview projection lost its schema, distance, dynamic lighting, shadows, POM or detail choices.");
-            if (wire["flare_style"]!.GetValue<string>() != "original")
-                throw new Exception("Saved lens flare style did not reach the native preview request.");
+            if (wire["lens_flare"]!.GetValue<bool>())
+                throw new Exception("Saved lens flare switch did not reach the native preview request.");
             if (wire["disk_cache"]!.GetValue<bool>() != (Environment.GetEnvironmentVariable("MW3_DISK_CACHE") != "0"))
                 throw new Exception("The load cache default did not reach the native request.");
             var planned = RunMw3RePlanner(json);
@@ -823,8 +821,8 @@ static class NativeRuntimeLayoutChecks
             var argv = planned["argv"]!.AsArray().Select(value => value!.GetValue<string>()).ToList();
             if (argv[argv.IndexOf("--cc-dynamic-lighting") + 1] != "1" ||
                 argv[argv.IndexOf("--cc-sun-shadows") + 1] != "1" ||
-                argv[argv.IndexOf("--cc-flare-style") + 1] != "original")
-                throw new Exception("Native launcher dynamic lighting and shadows choices did not reach the runtime argv.");
+                argv[argv.IndexOf("--cc-lens-flare") + 1] != "0")
+                throw new Exception("Native launcher dynamic lighting, shadows and lens flare choices did not reach the runtime argv.");
             var expectedTail = new[] { "--cc-pom", "high", "--cc-environment-packs-explicit", "--cc-draw-distance", "1200", "--cc-hud", "core-critical",
                 "--cc-hud-text", "1", "--cc-menu-background", Path.Combine(ui, "ui", "background.mwhd"),
                 "--cc-hud-artwork", ui, "--cc-geometry", "partial",
@@ -1164,7 +1162,7 @@ static class NativeRuntimeLayoutChecks
             AnisotropicFiltering = settings.AnisotropicFiltering, DrawDistance = settings.DrawDistance,
             DynamicLighting = settings.DynamicLighting, Shadows = settings.Shadows,
             WaterDetail = settings.WaterDetail, CloudDetail = settings.CloudDetail,
-            FlareStyle = settings.FlareStyle, LoadCache = false
+            LensFlare = settings.LensFlare, LoadCache = false
         };
         if (!new LauncherSettings().LoadCache || GraphicsPreferences.From(off).LoadCache)
             throw new Exception("Load Cache must default on and round-trip through graphics preferences.");

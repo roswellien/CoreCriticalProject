@@ -79,8 +79,8 @@ python @common --run-label A2 --exe $exeA --out local/benchmark/A2
 ```
 
 Use a fresh output root for another run. For a setting comparison, change that setting
-in both B commands only. For example, use `--flare-style original` in A and
-`--flare-style modern` in B, then declare `--setting flare_style_modern` below.
+in both B commands only. For example, use `--lens-flare off` in A and
+`--lens-flare on` in B, then declare `--setting lens_flare` below.
 The declared keys are the effective keys in `summary.json`. Repeat `--dependent KEY`
 for settings that necessarily change with the primary setting. Each arm must use
 one consistent primary value across all scenes, and the two values must differ.

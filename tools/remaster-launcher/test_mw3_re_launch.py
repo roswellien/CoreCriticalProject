@@ -26,7 +26,7 @@ class Mw3ReLaunchPlanTests(unittest.TestCase):
             "executable": "C:/Runtime/bin/mw3.exe", "game_dir": "D:/Original MW3",
             "write_dir": "E:/Data/mw3-re/profiles/default", "renderer": "vulkan-wsi",
             "width": 1280, "height": 720, "aa": "2", "af": 8, "window_mode": "windowed",
-            "render_thread": True, "lighting": "normal", "flare_style": "modern",
+            "render_thread": True, "lighting": "normal", "lens_flare": True,
             "assets": ["F:/Mods Pack/alpha", "F:/Mods/é"],
         }
 
@@ -38,7 +38,7 @@ class Mw3ReLaunchPlanTests(unittest.TestCase):
         plan = self.planner()
         valid = self.request()
         for key in valid:
-            if key == "flare_style":
+            if key == "lens_flare":
                 continue
             missing = dict(valid)
             del missing[key]
@@ -50,7 +50,7 @@ class Mw3ReLaunchPlanTests(unittest.TestCase):
             ("height", 479), ("height", 4321), ("af", True), ("af", 3), ("af", 32),
             ("render_thread", 1), ("aa", 2), ("aa", "msaa4"), ("window_mode", "maximized"),
             ("lighting", "unknown"), ("assets", ()), ("assets", [True]), ("assets", ["F:/a"] * 129),
-            ("flare_style", "smooth"), ("flare_style", True),
+            ("lens_flare", "1"), ("lens_flare", 1),
             ("extra", "no-silent-verbosity-option"),
         ]:
             request = dict(valid, **{key: value})
@@ -230,19 +230,19 @@ class Mw3ReLaunchPlanTests(unittest.TestCase):
                     self.assertEqual(args[args.index("--cc-render-thread") + 1], "0")
                     self.assertNotIn("--nosound", args)
 
-    def test_flare_style_is_validated_and_defaults_to_modern(self):
+    def test_lens_flare_defaults_on_and_can_be_disabled(self):
         plan = self.planner()
-        for style in ("modern", "original"):
-            request = dict(self.request(), flare_style=style)
+        for enabled, token in ((True, "1"), (False, "0")):
+            request = dict(self.request(), lens_flare=enabled)
             args = plan(request)["argv"]
-            self.assertEqual(args[args.index("--cc-flare-style") + 1], style)
-        for invalid in ("smooth", "", True, None):
+            self.assertEqual(args[args.index("--cc-lens-flare") + 1], token)
+        for invalid in ("on", 0, None):
             with self.subTest(invalid=invalid), self.assertRaises(ValueError):
-                plan(dict(self.request(), flare_style=invalid))
+                plan(dict(self.request(), lens_flare=invalid))
         legacy_wire = self.request()
-        del legacy_wire["flare_style"]
+        del legacy_wire["lens_flare"]
         args = plan(legacy_wire)["argv"]
-        self.assertEqual(args[args.index("--cc-flare-style") + 1], "modern")
+        self.assertEqual(args[args.index("--cc-lens-flare") + 1], "1")
 
     def test_all_path_components_precede_normalization(self):
         plan = self.planner()
@@ -303,7 +303,7 @@ class Mw3ReLaunchPlanTests(unittest.TestCase):
             "argv": ["C:/Runtime/bin/mw3.exe", "--install", "D:/Original MW3", "--write-dir",
                      "E:/Data/mw3-re/profiles/default", "--cc-vulkan-wsi", "--window", "1280x720",
                      "--windowed", "--cc-aa", "ssaa2", "--cc-af", "8", "--cc-render-thread", "1",
-                     "--cc-lighting", "normal", "--cc-flare-style", "modern",
+                     "--cc-lighting", "normal", "--cc-lens-flare", "1",
                      "--assets", "F:/Mods Pack/alpha", "--assets", "F:/Mods/é"],
             "working_directory": "C:\\Runtime\\bin",
             "skipped_features": [{
@@ -588,7 +588,7 @@ class NativePreviewPlanTests(unittest.TestCase):
         argv = result["argv"]
         tail_start = argv.index("--cc-dynamic-lighting")
         self.assertEqual(argv[argv.index("--cc-lighting") + 2:tail_start],
-                         ["--cc-flare-style", "modern"])
+                         ["--cc-lens-flare", "1"])
         self.assertEqual(argv[tail_start:], [
             "--cc-dynamic-lighting", "0", "--cc-sun-shadows", "0", "--cc-water-detail", "0",
             "--cc-cloud-detail", "0", "--cc-pom", "1", "--cc-environment-packs-explicit",
