@@ -1,4 +1,4 @@
-"""Run the full-graphics arena benchmark using the native Play launch planner."""
+"""Run the arena benchmark using the native Play launch planner in "current" or "stock" mode."""
 
 import argparse
 import hashlib
@@ -14,7 +14,6 @@ ROOT = Path(__file__).resolve().parents[2]
 BENCHMARK_ROOT = ROOT / "local" / "benchmark"
 FIXTURES = ROOT / "tools" / "benchmark" / "fixtures"
 SUITE_SCENES = ("c1mp1", "c2mp2", "c3mp1", "c4mp2")
-BLOCK_ORDER = ("A1", "B1", "B2", "A2")
 sys.path.insert(0, str(ROOT / "tools" / "remaster-launcher"))
 from mw3_re_launch import plan_launch
 
@@ -23,6 +22,15 @@ PACK_FIELDS = {
     "prepared-skins-v1": "skin_packs",
     "prepared-environment-v1": "environment_packs",
     "prepared-ui-v1": "ui_packs",
+}
+
+# What each benchmark mode fixes regardless of the saved launcher settings.
+# "current" plays what Play would launch. "stock" is the original game's look at the
+# player's resolution, as a baseline for what the upgrades cost: no packs, no normal-map
+# lighting, no parallax, and no lights forced on for a night scene.
+MODES = {
+    "current": {"lighting": "normal", "scene_lights": True},
+    "stock": {"lighting": "off", "pom": False, "scene_lights": False},
 }
 
 
@@ -37,6 +45,8 @@ def sha256(path):
 
 def read_packs(data_root, active):
     """Keep Play?s active pack order, with Updated MW3 wins for shared chassis."""
+    if not active:
+        return []
     installed = {}
     mod_root = (data_root / "mods").resolve(strict=True)
     if not mod_root.is_relative_to(data_root.resolve()):
@@ -83,6 +93,7 @@ OPTIONS = {
     "resolution": "Resolution",
     "window-mode": "WindowMode",
     "mech-normals": "MechNormalMaps",
+    "pom-quality": "PomQuality",
     "render-thread": "RenderThread",
     "headlights": "Headlights",
     "dynamic-lighting": "DynamicLighting",
@@ -132,6 +143,9 @@ def effective_settings(saved, overrides):
     }
     # Play saves this level since #771; older settings files load it as Light, like the launcher.
     settings.setdefault("MechNormalMaps", "light")
+    settings.setdefault("PomQuality", "off")
+    if settings["PomQuality"] not in ("off", "low", "high"):
+        raise ValueError("Unknown parallax occlusion mapping quality")
     for key, expected in mandatory.items():
         if key in overrides and overrides[key] is not None and overrides[key] != expected:
             raise ValueError(f"Benchmark requires {key}={expected}")
@@ -147,6 +161,30 @@ def effective_settings(saved, overrides):
     }
 
 
+def apply_mode(settings, mode):
+    """Return a new settings dict with a benchmark mode applied; settings is unchanged.
+
+    "current" keeps what Play would launch. "stock" pins the original game's look at
+    the saved resolution, so the two modes can be compared on the same machine.
+    """
+    if mode not in MODES:
+        raise ValueError(f"Unknown benchmark mode: {mode}")
+    applied = {**settings, "Mode": mode}
+    if mode == "stock":
+        applied["ActivePacks"] = []
+        for toggle in TOGGLES:
+            applied[toggle] = False
+        applied["AntiAliasing"] = "off"
+        applied["PomQuality"] = "off"
+        applied["AnisotropicFiltering"] = 1
+        # 800 is the original range, for which the planner adds no option.
+        applied["DrawDistance"] = 800
+        # None makes the planner add no fog option, so the game uses its own fog.
+        applied["FogDistance"] = None
+        # Sun glare and lamp glows follow Dynamic Lighting, which TOGGLES turns off.
+    return applied
+
+
 def resolve_game(settings):
     path = Path(settings["GamePath"])
     if not (path / "zbd" / "reader.zbd").is_file():
@@ -157,13 +195,15 @@ def resolve_game(settings):
 def build_launch(
     definition_path, scene_id, output, profile, data_root, launcher_runtime, executable, settings
 ):
+    mode = MODES[settings["Mode"]]
     definition = read_json(definition_path)
     matches = [scene for scene in definition["scenes"] if scene["id"] == scene_id]
     if len(matches) != 1:
         raise ValueError(f"Expected one benchmark scene named {scene_id}")
-    if matches[0].get("headlights"):
+    if matches[0].get("headlights") and mode["scene_lights"]:
         # A night scene shows every mech's headlights, which need dynamic lighting.
-        # Forcing them here keeps that scene the same in both arms.
+        # Forcing them here keeps that scene the same in every run. Stock keeps the
+        # scene unlit on purpose, the way the original game showed it.
         settings = {**settings, "Headlights": True, "DynamicLighting": True}
     installed = read_packs(data_root, settings["ActivePacks"])
     preview = {field: [] for field in PACK_FIELDS.values()}
@@ -203,12 +243,14 @@ def build_launch(
         "af": settings["AnisotropicFiltering"],
         "window_mode": WINDOW_MODES[settings["WindowMode"]],
         "render_thread": True,
-        "lighting": "normal",
+        "lighting": mode["lighting"],
         "disk_cache": False,
         "assets": [],
-        "visuals": {"pom": True},
+        "visuals": {"pom": settings.get("PomQuality", "off") != "off"},
         "preview": preview,
     }
+    if settings.get("PomQuality", "off") != "off":
+        request["visuals"]["pom_quality"] = settings["PomQuality"]
     plan = plan_launch(request)
     if not plan["ok"]:
         raise ValueError("; ".join(plan["reasons"]))
@@ -304,9 +346,7 @@ def run_scene(
     return launch_scene(plan)
 
 
-def run_suite(
-    definition, output, label, data_root, runtime, executable, settings, digest_cache=None
-):
+def run_suite(definition, output, data_root, runtime, executable, settings, digest_cache=None):
     definition_hash = sha256(definition)
     document = read_json(definition)
     scenes = tuple(scene["id"] for scene in document["scenes"])
@@ -315,7 +355,6 @@ def run_suite(
     output.mkdir(parents=True)
     manifest = {
         "version": 1,
-        "label": label,
         "host": socket.gethostname(),
         "definition_sha256": definition_hash,
         "started_ns": time.time_ns(),
@@ -355,15 +394,13 @@ def run_suite(
             "finished_ns": finished,
         }
 
-    if label == "A1":
-        manifest["conditioning"] = run_entry(SUITE_SCENES[0], "conditioning")
     for scene in scenes:
         manifest["scenes"].append(run_entry(scene, scene))
     if sha256(definition) != definition_hash:
         raise ValueError("Definition changed during the suite")
     manifest["finished_ns"] = time.time_ns()
     total = (manifest["finished_ns"] - manifest["started_ns"]) / 1e9
-    print(f"Suite {label} wall time {total:.1f} s", flush=True)
+    print(f"Suite wall time {total:.1f} s", flush=True)
     (output / "suite.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
     return 0
 
@@ -389,6 +426,13 @@ def main():
     parser.add_argument("--present-mode")
     parser.add_argument("--disk-cache", choices=("on", "off"))
     parser.add_argument(
+        "--mode",
+        choices=tuple(MODES),
+        default="current",
+        help="current: saved launcher settings and packs; stock: the original look "
+        "at the saved resolution",
+    )
+    parser.add_argument(
         "--launcher-runtime",
         type=Path,
         required=True,
@@ -403,7 +447,6 @@ def main():
     parser.add_argument(
         "--strict-capture", type=int, metavar="TICK", help="Save this tick as a PNG"
     )
-    parser.add_argument("--run-label", choices=(*BLOCK_ORDER, "smoke"))
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument(
         "--digest-cache",
@@ -417,8 +460,6 @@ def main():
             raise ValueError("Strict diagnostics are single-scene only and excluded from suites")
         if args.strict_capture is not None and (not args.strict or args.strict_capture < 0):
             raise ValueError("--strict-capture requires --strict and a nonnegative tick index")
-        if args.suite != (args.run_label is not None):
-            raise ValueError("--suite and --run-label must be supplied together")
         data_root = (Path(os.environ["LOCALAPPDATA"]) / "MW3Remaster").resolve(strict=True)
         overrides = {
             field: getattr(args, flag.replace("-", "_")) for flag, field in OPTIONS.items()
@@ -437,6 +478,7 @@ def main():
             DiskCache=None if args.disk_cache is None else args.disk_cache == "on",
         )
         settings = effective_settings(read_json(data_root / "settings.json"), overrides)
+        settings = apply_mode(settings, args.mode)
         game = resolve_game(settings)
         settings["GamePath"] = str(game)
         launcher_runtime = args.launcher_runtime.resolve(strict=True)
@@ -449,7 +491,7 @@ def main():
                 raise ValueError(f"Expected a fresh path under local/benchmark: {path}")
             if any(path.is_relative_to(root) for root in (data_root, game, launcher_runtime)):
                 raise ValueError(f"Benchmark write path overlaps a read-only input: {path}")
-        # Remembered pack-member SHA-256s, shared by every scene and arm
+        # Remembered pack-member SHA-256s, shared by every scene and run
         # (MW3_DIGEST_CACHE_DIR). Without it each scene spent about 94 s rehashing the
         # environment packs. Only digests are kept; decoded assets still load cold
         # because the derived disk cache stays off.
@@ -469,7 +511,6 @@ def main():
             return run_suite(
                 definition,
                 output,
-                args.run_label,
                 data_root,
                 launcher_runtime,
                 executable,

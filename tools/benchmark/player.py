@@ -5,7 +5,8 @@ cannot ship with the launcher. The first run generates each scene's log twice in
 arena processes, requires the two to be byte identical, and freezes the log's SHA-256
 under a key made from the game executable, the install's archives and the recipe. Later
 runs reuse a frozen log only while its bytes still match. Results are compared only with
-the player's own earlier runs that used the same frozen logs and graphics settings.
+the player's own earlier runs of the same mode that used the same frozen logs and graphics
+settings.
 
 The launcher reads progress from stdout lines that start with EVENT_PREFIX followed by
 one JSON object. Every other line is diagnostic text from the planner or the game.
@@ -14,6 +15,7 @@ one JSON object. Every other line is diagnostic text from the planner or the gam
 import argparse
 import hashlib
 import json
+import math
 import os
 import shutil
 import subprocess
@@ -149,34 +151,89 @@ def read_intervals(frames_csv):
     return intervals
 
 
+def score(average_fps, average_low_1_percent_fps):
+    """One number for a run: higher is faster and smoother.
+
+    Both figures count equally, so a run cannot score well on raw speed alone while it
+    stutters. Halves round up; Python's round() would round them to the even neighbour,
+    and the launcher uses the identical floor expression.
+    """
+    return math.floor((average_fps + average_low_1_percent_fps) * 50 + 0.5)
+
+
 def build_report(suite_root, definition, settings, key, notes):
     measured_seconds = {scene["id"]: scene["measured_seconds"] for scene in definition["scenes"]}
     scenes = []
+    scene_settings = []
     intervals = []
     presents = 0
     for scene_id in measured_seconds:
         summary = json.loads((suite_root / scene_id / "summary.json").read_text(encoding="utf-8"))
         statistics = summary["statistics"]
         scenes.append({"id": scene_id, **{k: statistics[k] for k in STATISTIC_KEYS}})
+        scene_settings.append({"id": scene_id, "settings": summary["settings"]})
         intervals.extend(read_intervals(suite_root / scene_id / "frames.csv"))
         presents += summary["measured_presents"]
     overall = pooled_statistics(intervals, presents, sum(measured_seconds.values()))
+    # Each scene counts equally here, whereas the pooled overall figures weight the
+    # longer scenes more.
+    average_fps = sum(scene["average_fps"] for scene in scenes) / len(scenes)
+    average_low_1_percent_fps = sum(scene["low_1_percent_fps"] for scene in scenes) / len(scenes)
     first = json.loads((suite_root / scenes[0]["id"] / "summary.json").read_text(encoding="utf-8"))
+    # Native summaries include effective per-scene settings and ordered pack digests.
+    # Older hashes lack that evidence and deliberately cannot match this format.
+    settings_without_mode = {name: value for name, value in settings.items() if name != "Mode"}
+    comparison = {"settings": settings_without_mode, "scene_settings": scene_settings}
+    settings_hash = sha256_bytes(json.dumps(comparison, sort_keys=True).encode("utf-8"))
     return {
-        "version": 1,
+        "version": 2,
+        "mode": settings["Mode"],
         "finished": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "reference_key": key,
-        "settings_sha256": sha256_bytes(json.dumps(settings, sort_keys=True).encode("utf-8")),
+        "settings_sha256": settings_hash,
         "settings": settings,
+        "scene_settings": scene_settings,
         "gpu": first.get("gpu"),
         "scenes": scenes,
         "overall": {k: overall[k] for k in STATISTIC_KEYS},
+        "average_fps": average_fps,
+        "average_low_1_percent_fps": average_low_1_percent_fps,
+        "score": score(average_fps, average_low_1_percent_fps),
         "reference_mismatch_scenes": notes,
     }
 
 
+def report_figures(report):
+    """Reject incomplete/corrupt saved runs before computing comparable scene means."""
+    if type(report["version"]) is not int or report["version"] not in (1, 2):
+        raise ValueError("Unknown benchmark report version")
+    scenes = report["scenes"]
+    if not isinstance(scenes, list) or [scene["id"] for scene in scenes] != list(SCENE_RECIPES):
+        raise ValueError("Expected the four ordered benchmark scenes")
+    for scene in scenes:
+        for key in STATISTIC_KEYS:
+            value = scene[key]
+            if type(value) not in (int, float) or not math.isfinite(value) or value < 0:
+                raise ValueError(f"Invalid scene statistic: {key}")
+    average = sum(scene["average_fps"] for scene in scenes) / len(scenes)
+    low = sum(scene["low_1_percent_fps"] for scene in scenes) / len(scenes)
+    computed_score = score(average, low)
+    if not 0 <= computed_score <= 2147483647:
+        raise ValueError("Benchmark score is out of range")
+    for key in ("average_fps", "average_low_1_percent_fps", "score"):
+        value = report.get(key)
+        if value is not None and (
+            type(value) not in (int, float)
+            or not math.isfinite(value)
+            or value < 0
+            or (key == "score" and (value > 2147483647 or value != int(value)))
+        ):
+            raise ValueError(f"Invalid report statistic: {key}")
+    return average, low, computed_score
+
+
 def previous_report(results, report):
-    """The newest earlier report with the same frozen logs and settings, if any."""
+    """The newest earlier report of the same mode with the same frozen logs and settings."""
     for directory in sorted(results.iterdir(), reverse=True):
         path = directory / "report.json"
         if not path.is_file():
@@ -184,13 +241,26 @@ def previous_report(results, report):
         # A damaged earlier report must not discard the run that just finished.
         try:
             earlier = json.loads(path.read_text(encoding="utf-8"))
+            average, low, computed_score = report_figures(earlier)
+            # A report without a "mode" predates modes and counts as "current".
+            earlier_mode = earlier.get("mode", "current")
             matches = (
-                earlier.get("reference_key") == report["reference_key"]
+                earlier_mode == report["mode"]
+                and earlier.get("reference_key") == report["reference_key"]
                 and earlier.get("settings_sha256") == report["settings_sha256"]
             )
             if matches:
-                return {"finished": earlier["finished"], "overall": earlier["overall"]}
-        except (OSError, ValueError, KeyError, AttributeError):
+                earlier_score = earlier.get("score")
+                earlier_average = earlier.get("average_fps")
+                earlier_low = earlier.get("average_low_1_percent_fps")
+                return {
+                    "finished": earlier["finished"],
+                    "overall": earlier["overall"],
+                    "score": earlier_score if earlier_score is not None else computed_score,
+                    "average_fps": earlier_average if earlier_average is not None else average,
+                    "average_low_1_percent_fps": earlier_low if earlier_low is not None else low,
+                }
+        except (OSError, ValueError, KeyError, AttributeError, TypeError, OverflowError):
             continue
     return None
 
@@ -233,6 +303,7 @@ def run(args):
         )
         return 3
     settings = runner.effective_settings(runner.read_json(data_root / "settings.json"), {})
+    settings = runner.apply_mode(settings, args.mode)
     game = runner.resolve_game(settings)
     settings["GamePath"] = str(game)
     work = args.work_root.resolve()
@@ -258,7 +329,6 @@ def run(args):
         runner.run_suite(
             definition_path,
             suite_root,
-            "smoke",
             data_root,
             runtime,
             executable,
@@ -276,6 +346,7 @@ def run(args):
         )
         return 4
     report = build_report(suite_root, definition, settings, key, notes)
+    report_figures(report)
     report["previous"] = previous_report(results, report)
     (suite_root / "report.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     emit("result", report=report, output=str(suite_root))
@@ -288,6 +359,8 @@ def main():
     parser.add_argument("--planner-dir", type=Path, required=True)
     parser.add_argument("--work-root", type=Path, required=True)
     parser.add_argument("--fixtures", type=Path, default=HERE / "fixtures")
+    # run.MODES owns the list of modes; run.apply_mode rejects any other value.
+    parser.add_argument("--mode", default="current", help="current or stock")
     args = parser.parse_args()
     try:
         return run(args)
