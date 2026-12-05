@@ -81,7 +81,9 @@ jobs:
       - name: Install the pinned clang-format
         run: python tools/check.py --setup --only format-check
       - name: Install the pinned Mod Tools test dependency
-        run: python -m pip install --require-hashes --only-binary=:all: -r tools/release/mod-tools-requirements.txt
+        run: >-
+          python -m pip install --require-hashes --only-binary=:all:
+          -r tools/release/mod-tools-requirements.txt
       - name: Build, CTest and C++ format check
         run: python tools/check.py --only build --only ctest --only format-check
       - name: Content pack contracts check
