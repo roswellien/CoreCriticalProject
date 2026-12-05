@@ -513,7 +513,9 @@ Both install the same folder tree; the container is only how the files travel.
 - The launcher treats an archive as a store container exactly when `mw3pack-store.json` is
   present. Limits it enforces: at most 65,535 members (10,000 for the zip container), an
   index of at most 8 MiB, at most 262,144 parts, a zstd window of at most 128 MB, and each
-  part must expand to exactly its declared bytes. Every installed file is then checked
+  part must expand to exactly its declared bytes. The blob sizes added up over every part
+  that names them (a blob named by two parts counts twice) may be at most 16 GiB, the same
+  ceiling as the installed size. Every installed file is then checked
   against the size and SHA-256 in `pack.json`, as for the zip container.
 - A launcher that predates the store container refuses such an archive before installing
   anything.
