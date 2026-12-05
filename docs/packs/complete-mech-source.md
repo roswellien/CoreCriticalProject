@@ -1,6 +1,8 @@
 # Complete added mech source v1
 
 Use `games/mw3/mod-tools/complete_mech_builder.py` to build a complete added mech.
+Prepare its HD LOD pairs with the [mech model converter](mech-model-converter.md)
+from rigid Blender or GLB art and a versioned conversion project.
 The existing generic `pack_builder.py` retains its variant, visual-only and
 historical input contracts. Generic archive acceptance does not establish mech
 resource closure.
