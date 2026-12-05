@@ -1,6 +1,7 @@
 #include "upgrades/mods/mech_source.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -151,11 +152,14 @@ std::unique_ptr<Tree> model(const fs::path &root, const std::string &path,
     inventory(*result, result->root);
     return result;
 }
+// Leg::setup reads feet in hip space and Leg::reach writes hip-frame targets
+// directly. All stock controllers use hip-parented feet; nesting them under
+// calves applies the leg transform a second time.
 const std::map<std::string, std::string> parents = {
     {"hip", ""},       {"torso", "hip"},    {"head", "torso"},   {"larm", "torso"},
     {"rarm", "torso"}, {"lhand", "larm"},   {"rhand", "rarm"},   {"lthigh", "hip"},
-    {"rthigh", "hip"}, {"lcalf", "lthigh"}, {"rcalf", "rthigh"}, {"lfoot", "lcalf"},
-    {"rfoot", "rcalf"}};
+    {"rthigh", "hip"}, {"lcalf", "lthigh"}, {"rcalf", "rthigh"}, {"lfoot", "hip"},
+    {"rfoot", "hip"}};
 void rig(const Tree &tree, const std::string &label, bool distant) {
     // mech_data_model clones the first child; mech_data_lod clones its first
     // child. Validate the actual constructor subtrees, not unused outer nodes.
@@ -182,9 +186,20 @@ void rig(const Tree &tree, const std::string &label, bool distant) {
         const auto position = [&](const std::string &part) {
             return zcls::object3d_matrix(tree.nodes.at(std::string(side) + part));
         };
-        const auto *calf = position("calf"), *foot = position("foot");
-        require(std::hypot(calf[9], calf[10], calf[11]) > .001 &&
-                    std::hypot(foot[9], foot[10], foot[11]) > .001,
+        const auto *thigh = position("thigh"), *calf = position("calf"), *foot = position("foot");
+        // Match Leg::setup's inverse_transform_points_to and its YZ lengths.
+        // A nonzero hip-frame target alone does not establish a calf length.
+        const auto inverse_point = [](const float *m, const std::array<float, 3> &p) {
+            const float x = p[0] - m[9], y = p[1] - m[10], z = p[2] - m[11];
+            return std::array<float, 3>{(x * m[0] + m[1] * y) + m[2] * z,
+                                        (m[3] * x + m[5] * z) + m[4] * y,
+                                        (m[8] * z + m[7] * y) + m[6] * x};
+        };
+        const auto ankle = inverse_point(calf, inverse_point(thigh, {foot[9], foot[10], foot[11]}));
+        const auto thigh_length = std::hypot(calf[10], calf[11]);
+        const auto calf_length = std::hypot(ankle[1], ankle[2]);
+        require(std::isfinite(thigh_length) && std::isfinite(calf_length) && thigh_length > .001 &&
+                    calf_length > .001,
                 label + ": zero-length leg segments");
     }
 }
