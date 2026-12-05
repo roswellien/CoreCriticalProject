@@ -1645,6 +1645,7 @@ int render_subtree(Node* camera_node, Node* node, int32_t hw,
 
 // Mech3.exe 1.2 @ 0x004f7350
 int camera_draw_flares(Camera* cam, int32_t from) {
+  if (zrndr::flare_hooks().frame && zrndr::flare_hooks().frame()) return 0;
   if (g_hooks.begin_scene) g_hooks.begin_scene(g_hooks.ctx);
   const int32_t n = zrndr::flares_pick(from);
   for (int32_t i = 0; i < n; ++i) {
@@ -1756,9 +1757,13 @@ int render_world(Node* camera_node, int32_t after) {
   }
   g_walk.lod_level = 0;
   camera_zones(cam, world);
+  const int32_t first_flare = zrndr::flare_count();
   if (g_hooks.begin_scene) g_hooks.begin_scene(g_hooks.ctx);
+  const auto flare_view = zrndr::flare_hooks().world
+      ? zvid::capture_producer_view() : platform::ProducerView{};
   render_scene(world, camera_node, g_walk.camera);
   if (g_hooks.puffers) g_hooks.puffers(g_hooks.ctx);
+  if (zrndr::flare_hooks().world) zrndr::flare_hooks().world(flare_view, first_flare, zrndr::flare_count());
   producer_view.end_emission();
   zmth::pop();
   if (g_hooks.flush_transparent) g_hooks.flush_transparent(g_hooks.ctx);

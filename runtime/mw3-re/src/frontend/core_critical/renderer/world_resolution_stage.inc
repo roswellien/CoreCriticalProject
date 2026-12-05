@@ -319,7 +319,8 @@ void create_world_target() {
   image(worldDepth.image, worldDepth.memory, worldDepth.view, alternate_width,
         alternate_height, VK_FORMAT_D32_SFLOAT,
         VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
-            VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+            VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+            lens_flare_depth_usage(),
         VK_IMAGE_ASPECT_DEPTH_BIT);
   const VkImageView views[]{worldColor.view, worldDepth.view};
   VkFramebufferCreateInfo info{};

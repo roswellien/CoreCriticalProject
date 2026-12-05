@@ -7,6 +7,7 @@
 #include <cstdint>
 
 namespace zimg { struct TextureEntry; }
+namespace platform { struct ProducerView; }
 
 namespace zrndr {
 
@@ -28,10 +29,14 @@ struct Flares {
   int32_t on = 0;                           // 0x0072c250  all four set
 };
 Flares& flares();
-// The square each of the four goes through; unset, draw_sprite (0x00567720).
 struct FlareHooks {
+  // The square each of the four goes through; unset, draw_sprite (0x00567720).
   void (*sprite)(const float screen[3], const zimg::TextureEntry* texture, float half_size, float alpha,
                  int32_t colored) = nullptr;
+  // Capture the main world's source range before zoom/cockpit passes append to the list.
+  void (*world)(const platform::ProducerView& view, int32_t first, int32_t end) = nullptr;
+  // Return true to take over the entire flare stage, including occlusion.
+  bool (*frame)() = nullptr;
 };
 FlareHooks& flare_hooks();
 
@@ -52,6 +57,8 @@ int32_t flare_texture(int32_t index, const zimg::TextureEntry* texture);
 // squares, one on the light and three on the line through the screen's
 // centre (the last mirrored in x only, as written).
 void flare_quads(const float screen[3], float scale);
+// Distance fade shared with a host consuming the model light list.
+bool flare_scale(const Flare& flare, float near_z, float& scale);
 // Mech3.exe 1.2 @ 0x00567d30 (ECX the picked index): its size from its depth,
 // full nearer than the light's +0x44, gone past +0x48.
 void flare_draw(int32_t i);

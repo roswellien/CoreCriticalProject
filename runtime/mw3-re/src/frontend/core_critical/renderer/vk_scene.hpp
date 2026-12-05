@@ -37,6 +37,10 @@
 #include "frontend_canvas.hpp"
 #include "fxaa_frag.h"
 #include "fxaa_vert.h"
+#include "lens_flare.hpp"
+#include "lens_flare_frag.h"
+#include "lens_flare_vert.h"
+#include "lens_flare_visibility_comp.h"
 #include "geometry/resource.hpp"
 #include "launcher_display.hpp"
 #include "light_cull_tiled_comp.h"
@@ -1262,6 +1266,14 @@ public:
     scene_pending = true;
   }
   std::uint64_t fxaa_passes{}, af_samplers{}, mip_levels_uploaded{}, menu_ripple_passes{};
+  void set_lens_flare_sky(bool enabled) {
+    flare_sky_requested_ = enabled;
+    flare_sky_generation_ = 0;
+    flare_history_ready_ = false;
+  }
+  void draw_lens_flares(const mw34::flare::Frame &frame) {
+    render_lens_flare(frame);
+  }
   void prepare_canvas_textures(const std::vector<TextureRef> &references) {
       // No commands reference these allocations yet. Settle earlier GPU work
       // before resizing shared staging storage or replacing an image.
@@ -2491,15 +2503,22 @@ private:
       }
     }
     if (recording_backdrop) {
-      barrier(recording_backdrop->color.image, VK_IMAGE_LAYOUT_UNDEFINED,
-              VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, 0,
+      const bool load = recording_backdrop_load_;
+      barrier(recording_backdrop->color.image,
+              load ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_UNDEFINED,
+              VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+              load ? VK_ACCESS_SHADER_READ_BIT : 0,
               VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
-              VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+              load ? VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+              VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
               VK_IMAGE_ASPECT_COLOR_BIT);
-      barrier(range_backdrop_depth.image, VK_IMAGE_LAYOUT_UNDEFINED,
-              VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, 0,
+      barrier(recording_backdrop->depth.image,
+              load ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_UNDEFINED,
+              VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+              load ? VK_ACCESS_SHADER_READ_BIT : 0,
               VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
-              VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT,
+              load ? VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+              VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
               VK_IMAGE_ASPECT_DEPTH_BIT);
     } else if (!upload_in) {
       // Keep the resident content: from the layout the previous scene left
@@ -2795,11 +2814,18 @@ private:
       }
     }
     f.vkCmdEndRenderPass(cmd);
-    if (recording_backdrop)
+    if (recording_backdrop) {
       barrier(recording_backdrop->color.image, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
               VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
               VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
               VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_IMAGE_ASPECT_COLOR_BIT);
+      if (flare_sky_requested_ && recording_backdrop == &range_backdrops[0])
+        barrier(recording_backdrop->depth.image, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+                VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL,
+                VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
+                VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
+                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_IMAGE_ASPECT_DEPTH_BIT);
+    }
     const bool writes_color =
         std::any_of(s.draws.begin(), s.draws.end(),
                     [](const Draw &draw) { return !draw.depth_only; });
@@ -5007,7 +5033,8 @@ private:
       f.vkGetPhysicalDeviceProperties(g, &p);
       for (unsigned i = 0; i < n; ++i)
         if (q[i].queueCount && (q[i].queueFlags & VK_QUEUE_GRAPHICS_BIT) &&
-            (!effects_settings.enabled || (q[i].queueFlags & VK_QUEUE_COMPUTE_BIT))) {
+            (!(effects_settings.enabled || bridge_config.lens_flare) ||
+             (q[i].queueFlags & VK_QUEUE_COMPUTE_BIT))) {
           if (forPresent && !bridge_requested) {
             VkBool32 ok = VK_FALSE;
             VkSurfaceCapabilitiesKHR c{};
@@ -5065,6 +5092,9 @@ private:
     if ((depthProperties.optimalTilingFeatures & depthNeed) != depthNeed)
       throw std::runtime_error("GPU does not support required 32-bit "
                                "floating-point depth attachments and blits");
+    if (bridge_config.lens_flare &&
+        !(depthProperties.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT))
+      throw std::runtime_error("GPU cannot sample the depth attachment for lens flares");
     VkFormatProperties cp{};
     f.vkGetPhysicalDeviceFormatProperties(gpu, VK_FORMAT_R5G6B5_UNORM_PACK16,
                                           &cp);
@@ -6012,7 +6042,8 @@ private:
     image(depthImage.image, depthImage.memory, depthImage.view, rw, rh,
           VK_FORMAT_D32_SFLOAT,
           VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
-              VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+              VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+              lens_flare_depth_usage(),
           VK_IMAGE_ASPECT_DEPTH_BIT);
     const std::array<VkImageView, 2> views{colorImage.view, depthImage.view};
     VkFramebufferCreateInfo fi{};
@@ -6687,6 +6718,7 @@ private:
                  (unsigned long long)draws, (unsigned long long)submitted_draws,
                  (unsigned long long)combined_draws);
     destroy_menu_ripple_pipeline();
+    destroy_lens_flare();
     if (qualityPipeline)
       f.vkDestroyPipeline(device, qualityPipeline, nullptr);
     if (qualityLayout)
@@ -6826,6 +6858,7 @@ private:
 #include "menu_ripple_stage.inc"
 #include "quality_stage.inc"
 #include "range_backdrop.inc"
+#include "lens_flare_stage.inc"
 #include "texture_formats.inc"
 #include "world_resolution_stage.inc"
 };

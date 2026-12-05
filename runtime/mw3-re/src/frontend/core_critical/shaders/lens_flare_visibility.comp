@@ -1,0 +1,51 @@
+#version 450
+
+layout(local_size_x = 32) in;
+layout(set = 0, binding = 0) uniform sampler2D sceneDepth;
+layout(set = 0, binding = 1) uniform sampler2D skyDepth;
+
+struct Source {
+    vec4 disc;  // normalized center and radii
+    float depth;
+    uint slot, reset, pad;
+};
+layout(std430, set = 0, binding = 2) readonly buffer Sources { Source sources[]; };
+layout(std430, set = 0, binding = 3) buffer History { float visibility[]; };
+layout(push_constant) uniform Frame {
+    uint count, hasSky;
+    float weight;
+    uint pad;
+} frame;
+
+void main() {
+    uint index = gl_GlobalInvocationID.x;
+    if (index >= frame.count)
+        return;
+    Source source = sources[index];
+    ivec2 size = textureSize(sceneDepth, 0);
+    const int samples = 48;
+    float visible = 0.0;
+    for (int i = 0; i < samples; ++i) {
+        // Equal-area, golden-angle disc. Offset before mapping to integer
+        // texels so the kernel scales with the raster target and sample grid.
+        float radius = sqrt((float(i) + 0.5) / float(samples));
+        float angle = float(i) * 2.39996323;
+        vec2 uv = source.disc.xy + source.disc.zw * radius * vec2(cos(angle), sin(angle));
+        if (any(lessThan(uv, vec2(0))) || any(greaterThanEqual(uv, vec2(1))))
+            continue;
+        ivec2 at = ivec2(uv * vec2(size));
+        float depth = texelFetch(sceneDepth, at, 0).r;
+        bool sky = depth <= 1e-7;
+        if (!sky && frame.hasSky != 0u) {
+            float reference = texelFetch(skyDepth, at, 0).r;
+            sky = abs(depth - reference) <= max(1e-7, reference * 2e-5);
+        }
+        // The guest clears to 0 and writes near/z. Larger values are nearer.
+        // Allow for the lamp point's own biased depth and subpixel footprint.
+        bool openToLamp = source.slot != 0u &&
+            depth <= source.depth + max(1e-6, source.depth * 0.0025);
+        visible += (sky || openToLamp) ? 1.0 : 0.0;
+    }
+    float previous = source.reset != 0u ? 0.0 : visibility[source.slot];
+    visibility[source.slot] = mix(previous, visible / float(samples), frame.weight);
+}

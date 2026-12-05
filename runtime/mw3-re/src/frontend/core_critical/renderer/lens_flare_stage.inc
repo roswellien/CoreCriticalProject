@@ -1,0 +1,260 @@
+Buffer flare_sources_, flare_sprites_, flare_history_;
+VkDescriptorSetLayout flare_set_layout_{};
+VkDescriptorPool flare_pool_{};
+VkDescriptorSet flare_set_{};
+VkPipelineLayout flare_layout_{};
+VkPipeline flare_compute_{}, flare_graphics_{};
+VkShaderModule flare_compute_shader_{}, flare_vertex_{}, flare_fragment_{};
+bool flare_history_ready_{}, flare_sky_requested_{};
+std::uint64_t flare_sky_generation_{};
+
+VkImageUsageFlags lens_flare_depth_usage() const {
+  return bridge_config.lens_flare ? VK_IMAGE_USAGE_SAMPLED_BIT : 0;
+}
+
+struct FlarePush {
+  std::uint32_t count, has_sky;
+  float weight;
+  std::uint32_t pad{};
+};
+
+void init_lens_flare() {
+  constexpr VkDescriptorSetLayoutBinding bindings[] = {
+      {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+      {1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+      {2, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+      {3, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1,
+       VK_SHADER_STAGE_COMPUTE_BIT | VK_SHADER_STAGE_VERTEX_BIT, nullptr},
+      {4, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_VERTEX_BIT, nullptr}};
+  VkDescriptorSetLayoutCreateInfo set_info{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+  set_info.bindingCount = 5;
+  set_info.pBindings = bindings;
+  check(f.vkCreateDescriptorSetLayout(device, &set_info, nullptr, &flare_set_layout_),
+        "lens flare set layout");
+  constexpr VkDescriptorPoolSize sizes[] = {
+      {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 2}, {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 3}};
+  VkDescriptorPoolCreateInfo pool{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+  pool.maxSets = 1;
+  pool.poolSizeCount = 2;
+  pool.pPoolSizes = sizes;
+  check(f.vkCreateDescriptorPool(device, &pool, nullptr, &flare_pool_), "lens flare pool");
+  VkDescriptorSetAllocateInfo allocation{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+  allocation.descriptorPool = flare_pool_;
+  allocation.descriptorSetCount = 1;
+  allocation.pSetLayouts = &flare_set_layout_;
+  check(f.vkAllocateDescriptorSets(device, &allocation, &flare_set_), "lens flare set");
+
+  const VkPushConstantRange push{VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(FlarePush)};
+  VkPipelineLayoutCreateInfo layout_info{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+  layout_info.setLayoutCount = 1;
+  layout_info.pSetLayouts = &flare_set_layout_;
+  layout_info.pushConstantRangeCount = 1;
+  layout_info.pPushConstantRanges = &push;
+  check(f.vkCreatePipelineLayout(device, &layout_info, nullptr, &flare_layout_),
+        "lens flare pipeline layout");
+  const auto shader = [&](VkShaderModule &module, const std::uint32_t *code, size_t size) {
+    VkShaderModuleCreateInfo info{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+    info.codeSize = size;
+    info.pCode = code;
+    check(f.vkCreateShaderModule(device, &info, nullptr, &module), "lens flare shader");
+  };
+  shader(flare_compute_shader_, lens_flare_visibility_comp_spv, sizeof(lens_flare_visibility_comp_spv));
+  shader(flare_vertex_, lens_flare_vert_spv, sizeof(lens_flare_vert_spv));
+  shader(flare_fragment_, lens_flare_frag_spv, sizeof(lens_flare_frag_spv));
+  const auto stage = [](VkShaderStageFlagBits kind, VkShaderModule module) {
+    VkPipelineShaderStageCreateInfo info{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
+    info.stage = kind;
+    info.module = module;
+    info.pName = "main";
+    return info;
+  };
+  VkComputePipelineCreateInfo compute{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+  compute.stage = stage(VK_SHADER_STAGE_COMPUTE_BIT, flare_compute_shader_);
+  compute.layout = flare_layout_;
+  check(f.vkCreateComputePipelines(device, pipelineCache, 1, &compute, nullptr, &flare_compute_),
+        "lens flare visibility pipeline");
+
+  const VkPipelineShaderStageCreateInfo stages[] = {
+      stage(VK_SHADER_STAGE_VERTEX_BIT, flare_vertex_),
+      stage(VK_SHADER_STAGE_FRAGMENT_BIT, flare_fragment_)};
+  VkPipelineVertexInputStateCreateInfo vertices{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
+  VkPipelineInputAssemblyStateCreateInfo assembly{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
+  assembly.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+  VkPipelineViewportStateCreateInfo viewport{VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO};
+  viewport.viewportCount = viewport.scissorCount = 1;
+  VkPipelineRasterizationStateCreateInfo raster{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
+  raster.polygonMode = VK_POLYGON_MODE_FILL;
+  raster.cullMode = VK_CULL_MODE_NONE;
+  raster.lineWidth = 1;
+  VkPipelineMultisampleStateCreateInfo samples{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
+  samples.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+  VkPipelineDepthStencilStateCreateInfo depth{VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
+  VkPipelineColorBlendAttachmentState color{};
+  color.blendEnable = VK_TRUE;
+  color.srcColorBlendFactor = color.dstColorBlendFactor = VK_BLEND_FACTOR_ONE;
+  color.colorBlendOp = VK_BLEND_OP_ADD;
+  color.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT;
+  VkPipelineColorBlendStateCreateInfo blend{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
+  blend.attachmentCount = 1;
+  blend.pAttachments = &color;
+  constexpr VkDynamicState states[] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
+  VkPipelineDynamicStateCreateInfo dynamic{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
+  dynamic.dynamicStateCount = 2;
+  dynamic.pDynamicStates = states;
+  VkGraphicsPipelineCreateInfo graphics{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
+  graphics.stageCount = 2;
+  graphics.pStages = stages;
+  graphics.pVertexInputState = &vertices;
+  graphics.pInputAssemblyState = &assembly;
+  graphics.pViewportState = &viewport;
+  graphics.pRasterizationState = &raster;
+  graphics.pMultisampleState = &samples;
+  graphics.pDepthStencilState = &depth;
+  graphics.pColorBlendState = &blend;
+  graphics.pDynamicState = &dynamic;
+  graphics.layout = flare_layout_;
+  graphics.renderPass = renderPass;
+  check(f.vkCreateGraphicsPipelines(device, pipelineCache, 1, &graphics, nullptr, &flare_graphics_),
+        "lens flare draw pipeline");
+}
+
+void destroy_lens_flare() {
+  if (flare_graphics_)
+    f.vkDestroyPipeline(device, flare_graphics_, nullptr);
+  if (flare_compute_)
+    f.vkDestroyPipeline(device, flare_compute_, nullptr);
+  for (auto shader : {flare_vertex_, flare_fragment_, flare_compute_shader_})
+    if (shader)
+      f.vkDestroyShaderModule(device, shader, nullptr);
+  if (flare_pool_)
+    f.vkDestroyDescriptorPool(device, flare_pool_, nullptr);
+  if (flare_layout_)
+    f.vkDestroyPipelineLayout(device, flare_layout_, nullptr);
+  if (flare_set_layout_)
+    f.vkDestroyDescriptorSetLayout(device, flare_set_layout_, nullptr);
+  for (auto *buffer : {&flare_sources_, &flare_sprites_, &flare_history_})
+    destroy_buffer(*buffer);
+}
+
+void bind_lens_flare_inputs(VkImageView sky_view) {
+  constexpr auto sampled = VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
+  const auto nearest = sampler((3U << 4) | (3U << 8));
+  const VkDescriptorImageInfo images[] = {{nearest, depthImage.view, sampled},
+                                         {nearest, sky_view, sampled}};
+  const VkDescriptorBufferInfo buffers[] = {
+      {flare_sources_.buffer, 0, VK_WHOLE_SIZE},
+      {flare_history_.buffer, 0, VK_WHOLE_SIZE},
+      {flare_sprites_.buffer, 0, VK_WHOLE_SIZE}};
+  VkWriteDescriptorSet writes[5]{};
+  for (unsigned i = 0; i < 5; ++i) {
+    auto &write = writes[i];
+    write.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    write.dstSet = flare_set_;
+    write.dstBinding = i;
+    write.descriptorCount = 1;
+    if (i < 2) {
+      write.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+      write.pImageInfo = &images[i];
+    } else {
+      write.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+      write.pBufferInfo = &buffers[i - 2];
+    }
+  }
+  f.vkUpdateDescriptorSets(device, 5, writes, 0, nullptr);
+}
+
+void render_lens_flare(const mw34::flare::Frame &frame) {
+  if (!bridge_config.lens_flare || frame.sources.empty() || !colorImage.image || target_frontend)
+    return;
+  finish_world();
+  settle();
+  if (!flare_graphics_)
+    init_lens_flare();
+  using namespace mw34::flare;
+  const auto grid = sample_grid();
+  const float output_w = float(rw) / grid.x, output_h = float(rh) / grid.y;
+  const float short_axis = std::min(output_w, output_h);
+  const Point units{short_axis / output_w, short_axis / output_h};
+  std::vector<SampleSource> samples;
+  std::vector<Sprite> sprites;
+  samples.reserve(frame.sources.size());
+  sprites.reserve(frame.sources.size() + 5);
+  for (const auto &source : frame.sources) {
+    const float radius = source.slot == 0 ? .018f : .011f;
+    samples.push_back({{source.uv.x, source.uv.y, radius * units.x, radius * units.y},
+                       source.depth, source.slot, std::uint32_t(source.reset || !flare_history_ready_)});
+    append_sprites(sprites, source, units);
+  }
+  constexpr auto storage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+  ensure(flare_sources_, sizeof(SampleSource) * kSourceSlots, storage);
+  ensure(flare_sprites_, sizeof(Sprite) * (kSourceSlots + 5), storage);
+  ensure_device_buffer(flare_history_, sizeof(float) * kSourceSlots, storage);
+  std::memcpy(flare_sources_.mapped, samples.data(), sizeof(SampleSource) * samples.size());
+  std::memcpy(flare_sprites_.mapped, sprites.data(), sizeof(Sprite) * sprites.size());
+
+  const auto &sky = range_backdrops[0].depth;
+  const bool has_sky = sky.view && frame.world_view && flare_sky_generation_ == frame.world_view &&
+                       range_backdrop_width == rw && range_backdrop_height == rh;
+  bind_lens_flare_inputs(has_sky ? sky.view : depthImage.view);
+  check(f.vkResetCommandPool(device, commandPool, 0), "reset lens flare pool");
+  VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+  begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+  check(f.vkBeginCommandBuffer(cmd, &begin), "begin lens flare");
+
+  constexpr auto sampled = VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
+  constexpr auto attachment = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+  constexpr auto depth_stages = VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
+                                VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
+  const auto previous_depth = in_attachment_layout ? attachment : VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+  barrier(depthImage.image, previous_depth, sampled,
+          in_attachment_layout ? VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT : VK_ACCESS_TRANSFER_READ_BIT,
+          VK_ACCESS_SHADER_READ_BIT,
+          in_attachment_layout ? depth_stages : VK_PIPELINE_STAGE_TRANSFER_BIT,
+          VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_IMAGE_ASPECT_DEPTH_BIT);
+  VkMemoryBarrier history{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+  history.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+  history.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+  f.vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT,
+                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &history, 0, nullptr, 0, nullptr);
+  f.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, flare_compute_);
+  f.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, flare_layout_,
+                           0, 1, &flare_set_, 0, nullptr);
+  const FlarePush push{std::uint32_t(samples.size()), std::uint32_t(has_sky), frame.weight};
+  f.vkCmdPushConstants(cmd, flare_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), &push);
+  f.vkCmdDispatch(cmd, (push.count + 31) / 32, 1, 1);
+  history.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+  f.vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                         VK_PIPELINE_STAGE_VERTEX_SHADER_BIT, 0, 1, &history, 0, nullptr, 0, nullptr);
+  barrier(depthImage.image, sampled, attachment, VK_ACCESS_SHADER_READ_BIT,
+          VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+          VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, depth_stages, VK_IMAGE_ASPECT_DEPTH_BIT);
+
+  constexpr auto color_layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+  barrier(colorImage.image,
+          in_attachment_layout ? color_layout : VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+          color_layout, in_attachment_layout ? VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT : VK_ACCESS_TRANSFER_READ_BIT,
+          VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+          in_attachment_layout ? VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT : VK_PIPELINE_STAGE_TRANSFER_BIT,
+          VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_IMAGE_ASPECT_COLOR_BIT);
+  VkRenderPassBeginInfo pass{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
+  pass.renderPass = renderPass;
+  pass.framebuffer = framebuffer;
+  pass.renderArea = {{0, 0}, {rw, rh}};
+  f.vkCmdBeginRenderPass(cmd, &pass, VK_SUBPASS_CONTENTS_INLINE);
+  const VkViewport viewport{0, 0, float(rw), float(rh), 0, 1};
+  f.vkCmdSetViewport(cmd, 0, 1, &viewport);
+  f.vkCmdSetScissor(cmd, 0, 1, &pass.renderArea);
+  f.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, flare_graphics_);
+  f.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, flare_layout_,
+                           0, 1, &flare_set_, 0, nullptr);
+  f.vkCmdDraw(cmd, 6, unsigned(sprites.size()), 0, 0);
+  f.vkCmdEndRenderPass(cmd);
+  check(f.vkEndCommandBuffer(cmd), "end lens flare");
+  check(f.vkResetFences(device, 1, &fence), "reset lens flare fence");
+  VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+  submit.commandBufferCount = 1;
+  submit.pCommandBuffers = &cmd;
+  check(f.vkQueueSubmit(queue, 1, &submit, fence), "submit lens flare");
+  scene_pending = in_attachment_layout = true;
+  flare_history_ready_ = true;
+}

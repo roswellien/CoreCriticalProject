@@ -17,6 +17,7 @@
 #include "gamez/zutil/ztimer.h"
 #include "gamez/zutil/zutl_path.h"
 #include "gamez/zvideo/zvid_ddd3d.h"
+#include "gamez/zrender/zrndr_flare.h"
 #include "native_staging_budget.hpp"
 #include "prepared_draw.hpp"
 #include "prepared_draw_cache.hpp"
@@ -26,7 +27,7 @@
 #include "frontend/sdl/arena_benchmark.h"
 #include "renderer/campaign_sun_settings.hpp"
 #include "renderer/effect_light_observations.hpp"
-#include "renderer/flare_alpha.hpp"
+#include "renderer/lens_flare.hpp"
 #include "renderer/effect_lighting_stage.inc"
 #include "renderer/geometry/reference.hpp"
 #include "renderer/headlight_original_binding.hpp"
@@ -80,6 +81,7 @@ bool get_active_surface_key(SurfaceKey *out);
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace cc_mw3_re {
@@ -304,11 +306,7 @@ mw34::sun::Settings parse_lighting(const sdlfe::CoreCriticalAssets &options) {
   return result;
 }
 
-bool parse_modern_flare_style(const sdlfe::CoreCriticalAssets &assets) {
-  if (assets.flare_style != "modern" && assets.flare_style != "original")
-    throw std::runtime_error("--cc-flare-style supports modern or original");
-  return assets.flare_style == "modern";
-}
+
 
 vk::Renderer::WindowSurface
 sdl_surface(SDL_Window *window,
@@ -377,8 +375,6 @@ struct Texture {
   unsigned scene_index = no_binding;
   unsigned sharp_index = no_binding;
   bool held_copy{};
-  // Rebuild synthetic alpha from each original RGBA upload on named reload.
-  bool generated_rgba{};
   const ::platform::prepared::Image *replacement{};
   unsigned source_width{}, source_height{};
   std::vector<std::uint32_t> pixels;
@@ -397,22 +393,17 @@ struct Texture {
 // (#518), from what made them. The game's own decode names it in the upload
 // key (format 1 RGB565, 2 ARGB1555, 3 ARGB4444). A pack replacement is RGB565
 // widened by image_pixels with the game texture's alpha, so it is exact only
-// where that texture was opaque (key format 1). A generated flare is drawn in
-// 8 bits. No key, or a kind that may not be narrowed, means none.
+// where that texture was opaque (key format 1). No key, or a kind that
+// may not be narrowed, means none.
 mw34::texture_staging::Pack16 content_pack16(const Texture &entry,
                                              const mw34::materials::SurfaceKey &key) {
   using mw34::texture_staging::Pack16;
-  if (!mw34::texture_staging::may_pack16(entry.source) || entry.generated_rgba)
+  if (!mw34::texture_staging::may_pack16(entry.source))
     return Pack16::none;
   if (entry.replacement)
     return key.format == 1 ? Pack16::r5g6b5 : Pack16::none;
   return mw34::texture_staging::pack16_for_upload_format(key.format);
 }
-
-struct LoggedFlareTexture {
-  std::string name;
-  int32_t handle = -1;
-};
 
 std::vector<uint32_t> image_pixels(const ::platform::prepared::Image &image,
                                    const uint8_t *source = nullptr,
@@ -500,7 +491,6 @@ public:
         hwnd_(cc_mw3_re::platform::get_window_hwnd(window)),
         native_wsi_(backend == sdlfe::RendererBackend::core_critical_wsi),
         quality_(parse_quality(quality)), lighting_(parse_lighting(assets)),
-        modern_flare_style_(parse_modern_flare_style(assets)),
         base_lighting_(lighting_), campaign_enabled_(assets.lighting != "off"),
         sun_explicit_(assets.sun_explicit),
         environment_(assets.environment),
@@ -555,6 +545,20 @@ public:
       requests.push_back(std::move(request));
     }
     observation_session_ = zcls::observe_zbd_sources(std::move(requests));
+    // The callback looks up the bound receiver at the call site. A renderer
+    // being constructed or retired cannot intercept another receiver's frame.
+    zrndr::flare_hooks().world = [](const ::platform::ProducerView &view,
+                                   int32_t first, int32_t end) {
+      if (auto *renderer = dynamic_cast<FrameRenderer *>(zvid::render3d()))
+        renderer->capture_lens_flares(view, first, end);
+    };
+    zrndr::flare_hooks().frame = [] {
+      if (auto *renderer = dynamic_cast<FrameRenderer *>(zvid::render3d())) {
+        renderer->submit_lens_flares();
+        return true;
+      }
+      return false;
+    };
   }
 
   bool ok() const override { return true; }
@@ -710,7 +714,7 @@ public:
         {"sky_debug", config.sky_debug},
         {"parallax", std::to_string(config.parallax_materials)},
         {"prepared_cache", std::to_string(prepared_cache_enabled_)},
-        {"flare_style_modern", std::to_string(modern_flare_style_)}});
+        {"lens_flare", std::to_string(bridge_config_.lens_flare)}});
     benchmark_lighting_settings();
     benchmark_run_->gpu = renderer_->device_name;
     benchmark_run_->driver = renderer_->driver_version;
@@ -966,7 +970,7 @@ public:
       int32_t handle) const {
     const auto &entry = textures_.at(std::size_t(handle));
     return {entry.width,         entry.height,         entry.source_width,
-            entry.source_height, entry.generated_rgba, entry.pixels,
+            entry.source_height, entry.pixels,
             entry.pack16};
   }
   // #521 test switches that act inside a mission. They live on the Renderer,
@@ -1281,6 +1285,7 @@ public:
         identity.world_index != current_mission_identity_.world_index ||
         identity.number != current_mission_identity_.number;
     current_mission_identity_ = identity;
+    configure_lens_flare_mission(!id.empty() && lighting_id == id, resolved);
     if (id != current_mission_id_ || identity_changed) {
       streamed_height_cache_.reset();
       streamed_height_cell_.reset();
@@ -1664,7 +1669,6 @@ public:
     mw34::materials::SurfaceKey source_key{};
     mw34::materials::get_active_surface_key(&source_key);
     std::vector<uint32_t> replacement;
-    std::vector<std::uint8_t> generated;
     if (entry.replacement) {
       if (!rgba || unsigned(width) != entry.source_width ||
           unsigned(height) != entry.source_height)
@@ -1676,14 +1680,6 @@ public:
       width = int(entry.width);
       height = int(entry.height);
       ++named_textures_;
-    } else if (entry.generated_rgba) {
-      if (!rgba || unsigned(width) != entry.source_width ||
-          unsigned(height) != entry.source_height)
-        throw std::runtime_error(
-            "Generated flare reload changed its source dimensions");
-      generated = mw34::flare::generate_rgba(entry.name, entry.width,
-                                             entry.height, rgba);
-      rgba = generated.data();
     }
     if (!rgba || unsigned(width) != entry.width ||
         unsigned(height) != entry.height) {
@@ -1710,29 +1706,6 @@ public:
     mw34::materials::SurfaceKey active_key{};
     mw34::materials::get_active_surface_key(&active_key);
     const auto *replacement = prepared_.named_texture(name);
-    const bool generate_flare = modern_flare_style_ && name &&
-                                mw34::flare::is_texture(name);
-    if (generate_flare) {
-      if (!rgba || width <= 0 || height <= 0 ||
-          unsigned(width) > texture_limit_ || unsigned(height) > texture_limit_)
-        throw std::runtime_error("Invalid mw3-re texture size or flare input");
-      const auto pixels = mw34::flare::generate_rgba(
-          name, unsigned(width), unsigned(height), rgba);
-      const auto handle = create_texture(width, height, pixels.data(), type);
-      auto &entry = textures_[handle];
-      entry.generated_rgba = true;
-      entry.name = name;
-      entry.source_width = unsigned(width);
-      entry.source_height = unsigned(height);
-      entry.surface_key = active_key;
-      entry.group_load_epoch = group_load_epoch_;
-      // create_texture's upload read the game's key before this was marked a
-      // flare; the generated texels are 8-bit (#518).
-      entry.pack16 = content_pack16(entry, active_key);
-      // Generated and plain named textures are excluded from the prepared
-      // replacement upload count.
-      return handle;
-    }
     if (!replacement) {
       int32_t handle = create_texture(width, height, rgba, type);
       auto &entry = textures_[handle];
@@ -1954,6 +1927,7 @@ private:
     suppress_model_draws_ = false;
     local_active_ = false;
     producer_view_ = {};
+    flare_frame_ = {};
     resident_width_ = resident_height_ = 0;
     if (producer_reset_generation_ == std::numeric_limits<std::uint64_t>::max())
       producer_generation_exhausted_ = true;
@@ -2257,42 +2231,6 @@ private:
                     state.sharp && !sharp ? 0U : 3U);
     if (!hud)
       draw.sampler |= 0x10000U;
-    const auto flare = state.flare_diagnostic;
-    if (flare.slot >= 0 && flare.slot < 4 && state.texture >= 0 &&
-        logged_flare_count_ < logged_flare_textures_.size()) {
-      const auto &entry = textures_.at(state.texture);
-      const auto end = logged_flare_textures_.begin() + logged_flare_count_;
-      const auto logged = std::find_if(
-          logged_flare_textures_.begin(), end,
-          [&](const LoggedFlareTexture &key) {
-            if (entry.name.empty())
-              return key.name.empty() && key.handle == state.texture;
-            return key.name == entry.name;
-          });
-      if (logged == end) {
-        logged_flare_textures_[logged_flare_count_++] = {entry.name, state.texture};
-        const char *queue = "immediate";
-        if (state.queue == ::platform::DrawQueue::Transparent)
-          queue = "transparent";
-        else if (state.queue == ::platform::DrawQueue::Overlay)
-          queue = "overlay";
-        MW3_LOG(
-            I,
-            "[FLARE_TEXTURE] slot=%d name=\"%s\" uploaded=%ux%u replacement=%s %s "
-            "half_size_screen_px=%g half_size_target_px=[%g,%g] sampler=0x%x "
-            "queue=%s source=%ux%u viewport=%dx%d target=%ux%u hud=%d\n",
-            flare.slot, entry.name.empty() ? "<unknown>" : entry.name.c_str(),
-            entry.width, entry.height, entry.replacement ? "yes" : "no",
-            mw34::flare::generated_field(entry.generated_rgba),
-            flare.half_size_pixels,
-            flare.half_size_pixels * scene_.width / float(viewport[2]),
-            flare.half_size_pixels * scene_.height / float(viewport[3]),
-            draw.sampler, queue,
-            entry.replacement ? entry.source_width : entry.width,
-            entry.replacement ? entry.source_height : entry.height,
-            viewport[2], viewport[3], scene_.width, scene_.height, int(hud));
-      }
-    }
     // D3DBLEND factors; 14 is ours: ONE, ONE through a reverse subtract (vk_scene's pipeline).
     uint8_t source_factor = 5, destination_factor = 6;
     if (state.multiply)
@@ -2411,6 +2349,7 @@ private:
   }
 
 #include "frame_submission.inc"
+#include "lens_flare_runtime.inc"
 
   bool read_back(std::vector<uint32_t> *argb, int *width,
                  int *height) override {
@@ -2745,6 +2684,8 @@ private:
         display_lighting(), geometry_mode_ != cc::geometry::Mode::legacy,
         bridge_config_);
     renderer_->set_health_session(health_session_);
+    renderer_->set_lens_flare_sky(bridge_config_.lens_flare &&
+                                  (sun_glare_ || !flare_lamps_.empty()));
     renderer_->producer_view_observer = producer_observer_;
     texture_limit_ = renderer_->max_texture_dimension(native_window_);
     if (!native_wsi_ && !renderer_->dxgi_presenting()) {
@@ -3461,7 +3402,6 @@ private:
   const bool native_wsi_;
   const vk::Renderer::Quality quality_;
   mw34::sun::Settings lighting_;
-  const bool modern_flare_style_;
   bool display_hdr_ = false;
   const mw34::sun::Settings base_lighting_;
   const bool campaign_enabled_, sun_explicit_;
@@ -3480,6 +3420,11 @@ private:
   std::string current_mission_id_;
   bool mission_world_loaded_{};
   mw34::campaign::ResolvedMissionLighting current_mission_lighting_{};
+  std::vector<std::uintptr_t> flare_lamps_;
+  mw34::flare::LampSlots flare_slots_;
+  mw34::flare::Frame flare_frame_;
+  std::optional<double> flare_last_time_;
+  bool sun_glare_{}, sun_visible_last_frame_{};
   // Validate the original request before sanitizing or loading prepared models.
   const RendererBridgeConfig bridge_config_;
   sdlfe::benchmark::Run* benchmark_run_{};
@@ -3551,9 +3496,6 @@ private:
   std::size_t texture_memory_log_count_{};
   bool logged_first_normal_trace_{false};
   // Names survive handle reuse/reloads; unknown names use the upload handle.
-  // Stop after four distinct flare textures, with no growing set or log spam.
-  std::array<LoggedFlareTexture, 4> logged_flare_textures_{};
-  std::size_t logged_flare_count_{};
   std::uint64_t deferred_material_admissions_{};
   std::uint64_t prepared_batches_{}, retired_model_draws_{},
       cpu_clipped_triangles_{}, named_textures_{};
@@ -3701,6 +3643,7 @@ RendererBridgeConfig configure_bridge(sdlfe::RendererBackend backend,
   config.draw_distance = quality.draw_distance;
   config.antialiasing = quality.antialiasing;
   config.anisotropy = quality.anisotropy;
+  config.lens_flare = assets.lens_flare;
   if (quality.antialiasing == "fxaa") {
     config.fxaa = true;
     config.samples_x = 1;

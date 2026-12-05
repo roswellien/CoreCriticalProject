@@ -114,6 +114,16 @@ Emulator check of the conventions: `tests/differential/explore/render_matrix.py`
   a full turn in c4m2 the sight line never met the cockpit's models in the
   port (its node, `mech_madcat_hud.flt`, holds no model; the canopy sits in
   its children) **[open: whether the exe's ever does]**.
+- The Core Critical Vulkan host takes over the flare pass before the HUD. It
+  projects the campaign sun direction from the main world's rendered camera
+  and uses the original distance fade for authored lamp glows. Sun glare
+  requires campaign lighting, a resolved profile, a `sunpoly` flare light
+  under `horizon`, and a ClearDay or Twilight sky. The GPU samples a 48-point
+  disc of reversed scene depth and preserves visibility history with a
+  70 ms time constant. A sky-only depth capture supplies the reference for
+  sky surfaces which write depth. `--cc-lens-flare 0` disables both effects.
+  The default is `1`. Older launchers can pass `--cc-flare-style`, which is
+  deprecated and ignored.
 - The frame around the scene: the back buffer's lock for 2D on top
   (0x576d00 / 0x576d60 over 0x577590 / 0x577600), the scene nesting
   (0x579af0 / 0x579b10), the colour quad (0x57dd80, [0x72f3ec] = 0x57e380,
