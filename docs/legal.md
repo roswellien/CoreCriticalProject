@@ -2,21 +2,24 @@
 
 MW34 RECOMP contains project-authored interoperability and research tooling.
 Players supply their own game installation; the launcher and runtime verify the
-player's original game files before play.
+player's original game files before play. Content packs add to that installation;
+they do not replace it.
 
 ## Owner decision on distributing game content (December 4, 2026)
 
 The owner decided that content packs may include the original game's assets
 and replacement or derived assets made from them, and may be shared publicly.
 For example, a gameplay pack built by the Muzzle Marker Studio carries the
-mech's decoded original model files, and that is allowed.
+mech's decoded original model files, and that is allowed. Packs are delivered
+outside the repository, for example through the website, the launcher's pack
+feeds or the update endpoint.
 
 This replaces the owner's November 21, 2026 decision, which limited such
 distribution to approved playtesters and development use.
 
 The owner regards the original game as abandonware and states that no
 copyright holder for the original artwork exists today. This records the
-owner's position.
+owner's position and decision; it is not a legal determination.
 
 ## Launcher, runtime and updates
 
