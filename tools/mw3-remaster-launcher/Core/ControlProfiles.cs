@@ -54,6 +54,9 @@ public sealed class ControlProfile
     /// </summary>
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public Dictionary<string, ControlBinding>? LancemateBindings { get; set; }
+    // Ours (#781): frontend hotkeys never enter the original command dictionary.
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public PhotoHotkeys? PhotoHotkeys { get; set; } = new();
 }
 public sealed class ControlDocument
 {
@@ -153,7 +156,11 @@ public sealed class ControlProfiles
     private ControlDocument ReadLaunchDocument()
     {
         var doc = File.Exists(Store) ? Read<ControlDocument>(Store, ProfileSizeLimit) : new ControlDocument();
-        foreach (var profile in doc.Profiles ?? []) if (profile != null) EnsureLancemateBindings(profile);
+        foreach (var profile in doc.Profiles ?? []) if (profile != null)
+        {
+            EnsureLancemateBindings(profile);
+            profile.PhotoHotkeys ??= new();
+        }
         Validate(doc);
         return doc;
     }
@@ -210,6 +217,7 @@ public sealed class ControlProfiles
     {
         working.Bindings = original.Bindings;
         working.LancemateBindings = original.LancemateBindings;
+        working.PhotoHotkeys = original.PhotoHotkeys?.Clone() ?? new();
         working.Mw2JumpJets = original.Mw2JumpJets;
         working.Description = "";
     }
@@ -237,7 +245,8 @@ public sealed class ControlProfiles
     private static bool MigrateLegacyMw5(ControlDocument doc)
     {
         var index = doc.Profiles.FindIndex(profile => profile.Id == ControlPresets.Mw5Id);
-        if (index < 0 || !ControlPresets.IsUnmodifiedLegacyMw5(doc.Profiles[index])) return false;
+        if (index < 0 || doc.Profiles[index].PhotoHotkeys is { IsDefault: false } ||
+            !ControlPresets.IsUnmodifiedLegacyMw5(doc.Profiles[index])) return false;
         var previous = doc.Profiles[index];
         doc.Profiles[index] = ControlPresets.Mw5();
         if (WithinSizeLimit(doc)) return true;
@@ -292,6 +301,7 @@ public sealed class ControlProfiles
                 }
             }
             ValidateLancemates(p);
+            p.PhotoHotkeys?.Validate();
         }
         if (doc.ActiveId != null && !doc.Profiles.Any(p => p.Id == doc.ActiveId))
             throw new InvalidDataException("The selected controls profile is missing.");
@@ -353,6 +363,7 @@ public sealed class ControlProfiles
         Name = name,
         Description = source.Description,
         Mw2JumpJets = source.Mw2JumpJets,
+        PhotoHotkeys = source.PhotoHotkeys?.Clone() ?? new(),
         Bindings = source.Bindings.ToDictionary(pair => pair.Key, pair => new ControlBinding
         {
             Primary = pair.Value.Primary,
@@ -398,6 +409,32 @@ public sealed class ControlProfiles
     public static ControlAction? KeyClash(ControlProfile profile, string actionName, int key) =>
         key == 0 ? null : Clash(profile, actionName, binding => binding.Primary == key || binding.Secondary == key);
 
+    // Ours (#781): photo metadata stays separate from numeric commands, including clash labels.
+    public static string? KeyConflict(ControlProfile profile, string actionName, int key)
+    {
+        if (key == 0) return null;
+        var hotkeys = profile.PhotoHotkeys ?? new();
+        foreach (var action in PhotoHotkeys.Actions)
+            if (action.Name != actionName && hotkeys.Get(action.Name) == key) return action.Label;
+        if (!PhotoHotkeys.IsAction(actionName)) return KeyClash(profile, actionName, key)?.Label;
+        return AllBindings(profile).FirstOrDefault(item => item.Binding.Primary == key ||
+            item.Binding.Secondary == key || (item.Binding.Combos ?? []).Any(combo => PhotoHotkeys.ComboUses(combo, key))).Action?.Label;
+    }
+
+    public static string? PhotoComboConflict(ControlProfile profile, ControlCombo combo)
+    {
+        var hotkeys = profile.PhotoHotkeys ?? new();
+        return PhotoHotkeys.Actions.FirstOrDefault(action => PhotoHotkeys.ComboUses(combo, hotkeys.Get(action.Name)))?.Label;
+    }
+
+    public static IReadOnlyList<string> PhotoConflicts(ControlProfile profile)
+    {
+        var hotkeys = profile.PhotoHotkeys ?? new();
+        return PhotoHotkeys.Actions.Select(action => (action, conflict: KeyConflict(profile, action.Name, hotkeys.Get(action.Name))))
+            .Where(item => item.conflict != null)
+            .Select(item => $"{item.action.Label}: {item.conflict}").ToArray();
+    }
+
     /// <summary>As <see cref="KeyClash"/>, for a mouse button.</summary>
     public static ControlAction? MouseClash(ControlProfile profile, string actionName, int mouse) =>
         mouse == 0 ? null : Clash(profile, actionName, binding => binding.Mouse == mouse);
@@ -423,6 +460,7 @@ public sealed class ControlProfiles
             .Where(group => Enumerable.Range(0, group.Length).Any(i => Enumerable.Range(i + 1, group.Length - i - 1)
                 .Any(j => Clash(group[i].Action, group[j].Action))))
             .Select(group => $"{group[0].Label}: " + string.Join(", ", group.Select(binding => binding.Action.Label)))
+            .Concat(PhotoConflicts(profile))
             .ToArray();
     }
 

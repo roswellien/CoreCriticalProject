@@ -2,10 +2,12 @@
 
 #include <cmath>
 #include <cstring>
+#include <optional>
 
 #include "crt/msvc_math.h"
 #include "crt/msvc_rand.h"
 #include "gamez/zclass/class.h"
+#include "gamez/zclass/interp.h"
 #include "gamez/zerror/zerr.h"
 #include "gamez/zimage/zimg_texture.h"
 #include "gamez/zmath/zmth_matrix.h"
@@ -322,6 +324,25 @@ void puff_tick() {
 // colour keys (else 1 - life fraction) times the distance fade; the sprite
 // is skipped when culled, faded out or under a pixel (docs/puffers.md).
 void particle_draw(Particle& p, const float m[12], float near_z, float fx_near) {
+    // Ours (#781): preserve frozen particle key cursors across photo-mode draws.
+    // Constructed only while photo_drawing() is active so ordinary draws do no work.
+    struct CursorGuard {
+        Particle *particle;
+        size_t growth_at;
+        size_t color_at;
+        size_t texture_at;
+        explicit CursorGuard(Particle &target)
+            : particle(&target), growth_at(target.growth_at), color_at(target.color_at),
+              texture_at(target.texture_at) {}
+        ~CursorGuard() {
+            particle->growth_at = growth_at;
+            particle->color_at = color_at;
+            particle->texture_at = texture_at;
+        }
+    };
+    std::optional<CursorGuard> cursor_guard;
+    if (zcls::interp::photo_drawing())
+        cursor_guard.emplace(p);
   const float t = life_fraction(p);
   float growth = 1.0f;
   if (!p.growth.empty()) {

@@ -1,11 +1,13 @@
 """Build a schema version 3 content pack archive from a folder of authored content.
 
 Usage, from the repository root:
-    python games/mw3/mod-tools/pack_builder.py <source folder> [output folder]
+    python games/mw3/mod-tools/pack_builder.py <source folder> [output folder] [--native-runtime MW3 --stock-root STOCK]
 
 The source folder holds a `pack.json` without `files` or `provides` — the builder
 writes both — plus the pack's payload files. The builder assembles a copy in a
 temporary folder, runs the contract 1 check from tools/packs/check_pack.py on it,
+including additive named sound/image registries under the gameplay root,
+including native stock-share resolution when --native-runtime and --stock-root are supplied,
 and only when that check is clean writes `<id>-<version>.mw3pack` into the output
 folder (the current folder by default).
 
@@ -32,6 +34,7 @@ docs/packs/contracts.md; example packs are in tests/fixtures/packs/.
 
 from __future__ import annotations
 
+import argparse
 import errno
 import hashlib
 import json
@@ -369,7 +372,8 @@ def _rename_exclusive(source: Path, destination: Path) -> None:
     os.unlink(source)
 
 
-def build_pack(source_folder: Path, output_dir: Path) -> Path:
+def build_pack(source_folder: Path, output_dir: Path, *, native_runtime: Path | None = None,
+               stock_root: Path | None = None, temporary_dir: Path | None = None) -> Path:
     """Build the source folder's `<id>-<version>.mw3pack` inside `output_dir`.
 
     Returns the archive's path. Raises PackBuildError when the assembled pack fails
@@ -410,7 +414,7 @@ def build_pack(source_folder: Path, output_dir: Path) -> Path:
     if name and (output_dir / name).exists():
         raise OutputExistsError(output_dir / name)
 
-    with tempfile.TemporaryDirectory(prefix="mw3pack-build-") as temporary:
+    with tempfile.TemporaryDirectory(prefix="mw3pack-build-", dir=temporary_dir) as temporary:
         # The source is only read; the pack with its written tables is assembled in
         # the copy, so the check sees exactly what the archive will hold.
         staging = Path(temporary) / "pack"
@@ -435,7 +439,7 @@ def build_pack(source_folder: Path, output_dir: Path) -> Path:
         assembled["files"] = {path: file_table[path] for path in sorted(file_table)}
         (staging / MANIFEST_NAME).write_bytes(_serialize_manifest(assembled))
 
-        problems = check_pack.check_pack(staging)
+        problems = check_pack.check_pack(staging, native_runtime=native_runtime, stock_root=stock_root)
         if problems:
             raise PackBuildError(problems)
 
@@ -501,16 +505,19 @@ def _file_sha256(path: Path) -> str:
 
 
 def main(arguments: list[str]) -> int:
-    if len(arguments) not in (1, 2):
-        print(__doc__)
-        return 2
-    source_folder = Path(arguments[0])
-    output_dir = Path(arguments[1]) if len(arguments) == 2 else Path(".")
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("source_folder", type=Path)
+    parser.add_argument("output_dir", type=Path, nargs="?", default=Path("."))
+    parser.add_argument("--native-runtime", type=Path)
+    parser.add_argument("--stock-root", type=Path)
+    options = parser.parse_args(arguments)
+    source_folder, output_dir = options.source_folder, options.output_dir
     if not source_folder.is_dir():
         print(f"not a folder: {source_folder}")
         return 2
     try:
-        archive_path = build_pack(source_folder, output_dir)
+        archive_path = build_pack(source_folder, output_dir, native_runtime=options.native_runtime,
+                                  stock_root=options.stock_root)
     except OutputExistsError as error:
         print(error)
         return 1

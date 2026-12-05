@@ -35,6 +35,16 @@ class InputBindingConfig {
     size_t count = 0;
   };
 
+  // Ours (#781): frontend settings stay outside the saved game command map.
+  struct Hotkey {
+    unsigned scan = 0;  // a DirectInput scan code
+    unsigned mods = 0;  // exactly: bit 0 Alt, bit 1 Ctrl, bit 2 Shift
+  };
+  struct PhotoHotkeys {
+    Hotkey photo{0x57, 0};       // F11
+    Hotkey screenshot{0x43, 0};  // F9
+  };
+
   static InputBindingConfig read_file(const std::string& path) {
     constexpr size_t limit = 65536;
     std::ifstream file(std::filesystem::u8path(path), std::ios::binary);
@@ -67,6 +77,7 @@ class InputBindingConfig {
     }
     if (!header) throw std::runtime_error("Missing MW3 input header");
     config.require_distinct_lancemate_keys();
+    config.require_distinct_photo_hotkeys();  // Ours (#781): validate the final keys, in any row order.
     return config;
   }
 
@@ -85,6 +96,8 @@ class InputBindingConfig {
     return defaults;
   }
   unsigned lancemate_joystick_button(size_t index) const { return lancemate_joy_[index]; }
+  // Ours (#781): callers observe the configuration loaded with the game bindings.
+  const PhotoHotkeys& photo_hotkeys() const { return photo_hotkeys_; }
 
  private:
   friend class InputBindingState;
@@ -110,6 +123,9 @@ class InputBindingConfig {
   std::array<unsigned, kLancemates> lancemate_joy_{};     // a joystick button 1 to 15, 0 none
   std::array<unsigned, 8> lancemate_mouse_{};             // by mouse id 4 to 7: lancemate index + 1
   size_t lancemate_rows_ = 0;
+  // Ours (#781): omitted rows retain their own default, including in old V1 files.
+  PhotoHotkeys photo_hotkeys_;
+  std::array<bool, 2> photo_hotkeys_given_{};
 
   // Only space and tab separate fields. Comments and inline CR are invalid.
   static std::string_view token(std::string_view& line) {
@@ -139,11 +155,11 @@ class InputBindingConfig {
     return {false, key_scan(field)};
   }
 
-  // A K:<scan> field; F9, F10 and F11 are the game's own and never taken.
+  // Ours (#781): F10 remains reserved for replay; F9/F11 use ordinary conflict checks.
   static unsigned key_scan(std::string_view field) {
     if (field.substr(0, 2) != "K:") throw std::runtime_error("Expected K: in MW3 input key");
     const unsigned scan = number(field.substr(2), 1, 255, 16);
-    if (scan == 0x43 || scan == 0x44 || scan == 0x57)
+    if (scan == 0x44)
       throw std::runtime_error("Reserved scan code in MW3 input key");
     return scan;
   }
@@ -151,6 +167,11 @@ class InputBindingConfig {
   static uint32_t wheel_bit(unsigned id) { return id >= 6 ? 1u << (id - 6) : 0u; }
 
   void read_binding(std::string_view kind, std::string_view& line) {
+    // Ours (#781): frontend hotkeys have names rather than game command numbers.
+    if (kind == "HOTKEY") {
+      read_photo_hotkey(line);
+      return;
+    }
     const unsigned command = number(token(line), 1, kCommandCount - 1);
     const bool lancemate = command >= kFirstLancemate;
     if (lancemate) {
@@ -185,6 +206,68 @@ class InputBindingConfig {
     if (wheels == 3) throw std::runtime_error("Opposing wheels in MW3 combo");
     wheel_mask_ |= wheels;
     combos_.push_back(combo);
+  }
+
+  // Ours (#781): use the same modifier and scan grammar as the lancemate keys.
+  void read_photo_hotkey(std::string_view& line) {
+    const auto name = token(line);
+    size_t index = 0;
+    if (name == "SCREENSHOT") index = 1;
+    else if (name != "PHOTO") throw std::runtime_error("Unknown MW3 hotkey: " + std::string(name));
+    if (photo_hotkeys_given_[index])
+      throw std::runtime_error("Duplicate MW3 hotkey: " + std::string(name));
+    const unsigned modifiers = number(token(line), 0, 7);
+    const unsigned scan = key_scan(token(line));
+    Hotkey& hotkey = index == 0 ? photo_hotkeys_.photo : photo_hotkeys_.screenshot;
+    hotkey = {scan, modifiers};
+    photo_hotkeys_given_[index] = true;
+  }
+
+  // Ours (#781): extra ordinary keys or mouse buttons do not prevent the
+  // hotkey from firing. Compare the combo's key and explicit modifiers,
+  // accepting either side of each modifier as the hotkey encoding does.
+  static bool combo_matches_hotkey(const Combo& combo, const Hotkey& hotkey) {
+    bool has_scan = false;
+    unsigned modifiers = 0;
+    for (unsigned i = 0; i < combo.count; ++i) {
+      const Input& input = combo.inputs[i];
+      if (input.mouse) continue;
+      if (input.id == hotkey.scan) {
+        has_scan = true;
+        continue;
+      }
+      unsigned modifier = 0;
+      if (input.id == 0x38 || input.id == 0xb8) modifier = 1;
+      else if (input.id == 0x1d || input.id == 0x9d) modifier = 2;
+      else if (input.id == 0x2a || input.id == 0x36) modifier = 4;
+      modifiers |= modifier;
+    }
+    return has_scan && modifiers == hotkey.mods;
+  }
+
+  // Ours (#781): check after all rows so defaults and later replacements
+  // participate equally, without adding hotkeys to command state or callbacks.
+  void require_distinct_photo_hotkeys() const {
+    if (photo_hotkeys_.photo.scan == photo_hotkeys_.screenshot.scan &&
+        photo_hotkeys_.photo.mods == photo_hotkeys_.screenshot.mods)
+      throw std::runtime_error("MW3 PHOTO and SCREENSHOT hotkeys are equal");
+    const Hotkey hotkeys[] = {photo_hotkeys_.photo, photo_hotkeys_.screenshot};
+    const char* names[] = {"PHOTO", "SCREENSHOT"};
+    for (size_t index = 0; index < 2; ++index) {
+      const Hotkey& hotkey = hotkeys[index];
+      for (const Combo& combo : combos_)
+        if (combo_matches_hotkey(combo, hotkey))
+          throw std::runtime_error(std::string("MW3 ") + names[index] +
+                                   " hotkey conflicts with game combo " + std::to_string(combo.command));
+      for (size_t lancemate = 0; lancemate < kLancemates; ++lancemate) {
+        const LancemateKeys keys = lancemate_keys(lancemate);
+        for (size_t key = 0; key < keys.count; ++key)
+          if (keys.keys[key].scan == hotkey.scan && keys.keys[key].mods == hotkey.mods)
+            throw std::runtime_error(std::string("MW3 ") + names[index] +
+                                     " hotkey conflicts with lancemate key " +
+                                     std::to_string(kFirstLancemate + lancemate));
+      }
+    }
   }
 
   // One key picks one lancemate, as the launcher allows (and as MOUSE rows),

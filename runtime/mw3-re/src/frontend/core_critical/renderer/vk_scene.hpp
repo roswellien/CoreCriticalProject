@@ -37,6 +37,10 @@
 #include "frontend_canvas.hpp"
 #include "fxaa_frag.h"
 #include "fxaa_vert.h"
+#include "lens_flare.hpp"
+#include "lens_flare_frag.h"
+#include "lens_flare_vert.h"
+#include "lens_flare_visibility_comp.h"
 #include "geometry/resource.hpp"
 #include "launcher_display.hpp"
 #include "light_cull_tiled_comp.h"
@@ -1249,11 +1253,29 @@ public:
   mw34::display::Samples sample_grid() const {
     return {quality_settings.samples_x, quality_settings.samples_y};
   }
+  void begin_gameplay_world() {
+    if (!bridge_config.lens_flare)
+      return;
+    gameplay_phase_ = GameplayPhase::world;
+    quality_world_dirty = false;
+    reset_zoom_flare_depth();
+  }
+  void end_gameplay_world() {
+    if (gameplay_phase_ != GameplayPhase::world)
+      return;
+    gameplay_phase_ = GameplayPhase::hud;
+    finish_world();
+  }
+  void reset_gameplay_world() noexcept {
+    gameplay_phase_ = GameplayPhase::implicit;
+    reset_zoom_flare_depth();
+  }
   // Called before the performance overlay/presentation if no HUD followed the
   // world.
   void finish_world() {
     select_world_target(false, false);
-    if (!fxaa_enabled() || !quality_world_dirty || !colorImage.image)
+    if (gameplay_phase_ == GameplayPhase::world ||
+        !fxaa_enabled() || !quality_world_dirty || !colorImage.image)
       return;
     settle();
     check(f.vkResetCommandPool(device, commandPool, 0), "reset quality pool");
@@ -1272,6 +1294,31 @@ public:
     scene_pending = true;
   }
   std::uint64_t fxaa_passes{}, af_samplers{}, mip_levels_uploaded{}, menu_ripple_passes{};
+  void set_lens_flare_sky(bool enabled) {
+    flare_sky_requested_ = enabled && bridge_config.lens_flare;
+    flare_sky_generation_ = 0;
+    flare_history_ready_ = false;
+  }
+  void draw_lens_flares(const mw34::flare::Frame &frame) {
+    render_lens_flare(frame);
+  }
+  void capture_zoom_flare_depth(bool before_zoom, const std::array<float, 4> &bounds) {
+    if (gameplay_phase_ != GameplayPhase::world || !bridge_config.lens_flare)
+      return;
+    if (before_zoom)
+      reset_zoom_flare_depth();
+    if (!depthImage.image || target_frontend)
+      return;
+    if (before_zoom) {
+      copy_zoom_flare_depth(zoom_main_depth_);
+      flare_zoom_bounds_ = bounds;
+      flare_zoom_started_ = true;
+    } else if (flare_zoom_started_) {
+      copy_zoom_flare_depth(zoom_pass_depth_);
+      flare_zoom_ready_ = true;
+      flare_zoom_started_ = false;
+    }
+  }
   void prepare_canvas_textures(const std::vector<TextureRef> &references) {
       // No commands reference these allocations yet. Settle earlier GPU work
       // before resizing shared staging storage or replacing an image.
@@ -1811,7 +1858,8 @@ private:
       // A depth-only frame may retain full-resolution HUD color. Reduce
       // only when a full color clear replaces every retained pixel.
       const auto cleared = leading_full_clear(s);
-      if (!s.hud && !reduced_world_active && !s.draws.empty() &&
+      if (gameplay_phase_ == GameplayPhase::implicit &&
+          !s.hud && !reduced_world_active && !s.draws.empty() &&
           fxaa_enabled() && !retained_color_warning) {
         MW3_LOG(
             I,
@@ -2505,14 +2553,18 @@ private:
     }
     if (recording_backdrop) {
       barrier(recording_backdrop->color.image, VK_IMAGE_LAYOUT_UNDEFINED,
-              VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, 0,
+              VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+              0,
               VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
-              VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+              VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+              VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
               VK_IMAGE_ASPECT_COLOR_BIT);
       barrier(range_backdrop_depth.image, VK_IMAGE_LAYOUT_UNDEFINED,
-              VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, 0,
+              VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+              0,
               VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
-              VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT,
+              VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+              VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
               VK_IMAGE_ASPECT_DEPTH_BIT);
     } else if (!upload_in) {
       // Keep the resident content: from the layout the previous scene left
@@ -2573,7 +2625,8 @@ private:
     }
     in_attachment_layout = true;
     // Apply world AA before the first HUD pass so text and overlays stay sharp.
-    if ((s.hud || (s.guest_surface_write && worldColor.image)) &&
+    if (gameplay_phase_ == GameplayPhase::implicit &&
+        (s.hud || (s.guest_surface_write && worldColor.image)) &&
         quality_world_dirty && fxaa_enabled())
       record_fxaa();
     if (!recording_backdrop && (!world_scene_prepared || !world_shadow_recorded)) {
@@ -2594,6 +2647,11 @@ private:
     VkDeviceSize zero = 0;
     f.vkCmdBindVertexBuffers(cmd, 0, 1, &vertexBuffer.buffer, &zero);
     VkBuffer boundVertices = vertexBuffer.buffer;
+    const bool capture_flare_sky = flare_sky_requested_ && !recording_backdrop &&
+        reconstruction_stage == ReconstructionStage::normal && rgba && s.has_depth &&
+        !s.hud && !s.frontend_canvas && !s.guest_surface_write && !s.pom_diagnostic_mode;
+    std::vector<FlareSkyDraw> flare_sky_draws;
+    std::uint64_t flare_sky_generation = 0;
     // Coalesce only adjacent complete TL triangle lists. All effective
     // GPU inputs must match bit-for-bit; never cross clears or model draws.
     // The shaders use vertex attributes, not primitive/draw IDs.
@@ -2686,10 +2744,10 @@ private:
 
       const VkPipelineLayout layout =
           (model || lit) ? modelLayout : pipelineLayout;
-      f.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
-                          pipeline(d.key, model, d.model && d.model->world, lit,
-                                   d.model && d.model->gpu_vertices,
-                                   (d.push.mode[3] & 0x80000000U) != 0));
+      const auto draw_pipeline = pipeline(d.key, model, d.model && d.model->world, lit,
+                                         d.model && d.model->gpu_vertices,
+                                         (d.push.mode[3] & 0x80000000U) != 0);
+      f.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, draw_pipeline);
       f.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0,
                                 1, &drawSets[o.index], 0, nullptr);
       if (lit) {
@@ -2793,6 +2851,14 @@ private:
                              VK_SHADER_STAGE_VERTEX_BIT |
                                  VK_SHADER_STAGE_FRAGMENT_BIT,
                              0, sizeof(tl), &tl);
+        if (capture_flare_sky && (d.native_sky || d.sky == 1 || d.sky == 2) &&
+            d.key.zenable && d.key.zwrite &&
+            view.present && view.purpose == ::platform::ProducerPurpose::MainWorld &&
+            view.producer_generation &&
+            (!flare_sky_generation || flare_sky_generation == view.producer_generation)) {
+          flare_sky_generation = view.producer_generation;
+          flare_sky_draws.push_back({tl, draw_pipeline, o.index, vertexCount, lit});
+        }
       }
       if (d.model && !d.model->geometry->indices.empty())
         f.vkCmdDrawIndexed(cmd, vertexCount, 1, d.first, 0, 0);
@@ -2808,15 +2874,24 @@ private:
       }
     }
     f.vkCmdEndRenderPass(cmd);
-    if (recording_backdrop)
+    if (!flare_sky_draws.empty())
+      record_flare_sky_depth(s, flare_sky_draws, flare_sky_generation,
+                             drawSets, drawNormalSets, sunSet);
+    if (recording_backdrop) {
       barrier(recording_backdrop->color.image, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
               VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
               VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
               VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_IMAGE_ASPECT_COLOR_BIT);
+    }
     const bool writes_color =
         std::any_of(s.draws.begin(), s.draws.end(),
                     [](const Draw &draw) { return !draw.depth_only; });
-    if (!s.hud && writes_color && (!worldColor.image || reduced_world_active))
+    // Tint and weather can be tagged as HUD by legacy draw state. The native
+    // gameplay boundary includes them and excludes even depth-tested HUD panels.
+    if (!recording_backdrop && writes_color &&
+        (gameplay_phase_ == GameplayPhase::world ||
+         (gameplay_phase_ == GameplayPhase::implicit &&
+          !s.hud && (!worldColor.image || reduced_world_active))))
       quality_world_dirty = true;
     if (reduced_world_active)
       ++reduced_world_scenes;
@@ -3791,6 +3866,8 @@ private:
   VkPipeline qualityPipeline{};
   VkShaderModule qualityVert{}, qualityFrag{};
   bool quality_world_dirty{};
+  enum class GameplayPhase { implicit, world, hud };
+  GameplayPhase gameplay_phase_{GameplayPhase::implicit};
   // Render scale (lazy residency on the presenter device): the target images
   // are rw x rh = round(width/height * scale); guest-resolution staging images
   // (colorLo/depthLo) carry uploads and copy-backs through blits. scale_req is
@@ -5020,7 +5097,8 @@ private:
       f.vkGetPhysicalDeviceProperties(g, &p);
       for (unsigned i = 0; i < n; ++i)
         if (q[i].queueCount && (q[i].queueFlags & VK_QUEUE_GRAPHICS_BIT) &&
-            (!effects_settings.enabled || (q[i].queueFlags & VK_QUEUE_COMPUTE_BIT))) {
+            (!(effects_settings.enabled || bridge_config.lens_flare) ||
+             (q[i].queueFlags & VK_QUEUE_COMPUTE_BIT))) {
           if (forPresent && !bridge_requested) {
             VkBool32 ok = VK_FALSE;
             VkSurfaceCapabilitiesKHR c{};
@@ -5078,6 +5156,9 @@ private:
     if ((depthProperties.optimalTilingFeatures & depthNeed) != depthNeed)
       throw std::runtime_error("GPU does not support required 32-bit "
                                "floating-point depth attachments and blits");
+    if (bridge_config.lens_flare &&
+        !(depthProperties.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT))
+      throw std::runtime_error("GPU cannot sample the depth attachment for lens flares");
     VkFormatProperties cp{};
     f.vkGetPhysicalDeviceFormatProperties(gpu, VK_FORMAT_R5G6B5_UNORM_PACK16,
                                           &cp);
@@ -6025,7 +6106,8 @@ private:
     image(depthImage.image, depthImage.memory, depthImage.view, rw, rh,
           VK_FORMAT_D32_SFLOAT,
           VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
-              VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+              VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+              lens_flare_depth_usage(),
           VK_IMAGE_ASPECT_DEPTH_BIT);
     const std::array<VkImageView, 2> views{colorImage.view, depthImage.view};
     VkFramebufferCreateInfo fi{};
@@ -6700,6 +6782,7 @@ private:
                  (unsigned long long)draws, (unsigned long long)submitted_draws,
                  (unsigned long long)combined_draws);
     destroy_menu_ripple_pipeline();
+    destroy_lens_flare();
     if (qualityPipeline)
       f.vkDestroyPipeline(device, qualityPipeline, nullptr);
     if (qualityLayout)
@@ -6839,6 +6922,7 @@ private:
 #include "menu_ripple_stage.inc"
 #include "quality_stage.inc"
 #include "range_backdrop.inc"
+#include "lens_flare_stage.inc"
 #include "texture_formats.inc"
 #include "world_resolution_stage.inc"
 };

@@ -63,6 +63,8 @@ namespace MW3RemasterLauncher
         private readonly PackManager _packMgr;
         private readonly string _dataRoot;
         private PackManager? _libraryPackMgr;
+        private readonly HashSet<string> _expandedPackRows = new(StringComparer.Ordinal);
+        private string? _packRowsGameId;
         private readonly NativeGameRunner _nativeGameRunner;
         private readonly D7VkRunner _d7vkRunner;
         private bool _isInitializing = true;
@@ -249,6 +251,19 @@ namespace MW3RemasterLauncher
         private void DisplayPackRows()
         {
             var manager = _libraryPackMgr ?? _packMgr;
+            if (_packRowsGameId == manager.GameId)
+            {
+                foreach (PackContentRow row in ListPacks.Items)
+                {
+                    if (row.IsExpanded) _expandedPackRows.Add(row.RowId);
+                    else _expandedPackRows.Remove(row.RowId);
+                }
+            }
+            else
+            {
+                _expandedPackRows.Clear();
+                _packRowsGameId = manager.GameId;
+            }
             manager.RefreshVisualsSelection();
             var report = manager.ContentReportState.Report;
             var game = GameCatalog.Get(manager.GameId);
@@ -258,7 +273,13 @@ namespace MW3RemasterLauncher
                 TxtPackEmpty.Text = manager.ContentReportState.Status;
             else
                 TxtPackEmpty.Text = "No content reported or installed packs. Choose Install New Pack to add one.";
-            var view = System.Windows.Data.CollectionViewSource.GetDefaultView(PackContentRow.Build(manager.Packs, report));
+            var rows = PackContentRow.Build(manager.Packs, report);
+            foreach (var row in rows)
+            {
+                if (row.CanManage) row.IsActive = manager.IsPackActive(row.Manifest!);
+                row.IsExpanded = _expandedPackRows.Contains(row.RowId);
+            }
+            var view = System.Windows.Data.CollectionViewSource.GetDefaultView(rows);
             // Category grouping would pull a lower-priority visual ahead of another category.
             if (!manager.Packs.Any(pack => pack.SchemaVersion == 3))
                 view.GroupDescriptions.Add(new System.Windows.Data.PropertyGroupDescription(
@@ -568,6 +589,7 @@ namespace MW3RemasterLauncher
         {
             _settingsMgr.Current.ActivePacks = _packMgr.GetActivePackIds();
             _settingsMgr.Save();
+            DisplayPackRows();
             _ = _packMgr.RefreshContentReportAsync();
             UpdateSummaryDisplay();
         }
@@ -577,6 +599,7 @@ namespace MW3RemasterLauncher
             if (sender is Button button && button.Tag is PackManifest pack)
             {
                 new PackEntriesWindow(_libraryPackMgr ?? _packMgr, pack) { Owner = this }.ShowDialog();
+                DisplayPackRows();
                 UpdateSummaryDisplay();
             }
         }
@@ -1062,7 +1085,9 @@ namespace MW3RemasterLauncher
                 RecordSessionExit(context, exit);
                 // Read before ResetNativeLaunchControls allows a new launch, which resets it.
                 var sessionFolder = PlaytestDiagnostics.SessionFolder(context.LaunchLog);
-                var playProblems = exit == 0 && sessionFolder != null
+                // With no verified replacement there is no final game exit to report. The
+                // restart itself must close quietly even if its old log contains warnings.
+                var playProblems = exit == 0 && !_nativeGameRunner.LastRestartReplacementMissing && sessionFolder != null
                     ? GameProblemsLog.PlayProblems(sessionFolder, _nativeGameRunner.LastFirstFrameMilliseconds)
                     : Array.Empty<string>();
                 ResetNativeLaunchControls();
@@ -1342,7 +1367,6 @@ namespace MW3RemasterLauncher
                 AntiAliasing = settings.AntiAliasing,
                 AnisotropicFiltering = settings.AnisotropicFiltering,
                 DrawDistance = settings.DrawDistance,
-                FlareStyle = settings.FlareStyle,
                 FogDistance = settings.FogDistance,
                 LocalCdAudio = settings.LocalCdAudio,
                 InstantReplay = settings.InstantReplay,

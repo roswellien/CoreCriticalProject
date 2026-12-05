@@ -85,6 +85,65 @@ std::string virtual_pad_profile(SDL_JoystickID id, SDL_Gamepad* pad, const char*
 }
 }  // namespace
 
+// Ours (#781): replacing bindings replaces both hotkeys, without changing input dispatch.
+TEST(extended_sdl_photo_hotkeys_follow_config_replacement) {
+  SdlInput input;
+  auto hotkeys_are = [&](unsigned photo_scan, unsigned photo_modifiers,
+                         unsigned screenshot_scan, unsigned screenshot_modifiers) {
+    const SdlInput& read_only = input;
+    const auto& hotkeys = read_only.photo_hotkeys();
+    return hotkeys.photo.scan == photo_scan && hotkeys.photo.mods == photo_modifiers &&
+           hotkeys.screenshot.scan == screenshot_scan && hotkeys.screenshot.mods == screenshot_modifiers;
+  };
+  EXPECT(hotkeys_are(0x57, 0, 0x43, 0));
+  size_t count = 99;
+  EXPECT(input.set_input_bindings(fixture("photo-custom.txt", "CC_MW3_INPUT_V1\n"
+      "HOTKEY PHOTO 2 K:58\nHOTKEY SCREENSHOT 4 K:3B\n"), &count));
+  EXPECT(count == 0 && hotkeys_are(0x58, 2, 0x3b, 4));
+  for (int command = 0; command < 171; ++command)
+    EXPECT(!input.command_has_extended_binding(command));
+
+  EXPECT(input.set_input_bindings(fixture("photo-only.txt",
+      "CC_MW3_INPUT_V1\nHOTKEY PHOTO 1 K:3C\n"), &count));
+  EXPECT(count == 0 && hotkeys_are(0x3c, 1, 0x43, 0));
+  EXPECT(input.set_input_bindings(fixture("screenshot-only.txt",
+      "CC_MW3_INPUT_V1\nHOTKEY SCREENSHOT 7 K:58\n"), &count));
+  EXPECT(count == 0 && hotkeys_are(0x57, 0, 0x58, 7));
+  try {
+    input.set_input_bindings(fixture("photo-invalid.txt",
+        "CC_MW3_INPUT_V1\nHOTKEY PHOTO 0 K:58\nHOTKEY PHOTO 0 K:3B\n"), &count);
+    EXPECT(false);
+  } catch (const std::runtime_error&) {
+    EXPECT(count == 0 && hotkeys_are(0x57, 0, 0x58, 7));
+  }
+  EXPECT(input.set_input_bindings(fixture("photo-old.txt", "CC_MW3_INPUT_V1\nMOUSE 61 6\n"), &count));
+  EXPECT(count == 1 && hotkeys_are(0x57, 0, 0x43, 0));
+  EXPECT(input.command_has_extended_binding(61));
+  EXPECT(input.set_input_bindings(fixture("photo-empty.txt", "CC_MW3_INPUT_V1\n"), &count));
+  EXPECT(count == 0 && hotkeys_are(0x57, 0, 0x43, 0));
+  EXPECT(!input.command_has_extended_binding(61));
+
+  // Loading settings alone must not consume the current F9/F11 keyboard events.
+  acquire(input, Input::kKeyboard);
+  for (const auto scan : {SDL_SCANCODE_F9, SDL_SCANCODE_F11}) {
+    key(input, scan, true);
+    key(input, scan, false);
+  }
+  input.begin_poll(false, true);
+  platform::KeyEvent events[4]{};
+  uint32_t event_count = 4;
+  EXPECT(input.keyboard_data(events, &event_count) == 0 && event_count == 4);
+  EXPECT(events[0].ofs == 0x43 && events[0].data == 0x80);
+  EXPECT(events[1].ofs == 0x43 && events[1].data == 0);
+  EXPECT(events[2].ofs == 0x57 && events[2].data == 0x80);
+  EXPECT(events[3].ofs == 0x57 && events[3].data == 0);
+  for (int command = 0; command < 171; ++command) {
+    EXPECT(input.command_state(command) == 0 && !input.extended_command_pressed(command));
+    EXPECT(!input.command_has_extended_binding(command));
+  }
+  EXPECT(!input.key_suppressed(0x43) && !input.key_suppressed(0x57));
+}
+
 TEST(extended_sdl_buttons_snapshot_and_legacy_latches) {
   SdlInput input;
   size_t count = 0;
@@ -506,4 +565,142 @@ TEST(extended_sdl_input_cli_rejects_invalid_arguments_and_files) {
   run({"--other-flag"}, 2, "--cc-input requires a file path");
   run({missing.c_str()}, 1, "Cannot open MW3 input bindings:");
   run({invalid.c_str()}, 1, "Invalid MW3 input number: 8");
+}
+
+// Ours (#781): photo gates must not change the existing combo/text modifier rules.
+TEST(photo_input_modifier_polling_preserves_unopened_behavior_and_release_gates) {
+  const SDL_Keymod previous_modifiers = SDL_GetModState();
+  SdlInput input;
+  input.photo_input_enabled = true;
+  acquire(input, Input::kKeyboard);
+  acquire(input, Input::kMouse);
+  input.set_input_bindings(fixture("photo-modifier.txt",
+      "CC_MW3_INPUT_V1\nCOMBO 63 1 2 K:2a M:5\n"));
+  SDL_SetModState(SDL_KMOD_LSHIFT);
+  key(input, SDL_SCANCODE_LSHIFT, true, SDL_KMOD_LSHIFT);
+  button(input, SDL_BUTTON_X2, true);
+  poll(input);
+  EXPECT(input.key_suppressed(0x2a));
+  sdlfe::SdlZinHost host(&input);
+  uint8_t keyboard[256] = {};
+  EXPECT(host.keyboard_state(keyboard));
+  EXPECT(keyboard[0x10] == 0x80); // A combo never changed text's modifier polling before photo.
+  input.set_photo_quarantine(true);
+  EXPECT(host.keyboard_state(keyboard) && keyboard[0x10] == 0);
+  input.set_photo_quarantine(false);
+  EXPECT(host.keyboard_state(keyboard) && keyboard[0x10] == 0);
+  SDL_Event release{};
+  release.type = SDL_EVENT_KEY_UP;
+  release.key.scancode = SDL_SCANCODE_LSHIFT;
+  input.observe_photo_input(release);
+  input.on_event(release);
+  key(input, SDL_SCANCODE_LSHIFT, true, SDL_KMOD_LSHIFT);
+  EXPECT(host.keyboard_state(keyboard) && keyboard[0x10] == 0x80);
+  SDL_SetModState(previous_modifiers);
+}
+
+// Ours (#781): a physical pad held through photo exit cannot reopen its own gate.
+TEST(photo_input_controller_requires_real_neutral_after_quarantine) {
+  EXPECT(SDL_InitSubSystem(SDL_INIT_GAMEPAD));
+  SDL_VirtualJoystickDesc descriptor;
+  SDL_INIT_INTERFACE(&descriptor);
+  descriptor.type = SDL_JOYSTICK_TYPE_GAMEPAD;
+  descriptor.naxes = SDL_GAMEPAD_AXIS_COUNT;
+  descriptor.nbuttons = SDL_GAMEPAD_BUTTON_COUNT;
+  descriptor.name = "mw3 photo quarantine pad";
+  const auto identifier = SDL_AttachVirtualJoystick(&descriptor);
+  SDL_Gamepad* pad = SDL_OpenGamepad(identifier);
+  EXPECT(pad != nullptr);
+  if (!pad) {
+    if (identifier) SDL_DetachVirtualJoystick(identifier);
+    SDL_QuitSubSystem(SDL_INIT_GAMEPAD);
+    return;
+  }
+  {
+    SdlInput input;
+    input.joystick_disabled = true;
+    input.controller_profile_path = virtual_pad_profile(identifier, pad, "photo-pad.txt", 61);
+    acquire(input, Input::kJoystick);
+    platform::JoyState joystick;
+    input.joystick_state(&joystick);
+    auto* raw = SDL_GetGamepadJoystick(pad);
+    EXPECT(SDL_SetJoystickVirtualAxis(raw, SDL_GAMEPAD_AXIS_LEFTX, 24000));
+    EXPECT(SDL_SetJoystickVirtualButton(raw, SDL_GAMEPAD_BUTTON_SOUTH, true));
+    input.set_photo_quarantine(true);
+    for (int sample = 0; sample < 3; ++sample) {
+      EXPECT(input.joystick_state(&joystick) == 0);
+      EXPECT(joystick.buttons[0] == 0 && joystick.x == 32768);
+      EXPECT(input.command_state(61) == 0);
+    }
+    input.set_photo_quarantine(false);
+    for (int sample = 0; sample < 3; ++sample) {
+      input.joystick_state(&joystick);
+      EXPECT(joystick.buttons[0] == 0 && joystick.x == 32768);
+      EXPECT(input.command_state(61) == 0);
+    }
+    EXPECT(SDL_SetJoystickVirtualButton(raw, SDL_GAMEPAD_BUTTON_SOUTH, false));
+    // Button release alone must not admit a physically held axis.
+    input.joystick_state(&joystick);
+    EXPECT(joystick.x == 32768);
+    EXPECT(SDL_SetJoystickVirtualAxis(raw, SDL_GAMEPAD_AXIS_LEFTX, 0));
+    input.joystick_state(&joystick);
+    input.joystick_state(&joystick); // neutral sample rearms the controller profile
+    EXPECT(SDL_SetJoystickVirtualButton(raw, SDL_GAMEPAD_BUTTON_SOUTH, true));
+    input.joystick_state(&joystick);
+    EXPECT(joystick.buttons[0] == 0x80 && input.command_state(61) == zin::kPressed);
+  }
+  SDL_CloseGamepad(pad);
+  SDL_DetachVirtualJoystick(identifier);
+  SDL_QuitSubSystem(SDL_INIT_GAMEPAD);
+}
+
+// Ours (#781): a stick's throttle rests wherever the player left it, never at
+// the centre. Photo mode must give it back unchanged and must not wait for it
+// to be centred before the stick's buttons work again.
+TEST(photo_input_stick_throttle_keeps_its_reading_and_never_holds_the_release_gate) {
+  EXPECT(SDL_InitSubSystem(SDL_INIT_JOYSTICK | SDL_INIT_GAMEPAD));
+  SDL_VirtualJoystickDesc descriptor;
+  SDL_INIT_INTERFACE(&descriptor);
+  descriptor.type = SDL_JOYSTICK_TYPE_FLIGHT_STICK;
+  descriptor.naxes = 6;
+  descriptor.nbuttons = 12;
+  descriptor.nhats = 1;
+  descriptor.name = "mw3 photo quarantine stick";
+  const auto identifier = SDL_AttachVirtualJoystick(&descriptor);
+  SDL_Joystick* stick = SDL_OpenJoystick(identifier);  // the test's handle, to move it
+  EXPECT(stick != nullptr);
+  if (!stick) {
+    if (identifier) SDL_DetachVirtualJoystick(identifier);
+    SDL_QuitSubSystem(SDL_INIT_JOYSTICK | SDL_INIT_GAMEPAD);
+    return;
+  }
+  {
+    SdlInput input;
+    input.joystick_want = descriptor.name;  // the virtual stick, not a real device plugged in
+    acquire(input, Input::kJoystick);
+    for (uint32_t axis = 0; axis < 6; ++axis) input.joystick_set_range(4 * axis, -1000, 1000);
+    EXPECT(SDL_SetJoystickVirtualAxis(stick, 2, 16384));  // Z, the throttle, at three quarters
+    EXPECT(SDL_SetJoystickVirtualButton(stick, 0, true));
+    platform::JoyState joystick;
+    EXPECT(input.joystick_state(&joystick) == 0);
+    const int32_t throttle = joystick.z;
+    EXPECT(throttle > 400 && joystick.buttons[0] == 0x80);
+    input.set_photo_quarantine(true);
+    input.joystick_state(&joystick);
+    EXPECT(joystick.z == throttle && joystick.buttons[0] == 0);
+    input.set_photo_quarantine(false);
+    for (int sample = 0; sample < 3; ++sample) {
+      input.joystick_state(&joystick);
+      EXPECT(joystick.z == throttle);    // no jump to half throttle on return to play
+      EXPECT(joystick.buttons[0] == 0);  // held through the exit: not a press
+    }
+    EXPECT(SDL_SetJoystickVirtualButton(stick, 0, false));
+    input.joystick_state(&joystick);  // released, the throttle still off centre: the gate opens
+    EXPECT(SDL_SetJoystickVirtualButton(stick, 0, true));
+    input.joystick_state(&joystick);
+    EXPECT(joystick.buttons[0] == 0x80 && joystick.z == throttle);
+  }
+  SDL_CloseJoystick(stick);
+  SDL_DetachVirtualJoystick(identifier);
+  SDL_QuitSubSystem(SDL_INIT_JOYSTICK | SDL_INIT_GAMEPAD);
 }

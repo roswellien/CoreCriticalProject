@@ -22,8 +22,18 @@ void ModTickList::fill(const std::string& dir, const std::vector<std::string>& o
   const int32_t was = list.selected;
   std::vector<std::string> all = locked;
   all.insert(all.end(), ticks.begin(), ticks.end());
+  auto listed = mods_list(write_dir, all);
+  // Keep vanished ticks selectable so the player can untick them without losing the good ones.
+  for (size_t i = 0; i < all.size(); ++i)
+    if (std::none_of(listed.begin(), listed.end(), [&](const ModsListEntry& m) { return m.info.folder == all[i]; })) {
+      ModsListEntry missing;
+      missing.info.folder = all[i];
+      missing.info.error = "This mod is missing. Untick it or install it again.";
+      missing.on = true;
+      listed.insert(listed.begin() + std::min(i, listed.size()), std::move(missing));
+    }
   rows.clear();
-  for (ModsListEntry& m : mods_list(write_dir, all))
+  for (ModsListEntry& m : listed)
     if (is_locked(m.info.folder) || ((!assets_only || !mod_is_campaign(m.info)) && !is_hidden(m.info.folder))) rows.push_back(std::move(m));
   list.clear_items();
   // A long name is cut to the box with "..." (the selected row's font, the wider of the two); DETAILS has it whole.

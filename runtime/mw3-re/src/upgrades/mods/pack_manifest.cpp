@@ -449,12 +449,14 @@ PackManifest read_pack_manifest(const std::string &folder_name,
         problem(pack, "manifest-invalid", "The manifest repeats an object key.");
         return pack;
     }
-    // An explicit schema 1 or 2 manifest is a legacy pack: not an installed pack
-    // for contract 2's selection rule, while its own problems are still reported.
+    // Schema 1 and 2 assets use the launcher planner. Do not judge their fields,
+    // ids or preview versions by schema 3, or report false manifest problems.
     if (document.is_object() && document.contains("schema_version") &&
         document["schema_version"].is_number_integer() &&
-        (document["schema_version"] == 1 || document["schema_version"] == 2))
+        (document["schema_version"] == 1 || document["schema_version"] == 2)) {
         pack.installed = false;
+        return pack;
+    }
     if (!fields(pack, document,
                 {"schema_version", "game_id", "id", "name", "version", "author", "homepage",
                  "description", "category", "min_engine_version", "dependencies", "conflicts",

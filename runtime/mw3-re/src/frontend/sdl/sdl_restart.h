@@ -17,6 +17,9 @@ struct RestartTo {
   bool open_mods = false;  // a plain start with MODS open (--open-mods)
   bool open_ia = false;    // a plain start on Instant Action (--open-ia)
   bool open_mp = false;    // a plain start on the multiplayer screen (--open-mp)
+  bool open_campaign = false;  // stock campaign's pilot screen (--open-campaign)
+  bool open_training = false;  // stock Training screen (--open-training)
+  bool launcher_stock = false; // retain launcher policy, skip startup ticks (--launcher-stock)
   std::string test_world;  // kTest: the mission played at once (--entry-test WORLD N), then MODS's test mode in the entry;
                            // kEdit: opened in the editor at once (--entry-edit WORLD N)
   int test_number = 0;
@@ -29,6 +32,8 @@ struct RestartTo {
 // --entry-ia, --entry-test, --entry-edit, --entry-pilot, --open-mods, --mods-entry, --open-ia, --restarted) with --mod and --no-mods and a
 // check's scripted input (--click-at, --tap, --mouse-at) up to a --then, the rest kept in order (the script
 // after --then is the next run's), then `to`'s and --restarted (no intro movies).
+// --launcher-ticks is persistent; --launcher-stock, --open-campaign and
+// --open-training are destinations removed and replaced for each restart.
 std::vector<std::string> restart_args(const std::vector<std::string>& args, const RestartTo& to);
 
 // The run's request, and main's taking of it (false: none asked).

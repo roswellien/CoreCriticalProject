@@ -591,7 +591,25 @@ def _source_capabilities(source):
         reads_lancemate_rows = (
             _file_contains_bytes(sdl / "input_bindings.h", b"void read_lancemate_binding(")
             and _file_contains_bytes(sdl / "sdl_input.cpp", b"evaluate_lancemate_keys("))
-        caps.append(("input-bindings", (1, 2) if reads_lancemate_rows else (1,)))
+        versions = (1, 2) if reads_lancemate_rows else (1,)
+        # Ours (#781): parser text alone is not a working photo controller. Require
+        # startup attachment, configured-key reads, same-frame capture and the build entry.
+        reads_photo_hotkeys = (
+            reads_lancemate_rows
+            and _file_contains_bytes(sdl / "input_bindings.h", b'if (kind == "HOTKEY")')
+            and _file_contains_bytes(sdl / "input_bindings.h", b"void read_photo_hotkey(")
+            and _file_contains_bytes(sdl / "sdl_input.h", b"photo_hotkeys() const")
+            and _file_contains_bytes(sdl / "sdl_input.cpp", b"input_config_.photo_hotkeys()")
+            and _file_contains_bytes(sdl / "photo_mode_view.cpp", b"input_.photo_hotkeys()")
+            and _file_contains_bytes(sdl / "photo_mode_view.cpp", b"PhotoModeView::pre_present()")
+            and _file_contains_bytes(main_source, b"std::make_unique<sdlfe::PhotoModeView>")
+            and _file_contains_bytes(main_source, b"return photo_view->handle(event);")
+            and _file_contains_bytes(main_source, b"photo_view->update();")
+            and _file_contains_bytes(main_source, b"photo_view->pre_present();")
+            and _file_contains_bytes(source / "runtime/mw3-re/CMakeLists.txt", b"src/frontend/sdl/photo_mode_view.cpp"))
+        if reads_photo_hotkeys:
+            versions = (1, 2, 3)
+        caps.append(("input-bindings", versions))
     renderer_source = source / "runtime/mw3-re/src/frontend/core_critical/frame_renderer.cpp"
     if (_file_contains_bytes(main_source, b"--cc-vsync")
             and _file_contains_bytes(main_source, b"a.cc_assets.vsync =")
