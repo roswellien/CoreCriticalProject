@@ -61,10 +61,11 @@ public partial class MainWindow
 
     /// <summary>
     /// Resolves the saved pack folder and builds the MW3 pack manager for it. A missing custom
-    /// folder gives a manager in unavailable mode, which creates nothing on disk.
+    /// folder, or <paramref name="libraryIsUnusable"/>, gives a manager in unavailable mode,
+    /// which creates nothing on disk.
     /// </summary>
     [MemberNotNull(nameof(_packMgr), nameof(_packLocation))]
-    private void BuildPackManagers()
+    private void BuildPackManagers(bool libraryIsUnusable = false)
     {
         var previous = _packMgr;
         if (previous != null)
@@ -75,6 +76,8 @@ public partial class MainWindow
         }
 
         _packLocation = PackLibrary.Resolve(_settingsMgr.Current, _dataRoot);
+        // The caller found that the folder exists but cannot be used as a pack library.
+        if (libraryIsUnusable) _packLocation = _packLocation with { IsAvailable = false };
         PackManager manager;
         if (_packLocation.IsAvailable)
             manager = new PackManager(_dataRoot, packLibraryRoot: _packLocation.Root);
@@ -202,7 +205,6 @@ public partial class MainWindow
     private bool SwitchPackFolderAndRefresh(string chosenFolder)
     {
         if (!SwitchPackFolder(chosenFolder)) return false;
-        _packMgr.RefreshPacks(_settingsMgr.Current.ActivePacks);
         SavePackSelection();
         RefreshPackLibrary();
         UpdateSummaryDisplay();
@@ -225,8 +227,9 @@ public partial class MainWindow
     }
 
     /// <summary>
-    /// Creates the chosen folder, saves it and rebuilds the pack managers. The game gate keeps
-    /// a game session or pack install from starting while the folder changes.
+    /// Creates the chosen folder, reads its packs, saves it and rebuilds the pack managers.
+    /// The game gate keeps a game session or pack install from starting while the folder
+    /// changes. On failure the reason is shown and the previous folder stays in use.
     /// </summary>
     private bool SwitchPackFolder(string chosenFolder)
     {
@@ -239,9 +242,10 @@ public partial class MainWindow
             _packMgr.EntryTicks.RequireGameClosed();
             Directory.CreateDirectory(chosenFolder);
             _settingsMgr.Current.PackFolder = PackLibrary.NormalizeForSettings(chosenFolder, _dataRoot);
-            // Build before saving: if the new folder cannot hold a pack library, the saved
-            // setting must still name the folder that works.
+            // Build and read before saving: if the new folder cannot hold a pack library, or
+            // its packs cannot be read, the saved setting must still name the folder that works.
             BuildPackManagers();
+            _packMgr.RefreshPacks(_settingsMgr.Current.ActivePacks);
             _settingsMgr.Save();
             SetPacksUnavailable(false);
             return true;
@@ -252,9 +256,42 @@ public partial class MainWindow
             // Go back to the previous folder so the window is never left with a manager for
             // one folder and a setting that names another.
             _settingsMgr.Current.PackFolder = previousFolderSetting;
-            BuildPackManagers();
-            ShowPackFolderMessage(error.Message, "Cannot change pack folder");
+            var message = error.Message;
+            if (!RestorePreviousPackFolder())
+            {
+                message += "\n\nThe previous pack folder is not available either, so packs are off " +
+                    "for this session.";
+            }
+            ShowPackFolderMessage(message, "Cannot change pack folder");
             return false;
         }
+    }
+
+    /// <summary>
+    /// Rebuilds the pack managers for the saved folder after a failed change and lists its
+    /// packs again. The previous folder may have gone meanwhile (an unplugged drive); then
+    /// packs are turned off for the session, so the saved selection is kept, and this
+    /// returns false.
+    /// </summary>
+    private bool RestorePreviousPackFolder()
+    {
+        try
+        {
+            BuildPackManagers();
+            if (_packLocation.IsAvailable)
+            {
+                _packMgr.RefreshPacks(_settingsMgr.Current.ActivePacks);
+                return true;
+            }
+        }
+        catch (Exception error) when (error is InvalidOperationException or IOException or
+            UnauthorizedAccessException or InvalidDataException)
+        {
+            // Fall through: the previous folder cannot be used either.
+        }
+
+        BuildPackManagers(libraryIsUnusable: true);
+        SetPacksUnavailable(true);
+        return false;
     }
 }

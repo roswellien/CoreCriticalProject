@@ -447,6 +447,8 @@ static class PackLibraryChecks
         Directory.CreateDirectory(root);
         CheckLegacyFolderShown(Path.Combine(root, "a"));
         CheckChangeFolder(Path.Combine(root, "b"));
+        CheckChangeToUnreadableFolder(Path.Combine(root, "b2"));
+        CheckFailedChangeWithOldFolderGone(Path.Combine(root, "b3"));
         CheckStartWithoutPacks(Path.Combine(root, "c"));
         CheckMissingFolderRetry(Path.Combine(root, "d1"));
         CheckMissingFolderChoose(Path.Combine(root, "d2"));
@@ -671,6 +673,85 @@ static class PackLibraryChecks
             Assert(installed.DirectoryPath == Path.Combine(newFolder, "mods", FixturePackId),
                 "An install after the change did not land in the new folder.");
             Assert(SameFiles(oldFiles, SnapshotFiles(oldMods)), "Installing after the change altered the old folder.");
+        }
+        finally
+        {
+            CloseWindow(folderCase);
+        }
+    }
+
+    /// <summary>
+    /// Makes a pack folder the launcher cannot read: a leftover rollback copy whose name is
+    /// not a valid pack ID stops the pack scan.
+    /// </summary>
+    private static string CreateUnreadablePackFolder(string caseRoot)
+    {
+        var folder = Path.Combine(caseRoot, "unreadable");
+        Directory.CreateDirectory(Path.Combine(folder, "mods", ".rollback-NOT VALID"));
+        return folder;
+    }
+
+    // (b2) A folder whose packs cannot be read is refused and the old folder stays in use.
+    private static void CheckChangeToUnreadableFolder(string caseRoot)
+    {
+        var folderCase = PrepareCase(caseRoot, string.Empty, installFixture: true);
+        var unreadableFolder = CreateUnreadablePackFolder(caseRoot);
+        OpenWindow(folderCase, pickFolder: () => unreadableFolder);
+        try
+        {
+            var window = folderCase.Window;
+            window.ConfirmPackFolderChange = message => true;
+            ClickButton(window, "BtnChangePackFolder");
+
+            Assert(folderCase.Messages.Count == 1, "An unreadable pack folder was not refused with one message.");
+            var saved = folderCase.SavedSettings();
+            Assert(saved.PackFolder == string.Empty, "An unreadable pack folder was saved.");
+            Assert(saved.ActivePacks.Contains(FixturePackId), "The refused change switched off the enabled pack.");
+            var manager = WindowPackManager(window);
+            Assert(manager.IsAvailable && manager.ModsRoot == Path.Combine(folderCase.DataRoot, "mods"),
+                "The window did not go back to the old pack folder.");
+            Assert(manager.Packs.Any(pack => pack.Id == FixturePackId),
+                "The old folder's pack is not listed after the refused change.");
+            Assert(PackFolderText(window).Contains(folderCase.DataRoot), "The tab does not show the old folder.");
+        }
+        finally
+        {
+            CloseWindow(folderCase);
+        }
+    }
+
+    // (b3) When the change fails and the old folder has gone too, packs are off, not half on.
+    private static void CheckFailedChangeWithOldFolderGone(string caseRoot)
+    {
+        var oldFolder = Path.Combine(caseRoot, "old");
+        Directory.CreateDirectory(oldFolder);
+        var folderCase = PrepareCase(caseRoot, oldFolder, installFixture: false);
+        // The enabled pack is installed in the old folder, so startup keeps it in the selection.
+        new PackManager(folderCase.DataRoot, packLibraryRoot: oldFolder).InstallPack(folderCase.Archive);
+        var unreadableFolder = CreateUnreadablePackFolder(caseRoot);
+        OpenWindow(folderCase, pickFolder: () => unreadableFolder);
+        try
+        {
+            var window = folderCase.Window;
+            window.ConfirmPackFolderChange = message => true;
+            // The old folder disappears after startup, as an unplugged drive would.
+            Directory.Delete(oldFolder, recursive: true);
+            ClickButton(window, "BtnChangePackFolder");
+
+            Assert(folderCase.Messages.Count == 1, "The failed change was not reported with one message.");
+            var saved = folderCase.SavedSettings();
+            Assert(saved.PackFolder == oldFolder, "The failed change replaced the saved pack folder.");
+            Assert(saved.ActivePacks.Contains(FixturePackId),
+                "The failed change overwrote the saved pack selection.");
+            Assert(!WindowPackManager(window).IsAvailable, "Packs stayed on without a usable pack folder.");
+            Assert(PackFolderText(window).Contains("not available"), "The tab does not say packs are off.");
+            Assert(!Directory.Exists(oldFolder), "The failed change recreated the missing old folder.");
+            // A launch in this session must pass no pack library, even if the drive returns.
+            var runnerField = typeof(MainWindow).GetField("_nativeGameRunner",
+                BindingFlags.Instance | BindingFlags.NonPublic);
+            Assert(runnerField != null, "MainWindow no longer has the _nativeGameRunner field.");
+            Assert(((NativeGameRunner)runnerField!.GetValue(window)!).PacksOffForSession,
+                "The game runner was not told that packs are off for this session.");
         }
         finally
         {

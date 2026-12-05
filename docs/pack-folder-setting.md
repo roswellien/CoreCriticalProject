@@ -52,20 +52,29 @@ libraries, will come in a later change. Until then, to bring packs along, copy
 the old `mods` folder into the new folder before you change the setting.
 
 You cannot change the folder while the game is starting or running, or while
-packs are installing.
+packs are installing. The launcher says so when you try, and the setup wizard
+does not open during those times.
 
 ## Folder rules
 
 The launcher refuses a folder that:
 
 - is not a full path, such as `D:\Core Critical\Packs`;
+- is a device path (one that starts with `\?\` or `\.\`);
 - is longer than 100 characters;
 - contains a link or junction;
 - is the launcher's own folder or the game folder, or is inside either;
 - is inside `%LOCALAPPDATA%\MW3Remaster` (the folder itself is allowed and
   means the old default);
 - is inside the current pack folder, or contains it;
-- cannot be written to.
+- cannot be written to;
+- holds packs the launcher cannot read, for example a leftover
+  `.rollback-<name>` folder whose name is not a pack ID.
+
+When a change is refused or fails, the launcher keeps using the previous
+folder. If that folder has gone missing in the meantime (an unplugged drive),
+packs are off for the rest of the session and your saved pack selection is
+kept.
 
 The length limit exists because the game cannot open file paths of 260
 characters or more. A 100-character folder leaves room for each pack's own
