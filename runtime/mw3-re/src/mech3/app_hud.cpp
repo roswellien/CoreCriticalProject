@@ -1149,7 +1149,28 @@ void program_hud_zoom_photo() {
         hud_zoom_photo(*m);
 }
 void program_hud_step(float dt) {
+  count_hud_step();  // ours (#715): every step, whatever the view (an arena bot's has no HUD step)
   if (Mech* m = program_view_mech()) hud_step(*m, dt);
+}
+
+// Ours (#715): the viewed mech's zoom window at its blended size for a frame
+// drawn between fixed steps, then back as the step left it. The end goes to
+// the HUD the begin went to, even if the view moved to another mech during
+// the draw, so no HUD is left at a blended size for the next step. Mechs are
+// freed between missions, never during a draw.
+namespace {
+Hud* g_blended_hud = nullptr;
+}  // namespace
+
+void program_hud_draw_begin(float alpha) {
+  Mech* m = program_view_mech();
+  g_blended_hud = m && m->pilot ? pilot_hud(*m->pilot) : nullptr;
+  if (g_blended_hud) g_blended_hud->draw_begin(alpha);
+}
+
+void program_hud_draw_end() {
+  if (g_blended_hud) g_blended_hud->draw_end();
+  g_blended_hud = nullptr;
 }
 
 // Ours (#485): the viewed mech's zoom window camera, placed in each fixed step

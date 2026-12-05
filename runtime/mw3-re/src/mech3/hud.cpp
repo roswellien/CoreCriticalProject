@@ -1410,7 +1410,11 @@ void HudZoomWindow::place_camera() {
   HudHooks& h = *g_hooks;
   Hud* hd = static_cast<Hud*>(source);  // +0x168
   const zwep::HitRecord& hit = hd->reticle.hit;  // 0x00444330
-  place_camera_pose();
+  // Ours (#715): in a frame drawn between fixed steps (draw_begin), the steps
+  // place this camera (interp::set_step_camera) and interp::apply has already
+  // drawn it at the blend of its last two step poses. Placing it here again
+  // would put the step's pose back and draw the zoom window at 30 Hz.
+  if (!drawing_blended) place_camera_pose();
   text.show_for(-1.0f);
   float distance = hd->reticle.aim_distance;  // 0x00444690
   const char* name = nullptr;
@@ -1517,6 +1521,10 @@ void HudZoomWindow::toggle_lock() {
 
 // Mech3.exe 1.2 @ 0x004438f0
 void HudZoomWindow::set_rect(int32_t px, int32_t py, int32_t w, int32_t h) {
+  if (!drawing_blended) {  // ours (#715): the step's call, which draw_end repeats
+    rect_args[0] = px, rect_args[1] = py, rect_args[2] = w, rect_args[3] = h;
+    rect_zoom_used = zoom;
+  }
   int32_t sw = crt::msvc_ftol(static_cast<float>(w) * zoom);
   int32_t sh = crt::msvc_ftol(static_cast<float>(h) * zoom);
   if (sw < 2) sw = 2;
@@ -1724,7 +1732,13 @@ void HudReticle::set_miss(const float* p, float far_z) {
 
 // Mech3.exe 1.2 @ 0x00443660
 void HudZoomWindow::follow(int32_t px, int32_t py) {
-  if (!(flags & ztwod::kHidden) || zoom != 0.0f) set_rect(px - base_w / 2, py - base_h / 2, base_w, base_h);
+  const bool shown_or_scaled = !(flags & ztwod::kHidden) || zoom != 0.0f;
+  if (shown_or_scaled) set_rect(px - base_w / 2, py - base_h / 2, base_w, base_h);
+  // Ours (#715): in a step, a shut window counts as size 0 for drawing between
+  // steps (step_done). Outside the steps (fixed step off) nothing is blended,
+  // and the next step's blend starts again from that step's own size.
+  if (!hud_in_steps()) left_steps = true;
+  else if (!shown_or_scaled) shut_this_step = true;
 }
 
 // Mech3.exe 1.2 @ 0x00443d00
@@ -2965,10 +2979,71 @@ void HudZoomWindow::update(float dt) {
 }
 
 void HudZoomWindow::grow(float dt) {
+  // Ours (#715): the drawn scale's other end. Kept in both modes, so it is the
+  // scale before the latest grow whether that ran in a step or a frame.
+  zoom_before_step = zoom;
   const bool hidden = (flags & ztwod::kHidden) != 0;
   zoom -= dt * (hidden ? 7.0f : -4.8f);
   if (zoom > 1.0f) zoom = 1.0f;
   else if (zoom < 0.0f) zoom = 0.0f;
+}
+
+void HudZoomWindow::step_done(uint32_t step_number) {
+  // A step whose follow found the window shut (hidden at scale 0) counts as
+  // size 0, so reopening blends up from nothing, not from the size it had when
+  // it last closed. A step that skipped follow for another reason (the mech
+  // dead, no look position) keeps the last size, as the original leaves it.
+  const float this_step = shut_this_step ? 0.0f : rect_zoom_used;
+  // The step before was this window's own only when it was stepped then and
+  // nothing ran outside the steps in between (the view on another mech, the
+  // fixed step off). Otherwise its last value is out of date: a cut.
+  const bool stepped_just_before = step_number == last_step_number + 1 && !left_steps;
+  rect_zoom_previous = stepped_just_before ? rect_zoom_current : this_step;
+  rect_zoom_current = this_step;
+  last_step_number = step_number;
+  shut_this_step = false;
+  left_steps = false;
+}
+
+void HudZoomWindow::draw_begin(float alpha) {
+  draw_end();  // a blend left open (its draw_end missed) never becomes the step's state
+  // Not stepped on the latest step (the view just came back to this mech, or
+  // the fixed step just came back on): its two ends are out of date until its
+  // next step, so it is drawn at its own size, unblended.
+  const bool current_with_the_steps = last_step_number == hud_step_number() && !left_steps;
+  // The step that found the window shut, right after one that still sized it:
+  // the rect lags the scale by a step (follow runs before grow), so its last
+  // size (0.07 of full) has not been shrunk to nothing yet. Drawn shrinking
+  // from that size to 0 over this interval, so the window doesn't vanish
+  // from a few pixels. This draws one interval past the step where the
+  // original stops drawing it; the steps' own state is untouched.
+  const bool closing_tail = current_with_the_steps && rect_zoom_current == 0.0f && rect_zoom_previous > 0.0f;
+  // Shut at both ends of the blend: nothing is drawn (draw3d returns while
+  // hidden at scale 0), so there is nothing to size.
+  const bool shut_at_both_ends = (flags & ztwod::kHidden) && zoom == 0.0f && zoom_before_step == 0.0f;
+  if (shut_at_both_ends && !closing_tail) return;
+  zoom_exact = zoom;
+  drawing_blended = true;
+  if (!current_with_the_steps) alpha = 1.0f;  // the reader blend below: the exact scale
+  const float drawn_rect_zoom = current_with_the_steps
+                                    ? rect_zoom_previous + (rect_zoom_current - rect_zoom_previous) * alpha
+                                    : rect_zoom_used;  // the size the window has now
+  zoom = drawn_rect_zoom;
+  set_rect(rect_args[0], rect_args[1], rect_args[2], rect_args[3]);
+  // The draw's other readers of the scale (the light at full size, the early
+  // returns while shut) see the blend of grow's two step values.
+  zoom = zoom_before_step + (zoom_exact - zoom_before_step) * alpha;
+  // In the closing tail both of grow's ends are 0, which would skip the draw;
+  // the draw follows the shrinking rect instead, reaching 0 at the next step.
+  if (shut_at_both_ends) zoom = drawn_rect_zoom;
+}
+
+void HudZoomWindow::draw_end() {
+  if (!drawing_blended) return;
+  zoom = rect_zoom_used;  // the scale the last step's set_rect call used: the rect as the step left it
+  set_rect(rect_args[0], rect_args[1], rect_args[2], rect_args[3]);
+  zoom = zoom_exact;
+  drawing_blended = false;
 }
 
 // Mech3.exe 1.2 @ 0x004441a0: the reticle itself only while the zoom window
@@ -3213,6 +3288,13 @@ void HudTarget::triangle(int32_t team, float dt, bool zoomed) {
   const float p1[2] = {a[0] - B, A + a[1]};
   const float p2[2] = {B + a[0], A + a[1]};
   const float* ends[3][2] = {{p0, p1}, {p1, p2}, {p2, p0}};
+  // Ours (#715): kept, so a frame drawn between steps can cut the same
+  // corners to the zoom window at its drawn size (cut_to_drawn_window).
+  triangle_in_zoom = zoomed;
+  triangle_round = round;
+  const float* corners[3] = {p0, p1, p2};
+  for (int i = 0; i < 3; ++i) triangle_corners[i][0] = corners[i][0], triangle_corners[i][1] = corners[i][1];
+  triangle_step_rect = g_triangle_rect;
   if (round) {
     for (int i = 0; i < 3; ++i) {
       float o0[2], o1[2];
@@ -3234,6 +3316,46 @@ void HudTarget::triangle(int32_t team, float dt, bool zoomed) {
   for (ztwod::Line2D& l : lines) l.show_for(-1.0f);
 }
 
+// Ours (#715): the triangle's cut follows the zoom window as drawn. A box
+// window's lines are cut at draw time through g_triangle_rect, so only the rect
+// changes; a circle's are cut here, in the step, so they are cut again from the
+// kept corners. Not while another cut is open (cut_back first).
+void HudTarget::cut_to_drawn_window(const HudZoomWindow& z) {
+  cut_back();
+  if (!triangle_in_zoom) return;
+  for (int i = 0; i < 3; ++i) {
+    ztwod::Line2D& l = lines[i];  // get_x and get_y aren't const
+    triangle_step_lines[i] = {l.get_x(), l.get_y(), l.end_x, l.end_y, (l.flags & ztwod::kHidden) != 0};
+  }
+  triangle_recut = true;
+  g_triangle_rect = z.rect;
+  if (!triangle_round) return;
+  for (int i = 0; i < 3; ++i) {
+    const float* from = triangle_corners[i];
+    const float* to = triangle_corners[(i + 1) % 3];
+    float o0[2], o1[2];
+    if (clip_round_f(g_triangle_rect, from, to, o0, o1)) {
+      lines[i].set(ftol(o0[0]), ftol(o0[1]), ftol(o1[0]), ftol(o1[1]));
+      lines[i].show_for(-1.0f);
+    } else {
+      lines[i].hide();
+    }
+  }
+}
+
+void HudTarget::cut_back() {
+  if (!triangle_recut) return;
+  triangle_recut = false;
+  g_triangle_rect = triangle_step_rect;
+  if (!triangle_round) return;
+  for (int i = 0; i < 3; ++i) {
+    const LineState& s = triangle_step_lines[i];
+    lines[i].set(s.x0, s.y0, s.x1, s.y1);
+    if (s.hidden) lines[i].hide();
+    else lines[i].show_for(-1.0f);
+  }
+}
+
 // Mech3.exe 1.2 @ 0x00440b00: TARGET's camera behind the target and turned
 // toward it; the target projected (through the zoom window first when it
 // shows); on screen, the targeting computer's lead circle (with ECM it
@@ -3241,6 +3363,7 @@ void HudTarget::triangle(int32_t team, float dt, bool zoomed) {
 // in the team's colour. Then the MFD modes' tails for the target.
 void HudTarget::track(float dt) {
   since_set += dt;  // ours (the shots' log)
+  triangle_in_zoom = false;  // ours (#715): until this step's triangle says otherwise
   if (flags & ztwod::kHidden) return;
   HudHooks& h = *g_hooks;
   if (!h.target_valid(target)) return;
@@ -3503,6 +3626,13 @@ bool g_in_steps = false;
 void set_hud_in_steps(bool in_steps) { g_in_steps = in_steps; }
 bool hud_in_steps() { return g_in_steps; }
 
+namespace {
+uint32_t g_hud_step_number = 0;
+}  // namespace
+
+void count_hud_step() { ++g_hud_step_number; }
+uint32_t hud_step_number() { return g_hud_step_number; }
+
 // Mech3.exe 1.2 @ 0x0043c820: the debug overlays (hooked), the layer's own
 // objects, the timer, the objectives and the radar; the reticle's aim state
 // while it is 5 (none set this frame), then the reticle. With the fixed step
@@ -3540,8 +3670,19 @@ void Hud::lock_step(float dt) {
   // from (follow) and TARGET projects through: grown or shrunk here, where
   // the exe's reticle update did it, between the aim state and the lock timer.
   reticle.zoom.grow(dt);
+  reticle.zoom.step_done(hud_step_number());  // ours (#715): this step's size, for drawing between steps
   reticle.lock_tick(dt);
   reticle.state = 5;
+}
+
+void Hud::draw_begin(float alpha) {
+  reticle.zoom.draw_begin(alpha);
+  target.cut_to_drawn_window(reticle.zoom);
+}
+
+void Hud::draw_end() {
+  target.cut_back();
+  reticle.zoom.draw_end();
 }
 
 // Ours (#781): draw frozen HUD primitives without Object2D::update(), timed
