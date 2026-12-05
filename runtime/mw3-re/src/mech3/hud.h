@@ -510,6 +510,16 @@ class HudZoomWindow : public HudZoomView {
   // which each fixed step runs from the exact scene (program_place_step_camera).
   // False, and nothing placed, while hidden with no scale: no draw shows it.
   bool place_camera_pose();
+  // Ours (#751, the live view test build): a point the draw aims the zoom
+  // camera at in place of the step's reticle point, so the window turns with
+  // the live view. Set only between interp::apply and restore, and cleared
+  // before restore; null (the step's point) everywhere else.
+  static void set_drawn_aim(const float* point);
+  // Whether place_camera places the camera itself. In a frame drawn between
+  // fixed steps (#715) interp::apply has already drawn it at the blend of its
+  // step poses, unless the live view set a drawn aim: then the window must
+  // turn with the live reticle, so it is placed again from the drawn camera.
+  bool places_own_camera() const;
   // +0x28 0x00442f50: the zoom's 3D pass (hud.md section 23). Direct3D only
   // (the software path is not ported, CLAUDE.md Rendering).
   void draw3d(float dt) override;
@@ -592,6 +602,21 @@ class HudReticle : public ztwod::Image {
   void aim_state(bool over);         // 0x00443d20: the lock and the reticle's image
   void lock_tick(float dt);          // ours (#485): update's lock timers, on their own
   void* source = nullptr;            // +0x958 (not set by the constructor)
+  // Ours (#751, the live view test build): the reticle drawn at (fx, fy) as
+  // place puts it, the zoom window following, with no aim worked out (the
+  // aim and the weapons stay the step's). Only between interp::apply and
+  // restore; draw_back puts the step's place back before restore. Both work
+  // the place out from the same integers, so the round trip is exact.
+  void draw_at(float fx, float fy);
+  void draw_back();
+  // Where the zoom window looks while draw_at has moved the reticle: along
+  // aim's ray through the drawn place, unprojected with the drawn camera, at
+  // the step's aim distance. No world query, so what the step hit stays its
+  // aim; only the zoom window's look follows the reticle each frame.
+  void drawn_aim_point(float out[3]);
+  // The step's place (place's px, py) while draw_at has moved it.
+  bool drawn_moved = false;
+  int32_t step_x = 0, step_y = 0;
 };
 
 // What the HUD calls outside it.

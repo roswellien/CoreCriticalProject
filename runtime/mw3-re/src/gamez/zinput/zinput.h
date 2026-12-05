@@ -219,6 +219,11 @@ void mouse_set_accel(float x, float y);  // 0x0051b790
 MouseInfo* mouse_info();               // 0x0051b7b0
 void mouse_poll(bool callbacks);       // 0x0051b7c0
 int32_t mouse_read(bool callbacks);    // 0x0051b7d0
+// Ours (#751): the dx, dy, fdx and fdy the next mouse_read would give (the same
+// acceleration, carried fraction and scale), with no state written; 0 when the
+// mouse isn't open or acquired. Also the x, y, fx and fy it would leave (the
+// same clamp): the position now when there is no motion. Other fields are 0.
+void mouse_peek(MouseInfo* out);
 void mouse_integrate();                // 0x0051b910
 int32_t mouse_copy(MouseInfo* out);    // 0x0051ba60: the last read's result
 void mouse_reset();                    // 0x0051ba80

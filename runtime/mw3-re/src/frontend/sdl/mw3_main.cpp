@@ -128,6 +128,8 @@
 #include "mech3/mp_connect.h"
 #include "mech3/options_menu.h"
 #include "mech3/fixed_step.h"
+#include "mech3/latency_trace.h"
+#include "mech3/live_view.h"
 #include "mech3/step_log.h"
 #include "mech3/game_setup.h"
 #include "frontend/sdl/sdl_force.h"
@@ -317,6 +319,12 @@ struct Args {
   int lab_mech = -1;  // --lab-mech N (ours): the lab's 3D view shows chassis N (alone: through c1m2's briefing)
   struct Tap { int down, up, dik, ingame = 0; };
   std::vector<Tap> taps;  // --tap DIK@N[:M]
+  // --mouse-ingame DX,DY@N[:M] (ours, #751, experimental): mouse motion of DX, DY
+  // each game frame from N up to M, through SDL as a real mouse's.
+  struct MouseMotion { int dx, dy, from, to; };
+  std::vector<MouseMotion> mouse_ingame;
+  bool cc_live_view = false;  // --cc-live-view (ours, #751, experimental): live_view.h
+  std::string latency_trace;  // --latency-trace FILE (ours, #751, experimental): latency_trace.h
   // group: a wide menu's left (0), middle (1) or right (2); players: N > 0
   // counts the frame from the first one the session holds N players (ours)
   struct ClickAt { int frame, x, y, group = 0, players = 0, back = 0, ingame = 0, hover = 0, sessions = 0; };
@@ -388,6 +396,7 @@ void usage() {
       "    [--cc-flare-style VALUE (deprecated, ignored)]\n"
       "    [--cc-mech-normals off|light|normal|strong|ultra (default light)]\n"
       "    [--cc-vsync 0|1 (default 1)]\n"
+      "    [--cc-live-view] [--latency-trace FILE] [--mouse-ingame DX,DY@N[:M]]... (experimental, #751)\n"
       "    [--cc-controller FILE] (launcher-exported controller profile)\n"
       "    [--cc-input FILE] (launcher-exported extended mouse and combo bindings)\n"
       "    [--pack-library DIR] (the library's visuals.txt selects the packs' visuals, first listed wins)\n"
@@ -560,6 +569,26 @@ bool parse(int argc, char** argv, Args& a) {
       if (at) a.taps.push_back({std::atoi(at + 1), c ? std::atoi(c + 1) : std::atoi(at + 1) + 1,
                                 hold ? -1 : static_cast<int>(std::strtol(v, nullptr, 0)), 1});
     }
+    else if (s == "--mouse-ingame" && next(1)) {  // DX,DY@N[:M], each game's frames (ours, #751)
+      const char* v = argv[++i];
+      Args::MouseMotion m{};
+      int used = 0;
+      bool valid = std::sscanf(v, "%d,%d@%d%n", &m.dx, &m.dy, &m.from, &used) == 3;
+      const char* rest = v + used;
+      if (valid && *rest == ':') {
+        int end_used = 0;
+        valid = std::sscanf(rest + 1, "%d%n", &m.to, &end_used) == 1 && rest[1 + end_used] == '\0';
+      } else if (valid) {
+        valid = *rest == '\0';
+        m.to = m.from + 1;
+      }
+      // A script dropped silently would make a no-leak check pass for the wrong reason.
+      if (!valid || m.from < 0 || m.to <= m.from) {
+        std::fprintf(stderr, "mw3: --mouse-ingame takes DX,DY@N[:M] (game frames N up to M), not %s\n", v);
+        return false;
+      }
+      a.mouse_ingame.push_back(m);
+    }
     else if (s == "--hover-at" && next(1)) {  // X,Y@N: the cursor there at frame N, no click (a rollover)
       Args::ClickAt c{};
       if (std::sscanf(argv[++i], "%d,%d@%d", &c.x, &c.y, &c.frame) == 3) c.hover = 1, a.clicks_at.push_back(c);
@@ -721,6 +750,14 @@ bool parse(int argc, char** argv, Args& a) {
       }
       a.cc_assets.sun_shadows_explicit = true;
       a.cc_assets.sun_shadows = value == "1";
+    } else if (s == "--cc-live-view") {
+      a.cc_live_view = true;
+    } else if (s == "--latency-trace") {
+      if (!next(1) || !argv[i + 1][0] || std::string_view(argv[i + 1]).substr(0, 2) == "--") {
+        std::fprintf(stderr, "mw3: --latency-trace requires a file path\n");
+        return false;
+      }
+      a.latency_trace = argv[++i];
     } else if (s == "--cc-vsync" && next(1)) {
       const std::string value = argv[++i];
       if (value != "0" && value != "1") {
@@ -1996,6 +2033,12 @@ int run(const Args& a, platform::VideoForWindows* vfw) {
     std::fprintf(stderr, "mw3: --step-log: cannot write %s\n", a.step_log.c_str());
     return 1;
   }
+  // Ours (#751, experimental): the live view and its trace.
+  mech3::live_view_set_enabled(a.cc_live_view);
+  if (!a.latency_trace.empty() && !mech3::latency_trace_open(a.latency_trace)) {
+    std::fprintf(stderr, "mw3: --latency-trace: cannot write %s\n", a.latency_trace.c_str());
+    return 1;
+  }
   // --seed: every srand(time()) takes N instead (with --frame-ms a run repeats).
   if (a.seed >= 0) {
     crt::rand_fixed_seed() = static_cast<uint32_t>(a.seed);
@@ -2456,6 +2499,15 @@ int run(const Args& a, platform::VideoForWindows* vfw) {
               SDL_PushEvent(&ev);
               break;
             }
+        // --mouse-ingame DX,DY@N[:M] (ours, #751): by the same frames as --tap.
+        for (const Args::MouseMotion& mm : a.mouse_ingame) {
+          if (shots < mm.from || shots >= mm.to) continue;
+          SDL_Event ev{};
+          ev.type = SDL_EVENT_MOUSE_MOTION;
+          ev.motion.xrel = static_cast<float>(mm.dx);
+          ev.motion.yrel = static_cast<float>(mm.dy);
+          SDL_PushEvent(&ev);
+        }
         // --tap DIK@N[:M] (ours, for checking): the key pressed after the N-th
         // frame, let go after the M-th (the next by default).
         for (const Args::Tap& t : a.taps)
@@ -2633,6 +2685,16 @@ int run(const Args& a, platform::VideoForWindows* vfw) {
             ev.button.down = f == t.down;
             SDL_PushEvent(&ev);
           }
+        }
+        // --mouse-ingame: relative motion pushed as a real mouse's, by each game's frames.
+        for (const Args::MouseMotion& m : a.mouse_ingame) {
+          const int f = s_menu_in_game ? menu_frames - s_menu_game_from : -1;
+          if (f < m.from || f >= m.to) continue;
+          SDL_Event ev{};
+          ev.type = SDL_EVENT_MOUSE_MOTION;
+          ev.motion.xrel = static_cast<float>(m.dx);
+          ev.motion.yrel = static_cast<float>(m.dy);
+          SDL_PushEvent(&ev);
         }
         // --blur-ingame: the app deactivated as a lost focus does (without
         // --frames' stays_active), and an SDL timer's focus event back, which

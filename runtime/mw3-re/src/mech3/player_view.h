@@ -75,11 +75,28 @@ class MechCamera : public CameraMode {
   float look_up = 0.7853982f;      // +0x74
 };
 
+// Ours (#751): what the cockpit camera reads from its mech in an update, so
+// the step and the live view (live_view.h) aim it with the same math.
+struct CockpitInputs {
+  const float* orientation = nullptr;  // the mech's rotation (w, x, y, z)
+  const float* aim = nullptr;          // the torso's turn and shake (torso_aim, 0x00465940)
+  const float* held = nullptr;         // the torso's view while the AI holds it (view_aim), else null
+  bool head_bob = false;               // read only when the camera sits at distance 0
+  float head_bob_scale = 0;
+  float bob[3] = {};                   // the mech's vec_58
+  // The hooks' values. 0x00465900 (torso_pitch_rate) returns the twist input
+  // and 0x004658c0 (torso_yaw_rate) the pitch input, each 0 at its limit.
+  float torso_pitch_rate = 0, torso_yaw_rate = 0;
+};
+
 // "attach" (vtable 0x005be9f0): the cockpit camera.
 class CockpitCamera : public MechCamera {
  public:
   CockpitCamera() : MechCamera(1) {}
   bool update(float dt, PlayerView& v) override;        // 0x00421e40
+  // 0x00421e40's aim: the rotation the view's look eases toward (`q`) and the
+  // offset from the torso node (`off`), at distance `d`.
+  void look_target(const CockpitInputs& in, float d, float q[4], float off[3]) const;
   void reset(PlayerView& v) override;                   // 0x00421d40
   void on_switch(PlayerView& v, bool on) override;      // 0x00421d50
 };
@@ -221,6 +238,9 @@ class ViewHooks : public zgame::Unported {
   virtual uint8_t game_byte_8e(uint32_t game) = 0;
 };
 ViewHooks& view_hooks();
+// Ours (#751): 0x00525f80, a rotation's Euler angles as the view hands them to
+// the camera (place_look), for the live view's drawn camera.
+void camera_euler(const float q[4], float out[3]);
 
 // Mech3.exe 1.2 @ 0x004a3290 (ECX the records, EDX how many): the nearest
 // hit to `from` among them, false for none. A hit on soil 1 (water) is
@@ -256,6 +276,9 @@ class PlayerView {
              const float delta[4]);
   void place_position(const float pos[3], float dist, const float rot[4], const float offset[3]);  // 0x0040b600
   void place_look(const float look[4], const float delta[4]);   // 0x0040b750
+  // 0x0040b750's easing: `from` turned toward `target` by dt x rate, normalised.
+  // `out` may be `from`.
+  static void look_step(const float from[4], const float target[4], float dt, float rate, float out[4]);
   void place_now(const float pos[3], float dist, const float rot[4], const float offset[3], const float look[4],
                  const float delta[4]);                         // 0x0040b210: no smoothing
 

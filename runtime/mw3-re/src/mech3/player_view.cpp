@@ -64,6 +64,8 @@ Mech& mech_of(PlayerView& v) { return static_cast<Mech&>(*v.target); }
 
 ViewHooks& view_hooks() { return *g_hooks; }
 
+void camera_euler(const float q[4], float out[3]) { to_euler(q, out); }
+
 void ViewHooks::pull_in(float pos[3], const float at[3], const float back[3]) {
   mech3::pull_in(player_target(), pos, at, back);  // [0x005f4c8c] +0x64
 }
@@ -291,37 +293,55 @@ bool CockpitCamera::update(float step, PlayerView& v) {
   const float diff = s - v.speed;
   v.speed = dist_catch_up * diff * step + v.speed;
   const float d = (dist_vary * dist_vary_factor * diff + dist_factor * s) + dist;
-  const float* aim = g_hooks->torso_aim(m);
-  const float* held = m.torso->view_aim ? m.torso->view_q : nullptr;
-  float q[4], at[3];
-  float off[3] = {};  // FIX (bug): left unset in the original when d is not 0 (docs/view.md)
+  CockpitInputs in;
+  in.orientation = m.orientation;
+  in.aim = g_hooks->torso_aim(m);
+  in.held = m.torso->view_aim ? m.torso->view_q : nullptr;
+  float at[3];
+  if (!fixed) g_hooks->node_world_position(m.torso->node, at);
+  else copy3(at, kZero);
+  // The hooks are called only where the original reads them (the tests record them).
+  if (d == 0.0f && g_hooks->head_bob()) {
+    in.head_bob = true;
+    in.head_bob_scale = g_hooks->head_bob_scale();
+    in.bob[0] = m.vec_58.x, in.bob[1] = m.vec_58.y, in.bob[2] = m.vec_58.z;
+    in.torso_pitch_rate = g_hooks->torso_pitch_rate(m);
+    in.torso_yaw_rate = g_hooks->torso_yaw_rate(m);
+  }
+  float q[4];
+  float off[3];
+  look_target(in, d, q, off);
+  v.place(at, d, q, off, q, delta_rot);
+  return true;
+}
+
+void CockpitCamera::look_target(const CockpitInputs& in, float d, float q[4], float off[3]) const {
+  off[0] = off[1] = off[2] = 0.0f;  // FIX (bug): left unset in the original when d is not 0 (docs/view.md)
   if (!fixed) {
     if (torso_look) {
-      mul(m.orientation, held ? held : aim, q);
+      mul(in.orientation, in.held ? in.held : in.aim, q);
       normalize(q, q);
     } else {
-      copy4(q, m.orientation);
+      copy4(q, in.orientation);
     }
-    g_hooks->node_world_position(m.torso->node, at);
   } else {
-    copy3(at, kZero);
     copy4(q, kIdentity);
   }
   if (d == 0.0f) {
-    if (!held) {
+    if (!in.held) {
       rotate(q, desired_pos, off);
     } else {
       float q2[4];
-      mul(m.orientation, aim, q2);
+      mul(in.orientation, in.aim, q2);
       normalize(q2, q2);
       rotate(q2, desired_pos, off);
     }
-    if (g_hooks->head_bob()) {
-      constexpr float k = -0.2f;      // 0x005bd348
-      const float s15 = g_hooks->head_bob_scale();  // [0x005e244c]
-      float b[3] = {m.vec_58.x, m.vec_58.y, m.vec_58.z};
-      b[1] = b[1] - g_hooks->torso_pitch_rate(m) * k;
-      b[0] = s15 * (b[0] - g_hooks->torso_yaw_rate(m) * k);
+    if (in.head_bob) {
+      constexpr float k = -0.2f;  // 0x005bd348
+      const float s15 = in.head_bob_scale;  // [0x005e244c]
+      float b[3] = {in.bob[0], in.bob[1], in.bob[2]};
+      b[1] = b[1] - in.torso_pitch_rate * k;
+      b[0] = s15 * (b[0] - in.torso_yaw_rate * k);
       b[1] = s15 * b[1];
       b[2] = s15 * b[2];
       float bq[4], r[4];
@@ -330,13 +350,11 @@ bool CockpitCamera::update(float step, PlayerView& v) {
       copy4(q, r);
     }
   }
-  if (!held && look_q[0] != 1.0f) {
+  if (!in.held && look_q[0] != 1.0f) {
     float r[4];
     mul(q, look_q, r);
     copy4(q, r);
   }
-  v.place(at, d, q, off, q, delta_rot);
-  return true;
 }
 
 // Mech3.exe 1.2 @ 0x00421d40
@@ -572,15 +590,19 @@ void PlayerView::place_position(const float at[3], float d, const float rot[4], 
 // Mech3.exe 1.2 @ 0x0040b750: the look turned toward `look` at dt x the
 // mode's rate, then the mode's delta, as the camera's angles.
 void PlayerView::place_look(const float look[4], const float delta[4]) {
-  float rel[4], step_q[4], r[4];
-  relative(look, look_q, rel);
-  zmth::quat_scale(Q(rel), dt * mode->look_rate, Q(step_q));
-  mul(step_q, look_q, r);
-  normalize(r, look_q);
+  look_step(look_q, look, dt, mode->look_rate, look_q);
   mul(look_q, delta, final_q);
   float e[3];
   to_euler(final_q, e);
   g_hooks->camera_set_rotation(camera, e[0], e[1], e[2]);
+}
+
+void PlayerView::look_step(const float from[4], const float target[4], float dt, float rate, float out[4]) {
+  float rel[4], step_q[4], r[4];
+  relative(target, from, rel);
+  zmth::quat_scale(Q(rel), dt * rate, Q(step_q));
+  mul(step_q, from, r);
+  normalize(r, out);
 }
 
 // Mech3.exe 1.2 @ 0x0040b210
