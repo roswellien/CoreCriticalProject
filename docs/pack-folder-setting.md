@@ -60,7 +60,7 @@ does not open during those times.
 The launcher refuses a folder that:
 
 - is not a full path, such as `D:\Core Critical\Packs`;
-- is a device path (one that starts with `\?\` or `\.\`);
+- is a device path (one that starts with `\\?\` or `\\.\`);
 - is longer than 100 characters;
 - contains a link or junction;
 - is the launcher's own folder or the game folder, or is inside either;
