@@ -3007,14 +3007,16 @@ void HudZoomWindow::step_done(uint32_t step_number) {
   // nothing ran outside the steps in between (the view on another mech, the
   // fixed step off). Otherwise its last value is out of date: a cut.
   const bool stepped_just_before = step_number == last_step_number + 1 && !left_steps;
-  // The place blends only from a step that showed the window: while it was
-  // shut, follow left rect_args where the window last closed, and reopening
-  // must not slide it in from there (ours, #860).
-  const bool place_continues = stepped_just_before && rect_zoom_current > 0.0f;
+  // The place blends only from a step whose follow placed the window: while it
+  // was shut, follow left rect_args where the window last closed, and reopening
+  // must not slide it in from there (ours, #860). The reopening step itself
+  // places the window (at scale 0, before grow), so the blend starts there.
+  const bool place_continues = stepped_just_before && shown_last_step;
   for (int i = 0; i < 2; ++i) {
     rect_xy_previous[i] = place_continues ? rect_xy_current[i] : rect_args[i];
     rect_xy_current[i] = rect_args[i];
   }
+  shown_last_step = !shut_this_step;
   rect_zoom_previous = stepped_just_before ? rect_zoom_current : this_step;
   rect_zoom_current = this_step;
   last_step_number = step_number;
@@ -3072,19 +3074,25 @@ void HudZoomWindow::draw_end() {
 
 void HudReticle::step_done(uint32_t step_number) {
   // As the zoom window's: a step after one outside the steps (follow set
-  // left_steps) or after a gap is a cut, drawn where it is.
-  const bool stepped_just_before = step_number == last_step_number + 1 && !zoom.left_steps;
+  // left_steps) or after a gap is a cut, drawn where it is. So is the first
+  // step: the count starts at 0 like last_step_number, and the reticle must
+  // not slide in from the screen's corner.
+  const bool stepped_just_before =
+      has_stepped && step_number == last_step_number + 1 && !zoom.left_steps;
   for (int i = 0; i < 2; ++i) {
     const int32_t now = i == 0 ? x : y;
     step_xy_previous[i] = stepped_just_before ? step_xy_current[i] : now;
     step_xy_current[i] = now;
   }
   last_step_number = step_number;
+  has_stepped = true;
 }
 
 void HudReticle::draw_begin(float alpha) {
   draw_end();  // a blend left open never becomes the step's state
-  if (last_step_number != hud_step_number() || zoom.left_steps) return;  // out of date: drawn where it is
+  const bool out_of_date =
+      !has_stepped || last_step_number != hud_step_number() || zoom.left_steps;
+  if (out_of_date) return;  // drawn where it is
   xy_exact[0] = x, xy_exact[1] = y;
   drawing_blended = true;
   // The raw corner, not set_pos: set_pos centres on the image, which the

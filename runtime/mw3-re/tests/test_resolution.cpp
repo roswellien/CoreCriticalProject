@@ -650,9 +650,20 @@ TEST(resolution_hud_reticle_and_zoom_window_drawn_between_step_places) {
     auto same_rect = [](const ztwod::Rect& a, const ztwod::Rect& b) {
       return a.left == b.left && a.top == b.top && a.right == b.right && a.bottom == b.bottom;
     };
+    // Before any step and on the first one, the reticle is drawn where it is:
+    // the step count starts at 0 like its last step's, and it must not slide
+    // in from the screen's corner.
+    reticle.set_pos(300, 200);
+    const int32_t first_x = reticle.x, first_y = reticle.y;
+    reticle.draw_begin(0.5f);
+    EXPECT(reticle.x == first_x && reticle.y == first_y && !reticle.drawing_blended);
+    reticle.draw_end();
     zoom.zoom = 1.0f;  // open: both of its scale's step ends full size
     zoom.zoom_before_step = 1.0f;
     step(300, 200);
+    reticle.draw_begin(0.5f);
+    EXPECT(reticle.x == first_x && reticle.y == first_y);
+    reticle.draw_end();
     step(340, 220);
     const ztwod::Rect step_rect = zoom.rect;
 
@@ -680,6 +691,25 @@ TEST(resolution_hud_reticle_and_zoom_window_drawn_between_step_places) {
     zoom.draw_begin(0.5f);
     EXPECT(std::abs(centre_x(zoom.rect) - centre_x(reopened_rect)) <= 1 &&
            std::abs(centre_y(zoom.rect) - centre_y(reopened_rect)) <= 1);
+    zoom.draw_end();
+
+    // Reopened as the game does it: shown at scale 0 (follow places it before
+    // grow), then growing. The step after the reopening one already blends
+    // the place, so the opening window doesn't hop once at 30 Hz.
+    zoom.flags |= ztwod::kHidden;
+    zoom.zoom = 0.0f;
+    step(600, 300);
+    zoom.flags &= ~ztwod::kHidden;
+    step(200, 100);
+    const ztwod::Rect opening_rect = zoom.rect;
+    zoom.zoom = 0.5f;
+    step(240, 140);
+    const ztwod::Rect grown_rect = zoom.rect;
+    zoom.draw_begin(0.5f);
+    const int32_t middle_x = (centre_x(opening_rect) + centre_x(grown_rect)) / 2;
+    const int32_t middle_y = (centre_y(opening_rect) + centre_y(grown_rect)) / 2;
+    EXPECT(std::abs(centre_x(zoom.rect) - middle_x) <= 1 &&
+           std::abs(centre_y(zoom.rect) - middle_y) <= 1);
     zoom.draw_end();
   }
   mech3::set_hud_in_steps(was_in_steps);
