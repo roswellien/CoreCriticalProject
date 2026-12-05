@@ -412,6 +412,7 @@ void settle_world_caches() {
   update_changed();
   for (ListItem* item = list_head(kAllNodes); item; item = item->next) {
     Node* node = item->node;
+    if (!node) continue;
     // The draw's clear of the changed mark (kChangedMark), once a step: on
     // every active node in the world tree, as the original's draw walked them.
     const uint32_t flags = node->flags();
@@ -479,6 +480,7 @@ void apply(float alpha) {
   g_marked.clear();
   for (ListItem* item = list_head(kAllNodes); item; item = item->next) {
     Node* node = item->node;
+    if (!node) continue;
     if (node->flags() & kChangedMark) g_marked.push_back(node);
     if (is_live_camera(node)) {
       keep_camera(node);
@@ -562,7 +564,7 @@ void restore() {
   // marks cleared by the renderers. A leaked mark with a restored clean cache
   // makes the next move skip that child in node_mark_unk25.
   for (ListItem* item = list_head(kAllNodes); item; item = item->next)
-    item->node->set_flags(item->node->flags() & ~kChangedMark);
+    if (Node* node = item->node) node->set_flags(node->flags() & ~kChangedMark);
   for (Node* node : g_marked) node->set_flags(node->flags() | kChangedMark);
   g_marked.clear();
   restore_cameras();

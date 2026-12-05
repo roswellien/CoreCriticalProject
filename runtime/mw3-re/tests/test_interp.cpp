@@ -224,6 +224,80 @@ TEST(interp_a_step_placed_camera_never_keeps_a_draws_place) {
   zcls::node_destroy(other);
 }
 
+TEST(interp_parented_camera_blend_preserves_child_flags_and_world_cache) {
+  constexpr uint32_t kWorldStale = 0x20, kMark = 0x2000000;
+  zcls::interp::clear();
+  zcls::Node* parent = zcls::object3d_create();
+  zcls::Node* child = zcls::object3d_create();
+  // List 6 prepends, so the camera is visited before the child it marks.
+  zcls::Node* camera = zcls::camera_create();
+  EXPECT(parent != nullptr && child != nullptr && camera != nullptr);
+  if (!parent || !child || !camera) return;
+  zcls::node_link(parent, camera);
+  zcls::node_link(camera, child);
+  zcls::node_set_tree_valid(parent, 1);
+  zcls::object3d_set_translation(child, 2.0f, 0.0f, 0.0f);
+
+  zcls::camera_set_position(camera, 0.0f, 0.0f, 0.0f);
+  zcls::interp::settle_world_caches();
+  zcls::interp::record();
+  zcls::camera_set_position(camera, 8.0f, 0.0f, 0.0f);
+  zcls::interp::settle_world_caches();
+  zcls::interp::record();
+
+  auto* child_data = static_cast<zcls::Object3d*>(child->data);
+  const uint32_t flags_before = child_data->get<uint32_t>(0);
+  float world_before[12];
+  std::memcpy(world_before, child_data->floats(0x60), sizeof world_before);
+  EXPECT((flags_before & kWorldStale) == 0);
+  EXPECT((child->flags() & kMark) == 0);
+  EXPECT(near(world_before[9], 10.0f));
+
+  zcls::interp::apply(0.5f);
+  EXPECT(near(camera_x(camera), 4.0f));
+  EXPECT((child->flags() & kMark) != 0);
+  EXPECT((child_data->get<uint32_t>(0) & kWorldStale) != 0);
+  float world_position[3];
+  EXPECT(zcls::node_world_position(child, world_position) == 0);
+  EXPECT(near(world_position[0], 6.0f));
+  zcls::interp::restore();
+  EXPECT(child_data->get<uint32_t>(0) == flags_before);
+  EXPECT((child->flags() & kMark) == 0);
+  EXPECT(std::memcmp(child_data->floats(0x60), world_before, sizeof world_before) == 0);
+
+  zcls::camera_set_position(camera, 12.0f, 0.0f, 0.0f);
+  EXPECT((child_data->get<uint32_t>(0) & kWorldStale) != 0);
+  zcls::interp::settle_world_caches();
+  EXPECT((child_data->get<uint32_t>(0) & kWorldStale) == 0);
+  EXPECT(near(child_data->floats(0x60)[9], 14.0f));
+  zcls::interp::clear();
+  zcls::node_unlink(camera, child);
+  zcls::node_unlink(parent, camera);
+  zcls::node_delete(child);
+  zcls::node_delete(camera);
+  zcls::node_delete(parent);
+}
+
+TEST(interp_skips_unpurged_list_items) {
+  zcls::interp::clear();
+  zcls::Node* node = zcls::object3d_create();
+  EXPECT(node != nullptr);
+  if (!node) return;
+  zcls::ListItem* item = zcls::list_head(zcls::kAllNodes);
+  // Settling updates changed nodes, which would otherwise purge list 6.
+  const int32_t purge_enabled = zcls::lists().enabled;
+  zcls::lists().enabled = 0;
+  zcls::list_remove(zcls::kAllNodes, node);
+  EXPECT(item && item->node == nullptr);
+  zcls::interp::settle_world_caches();
+  zcls::interp::apply(0.5f);
+  zcls::interp::restore();
+  EXPECT(zcls::list_head(zcls::kAllNodes) == item);
+  zcls::lists().enabled = purge_enabled;
+  zcls::interp::clear();
+  zcls::node_delete(node);
+}
+
 // Ours (#823): the cockpit follows the camera again after the world pass,
 // marking the horizon subtree without walking it. Restore must undo those
 // marks so the next draw or step can invalidate its restored clean caches.
