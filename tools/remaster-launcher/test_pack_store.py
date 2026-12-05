@@ -1,0 +1,344 @@
+"""Synthetic checks for the .mw3pack store container written by pack_store."""
+
+import contextlib
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+import struct
+import tempfile
+import unittest
+import zipfile
+
+from compression import zstd
+
+from pack_store import (
+    BANK_FORMAT,
+    BLOB_PREFIX,
+    BLOB_SUFFIX,
+    INDEX_NAME,
+    convert,
+    is_store,
+    main,
+    read_store,
+    split_bank,
+    write_store,
+)
+
+# A few kilobytes of random data per entry, so parts do not compress to nothing.
+ENTRY_SIZE = 4096
+# Unique parts in the shared fixture: 4 entry payloads + 2 bank header/table
+# parts + 1 small non-bank file. The empty file contributes no parts.
+EXPECTED_BLOBS = 7
+
+
+def make_bank(entries):
+    """Build a synthetic color bank that bank_entries accepts.
+
+    entries is a list of (name, payload). Layout: the 24-byte header
+    struct.pack("<6I", 0, 1, 0, count, 0, 0), then one 40-byte record per entry
+    exactly as bank_entries parses it, struct.pack("<32sII", name, offset,
+    0xFFFFFFFF), then the entry payloads back to back.
+    """
+    count = len(entries)
+    header = struct.pack("<6I", 0, 1, 0, count, 0, 0)
+    records = bytearray()
+    payloads = bytearray()
+    position = 24 + 40 * count
+    for name, payload in entries:
+        records.extend(struct.pack("<32sII", name.encode("ascii"), position, 0xFFFFFFFF))
+        position += len(payload)
+    for _name, payload in entries:
+        payloads.extend(payload)
+    return header + bytes(records) + bytes(payloads)
+
+
+def make_sources(root):
+    """Write the shared fixture and return (files, sources, manifest_bytes).
+
+    Two banks share two of their three entries; there is also one small
+    non-bank file and one empty file. files maps packed path to content bytes,
+    sources maps packed path to the source file, and manifest_bytes is the
+    pack.json describing the same content.
+    """
+    entry_alpha = os.urandom(ENTRY_SIZE)
+    entry_bravo = os.urandom(ENTRY_SIZE)
+    entry_charlie = os.urandom(ENTRY_SIZE)
+    entry_foxtrot = os.urandom(ENTRY_SIZE)
+    files = {
+        "textures/bank-one.zbd": make_bank(
+            [("Alpha", entry_alpha), ("Bravo", entry_bravo), ("Charlie", entry_charlie)]
+        ),
+        "textures/bank-two.zbd": make_bank(
+            [("Delta", entry_alpha), ("Echo", entry_bravo), ("Foxtrot", entry_foxtrot)]
+        ),
+        "readme.txt": os.urandom(200),
+        "empty.dat": b"",
+    }
+    formats = {
+        "textures/bank-one.zbd": BANK_FORMAT,
+        "textures/bank-two.zbd": BANK_FORMAT,
+        "readme.txt": "text",
+        "empty.dat": "raw",
+    }
+    sources = {}
+    for packed_path, data in files.items():
+        source = root / "sources" / packed_path
+        source.parent.mkdir(parents=True, exist_ok=True)
+        source.write_bytes(data)
+        sources[packed_path] = source
+    manifest = {
+        "schema_version": 1,
+        "files": {
+            packed_path: {
+                "bytes": len(data),
+                "sha256": hashlib.sha256(data).hexdigest(),
+                "format": formats[packed_path],
+            }
+            for packed_path, data in files.items()
+        },
+    }
+    manifest_bytes = json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode()
+    return files, sources, manifest_bytes
+
+
+class PackStoreTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+
+    def make_store(self):
+        """Write the fixture as a store container in the temporary folder."""
+        files, sources, manifest_bytes = make_sources(self.root)
+        archive_path = self.root / "pack.mw3pack"
+        blob_count = write_store(archive_path, manifest_bytes, sources)
+        return files, sources, manifest_bytes, archive_path, blob_count
+
+    def rewrite_archive(self, source_path, tag, changes=None, extra=None):
+        """Copy a zip member by member with replacements, drops and additions.
+
+        changes maps a member name to replacement bytes (None drops the member);
+        extra maps new member names to bytes.
+        """
+        changes = changes or {}
+        extra = extra or {}
+        destination = self.root / ("broken-" + tag + ".mw3pack")
+        with zipfile.ZipFile(source_path) as archive:
+            members = [(info.filename, archive.read(info.filename)) for info in archive.infolist()]
+        with zipfile.ZipFile(destination, "w") as archive:
+            for name, data in members:
+                if name not in changes:
+                    archive.writestr(name, data)
+                    continue
+                replacement = changes[name]
+                if replacement is not None:
+                    archive.writestr(name, replacement)
+            for name, data in extra.items():
+                archive.writestr(name, data)
+        return destination
+
+    def test_write_store_stores_each_unique_part_once(self):
+        _files, _sources, _manifest, archive_path, blob_count = self.make_store()
+        self.assertEqual(blob_count, EXPECTED_BLOBS)
+        with zipfile.ZipFile(archive_path) as archive:
+            names = archive.namelist()
+            blob_names = [name for name in names if name.startswith(BLOB_PREFIX)]
+            self.assertEqual(len(blob_names), EXPECTED_BLOBS)
+            self.assertEqual(set(names), {"pack.json", INDEX_NAME} | set(blob_names))
+            for name in blob_names:
+                self.assertTrue(name.endswith(BLOB_SUFFIX))
+                digest = Path(name).name[: -len(BLOB_SUFFIX)]
+                self.assertEqual(len(digest), 64)
+                self.assertEqual(digest, digest.lower())
+                self.assertEqual(archive.getinfo(name).compress_type, zipfile.ZIP_STORED)
+
+    def test_read_store_round_trips_every_file(self):
+        files, _sources, manifest_bytes, archive_path, blob_count = self.make_store()
+        manifest, read_blobs = read_store(archive_path)
+        self.assertEqual(read_blobs, blob_count)
+        self.assertEqual(set(manifest["files"]), set(files))
+        with zipfile.ZipFile(archive_path) as archive:
+            self.assertEqual(archive.read("pack.json"), manifest_bytes)
+            index = json.loads(archive.read(INDEX_NAME))
+            rebuilt = {}
+            for packed_path, parts in index["files"].items():
+                content = bytearray()
+                for part in parts:
+                    member = BLOB_PREFIX + part["blob"] + BLOB_SUFFIX
+                    content.extend(zstd.decompress(archive.read(member)))
+                rebuilt[packed_path] = bytes(content)
+        self.assertEqual(rebuilt, files)
+        self.assertEqual(index["schema_version"], 1)
+        self.assertEqual(index["files"]["empty.dat"], [])
+
+    def test_read_store_rejects_corrupt_archives(self):
+        _files, _sources, _manifest, archive_path, _count = self.make_store()
+        with zipfile.ZipFile(archive_path) as archive:
+            blob_name = next(name for name in archive.namelist() if name.startswith(BLOB_PREFIX))
+            blob_data = archive.read(blob_name)
+            index = json.loads(archive.read(INDEX_NAME))
+        flipped = bytearray(blob_data)
+        flipped[len(flipped) // 2] ^= 0xFF
+        wrong_index = json.loads(json.dumps(index))
+        filled = [
+            packed_path
+            for packed_path in sorted(wrong_index["files"])
+            if wrong_index["files"][packed_path]
+        ]
+        first_with_parts = filled[0]
+        wrong_index["files"][first_with_parts][0]["bytes"] += 1
+        wrong_index_bytes = json.dumps(wrong_index, sort_keys=True, separators=(",", ":")).encode()
+        cases = [
+            ("flipped-blob-byte", {blob_name: bytes(flipped)}, {}, None),
+            ("missing-blob", {blob_name: None}, {}, "closure"),
+            ("extra-member", {}, {"extra.txt": b"surprise"}, "closure"),
+            ("wrong-part-bytes", {INDEX_NAME: wrong_index_bytes}, {}, "size mismatch"),
+        ]
+        for tag, changes, extra, message in cases:
+            with self.subTest(tag=tag):
+                broken = self.rewrite_archive(archive_path, tag, changes, extra)
+                if message is None:
+                    with self.assertRaises(ValueError):
+                        read_store(broken)
+                else:
+                    with self.assertRaisesRegex(ValueError, message):
+                        read_store(broken)
+
+    def test_write_store_rejects_reserved_and_mismatched_inputs(self):
+        _files, sources, manifest_bytes, _archive, _count = self.make_store()
+        for reserved in (INDEX_NAME, "MW3PACK-STORE.JSON", "blobs/x", "BLOBS/x"):
+            bad = json.loads(manifest_bytes)
+            bad["files"][reserved] = {"bytes": 1, "sha256": "0" * 64, "format": "raw"}
+            bad_bytes = json.dumps(bad, sort_keys=True, separators=(",", ":")).encode()
+            with self.subTest(reserved=reserved):
+                with self.assertRaises(ValueError):
+                    write_store(self.root / "bad.mw3pack", bad_bytes, sources)
+        trimmed = dict(sources)
+        trimmed.pop(sorted(trimmed)[0])
+        with self.assertRaises(ValueError):
+            write_store(self.root / "bad.mw3pack", manifest_bytes, trimmed)
+        changed = json.loads(manifest_bytes)
+        changed["files"]["readme.txt"]["sha256"] = "0" * 64
+        changed_bytes = json.dumps(changed, sort_keys=True, separators=(",", ":")).encode()
+        with self.assertRaisesRegex(ValueError, "Source changed"):
+            write_store(self.root / "bad.mw3pack", changed_bytes, sources)
+
+    def test_split_bank_covers_the_bank_exactly(self):
+        files, sources, _manifest = make_sources(self.root)
+        parts = split_bank(sources["textures/bank-one.zbd"])
+        # One header/table part plus one part per entry.
+        self.assertEqual(len(parts), 4)
+        covered = 0
+        for offset, length in parts:
+            self.assertEqual(offset, covered)
+            covered += length
+        self.assertEqual(covered, len(files["textures/bank-one.zbd"]))
+
+    def test_convert_produces_a_verifiable_store(self):
+        files, _sources, manifest_bytes = make_sources(self.root)
+        zip_pack = self.root / "input.mw3pack"
+        with zipfile.ZipFile(zip_pack, "w", zipfile.ZIP_DEFLATED) as archive:
+            archive.writestr("pack.json", manifest_bytes)
+            for packed_path, data in files.items():
+                archive.writestr(packed_path, data)
+        self.assertFalse(is_store(zip_pack))
+        output = self.root / "output.mw3pack"
+        blob_count = convert(zip_pack, output)
+        self.assertEqual(blob_count, EXPECTED_BLOBS)
+        self.assertTrue(is_store(output))
+        _manifest, read_blobs = read_store(output)
+        self.assertEqual(read_blobs, EXPECTED_BLOBS)
+        with zipfile.ZipFile(output) as archive:
+            self.assertEqual(archive.read("pack.json"), manifest_bytes)
+        with contextlib.redirect_stdout(io.StringIO()) as captured:
+            result = main(["verify", str(output)])
+        self.assertEqual(result, 0)
+        lines = captured.getvalue().strip().splitlines()
+        self.assertEqual(len(lines), 1)
+        self.assertIn("output.mw3pack", lines[0])
+        self.assertIn(f"{EXPECTED_BLOBS} blobs", lines[0])
+        # The temporary extraction folder next to the output is always removed.
+        remaining = sorted(path.name for path in self.root.iterdir())
+        self.assertEqual(remaining, ["input.mw3pack", "output.mw3pack", "sources"])
+
+    def test_main_convert_reports_one_line(self):
+        files, _sources, manifest_bytes = make_sources(self.root)
+        zip_pack = self.root / "input.mw3pack"
+        with zipfile.ZipFile(zip_pack, "w", zipfile.ZIP_DEFLATED) as archive:
+            archive.writestr("pack.json", manifest_bytes)
+            for packed_path, data in files.items():
+                archive.writestr(packed_path, data)
+        output = self.root / "converted.mw3pack"
+        with contextlib.redirect_stdout(io.StringIO()) as captured:
+            result = main(["convert", str(zip_pack), str(output)])
+        self.assertEqual(result, 0)
+        self.assertTrue(is_store(output))
+        lines = captured.getvalue().strip().splitlines()
+        self.assertEqual(len(lines), 1)
+        self.assertIn("converted.mw3pack", lines[0])
+        self.assertIn(f"{EXPECTED_BLOBS} blobs", lines[0])
+
+    def test_convert_rejects_an_already_stored_pack(self):
+        _files, _sources, _manifest, archive_path, _count = self.make_store()
+        with self.assertRaises(ValueError):
+            convert(archive_path, self.root / "again.mw3pack")
+
+
+class BuilderArchiveTests(unittest.TestCase):
+    """The environment pack builder writes and verifies both container layouts."""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+
+    def test_write_archive_supports_zip_and_store(self):
+        # Imported here: the builder pulls in heavy sibling modules (numpy, PIL).
+        import build_environment_packs
+        import pack_store
+
+        _files, sources, manifest_bytes = make_sources(self.root)
+        # verify_archive also reads the registry member, so this fixture adds
+        # one at the builder's REGISTRY path with a matching manifest entry.
+        registry_bytes = json.dumps({"schema_version": 2, "fixture": "builder"}).encode()
+        manifest = json.loads(manifest_bytes)
+        manifest["files"][build_environment_packs.REGISTRY] = {
+            "bytes": len(registry_bytes),
+            "sha256": hashlib.sha256(registry_bytes).hexdigest(),
+            "format": "json",
+        }
+        manifest_bytes = json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode()
+        registry_source = self.root / "sources" / build_environment_packs.REGISTRY
+        registry_source.parent.mkdir(parents=True, exist_ok=True)
+        registry_source.write_bytes(registry_bytes)
+        sources[build_environment_packs.REGISTRY] = registry_source
+        stage = self.root / "stage"
+        stage.mkdir()
+        (stage / "pack.json").write_bytes(manifest_bytes)
+
+        zip_path = self.root / "zip.mw3pack"
+        store_path = self.root / "store.mw3pack"
+        build_environment_packs.write_archive(zip_path, stage, sources, manifest, "zip")
+        build_environment_packs.write_archive(store_path, stage, sources, manifest, "store")
+
+        # Both containers pass the builder's own archive verification.
+        self.assertEqual(build_environment_packs.verify_archive(zip_path), manifest)
+        self.assertEqual(build_environment_packs.verify_archive(store_path), manifest)
+        with zipfile.ZipFile(zip_path) as archive:
+            zip_manifest_bytes = archive.read("pack.json")
+        with zipfile.ZipFile(store_path) as archive:
+            store_manifest_bytes = archive.read("pack.json")
+        self.assertEqual(zip_manifest_bytes, manifest_bytes)
+        self.assertEqual(store_manifest_bytes, manifest_bytes)
+        self.assertFalse(pack_store.is_store(zip_path))
+        self.assertTrue(pack_store.is_store(store_path))
+        with self.assertRaises(ValueError):
+            build_environment_packs.write_archive(
+                self.root / "bad.mw3pack", stage, sources, manifest, "tar"
+            )
+
+
+if __name__ == "__main__":
+    unittest.main()

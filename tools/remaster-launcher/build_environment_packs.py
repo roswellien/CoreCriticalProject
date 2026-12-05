@@ -40,16 +40,83 @@ def normal_pages(path):
     return [(path.parent/p).resolve() for p in path.read_text().splitlines()[1:] if p]
 
 
+def write_archive(path, stage, sources, manifest, container):
+    """Write one pack archive to path in the requested container layout.
+
+    Both layouts store the stage's pack.json byte-for-byte. The zip layout
+    keeps every source as its own deflated member; the store layout stores
+    each unique part once as a zstd blob (see pack_store). In both layouts a
+    source that changes while it is being packaged fails the build.
+    """
+    if container == 'zip':
+        with zipfile.ZipFile(
+            path, 'w', compression=zipfile.ZIP_DEFLATED, compresslevel=1, allowZip64=True
+        ) as archive:
+            archive.write(stage / 'pack.json', 'pack.json')
+            for name, source in sources.items():
+                digest = hashlib.sha256()
+                before = source.stat()
+                with source.open('rb') as stream:
+                    with archive.open(name, 'w', force_zip64=True) as member:
+                        while chunk := stream.read(1048576):
+                            digest.update(chunk)
+                            member.write(chunk)
+                after = source.stat()
+                if digest.hexdigest() != manifest['files'][name]['sha256']:
+                    raise ValueError('Source changed during packaging')
+                if before.st_size != after.st_size or before.st_mtime_ns != after.st_mtime_ns:
+                    raise ValueError('Source changed during packaging')
+    elif container == 'store':
+        # Imported here so that building zip packs needs no zstd module.
+        import pack_store
+        before = {name: source.stat() for name, source in sources.items()}
+        # write_store hashes every source itself; the stat comparison still
+        # catches a source touched without a content change mid-packaging.
+        pack_store.write_store(path, (stage / 'pack.json').read_bytes(), sources)
+        for name, source in sources.items():
+            before_stats = before[name]
+            after_stats = source.stat()
+            if before_stats.st_size != after_stats.st_size:
+                raise ValueError('Source changed during packaging')
+            if before_stats.st_mtime_ns != after_stats.st_mtime_ns:
+                raise ValueError('Source changed during packaging')
+    else:
+        raise ValueError('Unknown pack container: ' + repr(container))
+
+
+def _read_store_file(archive, packed_path):
+    """Rebuild one packed file of a store container from its blob parts.
+
+    Only pack.json is a real zip member in a store container; every other
+    packed path is the concatenation of its index parts' decompressed blobs.
+    """
+    from compression import zstd
+    index = json.loads(archive.read('mw3pack-store.json'))
+    content = bytearray()
+    for part in index['files'][packed_path]:
+        blob_member = 'blobs/' + part['blob'] + '.zst'
+        content.extend(zstd.decompress(archive.read(blob_member)))
+    return bytes(content)
+
+
 def verify_archive(path):
     with zipfile.ZipFile(path) as archive:
         names=archive.namelist();manifest=json.loads(archive.read('pack.json'));files=manifest['files']
-        if len(names)!=len(set(names)) or set(names)!={'pack.json',*files}:raise ValueError('Archive closure failure')
-        for name,pin in files.items():
-            if archive.getinfo(name).file_size!=pin['bytes']:raise ValueError('Archive size mismatch')
-            with archive.open(name) as stream:
-                if hashlib.file_digest(stream,'sha256').hexdigest()!=pin['sha256']:raise ValueError('Archive hash mismatch')
-        for name in ['pack.json',REGISTRY]:
-            raw=archive.read(name)
+        if 'mw3pack-store.json' in names:
+            # Store container (the pack_store.is_store test, without importing
+            # it): read_store checks every blob and file hash, and the registry
+            # is rebuilt from the index because it is not a zip member there.
+            import pack_store
+            pack_store.read_store(path)
+            registry_raw=_read_store_file(archive,REGISTRY)
+        else:
+            if len(names)!=len(set(names)) or set(names)!={'pack.json',*files}:raise ValueError('Archive closure failure')
+            for name,pin in files.items():
+                if archive.getinfo(name).file_size!=pin['bytes']:raise ValueError('Archive size mismatch')
+                with archive.open(name) as stream:
+                    if hashlib.file_digest(stream,'sha256').hexdigest()!=pin['sha256']:raise ValueError('Archive hash mismatch')
+            registry_raw=archive.read(REGISTRY)
+        for raw in [archive.read('pack.json'),registry_raw]:
             if any(p in raw for p in [b'D:/',b'C:/',b'D:\\',b'C:\\']):raise ValueError('Developer path in archive')
         return manifest
 
@@ -98,7 +165,7 @@ def add_material_targets(operation, host, stage, add):
     return add("environment/material_targets.json", frozen, MATERIAL_TARGET_FORMAT)
 
 
-def build(profile_path,output):
+def build(profile_path,output,container='zip'):
     import numpy as np
     if output.exists():raise ValueError('Choose a fresh pack output directory')
     output.mkdir(parents=True);profile_pin=sha(profile_path);profile=json.loads(profile_path.read_bytes());host=profile['native'];env=host['runtime_environment']
@@ -185,17 +252,10 @@ def build(profile_path,output):
         write_json(stage/'pack.json',manifest);prepared.append((operation,stage,sources,manifest))
     def package(item):
         operation,stage,sources,manifest=item;path=output/(operation+'-textures-'+manifest['version']+'.mw3pack');temporary=path.with_suffix('.partial')
-        with zipfile.ZipFile(temporary,'w',compression=zipfile.ZIP_DEFLATED,compresslevel=1,allowZip64=True) as archive:
-            archive.write(stage/'pack.json','pack.json')
-            for name,source in sources.items():
-                h=hashlib.sha256();before=source.stat()
-                with source.open('rb') as stream,archive.open(name,'w',force_zip64=True) as dest:
-                    while chunk:=stream.read(1048576):h.update(chunk);dest.write(chunk)
-                after=source.stat()
-                if h.hexdigest()!=manifest['files'][name]['sha256'] or (before.st_size,before.st_mtime_ns)!=(after.st_size,after.st_mtime_ns):raise ValueError('Source changed during packaging')
+        write_archive(temporary,stage,sources,manifest,container)
         verify_archive(temporary);temporary.rename(path)
         print('Verified',path.name,flush=True)
-        return dict(id=manifest['id'],path=str(path.resolve()),bytes=path.stat().st_size,sha256=sha(path),expanded_bytes=sum(p['bytes'] for p in manifest['files'].values()),banks=6*len(REGIONS[operation]),files=len(manifest['files']),operation=operation)
+        return dict(id=manifest['id'],path=str(path.resolve()),bytes=path.stat().st_size,sha256=sha(path),expanded_bytes=sum(p['bytes'] for p in manifest['files'].values()),banks=6*len(REGIONS[operation]),files=len(manifest['files']),operation=operation,container=container)
     with ThreadPoolExecutor(max_workers=2) as pool:results=list(pool.map(package,prepared))
     if sha(profile_path)!=profile_pin:raise ValueError('Profile changed while packaging')
     # Check original selected source identities again before the completion marker.
@@ -207,5 +267,13 @@ def build(profile_path,output):
 
 
 if __name__=='__main__':
-    parser=argparse.ArgumentParser(description=__doc__);parser.add_argument('--profile',type=Path,default=ROOT/'local/remaster/launcher.json');parser.add_argument('--output',type=Path,required=True);args=parser.parse_args()
-    print(json.dumps(build(args.profile,args.output),indent=2))
+    parser=argparse.ArgumentParser(description=__doc__);parser.add_argument('--profile',type=Path,default=ROOT/'local/remaster/launcher.json');parser.add_argument('--output',type=Path,required=True)
+    parser.add_argument(
+        '--container',
+        choices=('zip', 'store'),
+        default='zip',
+        help='archive layout: zip (default, installs on every launcher) or store '
+        '(each texture stored once; needs a launcher that supports it)',
+    )
+    args=parser.parse_args()
+    print(json.dumps(build(args.profile,args.output,container=args.container),indent=2))

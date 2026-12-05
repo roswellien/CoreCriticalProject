@@ -49,6 +49,9 @@ normal-map transport, its full-pixel format keys and explicit disabled bindings.
 The WPF launcher's soundtrack pack contract and first-run pack selection are
 documented in [soundtrack setup](../../docs/archive/soundtrack-pack-setup-2026-10-21.md).
 `build_music_pack.py` creates a local `.mw3pack` from two supplied audio sources.
+`build_environment_packs.py` writes zip archives by default, and `--container store`
+writes the smaller layout that stores each texture once (see
+[pack contracts](../../docs/packs/contracts.md)).
 The updated GUI selects the first enabled soundtrack pack; absent/disabled packs
 leave music off instead of reading the private development music configuration.
 
