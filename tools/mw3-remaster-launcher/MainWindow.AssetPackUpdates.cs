@@ -55,6 +55,8 @@ public partial class MainWindow
         if (_updateNotificationsClosed || !_settingsMgr.Current.AutomaticAssetPackChecks ||
             _assetUpdateWindowOpen || _assetUpdateCancellation != null || _onlineUpdatesOpen ||
             _assetInstallActive || _nativeSessionActive || _launchPreparing) return;
+        // No installed packs can be read without a pack folder; stay quiet in the background.
+        if (_packsUnavailable) return;
         _assetUpdateCheck = ReadAssetPackUpdateNoticeAsync();
         try { await _assetUpdateCheck; }
         finally { _assetUpdateCheck = null; }
@@ -95,6 +97,7 @@ public partial class MainWindow
     {
         if (_assetUpdateWindowOpen || _nativeSessionActive || _assetInstallActive || _launchPreparing ||
             (CmbPackGame.SelectedItem as GameDefinition)?.Id != GameCatalog.Mw3) return;
+        if (RefuseWhilePacksUnavailable()) return;
         _assetUpdateWindowOpen = true;
         BtnCheckAssetPackUpdates.IsEnabled = false;
         _assetUpdateCancellation?.Cancel();

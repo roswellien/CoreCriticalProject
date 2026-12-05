@@ -4,7 +4,13 @@ using System.Security.AccessControl;
 using System.Security.Cryptography;
 using System.Security.Principal;
 using System.Text;
+using System.Reflection;
+using System.Runtime.ExceptionServices;
 using System.Text.Json;
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Threading;
+using MW3RemasterLauncher;
 using MW3RemasterLauncher.Core;
 using MW3RemasterLauncherTests;
 
@@ -22,7 +28,8 @@ static class PackLibraryChecks
             CheckNormalization(root);
             CheckManagerRoots(root);
             CheckUnavailable(root);
-            Console.WriteLine("Pack library resolution, folder choice, manager roots and unavailable checks passed.");
+            CheckReportRoots(root);
+            Console.WriteLine("Pack library resolution, folder choice, manager roots, unavailable and report root checks passed.");
         }
         finally
         {
@@ -322,6 +329,413 @@ static class PackLibraryChecks
         Assert(manager.ContentReportState.Report == null && manager.ContentReportState.Reason == reason,
             "Unavailable manager did not suspend its content report with the shared reason.");
         Assert(!Directory.Exists(dataRoot), "Unavailable manager created a data or pack folder.");
+    }
+
+    private static void CheckReportRoots(string root)
+    {
+        var packFolder = Path.Combine(root, "report-packs");
+        var settings = new LauncherSettings { PackFolder = packFolder };
+        var applicationRoot = Path.Combine(root, "report-app");
+        Assert(PlaytestDiagnostics.ReportRoots(settings, applicationRoot).Contains(packFolder),
+            "Reports do not remove the custom pack folder path.");
+
+        // Reports read a settings snapshot taken by the launcher window, so the snapshot
+        // must keep the folder for the redaction above to see it.
+        var snapshotMethod = typeof(MainWindow).GetMethod("SnapshotCrashReportSettings",
+            BindingFlags.Static | BindingFlags.NonPublic);
+        Assert(snapshotMethod != null, "Missing MainWindow.SnapshotCrashReportSettings.");
+        var snapshot = (LauncherSettings)snapshotMethod.Invoke(null, new object[] { settings });
+        Assert(PlaytestDiagnostics.ReportRoots(snapshot, applicationRoot).Contains(packFolder),
+            "The report settings snapshot dropped the custom pack folder.");
+    }
+
+    private const string FixturePackId = "library-fixture";
+    private const string PacksOffText = "Pack folder not available — packs are off for this session";
+
+    /// <summary>
+    /// Drives hidden launcher windows through the MODS &amp; PACKS folder flows. Every dialog
+    /// goes through the window's public seams, so no real dialog opens, and every folder is
+    /// under <paramref name="root"/>.
+    /// </summary>
+    public static void RunFolderUi(string root)
+    {
+        root = Path.GetFullPath(root);
+        Directory.CreateDirectory(root);
+        ExceptionDispatchInfo failure = null;
+        var thread = new Thread(() =>
+        {
+            try
+            {
+                var app = new App(false);
+                // Windows open and close one after another; only an explicit call ends the app.
+                app.ShutdownMode = ShutdownMode.OnExplicitShutdown;
+                app.InitializeComponent();
+                CheckLegacyFolderShown(Path.Combine(root, "a"));
+                CheckChangeFolder(Path.Combine(root, "b"));
+                CheckStartWithoutPacks(Path.Combine(root, "c"));
+                CheckMissingFolderRetry(Path.Combine(root, "d1"));
+                CheckMissingFolderChoose(Path.Combine(root, "d2"));
+                CheckMissingFolderUseDefault(Path.Combine(root, "d3"));
+                CheckMissingFolderRefusedDefault(Path.Combine(root, "d4"));
+                app.Shutdown();
+            }
+            catch (Exception error)
+            {
+                failure = ExceptionDispatchInfo.Capture(error);
+            }
+        });
+        thread.SetApartmentState(ApartmentState.STA);
+        thread.Start();
+        thread.Join();
+        failure?.Throw();
+        Console.WriteLine("Pack folder tab, change folder, start without packs and missing-folder choices passed.");
+    }
+
+    /// <summary>One window's data root, game folder and the calls its seams received.</summary>
+    private sealed class FolderUiCase
+    {
+        public string CaseRoot;
+        public string DataRoot;
+        public string GameFolder;
+        public string Archive;
+        public readonly List<string> Prompts = new();
+        public readonly List<string> Confirmations = new();
+        public readonly List<string> Messages = new();
+        public MainWindow Window;
+
+        public LauncherSettings SavedSettings()
+        {
+            return new SettingsManager(DataRoot, DataRoot).Current;
+        }
+    }
+
+    private static FolderUiCase PrepareCase(string caseRoot, string packFolder, bool installFixture)
+    {
+        var folderCase = new FolderUiCase
+        {
+            CaseRoot = caseRoot,
+            DataRoot = Path.Combine(caseRoot, "data"),
+            GameFolder = Path.Combine(caseRoot, "game"),
+            Archive = Path.Combine(caseRoot, "fixture.mw3pack")
+        };
+        Directory.CreateDirectory(folderCase.DataRoot);
+        // An existing game folder keeps startup from searching the PC for a real game.
+        Directory.CreateDirectory(folderCase.GameFolder);
+        BuildPreparedPack(folderCase.Archive);
+        if (installFixture)
+        {
+            new PackManager(folderCase.DataRoot).InstallPack(folderCase.Archive);
+        }
+
+        var settings = new SettingsManager(folderCase.DataRoot, folderCase.DataRoot);
+        settings.Current.GamePath = folderCase.GameFolder;
+        // A finished setup keeps the setup wizard from opening at startup.
+        settings.Current.InitialSetupCompleted = true;
+        settings.Current.PackFolder = packFolder;
+        settings.Current.ActivePacks = new List<string> { FixturePackId };
+        settings.Current.PackSelectionInitialized = true;
+        settings.Save();
+        return folderCase;
+    }
+
+    /// <summary>Opens a hidden window whose seams record their calls; the prompt seams are the caller's.</summary>
+    private static void OpenWindow(FolderUiCase folderCase,
+        Func<string, PackFolderMissingChoice> missingChoice = null,
+        Func<string> pickFolder = null, Func<string> defaultFolder = null, bool confirm = true)
+    {
+        var window = new MainWindow(folderCase.DataRoot)
+        {
+            ShowActivated = false,
+            ShowInTaskbar = false,
+            WindowStartupLocation = WindowStartupLocation.Manual,
+            Left = -10000,
+            Top = 100
+        };
+        window.ChoosePackFolderMissing = folder =>
+        {
+            folderCase.Prompts.Add(folder);
+            if (missingChoice == null) throw new Exception("The missing-folder prompt was not expected.");
+            return missingChoice(folder);
+        };
+        window.PickPackFolder = () =>
+        {
+            if (pickFolder == null) throw new Exception("The folder picker was not expected.");
+            return pickFolder();
+        };
+        window.DefaultPackFolder = () =>
+        {
+            if (defaultFolder == null) throw new Exception("The default folder was not expected.");
+            return defaultFolder();
+        };
+        window.ConfirmPackFolderChange = message =>
+        {
+            folderCase.Confirmations.Add(message);
+            return confirm;
+        };
+        window.ShowPackFolderMessage = (message, title) => folderCase.Messages.Add(message);
+        folderCase.Window = window;
+        window.Show();
+        WaitForIdle();
+    }
+
+    private static void CloseWindow(FolderUiCase folderCase)
+    {
+        folderCase.Window.Close();
+        // Closing queues a last row refresh; let it run while the case folders still exist.
+        WaitForIdle();
+    }
+
+    /// <summary>Runs queued window work such as Loaded and posted row refreshes.</summary>
+    private static void WaitForIdle()
+    {
+        Dispatcher.CurrentDispatcher.Invoke(() => { }, DispatcherPriority.ApplicationIdle);
+    }
+
+    private static PackManager WindowPackManager(MainWindow window)
+    {
+        var field = typeof(MainWindow).GetField("_packMgr", BindingFlags.Instance | BindingFlags.NonPublic);
+        Assert(field != null, "Missing MainWindow._packMgr.");
+        return (PackManager)field.GetValue(window);
+    }
+
+    private static string PackFolderText(MainWindow window)
+    {
+        return ((TextBlock)window.FindName("TxtPackFolder")).Text;
+    }
+
+    private static void ClickButton(MainWindow window, string name)
+    {
+        ((Button)window.FindName(name)).RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+    }
+
+    private static Dictionary<string, byte[]> SnapshotFiles(string folder)
+    {
+        return Directory.GetFiles(folder, "*", SearchOption.AllDirectories)
+            .ToDictionary(file => Path.GetRelativePath(folder, file), File.ReadAllBytes);
+    }
+
+    private static bool SameFiles(Dictionary<string, byte[]> before, Dictionary<string, byte[]> after)
+    {
+        var sameNames = before.Keys.OrderBy(name => name).SequenceEqual(after.Keys.OrderBy(name => name));
+        return sameNames && before.All(entry => entry.Value.AsSpan().SequenceEqual(after[entry.Key]));
+    }
+
+    // (a) An empty setting shows the data folder and the packs already installed there.
+    private static void CheckLegacyFolderShown(string caseRoot)
+    {
+        var folderCase = PrepareCase(caseRoot, string.Empty, installFixture: true);
+        OpenWindow(folderCase);
+        try
+        {
+            var window = folderCase.Window;
+            Assert(PackFolderText(window).Contains(folderCase.DataRoot),
+                "The tab did not show the data folder for an empty pack folder setting.");
+            Assert(WindowPackManager(window).Packs.Any(pack => pack.Id == FixturePackId),
+                "The installed fixture pack was not loaded from the data folder.");
+            var rows = ((ListView)window.FindName("ListPacks")).Items.Cast<PackContentRow>();
+            Assert(rows.Any(row => row.Manifest?.Id == FixturePackId),
+                "The installed fixture pack was not listed on the tab.");
+            Assert(folderCase.Prompts.Count == 0 && folderCase.Messages.Count == 0,
+                "An empty setting showed a pack folder prompt or message.");
+        }
+        finally
+        {
+            CloseWindow(folderCase);
+        }
+    }
+
+    // (b) Change Folder saves the new folder, starts empty there and leaves the old one alone.
+    private static void CheckChangeFolder(string caseRoot)
+    {
+        var folderCase = PrepareCase(caseRoot, string.Empty, installFixture: true);
+        var newFolder = Path.Combine(caseRoot, "new");
+        var confirmChange = false;
+        OpenWindow(folderCase, pickFolder: () => newFolder);
+        try
+        {
+            var window = folderCase.Window;
+            var oldMods = Path.Combine(folderCase.DataRoot, "mods");
+            var oldFiles = SnapshotFiles(oldMods);
+            Assert(oldFiles.Count > 0, "The old mods folder fixture is empty.");
+
+            // Cancelling the confirmation changes nothing.
+            window.ConfirmPackFolderChange = message =>
+            {
+                folderCase.Confirmations.Add(message);
+                return confirmChange;
+            };
+            ClickButton(window, "BtnChangePackFolder");
+            Assert(folderCase.Confirmations.Count == 1, "Change Folder did not ask for confirmation.");
+            Assert(folderCase.Confirmations[0].Contains(newFolder) &&
+                folderCase.Confirmations[0].Contains(folderCase.DataRoot),
+                "The confirmation did not name the new and the old folder.");
+            Assert(folderCase.SavedSettings().PackFolder == string.Empty && !Directory.Exists(newFolder),
+                "A cancelled change saved or created the pack folder.");
+
+            confirmChange = true;
+            ClickButton(window, "BtnChangePackFolder");
+            var saved = folderCase.SavedSettings();
+            Assert(saved.PackFolder == newFolder, "settings.json does not hold the new pack folder.");
+            Assert(saved.ActivePacks.Count == 0,
+                "Enabled packs missing from the new folder were not switched off.");
+            var manager = WindowPackManager(window);
+            Assert(manager.IsAvailable && manager.ModsRoot == Path.Combine(newFolder, "mods"),
+                "The window's pack manager did not move to the new folder.");
+            Assert(manager.Packs.Count == 0, "The new pack folder did not start empty.");
+            Assert(PackFolderText(window).Contains(newFolder), "The tab did not show the new folder.");
+            Assert(SameFiles(oldFiles, SnapshotFiles(oldMods)), "Changing the folder altered the old mods folder.");
+            Assert(folderCase.Messages.Count == 0, "Changing to a valid folder showed a message.");
+
+            var installed = manager.InstallPack(folderCase.Archive);
+            Assert(installed.DirectoryPath == Path.Combine(newFolder, "mods", FixturePackId),
+                "An install after the change did not land in the new folder.");
+            Assert(SameFiles(oldFiles, SnapshotFiles(oldMods)), "Installing after the change altered the old folder.");
+        }
+        finally
+        {
+            CloseWindow(folderCase);
+        }
+    }
+
+    // (c) Start without packs creates nothing, keeps the saved selection and refuses installs.
+    private static void CheckStartWithoutPacks(string caseRoot)
+    {
+        var missingParent = Path.Combine(caseRoot, "gone");
+        var missingFolder = Path.Combine(missingParent, "packs");
+        var folderCase = PrepareCase(caseRoot, missingFolder, installFixture: false);
+        OpenWindow(folderCase, missingChoice: _ => PackFolderMissingChoice.StartWithoutPacks);
+        try
+        {
+            var window = folderCase.Window;
+            Assert(folderCase.Prompts.SequenceEqual(new[] { missingFolder }),
+                "The missing-folder prompt did not name the saved folder once.");
+            Assert(!Directory.Exists(missingParent), "Starting without packs created the missing folder.");
+            var manager = WindowPackManager(window);
+            Assert(!manager.IsAvailable && manager.Packs.Count == 0, "Starting without packs listed packs.");
+            Assert(PackFolderText(window) == PacksOffText, "The tab did not say packs are off.");
+            var saved = folderCase.SavedSettings();
+            Assert(saved.ActivePacks.SequenceEqual(new[] { FixturePackId }) && saved.PackFolder == missingFolder,
+                "Starting without packs changed the saved pack selection or folder.");
+
+            var install = typeof(MainWindow).GetMethod("InstallPacksAsync", BindingFlags.Instance | BindingFlags.NonPublic);
+            Assert(install != null, "Missing MainWindow.InstallPacksAsync.");
+            var installTask = (Task<int>)install.Invoke(window, new object[] { new[] { folderCase.Archive } });
+            Assert(installTask.IsCompleted && installTask.Result == 0, "An install was not refused without packs.");
+            const string sharedMessage = "The pack folder is not available. Choose a folder on the MODS & PACKS tab.";
+            Assert(folderCase.Messages.SequenceEqual(new[] { sharedMessage }),
+                "The install refusal did not show the shared message.");
+            ClickButton(window, "BtnOpenModsFolder");
+            Assert(folderCase.Messages.Count == 2 && folderCase.Messages[1] == sharedMessage,
+                "Open Mods Folder did not refuse with the shared message.");
+            Assert(!Directory.Exists(missingParent) &&
+                folderCase.SavedSettings().ActivePacks.SequenceEqual(new[] { FixturePackId }),
+                "A refused action created the folder or changed the saved selection.");
+        }
+        finally
+        {
+            CloseWindow(folderCase);
+        }
+    }
+
+    // (d) Retry after the folder returns uses it without changing the setting.
+    private static void CheckMissingFolderRetry(string caseRoot)
+    {
+        var missingFolder = Path.Combine(caseRoot, "returns");
+        var folderCase = PrepareCase(caseRoot, missingFolder, installFixture: false);
+        OpenWindow(folderCase, missingChoice: folder =>
+        {
+            Directory.CreateDirectory(folder);
+            return PackFolderMissingChoice.Retry;
+        });
+        try
+        {
+            var manager = WindowPackManager(folderCase.Window);
+            Assert(folderCase.Prompts.Count == 1, "Retry with the folder back asked again.");
+            Assert(manager.IsAvailable && manager.ModsRoot == Path.Combine(missingFolder, "mods"),
+                "Retry did not use the returned folder.");
+            Assert(folderCase.SavedSettings().PackFolder == missingFolder, "Retry changed the saved folder.");
+            Assert(PackFolderText(folderCase.Window).Contains(missingFolder), "Retry did not show the folder.");
+        }
+        finally
+        {
+            CloseWindow(folderCase);
+        }
+    }
+
+    // (d) Choose another folder creates and saves the chosen folder without a confirmation.
+    private static void CheckMissingFolderChoose(string caseRoot)
+    {
+        var missingFolder = Path.Combine(caseRoot, "gone");
+        var chosenFolder = Path.Combine(caseRoot, "chosen");
+        var folderCase = PrepareCase(caseRoot, missingFolder, installFixture: false);
+        OpenWindow(folderCase, missingChoice: _ => PackFolderMissingChoice.Choose, pickFolder: () => chosenFolder);
+        try
+        {
+            var manager = WindowPackManager(folderCase.Window);
+            Assert(folderCase.Prompts.Count == 1 && Directory.Exists(chosenFolder) && !Directory.Exists(missingFolder),
+                "Choose did not create only the chosen folder.");
+            Assert(folderCase.SavedSettings().PackFolder == chosenFolder, "Choose did not save the chosen folder.");
+            Assert(manager.IsAvailable && manager.ModsRoot == Path.Combine(chosenFolder, "mods"),
+                "Choose did not use the chosen folder.");
+            Assert(folderCase.Confirmations.Count == 0 && folderCase.Messages.Count == 0,
+                "Choose showed a confirmation or message.");
+        }
+        finally
+        {
+            CloseWindow(folderCase);
+        }
+    }
+
+    // (d) Use the default folder creates and saves the injected default, never C:\Games.
+    private static void CheckMissingFolderUseDefault(string caseRoot)
+    {
+        var missingFolder = Path.Combine(caseRoot, "gone");
+        var defaultFolder = Path.Combine(caseRoot, "default", "Packs");
+        var folderCase = PrepareCase(caseRoot, missingFolder, installFixture: false);
+        OpenWindow(folderCase, missingChoice: _ => PackFolderMissingChoice.UseDefault,
+            defaultFolder: () => defaultFolder);
+        try
+        {
+            var manager = WindowPackManager(folderCase.Window);
+            Assert(folderCase.Prompts.Count == 1 && Directory.Exists(defaultFolder),
+                "Use the default folder did not create the default folder.");
+            Assert(folderCase.SavedSettings().PackFolder == defaultFolder,
+                "Use the default folder did not save the default folder.");
+            Assert(manager.IsAvailable && manager.ModsRoot == Path.Combine(defaultFolder, "mods"),
+                "Use the default folder did not use the default folder.");
+        }
+        finally
+        {
+            CloseWindow(folderCase);
+        }
+    }
+
+    // (d) A refused default shows the refusal and the prompt again; nothing is created.
+    private static void CheckMissingFolderRefusedDefault(string caseRoot)
+    {
+        var missingFolder = Path.Combine(caseRoot, "gone");
+        var folderCase = PrepareCase(caseRoot, missingFolder, installFixture: false);
+        var refusedDefault = Path.Combine(folderCase.GameFolder, "Packs");
+        var choices = new Queue<PackFolderMissingChoice>(new[]
+        {
+            PackFolderMissingChoice.UseDefault,
+            PackFolderMissingChoice.StartWithoutPacks
+        });
+        OpenWindow(folderCase, missingChoice: _ => choices.Dequeue(), defaultFolder: () => refusedDefault);
+        try
+        {
+            Assert(folderCase.Prompts.Count == 2 && folderCase.Messages.Count == 1,
+                "A refused default folder did not show its refusal and the prompt again.");
+            Assert(!Directory.Exists(refusedDefault) && !Directory.Exists(missingFolder),
+                "A refused default folder was created.");
+            Assert(folderCase.SavedSettings().PackFolder == missingFolder,
+                "A refused default folder was saved.");
+            Assert(!WindowPackManager(folderCase.Window).IsAvailable, "The session did not start without packs.");
+        }
+        finally
+        {
+            CloseWindow(folderCase);
+        }
     }
 
     private static void Assert(bool condition, string message)

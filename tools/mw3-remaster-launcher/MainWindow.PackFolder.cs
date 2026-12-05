@@ -1,0 +1,227 @@
+using System.Diagnostics.CodeAnalysis;
+using System.IO;
+using System.Windows;
+using Microsoft.Win32;
+using MW3RemasterLauncher.Core;
+
+namespace MW3RemasterLauncher;
+
+/// <summary>
+/// The MODS &amp; PACKS tab's pack folder: showing it, changing it ("start empty") and the
+/// prompt shown when a saved custom folder is missing at startup.
+/// </summary>
+public partial class MainWindow
+{
+    // These five fields are the folder dialog, the confirmation, the missing-folder prompt,
+    // the default folder and the message box used by the pack folder flows. They are public
+    // only because the launcher check project cannot see internal members; production code
+    // never replaces them. The checks replace them so no real dialog opens and no real
+    // C:\Games folder is used.
+    public Func<string?> PickPackFolder = null!;
+    public Func<string, bool> ConfirmPackFolderChange = null!;
+    public Func<string, PackFolderMissingChoice> ChoosePackFolderMissing = null!;
+    public Func<string> DefaultPackFolder = () => LauncherPaths.SuggestedPackDirectory();
+    public Action<string, string> ShowPackFolderMessage = null!;
+
+    private const string PacksOffText = "Pack folder not available — packs are off for this session";
+
+    // Set when the player chose "Start without packs". While it is set, the saved pack
+    // selection is never overwritten, so it returns when the folder is available again.
+    private bool _packsUnavailable;
+    private PackLibraryLocation _packLocation = null!;
+    private readonly ContentReportReader _contentReportReader = new();
+
+    /// <summary>Gives the pack folder seams their real dialogs; they need this window as owner.</summary>
+    private void InitializePackFolderPrompts()
+    {
+        PickPackFolder = PickPackFolderWithDialog;
+        ConfirmPackFolderChange = message => MessageBox.Show(this, message, "Change pack folder",
+            MessageBoxButton.OKCancel, MessageBoxImage.Question) == MessageBoxResult.OK;
+        ChoosePackFolderMissing = AskAboutMissingPackFolder;
+        ShowPackFolderMessage = (message, title) => MessageBox.Show(this, message, title,
+            MessageBoxButton.OK, MessageBoxImage.Information);
+    }
+
+    private string? PickPackFolderWithDialog()
+    {
+        var dialog = new OpenFolderDialog { Title = "Choose the pack folder" };
+        if (_packLocation.IsAvailable) dialog.InitialDirectory = _packLocation.Root;
+        return dialog.ShowDialog(this) == true ? dialog.FolderName : null;
+    }
+
+    private PackFolderMissingChoice AskAboutMissingPackFolder(string missingFolder)
+    {
+        var prompt = new PackFolderMissingWindow(missingFolder) { Owner = this };
+        prompt.ShowDialog();
+        return prompt.Choice;
+    }
+
+    /// <summary>
+    /// Resolves the saved pack folder and builds the MW3 pack manager for it. A missing custom
+    /// folder gives a manager in unavailable mode, which creates nothing on disk.
+    /// </summary>
+    [MemberNotNull(nameof(_packMgr), nameof(_packLocation))]
+    private void BuildPackManagers()
+    {
+        var previous = _packMgr;
+        if (previous != null)
+        {
+            // Unsubscribe first so the old manager's last report change does not redraw rows.
+            previous.ContentReportChanged -= OnPackContentReportChanged;
+            previous.SuspendContentReport("The pack folder changed.");
+        }
+
+        _packLocation = PackLibrary.Resolve(_settingsMgr.Current, _dataRoot);
+        PackManager manager;
+        if (_packLocation.IsAvailable)
+            manager = new PackManager(_dataRoot, packLibraryRoot: _packLocation.Root);
+        else
+            manager = PackManager.CreateUnavailable(_dataRoot);
+
+        // The report always names this manager's folder, even after a later rebuild.
+        manager.ConfigureContentReport(token => _contentReportReader.ReadAsync(
+            () => _nativeGameRunner.ContentReportCommand(_settingsMgr.Current.GamePath, manager.ModsRoot),
+            () => _launchPreparing || _nativeSessionActive || manager.EntryTicks.GameIsRunning, token));
+        manager.ContentReportChanged += OnPackContentReportChanged;
+        _packMgr = manager;
+        _libraryPackMgr = null;
+        UpdatePackFolderText();
+    }
+
+    private void OnPackContentReportChanged() => Dispatcher.BeginInvoke(new Action(DisplayPackRows));
+
+    /// <summary>Another game's packs live in the same library, or nowhere when it is unavailable.</summary>
+    private PackManager BuildOtherGamePackManager(string gameId)
+    {
+        if (_packLocation.IsAvailable)
+            return new PackManager(_dataRoot, gameId, packLibraryRoot: _packLocation.Root);
+        return PackManager.CreateUnavailable(_dataRoot, gameId);
+    }
+
+    private void UpdatePackFolderText()
+    {
+        TxtPackFolder.Text = _packLocation.IsAvailable ? "Pack folder: " + _packLocation.Root : PacksOffText;
+        TxtPackFolder.ToolTip = _packLocation.Root;
+    }
+
+    /// <summary>
+    /// Saves the enabled packs and marks the selection as made. In a session started without
+    /// packs this does nothing, because the empty list would replace the player's selection.
+    /// </summary>
+    private void SavePackSelection()
+    {
+        if (_packsUnavailable) return;
+        var settings = _settingsMgr.Current;
+        settings.ActivePacks = _packMgr.GetActivePackIds();
+        settings.PackSelectionInitialized = true;
+        var hasEnvironmentPack = _packMgr.Packs.Any(pack =>
+            pack.NativePayload?.Profile == "prepared-environment-v1");
+        settings.EnvironmentPackSelectionInitialized |= hasEnvironmentPack;
+        _settingsMgr.Save();
+    }
+
+    /// <summary>Shows the shared refusal and returns true while this session has no packs.</summary>
+    private bool RefuseWhilePacksUnavailable()
+    {
+        if (!_packsUnavailable) return false;
+        ShowPackFolderMessage(PackManager.UnavailableMessage, "Packs are off");
+        return true;
+    }
+
+    /// <summary>
+    /// Asks what to do while the saved custom folder is missing. Runs before the first pack
+    /// refresh, so nothing is created, installed or saved before the player chooses.
+    /// </summary>
+    private void ResolveMissingPackFolder()
+    {
+        while (_packLocation.IsCustom && !_packLocation.IsAvailable)
+        {
+            var choice = ChoosePackFolderMissing(_packLocation.Root);
+            switch (choice)
+            {
+                case PackFolderMissingChoice.Retry:
+                    BuildPackManagers();
+                    break;
+                case PackFolderMissingChoice.Choose:
+                    var chosenFolder = PickPackFolder();
+                    if (chosenFolder != null) TryUsePackFolder(chosenFolder);
+                    break;
+                case PackFolderMissingChoice.UseDefault:
+                    TryUsePackFolder(DefaultPackFolder());
+                    break;
+                default:
+                    _packsUnavailable = true;
+                    UpdatePackFolderText();
+                    return;
+            }
+        }
+    }
+
+    private void BtnChangePackFolder_Click(object sender, RoutedEventArgs e)
+    {
+        if (_nativeSessionActive || _assetInstallActive || _launchPreparing) return;
+        var chosenFolder = PickPackFolder();
+        if (chosenFolder == null) return;
+        if (!IsAcceptablePackFolder(chosenFolder)) return;
+
+        var oldFolder = _packLocation.Root;
+        var confirmation =
+            "The launcher will use " + chosenFolder + " for packs.\n\n" +
+            "Packs already in that folder will be used.\n" +
+            "The old folder " + oldFolder + " is left untouched.\n" +
+            "Enabled packs that are not in the new folder are switched off.";
+        if (!ConfirmPackFolderChange(confirmation)) return;
+
+        if (!SwitchPackFolder(chosenFolder)) return;
+        _packMgr.RefreshPacks(_settingsMgr.Current.ActivePacks);
+        SavePackSelection();
+        RefreshPackLibrary();
+        UpdateSummaryDisplay();
+    }
+
+    /// <summary>Validates and switches to a folder chosen at the missing-folder prompt.</summary>
+    private void TryUsePackFolder(string chosenFolder)
+    {
+        if (IsAcceptablePackFolder(chosenFolder)) SwitchPackFolder(chosenFolder);
+    }
+
+    private bool IsAcceptablePackFolder(string chosenFolder)
+    {
+        var refusal = PackLibrary.ValidateChoice(chosenFolder, _dataRoot, _basePath,
+            _settingsMgr.Current.GamePath, _packLocation.Root);
+        if (refusal == null) return true;
+        ShowPackFolderMessage(refusal, "Cannot use this pack folder");
+        return false;
+    }
+
+    /// <summary>
+    /// Creates the chosen folder, saves it and rebuilds the pack managers. The game gate keeps
+    /// a game session or pack install from starting while the folder changes.
+    /// </summary>
+    private bool SwitchPackFolder(string chosenFolder)
+    {
+        var previousFolderSetting = _settingsMgr.Current.PackFolder;
+        try
+        {
+            using var gameGate = GameUpdateGate.Acquire(_dataRoot);
+            Directory.CreateDirectory(chosenFolder);
+            _settingsMgr.Current.PackFolder = PackLibrary.NormalizeForSettings(chosenFolder, _dataRoot);
+            // Build before saving: if the new folder cannot hold a pack library, the saved
+            // setting must still name the folder that works.
+            BuildPackManagers();
+            _settingsMgr.Save();
+            _packsUnavailable = false;
+            return true;
+        }
+        catch (Exception error) when (error is InvalidOperationException or IOException or
+            UnauthorizedAccessException or InvalidDataException)
+        {
+            // Go back to the previous folder so the window is never left with a manager for
+            // one folder and a setting that names another.
+            _settingsMgr.Current.PackFolder = previousFolderSetting;
+            BuildPackManagers();
+            ShowPackFolderMessage(error.Message, "Cannot change pack folder");
+            return false;
+        }
+    }
+}

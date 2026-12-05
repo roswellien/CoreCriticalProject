@@ -88,6 +88,11 @@ if (args.Length == 1 && args[0] == "--pack-library-only")
     PackLibraryChecks.Run();
     return;
 }
+if (args.Length == 2 && args[0] == "--check-pack-folder-ui")
+{
+    PackLibraryChecks.RunFolderUi(args[1]);
+    return;
+}
 if (args.Length == 1 && args[0] == "--pack-entry-ticks-only") { PackEntryTickChecks.Run(); return; }
 if (args.Length == 1 && args[0] == "--content-report-only") { await ContentReportChecks.Run(); return; }
 if (args.Length == 2 && args[0] == "--check-pack-rows") { ContentReportChecks.RunPackRows(args[1]); return; }
@@ -512,6 +517,8 @@ try
     var tempHeadlights = tempUi.CreateSubdirectory("headlights");
     var tempControls = tempUi.CreateSubdirectory("controls");
     GraphicsSetupUiChecks.RunControlsAndHeadlights(tempHeadlights.FullName, tempControls.FullName);
+    var tempPackFolder = tempUi.CreateSubdirectory("pack-folder");
+    PackLibraryChecks.RunFolderUi(tempPackFolder.FullName);
 }
 finally { tempUi.Delete(recursive: true); }
 ControllerChecks.Run();

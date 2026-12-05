@@ -26,7 +26,8 @@ namespace MW3RemasterLauncher.Core
     {
         private readonly string _modsRoot;
         private readonly string _dataRoot;
-        private const string UnavailableMessage =
+        // Internal so the launcher window can show the same refusal before calling the manager.
+        internal const string UnavailableMessage =
             "The pack folder is not available. Choose a folder on the MODS & PACKS tab.";
         private readonly PackVisualsList? _visuals;
         public PackEntryTicks EntryTicks { get; }
