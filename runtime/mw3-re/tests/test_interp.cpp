@@ -1004,6 +1004,9 @@ TEST(scene_walk_zoom_camera_marks_the_world_horizon_as_sky) {
     zcls::interp::clear();
     zcls::update_changed();
     zcls::Node *world_node = make_world_node();
+    zcls::world_set_origin(world_node, -50.0f, 50.0f);
+    zcls::world_set_size(world_node, 100.0f, -100.0f);
+    zcls::world_make_grid(world_node, 100.0f, -100.0f);
     zcls::Node *other_world_node = make_world_node();
     zcls::Node *player_camera = make_camera(world_node);
     zcls::Node *zoom_camera = make_camera(world_node);
@@ -1026,6 +1029,7 @@ TEST(scene_walk_zoom_camera_marks_the_world_horizon_as_sky) {
     zcls::Node *marker = zcls::object3d_create();
     zcls::camera_set_horizon(player_camera, horizon_node);
     zcls::camera_set_horizon(worldless_donor, ordinary_node);
+    zcls::world_link(world_node, horizon_node, -1, -1);
 
     // All three roots draw a child whose pre-draw hook reads the inherited sky marker.
     for (zcls::Node *root : {horizon_node, secondary_horizon, ordinary_node})
@@ -1037,9 +1041,14 @@ TEST(scene_walk_zoom_camera_marks_the_world_horizon_as_sky) {
         node->put<float>(0x70, 1.0f);
         node->put<uint32_t>(0x2c, node->get<uint32_t>(0x2c) & ~1u);
     }
+    // Following the player camera invalidates the sphere, so give the model-free
+    // horizon bounds that keep it visible when the walk rebuilds the sphere.
+    const float horizon_bounds[6] = {-1.0f, -1.0f, -11.0f, 1.0f, 1.0f, -9.0f};
+    std::memcpy(horizon_node->raw + 0x74, horizon_bounds, sizeof horizon_bounds);
+    horizon_node->set_flags(horizon_node->flags() | 0x100u);
     marker->put<uint32_t>(0x2c, marker->get<uint32_t>(0x2c) | 0x20u);
     {
-        // Preserve the camera and renderer state changed by render_subtree.
+        // Preserve the camera and renderer state changed by the walks.
         zcls::interp::PhotoDrawScope restore_draw_state(0.0f);
         zcls::SceneWalk &walk = zcls::scene_walk();
         walk.pre = note_sky_marker;
@@ -1056,8 +1065,7 @@ TEST(scene_walk_zoom_camera_marks_the_world_horizon_as_sky) {
             zmth::pop();
             EXPECT(g_sky_marker_draws == before_direct + 1);
             EXPECT(!g_sky_cache_seen);
-            const bool direct_sky = g_sky_seen;
-            EXPECT(direct_sky == expected_sky);
+            EXPECT(g_sky_seen == expected_sky);
             EXPECT(!zvid::draw_state().native_sky);
 
             if (!zcls::camera_world(camera)) return;
@@ -1065,7 +1073,7 @@ TEST(scene_walk_zoom_camera_marks_the_world_horizon_as_sky) {
             EXPECT(zcls::render_subtree(camera, root, 1) == 0);
             EXPECT(g_sky_marker_draws == before_cached + 1);
             EXPECT(g_sky_cache_seen);
-            EXPECT(g_sky_seen == direct_sky);
+            EXPECT(g_sky_seen == expected_sky);
             EXPECT(!zvid::draw_state().native_sky);
         };
         check_draw(zoom_camera, horizon_node, true);
@@ -1074,12 +1082,24 @@ TEST(scene_walk_zoom_camera_marks_the_world_horizon_as_sky) {
         check_draw(zoom_camera, secondary_horizon, true);
         check_draw(zoom_camera, ordinary_node, false);
         check_draw(other_world_camera, horizon_node, false);
+        check_draw(player_camera, horizon_node, true);
         check_draw(player_camera, secondary_horizon, false);
         check_draw(worldless_camera, ordinary_node, false);
+        zcls::camera_set_horizon(worldless_camera, horizon_node);
+        check_draw(worldless_camera, horizon_node, true);
+
+        const int before_world = g_sky_marker_draws;
+        EXPECT(zcls::render_world(zoom_camera, 0) == 0);
+        EXPECT(g_sky_marker_draws == before_world + 1);
+        EXPECT(g_sky_cache_seen);
+        EXPECT(g_sky_seen);
+        EXPECT(!zvid::draw_state().native_sky);
+
         // Drop the fixture's light owner before the scope restores the prior light list.
         zmod::retire_world_lights(static_cast<zcls::World *>(world_node->data));
     }
     zcls::interp::clear();
+    zcls::world_remove_child(world_node, horizon_node);
     for (zcls::Node *root : {horizon_node, secondary_horizon, ordinary_node})
         zcls::node_unlink(root, marker);
     zcls::node_delete(marker);

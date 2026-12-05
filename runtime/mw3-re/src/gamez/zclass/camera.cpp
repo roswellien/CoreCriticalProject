@@ -1203,16 +1203,14 @@ static bool visit_borrowed_horizons(const Node* world, Match match) {
 // only compares pointers, and direct draws outside the walk use live cameras.
 class WalkSkyScope {
  public:
-  explicit WalkSkyScope(const Camera* camera) : camera_(camera), previous_(g_walk.sky_scope) {
+  explicit WalkSkyScope(const Camera* camera)
+      : camera_(camera), previous_(g_walk.sky_scope), own_horizon_(camera->nodes[2]) {
     const Node* world = camera->nodes[0];
-    if (world) {
-      own_horizon_ = camera->nodes[2];
-      if (!own_horizon_) {
-        visit_borrowed_horizons(world, [this](Node* horizon) {
-          borrowed_horizons_.push_back(horizon);
-          return false;
-        });
-      }
+    if (!own_horizon_ && world) {
+      visit_borrowed_horizons(world, [this](Node* horizon) {
+        borrowed_horizons_.push_back(horizon);
+        return false;
+      });
     }
     g_walk.sky_scope = this;
   }
@@ -1230,7 +1228,7 @@ class WalkSkyScope {
  private:
   const Camera* camera_;
   const WalkSkyScope* previous_;
-  const Node* own_horizon_ = nullptr;
+  const Node* own_horizon_;
   std::vector<Node*> borrowed_horizons_;
 };
 
@@ -1241,10 +1239,10 @@ static bool is_walk_sky_node(const Node* node) {
     return g_walk.sky_scope->contains(node);
 
   // Direct render_node callers can supply a camera without starting a walk.
-  const Node* world = camera->nodes[0];
-  if (!world) return false;
   const Node* own_horizon = camera->nodes[2];
   if (own_horizon) return node == own_horizon;
+  const Node* world = camera->nodes[0];
+  if (!world) return false;
   return visit_borrowed_horizons(world, [node](const Node* horizon) { return node == horizon; });
 }
 
