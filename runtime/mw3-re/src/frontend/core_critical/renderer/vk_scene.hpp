@@ -56,6 +56,7 @@
 #include "preload_budget.hpp"
 #include "renderer_bridge_config.hpp"
 #include "resource_timing.hpp"
+#include "shadow_anchor.hpp"
 #include "status_model_fit.hpp"
 #include "sun_lighting.hpp"
 #include "sun_model_vert.h"
@@ -3321,13 +3322,11 @@ private:
   };
   mw34::sun::ShadowView lastShadowView;
   unsigned scenesSinceShadow{~0u};
-  // Scenes since a batch with a world receiver (a TL draw or a GPU world
-  // draw) was seen; ~0u before the first one. See prepare_shadow.
-  unsigned scenesSinceWorldReceiver{~0u};
-  // That batch's camera, and whether that batch built a map of its own
-  // (false while it only reused one).
+  // Per-batch choice between reusing the map and building one (see
+  // shadow_anchor.hpp), and the camera of the latest batch that held the
+  // world, which objects-only batches build around.
+  mw34::sun::ShadowAnchor shadowAnchor;
   mw34::sun::Tl lastWorldCamera{};
-  bool worldReceiverBuiltMap{};
   VkImage shadowImage{};
   VkDeviceMemory shadowMemory{};
   VkImageView shadowView{};
@@ -3516,8 +3515,7 @@ private:
     // samples the latest map with that map's exact sun transform.
     if (scenesSinceShadow != ~0u)
       ++scenesSinceShadow;
-    if (scenesSinceWorldReceiver != ~0u)
-      ++scenesSinceWorldReceiver;
+    shadowAnchor.begin_scene();
     auto reuse = [&] {
       if (scenesSinceShadow <= 8) {
         frame.active = frame.reused = true;
@@ -3528,52 +3526,46 @@ private:
     };
     // The region follows the world camera. A lit TL receiver carries it
     // directly; otherwise a GPU model draw's view stands in, a world draw
-    // (terrain) before an object draw (mechs, props).
+    // (terrain) before an object draw (mechs, props). Sky and haze draws
+    // (d.sky) are skipped: apply_atmosphere gave them a view borrowed from a
+    // nearby receiver, often a mech, so they say nothing about whether this
+    // batch holds the world.
+    using Anchor = mw34::sun::ShadowAnchor;
+    const auto choice = Anchor::choose_view(s.draws.size(), [&](std::size_t at) {
+      const auto &d = s.draws[at];
+      if (!sun_lit(d) || d.sky)
+        return Anchor::DrawRole::none;
+      if (d.sun_tl)
+        return Anchor::DrawRole::tl_receiver;
+      if (d.model)
+        return d.model->world ? Anchor::DrawRole::gpu_world : Anchor::DrawRole::gpu_object;
+      return Anchor::DrawRole::none;
+    });
+    Anchor::Batch batch = choice.batch;
     const mw34::sun::Tl *camera = nullptr;
     std::optional<mw34::sun::Tl> model_view;
-    bool world_receiver = false;
-    for (const auto &d : s.draws) {
-      if (!sun_lit(d))
-        continue;
-      if (d.sun_tl) {
-        camera = d.sun_tl.get();
-        world_receiver = true;
-        break;
-      }
-      if (d.model && !world_receiver && (!model_view || d.model->world)) {
-        if (auto view = model_tl_view(*d.model)) {
-          model_view = view;
-          world_receiver = d.model->world;
-        }
+    if (choice.draw != Anchor::kNoDraw) {
+      const auto &chosen = s.draws[choice.draw];
+      if (chosen.sun_tl) {
+        camera = chosen.sun_tl.get();
+      } else {
+        model_view = model_tl_view(*chosen.model);
+        if (model_view)
+          camera = &*model_view;
+        else
+          batch = Anchor::Batch::no_view;  // a degenerate transform gives no camera
       }
     }
-    if (!camera && !model_view)
+    // See shadow_anchor.hpp for why objects-only batches (the damage
+    // schematic's mech, or the player's mech in a scene of its own) reuse
+    // the world's map or build around the world camera.
+    const Anchor::Action action = shadowAnchor.choose(batch);
+    if (action == Anchor::Action::reuse)
       return reuse();
-    if (!camera)
-      camera = &*model_view;
-    if (world_receiver) {
-      scenesSinceWorldReceiver = 0;
+    if (batch == Anchor::Batch::world)
       lastWorldCamera = *camera;
-      worldReceiverBuiltMap = false;
-    } else if (scenesSinceWorldReceiver <= 8) {
-      // A batch of GPU object draws alone, with the world drawn in another
-      // EndScene batch: the damage schematic's mech, or in partial geometry
-      // the player's mech when MW3 ends a scene between it and the terrain.
-      // When the world batch built a map, this batch takes it like any other
-      // batch without a camera reference. Building one from its own view
-      // would make the mech the only caster and shade it with its own
-      // shadow, which legacy (no GPU casters) never shows: in c1m1 at dusk
-      // the mech fell from 32 to 18 mean brightness against legacy's 33
-      // (#788). When the world batch had no casters, this batch's casters
-      // are the only ones, so it builds the map, but around the world
-      // camera; the world batch then samples it, as for Big Lake's
-      // receiver-only terrain scenes.
-      if (worldReceiverBuiltMap)
-        return reuse();
+    if (action == Anchor::Action::build_world_view)
       camera = &lastWorldCamera;
-    }
-    // Scenes with no world receivers at all, such as a GPU-only view, build
-    // their own map from their own view.
     const auto &m = camera->camera_world;
     std::array<double, 3> centre{m[3], m[7], m[11]};
     const double fx = m[2], fz = m[10], fl = std::sqrt(fx * fx + fz * fz);
@@ -3636,8 +3628,7 @@ private:
     if (frame.active) {
       lastShadowView = frame.view;
       scenesSinceShadow = 0;
-      if (world_receiver)
-        worldReceiverBuiltMap = true;
+      shadowAnchor.map_built(action);
     }
     if (frame.active &&
         (sun_shadow_scenes < 3 || sun_shadow_scenes % 600 == 0)) {
