@@ -4,6 +4,7 @@
 
 #include "frontend/sdl/sdl_child.h"
 #include "frontend/sdl/sdl_platform.h"
+#include "frontend/sdl/sun_test_option.h"
 #include "gamez/zclass/cls_data.h"
 #include "gamez/zclass/camera.h"
 #include "gamez/zclass/cls_world.h"
@@ -28,6 +29,7 @@
 #include "renderer/campaign_environment_policy.hpp"
 #include "renderer/campaign_lighting.hpp"
 #include "renderer/campaign_sun_settings.hpp"
+#include "renderer/terrain_albedo.hpp"
 #include "renderer/effect_light_observations.hpp"
 #include "renderer/effect_lighting_stage.inc"
 #include "renderer/material_normals.hpp"
@@ -502,6 +504,101 @@ void check_menu_background_gpu(SDL_Window *window, sdlfe::RendererBackend backen
     renderer->release_texture(hd_texture);
   }
   require(SDL_SetWindowSize(window, 32, 32) && SDL_SyncWindow(window), SDL_GetError());
+}
+
+void check_hemisphere_mid_scene_flush(SDL_Window *window, sdlfe::RendererBackend backend) {
+  struct RestoreView {
+    zmth::Projection projection = zmth::projection();
+    zmth::Mat34 camera = zmth::view().camera;
+    ~RestoreView() {
+      zmth::projection() = projection;
+      zmth::view().camera = camera;
+    }
+  } restore;
+  const float world[] = {1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0};
+  const float camera[] = {1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 3, 0};
+  zmth::view().camera = {{1, 0, 0, 0, 1, 0, 0, 0, 1, 0, -3, 0}};
+  auto &projection = zmth::projection();
+  projection = {};
+  projection.near_z = 1;
+  projection.far_z = 100;
+  projection.fx_near = projection.fy_near = projection.cx = projection.cy = 16;
+  // Two draws contribute 72 square units each. Only their combined area
+  // qualifies, so losing either packet prevents publication.
+  const float positions[] = {-6, 0, 10, 6, 0, 10, -6, 0, 22};
+  const std::uint32_t corners[] = {2, 1, 0};
+  const auto resource = cc::geometry::register_resource(
+      positions, 3, nullptr, 0, {{3, corners}});
+  // The blue packet has the same area, split between a two-sided fan and
+  // an even strip in the same draw range. Both windings must contribute.
+  const float merged_positions[] = {
+      -6, 0, 10, 0, 0, 10, -6, 0, 22,
+       0, 0, 10, 0, 0, 16,  6, 0, 10, 6, 0, 16,
+  };
+  const std::uint32_t strip_corners[] = {6, 5, 4, 3};
+  const auto merged = cc::geometry::register_resource(
+      merged_positions, 7, nullptr, 0,
+      {{3, corners, nullptr, nullptr, false, true, 0},
+       {4, strip_corners, nullptr, nullptr, true, true, 0}});
+  require(merged->ranges.size() == 1 && merged->ranges[0].count == 9,
+          "Hemisphere fixture must merge the fan and strip into one draw range");
+  platform::ModelDrawContext context{};
+  context.ordinary = true;
+  context.opacity = 1;
+  context.model_to_camera = camera;
+  context.model_to_world = world;
+  context.near_z = projection.near_z;
+  context.clip_near = projection.near_z;
+  context.far_z = projection.far_z;
+  context.fx_near = context.fy_near = context.cx = context.cy = 16;
+  for (const std::string_view mode : {"legacy", "partial", "gpu", "cpu-reference"}) {
+    sdlfe::CoreCriticalAssets assets;
+    assets.lighting = "flat";
+    assets.geometry = mode;
+    assets.dynamic_lighting_explicit = true;
+    assets.dynamic_lighting = false;
+    auto renderer = make_check_renderer(window, backend, {}, assets);
+    renderer->mission_scene_changed({1, 1}, true);
+    renderer->set_viewport(0, 0, 32, 32);
+    const std::uint8_t red[] = {255, 0, 0, 255};
+    const std::uint8_t blue[] = {0, 0, 255, 255};
+    mw34::materials::set_active_surface_key({1, 1, 1, 1001});
+    const int red_texture = renderer->create_named_texture("flush-red", 1, 1, red, 1);
+    mw34::materials::set_active_surface_key({1, 1, 1, 1002});
+    const int blue_texture = renderer->create_named_texture("flush-blue", 1, 1, blue, 1);
+    mw34::materials::clear_active_surface_key();
+    const auto draw = [&](int texture, const std::shared_ptr<const cc::geometry::Resource> &mesh) {
+      if (mode == "legacy") {
+        platform::TLVertex vertices[3]{};
+        for (int index = 0; index < 3; ++index) {
+          const auto *position = positions + 3 * index;
+          const float depth = 1.f / position[2];
+          vertices[index] = {16 + 16 * position[0] * depth, 16 + 16 * 3 * depth,
+                             depth, depth, 0xffffffff, 0, 0, 0};
+        }
+        platform::DrawState state{};
+        state.texture = texture;
+        renderer->draw(platform::Primitive::kFan, vertices, 3, state);
+      } else {
+        require(renderer->submit_model_geometry(mesh, context, {{texture}}, {}) ==
+                    cc::geometry::Submission::submitted,
+                "Hemisphere fixture must use the native geometry handoff");
+      }
+    };
+    renderer->begin_scene();
+    draw(red_texture, resource);
+    renderer->flush();
+    draw(blue_texture, merged);
+    require(!cc_mw3_re::testing::displayed_ground_albedo(*renderer),
+            "A split scene must keep its current lighting until it ends");
+    renderer->end_scene();
+    const auto measured = cc_mw3_re::testing::displayed_ground_albedo(*renderer);
+    require(measured && std::abs((*measured)[0] - .5f) < 1e-5 &&
+                (*measured)[1] == 0 && std::abs((*measured)[2] - .5f) < 1e-5,
+            "Both sides of a mid-scene flush must contribute the same world area in every mode");
+  }
+  std::fprintf(stderr, "check_hemisphere_mid_scene_flush: passed (4 geometry modes, render thread %s)\n",
+               threaded_checks ? "on" : "off");
 }
 
 void check_scene(SDL_Window *window, sdlfe::RendererBackend backend) {
@@ -4150,10 +4247,383 @@ void check_prepared(SDL_Window *window, sdlfe::RendererBackend backend,
 #include "ultrawide_checks.inc"
 #include "lens_flare_checks.inc"
 
+void check_hemisphere_colours() {
+  using namespace mw34::campaign;
+  // c1m1: w = (30 - 7) / 25 = .92, sky mix = .15 + .3 * .92 = .426.
+  // c1m2: w = (30 - 25) / 25 = .2, sky mix = .15 + .3 * .2 = .21.
+  // Neutral sun RGB is (1, .96, .86); expected values use double arithmetic
+  // from the authored mission inputs, independently of the tint helper.
+  const std::array<double, 3> dusk_tint{
+      .42 + (1.0 - .42) * .426,
+      .32 + (.45 / .96 - .32) * .426,
+      .55 + (.20 / .86 - .55) * .426};
+  const std::array<double, 3> night_tint{
+      .18 + (.46 - .18) * .21,
+      .22 + (.56 / .96 - .22) * .21,
+      .32 + (.74 / .86 - .32) * .21};
+  const double dusk_luminance = .2126 * .42 + .7152 * .32 + .0722 * .55;
+  const double night_luminance = .2126 * .18 + .7152 * .22 + .0722 * .32;
+  const double dusk_scale = dusk_luminance /
+      (.2126 * dusk_tint[0] + .7152 * dusk_tint[1] + .0722 * dusk_tint[2]);
+  const double night_scale = night_luminance /
+      (.2126 * night_tint[0] + .7152 * night_tint[1] + .0722 * night_tint[2]);
+  // sin(7 degrees) = .12186934340514748; sin(25 degrees) = .42261826174069944.
+  // Linear albedo (.25, .50, .75) reflects uncapped sun plus the computed sky.
+  // Test ambient and sky gain feed both fills; ground gain scales the reflection.
+  const struct {
+    const char *mission_id;
+    mw34::sun::TestOverride test_override;
+    float sky_gain, ground_gain;
+    std::array<double, 3> sky, ground;
+    double up_luminance;
+  } cases[] = {
+      {"c1m1", {true, 1.80f, .15f, 2.f}, 1.f, 1.f,
+       {1.0 * dusk_tint[0] * dusk_scale * .15,
+        1.0 * dusk_tint[1] * dusk_scale * .15,
+        1.0 * dusk_tint[2] * dusk_scale * .15},
+       {1.0 * .25 * (1.0 * 1.80 * .12186934340514748 +
+            1.0 * dusk_tint[0] * dusk_scale * .15),
+        1.0 * .50 * (.45 * 1.80 * .12186934340514748 +
+            1.0 * dusk_tint[1] * dusk_scale * .15),
+        1.0 * .75 * (.20 * 1.80 * .12186934340514748 +
+            1.0 * dusk_tint[2] * dusk_scale * .15)},
+       .15 * dusk_luminance},
+      {"c1m2", {true, .60f, .09f, 2.f}, 1.f, 1.f,
+       {1.0 * night_tint[0] * night_scale * .09,
+        1.0 * night_tint[1] * night_scale * .09,
+        1.0 * night_tint[2] * night_scale * .09},
+       {1.0 * .25 * (.46 * .60 * .42261826174069944 +
+            1.0 * night_tint[0] * night_scale * .09),
+        1.0 * .50 * (.56 * .60 * .42261826174069944 +
+            1.0 * night_tint[1] * night_scale * .09),
+        1.0 * .75 * (.74 * .60 * .42261826174069944 +
+            1.0 * night_tint[2] * night_scale * .09)},
+       .09 * night_luminance},
+      {"c1m1", {true, 1.80f, .15f, 2.f}, .5f, .25f,
+       {.5 * dusk_tint[0] * dusk_scale * .15,
+        .5 * dusk_tint[1] * dusk_scale * .15,
+        .5 * dusk_tint[2] * dusk_scale * .15},
+       {.25 * .25 * (1.0 * 1.80 * .12186934340514748 +
+            .5 * dusk_tint[0] * dusk_scale * .15),
+        .25 * .50 * (.45 * 1.80 * .12186934340514748 +
+            .5 * dusk_tint[1] * dusk_scale * .15),
+        .25 * .75 * (.20 * 1.80 * .12186934340514748 +
+            .5 * dusk_tint[2] * dusk_scale * .15)},
+       .5 * .15 * dusk_luminance}};
+  mw34::sun::Settings base{};
+  base.enabled = true;
+  const std::array<float, 12> identity_normal{
+      1.f, 0.f, 0.f, 0.f, 0.f, 1.f, 0.f, 0.f, 0.f, 0.f, 1.f, 0.f};
+  for (const auto &test : cases) {
+    auto settings = mission_sun_settings(base, resolve_mission_lighting(test.mission_id),
+                                         true, false, nullptr, test.mission_id);
+    require(mw34::sun::apply_test_override(settings, test.test_override,
+                                           test.mission_id, true),
+            "Hemisphere check must use the mission's test override");
+    settings.hemisphere = true;
+    settings.hemisphere_sky_gain = test.sky_gain;
+    settings.hemisphere_ground_gain = test.ground_gain;
+    settings.ground_albedo_known = true;
+    settings.ground_albedo = {.25f, .50f, .75f};
+    mw34::sun::hemisphere_colours(settings);
+    require(settings.hemisphere, "Outdoor known-albedo fill must remain enabled");
+    const auto uniform = mw34::sun::uniform(identity_normal, settings);
+    for (unsigned channel = 0; channel < 3; ++channel) {
+      require(std::abs(settings.hemisphere_sky[channel] - test.sky[channel]) < 1e-6 &&
+                  std::abs(settings.hemisphere_ground[channel] - test.ground[channel]) < 1e-6,
+              "Hemisphere colours differ from hand-computed c1m1/c1m2 values");
+      require(uniform.ambient[channel] == settings.hemisphere_sky[channel] &&
+                  uniform.hemisphere[channel] == settings.hemisphere_ground[channel],
+              "Hemisphere uniform must carry sky and ground without rescaling");
+    }
+    require(uniform.ambient[3] == 0.f && uniform.hemisphere[3] == 1.f,
+            "Hemisphere packing must preserve ambient debug state and enable the fill");
+    const double up_luminance = .2126 * uniform.ambient[0] +
+        .7152 * uniform.ambient[1] + .0722 * uniform.ambient[2];
+    require(std::abs(up_luminance - test.up_luminance) < 1e-6,
+            "Up-facing hemisphere luminance must follow test ambient and sky gain");
+  }
+  {
+    auto settings = mission_sun_settings(base, resolve_mission_lighting("c1m1"),
+                                         true, false, nullptr, "c1m1");
+    settings.hemisphere = true;
+    settings.ground_albedo_known = true;
+    settings.ground_albedo = {.25f, .50f, .75f};
+    require(mw34::sun::apply_test_override(settings, {true, 5.20f, .005f, 4.f},
+                                           "c1m1", true),
+            "Low-ambient hemisphere check must apply the sun test override");
+    mw34::sun::hemisphere_colours(settings);
+    auto unit_strength = settings;
+    unit_strength.strength = 1.f;
+    mw34::sun::hemisphere_colours(unit_strength);
+    require(settings.hemisphere_sky == unit_strength.hemisphere_sky,
+            "Sun strength must not change the hemisphere sky");
+    for (unsigned channel = 0; channel < 3; ++channel) {
+      const double expected_bounce_delta =
+          double(settings.hemisphere_ground_gain) * settings.ground_albedo[channel] *
+          settings.color[channel] * (5.20 - 1.0) * .12186934340514748;
+      require(std::abs(settings.hemisphere_ground[channel] -
+                       unit_strength.hemisphere_ground[channel] - expected_bounce_delta) < 1e-6,
+              "Ground bounce must scale with uncapped sun strength");
+    }
+    auto higher_ambient = settings;
+    higher_ambient.ambient = .25f;
+    mw34::sun::hemisphere_colours(higher_ambient);
+    for (unsigned channel = 0; channel < 3; ++channel) {
+      require(settings.hemisphere_sky[channel] < higher_ambient.hemisphere_sky[channel] &&
+                  settings.hemisphere_ground[channel] < higher_ambient.hemisphere_ground[channel],
+              "Low test ambient must lower both hemisphere sky and ground");
+    }
+  }
+  std::fprintf(stderr, "check_hemisphere_colours: passed\n");
+}
+
+void check_hemisphere_interior() {
+  using namespace mw34::campaign;
+  mw34::sun::Settings base{};
+  base.enabled = true;
+  for (const char *mission_id : {"c1m1", "c2m2", "c2m4", "c3m5"}) {
+    auto settings = mission_sun_settings(base, resolve_mission_lighting(mission_id),
+                                         true, false, nullptr, mission_id);
+    // An outdoor profile with an Interior source isolates the source gate
+    // from the sealed missions' zero directional strength.
+    if (std::string_view(mission_id) == "c1m1")
+      settings.sky_source = static_cast<float>(SkySource::Interior);
+    require(settings.sky_source == static_cast<float>(SkySource::Interior),
+            "Interior hemisphere check requires an Interior sky source");
+    settings.hemisphere = true;
+    settings.ground_albedo_known = true;
+    settings.ground_albedo = {.25f, .50f, .75f};
+    mw34::sun::hemisphere_colours(settings);
+    const auto uniform = mw34::sun::uniform({}, settings);
+    const std::array<float, 4> expected_ambient{
+        settings.ambient * settings.ambient_color[0],
+        settings.ambient * settings.ambient_color[1],
+        settings.ambient * settings.ambient_color[2], 0.f};
+    require(!settings.hemisphere && uniform.ambient == expected_ambient &&
+                uniform.hemisphere == std::array<float, 4>{},
+            "Interior and sealed missions must keep flat ambient with the request on");
+  }
+  std::fprintf(stderr, "check_hemisphere_interior: passed\n");
+}
+
+void check_hemisphere_sealed_missions() {
+  using namespace mw34::campaign;
+  mw34::sun::Settings base{};
+  base.enabled = true;
+  require(mw34::sun::hemisphere_mission_requested(true, true, "c1m1") &&
+              !mw34::sun::hemisphere_mission_requested(false, true, "c1m1") &&
+              !mw34::sun::hemisphere_mission_requested(true, false, "c1m1"),
+          "Hemisphere mission admission must require the flag and a campaign profile");
+  for (const char *mission_id : {"c2m2", "c2m4", "c3m5"}) {
+    require(sealed_mission(mission_id), "Sealed hemisphere fixture must use a sealed id");
+    auto settings = mission_sun_settings(base, resolve_mission_lighting(mission_id),
+                                         true, false, nullptr, mission_id);
+    // An outdoor sky and known albedo isolate identity protection from the
+    // Interior-source gate, including packs that try to reopen a sealed map.
+    settings.sky_source = static_cast<float>(SkySource::ClearDay);
+    settings.ground_albedo_known = true;
+    settings.ground_albedo = {.25f, .50f, .75f};
+    settings.hemisphere = mw34::sun::hemisphere_mission_requested(true, true, mission_id);
+    mw34::sun::hemisphere_colours(settings);
+    const auto uniform = mw34::sun::uniform({}, settings);
+    const std::array<float, 4> flat_ambient{
+        settings.ambient * settings.ambient_color[0],
+        settings.ambient * settings.ambient_color[1],
+        settings.ambient * settings.ambient_color[2], 0.f};
+    require(!settings.hemisphere && uniform.hemisphere == std::array<float, 4>{} &&
+                uniform.ambient == flat_ambient,
+            "All three sealed ids must retain flat ambient with the flag on");
+  }
+  std::fprintf(stderr, "check_hemisphere_sealed_missions: passed\n");
+}
+
+void check_hemisphere_albedo() {
+  mw34::sun::TerrainAlbedo measurement;
+  // RGBA8 red occupies the low byte. The black texel has zero alpha so the
+  // fixture also pins that albedo averaging does not use coverage weighting.
+  struct TestTexture {
+    std::uint64_t version;
+    std::vector<std::uint32_t> pixels;
+  };
+  const TestTexture first_texture{1, {0xffff0a80u, 0x00000000u}};
+  const TestTexture second_texture{1, {0xff0a80ffu}};
+  unsigned texture_reads = 0;
+  const auto pixels = [&](int handle) -> const TestTexture & {
+    ++texture_reads;
+    require(handle == 1 || handle == 2, "Down-facing texture must never contribute");
+    return handle == 1 ? first_texture : second_texture;
+  };
+  const std::array<float, 3> origin{};
+  for (int frame = 0; frame < 4; ++frame) {
+    measurement.add_triangle(1, 1, origin, {0.f, 0.f, 8.f}, {10.f, 0.f, 0.f});
+    require(measurement.area() == 40. && !measurement.freeze(pixels) &&
+                measurement.area() == 0. && !measurement.frozen() && texture_reads == 0,
+            "Repeated sub-threshold scenes must not accumulate area or read texels");
+  }
+  measurement.add_triangle(1, 1, origin, {0.f, 0.f, 8.f}, {10.f, 0.f, 0.f});
+  measurement.add_triangle(3, 1, origin, {100.f, 0.f, 0.f}, {0.f, 0.f, 100.f});
+  measurement.add_triangle(3, 1, origin, {0.f, 0.f, 8.f}, {10.f, 20.f, 0.f});
+  measurement.add_triangle(3, 1, origin, origin, origin);
+  require(measurement.area() == 40. && measurement.texture_count() == 1,
+          "Down-facing, steep and degenerate triangles must contribute no area");
+  // The slope has 120 square units of horizontal area and 144.22 of surface
+  // area: a 1:3 weight distinguishes projection from full triangle area.
+  measurement.add_triangle(2, 1, origin, {0.f, 0.f, 8.f}, {30.f, 20.f, 0.f});
+  require(measurement.area() == 160. && measurement.texture_count() == 2 &&
+              measurement.freeze(pixels) && measurement.frozen(),
+          "Sufficient up-facing projected area must freeze the two-texture average");
+  // Independent IEC sRGB values: 128/255 -> .21586050011389926 and
+  // 10/255 -> .003035269835488375 (the linear segment).
+  const std::array<double, 3> expected{
+      (.21586050011389926 * .5 + 3.) / 4.,
+      (.003035269835488375 * .5 + 3. * .21586050011389926) / 4.,
+      (.5 + 3. * .003035269835488375) / 4.};
+  for (unsigned channel = 0; channel < 3; ++channel)
+    require(std::abs(measurement.albedo()[channel] - expected[channel]) < 1e-6,
+            "Albedo must average linear texels, then weight each texture by projected area");
+  const auto frozen_albedo = measurement.albedo();
+  const unsigned reads_at_freeze = texture_reads;
+  measurement.add_triangle(2, 1, origin, {0.f, 0.f, 100.f}, {100.f, 0.f, 0.f});
+  require(!measurement.freeze(pixels) && measurement.area() == 160. &&
+              measurement.albedo() == frozen_albedo && texture_reads == reads_at_freeze,
+          "Frozen albedo must neither rescan texels nor accept later geometry");
+  mw34::sun::TerrainAlbedo boundary;
+  boundary.add_triangle(1, 1, origin, {0.f, 0.f, 10.f}, {20.f, 0.f, 0.f});
+  require(boundary.area() == mw34::sun::TerrainAlbedo::minimum_area &&
+              !boundary.freeze(pixels),
+          "Albedo freeze requires area strictly above the threshold");
+  boundary.add_triangle(1, 1, origin, {0.f, 0.f, 10.f}, {21.f, 0.f, 0.f});
+  require(boundary.freeze(pixels), "Albedo must freeze once the threshold is crossed");
+  // A released, reused or updated slot no longer owns the sampled upload.
+  const TestTexture current_upload{2, {0xff0a80ffu}};
+  const TestTexture reused_slot{3, {0xff000000u}};
+  const TestTexture released_slot{};
+  const auto current_pixels = [&](int handle) -> const TestTexture & {
+    if (handle == 2)
+      return current_upload;
+    return handle == 4 ? reused_slot : released_slot;
+  };
+  mw34::sun::TerrainAlbedo changed;
+  changed.add_triangle(2, 1, origin, {0.f, 0.f, 10.f}, {30.f, 0.f, 0.f});
+  changed.add_triangle(4, 1, origin, {0.f, 0.f, 10.f}, {30.f, 0.f, 0.f});
+  changed.add_triangle(5, 1, origin, {0.f, 0.f, 10.f}, {30.f, 0.f, 0.f});
+  require(!changed.freeze(current_pixels) && changed.area() == 0.,
+          "Stale texture uploads must not satisfy the area floor");
+  changed.add_triangle(2, 1, origin, {0.f, 0.f, 10.f}, {30.f, 0.f, 0.f});
+  changed.add_triangle(2, 2, origin, {0.f, 0.f, 10.f}, {30.f, 0.f, 0.f});
+  const std::array<double, 3> second_texture_linear{1., .21586050011389926,
+                                                    .003035269835488375};
+  require(changed.freeze(current_pixels) && changed.texture_count() == 1 &&
+              changed.area() == 150.,
+          "Only current texture uploads must count toward frozen area");
+  for (unsigned channel = 0; channel < 3; ++channel)
+    require(std::abs(changed.albedo()[channel] - second_texture_linear[channel]) < 1e-6,
+            "Stale upload area must not dilute the surviving texture average");
+
+  // Compare the original split triangle's winding against the unsplit order.
+  for (int count : {4, 5}) {
+    for (int third = count - 1; third >= 2; --third) {
+      const int odd = (count - third) & 1;
+      const std::array<int, 3> split{third - odd - 1, odd + third - 2, third};
+      require(mw34::sun::native_strip_triangle(third - 2, count) == split,
+              "Unsplit strip must preserve the native split triangle winding");
+    }
+  }
+  std::fprintf(stderr, "check_hemisphere_albedo: passed\n");
+}
+
+void check_hemisphere_display_ambient() {
+  using namespace mw34::campaign;
+  mw34::sun::Settings base{};
+  base.enabled = true;
+  const struct {
+    const char *mission_id;
+    float multiplier;
+    float shadow_lift;
+  } cases[] = {{"c1m1", 1.f, .78f}, {"c1m2", .8333333f, 0.f}, {"c1m3", .8333333f, 0.f}};
+  for (const auto &[mission_id, multiplier, shadow_lift] : cases) {
+    auto settings = mission_sun_settings(base, resolve_mission_lighting(mission_id),
+                                         true, false, nullptr, mission_id);
+    settings.hemisphere = true;
+    settings.ground_albedo_known = true;
+    settings.ground_albedo = {.25f, .50f, .75f};
+    mw34::sun::hemisphere_colours(settings);
+    const auto sdr = mw34::sun::display_ambient(settings, true, false);
+    const auto hdr = mw34::sun::display_ambient(settings, true, true);
+    const auto lighting_off = mw34::sun::display_ambient(settings, false, false);
+    auto direct_only = settings;
+    direct_only.ambient = 0.f;
+    mw34::sun::hemisphere_colours(direct_only);
+    const auto direct_sdr = mw34::sun::display_ambient(direct_only, true, false);
+    require(direct_only.hemisphere_ground == direct_sdr.hemisphere_ground,
+            "SDR must preserve direct sun bounce without sky fill");
+    for (unsigned channel = 0; channel < 3; ++channel) {
+      const float sky_bounce = sdr.hemisphere_sky[channel] * settings.ground_albedo[channel];
+      require(sdr.hemisphere_sky[channel] ==
+                  settings.hemisphere_sky[channel] * 1.2f * multiplier &&
+                  std::abs(sdr.hemisphere_ground[channel] -
+                           (direct_only.hemisphere_ground[channel] + sky_bounce)) < 1e-6f,
+              "SDR must scale sky fill and its bounce while preserving direct sun bounce");
+    }
+    require(sdr.ambient == settings.ambient * 1.2f * multiplier &&
+                sdr.sdr_shadow_lift == shadow_lift &&
+                sdr.sdr_extra_shadow_lift == settings.sdr_extra_shadow_lift,
+            "Hemisphere SDR must apply the calibrated flat ambient gain and shadow lift");
+    require(hdr.hemisphere_sky == settings.hemisphere_sky &&
+                hdr.hemisphere_ground == settings.hemisphere_ground &&
+                hdr.ambient == settings.ambient &&
+                lighting_off.hemisphere_sky == settings.hemisphere_sky &&
+                lighting_off.hemisphere_ground == settings.hemisphere_ground,
+            "HDR and lighting-off must retain both authored hemisphere colours");
+  }
+  std::fprintf(stderr, "check_hemisphere_display_ambient: passed\n");
+}
+
+void check_hemisphere_uniform_layout() {
+  require(sizeof(mw34::sun::Uniform) == 1072 &&
+              offsetof(mw34::sun::Uniform, hemisphere) == 1056,
+          "Hemisphere ground fill must append one std140 vec4 to the sun uniform");
+  std::fprintf(stderr, "check_hemisphere_uniform_layout: passed\n");
+}
+
 void check_campaign_lighting_and_policy() {
   using namespace mw34::campaign;
   mw34::sun::Settings base{};
   base.enabled = true;
+  // Owner-approved outdoor defaults, tuned with hemisphere gains 1/1 on 2026-12-04.
+  const struct {
+    const char *id;
+    float sun, fill;
+  } defaults[] = {
+      {"c1m1", 3.20f, .40f}, {"c1m2", .90f, .16f}, {"c1m3", .50f, .45f},
+      {"c1m4", 2.15f, .42f}, {"c2m1", 2.50f, .39f}, {"c2m3", 1.26f, .65f},
+      {"c3m1", 1.80f, .32f}, {"c3m2", 1.78f, .42f}, {"c3m3", 2.41f, .43f},
+      {"c3m4", .99f, .27f}, {"c3m6", .90f, .25f}, {"c4m1", .30f, .31f},
+      {"c4m2", .60f, .38f}, {"c4m3", .75f, .35f}, {"c4m4", 2.40f, .34f},
+      {"c4m5", 2.89f, .35f}, {"c4m6", 2.64f, .39f}, {"t1m1", 2.40f, .40f},
+      {"t1m2", 2.30f, .42f}, {"t1m3", .65f, .60f}, {"t1m4", 2.65f, .40f}};
+  for (const auto &expected : defaults) {
+    const auto resolved = resolve_mission_lighting(expected.id);
+    const auto settings = mission_sun_settings(base, resolved, true, false,
+                                              nullptr, expected.id);
+    require(resolved.environment &&
+                resolved.environment->sun_strength == expected.sun &&
+                resolved.environment->ambient_strength == expected.fill &&
+                resolved.environment->disc_width == 4.f &&
+                settings.strength == expected.sun && settings.ambient == expected.fill &&
+                settings.disc_width == 4.f,
+            "Outdoor profile and effective default sun, fill or disc mismatched");
+    platform::prepared::EnvironmentSelection pack{};
+    pack.mission_ambient.emplace(expected.id,
+        platform::prepared::MissionAmbientOverride{
+            resolved.environment->ambient_color, expected.fill});
+    const auto packed = mission_sun_settings(base, resolved, true, false,
+                                            &pack, expected.id);
+    require(packed.strength == settings.strength && packed.ambient == settings.ambient &&
+                packed.disc_width == settings.disc_width,
+            "Matching pack fill must retain the outdoor defaults");
+  }
   const auto sdr = mw34::sun::display_ambient(base, true, false);
   require(sdr.ambient == base.ambient * 1.2f && sdr.color == base.color &&
               sdr.strength == base.strength && sdr.sdr_shadow_lift == .78f,
@@ -4171,17 +4641,451 @@ void check_campaign_lighting_and_policy() {
               c1m1_lift.sdr_extra_shadow_lift == 0.f &&
               base.sdr_extra_shadow_lift == 0.f,
           "C1M2 SDR tuning leaked into other missions");
-  const std::pair<std::string_view, float> sdr_missions[] = {
-      {"c1m2", 1.4f},      {"c1m3", 11.023497f}, {"c2m2", 1.4f}, {"c2m4", 1.4f},
-      {"c3m5", 6.025114f}, {"c3m6", 1.4f},       {"c4m1", 1.4f}, {"c4m2", 1.4f}};
-  for (const auto &[id, multiplier] : sdr_missions) {
+  {
+    constexpr double pi = 3.14159265358979323846;
+    const std::array<float, 12> identity_normal{
+        1.f, 0.f, 0.f, 0.f, 0.f, 1.f, 0.f, 0.f, 0.f, 0.f, 1.f, 0.f};
+    auto same_other_settings = [](const mw34::sun::Settings &a,
+                                  const mw34::sun::Settings &b) {
+      return a.enabled == b.enabled && a.normals == b.normals &&
+             a.shadows == b.shadows && a.shadow_debug == b.shadow_debug &&
+             a.weather_enabled == b.weather_enabled && a.azimuth == b.azimuth &&
+             a.elevation == b.elevation &&
+             a.normal_strength == b.normal_strength &&
+             a.ground_normal_strength == b.ground_normal_strength &&
+             a.shadow_range == b.shadow_range &&
+             a.shadow_bias == b.shadow_bias &&
+             a.shadow_darkness == b.shadow_darkness &&
+             a.shadow_size == b.shadow_size && a.color == b.color &&
+             a.ambient_color == b.ambient_color && a.sky_tint == b.sky_tint &&
+             a.haze_scale == b.haze_scale && a.haze_color == b.haze_color &&
+             a.sky_active == b.sky_active && a.haze_active == b.haze_active &&
+             a.haze_manual == b.haze_manual && a.sky_manual == b.sky_manual &&
+             a.sky_shading == b.sky_shading &&
+             a.suppress_sky == b.suppress_sky &&
+             a.sky_source == b.sky_source &&
+             a.sky_brightness == b.sky_brightness &&
+             a.glow_strength == b.glow_strength &&
+             a.glow_focus == b.glow_focus &&
+             a.anti_brightness == b.anti_brightness &&
+             a.anti_saturation == b.anti_saturation &&
+             a.anti_haze == b.anti_haze && a.horizon_low == b.horizon_low &&
+             a.horizon == b.horizon && a.glow_color == b.glow_color &&
+             a.rain_wetness == b.rain_wetness &&
+             a.dust_intensity == b.dust_intensity &&
+             a.heat_shimmer == b.heat_shimmer && a.lava_glow == b.lava_glow &&
+             a.valley_fog_density == b.valley_fog_density &&
+             a.valley_fog_altitude == b.valley_fog_altitude &&
+             a.night_world_gain == b.night_world_gain &&
+             a.sdr_shadow_lift == b.sdr_shadow_lift &&
+             a.sdr_extra_shadow_lift == b.sdr_extra_shadow_lift &&
+             a.sdr_ambient_multiplier == b.sdr_ambient_multiplier &&
+             a.sdr_shadow_lift_enabled == b.sdr_shadow_lift_enabled &&
+             a.hemisphere == b.hemisphere &&
+             a.ground_albedo_known == b.ground_albedo_known &&
+             a.hemisphere_sky_gain == b.hemisphere_sky_gain &&
+             a.hemisphere_ground_gain == b.hemisphere_ground_gain &&
+             a.ground_albedo == b.ground_albedo &&
+             a.hemisphere_sky == b.hemisphere_sky &&
+             a.hemisphere_ground == b.hemisphere_ground;
+    };
+    auto same_all_settings = [&](const mw34::sun::Settings &a,
+                                 const mw34::sun::Settings &b) {
+      return same_other_settings(a, b) && a.strength == b.strength &&
+             a.ambient == b.ambient && a.disc_width == b.disc_width;
+    };
+    auto same_uniform_except_disc_radius = [](const mw34::sun::Uniform &a,
+                                              const mw34::sun::Uniform &b) {
+      return a.normal == b.normal && a.direction == b.direction &&
+             a.color[0] == b.color[0] && a.color[1] == b.color[1] &&
+             a.color[2] == b.color[2] && a.ambient == b.ambient &&
+             a.projection == b.projection && a.extra == b.extra &&
+             a.surface_parameters == b.surface_parameters &&
+             a.surface_eye == b.surface_eye && a.world == b.world &&
+             a.shadow == b.shadow && a.shadow_params == b.shadow_params &&
+             a.sky_eye == b.sky_eye && a.sky_tint == b.sky_tint &&
+             a.sky_glow == b.sky_glow && a.sky_grade == b.sky_grade &&
+             a.sky_blend == b.sky_blend && a.detail == b.detail &&
+             a.detail_motion == b.detail_motion && a.weather == b.weather &&
+             a.weather_fog == b.weather_fog &&
+             a.emission_params == b.emission_params &&
+             a.emission_regions == b.emission_regions &&
+             a.geometry_fog0 == b.geometry_fog0 &&
+             a.geometry_fog1 == b.geometry_fog1 &&
+             a.tiled_lights == b.tiled_lights &&
+             a.pom_params == b.pom_params && a.pom_uv == b.pom_uv &&
+             a.pom_atlas == b.pom_atlas && a.pom_policy == b.pom_policy &&
+             a.hemisphere == b.hemisphere;
+    };
+
+    require(base.hemisphere_sky_gain == 1.f && base.hemisphere_ground_gain == 1.f,
+            "Hemisphere gains must default to one");
+    auto changed_gain = base;
+    changed_gain.hemisphere_sky_gain = .5f;
+    require(!same_all_settings(base, changed_gain),
+            "Settings equality must detect a changed sky gain");
+    changed_gain = base;
+    changed_gain.hemisphere_ground_gain = .25f;
+    require(!same_all_settings(base, changed_gain),
+            "Settings equality must detect a changed ground gain");
+
+    const auto default_uniform = mw34::sun::uniform(identity_normal, base);
+    require(default_uniform.color[3] == 0.f,
+            "Default disc width must pack zero angular radius");
+    auto disc_two = base;
+    disc_two.disc_width = 2.f;
+    const auto uniform_two = mw34::sun::uniform(identity_normal, disc_two);
+    require(std::abs(uniform_two.color[3] - float(pi / 180.0)) < 1e-6f &&
+                same_uniform_except_disc_radius(default_uniform, uniform_two),
+            "2-degree disc width must pack pi/180 radius without altering "
+            "other uniform fields");
+    auto disc_ten = base;
+    disc_ten.disc_width = 10.f;
+    const auto uniform_ten = mw34::sun::uniform(identity_normal, disc_ten);
+    require(std::abs(uniform_ten.color[3] - float(pi / 36.0)) < 1e-6f &&
+                same_uniform_except_disc_radius(default_uniform, uniform_ten),
+            "10-degree disc width must pack pi/36 radius without altering "
+            "other uniform fields");
+
+    const mw34::sun::TestOverride test_override{true, 2.25f, 0.45f, 3.5f};
+    for (const auto &profile : builtin_mission_database()) {
+      const std::string_view accepted_id = profile.id;
+      const auto resolved = resolve_mission_lighting(accepted_id);
+      if (resolved.policy.inside || resolved.policy.suppress_sun) {
+        continue;
+      }
+      const auto before =
+          mission_sun_settings(base, resolved, true, false, nullptr,
+                               std::string(accepted_id));
+      auto after = before;
+      const bool applied = mw34::sun::apply_test_override(
+          after, test_override, accepted_id,
+          resolved.has_profile && resolved.environment != nullptr);
+      require(applied && after.strength == test_override.strength &&
+                  after.ambient == test_override.ambient &&
+                  after.disc_width == test_override.disc_width &&
+                  same_other_settings(before, after),
+              "Test override must replace only strength, ambient and "
+              "disc_width on every profiled outdoor mission");
+    }
+
+    const mw34::sun::TestOverride disabled_override{false, 2.25f, 0.45f, 3.5f};
+    {
+      auto unchanged = c1m1_lift;
+      require(!mw34::sun::apply_test_override(unchanged, disabled_override,
+                                              "c1m1", true) &&
+                  same_all_settings(unchanged, c1m1_lift),
+              "Disabled test override must not alter settings");
+      require(!mw34::sun::apply_test_override(unchanged, test_override, "c1m1",
+                                              false) &&
+                  same_all_settings(unchanged, c1m1_lift),
+              "Inactive profile must not accept test override");
+      auto lighting_off = c1m1_lift;
+      lighting_off.enabled = false;
+      const auto lighting_off_before = lighting_off;
+      require(!mw34::sun::apply_test_override(lighting_off, test_override,
+                                              "c1m1", true) &&
+                  same_all_settings(lighting_off, lighting_off_before),
+              "Disabled lighting must not accept test override");
+      for (const std::string_view rejected_id :
+           {"", "unknown", "c2m2", "c2m4", "c3m5"}) {
+        const auto resolved = resolve_mission_lighting(rejected_id);
+        const auto before =
+            mission_sun_settings(base, resolved, true, false, nullptr,
+                                 std::string(rejected_id));
+        auto candidate = before;
+        require(!mw34::sun::apply_test_override(
+                    candidate, test_override, rejected_id,
+                    resolved.has_profile && resolved.environment != nullptr) &&
+                    same_all_settings(candidate, before),
+                "Unsupported mission id must ignore test override");
+      }
+      auto interior_mission = resolve_mission_lighting("c1m1");
+      interior_mission.policy = resolve_environment_policy("c1m1", true);
+      const auto interior_before = mission_sun_settings(
+          base, interior_mission, true, false, nullptr, "c1m1");
+      auto interior = interior_before;
+      require(!mw34::sun::apply_test_override(interior, test_override, "c1m1",
+                                             true) &&
+                  same_all_settings(interior, interior_before),
+              "Interior policy on an outdoor id must ignore test override");
+    }
+
+    // Fresh mission resolution across transitions must never leak disc_width.
+    {
+      const auto r1 = resolve_mission_lighting("c1m1");
+      auto s1 = mission_sun_settings(base, r1, true, false, nullptr, "c1m1");
+      require(mw34::sun::apply_test_override(s1, test_override, "c1m1", true) &&
+                  s1.disc_width == test_override.disc_width,
+              "c1m1 should accept test override in transition sequence");
+      const auto r2 = resolve_mission_lighting("c1m2");
+      auto s2 = mission_sun_settings(base, r2, true, false, nullptr, "c1m2");
+      require(s2.disc_width == 4.f &&
+                  mw34::sun::apply_test_override(s2, test_override, "c1m2",
+                                                 true) &&
+                  s2.disc_width == test_override.disc_width,
+              "c1m2 should start fresh before accepting test override");
+      for (const std::string_view next_id : {"c2m2", "unknown"}) {
+        const auto rn = resolve_mission_lighting(next_id);
+        auto sn = mission_sun_settings(base, rn, true, false, nullptr,
+                                       std::string(next_id));
+        require(!mw34::sun::apply_test_override(
+                    sn, test_override, next_id,
+                    rn.has_profile && rn.environment != nullptr) &&
+                    sn.disc_width == 0.f,
+                "Sealed or unknown transition must not carry a disc forward");
+      }
+    }
+
+    // c1m2 override preserves colour, angles, night_world_gain, ambient_color,
+    // and SDR tuning multipliers.
+    {
+      const auto r_c1m2 = resolve_mission_lighting("c1m2");
+      const auto c1m2_before =
+          mission_sun_settings(base, r_c1m2, true, false, nullptr, "c1m2");
+      auto c1m2_overridden = c1m2_before;
+      require(mw34::sun::apply_test_override(c1m2_overridden, test_override,
+                                             "c1m2", true),
+              "c1m2 must accept test override");
+      require(c1m2_overridden.color == c1m2_before.color &&
+                  c1m2_overridden.azimuth == c1m2_before.azimuth &&
+                  c1m2_overridden.elevation == c1m2_before.elevation &&
+                  c1m2_overridden.night_world_gain ==
+                      c1m2_before.night_world_gain &&
+                  c1m2_overridden.ambient_color == c1m2_before.ambient_color &&
+                  c1m2_overridden.sdr_extra_shadow_lift == .9f &&
+                  c1m2_overridden.sdr_ambient_multiplier == .8333333f &&
+                  !c1m2_overridden.sdr_shadow_lift_enabled,
+              "c1m2 override altered preserved mission fields or SDR tuning");
+      const auto c1m2_sdr =
+          mw34::sun::display_ambient(c1m2_overridden, true, false);
+      const auto c1m2_hdr =
+          mw34::sun::display_ambient(c1m2_overridden, true, true);
+      require(std::abs(c1m2_sdr.ambient - test_override.ambient) < 1e-6f &&
+                  c1m2_hdr.ambient == test_override.ambient &&
+                  c1m2_sdr.sdr_shadow_lift == 0.f,
+              "c1m2 override SDR/HDR ambient scaling mismatched");
+    }
+
+    // Pin c1m1 no-override result and uniform against independent expectations.
+    {
+      const auto r_c1m1 = resolve_mission_lighting("c1m1");
+      auto c1m1_plain =
+          mission_sun_settings(base, r_c1m1, true, false, nullptr, "c1m1");
+      require(!mw34::sun::apply_test_override(c1m1_plain, disabled_override,
+                                              "c1m1", true),
+              "Disabled override should not modify c1m1");
+      require(c1m1_plain.enabled && !c1m1_plain.normals &&
+                  !c1m1_plain.shadows && !c1m1_plain.shadow_debug &&
+                  c1m1_plain.weather_enabled && c1m1_plain.azimuth == 245.f &&
+                  c1m1_plain.elevation == 7.f &&
+                  c1m1_plain.color == std::array<float, 3>{1.f, .45f, .20f} &&
+                  c1m1_plain.strength == 3.20f &&
+                  c1m1_plain.ambient_color ==
+                      std::array<float, 3>{.42f, .32f, .55f} &&
+                  c1m1_plain.ambient == .40f &&
+                  c1m1_plain.normal_strength == 1.f &&
+                  c1m1_plain.ground_normal_strength == 1.f &&
+                  c1m1_plain.shadow_range == 200.f &&
+                  c1m1_plain.shadow_bias == .05f &&
+                  c1m1_plain.shadow_darkness == 1.f &&
+                  c1m1_plain.shadow_size == 4096u &&
+                  c1m1_plain.sky_source == 3.f &&
+                  c1m1_plain.sky_tint ==
+                      std::array<float, 3>{.65f, .38f, .60f} &&
+                  c1m1_plain.sky_brightness == .75f &&
+                  c1m1_plain.glow_color ==
+                      std::array<float, 3>{1.f, .50f, .20f} &&
+                  c1m1_plain.glow_strength == .90f &&
+                  c1m1_plain.glow_focus == 2.5f &&
+                  c1m1_plain.anti_brightness == .55f &&
+                  c1m1_plain.anti_saturation == .45f &&
+                  c1m1_plain.anti_haze == .65f &&
+                  c1m1_plain.horizon_low == .02f &&
+                  c1m1_plain.horizon == .25f &&
+                  c1m1_plain.haze_color ==
+                      std::array<float, 3>{.28f, .18f, .25f} &&
+                  c1m1_plain.haze_scale == std::array<float, 3>{1.f, 1.f, 1.f} &&
+                  c1m1_plain.sky_active && c1m1_plain.haze_active &&
+                  c1m1_plain.haze_manual && !c1m1_plain.sky_manual &&
+                  c1m1_plain.sky_shading && !c1m1_plain.suppress_sky &&
+                  c1m1_plain.rain_wetness == 0.f &&
+                  c1m1_plain.dust_intensity == 0.f &&
+                  c1m1_plain.heat_shimmer == 0.f &&
+                  c1m1_plain.lava_glow == 0.f &&
+                  c1m1_plain.valley_fog_density == 0.f &&
+                  c1m1_plain.valley_fog_altitude == 0.f &&
+                  c1m1_plain.night_world_gain == 1.f &&
+                  c1m1_plain.sdr_shadow_lift == 0.f &&
+                  c1m1_plain.sdr_extra_shadow_lift == 0.f &&
+                  c1m1_plain.sdr_ambient_multiplier == 1.f &&
+                  c1m1_plain.disc_width == 4.f,
+              "c1m1 no-override settings drifted from expected baseline");
+      c1m1_plain.hemisphere = false;
+      mw34::sun::hemisphere_colours(c1m1_plain);
+      require(!c1m1_plain.hemisphere,
+              "Flag-off c1m1 must retain flat ambient after derivation");
+      const auto u = mw34::sun::uniform(identity_normal, c1m1_plain);
+      const double az_rad = 245.0 * pi / 180.0;
+      const double el_rad = 7.0 * pi / 180.0;
+      const std::array<float, 4> expected_direction{
+          float(std::cos(el_rad) * std::cos(az_rad)), float(std::sin(el_rad)),
+          float(std::cos(el_rad) * std::sin(az_rad)), 3.20f};
+      const std::array<float, 4> expected_ambient{
+          .40f * .42f, .40f * .32f, .40f * .55f, 0.f};
+      const std::array<float, 4> zero4{};
+      const std::array<float, 12> zero12{};
+      const std::array<std::uint32_t, 4> zero_u4{};
+      const std::array<std::array<float, 4>, 32> zero_regions{};
+      require(u.normal == identity_normal &&
+                  u.direction == expected_direction &&
+                  u.color == std::array<float, 4>{1.f, .45f, .20f,
+                                                   float(4.0 * pi / 180.0 * .5)} &&
+                  u.ambient == expected_ambient && u.projection == zero4 &&
+                  u.extra == std::array<float, 4>{0.f, 1.f, 0.f, 0.f} &&
+                  u.surface_parameters == zero4 && u.surface_eye == zero4 &&
+                  u.world == zero12 && u.shadow == zero12 &&
+                  u.shadow_params == zero4 && u.sky_eye == zero4 &&
+                  u.sky_tint == std::array<float, 4>{.65f, .38f, .60f, 3.f} &&
+                  u.sky_glow == std::array<float, 4>{1.f, .50f, .20f, .90f} &&
+                  u.sky_grade == std::array<float, 4>{.75f, .55f, .45f, 2.5f} &&
+                  u.sky_blend == std::array<float, 4>{.02f, .25f, .65f, 0.f} &&
+                  u.detail == zero4 && u.detail_motion == zero4 &&
+                  u.weather == zero4 && u.weather_fog == zero4 &&
+                  u.emission_params == zero4 &&
+                  u.emission_regions == zero_regions &&
+                  u.geometry_fog0 == zero4 && u.geometry_fog1 == zero4 &&
+                  u.tiled_lights == zero_u4 && u.pom_params == zero4 &&
+                  u.pom_uv == zero4 && u.pom_atlas == zero4 &&
+                  u.pom_policy == zero_u4 && u.hemisphere == zero4,
+              "c1m1 flag-off uniform drifted from expected baseline");
+    }
+
+    // CoreCriticalAssets emptiness and configure_bridge() --cc-sun-test validation.
+    {
+      const sdlfe::CoreCriticalAssets default_assets{};
+      require(default_assets.empty() && default_assets.hemisphere &&
+                  default_assets.hemisphere_sky_gain == 1.f &&
+                  default_assets.hemisphere_ground_gain == 1.f,
+              "Default CoreCriticalAssets must remain empty with unit hemisphere gains");
+      for (const auto mode : {sdlfe::DisplayMode::hdr, sdlfe::DisplayMode::sdr}) {
+        auto display_assets = default_assets;
+        display_assets.display_mode = mode;
+        require(!display_assets.empty(), "Forced display lighting requires Core Critical");
+      }
+      auto explicit_defaults = default_assets;
+      explicit_defaults.hemisphere_explicit = true;
+      require(!explicit_defaults.empty(), "Explicit hemisphere on requires Core Critical");
+      explicit_defaults = default_assets;
+      explicit_defaults.hemisphere_gains_explicit = true;
+      require(!explicit_defaults.empty(), "Explicit unit hemisphere gains require Core Critical");
+      auto off_assets = default_assets;
+      off_assets.hemisphere = false;
+      require(!off_assets.empty() &&
+                  !mw34::sun::hemisphere_mission_requested(
+                      off_assets.hemisphere, true, "c1m1"),
+              "Explicit hemisphere off must remain an effective override");
+      auto gain_assets = default_assets;
+      gain_assets.hemisphere_sky_gain = .5f;
+      require(!gain_assets.empty(), "A sky gain override must make assets non-empty");
+      gain_assets = default_assets;
+      gain_assets.hemisphere_ground_gain = .25f;
+      require(!gain_assets.empty(), "A ground gain override must make assets non-empty");
+      sdlfe::CoreCriticalAssets explicit_zero_assets{};
+      explicit_zero_assets.sun_test_explicit = true;
+      explicit_zero_assets.sun_test_strength = "0";
+      explicit_zero_assets.sun_test_ambient = "0";
+      explicit_zero_assets.sun_test_disc_degrees = "0";
+      require(!explicit_zero_assets.empty(),
+              "Explicit all-zero --cc-sun-test must make CoreCriticalAssets "
+              "non-empty");
+
+      const std::array<std::array<const char *, 3>, 5> valid_triples{{
+          {"0", "0", "0"},
+          {"4", "1", "10"},
+          {"1.5", "0.25", "2.5"},
+          {"+1.5", "2.5e-1", "0.01"},
+          {"-0", "-0", "-0"},
+      }};
+      for (const auto &triple : valid_triples) {
+        sdlfe::CoreCriticalAssets assets{};
+        assets.sun_test_explicit = true;
+        assets.sun_test_strength = triple[0];
+        assets.sun_test_ambient = triple[1];
+        assets.sun_test_disc_degrees = triple[2];
+        (void)cc_mw3_re::configure_bridge(
+            sdlfe::RendererBackend::core_critical_dxgi,
+            sdlfe::CoreCriticalQuality{}, assets);
+      }
+
+      const auto zero = sdlfe::parse_sun_test_values({"-0", "-0", "-0"});
+      require(zero && zero->strength == 0.f && zero->ambient == 0.f && zero->disc_degrees == 0.f &&
+                  !std::signbit(zero->strength) && !std::signbit(zero->ambient) &&
+                  !std::signbit(zero->disc_degrees),
+              "Sun test must normalize negative zero in every slot");
+      require(!sdlfe::parse_sun_test_values({}) && !sdlfe::parse_sun_test_values({"1"}) &&
+                  !sdlfe::parse_sun_test_values({"1", "0.5"}) &&
+                  !sdlfe::parse_sun_test_values({"1", "0.5", "1", "2"}),
+              "Sun test must require exactly three values");
+
+      const auto require_invalid = [](const std::array<const char *, 3> &triple) {
+        sdlfe::CoreCriticalAssets assets{};
+        assets.sun_test_explicit = true;
+        assets.sun_test_strength = triple[0];
+        assets.sun_test_ambient = triple[1];
+        assets.sun_test_disc_degrees = triple[2];
+        bool rejected_with_diagnostic = false;
+        try {
+          (void)cc_mw3_re::configure_bridge(
+              sdlfe::RendererBackend::core_critical_dxgi,
+              sdlfe::CoreCriticalQuality{}, assets);
+        } catch (const std::runtime_error &error) {
+          rejected_with_diagnostic =
+              std::string_view(error.what()).find("--cc-sun-test") !=
+              std::string_view::npos;
+        }
+        require(rejected_with_diagnostic,
+                "Invalid --cc-sun-test values must be rejected with a "
+                "--cc-sun-test diagnostic");
+      };
+      for (const char *bad : {"", "nan", "inf", "-inf", "1x", " 1", "1 ", "0x1p0", "1e-100",
+                              "1e-40", "1e100", "--mission", "-0.01", "+-0"}) {
+        for (std::size_t slot = 0; slot < 3; ++slot) {
+          std::array<const char *, 3> triple{"1", "0.5", "1"};
+          triple[slot] = bad;
+          require_invalid(triple);
+        }
+      }
+      require_invalid({"4.01", "0.5", "1"});
+      require_invalid({"1", "1.01", "1"});
+      require_invalid({"1", "0.5", "10.01"});
+      require_invalid({"1", "0.5", "0.009"});
+      require_invalid({"1", "0.5", "2e-36"});
+    }
+  }
+  check_hemisphere_colours();
+  check_hemisphere_interior();
+  check_hemisphere_sealed_missions();
+  check_hemisphere_albedo();
+  check_hemisphere_display_ambient();
+  check_hemisphere_uniform_layout();
+  const struct {
+    std::string_view id;
+    float multiplier;
+    float shadow_lift;
+  } sdr_missions[] = {
+      {"c1m2", .8333333f, 0.f}, {"c1m3", .8333333f, 0.f}, {"c2m2", 1.4f, .78f},
+      {"c2m4", 1.4f, .78f}, {"c3m5", .4636f, .78f}, {"c3m6", .8333333f, 0.f},
+      {"c4m1", .2717f, .78f}, {"c4m2", .1237f, .78f}};
+  for (const auto &[id, multiplier, shadow_lift] : sdr_missions) {
       const auto mission = resolve_mission_lighting(id);
       const auto authored = mission_sun_settings(base, mission, true, false);
-      const auto boosted = mw34::sun::display_ambient(authored, true, false);
-      require(std::abs(boosted.ambient - authored.ambient * 1.2f * multiplier) < 1e-6f &&
-                  boosted.ambient_color == authored.ambient_color &&
-                  boosted.strength == authored.strength,
-              "Night or interior mission did not receive extra SDR ambient");
+      const auto adjusted = mw34::sun::display_ambient(authored, true, false);
+      require(std::abs(adjusted.ambient - authored.ambient * 1.2f * multiplier) < 1e-6f &&
+                  adjusted.sdr_shadow_lift == shadow_lift &&
+                  adjusted.ambient_color == authored.ambient_color &&
+                  adjusted.strength == authored.strength,
+              "Night or interior mission did not receive its calibrated SDR ambient");
       require(mw34::sun::display_ambient(authored, true, true).ambient == authored.ambient &&
                   mw34::sun::display_ambient(authored, false, false).ambient == authored.ambient,
               "Extra SDR ambient reached HDR or lighting-off mode");
@@ -4195,14 +5099,14 @@ void check_campaign_lighting_and_policy() {
   const auto packed_interior = mission_sun_settings(base, resolve_mission_lighting("c3m5"), true,
                                                     false, &low_light_pack, "c3m5");
   require(std::abs(mw34::sun::display_ambient(packed_interior, true, false).ambient -
-                   (.25f * 1.2f * 6.025114f)) < 1e-6f &&
+                   (.25f * 1.2f * .4636f)) < 1e-6f &&
               packed_interior.strength == 0.f,
           "Hangar SDR ambient did not scale the pack override or gained directional light");
   const auto bridgehead = mission_sun_settings(base, resolve_mission_lighting("c1m3"), true, false);
-  require(bridgehead.strength == .4875f, "Bridgehead moonlight intensity changed");
+  require(bridgehead.strength == .50f, "Bridgehead moonlight intensity changed");
   const auto training = resolve_mission_lighting("t1m1");
   const auto lit = mission_sun_settings(base, training, true, false);
-  require(lit.azimuth == 95.f && lit.elevation == 6.f && lit.strength == 1.05f,
+  require(lit.azimuth == 95.f && lit.elevation == 6.f && lit.strength == 2.40f,
           "Training lighting was not applied");
   const auto manual = mission_sun_settings(base, training, true, true);
   require(manual.azimuth == 45.f && manual.elevation == 35.f,
@@ -4276,7 +5180,7 @@ void check_campaign_lighting_and_policy() {
                 c1m1_overridden.elevation == 7.0f &&
                 c1m1_overridden.color ==
                     std::array<float, 3>{1.0f, 0.45f, 0.2f} &&
-                c1m1_overridden.strength == 1.4f &&
+                c1m1_overridden.strength == 3.20f &&
                 c1m1_overridden.night_world_gain == 1.0f &&
                 !c1m1_overridden.suppress_sky,
             "c1m1 pack ambient override or untouched directional/policy fields "
@@ -4287,18 +5191,18 @@ void check_campaign_lighting_and_policy() {
                 c1m1_manual.elevation == base.elevation &&
                 c1m1_manual.ambient_color ==
                     std::array<float, 3>{0.18f, 0.22f, 0.32f} &&
-                c1m1_manual.ambient == 0.14f && c1m1_manual.strength == 1.4f,
+                c1m1_manual.ambient == 0.14f && c1m1_manual.strength == 3.20f,
             "Explicit sun angles with pack ambient override failed");
     const auto c1m2_builtin =
         resolve_sequence(platform::make_mission_identity(1, 0, 2, true), true);
     require(c1m2_builtin.ambient_color ==
                     std::array<float, 3>{0.18f, 0.22f, 0.32f} &&
-                c1m2_builtin.ambient == 0.14f &&
-                c1m2_builtin.azimuth == 210.0f &&
+                c1m2_builtin.ambient == 0.16f &&
+                c1m2_builtin.azimuth == 65.0f &&
                 c1m2_builtin.elevation == 25.0f &&
                 c1m2_builtin.color ==
                     std::array<float, 3>{0.46f, 0.56f, 0.74f} &&
-                c1m2_builtin.strength == 0.34f &&
+                c1m2_builtin.strength == 0.90f &&
                 c1m2_builtin.night_world_gain == 0.24f &&
                 !c1m2_builtin.suppress_sky,
             "Absent c1m2 pack entry did not restore c1m2 built-in ambient and "
@@ -4309,14 +5213,14 @@ void check_campaign_lighting_and_policy() {
     require(c1m1_distinct.ambient_color ==
                     std::array<float, 3>{0.85f, 0.65f, 0.35f} &&
                 c1m1_distinct.ambient == 0.45f &&
-                c1m1_distinct.strength == 1.4f,
+                c1m1_distinct.strength == 3.20f,
             "Adjusted c1m1 pack ambient override was not applied");
     const auto c1m2_after_distinct =
         resolve_sequence(platform::make_mission_identity(1, 0, 2, true), true);
     require(c1m2_after_distinct.ambient_color ==
                     std::array<float, 3>{0.18f, 0.22f, 0.32f} &&
-                c1m2_after_distinct.ambient == 0.14f &&
-                c1m2_after_distinct.strength == 0.34f,
+                c1m2_after_distinct.ambient == 0.16f &&
+                c1m2_after_distinct.strength == 0.90f,
             "Transition to absent c1m2 leaked previous c1m1 pack ambient");
     for (const auto invalid_identity :
          {platform::MissionIdentity{},
@@ -4503,7 +5407,7 @@ void check_campaign_lighting_and_policy() {
   const auto *t1m1 = find_builtin_environment("t1m1");
   require(t1m1 && t1m1->azimuth == 95.0f && t1m1->elevation == 6.0f,
           "t1m1 sun angle mismatch");
-  require(t1m1->sun_strength == 1.05f && t1m1->fog_distance == 1100.0f,
+  require(t1m1->sun_strength == 2.40f && t1m1->fog_distance == 1100.0f,
           "t1m1 metrics mismatch");
 
   const auto *t1m2 = find_builtin_environment("t1m2");
@@ -4517,12 +5421,14 @@ void check_campaign_lighting_and_policy() {
   const auto *c1m1 = find_builtin_environment("c1m1");
   require(c1m1 && c1m1->azimuth == 245.0f && c1m1->elevation == 7.0f,
           "c1m1 sun angle mismatch");
-  require(c1m1->sun_strength == 1.40f && c1m1->shadow_range == 300.0f,
+  require(c1m1->sun_strength == 3.20f && c1m1->shadow_range == 300.0f,
           "c1m1 metrics mismatch");
 
   const auto *c1m2 = find_builtin_environment("c1m2");
   require(c1m2 && c1m2->env_lights.size() == 4 && c1m2->rain_intensity == 0.35f,
           "c1m2 light emitters mismatch");
+  require(c1m2->azimuth == 65.0f && c1m2->elevation == 25.0f,
+          "c1m2 moonlight angle mismatch");
 
   const auto *c1m3 = find_builtin_environment("c1m3");
   require(c1m3 && c1m3->has_lightning && c1m3->rain_intensity == 0.95f,
@@ -4543,7 +5449,7 @@ void check_campaign_lighting_and_policy() {
 
   const auto *c4m6 = find_builtin_environment("c4m6");
   require(c4m6 && c4m6->azimuth == 110.0f && c4m6->elevation == 28.0f &&
-              c4m6->sun_strength == 1.45f,
+              c4m6->sun_strength == 2.64f,
           "c4m6 metrics mismatch");
 
   std::fprintf(stderr, "check_campaign_lighting_and_policy: passed (24 mission "
@@ -5030,6 +5936,22 @@ void check_shadow_anchor() {
   }
 }
 
+void check_display_lighting_mode(SDL_Window *window) {
+  const auto properties = SDL_GetWindowProperties(window);
+  const auto hdr_property = SDL_PROP_WINDOW_HDR_ENABLED_BOOLEAN;
+  const bool original_hdr = SDL_GetBooleanProperty(properties, hdr_property, false);
+  for (const bool window_hdr : {false, true}) {
+    require(SDL_SetBooleanProperty(properties, hdr_property, window_hdr),
+            "Cannot set the display lighting fixture window property");
+    require(sdlfe::lighting_uses_hdr(window, sdlfe::DisplayMode::automatic) == window_hdr &&
+                sdlfe::lighting_uses_hdr(window, sdlfe::DisplayMode::hdr) &&
+                !sdlfe::lighting_uses_hdr(window, sdlfe::DisplayMode::sdr),
+            "Display lighting mode did not honor the automatic or forced choice");
+  }
+  require(SDL_SetBooleanProperty(properties, hdr_property, original_hdr),
+          "Cannot restore the display lighting fixture window property");
+}
+
 // #771: the launcher's mech normal map levels map to fixed fractions of the
 // approved bake, and only mech draws take the mech strength. Legacy and
 // cpu-reference prepared draws have no model, so the prepared_model flag must
@@ -5128,6 +6050,7 @@ int main(int argc, char **argv) {
     check_shadow_anchor();
     cc_mw3_re::platform::run_platform_checks();
     require(window != nullptr, SDL_GetError());
+    check_display_lighting_mode(window);
     if (native_wsi) {
       auto *invalid =
           SDL_CreateWindow("Non-Vulkan window", 32, 32, SDL_WINDOW_HIDDEN);
@@ -5208,9 +6131,10 @@ int main(int argc, char **argv) {
         check_menu_ripple_gpu(window, backend);
     else if (producer_view_check)
         check_producer_views(window, backend);
-    else if (scene_bindings_check)
+    else if (scene_bindings_check) {
+      check_hemisphere_mid_scene_flush(window, backend);
       check_scene_bindings(window, backend);
-    else if (pom_check) {
+    } else if (pom_check) {
       check_owned_rigid_capture(window, backend);
       check_parallax(window, backend);
     }
@@ -5255,6 +6179,7 @@ int main(int argc, char **argv) {
     } else if (quality_check)
       check_quality(window, backend, quality);
     else {
+      check_hemisphere_mid_scene_flush(window, backend);
       check_local_light_gpu(window, backend);
       check_native_fixture_gpu(window, backend);
       check_scene(window, backend);

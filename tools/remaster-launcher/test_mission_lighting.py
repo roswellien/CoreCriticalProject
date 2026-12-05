@@ -1,7 +1,9 @@
 """Pack lighting selection, validation, relocation and native wire inputs."""
+import ast
 import copy
 import json
 from pathlib import Path
+import re
 import struct
 import subprocess
 import sys
@@ -34,6 +36,46 @@ def attach(root, operation, ambient=None):
 
 
 class MissionLightingTests(unittest.TestCase):
+    def test_approved_outdoor_defaults_match_pack(self):
+        # Independent owner-approved values from the 2026-12-04 tuning session.
+        expected = {
+            'c1m1': (3.20, .40), 'c1m2': (.90, .16), 'c1m3': (.50, .45),
+            'c1m4': (2.15, .42), 'c2m1': (2.50, .39), 'c2m3': (1.26, .65),
+            'c3m1': (1.80, .32), 'c3m2': (1.78, .42), 'c3m3': (2.41, .43),
+            'c3m4': (.99, .27), 'c3m6': (.90, .25), 'c4m1': (.30, .31),
+            'c4m2': (.60, .38), 'c4m3': (.75, .35), 'c4m4': (2.40, .34),
+            'c4m5': (2.89, .35), 'c4m6': (2.64, .39), 't1m1': (2.40, .40),
+            't1m2': (2.30, .42), 't1m3': (.65, .60), 't1m4': (2.65, .40),
+        }
+        self.assertEqual(set(expected), {
+            ident for ident, settings in AUTHORED.items() if not settings['is_interior']
+        })
+        for ident, (sun, fill) in expected.items():
+            with self.subTest(mission=ident):
+                self.assertEqual(AUTHORED[ident]['sun_strength'], sun)
+                self.assertEqual(AUTHORED[ident]['ambient_strength'], fill)
+
+    def test_all_mission_fields_match_builtin_database(self):
+        header = (Path(__file__).resolve().parents[2] /
+                  'runtime/mw3-re/src/frontend/core_critical/renderer/campaign_lighting.hpp')
+        source = header.read_text(encoding='utf-8')
+        database = source.split('static const std::vector<MissionEnvironment> db = {', 1)[1]
+        database = database.split('};', 1)[0]
+        # The authored initializer contains only strings, numbers, flags and nested lists.
+        database = re.sub(r'//[^\n]*', '', database)
+        database = re.sub(r'(?<=\d)f\b', '', database)
+        database = re.sub(r'\b(true|false)\b', lambda match: match[0].title(), database)
+        rows = ast.literal_eval('[' + database.replace('{', '[').replace('}', ']') + ']')
+        self.assertCountEqual([row[0] for row in rows], AUTHORED.keys())
+        shared_fields = [name for name, *_ in FIELDS] + ['env_lights']
+        for ident, *row in rows:
+            # Skip operation, mission number and the three descriptive strings.
+            # The optional trailing disc width has no pack field.
+            values = row[5:]
+            with self.subTest(mission=ident):
+                self.assertIn(len(values), (len(shared_fields), len(shared_fields) + 1))
+                self.assertEqual(dict(zip(shared_fields, values)), AUTHORED[ident])
+
     def test_current_authored_values_and_wire(self):
         for operation in ('operation1','operation2','operation3','operation4'):
             validate(dict(schema_version=1,missions={key:AUTHORED[key] for key in MISSIONS[operation]},maps={}),operation)
@@ -76,22 +118,175 @@ class MissionLightingTests(unittest.TestCase):
             bad=copy.deepcopy(good);change(bad)
             with self.assertRaises(ValueError):validate(bad,'operation1')
 
+    def repackage_fixture(self, root, versions):
+        fixture = fixtures.EnvironmentPackTests()
+        executable = root / 'host.exe'
+        executable.write_bytes(b'authored host identity fixture')
+        host = fixture.host()
+        host.update(executable=str(executable), executable_sha256=sha(executable),
+                    mission_environment_versions=[1])
+        packs = []
+        for operation, version in versions.items():
+            pack = fixture.fixture(root / operation, operation)
+            manifest = json.loads((pack / 'pack.json').read_text())
+            manifest['version'] = version
+            manifest['native_payload']['reference_host_sha256'] = host['executable_sha256']
+            (pack / 'pack.json').write_text(json.dumps(manifest))
+            packs.append(pack)
+        maps = {'BIG LAKE': dict(default='community', presets={'community': dict(
+            azimuth=123, elevation=25, strength=.8, ambient=.2,
+            sun_color=[1, .9, .7], ambient_color=[.8, .9, 1])})}
+        catalog = root / 'sun.json'
+        catalog.write_text(json.dumps(dict(maps=maps)))
+        host['sun_preset'] = dict(source=str(catalog), map='BIG LAKE')
+        profile = root / 'profile.json'
+        profile.write_text(json.dumps(dict(native=host)))
+        return packs, profile, host, maps
+
     def test_repackaged_archive_installs_and_selects(self):
         from repackage_environment_lighting import build
-        fixture=fixtures.EnvironmentPackTests()
         with tempfile.TemporaryDirectory() as temporary:
-            root=Path(temporary);pack=fixture.fixture(root/'old-pack','operation1')
-            executable=root/'host.exe';executable.write_bytes(b'authored host identity fixture')
-            host=fixture.host();host.update(executable=str(executable),executable_sha256=sha(executable),mission_environment_versions=[1])
-            manifest=json.loads((pack/'pack.json').read_text());manifest['native_payload']['reference_host_sha256']=host['executable_sha256'];(pack/'pack.json').write_text(json.dumps(manifest))
-            catalog=root/'sun.json';catalog.write_text('{"maps":{}}');host['sun_preset']=dict(source=str(catalog))
-            profile=root/'profile.json';profile.write_text(json.dumps(dict(native=host)))
-            result=build([pack],profile,root/'output')
+            root = Path(temporary)
+            packs, profile, host, _ = self.repackage_fixture(root, {'operation1': '1.2.1'})
+            result = build(packs, profile, root / 'output', '1.10.0')
             installed=root/'installed'
-            with zipfile.ZipFile(result[0]['path']) as archive:archive.extractall(installed)
+            self.assertEqual(Path(result[0]['path']).name, 'operation1-textures-1.10.0.mw3pack')
+            with zipfile.ZipFile(result[0]['path']) as archive:
+                self.assertEqual(json.loads(archive.read('pack.json'))['version'], '1.10.0')
+                archive.extractall(installed)
             chosen=select([str(installed)],host)
             self.assertEqual(chosen['operation1']['lighting']['missions']['c1m1'],AUTHORED['c1m1'])
             self.assertTrue(json.loads((root/'output/packs.json').read_text())['verified'])
+
+    def test_repackage_rejects_versions_before_writing(self):
+        from repackage_environment_lighting import build
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            packs, profile, _, _ = self.repackage_fixture(
+                root, {'training': '1.1.4', 'operation1': '1.2.1'})
+            invalid_versions = [
+                ('1.2.0', 'must be newer'),
+                ('1.2.1', 'must be newer'),
+                ('1.1.4', 'must be newer'),
+            ]
+            malformed_versions = ('1.2', 'v1.3.0', '1.3.0-beta', '1.3.0.0', '1.3.-1',
+                                  '01.3.0', '1.03.0', '1.3.00', '１.3.0', '1.3.0\n')
+            invalid_versions.extend((version, 'Version must be MAJOR.MINOR.PATCH (digits only)')
+                                    for version in malformed_versions)
+            invalid_versions.extend((version, 'Version components must be in 0..2147483647')
+                                    for version in ('2147483648.0.0', '1.2147483648.0',
+                                                    '1.3.2147483648'))
+            for version, message in invalid_versions:
+                with self.subTest(version=version):
+                    with self.assertRaises(ValueError) as caught:
+                        build(packs, profile, root / 'output', version)
+                    self.assertIn(message, str(caught.exception))
+                    self.assertFalse((root / 'output').exists())
+
+    def test_repackage_rejects_missing_sun_map_before_writing(self):
+        from repackage_environment_lighting import build
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            packs, profile, host, _ = self.repackage_fixture(
+                root, {'training': '1.1.4', 'operation1': '1.2.1'})
+            host['sun_preset']['map'] = 'MISSING MAP'
+            profile.write_text(json.dumps(dict(native=host)))
+            with self.assertRaisesRegex(ValueError, 'MISSING MAP'):
+                build(packs, profile, root / 'output', '1.3.0')
+            self.assertFalse((root / 'output').exists())
+
+    def test_repackage_unreadable_source_version_names_pack(self):
+        from repackage_environment_lighting import build
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            packs, profile, _, _ = self.repackage_fixture(root, {'operation1': '1.2.1'})
+            manifest_path = packs[0] / 'pack.json'
+            manifest = json.loads(manifest_path.read_text())
+            for source_version in (None, 'bad-version', '1.2', '1.2.2147483648'):
+                with self.subTest(source_version=source_version):
+                    if source_version is None:
+                        manifest.pop('version', None)
+                    else:
+                        manifest['version'] = source_version
+                    manifest_path.write_text(json.dumps(manifest))
+                    with self.assertRaises(ValueError) as caught:
+                        build(packs, profile, root / 'output', '1.3.0')
+                    self.assertEqual(str(caught.exception),
+                                     f'operation1: unreadable source version {source_version!r}')
+                    self.assertFalse((root / 'output').exists())
+
+    def test_repackaged_training_uses_map_and_builtin_missions(self):
+        from repackage_environment_lighting import build
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            packs, profile, host, maps = self.repackage_fixture(root, {'training': '1.1.4'})
+            result = build(packs, profile, root / 'output', '1.2.0')
+            self.assertEqual(Path(result[0]['path']).name, 'training-textures-1.2.0.mw3pack')
+            installed = root / 'installed'
+            with zipfile.ZipFile(result[0]['path']) as archive:
+                lighting = json.loads(archive.read('environment/lighting.json'))
+                self.assertEqual(json.loads(archive.read('pack.json'))['version'], '1.2.0')
+                archive.extractall(installed)
+            self.assertEqual(lighting['missions'], {})
+            self.assertEqual(lighting['maps'], maps)
+            validate(lighting, 'training')
+            self.assertEqual(select([str(installed)], host)['training']['lighting'], lighting)
+
+    def test_repackage_operations_limits_archives_and_catalog(self):
+        from repackage_environment_lighting import build
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            packs, profile, _, _ = self.repackage_fixture(
+                root, {'training': '1.1.4', 'operation1': '1.2.1', 'operation2': '9.0.0'})
+            result = build(packs, profile, root / 'output', '1.3.0',
+                           operations=(operation for operation in ('training', 'operation1')))
+            self.assertEqual({pack['operation'] for pack in result}, {'training', 'operation1'})
+            self.assertEqual({path.name for path in (root / 'output').iterdir()}, {
+                'training-textures-1.3.0.mw3pack', 'operation1-textures-1.3.0.mw3pack',
+                'packs.json'})
+            catalog = json.loads((root / 'output/packs.json').read_text())
+            self.assertEqual(catalog['packs'], result)
+            for operation in ('operation3', 'unknown'):
+                with self.subTest(operation=operation):
+                    with self.assertRaisesRegex(ValueError, 'not among selected roots'):
+                        build(packs, profile, root / 'invalid-output', '10.0.0',
+                              operations=[operation])
+                    self.assertFalse((root / 'invalid-output').exists())
+
+    def test_repackage_rejects_empty_operations_before_writing(self):
+        from repackage_environment_lighting import build
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            packs, profile, _, _ = self.repackage_fixture(root, {'operation1': '1.2.1'})
+            with self.assertRaisesRegex(ValueError, 'At least one pack must be selected'):
+                build(packs, profile, root / 'output', '1.3.0', operations=[])
+            self.assertFalse((root / 'output').exists())
+
+    def test_repackage_rejects_undeclared_old_lighting_before_writing(self):
+        from repackage_environment_lighting import build
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            packs, profile, _, _ = self.repackage_fixture(root, {'operation1': '1.2.1'})
+            registry_path = packs[0] / REGISTRY
+            registry = json.loads(registry_path.read_text())
+            registry['lighting'] = 'environment/old-lighting.json'
+            registry_path.write_text(json.dumps(registry))
+            manifest_path = packs[0] / 'pack.json'
+            manifest = json.loads(manifest_path.read_text())
+            manifest['files'][REGISTRY].update(bytes=registry_path.stat().st_size,
+                                               sha256=sha(registry_path))
+            manifest_path.write_text(json.dumps(manifest))
+            with self.assertRaisesRegex(ValueError, 'Undeclared or mislabeled lighting catalog'):
+                build(packs, profile, root / 'output', '1.3.0')
+            self.assertFalse((root / 'output').exists())
+
+    def test_repackage_accepts_leading_zeros_in_source_version(self):
+        from repackage_environment_lighting import build
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            packs, profile, _, _ = self.repackage_fixture(root, {'operation1': '01.02.01'})
+            result = build(packs, profile, root / 'output', '1.3.0')
+            self.assertEqual(len(result), 1)
 
     @unittest.skipUnless(sys.platform=='win32','Uses the actual installed PowerShell resolver')
     def test_training_catalog_reaches_shared_resolver(self):

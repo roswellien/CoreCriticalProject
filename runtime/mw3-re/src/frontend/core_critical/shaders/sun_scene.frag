@@ -31,6 +31,7 @@ layout(set=1,binding=0,std140) uniform SunLighting {
  uvec4 tiledLights;
  vec4 pomParams; vec4 pomUV; vec4 pomAtlas;
  uvec4 pomPolicy;
+ vec4 hemisphere;
 } sun;
 #ifdef MW34_EFFECT_LIGHTING
 struct EffectLight {vec4 start;vec4 end;vec4 color;};
@@ -170,6 +171,35 @@ vec4 operation(uint word) {
 // geometric normal, then take nine bilinear depth comparisons (a 4x4 texel
 // footprint). The edge of the sun-space region fades back to full light.
 float sunShadow(vec3 N) {
+    if(sun.sunColor.w>0.0){
+        // Approximate penumbra width at a fixed 12 m caster-to-receiver reference
+        // distance (world units / shadowParams.y world units per texel); shadows
+        // therefore do not sharpen near contact points.
+        const float referenceDistanceMeters=12.0;
+        const float normalOffsetSlope=0.25;
+        const float normalOffsetMaxScale=2.0;
+        float filterRadius=clamp(
+            tan(sun.sunColor.w)*referenceDistanceMeters/max(sun.shadowParams.y,1e-6),
+            1.0,6.0);
+        float ndl=clamp(dot(N,sun.direction.xyz),0.0,1.0);
+        // Scale the receiver normal offset gently instead of by full filterRadius so
+        // wider test discs do not erase mech contact shadows.
+        float offsetScale=min(1.0+normalOffsetSlope*(filterRadius-1.0),normalOffsetMaxScale);
+        vec4 q=vec4(shadowPosition+N*(sun.shadowParams.y*(1.5+2.0*(1.0-ndl))*offsetScale),1.0);
+        vec3 s=vec3(dot(sun.shadow0,q),dot(sun.shadow1,q),dot(sun.shadow2,q));
+        vec2 uv=s.xy*0.5+0.5;
+        float edge=min(min(uv.x,uv.y),min(1.0-uv.x,1.0-uv.y));
+        if(edge<=0.0||s.z>=1.0)return 1.0;
+        vec2 texel=1.0/vec2(textureSize(shadowMap,0));
+        float ref=s.z-sun.shadowParams.z,visible=0.0;
+        const vec2 offsets[16]=vec2[16](
+            vec2(0.333333,0.0),vec2(0.0,0.333333),vec2(-0.333333,0.0),vec2(0.0,-0.333333),
+            vec2(1.0,0.0),vec2(0.866025,0.5),vec2(0.5,0.866025),vec2(0.0,1.0),
+            vec2(-0.5,0.866025),vec2(-0.866025,0.5),vec2(-1.0,0.0),vec2(-0.866025,-0.5),
+            vec2(-0.5,-0.866025),vec2(0.0,-1.0),vec2(0.5,-0.866025),vec2(0.866025,-0.5));
+        for(int i=0;i<16;++i)visible+=texture(shadowMap,vec3(uv+offsets[i]*(filterRadius*texel),ref));
+        return mix(1.0,visible/16.0,sun.shadowParams.w*smoothstep(0.0,0.05,edge));
+    }
     float ndl=clamp(dot(N,sun.direction.xyz),0.0,1.0);
     vec4 q=vec4(shadowPosition+N*(sun.shadowParams.y*(1.5+2.0*(1.0-ndl))),1.0);
     vec3 s=vec3(dot(sun.shadow0,q),dot(sun.shadow1,q),dot(sun.shadow2,q));
@@ -198,6 +228,38 @@ float skySide(vec3 v) {
 float skyGlowAmount(vec3 v,float side) {
     float angle=acos(clamp(dot(v,sun.direction.xyz),-1.0,1.0));
     return sun.skyGlow.a*(exp(-angle*sun.skyGrade.w)+0.35*side*side*side*exp(-max(v.y,0.0)*4.0));
+}
+float skyDiscCoverage(vec3 ray) {
+    // sun.sunColor.w carries the opt-in light disc angular radius in radians.
+    float radius=sun.sunColor.w;
+    if(radius<=0.0)return 0.0;
+    float angle=acos(clamp(dot(ray,sun.direction.xyz),-1.0,1.0));
+    float edge=max(radius*0.10,1e-6);
+    return clamp(1.0-smoothstep(radius-edge,radius+edge,angle),0.0,1.0);
+}
+vec3 skyDiscColor(vec3 ray,float visibility) {
+    float coverage=skyDiscCoverage(ray);
+    // Normalize the light colour to full peak brightness so a weak moon still reads
+    // as a bright disc and strength tuning does not alter the disc's brightness.
+    vec3 discHue=sun.sunColor.rgb/max(max(sun.sunColor.r,sun.sunColor.g),max(sun.sunColor.b,1e-4));
+    return discHue*(coverage*visibility);
+}
+float skyDiscVisibility(vec3 ray,bool texturedDome) {
+    if(sun.skyTint.w>1.5)return 1.0;
+
+    // The untextured band has no cloud UVs. Share the overcast transmission
+    // through the entire overlap, then ease into the dome's painted clouds.
+    const float overcastTransmission=0.25;
+    if(!texturedDome)return overcastTransmission;
+    float overlapTop=sun.skyBlend.y;
+    float transitionWidth=max(overlapTop-sun.skyBlend.x,1e-6);
+    float textureWeight=smoothstep(overlapTop,overlapTop+transitionWidth,ray.y);
+
+    // Cloud relief alpha scales relief strength, so use the raw colour luma.
+    float brightness=dot(texel.rgb,vec3(0.2126,0.7152,0.0722));
+    float cover=smoothstep(0.70,1.00,brightness);
+    float sampledTransmission=mix(1.0,overcastTransmission,cover);
+    return mix(overcastTransmission,sampledTransmission,textureWeight);
 }
 // The scene target may be RGB565: dither smooth sky/haze gradients by about
 // one 5-bit step so they do not band into visible contours.
@@ -347,12 +409,20 @@ void shadeScene() {
             }
             float l=dot(base,vec3(0.2126,0.7152,0.0722));
             base=mix(vec3(l),base,mix(sun.skyGrade.z,1.0,side))+sun.skyGlow.rgb*skyGlowAmount(v,side);
+            if(sun.sunColor.w>0.0)
+                base+=skyDiscColor(v,skyDiscVisibility(v,true));
             // Elevation-only blend into the haze. Below horizon_low the dome equals the haze exactly,
             // matching the horizon band it overlaps at the same far depth.
             float f=smoothstep(sun.skyBlend.x,sun.skyBlend.y,v.y);
             c=mix(haze,base,f);
             if(sun.skyBlend.w>1.99&&sun.skyBlend.w<2.99)c=vec3(clamp(v.y*2.0,0.0,1.0),side,f); // Debug 2: R view height, G sun side, B dome blend.
-        }else if(sun.skyBlend.w>1.99&&sun.skyBlend.w<2.99)c=vec3(clamp(v.y*2.0,0.0,1.0),side,0.0);
+        }else{
+            if(sun.sunColor.w>0.0){
+                float horizonFade=smoothstep(sun.skyBlend.x,sun.skyBlend.y,v.y);
+                c+=skyDiscColor(v,skyDiscVisibility(v,false))*horizonFade;
+            }
+            if(sun.skyBlend.w>1.99&&sun.skyBlend.w<2.99)c=vec3(clamp(v.y*2.0,0.0,1.0),side,0.0);
+        }
         result=vec4(skyDither(min(c,vec3(1.0))),operation(alphaOperation).a);return;
     }
     vec3 N;
@@ -419,7 +489,14 @@ void shadeScene() {
     }
     float direct=max(dot(n,sun.direction.xyz),0.0);
     if(sun.shadowParams.x>0.5&&direct>0.0)direct*=sunShadow(N);
-    vec3 illumination=sun.ambient.rgb+sun.sunColor.rgb*sun.direction.w*direct;
+    // World Y is up; use the mapped normal so the fill follows surface detail.
+    vec3 illumination;
+    if(sun.hemisphere.w>0.5){
+        vec3 fill=mix(sun.hemisphere.rgb,sun.ambient.rgb,0.5+0.5*n.y);
+        illumination=fill+sun.sunColor.rgb*sun.direction.w*direct;
+    }else{
+        illumination=sun.ambient.rgb+sun.sunColor.rgb*sun.direction.w*direct;
+    }
 #ifdef MW34_EFFECT_LIGHTING
     // Original blended sprites retain their emission. Local lights use true
     // world positions, distinct from inverse-transpose normal coordinates.
