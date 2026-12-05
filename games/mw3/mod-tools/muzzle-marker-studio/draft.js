@@ -5,6 +5,11 @@ const axisNames = ["+X", "-X", "+Y", "-Y", "+Z", "-Z"];
 const markerLimit = 1000;
 const firepointPattern = /^firepoint(?:0[1-9]|[1-9][0-9])$/;
 
+function normalizeNodeName(name) {
+    if (typeof name !== "string") throw new Error("A node name must be text.");
+    return name.trim().toLowerCase();
+}
+
 function validAxes(axis) {
     return (
         axis &&
@@ -45,7 +50,8 @@ function validateDraft(data, model) {
                 (typeof marker.node !== "string" || marker.node.length > 300)) ||
             (marker.firepoint !== undefined &&
                 marker.firepoint !== null &&
-                (typeof marker.firepoint !== "string" || !firepointPattern.test(marker.firepoint)))
+                (typeof marker.firepoint !== "string" ||
+                    !firepointPattern.test(normalizeNodeName(marker.firepoint))))
         ) {
             return null;
         }
@@ -55,7 +61,7 @@ function validateDraft(data, model) {
             label: marker.label,
             xyz: [...marker.xyz],
             node: marker.node,
-            ...(marker.firepoint ? { firepoint: marker.firepoint } : {}),
+            ...(marker.firepoint ? { firepoint: normalizeNodeName(marker.firepoint) } : {}),
         });
     }
 

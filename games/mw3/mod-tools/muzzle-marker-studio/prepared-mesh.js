@@ -13,6 +13,8 @@ function readPreparedMesh(buffer) {
     if (batches < 1 || batches > 256 || bones < 1 || bones > 256 || refs < 1 || refs > 128) {
         throw new Error("Invalid prepared mesh counts.");
     }
+    // Skip the BWMESH4 header, bone records and named control references before
+    // reading batches. Bone matrices at +68 use f64 to preserve rest-frame precision.
     let offset = 64 + bones * 196 + refs * 160;
     if (offset > buffer.byteLength) throw new Error("Truncated prepared model rig.");
     const matrices = Array.from({ length: bones }, (_, i) => {
@@ -31,6 +33,9 @@ function readPreparedMesh(buffer) {
     const point = new THREE.Vector3();
     const vertices = [];
     for (let batch = 0; batch < batches; batch++) {
+        // Each 76-byte batch header precedes 32-byte interleaved vertices.
+        // 0xffffffff marks a skinned batch with trailing per-vertex bone indices;
+        // treating it as a rigid bone index would apply the wrong rest frame.
         if (offset + 76 > buffer.byteLength) throw new Error("Truncated prepared mesh batch.");
         const bone = uint(offset + 64);
         const count = uint(offset + 68);
@@ -49,6 +54,8 @@ function readPreparedMesh(buffer) {
             const matrix = matrices[bone === 0xffffffff ? uint(indexStart + i * 4) : bone];
             if (!matrix) throw new Error("Invalid prepared mesh bone index.");
             const vertex = offset + i * 32;
+            // Positions stay in donor model units; rest matrices map bone-local
+            // points to donor world space, matching exported marker coordinates.
             point
                 .set(
                     view.getFloat32(vertex, true),

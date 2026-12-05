@@ -168,9 +168,26 @@ function readGlb(buffer) {
     ) {
         throw new Error("Choose a valid GLB 2.0 file.");
     }
-    const gltf = JSON.parse(new TextDecoder().decode(new Uint8Array(buffer, 20, jsonLength)));
-    if ([...(gltf?.buffers ?? []), ...(gltf?.images ?? [])].some((entry) => "uri" in entry)) {
-        throw new Error("Export a self-contained GLB with embedded textures and buffers.");
+    let gltf;
+    try {
+        gltf = JSON.parse(new TextDecoder().decode(new Uint8Array(buffer, 20, jsonLength)));
+    } catch {
+        throw new Error("The GLB contains invalid JSON.");
+    }
+    if (!gltf || typeof gltf !== "object" || Array.isArray(gltf)) {
+        throw new Error("The GLB JSON must contain a model object.");
+    }
+    for (const field of ["buffers", "images"]) {
+        const entries = gltf[field] === undefined ? [] : gltf[field];
+        if (
+            !Array.isArray(entries) ||
+            entries.some((entry) => !entry || typeof entry !== "object" || Array.isArray(entry))
+        ) {
+            throw new Error("The GLB has invalid JSON entries in " + field + ".");
+        }
+        if (entries.some((entry) => "uri" in entry)) {
+            throw new Error("Export a self-contained GLB with embedded textures and buffers.");
+        }
     }
     const manager = new THREE.LoadingManager();
     manager.setURLModifier((url) => {
@@ -178,7 +195,23 @@ function readGlb(buffer) {
         throw new Error("The GLB tried to load an external resource.");
     });
     return new Promise((resolve, reject) => {
-        new THREE.GLTFLoader(manager).parse(buffer, "", (result) => resolve(result.scene), reject);
+        const invalidModel = () => reject(new Error("The GLB contains invalid model data."));
+        try {
+            new THREE.GLTFLoader(manager).parse(
+                buffer,
+                "",
+                (result) => {
+                    if (!result?.scene) {
+                        reject(new Error("The GLB has no default scene to display."));
+                        return;
+                    }
+                    resolve(result.scene);
+                },
+                invalidModel,
+            );
+        } catch {
+            invalidModel();
+        }
     });
 }
 
@@ -207,6 +240,13 @@ async function openModel(file) {
     let candidate;
     status("Opening " + file.name + "…");
     try {
+        // 64 MiB leaves room above the local Hatamoto BWMESH (3.8 MB) and
+        // decoded mechlib JSON (largest local sample: 223 KB), while bounding
+        // the initial GLB/STL/BWMESH copy and leaving room for larger exports.
+        // The reference converter worktree had no Hatamoto GLB to measure.
+        if (file.size > 64 * 1024 * 1024) {
+            throw new Error("Model file exceeds 64 MiB. Export a smaller model.");
+        }
         const bytes = await file.arrayBuffer();
         switch (extension) {
             case "stl":
@@ -436,7 +476,7 @@ get("label").addEventListener("change", (event) => {
     refresh();
 });
 get("firepoint").addEventListener("change", (event) => {
-    const firepoint = event.target.value.trim().toLowerCase();
+    const firepoint = normalizeNodeName(event.target.value);
     if (firepoint && !firepointPattern.test(firepoint)) {
         status("Enter an existing ID such as firepoint01.");
     } else {
