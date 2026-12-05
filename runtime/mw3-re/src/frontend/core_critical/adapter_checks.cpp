@@ -5848,6 +5848,129 @@ void check_renderer_bridge_config() {
   std::fprintf(stderr, "check_renderer_bridge_config: passed\n");
 }
 
+// #788: which camera each EndScene batch's sun-shadow map follows. MW3 can
+// draw the terrain and the mechs (or the damage schematic) in separate
+// batches; an objects-only batch must not build a map from its own view, where
+// its mech is the only caster and shades itself.
+void check_shadow_anchor() {
+  using Anchor = mw34::sun::ShadowAnchor;
+  using Role = Anchor::DrawRole;
+  using Batch = Anchor::Batch;
+  using Action = Anchor::Action;
+  // degenerate: draws whose model transform gives no usable camera.
+  const auto choose_from = [](std::vector<Role> roles, std::vector<std::size_t> degenerate = {}) {
+    return Anchor::choose_view(
+        roles.size(), [&](std::size_t at) { return roles[at]; },
+        [&](std::size_t at) {
+          require(roles[at] == Role::gpu_world || roles[at] == Role::gpu_object,
+                  "Shadow view asked for the camera of a draw that is not a GPU model");
+          return std::find(degenerate.begin(), degenerate.end(), at) == degenerate.end();
+        });
+  };
+
+  // The renderer's per-draw classification: unlit and sky/haze draws (any sky
+  // role, including a TL view apply_atmosphere borrowed) say nothing.
+  require(Anchor::role_for(false, 0, true, false, false) == Role::none,
+          "An unlit TL draw counted for the shadow view");
+  require(Anchor::role_for(true, 3, true, false, false) == Role::none,
+          "A haze draw with a borrowed view counted as a world receiver");
+  require(Anchor::role_for(true, 1, true, false, false) == Role::none,
+          "A sky draw counted as a world receiver");
+  require(Anchor::role_for(true, 0, true, false, false) == Role::tl_receiver,
+          "A lit TL draw did not count as a world receiver");
+  require(Anchor::role_for(true, 0, false, true, true) == Role::gpu_world,
+          "A lit GPU world draw did not count as one");
+  require(Anchor::role_for(true, 0, false, true, false) == Role::gpu_object,
+          "A lit GPU object draw did not count as one");
+
+  // View choice: a TL receiver anywhere wins; otherwise a GPU world draw
+  // before an earlier GPU object draw; sky/haze draws (none) never count.
+  auto view = choose_from({Role::gpu_object, Role::gpu_world, Role::tl_receiver});
+  require(view.batch == Batch::world && view.draw == 2, "Shadow view did not prefer the TL receiver");
+  view = choose_from({Role::gpu_object, Role::none, Role::gpu_world, Role::gpu_world});
+  require(view.batch == Batch::world && view.draw == 2,
+          "Shadow view did not prefer the first GPU world draw over an object draw");
+  view = choose_from({Role::none, Role::gpu_object, Role::gpu_object});
+  require(view.batch == Batch::objects_only && view.draw == 1,
+          "Shadow view did not take the first GPU object draw");
+  view = choose_from({Role::none, Role::none});
+  require(view.batch == Batch::no_view && view.draw == Anchor::kNoDraw,
+          "A batch of sky/haze and unlit draws gave a shadow view");
+  // A model with a degenerate transform is skipped for the next eligible one.
+  view = choose_from({Role::gpu_object, Role::gpu_object}, {0});
+  require(view.batch == Batch::objects_only && view.draw == 1,
+          "A degenerate first object draw hid a valid second one");
+  view = choose_from({Role::gpu_world, Role::gpu_object, Role::gpu_world}, {0});
+  require(view.batch == Batch::world && view.draw == 2,
+          "A degenerate first world draw hid a valid later world draw");
+  view = choose_from({Role::gpu_world, Role::gpu_object}, {0});
+  require(view.batch == Batch::objects_only && view.draw == 1,
+          "A degenerate only world draw did not fall back to the object draw");
+  view = choose_from({Role::gpu_object, Role::gpu_world}, {0, 1});
+  require(view.batch == Batch::no_view && view.draw == Anchor::kNoDraw,
+          "A batch of degenerate models gave a shadow view");
+
+  // Helper: one batch, optionally with casters in the region (map built).
+  const auto batch = [](Anchor &anchor, Batch kind, bool has_casters) {
+    anchor.begin_scene();
+    const Action action = anchor.choose(kind);
+    if (action != Action::reuse && has_casters)
+      anchor.map_built(action);
+    return action;
+  };
+
+  {  // A GPU-only view with no world batch builds from its own camera.
+    Anchor anchor;
+    require(batch(anchor, Batch::objects_only, true) == Action::build_own_view,
+            "An objects-only view without a world batch did not build its own map");
+    require(batch(anchor, Batch::no_view, false) == Action::reuse,
+            "A batch without a view did not reuse the map");
+  }
+  {  // Terrain with casters, then the main mech and the schematic: both reuse.
+    Anchor anchor;
+    require(batch(anchor, Batch::world, true) == Action::build_own_view,
+            "The world batch did not build its own map");
+    require(batch(anchor, Batch::objects_only, true) == Action::reuse,
+            "An objects-only batch replaced the world batch's map");
+    require(batch(anchor, Batch::objects_only, true) == Action::reuse,
+            "A second objects-only batch replaced the world batch's map");
+  }
+  {  // Terrain without casters: the first objects-only batch with casters
+     // builds around the world camera; later ones keep that map.
+    Anchor anchor;
+    batch(anchor, Batch::world, false);
+    require(batch(anchor, Batch::objects_only, false) == Action::build_world_view,
+            "An objects-only batch after a caster-free world did not build at the world camera");
+    require(batch(anchor, Batch::objects_only, true) == Action::build_world_view,
+            "An objects-only batch did not retry after an earlier one had no casters");
+    require(batch(anchor, Batch::objects_only, true) == Action::reuse,
+            "A later objects-only batch replaced the map built at the world camera");
+    // The next frame's terrain batch has no casters and reuses (renderer
+    // side); a new world batch starts a new world view.
+    require(batch(anchor, Batch::world, false) == Action::build_own_view,
+            "The next world batch did not take its own view");
+    require(batch(anchor, Batch::objects_only, true) == Action::build_world_view,
+            "A new world view kept the previous view's map");
+  }
+  {  // The world camera expires after kRecentScenes batches.
+    Anchor anchor;
+    batch(anchor, Batch::world, true);
+    for (unsigned scene = 1; scene <= Anchor::kRecentScenes; ++scene)
+      require(batch(anchor, Batch::no_view, false) == Action::reuse,
+              "A batch without a view did not reuse the map");
+    require(batch(anchor, Batch::objects_only, true) == Action::build_own_view,
+            "An objects-only batch reused a world view older than the reuse window");
+  }
+  {  // Within the window on the last allowed batch.
+    Anchor anchor;
+    batch(anchor, Batch::world, true);
+    for (unsigned scene = 1; scene < Anchor::kRecentScenes; ++scene)
+      batch(anchor, Batch::no_view, false);
+    require(batch(anchor, Batch::objects_only, true) == Action::reuse,
+            "An objects-only batch on the last recent scene did not reuse the world map");
+  }
+}
+
 void check_display_lighting_mode(SDL_Window *window) {
   const auto properties = SDL_GetWindowProperties(window);
   const auto hdr_property = SDL_PROP_WINDOW_HDR_ENABLED_BOOLEAN;
@@ -5959,6 +6082,7 @@ int main(int argc, char **argv) {
     check_native_fixture_sources_core();
     check_renderer_bridge_config();
     check_mech_normal_levels();
+    check_shadow_anchor();
     cc_mw3_re::platform::run_platform_checks();
     require(window != nullptr, SDL_GetError());
     check_display_lighting_mode(window);

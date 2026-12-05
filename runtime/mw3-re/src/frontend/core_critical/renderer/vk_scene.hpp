@@ -56,6 +56,7 @@
 #include "preload_budget.hpp"
 #include "renderer_bridge_config.hpp"
 #include "resource_timing.hpp"
+#include "shadow_anchor.hpp"
 #include "status_model_fit.hpp"
 #include "sun_lighting.hpp"
 #include "sun_model_vert.h"
@@ -3321,6 +3322,11 @@ private:
   };
   mw34::sun::ShadowView lastShadowView;
   unsigned scenesSinceShadow{~0u};
+  // Per-batch choice between reusing the map and building one (see
+  // shadow_anchor.hpp), and the camera of the latest batch that held the
+  // world, which objects-only batches build around.
+  mw34::sun::ShadowAnchor shadowAnchor;
+  mw34::sun::Tl lastWorldCamera{};
   VkImage shadowImage{};
   VkDeviceMemory shadowMemory{};
   VkImageView shadowView{};
@@ -3509,6 +3515,7 @@ private:
     // samples the latest map with that map's exact sun transform.
     if (scenesSinceShadow != ~0u)
       ++scenesSinceShadow;
+    shadowAnchor.begin_scene();
     auto reuse = [&] {
       if (scenesSinceShadow <= 8) {
         frame.active = frame.reused = true;
@@ -3517,24 +3524,43 @@ private:
       }
       return frame;
     };
+    // The region follows the world camera. A lit TL receiver carries it
+    // directly; otherwise a GPU model draw's view stands in, a world draw
+    // (terrain) before an object draw (mechs, props). Sky and haze draws
+    // (d.sky) are skipped: apply_atmosphere gave them a view borrowed from a
+    // nearby receiver, often a mech, so they say nothing about whether this
+    // batch holds the world.
+    using Anchor = mw34::sun::ShadowAnchor;
+    // Views of the model draws asked about, kept so the chosen one is not
+    // computed twice.
+    std::map<std::size_t, std::optional<mw34::sun::Tl>> model_views;
+    const auto choice = Anchor::choose_view(
+        s.draws.size(),
+        [&](std::size_t at) {
+          const auto &d = s.draws[at];
+          return Anchor::role_for(sun_lit(d), d.sky, d.sun_tl != nullptr, d.model != nullptr,
+                                  d.model && d.model->world);
+        },
+        [&](std::size_t at) {
+          const auto &view = model_views[at] = model_tl_view(*s.draws[at].model);
+          return view.has_value();
+        });
+    const Anchor::Batch batch = choice.batch;
     const mw34::sun::Tl *camera = nullptr;
-    mw34::sun::Tl model_cam{};
-    for (const auto &d : s.draws) {
-      if (d.sun_tl && sun_lit(d)) {
-        camera = d.sun_tl.get();
-        break;
-      }
-      if (!camera && d.model && sun_lit(d)) {
-        // Known issue (#785 follow-up): these are model-to-camera rows, not the
-        // camera-to-world view the region centre expects. A correct view makes
-        // GPU-only mech batches self-shadow, which needs separate tuning.
-        model_cam.camera_world = d.model->camera;
-        model_cam.projection = d.model->projection;
-        camera = &model_cam;
-      }
+    if (choice.draw != Anchor::kNoDraw) {
+      const auto &chosen = s.draws[choice.draw];
+      camera = chosen.sun_tl ? chosen.sun_tl.get() : &*model_views.at(choice.draw);
     }
-    if (!camera)
+    // See shadow_anchor.hpp for why objects-only batches (the damage
+    // schematic's mech, or the player's mech in a scene of its own) reuse
+    // the world's map or build around the world camera.
+    const Anchor::Action action = shadowAnchor.choose(batch);
+    if (action == Anchor::Action::reuse)
       return reuse();
+    if (batch == Anchor::Batch::world)
+      lastWorldCamera = *camera;
+    if (action == Anchor::Action::build_world_view)
+      camera = &lastWorldCamera;
     const auto &m = camera->camera_world;
     std::array<double, 3> centre{m[3], m[7], m[11]};
     const double fx = m[2], fz = m[10], fl = std::sqrt(fx * fx + fz * fz);
@@ -3597,6 +3623,7 @@ private:
     if (frame.active) {
       lastShadowView = frame.view;
       scenesSinceShadow = 0;
+      shadowAnchor.map_built(action);
     }
     if (frame.active &&
         (sun_shadow_scenes < 3 || sun_shadow_scenes % 600 == 0)) {
