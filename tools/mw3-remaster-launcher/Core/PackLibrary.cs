@@ -1,0 +1,138 @@
+using System.IO;
+
+namespace MW3RemasterLauncher.Core;
+
+/// <summary>A resolved library root; resolution never creates a missing folder.</summary>
+public sealed record PackLibraryLocation(string Root, bool IsCustom, bool IsAvailable);
+
+/// <summary>Resolves saved pack folders and validates choices before the caller creates them.</summary>
+public static class PackLibrary
+{
+    // The runtime has no long-path support. 259 minus a 100-character root and
+    // "\mods\" leaves 153 characters for <pack-id>\<file>; the longest seen is 121.
+    public const int MaxRootLength = 100;
+
+    /// <summary>Uses the legacy data root until a custom folder has been chosen.</summary>
+    public static PackLibraryLocation Resolve(LauncherSettings settings, string dataRoot)
+    {
+        if (string.IsNullOrEmpty(settings.PackFolder))
+        {
+            return new PackLibraryLocation(dataRoot, false, true);
+        }
+
+        var root = Path.GetFullPath(settings.PackFolder);
+        try
+        {
+            PackStorage.EnsureNoLinks(root);
+            return new PackLibraryLocation(root, true, Directory.Exists(root));
+        }
+        catch (Exception error) when (error is IOException or InvalidDataException or UnauthorizedAccessException)
+        {
+            return new PackLibraryLocation(root, true, false);
+        }
+    }
+
+    /// <summary>Returns a player-facing refusal, or null; only a temporary write probe is created.</summary>
+    public static string? ValidateChoice(string path, string dataRoot, string applicationRoot,
+        string gamePath, string currentRoot)
+    {
+        if (string.IsNullOrWhiteSpace(path) || !Path.IsPathFullyQualified(path))
+        {
+            return "Choose a full path for the pack folder.";
+        }
+
+        try
+        {
+            var root = NormalizePath(path);
+            if (root.Length > MaxRootLength)
+            {
+                return $"Choose a pack folder whose path is at most {MaxRootLength} characters long.";
+            }
+
+            PackStorage.EnsureNoLinks(root);
+            if (IsAtOrInside(root, NormalizePath(applicationRoot)))
+            {
+                return "Choose a pack folder outside the launcher application folder.";
+            }
+            if (!string.IsNullOrEmpty(gamePath) && IsAtOrInside(root, NormalizePath(gamePath)))
+            {
+                return "Choose a pack folder outside the game folder.";
+            }
+
+            var normalizedDataRoot = NormalizePath(dataRoot);
+            if (!SamePath(root, normalizedDataRoot) && IsAtOrInside(root, normalizedDataRoot))
+            {
+                return "Choose the data folder itself or a pack folder outside it.";
+            }
+
+            var normalizedCurrentRoot = NormalizePath(currentRoot);
+            if (!SamePath(root, normalizedCurrentRoot) &&
+                (IsAtOrInside(root, normalizedCurrentRoot) || IsAtOrInside(normalizedCurrentRoot, root)))
+            {
+                return "Choose a pack folder that neither contains nor is inside the current pack folder.";
+            }
+
+            var existingParent = root;
+            while (!Directory.Exists(existingParent))
+            {
+                if (File.Exists(existingParent))
+                {
+                    return "A file blocks the chosen pack folder. Choose another folder.";
+                }
+                existingParent = Path.GetDirectoryName(existingParent);
+                if (existingParent == null)
+                {
+                    return "The pack folder has no available parent folder.";
+                }
+            }
+
+            // Probe the nearest existing parent rather than creating the chosen folder
+            // before the player has confirmed the change.
+            var probePath = Path.Combine(existingParent, ".pack-write-" + Guid.NewGuid().ToString("N"));
+            using (var probe = new FileStream(probePath, FileMode.CreateNew, FileAccess.Write,
+                FileShare.None, 1, FileOptions.DeleteOnClose))
+            {
+                probe.WriteByte(0);
+            }
+            return null;
+        }
+        catch (Exception error) when (error is IOException or InvalidDataException or UnauthorizedAccessException or
+            ArgumentException or NotSupportedException or System.Security.SecurityException)
+        {
+            return "The pack folder cannot be used. " + error.Message;
+        }
+    }
+
+    /// <summary>Builds the game's store inside the selected library layout.</summary>
+    public static string ModsRoot(string packLibraryRoot, string gameId)
+    {
+        return Path.GetFullPath(Path.Combine(GameCatalog.PackBase(packLibraryRoot, gameId), "mods"));
+    }
+
+    /// <summary>Keeps the legacy root represented by an empty setting.</summary>
+    public static string NormalizeForSettings(string path, string dataRoot)
+    {
+        var root = NormalizePath(path);
+        if (SamePath(root, NormalizePath(dataRoot)))
+        {
+            return string.Empty;
+        }
+        return root;
+    }
+
+    private static string NormalizePath(string path)
+    {
+        return Path.TrimEndingDirectorySeparator(Path.GetFullPath(path));
+    }
+
+    private static bool SamePath(string first, string second)
+    {
+        return first.Equals(second, StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static bool IsAtOrInside(string path, string parent)
+    {
+        var prefix = Path.EndsInDirectorySeparator(parent) ? parent : parent + Path.DirectorySeparatorChar;
+        return SamePath(path, parent) || path.StartsWith(prefix, StringComparison.OrdinalIgnoreCase);
+    }
+}

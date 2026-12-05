@@ -50,6 +50,8 @@ namespace MW3RemasterLauncher.Core
         public bool AutomaticCrashReports { get; set; } = false;
         public int ReplayVideoSettingsVersion { get; set; } = 0;
         public List<string> ActivePacks { get; set; } = new();
+        // Empty keeps the legacy pack root under the launcher data folder.
+        public string PackFolder { get; set; } = string.Empty;
         public string ModularContentProfile { get; set; } = string.Empty;
         public string ModularContentTool { get; set; } = string.Empty;
         public string ModularContentStore { get; set; } = string.Empty;
