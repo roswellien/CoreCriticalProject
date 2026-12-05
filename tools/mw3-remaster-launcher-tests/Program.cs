@@ -516,9 +516,9 @@ try
 {
     var tempHeadlights = tempUi.CreateSubdirectory("headlights");
     var tempControls = tempUi.CreateSubdirectory("controls");
-    GraphicsSetupUiChecks.RunControlsAndHeadlights(tempHeadlights.FullName, tempControls.FullName);
     var tempPackFolder = tempUi.CreateSubdirectory("pack-folder");
-    PackLibraryChecks.RunFolderUi(tempPackFolder.FullName);
+    GraphicsSetupUiChecks.RunControlsHeadlightsAndPackFolder(tempHeadlights.FullName, tempControls.FullName,
+        tempPackFolder.FullName);
 }
 finally { tempUi.Delete(recursive: true); }
 ControllerChecks.Run();

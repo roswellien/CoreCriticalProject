@@ -861,7 +861,8 @@ namespace MW3RemasterLauncher
         private async void ShowGameSetup()
         {
             if (_nativeSessionActive || _assetInstallActive) return;
-            var setup = new GameSetupWindow(_settingsMgr.Current.GamePath, _settingsMgr.Current, _dataRoot) { Owner = this };
+            var setup = new GameSetupWindow(_settingsMgr.Current.GamePath, _settingsMgr.Current, _dataRoot,
+                DefaultPackFolder()) { Owner = this };
             if (setup.ShowDialog() != true || setup.GameDirectory == null) return;
             _settingsMgr.Current.GamePath = setup.GameDirectory;
             setup.SelectedGraphics!.ApplyTo(_settingsMgr.Current);
@@ -875,6 +876,25 @@ namespace MW3RemasterLauncher
             TxtGamePath.Text = setup.GameDirectory;
             TxtMediaStatus.Text = "Original MW3 1.2 files verified.";
             ValidateGamePath();
+            // The folder is switched before the selected packs install, so they land in it.
+            var currentPackRoot = Path.TrimEndingDirectorySeparator(Path.GetFullPath(_packLocation.Root));
+            var chosenPackFolder = setup.PackFolder == null ? null : Path.TrimEndingDirectorySeparator(setup.PackFolder);
+            var packFolderChanged = chosenPackFolder != null &&
+                !string.Equals(chosenPackFolder, currentPackRoot, StringComparison.OrdinalIgnoreCase);
+            if (packFolderChanged)
+            {
+                if (!SwitchPackFolder(chosenPackFolder!))
+                {
+                    // SwitchPackFolder showed why; installing into the old folder would surprise the player.
+                    TxtMediaStatus.Text = "Original files verified. The pack folder could not be changed, so no packs were installed.";
+                    ApplyUpdateNotificationPreference();
+                    return;
+                }
+                _packMgr.RefreshPacks(_settingsMgr.Current.ActivePacks);
+                SavePackSelection();
+                RefreshPackLibrary();
+                UpdateSummaryDisplay();
+            }
             if (setup.SelectedPacks.Length > 0)
             {
                 var installed = await InstallPacksAsync(setup.SelectedPacks);

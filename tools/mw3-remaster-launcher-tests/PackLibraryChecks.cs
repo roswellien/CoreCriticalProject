@@ -353,14 +353,12 @@ static class PackLibraryChecks
     private const string PacksOffText = "Pack folder not available — packs are off for this session";
 
     /// <summary>
-    /// Drives hidden launcher windows through the MODS &amp; PACKS folder flows. Every dialog
-    /// goes through the window's public seams, so no real dialog opens, and every folder is
-    /// under <paramref name="root"/>.
+    /// The --check-pack-folder-ui option: starts its own WPF application, then runs
+    /// <see cref="ExecuteFolderUi"/>. The default run uses the application of the other UI
+    /// checks instead, because a process can create only one WPF application.
     /// </summary>
     public static void RunFolderUi(string root)
     {
-        root = Path.GetFullPath(root);
-        Directory.CreateDirectory(root);
         ExceptionDispatchInfo failure = null;
         var thread = new Thread(() =>
         {
@@ -370,13 +368,7 @@ static class PackLibraryChecks
                 // Windows open and close one after another; only an explicit call ends the app.
                 app.ShutdownMode = ShutdownMode.OnExplicitShutdown;
                 app.InitializeComponent();
-                CheckLegacyFolderShown(Path.Combine(root, "a"));
-                CheckChangeFolder(Path.Combine(root, "b"));
-                CheckStartWithoutPacks(Path.Combine(root, "c"));
-                CheckMissingFolderRetry(Path.Combine(root, "d1"));
-                CheckMissingFolderChoose(Path.Combine(root, "d2"));
-                CheckMissingFolderUseDefault(Path.Combine(root, "d3"));
-                CheckMissingFolderRefusedDefault(Path.Combine(root, "d4"));
+                ExecuteFolderUi(root);
                 app.Shutdown();
             }
             catch (Exception error)
@@ -388,7 +380,31 @@ static class PackLibraryChecks
         thread.Start();
         thread.Join();
         failure?.Throw();
-        Console.WriteLine("Pack folder tab, change folder, start without packs and missing-folder choices passed.");
+    }
+
+    /// <summary>
+    /// Drives hidden launcher windows through the MODS &amp; PACKS folder flows and the setup
+    /// wizard's pack folder. Call it on the STA thread of a running WPF application. Every
+    /// dialog goes through the windows' seams, so no real dialog opens, and every folder is
+    /// under <paramref name="root"/>.
+    /// </summary>
+    public static void ExecuteFolderUi(string root)
+    {
+        root = Path.GetFullPath(root);
+        Directory.CreateDirectory(root);
+        CheckLegacyFolderShown(Path.Combine(root, "a"));
+        CheckChangeFolder(Path.Combine(root, "b"));
+        CheckStartWithoutPacks(Path.Combine(root, "c"));
+        CheckMissingFolderRetry(Path.Combine(root, "d1"));
+        CheckMissingFolderChoose(Path.Combine(root, "d2"));
+        CheckMissingFolderUseDefault(Path.Combine(root, "d3"));
+        CheckMissingFolderRefusedDefault(Path.Combine(root, "d4"));
+        CheckWizardNewLibrary(Path.Combine(root, "w1"));
+        CheckWizardInstalledLibrary(Path.Combine(root, "w2"));
+        CheckWizardMissingFolder(Path.Combine(root, "w3"));
+        CheckWizardSavedFolder(Path.Combine(root, "w4"));
+        CheckWizardRefusedFolder(Path.Combine(root, "w5"));
+        Console.WriteLine("Pack folder tab, change folder, start without packs, missing-folder choices and setup wizard pack folder passed.");
     }
 
     /// <summary>One window's data root, game folder and the calls its seams received.</summary>
@@ -735,6 +751,151 @@ static class PackLibraryChecks
         finally
         {
             CloseWindow(folderCase);
+        }
+    }
+
+    private const string ChangeOnModsTabNote = "Change this on the MODS & PACKS tab.";
+
+    /// <summary>The setup wizard's pack folder controls, read from a window that is never shown.</summary>
+    private sealed class WizardPackFolder
+    {
+        public GameSetupWindow Window;
+        public TextBox FolderBox;
+        public Button ChangeButton;
+        public TextBlock Note;
+    }
+
+    private static WizardPackFolder OpenWizard(FolderUiCase folderCase, string suggestedFolder)
+    {
+        // Constructed but not shown, as UpdateNotificationUiChecks does; no dialog opens.
+        var window = new GameSetupWindow(folderCase.GameFolder, folderCase.SavedSettings(),
+            folderCase.DataRoot, suggestedFolder);
+        return new WizardPackFolder
+        {
+            Window = window,
+            FolderBox = (TextBox)window.FindName("PackFolderPath"),
+            ChangeButton = (Button)window.FindName("ChangePackFolderButton"),
+            Note = (TextBlock)window.FindName("PackFolderNote")
+        };
+    }
+
+    private static void AssertWizardLocked(WizardPackFolder wizard, string expectedFolder, string caseName)
+    {
+        Assert(wizard.FolderBox.Text == expectedFolder, caseName + ": the wizard did not show the current folder.");
+        Assert(wizard.FolderBox.IsReadOnly && !wizard.ChangeButton.IsEnabled,
+            caseName + ": the wizard let the pack folder be changed.");
+        Assert(wizard.Note.Text == ChangeOnModsTabNote, caseName + ": the wizard did not point to MODS & PACKS.");
+    }
+
+    private static void AssertWizardEditable(WizardPackFolder wizard, string expectedFolder, string caseName)
+    {
+        Assert(wizard.FolderBox.Text == expectedFolder, caseName + ": the wizard did not prefill the expected folder.");
+        Assert(!wizard.FolderBox.IsReadOnly && wizard.ChangeButton.IsEnabled,
+            caseName + ": the wizard did not let the pack folder be chosen.");
+    }
+
+    // Step 4 (a) A new data root with no packs is prefilled with the suggested folder.
+    private static void CheckWizardNewLibrary(string caseRoot)
+    {
+        var folderCase = PrepareCase(caseRoot, string.Empty, installFixture: false);
+        var suggestedFolder = Path.Combine(caseRoot, "suggested", "Packs");
+        var wizard = OpenWizard(folderCase, suggestedFolder);
+        try
+        {
+            AssertWizardEditable(wizard, suggestedFolder, "New library");
+            Assert(!Directory.Exists(suggestedFolder), "Opening the wizard created the suggested folder.");
+        }
+        finally
+        {
+            wizard.Window.Close();
+        }
+    }
+
+    // Step 4 (b) A library that already holds a pack keeps its folder, read-only.
+    private static void CheckWizardInstalledLibrary(string caseRoot)
+    {
+        var folderCase = PrepareCase(caseRoot, string.Empty, installFixture: true);
+        var wizard = OpenWizard(folderCase, Path.Combine(caseRoot, "suggested", "Packs"));
+        try
+        {
+            AssertWizardLocked(wizard, folderCase.DataRoot, "Library with a pack");
+        }
+        finally
+        {
+            wizard.Window.Close();
+        }
+    }
+
+    // A saved custom folder that is missing is shown read-only, as on the startup prompt.
+    private static void CheckWizardMissingFolder(string caseRoot)
+    {
+        var missingFolder = Path.Combine(caseRoot, "gone", "packs");
+        var folderCase = PrepareCase(caseRoot, missingFolder, installFixture: false);
+        var wizard = OpenWizard(folderCase, Path.Combine(caseRoot, "suggested", "Packs"));
+        try
+        {
+            AssertWizardLocked(wizard, missingFolder, "Missing custom folder");
+            Assert(!Directory.Exists(Path.Combine(caseRoot, "gone")), "Opening the wizard created the missing folder.");
+        }
+        finally
+        {
+            wizard.Window.Close();
+        }
+    }
+
+    // A saved custom folder with no packs is shown and stays editable.
+    private static void CheckWizardSavedFolder(string caseRoot)
+    {
+        var savedFolder = Path.Combine(caseRoot, "saved");
+        Directory.CreateDirectory(savedFolder);
+        var folderCase = PrepareCase(caseRoot, savedFolder, installFixture: false);
+        var wizard = OpenWizard(folderCase, Path.Combine(caseRoot, "suggested", "Packs"));
+        try
+        {
+            AssertWizardEditable(wizard, savedFolder, "Saved empty folder");
+        }
+        finally
+        {
+            wizard.Window.Close();
+        }
+    }
+
+    // Step 4 (c) A refused folder keeps the Packs step; an accepted one reaches Review.
+    private static void CheckWizardRefusedFolder(string caseRoot)
+    {
+        var folderCase = PrepareCase(caseRoot, string.Empty, installFixture: false);
+        var acceptedFolder = Path.Combine(caseRoot, "accepted");
+        var wizard = OpenWizard(folderCase, acceptedFolder);
+        try
+        {
+            var window = wizard.Window;
+            // Go straight to the Packs step; the game-files step would need real game files.
+            var showStep = typeof(GameSetupWindow).GetMethod("ShowStep", BindingFlags.Instance | BindingFlags.NonPublic);
+            Assert(showStep != null, "Missing GameSetupWindow.ShowStep.");
+            showStep.Invoke(window, new object[] { 2 });
+            var packsStep = (Grid)window.FindName("PacksStep");
+            var reviewStep = (Grid)window.FindName("ReviewStep");
+            var status = (TextBlock)window.FindName("Status");
+            var next = (Button)window.FindName("ContinueButton");
+
+            wizard.FolderBox.Text = Path.Combine(folderCase.GameFolder, "Packs");
+            next.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            Assert(packsStep.Visibility == Visibility.Visible && reviewStep.Visibility != Visibility.Visible,
+                "A refused pack folder left the Packs step.");
+            Assert(status.Text.Length > 0, "A refused pack folder showed no reason.");
+            Assert(!Directory.Exists(wizard.FolderBox.Text), "A refused pack folder was created.");
+
+            wizard.FolderBox.Text = acceptedFolder;
+            next.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            Assert(reviewStep.Visibility == Visibility.Visible, "An accepted pack folder did not reach Review.");
+            var review = ((TextBlock)window.FindName("ReviewPacks")).Text;
+            Assert(review.Contains(acceptedFolder), "Review did not list the pack folder.");
+            Assert(!Directory.Exists(acceptedFolder), "Validating the pack folder created it.");
+            Assert(window.PackFolder == null, "The wizard reported a pack folder before setup finished.");
+        }
+        finally
+        {
+            wizard.Window.Close();
         }
     }
 
