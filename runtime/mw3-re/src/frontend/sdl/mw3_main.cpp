@@ -95,6 +95,7 @@
 
 #include "frontend/sdl/system_pickers.h"
 #include "frontend/sdl/vulkan_check.h"
+#include "frontend/sdl/core_critical_updates.h"  // ours: upstream's updates off in Core Critical builds
 #include "frontend/sdl/campaign_chain.h"
 #include "frontend/sdl/editor_imgui.h"
 #include "rekit/sdl/game_menu.h"
@@ -2295,6 +2296,10 @@ rekit::sdl::MenuHooks menu_hooks(const Args& a, mech3::Mech3App& app, mech3::Gam
     const char* counts_to = SDL_getenv("MW3_COUNTS_TO");
     h.update.counts_url = counts_to ? counts_to : "";
   }
+  // Core Critical (core_critical_updates.h): no upstream update source. An empty source is not usable(), so the kit
+  // never starts its update check, never sends a count and shows no update in the menu. Cleared here, after
+  // upstream's block, so that block stays as upstream wrote it for the weekly merges.
+  if constexpr (!sdlfe::kUpstreamUpdates) h.update = rekit::sdl::UpdateSource{};
   h.quit = [&pump] { pump.post_quit(); };  // as the window's close button: the game's own way out
   h.start_note = a.start_note;  // ours: said once in the corner, before the SETUP hint
   // Checks (RE_KIT_TEST) open no page or folder in the player's browser or file manager: the address is logged only.

@@ -846,6 +846,7 @@ add_executable(mw3tests
   tests/test_msvc_rand.cpp
   tests/test_ztimer.cpp
   tests/test_fixed_step.cpp
+  tests/test_core_critical_updates.cpp  # ours: upstream's updates off in Core Critical builds (#766)
   tests/test_interp.cpp
   tests/test_zgameapp.cpp
   tests/test_app.cpp
@@ -993,6 +994,12 @@ endif()
 # ports are built, and finding it would configure these native programs
 # (and require glslangValidator on its UNIX).
 option(MW3_CORE_CRITICAL_VULKAN "Build the experimental Core Critical Vulkan/DXGI renderer" OFF)
+# Core Critical: its launcher updates the game, so upstream's in-game update check, update offer and install counts
+# are left out (src/frontend/sdl/core_critical_updates.h). Directory-wide, like MW3_PACKAGE_BUILD, so mw3tests sees it.
+option(MW3_CORE_CRITICAL_NO_UPSTREAM_UPDATES "Leave out upstream mech3-re's own update check and counts" ON)
+if(MW3_CORE_CRITICAL_NO_UPSTREAM_UPDATES)
+  add_compile_definitions(MW3_CORE_CRITICAL_NO_UPSTREAM_UPDATES=1)
+endif()
 if(NOT EMSCRIPTEN)
   find_package(SDL3 CONFIG QUIET)
   if(MW3_CORE_CRITICAL_VULKAN)
