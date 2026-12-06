@@ -5,10 +5,10 @@ submit_prepared_geometry(const ::platform::ModelDrawContext &context,
   validate_damage_tint(context);
   if (geometry_mode_ == cc::geometry::Mode::legacy)
     return cc::geometry::Submission::unsupported;
-  if (const int part = scenery_part(context); part >= 0) {
+  if (const auto binding = scenery_binding(context)) {
     ensure_geometry_scene();
-    emit_gpu_prepared(scenery_placeholder::draw(unsigned(part), context), context, fog);
-    note_scenery_draw(context, part);
+    emit_gpu_prepared(scenery_placeholder::draw(unsigned(binding->part), context), context, fog);
+    note_scenery_draw(binding->slot, binding->part, binding->position);
     ++geometry_statistics_.submitted_models;
     geometry_statistics_.skipped_vertices += context.source_vertices;
     geometry_statistics_.skipped_polygons += context.source_polygons;

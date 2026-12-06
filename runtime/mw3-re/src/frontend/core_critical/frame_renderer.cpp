@@ -1233,20 +1233,35 @@ public:
                  static_cast<unsigned long long>(budget->peak()));
   }
 
-  int scenery_part(const ::platform::ModelDrawContext &context) const {
+  struct SceneryBinding {
+    std::uint32_t slot;
+    int part;
+    std::array<float, 3> position;
+  };
+
+  std::optional<SceneryBinding>
+  scenery_binding(const ::platform::ModelDrawContext &context) const {
     if (!scenery_placeholder_enabled_ || context.morphing || context.overlay ||
-        !context.model_to_camera || !context.model_to_world)
-      return -1;
-    return scenery_placeholder::bound_part(static_cast<const zcls::Node *>(context.node));
+        context.second_pass || !context.model_to_camera || !context.model_to_world)
+      return std::nullopt;
+    const auto *node = static_cast<const zcls::Node *>(context.node);
+    const int part = scenery_placeholder::bound_part(node);
+    if (part < 0)
+      return std::nullopt;
+    const auto *world = context.model_to_world;
+    return SceneryBinding{node->source_asset->world->model_slot, part,
+                          {world[9], world[10], world[11]}};
   }
 
-  void note_scenery_draw(const ::platform::ModelDrawContext &context, int part) {
-    const auto *node = static_cast<const zcls::Node *>(context.node);
-    const auto slot = node->source_asset->world->model_slot;
-    const auto *world = context.model_to_world;
+  bool wants_scenery_facade(const ::platform::ModelDrawContext &context) const override {
+    const auto binding = scenery_binding(context);
+    return binding && binding->part == int(scenery_placeholder::far_mesh);
+  }
+
+  void note_scenery_draw(std::uint32_t slot, int part, const std::array<float, 3> &position) {
     if (scenery_drawn_.insert(slot).second)
       MW3_LOG(I, "[SCENERY_PLACEHOLDER] draw slot=%u part=%d at %.2f,%.2f,%.2f\n",
-              slot, part, world[9], world[10], world[11]);
+              slot, part, position[0], position[1], position[2]);
   }
 
   void begin_model_draw(const ::platform::ModelDrawContext &context) override {
@@ -1265,10 +1280,10 @@ public:
     fixture_model_scope(context);
     if(fixture_trace_run().open()) fixture_trace_model(context);
     ensure_extent();
-    if (const int part = scenery_part(context); part >= 0) {
+    if (const auto binding = scenery_binding(context)) {
       ensure_geometry_scene();
-      emit_prepared(scenery_placeholder::draw(unsigned(part), context), context);
-      note_scenery_draw(context, part);
+      emit_prepared(scenery_placeholder::draw(unsigned(binding->part), context), context);
+      note_scenery_draw(binding->slot, binding->part, binding->position);
       suppress_model_draws_ = true;
       return;
     }
