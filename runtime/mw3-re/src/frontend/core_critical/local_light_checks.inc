@@ -309,10 +309,10 @@ void check_local_light_core() {
     require(obs.size() == 4, "fire sprites observed separately");
     auto fires = obs.candidates(0.0);
     require(fires.size() == 2, "nearby fire sprites share one light");
-    // 2.5 catalog strength * 0.3 fire gain: below direct sunlight (0.85..1.35).
-    require(fabs(fires[0].light.color[3] - 0.75f) < 1e-5,
+    // 2.5 catalog strength * 0.1 fire gain: well below direct sunlight (0.85..1.35).
+    require(fabs(fires[0].light.color[3] - 0.25f) < 1e-5,
             "merged fire strength is one sprite's, not the sum");
-    require(fabs(fires[1].light.color[3] - 0.75f) < 1e-5, "far fire strength");
+    require(fabs(fires[1].light.color[3] - 0.25f) < 1e-5, "far fire strength");
     require(fabs(fires[0].light.start[0] - 2.0f) < 1e-5 &&
                 fabs(fires[0].light.start[1] - 2.0f) < 1e-5,
             "merged fire sits in the middle of its sprites");
@@ -334,7 +334,7 @@ void check_local_light_core() {
         chain.observe(fire, {sprite}, 0.0);
       const auto chained = chain.candidates(0.0);
       require(chained.size() == 1 && fabs(chained[0].light.start[0] - 20.0f) < 1e-4 &&
-                  fabs(chained[0].light.color[3] - 0.75f) < 1e-5,
+                  fabs(chained[0].light.color[3] - 0.25f) < 1e-5,
               "a chain of fire sprites is one fire whatever the order");
     }
     // The ranker rejects malformed lights, so this also proves the merged light is valid.
@@ -350,6 +350,16 @@ void check_local_light_core() {
     auto flashes = weapon.candidates(0.0);
     require(flashes.size() == 2 && fabs(flashes[0].light.color[3] - 2.5f) < 1e-5,
             "weapon lights are not merged or dimmed");
+
+    // A weapon impact flash is dimmed to 0.3 of its catalog strength, not merged.
+    Emitter impact = fire;
+    impact.kind = 5;
+    ObservedLights impacts;
+    impacts.observe(impact, {{0.0f, 0.0f, 0.0f}}, 0.0);
+    impacts.observe(impact, {{4.0f, 0.0f, 0.0f}}, 0.0);
+    auto impact_lights = impacts.candidates(0.0);
+    require(impact_lights.size() == 2 && fabs(impact_lights[0].light.color[3] - 0.75f) < 1e-5,
+            "impact flashes are dimmed but not merged");
   }
 
   // --- Part 3: Beam kind 1 ---
