@@ -4034,6 +4034,7 @@ private:
     VkWriteDescriptorSet w{};
     w.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
     w.dstSet = softDepthSet;
+    w.dstBinding = 0; // the set's only binding; spelled out though w{} already zeroes it
     w.descriptorCount = 1;
     w.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
     w.pImageInfo = &info;
