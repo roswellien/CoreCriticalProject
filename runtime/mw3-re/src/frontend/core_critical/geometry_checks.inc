@@ -366,6 +366,60 @@ void check_radial_world_visibility() {
         sample(1000, 0, Sample::layered);  // Recreate both the guest and private targets.
 
     }
+    // The development switch must also work with the guest-sized output target.
+    bool world_draw_covered_pixels = false;
+    try {
+        cc_mw3_re::RendererBridgeConfig config;
+        config.draw_distance = range;
+        config.world_scale_percent = 75;
+        vk::Renderer renderer(vk::Renderer::ColorTarget::rgba8, {}, {1,1,1,false},
+                              false, {}, false, config);
+        vk::Scene scene{};
+        scene.width = width;
+        scene.height = height;
+        scene.has_depth = true;
+        scene.color.assign(width * height, 0x001f);
+        scene.depth.resize(width * height);
+        renderer.render(scene, true, false);
+        vk::Draw draw{};
+        draw.count = 6;
+        draw.texture = -1;
+        draw.key = {0, 5, 6, 1, 7, 1, 1, 0};
+        draw.push.target[0] = width;
+        draw.push.target[1] = height;
+        draw.push.target[2] = .5f;
+        draw.push.mode[0] = 2;
+        draw.push.mode[1] = draw.push.mode[2] = 2;
+        draw.scissor = {{0,0}, {width,height}};
+        auto& view = draw.producer_view;
+        view.present = true;
+        view.purpose = ::platform::ProducerPurpose::MainWorld;
+        view.canvas_available = true;
+        view.canvas = {0, 0, width, height};
+        view.projection.near_z = 8;
+        view.projection.fx_near = view.projection.fy_near = 100000.f;
+        view.projection.cx = width * .5f;
+        view.projection.cy = height * .5f;
+        const float depth = view.projection.near_z / 1150.f;
+        const auto vertex = [depth](float x, float y, float rhw) {
+            return ::platform::TLVertex{x, y, depth, rhw, 0xffff0000, 0, 0, 0};
+        };
+        const ::platform::TLVertex vertices[]{vertex(-1,-1,.4f), vertex(width,-1,.8f),
+                vertex(width,height,.25f), vertex(-1,-1,.4f), vertex(width,height,.25f),
+                vertex(-1,height,.5f)};
+        const auto *bytes = reinterpret_cast<const unsigned char *>(vertices);
+        scene.vertices.assign(bytes, bytes + sizeof(vertices));
+        scene.order.push_back({false, 0});
+        scene.draws.push_back(draw);
+        renderer.render(scene, false, false);
+        renderer.fetch_resident(scene);
+        for (std::size_t i = 0; i < scene.depth.size(); ++i)
+            world_draw_covered_pixels |= scene.depth[i] != 0 && scene.color[i] == 0xf800;
+    } catch (const std::exception &) {
+        require(false, "Reduced world resolution needed an explicit output resolution");
+    }
+    require(world_draw_covered_pixels,
+            "Reduced world resolution needed an explicit output resolution");
 }
 
 // Exercise the actual model submission boundary, including the reference TL

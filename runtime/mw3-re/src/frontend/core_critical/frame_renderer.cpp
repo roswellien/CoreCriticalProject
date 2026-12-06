@@ -3939,9 +3939,9 @@ RendererBridgeConfig configure_bridge(sdlfe::RendererBackend backend,
   }
   config.dxgi_present = (backend != sdlfe::RendererBackend::core_critical_wsi);
   config.window_mode = "windowed";
-  // Tinted world draws reuse mode.z for tint weight; keeping world scale at
-  // 100% prevents them from entering coverage replay, where mode.z is alpha op.
-  config.world_scale_percent = 100;
+  // The development option is the only source; 100 keeps the original allocation
+  // and rendering path.
+  config.world_scale_percent = assets.world_scale_percent;
   config.remaster_width = 0;
   config.remaster_height = 0;
   config.vsync = assets.vsync;

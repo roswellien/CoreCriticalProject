@@ -95,6 +95,9 @@ struct CoreCriticalAssets {
   std::string skin_catalog;
   bool sun_explicit = false;
   DisplayMode display_mode = DisplayMode::automatic;
+  // Development builds only (--cc-world-scale): percent of each output dimension
+  // the world is shaded at; 100 keeps the original path.
+  unsigned world_scale_percent = 100;
   std::string lighting = "off", sun_azimuth = "45", sun_elevation = "35";
   bool hemisphere_explicit = false, hemisphere = true;
   bool hemisphere_gains_explicit = false;

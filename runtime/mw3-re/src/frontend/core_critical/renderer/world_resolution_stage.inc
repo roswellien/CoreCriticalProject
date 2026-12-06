@@ -243,7 +243,7 @@ unsigned world_scale_percent() const {
   const unsigned percent = bridge_config.world_scale_percent;
   if (percent < 50 || percent > 100)
     throw std::runtime_error(
-        "MW34_WORLD_SCALE_PERCENT requires an integer from 50 to 100");
+        "--cc-world-scale requires an integer from 50 to 100");
   return percent;
 }
 // Full color replacement is required before reducing a retained output image.
@@ -299,10 +299,7 @@ void create_world_target() {
   const auto samples = sample_grid();
   if (samples.x != 1 || samples.y != 1)
     throw std::runtime_error(
-        "Reduced world resolution requires AA off or FXAA, not SSAA");
-  if (!remaster_width())
-    throw std::runtime_error(
-        "Reduced world resolution requires an explicit output resolution");
+        "--cc-world-scale below 100 requires AA off or FXAA, not SSAA");
   alternate_width = std::max(1U, unsigned(std::uint64_t(rw) * percent / 100));
   alternate_height = std::max(1U, unsigned(std::uint64_t(rh) * percent / 100));
   const auto color_format =

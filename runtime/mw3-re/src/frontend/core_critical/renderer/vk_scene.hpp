@@ -680,8 +680,10 @@ public:
     check(f.vkQueueSubmit(queue, 1, &si, presentFence), "submit present");
     if (dxgi.active()) {
       presentInFlight = true;
-      if (dxgi.present(bridge_config.vsync))
+      if (dxgi.present(bridge_config.vsync)) {
         ++presents;
+        count_reduced_world_frame();
+      }
       return true;
     }
     VkPresentInfoKHR pi{};
@@ -694,8 +696,10 @@ public:
     r = f.vkQueuePresentKHR(queue, &pi);
     // SUBOPTIMAL still queues a successful presentation and must signal
     // readiness.
-    if (r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR)
+    if (r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR) {
       ++presents;
+      count_reduced_world_frame();
+    }
     if ((r == VK_ERROR_OUT_OF_DATE_KHR ||
          r == VK_ERROR_FULL_SCREEN_EXCLUSIVE_MODE_LOST_EXT) ||
         r == VK_SUBOPTIMAL_KHR || suboptimal_acquire) {
@@ -965,6 +969,7 @@ public:
       presentInFlight = true;
       if (dxgi.present(bridge_config.vsync)) {
         ++presents;
+        count_reduced_world_frame();
         ++resident_presents;
       }
       return true;
@@ -984,6 +989,7 @@ public:
     }
     if (r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR) {
       ++presents;
+      count_reduced_world_frame();
       ++resident_presents;
     }
     if (read_strict_pixels && r != VK_SUCCESS) {
@@ -1465,6 +1471,8 @@ public:
   float current_scale() const { return scale; }
   void request_scale(float s) { scale_req = s; }
   std::uint64_t readbacks{}, target_uploads{};
+  // Presented frames in which at least one scene was rendered at reduced resolution.
+  std::uint64_t reduced_world_frames{};
   std::uint64_t reduced_world_scenes{}, world_promotions{}, coverage_scenes{},
       coverage_draws{};
   unsigned raster_width() const { return rw; }
@@ -1879,6 +1887,13 @@ public:
   }
 
 private:
+  bool frame_has_reduced_world{};
+  void count_reduced_world_frame() {
+    if (frame_has_reduced_world) {
+      ++reduced_world_frames;
+      frame_has_reduced_world = false;
+    }
+  }
   void render_scene(Scene &s, bool upload_in, bool readback_out) {
     settle();
     if (!device)
@@ -2926,8 +2941,10 @@ private:
          (gameplay_phase_ == GameplayPhase::implicit &&
           !s.hud && (!worldColor.image || reduced_world_active))))
       quality_world_dirty = true;
-    if (reduced_world_active)
+    if (reduced_world_active) {
       ++reduced_world_scenes;
+      frame_has_reduced_world = true;
+    }
     if (readback_out) {
       barrier(colorImage.image, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
               VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
@@ -6927,9 +6944,12 @@ private:
       }
     if (worldColor.image) {
       MW3_LOG(I,
-                   "World resolution: reduced scenes %llu, promotions %llu\n",
+                   "World resolution: reduced frames %llu, reduced scenes %llu, "
+                   "promotions %llu, coverage replays %llu\n",
+                   (unsigned long long)reduced_world_frames,
                    (unsigned long long)reduced_world_scenes,
-                   (unsigned long long)world_promotions);
+                   (unsigned long long)world_promotions,
+                   (unsigned long long)coverage_scenes);
     }
     destroy_world_target();
     if (framebuffer)

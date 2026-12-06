@@ -5534,6 +5534,21 @@ void check_renderer_bridge_config() {
   c2.world_scale_percent = 90;
   require(c2.world_scale_percent == 90, "world_scale_percent 90 mismatch");
 
+#ifdef _WIN32
+  _putenv_s("MW34_WORLD_SCALE_PERCENT", "75");
+#else
+  setenv("MW34_WORLD_SCALE_PERCENT", "75", 1);
+#endif
+  const auto diagnostic_config =
+      cc_mw3_re::RendererBridgeConfig::from_diagnostic_env(false, false);
+#ifdef _WIN32
+  _putenv_s("MW34_WORLD_SCALE_PERCENT", "");
+#else
+  unsetenv("MW34_WORLD_SCALE_PERCENT");
+#endif
+  require(diagnostic_config.world_scale_percent == 100,
+          "Environment changed the default world scale");
+
   // 2. Config propagation via configure_bridge without env mutation
   sdlfe::CoreCriticalQuality quality{};
   quality.antialiasing = "fxaa";
