@@ -75,6 +75,8 @@ struct BeforeDraw {
   float applied_local[12];
 };
 std::vector<BeforeDraw> g_before_draw;
+// Between apply and restore: the only time a draw-only write is allowed.
+bool g_in_draw = false;
 // The records in list 6's order at the last record(): record and apply walk
 // the list in that order, so the i-th live object3d's record is found here
 // without a map lookup while the list has not changed (5,600 nodes in c2m1).
@@ -487,6 +489,7 @@ void prepare_cameras() {
 
 void apply(float alpha) {
   set_drawing_between_steps(true);
+  g_in_draw = true;
   g_before_draw.clear();
   g_cameras_before.clear();
   g_followers.clear();
@@ -587,6 +590,51 @@ void restore() {
   restore_cameras();
   g_followers.clear();
   set_drawing_between_steps(false);
+  g_in_draw = false;
+}
+
+namespace {
+// The node's world cache and its subtree's marked stale in the object3d data's
+// flags word, so the draw rebuilds them from the drawn local transform. Only
+// the data flags change, which restore puts back from each node's entry; the
+// node's own flags (its changed mark among them) are never touched.
+void mark_subtree_world_stale(Node* node) {
+  if (is_live_object3d(node)) {
+    Object3d* data = object_data(node);
+    data->put<uint32_t>(kFlagsOffset, data->get<uint32_t>(kFlagsOffset) | kWorldStale);
+  }
+  for (int32_t i = 0; i < node->child_count(); ++i)
+    if (node->children[i]) mark_subtree_world_stale(node->children[i]);
+}
+}  // namespace
+
+bool set_drawn_local(Node* node, const float local[12]) {
+  if (!g_in_draw || !is_live_object3d(node)) return false;
+  auto entry = std::find_if(g_before_draw.begin(), g_before_draw.end(),
+                            [node](const BeforeDraw& b) { return b.node == node; });
+  if (entry == g_before_draw.end()) return false;
+  // Not object3d_set_matrix: it also sets the node's changed mark, which
+  // restore would not take back and the next step would see.
+  std::memcpy(object_data(node)->floats(kLocalOffset), local, kMatrixBytes);
+  std::memcpy(entry->applied_local, local, kMatrixBytes);
+  entry->blended = true;
+  mark_sphere_stale(node);
+  mark_subtree_world_stale(node);
+  return true;
+}
+
+bool set_drawn_camera(Node* node, const float position[3], const float angles[3]) {
+  if (!g_in_draw || !is_live_camera(node)) return false;
+  auto entry = std::find_if(g_cameras_before.begin(), g_cameras_before.end(),
+                            [node](const CameraBefore& c) { return c.node == node; });
+  if (entry == g_cameras_before.end() || !entry->posed) return false;
+  CameraPose pose;
+  for (int i = 0; i < 3; ++i) pose.position[i] = position[i], pose.angles[i] = angles[i];
+  set_camera(node, pose);
+  // As if apply had left it here: restore then sees no draw placing and puts
+  // the whole camera back.
+  read_camera(node, &entry->left);
+  return true;
 }
 
 void forget(const Node* node) {
@@ -621,6 +669,7 @@ void clear(bool keep_drawn_cameras) {
   g_step_camera_placed_last = nullptr;
   // A draw that threw between apply and restore leaves no frame half drawn here.
   set_drawing_between_steps(false);
+  g_in_draw = false;
 }
 
 // Ours (#781): photo-mode drawing guard and strict state-restoring scope.

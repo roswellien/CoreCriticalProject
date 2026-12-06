@@ -27,6 +27,8 @@
 #include "mech3/app_mech.h"
 #include "mech3/arena.h"
 #include "mech3/fixed_step.h"
+#include "mech3/latency_trace.h"
+#include "mech3/live_view.h"
 #include "gamez/zclass/cls_node.h"
 #include "gamez/zclass/interp.h"
 #include "gamez/zinput/zinput.h"
@@ -505,7 +507,13 @@ void CoreState::run_fixed_steps() {
     en.hud_step();
     zcls::interp::settle_world_caches();  // the caches the original's draw rebuilt each frame
     // The step's transforms, for drawing between steps (none drawn in a hidden arena run).
-    if (!arena::arena_headless()) zcls::interp::record();
+    if (!arena::arena_headless()) {
+      zcls::interp::record();
+      if (live_view_active()) {  // ours (#751, experimental): the live view's history and trace
+        live_view_after_step();
+        if (latency_trace_on()) latency_trace_step(zcls::frames().step, live_view_last_step());
+      }
+    }
     if (after_each_step()) after_each_step()();  // the tests' look at each step
   }
   timer.dt = frame_clock.dt, timer.raw_dt = frame_clock.raw_dt;
@@ -518,6 +526,10 @@ void CoreState::run_fixed_steps() {
 void CoreState::restart_fixed_step(bool resuming) {
   mission_fixed_step().reset();
   zcls::interp::clear(resuming);
+  if (live_view_active()) {
+    live_view_reset();
+    latency_trace_flush();
+  }
   step_total_scaled_ = ztimer::state().total_scaled;
   step_total_raw_ = ztimer::state().total_raw;
 }
@@ -579,11 +591,13 @@ bool CoreState::frame() {
   const float alpha = blend ? mission_fixed_step().alpha() : 0.0f;
   {
     // The exact state back however the draw ends, a throw included, so no
-    // blended camera, transform or zoom window size outlives the draw.
+    // blended camera, transform, zoom window size or live view outlives the
+    // draw. Undone in the reverse order it was set up.
     struct BlendedDrawScope {
       Engine* engine;
       ~BlendedDrawScope() {
         if (!engine) return;
+        if (live_view_active()) live_view_after_draw();
         engine->hud_draw_end();
         zcls::interp::restore();
       }
@@ -591,6 +605,11 @@ bool CoreState::frame() {
     if (blend) zcls::interp::apply(alpha);
     BlendedDrawScope blended_draw{blend ? &en : nullptr};  // from here, even if hud_draw_begin throws
     if (blend) en.hud_draw_begin(alpha);  // ours (#715): the zoom window's size, as apply did the cameras
+    // Ours (#751, experimental): the player's torso and camera drawn live.
+    if (blend && live_view_active()) {
+      const LiveFrame& drawn = live_view_before_draw(alpha);
+      if (latency_trace_on()) latency_trace_frame(drawn, ztimer::state().raw_dt);
+    }
     switch (renderer_) {
       case kSoftware: stop = draw_software(veh, flag); break;
       case kDoubled: stop = draw_doubled(veh, flag); break;

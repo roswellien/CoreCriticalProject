@@ -779,6 +779,20 @@ int32_t SdlInput::mouse_state(platform::MouseState* out) {
   return 0;
 }
 
+// Ours (#751): mouse_state's motion without its refresh (which may capture the
+// mouse or change focus) or its consumption. The same conditions give 0, so
+// the peek is exactly what the next read hands out unless motion arrives in
+// between.
+int32_t SdlInput::peek_mouse_motion(platform::MouseState* out) {
+  *out = platform::MouseState{};
+  if (!opened_[kMouse] || !acquired_[kMouse]) return lost_[kMouse] ? kInputLost : kNotAcquired;
+  if (muted()) return 0;
+  const bool read_takes_the_cursor = absolute_ && absolute_cursor && cursor_moved_;
+  if (read_takes_the_cursor) return 0;
+  out->x = static_cast<int32_t>(dx_), out->y = static_cast<int32_t>(dy_), out->z = static_cast<int32_t>(dz_);
+  return 0;
+}
+
 // Ours (W54): a stick taken out reads with nothing pressed and its stick
 // axes centred (DirectInput's state stopped at its last read: a held turn);
 // Z and the sliders, the throttles, keep their last reading (centred, the

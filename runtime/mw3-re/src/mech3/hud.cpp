@@ -1413,8 +1413,9 @@ void HudZoomWindow::place_camera() {
   // Ours (#715): in a frame drawn between fixed steps (draw_begin), the steps
   // place this camera (interp::set_step_camera) and interp::apply has already
   // drawn it at the blend of its last two step poses. Placing it here again
-  // would put the step's pose back and draw the zoom window at 30 Hz.
-  if (!drawing_blended) place_camera_pose();
+  // would put the step's pose back and draw the zoom window at 30 Hz. The live
+  // view's drawn aim (#751) is the exception: places_own_camera.
+  if (places_own_camera()) place_camera_pose();
   text.show_for(-1.0f);
   float distance = hd->reticle.aim_distance;  // 0x00444690
   const char* name = nullptr;
@@ -1436,6 +1437,21 @@ void HudZoomWindow::place_camera() {
   else text.set_text_id(0x22e, d);
 }
 
+namespace {
+bool g_zoom_drawn_aim_set = false;
+float g_zoom_drawn_aim[3] = {};
+}  // namespace
+
+void HudZoomWindow::set_drawn_aim(const float* point) {
+  g_zoom_drawn_aim_set = point != nullptr;
+  if (point) g_zoom_drawn_aim[0] = point[0], g_zoom_drawn_aim[1] = point[1], g_zoom_drawn_aim[2] = point[2];
+}
+
+bool HudZoomWindow::places_own_camera() const {
+  const bool live_view_aims_it = g_zoom_drawn_aim_set;
+  return !drawing_blended || live_view_aims_it;
+}
+
 bool HudZoomWindow::place_camera_pose() {
   if ((flags & ztwod::kHidden) && zoom == 0.0f) return false;
   HudHooks& h = *g_hooks;
@@ -1443,7 +1459,8 @@ bool HudZoomWindow::place_camera_pose() {
   float place[3], angles[3];
   h.player_camera_place(place);
   h.camera_set_position(view.camera, place);
-  const float to[3] = {hit.point.x, hit.point.y, hit.point.z};
+  float to[3] = {hit.point.x, hit.point.y, hit.point.z};
+  if (g_zoom_drawn_aim_set) to[0] = g_zoom_drawn_aim[0], to[1] = g_zoom_drawn_aim[1], to[2] = g_zoom_drawn_aim[2];
   zmth::direction_angles(place, to, angles);
   h.camera_set_angles(view.camera, angles);
   h.camera_set_zone(view.camera, h.player_camera_zone());
@@ -1638,6 +1655,50 @@ void HudReticle::place(float fx, float fy) {
   const int32_t px = crt::msvc_ftol(static_cast<float>(hw) * fx) + hw;
   Image::set_pos(px, py);
   aim();
+  zoom.follow(get_x(), get_y());
+}
+
+void HudReticle::draw_at(float fx, float fy) {
+  HudHooks& k = *g_hooks;
+  const int32_t hw = k.display_w() / 2, hh = k.display_h() / 2;
+  const int32_t py = crt::msvc_ftol(static_cast<float>(hh) * fy) + hh;
+  const int32_t px = crt::msvc_ftol(static_cast<float>(hw) * fx) + hw;
+  if (!drawn_moved) {
+    step_x = get_x();
+    step_y = get_y();
+    drawn_moved = true;
+  }
+  Image::set_pos(px, py);
+  zoom.follow(get_x(), get_y());
+}
+
+void HudReticle::drawn_aim_point(float out[3]) {
+  HudHooks& k = *g_hooks;
+  float s[3] = {static_cast<float>(get_x()), static_cast<float>(get_y()), 0.0f};
+  screen_to_render(s);
+  float near_z = 0.0f, far_z = 0.0f;
+  k.player_camera_clip(&near_z, &far_z);
+  k.view_prepare();  // the drawn camera: interp::apply has placed it
+  float near_point[3], far_point[3];
+  s[2] = 1.0f / near_z;
+  k.unproject_world(s, near_point);
+  s[2] = 1.0f / far_z;
+  k.unproject_world(s, far_point);
+  const float ray[3] = {far_point[0] - near_point[0], far_point[1] - near_point[1],
+                        far_point[2] - near_point[2]};
+  const float ray_length = std::sqrt(ray[0] * ray[0] + ray[1] * ray[1] + ray[2] * ray[2]);
+  // aim_distance is measured from the near point, as aim measures it.
+  const float scale = ray_length > 0.0f ? aim_distance / ray_length : 0.0f;
+  for (int i = 0; i < 3; ++i) out[i] = near_point[i] + ray[i] * scale;
+}
+
+void HudReticle::draw_back() {
+  if (!drawn_moved) return;
+  drawn_moved = false;
+  // set_pos and get_x undo each other while the image is the same, and the
+  // zoom window's follow works its rectangle out from the place alone (its
+  // scale changes only in a step), so this leaves both as the step did.
+  Image::set_pos(step_x, step_y);
   zoom.follow(get_x(), get_y());
 }
 
