@@ -1026,6 +1026,8 @@ namespace MW3RemasterLauncher
                 return;
             }
 
+            // NativeGameRunner.Launch refuses a launch while a game on these profiles is still
+            // running (GameAlreadyRunningException, caught below), so PLAY needs no check of its own.
             try
             {
                 SettingControl_Changed(sender, e);
@@ -1074,6 +1076,16 @@ namespace MW3RemasterLauncher
                     _nativeGameRunner.LastRuntimeVersion ?? "unknown");
                 _lastReportSession = sessionContext;
                 _ = ObserveNativeGameCompletionAsync(process, _nativeGameRunner.LastSessionCompletion, sessionContext);
+            }
+            catch (GameAlreadyRunningException error)
+            {
+                // Refused before the launch made anything: leave the texts as a ready
+                // launcher, not a failed one.
+                ResetNativeLaunchControls();
+                TxtStatusReady.Text = "GAME STATUS: READY";
+                TxtStartupProgress.Text = "";
+                MessageBox.Show(this, error.Message, "Game already running",
+                    MessageBoxButton.OK, MessageBoxImage.Information);
             }
             catch (Exception error)
             {
