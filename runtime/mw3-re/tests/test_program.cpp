@@ -13569,7 +13569,8 @@ struct LrmRun {
   std::string names;
 };
 constexpr float kLrmRange = 150.0f;
-static LrmRun lrm_after_lock(bool turn_away) {
+// observe (optional) runs once per counted frame after the LRMs are fired.
+static LrmRun lrm_after_lock(bool turn_away, const std::function<void(int)>& observe = {}) {
   const PresentOnSteps on_steps;  // ours (#485): its frames counted are the game's ticks
   LrmRun r;
   SavedMounts keep;
@@ -13677,6 +13678,7 @@ static LrmRun lrm_after_lock(bool turn_away) {
         fire_frame = frames;
       }
       if (fire_frame > 0 && frames == fire_frame + 1) keys.key(fire, false);
+      if (fire_frame > 0 && observe) observe(frames - fire_frame);
       if (fire_frame > 0 && frames == fire_frame + 400) {
         mech3::describe_mech(owens, &o);
         r.armor1 = o.armor;
@@ -13706,6 +13708,63 @@ TEST(mission_c1m1_lrm_homes_on_the_lock_headless) {
   EXPECT(r.targeted && r.lock_frame > 0 && r.locked);
   EXPECT(std::fabs(r.turned) > 0.14f);  // the reticle off the Owens (8 degrees: 20 m at 150 m)
   EXPECT(r.armor1 < r.armor0);          // and the missiles found it
+}
+
+// Ours (#895): the missile exhaust shades a rocket's smoke trail, so it must
+// tell the trail's puffers from all others. While LRMs fly, every active
+// puffer owned by a flying rocket's animations (Projectile +0x10, +0x14,
+// +0x18) emits at a node of that animation, or at the node it was started at.
+// The LRMs' trail is their FLYOUT model animation's (miss_lo.flt, +0x18:
+// trailpuffer2); they have no FLYOUT ANIMATION or ANIMATION_ATTACHED.
+TEST(mission_c1m1_lrm_trail_puffers_follow_the_shot) {
+  if (!have_game()) return;
+  int frames_with_trails = 0, owned_active = 0, owned_at_anim_node = 0;
+  std::set<std::string> anims, puffer_names;
+  auto in_subtree = [](zcls::Node* n, const std::set<zcls::Node*>& roots) {
+    for (int depth = 0; n && depth < 32; ++depth) {
+      if (roots.count(n)) return true;
+      n = n->parent_count() ? n->parents[0] : nullptr;
+    }
+    return false;
+  };
+  const LrmRun r = lrm_after_lock(true, [&](int) {
+    bool trails_this_frame = false;
+    for (zwep::WeaponDef& def : zwep::state().defs) {
+      if (!def.key || std::string(def.key).rfind("LRM", 0) != 0) continue;
+      for (zwep::Projectile* shot = def.active; shot; shot = shot->next) {
+        if (shot->state != 1) continue;
+        for (zwep::Handle handle : {shot->flyout_anim, shot->flyout_attached, shot->model_anim}) {
+          auto* anim = static_cast<zeff::AnimDef*>(handle);
+          if (!anim) continue;
+          anims.insert(anim->name());
+          std::set<zcls::Node*> anim_nodes;
+          if (anim->at_node) anim_nodes.insert(anim->at_node);
+          for (int i = 1; i < anim->count(0x10a); ++i)
+            if (anim->nodes && anim->nodes[i].node) anim_nodes.insert(anim->nodes[i].node);
+          for (int i = 1; i < anim->count(0x10c); ++i) {
+            auto* puffer = anim->puffers ? static_cast<zmod::Puffer*>(anim->puffers[i].made) : nullptr;
+            if (!puffer || !puffer->active) continue;
+            puffer_names.insert(reinterpret_cast<const char*>(anim->puffers[i].raw));
+            trails_this_frame = true;
+            ++owned_active;
+            if (in_subtree(puffer->node, anim_nodes)) ++owned_at_anim_node;
+          }
+        }
+      }
+    }
+    frames_with_trails += trails_this_frame;
+  });
+  std::string anim_list, puffer_list;
+  for (const auto& a : anims) anim_list += a + " ";
+  for (const auto& n : puffer_names) puffer_list += n + " ";
+  std::string fx;
+  for (const auto& e : mech3::weapon_fx_log()) fx += e + " ";
+  std::printf("  weapon fx: %s\n", fx.substr(0, 600).c_str());
+  std::printf("  lrm trails: anims [%s] puffers [%s]; %d frames, %d active owned, %d at an anim node\n",
+              anim_list.c_str(), puffer_list.c_str(), frames_with_trails, owned_active, owned_at_anim_node);
+  EXPECT(r.lock_frame > 0);
+  EXPECT(frames_with_trails > 10);
+  EXPECT(owned_active > 0 && owned_at_anim_node == owned_active);
 }
 
 // Ours (#485): a mission polls input once per 1/30 s step, so a drawn frame
