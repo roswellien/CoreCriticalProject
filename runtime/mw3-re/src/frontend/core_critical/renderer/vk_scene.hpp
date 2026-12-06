@@ -3301,6 +3301,8 @@ private:
   VkPhysicalDeviceMemoryProperties memory{};
   VkDevice device{};
   VkQueue queue{};
+  VkPhysicalDeviceFeatures enabled_device_features_{};
+  std::vector<std::string> enabled_device_extensions_;
   unsigned family{}, width{}, height{}, descriptorCapacity{};
   bool rgba{};
   Buffer upload, readback, vertexBuffer, normalBuffer, fogBuffer, texUpload, sunBuffer,
@@ -4937,6 +4939,21 @@ public:
   void set_health_session(sdlfe::HealthSession &session) { health_session_ = &session; }
   // For checks: the device fault report's registration.
   static Renderer *device_fault_owner_for_test() { return fault_owner().load(); }
+  // For the FSR probe in the adapter checks. Handles are borrowed; the renderer still owns them.
+  struct VulkanDeviceForTest {
+    VkInstance instance;
+    VkPhysicalDevice physical_device;
+    VkDevice device;
+    VkQueue queue;
+    unsigned queue_family_index;
+    PFN_vkGetDeviceProcAddr get_device_proc_addr;
+    VkPhysicalDeviceFeatures enabled_features;
+    std::vector<std::string> enabled_extensions;
+  };
+  VulkanDeviceForTest vulkan_device_for_test() const {
+    return {instance, gpu, device, queue, family, f.vkGetDeviceProcAddr,
+            enabled_device_features_, enabled_device_extensions_};
+  }
   bool device_fault_enabled_for_test() const { return device_fault_info_ != DeviceFaultInfoFn{}; }
   // #521 test switch MW3_TEST_DEVICE_LOST: from this long after the call, the
   // next present first submits a compute dispatch that never ends, so the GPU
@@ -5335,6 +5352,10 @@ private:
     }
     dci.enabledExtensionCount = unsigned(deviceExtensions.size());
     dci.ppEnabledExtensionNames = deviceExtensions.data();
+    enabled_device_features_ = *dci.pEnabledFeatures;
+    enabled_device_extensions_.clear();
+    for (const auto *extension : deviceExtensions)
+      enabled_device_extensions_.emplace_back(extension);
     check(f.vkCreateDevice(gpu, &dci, nullptr, &device), "create device");
 #ifdef VK_EXT_DEVICE_FAULT_EXTENSION_NAME
     if (device_fault_features_.deviceFault)
