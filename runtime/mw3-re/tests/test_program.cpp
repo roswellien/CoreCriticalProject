@@ -13785,13 +13785,18 @@ TEST(mission_c1m1_lrm_trail_puffers_tagged) {
     void clear(bool, uint8_t, uint8_t, uint8_t) override {}
     void begin_scene() override {}
     void end_scene() override {}
-    void draw(platform::Primitive, const platform::TLVertex*, int, const platform::DrawState&) override {}
+    int trail_draws[3] = {};  // by platform::DrawQueue
+    void draw(platform::Primitive, const platform::TLVertex*, int, const platform::DrawState& s) override {
+      if (s.effect_sprite.kind == platform::EffectSpriteKind::MissileTrail)
+        ++trail_draws[static_cast<int>(s.queue)];
+    }
     void set_fog_color(uint8_t, uint8_t, uint8_t) override {}
     void present() override {}
     bool wants_missile_exhaust() const override { return wants; }
   };
   struct Run {
     int tagged_particles = 0, tagged_puffers = 0, untagged_trail_puffers = 0, wrongly_tagged = 0;
+    int trail_draws[3] = {};
     std::vector<double> smoke;  // per frame: the particle count and their summed positions
   };
   auto run = [](bool wants) {
@@ -13829,6 +13834,7 @@ TEST(mission_c1m1_lrm_trail_puffers_tagged) {
       r.smoke.push_back(double(zmod::puff_state().particles.size()));
       r.smoke.push_back(sum);
     }, &gpu);
+    std::copy(std::begin(gpu.trail_draws), std::end(gpu.trail_draws), std::begin(r.trail_draws));
     return r;
   };
   const Run on = run(true), off = run(false);
@@ -13839,6 +13845,11 @@ TEST(mission_c1m1_lrm_trail_puffers_tagged) {
   EXPECT(on.wrongly_tagged == 0);
   EXPECT(off.tagged_particles == 0 && off.tagged_puffers == 0);
   EXPECT(on.smoke.size() > 20 && on.smoke == off.smoke);
+  // The labels reach the renderer, through whichever queue the sprite took.
+  std::printf("  trail draws: immediate %d, transparent %d, overlay %d (off: %d)\n", on.trail_draws[0],
+              on.trail_draws[1], on.trail_draws[2], off.trail_draws[0] + off.trail_draws[1] + off.trail_draws[2]);
+  EXPECT(on.trail_draws[0] + on.trail_draws[1] + on.trail_draws[2] > 0);
+  EXPECT(off.trail_draws[0] + off.trail_draws[1] + off.trail_draws[2] == 0);
 }
 
 // Ours (#895): the thirteen rocket keys get an exhaust, nothing else does.

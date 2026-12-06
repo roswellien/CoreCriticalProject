@@ -40,6 +40,20 @@ struct FlareSpriteDiagnostic {
   float half_size_pixels = 0;  // before clipping, in the producer's screen pixels
 };
 
+// Ours (#895): what an effect sprite is, for the Core Critical renderer's
+// missile exhaust. None for every other draw.
+enum class EffectSpriteKind : uint8_t { None, MissileExhaust, MissileTrail };
+struct EffectSprite {
+  EffectSpriteKind kind = EffectSpriteKind::None;
+  float life_fraction = 0;  // a trail puff's age / lifetime, 0..1
+  float world[3] = {};      // a trail puff's centre in world units
+};
+// The host-only labels a queued polygon keeps until its queue is flushed.
+struct SpriteLabels {
+  FlareSpriteDiagnostic flare{};
+  EffectSprite effect{};
+};
+
 // The render and texture-stage states the draw functions set (section 4).
 struct DrawState {
   bool native_sky{};
@@ -69,6 +83,7 @@ struct DrawState {
   // kDefault preserves every existing world/HUD sampling policy.
   TextureFilter filter = TextureFilter::kDefault;
   FlareSpriteDiagnostic flare_diagnostic{};
+  EffectSprite effect_sprite{};  // ours (#895)
   DrawQueue queue = DrawQueue::Immediate;
 };
 
