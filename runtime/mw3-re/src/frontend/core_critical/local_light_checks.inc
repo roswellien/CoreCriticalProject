@@ -337,6 +337,45 @@ void check_local_light_core() {
             "weapon lights are not merged or dimmed");
   }
 
+  // --- Part 2c: a fire keeps one id while its sprites come and go (#885) ---
+  {
+    ObservedLights obs;
+    Emitter fire{};
+    fire.kind = 6;
+    fire.radius = 28.0f;
+    fire.intensity = 2.5f;
+    fire.lifetime = 0.18f;
+    fire.color = {1.0f, 0.42f, 0.08f};
+    obs.observe(fire, {{0.0f, 0.0f, 0.0f}}, 0.0);
+    obs.observe(fire, {{4.0f, 0.0f, 0.0f}}, 0.0);
+    const auto first = obs.fire_glows(0.0);
+    require(first.size() == 1, "one glow per fire");
+    require(fabs(first[0].power - 0.75f) < 1e-5 && first[0].light_radius == 28.0f,
+            "glow carries the fire light's strength and reach");
+    // The first sprite expires; a new one appears a little to the side.
+    obs.observe(fire, {{4.0f, 0.0f, 0.0f}}, 0.15);
+    obs.observe(fire, {{6.0f, 1.0f, 0.0f}}, 0.15);
+    const auto later = obs.fire_glows(0.2);
+    require(later.size() == 1 && later[0].source == first[0].source,
+            "a burning fire keeps its id when its sprites change");
+    // A fire elsewhere is a different fire.
+    obs.observe(fire, {{200.0f, 0.0f, 0.0f}}, 0.2);
+    const auto two = obs.fire_glows(0.2);
+    require(two.size() == 2 && two[0].source != two[1].source, "separate fires, separate ids");
+    // Lights and glows agree on the id, so the ranker still sees unique sources.
+    const auto lights = obs.candidates(0.2);
+    require(lights.size() == 2 && (lights[0].source == two[0].source ||
+                                   lights[0].source == two[1].source),
+            "fire light and glow share an id");
+    rank_frame_lights(lights, Point{0.0f, 0.0f, 0.0f}, 64, 16);
+    // Weapon flashes never become glows.
+    ObservedLights weapon;
+    Emitter flash = fire;
+    flash.kind = 5;
+    weapon.observe(flash, {{0.0f, 0.0f, 0.0f}}, 0.0);
+    require(weapon.fire_glows(0.0).empty(), "impact flashes do not glow");
+  }
+
   // --- Part 3: Beam kind 1 ---
   {
     ObservedLights obs;

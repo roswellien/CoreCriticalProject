@@ -48,6 +48,16 @@ private:
   std::vector<Entry> entries_;
   double previous_time_{};
   std::uint64_t next_id_ = 1;
+  // Where each fire's light was the last time lights were listed, and the id
+  // it had. A fire keeps its id while it burns even though its sprites come
+  // and go, so whatever follows the light between frames (the glow's fade
+  // history, #885) does not restart every time a sprite disappears.
+  struct FireIdentity {
+    Point position;
+    float radius;
+    std::uint64_t source;
+  };
+  std::vector<FireIdentity> fire_identities_;
 
   static double squared(const Point &a, const Point &b) {
     double s = 0;
@@ -61,6 +71,7 @@ private:
 public:
   void clear() {
     entries_.clear();
+    fire_identities_.clear();
     previous_time_ = 0;
     next_id_ = 1;
   }
@@ -84,7 +95,40 @@ private:
 public:
   size_t size() const { return entries_.size(); }
 
+  // A fire's or explosion's single merged light, for drawing something at the
+  // fire itself (the soft glow, #885).
+  struct FireGlow {
+    Point position;
+    std::array<float, 3> color;
+    float light_radius;   // world units
+    float power;          // light strength after the fire gain and fade
+    std::uint64_t source; // stays the same while the fire burns
+  };
+
   std::vector<Candidate> candidates(double time) {
+    std::vector<size_t> fire_candidate_indices;
+    return merged_candidates(time, fire_candidate_indices);
+  }
+
+  std::vector<FireGlow> fire_glows(double time) {
+    std::vector<size_t> fire_candidate_indices;
+    const std::vector<Candidate> lights = merged_candidates(time, fire_candidate_indices);
+    std::vector<FireGlow> glows;
+    glows.reserve(fire_candidate_indices.size());
+    for (const size_t index : fire_candidate_indices) {
+      const Light &light = lights[index].light;
+      glows.push_back(FireGlow{{light.start[0], light.start[1], light.start[2]},
+                               {light.color[0], light.color[1], light.color[2]},
+                               light.start[3],
+                               light.color[3],
+                               lights[index].source});
+    }
+    return glows;
+  }
+
+private:
+  std::vector<Candidate> merged_candidates(double time,
+                                           std::vector<size_t> &fire_candidate_indices) {
     expire(time);
     std::vector<Candidate> out;
     std::vector<FireLight> fire_lights;
@@ -120,10 +164,49 @@ public:
       }
       out.push_back(std::move(c));
     }
+    fire_candidate_indices.clear();
+    for (const FireLight &fire_light : fire_lights)
+      fire_candidate_indices.push_back(fire_light.candidate_index);
+    assign_fire_identities(fire_candidate_indices, out);
     return out;
   }
 
-private:
+  // Gives each fire light the id of the fire that was at the same place last
+  // time, or a new id for a new fire, then remembers this list for next time.
+  void assign_fire_identities(const std::vector<size_t> &fire_candidate_indices,
+                              std::vector<Candidate> &out) {
+    std::vector<FireIdentity> current;
+    std::vector<bool> taken(fire_identities_.size(), false);
+    for (const size_t index : fire_candidate_indices) {
+      Candidate &fire = out[index];
+      const Point position{fire.light.start[0], fire.light.start[1], fire.light.start[2]};
+      const float radius = fire.light.start[3];
+      const double same_fire_distance =
+          static_cast<double>(radius) * fire_merge_radius_fraction;
+      // The nearest earlier fire of the same size that no other light has claimed.
+      size_t best = fire_identities_.size();
+      double best_distance2 = same_fire_distance * same_fire_distance;
+      for (size_t i = 0; i < fire_identities_.size(); ++i) {
+        const FireIdentity &earlier = fire_identities_[i];
+        const double distance2 = squared(earlier.position, position);
+        if (!taken[i] && earlier.radius == radius && distance2 < best_distance2) {
+          best = i;
+          best_distance2 = distance2;
+        }
+      }
+      if (best < fire_identities_.size()) {
+        taken[best] = true;
+        fire.source = fire_identities_[best].source;
+      } else {
+        if (next_id_ == std::numeric_limits<std::uint64_t>::max())
+          throw std::runtime_error("ObservedLights: source id exhausted");
+        fire.source = next_id_++;
+      }
+      current.push_back(FireIdentity{position, radius, fire.source});
+    }
+    fire_identities_ = std::move(current);
+  }
+
   // Adds a fire sprite to a fire light that is already in `out`, if one of the
   // same colour and radius is close enough. Returns false when the sprite is
   // the first of a new fire and needs its own light.
@@ -154,9 +237,6 @@ private:
       // The brightest sprite sets the strength; adding them is what made one
       // fire brighter than the sun.
       light.color[3] = std::max(light.color[3], static_cast<float>(power));
-      // Keep the lowest source id so the light keeps one identity between frames.
-      Candidate &merged = out[fire_light.candidate_index];
-      merged.source = std::min(merged.source, sprite.source);
       return true;
     }
     return false;
