@@ -412,7 +412,6 @@ void particle_draw(Particle& p, const float m[12], float near_z, float fx_near) 
     platform::EffectSprite effect;
     effect.kind = platform::EffectSpriteKind::MissileTrail;
     effect.life_fraction = t2;
-    copy3(effect.world, p.pos);
     effect_scope.emplace(effect);
   }
   zrndr::draw_sprite(screen, p.textures[p.texture_at].texture, size * growth, alpha, !p.colors.empty());

@@ -46,7 +46,6 @@ enum class EffectSpriteKind : uint8_t { None, MissileExhaust, MissileTrail };
 struct EffectSprite {
   EffectSpriteKind kind = EffectSpriteKind::None;
   float life_fraction = 0;  // a trail puff's age / lifetime, 0..1
-  float world[3] = {};      // a trail puff's centre in world units
 };
 // The host-only labels a queued polygon keeps until its queue is flushed.
 struct SpriteLabels {

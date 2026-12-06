@@ -1,0 +1,74 @@
+#pragma once
+// The Core Critical missile exhaust (#895). The game side (mech3/
+// missile_exhaust.cpp) queues each flying rocket's flame as untextured
+// polygons labelled EffectSpriteKind::MissileExhaust and labels the puffs of
+// missile smoke trails EffectSpriteKind::MissileTrail. Here the renderer
+// draws the flame procedurally (d3d_scene.frag, kExhaustFlag), shades trail
+// puffs, and lights the ground from the nozzles.
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdint>
+
+namespace mw34::missile_exhaust {
+
+// Draw flag bit in Push::mode[0] (mode.x in the shaders). Bits 1, 2, 4, 8, 16,
+// 32, 64, 128, 512, 1024, 2048, 4096 (soft_sprite_edges.hpp), 14 and 15 are
+// taken; model draws use 16 and up, but this flag is only set on TL draws.
+inline constexpr std::uint32_t kExhaustFlag = 1U << 13;
+
+// The nozzle light: the October exhaust's orange and reach. The strength is
+// chosen by the owner from captures; it sits between #882's dimmed fire
+// light (0.075) and impact flash (0.75).
+inline constexpr std::array<float, 3> kLightColor{1.0f, 0.36f, 0.06f};
+inline constexpr float kLightRadius = 8.0f;
+inline constexpr float kMissileLightStrength = 0.6f;
+// At most this many rocket lights a frame, nearest the camera first, so a
+// salvo leaves the shared light budget for everything else.
+inline constexpr unsigned kMaxLights = 8;
+
+// The sun and fill a trail puff is shaded with, from the frame's lighting.
+struct TrailLight {
+  std::array<float, 3> sun_direction{};  // unit, towards the sun
+  std::array<float, 3> sun_color{};      // colour times strength
+  std::array<float, 3> ambient{};        // fill colour times strength
+  bool warm = false;                     // the nozzle light is on (dynamic lighting)
+};
+
+// A puff's young part is warm from the flame, then it greys out: fully
+// neutral by kWarmLife of its life.
+inline constexpr float kWarmLife = 0.30f;
+inline constexpr std::array<float, 3> kWarmColor{1.0f, 0.62f, 0.34f};
+inline constexpr float kWarmWeight = 0.75f;
+// Old smoke is a little darker than fresh smoke.
+inline constexpr float kAgeDarkening = 0.20f;
+// Wrapped lighting: the shadowed side of a puff keeps this share of the sun,
+// as light passes through thin smoke.
+inline constexpr float kSunWrap = 0.6f;
+
+// The colour multiplier for one corner of a trail puff. `lit` is the cosine
+// between the corner's direction from the puff centre and the sun direction
+// (-1 away from the sun, 1 towards it); `life_fraction` the puff's age over
+// its lifetime. The result is 0..1 per channel: the puff's vertex colour.
+inline std::array<float, 3> trail_corner_colour(float lit, float life_fraction, const TrailLight &light) {
+  const float t = std::clamp(life_fraction, 0.0f, 1.0f);
+  const float sun = kSunWrap + (1.0f - kSunWrap) * std::clamp(lit, -1.0f, 1.0f);
+  std::array<float, 3> out{};
+  for (int c = 0; c < 3; ++c) {
+    const float shade = light.ambient[c] + light.sun_color[c] * sun;
+    out[c] = std::clamp(shade * (1.0f - kAgeDarkening * t), 0.0f, 1.0f);
+  }
+  if (light.warm) {
+    const float warm = std::clamp(1.0f - t / kWarmLife, 0.0f, 1.0f) * kWarmWeight;
+    for (int c = 0; c < 3; ++c) out[c] = out[c] + (kWarmColor[c] - out[c]) * warm;
+  }
+  return out;
+}
+
+// The packed vertex colour for that multiplier, keeping the original alpha.
+inline std::uint32_t pack_corner(const std::array<float, 3> &colour, std::uint32_t original) {
+  auto byte = [](float v) { return std::uint32_t(std::lround(std::clamp(v, 0.0f, 1.0f) * 255.0f)); };
+  return (original & 0xff000000U) | byte(colour[0]) << 16 | byte(colour[1]) << 8 | byte(colour[2]);
+}
+
+} // namespace mw34::missile_exhaust

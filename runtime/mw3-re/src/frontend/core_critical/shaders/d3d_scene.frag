@@ -124,6 +124,29 @@ void shadeScene() {
     // Fire and explosion artwork at reduced brightness (kFireballBrightness).
     if ((flags & 4096u) != 0u) rgb *= draw.softEdge.z;
 #endif
+    // Missile exhaust (#895, renderer/missile_exhaust.hpp kExhaustFlag): an
+    // untextured flame polygon whose UVs say where it is. v runs 0 at the
+    // nozzle to 1 at the tail; u 0..1 across a ribbon, 2..3 across the glow.
+    // It adds light (ONE, ONE), so its colour is its brightness.
+    if ((flags & 8192u) != 0u) {
+        if (uv.x >= 2.0) {
+            vec2 d = (vec2(uv.x - 2.0, uv.y) - 0.5) * 2.0;
+            float r2 = dot(d, d);
+            float glow = exp(-r2 * 5.0) * clamp((1.0 - r2) * 4.0, 0.0, 1.0);
+            vec3 colour = mix(vec3(1.0, 0.45, 0.12), vec3(1.0, 0.95, 0.80), clamp(1.0 - r2 * 2.5, 0.0, 1.0));
+            rgb = colour * glow * 0.9;
+        } else {
+            float along = clamp(uv.y, 0.0, 1.0);
+            float across = abs(uv.x * 2.0 - 1.0);
+            float start = min(along * 25.0, 1.0);  // no hard edge at the nozzle
+            float width = mix(0.55, 0.06, along);  // tapers to the tail
+            float d = across / width;
+            float plume = exp(-d * d * 3.0) * pow(1.0 - along, 1.2) * start;
+            float core = exp(-d * d * 14.0) * pow(1.0 - along, 3.0) * start;
+            rgb = vec3(1.0, 0.42, 0.10) * plume * 0.85 + vec3(1.0, 0.93, 0.75) * core;
+        }
+        alpha = 1.0;
+    }
     result = vec4(rgb, alpha);
 }
 

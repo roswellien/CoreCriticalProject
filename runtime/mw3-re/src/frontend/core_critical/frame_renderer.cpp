@@ -31,6 +31,7 @@
 #include "renderer/terrain_albedo.hpp"
 #include "renderer/effect_light_observations.hpp"
 #include "renderer/lens_flare.hpp"
+#include "renderer/missile_exhaust.hpp"
 #include "renderer/soft_sprite_edges.hpp"
 #include "renderer/effect_lighting_stage.inc"
 #include "renderer/geometry/reference.hpp"
@@ -1950,8 +1951,29 @@ public:
         validated_deferred_binding(textures_[state.texture].surface_key,
                                    state.texture))
       ++deferred_material_admissions_;
-    local_lights_observe(vertices, count, state);
-    append_draw(primitive, vertices, count, state,
+    // Ours (#895): missile exhaust flames are drawn by the shader from their
+    // UVs, adding light over the scene without writing depth.
+    if (state.effect_sprite.kind == ::platform::EffectSpriteKind::MissileExhaust) {
+      DrawState flame = state;
+      flame.blend = flame.additive = true;
+      flame.multiply = flame.brighten = flame.subtract = flame.unsupported_blend = false;
+      flame.depth_write = flame.depth_always = false;
+      flame.fog = flame.flat = false;
+      flame.texture = -1;
+      append_draw(primitive, vertices, count, flame, false);
+      return;
+    }
+    // Ours (#895): a missile trail puff is shaded by the sun and its age when
+    // the world is sun lit; every other sprite keeps its colours.
+    TLVertex shaded[4];
+    const TLVertex *submitted = vertices;
+    if (state.effect_sprite.kind == ::platform::EffectSpriteKind::MissileTrail &&
+        lighting_.enabled && count == 4) {
+      shade_trail_puff(vertices, shaded, state.effect_sprite.life_fraction);
+      submitted = shaded;
+    }
+    local_lights_observe(submitted, count, state);
+    append_draw(primitive, submitted, count, state,
                 state.sharp || (state.depth_always &&
                                 !authenticated_deferred_world_draw()));
   }
@@ -1974,6 +1996,61 @@ public:
   }
 
 private:
+  // Ours (#895): the sun and fill a trail puff is shaded with.
+  mw34::missile_exhaust::TrailLight trail_light() const {
+    constexpr double radians = 3.14159265358979323846 / 180;
+    const double azimuth = lighting_.azimuth * radians, elevation = lighting_.elevation * radians;
+    mw34::missile_exhaust::TrailLight light;
+    // The same direction mw34::sun::uniform gives the lit path.
+    light.sun_direction = {float(std::cos(elevation) * std::cos(azimuth)), float(std::sin(elevation)),
+                           float(std::cos(elevation) * std::sin(azimuth))};
+    for (int c = 0; c < 3; ++c) {
+      light.sun_color[c] = lighting_.color[c] * lighting_.strength;
+      light.ambient[c] = lighting_.hemisphere ? lighting_.hemisphere_sky[c]
+                                              : lighting_.ambient * lighting_.ambient_color[c];
+    }
+    light.warm = bridge_config_.effect_lights;
+    return light;
+  }
+
+  // Ours (#895): each corner of a trail puff gets the colour of the puff's
+  // side facing that way. A corner's screen offset from the puff centre is a
+  // direction across the camera; the producer camera turns it into the world
+  // (columns as in append_draw's capture_tl_view).
+  void shade_trail_puff(const TLVertex *in, TLVertex *out, float life_fraction) const {
+    zmth::Projection projection{};
+    const float *camera = nullptr;
+    if (producer_view_.present) {
+      std::memcpy(&projection, &producer_view_.projection, sizeof projection);
+      camera = producer_view_.camera;
+    } else {
+      projection = zmth::projection();
+      camera = zmth::view().camera.m;
+    }
+    const auto light = trail_light();
+    float centre_x = 0, centre_y = 0;
+    for (int i = 0; i < 4; ++i)
+      centre_x += in[i].sx * 0.25f, centre_y += in[i].sy * 0.25f;
+    for (int i = 0; i < 4; ++i) {
+      out[i] = in[i];
+      if (!(projection.fx_near > 0) || !(projection.fy_near > 0))
+        continue;
+      const float across = (in[i].sx - centre_x) / projection.fx_near;
+      const float down = (in[i].sy - centre_y) / projection.fy_near;
+      float direction[3];
+      for (int axis = 0; axis < 3; ++axis)
+        direction[axis] = camera[axis] * across + camera[3 + axis] * down;
+      const float length = std::sqrt(direction[0] * direction[0] + direction[1] * direction[1] +
+                                     direction[2] * direction[2]);
+      const float lit = length > 0 ? (direction[0] * light.sun_direction[0] +
+                                      direction[1] * light.sun_direction[1] +
+                                      direction[2] * light.sun_direction[2]) / length
+                                   : 0.0f;
+      out[i].diffuse = mw34::missile_exhaust::pack_corner(
+          mw34::missile_exhaust::trail_corner_colour(lit, life_fraction, light), in[i].diffuse);
+    }
+  }
+
   template <typename Step>
   void submit_renderer_step(Step step) {
     if (worker_)
@@ -2509,6 +2586,8 @@ private:
           slot.name,   catalog_kind};
       draw.push.mode[0] |= mw34::soft_edges::flags_for(sprite);
     }
+    if (state.effect_sprite.kind == ::platform::EffectSpriteKind::MissileExhaust)
+      draw.push.mode[0] |= mw34::missile_exhaust::kExhaustFlag;
     constexpr unsigned texture = 2U << 8;
     constexpr unsigned diffuse = 0;
     draw.push.mode[1] = draw.texture < 0     ? 2 | diffuse
