@@ -1908,11 +1908,9 @@ void check_native_ground_height_admission() {
         passed("dispatch_null_scope");
         fixture.node.source_asset.reset();
         fixture.model.world_source_asset.reset();
-        bool rejected = false;
-        try { (void)cc::select_native_ground_target(targets, &fixture.node, &fixture.model); }
-        catch (const std::runtime_error &) { rejected = true; }
-        require(rejected, "Raw selected slot failed to reject missing owner");
-        passed("dispatch_raw_slot_rejection_only");
+        require(!cc::select_native_ground_target(targets, &fixture.node, &fixture.model),
+                "Raw slot collision without source proof selected a height target");
+        passed("dispatch_raw_slot_without_owner_stays_normal_only");
     }
     {
         NativeGroundFixture fixture;
