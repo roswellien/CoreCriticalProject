@@ -263,7 +263,7 @@ Clean boundaries for later work, each a piece with its own test:
 6. **The behaviours** (0x4c8600 family): done (17.2, 17.4a, items 3a..3i):
    the plain, node, property and mode states, the jump, the attack and the
    fight, the station keeping, the manoeuvre, the repair (0x4d08d0..
-   0x4d0ce0). The brain's own step 0x4cd7b0 is dead and not ported (17.2's
+   0x4d0ce0). The brain's own step 0x4cd7b0 is dead, ported for preservation (17.2's
    table).
 7. **The brain** 0x4e9710 / 0x4e96f0, the order stack, the gates, the vlist
    triggers, steering, the firing state machine 0x4b5b80 with the planner
@@ -395,7 +395,9 @@ waynet_N.zrd is 107 (c1's waynet_1: node_00 Start, node_01 Able, node_02
 Baker), and those auxnames are the nav points the objectives' "nav" keys
 name (0x4797c0 through 0x4bcba0 with the build flag, filling the missions
 object's +0xb0; mac 2, 2026-10-21; ported in step 4b3b, vehicles.md, The
-nav waynet). 105 (0x4bed90, not ported on purpose: section 17.9) is the
+nav waynet). 105 (0x4bed90, ported for preservation 2026-11-14 as
+`CZAiNetEdit::build_105`, the vehicles through `NetHooks` users105 / give105, not
+wired; `test_net105_reload.py`) is the
 editor's reload: with records, the file's data (0x4dc6f0) and, when a net
 was built before (+0x34), every vehicle on zEntity's list whose controls
 (vt+0x140) use it (vt+0x64) kept (0x4bf4e0), the old net freed (0x4bf4b0),
@@ -760,7 +762,9 @@ pulled when the answer is not `in`, `out` then the answer with `in`'s
 height (read after the copy, so when the caller passes one buffer the
 answer's own height). It also fills a record on the vehicle (+0xd8: new
 0x3c bytes, 0x4c0ed0 / 0x4c0f70, the frame counter, both ends, the flags,
-the normal, the vehicle's place) that nothing in the exe reads; not kept.
+the normal, the vehicle's place) that nothing in the exe reads. Its
+constructor and reset are ported for preservation (`InOutRecord`,
+`test_inout_record.py`); the pull does not fill it.
 The callers ported so far: the attack's return 0x4cae90 (its way point),
 the drive 0x4c8a70 (its destination), the follow 0x4d1980 (the target's
 place) and the walk 0x4cee80 (its carrot, in and out one buffer). Three
@@ -851,9 +855,12 @@ byte stays 0 from the allocation.
 
 Then: without a net, znet's object of the record's first item (0x58b160,
 vt+0x28, vt+0x34), else **the built-in net** at 0x604008 (made at start-up
-by 0x4c0310 over the seven-behaviour net, not ported: the port has none,
-so a pilot whose net is missing gets no order; player.cpp never asks for
-one without a net). Then **the first order** (0x4e9380): the net as
+by 0x410400 -> 0x4c0310: a compiled net, its id znet's first free from
+10000, holding one step, the default behaviour 0x604068, under its own
+vtable 0x5bcc68 whose part is the built-in kind 0x4c0520 and whose
+destructor 0x4106d0 is the compiled one's; ported 2026-11-14 as
+`BuiltinNet`, made on the hooks' first ask as the formation net is, so a
+pilot whose net is missing goes on it as in the exe; `test_builtin_net.py`). Then **the first order** (0x4e9380): the net as
 compiled (vt+0x34; not compiled: nothing more, no order at all), every order
 popped (none at first; each destroyed in place, a block freed as it empties,
 the map with the last), and one pushed (0x4e9d90: an empty deque takes a
@@ -1034,7 +1041,7 @@ lone timer above. A valve that updates itself, directly or round a loop of
 updates and conditions, recurses until the stack runs out in the exe (the
 update action 0x4e3d90 fires its target's reactions whatever the value, so
 any such loop never ends). The port skips a valve firing while its own
-reactions run (`Valve::fire`, FIX (bug), Owen 2026-10-20: each reaction
+reactions run (`Valve::fire`, FIX (bug), 2026-10-20: each reaction
 round the loop runs once per set). The only valve reaction that fires
 another at once is the update, so the guard changes nothing the exe
 survives: `test_ai_valves.py` counts the skips, none in any case.
@@ -1653,7 +1660,7 @@ IControls, its own order, three contacts with what they see and two
 vehicles, the weapon manager's ammo value as an x87 `fld` thunk, the later
 items' functions as stubs; 200 cases of 60 frames with random settings,
 timers, contacts, the switch and the time at 24-bit x87: 12,000 frames,
-the answers, the awake count, the ten fields the frame writes, 111,211
+The answers, the awake count, the ten fields the frame writes, 111,211
 calls and the stack identical, all 18 marked branches reached.
 Breaking the port showed it catches it, 20 of 20: steering with the AI off,
 the power-down ignoring +0x2a4, the engaging delay kept, a NaN distance
@@ -1765,7 +1772,7 @@ brain break in for an attack, +0x08 may it fire (or reset its firing),
 | 0x4cbc50, 0x5cbc88 | scan, canleave, canleave-not | 0x4cbca0 | ported (17.4a) |
 | 0x4cbe50, 0x5cbed0 | the shared 0x60b460 (0x5cbe18), every first order | 0x4cbeb0: stop; a vehicle without +0xbc bit 4 finds the nearest node (as the default) and pushes its behaviour (0x4e88c0); with it (the player's lancemates, likely) pushes the net 0x603fb8 when the pilot's game's type is 4 (Training), else follows the player's vehicle's net (vt+0xd8, 0x4c0de0) | |
 | 0x4ccd00 / 0x4cce70 / 0x4cd640 / 0x4cd720 | mcbwait, sound, gate, shunt | 0x4ccda0 / 0x4ccec0 / 0x4cd690 / 0x4ca2e0 | ported (items 3b, 3c, below) |
-| 0x4cd7b0, 0x5cc348 | the brain's step (+0x240, 0x5cc290) | 0x4cd810 (98) | dead: the step is made by the brain's constructor (0x4cd770) and never given to an order (no other reference to +0x240, its vtable or its maker 0x4cd790); its run would turn the pilot on the spot toward the next step's place (0x4cdd40 inline) and hand on as the valve step. Not ported |
+| 0x4cd7b0, 0x5cc348 | the brain's step (+0x240, 0x5cc290) | 0x4cd810 (98) | dead: the step is made by the brain's constructor (0x4cd770) and never given to an order (no other reference to +0x240, its vtable or its maker 0x4cd790); its run would turn the pilot on the spot toward the next step's place (0x4cdd40 inline, its kept turn +0x0c; none while backing faster than 1) and hand on as the valve step. Ported for preservation (2026-11-14: `BrainStep`, `FaceState`; `test_ai_node.py` puts it in its nets in place of some speed steps; FIX (A): a next step without a place counts as faced) |
 | 0x4cdbd0 / 0x4cdca0 | valveunion, valve_assign | 0x4ca2e0 / 0x4cdcf0 | ported (item 3c, below) |
 | 0x4ced40, 0x5cc5c0 | the node steps (0x4c9150), backup (0x4cfa80), deploy (0x4d0040) | 0x4cf140 (67): steering to the node, then its links | resume 0x4c9700; ported (17.4a) |
 | 0x4d0a10, 0x5cca28 | 0x4d08d0 (0x5cc970, made by 0x4ea260, brain vt+0x3c; its copy at +0x08) | 0x4d0ce0 (157): to the dock point and down while the dock works (vehicles.md, The AI at the dock) | ported (item 4b6, zai_repair) |
@@ -1955,7 +1962,7 @@ states now laid out as the real ones with the order at +0x04): the real
 behaviours in the emulator, the formation net as a fake, the pilot and its
 lance object, the nearest step and the follow behaviour answered from the
 trace; 200 cases of 80 calls: 4054 states made, 4800 runs, 4791 slots asked,
-the answers, the calls, every order and the brain's +0x104 / +0x298
+The answers, the calls, every order and the brain's +0x104 / +0x298
 identical, all 8 marked branches reached. Breaking the port showed it
 catches it, 11 of 11: the stop without the fire, the fire without the stop,
 the default not run again, the default replaced by none (a crash), the
@@ -2672,6 +2679,23 @@ of the player), F9 (stop), F6 (confirm_order, following the enemy), F7
 on an enemy (disregard_order), F10 (disregard or confirm_refit). Break:
 the stand-in back fails 6 checks. `radio_calls()` records each line.
 
+**The orders in the log** (ours, 2026-11-29; `upgrades/lance/order_log`):
+the dispatcher's `give` hands each answer to `BrainHooks::
+lance_order_answered`, and an order that reaches no brain (none selected,
+the mate without a contact on the player, no target) to
+`lance_order_unheard`; both do nothing in the base hooks (the probes stay
+quiet), and the program's print `mw3: lance order: <name>: <order> (<n>):
+taken` or `refused: <why>`. The why is read after the answer, nothing
+changed: the contact and its net (attack_target), ally_of's sides, the
+formation net, and for the refit 0x004ea260's tests in its order (no base
+up, then 0x0047a780's: no mcbwaynet, the bases busy (0x0045b740) or not
+driving, i.e. not called with M; `program_mfb_refused`), else no point.
+`mission_c1m4_lance_orders_in_the_log_headless`: F8 unselected, F8, F7 on
+an enemy (not an ally), F6 with no target, F6, F10 before M (not called),
+F10 while the bases repair the player (busy), and after the repair with
+M, M again (taken). Breaks: the answer's call dropped (no lines); the
+not-called test dropped, or the busy one (F10 says no field base point).
+
 **A dead pilot's triggers** (0x4d8a00 -> 0x49e540 -> 0x49e4e0, ported:
 `player_takes_triggers`): when an AI pilot dies, its vlist entries that
 watch a region (+0x14) are appended (0x49e4c0 -> 0x4d9480) to the
@@ -2704,7 +2728,7 @@ when their hooks are unset). 0x49e540 is the `lance_lost` hook (L4).
 Tests: `test_sound_extra.py` runs 0x4e6c60 (600 cases), `test_ai_hits.py`
 0x4ea630 and 0x4ea6b0 on its cases.
 
-**Playtest W17 (2026-10-30): an ordered lancemate and walls.** Owen: told
+**Playtest W17 (2026-10-30): an ordered lancemate and walls.** Told
 to follow or attack, Dominic "just runs into a wall" (Op 2). Both orders
 push the target's VehicleNet follow behaviour (0x4ea450), whose state
 0x4d1980 steers straight at the target with the carrot (walk_drive
@@ -2723,7 +2747,7 @@ The mission's AI nets cannot route him. They are scripted unit routes, with
 graph. The exe's way finder (0x4c7f70) found no way between the nodes
 nearest Dominic and the player on either map.
 
-Ours (FIX (bug), behind `bugs`, Owen 2026-10-30): a detour inside the
+Ours (FIX (bug), behind `bugs`, 2026-10-30): a detour inside the
 follow state (`FollowState::detour_goal`).
 - **Blocked:** past the far end of his follow range (+0x28, where the
   follow never settles: it is content within the slack of the range's
@@ -2754,7 +2778,7 @@ range there is 60 to 80 m, but at about 120 m he bounces off something and
 the exe leaves him there (120.879). That test had taken this for his reach.
 With the detour he works round it (114.758 by the run's end).
 
-**Playtest W27 (2026-10-30): the leader's way.** Owen, on a build with the
+**Playtest W27 (2026-10-30): the leader's way.** On a build with the
 detour: "When I turn a corner he just runs into a wall perpetually", and
 in c2m4 Dominic "spent the entire mission ramming into a wall". The probes
 see only the straight way's sides, so a leader who walks round a building
@@ -2807,7 +2831,7 @@ reproduced. c2m4 has no teleport valve (the shipped files' five are in
 c2m1, thor_01, and c3m2's ambush). The contacts' bump (Mech::collide,
 0x4225c0) moves a mech within 9 m of another with no look at walls; a
 setup with Dominic at a wall and the player behind him did not push him
-through (the wall response held him). Open: Owen's place and what he did.
+through (the wall response held him). Open: the player's place and what they did.
 
 ### 17.6a The pocket commander (mech_pocket.cpp)
 
@@ -3496,7 +3520,7 @@ budget (movement.md).
 
 ### 17.8b How the player's allies fight (traced 2026-10-22)
 
-Asked by Owen ("allies fight back when attacked but never start a fight on
+Asked for ("allies fight back when attacked but never start a fight on
 their own"). As the exe has it, that is half right: they never *go* to a
 fight on their own, but they shoot at any enemy within their weapons'
 reach whether or not anyone attacked them. Each part, with the code:
@@ -3681,6 +3705,24 @@ goes through a hooks struct the test stubs the same on both sides.
   lines in the exe's first source file). No shipped net file is version
   105 (the header 0x4da900 reads a "mech3" 105 as 106), so nothing reaches
   them; a hand-made 105 file would.
+  Ported for preservation, not wired in (2026-11-14, src/mech3/zainet105):
+  the net `Net105` (0x4021c0, 0x5c bytes over AiNet(-1); the list
+  [0x5f4c4c] / [0x5f4c50] by +0x58), its 0x34-byte node `Net105Node`
+  (0x4ae8e0, vtable 0x5c8cb8; the null node [0x5e8654] = 0x60b160) with a
+  0x3c-byte record per link, and the reader 0x4025b0 (name, type ST / HI /
+  FI, path_width 10 by default, activate_rad, attack_rad, attack_dwell,
+  pursuit_range sorted larger first, not_pursuit_dwell, return_range, then
+  node_00..node_98: a word, a place, up to three link numbers), whose
+  0x402300 makes the numbers nodes and measures each link at the path
+  width through the basic controls' 0x4023d0 (`net105_link_fill`, theirs).
+  The node's link methods 0x403cd0..0x403e70 too: add (+0x30) asks the
+  other to pair, the pair (+0x40) sets both ways, set (+0x44) makes and
+  measures, +0x50 remeasures both ends (it drops nothing), +0x54 measures
+  at width 0 (the stack's leftover: 0x409fc0 is a bare ret). Two FIX (A)s:
+  a link to a number no node has stays null (the exe reads the null's
+  place), and a measure without a record does nothing; the name is bounded
+  to its 20 bytes. Test: `test_net105.py` (2,000 blocks and their link
+  operations against the exe, every measure call compared).
 
 - The brain's step 0x4cd7b0 (vtable 0x5cc348, its run 0x4cd810, maker
   0x4cd790): the brain's constructor makes it at +0x240 (0x4cd770) and
@@ -3893,13 +3935,57 @@ moves, and from 80 m the machine guns miss it.
   brain is not mapped beyond section 4).
 - Duplicate record names in a file: by number both are read, by name the
   first wins.
+- The lance command's target marker (cmd_target.flt, 0x00468100): its
+  AiTarget constructor (0x004d7f80) puts it on the targets list
+  ([0x0060b584..0x0060b588]) and the exe leaves it there, while the port's
+  PocketMarker sits only in zEntity's list (app_pocket.cpp make_marker), never
+  in zai_target's. What reads the targets list for it (the valves' and
+  targets.zrd's users) is unchecked; Pirate's Moon (0x00469c80) takes its own
+  marker off that list, as the port has it (pm-tests.md, 2026-11-14).
 
-## The developer tools (decided with Owen, 2026-10-20)
+## The developer tools (decided 2026-10-20)
 
 The AI tester dialog and the in-game AI path editor (ZAiNetEdit's editing
 side), reached in the exe through the debug menu, are to be ported later
 behind a `--debug` switch, off by default, as hidden as the original's
 menu. They are not needed to play.
+
+**The steps' link edits (S11, 2026-11-14).** A compiled net's behaviours carry the same editing slots as a net
+file's nodes (zainet.h), which no caller in the release reaches. A step (0x5cb3d0 and every step class over it)
+has one link, `next` (+0x0c); a node step (0x5cc6f0 and its three subclasses) a list (+0x20). The slots, as
+`Behaviour` virtuals in zai_steps.h:
+
+| slot | base | step | node | what |
+|---|---|---|---|---|
+| +0x0c | 0x58ae90 | 0x4c9e20 | 0x4c9410 | the link to an element (by its behaviour: vt+0x60, then +0x74), -1 for none |
+| +0x24 | 0x4d72a0 | (base) | 0x4c9140 | its name, or none |
+| +0x2c | 0x410510 | (base) | 0x4c9480 | its place set |
+| +0x30 | 0x410510 | 0x4c9d20 | 0x4c9180 | link to an element: a step only while it leads nowhere; a node into its first cleared link (the null step, its own miss), else one added at the end, not when it has one |
+| +0x34 | 0x410510 | 0x4c9db0 | 0x4c92b0 | unlink: the link becomes the null step |
+| +0x38 | 0x410590 | | | each link, last first, asked to accept (nothing comes of it) |
+| +0x3c | 0x410560 | 0x4c9de0 | 0x4c9360 | whether it links there |
+| +0x44 / +0x4c / +0x54 | 0x410490 | 0x4c9d70 / 0x4c9dd0 / 0x4c93c0 | 0x4c9260 / 0x4c9310 / 0x4c93c0 | set link i, clear it, accept |
+
+Each edit asks the element at the other end (its +0x40 / +0x48 / +0x50: 0x4104f0, 0x410520, 0x410540 for every
+AI element, a net file's node's alike, its placeholder's 0x410490 refusing), which hands it back to the step's
++0x44 / +0x4c / +0x54 with itself; so a link is set by the far end's consent. A step compares the element itself
+with its link; a node compares the element's behaviour, so an element without one (a net file's node, a region's
+edge) finds a link left empty by a set to such an element. FIX (A): none asked is no (the exe calls through null
+when a node's link holds none). The exe keeps a node's slots before attach in the same vector; the port edits
+`links`, a compiled net's. The node dialog that shows these links is editor.md's, The node dialog.
+
+**The net file's folder** (vt+0x10 of the net file chain, 0x4d9fc0; the classes below keep 0x4e1c90, the loose
+file's folder): its own, else aiv.zrd's ([0x60b5e0]), strdup'd once into [0x60b5a0] and kept for every net file
+after (cleared at start-up by 0x4d9f70, freed at the end by 0x4d9f90; the exe makes and drops an aiv.zrd object
+on the stack around the call). Nothing in the release asks it. FIX (bug): the exe's destructor frees `dir`, so
+the first net file to go frees the shared folder under the others; the port does not (`dir_shared`).
+
+Checked in test_net_links.py against the exe's own vtables: 1,500 runs of up to 12 edits on worlds of nodes, speed
+steps, hold behaviours and region edges (16,916 edits, every link after each), the node dialog (2,000 updates) and
+the folder (one sequence of 7 files, once per process); `mw3tests`
+`step_link_edits_take_the_last_link_and_refuse_none_and_the_placeholder` where the exe cannot go (the base's index
+from the end with a link twice, none and the placeholder refused). 12 breaks, each caught: 10 by the exe test, 2 by
+the unit test.
 
 ## 19. The reset lists and the vehicle controls' end (item 9, 2026-10-25)
 

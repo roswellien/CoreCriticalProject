@@ -134,7 +134,8 @@ class FrameRenderer : public platform::Render3D {
   virtual void prepare_menu_ripple() {}
   virtual void apply_menu_ripple(const MenuRipplePass &) {}
   virtual void prepare_canvas_textures(const std::vector<int32_t> &) {}
-  virtual void viewport(int* x, int* y, int* w, int* h) const = 0;
+  // Every frame renderer knows its viewport, so it always returns true.
+  bool viewport(int* x, int* y, int* w, int* h) const override = 0;
   virtual void set_shape(const FrameShape* shape) = 0;
 };
 
@@ -148,6 +149,8 @@ class SdlRender3D : public FrameRenderer {
   const char* driver_name() const override;
 
   int32_t create_texture(int width, int height, const uint8_t* rgba, uint8_t type) override;
+  int32_t create_screen_texture(int width, int height, const uint8_t* rgba) override;
+  void set_mip_bias(float bias) override { mip_bias_ = bias; }
   void release_texture(int32_t handle) override;
   void update_texture(int32_t handle, int width, int height, const uint8_t* rgba) override;
   // Tests only: make every texture staging map fail, as an exhausted device would.
@@ -171,17 +174,26 @@ class SdlRender3D : public FrameRenderer {
   void flush() override {
     if (!runs_.empty()) end_scene();
   }
-  void viewport(int* x, int* y, int* w, int* h) const override { *x = vx_, *y = vy_, *w = vw_, *h = vh_; }
+  bool viewport(int* x, int* y, int* w, int* h) const override { return *x = vx_, *y = vy_, *w = vw_, *h = vh_, true; }
 
   void set_shape(const FrameShape* s) override { shape_ = s; }
 
   // Ours: drawn on the swapchain after the game's frame is put there (the game
   // editor's ImGui, editor_imgui.h). Not in a capture: shots show the game alone.
   std::function<void(SDL_GPUCommandBuffer*, SDL_GPUTexture*, Uint32, Uint32)> overlay;
+  // Ours: run first in present(), before the frame is put on the window (the in-game setup menu's frame()).
+  std::function<void()> before_present;
+  // Ours: a picture over the whole window, one to one, blended by its straight alpha (the in-game setup menu,
+  // rekit/sdl/game_menu.h). Kept until clear_layer(); uploaded again only when `serial` changes. In a capture too.
+  void set_layer(const void* rgba, int width, int height, int pitch, uint64_t serial);
+  void clear_layer() { layer_px_ = nullptr; }
+  bool has_layer() const { return layer_px_ != nullptr; }
 
  private:
+  int32_t make_texture(int width, int height, const uint8_t* rgba, bool mips);
+  // The image, and with `mips` its levels (platform/mipmaps.h), into t.
   // False when the staging buffer could not be created or mapped; nothing was uploaded then.
-  bool upload(SDL_GPUTexture* t, int width, int height, const uint8_t* rgba);
+  bool upload(SDL_GPUTexture* t, int width, int height, const uint8_t* rgba, bool mips);
   struct Run {
     platform::DrawState state;
     uint32_t first, count;
@@ -208,6 +220,17 @@ class SdlRender3D : public FrameRenderer {
   std::map<uint32_t, SDL_GPUGraphicsPipeline*> pipelines_;
   std::map<uint32_t, SDL_GPUSampler*> samplers_;
   std::vector<SDL_GPUTexture*> textures_;
+  std::vector<bool> mipped_;  // each texture's: made with its levels
+  std::vector<uint64_t> tex_bytes_;  // each live texture's size with its levels (0 once released), for the count
+  uint64_t presents_ = 0;
+  // Slow frames to mw3.log (ours, issue #2): the shown frames' spacing and the wait for the swapchain in it.
+  uint64_t slow_last_ = 0, slow_sum_ = 0, slow_wait_ = 0;
+  int slow_n_ = 0, slow_said_ = 0;
+  SDL_GPUCommandBuffer* upload_cmd_ = nullptr;  // texture uploads recorded, not submitted yet (issue #7)
+  int upload_n_ = 0;
+  void flush_uploads();  // submitted: before anything that may draw with them
+  uint64_t n_batches_ = 0, n_scenes_ = 0, n_uploads_ = 0, upload_bytes_ = 0, n_readbacks_ = 0, n_holds_ = 0;  // since the last count
+  float mip_bias_ = 0.0f;     // set_mip_bias, to the shader (fog.w): Metal ignores the sampler's bias
   SDL_GPUTexture* depth_ = nullptr;
   uint32_t depth_w_ = 0, depth_h_ = 0;
   SDL_GPUBuffer* vbuf_ = nullptr;
@@ -216,9 +239,12 @@ class SdlRender3D : public FrameRenderer {
   struct Staging {
     SDL_GPUTransferBuffer* buf = nullptr;
     uint32_t size = 0;
+    uint32_t used = 0;  // textures': bytes written since the last cycle
   };
   Staging tex_staging_, vert_staging_;
   void* map_staging(Staging& s, uint32_t bytes);  // mapped, cycled when the GPU may still read it
+  void note_frame_time(Uint64 wait_from);
+  void* map_tex_staging(uint32_t bytes, uint32_t* offset);  // the next free part, cycled when full
   std::vector<platform::TLVertex> vertices_;
   std::vector<Run> runs_;
   int vx_ = 0, vy_ = 0, vw_ = 640, vh_ = 480;
@@ -236,6 +262,19 @@ class SdlRender3D : public FrameRenderer {
   float clear_rgb_[3] = {0, 0, 0};
   float fog_rgb_[3] = {0, 0, 0};
   const char* capture_path_ = nullptr;
+  // The layer (set_layer): the caller's pixels for this present, and its texture on the GPU.
+  void draw_layer(SDL_GPUCommandBuffer* cmd, SDL_GPUTexture* target, Uint32 w, Uint32 h);
+  void layer_over(std::vector<uint32_t>& argb, int w, int h) const;
+  const uint8_t* layer_px_ = nullptr;
+  int layer_w_ = 0, layer_h_ = 0, layer_pitch_ = 0;
+  uint64_t layer_serial_ = 0, layer_uploaded_ = ~0ull;
+  SDL_GPUTexture* layer_tex_ = nullptr;
+  Uint32 layer_tex_w_ = 0, layer_tex_h_ = 0;
+  SDL_GPUTransferBuffer* layer_staging_ = nullptr;
+  uint32_t layer_staging_size_ = 0;
+  SDL_GPUBuffer* layer_vbuf_ = nullptr;
+  SDL_GPUGraphicsPipeline* layer_pipeline_ = nullptr;
+  SDL_GPUSampler* layer_sampler_ = nullptr;
   const FrameShape* shape_ = nullptr;  // the frame's shape in the window (null: the whole window)
   FitRect fit_;                        // where the back buffer goes in the window's pixels
 };

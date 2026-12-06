@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <initializer_list>
 #include <string>
 #include <vector>
 
@@ -32,10 +33,13 @@ namespace {
 const char kFile[] = "C:\\zipper\\GameZMech3\\zModel\\gmod_const.c";
 ModelPool g_pool;
 
+ReadBound g_bound;
+
 template <typename T>
 T* read_array(std::FILE* f, uint32_t count, uint32_t size, bool* ok,
                zcls::ZbdReadContext* proof = nullptr) {
   if (proof) proof->span(f, std::uint64_t(count) * size, true);
+  if (!g_bound.fits(f, static_cast<uint64_t>(count) * size, "an array")) return *ok = false, nullptr;  // FIX (A)
   auto* p = static_cast<T*>(std::malloc(static_cast<size_t>(count) * size));
   if (proof) proof->own_malloc(p);
   *ok = std::fread(p, static_cast<size_t>(count) * size, 1, f) == 1;
@@ -45,6 +49,36 @@ T* read_array(std::FILE* f, uint32_t count, uint32_t size, bool* ok,
 }  // namespace
 
 ModelPool& models() { return g_pool; }
+
+ReadBound& read_bound() { return g_bound; }
+
+void ReadBound::begin(std::FILE* file) {
+  f = file, end = 0, past = 0, refused = false;
+  const long at = std::ftell(file);
+  if (at >= 0 && std::fseek(file, 0, SEEK_END) == 0) {
+    end = std::ftell(file);
+    std::fseek(file, at, SEEK_SET);
+  }
+}
+
+bool ReadBound::fits(std::FILE* file, uint64_t bytes, const char* what) {
+  if (file != f) begin(file);  // a reader called on its own: its read starts here
+  if (refused) return false;
+  const long at = std::ftell(file);
+  const uint64_t left = at >= 0 && end > at ? static_cast<uint64_t>(end - at) : 0;
+  if (bytes <= left) return true;
+  if (bytes <= kPastEnd && past + bytes <= kPastEnd) {
+    past += bytes;
+    return true;
+  }
+  refused = true;
+  std::printf("mw3: a model file at byte %ld: %s of %llu bytes, with %llu left in the file, is more than the file "
+              "can hold. The rebuild: read the models before it and left this one's rest and any after it empty. "
+              "The original game: allocates it and reads on past the file (can run out of memory or crash).\n",
+              at, what, static_cast<unsigned long long>(bytes), static_cast<unsigned long long>(left));
+  std::fflush(stdout);
+  return false;
+}
 
 uint32_t Model::count(int off) const {
   uint32_t v;
@@ -79,6 +113,7 @@ Model* reread_model(std::FILE* f, int32_t index, zcls::ZbdReadContext* proof) {
       index >= 0 && index < size && proof->expected.model_slots.count(std::uint32_t(index)),
       "reread model selector is not admitted");
   if (size == 0 || size <= index) return nullptr;
+  g_bound.begin(f);
   const auto seek_record = platform::file_position::seek(f, static_cast<int64_t>(index) * 0x60, SEEK_CUR);
   if (proof) proof->require(seek_record == 0, "reread model record seek failed");
   uint8_t raw[0x60];
@@ -138,21 +173,48 @@ Model* model_alloc() {
   return m;
 }
 
+namespace {
+// FIX (A): a model read whole is checked (model_inconsistent) and emptied, warned, when it fails; 0 either way.
+// A strict export's context owns the model's arrays (own_malloc, own_new) and frees them itself, so there the
+// failure goes to the proof and the arrays are only detached; freeing them here too would free them twice.
+int checked(std::FILE* f, Model& m, zcls::ZbdReadContext* proof) {
+  if (const char* why = model_inconsistent(m)) {
+    if (proof && proof->strict()) {
+      proof->require(false, why);
+      m.polygons = nullptr, m.vertices = m.normals = m.morphs = nullptr, m.lights = nullptr;
+      std::memset(m.header + 0x10, 0, 0x14);
+      return 0;
+    }
+    std::printf("mw3: a model file at byte %ld: a model whose %s. The rebuild: left this model empty. The original "
+                "game: reads past the model's own lists when it draws or tests it (can crash).\n", std::ftell(f), why);
+    std::fflush(stdout);
+    model_empty(m);
+  }
+  return 0;
+}
+}  // namespace
+
 // Mech3.exe 1.2 @ 0x00538a70. Every read error returns -1, which the caller
 // ignores.
-int read_model_data(std::FILE* f, Model& m, zcls::ZbdReadContext* proof) {
-  m.invalidate_render_geometry();
-  m.world_source_asset.reset();
+namespace {
+int read_model_body(std::FILE* f, Model& m, zcls::ZbdReadContext* proof) {
   bool ok = true;
   const uint32_t polys = m.count(0x10), verts = m.count(0x14), norms = m.count(0x18);
   const uint32_t morphs = m.count(0x1c), lights = m.count(0x20);
   if (proof) proof->require(verts <= 1048576 && norms <= 1048576 && morphs <= 1048576 &&
                             lights <= 1048576 && polys <= 1048576, "model counts exceed export cap");
-  if (static_cast<int32_t>(verts) > 0 && (m.vertices = read_array<float>(f, verts, 12, &ok, proof), !ok)) return -1;
-  if (static_cast<int32_t>(norms) > 0 && (m.normals = read_array<float>(f, norms, 12, &ok, proof), !ok)) return -1;
-  if (static_cast<int32_t>(morphs) > 0 && (m.morphs = read_array<float>(f, morphs, 12, &ok, proof), !ok)) return -1;
+  // FIX (A): a refused array (ReadBound) leaves its count and the later ones 0, so nothing walks what was not read.
+  const auto stop = [&](std::initializer_list<int> counts) {
+    if (g_bound.refused)
+      for (int off : counts) std::memset(m.header + off, 0, 4);
+    return -1;
+  };
+  if (static_cast<int32_t>(verts) > 0 && (m.vertices = read_array<float>(f, verts, 12, &ok, proof), !ok)) return stop({0x14, 0x18, 0x1c, 0x20, 0x10});
+  if (static_cast<int32_t>(norms) > 0 && (m.normals = read_array<float>(f, norms, 12, &ok, proof), !ok)) return stop({0x18, 0x1c, 0x20, 0x10});
+  if (static_cast<int32_t>(morphs) > 0 && (m.morphs = read_array<float>(f, morphs, 12, &ok, proof), !ok)) return stop({0x1c, 0x20, 0x10});
   if (static_cast<int32_t>(lights) > 0) {
     if (proof) { proof->span(f, std::uint64_t(lights) * 0x4c); proof->allocate(std::uint64_t(lights) * sizeof(Light)); }
+    if (!g_bound.fits(f, uint64_t{lights} * 0x4c, "a light list")) return stop({0x20, 0x10});
     m.lights = static_cast<Light*>(std::calloc(lights, sizeof(Light)));
     if (proof) proof->own_malloc(m.lights);
     for (uint32_t i = 0; i < lights; ++i)
@@ -172,6 +234,10 @@ int read_model_data(std::FILE* f, Model& m, zcls::ZbdReadContext* proof) {
       std::memcpy(&n, l.raw + 0x0c, 4);
       if (proof) proof->require(n >= 0 && n <= 1048576, "invalid model light point count");
       if (n > 0 && (l.vertices = read_array<float>(f, n, 12, &ok, proof), !ok)) {
+        if (g_bound.refused) {  // FIX (A): this light and the later ones without points
+          for (uint32_t j = i; j < lights; ++j) std::memset(m.lights[j].raw + 0x0c, 0, 4);
+          return stop({0x10});
+        }
         zerr::report(0x200, kFile, 0, "Error reading GameZ Model3D point light data.");
         return -1;
       }
@@ -179,6 +245,7 @@ int read_model_data(std::FILE* f, Model& m, zcls::ZbdReadContext* proof) {
   }
   if (static_cast<int32_t>(polys) <= 0) return 0;
   if (proof) { proof->span(f, std::uint64_t(polys) * 0x24, true); proof->allocate(std::uint64_t(polys) * sizeof(Polygon)); }
+  if (!g_bound.fits(f, uint64_t{polys} * 0x24, "a polygon list")) return stop({0x10});
   std::vector<uint8_t> raw(static_cast<size_t>(polys) * 0x24);
   if (std::fread(raw.data(), raw.size(), 1, f) != 1) {
     if (proof) proof->require(false, "polygon records read failed");
@@ -200,24 +267,74 @@ int read_model_data(std::FILE* f, Model& m, zcls::ZbdReadContext* proof) {
   for (uint32_t i = 0; i < polys; ++i) {
     Polygon& q = m.polygons[i];
     const uint32_t k = q.flags & 0xff;
+    // FIX (A): refused, the polygons before this one are the model's (this one's arrays freed). A strict
+    // export's context owns them (own_malloc) and frees them itself, so there they are only detached.
+    const auto cut = [&] {
+      if (!g_bound.refused) return -1;
+      if (!(proof && proof->strict())) std::free(q.vertex_indices), std::free(q.normal_indices), std::free(q.uvs);
+      q.vertex_indices = q.normal_indices = nullptr, q.uvs = nullptr;
+      std::memcpy(m.header + 0x10, &i, 4);
+      return -1;
+    };
     // The source corner count occupies the full low byte. Native POM can
     // still reject individual models outside its own smaller render limits.
     if (proof) proof->require(k >= 3, "invalid source polygon corner count");
     if (k) {
-      if ((q.vertex_indices = read_array<uint32_t>(f, k, 4, &ok, proof), !ok)) return -1;
-      if ((q.flags & 0x200) && (q.normal_indices = read_array<uint32_t>(f, k, 4, &ok, proof), !ok)) return -1;
+      if ((q.vertex_indices = read_array<uint32_t>(f, k, 4, &ok, proof), !ok)) return cut();
+      if ((q.flags & 0x200) && (q.normal_indices = read_array<uint32_t>(f, k, 4, &ok, proof), !ok)) return cut();
       if (proof)
         for (std::uint32_t corner = 0; corner < k; ++corner)
           proof->require(q.vertex_indices[corner] < verts &&
               (!(q.flags & 0x200) || q.normal_indices[corner] < norms), "source corner index outside array");
     }
-    if (q.material && (q.material->flags & 1) && (q.uvs = read_array<float>(f, k, 8, &ok, proof), !ok)) return -1;
-    if ((q.colors = read_array<float>(f, k, 12, &ok, proof), !ok)) return -1;
+    if (q.material && (q.material->flags & 1) && (q.uvs = read_array<float>(f, k, 8, &ok, proof), !ok)) return cut();
+    if ((q.colors = read_array<float>(f, k, 12, &ok, proof), !ok)) return cut();
     if (proof) proof->allocate(std::uint64_t(k) * 4);
     q.scratch = static_cast<uint32_t*>(std::malloc(k * 4));
     if (proof) proof->own_malloc(q.scratch);
   }
   return 0;
+}
+}  // namespace
+
+// Mech3.exe 1.2 @ 0x00538a70 (the body above); FIX (A): whatever it read, the model is checked on every way out.
+int read_model_data(std::FILE* f, Model& m, zcls::ZbdReadContext* proof) {
+  m.invalidate_render_geometry();
+  m.world_source_asset.reset();
+  const int r = read_model_body(f, m, proof);
+  checked(f, m, proof);
+  return r;
+}
+
+// FIX (A) (docs/fixes.md, ours): what a model read from a file must hold for the code that walks it: no more morphs
+// than points (the bounds and the draw morph point by point), every polygon's points and normals in their lists.
+// Null when it holds; else what is wrong, in the warning's words.
+const char* model_inconsistent(const Model& m) {
+  const uint32_t verts = m.vertices ? m.count(0x14) : 0, norms = m.normals ? m.count(0x18) : 0;
+  if (static_cast<int32_t>(m.count(0x1c)) > 0 && m.count(0x1c) > verts) return "morph list is longer than its points";
+  for (uint32_t i = 0; m.polygons && i < m.count(0x10); ++i) {
+    const Polygon& q = m.polygons[i];
+    const uint32_t k = q.flags & 0xff;
+    for (uint32_t j = 0; j < k; ++j) {
+      if (!q.vertex_indices || q.vertex_indices[j] >= verts) return "polygon names a point past its point list";
+      if ((q.flags & 0x200) && (!q.normal_indices || q.normal_indices[j] >= norms)) return "polygon names a normal past its normal list";
+    }
+  }
+  return nullptr;
+}
+
+// FIX (A): a model's arrays freed and its counts 0, its slot kept (unlike model_release).
+void model_empty(Model& m) {
+  for (uint32_t i = 0; m.polygons && i < m.count(0x10); ++i) {
+    Polygon& q = m.polygons[i];
+    std::free(q.vertex_indices), std::free(q.normal_indices), std::free(q.uvs), std::free(q.colors), std::free(q.scratch);
+  }
+  delete[] m.polygons;
+  std::free(m.vertices), std::free(m.normals), std::free(m.morphs);
+  for (uint32_t i = 0; m.lights && i < m.count(0x20); ++i) std::free(m.lights[i].vertices);
+  std::free(m.lights);
+  m.polygons = nullptr, m.vertices = m.normals = m.morphs = nullptr, m.lights = nullptr;
+  std::memset(m.header + 0x10, 0, 0x14);
 }
 
 // Mech3.exe 1.2 @ 0x00538e30. FIX (A): a vector of slots; the data arrays are
@@ -248,6 +365,11 @@ int read_models(std::FILE* f, zcls::ZbdReadContext* proof) {
   }
   p.size = size, p.count = count, p.free_head = free_head;
   if (size == 0) return 0;
+  g_bound.begin(f);
+  if (size < 0 || !g_bound.fits(f, static_cast<uint64_t>(size) * 0x60, "the model table")) {  // FIX (A)
+    zerr::report(0x200, kFile, 0, "Error reading GameZ Model3D buffer data.");
+    return -1;
+  }
   std::vector<uint8_t> raw(static_cast<size_t>(size) * 0x60);
   if (std::fread(raw.data(), raw.size(), 1, f) != 1) {
     if (proof) proof->require(false, "model table records read failed");
@@ -1086,6 +1208,366 @@ int model_scroll_tick(Model* m) {
     for (int32_t j = 0; j < count; ++j) uv[2 * j + a] = o + uv[2 * j + a];
   }
   return 0;
+}
+
+// Mech3.exe 1.2 @ 0x00539cf0 (ECX m, EDX on): +8 bit 0 from on's bit 0; none, nothing (zClass's set_lighting, a
+// script command's).
+void model_set_lighting(Model* m, uint32_t on) {
+  if (!m) return;
+  uint32_t f;
+  std::memcpy(&f, m->header + 8, 4);
+  f = (f & ~1u) | (on & 1u);
+  std::memcpy(m->header + 8, &f, 4);
+}
+
+// The script engine's model commands (docs/interp.md, The commands the shipped scripts never use): ported for
+// preservation, the engine's entries left null.
+
+// Mech3.exe 1.2 @ 0x00539cc0 (ECX m, EDX mode): the model's +0 (Object3DSetFacade).
+void model_set_facade(Model* m, uint32_t mode) { std::memcpy(m->header, &mode, 4); }
+
+// Mech3.exe 1.2 @ 0x0053bb50 (ECX m, EDX on): each polygon's flag 0x100 from on's bit 0.
+void model_set_show_backface(Model* m, uint32_t on) {
+  for (int32_t i = 0; i < static_cast<int32_t>(m->count(0x10)); ++i)
+    m->polygons[i].flags = (m->polygons[i].flags & ~0x100u) | ((on & 1u) << 8);
+}
+
+// Mech3.exe 1.2 @ 0x0053bd60 (ECX m, EDX color): each untextured polygon's material made the palette colour
+// `color` (+0x03 its low byte, red the number, green and blue 0, +0x18 1). The materials are shared, so every
+// model using one changes.
+void model_set_color(Model* m, int32_t color) {
+  for (int32_t i = 0; i < static_cast<int32_t>(m->count(0x10)); ++i) {
+    Material* mt = m->polygons[i].material;
+    if (mt->flags & 1) continue;
+    mt->r = static_cast<float>(color), mt->g = 0, mt->b = 0;
+    mt->rgb = static_cast<uint16_t>((mt->rgb & 0x00ff) | ((color & 0xff) << 8));
+    mt->unk_14[1] = 1.0f;
+  }
+}
+
+// Mech3.exe 1.2 @ 0x0053b960 (ECX m, EDX fixed, stack v, count, min_uses): one morph per vertex (+0x44, count
+// +0x1c), (0, v, 0) for a vertex free to move, (0, 0, 0) for one in `fixed` or used by fewer than min_uses
+// polygons (min_uses 0 or less: none by use); the morph weight +0x24 1, the model's flag 8.
+void model_set_morph(Model* m, const int32_t* fixed, float v, int32_t count, int32_t min_uses) {
+  const int32_t verts = static_cast<int32_t>(m->count(0x14));
+  m->morphs = static_cast<float*>(std::realloc(m->morphs, 12 * static_cast<size_t>(verts > 0 ? verts : 0)));
+  std::vector<int32_t> held(verts > 0 ? verts : 0), uses(verts > 0 ? verts : 0);
+  // FIX (A): the exe marks `fixed`'s indices and counts the polygons' without a bound, writing outside its arrays
+  // for one past the vertex count.
+  for (int32_t i = 0; i < count; ++i)
+    if (fixed[i] >= 0 && fixed[i] < verts) held[fixed[i]] = 1;
+  for (int32_t p = 0; p < static_cast<int32_t>(m->count(0x10)); ++p)
+    for (uint32_t k = 0; k < (m->polygons[p].flags & 0xff); ++k) {
+      const uint32_t at = m->polygons[p].vertex_indices[k];
+      if (at < static_cast<uint32_t>(verts)) ++uses[at];
+    }
+  if (min_uses > 0)
+    for (int32_t i = 0; i < verts; ++i)
+      if (uses[i] < min_uses) held[i] = 1;
+  for (int32_t i = 0; i < verts; ++i) {
+    m->morphs[3 * i] = 0;
+    m->morphs[3 * i + 1] = held[i] ? 0.0f : v;
+    m->morphs[3 * i + 2] = 0;
+  }
+  uint32_t f;
+  const float one = 1.0f;
+  std::memcpy(m->header + 0x24, &one, 4);
+  std::memcpy(&f, m->header + 8, 4);
+  f |= 8;
+  std::memcpy(m->header + 8, &f, 4);
+  std::memcpy(m->header + 0x1c, m->header + 0x14, 4);
+}
+
+// The world's writers (WriteZBD's; ported for preservation, docs/gamez.md, Writing a world back).
+
+// Mech3.exe 1.2 @ 0x00538090: a model's slot, -1 for none.
+int32_t model_index(const Model* m) { return m ? static_cast<int32_t>(m - g_pool.slots.data()) : -1; }
+
+namespace {
+bool put(std::FILE* f, const void* p, size_t size, size_t n) { return n == 0 || std::fwrite(p, size, n, f) == n; }
+}  // namespace
+
+// Mech3.exe 1.2 @ 0x005380e0 (ECX file): the pool's three numbers and its slots, then each slot's arrays as the
+// reader takes them (points, normals, morphs, lights and their points, polygons with their materials' indices,
+// then each polygon's point and normal indices, its uvs when textured and its colours); a slot that had any is
+// given the offset they start at (+0x5c, in the pool too), and the slots are written again. The size, 0 after
+// an error (reported). The exe writes the slots' and lights' pointers as they are and the polygons' (+0x08..
+// +0x18) as its own, which the reader replaces: the file's values and 0 here.
+int write_models(std::FILE* f) {
+  ModelPool& p = g_pool;
+  if (std::fwrite(&p.size, 4, 1, f) != 1) zerr::report(0x200, kFile, 0x1c5, "Error writing model3d buffer.");
+  if (std::fwrite(&p.count, 4, 1, f) != 1) zerr::report(0x200, kFile, 0x1d2, "Error writing model3d buffer.");
+  if (std::fwrite(&p.free_head, 4, 1, f) != 1) zerr::report(0x200, kFile, 0x1df, "Error writing model3d buffer.");
+  if (p.size == 0) return 0;
+  const auto write_slots = [&] {
+    std::vector<uint8_t> raw(static_cast<size_t>(p.size) * 0x60);
+    for (int32_t i = 0; i < p.size; ++i) {
+      std::memcpy(raw.data() + i * 0x60, p.slots[i].header, 0x5c);
+      std::memcpy(raw.data() + i * 0x60 + 0x5c, &p.slots[i].link, 4);
+    }
+    return std::fwrite(raw.data(), raw.size(), 1, f) == 1;
+  };
+  int32_t result = p.size;
+  const long slots_at = std::ftell(f);
+  if (!write_slots()) {
+    zerr::report(0x200, kFile, 0x1f6, "Error writing model3d buffer.");
+    result = 0;
+  }
+  static const uint8_t kZero[0x5c] = {};
+  for (int32_t i = 0; i < result; ++i) {
+    Model& m = p.slots[i];
+    const long at = std::ftell(f);
+    bool any = false;
+    if (static_cast<int32_t>(m.count(0xc)) < 1 && std::memcmp(m.header, kZero, 0x5c) != 0)
+      zerr::report(0x200, kFile, 0x207, "Writing GameZ Model3D buffer data for model that has no parents.");
+    const struct {
+      int count;
+      const float* data;
+      int line;
+    } arrays[] = {{0x14, m.vertices, 0x217}, {0x18, m.normals, 0x22a}, {0x1c, m.morphs, 0x23d}};
+    bool stop = false;
+    for (const auto& a : arrays) {
+      const int32_t n = static_cast<int32_t>(m.count(a.count));
+      if (n <= 0) continue;
+      any = true;
+      if (!put(f, a.data, 12, n)) {
+        zerr::report(0x200, kFile, a.line, "Error writing model3d buffer.");
+        stop = true;
+        break;
+      }
+    }
+    if (stop) {
+      result = 0;
+      break;
+    }
+    const int32_t lights = static_cast<int32_t>(m.count(0x20));
+    if (lights > 0) {
+      any = true;
+      std::vector<uint8_t> raw(static_cast<size_t>(lights) * 0x4c);
+      for (int32_t l = 0; l < lights; ++l) {
+        std::memcpy(raw.data() + l * 0x4c, m.lights[l].raw, 0x4c);
+        std::memcpy(raw.data() + l * 0x4c + 0x28, &m.lights[l].color, 2);
+      }
+      if (std::fwrite(raw.data(), raw.size(), 1, f) != 1) {
+        zerr::report(0x200, kFile, 0x254, "Error writing model3d buffer.");
+        result = 0;
+        break;
+      }
+      for (int32_t l = 0; l < lights; ++l) {
+        int32_t n;
+        std::memcpy(&n, m.lights[l].raw + 0xc, 4);
+        if (n > 0 && !put(f, m.lights[l].vertices, 12, n)) {
+          zerr::report(0x200, kFile, 0x268, "Error writing model3d buffer.");
+          result = 0;
+          break;
+        }
+      }
+    }
+    const int32_t polys = static_cast<int32_t>(m.count(0x10));
+    if (polys > 0) {
+      any = true;
+      std::vector<uint8_t> raw(static_cast<size_t>(polys) * 0x24);
+      for (int32_t k = 0; k < polys; ++k) {
+        Polygon& q = m.polygons[k];
+        uint8_t* r = raw.data() + k * 0x24;
+        const int32_t mat = material_index(q.material);
+        std::memcpy(r, &q.flags, 4), std::memcpy(r + 4, &q.priority, 4);
+        std::memcpy(r + 0x1c, &mat, 4), std::memcpy(r + 0x20, &q.zone_set, 4);
+      }
+      if (std::fwrite(raw.data(), raw.size(), 1, f) != 1) {
+        zerr::report(0x200, kFile, 0x294, "Error writing model3d buffer.");
+        result = 0;
+        break;
+      }
+      for (int32_t k = 0; k < polys; ++k) {
+        const Polygon& q = m.polygons[k];
+        const size_t n = q.flags & 0xff;
+        int line = 0;
+        if (n && !put(f, q.vertex_indices, 4, n)) line = 0x2a9;
+        else if (n && (q.flags & 0x200) && q.normal_indices && !put(f, q.normal_indices, 4, n)) line = 0x2b9;
+        else if ((q.material->flags & 1) && !put(f, q.uvs, 8, n)) line = 0x2cb;
+        else if (!put(f, q.colors, 12, n)) line = 0x2d9;
+        if (line) {
+          zerr::report(0x200, kFile, line, "Error writing model3d buffer.");
+          result = 0;
+          break;
+        }
+      }
+    }
+    if (any) m.link = static_cast<uint32_t>(at);
+  }
+  const long end = std::ftell(f);
+  std::fseek(f, slots_at, SEEK_SET);
+  if (!write_slots()) {
+    zerr::report(0x200, kFile, 0x2fb, "Error writing model3d buffer.");
+    result = 0;
+  }
+  std::fseek(f, end, SEEK_SET);
+  return result;
+}
+
+// --- the unreferenced helpers (docs/render.md, The unused zModel helpers) ---------------------------------------
+
+// Mech3.exe 1.2 @ 0x0053a740. The sums stay on the FPU between corners; a NaN distance passes (fcomp's unordered).
+bool polygon_planar(int32_t n, const float* p) {
+  X a = 0.0f, b = 0.0f, c = 0.0f, sx = 0.0f, sy = 0.0f, sz = 0.0f;
+  for (int32_t i = 0; i < n;) {
+    const float* u = p + 3 * i;
+    ++i;
+    const float* v = p + 3 * (i % n);
+    a = a + (X(u[1]) - v[1]) * (X(u[2]) + v[2]);
+    b = b + (X(v[0]) + u[0]) * (X(u[2]) - v[2]);
+    c = c + (X(u[0]) - v[0]) * (X(u[1]) + v[1]);
+    sx = sx + u[0], sy = sy + u[1], sz = sz + u[2];
+  }
+  float len = 0.0f;
+  if (!(a == X(0.0f) && b == X(0.0f) && c == X(0.0f))) len = sqrt(a * a + b * b + c * c).f();
+  const float inv = len == 0.0f ? 0.0f : (X(1.0f) / len).f();
+  const float ia = (X(inv) * a).f(), ib = (X(inv) * b).f(), ic = (X(inv) * c).f();
+  const float d = ((X(sx.f()) * a.f() + X(sy.f()) * b.f()) + X(sz.f()) * c.f()).f();
+  const float e = (-(X(d) / (X(static_cast<double>(n)) * len))).f();
+  for (int32_t i = 0; i < n; ++i) {
+    const float* q = p + 3 * i;
+    const X dist = ((X(ic) * q[2] + X(q[0]) * ia) + X(q[1]) * ib) + e;
+    if (abs(dist).v > 0.005) return false;  // [0x005ee3d0], a double
+  }
+  return true;
+}
+
+// Mech3.exe 1.2 @ 0x0053a1a0. Only a normal within 0.99 of an axis turns the polygon (by a quarter turn, and a
+// whole one more for a negative z); the side is measured in x and y. FIX (bug): the "vertex %d" lines show that
+// corner; the exe indexes them by 3 i bytes, not 3 i floats.
+bool polygon_concave(const int32_t* n, const float* p, std::string* report) {
+  float nrm[3];
+  zmth::poly_normal(p, p + 3, p + 6, nrm);
+  uint32_t ay = 0, ax = 0;
+  if (nrm[0] > 0.99f) ay = 0xbfc90fd8;  // -pi / 2
+  if (nrm[0] < -0.99f) ay = 0x3fc90fd8;
+  if (nrm[1] > 0.99f) ax = 0x3fc90fd8;
+  if (nrm[1] < -0.99f) ax = 0xbfc90fd8;
+  float rx, ry;
+  std::memcpy(&ry, &ay, 4), std::memcpy(&rx, &ax, 4);
+  if (nrm[2] < 0.0f) rx = rx - -6.2831855f;  // [0x005ce1a4]
+  std::vector<zmth::Vec3> t(static_cast<size_t>(*n > 0 ? *n : 0));
+  zmth::Mat34 scratch;
+  zmth::push(&scratch);
+  zmth::load_identity();
+  zmth::rotate_y(ry);
+  zmth::rotate_x(rx);
+  zmth::rotate_points_to(reinterpret_cast<const zmth::Vec3*>(p), t.data(), static_cast<uint32_t>(*n));
+  zmth::pop();
+  for (zmth::Vec3& v : t) v.z = 0.0f;
+  if (*n <= 3) return false;
+  const float ex = t[1].y - t[0].y, ey = -(t[1].x - t[0].x);  // the first edge's normal in the plane
+  // Its z (0) times the third component, which the exe never sets: 0 here.
+  const auto side = [&](const zmth::Vec3& v) { return (ex * (v.x - t[0].x) + ey * (v.y - t[0].y)) + 0.0f; };
+  const float s0 = side(t[2]);
+  for (int32_t i = 3; i < *n; ++i) {
+    const float s = side(t[static_cast<size_t>(i)]);
+    if (!((s0 > 0.0f && s < 0.0f) || (s0 < 0.0f && s > 0.0f))) continue;
+    const auto out = [&](const char* fmt, ...) {
+      char line[256];
+      va_list ap;
+      va_start(ap, fmt);
+      std::vsnprintf(line, sizeof line, fmt, ap);
+      va_end(ap);
+      if (report) *report += line;
+      else std::fputs(line, stdout);
+    };
+    const float* o = p + 3 * i;
+    out("Concave polygon: side = %f\n", double{s0});
+    out("original vertices...\n");
+    out("  vertex 0 : %f %f %f\n", double{p[0]}, double{p[1]}, double{p[2]});
+    out("  vertex 1 : %f %f %f\n", double{p[3]}, double{p[4]}, double{p[5]});
+    out("  vertex %d : %f %f %f\n", i, double{o[0]}, double{o[1]}, double{o[2]});
+    out("test vertices...\n");
+    out("  vertex 0 : %f %f %f\n", double{t[0].x}, double{t[0].y}, double{t[0].z});
+    out("  vertex 1 : %f %f %f\n", double{t[1].x}, double{t[1].y}, double{t[1].z});
+    const zmth::Vec3& w = t[static_cast<size_t>(i)];
+    out("  vertex %d : %f %f %f\n", i, double{w.x}, double{w.y}, double{w.z});
+    out("vtx_count = %d\n", *n);
+    return true;
+  }
+  return false;
+}
+
+// Mech3.exe 1.2 @ 0x0053b050. FIX (A): the record's words +0x18 and +0x28 take only the light's low halves, the
+// exe's high halves are its stack (0 here); a closing edge (the last point to the first) is spaced toward the first
+// point, where the exe reads the point after the last; edges past the points are not walked.
+int32_t model_add_light(Model& m, const uint8_t* d, int32_t n, float* p) {
+  const auto u32 = [](const uint8_t* q) {
+    uint32_t v;
+    std::memcpy(&v, q, 4);
+    return v;
+  };
+  const auto f32 = [](const uint8_t* q) {
+    float v;
+    std::memcpy(&v, q, 4);
+    return v;
+  };
+  Light rec{};
+  uint8_t* r = rec.raw;
+  std::memcpy(r, d, 0x0c);  // type, +0x04, +0x08
+  uint32_t w14 = u32(d + 0x14) | (((static_cast<uint32_t>(d[0x28] | d[0x29] << 8) >> 1) & 0x7bef) << 16);
+  std::memcpy(r + 0x18, d + 0x18, 2);
+  std::memcpy(r + 0x1c, d + 0x1c, 12);
+  std::memcpy(r + 0x28, d + 0x28, 2);
+  std::memcpy(r + 0x30, d + 0x30, 0x1c);
+  rec.color = static_cast<uint16_t>(d[0x28] | d[0x29] << 8);
+  int32_t count = 0;
+  float* verts = nullptr;
+  const uint32_t type = u32(d);
+  if (type == 0) {
+    verts = static_cast<float*>(std::malloc(12));
+    std::memcpy(verts, p, 12);
+    count = 1;
+  } else if (type == 1 && n >= 2) {
+    int32_t edges = static_cast<int32_t>(u32(d + 0x0c));
+    if (edges == 0) edges = n;
+    const float spacing = f32(d + 0x10);
+    const float half = f32(r + 0x08) * 0.5f;  // [0x005ce1c0]
+    std::memcpy(r + 0x08, &half, 4);
+    for (int32_t i = 0; i < edges && i < n; ++i) {
+      const float* a = p + 3 * i;
+      const float* b = i < n - 1 ? a + 3 : p;
+      const float e[3] = {(X(b[0]) - a[0]).f(), (X(b[1]) - a[1]).f(), (X(b[2]) - a[2]).f()};
+      const float len = sqrt((X(e[0]) * e[0] + X(e[1]) * e[1]) + X(e[2]) * e[2]).f();
+      const int32_t k = crt::msvc_ftol((X(len) / spacing).v);
+      if (k <= 1) continue;
+      count = k;
+      verts = static_cast<float*>(std::malloc(12 * static_cast<size_t>(k)));
+      w14 &= 0xffff0000u;
+      p[1] = (X(p[1]) - 0.1f).f();  // [0x005ce1c4]: the first two points lowered, the caller's too
+      p[4] = (X(p[4]) - 0.1f).f();
+      for (int32_t j = 0; j < k; ++j) {
+        const float t = (X(static_cast<double>(j)) / X(static_cast<double>(k - 1))).f();
+        for (int c = 0; c < 3; ++c) verts[3 * j + c] = ((X(b[c]) - a[c]) * t + a[c]).f();
+      }
+      break;
+    }
+  }
+  std::memcpy(r + 0x0c, &count, 4);
+  std::memcpy(r + 0x14, &w14, 4);
+  rec.vertices = verts;
+  if (count != 0) {
+    const int32_t at = count_at(m, 0x20);
+    m.lights = static_cast<Light*>(std::realloc(m.lights, sizeof(Light) * static_cast<size_t>(at + 1)));
+    m.lights[at] = rec;
+    put_count(m, 0x20, at + 1);
+  }
+  return 0;
+}
+
+void model_set_flag2(Model& m, int32_t on) {
+  for (int32_t i = 0; i < static_cast<int32_t>(m.count(0x10)); ++i)
+    if (m.polygons[i].material && m.polygons[i].material->flags & 1)  // FIX (A): the exe reads through a null one
+      material_set_flag2(m.polygons[i].material, on);
+}
+
+void model_unload_textures(Model& m, void (*free_image)(void*)) {
+  for (int32_t i = 0; i < static_cast<int32_t>(m.count(0x10)); ++i)
+    if (m.polygons[i].material && m.polygons[i].material->flags & 1)  // FIX (A): as model_set_flag2
+      material_unload(m.polygons[i].material, free_image);
 }
 
 }  // namespace zmod

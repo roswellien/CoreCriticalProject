@@ -212,6 +212,80 @@ def message_ids(dll):
     return ids
 
 
+def message_names(dll):
+    """Mech3Msg.dll's message names and their ids, as the game looks a name up: its one export, ZLocGetID, calls a binary
+    search over 8-byte {name, id} entries from `mov ebx, table` to `cmp ebx, end` (src/gamez/zutil/zutl_msgdll.cpp,
+    read_ids). An exact match: the search compares bytes. Empty when the DLL has no such export. IndexError when a
+    read falls outside the file."""
+    def u8(o):
+        if o < 0 or o >= len(dll):
+            raise IndexError('out of the file')
+        return dll[o]
+
+    def u16(o):
+        return u8(o) | u8(o + 1) << 8
+
+    def u32(o):
+        return u16(o) | u16(o + 2) << 16
+
+    pe = u32(0x3c)
+    count, opt = u16(pe + 6), pe + 24
+    base = u32(opt + 28)
+    sections = []
+    for i in range(count):
+        s = opt + u16(pe + 20) + 40 * i
+        vsize, va, rsize, raw = u32(s + 8), u32(s + 12), u32(s + 16), u32(s + 20)
+        sections.append((va, max(vsize, rsize), raw, rsize))
+
+    def off(rva):  # the file offset of an address relative to the image, or 0
+        for va, size, raw, rsize in sections:
+            if va <= rva < va + size and rva - va < rsize:
+                return raw + rva - va
+        return 0
+
+    def text(rva):  # the zero-ended name there, or None
+        o = off(rva)
+        if not o:
+            return None
+        end = o
+        while u8(end):
+            end += 1
+        return bytes(dll[o:end]).decode('latin-1')
+
+    exports = off(u32(opt + 96))
+    if not exports:
+        return {}
+    named, funcs, names, ords = u32(exports + 0x18), u32(exports + 0x1c), u32(exports + 0x20), u32(exports + 0x24)
+    fn = 0
+    for i in range(min(named, 0x10000)):
+        if text(u32(off(names) + 4 * i)) == 'ZLocGetID':
+            fn = u32(off(funcs) + 4 * u16(off(ords) + 2 * i))
+    code = off(fn) if fn else 0
+    if not code:
+        return {}
+    for i in range(code, code + 16):  # the export calls the search
+        if u8(i) == 0xe8:
+            code = off((fn + (i - code) + 5 + u32(i + 1)) & 0xffffffff)
+            break
+    table = end = 0
+    for i in range(code, code + 0xc0 if code else code):
+        if not table and u8(i) == 0xbb:
+            table = u32(i + 1)
+        if u8(i) == 0x81 and u8(i + 1) == 0xfb:
+            end = u32(i + 2)
+    out = {}
+    if not table or end <= table or end - table > 0x100000:
+        return out
+    for at in range(table, end, 8):
+        o = off(at - base)
+        if not o:
+            break
+        name = text(u32(o) - base)
+        if name is not None:
+            out[name] = u32(o + 4)
+    return out
+
+
 def check_mass(row, fields):
     """The lab's weight and slots come from MASS, by tech; every game row with ammo has MASS `ammo`, and none other."""
     mass = fields[fields.index('MASS') + 1] if 'MASS' in fields else None

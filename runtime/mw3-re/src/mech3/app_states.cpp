@@ -951,6 +951,17 @@ void CoreState::leave() {
   active_ = 0;
 }
 
+// Mech3.exe 1.2 @ 0x004810d0 (0x00480b20's, on the app; debug command 0xa3): the GameZ Interpreter console made
+// on the script object, or the one up deleted; while up it is drawn instead of the cockpit (hud below).
+void interp_console_toggle(Engine& en) {
+  if (Handle dv = globals().debug_view) {
+    en.vcall(dv, 0x00, {1});
+    globals().debug_view = 0;
+    return;
+  }
+  globals().debug_view = en.interp_console_new(globals().script);
+}
+
 // Mech3.exe 1.2 @ 0x00481250
 void CoreState::suspend(uint32_t) {
   Engine& en = e();
@@ -1340,8 +1351,13 @@ void PauseState::leave() {
   en.poke32(0x609870, 0);
 }
 
-// Mech3.exe 1.2 @ 0x00493250: Escape returns to the mission (resume arg 6).
-void PauseState::escape() { a().pop(6); }
+// Mech3.exe 1.2 @ 0x00493250: Escape returns to the mission (resume arg 6). FIX (bug): the exe leaves the
+// sounds the pause stopped and zSound's groups it took held for good (only RESUME gives them back); here Escape
+// gives them back as RESUME does (Pirate's Moon's Escape is its RESUME, 0x00496650). docs/fixes.md.
+void PauseState::escape() {
+  if (zfix::options().fixed) e().pause_restore_sounds(screen_);
+  a().pop(6);
+}
 
 // FIX (B), playtest W36: back from the options (which switch to the menus'
 // mode 5, 0x00438c90), the pause shows over the mission again in its mode,

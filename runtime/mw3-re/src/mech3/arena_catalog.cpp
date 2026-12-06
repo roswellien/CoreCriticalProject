@@ -294,6 +294,9 @@ Json catalog_presets() {
           }
           if (item.type != zrdr::String || !item.s || i + 1 >= count || list->list[i + 1].type != zrdr::List) continue;
           if (tree.find(item.s) != &list->list[i + 1]) continue;  // a name used twice: the first is the record
+          // A record holds at least its kind, position and yaw (AivRecord::parse reads them unchecked, as the exe
+          // does); a shorter named list is something else, and parsing it read past the list's end.
+          if (list->list[i + 1].list[0].i < 4) continue;
           ai::AivRecord record;
           record.parse(&list->list[i + 1], item.s);
           if (record.team() != 2 || record.mech() < 0) continue;  // enemies in mechs only

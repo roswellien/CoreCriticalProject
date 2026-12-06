@@ -16,6 +16,10 @@ struct Camera;
 
 Node* camera_create();                                             // 0x004f32e0
 int camera_set_world(Node* node, Node* world);                     // 0x004f3560  data +0
+// [0x005ea53c], which nothing reads (0 at load); its setter 0x004f3540 the lab view calls with HWCardFlag (the
+// engine's camera_set_5ea53c hook, left unwired: no effect). Ported for preservation.
+int32_t& camera_unread_word();
+void camera_set_unread_word(int32_t v);                            // 0x004f3540
 // The camera's zone list (+0x1e4) from `zone` (count, then up to three ids),
 // +0x1e0 set: only when it has a count and no 0xff ("all"); else as it was.
 int camera_set_zone(Node* node, const uint8_t zone[4]);            // 0x004f6c80
@@ -39,6 +43,15 @@ int camera_set_listener(Node* node, int32_t on);                   // 0x004f3430
 int camera_set_flag8(Node* node, bool on);                         // 0x004f34c0
 int camera_set_horizon(Node* node, Node* horizon);                 // 0x004f4090  EDX horizon
 int camera_set_horizon_xz(Node* node, Node* horizon);              // 0x004f4100
+// The script commands' (ported for preservation; the engine's entries are null): CameraSetDynamicLOD,
+// CameraSetObjectHSETest, CameraGetTranslate, CameraGetClip, and the two getters under the camera commands.
+void camera_set_dynamic_lod(int32_t on, float distance);          // 0x004f32a0  ECX on
+int camera_set_object_hse_test(int32_t on);                        // 0x004f3550  ECX on
+int camera_get_translate(Node* node, float* x, float* y, float* z);  // 0x004f39d0
+int camera_get_clip(Node* node, float* near_clip, float* far_clip);  // 0x004f3b00
+int camera_get_fov(Node* node, float* h, float* v);                // 0x004f3d00
+int camera_get_lod_scale(Node* node, float* f);                    // 0x004f3f70
+int camera_walk_zone(uint32_t* out);                               // 0x004f6c70: the walk's zone, as drawn
 
 // The camera's world matrix, position, view direction and euler angles, the
 // view matrix (0x00520b00), its planes and frustum points. `offset` moves it

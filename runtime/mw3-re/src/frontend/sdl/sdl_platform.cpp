@@ -12,10 +12,12 @@
 #include <cfenv>
 #include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <stdexcept>
+#include <string>
 
 #include "frontend/sdl/sdl_input.h"
 #include "frontend/sdl/menu_sprites.h"
@@ -70,8 +72,30 @@ bool SdlWindow::init(bool hidden_for_good, SDL_Window* adopt, RendererBackend ba
 #if defined(MW3_HAVE_SPIRV)
   formats |= SDL_GPU_SHADERFORMAT_SPIRV;
 #endif
-  device_ = SDL_CreateGPUDevice(formats, false, nullptr);
+  // MW3_GPU_DEBUG=1 (ours): the backend's validation (the D3D12 debug layer, Vulkan's validation layers, Metal's
+  // checks) where the system has it, its findings in the log; for players' graphics reports, never on by default.
+  const char* debug_env = std::getenv("MW3_GPU_DEBUG");
+  const bool debug = debug_env && *debug_env && std::strcmp(debug_env, "0") != 0;
+  device_ = SDL_CreateGPUDevice(formats, debug, nullptr);
+  if (!device_ && debug) {
+    std::printf("mw3: GPU: no device with validation (%s); without it\n", SDL_GetError());
+    device_ = SDL_CreateGPUDevice(formats, false, nullptr);
+  }
   if (!device_) return std::fprintf(stderr, "mw3: SDL_CreateGPUDevice: %s\n", SDL_GetError()), false;
+  // Which card and driver (ours, issues #2, #5, #17): a player's log says what the game draws with.
+  const SDL_PropertiesID gp = SDL_GetGPUDeviceProperties(device_);
+  auto prop = [gp](const char* name) {
+    const char* v = gp ? SDL_GetStringProperty(gp, name, nullptr) : nullptr;
+    return std::string(v && *v ? v : "?");
+  };
+  // Named apart from the function's own backend (Core Critical's renderer choice).
+  const char* sdl_driver = SDL_GetGPUDeviceDriver(device_);
+  std::string driver;  // Vulkan and D3D12 say; Metal does not
+  for (const char* k : {SDL_PROP_GPU_DEVICE_DRIVER_NAME_STRING, SDL_PROP_GPU_DEVICE_DRIVER_VERSION_STRING,
+                        SDL_PROP_GPU_DEVICE_DRIVER_INFO_STRING})
+    if (const std::string v = prop(k); v != "?") driver += " " + v;
+  std::printf("mw3: GPU: %s; driver%s; SDL GPU %s%s\n", prop(SDL_PROP_GPU_DEVICE_NAME_STRING).c_str(),
+              driver.empty() ? " not given" : driver.c_str(), sdl_driver ? sdl_driver : "?", debug ? ", validation asked for (where its layer is installed)" : "");
   window_ = adopt ? adopt : SDL_CreateWindow("MechWarrior 3", 1280, 960, SDL_WINDOW_HIDDEN | SDL_WINDOW_RESIZABLE);
   if (adopt) std::printf("mw3: the game took the launcher's window\n");
   if (!window_) return std::fprintf(stderr, "mw3: SDL_CreateWindow: %s\n", SDL_GetError()), false;
@@ -257,7 +281,7 @@ void SdlScreen2D::upload(const uint16_t* pixels, int width, int height, int pitc
   if (texture_ < 0 || tw_ != width || th_ != height) {
     if (texture_ >= 0) render_->release_texture(texture_);
     texture_ = -1;
-    texture_ = render_->create_texture(width, height, rgba_.data(), 1);
+    texture_ = render_->create_screen_texture(width, height, rgba_.data());
     tw_ = width, th_ = height;
   } else {
     render_->update_texture(texture_, width, height, rgba_.data());
@@ -827,7 +851,7 @@ void SdlScreen2D::present_16(const uint16_t* pixels, int width, int height, int 
   // FIX (B), playtest W22: the 3D's viewport back after the layer. On a canvas
   // (16:9 past mode 10) the menus' 853x480 left on it made the mission after
   // the pause draw the frame's top-left corner over the whole window.
-  int vx, vy, vw, vh;
+  int vx = 0, vy = 0, vw = 640, vh = 480;  // unknown: the frame's
   render_->viewport(&vx, &vy, &vw, &vh);
   render_->flush();
   const bool use_menu_layout = menu_layout_active_ && live_menu_gpu_enabled();
@@ -1144,7 +1168,7 @@ void SdlScreen2D::overlay_16(const uint16_t* pixels, int width, int height, int 
   // upload and draw of the whole layer are skipped.
   if (layer_empty(pixels, width, height, pitch, key)) return;
   upload(pixels, width, height, pitch, rgb565, true, key, alpha, colour);
-  int vx, vy, vw, vh;
+  int vx = 0, vy = 0, vw = 640, vh = 480;  // unknown: the frame's
   render_->viewport(&vx, &vy, &vw, &vh);
   render_->set_viewport(0, 0, width, height);
   draw_layer(width, height, true);
@@ -1227,7 +1251,7 @@ void SdlPump::handle(const SDL_Event& e) {
       break;
     case SDL_EVENT_WINDOW_FOCUS_GAINED:
       if (focus_changed) focus_changed(true);
-      if (app_ && !app_->active()) app_->on_window_activate(1);  // WA_ACTIVE
+      if (app_ && !app_->active() && !(hold_inactive && hold_inactive())) app_->on_window_activate(1);  // WA_ACTIVE
       break;
     case SDL_EVENT_WINDOW_FOCUS_LOST:
       if (focus_changed) focus_changed(false);

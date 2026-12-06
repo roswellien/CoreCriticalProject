@@ -230,6 +230,7 @@ struct Display {
 };
 Display& display();
 int set_dither(int on);  // 0x00579240 ECX on (VideoSetDither): [0x00802700] only
+int set_wireframe(int mode);  // 0x00579230 ECX mode (VideoSetWireFrame): [0x008026fc] only
 // ECX which: bit 1 the multiply blend, bit 2 clamped addressing. 1 when the
 // display is not fullscreen.
 int32_t has_caps(int32_t which);  // 0x00579b70
@@ -239,6 +240,9 @@ int32_t has_caps(int32_t which);  // 0x00579b70
 // draw_buffers().tl, already projected.
 void draw_flat(uint32_t color, int32_t alpha, int32_t count, int32_t priority, int32_t overlay);  // 0x0057bf80
 void draw_point(const float screen[3], uint32_t color, int32_t alpha);  // 0x0057dba0
+// Unused ([0x0072f3b4]): ECX points (x, y, depth), EDX display-packed colours, one per vertex, both last to first.
+void draw_vertex_colors(const float* xyz, const uint32_t* colors, int32_t alpha, int32_t count, int32_t priority,
+                        int32_t overlay);  // 0x0057c2f0
 void draw_lit(uint32_t color, const float rgb[3], uint32_t flags, int32_t alpha, int32_t count,
               int32_t priority, int32_t overlay);                                       // 0x0057c700
 void draw_textured(int32_t count, const D3DTexture* texture, float opacity, int32_t overlay);  // 0x0057ce20

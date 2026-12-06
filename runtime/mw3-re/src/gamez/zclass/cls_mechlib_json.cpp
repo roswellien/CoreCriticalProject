@@ -6,6 +6,7 @@
 #include "gamez/zclass/cls_mechlib_json.h"
 
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 
 #include "gamez/zutil/zutl_json.h"

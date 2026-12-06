@@ -72,7 +72,9 @@ LoadWatch::Impl* g_running = nullptr;
 LoadWatch::LoadWatch(int first_ms, Say say) : impl_(new Impl) {
   impl_->first_ms = first_ms;
   impl_->say = say ? std::move(say) : say_to_log();
+#if !defined(__EMSCRIPTEN__) || defined(__EMSCRIPTEN_PTHREADS__)
   impl_->thread = std::thread([i = impl_] { i->run(); });
+#endif  // a browser build without threads has no watch (docs/web-trial.md)
   std::lock_guard<std::mutex> g(g_running_lock);
   g_running = impl_;
 }
@@ -87,7 +89,7 @@ LoadWatch::~LoadWatch() {
     impl_->stop = true;
   }
   impl_->wake.notify_all();
-  impl_->thread.join();
+  if (impl_->thread.joinable()) impl_->thread.join();
   delete impl_;
 }
 

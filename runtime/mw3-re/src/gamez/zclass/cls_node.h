@@ -140,6 +140,8 @@ struct Frames {
   uint32_t step = 0;
 };
 Frames& frames();
+// The frame counter reset to 1 and the stamps unfrozen; 0. Nothing calls it (ported for preservation).
+int32_t frames_reset();            // 0x004f8f20
 
 Node* node_alloc();                // 0x004eacd0
 int node_pool_grow();              // 0x004f8c80, 0 ok, 1 out of memory
@@ -163,6 +165,7 @@ void node_tree_unbind(Node* node, void* owner, uint32_t kind, uint32_t flags);
 int node_set_name(Node* node, const char* name);  // 0x004eb300
 void node_touch_frame();                        // 0x004ed960
 Node* node_find_in_tree(Node* node, const char* name);  // 0x004f9d60
+int node_set_lighting(Node* node, int32_t on);          // 0x004f9e50: its model's and its tree's
 Node* node_find(Node* node, const char* name);          // 0x004eb0d0: itself, then the children first to last
 int node_add_child(Node* parent, Node* child);  // 0x004eb9b0
 int node_unlink(Node* parent, Node* child);     // 0x004ebc30, 1 when not its child

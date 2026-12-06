@@ -12,6 +12,7 @@ namespace zutl {
 
 namespace {
 Mounts g_mounts;
+FoundHook g_found = nullptr;  // FIX (A): the browser build's (on_found)
 std::shared_ptr<const BankOverrides> g_banks;
 std::set<std::string> g_bank_names;
 std::vector<std::string> g_bank_index_mounts;
@@ -54,7 +55,10 @@ bool same_letters(const std::string& a, const std::string& b) {
 // A file in a mount, by any_case.
 std::string in_mount(const std::string& dir, const std::string& rel) {
   std::string p = join(dir, rel);
-  if (is_file(p)) return p;
+  if (is_file(p)) {
+    if (g_found) g_found(p);
+    return p;
+  }
   p = any_case(dir, rel);
   return !p.empty() && is_file(p) ? p : std::string{};
 }
@@ -188,10 +192,13 @@ std::string any_case(const std::string& root, const std::string& rel) {
     }
     at = next;
   }
-  return std::filesystem::exists(at, ec) ? at : std::string{};
+  if (!std::filesystem::exists(at, ec)) return {};
+  if (g_found) g_found(at);
+  return at;
 }
 
 Mounts& mounts() { return g_mounts; }
+FoundHook& on_found() { return g_found; }
 
 void mount(const std::string& dir) { g_mounts.read.push_back(dir); }
 void mount_front(const std::string& dir) { g_mounts.read.insert(g_mounts.read.begin(), dir); }
@@ -259,6 +266,10 @@ set_bank_overrides(std::shared_ptr<const BankOverrides> banks) {
 std::string find(const char* path) {
   const std::string h = host(path);
   if (h.empty() || outside(h)) return {};
+  const auto found = [](const std::string& p) {
+    if (g_found && !p.empty()) g_found(p);
+    return p;
+  };
   auto basename = h.substr(h.find_last_of('/') + 1);
   for (auto &c : basename)
     if (c >= 'A' && c <= 'Z')
@@ -282,11 +293,11 @@ std::string find(const char* path) {
       if (!is_file(bank->second))
         throw std::runtime_error("Selected environment bank disappeared: " +
                                  alias);
-      return bank->second;
+      return found(bank->second);
     }
   }
 
-  if (absolute(h) || (g_mounts.read.empty() && g_mounts.write.empty())) return is_file(h) ? h : std::string{};
+  if (absolute(h) || (g_mounts.read.empty() && g_mounts.write.empty())) return found(is_file(h) ? h : std::string{});
   if (!g_mounts.write.empty() && is_file(join(g_mounts.write, h))) return join(g_mounts.write, h);  // what the game wrote
   for (const std::string& dir : g_mounts.read) {
     if (!g_mounts.mods.empty() && is_mod_dir(dir) && !mod_may_serve(h)) continue;
@@ -299,13 +310,13 @@ std::string find(const char* path) {
         if (!is_file(bank->second))
           throw std::runtime_error("Selected environment bank disappeared: " +
                                    h);
-        return bank->second;
+        return found(bank->second);
       }
     }
     const std::string p = in_mount(dir, h);
     if (!p.empty()) return p;
   }
-  return is_file(h) ? h : std::string{};  // relative to the working directory, as before
+  return found(is_file(h) ? h : std::string{});  // relative to the working directory, as before
 }
 
 std::vector<std::string> find_all(const char* path) {

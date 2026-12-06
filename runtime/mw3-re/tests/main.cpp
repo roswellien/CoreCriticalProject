@@ -13,6 +13,7 @@
 #if defined(_WIN32)
 #include <process.h>
 #endif
+#include <utility>
 #include <filesystem>
 #include <string>
 #include <cstdio>
@@ -21,6 +22,8 @@
 
 #include "check.h"
 #include "mech3/fixed_step.h"
+#include "pm_left_out.h"
+#include "platform/pointer_hands_off.h"
 
 namespace check {
 std::vector<Test>& registry() {
@@ -81,6 +84,28 @@ void on_crash(int sig) {
 #endif
 
 int main() {
+  // Ours (MW1's FIXES 30): no test touches the system's pointer, nor do the programs a test starts (they inherit
+  // the variable): pointer_hands_off.h.
+  platform::set_pointer_hands_off(true);
+  // SDL_MAC_BACKGROUND_APP (SDL's hint, read from the environment): on the Mac every test program and every program it
+  // starts stays a background process, never taking the keyboard from the app in front (MW1 lead, 2026-11-23).
+#if defined(_WIN32)
+  _putenv_s("MW3_POINTER_HANDS_OFF", "1");
+#else
+  setenv("MW3_POINTER_HANDS_OFF", "1", 1);
+  setenv("SDL_MAC_BACKGROUND_APP", "1", 1);
+#endif
+  // The setup kit's test mode (RE_KIT_TEST=1) and SDL's dummy audio driver for every test and every program a test
+  // starts, unless already set: no update check goes online and no prompt holds the game, the menu's hint and keys
+  // are off, and nothing plays through the speakers. A test that wants the kit's own behavior unsets it for its run.
+  for (const auto& [k, v] : {std::pair<const char*, const char*>{"RE_KIT_TEST", "1"}, {"SDL_AUDIO_DRIVER", "dummy"}})
+    if (!std::getenv(k)) {
+#if defined(_WIN32)
+      _putenv_s(k, v);
+#else
+      setenv(k, v, 0);
+#endif
+    }
 #if defined(_WIN32)
   // No crash dialogs: a test that crashes exits (the run is often headless, over ssh).
   SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
@@ -126,9 +151,21 @@ int main() {
     if (skip && any_in(skip, name)) return false;
     return !only || any_in(only, name);
   };
-  size_t ran = 0;
+  // MW3's tests that do not apply on pm (tests/pm_left_out.h; empty on main), by whole name.
+  const bool run_left_out = std::getenv("MW3_RUN_LEFT_OUT") != nullptr;
+  auto left_out = [&](const char* name) {
+    if (run_left_out) return false;
+    for (const check::LeftOut* l = check::kPmLeftOut; l->test; ++l)
+      if (std::strcmp(l->test, name) == 0) return true;
+    return false;
+  };
+  size_t ran = 0, left = 0;
   for (const check::Test& t : check::registry()) {
     if (!wanted(t.name)) continue;
+    if (left_out(t.name)) {
+      ++left;
+      continue;
+    }
     ++ran;
     if (std::getenv("MW3_TEST_TRACE")) std::fprintf(stderr, "start %s\n", t.name);
     const int before = check::failures;
@@ -154,6 +191,7 @@ int main() {
     }
 #endif
   }
+  if (left) std::printf("left out on pm: %zu (tests/pm_left_out.h)\n", left);
   std::printf("%zu tests, %d failed checks\n", ran, check::failures);
   return check::failures == 0 ? 0 : 1;
 }

@@ -51,6 +51,7 @@ class CampaignChain {
   ChainOptions o_;
   bool done_ = false;
   int wins_ = 0, shots_ = 0, frames_in_state_ = 0, core_frames_ = 0;
+  float state_since_s_ = 0;  // the game clock's total when the state began (the stuck limit's time)
   bool salvage_shot_ = false;  // the salvage screen shot once, the first a run reaches
   std::map<std::string, std::map<int32_t, uint32_t>> first_nodes_;  // retry: each mission's nodes at core frame 30, first try
   std::vector<std::string> failed_;                                  // retry: the missions failed once

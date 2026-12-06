@@ -983,7 +983,7 @@ the Owens in mode 2 and fires: the hits wear a torso section's internal to
 intact. Headless runs load no 2D images, so the test gives the silhouette
 set distinct stand-ins first.
 
-**What it shows** (Owen's playtest, 2026-10-29: "only the left arm
+**What it shows** (the playtest, 2026-10-29: "only the left arm
 outlined (or the right one)"). Each part is an outline over the
 background's translucent fill (`dmg_bg_blue`, an alpha image of 0x001f;
 red or green for TARGET's enemy or neutral): blue at full health, green
@@ -997,7 +997,7 @@ colours differ and showed. Fixed in the cover, not here: an opaque write
 ends a pixel's record. mw3sdltests
 `sdl_host_damage_diagram_shows_every_part` draws the view with the shipped
 images at every band for each part and checks every outline texel opaque;
-with the cover unfixed it shows Owen's picture (seven parts with 0 texels
+with the cover unfixed it shows the picture (seven parts with 0 texels
 at full health). Shots: c1m1, `--tap 0x20@800` (all blue at frame 900);
 with `--vehicle-ahead 40 --vehicle-hold` the vehicle's hits turn the left
 arm and leg green by frame 2400.
@@ -1199,9 +1199,9 @@ writer in the exe:
 |---|---|---|
 | 0x480df0, 0x490480, 0x490ab0 | all 25 cleared (vt+0x7c with "") | yes, at the Core state's start and the mission's load and cleanup |
 | 0x4a2ef0 | lines 1-4: a vehicle's developer readout (vehicles.md, The debug readout) | only with a vehicle as the view's target (its vt+0xe0); the player's view targets the player's mech |
-| 0x4a56b0 | the stealth object's readout (BASIC / FLY ...) | only with the stealth object as the target: not in the release (vehicles.md, The stealth object) |
-| 0x4a33f0 | all 25 cleared, then a listing of the mechs ([0x73655c]) | only from the app key handler's command 0x89 |
-| 0x40fb50 | mode 0 clears all, 1 arms ([0x603f8c] = 1), 2 (each frame, from 0x40fac0) picks a line under the cursor | modes 0 and 1 only from command 0x83; so mode 2 never acts |
+| 0x4a56b0 | the stealth object's readout (BASIC / FLY ...) | only with the stealth object as the target and its overlay active: the game editor's view (vehicles.md, The stealth object) |
+| 0x4a33f0 | all 25 cleared, then the view onto the next mech of zEntity's list ([0x73655c]) | only from the app key handler's command 0x89 |
+| 0x40fb50 | mode 0 clears all, 1 arms ([0x603f8c] = 1), 2 (each frame, from 0x40fac0) writes the readout into the first lines (below, The port) | modes 0 and 1 only from command 0x83; so mode 2 never acts |
 | 0x43c820 | the HUD's debug overlays (lines 6.., section 11) | only while the debug text [0x5fc378] shows: command 0x82 |
 | 0x40e4b0 | the lines drawn and hit-tested by the mouse (hover colour 0xff00) | its hit test needs [0x5fc314], set by 0x40e430 and cleared by 0x40e7d0, only from the same key handler |
 
@@ -1227,11 +1227,11 @@ command 0x82 toggles it, so it is never seen in the release.
 [0x5fc378], a tick of the debug text's layer 0x5fc838, the message panel's
 update (vt+0x24), the pocket commander 0x46a410, and a tick of 0x731ac0, the
 text console layer of the interp's debug console (twod.md). The program
-runs it as one call (`GameEngine::hud_update`): the view target's frame,
-the message panel and the pocket commander; the developer pieces are left
-out. With the fixed step (#485, fixed-step.md) the view target's frame leaves
-out its missile lock and its arms' aim (`hud_step`), which run once per
-1/30 s step instead.
+runs it as one call (`GameEngine::hud_update`), the developer pieces with
+it since S5 (2026-11-14): none of them shows anything until a debug command
+turns it on (keybindings.md, The debug commands). With the fixed step (#485,
+fixed-step.md) the view target's frame leaves out its missile lock and its
+arms' aim (`hud_step`), which run once per 1/30 s step instead.
 
 **0x5a6790 / 0x5a67c0 are not the HUD's**: both take the object at
 [0x736328], the manager the mission's weather is added to (0x59fbe0;
@@ -1243,6 +1243,24 @@ program `create_snow`, `create_rain` and `weather_add` (app_mission.cpp)
 were empty, so no weather was made: c3, c4 and t1 set
 RAIN and c4b missions 4 and 6 SNOW in world.zrd. Both are ported since item
 19 (`weather.md`).
+
+**The port** (2026-11-14, `mech3/dev_text`, for preservation; since S5 run
+each frame as 0x40fac0 runs them, and the debug commands 0x82 / 0x83 toggle
+them, which no key reaches; the program draws none of it). The rows (`DevLines`, 0x0040ff40; each a
+`DevText` in mech_string, 0x0040e840), the frame rate (`FpsText`, 0x0040f150
+and its update 0x0040f1f0, reading the game through `DevTextHooks`), the
+empty layer [0x5fc338], their set-up and reset (0x0040f7f0, 0x0040f870; the mission load's ECX and
+EDX, 0x0040d750 and 0x0040d7b0, go through both untouched to the message
+panel's place 0x0040f330), the
+layers on and off (0x0040f890 / 0x0040f8b0), the readout (0x0040fb50: in
+mode 2 the camera's last zones, the node, model and material counts, the
+weapon pool and the texture memory, its kilobytes kept as doubles as the
+x87 keeps them), the timing marks 0x0040fef0 (off in the data, [0x005e14f0]
+= 0; each would put a briefing line and its progress, every table value 0)
+and the HUD frame's two debug texts (the zones "[ 3 7 ]" 0x0043cb10, the
+motion state's name 0x0043cc00). Test: `test_dev_text.py` against the exe
+(the names, 26 zone lists, 60 readouts on the exe's own set_text, show and
+hide, 1,101 frames of the frame rate in both of its formats).
 
 ## 21. The static (0x0043cd20, hud-plan item 6b)
 
@@ -1337,7 +1355,7 @@ turned to the centroid (0x00523ac0, 0x004f36b0); then, with the mech's
 see-through flag (object3d flag 2, 0x004fbb90) and an attached cockpit model
 (MechData +0x228's node under the torso's) off, the mech's node drawn alone
 (0x004428b0) between its vt+0x68(1) and (0). Mode 1 shows the player's own
-mech from the front, as Owen describes; mode 2 is the damage diagram, mode
+mech from the front, as remembered; mode 2 is the damage diagram, mode
 3 the armour bars (section 16).
 
 **TARGET's view of its target (hud-plan 6c3).** 0x00441410 in mode 1
@@ -1361,7 +1379,7 @@ mode 1 shows any target that is not hidden (vt+0xa8), so turrets as well
 as mechs and vehicles; targets.zrd's objects answer vt+0xa8 and show mode
 0. The program read every target's node as a mech's (`Mech::node`). A
 turret's `self` and `node` are 32-bit handles, so that read took the two
-handles for a pointer, and `render_subtree` crashed on it (Owen's Windows
+handles for a pointer, and `render_subtree` crashed on it (the Windows
 playtest, 2026-10-29: `Node::parent_count`). `object_node` now takes the
 node by class (`hud_object_node`, the sensors' lookup). A removed object
 resolves to null through its handle, and a dead mech keeps its node as

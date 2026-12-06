@@ -1,10 +1,13 @@
 #include "frontend/sdl/movie_import.h"
+#include "rekit/sdl/child.h"
 
 #include <SDL3/SDL.h>
 
 #include <cctype>
 #include <cstdio>
+#include <algorithm>
 #include <filesystem>
+#include <set>
 
 #include "frontend/sdl/sdl_child.h"
 #include "gamez/zutil/zutl_path.h"
@@ -42,15 +45,31 @@ std::string importer_path() {
   return {};
 }
 
+std::vector<std::string> video_dirs(const std::string& source) {
+  std::vector<std::string> dirs;
+  std::error_code ec;
+  for (fs::directory_iterator it(source, ec), end; !ec && it != end; it.increment(ec))
+    if (lower(it->path().filename().string()) == "video" && it->is_directory(ec)) dirs.push_back(it->path().string());
+  std::sort(dirs.begin(), dirs.end());
+  return dirs;
+}
+
+// A movie in two of them (VIDEO\C1.AVI and video\c1.avi) counts once, as mw3import makes it once; a compact
+// original's <name>.webm (docs/compact.md) counts as its AVI would.
 int movies_missing(const std::string& source, const std::string& write_dir) {
   std::error_code ec;
-  int n = 0;
-  for (const auto& e : fs::directory_iterator(zutl::any_case(source, "video"), ec)) {
-    if (lower(e.path().extension().string()) != ".avi") continue;
-    if (!fs::exists(fs::path(write_dir) / "video" / (lower(e.path().stem().string()) + ".fmv"), ec)) ++n;
-  }
-  return n;
+  std::set<std::string> names;
+  for (const std::string& dir : video_dirs(source))
+    for (fs::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
+      const std::string ext = lower(it->path().extension().string());
+      if (ext != ".avi" && ext != ".webm") continue;
+      const std::string name = lower(it->path().stem().string());
+      if (!fs::exists(fs::path(write_dir) / "video" / (name + ".fmv"), ec)) names.insert(name);
+    }
+  return static_cast<int>(names.size());
 }
+
+size_t read_child(SDL_IOStream* io, void* buf, size_t n) { return rekit::sdl::read_child(io, buf, n); }
 
 int run_importer(const std::string& source, const std::string& write_dir,
                  const std::function<bool(int, int, const std::string&)>& progress) {
@@ -65,7 +84,7 @@ int run_importer(const std::string& source, const std::string& write_dir,
   std::string line;
   char buf[512];
   size_t n;
-  while (out && (n = SDL_ReadIO(out, buf, sizeof buf)) > 0) {
+  while (out && (n = read_child(out, buf, sizeof buf)) > 0) {
     for (size_t i = 0; i < n; ++i) {
       if (buf[i] != '\n') {
         line += buf[i];

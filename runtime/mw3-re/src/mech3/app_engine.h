@@ -161,6 +161,7 @@ class GameEngine : public Engine {
   // Core's resume(7) on the pilot's mech: the HUD's fall flag, then the
   // power-up (the spawn left it powered down).
   void mech_set_mode_a(Handle mech, int32_t a) override;  // 0x0041ca30
+  void pause_restore_sounds(Handle screen) override;      // ours: the pause's Escape FIX
   void pilot_update(Handle p, float dt) override;  // 0x004783a0
   int32_t weapons_init() override;                // 0x00583750: zwep::startup
   void save_init() override;                      // 0x005a8b30: zsave::init
@@ -656,6 +657,7 @@ class GameEngine : public Engine {
   void hud_update() override;  // 0x0040fac0: the HUD frame, its parts in the exe's order
   void hud_in_steps(bool in_steps) override;
   void hud_step() override;
+  Handle interp_console_new(Handle script) override;  // 0x005960a0 on the interp ([0x006040b0])
   void hud_draw() override;    // 0x0040e4b0: the game editor's frame (game_editor)
   Handle pilot_hud(Handle data) override;          // 0x00430aa0 on the MechData
   void hud_static(Handle hud, float dt) override;  // 0x0043cd20

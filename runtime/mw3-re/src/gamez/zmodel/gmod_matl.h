@@ -57,8 +57,12 @@ struct MaterialTable {
   int32_t index_of(const Material* m) const;  // -1 when not in the table
 };
 MaterialTable& materials();
+void materials_free();  // 0x005372c0: every material's cycle freed, then an empty table (the models' free)
 
 int read_materials(std::FILE* f, zcls::ZbdReadContext* proof = nullptr);  // 0x005363d0
+// WriteZBD's (ported for preservation): the index, marking it referenced; the table written back.
+int32_t material_index(Material* m);  // 0x00535ff0
+int write_materials(std::FILE* f);     // 0x005360c0
 Material* take_material(int32_t index);  // 0x00536070, marks it referenced
 // The table's equal material (0x00536f10: all but the bookkeeping flags; a
 // soil of 0 on either side takes the other's), else a new one copied from
@@ -95,5 +99,12 @@ std::vector<std::string>& soil_names();
 int32_t soil_index(const char* name);  // 0x00535f20: a whole-word, case-blind prefix match, -1 none
 int load_soils(const char* file);      // 0x00537cb0, the LoadSoils command
 int reset_soils();                     // 0x00537270 (0x00537350 too): back to the six
+
+// The unreferenced material pair (docs/render.md, The unused zModel helpers; preserved, unwired):
+// Mech3.exe 1.2 @ 0x005374b0 (ECX the material, EDX on): its flag 2 set to on's low bit; 0 for no material, else 1.
+int32_t material_set_flag2(Material* m, int32_t on);
+// Mech3.exe 1.2 @ 0x005374d0 (ECX the material): a textured one with flag 2 has its texture's chain unloaded
+// (0x005190e0), then each of its cycle's frames'. `free_image` as zimg::chain_unload's.
+void material_unload(Material* m, void (*free_image)(void*) = nullptr);
 
 }  // namespace zmod

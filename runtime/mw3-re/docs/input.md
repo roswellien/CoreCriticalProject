@@ -150,7 +150,7 @@ the original rebuilt nothing, so the reverse tables (key, joystick and
 mouse button to command) stayed the defaults': the quit box's
 `mouse_command(1)` named the defaults' command.
 
-MouseAccelX/Y (the options' 0x005f4d2c/30) follow the same rule (Owen,
+MouseAccelX/Y (the options' 0x005f4d2c/30) follow the same rule (
 2026-11-02): the settings write the values kept at the load and when an
 options screen applies at its ACCEPT (`settings_keep_mouse`), not the live
 ones. CoreState::leave's 1.3 / 1.3 for the menus is zInput's working copy
@@ -175,6 +175,14 @@ command) gets button 1 back on TRIGGER1, with a log line
   debug key setup 0x0040e430 push theirs). Each change rebuilds the tables
   and the keys' callbacks (0x0051bca0).
 
+A command's callback is kept only when it has a key (0x0051c2b0), and the
+player's commands get theirs once a run, at the first mission. One with no
+key then (SHUTDOWN in a map saved without it) never ran its callback, even
+after a key was bound and the map rebuilt, until the game was started again
+(issue #4); a command on a stick or mouse button alone never ran one (issue #10 item 1: FREELOOK or TOGGLE_TMODE on the middle button with no key did nothing). The
+port keeps the callback anyway (FIX (bug), fixes.md); `issue10_middle_button_alone_toggles_the_view_headless`
+presses the middle button in a mission and sees the view change, and not on the exe's path.
+
 ## 4. The joystick
 
 The first attached joystick (EnumDevices), as an IDirectInputDevice2 with
@@ -191,6 +199,37 @@ commands. Button states as the mouse's (0x0051dcf0). Reset (0x0051dd60)
 centres the hats (0xffff) and clears the button bytes 1..10. Quirk kept:
 those are buttons 2..11, so button 1, the trigger, keeps its state through a
 reset.
+
+Two FIX (B) changes (2026-11-20, for MW1's remake too), both off in
+the probes (`zfix fixed`):
+
+- Buttons 11..15. The binding word's joystick field (bits 22..25) and the
+  map's 16 slots hold 15, but the reads, the callbacks, `command()` and the
+  names stop at 10. `zin::joy_last_button()` gives 15 (10 in the probes);
+  the reset clears through it, keeping the quirk's shape.
+- A pad's d-pad and triggers (mw3-re #14, 2026-12-01). DirectInput gives
+  an XInput pad's d-pad as the hat and its triggers as one Z axis (left
+  less right); the game reads the hat as the free look and Z as the
+  throttle, so neither reaches a command. SdlInput reports them as buttons
+  11..16 too (d-pad up, right, down, left; left trigger, right trigger,
+  pressed from half way). Before each read `joy_read` tells the platform
+  which of 11..16 the current map binds (`joystick_bound`): a bound
+  direction is left out of the hat and a bound trigger out of Z. 16 needs
+  a fifth bit: `pack` puts it in bit 28 (`joy_field` reads it back) and the
+  map keeps its command in `joy_high`, past the original's table, whose
+  slot 16 is the mouse's slot 0. The original's 16 is none (four bits),
+  so a controls file's `joybtn(0x10)` reads as no button in the original
+  and in older rebuilds. `joy_button_name` names 11..16 on a pad. All of it
+  `zfix fixed` (off in the probes).
+- A stick plugged in after the start. The original opens a stick only in
+  `start()`; with none, `joy_flags` stays 0 and `joy_use` counts no user,
+  and the app's start (0x00480570) turns UseJoystick off and the axes to
+  the mouse's. Now `platform::Input::joystick_arrived()` (SdlInput: a
+  device added while none is open) makes `poll()` run `joy_init`, with the
+  `joy_use` calls made meanwhile as its users; `mech3::stick_arrived`
+  (from the engine's input poll) then puts back the saved UseJoystick, the
+  axes the start changed (unless changed since) and the force feedback.
+  Test: `sdl_input_stick_plugged_in_later_and_its_high_buttons`.
 
 ## 5. The port
 
@@ -258,7 +297,7 @@ button's command reading the left, the joystick centre halved, Alt-F4 run
 while up, the wheel's reset quirk fixed, an overflowing read kept, the
 joystick reset's off-by-one fixed, the first key's callback not set.
 
-In the program (2026-10-20, Owen's click that did not fire): the mouse is
+In the program (2026-10-20, the click that did not fire): the mouse is
 exclusive and foreground, so `SdlInput` refuses it while the window is
 not in front. The original's logic recovers by itself: the frame's
 OnActivate resumes zInput (0x0051b080), and every mouse read retries the
@@ -354,9 +393,22 @@ DIDC_FORCEFEEDBACK when SDL says the device rumbles. Tests:
   a recording device; in c1m1 the object made, the Spring, the water and
   the steps. Break: the calls unwired, none.
 
+Ours (issue #22, 2026-11-27): RUMBLE, an ON/OFF row on the game options
+under RAW MOUSE (`upgrades/settings/rumble.h`, mw3.cfg `rumble=0/1`, on by
+default). The original had force feedback for sticks only and no switch;
+playing it on any pad's rumble meant a pad left plugged in rumbled for a
+player on mouse and keyboard. Off, `SdlForceDevice` sets the rumble to
+nothing whatever is playing, and the switch re-applies at once
+(`refresh()`), so an infinite effect (the jets) stops on ACCEPT; on again,
+what is still playing comes back. Tests:
+`sdl_force_device_rumble_switch_off_plays_nothing` (a virtual pad told 0
+at once, a new effect while off plays nothing, the jets back after) and
+`options_mouse_sensitivity_slider_headless` (the row at 415 under RAW
+MOUSE, read, applied at once, saved).
+
 ## 8. The mouse in a window (2026-10-30)
 
-Owen, after trying Alt+Enter: in a window the mouse could not leave it (to
+After trying Alt+Enter: in a window the mouse could not leave it (to
 resize it, say). FIX (A), platform only (`SdlInput`, sdl_input.h); the
 game's zInput is untouched. The exe's mouse is exclusive (DISCL_EXCLUSIVE |
 DISCL_FOREGROUND): DirectInput held and hid the cursor whenever it was
@@ -378,7 +430,7 @@ In a shown window (`windowed`: not fullscreen, not hidden):
   nor its release reaches the game (no shot). The Ctrl and Alt keys
   themselves still reach the game as keys.
 - **The pause** is a menu: it lets go; back in the mission it is held again.
-- **The focus lost** lets go (as before). Ours (Owen, 2026-11-02; it
+- **The focus lost** lets go (as before). Ours (2026-11-02; it
   changes "a click takes it back"): back, a mission that held the mouse
   when the focus left takes it again at once, no click needed: the cursor
   hidden, relative on. Before, the cursor stayed where it was and the aim
@@ -436,7 +488,7 @@ multi-axis controllers by default (SDL_HINT_HIDAPI_ENUMERATE_ONLY_CONTROLLERS,
 "avoiding macOS keyboard capture permission prompts"), and the port opens
 only those interfaces; macOS's Input Monitoring covers keyboards, and the
 descriptor is an IOKit property. Not tried on a real stick (none attached to
-the Mac). On Linux hidraw is usually root-only: the open fails, silently,
+The Mac). On Linux hidraw is usually root-only: the open fails, silently,
 and the table or the packed order is used.
 
 **Which device.** The exe took the first attached joystick (EnumDevices;
@@ -461,9 +513,9 @@ name), `sdl_input_stick_taken_out_reads_centred`. Breaks: the packed map,
 no table entry, the unplugged stick not read, its turn held, always the
 first device, one usage an input item: each caught.
 
-## 10. The mouse's speed (Owen, 2026-11-09)
+## 10. The mouse's speed (2026-11-09)
 
-Owen: ours far too fast, MW3 and PM, Mac and PC (3840x2160); the original
+Ours far too fast, MW3 and PM, Mac and PC (3840x2160); the original
 at about the desktop's speed. The original's mouse is DirectInput's counts
 times MouseAccel (section 2) on a 640x480 screen. On the reference runtime,
 DDrawCompat 0.6 and later scale a fullscreen game's mouse to the desktop's
@@ -481,12 +533,12 @@ fullscreen switch or a resize takes at once). Held or free alike; the menus
 in a window still put the cursor under the system's (section 8). zInput is
 untouched: MouseAccel and MOUSE SENSITIVITY apply on top, as the
 original's 1.3 did over DDrawCompat's counts. A 640x480 window is one to
-one, as before. Not measured against the original on Owen's PC (his hand
+one, as before. Not measured against the original on the reference PC (a hand
 on the mouse); the rule is DDrawCompat's.
 
 ## 11. The focus is checked (playtest W4, 2026-11-11)
 
-Owen's report: on Windows, mostly Pirate's Moon, fullscreen and started from
+The report: on Windows, mostly Pirate's Moon, fullscreen and started from
 the launcher, the game sometimes came up with its cursor in the middle of the
 screen and not moving. Keys worked; the quit box or Alt+Tab usually cured it.
 
@@ -559,7 +611,161 @@ the Windows files compiled with mingw. **Not run:** anything on Windows; the
 cause above is from reading SDL's source, and the next stuck run's log lines
 will say whether it is the one.
 
-## Launcher controller profiles
+## 12. A rumble pad and the focus (issue #16, 2026-11-21)
+
+Players on the Mac (DualSense) and Windows (DualSense, an XInput pad):
+rumble worked, but the controls screen bound no pad button. A pad that
+rumbles is a force-feedback stick to zInput, which sets it exclusive and
+foreground (level 5). `SdlInput` refuses such a device while the window
+lacks the focus, as DirectInput does; it then read DIERR_NOTACQUIRED for
+good, and `joy_read` (0x0051dc20) takes the stick again only after
+DIERR_INPUTLOST. So a window that came up without the focus (the Mac's
+full screen, a launcher handing over) or lost it once left the pad dead.
+The original had the same hole after a focus loss (DirectInput gives
+INPUTLOST once; the acquire tried then fails in the background); the fix
+is in our SDL layer: refused or taken away, the stick reads "input lost"
+until an acquire succeeds. The port's own path was ruled out headless
+(mw3tests `issue16_controls_screen_binds_a_pad_button_headless`: a pad
+there at the start, UseJoystick off, a pad seen only after the start all
+bind; `issue16_a_mission_keeps_the_stick_axes_headless`: a launch keeps the
+stick's mode 6 and axes). Why "joystick/kyb default" helped one player is
+not known.
+
+## 13. The mission's mouse line (issue #15, 2026-11-21)
+
+Players (on Windows before 1.1.0, then fjosk on 1.1.x): "it's stuck at
+the middle and had to move it very far, only then the reticle respond". The
+cut that caused the playtest's (W19, section 2's MOUSE SENSITIVITY on a frame's 0 or
+1 counts) has been carried since 1.1.0, and every later step was checked
+with slow motion and found to keep it: SDL's events through `SdlInput`
+(its fractions), zInput's sensitivity, the controls' view 0 and view 2, the
+torso's steer (linear) and the HUD's reticle (placed at the pointer), MW3
+and Pirate's Moon alike (the same code). Windows' Enhance pointer precision,
+as SDL 3.4 copies it, gives about 0.57 px a count at the slowest; DDrawCompat's
+default (desktop) follows the same curve, so Windows should feel as the
+original does. On the Mac SDL takes NSEvent's deltaX, already through the
+system's acceleration, and the system-scale hint does nothing there.
+
+What was left is the system, which no test here reaches. So each mission's
+end (and a pause) writes one line to mw3.log (ours, `SdlInput::motion_report`):
+
+    mw3: mouse over the mission: E motion events (S under a pixel), P px from
+    SDL, C counts to the game, M after MOUSE SENSITIVITY x/y; window WxH,
+    frame FWxFH, K counts a pixel; <video driver>, system speed 1, captured 1
+
+P is what SDL gave (the system's speed), C what reached zInput (P times K,
+the frame's scale), M what zInput kept after the sensitivity, which the aim
+reads. A player's log then says at which step slow motion goes: P small for
+the motion made (the system's curve), C short of P times K (ours), or M short
+of C times the sensitivity (zInput). `sdl_issue15_mission_mouse_line_counts_slow_motion`:
+400 events of 0.4 px in a 1280-wide window at 0.5: 160 px, 80 counts, 40
+kept; dropping SdlInput's carried fractions reads 0 counts and fails.
+
+## 14. RAW MOUSE (issue #15, 2026-11-21)
+
+The original read DirectInput's counts: linear, the same distance for the
+same hand movement at any speed. From 1.1.0 (section 10) ours took the
+system pointer's motion (SDL_HINT_MOUSE_RELATIVE_SYSTEM_SCALE), its speed
+and its acceleration curve, as DDrawCompat's default moves the original on
+Windows 11 with Enhance pointer precision on (with it off DDrawCompat gives
+the counts). Players of #15 and the playtest before W19 felt the curve: slow strokes
+shrink (SDL's copy of Windows' curve, about 0.57 px a count at the slowest;
+macOS's own, steeper), fast ones grow.
+
+RAW MOUSE (ours, the game options' row under MOUSE SENSITIVITY, menus.md
+section 4; the Upgrades page's seventh row until 2026-11-25; on by default,
+off on the Mac since 2026-11-25, `zfix::kRawMouseDefault`; mw3.cfg
+`rawmouse=0/1`, the Mac's `rawmouse_mac=0/1`, `--raw-mouse`, `--no-raw-mouse`;
+`zfix::options().raw_mouse`, a display-side choice, not one of the five
+switches the network host sends): a held mouse is the counts.
+
+- Windows and Linux: the system scale hint is "0" (SDL's raw input on
+  Windows, XInput2 raw motion on X11, the relative-pointer protocol's
+  unaccelerated motion on Wayland), switched at once while held
+  (`SdlInput::sync_scale_hint`).
+- The Mac: SDL's Cocoa motion is NSEvent's, the system's curve, whatever the
+  hint. `sdl_rawmouse_mac.mm` listens to GameController's GCMouse (macOS 11;
+  every mouse, now and later connected, on its own queue; y negated as SDL's
+  UIKit backend does) and `SdlInput::raw_counts` takes its counts at each
+  read; SDL's motion is held meanwhile and dropped. While GCMouse gives
+  nothing and SDL's held motion passes 16 frame pixels (a trackpad, or a
+  mouse GCMouse does not see), SDL's is taken, none lost, with one log line
+  a run. Not in a hidden run (the checks' motion is their own SDL events).
+
+The counts keep section 10's scale (the frame's width over the window's), so
+a count is a desktop pixel's worth as Windows moves the cursor with Enhance
+pointer precision off. MOUSE SENSITIVITY's top went from 3.0 to 5.0 for a
+low-resolution mouse. The other way, a Magic Mouse on the Mac (about 1,600
+counts an inch; a mission of 2026-11-25: 3,619 raw counts where SDL had 560
+pixels, 6.5 times) was too fast even at the slider's then lowest, 0.5: the
+slider goes to 0.1, and the Mac starts with RAW MOUSE off, the system
+pointer's speed (a saved line wins either way). The Mac's line has its own key,
+`rawmouse_mac=` (`zfix::kRawMouseKey`), and an older version's `rawmouse=` is
+left in the file unread there: the options' ACCEPT had saved `rawmouse=1` for
+most Mac players who never chose it, so each starts once with it off; Windows
+and Linux read `rawmouse=` as before. The mission's line said
+MOUSE SENSITIVITY 1.30 whatever was set until then: it was read after
+CoreState::leave's 1.3; it says the mission's own now. The mission's line (section 13) adds `raw mouse off`,
+`on`, `on, GCMouse` or `on, the system's motion` and the raw counts.
+
+Tests: `sdl_issue15_raw_mouse` (the hint both ways and at once; the source's
+counts with SDL's accelerated motion dropped; a silent source's slow motion
+all taken; SDL's dropped again when it comes back; off, the source not
+read; breaking the hold, so SDL's motion passes beside the source's, reads
+170 for 20 and fails), `options_mouse_sensitivity_slider_headless` (the
+slider's 0.1..5.0; RAW MOUSE under it read, taken at once and saved by ACCEPT,
+left by BACK, and kept by the Upgrades page's ACCEPT; without the save it
+fails, and with the row on the page again). Not
+checked with a hand on a mouse: GCMouse's counts and their sign on the
+Mac, and the feel on Windows against the original.
+
+## 15. PRECISE MOUSE (issue #10, 2026-11-28)
+
+#10's player found the mouse aim stepped and lagging. Two things stand between
+the hand and the aim, both the original's:
+
+- zInput's read (0x0051b910) cuts each read's motion, after MOUSE SENSITIVITY,
+  to whole 640-wide pixels; section 14's FIX (A) carries the fraction, so
+  slow motion moves, but a frame still moves by 0 or 1 pixel on each axis: a
+  slow diagonal comes through as steps, one axis at a time.
+- The controls (0x00426780) ease twist, pitch and the free look toward the
+  rates read_axes makes from that motion (0x00427870), at 6/s with a 0.05
+  snap, so a stroke's aim trails and overshoots the hand.
+
+PRECISE MOUSE (ours; the Upgrades page's seventh row, off by default;
+mw3.cfg `precisemouse=0/1`, `--precise-mouse`, `--no-precise-mouse`;
+`zfix::options().precise_mouse`, read through `zfix::precise_mouse_on()`, so
+never with `fixed` off, on the probes' path; local like WIDE MENUS, not one
+of the five switches the network host sends) takes both away:
+
+- The host gives the read's motion before its whole-count cut
+  (`platform::Input::mouse_exact`; `SdlInput` keeps the fraction it carries
+  apart, so a read's own motion is told from the carry). `mouse_integrate`
+  then makes the scaled motion (`fdx`, `fdy`) from it and moves a position
+  that keeps its fraction past the whole pixel (`pos_frac_x`, `pos_frac_y`;
+  `mouse_set`, `mouse_from_cursor` and `mouse_centre` clear it), the pointer's
+  `fx`, `fy` from that. The whole counts `dx`, `dy` stay the original's.
+- With twist and pitch both on the mouse in views 0, 1 and 3, the controls
+  take the rates straight (`pitch`, `twist`, the free look's axes), no
+  easing. A held twist or pitch key, a stick, and view 2 (the pointer) are
+  eased as before. Zoom's 0.3x turn (mech_part_update's slow_turn) and the
+  per-view factors (-0.26, -0.16, 1.5 in view 1) stay.
+
+Tests: `sdl_issue10_precise_mouse_slow_diagonal` (SdlInput to zInput, 400
+reads of 0.3 by 0.1 px on a 1280-wide window: on, every read along the
+diagonal, the reads summing to the whole motion, the pointer moving each
+read; off, the original's floats from the whole counts, the same counts on
+and off; the probes' path the same as off), `fix_precise_mouse_aim_unsmoothed`
+(views 0 and 3 the rates straight, view 1 the free look; off and on the
+probes' path one frame of easing; a stick's twist and a held twist key eased
+with the switch on), `options_mouse_sensitivity_slider_headless` (the row
+off at first, under WIDE MENUS, taken and saved by ACCEPT as
+`precisemouse=1`), `options_our_records_take_the_dialogs_font` (its record
+and box). Breaks, each caught: no exact motion from the host, the pointer
+from whole pixels, the switch read on the probes, a held key unsmoothed, a
+stick unsmoothed, the free look still eased.
+
+## 16. Launcher controller profiles
 
 `--cc-controller FILE` reads the launcher's UTF-8 whitespace format
 `CC_MW3_CONTROLLER_V1`. It contains the 64-character uppercase SDL device key;

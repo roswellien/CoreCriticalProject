@@ -1,6 +1,7 @@
 #pragma once
 #include <cstdint>
 #include <cstdio>
+#include <string>
 #include <vector>
 #include <memory>
 
@@ -73,6 +74,30 @@ void reset_pool();
 // stops the game ("GameZ model resource failure").
 Model* model_alloc();                         // 0x00538fe0
 int read_models(std::FILE* f, zcls::ZbdReadContext* proof = nullptr);                // 0x00538e30
+// WriteZBD's (ported for preservation): a model's slot (-1 for none) and the pool written back.
+int32_t model_index(const Model* m);           // 0x00538090
+int write_models(std::FILE* f);                // 0x005380e0
+// FIX (A) memory safety (docs/fixes.md, ours): what a count read from a model file may size. An array that fits in
+// what is left of the file is read as the exe reads it; one past the file's end is still allocated and read as zeros,
+// as the exe does with a cut file, while all of those in one read stay within kPastEnd bytes. Past that the read is
+// refused: the model's unread counts are zeroed, the read's later models left empty, a warning written. The exe
+// allocates whatever a garbage count asks (a broken mod's file can run the machine out of memory or crash it).
+struct ReadBound {
+  static constexpr uint64_t kPastEnd = 64ull << 20;
+  std::FILE* f = nullptr;
+  int64_t end = 0;
+  uint64_t past = 0;
+  bool refused = false;
+  // A read starts: the file's end measured, nothing past it yet. Every section reader (materials, models, nodes, a
+  // re-read) calls it, so a refusal never carries over to another file opened at the same address.
+  void begin(std::FILE* file);
+  bool fits(std::FILE* file, uint64_t bytes, const char* what);  // false (and warned once) when refused
+};
+ReadBound& read_bound();
+// FIX (A) (docs/fixes.md): what in a read model would be walked past its own lists (more morphs than points, a
+// polygon's point or normal past its list), or null; and the model emptied (arrays freed, counts 0, slot kept).
+const char* model_inconsistent(const Model& m);
+void model_empty(Model& m);
 int read_model_data(std::FILE* f, Model& m, zcls::ZbdReadContext* proof = nullptr);  // 0x00538a70
 int model_release(Model* m);                  // 0x00539150, 1 while used (+0xc)
 int32_t models_free_unused();                 // 0x005392c0: the models nothing holds released; their count
@@ -139,11 +164,29 @@ int model_add_polygon(Model* m, int32_t n, const PolygonAdd& a);  // 0x0053c6c0 
 // Every polygon's priority (+0x04) set; none on a null model. The exe returns
 // what EAX holds; callers ignore it (0 here, for the script's engine table).
 int model_set_priority(Model* m, int32_t priority);  // 0x0053bb20 ECX m, EDX priority
+void model_set_lighting(Model* m, uint32_t on);      // 0x00539cf0 ECX m, EDX on: +8 bit 0
+// The script commands' (ported for preservation; the engine's entries are null): Object3DSetFacade, SetShowBackFace,
+// Object3DSetColor, SetMorphVertex.
+void model_set_facade(Model* m, uint32_t mode);       // 0x00539cc0: +0
+void model_set_show_backface(Model* m, uint32_t on);  // 0x0053bb50: the polygons' flag 0x100
+void model_set_color(Model* m, int32_t color);        // 0x0053bd60: the untextured materials' palette colour
+void model_set_morph(Model* m, const int32_t* fixed, float v, int32_t count, int32_t min_uses);  // 0x0053b960
 // `kept` (optional) loses the index of each point dropped.
 int drop_colinear(int32_t* n, float* points, std::vector<int32_t>* kept = nullptr);  // 0x0053a530 ECX n, EDX points
 int32_t find_vertex(Model& m, const float p[3]);                     // 0x00539d80
 int32_t find_morph_vertex(Model& m, const float p[3], const float to[3]);  // 0x00539ec0
 int32_t find_normal(Model& m, const float p[3]);                     // 0x0053a070
+// The unreferenced ones (docs/render.md, The unused zModel helpers; preserved, unwired):
+// 0x0053a740 ECX n, EDX points: every point within 0.005 of the plane through their middle (Newell's normal).
+bool polygon_planar(int32_t n, const float* points);
+// 0x0053a1a0 ECX &n, EDX points: a corner from the fourth on on the other side of the first edge than the third,
+// with the polygon turned flat first when its normal lies near an axis; the diagnostics printed (to `report` when
+// given, else stdout).
+bool polygon_concave(const int32_t* n, const float* points, std::string* report = nullptr);
+// 0x0053b050 ECX model, EDX the 0x4c-byte light as written, then the points: a light added to the model's list
+// (+0x40, count +0x20): type 0 at the first point, type 1 its points spaced along the first edge long enough
+// (light +0x10 apart); none when type 1 finds none. Returns 0.
+int32_t model_add_light(Model& m, const uint8_t* light, int32_t n, float* points);
 int add_record(Model& m, int32_t n, const PolygonAdd& a);           // 0x0053c370
 int fill_record(Model& m, int32_t n, const PolygonAdd& a);          // 0x0053c500
 void flatten_uvs(Model& m, int32_t index);                           // 0x0053bdc0
@@ -156,5 +199,11 @@ void snap_uvs(int32_t n, float* uv);                                 // 0x0053af
 
 // Strip polygons (flag 0x400) into triangles, on a model whose +0 is 0.
 void expand_strips(Model& m);                                        // 0x00553160 ECX m
+
+// Mech3.exe 1.2 @ 0x0053bb90 (ECX the model, EDX on): material_set_flag2 on each textured polygon's material
+// (unreferenced; preserved, unwired).
+void model_set_flag2(Model& m, int32_t on);
+// Mech3.exe 1.2 @ 0x0053bbd0: material_unload on each textured polygon's material (unreferenced; preserved, unwired).
+void model_unload_textures(Model& m, void (*free_image)(void*) = nullptr);
 
 }  // namespace zmod

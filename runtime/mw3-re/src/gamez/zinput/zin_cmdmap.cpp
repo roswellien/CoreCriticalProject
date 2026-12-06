@@ -81,12 +81,13 @@ void map_free(CmdMap* m) {
 // callback put on its keys.
 void map_rebuild(CmdMap* m) {
   std::memset(m->table, 0, sizeof m->table);
+  std::memset(m->joy_high, 0, sizeof m->joy_high);
   clear_key_callbacks();
   for (int32_t i = 1; i < m->count; ++i) {
     const uint32_t b = m->bindings[i];
     m->key1_cmd(b & 0x7ff) = i;
     m->key2_cmd(b >> 11 & 0x7ff) = i;
-    m->joy_cmd(b >> 22 & 0xf) = i;
+    m->joy_cmd(joy_field(b)) = i;
     m->mouse_cmd(b >> 26 & 3) = i;
     if (m->callbacks[i]) {
       CmdMap* saved = state().map;
@@ -133,14 +134,17 @@ void map_clear(CmdMap* m, bool callbacks) {
 }
 
 // Mech3.exe 1.2 @ 0x0051beb0
+// FIX (B): button 16 (a pad's right trigger) is bit 28; the original's 16 is
+// none (the field's four bits), every other number wraps as it did.
 uint32_t pack(uint32_t key1, uint32_t key2, uint32_t joy, uint32_t mouse) {
-  return (((mouse & 3) << 4 | (joy & 0xf)) << 11 | (key2 & 0x7ff)) << 11 | (key1 & 0x7ff);
+  const uint32_t high = zfix::options().fixed && joy == 16 ? 1u << 28 : 0;
+  return high | ((((mouse & 3) << 4 | (joy & 0xf)) << 11 | (key2 & 0x7ff)) << 11 | (key1 & 0x7ff));
 }
 
 // Mech3.exe 1.2 @ 0x0051bf00, 0x0051bf20, 0x0051bf40, 0x0051bf60
 uint32_t key1_of(int32_t cmd) { return word(cmd) & 0x7ff; }
 uint32_t key2_of(int32_t cmd) { return word(cmd) >> 11 & 0x7ff; }
-uint32_t joy_of(int32_t cmd) { return word(cmd) >> 22 & 0xf; }
+uint32_t joy_of(int32_t cmd) { return joy_field(word(cmd)); }
 uint32_t mouse_of(int32_t cmd) { return word(cmd) >> 26 & 3; }
 
 // Mech3.exe 1.2 @ 0x0051bee0
@@ -191,16 +195,19 @@ void bind_key2(uint32_t key, int32_t cmd) {
 }
 
 // Mech3.exe 1.2 @ 0x0051c0b0
+// FIX (B): the button through pack and joy_field, so 16 keeps its bit 28.
 void bind_joy(uint32_t b, int32_t cmd) {
+  const uint32_t kNoJoy = 0xfc3fffff & ~(1u << 28);
   CmdMap* m = cur();
   if (cmd >= m->count) return;  // ours (#693), as bind_key1
+  const uint32_t slot = zfix::options().fixed ? joy_field(pack(0, 0, b, 0)) : b;
   if (b != 0) {
-    m->bindings[m->joy_cmd(b)] &= 0xfc3fffff;
-    m->joy_cmd(b) = cmd;
+    m->bindings[m->joy_cmd(slot)] &= kNoJoy;
+    m->joy_cmd(slot) = cmd;
   }
   if (cmd != 0) {
-    m->joy_cmd(m->bindings[cmd] >> 22 & 0xf) = 0;
-    m->bindings[cmd] = (b & 0xf) << 22 | (m->bindings[cmd] & 0xfc3fffff);
+    m->joy_cmd(joy_field(m->bindings[cmd])) = 0;
+    m->bindings[cmd] = pack(0, 0, b, 0) | (m->bindings[cmd] & kNoJoy);
   }
 }
 
@@ -241,7 +248,7 @@ void mouse_callbacks() {
 
 // Mech3.exe 1.2 @ 0x0051c270
 void joy_callbacks() {
-  for (int32_t b = 1; b < 0xb; ++b) {
+  for (int32_t b = 1; b <= joy_last_button(); ++b) {  // FIX (B): b < 0xb
     if (joy_button(b) != kPressed) continue;
     const int32_t c = joy_command(b);
     if (CommandCallback cb = cur()->callbacks[c]) cb(c);
@@ -249,8 +256,14 @@ void joy_callbacks() {
 }
 
 // Mech3.exe 1.2 @ 0x0051c2b0
-// Each key takes its first thunk (0x0051a9c0). In fixed mode mouse and
-// extended commands can own callbacks independently of the keyboard.
+// Each key takes its first thunk (0x0051a9c0) and runs whichever command it
+// is bound to now. In fixed mode mouse and extended commands can own
+// callbacks independently of the keyboard.
+// FIX (bug), issue #4: in fixed mode the callback is kept for a command with
+// no key too, so a key bound to it later (the map rebuilt, 0x0051bca0) runs
+// it. The player's commands are given theirs once a run, at the first
+// mission: an unbound one (SHUTDOWN, unbound by default) bound afterwards did
+// nothing until the game was started again.
 uint32_t set_callback(int32_t cmd, CommandCallback cb) {
   if (!cur() || cmd < 0) return 0;
   if (cmd >= cur()->count) {
@@ -262,7 +275,8 @@ uint32_t set_callback(int32_t cmd, CommandCallback cb) {
     return 1;
   }
   const uint32_t k1 = key1_of(cmd), k2 = key2_of(cmd);
-  if (!zfix::options().fixed && k1 == 0 && k2 == 0) return 0;
+  const bool keyless_kept = zfix::options().fixed && cmd < cur()->count;
+  if (k1 == 0 && k2 == 0 && !keyless_kept) return 0;
   cur()->callbacks[cmd] = cb;
   if (k1) set_key_callback(static_cast<int32_t>(k1), key_thunk);
   if (k2) set_key_callback(static_cast<int32_t>(k2), key_thunk);
@@ -279,7 +293,8 @@ uint32_t command(int32_t cmd) {
   if (k1 && !(di && di->key_suppressed(k1 & 0xffu))) s = key_state(static_cast<int32_t>(k1));
   if (k2 && !(di && di->key_suppressed(k2 & 0xffu))) s |= key_state(static_cast<int32_t>(k2));
   const uint32_t j = joy_of(cmd);
-  if (j != 0 && j < 0xb) s |= joy_button(static_cast<int32_t>(j));
+  // FIX (B): j < 0xb in the original (joy_last_button).
+  if (j != 0 && j <= static_cast<uint32_t>(joy_last_button())) s |= joy_button(static_cast<int32_t>(j));
   if (di) s |= di->command_state(cmd);
   const auto button = static_cast<int32_t>(mouse_of(cmd));
   if (button && di && di->mouse_suppressed(button)) return s;
@@ -323,7 +338,15 @@ const char* key_name(uint32_t key, char* out, size_t n) {
 }
 
 // Mech3.exe 1.2 @ 0x0051c5d0
+// FIX (B): on a gamepad, 11..16 by what they are (platform.h, joystick_bound).
 const char* joy_button_name(int32_t b, char* out, size_t n) {
+  static const char* const kPad[6] = {"D-pad Up", "D-pad Right", "D-pad Down", "D-pad Left", "Left Trigger",
+                                      "Right Trigger"};
+  if (zfix::options().fixed && joy_gamepad() && b >= platform::Input::kPadDpadUp &&
+      b <= platform::Input::kPadRightTrigger) {
+    std::strncpy(out, kPad[b - platform::Input::kPadDpadUp], n);
+    return out;
+  }
   if (!state().joy_named[b]) return "";
   std::strncpy(out, state().joy_names[b].c_str(), n);
   return out;
@@ -393,7 +416,7 @@ void make_key_names() {
 // Mech3.exe 1.2 @ 0x0051d020
 void make_joy_names() {
   State& s = state();
-  for (int i = 1; i <= 10; ++i) {
+  for (int i = 1; i <= joy_last_button(); ++i) {  // FIX (B): 1..10
     char key[64], fallback[64];
     std::snprintf(key, sizeof key, "MSG_JBTN_%d", i);
     std::snprintf(fallback, sizeof fallback, "Button %d", i);
@@ -416,7 +439,7 @@ void shutdown() {
   State& s = state();
   while (s.map && s.map->owned) pop_map();
   for (int i = 0; i < 4; ++i) s.mouse_names[i].clear(), s.mouse_named[i] = false;  // 0x0051d190
-  for (int i = 0; i < 11; ++i) s.joy_names[i].clear(), s.joy_named[i] = false;     // 0x0051d160
+  for (int i = 0; i < kJoyButtons; ++i) s.joy_names[i].clear(), s.joy_named[i] = false;  // 0x0051d160
   for (int i = 0; i < 0xde; ++i) s.key_names[i].clear(), s.key_named[i] = false;   // 0x0051d130
   if (s.map) {
     map_release(s.map);
