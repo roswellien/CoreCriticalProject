@@ -3302,6 +3302,7 @@ private:
   VkDevice device{};
   VkQueue queue{};
   VkPhysicalDeviceFeatures enabled_device_features_{};
+  std::uint32_t instance_api_version_{};
   std::vector<std::string> enabled_device_extensions_;
   unsigned family{}, width{}, height{}, descriptorCapacity{};
   bool rgba{};
@@ -4948,11 +4949,12 @@ public:
     unsigned queue_family_index;
     PFN_vkGetDeviceProcAddr get_device_proc_addr;
     VkPhysicalDeviceFeatures enabled_features;
+    std::uint32_t instance_api_version;
     std::vector<std::string> enabled_extensions;
   };
   VulkanDeviceForTest vulkan_device_for_test() const {
     return {instance, gpu, device, queue, family, f.vkGetDeviceProcAddr,
-            enabled_device_features_, enabled_device_extensions_};
+            enabled_device_features_, instance_api_version_, enabled_device_extensions_};
   }
   bool device_fault_enabled_for_test() const { return device_fault_info_ != DeviceFaultInfoFn{}; }
   // #521 test switch MW3_TEST_DEVICE_LOST: from this long after the call, the
@@ -5072,7 +5074,8 @@ private:
     VkApplicationInfo app{};
     app.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
     app.pApplicationName = "MW34 Direct3D scene renderer";
-    app.apiVersion = VK_API_VERSION_1_1;
+    instance_api_version_ = VK_API_VERSION_1_1;
+    app.apiVersion = instance_api_version_;
     VkInstanceCreateInfo ici{};
     ici.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
     ici.pApplicationInfo = &app;
