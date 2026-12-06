@@ -364,11 +364,16 @@ inline const std::vector<Definition> &catalog() {
         result.push_back(std::move(copied));
         return;
       }
-      throw std::logic_error("Authenticated APC alias has no reviewed definition");
+      throw std::logic_error("Authenticated fixture alias has no reviewed definition");
     };
     alias(0xc71e4fe58b74e99fULL, 32, 32, 0x6002a710ed9a5078ULL);
     alias(0xd1e81e3ebc8310d6ULL, 32, 64, 0xff2aeda64037f55eULL);
     alias(0x5c23fe54ee2e937dULL, 64, 64, 0x7b21b87f1c592187ULL);
+    // Training HD resamples preserve the reviewed normalized fixture UVs.
+    alias(0x90207ac47570547fULL, 1024, 2048, 0x08da7b673422c96dULL);
+    alias(0x1c552d9c058a3e17ULL, 2048, 1024, 0xd3fa37f5f75e18b3ULL);
+    alias(0xaeccfe45386ac92eULL, 2048, 2048, 0xbbed7c2cc25ac517ULL);
+    alias(0xe93576a81f819cb2ULL, 2048, 2048, 0xf30e2d1ae6cff8c2ULL);
     return result;
   }();
   return definitions;
