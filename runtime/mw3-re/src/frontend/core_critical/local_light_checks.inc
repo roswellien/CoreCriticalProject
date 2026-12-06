@@ -9,6 +9,65 @@ void check_local_light_core() {
   using namespace std;
 
   {
+    // #859: a vertex the effect lighting can't place is reported, not thrown, so the
+    // callers can skip one draw instead of ending the game.
+    const array<float, 6> projection{1, 400, 400, 320, 240, 1000};
+    const array<float, 12> identity{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0};
+    const float nan = numeric_limits<float>::quiet_NaN();
+    const float inf = numeric_limits<float>::infinity();
+    Point out{9, 9, 9};
+    for (float depth : {0.0f, -1.0f, nan, inf})
+      require(try_reconstruct(320, 240, depth, projection, identity, out) ==
+                  PlaceFailure::projection,
+              "A bad depth was not reported as an invalid projection");
+    for (float bad : {nan, inf}) {
+      require(try_reconstruct(bad, 240, 0.5f, projection, identity, out) ==
+                  PlaceFailure::projection,
+              "A bad screen x was not reported as an invalid projection");
+      require(try_reconstruct(320, bad, 0.5f, projection, identity, out) ==
+                  PlaceFailure::projection,
+              "A bad screen y was not reported as an invalid projection");
+    }
+    require(try_reconstruct(320, 240, 1e-9f, projection, identity, out) ==
+                PlaceFailure::outside_world,
+            "A point past the supported world was not reported");
+    require(out == Point{9, 9, 9}, "A failed placement wrote its output point");
+    require(try_reconstruct(320, 240, 0.5f, projection, identity, out) == PlaceFailure::none &&
+                out == Point{0, 0, 2} && out == reconstruct(320, 240, 0.5f, projection, identity),
+            "A good vertex was not placed where reconstruct places it");
+
+    auto throws = [&](float depth, const string &expected) {
+      try {
+        (void)reconstruct(320, 240, depth, projection, identity);
+      } catch (const runtime_error &error) {
+        return expected == error.what();
+      }
+      return false;
+    };
+    require(throws(0, "Invalid effect source projection"),
+            "reconstruct lost its invalid projection message");
+    require(throws(1e-9f, "Effect source position outside supported world"),
+            "reconstruct lost its outside world message");
+
+    SkipReport report;
+    const bool a1 = report.first("a"), a2 = report.first("a"), a3 = report.first("a");
+    const bool b1 = report.first("b");
+    require(a1 && !a2 && !a3 && b1 && report.count() == 4,
+            "SkipReport did not log once per texture while counting every skip");
+
+    const string message =
+        skip_message("weapon-glow", "laser", 2, 4, 1.5f, 2.5f, -1.0f, PlaceFailure::projection);
+    require(message.find("site weapon-glow") != string::npos &&
+                message.find("texture laser") != string::npos &&
+                message.find("vertex 2 of 4") != string::npos &&
+                message.find("sz -1") != string::npos &&
+                message.find("invalid projection") != string::npos &&
+                message.ends_with("); it is left out of the effect lighting "
+                                  "(logged once per texture)\n"),
+            "The skip warning lost the site, texture, vertex values, failure kind or ending");
+  }
+
+  {
     auto parse = [](const char *text) {
       std::istringstream stream(text);
       return platform::HeadlightBinding::read(stream, zin::kKeys);
