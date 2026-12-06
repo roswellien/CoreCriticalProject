@@ -1423,6 +1423,8 @@ public:
     for (const auto &[image, owner] : prepared_skin_owners_)
       if (owner.expired())
         ++pending;
+    for (const auto &[image, owner] : prepared_skin_normal_owners_)
+      if (owner.expired()) ++pending;
     return pending;
   }
   std::array<float, 6> last_model_projection_for_test() const {
@@ -2157,14 +2159,33 @@ private:
     }
   }
 
-  int32_t prepared_normal(const ::platform::prepared::NormalImage &image) {
-    const auto found = prepared_normals_.find(&image);
+  int32_t prepared_normal(const ::platform::prepared::NormalImage &image,
+      const std::shared_ptr<const ::platform::prepared::Textures> &owner = {}) {
+    auto found = prepared_normals_.find(&image);
+    const auto prior_owner = prepared_skin_normal_owners_.find(&image);
+    // Cache eviction can reuse an image address before the current scene ends. An expired
+    // skin owner means the cached slot holds an evicted skin's pixels, so it is retired even
+    // when the caller is a model normal (null owner); comparing two null owners would
+    // otherwise treat the stale slot as a match.
+    const auto prior_skin = prior_owner == prepared_skin_normal_owners_.end()
+                                ? nullptr
+                                : prior_owner->second.lock();
+    const bool stale_skin_slot = found != prepared_normals_.end() &&
+                                 prior_owner != prepared_skin_normal_owners_.end() &&
+                                 (!prior_skin || prior_skin != owner);
+    if (stale_skin_slot) {
+      retiring_skin_textures_.push_back(found->second);
+      prepared_normals_.erase(found);
+      prepared_skin_normal_owners_.erase(prior_owner);
+      found = prepared_normals_.end();
+    }
     if (found != prepared_normals_.end())
       return found->second;
     const auto handle = create_sourced_texture(
         int(image.width), int(image.height),
         reinterpret_cast<const uint8_t *>(image.pixels.data()), vk::TextureSource::normal);
     prepared_normals_.emplace(&image, handle);
+    if (owner) prepared_skin_normal_owners_.emplace(&image, owner);
     return handle;
   }
 
@@ -2751,6 +2772,19 @@ private:
       }
       it = prepared_skin_owners_.erase(it);
     }
+    for (auto it = prepared_skin_normal_owners_.begin();
+         it != prepared_skin_normal_owners_.end();) {
+      if (!it->second.expired()) {
+        ++it;
+        continue;
+      }
+      const auto normal = prepared_normals_.find(it->first);
+      if (normal != prepared_normals_.end()) {
+        release_texture(normal->second);
+        prepared_normals_.erase(normal);
+      }
+      it = prepared_skin_normal_owners_.erase(it);
+    }
     for (const auto handle : retiring_skin_textures_)
       release_texture(handle);
     retiring_skin_textures_.clear();
@@ -2846,7 +2880,7 @@ private:
     draw.texture = int(bind_texture(texture, false));
     if (source.normal && lighting_.normals)
       draw.normal_texture =
-          int(bind_texture(prepared_normal(*source.normal), false));
+          int(bind_texture(prepared_normal(*source.normal, source.normal_owner), false));
     scene_.vertices.insert(scene_.vertices.end(), staged->vertices.begin(),
                            staged->vertices.end());
     cpu_clipped_triangles_ += staged->clipped_triangles;
@@ -3447,7 +3481,7 @@ private:
               }
               preload_texture_handle(handle, PreloadTextureStage::prepared, pending_receipts);
             }
-          // A selected skin replaces the primary albedos at draw time. Resolve it
+          // A selected skin replaces primary albedo and optional normals. Resolve it
           // through the same skin cache and prepared texture slots the draw uses,
           // so its first appearance reuses these uploads. A missing or invalid
           // skin resolves to nothing and draws the primary set warmed above.
@@ -3456,13 +3490,15 @@ private:
             for (const auto skin_index : selected_skins->second) {
               if (renderer_->preload_stopped())
                 break;
-              std::shared_ptr<const ::platform::prepared::Textures> skin;
+              std::shared_ptr<const PreparedSkinVisual> visual;
               {
                 mw34::timing::ScopedDuration cpu_timer(prepared_cpu_target);
-                skin = prepared_.resolve_skin(asset, skin_index);
+                visual = prepared_.resolve_skin_visual(asset, skin_index);
               }
-              if (!skin)
+              if (!visual)
                 continue;
+              const std::shared_ptr<const ::platform::prepared::Textures> skin(
+                  visual, &visual->textures);
               std::set<std::uint32_t> bound_images(skin->bindings.begin(), skin->bindings.end());
               for (const auto image_index : bound_images) {
                 if (renderer_->preload_stopped())
@@ -3474,6 +3510,23 @@ private:
                 }
                 preload_texture_handle(handle, PreloadTextureStage::prepared, pending_receipts);
                 ++albedos;
+              }
+              if (lighting_.enabled && lighting_.normals) {
+                const auto &bindings = visual->normals.bindings;
+                const std::set<std::uint32_t> bound_normals(bindings.begin(), bindings.end());
+                for (const auto normal_index : bound_normals) {
+                  if (renderer_->preload_stopped())
+                    break;
+                  if (normal_index == ::platform::prepared::no_normal)
+                    continue;
+                  int32_t handle;
+                  {
+                    mw34::timing::ScopedDuration cpu_timer(prepared_cpu_target);
+                    handle = prepared_normal(visual->normals.images.at(normal_index), skin);
+                  }
+                  preload_texture_handle(handle, PreloadTextureStage::prepared, pending_receipts);
+                  ++normals;
+                }
               }
             }
         }
@@ -3750,6 +3803,8 @@ private:
   std::map<const ::platform::prepared::Image *, int32_t> prepared_textures_;
   std::map<const ::platform::prepared::Image *,
            std::weak_ptr<const ::platform::prepared::Textures>> prepared_skin_owners_;
+  std::map<const ::platform::prepared::NormalImage *,
+           std::weak_ptr<const ::platform::prepared::Textures>> prepared_skin_normal_owners_;
   // Stale alternate skin slots, released by retire_skin_textures at the next scene boundary.
   std::vector<int32_t> retiring_skin_textures_;
   std::map<const ::platform::prepared::NormalImage *, int32_t>
