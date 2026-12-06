@@ -562,7 +562,7 @@ static void check_pack_visuals(const std::string &rework_case = "") {
     auto skin = Json{{"kind", "skin"},
                      {"target", "mech-model:authored"},
                      {"name", "Paint"},
-                     {"files", {{"textures", "skin.tex"}, {"normals", "model.nrm"}}}};
+                     {"files", {{"textures", "skin.tex"}, {"normals", "skin.nrm"}}}};
     const auto mesh_bytes = prepared_fixture::mesh(2);
     std::istringstream mesh_input(mesh_bytes);
     const auto mesh = platform::prepared::read_mesh(mesh_input);
@@ -585,11 +585,18 @@ static void check_pack_visuals(const std::string &rework_case = "") {
         }
         return out.value;
     };
+    auto skin_normal_bytes = prepared_fixture::normals();
+    skin_normal_bytes[52] = 2;
+    skin_normal_bytes += skin_normal_bytes.substr(skin_normal_bytes.size() - 4);
+    const auto skin_normal_hash = mw34::materials::normal_hash(skin_normal_bytes.data() + 68, 8);
+    for (unsigned byte = 0; byte != 8; ++byte)
+        skin_normal_bytes[60 + byte] = char(skin_normal_hash >> (byte * 8));
     const std::map<std::string, std::string> payloads{{"close.bwtex", lod_textures(false)},
                                                       {"far.bwtex", lod_textures(true)},
                                                       {"model.mesh", mesh_bytes},
                                                       {"model.tex", prepared_fixture::textures()},
                                                       {"model.nrm", prepared_fixture::normals()},
+                                                      {"skin.nrm", skin_normal_bytes},
                                                       {"model.sfm", materials},
                                                       {"skin.tex", prepared_fixture::textures()},
                                                       {"registry.json", "{}"},
@@ -622,6 +629,109 @@ static void check_pack_visuals(const std::string &rework_case = "") {
     };
 #include "pack_visual_rework_checks.inc"
 #include "pack_visual_review_checks.inc"
+    // Exercise the real registered catalogue, lazy cache and draw for both LODs.
+    if (rework_case.empty() || rework_case.rfind("skin_lod_normals_", 0) == 0) {
+        for (const auto *name : {"pair", "legacy", "fallback", "fallback_far", "absent",
+                                 "absent_far", "bad", "bad_far", "bytes"}) {
+            if (!rework_case.empty() && rework_case != std::string("skin_lod_normals_") + name)
+                continue;
+            reset_catalog();
+            const std::string test_case(name);
+            const bool missing_lod = test_case == "fallback" || test_case == "fallback_far";
+            const int source_lod = test_case == "fallback_far" ? 1 : 0;
+            int absent_lod = -1, bad_lod = -1;
+            if (test_case == "absent") absent_lod = 0;
+            if (test_case == "absent_far") absent_lod = 1;
+            if (test_case == "bad") bad_lod = 0;
+            if (test_case == "bad_far") bad_lod = 1;
+            const auto normal_lod_for = [&](int lod) {
+                if (missing_lod) return source_lod;
+                if (test_case == "legacy") return 0;
+                return lod;
+            };
+            auto near_model = model, far_model = model;
+            near_model["files"].erase("materials");
+            far_model = near_model;
+            far_model["lod"] = 1;
+            auto near_skin = skin, far_skin = skin;
+            near_skin["lod"] = 0;
+            far_skin["lod"] = 1;
+            near_skin["files"]["normals"] = "near.nrm";
+            far_skin["files"]["normals"] = "far.nrm";
+            if (absent_lod >= 0) (absent_lod ? far_skin : near_skin)["files"].erase("normals");
+            if (bad_lod >= 0) (bad_lod ? far_skin : near_skin)["files"]["normals"] = "bad.nrm";
+            if (test_case == "legacy") near_skin.erase("lod");
+            Json bindings = Json::array({near_model, far_model});
+            if (!missing_lod || source_lod == 0) bindings.push_back(near_skin);
+            if ((missing_lod && source_lod == 1) || (!missing_lod && test_case != "legacy"))
+                bindings.push_back(far_skin);
+            auto document = write_pack("skin-normals", bindings);
+            const auto normal_bytes = [](uint32_t pixel, bool wrong_size = false) {
+                auto bytes = prepared_fixture::normals(pixel);
+                // Albedo fixture is 2 x 1. Preserve BWNRM2 content validation.
+                bytes[52] = wrong_size ? 1 : 2;
+                if (!wrong_size) bytes += bytes.substr(bytes.size() - 4);
+                const auto hash = mw34::materials::normal_hash(bytes.data() + 68, bytes.size() - 68);
+                for (unsigned i = 0; i != 8; ++i) bytes[60 + i] = char(hash >> (i * 8));
+                return bytes;
+            };
+            review_store(document, "skin-normals", "near.nrm", normal_bytes(0xffff80ff));
+            review_store(document, "skin-normals", "far.nrm", normal_bytes(0xffff0080));
+            review_store(document, "skin-normals", "bad.nrm", normal_bytes(0xffff80ff, true));
+            sdlfe::CoreCriticalAssets options;
+            std::vector<std::string> messages;
+            register_selected_pack_visuals(directory.string(), {"skin-normals"}, {}, options, messages);
+            const auto &record = platform::prepared::configured_skin_catalog()->front();
+            for (int lod = 0; lod != 2; ++lod) {
+                const int normal_lod = normal_lod_for(lod);
+                std::string file = normal_lod ? "far.nrm" : "near.nrm";
+                if (lod == bad_lod) file = "bad.nrm";
+                const auto expected = lod == absent_lod ? std::string{} :
+                    (directory / "skin-normals" / file).generic_string();
+                require(record.normals[lod] == expected,
+                        "Skin registration lost the winning LOD normal companion");
+            }
+            cc_mw3_re::PreparedModels loaded(options);
+            require(loaded.skin_cache_bytes() == 0, "Skin normals decoded eagerly");
+            cc_mw3_re::PreparedModelDraw retained;
+            for (int lod = 0; lod != 2; ++lod) {
+                prepared_fixture::DonorTree tree("", false);
+                tree.asset->name = lod ? "mech_authored_1.flt" : "mech_authored.flt";
+                const auto primary = loaded.draw(tree.context());
+                tree.controls.at("panel")->prepared_skin_index = -2;
+                cc_mw3_re::PreparedModelDraw selected;
+                const auto warning = capture_visual_stderr([&] { selected = loaded.draw(tree.context()); });
+                require(selected.batches.size() == 1, "Skin normal fixture did not draw");
+                const auto &batch = selected.batches[0];
+                if (lod == bad_lod) {
+                    require(!batch.texture_owner && batch.normal == primary.batches[0].normal &&
+                                warning.find("normal-map/albedo dimensions mismatch") != std::string::npos,
+                            "Bad skin normals were not refused with a clear dimensions message");
+                } else if (lod == absent_lod) {
+                    require(batch.texture_owner && batch.normal == primary.batches[0].normal,
+                            "Skin without normals did not retain model normals");
+                } else {
+                    const int normal_lod = normal_lod_for(lod);
+                    const uint32_t pixel = normal_lod ? 0xffff0080 : 0xffff80ff;
+                    require(batch.texture_owner && batch.normal && batch.normal->pixels[0] == pixel,
+                            "Registered skin normals did not reach the selected LOD draw");
+                }
+                if (test_case == "bytes") {
+                    // One texture binding + 2 RGB565 pixels + one normal binding + 2 RGBA pixels.
+                    require(loaded.skin_cache_bytes() == size_t(20),
+                            "Skin cache omitted normal bindings or pixels from its byte budget");
+                    loaded.set_skin_cache_budget_for_test(1);
+                    if (!lod) retained = selected;
+                    else require(loaded.skin_cache_evictions() == 1 &&
+                                     retained.batches[0].normal->pixels[0] == 0xffff80ff,
+                                 "Skin normal pixels died with cache eviction");
+                }
+            }
+            std::printf("ok pack_visuals_skin_lod_normals_%s\n", name);
+        }
+        reset_catalog();
+        if (!rework_case.empty()) return;
+    }
     const auto check_skin_lod = [&](const std::string &test_case) {
         auto close = skin, distant_skin = skin, legacy = skin;
         close["lod"] = 0;
@@ -698,8 +808,8 @@ static void check_pack_visuals(const std::string &rework_case = "") {
             write_pack("pair", Json::array({distant_skin, close})); // Array order cannot decide LOD.
             run({"pair"}, "pair", "close.bwtex", "pair", "far.bwtex");
         } else if (test_case == "legacy") {
-            write_pack("legacy", Json::array({legacy}));
-            run({"legacy"}, "legacy", "far.bwtex", "legacy", "far.bwtex");
+            write_pack("lod-legacy", Json::array({legacy}));
+            run({"lod-legacy"}, "lod-legacy", "far.bwtex", "lod-legacy", "far.bwtex");
         } else if (test_case == "fallback") {
             write_pack("close", Json::array({close}));
             run({"close"}, "close", "close.bwtex", "close", "close.bwtex", 1);
@@ -758,17 +868,19 @@ static void check_pack_visuals(const std::string &rework_case = "") {
     require(log_count(log, "second:") == 1 &&
                 log_count(log, "first selection from first wins") == 1,
             "Losing pack was not logged exactly once");
-    require(log_count(log, "catalogue has no per-skin normal slot") == 1,
-            "Skin normal gap was silently accepted");
+    require(log_count(log, "normals ignored") == 0,
+            "Registered skin normals still emit the retired ignored warning");
     const auto catalog = platform::prepared::configured_skin_catalog();
     require(catalog->size() == 1 && catalog->front().chassis == "authored" &&
                 catalog->front().name == "Paint" &&
                 catalog->front().textures[0] == path("first", "skin.tex") &&
-                catalog->front().textures[1] == path("first", "skin.tex"),
+                catalog->front().textures[1] == path("first", "skin.tex") &&
+                catalog->front().normals[0] == path("first", "skin.nrm") &&
+                catalog->front().normals[1] == path("first", "skin.nrm"),
             "Pack skins did not use the shared model-keyed catalogue");
     register_selected_pack_visuals("", {}, {}, explicit_options, log);
     auto explicit_catalog = *catalog;
-    for (auto &record : explicit_catalog) record.pack_files = {};
+    for (auto &record : explicit_catalog) { record.pack_files = {}; record.normals = {}; }
     platform::prepared::configured_skin_catalog() =
         std::make_shared<const platform::prepared::SkinCatalog>(std::move(explicit_catalog));
     const auto pack_files = pack_options.models.front().pack_source->files;

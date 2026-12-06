@@ -1423,6 +1423,8 @@ public:
     for (const auto &[image, owner] : prepared_skin_owners_)
       if (owner.expired())
         ++pending;
+    for (const auto &[image, owner] : prepared_skin_normal_owners_)
+      if (owner.expired()) ++pending;
     return pending;
   }
   std::array<float, 6> last_model_projection_for_test() const {
@@ -2157,14 +2159,25 @@ private:
     }
   }
 
-  int32_t prepared_normal(const ::platform::prepared::NormalImage &image) {
-    const auto found = prepared_normals_.find(&image);
+  int32_t prepared_normal(const ::platform::prepared::NormalImage &image,
+      const std::shared_ptr<const ::platform::prepared::Textures> &owner = {}) {
+    auto found = prepared_normals_.find(&image);
+    const auto prior_owner = prepared_skin_normal_owners_.find(&image);
+    // Cache eviction can reuse an image address before the current scene ends.
+    if (found != prepared_normals_.end() && prior_owner != prepared_skin_normal_owners_.end() &&
+        prior_owner->second.lock() != owner) {
+      retiring_skin_textures_.push_back(found->second);
+      prepared_normals_.erase(found);
+      prepared_skin_normal_owners_.erase(prior_owner);
+      found = prepared_normals_.end();
+    }
     if (found != prepared_normals_.end())
       return found->second;
     const auto handle = create_sourced_texture(
         int(image.width), int(image.height),
         reinterpret_cast<const uint8_t *>(image.pixels.data()), vk::TextureSource::normal);
     prepared_normals_.emplace(&image, handle);
+    if (owner) prepared_skin_normal_owners_.emplace(&image, owner);
     return handle;
   }
 
@@ -2751,6 +2764,18 @@ private:
       }
       it = prepared_skin_owners_.erase(it);
     }
+    for (auto it = prepared_skin_normal_owners_.begin(); it != prepared_skin_normal_owners_.end();) {
+      if (!it->second.expired()) {
+        ++it;
+        continue;
+      }
+      const auto normal = prepared_normals_.find(it->first);
+      if (normal != prepared_normals_.end()) {
+        release_texture(normal->second);
+        prepared_normals_.erase(normal);
+      }
+      it = prepared_skin_normal_owners_.erase(it);
+    }
     for (const auto handle : retiring_skin_textures_)
       release_texture(handle);
     retiring_skin_textures_.clear();
@@ -2846,7 +2871,7 @@ private:
     draw.texture = int(bind_texture(texture, false));
     if (source.normal && lighting_.normals)
       draw.normal_texture =
-          int(bind_texture(prepared_normal(*source.normal), false));
+          int(bind_texture(prepared_normal(*source.normal, source.normal_owner), false));
     scene_.vertices.insert(scene_.vertices.end(), staged->vertices.begin(),
                            staged->vertices.end());
     cpu_clipped_triangles_ += staged->clipped_triangles;
@@ -3750,6 +3775,8 @@ private:
   std::map<const ::platform::prepared::Image *, int32_t> prepared_textures_;
   std::map<const ::platform::prepared::Image *,
            std::weak_ptr<const ::platform::prepared::Textures>> prepared_skin_owners_;
+  std::map<const ::platform::prepared::NormalImage *,
+           std::weak_ptr<const ::platform::prepared::Textures>> prepared_skin_normal_owners_;
   // Stale alternate skin slots, released by retire_skin_textures at the next scene boundary.
   std::vector<int32_t> retiring_skin_textures_;
   std::map<const ::platform::prepared::NormalImage *, int32_t>
