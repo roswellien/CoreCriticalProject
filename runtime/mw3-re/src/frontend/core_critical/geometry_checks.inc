@@ -185,7 +185,7 @@ void check_radial_world_visibility() {
     namespace vk = mw34::vkscene;
     constexpr unsigned width = 640, height = 480;
     constexpr unsigned range = 1600;
-    enum class Sample { world, sky, haze, crossing, layered, zoom };
+    enum class Sample { world, tinted, sky, haze, crossing, layered, zoom };
     std::vector<std::uint16_t> reference_color, reference_depth;
     for (const unsigned scale : {100u, 75u}) {
         cc_mw3_re::RendererBridgeConfig config;
@@ -217,6 +217,17 @@ void check_radial_world_visibility() {
             draw.push.target[2] = .5f;
             draw.push.mode[0] = 2;
             draw.push.mode[1] = draw.push.mode[2] = 2;
+            if (sample == Sample::tinted) {
+                draw.push.mode[0] |= 128U | 32U;
+                draw.push.mode[3] = 5U | (128U << 8);
+                // A red tint preserves the existing surface-color check.
+                draw.push.mode[1] = 0x0000ffU;
+                // As a float this is about 0.5, a normal tint weight. As an alpha
+                // operation it is SUBTRACT (10) of diffuse from diffuse: alpha 0
+                // discards every pixel, so a replay misreading mode.z covers nothing.
+                // The vertices have alpha 0xff, so correct replay keeps world coverage.
+                draw.push.mode[2] = 0x3f00000aU;
+            }
             draw.scissor = {{0,0}, {width,height}};
             draw.native_sky = sample == Sample::sky;
             draw.sky = sample == Sample::haze ? 3 : 0;
@@ -330,7 +341,11 @@ void check_radial_world_visibility() {
             return drawn;
         };
         for (float angle : {0.f, .7f}) {
-            require(sample(1150, angle) == width * height, "Near terrain lost radial coverage");
+            const unsigned world_coverage = sample(1150, angle);
+            require(world_coverage == width * height, "Near terrain lost radial coverage");
+            const unsigned tinted_coverage = sample(1150, angle, Sample::tinted);
+            require(tinted_coverage > 0 && tinted_coverage == world_coverage,
+                    "Tinted draw lost coverage in world coverage replay");
             const unsigned retained = sample(1530, angle);
             require(retained >= width * height * .115f && retained <= width * height * .135f, "1530 m coverage should be about 12 percent");
             require(sample(1620, angle) == 0, "Beyond-range world geometry still writes depth");

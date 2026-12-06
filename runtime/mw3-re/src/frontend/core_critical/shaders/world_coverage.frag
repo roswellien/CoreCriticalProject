@@ -14,8 +14,10 @@ layout(location=10) in vec4 fogFactors;
 layout(set=0,binding=0) uniform sampler2D image;
 layout(set=0,binding=1) uniform sampler2D reconstructedWorld;
 layout(location=0) out vec4 result;
-// mode.x flags: 1 flat, 2 perspective, 4 textured, 8 specular, 16 fog, 32 alpha test.
+// mode.x flags: 1 flat, 2 perspective, 4 textured, 8 specular, 16 fog, 32 alpha test,
+// 128 damage tint, 512 textured alpha for tinted draws.
 // mode.y colour op | arg1 << 8 | arg2 << 16; mode.z alpha op | arg1 << 8 | arg2 << 16;
+// With tint, mode.y/z hold the RGB8 tint colour and float tint weight instead.
 // mode.w alpha function | reference << 8.
 layout(push_constant) uniform Push { vec4 target; vec4 fogColor; vec4 factor; uvec4 mode; } draw;
 vec4 diffuse, specular, texel;
@@ -60,9 +62,12 @@ void shadeScene() {
     }
     vec2 uv = (flags & 2u) != 0u ? uvPerspective : uvAffine;
     texel = (flags & 4u) != 0u ? texture(image, uv) : vec4(1.0);
-    // Tinted world draws store their blend weight in mode.z, but renderer setup
-    // pins world scale to 100%, so they never enter this coverage replay pass.
-    float alpha = operation(draw.mode.z).a;
+    // Match d3d_scene.frag and sun_scene.frag so the same pixels pass the alpha
+    // test in both the shading pass and this coverage replay.
+    bool tinted = (flags & 128u) != 0u;
+    uint alphaOperation = tinted ? ((flags & 512u) != 0u ? (2u | (2u << 8)) : 2u)
+                                 : draw.mode.z;
+    float alpha = operation(alphaOperation).a;
     if ((flags & 32u) != 0u) {
         uint f = draw.mode.w & 255u;
         float r = float((draw.mode.w >> 8) & 255u) / 255.0;
