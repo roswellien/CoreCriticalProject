@@ -19,6 +19,7 @@
 #include "mech3/mech_names.h"
 #include "mech3/mod_campaign.h"
 #include "mech3/mods.h"
+#include "upgrades/hud/hud_startup.h"
 #include "upgrades/mods/campaign_entries.h"
 #include "upgrades/mods/content_io.h"
 #include "upgrades/mods/found_worlds.h"
@@ -522,10 +523,23 @@ void sort_unique(Json &values) {
 } // namespace
 
 std::string content_report(const std::string &install, const std::string &write_dir,
-                           const std::string &library, const std::string &runtime_version) {
+                           const std::string &library, const std::string &runtime_version,
+                           const ContentReportOptions &options) {
     if (install.empty() || write_dir.empty() || library.empty())
         throw std::runtime_error(
             "--content-report requires --install, --write-dir and --pack-library folders");
+    if (options.hud_mode != "original" && options.hud_mode != "core-critical")
+        throw std::runtime_error("--cc-hud supports original or core-critical");
+    if (options.game_mode != "single" && options.game_mode != "network")
+        throw std::runtime_error("--game-mode supports single or network");
+    if (options.entry.empty() || options.entry.size() > 80)
+        throw std::runtime_error("--entry requires a non-empty entry id up to 80 characters");
+    if (options.hud_artwork.size() > kContentReportLegacyHudInputsLimit)
+        throw std::runtime_error(
+            "--cc-hud-artwork accepts at most 64 standalone legacy inputs");
+    for (const auto &location : options.hud_artwork)
+        if (location.empty())
+            throw std::runtime_error("--cc-hud-artwork requires a non-empty path");
     std::error_code ec;
     if (!fs::is_directory(fs::u8path(install), ec) || ec)
         throw std::runtime_error("the content report install folder is missing or unreadable");
@@ -623,18 +637,6 @@ std::string content_report(const std::string &install, const std::string &write_
         if (source.limited) {
             sources.push_back(std::move(source));
             continue;
-        }
-        for (const auto &player : sources) {
-            if (player.value["origin"] != "player-mod")
-                continue;
-            if (content_io::lower(player.value["id"].get<std::string>()) == source.pack.id) {
-                source.value["used"] = false;
-                source.value["problems"].push_back(issue(
-                    "pack-id-clash", "error",
-                    "The pack id is also a player mod folder; the player mod takes precedence.",
-                    "pack.json"));
-                break;
-            }
         }
         sources.push_back(std::move(source));
     }
@@ -778,40 +780,43 @@ std::string content_report(const std::string &install, const std::string &write_
             }
         }
     }
-    // Dependencies may themselves become unusable, so propagate that fact until
-    // no source changes. This also makes the answer independent of folder order.
-    const auto resolve_dependencies = [&] {
-        bool changed = true;
-        while (changed) {
-            changed = false;
-            for (auto &source : sources) {
-                if (!source.value["used"].get<bool>())
-                    continue;
-                for (const auto &need : source.pack.dependencies) {
-                    if (need.optional)
-                        continue;
-                    const auto found =
-                        std::find_if(sources.begin(), sources.end(), [&](const Source &other) {
-                            return other.value["origin"] == "pack" && other.pack.id == need.id;
-                        });
-                    if (found == sources.end() || !on(*found) ||
-                        (!need.min_version.empty() &&
-                         upgrades::update::compare_versions(found->pack.version, need.min_version) <
-                             0)) {
-                        source.value["used"] = false;
-                        source.value["problems"].push_back(issue(
-                            "pack-dependency-missing", "error",
-                            "A required pack is absent, off, unusable or older than the required "
-                            "version.",
-                            "pack.json"));
-                        changed = true;
-                        break;
-                    }
-                }
+    // Shared player-mod clash check and required-dependency fixpoint (contract 2).
+    std::set<std::string> player_mod_ids_lower;
+    for (const auto &source : sources)
+        if (source.value["origin"] == "player-mod")
+            player_mod_ids_lower.insert(content_io::lower(source.value["id"].get<std::string>()));
+    const auto resolve_dependencies = [&](bool check_clashes) {
+        std::vector<size_t> pack_indices;
+        std::vector<PackEligibilityInput> eligibility_inputs;
+        for (size_t i = 0; i < sources.size(); ++i) {
+            const auto &source = sources[i];
+            if (source.value["origin"] != "pack")
+                continue;
+            PackEligibilityInput input;
+            input.id = source.pack.id;
+            input.version = source.pack.version;
+            input.usable = source.value["used"].get<bool>();
+            input.has_gameplay = !source.pack.gameplay_root.empty();
+            input.selected = source.selected;
+            input.gameplay_on = source.owns_entry || !source.value["ticked_for"].empty();
+            input.dependencies = source.pack.dependencies;
+            pack_indices.push_back(i);
+            eligibility_inputs.push_back(std::move(input));
+        }
+        const auto results = resolve_pack_eligibility(
+            eligibility_inputs, check_clashes ? player_mod_ids_lower : std::set<std::string>{});
+        for (size_t k = 0; k < pack_indices.size(); ++k) {
+            auto &source = sources[pack_indices[k]];
+            if (!results[k].usable && source.value["used"].get<bool>()) {
+                source.value["used"] = false;
+                for (const auto &problem : results[k].problems)
+                    source.value["problems"].push_back(issue(problem.code, problem.severity,
+                                                             problem.message, problem.file,
+                                                             problem.line));
             }
         }
     };
-    resolve_dependencies();
+    resolve_dependencies(true);
     std::vector<std::string> roots;
     for (const auto &source : sources)
         if (source.mod && on(source))
@@ -843,7 +848,7 @@ std::string content_report(const std::string &install, const std::string &write_
              mod_needs_warnings(*source.mod, mods, {enabled.begin(), enabled.end()}))
             mod_problem(source, "mod-needs-warning", warning);
     }
-    resolve_dependencies();
+    resolve_dependencies(false);
     roots.clear();
     for (const auto &source : sources)
         if (source.mod && on(source))
@@ -886,12 +891,91 @@ std::string content_report(const std::string &install, const std::string &write_
             mod_problem(source, "mod-unreadable", "A visual target lookup is unreadable.", true);
         }
     }
-    resolve_dependencies();
+    resolve_dependencies(false);
     roots.clear();
     for (const auto &source : sources)
         if (source.mod && on(source))
             roots.push_back(source.mod->path);
     roots.push_back(install);
+    // Evaluate named and legacy HUD bindings once, reusing the already-read
+    // manifests and source admission facts without decoding pixels.
+    std::vector<HudInstalledPackRef> hud_pack_refs;
+    std::map<std::string, size_t> pack_source_by_folder;
+    for (size_t i = 0; i < sources.size(); ++i) {
+        auto &source = sources[i];
+        if (source.value["origin"] != "pack")
+            continue;
+        if (!source.folder_id.empty())
+            pack_source_by_folder[source.folder_id] = i;
+        if (source.limited)
+            continue;
+        const auto *owned_entry = find_entry(source.entries, options.entry);
+        const bool owns_context_entry = owned_entry && owned_entry->error.empty();
+        const bool ticked_for_context_entry = std::any_of(
+            source.value["ticked_for"].begin(), source.value["ticked_for"].end(),
+            [&](const Json &value) { return value == options.entry; });
+        HudInstalledPackRef ref;
+        ref.folder = source.value["location"].get<std::string>();
+        ref.installed_folder = source.folder_id;
+        ref.manifest = &source.pack;
+        ref.eligible = source.value["used"].get<bool>();
+        ref.gameplay_mounted = !source.pack.gameplay_root.empty() &&
+                               source.value["used"].get<bool>() &&
+                               (owns_context_entry || ticked_for_context_entry);
+        ref.budget = &source.budget;
+        hud_pack_refs.push_back(std::move(ref));
+    }
+    // Inventory admission asks whether gameplay is on for any entry. HUD context
+    // must instead apply the same dependency rule to this entry's mounted payloads.
+    if (library_complete && selection.present) {
+        const std::set<std::string> listed(selection.ids.begin(), selection.ids.end());
+        std::vector<PackEligibilityInput> hud_eligibility_inputs;
+        for (const auto &ref : hud_pack_refs) {
+            PackEligibilityInput input;
+            input.id = ref.manifest->id;
+            input.version = ref.manifest->version;
+            input.usable = ref.eligible;
+            input.has_gameplay = !ref.manifest->gameplay_root.empty();
+            input.selected = listed.count(ref.installed_folder) != 0;
+            input.gameplay_on = ref.gameplay_mounted;
+            input.dependencies = ref.manifest->dependencies;
+            hud_eligibility_inputs.push_back(std::move(input));
+        }
+        // Only the HUD candidates follow this entry-specific answer: contract 3 reports such a
+        // pack as `selected: false` / `not-selected`. Its problems stay out of the source rows,
+        // whose `used` and problems answer for any entry, so a pack usable for Instant Action
+        // is not reported broken just because the report's entry is the campaign.
+        const auto hud_eligibility = resolve_pack_eligibility(hud_eligibility_inputs);
+        for (size_t i = 0; i < hud_pack_refs.size(); ++i)
+            hud_pack_refs[i].eligible = hud_eligibility[i].usable;
+    }
+    const HudMode hud_mode =
+        options.hud_mode == "core-critical" ? HudMode::core_critical : HudMode::original;
+    const HudStartupResult hud_result = evaluate_hud_packs(
+        hud_pack_refs, selection, library_complete, hud_mode, options.entry, options.game_mode,
+        options.hud_artwork, /*inspect_legacy_sprites=*/false,
+        /*check_image_headers=*/hud_mode == HudMode::core_critical,
+        kHudDecodedLimit);
+    std::map<std::string, const HudPackRecords *> hud_packs_by_folder;
+    for (const auto &hud_pack : hud_result.packs) {
+        const auto found = pack_source_by_folder.find(hud_pack.installed_folder);
+        if (found != pack_source_by_folder.end() && !hud_pack.limit_error.empty()) {
+            reject_source_limit(sources[found->second], hud_pack.limit_error);
+            continue;
+        }
+        hud_packs_by_folder[hud_pack.installed_folder] = &hud_pack;
+    }
+    for (const auto &item : hud_result.resolution.problems) {
+        const auto found = pack_source_by_folder.find(item.source.installed_folder);
+        if (found == pack_source_by_folder.end())
+            continue;
+        auto &owner = sources[found->second];
+        if (owner.limited)
+            continue;
+        owner.value["problems"].push_back(issue(item.problem.code, item.problem.severity,
+                                                item.problem.message, item.problem.file,
+                                                item.problem.line));
+    }
     std::set<std::string> models, worlds, missions;
     for (int i = 0; i < kBuiltinMechs; ++i)
         models.insert(mech_model_name(i));
@@ -914,7 +998,11 @@ std::string content_report(const std::string &install, const std::string &write_
                 authored_skin_names[visual.target].insert(visual.name);
         std::map<std::string, size_t> next_skin_label;
         std::map<std::pair<std::string, std::string>, std::string> skin_labels;
-        for (const auto &visual : source.pack.visuals) {
+        const auto hud_pack_it = hud_packs_by_folder.find(source.folder_id);
+        const HudPackRecords *hud_pack =
+            hud_pack_it == hud_packs_by_folder.end() ? nullptr : hud_pack_it->second;
+        for (size_t visual_index = 0; visual_index < source.pack.visuals.size(); ++visual_index) {
+            const auto &visual = source.pack.visuals[visual_index];
             const size_t colon = visual.target.find(':');
             const std::string kind = visual.target.substr(0, colon);
             const std::string target =
@@ -1023,11 +1111,48 @@ std::string content_report(const std::string &install, const std::string &write_
                         record_item(visual.name, binding, lod);
                     }
                 }
+            } else if (visual.kind == "ui") {
+                const bool indexed_ui = visual.target == "game:mw3" && visual_index < 512;
+                const std::string binding_name =
+                    indexed_ui ? "game:mw3/ui/" + std::to_string(visual_index)
+                               : visual.target + "/ui";
+                std::string ui_profile = "unknown";
+                std::string ui_kind = "unknown";
+                if (hud_pack) {
+                    for (const auto &info : hud_pack->ui_bindings) {
+                        if (info.binding_index == visual_index) {
+                            ui_profile = info.ui_profile;
+                            ui_kind = info.ui_kind;
+                            break;
+                        }
+                    }
+                }
+                auto &binding_item =
+                    add_item(source, "visuals", binding_name, "", used, visual.kind, visual.target);
+                binding_item["ui_profile"] = ui_profile;
+                binding_item["ui_kind"] = ui_kind;
+                source.visual_records.push_back(
+                    {"visuals", Source::ItemKey{binding_name, "", visual.kind, visual.target, -1},
+                     "", used, textures});
+                if (hud_pack && indexed_ui) {
+                    for (const auto &registry : hud_pack->named_registries) {
+                        if (registry.binding_index != visual_index || !registry.valid)
+                            continue;
+                        for (const auto &record : registry.records) {
+                            if (!std::binary_search(hud_artwork_catalogue().begin(),
+                                                    hud_artwork_catalogue().end(), record.name))
+                                continue;
+                            const std::string artwork_name = "hud/artwork/" + record.name;
+                            auto &artwork_item = add_item(source, "visuals", artwork_name, "",
+                                                          used && record.valid, "ui", "game:mw3");
+                            artwork_item["binding"] = binding_name;
+                        }
+                    }
+                }
             } else {
                 const auto name = visual.target + "/" + visual.kind +
                                   (visual.kind == "model" ? "/" + std::to_string(visual.lod) : "");
-                // UI combines per image, so it has no first-wins binding key.
-                record_item(name, visual.kind == "ui" ? "" : name);
+                record_item(name, name);
             }
             if (source.value["used"].get<bool>() && !known)
                 source.value["problems"].push_back(issue(
@@ -1120,11 +1245,56 @@ std::string content_report(const std::string &install, const std::string &write_
         return std::make_pair(a.value["origin"], a.value["id"]) <
                std::make_pair(b.value["origin"], b.value["id"]);
     });
+    Json hud = {{"artwork", Json::array()}};
+    if (!hud_result.has_context) {
+        hud["resolution"] = "unavailable";
+    } else {
+        hud["resolution"] = hud_result.mode == HudMode::original ? "original" : "pending-draw";
+        Json context = {
+            {"mode", hud_result.mode == HudMode::original ? "original" : "core-critical"},
+            {"pack_order", hud_result.pack_order},
+            {"entry", bounded(hud_result.entry, 80)},
+            {"game_mode", hud_result.game_mode}};
+        if (!hud_result.standalone_legacy_inputs.empty()) {
+            Json legacy_inputs = Json::array();
+            for (const auto &location : hud_result.standalone_legacy_inputs)
+                legacy_inputs.push_back({{"location", location}});
+            context["legacy_inputs"] = std::move(legacy_inputs);
+        }
+        hud["context"] = std::move(context);
+    }
+    const std::string row_state = !hud_result.has_context ? "inventory"
+                                  : hud_result.mode == HudMode::original ? "original"
+                                                                         : "pending-draw";
+    for (const auto &row : hud_result.resolution.artwork) {
+        Json item = {{"key", row.name},
+                     {"name", "hud/artwork/" + row.name},
+                     {"state", row_state},
+                     {"candidates", Json::array()}};
+        for (const auto &candidate : row.candidates) {
+            Json candidate_json = {
+                {"pack_id", candidate.pack_id},
+                {"binding", "game:mw3/ui/" + std::to_string(candidate.binding_index)},
+                {"valid", candidate.valid},
+                {"reason", candidate.reason}};
+            if (candidate.selected.has_value())
+                candidate_json["selected"] = *candidate.selected;
+            item["candidates"].push_back(std::move(candidate_json));
+        }
+        if (row_state == "pending-draw" && row.named_winner.has_value()) {
+            item["named_winner"] = {
+                {"pack_id", row.named_winner->pack_id},
+                {"binding",
+                 "game:mw3/ui/" + std::to_string(row.named_winner->binding_index)}};
+        }
+        hud["artwork"].push_back(std::move(item));
+    }
     Json document = {
         {"report_version", "1.4"},
         {"game_id", "mw3"},
         {"runtime_version", bounded(runtime_version.empty() ? "unknown" : runtime_version, 40)},
         {"sources", Json::array()},
+        {"hud", std::move(hud)},
         {"problems", global_problems}};
     for (const auto &source : sources)
         document["sources"].push_back(source.value);
@@ -1139,23 +1309,43 @@ int content_report_command(int argc, char **argv, const std::string &runtime_ver
     if (!requested)
         return -1;
     try {
-        std::map<std::string, std::string> folders;
+        std::map<std::string, std::string> single_values;
+        ContentReportOptions options;
         for (int i = 1; i < argc; ++i) {
             const std::string argument = argv[i];
             if (argument == "--content-report")
                 continue;
-            if (argument != "--install" && argument != "--write-dir" &&
-                argument != "--pack-library")
+            if (argument == "--cc-hud-artwork") {
+                if (i + 1 >= argc || std::string(argv[i + 1]).rfind("--", 0) == 0)
+                    throw std::runtime_error("--cc-hud-artwork requires a path");
+                if (options.hud_artwork.size() >= kContentReportLegacyHudInputsLimit)
+                    throw std::runtime_error(
+                        "--cc-hud-artwork accepts at most 64 standalone legacy inputs");
+                options.hud_artwork.emplace_back(argv[++i]);
+                continue;
+            }
+            const bool known_single = argument == "--install" || argument == "--write-dir" ||
+                                      argument == "--pack-library" || argument == "--cc-hud" ||
+                                      argument == "--entry" || argument == "--game-mode";
+            if (!known_single)
                 throw std::runtime_error(
-                    "--content-report accepts only --install, --write-dir and --pack-library");
+                    "--content-report accepts only --install, --write-dir, --pack-library, "
+                    "--cc-hud, --entry, --game-mode and --cc-hud-artwork");
             if (i + 1 >= argc || std::string(argv[i + 1]).rfind("--", 0) == 0 ||
-                folders.count(argument))
+                single_values.count(argument))
                 throw std::runtime_error(
-                    "each content report folder argument needs one value and may appear only once");
-            folders[argument] = argv[++i];
+                    "each content report option needs one value and may appear only once");
+            single_values[argument] = argv[++i];
         }
-        const std::string document = content_report(folders["--install"], folders["--write-dir"],
-                                                    folders["--pack-library"], runtime_version);
+        if (const auto it = single_values.find("--cc-hud"); it != single_values.end())
+            options.hud_mode = it->second;
+        if (const auto it = single_values.find("--entry"); it != single_values.end())
+            options.entry = it->second;
+        if (const auto it = single_values.find("--game-mode"); it != single_values.end())
+            options.game_mode = it->second;
+        const std::string document = content_report(
+            single_values["--install"], single_values["--write-dir"],
+            single_values["--pack-library"], runtime_version, options);
         if (std::fwrite(document.data(), 1, document.size(), stdout) != document.size() ||
             std::fflush(stdout))
             return 1;

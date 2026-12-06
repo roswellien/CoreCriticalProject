@@ -3,6 +3,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
@@ -315,14 +316,10 @@ TEST(content_report_all_contract_examples_remain_reportable) {
                 } else if (code == "hud-artwork-duplicate" || code == "hud-name-unknown" ||
                            code == "hud-registry-invalid" || code == "hud-registry-unsupported" ||
                            code == "hud-resource-invalid") {
-                    // The runtime does not invoke the separate HUD registry reader.
-                    // Registry/record checks belong to its tests until task 6 wires
-                    // contextual HUD reporting; typed manifest faults above still apply.
                     EXPECT(report["report_version"] == "1.4");
-                    EXPECT(!report.contains("hud"));
-                    EXPECT(!has_code(report["sources"][0], code));
+                    EXPECT(report.contains("hud"));
+                    EXPECT(has_code(report["sources"][0], code));
                     EXPECT(report["sources"][0]["used"] == true);
-                    EXPECT(report["sources"][0]["problems"].empty());
                 } else {
                     EXPECT(has_code(report["sources"][0], code));
                 }
@@ -996,7 +993,14 @@ TEST(content_report_visuals_file_selection_order_and_schema) {
         EXPECT(source(report, "b")["problems"].empty());
         EXPECT(report["problems"].empty());
         EXPECT(report["sources"][0]["id"] == "a");
-        EXPECT(!report.contains("hud"));
+        EXPECT(report.contains("hud"));
+        if (row.text == nullptr) {
+            EXPECT(report["hud"]["resolution"] == "unavailable");
+            EXPECT(!report["hud"].contains("context"));
+        } else {
+            EXPECT(report["hud"]["resolution"] == "original");
+            EXPECT(report["hud"].contains("context"));
+        }
     }
 }
 
@@ -1357,7 +1361,10 @@ TEST(content_report_visuals_file_incomplete_library_walk) {
     }
 }
 
-TEST(content_report_typed_hud_fault_excludes_pack_without_new_report_fields) {
+// A manifest fault (unsupported profile) excludes the whole pack. A registry fault
+// leaves the pack usable and names the record problem, so its artwork names fall
+// through to a later pack or the native image (contract 4, "Named HUD registry").
+TEST(content_report_typed_hud_fault_excludes_pack_and_registry_fault_keeps_it) {
     Library test;
     const Json typed = {{"kind", "ui"}, {"target", "game:mw3"},
                         {"files", {{"registry", "ui/hud.json"}}},
@@ -1365,7 +1372,8 @@ TEST(content_report_typed_hud_fault_excludes_pack_without_new_report_fields) {
     test.pack("hud", {{"visuals", {typed}}}, {{"ui/hud.json", "not JSON"}});
     auto report = Json::parse(test.report());
     EXPECT(report["report_version"] == "1.4");
-    EXPECT(!report.contains("hud"));
+    EXPECT(report["hud"]["resolution"] == "unavailable");
+    EXPECT(report["hud"]["artwork"].empty());
     EXPECT(source(report, "hud")["used"] == false);
     EXPECT(source(report, "hud")["problems"].size() == 1);
     EXPECT(source(report, "hud")["problems"][0]["code"] == "hud-profile-unsupported");
@@ -1374,9 +1382,11 @@ TEST(content_report_typed_hud_fault_excludes_pack_without_new_report_fields) {
     test.pack("hud", {{"visuals", {supported}}}, {{"ui/hud.json", "not JSON"}});
     report = Json::parse(test.report());
     EXPECT(report["report_version"] == "1.4");
-    EXPECT(!report.contains("hud"));
+    EXPECT(report["hud"]["resolution"] == "unavailable");
+    EXPECT(report["hud"]["artwork"].empty());
     EXPECT(source(report, "hud")["used"] == true);
-    EXPECT(source(report, "hud")["problems"].empty());
+    EXPECT(source(report, "hud")["problems"].size() == 1);
+    EXPECT(source(report, "hud")["problems"][0]["code"] == "hud-registry-invalid");
 }
 
 TEST(pack_manifest_skin_lod_pairs_and_legacy) {
@@ -1842,5 +1852,252 @@ TEST(content_report_skin_lod_fallback_scope) {
                 EXPECT(!has_code(source(report, "unknown"), "visual-skin-lod-fallback"));
             }
         }
+    }
+}
+
+namespace {
+std::string make_hud_mw3h(unsigned width = 2, unsigned height = 2) {
+    std::string bytes = "MW3H";
+    const auto append_u32 = [&](uint32_t value) {
+        for (int shift = 0; shift < 32; shift += 8)
+            bytes.push_back(static_cast<char>(value >> shift));
+    };
+    const auto append_f32 = [&](float value) {
+        uint32_t bits = 0;
+        std::memcpy(&bits, &value, 4);
+        append_u32(bits);
+    };
+    append_u32(width);
+    append_u32(height);
+    append_f32(0.0f);
+    append_f32(0.0f);
+    append_f32(1.0f);
+    append_f32(1.0f);
+    bytes.append(size_t(width) * height * 4, '\xff');
+    return bytes;
+}
+
+void add_named_hud_pack(Library &test, const std::string &id,
+                        const std::map<std::string, std::string> &artwork) {
+    Json records = Json::array();
+    std::map<std::string, std::string> files;
+    for (const auto &[key, rel] : artwork) {
+        records.push_back({{"name", key}, {"image", rel}});
+        files[rel] = make_hud_mw3h();
+    }
+    Json registry = {{"schema_version", 1}, {"profile", "modular-hud-v1"}, {"artwork", records}};
+    files["ui/hud.json"] = registry.dump();
+    Json visual = {{"target", "game:mw3"},
+                   {"kind", "ui"},
+                   {"files", {{"registry", "ui/hud.json"}}},
+                   {"options", {{"hud_profile", "modular-hud-v1"}}}};
+    test.pack(id, {{"visuals", Json::array({visual})}}, files);
+    const auto manifest_path = test.library / id / "pack.json";
+    auto manifest = Json::parse(read(manifest_path));
+    for (const auto &[key, rel] : artwork)
+        manifest["files"][rel]["format"] = "MW3H-v1";
+    put(manifest_path, manifest.dump());
+}
+
+Json contextual_report(const Library &test, const mech3::ContentReportOptions &options) {
+    const auto report = Json::parse(mech3::content_report(
+        test.install.generic_string(), test.write.generic_string(),
+        test.library.generic_string(), "test-1.0", options));
+    const fs::path schema_path = fs::path(MW3_SOURCE_DIR).parent_path().parent_path() /
+                                 "docs/packs/schemas/content-report-v1.schema.json";
+    const auto schema = Json::parse(read(schema_path));
+    shape(report, schema, schema);
+    return report;
+}
+} // namespace
+
+TEST(content_report_hud_contexts_modes_absent_empty_and_schema) {
+    Library test;
+    add_named_hud_pack(test, "pack-compass", {{"compass/frame", "ui/compass.rgba"}});
+    add_named_hud_pack(test, "pack-heat",
+                       {{"compass/frame", "ui/compass-b.rgba"}, {"heat/meter", "ui/heat.rgba"}});
+
+    // Absent visuals.txt -> unavailable, no context, inventory rows.
+    mech3::ContentReportOptions options;
+    options.hud_mode = "core-critical";
+    options.entry = "ia";
+    {
+        const auto report = contextual_report(test, options);
+        EXPECT(report["hud"]["resolution"] == "unavailable");
+        EXPECT(!report["hud"].contains("context"));
+        EXPECT(report["hud"]["artwork"].size() == 2);
+        EXPECT(report["hud"]["artwork"][0]["key"] == "compass/frame");
+        EXPECT(report["hud"]["artwork"][0]["state"] == "inventory");
+        EXPECT(!report["hud"]["artwork"][0].contains("named_winner"));
+        EXPECT(!report["hud"]["artwork"][0]["candidates"][0].contains("selected"));
+    }
+
+    // Empty present visuals.txt -> context with empty pack_order.
+    put(test.library / "visuals.txt", "");
+    {
+        const auto report = contextual_report(test, options);
+        EXPECT(report["hud"]["resolution"] == "pending-draw");
+        EXPECT(report["hud"]["context"]["pack_order"].empty());
+        EXPECT(report["hud"]["artwork"][0]["candidates"][0]["selected"] == false);
+        EXPECT(report["hud"]["artwork"][0]["candidates"][0]["reason"] == "not-selected");
+        EXPECT(!report["hud"]["artwork"][0].contains("named_winner"));
+    }
+
+    // Original mode -> resolution original, row state original, no named_winner.
+    put(test.library / "visuals.txt", "pack=pack-compass\npack=pack-heat\n");
+    {
+        mech3::ContentReportOptions original_options;
+        original_options.hud_mode = "original";
+        original_options.entry = "ia";
+        const auto report = contextual_report(test, original_options);
+        EXPECT(report["hud"]["resolution"] == "original");
+        EXPECT(report["hud"]["context"]["mode"] == "original");
+        EXPECT(report["hud"]["context"]["pack_order"] ==
+               Json::array({"pack-compass", "pack-heat"}));
+        for (const auto &row : report["hud"]["artwork"]) {
+            EXPECT(row["state"] == "original");
+            EXPECT(!row.contains("named_winner"));
+            EXPECT(!row.contains("winner"));
+            EXPECT(!row.contains("legacy_input_winner"));
+        }
+        EXPECT(has_code(source(report, "pack-compass"), "hud-mode-original"));
+    }
+
+    // Core-critical mode -> pending-draw, named_winner per key in visuals.txt order.
+    {
+        const auto report = contextual_report(test, options);
+        EXPECT(report["hud"]["resolution"] == "pending-draw");
+        EXPECT(report["hud"]["context"]["mode"] == "core-critical");
+        EXPECT(report["hud"]["context"]["entry"] == "ia");
+        EXPECT(report["hud"]["context"]["game_mode"] == "single");
+        const auto &compass = report["hud"]["artwork"][0];
+        const auto &heat = report["hud"]["artwork"][1];
+        EXPECT(compass["key"] == "compass/frame");
+        EXPECT(compass["state"] == "pending-draw");
+        EXPECT(compass["named_winner"] ==
+               Json({{"pack_id", "pack-compass"}, {"binding", "game:mw3/ui/0"}}));
+        EXPECT(!compass.contains("winner"));
+        EXPECT(!compass.contains("legacy_input_winner"));
+        EXPECT(compass["candidates"].size() == 2);
+        EXPECT(compass["candidates"][0]["reason"] == "available");
+        EXPECT(compass["candidates"][1]["reason"] == "shadowed");
+        EXPECT(heat["key"] == "heat/meter");
+        EXPECT(heat["named_winner"] ==
+               Json({{"pack_id", "pack-heat"}, {"binding", "game:mw3/ui/0"}}));
+        EXPECT(has_code(source(report, "pack-heat"), "hud-shadowed"));
+        const auto &compass_visuals = source(report, "pack-compass")["adds"]["visuals"];
+        EXPECT(compass_visuals.size() == 2);
+        EXPECT(compass_visuals[0]["name"] == "game:mw3/ui/0");
+        EXPECT(compass_visuals[0]["ui_profile"] == "modular-hud-v1");
+        EXPECT(compass_visuals[0]["ui_kind"] == "hud");
+        EXPECT(compass_visuals[1]["name"] == "hud/artwork/compass/frame");
+        EXPECT(compass_visuals[1]["binding"] == "game:mw3/ui/0");
+    }
+}
+
+TEST(content_report_hud_legacy_only_and_broken_fallback) {
+    Library test;
+    const Json legacy_reg = {
+        {"schema_version", 2},
+        {"payload_profile", "prepared-ui-v1"},
+        {"kind", "hud"},
+        {"sprites", {{"0000000000000001", "ui/sprites/0000000000000001.rgba"}}},
+        {"background", nullptr}};
+    test.pack("legacy-only",
+              {{"visuals", Json::array({{{"target", "game:mw3"},
+                                         {"kind", "ui"},
+                                         {"files", {{"registry", "ui/ui.json"}}}}})}},
+              {{"ui/ui.json", legacy_reg.dump()},
+               {"ui/sprites/0000000000000001.rgba", make_hud_mw3h()}});
+    put(test.library / "visuals.txt", "pack=legacy-only\n");
+    mech3::ContentReportOptions options;
+    options.hud_mode = "core-critical";
+    {
+        const auto report = contextual_report(test, options);
+        EXPECT(report["hud"]["resolution"] == "pending-draw");
+        EXPECT(report["hud"]["artwork"].empty());
+        const auto &visuals = source(report, "legacy-only")["adds"]["visuals"];
+        EXPECT(visuals.size() == 1);
+        EXPECT(visuals[0]["name"] == "game:mw3/ui/0");
+        EXPECT(visuals[0]["ui_profile"] == "prepared-ui-v1");
+        EXPECT(visuals[0]["ui_kind"] == "hud");
+    }
+
+    // Broken HUD pack falls back to later selected pack in visuals.txt order.
+    add_named_hud_pack(test, "broken-hud", {{"compass/frame", "ui/compass.rgba"}});
+    put(test.library / "broken-hud/ui/compass.rgba",
+        std::string("BAD!") + std::string(40, '\0'));
+    add_named_hud_pack(test, "fallback-hud", {{"compass/frame", "ui/compass.rgba"}});
+    put(test.library / "visuals.txt", "pack=broken-hud\npack=fallback-hud\n");
+    {
+        const auto report = contextual_report(test, options);
+        EXPECT(has_code(source(report, "broken-hud"), "hud-resource-invalid"));
+        EXPECT(report["hud"]["artwork"].size() == 1);
+        EXPECT(report["hud"]["artwork"][0]["named_winner"]["pack_id"] == "fallback-hud");
+        EXPECT(report["hud"]["artwork"][0]["candidates"][0]["pack_id"] == "broken-hud");
+        EXPECT(report["hud"]["artwork"][0]["candidates"][0]["reason"] == "invalid");
+        EXPECT(report["hud"]["artwork"][0]["candidates"][1]["pack_id"] == "fallback-hud");
+        EXPECT(report["hud"]["artwork"][0]["candidates"][1]["reason"] == "available");
+    }
+}
+
+TEST(content_report_hud_command_options_and_legacy_input_cap) {
+    Library test;
+    put(test.library / "visuals.txt", "");
+    std::vector<std::string> base = {"mw3",
+                                     "--content-report",
+                                     "--install",
+                                     test.install.string(),
+                                     "--write-dir",
+                                     test.write.string(),
+                                     "--pack-library",
+                                     test.library.string()};
+
+    // Default --cc-hud is original, --entry is mw3, --game-mode is single.
+    {
+        const auto result = report_command(test.root, base);
+        EXPECT(result.status == 0);
+        const auto report = Json::parse(result.output);
+        EXPECT(report["hud"]["resolution"] == "original");
+        EXPECT(report["hud"]["context"]["mode"] == "original");
+        EXPECT(report["hud"]["context"]["entry"] == "mw3");
+        EXPECT(report["hud"]["context"]["game_mode"] == "single");
+        EXPECT(!report["hud"]["context"].contains("legacy_inputs"));
+    }
+
+    // Repeated --cc-hud-artwork preserves order and duplicates up to 64.
+    {
+        auto args = base;
+        args.insert(args.end(), {"--cc-hud", "core-critical", "--entry", "mp", "--game-mode",
+                                 "network", "--cc-hud-artwork", "alpha", "--cc-hud-artwork",
+                                 "beta", "--cc-hud-artwork", "alpha"});
+        const auto result = report_command(test.root, args);
+        EXPECT(result.status == 0);
+        const auto report = Json::parse(result.output);
+        EXPECT(report["hud"]["resolution"] == "pending-draw");
+        EXPECT(report["hud"]["context"]["mode"] == "core-critical");
+        EXPECT(report["hud"]["context"]["entry"] == "mp");
+        EXPECT(report["hud"]["context"]["game_mode"] == "network");
+        EXPECT(report["hud"]["context"]["legacy_inputs"].size() == 3);
+        EXPECT(report["hud"]["context"]["legacy_inputs"][0]["location"] == "alpha");
+        EXPECT(report["hud"]["context"]["legacy_inputs"][1]["location"] == "beta");
+        EXPECT(report["hud"]["context"]["legacy_inputs"][2]["location"] == "alpha");
+    }
+
+    // Exactly 64 legacy inputs accepted; 65th rejected visibly with exit status 2.
+    {
+        auto args64 = base;
+        for (int i = 0; i < 64; ++i)
+            args64.insert(args64.end(), {"--cc-hud-artwork", "dir-" + std::to_string(i)});
+        const auto ok = report_command(test.root, args64);
+        EXPECT(ok.status == 0);
+        EXPECT(Json::parse(ok.output)["hud"]["context"]["legacy_inputs"].size() == 64);
+
+        auto args65 = args64;
+        args65.insert(args65.end(), {"--cc-hud-artwork", "dir-64"});
+        const auto rejected = report_command(test.root, args65);
+        EXPECT(rejected.status == 2);
+        EXPECT(rejected.output.empty());
+        EXPECT(!rejected.error.empty());
     }
 }

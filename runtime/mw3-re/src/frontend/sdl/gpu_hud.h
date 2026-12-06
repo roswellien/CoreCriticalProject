@@ -30,15 +30,19 @@ struct HudOptions {
   // HD menu stage D (menu_sprites.h). Also off when MW3_HD_MENU_SPRITES=0.
   bool menu_sprites = true;
 };
-// Named-artwork selection input (issue 732 task 5 seam). Task 6 builds this
-// value from HudResolution/HudWinner/candidates and the originals/charged
-// images; nothing reads visuals.txt or supplies it at startup yet.
+// Named-artwork selection input (issue 732 task 5 seam), populated at startup
+// from mech3::HudStartupResult via sdlfe::build_hud_artwork_selection.
 struct HudNamedCandidate {
   std::string key;     // public catalogue name (contract 4's catalogue)
   std::string path;    // filesystem path, used only to open the image
   std::string image_path;  // pack-relative path, shared with legacy charge labels
   size_t binding = 0;  // the binding's manifest visual index
   bool valid = false;  // registry-level validation already passed
+};
+struct HudLegacyFileCandidate {
+  uint64_t identity = 0;   // 64-bit FNV-1a sprite identity
+  std::string path;        // filesystem path, used only to open the image
+  std::string image_path;  // pack-relative path, shared with named charge labels
 };
 struct HudLegacyBindingInput {
   size_t binding = 0;  // the binding's manifest visual index
@@ -48,6 +52,10 @@ struct HudLegacyBindingInput {
   // legacy records. First identity wins within the pack's ordered bindings.
   platform::HudArtwork artwork;
   std::map<uint64_t, std::string> image_paths;
+  // Validated legacy file candidates (ascending identity) decoded by GpuHud in
+  // combined standalone -> pack (named then legacy) budget order, avoiding
+  // early overbudget allocations.
+  std::vector<HudLegacyFileCandidate> files;
 };
 struct HudSelectedPackInput {
   std::string source;  // pack id / source identity
@@ -230,8 +238,11 @@ class GpuHud final : public zrndr::DrawObserver {
                                                                  uint64_t identity);
   // Decodes one pack/source+image path once (failures cached too) against the
   // remaining combined decode budget.
+  std::shared_ptr<const platform::HudImage> decode_pack_image(const std::string& source,
+                                                              const std::string& image_path,
+                                                              const std::string& path);
   std::shared_ptr<const platform::HudImage> decode_named(const std::string& source,
-                                                       const HudNamedCandidate& candidate);
+                                                         const HudNamedCandidate& candidate);
   // Charges one already-decoded image against the combined budget, keyed by
   // pack/source + image path and shared with the named records: an already
   // charged path is accepted without charging again, a malformed value is

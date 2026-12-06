@@ -15,10 +15,10 @@ This folder is the starting point for anyone working on that system.
 Status on 2026-12-02: contract 1 is at version 1.3, contract 2 at 1.1, contract 3 at
 1.5 and contract 4 at 1.4. The Python pack check and the launcher's install check enforce typed HUD
 bindings, registry schemas, catalogue names, MW3H-v1 resources and byte limits, with
-authored examples and temporary limit tests. The runtime can read and resolve named HUD
-records, and the GPU HUD can look up and draw named artwork when given the resolved
-winners. Nothing selects packs or supplies those winners at start yet, so nothing is
-drawn from packs at startup, and the contextual report is pending. Also built: the base
+authored examples and temporary limit tests. At start the runtime
+resolves the HUD packs `visuals.txt` selects and draws their named artwork in
+`core-critical` mode; `--content-report` gives the contextual `hud` section. The launcher
+does not yet offer HUD pack selection (task 7 of the HUD design). Also built: the base
 pack check and visual kind table, the pack builder, schema 3 install and uninstall from a
 file, runtime gameplay payload discovery, visual declaration discovery, the runtime
 binding HD models and skins from
