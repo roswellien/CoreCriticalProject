@@ -1,13 +1,19 @@
 """Skin authoring contracts, using only the converter's authored triangle fixture."""
 
 import copy
+import io
 import json
+import os
+import shutil
 import struct
+import subprocess
 import sys
 import tempfile
 import unittest
 import zipfile
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
+from unittest.mock import patch
 
 from PIL import Image
 
@@ -16,6 +22,23 @@ import pack_builder
 import skin_builder as skins
 from mech_model_converter import convert
 from test_mech_model_converter import fixture
+
+
+def normal_records(raw):
+    """Decode the small authored BWNRM2 fixtures for pixel-level assertions."""
+    assert raw[:8] == b"BWNRM2\0\0"
+    batches, count = struct.unpack_from("<II", raw, 8)
+    offset = 16 + batches * 4
+    images = {}
+    for _ in range(count):
+        name = raw[offset : offset + 32].split(b"\0", 1)[0].decode("ascii")
+        width, height = struct.unpack_from("<II", raw, offset + 32)
+        offset += 48
+        end = offset + width * height * 4
+        images[name] = (width, height, raw[offset:end])
+        offset = end
+    assert offset == len(raw)
+    return images
 
 
 class SkinBuilderTests(unittest.TestCase):
@@ -186,6 +209,7 @@ class SkinBuilderTests(unittest.TestCase):
             "mech-model:walker",
             "Blue Steel",
             self.root / "updated",
+            pack_source=self.source,
         )
         self.assertEqual(result["version"], "1.0.1")
         self.assertEqual(
@@ -209,6 +233,7 @@ class SkinBuilderTests(unittest.TestCase):
                 "Blue Steel",
                 self.root / "no-bump",
                 version="1.0.0",
+                pack_source=self.source,
             )
 
     def test_project_paths_and_pins_are_checked(self):
@@ -243,8 +268,6 @@ class SkinBuilderTests(unittest.TestCase):
             self.assertNotIn("dependencies", json.loads(archive.read("pack.json")))
         library = self.root / "library"
         library.mkdir()
-        import shutil
-
         shutil.copytree(self.source, library / "walker-model")
         skins.export_template(library, "mech-model:walker", self.root / "library-template")
         first = self.build(pack_source=self.archive)
@@ -300,6 +323,448 @@ class SkinBuilderTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "identical LOD"):
             self.build(binding="both")
         self.assertFalse((self.root / "build").exists())
+
+    def test_output_refuses_every_input_tree(self):
+        first = self.build(pack_source=self.source)
+        prepared = [
+            (self.source / f"walker-lod{lod}.bwmesh", self.source / f"walker-lod{lod}.bwtex")
+            for lod in (0, 1)
+        ]
+        library = self.root / "library"
+        shutil.copytree(self.source, library / "provider")
+        cases = [
+            (self.source, lambda out: skins.export_template(self.source, "mech-model:walker", out)),
+            (library, lambda out: skins.export_template(library, "mech-model:walker", out)),
+            (
+                self.project_dir,
+                lambda out: skins.import_skin(self.project, "mech-model:walker", out),
+            ),
+            (
+                self.source,
+                lambda out: skins.build_skin(
+                    self.project, "mech-model:walker", "Other", out, pack_source=self.source
+                ),
+            ),
+            (
+                Path(first["source"]),
+                lambda out: skins.update_skin(
+                    Path(first["source"]), self.project, "mech-model:walker", "Blue Steel", out
+                ),
+            ),
+            (
+                self.source,
+                lambda out: skins.export_template(
+                    None, "mech-model:walker", out, prepared=prepared
+                ),
+            ),
+        ]
+        for index, (input_root, command) in enumerate(cases):
+            for output in (input_root, input_root.parent, input_root / f"out-{index}"):
+                with self.subTest(command=index, output=output):
+                    before = sorted(str(p.relative_to(input_root)) for p in input_root.rglob("*"))
+                    with self.assertRaisesRegex(
+                        (ValueError, pack_builder.OutputExistsError), "output"
+                    ):
+                        command(output)
+                    self.assertEqual(
+                        before,
+                        sorted(str(p.relative_to(input_root)) for p in input_root.rglob("*")),
+                    )
+
+    def make_link(self, link, target, directory=False):
+        try:
+            link.symlink_to(target, target_is_directory=directory)
+        except OSError as error:
+            if os.name != "nt" or not directory:
+                self.skipTest(f"symbolic links unavailable: {error}")
+            result = subprocess.run(
+                ["cmd", "/c", "mklink", "/J", str(link), str(target)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_output_refuses_dangling_link(self):
+        output = self.root / "dangling"
+        self.make_link(output, self.root / "missing", directory=True)
+        with self.assertRaisesRegex(ValueError, "output already exists"):
+            self.import_images("dangling")
+        self.assertTrue(pack_builder._is_link(output))
+
+    def test_failed_command_removes_only_created_empty_parents(self):
+        slot = json.loads(self.project.read_text())["lods"][0]["slots"][0]
+        (self.project_dir / slot["png"]).unlink()
+        output = self.root / "new" / "nested" / "output"
+        with self.assertRaisesRegex(ValueError, "missing"):
+            skins.import_skin(self.project, "mech-model:walker", output)
+        self.assertFalse((self.root / "new").exists())
+        self.assertTrue(self.project_dir.is_dir())
+        existing = self.root / "existing"
+        existing.mkdir()
+        with self.assertRaisesRegex(ValueError, "missing"):
+            skins.import_skin(self.project, "mech-model:walker", existing / "new" / "output")
+        self.assertEqual(list(existing.iterdir()), [])
+
+    def test_subfolder_normal_paths(self):
+        document = json.loads(self.project.read_text())
+        (self.project_dir / "paint").mkdir()
+        for config in document["lods"]:
+            for slot in config["slots"]:
+                old = self.project_dir / slot["png"]
+                slot["png"] = "paint/" + slot["png"]
+                old.rename(self.project_dir / slot["png"])
+                Image.new("RGBA", tuple(slot["size"]), (128, 64, 255, 96)).save(
+                    (self.project_dir / slot["png"]).with_suffix(".normal.png")
+                )
+        self.project.write_text(json.dumps(document))
+        result = self.import_images()
+        self.assertIn("lod1.normals", result["files"])
+        normals = normal_records((self.root / "import/lod1.normals").read_bytes())
+        self.assertTrue(
+            all(normal[2][-4:] == bytes((128, 64, 255, 96)) for normal in normals.values())
+        )
+
+    def test_library_malformed_siblings_are_skipped(self):
+        library = self.root / "library"
+        shutil.copytree(self.source, library / "provider")
+        for index, manifest in enumerate(([1], {"visuals": [None]}, {"visuals": None})):
+            sibling = library / "broken"
+            sibling.mkdir(exist_ok=True)
+            (sibling / "pack.json").write_text(json.dumps(manifest))
+            with self.subTest(manifest=manifest):
+                project = skins.export_template(
+                    library, "mech-model:walker", self.root / f"scanned-{index}"
+                )
+                self.assertEqual(project["provider"], "walker-model")
+
+    def test_library_and_explicit_prepared_links_refused(self):
+        library = self.root / "library"
+        shutil.copytree(self.source, library / "provider")
+        linked = self.root / "linked-library"
+        self.make_link(linked, library, directory=True)
+        with self.assertRaisesRegex(ValueError, "link|junction"):
+            skins.export_template(linked, "mech-model:walker", self.root / "linked-output")
+        for lod in (0, 1):
+            for role, suffix in ((0, "bwmesh"), (1, "bwtex")):
+                with self.subTest(lod=lod, role=role):
+                    prepared = [
+                        [
+                            self.source / f"walker-lod{i}.bwmesh",
+                            self.source / f"walker-lod{i}.bwtex",
+                        ]
+                        for i in (0, 1)
+                    ]
+                    link = self.root / f"linked-{lod}-{suffix}"
+                    self.make_link(link, self.source, directory=True)
+                    prepared[lod][role] = link / prepared[lod][role].name
+                    with self.assertRaisesRegex(ValueError, "link|junction"):
+                        skins.export_template(
+                            None,
+                            "mech-model:walker",
+                            self.root / "linked-output",
+                            prepared=prepared,
+                        )
+
+    def test_normal_and_albedo_budgets_are_independent(self):
+        document = json.loads(self.project.read_text())
+        for config in document["lods"]:
+            for slot in config["slots"]:
+                Image.new("RGB", tuple(slot["size"]), (128, 128, 255)).save(
+                    (self.project_dir / slot["png"]).with_suffix(".normal.png")
+                )
+        # Scale the actual allocation ceiling to this fixture's five pixels.
+        # Each channel fits (216 B), whereas combining both channels does not.
+        with patch("mech_model_converter.data.MAX_ALLOCATION_BYTES", 216):
+            self.assertIn("lod1.normals", self.import_images()["files"])
+
+    def test_generated_normals_charge_lod1_budget(self):
+        from mech_model_converter.data import Budget
+
+        document = json.loads(self.project.read_text())
+        for slot in document["lods"][0]["slots"]:
+            Image.new("RGB", tuple(slot["size"]), (128, 128, 255)).save(
+                (self.project_dir / slot["png"]).with_suffix(".normal.png")
+            )
+        budgets = []
+
+        def budget():
+            result = Budget()
+            budgets.append(result)
+            return result
+
+        with patch.object(skins, "Budget", side_effect=budget):
+            self.import_images()
+        # Real Budget accounting: five RGBA pixels for each LOD/channel.
+        self.assertEqual(sorted(b.decoded for b in budgets), [20, 20, 20, 20])
+
+    def test_provider_mesh_pins_for_build_and_update(self):
+        first = self.build(pack_source=self.source)
+        for lod in (0, 1):
+            for operation in ("build", "update"):
+                with self.subTest(lod=lod, operation=operation):
+                    source = self.source if operation == "build" else Path(first["source"])
+                    manifest = json.loads((source / "pack.json").read_text())
+                    mesh = source / manifest["visuals"][lod]["files"]["mesh"]
+                    original = mesh.read_bytes()
+                    # Change one authored float without changing the payload's length.
+                    changed = bytearray(original)
+                    changed[-12:-8] = struct.pack("<f", 0.125)
+                    mesh.write_bytes(changed)
+                    if operation == "build":
+                        manifest.pop("files", None)
+                    else:
+                        manifest["files"] = pack_builder.fill_file_table.build_file_table(
+                            source, manifest["files"]
+                        )
+                    (source / "pack.json").write_text(json.dumps(manifest))
+                    try:
+                        with self.assertRaisesRegex(ValueError, "mesh.*hash|mesh.*pin"):
+                            if operation == "build":
+                                self.build(f"stale-{lod}-{operation}", pack_source=source)
+                            else:
+                                skins.update_skin(
+                                    source,
+                                    self.project,
+                                    "mech-model:walker",
+                                    "Blue Steel",
+                                    self.root / f"stale-{lod}-{operation}",
+                                )
+                    finally:
+                        mesh.write_bytes(original)
+                        if operation == "update":
+                            manifest["files"] = pack_builder.fill_file_table.build_file_table(
+                                source, manifest["files"]
+                            )
+                            (source / "pack.json").write_text(json.dumps(manifest))
+
+    def test_separate_update_checks_explicit_provider(self):
+        first = self.build()
+        arguments = [
+            "update",
+            str(self.project),
+            "--pack",
+            first["archive"],
+            "--target",
+            "mech-model:walker",
+            "--name",
+            "Blue Steel",
+            "--output",
+            str(self.root / "separate-updated"),
+        ]
+        stderr = io.StringIO()
+        with redirect_stderr(stderr):
+            self.assertEqual(skins.main(arguments), 1)
+        self.assertIn("requires --pack-source", stderr.getvalue())
+        wrong = self.root / "wrong-provider"
+        shutil.copytree(self.source, wrong)
+        manifest = json.loads((wrong / "pack.json").read_text())
+        manifest["id"] = "wrong-model"
+        (wrong / "pack.json").write_text(json.dumps(manifest))
+        with self.assertRaisesRegex(ValueError, "wrong model provider"):
+            skins.update_skin(
+                Path(first["archive"]),
+                self.project,
+                "mech-model:walker",
+                "Blue Steel",
+                self.root / "wrong-update",
+                pack_source=wrong,
+            )
+        for lod in (0, 1):
+            mesh = self.source / f"walker-lod{lod}.bwmesh"
+            original = mesh.read_bytes()
+            mesh.write_bytes(original + b"changed")
+            try:
+                with self.assertRaisesRegex(ValueError, "mesh.*hash mismatch"):
+                    skins.update_skin(
+                        Path(first["archive"]),
+                        self.project,
+                        "mech-model:walker",
+                        "Blue Steel",
+                        self.root / "stale-provider",
+                        pack_source=self.source,
+                    )
+            finally:
+                mesh.write_bytes(original)
+        with self.assertRaisesRegex(pack_builder.OutputExistsError, "output"):
+            skins.update_skin(
+                Path(first["archive"]),
+                self.project,
+                "mech-model:walker",
+                "Blue Steel",
+                self.source / "output",
+                pack_source=self.source,
+            )
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(skins.main(arguments + ["--pack-source", str(self.source)]), 0)
+
+    def test_main_reports_decode_and_recursion_errors_cleanly(self):
+        original = self.project.read_bytes()
+        for fault in ("bomb", "recursion"):
+            with self.subTest(fault=fault):
+                stderr = io.StringIO()
+                self.project.write_bytes(original)
+                if fault == "recursion":
+                    self.project.write_text("[" * 2000 + "0" + "]" * 2000)
+                # Trigger Pillow's real header guard with a small authored PNG.
+                # Python 3.14's C JSON scanner can avoid the Python recursion
+                # limit; use the real stdlib Python scanner to exercise it too.
+                with (
+                    patch.object(Image, "MAX_IMAGE_PIXELS", 1 if fault == "bomb" else None),
+                    patch("json.scanner.make_scanner", json.scanner.py_make_scanner),
+                    redirect_stderr(stderr),
+                ):
+                    self.assertEqual(
+                        skins.main(
+                            [
+                                "import",
+                                str(self.project),
+                                "--target",
+                                "mech-model:walker",
+                                "--output",
+                                str(self.root / "decode-output"),
+                            ]
+                        ),
+                        1,
+                    )
+                self.assertEqual(len(stderr.getvalue().splitlines()), 1)
+                self.assertTrue(stderr.getvalue().startswith("skin-builder: "))
+                self.assertIn(
+                    "recursion" if fault == "recursion" else "Image size", stderr.getvalue()
+                )
+                self.assertFalse((self.root / "decode-output").exists())
+
+    def test_update_refuses_shared_paths_and_new_normal_binding(self):
+        first = self.build(pack_source=self.source)
+        source = Path(first["source"])
+        original = (source / "pack.json").read_text()
+        manifest = json.loads(original)
+        shared = copy.deepcopy(manifest["visuals"][2])
+        shared["name"] = "Other Paint"
+        manifest["visuals"].append(shared)
+        (source / "pack.json").write_text(json.dumps(manifest))
+        with self.assertRaisesRegex(ValueError, "shared by another"):
+            skins.update_skin(
+                source, self.project, "mech-model:walker", "Blue Steel", self.root / "shared"
+            )
+        (source / "pack.json").write_text(original)
+        slot = json.loads(self.project.read_text())["lods"][0]["slots"][0]
+        Image.new("RGB", tuple(slot["size"]), (128, 128, 255)).save(
+            (self.project_dir / slot["png"]).with_suffix(".normal.png")
+        )
+        with self.assertRaisesRegex(ValueError, "cannot add a new normal binding"):
+            skins.update_skin(
+                source, self.project, "mech-model:walker", "Blue Steel", self.root / "new-normal"
+            )
+        self.assertFalse((self.root / "shared").exists())
+        self.assertFalse((self.root / "new-normal").exists())
+
+    def test_surface_normal_update_requires_maps_only_when_repainted(self):
+        document = json.loads(self.project.read_text())
+        for config in document["lods"]:
+            config["normal_format"] = "BWSNR2"
+        self.project.write_text(json.dumps(document))
+        normals = []
+        for slot in document["lods"][0]["slots"]:
+            path = (self.project_dir / slot["png"]).with_suffix(".normal.png")
+            Image.new("RGBA", tuple(slot["size"]), (128, 128, 255, 96)).save(path)
+            normals.append(path)
+        first = self.build(pack_source=self.source)
+        for path in normals:
+            path.unlink()
+        updated = skins.update_skin(
+            Path(first["archive"]),
+            self.project,
+            "mech-model:walker",
+            "Blue Steel",
+            self.root / "preserved",
+        )
+        with (
+            zipfile.ZipFile(first["archive"]) as before,
+            zipfile.ZipFile(updated["archive"]) as after,
+        ):
+            manifest = json.loads(before.read("pack.json"))
+            for visual in manifest["visuals"][2:]:
+                name = visual["files"]["normals"]
+                self.assertEqual(before.read(name), after.read(name))
+        slot = document["lods"][0]["slots"][0]
+        Image.new("RGB", tuple(slot["size"]), (255, 0, 255)).save(self.project_dir / slot["png"])
+        with self.assertRaisesRegex(ValueError, "require normal PNGs"):
+            skins.update_skin(
+                Path(first["archive"]),
+                self.project,
+                "mech-model:walker",
+                "Blue Steel",
+                self.root / "stale-normal",
+            )
+
+    def test_export_named_skin_cli(self):
+        document = json.loads(self.project.read_text())
+        for slot in document["lods"][0]["slots"]:
+            Image.new("RGB", tuple(slot["size"]), (255, 0, 255)).save(
+                self.project_dir / slot["png"]
+            )
+        first = self.build(pack_source=self.source)
+        output = self.root / "skin-template"
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(
+                skins.main(
+                    [
+                        "export-template",
+                        first["archive"],
+                        "--target",
+                        "mech-model:walker",
+                        "--skin",
+                        "Blue Steel",
+                        "--output",
+                        str(output),
+                    ]
+                ),
+                0,
+            )
+        exported = json.loads((output / "skin-project.json").read_text())
+        with zipfile.ZipFile(first["archive"]) as archive:
+            manifest = json.loads(archive.read("pack.json"))
+            for lod, visual in enumerate(manifest["visuals"][2:]):
+                self.assertEqual(
+                    (output / f"source-lod{lod}.bwtex").read_bytes(),
+                    archive.read(visual["files"]["textures"]),
+                )
+                self.assertEqual(
+                    exported["lods"][lod]["mesh_sha256"], document["lods"][lod]["mesh_sha256"]
+                )
+
+    def test_lod1_resampling_decoded_pixels_at_different_dimensions(self):
+        from mech_model_converter.core import write_textures
+        from surface_materials import texture_records
+
+        # Keep the mesh/batches, replace distant textures with 1x1 images.
+        Image.new("RGB", (1, 1), (0, 0, 0)).save(self.source / "small.png")
+        assignments = {name: {"image": "small.png"} for name in ("paint", "glass")}
+        raw = write_textures(assignments, ["glass", "paint"], self.source, [0, 1])
+        (self.source / "small.png").unlink()
+        (self.source / "walker-lod1.bwtex").write_bytes(raw)
+        folder = self.root / "different"
+        document = skins.export_template(self.source, "mech-model:walker", folder)
+        image = Image.new("RGB", (2, 2))
+        image.putdata([(255, 0, 0), (0, 255, 0), (0, 0, 255), (255, 255, 255)])
+        image.save(folder / document["lods"][0]["slots"][1]["png"])
+        normal = Image.new("RGBA", (2, 2))
+        normal.putdata(
+            [(128, 128, 255, 10), (64, 128, 255, 20), (128, 64, 255, 30), (192, 192, 255, 40)]
+        )
+        normal.save((folder / document["lods"][0]["slots"][1]["png"]).with_suffix(".normal.png"))
+        for missing in (False, True):
+            if missing:
+                (folder / document["lods"][1]["slots"][1]["png"]).unlink()
+            output = self.root / f"resampled-{missing}"
+            skins.import_skin(folder / "skin-project.json", "mech-model:walker", output)
+            _, records = texture_records((output / "lod1.bwtex").read_bytes())
+            self.assertEqual(records[1]["size"], (1, 1))
+            # LANCZOS average is 128 per sRGB channel, then RGB565 quantization.
+            self.assertEqual(records[1]["pixels"], struct.pack("<H", (16 << 11) | (32 << 5) | 16))
+            normals = normal_records((output / "lod1.normals").read_bytes())
+            self.assertEqual(normals["paint"], (1, 1, bytes((192, 192, 255, 40))))
 
 
 if __name__ == "__main__":

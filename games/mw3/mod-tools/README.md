@@ -132,7 +132,7 @@ python games/mw3/mod-tools/skin_builder.py export-template my-mech.mw3pack --tar
 python games/mw3/mod-tools/skin_builder.py import local/walker-paint/skin-project.json --target mech-model:walker --output local/walker-import
 python games/mw3/mod-tools/skin_builder.py build local/walker-paint/skin-project.json --target mech-model:walker --name "Blue Steel" --pack-id walker-blue --output local/walker-blue
 python games/mw3/mod-tools/skin_builder.py list local/walker-blue/packs/walker-blue-1.0.0.mw3pack
-python games/mw3/mod-tools/skin_builder.py update local/walker-paint/skin-project.json --pack local/walker-blue/packs/walker-blue-1.0.0.mw3pack --target mech-model:walker --name "Blue Steel" --output local/walker-blue-v2
+python games/mw3/mod-tools/skin_builder.py update local/walker-paint/skin-project.json --pack local/walker-blue/packs/walker-blue-1.0.0.mw3pack --pack-source my-mech.mw3pack --target mech-model:walker --name "Blue Steel" --output local/walker-blue-v2
 ```
 
 `export-template` accepts an archive, pack folder, or library folder containing
@@ -170,6 +170,12 @@ bindings and file paths and reports before/after hashes and byte sizes. Existing
 archives are preserved. Numeric major.minor.patch versions increase automatically;
 `--version` can request a larger version. Shared payload paths are refused when
 replacing them could change another binding.
+
+Own-pack builds and updates verify both current model meshes against the project's
+SHA-256 pins. A separate skin pack does not contain its provider's meshes: its
+update requires `--pack-source <current provider pack/folder>` for the same check.
+If either mesh changed, export a new template before building or updating.
+Explicit stock projects have no pack provider to check.
 
 Optional `lod0-00.normal.png` images use the same slot sizes and RGB/RGBA modes.
 Their alpha is preserved, as in the existing normal writer. They carry linear

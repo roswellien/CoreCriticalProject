@@ -20,6 +20,7 @@ import pack_builder
 import pack_checker
 from mech_model_converter.core import write_textures
 from mech_model_converter.data import Budget, fields, read_json, require
+from PIL import Image
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "tools/remaster-launcher"))
 from normal_materials import pack_normals, pack_surface_bindings, uncached_pixel_hash
@@ -73,6 +74,8 @@ def inside(root, relative):
 
 
 def read_payload(path):
+    for component in (path, *path.parents):
+        require(not pack_builder._is_link(component), path, "symbolic link or junction refused")
     require(
         path.is_file() and path.stat().st_size <= 512 * 1024**2,
         path.name,
@@ -82,19 +85,44 @@ def read_payload(path):
 
 
 @contextmanager
-def fresh_output(output):
+def fresh_output(output, inputs=()):
     output = Path(output).absolute()
-    require(not output.exists(), output, "output already exists; choose a fresh directory")
-    output.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix="skin-build-", dir=output.parent) as temporary:
-        staging = Path(temporary) / "result"
-        staging.mkdir()
-        yield staging
-        require(not output.exists(), output, "output appeared during build")
-        # Path.rename is exclusive on Windows. Use the builder's portable
-        # exclusive rename contract for archives; fresh directory publication
-        # also refuses an existing output before touching it.
-        staging.rename(output)
+    require(
+        not (output.exists() or pack_builder._is_link(output)),
+        output,
+        "output already exists; choose a fresh directory",
+    )
+    for source in inputs:
+        if source is not None:
+            pack_builder.check_output_location(source, output, allow_parent=False)
+    missing_parents = []
+    parent = output.parent
+    while not parent.exists():
+        missing_parents.append(parent)
+        parent = parent.parent
+    created_parents = []
+    try:
+        for parent in reversed(missing_parents):
+            parent.mkdir()
+            created_parents.append(parent)
+        with tempfile.TemporaryDirectory(prefix="skin-build-", dir=output.parent) as temporary:
+            staging = Path(temporary) / "result"
+            staging.mkdir()
+            yield staging
+            require(
+                not (output.exists() or pack_builder._is_link(output)),
+                output,
+                "output appeared during build",
+            )
+            staging.rename(output)
+    finally:
+        # Only rmdir our own empty parents. Preserve existing folders and any
+        # files another writer created while this command was running.
+        for parent in reversed(created_parents):
+            try:
+                parent.rmdir()
+            except OSError:
+                break
 
 
 @contextmanager
@@ -139,6 +167,14 @@ def model_provider(folder, target):
     return manifest, sorted(matches, key=lambda v: v["lod"])
 
 
+def check_mesh_pins(folder, project):
+    manifest, models = model_provider(folder, project["target"])
+    require(manifest["id"] == project["provider"], "target", "wrong model provider")
+    for model, config in zip(models, project["lods"]):
+        mesh = read_payload(inside(folder, model["files"]["mesh"]))
+        require(digest(mesh) == config["mesh_sha256"], "mesh", f"LOD {model['lod']} hash mismatch")
+
+
 def export_template(source, target, output, *, prepared=None, skin=None):
     """Export a pack/library target, or explicit stock prepared mesh/texture pairs.
 
@@ -146,6 +182,7 @@ def export_template(source, target, output, *, prepared=None, skin=None):
     order. --skin exports an existing named skin's textures with model UVs.
     """
     target_key(target)
+    inputs = [source] if prepared is None else [Path(p).parent for pair in prepared for p in pair]
     if prepared is not None:
         require(
             source is None and skin is None and len(prepared) == 2,
@@ -160,15 +197,23 @@ def export_template(source, target, output, *, prepared=None, skin=None):
     else:
         require(source is not None, "source", "pack/library or prepared LODs required")
         source = Path(source)
+        require(not pack_builder._is_link(source), "source", "symbolic link or junction refused")
         if source.is_dir() and not (source / "pack.json").is_file():
             pack_checker._reject_unsafe_entries(source)
             candidates = []
             for child in sorted(source.iterdir()):
                 if child.is_dir() and (child / "pack.json").is_file():
                     manifest = read_json(child / "pack.json")
+                    if not isinstance(manifest, dict):
+                        continue
+                    visuals = manifest.get("visuals", [])
+                    if not isinstance(visuals, list):
+                        continue
                     if any(
-                        v.get("kind") == "model" and v.get("target") == target
-                        for v in manifest.get("visuals", [])
+                        isinstance(v, dict)
+                        and v.get("kind") == "model"
+                        and v.get("target") == target
+                        for v in visuals
                     ):
                         candidates.append(child)
             require(len(candidates) == 1, "target", "library must have one matching model provider")
@@ -210,7 +255,7 @@ def export_template(source, target, output, *, prepared=None, skin=None):
     from PIL import Image, ImageDraw
 
     project = {"version": 1, "target": target, "provider": provider, "lods": []}
-    with fresh_output(output) as staging:
+    with fresh_output(output, inputs) as staging:
         for lod, (mesh, textures, normal_format) in enumerate(pairs):
             uv_batches = mesh_uv_batches(mesh)
             indices, records = texture_records(textures)
@@ -356,9 +401,10 @@ def import_skin(project_path, target, output):
     project, payloads = load_project(project_path, target)
     report = {"target": target, "generated": [], "warnings": [], "files": {}}
     close_images, close_changed, close_normals = {}, {}, {}
-    with fresh_output(output) as staging:
+    with fresh_output(output, [project_path.parent]) as staging:
         for lod, (config, (indices, records)) in enumerate(zip(project["lods"], payloads)):
             budget = Budget()
+            normal_budget = Budget()
             assignments, normal_images = {}, {}
             work = staging / f"images{lod}"
             work.mkdir()
@@ -386,12 +432,13 @@ def import_skin(project_path, target, output):
                 image.save(destination)
                 assignments[material] = {"image": destination.name}
                 normal_path = inside(
-                    project_path.parent, str(Path(slot["png"]).with_suffix(".normal.png"))
+                    project_path.parent, Path(slot["png"]).with_suffix(".normal.png").as_posix()
                 )
                 normal = None
                 if normal_path.exists():
-                    normal = read_paint(normal_path, slot["size"], budget, normal_map=True)
+                    normal = read_paint(normal_path, slot["size"], normal_budget, normal_map=True)
                 elif lod == 1 and material in close_normals:
+                    normal_budget.image(slot["size"][0] * slot["size"][1], material)
                     normal = close_normals[material].resize(
                         tuple(slot["size"]), Image.Resampling.NEAREST
                     )
@@ -526,7 +573,7 @@ def build_skin(
 ):
     skin_name(name)
     project, _ = load_project(project_path, target)
-    with fresh_output(output) as staging:
+    with fresh_output(output, [Path(project_path).parent, pack_source]) as staging:
         imported = staging / "imported"
         imported_report = import_skin(project_path, target, imported)
         source = staging / "source"
@@ -538,7 +585,7 @@ def build_skin(
                     "target",
                     "own-pack source is not the project's model provider",
                 )
-                model_provider(folder, target)
+                check_mesh_pins(folder, project)
                 shutil.copytree(folder, source)
             require(
                 not any(
@@ -618,11 +665,18 @@ def bumped_version(old, requested):
     return new
 
 
-def update_skin(pack, project_path, target, name, output, *, version=None):
+def update_skin(pack, project_path, target, name, output, *, version=None, pack_source=None):
     skin_name(name)
     project, _ = load_project(project_path, target)
-    with input_pack(pack) as folder, fresh_output(output) as staging:
+    inputs = [pack, Path(project_path).parent, pack_source]
+    with fresh_output(output, inputs) as staging, input_pack(pack) as folder:
         manifest = read_json(folder / "pack.json")
+        if project["provider"] == manifest["id"]:
+            check_mesh_pins(folder, project)
+        elif project["provider"] is not None:
+            require(pack_source is not None, "mesh", "update requires --pack-source model provider")
+            with input_pack(pack_source) as provider:
+                check_mesh_pins(provider, project)
         problems = pack_builder.check_pack.check_pack(folder)
         require(not problems, "pack", "; ".join(p.line() for p in problems))
         selected = [
@@ -741,6 +795,7 @@ def main(arguments=None):
     build.add_argument("--binding", choices=("per-lod", "both"), default="per-lod")
     build.add_argument("--lod", choices=("0", "1", "all"), default="all")
     update.add_argument("--pack", type=Path, required=True)
+    update.add_argument("--pack-source", type=Path)
     args = parser.parse_args(arguments)
     try:
         if args.command == "list":
@@ -776,13 +831,21 @@ def main(arguments=None):
             )
         else:
             report = update_skin(
-                args.pack, args.project, args.target, args.name, args.output, version=args.version
+                args.pack,
+                args.project,
+                args.target,
+                args.name,
+                args.output,
+                version=args.version,
+                pack_source=args.pack_source,
             )
     except (
         OSError,
         ValueError,
         KeyError,
         TypeError,
+        RecursionError,
+        Image.DecompressionBombError,
         pack_builder.PackBuildError,
         pack_builder.OutputExistsError,
         pack_builder.UnsafeSourceError,
