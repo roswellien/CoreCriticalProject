@@ -18,6 +18,14 @@ routine development/releases.
 See the [renderer and feature parity roadmap](renderer-feature-parity.md) for
 MW3-RE integration status, remaining milestones and contributor pickup.
 
+## Vegetation and scenery plan (2026-12-06)
+
+The [vegetation and scenery plan](vegetation-and-scenery-plan-2026-12-06.md)
+proposes optional CC0 replacements for existing scenery and a separate map
+vegetation workflow for added trees and low scatter. The first runtime check
+will use a placeholder for the large Operation 1 dry tree. The owner chooses
+replacement models.
+
 ## Optional FidelityFX integration plan: 2026-10-29
 
 The [FidelityFX implementation plan](fidelityfx-implementation-plan.md) defines
