@@ -145,13 +145,16 @@ HudLegacyBinding inspect_legacy_ui_binding(const std::string &folder, const Pack
             continue;
         const std::string image_path = it.value().get<std::string>();
         const fs::path relative_path = fs::u8path(image_path);
+        // Contract 1 makes a file's `format` optional and old hash packs omit it (the pack
+        // builder writes none), so only a declared format other than MW3H-v1 is refused here.
+        // GpuHud's MW3H-v1 header check still rejects a bad file at decode.
         const auto format = manifest.file_formats.find(image_path);
+        const bool format_acceptable =
+            format == manifest.file_formats.end() || format->second == "MW3H-v1";
         const bool declared = pack_relative_path_valid(image_path) &&
                               relative_path.extension() == ".rgba" &&
                               relative_path.filename() != ".rgba" &&
-                              manifest.file_bytes.count(image_path) != 0 &&
-                              format != manifest.file_formats.end() &&
-                              format->second == "MW3H-v1";
+                              manifest.file_bytes.count(image_path) != 0 && format_acceptable;
         if (!declared || !refuse_links_under(root, image_path, budget))
             continue;
         const fs::path full_path = fs::absolute(root / relative_path);
@@ -305,20 +308,6 @@ HudStartupResult evaluate_hud_packs(const std::vector<HudInstalledPackRef> &inst
         if (!pack.installed_folder.empty())
             by_folder.emplace(pack.installed_folder, &pack);
     }
-    if (result.has_context) {
-        std::set<std::string> seen_ids;
-        for (const auto &listed_folder : selection.ids) {
-            const auto found = by_folder.find(listed_folder);
-            if (found == by_folder.end() || !found->second->manifest)
-                continue;
-            const auto &pack = *found->second;
-            const auto &manifest = *pack.manifest;
-            if (!manifest.usable() || !pack.eligible || manifest.id.empty())
-                continue;
-            if (seen_ids.insert(manifest.id).second && result.pack_order.size() < 512)
-                result.pack_order.push_back(manifest.id);
-        }
-    }
 
     std::vector<HudPack> resolver_packs;
     resolver_packs.reserve(installed_packs.size());
@@ -356,6 +345,7 @@ HudStartupResult evaluate_hud_packs(const std::vector<HudInstalledPackRef> &inst
                     records.ui_bindings.push_back({i, "unknown", "unknown"});
                 } else {
                     const bool want_sprites = inspect_legacy_sprites && records.eligible &&
+                                              pack.context_eligible &&
                                               (!visual.needs_gameplay || pack.gameplay_mounted);
                     auto legacy = inspect_legacy_ui_binding(pack.folder, manifest, i, want_sprites,
                                                             pack.budget);
@@ -375,6 +365,29 @@ HudStartupResult evaluate_hud_packs(const std::vector<HudInstalledPackRef> &inst
         }
         resolver_packs.push_back(std::move(resolver_pack));
         result.packs.push_back(std::move(records));
+    }
+
+    // pack_order holds the usable listed packs (contract 3). Build it only after the registry
+    // reads, so a pack rejected there for a read limit is not listed as selected.
+    if (result.has_context) {
+        std::set<std::string> usable_after_reads;
+        for (const auto &records : result.packs)
+            if (records.eligible)
+                usable_after_reads.insert(records.installed_folder);
+        std::set<std::string> seen_ids;
+        for (const auto &listed_folder : selection.ids) {
+            const auto found = by_folder.find(listed_folder);
+            if (found == by_folder.end() || !found->second->manifest)
+                continue;
+            const auto &pack = *found->second;
+            const auto &manifest = *pack.manifest;
+            const bool admitted = manifest.usable() && pack.eligible && pack.context_eligible &&
+                                  usable_after_reads.count(listed_folder) != 0;
+            if (!admitted || manifest.id.empty())
+                continue;
+            if (seen_ids.insert(manifest.id).second && result.pack_order.size() < 512)
+                result.pack_order.push_back(manifest.id);
+        }
     }
 
     std::optional<HudContext> context;

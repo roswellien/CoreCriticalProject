@@ -17,9 +17,13 @@ HudArtworkSelection build_hud_artwork_selection(const mech3::HudStartupResult& s
   selection.decoded_limit_bytes =
       std::min<uint64_t>(startup.decoded_limit, platform::kHudDecodeLimitBytes);
 
-  // Index each pack's named record paths by (installed_folder, binding_index, key).
-  std::map<std::tuple<std::string, size_t, std::string>, std::pair<std::string, std::string>>
-      named_paths;
+  // Index each pack's named records by (installed_folder, binding_index, key).
+  struct NamedRecordFile {
+    std::string open_path;   // absolute UTF-8 path used to open the image
+    std::string image_path;  // pack-relative path, the charge label
+    bool record_valid = false;  // registry-level checks only, before any byte budget
+  };
+  std::map<std::tuple<std::string, size_t, std::string>, NamedRecordFile> named_paths;
   std::map<std::string, std::vector<const mech3::HudPackRecords*>> packs_by_id;
   for (const auto& pack : startup.packs) {
     if (!pack.eligible || pack.pack_id.empty()) continue;
@@ -32,9 +36,9 @@ HudArtworkSelection build_hud_artwork_selection(const mech3::HudStartupResult& s
         std::string open_path;
         if (!mech3::content_io::utf8(pack_root / std::filesystem::u8path(record.image), &open_path))
           continue;
-        named_paths.emplace(std::make_tuple(pack.installed_folder, registry.binding_index,
-                                            record.name),
-                            std::make_pair(std::move(open_path), record.image));
+        named_paths.emplace(
+            std::make_tuple(pack.installed_folder, registry.binding_index, record.name),
+            NamedRecordFile{std::move(open_path), record.image, record.valid});
       }
     }
   }
@@ -56,10 +60,14 @@ HudArtworkSelection build_hud_artwork_selection(const mech3::HudStartupResult& s
       if (path_it == named_paths.end()) continue;
       HudNamedCandidate entry;
       entry.key = row.name;
-      entry.path = path_it->second.first;
-      entry.image_path = path_it->second.second;
+      entry.path = path_it->second.open_path;
+      entry.image_path = path_it->second.image_path;
       entry.binding = candidate.binding_index;
-      entry.valid = candidate.valid;
+      // The resolver's candidate.valid also reflects a byte budget it ran without the
+      // standalone and legacy charges, so it can exclude a record that fits once GpuHud
+      // applies the real combined budget in draw order. GpuHud owns that budget; pass
+      // the registry-level validity only.
+      entry.valid = path_it->second.record_valid;
       named_by_folder[candidate.installed_folder].push_back(std::move(entry));
     }
   }

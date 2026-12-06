@@ -59,7 +59,12 @@ struct HudInstalledPackRef {
     std::string folder;
     std::string installed_folder;
     const PackManifest *manifest = nullptr;
+    // Usable as inventory (any entry): feeds the resolver's `valid`.
     bool eligible = true;
+    // Admitted for this launch context's entry (dependencies on payloads mounted for that
+    // entry). A pack that is eligible but not context-eligible stays out of pack_order, so
+    // its candidates read `selected: false` / `not-selected`, not `invalid` (contract 3).
+    bool context_eligible = true;
     bool gameplay_mounted = false;
     content_io::Budget *budget = nullptr;
 };

@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <set>
 #include <stdexcept>
 #include <utility>
@@ -166,16 +167,22 @@ std::shared_ptr<const platform::HudImage> GpuHud::decode_pack_image(
   std::shared_ptr<const platform::HudImage> image;
   try {
     if (image_path.empty()) throw std::runtime_error("Missing pack-relative image path");
-    const bool charged = charged_paths_.count(id) != 0;
+    const auto earlier_charge = charged_paths_.find(id);
+    const bool charged = earlier_charge != charged_paths_.end();
     const uint64_t remaining = decoded_bytes_ < decode_limit_ ? decode_limit_ - decoded_bytes_ : 0;
     // Earlier legacy entries reserve this resource too. It still needs decoding,
     // but its successful decode must not consume the same charge a second time.
     // A file opened from another installed folder may be larger than the one
-    // charged, so it is still capped by the selection's limit.
-    image = platform::load_hud_image(path, charged ? decode_limit_ : remaining);
+    // charged, so it may use only that charge plus what is left, never the whole limit.
+    const uint64_t allowed = charged ? std::min(decode_limit_, earlier_charge->second + remaining)
+                                     : remaining;
+    // The path is UTF-8 (content_io::utf8); a plain std::string would be read in
+    // the Windows code page and miss non-ASCII folders.
+    image = platform::load_hud_image(std::filesystem::u8path(path), allowed);
     if (!charged) {
-      charged_paths_.insert(id);
-      decoded_bytes_ += uint64_t(image->width) * image->height * 4;
+      const uint64_t bytes = uint64_t(image->width) * image->height * 4;
+      charged_paths_[id] = bytes;
+      decoded_bytes_ += bytes;
     }
   } catch (const std::exception&) {
     image.reset();
@@ -216,7 +223,7 @@ bool GpuHud::charge_image_path(const std::string& source, const std::string& pat
     return false;
   }
   decoded_bytes_ += bytes;
-  charged_paths_.insert(id);
+  charged_paths_[id] = bytes;
   return true;
 }
 void GpuHud::record_redundant(const std::string& key, const std::string& source, size_t binding,

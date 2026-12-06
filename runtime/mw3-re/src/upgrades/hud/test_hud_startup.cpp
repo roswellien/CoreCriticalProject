@@ -320,5 +320,82 @@ TEST(hud_startup_report_dependencies_use_the_requested_entry) {
         EXPECT(report["hud"]["context"]["pack_order"] == Json(startup.pack_order));
         EXPECT(report["hud"]["artwork"][0].contains("named_winner") == (entry == "ia"));
         EXPECT(startup.resolution.artwork[0].named_winner.has_value() == (entry == "ia"));
+        // Contract 3: an unmet dependency for this entry makes the candidate unselected,
+        // not invalid, and adds no problem to the source row, which answers for any entry.
+        const auto &candidate = report["hud"]["artwork"][0]["candidates"][0];
+        EXPECT(candidate["valid"] == true);
+        EXPECT(candidate["selected"] == (entry == "ia"));
+        EXPECT(candidate["reason"] == (entry == "ia" ? "available" : "not-selected"));
+        for (const auto &source : report["sources"])
+            if (source["id"] == "dependent")
+                EXPECT(source["problems"].empty());
+    }
+}
+
+// Old hash packs from the pack builder declare no `format` for their sprites; contract 1
+// makes it optional, so their legacy HUD binding must still reach the selection.
+TEST(hud_startup_legacy_sprite_without_declared_format_is_kept) {
+    HudStartupFixture fixture;
+    const Json hud_reg = {{"schema_version", 2},
+                          {"payload_profile", "prepared-ui-v1"},
+                          {"kind", "hud"},
+                          {"sprites", {{"0000000000000002", "ui/sprites/0000000000000002.rgba"}}},
+                          {"background", nullptr}};
+    fixture.add_pack("legacy",
+                     {{"visuals", Json::array({{{"target", "game:mw3"},
+                                                {"kind", "ui"},
+                                                {"files", {{"registry", "ui/hud.json"}}}}})}},
+                     {{"ui/hud.json", hud_reg.dump()},
+                      {"ui/sprites/0000000000000002.rgba", make_mw3h()}});
+    const auto manifest_path = fixture.library / "legacy/pack.json";
+    Json manifest;
+    std::ifstream(manifest_path) >> manifest;
+    manifest["files"]["ui/sprites/0000000000000002.rgba"].erase("format");
+    write_bytes(manifest_path, manifest.dump());
+    write_bytes(fixture.library / "visuals.txt", "pack=legacy\n");
+
+    HudStartupInput input;
+    input.pack_library = fixture.library.generic_string();
+    input.write_dir = fixture.write_dir.generic_string();
+    input.selection = read_pack_visuals_selection(input.pack_library);
+    input.mode = HudMode::core_critical;
+    const auto startup = prepare_hud_startup(input);
+    EXPECT(startup.packs.size() == 1);
+    EXPECT(startup.packs[0].legacy_hud.size() == 1);
+    EXPECT(!startup.packs[0].legacy_hud.empty() &&
+           startup.packs[0].legacy_hud[0].sprites.size() == 1);
+}
+
+// Contract 3: original mode never hides an error. A bad MW3H header is reported as
+// hud-resource-invalid in both modes, and the record is invalid in both.
+TEST(hud_startup_report_original_mode_still_reports_bad_image_header) {
+    HudStartupFixture fixture;
+    fixture.add_named_pack("broken", {{"compass/frame", "ui/compass.rgba"}});
+    std::string corrupt = make_mw3h();
+    corrupt.replace(0, 4, "BAD!");
+    write_bytes(fixture.library / "broken/ui/compass.rgba", corrupt);
+    // Keep the declared hash and size in step so only the header is wrong.
+    const auto manifest_path = fixture.library / "broken/pack.json";
+    Json manifest;
+    std::ifstream(manifest_path) >> manifest;
+    platform::integrity::Sha256 hash;
+    hash.update(corrupt.data(), corrupt.size());
+    manifest["files"]["ui/compass.rgba"]["sha256"] = hash.hex();
+    write_bytes(manifest_path, manifest.dump());
+    write_bytes(fixture.library / "visuals.txt", "pack=broken\n");
+    for (const std::string mode : {"original", "core-critical"}) {
+        ContentReportOptions options;
+        options.hud_mode = mode;
+        const auto report = Json::parse(content_report(
+            fixture.install.generic_string(), fixture.write_dir.generic_string(),
+            fixture.library.generic_string(), "test-1.0", options));
+        bool reported = false;
+        for (const auto &source : report["sources"])
+            if (source["id"] == "broken")
+                for (const auto &problem : source["problems"])
+                    reported = reported || problem["code"] == "hud-resource-invalid";
+        EXPECT(reported);
+        EXPECT(report["hud"]["artwork"][0]["candidates"][0]["valid"] == false);
+        EXPECT(report["hud"]["artwork"][0]["candidates"][0]["reason"] == "invalid");
     }
 }

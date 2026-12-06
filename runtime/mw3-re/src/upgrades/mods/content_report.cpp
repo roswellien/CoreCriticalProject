@@ -941,20 +941,23 @@ std::string content_report(const std::string &install, const std::string &write_
             input.dependencies = ref.manifest->dependencies;
             hud_eligibility_inputs.push_back(std::move(input));
         }
-        // Only the HUD candidates follow this entry-specific answer: contract 3 reports such a
-        // pack as `selected: false` / `not-selected`. Its problems stay out of the source rows,
+        // Only the HUD selection follows this entry-specific answer: contract 3 reports such a
+        // pack's candidates as valid but `selected: false` / `not-selected`, so it leaves
+        // `eligible` (inventory validity) alone. Its problems stay out of the source rows,
         // whose `used` and problems answer for any entry, so a pack usable for Instant Action
         // is not reported broken just because the report's entry is the campaign.
         const auto hud_eligibility = resolve_pack_eligibility(hud_eligibility_inputs);
         for (size_t i = 0; i < hud_pack_refs.size(); ++i)
-            hud_pack_refs[i].eligible = hud_eligibility[i].usable;
+            hud_pack_refs[i].context_eligible = hud_eligibility[i].usable;
     }
     const HudMode hud_mode =
         options.hud_mode == "core-critical" ? HudMode::core_critical : HudMode::original;
+    // Header checks run in both modes: contract 3 says original mode never hides an error,
+    // and reading the 28-byte MW3H header decodes no pixels.
     const HudStartupResult hud_result = evaluate_hud_packs(
         hud_pack_refs, selection, library_complete, hud_mode, options.entry, options.game_mode,
         options.hud_artwork, /*inspect_legacy_sprites=*/false,
-        /*check_image_headers=*/hud_mode == HudMode::core_critical,
+        /*check_image_headers=*/true,
         kHudDecodedLimit);
     std::map<std::string, const HudPackRecords *> hud_packs_by_folder;
     for (const auto &hud_pack : hud_result.packs) {
@@ -1127,13 +1130,21 @@ std::string content_report(const std::string &install, const std::string &write_
                         }
                     }
                 }
-                auto &binding_item =
-                    add_item(source, "visuals", binding_name, "", used, visual.kind, visual.target);
+                // `used` means available (contract 3). A typed HUD binding whose registry was
+                // rejected leaves all its records out, so the binding itself is not available.
+                bool registry_rejected = false;
+                if (hud_pack)
+                    for (const auto &registry : hud_pack->named_registries)
+                        if (registry.binding_index == visual_index && !registry.valid)
+                            registry_rejected = true;
+                const bool binding_used = used && !registry_rejected;
+                auto &binding_item = add_item(source, "visuals", binding_name, "", binding_used,
+                                              visual.kind, visual.target);
                 binding_item["ui_profile"] = ui_profile;
                 binding_item["ui_kind"] = ui_kind;
                 source.visual_records.push_back(
                     {"visuals", Source::ItemKey{binding_name, "", visual.kind, visual.target, -1},
-                     "", used, textures});
+                     "", binding_used, textures});
                 if (hud_pack && indexed_ui) {
                     for (const auto &registry : hud_pack->named_registries) {
                         if (registry.binding_index != visual_index || !registry.valid)
@@ -1271,7 +1282,17 @@ std::string content_report(const std::string &install, const std::string &write_
                      {"name", "hud/artwork/" + row.name},
                      {"state", row_state},
                      {"candidates", Json::array()}};
+        // The report schema allows 512 candidates per row. The resolver's order puts the
+        // selected candidates first in pack order, so a capped row keeps every possible winner.
+        constexpr size_t kMostCandidatesPerRow = 512;
+        if (row.candidates.size() > kMostCandidatesPerRow)
+            global_problems.push_back(issue(
+                "mod-report-limit", "warning",
+                "More than 512 packs name HUD artwork " + row.name + "; only the first 512 are "
+                "listed."));
         for (const auto &candidate : row.candidates) {
+            if (item["candidates"].size() == kMostCandidatesPerRow)
+                break;
             Json candidate_json = {
                 {"pack_id", candidate.pack_id},
                 {"binding", "game:mw3/ui/" + std::to_string(candidate.binding_index)},

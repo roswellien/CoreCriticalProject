@@ -2997,7 +2997,11 @@ void startup_selection_checks(const std::filesystem::path& directory) {
     require(zutl_json::parse("{\"hud_profile\":\"modular-hud-v1\"}", &visual.options, &why),
             "Cannot author startup fixture options");
     manifest.visuals.push_back(visual);
-    installed.push_back({folder.generic_string(), manifest.id, &manifest, true, false, nullptr});
+    mech3::HudInstalledPackRef ref;
+    ref.folder = folder.generic_string();
+    ref.installed_folder = manifest.id;
+    ref.manifest = &manifest;
+    installed.push_back(ref);
   }
   // A legacy sprite remains an identity lookup, carried after this pack's named records.
   const auto compass_folder = directory / "compass";

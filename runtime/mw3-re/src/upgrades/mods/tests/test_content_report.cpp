@@ -1387,6 +1387,9 @@ TEST(content_report_typed_hud_fault_excludes_pack_and_registry_fault_keeps_it) {
     EXPECT(source(report, "hud")["used"] == true);
     EXPECT(source(report, "hud")["problems"].size() == 1);
     EXPECT(source(report, "hud")["problems"][0]["code"] == "hud-registry-invalid");
+    // The rejected registry leaves the binding out: `used` means available (contract 3).
+    EXPECT(source(report, "hud")["adds"]["visuals"][0]["name"] == "game:mw3/ui/0");
+    EXPECT(source(report, "hud")["adds"]["visuals"][0]["used"] == false);
 }
 
 TEST(pack_manifest_skin_lod_pairs_and_legacy) {

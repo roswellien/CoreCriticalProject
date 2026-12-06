@@ -214,8 +214,9 @@ class GpuHud final : public zrndr::DrawObserver {
   std::map<NamedCacheKey, std::shared_ptr<const platform::HudImage>> named_cache_;
   bool has_pack_legacy_ = false;
   // Pack/source + image path accepted into the combined byte charge, shared
-  // by named and legacy records (one charge per distinct path, losers too).
-  std::set<ImageKey> charged_paths_;
+  // by named and legacy records (one charge per distinct path, losers too),
+  // with the decoded bytes that charge covered.
+  std::map<ImageKey, uint64_t> charged_paths_;
   std::map<std::string, std::string> native_to_key_;
   uint64_t decoded_bytes_ = 0;
   uint64_t decode_limit_ = platform::kHudDecodeLimitBytes;
