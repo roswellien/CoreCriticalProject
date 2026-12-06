@@ -28,6 +28,10 @@ generation follows as a separate presentation and timing change. This is propose
 work with explicit validation gates; no FSR runtime behavior or performance gain
 has been demonstrated by the plan.
 
+Rewritten 2026-12-05 for the MW3-RE runtime: world/output separation and camera
+history were carried over from the old host but are inactive, so P1 and P2 restart
+there (see the plan's status table and [#107](https://github.com/roswellien/CoreCriticalProject/issues/107)).
+
 ## Model activation: 2026-10-16
 
 [All prepared models](archive/all-models-native-integration-2026-10-16.md) now have native

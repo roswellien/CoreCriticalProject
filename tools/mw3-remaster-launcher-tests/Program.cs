@@ -40,6 +40,12 @@ if (args.Length == 2 && args[0] == "--modular-content-only") { await ModProfiles
 
 if(args.Length==3 && args[0]=="--check-update-notification") { UpdateNotificationUiChecks.Run(args[1],args[2]); return; }
 
+if (args.Length == 2 && args[0] == "--check-mods-layout")
+{
+    GraphicsSetupUiChecks.RunModsLayout(args[1]);
+    return;
+}
+
 if(args.Length==1 && args[0]=="--benchmark-only") { BenchmarkRunnerChecks.Run(); BenchmarkUiChecks.Run(); return; }
 if(args.Length==1 && args[0]=="--steam-only") { SteamShortcutChecks.Run(); return; }
 if(args.Length==4 && args[0]=="--add-steam-shortcut")
