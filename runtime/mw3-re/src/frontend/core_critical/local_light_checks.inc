@@ -292,6 +292,51 @@ void check_local_light_core() {
     require(obs.size() == 0, "obs cleared");
   }
 
+  // --- Part 2b: one fire drawn as several sprites is one light (#882) ---
+  {
+    ObservedLights obs;
+    Emitter fire{};
+    fire.kind = 6;
+    fire.radius = 28.0f;
+    fire.intensity = 2.5f;
+    fire.lifetime = 1.0f;
+    fire.color = {1.0f, 0.42f, 0.08f};
+    // Three sprites of one fire, a few units apart, and a second fire far away.
+    obs.observe(fire, {{0.0f, 0.0f, 0.0f}}, 0.0);
+    obs.observe(fire, {{4.0f, 0.0f, 0.0f}}, 0.0);
+    obs.observe(fire, {{2.0f, 6.0f, 0.0f}}, 0.0);
+    obs.observe(fire, {{100.0f, 0.0f, 0.0f}}, 0.0);
+    require(obs.size() == 4, "fire sprites observed separately");
+    auto fires = obs.candidates(0.0);
+    require(fires.size() == 2, "nearby fire sprites share one light");
+    // 2.5 catalog strength * 0.3 fire gain: below direct sunlight (0.85..1.35).
+    require(fabs(fires[0].light.color[3] - 0.75f) < 1e-5,
+            "merged fire strength is one sprite's, not the sum");
+    require(fabs(fires[1].light.color[3] - 0.75f) < 1e-5, "far fire strength");
+    require(fabs(fires[0].light.start[0] - 2.0f) < 1e-5 &&
+                fabs(fires[0].light.start[1] - 2.0f) < 1e-5,
+            "merged fire sits in the middle of its sprites");
+    require(fires[0].light.end[0] == fires[0].light.start[0] &&
+                fires[0].light.end[1] == fires[0].light.start[1] &&
+                fires[0].light.end[2] == fires[0].light.start[2] &&
+                fires[0].light.end[3] == 0,
+            "merged fire stays a point light");
+    require(fabs(fires[1].light.start[0] - 100.0f) < 1e-5, "far fire keeps its place");
+    // The ranker rejects malformed lights, so this also proves the merged light is valid.
+    Uniform ranked = rank_frame_lights(fires, Point{0.0f, 0.0f, 0.0f}, 64, 16);
+    require(ranked.params[0] == 2, "merged fire lights rank");
+
+    // A weapon flash of the same strength keeps its full catalog strength.
+    Emitter flash = fire;
+    flash.kind = 2;
+    ObservedLights weapon;
+    weapon.observe(flash, {{0.0f, 0.0f, 0.0f}}, 0.0);
+    weapon.observe(flash, {{4.0f, 0.0f, 0.0f}}, 0.0);
+    auto flashes = weapon.candidates(0.0);
+    require(flashes.size() == 2 && fabs(flashes[0].light.color[3] - 2.5f) < 1e-5,
+            "weapon lights are not merged or dimmed");
+  }
+
   // --- Part 3: Beam kind 1 ---
   {
     ObservedLights obs;
