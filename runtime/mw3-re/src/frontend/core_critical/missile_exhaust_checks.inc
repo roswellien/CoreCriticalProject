@@ -1,5 +1,22 @@
 // adapter_checks.cpp includes this file inside its private namespace.
 
+// Missile exhaust (#895): on by default (an older launcher passes no flag),
+// off only when the launch says --cc-missile-exhaust 0.
+void check_missile_exhaust_policy() {
+  sdlfe::CoreCriticalAssets assets;
+  require(assets.empty(), "The default missile exhaust must keep plain SDL compatibility");
+  require(cc_mw3_re::configure_bridge(sdlfe::RendererBackend::core_critical_wsi, {}, assets).missile_exhaust,
+          "The missile exhaust is not on by default");
+  for (const bool value : {false, true}) {
+    assets.missile_exhaust_explicit = true;
+    assets.missile_exhaust = value;
+    require(!assets.empty(), "An explicit missile exhaust choice must require the Vulkan backend");
+    require(cc_mw3_re::configure_bridge(sdlfe::RendererBackend::core_critical_wsi, {}, assets).missile_exhaust ==
+                value,
+            "The launch's missile exhaust choice was not kept");
+  }
+}
+
 // Missile exhaust (#895): the flame's draw flag and the trail puff shading.
 void check_missile_exhaust() {
   using namespace mw34::missile_exhaust;

@@ -1156,6 +1156,7 @@ public:
     native_context_.material = {};
     native_context_.material_active = false;
   }
+  bool wants_missile_exhaust() const override { return bridge_config_.missile_exhaust; }
   bool replaces_model_geometry() const override {
     return suppress_model_draws_;
   }
@@ -3973,6 +3974,8 @@ RendererBridgeConfig configure_bridge(sdlfe::RendererBackend backend,
   // are not inferred from development environment variables.
   config.water_detail = assets.water_detail_explicit && assets.water_detail;
   config.cloud_detail = assets.cloud_detail_explicit && assets.cloud_detail;
+  // An older launcher passes no flag: the exhaust stays on, as its setting's default.
+  config.missile_exhaust = !assets.missile_exhaust_explicit || assets.missile_exhaust;
   if (assets.environment) {
     MW3_LOG(I,
                  "Environment renderer catalogs: %zu authored, %zu world\n",

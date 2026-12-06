@@ -80,6 +80,9 @@ struct RendererBridgeConfig {
   std::optional<double> detail_fixed_time{std::nullopt};
   bool water_detail{false}, cloud_detail{false};
 
+  // Missile exhaust (#895): on unless the launch turned it off.
+  bool missile_exhaust{true};
+
   // Temporal
   bool temporal_inputs{false};
 

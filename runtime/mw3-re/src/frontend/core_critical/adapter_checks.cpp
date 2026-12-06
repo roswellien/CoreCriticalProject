@@ -6109,6 +6109,7 @@ int main(int argc, char **argv) {
     check_local_light_core();
     check_soft_sprite_edges();
     check_missile_exhaust();
+    check_missile_exhaust_policy();
     check_native_fixture_core();
     check_native_fixture_sources_core();
     check_renderer_bridge_config();
