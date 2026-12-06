@@ -165,7 +165,9 @@ Live `c2m1` mission with the owner's installed packs and settings, read-only:
 2560x1440 render size, 2-sample SSAA, 16x anisotropic filtering, dynamic lighting
 with sun shadows, hemisphere lighting on, `partial` geometry, draw distance 1200,
 SDR (`hdr=0`), sound off, timed with `--frames 600 --frame-times 300`. The build
-is `develop` at `0eeb5e14`; this change does not alter `mw3.exe`.
+is `develop` at `0eeb5e14`, measured before this change. The change adds three
+members to the renderer that only record what it already requests; the baseline
+was not re-measured with them.
 
 | GPU | Conditions | Mean | Median | p95 | p99 | Max |
 | --- | --- | --- | --- | --- | --- | --- |
