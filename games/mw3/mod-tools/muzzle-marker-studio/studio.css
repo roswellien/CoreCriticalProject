@@ -1,0 +1,179 @@
+:root {
+    color-scheme: dark;
+    font:
+        15px/1.45 system-ui,
+        sans-serif;
+    color: #eceaf4;
+    background: #15141c;
+}
+* {
+    box-sizing: border-box;
+}
+body {
+    margin: 0;
+}
+header {
+    padding: 1.2rem clamp(1rem, 4vw, 3rem);
+    border-bottom: 1px solid #373341;
+}
+h1,
+h2,
+p {
+    margin: 0;
+}
+h1 {
+    font-size: clamp(1.6rem, 4vw, 2.3rem);
+    letter-spacing: -0.04em;
+}
+h2 {
+    font-size: 1.1rem;
+    overflow-wrap: anywhere;
+}
+header p,
+#status,
+label {
+    color: #c3bdce;
+}
+main {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(16rem, 22rem);
+    min-height: 75vh;
+}
+.workspace {
+    min-width: 0;
+    display: grid;
+    grid-template-rows: auto minmax(20rem, 1fr) auto;
+}
+.toolbar {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 0.45rem;
+}
+.workspace > .toolbar,
+#status {
+    padding: 0.8rem 1rem;
+}
+#viewport {
+    position: relative;
+    overflow: hidden;
+    background: #242231;
+}
+canvas {
+    display: block;
+    width: 100%;
+    height: 100%;
+    position: absolute;
+    touch-action: none;
+}
+#viewport.placing canvas {
+    cursor: crosshair;
+}
+#empty {
+    position: absolute;
+    inset: 45% 1rem auto;
+    text-align: center;
+    pointer-events: none;
+}
+#pins {
+    position: absolute;
+    inset: 0;
+    z-index: 1;
+    pointer-events: none;
+}
+.pin {
+    position: absolute;
+    transform: translate(-50%, -50%);
+    padding: 0;
+    width: 1.5rem;
+    height: 1.5rem;
+    font-size: 0.75rem;
+    pointer-events: auto;
+    border-radius: 100%;
+    background: #ffc775;
+    color: #25170b;
+}
+.placing .pin {
+    pointer-events: none;
+}
+.pin[aria-pressed="true"] {
+    background: #d7c4ff;
+    color: #211532;
+    outline: 2px solid #121019;
+}
+aside {
+    display: grid;
+    align-content: start;
+    gap: 0.75rem;
+    padding: 1rem;
+    border-left: 1px solid #373341;
+    background: #1d1b25;
+}
+.fields {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 0.4rem;
+}
+label {
+    display: grid;
+    gap: 0.2rem;
+    font-size: 0.85rem;
+}
+button,
+input,
+select,
+.file {
+    border: 1px solid #595369;
+    background: #2b2836;
+    color: inherit;
+    border-radius: 0.4rem;
+    padding: 0.45rem 0.55rem;
+    font: inherit;
+}
+input,
+select {
+    min-width: 0;
+    width: 100%;
+}
+button,
+.file {
+    cursor: pointer;
+}
+button:disabled,
+input:disabled,
+select:disabled,
+.file:has(:disabled) {
+    opacity: 0.55;
+    cursor: default;
+}
+.file {
+    position: relative;
+}
+.file input {
+    position: absolute;
+    inset: 0;
+    opacity: 0;
+    cursor: inherit;
+    padding: 0;
+}
+.file:focus-within,
+:focus-visible {
+    outline: 2px solid #d7c4ff;
+    outline-offset: 2px;
+}
+.file-actions {
+    border-top: 1px solid #373341;
+    padding-top: 0.75rem;
+}
+@media (max-width: 740px) {
+    main {
+        display: block;
+    }
+    .workspace {
+        grid-template-rows: auto minmax(20rem, 52vh) auto;
+    }
+    aside {
+        border-left: 0;
+        border-top: 1px solid #373341;
+    }
+}

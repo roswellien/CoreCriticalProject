@@ -2,11 +2,13 @@
 #include "crt/msvc_rand.h"
 #include "frontend/sdl/cpu_interval.h"
 #include "frontend/sdl/log.h"
+#include "frontend/sdl/sun_test_option.h"
 #include "gamez/zclass/cls_zbd.h"
 #include "gamez/zclass/class.h"
 #include "gamez/zclass/cls_node.h"
 #include "gamez/zclass/list.h"
 #include "gamez/zclass/cls_data.h"
+#include "gamez/zclass/interp.h"
 #include "mech3/mech.h"
 #include "gamez/zclass/visual_distance.h"
 #include "gamez/zimage/zimg_texture.h"
@@ -17,6 +19,7 @@
 #include "gamez/zutil/ztimer.h"
 #include "gamez/zutil/zutl_path.h"
 #include "gamez/zvideo/zvid_ddd3d.h"
+#include "gamez/zrender/zrndr_flare.h"
 #include "native_staging_budget.hpp"
 #include "prepared_draw.hpp"
 #include "prepared_draw_cache.hpp"
@@ -25,8 +28,9 @@
 
 #include "frontend/sdl/arena_benchmark.h"
 #include "renderer/campaign_sun_settings.hpp"
+#include "renderer/terrain_albedo.hpp"
 #include "renderer/effect_light_observations.hpp"
-#include "renderer/flare_alpha.hpp"
+#include "renderer/lens_flare.hpp"
 #include "renderer/effect_lighting_stage.inc"
 #include "renderer/geometry/reference.hpp"
 #include "renderer/headlight_original_binding.hpp"
@@ -80,6 +84,7 @@ bool get_active_surface_key(SurfaceKey *out);
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace cc_mw3_re {
@@ -296,18 +301,24 @@ mw34::sun::Settings parse_lighting(const sdlfe::CoreCriticalAssets &options) {
     result.ambient_color = {1, 1, 1};
   }
   result.normals = options.lighting == "normal";
-  result.normal_strength = result.ground_normal_strength =
-      result.normals ? 1.f : 0.f;
+  // #771: mechs use the chosen level; world and terrain keep the full strength.
+  result.normal_strength =
+      result.normals ? mw34::sun::mech_normal_strength(options.mech_normals) : 0.f;
+  result.ground_normal_strength = result.normals ? 1.f : 0.f;
   // Native sky/weather/shadow production is not part of prepared-model
   // lighting.
   result.weather_enabled = false;
   return result;
 }
 
-bool parse_modern_flare_style(const sdlfe::CoreCriticalAssets &assets) {
-  if (assets.flare_style != "modern" && assets.flare_style != "original")
-    throw std::runtime_error("--cc-flare-style supports modern or original");
-  return assets.flare_style == "modern";
+mw34::sun::TestOverride parse_sun_test(const sdlfe::CoreCriticalAssets &options) {
+  if (!options.sun_test_explicit)
+    return {};
+  const auto parsed = sdlfe::parse_sun_test_values(
+      {options.sun_test_strength, options.sun_test_ambient, options.sun_test_disc_degrees});
+  if (!parsed)
+    throw std::runtime_error(sdlfe::sun_test_usage);
+  return {true, parsed->strength, parsed->ambient, parsed->disc_degrees};
 }
 
 vk::Renderer::WindowSurface
@@ -377,8 +388,6 @@ struct Texture {
   unsigned scene_index = no_binding;
   unsigned sharp_index = no_binding;
   bool held_copy{};
-  // Rebuild synthetic alpha from each original RGBA upload on named reload.
-  bool generated_rgba{};
   const ::platform::prepared::Image *replacement{};
   unsigned source_width{}, source_height{};
   std::vector<std::uint32_t> pixels;
@@ -397,22 +406,17 @@ struct Texture {
 // (#518), from what made them. The game's own decode names it in the upload
 // key (format 1 RGB565, 2 ARGB1555, 3 ARGB4444). A pack replacement is RGB565
 // widened by image_pixels with the game texture's alpha, so it is exact only
-// where that texture was opaque (key format 1). A generated flare is drawn in
-// 8 bits. No key, or a kind that may not be narrowed, means none.
+// where that texture was opaque (key format 1). No key, or a kind that
+// may not be narrowed, means none.
 mw34::texture_staging::Pack16 content_pack16(const Texture &entry,
                                              const mw34::materials::SurfaceKey &key) {
   using mw34::texture_staging::Pack16;
-  if (!mw34::texture_staging::may_pack16(entry.source) || entry.generated_rgba)
+  if (!mw34::texture_staging::may_pack16(entry.source))
     return Pack16::none;
   if (entry.replacement)
     return key.format == 1 ? Pack16::r5g6b5 : Pack16::none;
   return mw34::texture_staging::pack16_for_upload_format(key.format);
 }
-
-struct LoggedFlareTexture {
-  std::string name;
-  int32_t handle = -1;
-};
 
 std::vector<uint32_t> image_pixels(const ::platform::prepared::Image &image,
                                    const uint8_t *source = nullptr,
@@ -500,9 +504,13 @@ public:
         hwnd_(cc_mw3_re::platform::get_window_hwnd(window)),
         native_wsi_(backend == sdlfe::RendererBackend::core_critical_wsi),
         quality_(parse_quality(quality)), lighting_(parse_lighting(assets)),
-        modern_flare_style_(parse_modern_flare_style(assets)),
         base_lighting_(lighting_), campaign_enabled_(assets.lighting != "off"),
+        display_mode_(assets.display_mode),
         sun_explicit_(assets.sun_explicit),
+        sun_test_(parse_sun_test(assets)),
+        hemisphere_requested_(assets.hemisphere),
+        hemisphere_sky_gain_(assets.hemisphere_sky_gain),
+        hemisphere_ground_gain_(assets.hemisphere_ground_gain),
         environment_(assets.environment),
         bridge_config_(configure_bridge(backend, quality, assets)),
         benchmark_run_(assets.benchmark_run),
@@ -555,6 +563,20 @@ public:
       requests.push_back(std::move(request));
     }
     observation_session_ = zcls::observe_zbd_sources(std::move(requests));
+    // The callback looks up the bound receiver at the call site. A renderer
+    // being constructed or retired cannot intercept another receiver's frame.
+    zrndr::flare_hooks().world = [](const ::platform::ProducerView &view,
+                                   int32_t first, int32_t end) {
+      if (auto *renderer = dynamic_cast<FrameRenderer *>(zvid::render3d()))
+        renderer->remember_lens_flare_view(view, first, end);
+    };
+    zrndr::flare_hooks().host_active = [] {
+      return dynamic_cast<FrameRenderer *>(zvid::render3d()) != nullptr;
+    };
+    zrndr::flare_hooks().frame = [] {
+      if (auto *renderer = dynamic_cast<FrameRenderer *>(zvid::render3d()))
+        renderer->draw_pending_lens_flares();
+    };
   }
 
   bool ok() const override { return true; }
@@ -636,6 +658,8 @@ public:
       // Startup runs outside the recorded window. Tick zero starts with
       // fresh observation IDs and no retained fixtures or effect lights.
       local_lights_clear();
+      reset_lens_flare_history();
+      renderer_->set_lens_flare_sky(lens_flare_sky_enabled());
     } else {
       drain();
     }
@@ -710,7 +734,7 @@ public:
         {"sky_debug", config.sky_debug},
         {"parallax", std::to_string(config.parallax_materials)},
         {"prepared_cache", std::to_string(prepared_cache_enabled_)},
-        {"flare_style_modern", std::to_string(modern_flare_style_)}});
+        {"lens_flare", std::to_string(bridge_config_.lens_flare)}});
     benchmark_lighting_settings();
     benchmark_run_->gpu = renderer_->device_name;
     benchmark_run_->driver = renderer_->driver_version;
@@ -756,6 +780,7 @@ public:
     record("sun_elevation", lighting.elevation);
     record("sun_strength", lighting.strength);
     record("ambient", lighting.ambient);
+    record("disc_width", lighting.disc_width);
     record("normal_strength", lighting.normal_strength);
     record("ground_normal_strength", lighting.ground_normal_strength);
     record("shadow_range", lighting.shadow_range);
@@ -966,7 +991,7 @@ public:
       int32_t handle) const {
     const auto &entry = textures_.at(std::size_t(handle));
     return {entry.width,         entry.height,         entry.source_width,
-            entry.source_height, entry.generated_rgba, entry.pixels,
+            entry.source_height, entry.pixels,
             entry.pack16};
   }
   // #521 test switches that act inside a mission. They live on the Renderer,
@@ -1238,6 +1263,11 @@ public:
   }
   void mission_changed(const ::platform::MissionIdentity &identity) override {
     VisualFloatScope fp_guard;
+    // The same mission identity can be loaded with fresh scene resources.
+    hemisphere_log_no_terrain();
+    terrain_albedo_ = {};
+    hemisphere_logged_ = false;
+    hemisphere_measuring_ = false;
     // Drop unsubmitted CPU work before the old drain path can publish it. The
     // metadata notification restores identity after invalidation; a detached
     // renderer must never touch another receiver's queue.
@@ -1274,13 +1304,68 @@ public:
     lighting_ = mw34::campaign::mission_sun_settings(
         base_lighting_, resolved, campaign_enabled_, sun_explicit_,
         environment_.get(), lighting_id);
-    display_hdr_ = window_hdr_enabled();
+    const bool profile_active =
+        campaign_enabled_ && resolved.has_profile && resolved.environment;
+    const bool sun_test_applied = mw34::sun::apply_test_override(
+        lighting_, sun_test_, lighting_id, profile_active);
+    lighting_.hemisphere = mw34::sun::hemisphere_mission_requested(
+        hemisphere_requested_, profile_active, lighting_id);
+    lighting_.hemisphere_sky_gain = hemisphere_sky_gain_;
+    lighting_.hemisphere_ground_gain = hemisphere_ground_gain_;
+    if (hemisphere_requested_) {
+      hemisphere_lighting_id_ = lighting_id;
+      const char *off_reason = nullptr;
+      if (!lighting_.enabled)
+        off_reason = "lighting-off";
+      else if (!profile_active)
+        off_reason = "no-profile";
+      else if (mw34::campaign::sealed_mission(lighting_id) ||
+               lighting_.sky_source ==
+                   static_cast<float>(mw34::campaign::SkySource::Interior))
+        off_reason = "interior";
+      else if (!mission_world_loaded_)
+        off_reason = "no-terrain";
+      hemisphere_measuring_ = !off_reason && mission_world_loaded_;
+      if (off_reason && !hemisphere_logged_) {
+        MW3_LOG(I, "[HEMISPHERE] id=%s off reason=%s\n",
+                lighting_id.empty() ? "(empty)" : lighting_id.c_str(), off_reason);
+        hemisphere_logged_ = true;
+      }
+    }
+    mw34::sun::hemisphere_colours(lighting_);
+    display_hdr_ = sdlfe::lighting_uses_hdr(window_, display_mode_);
+    if (sun_test_.enabled) {
+      const auto displayed_mission_lighting =
+          mw34::sun::display_ambient(lighting_, campaign_enabled_, display_hdr_);
+      const char *ignored_reason = "none";
+      if (!sun_test_applied) {
+        if (!campaign_enabled_ || !lighting_.enabled)
+          ignored_reason = "lighting-off";
+        else if (!profile_active)
+          ignored_reason = "inactive-profile";
+        else
+          ignored_reason = "unsupported-id";
+      }
+      MW3_LOG(
+          I,
+          "[SUN_TEST] id=%s status=%s reason=%s requested=(%.4f,%.4f,%.4f) "
+          "strength=%.4f mission_ambient=%.4f displayed_ambient=%.4f "
+          "disc_degrees=%.4f sdr_ambient_multiplier=%.4f "
+          "sdr_extra_shadow_lift=%.4f\n",
+          lighting_id.empty() ? "(empty)" : lighting_id.c_str(),
+          sun_test_applied ? "applied" : "ignored", ignored_reason,
+          sun_test_.strength, sun_test_.ambient, sun_test_.disc_width,
+          lighting_.strength, lighting_.ambient,
+          displayed_mission_lighting.ambient, lighting_.disc_width,
+          lighting_.sdr_ambient_multiplier, lighting_.sdr_extra_shadow_lift);
+    }
     if (renderer_)
       renderer_->update_lighting_settings(display_lighting());
     const bool identity_changed =
         identity.world_index != current_mission_identity_.world_index ||
         identity.number != current_mission_identity_.number;
     current_mission_identity_ = identity;
+    configure_lens_flare_mission(!id.empty() && lighting_id == id, resolved);
     if (id != current_mission_id_ || identity_changed) {
       streamed_height_cache_.reset();
       streamed_height_cell_.reset();
@@ -1324,6 +1409,8 @@ public:
     if (!scene_.draws.empty())
       flush();
     drain();
+    reset_lens_flare_history();
+    renderer_->set_lens_flare_sky(lens_flare_sky_enabled());
     renderer_->update_lighting_settings(display_lighting());
   }
   void set_skin_cache_budget_for_test(std::size_t bytes) const {
@@ -1351,6 +1438,12 @@ public:
            shown.sky_tint == stock.sky_tint && shown.haze_color == stock.haze_color &&
            shown.sky_active == stock.sky_active && shown.haze_active == stock.haze_active &&
            shown.strength == stock.strength && shown.ambient == stock.ambient;
+  }
+  std::optional<std::array<float, 3>> displayed_ground_albedo_for_test() const {
+    const auto shown = display_lighting();
+    if (!shown.hemisphere)
+      return std::nullopt;
+    return shown.ground_albedo;
   }
   void reset_scene_resources() override {
     // Clear pending preload before the empty mission callback so scene teardown
@@ -1386,6 +1479,7 @@ public:
   }
 
   ~FrameRenderer() override {
+    hemisphere_log_no_terrain();
     try {
       detach_editor();
     } catch (...) {
@@ -1550,6 +1644,13 @@ public:
   }
 
   void capture_next(const char *path) override { capture_path_ = path; }
+  // Ours (#781): detail time belongs to presentation, never the held guest timer.
+  void set_photo_time_hold(bool held) override {
+    if (benchmark_run_ && benchmark_run_->armed()) return;
+    const double wall_seconds = bridge_config_.detail_fixed_time ? 0.0 :
+        std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    photo_detail_time_.hold(held, wall_seconds);
+  }
   // Always known here: set_viewport keeps it, so true (Render3D::viewport's false means unknown).
   bool viewport(int *x, int *y, int *width, int *height) const override {
     *x = viewport_[0];
@@ -1659,7 +1760,6 @@ public:
     mw34::materials::SurfaceKey source_key{};
     mw34::materials::get_active_surface_key(&source_key);
     std::vector<uint32_t> replacement;
-    std::vector<std::uint8_t> generated;
     if (entry.replacement) {
       if (!rgba || unsigned(width) != entry.source_width ||
           unsigned(height) != entry.source_height)
@@ -1671,14 +1771,6 @@ public:
       width = int(entry.width);
       height = int(entry.height);
       ++named_textures_;
-    } else if (entry.generated_rgba) {
-      if (!rgba || unsigned(width) != entry.source_width ||
-          unsigned(height) != entry.source_height)
-        throw std::runtime_error(
-            "Generated flare reload changed its source dimensions");
-      generated = mw34::flare::generate_rgba(entry.name, entry.width,
-                                             entry.height, rgba);
-      rgba = generated.data();
     }
     if (!rgba || unsigned(width) != entry.width ||
         unsigned(height) != entry.height) {
@@ -1705,29 +1797,6 @@ public:
     mw34::materials::SurfaceKey active_key{};
     mw34::materials::get_active_surface_key(&active_key);
     const auto *replacement = prepared_.named_texture(name);
-    const bool generate_flare = modern_flare_style_ && name &&
-                                mw34::flare::is_texture(name);
-    if (generate_flare) {
-      if (!rgba || width <= 0 || height <= 0 ||
-          unsigned(width) > texture_limit_ || unsigned(height) > texture_limit_)
-        throw std::runtime_error("Invalid mw3-re texture size or flare input");
-      const auto pixels = mw34::flare::generate_rgba(
-          name, unsigned(width), unsigned(height), rgba);
-      const auto handle = create_texture(width, height, pixels.data(), type);
-      auto &entry = textures_[handle];
-      entry.generated_rgba = true;
-      entry.name = name;
-      entry.source_width = unsigned(width);
-      entry.source_height = unsigned(height);
-      entry.surface_key = active_key;
-      entry.group_load_epoch = group_load_epoch_;
-      // create_texture's upload read the game's key before this was marked a
-      // flare; the generated texels are 8-bit (#518).
-      entry.pack16 = content_pack16(entry, active_key);
-      // Generated and plain named textures are excluded from the prepared
-      // replacement upload count.
-      return handle;
-    }
     if (!replacement) {
       int32_t handle = create_texture(width, height, rgba, type);
       auto &entry = textures_[handle];
@@ -1800,9 +1869,55 @@ public:
     local_native_.clear();
   }
   void end_scene() override {
+    // If any draws have already reached the renderer, keep the same fill
+    // for the rest of this scene and publish its sample for the next one.
+    const bool publish_after_submission = hemisphere_scene_submitted_;
+    if (hemisphere_requested_ && !publish_after_submission)
+      hemisphere_finish_scene();
     flush();
     complete_local_light_packets();
     local_active_ = false;
+    if (hemisphere_requested_ && publish_after_submission)
+      hemisphere_finish_scene();
+  }
+
+  void begin_gameplay_world() override {
+    // Only flare composition needs to defer implicit FXAA past the tint.
+    if (!bridge_config_.lens_flare)
+      return;
+    require_producer_live();
+    // A scene reset retires the backend at the next extent check.
+    if (reset_pending_)
+      ensure_extent();
+    pending_flare_view_.reset();
+    submit_renderer_step([this] { renderer_->begin_gameplay_world(); });
+    gameplay_frame_ = true;
+  }
+
+  void end_gameplay_world() override {
+    if (!gameplay_frame_ || producer_failed_)
+      return;
+    // Spectator frames may skip camera_draw_flares entirely.
+    draw_pending_lens_flares();
+    flush();
+    complete_local_light_packets();
+    submit_renderer_step([this] { renderer_->end_gameplay_world(); });
+  }
+
+  void capture_zoom_flare_depth(bool before_zoom, const ::platform::ProducerRect &rect) override {
+    if (!gameplay_frame_ || !pending_flare_view_ || producer_failed_ ||
+        rect.width <= 0 || rect.height <= 0)
+      return;
+    const auto &canvas = pending_flare_view_->view.canvas;
+    const auto first =
+        mw34::flare::framebuffer_point({float(rect.x), float(rect.y)}, canvas, {1, 1});
+    const auto last = mw34::flare::framebuffer_point(
+        {float(rect.x) + rect.width, float(rect.y) + rect.height}, canvas, {1, 1});
+    const std::array<float, 4> bounds{first.x, first.y, last.x, last.y};
+    flush();
+    complete_local_light_packets();
+    submit_renderer_step(
+        [this, before_zoom, bounds] { renderer_->capture_zoom_flare_depth(before_zoom, bounds); });
   }
 
   void draw(Primitive primitive, const TLVertex *vertices, int count,
@@ -1855,16 +1970,26 @@ public:
   }
 
 private:
+  template <typename Step>
+  void submit_renderer_step(Step step) {
+    if (worker_)
+      worker_->post(std::move(step));
+    else
+      step();
+  }
+
   void begin_scene_housekeeping() {
     if (!scene_.draws.empty())
       flush();
     // The scene is empty here, so releasing skin slots cannot split a draw.
     retire_skin_textures();
     complete_local_light_packets();
+    terrain_albedo_.discard_sample();
+    hemisphere_scene_submitted_ = false;
     ensure_extent();
     // Cleanup once per scene instead of scanning the preloaded cache per draw.
     prune_native_geometry();
-    const bool hdr_enabled = window_hdr_enabled();
+    const bool hdr_enabled = sdlfe::lighting_uses_hdr(window_, display_mode_);
     if (hdr_enabled != display_hdr_) {
       drain();
       display_hdr_ = hdr_enabled;
@@ -1936,11 +2061,26 @@ private:
     return {{std::int32_t(left), std::int32_t(top)},
             {std::uint32_t(right - left), std::uint32_t(bottom - top)}};
   }
+  void discard_gameplay_frame() noexcept {
+    if (!std::exchange(gameplay_frame_, false))
+      return;
+    if (worker_) {
+      try {
+        worker_->drain();
+      } catch (...) {
+        // A failed worker has stopped executing jobs. It retains the error
+        // for the next submission or wait.
+      }
+    }
+    renderer_->reset_gameplay_world();
+  }
   void clear_producer_work(bool failed) noexcept {
     const auto previous_view = producer_view_;
     scene_ = {};
     pending_local_packets_.clear();
     pending_local_bytes_ = 0;
+    terrain_albedo_.discard_sample();
+    hemisphere_scene_submitted_ = false;
     submitted_textures_.clear();
     receipts_to_restore_.clear();
     invalidate_scene_bindings();
@@ -1949,6 +2089,8 @@ private:
     suppress_model_draws_ = false;
     local_active_ = false;
     producer_view_ = {};
+    discard_gameplay_frame();
+    reset_lens_flare_history();
     resident_width_ = resident_height_ = 0;
     if (producer_reset_generation_ == std::numeric_limits<std::uint64_t>::max())
       producer_generation_exhausted_ = true;
@@ -1978,6 +2120,7 @@ private:
                                   draw.scissor.extent.height};
     observation.sun_tl = bool(draw.sun_tl);
     observation.height_binding = bool(draw.height_binding);
+    observation.prepared_model = draw.prepared_model;
     observation.surface_eye = draw.surface_eye;
     if (draw.sun_tl) {
       observation.camera_world = draw.sun_tl->camera_world;
@@ -2157,6 +2300,7 @@ private:
       const auto &tex_entry = textures_.at(state.texture);
       const auto key = tex_entry.surface_key;
       const auto epoch = tex_entry.group_load_epoch;
+      const auto texture_version = tex_entry.version;
       const auto tex_name = tex_entry.name;
       if (epoch == group_load_epoch_ && key.hash != 0) {
         const bool apply_sun_lighting = !state.blend && !state.multiply;
@@ -2178,6 +2322,51 @@ private:
         }
         if (apply_sun_lighting)
           draw.sun_tl = capture_tl_view();
+        if (measuring_terrain_albedo() && apply_sun_lighting && !hud && !depth_only &&
+            primitive != Primitive::kPoints && projection.near_z > 0 &&
+            projection.fx_near > 0 && projection.fy_near > 0 &&
+            viewport[2] > 0 && viewport[3] > 0) {
+          // Same gate as capture_tl_view(): otherwise camera_world is its
+          // identity fallback and the positions would not be world space.
+          // Original TL positions precede viewport scaling. Reversed depth,
+          // not texture RHW, inverts the same projection as sun_tl.vert.
+          // Only three positions live on the stack; no vertex buffer is copied.
+          const auto world_position = [&](const TLVertex &vertex) {
+            const std::array<double, 3> camera_position{
+                (double(vertex.sx) - projection.cx) /
+                    (double(projection.fx_near) * vertex.sz),
+                (double(vertex.sy) - projection.cy) /
+                    (double(projection.fy_near) * vertex.sz),
+                double(projection.near_z) / vertex.sz};
+            std::array<float, 3> world{};
+            const auto &camera_world = draw.sun_tl->camera_world;
+            for (unsigned axis = 0; axis < 3; ++axis)
+              world[axis] = float(camera_world[axis * 4] * camera_position[0] +
+                  camera_world[axis * 4 + 1] * camera_position[1] +
+                  camera_world[axis * 4 + 2] * camera_position[2] +
+                  camera_world[axis * 4 + 3]);
+            return world;
+          };
+          const auto measure_triangle = [&](int first, int second, int third) {
+            if (!(vertices[first].sz > 0) || !(vertices[second].sz > 0) ||
+                !(vertices[third].sz > 0))
+              return;
+            // Native backface() uses (v0-v1) x (v2-v1). Reverse its
+            // clockwise order for the helper's right-handed edge cross.
+            terrain_albedo_.add_triangle(state.texture, texture_version,
+                world_position(vertices[first]), world_position(vertices[third]),
+                world_position(vertices[second]));
+          };
+          if (primitive == Primitive::kFan) {
+            for (int index = 1; index + 1 < count; ++index)
+              measure_triangle(0, index, index + 1);
+          } else if (primitive == Primitive::kStrip) {
+            for (int index = 0; index + 2 < count; ++index) {
+              const auto triangle = mw34::sun::native_strip_triangle(index, count);
+              measure_triangle(triangle[0], triangle[1], triangle[2]);
+            }
+          }
+        }
         const auto &proj = projection;
         if (lighting_.normals && apply_sun_lighting) {
           draw.surface_parameters =
@@ -2252,42 +2441,6 @@ private:
                     state.sharp && !sharp ? 0U : 3U);
     if (!hud)
       draw.sampler |= 0x10000U;
-    const auto flare = state.flare_diagnostic;
-    if (flare.slot >= 0 && flare.slot < 4 && state.texture >= 0 &&
-        logged_flare_count_ < logged_flare_textures_.size()) {
-      const auto &entry = textures_.at(state.texture);
-      const auto end = logged_flare_textures_.begin() + logged_flare_count_;
-      const auto logged = std::find_if(
-          logged_flare_textures_.begin(), end,
-          [&](const LoggedFlareTexture &key) {
-            if (entry.name.empty())
-              return key.name.empty() && key.handle == state.texture;
-            return key.name == entry.name;
-          });
-      if (logged == end) {
-        logged_flare_textures_[logged_flare_count_++] = {entry.name, state.texture};
-        const char *queue = "immediate";
-        if (state.queue == ::platform::DrawQueue::Transparent)
-          queue = "transparent";
-        else if (state.queue == ::platform::DrawQueue::Overlay)
-          queue = "overlay";
-        MW3_LOG(
-            I,
-            "[FLARE_TEXTURE] slot=%d name=\"%s\" uploaded=%ux%u replacement=%s %s "
-            "half_size_screen_px=%g half_size_target_px=[%g,%g] sampler=0x%x "
-            "queue=%s source=%ux%u viewport=%dx%d target=%ux%u hud=%d\n",
-            flare.slot, entry.name.empty() ? "<unknown>" : entry.name.c_str(),
-            entry.width, entry.height, entry.replacement ? "yes" : "no",
-            mw34::flare::generated_field(entry.generated_rgba),
-            flare.half_size_pixels,
-            flare.half_size_pixels * scene_.width / float(viewport[2]),
-            flare.half_size_pixels * scene_.height / float(viewport[3]),
-            draw.sampler, queue,
-            entry.replacement ? entry.source_width : entry.width,
-            entry.replacement ? entry.source_height : entry.height,
-            viewport[2], viewport[3], scene_.width, scene_.height, int(hud));
-      }
-    }
     // D3DBLEND factors; 14 is ours: ONE, ONE through a reverse subtract (vk_scene's pipeline).
     uint8_t source_factor = 5, destination_factor = 6;
     if (state.multiply)
@@ -2373,6 +2526,7 @@ private:
           previous.emission_index == draw.emission_index &&
           mw34::materials::same_height_binding(previous.height_binding, draw.height_binding) &&
           previous.sampler == draw.sampler &&
+          previous.prepared_model == draw.prepared_model &&
           previous.key.packed() == draw.key.packed() &&
           std::memcmp(&previous.push, &draw.push, sizeof(draw.push)) == 0) {
         if (previous.lit_normals && draw.lit_normals) {
@@ -2406,6 +2560,7 @@ private:
   }
 
 #include "frame_submission.inc"
+#include "lens_flare_runtime.inc"
 
   bool read_back(std::vector<uint32_t> *argb, int *width,
                  int *height) override {
@@ -2414,7 +2569,16 @@ private:
     flush();
     complete_local_light_packets();
     const auto capture = [&] { renderer_->capture_fullres_bgra(bgra, w, h); };
-    if (worker_)
+    // Ours (#781): optional PNG failures must not poison the render-worker queue.
+    // Keep legacy BMP and held-frame exception behavior on the original branch.
+    if (png_readback_ && worker_) {
+      std::exception_ptr failure;
+      worker_->call([&] {
+        try { capture(); }
+        catch (...) { failure = std::current_exception(); }
+      });
+      if (failure) std::rethrow_exception(failure);
+    } else if (worker_)
       worker_->call(capture);
     else
       capture();
@@ -2487,6 +2651,20 @@ private:
 #include "frame_presentation.inc"
 
 private:
+  // Ours (#781): retain the existing output-size resolve while containing optional
+  // readback errors inside the worker job. The borrow never outlives read_back().
+  bool read_png_pixels(std::vector<uint32_t>* pixels, int* width, int* height) override {
+    png_readback_ = true;
+    try {
+      const bool captured = read_back(pixels, width, height);
+      png_readback_ = false;
+      return captured;
+    } catch (...) {
+      png_readback_ = false;
+      throw;
+    }
+  }
+
   // Makes a texture slot and uploads its first pixels; create_texture is the
   // game's entry point, this one also says what the texture holds.
   int32_t create_sourced_texture(int width, int height, const uint8_t *rgba,
@@ -2660,6 +2838,7 @@ private:
         prepared_geometry(*source.batch), lighting_.enabled,
         cpu_profile_ ? &prepared_cpu_ : nullptr, prepared_cache_enabled_);
     auto draw = staged->draw;
+    draw.prepared_model = true;
     draw.producer_view = producer_view_;
     draw.scissor = producer_scissor();
     const auto texture = prepared_texture(*source.texture, source.texture_owner);
@@ -2681,9 +2860,55 @@ private:
       ++prepared_batches_;
     }
   }
-  bool window_hdr_enabled() const {
-    return SDL_GetBooleanProperty(SDL_GetWindowProperties(window_),
-                                  SDL_PROP_WINDOW_HDR_ENABLED_BOOLEAN, false);
+  void hemisphere_log_no_terrain() {
+    if (hemisphere_requested_ && hemisphere_measuring_ && !hemisphere_logged_) {
+      MW3_LOG(I, "[HEMISPHERE] id=%s off reason=no-terrain\n",
+              hemisphere_lighting_id_.empty() ? "(empty)" :
+                  hemisphere_lighting_id_.c_str());
+      hemisphere_logged_ = true;
+    }
+  }
+
+  bool measuring_terrain_albedo() const {
+    return hemisphere_measuring_ && !terrain_albedo_.frozen() && !lab_preview_lighting_ &&
+           producer_view_.purpose != ::platform::ProducerPurpose::WorldZoom;
+  }
+
+  void hemisphere_finish_scene() {
+    if (terrain_albedo_.frozen())
+      return;
+    if (!renderer_ || producer_failed_ || !hemisphere_measuring_ ||
+        lab_preview_lighting_) {
+      terrain_albedo_.discard_sample();
+      return;
+    }
+    VisualFloatScope float_scope;
+    if (!terrain_albedo_.freeze([&](int handle) -> const Texture & { return textures_.at(handle); }))
+      return;
+    // The backend reads mutable lighting settings when it renders packets.
+    // Finish all posted work before changing them.
+    if (worker_)
+      worker_->drain();
+    lighting_.ground_albedo = terrain_albedo_.albedo();
+    lighting_.ground_albedo_known = true;
+    lighting_.hemisphere = true;
+    lighting_.hemisphere_sky_gain = hemisphere_sky_gain_;
+    lighting_.hemisphere_ground_gain = hemisphere_ground_gain_;
+    mw34::sun::hemisphere_colours(lighting_);
+    const auto displayed = display_lighting();
+    renderer_->update_lighting_settings(displayed);
+    MW3_LOG(I,
+            "[HEMISPHERE] id=%s albedo=(%.4f,%.4f,%.4f) textures=%zu area=%.4f "
+            "sky=(%.4f,%.4f,%.4f) ground=(%.4f,%.4f,%.4f) "
+            "sky_gain=%.4f ground_gain=%.4f\n",
+            hemisphere_lighting_id_.empty() ? "(empty)" : hemisphere_lighting_id_.c_str(),
+            lighting_.ground_albedo[0], lighting_.ground_albedo[1],
+            lighting_.ground_albedo[2], terrain_albedo_.texture_count(), terrain_albedo_.area(),
+            displayed.hemisphere_sky[0], displayed.hemisphere_sky[1],
+            displayed.hemisphere_sky[2], displayed.hemisphere_ground[0],
+            displayed.hemisphere_ground[1], displayed.hemisphere_ground[2],
+            lighting_.hemisphere_sky_gain, lighting_.hemisphere_ground_gain);
+    hemisphere_logged_ = true;
   }
 
   mw34::sun::Settings display_lighting() const {
@@ -2707,7 +2932,9 @@ private:
       renderer_->detach_editor();
       editor_present_active_ = false;
     }
-    display_hdr_ = window_hdr_enabled();
+    display_hdr_ = sdlfe::lighting_uses_hdr(window_, display_mode_);
+    if (display_mode_ != sdlfe::DisplayMode::automatic)
+      MW3_LOG(I, "Core lighting: capture display override hdr=%d\n", display_hdr_ ? 1 : 0);
     auto source = native_wsi_ ? sdl_surface(window_, window_state_tracker_)
                               : vk::Renderer::WindowSurface{};
     renderer_ = std::make_unique<vk::Renderer>(
@@ -2717,6 +2944,7 @@ private:
         display_lighting(), geometry_mode_ != cc::geometry::Mode::legacy,
         bridge_config_);
     renderer_->set_health_session(health_session_);
+    renderer_->set_lens_flare_sky(lens_flare_sky_enabled());
     renderer_->producer_view_observer = producer_observer_;
     texture_limit_ = renderer_->max_texture_dimension(native_window_);
     if (!native_wsi_ && !renderer_->dxgi_presenting()) {
@@ -2758,8 +2986,16 @@ private:
       apply_pending_test_switches();
     }
     scene_.detail_settings = surface_detail_settings();
-    scene_.detail_time = mw34::detail::presentation_time(
-        detail_frame_++, bridge_config_.detail_fixed_time, benchmark_time_);
+    // Ours (#781): benchmark playback retains its original timestamp/counter path.
+    if (benchmark_time_ || (benchmark_run_ && benchmark_run_->armed())) {
+      scene_.detail_time = mw34::detail::presentation_time(
+          detail_frame_++, bridge_config_.detail_fixed_time, benchmark_time_);
+    } else if (photo_detail_time_.held()) {
+      scene_.detail_time = photo_detail_time_.sample(0.0);
+    } else {
+      scene_.detail_time = photo_detail_time_.sample(mw34::detail::presentation_time(
+          detail_frame_++, bridge_config_.detail_fixed_time, benchmark_time_));
+    }
     if (scene_.width) {
       return;
     }
@@ -3425,10 +3661,18 @@ private:
   const bool native_wsi_;
   const vk::Renderer::Quality quality_;
   mw34::sun::Settings lighting_;
-  const bool modern_flare_style_;
   bool display_hdr_ = false;
   const mw34::sun::Settings base_lighting_;
-  const bool campaign_enabled_, sun_explicit_;
+  const bool campaign_enabled_;
+  const sdlfe::DisplayMode display_mode_;
+  const bool sun_explicit_;
+  const mw34::sun::TestOverride sun_test_;
+  const bool hemisphere_requested_;
+  const float hemisphere_sky_gain_, hemisphere_ground_gain_;
+  // Producer-owned handles and areas; texels are borrowed only at frame freeze.
+  mw34::sun::TerrainAlbedo terrain_albedo_;
+  std::string hemisphere_lighting_id_;
+  bool hemisphere_measuring_{}, hemisphere_logged_{}, hemisphere_scene_submitted_{};
   bool lab_preview_lighting_{};
   std::shared_ptr<const ::platform::prepared::EnvironmentSelection>
       environment_;
@@ -3444,6 +3688,15 @@ private:
   std::string current_mission_id_;
   bool mission_world_loaded_{};
   mw34::campaign::ResolvedMissionLighting current_mission_lighting_{};
+  mw34::flare::LampSlots flare_slots_;
+  std::optional<double> flare_last_time_;
+  struct FlareView {
+    ::platform::ProducerView view;
+    int32_t first, end;
+  };
+  std::optional<FlareView> pending_flare_view_;
+  bool sun_glare_{}, sun_visible_last_frame_{}, flare_world_drawn_{};
+  bool gameplay_frame_{};
   // Validate the original request before sanitizing or loading prepared models.
   const RendererBridgeConfig bridge_config_;
   sdlfe::benchmark::Run* benchmark_run_{};
@@ -3515,9 +3768,6 @@ private:
   std::size_t texture_memory_log_count_{};
   bool logged_first_normal_trace_{false};
   // Names survive handle reuse/reloads; unknown names use the upload handle.
-  // Stop after four distinct flare textures, with no growing set or log spam.
-  std::array<LoggedFlareTexture, 4> logged_flare_textures_{};
-  std::size_t logged_flare_count_{};
   std::uint64_t deferred_material_admissions_{};
   std::uint64_t prepared_batches_{}, retired_model_draws_{},
       cpu_clipped_triangles_{}, named_textures_{};
@@ -3532,6 +3782,8 @@ private:
   mw34::timing::ProducerResourceTiming producer_resource_timing_{};
   std::uint64_t render_ticks_{}, transport_ticks_{};
   std::uint64_t detail_frame_{};
+  sdlfe::PhotoDetailTime photo_detail_time_;  // Ours (#781): renderer-owned hold/rebase
+  bool png_readback_{};  // Ours (#781): producer-only capture exception policy
   std::uint64_t worker_render_ticks_{}, worker_present_ticks_{};
   std::uint64_t gpu_sharp_draws_{}, render_calls_{};
   std::uint64_t prepared_emit_ticks_{}, append_ticks_{};
@@ -3701,6 +3953,7 @@ RendererBridgeConfig configure_bridge(sdlfe::RendererBackend backend,
   };
   config.sun_azimuth = number(assets.sun_azimuth, -360.0f, 360.0f);
   config.sun_elevation = number(assets.sun_elevation, 1.0f, 89.0f);
+  (void)parse_sun_test(assets);
   config.sun = assets.lighting != "off" || assets.geometry != "legacy";
   config.sun_normals = (assets.lighting == "normal");
   config.normal_maps_enabled = (assets.lighting == "normal");
@@ -3723,6 +3976,15 @@ RendererBridgeConfig configure_bridge(sdlfe::RendererBackend backend,
     config.stock_headlights.clear();
     config.headlight_bindings.clear();
   }
+
+  // An explicit toggle owns the session; otherwise use the resolved local lights,
+  // including diagnostic defaults and the lighting prerequisite above.
+  const bool dynamic_lighting = assets.dynamic_lighting_explicit
+      ? assets.dynamic_lighting
+      : config.effect_lights || config.fixture_lights || config.mech_headlights;
+  config.lens_flare = assets.lens_flare_explicit ? assets.lens_flare : dynamic_lighting;
+  MW3_LOG(I, "[LENS_FLARE] enabled=%d source=%s\n", int(config.lens_flare),
+          assets.lens_flare_explicit ? "development override" : "dynamic lighting");
 
   // Other defaults
   config.fixture_shadows = false;
@@ -3787,6 +4049,14 @@ bool testing::display_lighting_is_stock(VulkanFrameRenderer &renderer) {
     if (!typed)
         throw std::runtime_error("Renderer is not a FrameRenderer");
     return typed->display_lighting_is_stock_for_test();
+}
+
+std::optional<std::array<float, 3>> testing::displayed_ground_albedo(
+    VulkanFrameRenderer &renderer) {
+    auto *typed = dynamic_cast<FrameRenderer *>(&renderer);
+    if (!typed)
+        throw std::runtime_error("Renderer is not a FrameRenderer");
+    return typed->displayed_ground_albedo_for_test();
 }
 
 testing::NamedTextureTestState testing::named_texture_state(

@@ -33,10 +33,16 @@ public sealed class Mw3ReRuntimeContract
     /// <summary>The runtime takes the lancemate select commands' KEY, JOY and MOUSE rows (#693).</summary>
     public bool SupportsInputKeyRows => Capabilities.TryGetValue("input-bindings", out var versions) &&
         versions.Contains(2);
+    /// <summary>Ours (#781): named photo hotkeys, with the input file's V1 header retained.</summary>
+    public bool SupportsPhotoHotkeys => Capabilities.TryGetValue("input-bindings", out var versions) &&
+        versions.Contains(3);
     public bool SupportsVsync => Capabilities.TryGetValue("vsync", out var versions) &&
         versions.Contains(1);
     /// <summary>The runtime takes <c>--hd-movie NAME PATH</c> (#559).</summary>
     public bool SupportsHdMovies => Capabilities.TryGetValue("hd-movie", out var versions) &&
+        versions.Contains(1);
+    /// <summary>The runtime takes <c>--cc-mech-normals LEVEL</c> (#771).</summary>
+    public bool SupportsMechNormalMaps => Capabilities.TryGetValue("mech-normal-maps", out var versions) &&
         versions.Contains(1);
 
     private Mw3ReRuntimeContract(string root, Dictionary<string, string> roles,

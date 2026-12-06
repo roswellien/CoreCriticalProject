@@ -37,6 +37,10 @@
 #include "frontend_canvas.hpp"
 #include "fxaa_frag.h"
 #include "fxaa_vert.h"
+#include "lens_flare.hpp"
+#include "lens_flare_frag.h"
+#include "lens_flare_vert.h"
+#include "lens_flare_visibility_comp.h"
 #include "geometry/resource.hpp"
 #include "launcher_display.hpp"
 #include "light_cull_tiled_comp.h"
@@ -52,6 +56,7 @@
 #include "preload_budget.hpp"
 #include "renderer_bridge_config.hpp"
 #include "resource_timing.hpp"
+#include "shadow_anchor.hpp"
 #include "status_model_fit.hpp"
 #include "sun_lighting.hpp"
 #include "sun_model_vert.h"
@@ -188,6 +193,38 @@ struct ModelInstance {
   std::array<float, 4> geometry_fog0{}, geometry_fog1{};
   float geometry_near{};
 };
+// The view a GPU model draw was recorded with, as the camera-to-world rows a
+// TL draw carries in Tl::camera_world. Haze and sky shading take the eye
+// position from that matrix's translation. ModelInstance::camera is
+// model-to-camera instead: its translation is the model's origin as seen from
+// the camera, so reading it as the eye pointed the haze and sun glow of a
+// whole frame in a direction that changed with which draw came first.
+// Returns nothing for a degenerate transform, which then gives no eye.
+inline std::optional<std::array<float, 12>> model_camera_world(const ModelInstance &model) {
+  try {
+    if (model.has_world_to_camera &&
+        mw34::tiled::matches_model_camera(model.world_to_camera, model.sun_world, model.camera))
+      return mw34::tiled::inverse_affine(model.world_to_camera);
+    // Camera to world = model to world after camera to model.
+    return mw34::tiled::compose_affine(model.sun_world, mw34::tiled::inverse_affine(model.camera));
+  } catch (const std::exception &) {
+    return std::nullopt;
+  }
+}
+// The same view as a TL draw would carry it. GPU model projections keep a
+// -0.5 pixel-centre offset that TL coordinates already include, so the TL
+// camera reconstruction needs the exact centre back (as prepared_draw.hpp does).
+inline std::optional<mw34::sun::Tl> model_tl_view(const ModelInstance &model) {
+  const auto camera_world = model_camera_world(model);
+  if (!camera_world)
+    return std::nullopt;
+  mw34::sun::Tl view;
+  view.camera_world = *camera_world;
+  view.projection = model.projection;
+  view.projection[3] += .5f;
+  view.projection[4] += .5f;
+  return view;
+}
 struct ModelPush {
   Push base;
   std::array<float, 12> camera;
@@ -228,7 +265,17 @@ struct Draw {
   std::shared_ptr<const mw34::materials::HeightBinding> height_binding;
   bool geometry_debug_normals{};
   ::platform::ProducerView producer_view{};
+  // #771: a prepared (replacement) mech draw. Legacy and cpu-reference geometry
+  // emit these as TL draws with no model, so this flag is what tells them apart
+  // from world draws when choosing the mech or the ground normal strength.
+  bool prepared_model{};
 };
+// True when a draw's normal map uses the mech normal strength rather than the
+// ground strength: prepared mech draws on any geometry path, and non-world
+// GPU model draws.
+inline bool uses_mech_normals(const Draw &d) {
+  return d.prepared_model || (d.model && !d.model->world);
+}
 struct Clear {
   unsigned flags;
   float color[4];
@@ -1239,11 +1286,29 @@ public:
   mw34::display::Samples sample_grid() const {
     return {quality_settings.samples_x, quality_settings.samples_y};
   }
+  void begin_gameplay_world() {
+    if (!bridge_config.lens_flare)
+      return;
+    gameplay_phase_ = GameplayPhase::world;
+    quality_world_dirty = false;
+    reset_zoom_flare_depth();
+  }
+  void end_gameplay_world() {
+    if (gameplay_phase_ != GameplayPhase::world)
+      return;
+    gameplay_phase_ = GameplayPhase::hud;
+    finish_world();
+  }
+  void reset_gameplay_world() noexcept {
+    gameplay_phase_ = GameplayPhase::implicit;
+    reset_zoom_flare_depth();
+  }
   // Called before the performance overlay/presentation if no HUD followed the
   // world.
   void finish_world() {
     select_world_target(false, false);
-    if (!fxaa_enabled() || !quality_world_dirty || !colorImage.image)
+    if (gameplay_phase_ == GameplayPhase::world ||
+        !fxaa_enabled() || !quality_world_dirty || !colorImage.image)
       return;
     settle();
     check(f.vkResetCommandPool(device, commandPool, 0), "reset quality pool");
@@ -1262,6 +1327,31 @@ public:
     scene_pending = true;
   }
   std::uint64_t fxaa_passes{}, af_samplers{}, mip_levels_uploaded{}, menu_ripple_passes{};
+  void set_lens_flare_sky(bool enabled) {
+    flare_sky_requested_ = enabled && bridge_config.lens_flare;
+    flare_sky_generation_ = 0;
+    flare_history_ready_ = false;
+  }
+  void draw_lens_flares(const mw34::flare::Frame &frame) {
+    render_lens_flare(frame);
+  }
+  void capture_zoom_flare_depth(bool before_zoom, const std::array<float, 4> &bounds) {
+    if (gameplay_phase_ != GameplayPhase::world || !bridge_config.lens_flare)
+      return;
+    if (before_zoom)
+      reset_zoom_flare_depth();
+    if (!depthImage.image || target_frontend)
+      return;
+    if (before_zoom) {
+      copy_zoom_flare_depth(zoom_main_depth_);
+      flare_zoom_bounds_ = bounds;
+      flare_zoom_started_ = true;
+    } else if (flare_zoom_started_) {
+      copy_zoom_flare_depth(zoom_pass_depth_);
+      flare_zoom_ready_ = true;
+      flare_zoom_started_ = false;
+    }
+  }
   void prepare_canvas_textures(const std::vector<TextureRef> &references) {
       // No commands reference these allocations yet. Settle earlier GPU work
       // before resizing shared staging storage or replacing an image.
@@ -1801,7 +1891,8 @@ private:
       // A depth-only frame may retain full-resolution HUD color. Reduce
       // only when a full color clear replaces every retained pixel.
       const auto cleared = leading_full_clear(s);
-      if (!s.hud && !reduced_world_active && !s.draws.empty() &&
+      if (gameplay_phase_ == GameplayPhase::implicit &&
+          !s.hud && !reduced_world_active && !s.draws.empty() &&
           fxaa_enabled() && !retained_color_warning) {
         MW3_LOG(
             I,
@@ -2180,14 +2271,17 @@ private:
             u.world = instance.sun_world;
             u.geometry_fog0 = instance.geometry_fog0;
             u.geometry_fog1 = instance.geometry_fog1;
-            if (instance.world)
-              u.extra[1] = environment.ground_normal_strength;
+            u.extra[1] = uses_mech_normals(draw) ? environment.normal_strength
+                                                 : environment.ground_normal_strength;
           } else {
             const auto &light = *draw.sun_tl;
             u = mw34::sun::uniform(light.camera_world, environment);
             u.projection = {light.projection[1], light.projection[2],
                             light.projection[3], light.projection[4]};
-            u.extra = {light.projection[0], environment.ground_normal_strength,
+            const float tl_normal_strength = uses_mech_normals(draw)
+                                                 ? environment.normal_strength
+                                                 : environment.ground_normal_strength;
+            u.extra = {light.projection[0], tl_normal_strength,
                        environment.shadow_debug ? 1.f : 0.f, 1};
           }
           if (draw.geometry_debug_normals)
@@ -2318,9 +2412,9 @@ private:
       for (size_t i = 0; i < s.draws.size(); ++i) {
         const auto &d = s.draws[i];
         const auto &normal_settings = environment;
-        const float normal_strength =
-            d.model && !d.model->world ? normal_settings.normal_strength
-                                       : normal_settings.ground_normal_strength;
+        const float normal_strength = uses_mech_normals(d)
+                                          ? normal_settings.normal_strength
+                                          : normal_settings.ground_normal_strength;
         const bool normal_active =
             (normal_strength > 0 ||
              mw34::detail::enabled(d.detail_role, s.detail_settings));
@@ -2492,14 +2586,18 @@ private:
     }
     if (recording_backdrop) {
       barrier(recording_backdrop->color.image, VK_IMAGE_LAYOUT_UNDEFINED,
-              VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, 0,
+              VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+              0,
               VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
-              VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+              VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+              VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
               VK_IMAGE_ASPECT_COLOR_BIT);
       barrier(range_backdrop_depth.image, VK_IMAGE_LAYOUT_UNDEFINED,
-              VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, 0,
+              VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+              0,
               VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
-              VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT,
+              VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+              VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
               VK_IMAGE_ASPECT_DEPTH_BIT);
     } else if (!upload_in) {
       // Keep the resident content: from the layout the previous scene left
@@ -2560,7 +2658,8 @@ private:
     }
     in_attachment_layout = true;
     // Apply world AA before the first HUD pass so text and overlays stay sharp.
-    if ((s.hud || (s.guest_surface_write && worldColor.image)) &&
+    if (gameplay_phase_ == GameplayPhase::implicit &&
+        (s.hud || (s.guest_surface_write && worldColor.image)) &&
         quality_world_dirty && fxaa_enabled())
       record_fxaa();
     if (!recording_backdrop && (!world_scene_prepared || !world_shadow_recorded)) {
@@ -2581,6 +2680,11 @@ private:
     VkDeviceSize zero = 0;
     f.vkCmdBindVertexBuffers(cmd, 0, 1, &vertexBuffer.buffer, &zero);
     VkBuffer boundVertices = vertexBuffer.buffer;
+    const bool capture_flare_sky = flare_sky_requested_ && !recording_backdrop &&
+        reconstruction_stage == ReconstructionStage::normal && rgba && s.has_depth &&
+        !s.hud && !s.frontend_canvas && !s.guest_surface_write && !s.pom_diagnostic_mode;
+    std::vector<FlareSkyDraw> flare_sky_draws;
+    std::uint64_t flare_sky_generation = 0;
     // Coalesce only adjacent complete TL triangle lists. All effective
     // GPU inputs must match bit-for-bit; never cross clears or model draws.
     // The shaders use vertex attributes, not primitive/draw IDs.
@@ -2673,10 +2777,10 @@ private:
 
       const VkPipelineLayout layout =
           (model || lit) ? modelLayout : pipelineLayout;
-      f.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
-                          pipeline(d.key, model, d.model && d.model->world, lit,
-                                   d.model && d.model->gpu_vertices,
-                                   (d.push.mode[3] & 0x80000000U) != 0));
+      const auto draw_pipeline = pipeline(d.key, model, d.model && d.model->world, lit,
+                                         d.model && d.model->gpu_vertices,
+                                         (d.push.mode[3] & 0x80000000U) != 0);
+      f.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, draw_pipeline);
       f.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0,
                                 1, &drawSets[o.index], 0, nullptr);
       if (lit) {
@@ -2780,6 +2884,14 @@ private:
                              VK_SHADER_STAGE_VERTEX_BIT |
                                  VK_SHADER_STAGE_FRAGMENT_BIT,
                              0, sizeof(tl), &tl);
+        if (capture_flare_sky && (d.native_sky || d.sky == 1 || d.sky == 2) &&
+            d.key.zenable && d.key.zwrite &&
+            view.present && view.purpose == ::platform::ProducerPurpose::MainWorld &&
+            view.producer_generation &&
+            (!flare_sky_generation || flare_sky_generation == view.producer_generation)) {
+          flare_sky_generation = view.producer_generation;
+          flare_sky_draws.push_back({tl, draw_pipeline, o.index, vertexCount, lit});
+        }
       }
       if (d.model && !d.model->geometry->indices.empty())
         f.vkCmdDrawIndexed(cmd, vertexCount, 1, d.first, 0, 0);
@@ -2795,15 +2907,24 @@ private:
       }
     }
     f.vkCmdEndRenderPass(cmd);
-    if (recording_backdrop)
+    if (!flare_sky_draws.empty())
+      record_flare_sky_depth(s, flare_sky_draws, flare_sky_generation,
+                             drawSets, drawNormalSets, sunSet);
+    if (recording_backdrop) {
       barrier(recording_backdrop->color.image, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
               VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
               VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
               VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_IMAGE_ASPECT_COLOR_BIT);
+    }
     const bool writes_color =
         std::any_of(s.draws.begin(), s.draws.end(),
                     [](const Draw &draw) { return !draw.depth_only; });
-    if (!s.hud && writes_color && (!worldColor.image || reduced_world_active))
+    // Tint and weather can be tagged as HUD by legacy draw state. The native
+    // gameplay boundary includes them and excludes even depth-tested HUD panels.
+    if (!recording_backdrop && writes_color &&
+        (gameplay_phase_ == GameplayPhase::world ||
+         (gameplay_phase_ == GameplayPhase::implicit &&
+          !s.hud && (!worldColor.image || reduced_world_active))))
       quality_world_dirty = true;
     if (reduced_world_active)
       ++reduced_world_scenes;
@@ -3201,6 +3322,11 @@ private:
   };
   mw34::sun::ShadowView lastShadowView;
   unsigned scenesSinceShadow{~0u};
+  // Per-batch choice between reusing the map and building one (see
+  // shadow_anchor.hpp), and the camera of the latest batch that held the
+  // world, which objects-only batches build around.
+  mw34::sun::ShadowAnchor shadowAnchor;
+  mw34::sun::Tl lastWorldCamera{};
   VkImage shadowImage{};
   VkDeviceMemory shadowMemory{};
   VkImageView shadowView{};
@@ -3389,6 +3515,7 @@ private:
     // samples the latest map with that map's exact sun transform.
     if (scenesSinceShadow != ~0u)
       ++scenesSinceShadow;
+    shadowAnchor.begin_scene();
     auto reuse = [&] {
       if (scenesSinceShadow <= 8) {
         frame.active = frame.reused = true;
@@ -3397,21 +3524,43 @@ private:
       }
       return frame;
     };
+    // The region follows the world camera. A lit TL receiver carries it
+    // directly; otherwise a GPU model draw's view stands in, a world draw
+    // (terrain) before an object draw (mechs, props). Sky and haze draws
+    // (d.sky) are skipped: apply_atmosphere gave them a view borrowed from a
+    // nearby receiver, often a mech, so they say nothing about whether this
+    // batch holds the world.
+    using Anchor = mw34::sun::ShadowAnchor;
+    // Views of the model draws asked about, kept so the chosen one is not
+    // computed twice.
+    std::map<std::size_t, std::optional<mw34::sun::Tl>> model_views;
+    const auto choice = Anchor::choose_view(
+        s.draws.size(),
+        [&](std::size_t at) {
+          const auto &d = s.draws[at];
+          return Anchor::role_for(sun_lit(d), d.sky, d.sun_tl != nullptr, d.model != nullptr,
+                                  d.model && d.model->world);
+        },
+        [&](std::size_t at) {
+          const auto &view = model_views[at] = model_tl_view(*s.draws[at].model);
+          return view.has_value();
+        });
+    const Anchor::Batch batch = choice.batch;
     const mw34::sun::Tl *camera = nullptr;
-    mw34::sun::Tl model_cam{};
-    for (const auto &d : s.draws) {
-      if (d.sun_tl && sun_lit(d)) {
-        camera = d.sun_tl.get();
-        break;
-      }
-      if (!camera && d.model && sun_lit(d)) {
-        model_cam.camera_world = d.model->camera;
-        model_cam.projection = d.model->projection;
-        camera = &model_cam;
-      }
+    if (choice.draw != Anchor::kNoDraw) {
+      const auto &chosen = s.draws[choice.draw];
+      camera = chosen.sun_tl ? chosen.sun_tl.get() : &*model_views.at(choice.draw);
     }
-    if (!camera)
+    // See shadow_anchor.hpp for why objects-only batches (the damage
+    // schematic's mech, or the player's mech in a scene of its own) reuse
+    // the world's map or build around the world camera.
+    const Anchor::Action action = shadowAnchor.choose(batch);
+    if (action == Anchor::Action::reuse)
       return reuse();
+    if (batch == Anchor::Batch::world)
+      lastWorldCamera = *camera;
+    if (action == Anchor::Action::build_world_view)
+      camera = &lastWorldCamera;
     const auto &m = camera->camera_world;
     std::array<double, 3> centre{m[3], m[7], m[11]};
     const double fx = m[2], fz = m[10], fl = std::sqrt(fx * fx + fz * fz);
@@ -3474,6 +3623,7 @@ private:
     if (frame.active) {
       lastShadowView = frame.view;
       scenesSinceShadow = 0;
+      shadowAnchor.map_built(action);
     }
     if (frame.active &&
         (sun_shadow_scenes < 3 || sun_shadow_scenes % 600 == 0)) {
@@ -3522,36 +3672,24 @@ private:
           if (d.sun_tl)
             current = d.sun_tl;
           else if (d.model && (d.model->world || d.model->sun_eligible)) {
-            if (!current || std::memcmp(current->camera_world.data(),
-                                        d.model->camera.data(),
-                                        sizeof(d.model->camera)) != 0) {
-              auto tl = std::make_shared<mw34::sun::Tl>();
-              tl->camera_world = d.model->camera;
-              tl->projection = d.model->projection;
-              current = std::move(tl);
-            }
+            const auto model_view = model_tl_view(*d.model);
+            if (model_view && (!current || current->camera_world != model_view->camera_world ||
+                               current->projection != model_view->projection))
+              current = std::make_shared<mw34::sun::Tl>(*model_view);
           }
           view[o.index] = current;
         }
-      current.reset();
-      for (auto o = s.order.rbegin(); o != s.order.rend(); ++o)
-        if (!o->clear) {
-          const auto &d = s.draws[o->index];
-          if (d.sun_tl)
-            current = d.sun_tl;
-          else if (d.model && (d.model->world || d.model->sun_eligible)) {
-            if (!current || std::memcmp(current->camera_world.data(),
-                                        d.model->camera.data(),
-                                        sizeof(d.model->camera)) != 0) {
-              auto tl = std::make_shared<mw34::sun::Tl>();
-              tl->camera_world = d.model->camera;
-              tl->projection = d.model->projection;
-              current = std::move(tl);
-            }
-          }
-          if (!view[o->index])
-            view[o->index] = current;
+      // Only draws before the first receiver are still empty. The next receiver
+      // after each of them is that first receiver, whose view the pass above set.
+      std::shared_ptr<const mw34::sun::Tl> first_view;
+      for (const auto &o : s.order)
+        if (!o.clear && view[o.index]) {
+          first_view = view[o.index];
+          break;
         }
+      for (const auto &o : s.order)
+        if (!o.clear && !view[o.index])
+          view[o.index] = first_view;
       for (const auto &d : s.draws) {
         if (d.sun_tl) {
           skyEye = d.sun_tl->camera_world;
@@ -3559,9 +3697,11 @@ private:
           break;
         }
         if (d.model && (d.model->world || d.model->sun_eligible)) {
-          skyEye = d.model->camera;
-          skyEyeValid = true;
-          break;
+          if (const auto eye = model_camera_world(*d.model)) {
+            skyEye = *eye;
+            skyEyeValid = true;
+            break;
+          }
         }
       }
     }
@@ -3778,6 +3918,8 @@ private:
   VkPipeline qualityPipeline{};
   VkShaderModule qualityVert{}, qualityFrag{};
   bool quality_world_dirty{};
+  enum class GameplayPhase { implicit, world, hud };
+  GameplayPhase gameplay_phase_{GameplayPhase::implicit};
   // Render scale (lazy residency on the presenter device): the target images
   // are rw x rh = round(width/height * scale); guest-resolution staging images
   // (colorLo/depthLo) carry uploads and copy-backs through blits. scale_req is
@@ -5007,7 +5149,8 @@ private:
       f.vkGetPhysicalDeviceProperties(g, &p);
       for (unsigned i = 0; i < n; ++i)
         if (q[i].queueCount && (q[i].queueFlags & VK_QUEUE_GRAPHICS_BIT) &&
-            (!effects_settings.enabled || (q[i].queueFlags & VK_QUEUE_COMPUTE_BIT))) {
+            (!(effects_settings.enabled || bridge_config.lens_flare) ||
+             (q[i].queueFlags & VK_QUEUE_COMPUTE_BIT))) {
           if (forPresent && !bridge_requested) {
             VkBool32 ok = VK_FALSE;
             VkSurfaceCapabilitiesKHR c{};
@@ -5065,6 +5208,9 @@ private:
     if ((depthProperties.optimalTilingFeatures & depthNeed) != depthNeed)
       throw std::runtime_error("GPU does not support required 32-bit "
                                "floating-point depth attachments and blits");
+    if (bridge_config.lens_flare &&
+        !(depthProperties.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT))
+      throw std::runtime_error("GPU cannot sample the depth attachment for lens flares");
     VkFormatProperties cp{};
     f.vkGetPhysicalDeviceFormatProperties(gpu, VK_FORMAT_R5G6B5_UNORM_PACK16,
                                           &cp);
@@ -6012,7 +6158,8 @@ private:
     image(depthImage.image, depthImage.memory, depthImage.view, rw, rh,
           VK_FORMAT_D32_SFLOAT,
           VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
-              VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+              VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+              lens_flare_depth_usage(),
           VK_IMAGE_ASPECT_DEPTH_BIT);
     const std::array<VkImageView, 2> views{colorImage.view, depthImage.view};
     VkFramebufferCreateInfo fi{};
@@ -6687,6 +6834,7 @@ private:
                  (unsigned long long)draws, (unsigned long long)submitted_draws,
                  (unsigned long long)combined_draws);
     destroy_menu_ripple_pipeline();
+    destroy_lens_flare();
     if (qualityPipeline)
       f.vkDestroyPipeline(device, qualityPipeline, nullptr);
     if (qualityLayout)
@@ -6826,6 +6974,7 @@ private:
 #include "menu_ripple_stage.inc"
 #include "quality_stage.inc"
 #include "range_backdrop.inc"
+#include "lens_flare_stage.inc"
 #include "texture_formats.inc"
 #include "world_resolution_stage.inc"
 };

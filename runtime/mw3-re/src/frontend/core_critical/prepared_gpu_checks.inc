@@ -538,7 +538,25 @@ void check_damage_tint_blend(SDL_Window *window, sdlfe::RendererBackend backend,
                     "Damage tint blend lost its readback extent");
             return pixels;
         };
+        // #771: legacy and cpu-reference prepared draws carry no model, so
+        // they must be flagged as mech draws to take the mech normal strength.
+        producer_view_checks::Observer mech_observer;
+        require(cc_mw3_re::testing::observe_producer_views(*renderer, &mech_observer),
+                "Mech normal observer unsupported");
         const auto baseline = render(false);
+        require(cc_mw3_re::testing::observe_producer_views(*renderer, nullptr),
+                "Mech normal observer removal failed");
+        const bool prepared_tl_route =
+            options.geometry == "legacy" || options.geometry == "cpu-reference";
+        if (prepared_tl_route) {
+            unsigned mech_draws = 0;
+            for (const auto &row : mech_observer.rows(producer_view_checks::Stage::packet, true)) {
+                if (!row.count) continue;
+                require(row.prepared_model, "Prepared mech draw lost its mech normal flag");
+                ++mech_draws;
+            }
+            require(mech_draws > 0, "Mech normal check saw no prepared draw");
+        }
         const auto portrait = render(true);
         const auto green_tint = render(true, 1.f, true);
         require(render(false) == baseline, "World draw inherited the preceding HUD portrait tint");

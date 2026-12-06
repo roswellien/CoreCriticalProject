@@ -12,13 +12,22 @@ public partial class GameSetupWindow : Window
     public string[] SelectedPacks { get; private set; } = Array.Empty<string>();
     public GraphicsPreferences? SelectedGraphics { get; private set; }
     public bool AutomaticUpdateChecks => SetupAutomaticUpdateChecks.IsChecked == true;
+    /// <summary>The pack folder the player chose, or null when the wizard could not change it.</summary>
+    public string? PackFolder { get; private set; }
     private bool _busy;
     private CancellationTokenSource? _nativePreparation;
     private string? _verifiedDirectory;
     private readonly string _dataRoot;
     private int _step;
+    private readonly string _currentPackRoot;
+    private readonly bool _packFolderEditable;
 
-    public GameSetupWindow(string? existingPath, LauncherSettings? settings = null, string? dataRoot = null)
+    private const string ChangePackFolderOnModsTab = "Change this on the MODS & PACKS tab.";
+
+    /// <param name="suggestedPackFolder">The default pack folder for a new library. Null uses
+    /// <see cref="LauncherPaths.SuggestedPackDirectory"/>; the checks pass a temporary folder.</param>
+    public GameSetupWindow(string? existingPath, LauncherSettings? settings = null, string? dataRoot = null,
+        string? suggestedPackFolder = null)
     {
         _dataRoot = dataRoot ?? LauncherPaths.DataRoot;
         InitializeComponent();
@@ -26,6 +35,11 @@ public partial class GameSetupWindow : Window
         SetupAutomaticUpdateChecks.IsChecked = settings?.AutomaticUpdateChecks == true;
         ExistingPath.Text = existingPath ?? GameValidator.AutoDetectGameDirectory() ?? "";
         DestinationPath.Text = LauncherPaths.SuggestedGameDirectory();
+        var packSettings = settings ?? new LauncherSettings();
+        var packLocation = PackLibrary.Resolve(packSettings, _dataRoot);
+        _currentPackRoot = packLocation.Root;
+        _packFolderEditable = ShowPackFolderChoice(packLocation, packSettings,
+            suggestedPackFolder ?? LauncherPaths.SuggestedPackDirectory());
         ShowStep(0);
         if (NativeGameRunner.UsesBundledMw3Re(AppContext.BaseDirectory) ||
             NativeRuntimeLayout.HasPrecompiledRuntime(AppContext.BaseDirectory))
@@ -38,6 +52,53 @@ public partial class GameSetupWindow : Window
             e.Cancel = true;
             _nativePreparation?.Cancel();
         };
+    }
+
+    /// <summary>
+    /// Fills the pack folder box and returns whether the wizard may change the folder.
+    /// </summary>
+    private bool ShowPackFolderChoice(PackLibraryLocation location, LauncherSettings settings,
+        string suggestedFolder)
+    {
+        // A missing saved folder, or a library that already holds packs, is changed on the
+        // MODS & PACKS tab. That change is confirmed there, so the wizard never quietly
+        // switches away from installed packs.
+        var lockedToCurrentFolder = !location.IsAvailable || PackLibrary.HasInstalledPack(location.Root);
+        if (lockedToCurrentFolder)
+        {
+            PackFolderPath.Text = location.Root;
+            PackFolderPath.IsReadOnly = true;
+            ChangePackFolderButton.IsEnabled = false;
+            PackFolderNote.Text = ChangePackFolderOnModsTab;
+            return false;
+        }
+
+        // Ask the resolver, not the raw setting: it also treats a value of only spaces as not set.
+        var noFolderChosenYet = !location.IsCustom;
+        PackFolderPath.Text = noFolderChosenYet ? suggestedFolder : location.Root;
+        return true;
+    }
+
+    /// <summary>Throws the player-facing refusal when the chosen pack folder cannot be used.</summary>
+    private void ValidatePackFolder()
+    {
+        if (!_packFolderEditable) return;
+        var refusal = PackLibrary.ValidateChoice(PackFolderPath.Text.Trim(), _dataRoot,
+            AppContext.BaseDirectory, ChosenGameDirectory(), _currentPackRoot);
+        if (refusal != null) throw new InvalidOperationException(refusal);
+    }
+
+    private string ChosenGameDirectory()
+    {
+        var fromMedia = MediaChoice.IsChecked == true;
+        return fromMedia ? DestinationPath.Text.Trim() : ExistingPath.Text.Trim();
+    }
+
+    private void BrowsePackFolder(object sender, RoutedEventArgs e)
+    {
+        if (!_packFolderEditable) return;
+        var dialog = new OpenFolderDialog { Title = "Choose the pack folder" };
+        if (dialog.ShowDialog(this) == true) PackFolderPath.Text = dialog.FolderName;
     }
 
     private void SourceChanged(object sender, RoutedEventArgs e)
@@ -99,16 +160,19 @@ public partial class GameSetupWindow : Window
         var windowMode = g.WindowMode switch { "fullscreen_windowed" => "Borderless fullscreen", "fullscreen" => "Fullscreen exclusive", _ => "Windowed" };
         var aa = g.AntiAliasing switch { "off" or "1" => "Off", "fxaa" => "FXAA", _ => g.AntiAliasing + "x SSAA" };
         var pom = g.PomQuality switch { "low" => "Low", "high" => "High", _ => "Off" };
-        ReviewGraphics.Text = $"{g.Width} × {g.Height} · {windowMode}\nAA: {aa} · AF: {g.AnisotropicFiltering}x\nDraw distance: {g.DrawDistance}m\n{LensFlareStyleReviewText(g.FlareStyle)}\nDynamic Lighting: {(g.DynamicLighting ? "On" : "Off")} · Headlights: {(g.Headlights && g.DynamicLighting ? "On" : "Off")} · Shadows: {(g.Shadows && g.DynamicLighting ? "On" : "Off")}\nWater Detail: {(g.WaterDetail ? "On" : "Off")} · Cloud Detail: {(g.CloudDetail ? "On" : "Off")} · POM: {pom}";
+        ReviewGraphics.Text = $"{g.Width} × {g.Height} · {windowMode}\nAA: {aa} · AF: {g.AnisotropicFiltering}x\nDraw distance: {g.DrawDistance}m\nDynamic Lighting: {(g.DynamicLighting ? "On" : "Off")} · Headlights: {(g.Headlights && g.DynamicLighting ? "On" : "Off")} · Shadows: {(g.Shadows && g.DynamicLighting ? "On" : "Off")}\nWater Detail: {(g.WaterDetail ? "On" : "Off")} · Cloud Detail: {(g.CloudDetail ? "On" : "Off")} · POM: {pom}\n{MechNormalMapsReviewText(g.MechNormalMaps)}";
         ReviewPacks.Text = SelectedPacks.Length == 0 ? "None — start with stock content." : string.Join(Environment.NewLine, SelectedPacks.Select(Path.GetFileName));
+        ReviewPacks.Text += Environment.NewLine + "Pack folder: " + PackFolderPath.Text.Trim();
         ContinueButton.Content = fromMedia ? "Install game" : "Verify and finish setup";
     }
 
-    public static string LensFlareStyleReviewText(string flareStyle) => "Lens flare alpha: " + (flareStyle switch
+    public static string MechNormalMapsReviewText(string level) => "Mech normal maps: " + (level switch
     {
-        "modern" => "Smooth",
-        "original" => "Original",
-        _ => $"Invalid ({flareStyle})"
+        "off" => "Off",
+        "normal" => "Normal (4x)",
+        "strong" => "Strong (8x)",
+        "ultra" => "Ultra Strong (12x)",
+        _ => "Light (2x)",
     });
 
     private void BrowseExisting(object sender, RoutedEventArgs e)
@@ -166,6 +230,7 @@ public partial class GameSetupWindow : Window
             {
                 if (_step == 0) ValidateSource();
                 if (_step == 1) SetupGraphics.Read();
+                if (_step == 2) ValidatePackFolder();
                 ShowStep(_step + 1);
             }
             catch (Exception error) { Status.Text = error.Message; }
@@ -246,6 +311,7 @@ public partial class GameSetupWindow : Window
             }
             GameDirectory = Path.GetFullPath(directory);
             SelectedGraphics = graphics;
+            PackFolder = _packFolderEditable ? Path.GetFullPath(PackFolderPath.Text.Trim()) : null;
             _busy = false;
             DialogResult = true;
         }

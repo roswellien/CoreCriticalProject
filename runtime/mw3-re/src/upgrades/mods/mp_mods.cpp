@@ -14,6 +14,8 @@
 #include "mech3/patch12.h"
 #include "mech3/patch12_tree.h"
 #include "upgrades/mods/entry_archives.h"
+#include "upgrades/mods/named_overlays.h"
+#include "upgrades/mods/mech_stock_shares.h"
 
 namespace mech3 {
 
@@ -73,6 +75,14 @@ bool mp_mounted_part(const std::string& host, const std::string& rel, const std:
   const std::string mounted = of.empty() ? rel : of;
   *key = lower_of(mounted);
   bytes->clear();
+  if (*key == kStockShareFile) {
+    *bytes = stock_share_gameplay_part(fs::u8path(host).parent_path().parent_path());
+    return !bytes->empty();
+  }
+  if (*key == kNamedOverlayFile) {
+    *bytes = named_overlay_gameplay_part(fs::path(host).parent_path().parent_path());
+    return !bytes->empty();
+  }
   std::error_code ec;
   std::string own = install.empty() ? std::string() : zutl::any_case(install, mounted);
   if (!own.empty() && !fs::is_regular_file(own, ec)) own.clear();

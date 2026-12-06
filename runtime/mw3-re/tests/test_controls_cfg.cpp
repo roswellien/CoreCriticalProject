@@ -384,6 +384,10 @@ TEST(zreader_text_files) {
 }
 
 TEST(controls_input_file_format) {
+  // Ours (#781): frontend rows do not change original or extra command dimensions.
+  static_assert(sdlfe::InputBindingConfig::kOriginalCommands == 167);
+  static_assert(zin::kExtraCommands == 4);
+  static_assert(sdlfe::InputBindingConfig::kCommandCount == 171);
   const auto config = read_fixture("\r\n CC_MW3_INPUT_V1\r\nMOUSE 1 4\nMOUSE 166 5\n"
                                    "MOUSE 37 6\nMOUSE 38 7\nCOMBO 13 1 2 K:11 K:0x39\r\n"
                                    "COMBO 15 0 3 M:1 K:01 K:FF");
@@ -421,6 +425,75 @@ TEST(controls_input_file_format) {
   }
   EXPECT(read_fixture(rows).binding_count() == 64);
   EXPECT(rejects([&] { read_fixture(rows + "COMBO 2 0 2 M:4 M:5"); }));
+
+  // Ours (#781): each omitted frontend row retains its own default in V1.
+  using Config = sdlfe::InputBindingConfig;
+  for (const Config& defaults : {Config{}, read_fixture(kInputHeader), config}) {
+    const auto& hotkeys = defaults.photo_hotkeys();
+    EXPECT(hotkeys.photo.scan == 0x57 && hotkeys.photo.mods == 0);
+    EXPECT(hotkeys.screenshot.scan == 0x43 && hotkeys.screenshot.mods == 0);
+  }
+  const auto photo_only = read_fixture(kInputHeader + "HOTKEY PHOTO 4 K:0x58\n");
+  EXPECT(photo_only.photo_hotkeys().photo.scan == 0x58 &&
+         photo_only.photo_hotkeys().photo.mods == 4);
+  EXPECT(photo_only.photo_hotkeys().screenshot.scan == 0x43 &&
+         photo_only.photo_hotkeys().screenshot.mods == 0);
+  EXPECT(photo_only.binding_count() == 0 && photo_only.mouse_wheel_mask() == 0);
+  for (int command = 0; command < 171; ++command) EXPECT(!photo_only.has_command_binding(command));
+  const auto screenshot_only = read_fixture(kInputHeader + "HOTKEY SCREENSHOT 2 K:58\n");
+  EXPECT(screenshot_only.photo_hotkeys().photo.scan == 0x57 &&
+         screenshot_only.photo_hotkeys().photo.mods == 0);
+  EXPECT(screenshot_only.photo_hotkeys().screenshot.scan == 0x58 &&
+         screenshot_only.photo_hotkeys().screenshot.mods == 2);
+  for (unsigned modifiers = 0; modifiers <= 7; ++modifiers) {
+    const auto custom = read_fixture(kInputHeader + "HOTKEY PHOTO " + std::to_string(modifiers) +
+                                     " K:58\nHOTKEY SCREENSHOT 0 K:3B\n");
+    EXPECT(custom.photo_hotkeys().photo.scan == 0x58 && custom.photo_hotkeys().photo.mods == modifiers);
+    EXPECT(custom.photo_hotkeys().screenshot.scan == 0x3b);
+  }
+  for (const auto* row : {
+           "HOTKEY", "HOTKEY PHOTO", "HOTKEY PHOTO 0", "HOTKEY UNKNOWN 0 K:58",
+           "HOTKEY photo 0 K:58", "HOTKEY PHOTO NONE", "HOTKEY PHOTO -1 K:58",
+           "HOTKEY PHOTO +1 K:58", "HOTKEY PHOTO 8 K:58", "HOTKEY PHOTO 1x K:58",
+           "HOTKEY PHOTO 4294967296 K:58", "HOTKEY PHOTO 0 M:4", "HOTKEY PHOTO 0 K:0",
+           "HOTKEY PHOTO 0 K:100", "HOTKEY PHOTO 0 K:0x", "HOTKEY PHOTO 0 K:1g",
+           "HOTKEY PHOTO 0 K:44", "HOTKEY SCREENSHOT 7 K:44", "HOTKEY PHOTO 0 K:58 extra",
+           "HOTKEY SCREENSHOT 0 K:58\r", "HOTKEY PHOTO 0 K:58\nHOTKEY PHOTO 0 K:58",
+           "HOTKEY SCREENSHOT 0 K:58\nHOTKEY SCREENSHOT 2 K:3B",
+           "HOTKEY PHOTO 0 K:43", "HOTKEY SCREENSHOT 0 K:57",
+           "HOTKEY PHOTO 2 K:58\nHOTKEY SCREENSHOT 2 K:58"})
+    EXPECT(rejects([&] { read_fixture(kInputHeader + row); }));
+
+  // The final configuration determines conflicts, regardless of row order.
+  struct ConflictCase { const char* hotkey; const char* binding; const char* message; };
+  for (const ConflictCase conflict : {
+           ConflictCase{"HOTKEY PHOTO 0 K:02\n", "", "PHOTO hotkey conflicts with lancemate"},
+           ConflictCase{"HOTKEY SCREENSHOT 4 K:58\n", "KEY 167 4 K:58\n",
+                        "SCREENSHOT hotkey conflicts with lancemate"},
+           ConflictCase{"HOTKEY PHOTO 2 K:58\n", "COMBO 13 1 2 K:1D K:58\n",
+                        "PHOTO hotkey conflicts with game combo"},
+           ConflictCase{"HOTKEY SCREENSHOT 6 K:58\n", "COMBO 13 0 3 K:58 K:9D K:36\n",
+                        "SCREENSHOT hotkey conflicts with game combo"},
+           ConflictCase{"HOTKEY PHOTO 1 K:58\n", "COMBO 13 0 3 K:B8 M:1 K:58\n",
+                        "PHOTO hotkey conflicts with game combo"}}) {
+    for (bool hotkey_first : {false, true}) {
+      try {
+        read_fixture(kInputHeader + (hotkey_first ? std::string(conflict.hotkey) + conflict.binding
+                                                 : std::string(conflict.binding) + conflict.hotkey));
+        EXPECT(false);
+      } catch (const std::runtime_error& error) {
+        EXPECT(std::string(error.what()).find(conflict.message) != std::string::npos);
+      }
+    }
+  }
+  const auto mixed = read_fixture(kInputHeader + "COMBO 13 1 2 K:43 M:1\nKEY 167 0 K:57\n"
+                                  "JOY 168 3\nMOUSE 169 6\nHOTKEY PHOTO 0 K:58\n"
+                                  "HOTKEY SCREENSHOT 4 K:58\nKEY 170 NONE\n");
+  EXPECT(mixed.binding_count() == 4 && mixed.mouse_wheel_mask() == 1);
+  EXPECT(mixed.lancemate_keys(0).keys[0].scan == 0x57);
+  // Sharing a scan with different explicit modifiers is not the same binding.
+  EXPECT(read_fixture(kInputHeader + "HOTKEY PHOTO 2 K:58\nKEY 167 4 K:58\n"
+                       "COMBO 13 0 2 K:58 K:38\n").binding_count() == 2);
 }
 
 // #693: KEY, JOY and MOUSE rows for the lancemate select commands 167-170.
@@ -433,7 +506,8 @@ TEST(controls_input_lancemate_rows) {
   // No file rows, or an old file: each lancemate keeps its default 1 to 4.
   for (const Config& config : {Config{}, read_fixture(kInputHeader + "MOUSE 37 6")}) {
     for (size_t i = 0; i < Config::kLancemates; ++i) {
-      EXPECT(config.lancemate_keys(i).count == 1 && key_is(config, i, 0, 0x02 + i, 0));
+      EXPECT(config.lancemate_keys(i).count == 1 &&
+             key_is(config, i, 0, static_cast<unsigned>(0x02 + i), 0));
       EXPECT(config.lancemate_joystick_button(i) == 0);
     }
     for (int cmd = 167; cmd <= 170; ++cmd) EXPECT(!config.has_command_binding(cmd));

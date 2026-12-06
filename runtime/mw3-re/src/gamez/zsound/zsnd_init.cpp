@@ -2,12 +2,17 @@
 // DirectSound device (docs/sound.md section 1).
 #include <cstdio>
 #include <cstring>
+#include <algorithm>
+#include <set>
 
 #include "gamez/zerror/zerr.h"
 #include "gamez/zreader/zreader.h"
 #include "gamez/zsound/zsnd.h"
 #include "gamez/zsound/zsnd_cd.h"
 #include "gamez/zutil/zfix.h"
+#include "upgrades/mods/named_overlays.h"
+#include "upgrades/mods/mech_stock_shares.h"
+#include "gamez/zutil/zutl_path.h"
 
 namespace zsnd {
 
@@ -59,6 +64,37 @@ void read_playback(zrdr::Node* pf, const char* key, int i) {
 }
 
 bool has(zrdr::Node* n, const char* key) { return zrdr::find(n, key) != nullptr; }
+
+void append_named_sounds() {
+  std::set<std::string> winners;
+  for (const auto& record : mech3::load_named_overlays().sounds) {
+    Set* owner = find_set(record->set.c_str());
+    if (!owner) {
+      std::printf("mw3: named sound %s refused (unknown set %s)\n", record->name.c_str(), record->set.c_str());
+      continue;
+    }
+    if (!winners.insert(record->name).second) continue;
+    // This runs before any set buffers, queues or group bindings exist. Erasing
+    // stock collisions here avoids keeping a second playable copy in another set.
+    // load supplies only LoadFn, not a matching FreeFn. The engine callback's
+    // SoundExtra remains owned by g_extras until the explicit sound_extras_clear
+    // path, including extras for erased sounds; never guess a deallocator here.
+    for (Set* set : g_state.sets) {
+      auto& sounds = set->sounds;
+      sounds.erase(std::remove_if(sounds.begin(), sounds.end(), [&](const Sound& sound) {
+        return sound.name && record->name == sound.name;
+      }), sounds.end());
+    }
+    Sound sound;
+    sound.overlay = record;
+    sound.name = record->name.c_str();
+    sound.file = record->file.c_str();
+    sound.volume = record->volume;
+    sound.flags = (record->voice ? kVoice : 0) | (record->looped ? kLooped : 0);
+    owner->sounds.push_back(std::move(sound));
+    std::printf("mw3: named sound %s registered in set %s\n", record->name.c_str(), owner->name.c_str());
+  }
+}
 }  // namespace
 
 State& state() { return g_state; }
@@ -205,7 +241,15 @@ int32_t load(uint32_t window, const char* name, LoadFn fn, int32_t demo) {
   int32_t syntax = 0;
   if (!zrdr::get_int(st.root, "SYNTAX", &syntax)) syntax = 1;
   if (syntax == 1) read_syntax1(st.root);
-  else if (syntax == 2) read_syntax2(st.root, fn, demo);
+  else if (syntax == 2) {
+    read_syntax2(st.root, fn, demo);
+    append_named_sounds();
+    if (Set* owner = find_set("mech"))
+      for (const auto& target : mech3::stock_share_targets("voice")) {
+        Sound sound;
+        if (stock_sound_definition(target.c_str(), &sound)) owner->sounds.push_back(std::move(sound));
+      }
+  }
   return 1;
 }
 
@@ -397,6 +441,38 @@ int32_t read_syntax2(zrdr::Node* root, LoadFn fn, int32_t demo) {
   zrdr::Node* demo_groups = demo ? zrdr::find(root, "DEMO_GROUPS") : nullptr;
   if (zrdr::Node* g = zrdr::find(root, "SOUND_GROUPS")) read_groups(g, demo_groups, fn);
   return 1;
+}
+
+bool stock_sound_definition(const char* name, Sound* sound) {
+  mech3::StockReadScope scope;
+  auto readers = std::move(zrdr::state());
+  zrdr::state() = {};
+  zrdr::init();
+  if (!mech3::stock_file("zbd/reader.zbd").empty()) zrdr::open_archive("zbd/reader.zbd", false);
+  auto root = std::shared_ptr<zrdr::Node>(zrdr::load("zbd/sounds.zrd"), zrdr::free_node);
+  zrdr::shutdown();
+  zrdr::state() = std::move(readers);
+  if (!root) return false;
+  auto saved = std::move(g_state);
+  auto hooks_saved = g_hooks;
+  g_state = {};
+  g_hooks = {};
+  int syntax = 0;
+  if (zrdr::get_int(root.get(), "SYNTAX", &syntax) && syntax == 2) read_syntax2(root.get(), nullptr, 0);
+  bool found = false;
+  if (Set* set = find_set("mech"))
+    for (auto& candidate : set->sounds)
+      if (candidate.name && std::strcmp(candidate.name, name) == 0) {
+        *sound = std::move(candidate);
+        sound->stock_definition = root;
+        found = true;
+        break;
+      }
+  free_groups(nullptr);
+  for (auto* set : g_state.sets) delete set;
+  g_state = std::move(saved);
+  g_hooks = hooks_saved;
+  return found;
 }
 
 // Mech3.exe 1.2 @ 0x00571460: DirectSoundCreate, normal cooperation, the

@@ -87,3 +87,8 @@ compile_commands.json
 /tools/m4-crt-heap-carry/mfc_entries.inc
 /tools/m4-crt-heap-carry/mfc_routers.inc
 /tools/m4-crt-heap-carry/mfc_objects.txt
+
+# Exact MIT complete-mech fixture inputs, authored by make_bastion_fixture.py.
+!/tests/fixtures/complete-mech/payload/mod/zbd/dfn_bastion.zrd
+!/tests/fixtures/complete-mech/payload/mod/audio/voice.wav
+!/tests/fixtures/complete-mech/payload/mod/audio/step.wav

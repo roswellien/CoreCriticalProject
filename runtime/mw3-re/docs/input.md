@@ -817,6 +817,40 @@ projection have authored-fixture checks. A real controller run is still needed
 to confirm physical SDL identity stability, focus/reconnect behavior, trigger
 rest values and in-game feel.
 
+## Photo hotkeys (Ours, #781)
+
+The launcher stores photo keys beside the game controls, outside the original
+command map. Defaults are F11 (`0x57`) for photo mode and F9 (`0x43`) for a PNG.
+The fixed camera keys are unchanged by rebinding these two keys.
+
+`--cc-input FILE` retains the `CC_MW3_INPUT_V1` header. Optional rows are:
+
+```text
+HOTKEY PHOTO <mods> K:<scan>
+HOTKEY SCREENSHOT <mods> K:<scan>
+```
+
+`mods` is decimal 0-7: Alt = 1, Ctrl = 2, Shift = 4, combined by addition.
+`scan` is hexadecimal 01-FF (an optional `0x` prefix is accepted). F10 (`44`)
+remains reserved for later replay clips. For example, `HOTKEY PHOTO 2 K:3B`
+selects Ctrl+F1. Each omitted row retains its own default. Duplicate or unknown
+names, missing or trailing fields, invalid numbers and equal hotkeys fail load.
+A lancemate key or game combo matching either hotkey also fails load; extra
+ordinary combo keys or mouse buttons do not prevent that match.
+
+Only runtimes advertising `input-bindings: 3` receive these rows. Capabilities 1
+and 2 retain their existing meaning; an old or unknown runtime receives no photo
+rows. The launcher retains saved custom keys and reports that applying them needs
+a newer runtime. Downgrading rebuilds or removes the session file to clear stale
+rows. Imported game-key conflicts are displayed without changing the command map.
+In an eligible single-player mission the configured hotkey takes priority over a
+game-map key, with a conflict warning. Rebinding away restores ordinary F9/F11
+game use. Photo keys are not reserved in menus or excluded launch modes.
+
+Screenshots go to `screenshots/` beneath the resolved writable profile
+(`--write-dir`, or the runtime preference folder), independently of the original
+installation and the legacy backend's `MW34_PHOTO_REPLAY_DIR` setting.
+
 ## Open
 
 - The controls screen (0x0042be10 ..), which uses read_key and the wait

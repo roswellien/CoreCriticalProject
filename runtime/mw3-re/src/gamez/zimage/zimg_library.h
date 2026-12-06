@@ -87,6 +87,7 @@ void open_all(int list);                     // 0x00518670 (0x005187c0 on each)
 void close_all(int list);                    // 0x00518630 (0x00518600 on each)
 void close(Library& lib);                    // 0x00518600: the file only; the entries stay
 void free_all(int list);                     // 0x005186b0: closed, their entries (0x00518760) and themselves freed
+Texture* load_stock_image(const char* name);
 Texture* find_in_list(int list, const char* name);  // 0x00518d60: the first library that has it
 // Ours: whether any library of either list names `name` (as load matches it), nothing loaded.
 bool has_texture(const char* name);

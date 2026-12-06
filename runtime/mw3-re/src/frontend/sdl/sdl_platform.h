@@ -259,6 +259,8 @@ class SdlPump : public platform::MessagePump {
   // Ours: true while the in-game setup menu holds the game paused (rekit/sdl/game_menu.h): the focus coming back
   // does not wake the game under it (the menu's closing does, as the focus then stands).
   std::function<bool()> hold_inactive;
+  // Ours (#781): optional photo camera wall-clock update before the next game frame.
+  std::function<void()> photo_idle;
 
   void handle(const SDL_Event& e);  // public for the tests
 

@@ -1,0 +1,82 @@
+<!doctype html>
+<html lang="en">
+    <head>
+        <meta charset="utf-8" />
+        <meta name="viewport" content="width=device-width, initial-scale=1" />
+        <title>Muzzle Marker Studio</title>
+        <link rel="stylesheet" href="studio.css" />
+    </head>
+    <body>
+        <header>
+            <h1>Muzzle Marker Studio</h1>
+            <p>Place firing origins on your own 3D models.</p>
+        </header>
+        <main>
+            <section class="workspace" aria-label="Model viewport">
+                <div class="toolbar">
+                    <label class="file"
+                        >Open model
+                        <input id="model-file" type="file" accept=".glb,.stl,.bwmesh,.bin"
+                    /></label>
+                    <button data-view="front">Front</button><button data-view="right">Right</button>
+                    <button data-view="left">Left</button><button data-view="orbit">3D</button>
+                </div>
+                <div id="viewport">
+                    <div id="pins"></div>
+                    <p id="empty">Open a GLB, STL, or prepared BWMESH4 model.</p>
+                </div>
+                <p id="status" role="status">Drag to orbit. Scroll to zoom. Right-drag to pan.</p>
+            </section>
+            <aside aria-label="Marker settings">
+                <h2 id="model-name">Model settings</h2>
+                <div class="fields">
+                    <label
+                        >Up axis
+                        <select id="up"></select
+                    ></label>
+                    <label
+                        >Forward axis
+                        <select id="forward"></select
+                    ></label>
+                    <label
+                        >Meters per unit
+                        <input id="units" type="number" min="0" step="any" value="1"
+                    /></label>
+                </div>
+                <h2>Weapon markers</h2>
+                <div class="toolbar">
+                    <button id="add">Add marker</button><button id="move">Move on model</button>
+                </div>
+                <label class="marker-list"
+                    >Select a marker
+                    <select id="markers" size="5"></select
+                ></label>
+                <label>Name <input id="label" maxlength="120" /></label>
+                <label
+                    >MW3 firepoint <input id="firepoint" maxlength="11" placeholder="firepoint01"
+                /></label>
+                <div class="fields">
+                    <label>X <input id="x" type="number" step="any" /></label>
+                    <label>Y <input id="y" type="number" step="any" /></label>
+                    <label>Z <input id="z" type="number" step="any" /></label>
+                </div>
+                <label>Mesh path <input id="node" readonly /></label>
+                <button id="remove">Delete marker</button>
+                <div class="toolbar file-actions">
+                    <label class="file"
+                        >Open markers <input id="draft-file" type="file" accept=".json"
+                    /></label>
+                    <button id="save">Save markers</button>
+                    <button id="export-mw3">Export MW3 bindings</button>
+                </div>
+            </aside>
+        </main>
+        <script src="../editor/web/static/js/three.min.js"></script>
+        <script src="../editor/web/static/js/OrbitControls.js"></script>
+        <script src="vendor/GLTFLoader.js"></script>
+        <script src="vendor/STLLoader.js"></script>
+        <script src="draft.js"></script>
+        <script src="prepared-mesh.js"></script>
+        <script src="studio.js"></script>
+    </body>
+</html>

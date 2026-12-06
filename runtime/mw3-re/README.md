@@ -427,6 +427,26 @@ for MechWarrior 1 Remake, now 1.0.4.
 
 </details>
 
+## Photo mode controls (Ours, #781)
+
+In a single-player Campaign, Instant Action or Training mission, F11 opens photo
+mode; F11 or Esc returns to play. F9 saves a PNG during normal play or photo
+mode. Change these two keys in the launcher's Controls window; custom keys
+require runtime capability `input-bindings: 3`. Older runtimes keep their defaults
+and the launcher retains your saved keys for a later update.
+
+W/A/S/D fly, Q/E move down/up, mouse or arrows look, and Z/X roll. Shift/Ctrl
+move fast/slow; + and - change fly speed. PgUp/PgDn or the wheel change FOV
+(10-120 degrees); R resets roll and entry FOV. C switches free/orbit, W/S change
+orbit radius, and Tab or ] select the next target ([ selects the previous one).
+H toggles HUD and cockpit; F1 toggles the key list and status. F10 stays reserved
+for later replay clips.
+
+PNGs are saved in `screenshots/` beneath the writable profile (`--write-dir`, or
+the runtime preference folder). They omit the photo key list and status.
+See [the input contract](docs/input.md#photo-hotkeys-ours-781) for the row format,
+capability gate and conflict behavior.
+
 ## What you need
 
 - **Your own MechWarrior 3**, any of these:

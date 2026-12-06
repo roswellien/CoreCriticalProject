@@ -3,6 +3,17 @@ using MW3RemasterLauncher.Core;
 using System.Text.Json.Nodes;
 using MW3RemasterLauncherTests;
 
+if (args.Length is 5 or 7 or 9 && args[0] == "--native-session-fixture")
+{
+    Environment.ExitCode = await NativeSessionChecks.RunFixture(args);
+    return;
+}
+if (args.Length is 1 or 2 && args[0] == "--native-session-only")
+{
+    await NativeSessionChecks.Run(args.Length == 2 ? args[1] : null);
+    return;
+}
+
 // Manual check (#503): run one AI Arena match through the launcher's own catalog,
 // validation and native launch path, with the player's saved settings and packs.
 // Usage: --run-arena-match SETUP.ccarena.json LAUNCHER_DIR
@@ -29,7 +40,13 @@ if (args.Length == 2 && args[0] == "--modular-content-only") { await ModProfiles
 
 if(args.Length==3 && args[0]=="--check-update-notification") { UpdateNotificationUiChecks.Run(args[1],args[2]); return; }
 
-if(args.Length==1 && args[0]=="--benchmark-only") { BenchmarkRunnerChecks.Run(); return; }
+if (args.Length == 2 && args[0] == "--check-mods-layout")
+{
+    GraphicsSetupUiChecks.RunModsLayout(args[1]);
+    return;
+}
+
+if(args.Length==1 && args[0]=="--benchmark-only") { BenchmarkRunnerChecks.Run(); BenchmarkUiChecks.Run(); return; }
 if(args.Length==1 && args[0]=="--steam-only") { SteamShortcutChecks.Run(); return; }
 if(args.Length==4 && args[0]=="--add-steam-shortcut")
 {
@@ -72,8 +89,19 @@ if (args.Length == 2 && args[0] == "--pack-visuals-fixture")
     return;
 }
 if (args.Length == 1 && args[0] == "--pack-storage-only") { PackStorageChecks.Run(); return; }
+if (args.Length == 1 && args[0] == "--pack-library-only")
+{
+    PackLibraryChecks.Run();
+    return;
+}
+if (args.Length == 2 && args[0] == "--check-pack-folder-ui")
+{
+    PackLibraryChecks.RunFolderUi(args[1]);
+    return;
+}
 if (args.Length == 1 && args[0] == "--pack-entry-ticks-only") { PackEntryTickChecks.Run(); return; }
 if (args.Length == 1 && args[0] == "--content-report-only") { await ContentReportChecks.Run(); return; }
+if (args.Length == 2 && args[0] == "--check-pack-rows") { ContentReportChecks.RunPackRows(args[1]); return; }
 if (args.Length == 1 && args[0] == "--pack-schema-embedded-only") { PackContractChecks.CheckEmbeddedSchema(); return; }
 if(args.Length==1 && args[0]=="--pack-contracts-only") { PackContractChecks.Run(); return; }
 
@@ -165,6 +193,7 @@ if (args.Length == 1 && args[0] == "--content-only")
     PackStorageChecks.Run();
     PackContractChecks.Run();
     PackEntryTickChecks.Run();
+    PackLibraryChecks.Run();
     await ContentReportChecks.Run(openWindow: false);
     EnvironmentPackChecks.Run();
     MusicPackChecks.Run();
@@ -250,7 +279,11 @@ if (args.Length == 4 && args[0] == "--refresh-installed-mech-pack")
     }
     if (id is not ("com.mw3remaster.updated-mw3-mechs" or "com.mw3remaster.mw5-mechs"))
         throw new InvalidDataException("This repair only refreshes existing MW3 mech collections.");
-    var mods = Path.Combine(dataRoot, "mods");
+    // The packs may live in the folder the player chose, not under the data folder.
+    var repairLibrary = PackLibrary.Resolve(new SettingsManager(AppContext.BaseDirectory, dataRoot).Current, dataRoot);
+    if (!repairLibrary.IsAvailable)
+        throw new InvalidDataException("The saved pack folder is not available: " + repairLibrary.Root);
+    var mods = PackLibrary.ModsRoot(repairLibrary.Root, GameCatalog.Mw3);
     var before = Path.Combine(mods, id, "pack.json");
     if (!File.Exists(before)) throw new InvalidDataException("The target mech collection is not already installed.");
     PackStorage.EnsureNoLinks(before);
@@ -444,7 +477,10 @@ if (args.Length == 5 && (args[0] == "--install-original-source" || args[0] == "-
 if (args.Length == 3 && args[0] == "--export-current-report")
 {
     var currentSettings = new SettingsManager(args[1]);
-    var currentPacks = new PackManager(LauncherPaths.DataRoot);
+    var currentLibrary = PackLibrary.Resolve(currentSettings.Current, LauncherPaths.DataRoot);
+    var currentPacks = currentLibrary.IsAvailable
+        ? new PackManager(LauncherPaths.DataRoot, packLibraryRoot: currentLibrary.Root)
+        : PackManager.CreateUnavailable(LauncherPaths.DataRoot);
     currentPacks.RefreshPacks(currentSettings.Current.ActivePacks);
     ReportExport.Export(args[2], currentSettings.Current, currentPacks.Packs,
         LauncherPaths.LatestLaunchLog(), args[1]);
@@ -469,6 +505,7 @@ if (args.Length > 0 && args[0].StartsWith("--", StringComparison.Ordinal) && arg
 if (!profilesOnly)
 {
 PackStorageChecks.Run();
+PackLibraryChecks.Run();
 PackContractChecks.Run();
 PackEntryTickChecks.Run();
 await ContentReportChecks.Run(openWindow: false);
@@ -481,18 +518,23 @@ MusicPackChecks.Run();
 GraphicsPreferencesChecks.Run();
 ArtworkCinematicChecks.Run();
 PlaytestSupportChecks.Run();
+await NativeSessionChecks.Run();
 GameInstallationChecks.Run();
 GameValidatorChecks.Run();
 OriginalSupportChecks.Run();
 PlayerRegistryChecks.Run();
 ControlProfileChecks.Run();
 NativeControlChecks.Run();
-var tempUi = Directory.CreateTempSubdirectory("MW3LauncherUi-");
+// Short names: the pack folder checks build folder paths that must stay within
+// PackLibrary.MaxRootLength even when the Windows user name is long.
+var tempUi = Directory.CreateTempSubdirectory("LUi-");
 try
 {
     var tempHeadlights = tempUi.CreateSubdirectory("headlights");
     var tempControls = tempUi.CreateSubdirectory("controls");
-    GraphicsSetupUiChecks.RunControlsAndHeadlights(tempHeadlights.FullName, tempControls.FullName);
+    var tempPackFolder = tempUi.CreateSubdirectory("pf");
+    GraphicsSetupUiChecks.RunControlsHeadlightsAndPackFolder(tempHeadlights.FullName, tempControls.FullName,
+        tempPackFolder.FullName);
 }
 finally { tempUi.Delete(recursive: true); }
 ControllerChecks.Run();

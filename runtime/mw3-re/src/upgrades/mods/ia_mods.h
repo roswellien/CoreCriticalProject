@@ -16,6 +16,8 @@ std::vector<std::string> ia_mods_missing(const std::string& write_dir);
 // A plain run never goes into the modded Instant Action by itself (2026-11-11: "mods should be disabled
 // when you open the game, and you should enable them if you want to play modded"): the ticks of the last
 // session are remembered as ticks on its MODS screen, and ACCEPT there starts the game again with them.
+// Direct starts retain the W9 opt-in policy. Launcher PLAY (--launcher-ticks)
+// mounts saved ticks at the main menu and selects modes through LauncherRun.
 // The pilot a start was given (--entry-pilot): the main menu's state picks it
 // once its pilots are loaded and opens Instant Action past the pilot screen
 // (the app's "back from a game" flags, 0x0048a750); taken once.
@@ -23,8 +25,8 @@ std::vector<std::string> ia_mods_missing(const std::string& write_dir);
 std::string& ia_start_pilot();
 // Ours (2026-11-11: mods in multiplayer; docs/modding.md, Multiplayer): multiplayer's own entry, as
 // Instant Action's. The host hosts from it with its ticked mods mounted; a joiner must have the same
-// (mp_mods.h). A plain start mounts none: MULTIPLAYER on the main menu is the original's files, and the ticks
-// are remembered for the MODS button on the multiplayer screen.
+// (mp_mods.h). A direct plain start mounts none; launcher starts select these
+// ticks automatically, reusing equal ordered mounts across IA and MP.
 constexpr const char* kMpEntry = "mp";
 std::string mp_mods_line(const std::string& write_dir, int ticked = -1);
 // A plain start that opens the multiplayer screen at once (--open-mp: ALL OFF inside the entry); taken once.

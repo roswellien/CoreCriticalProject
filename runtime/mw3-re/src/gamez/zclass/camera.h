@@ -13,6 +13,7 @@
 namespace zcls {
 
 struct Camera;
+class WalkSkyScope;
 
 Node* camera_create();                                             // 0x004f32e0
 int camera_set_world(Node* node, Node* world);                     // 0x004f3560  data +0
@@ -85,6 +86,7 @@ struct SceneWalk {
   void reset();
 
   Camera* camera = nullptr;        // 0x0060bb9c  the camera being drawn
+  const WalkSkyScope* sky_scope = nullptr;
   uint32_t zone = 0;               // 0x0060bb98  its zone list, as drawn
   int32_t lod_dynamic = 0;         // 0x005ea51c  CameraSetDynamicLOD
   float lod_target = 0.04f;        // 0x005ea520  frame time to hold
@@ -150,6 +152,10 @@ int pick_cells_virtual(Node* world, Camera* camera);  // 0x004f61b0
 int render_cells(Node* world, Node* camera_node, Camera* camera);  // 0x004f6720
 int render_world_children(Node* world);            // 0x004f6c00
 int render_scene(Node* world, Node* camera_node, Camera* camera);  // 0x004f6c50
+// Marks a node's whole subtree so its world caches and culling bounds are
+// rebuilt on the next walk. Photo mode uses it when it borrows a camera
+// follower's pose without queuing the usual changed-node updates.
+void mark_subtree_stale(Node* node);
 void horizon_follow();                             // 0x004f6d40
 // 0x004f73f0 (ECX camera node, EDX node; hw): one subtree through the camera,
 // in a scene of its own (the cockpit and the arms over the world). The

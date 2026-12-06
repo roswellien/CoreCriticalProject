@@ -84,6 +84,9 @@ class SdlInput : public platform::Input {
   int32_t joystick_set_deadzone(uint32_t ofs, uint32_t dz) override;
   uint32_t command_state(int32_t command) override;
   bool set_input_bindings(const std::string& path, size_t* count_out = nullptr);
+  // Ours (#781): the photo and screenshot hotkeys read from the bindings file. They are
+  // not game commands; photo_mode_view.cpp matches them ahead of the game's input.
+  const InputBindingConfig::PhotoHotkeys& photo_hotkeys() const;
   void begin_poll(bool text_entry, bool commands_enabled) override;
   bool key_suppressed(uint32_t scan) const override;
   bool mouse_suppressed(int32_t id) const override;
@@ -163,6 +166,16 @@ class SdlInput : public platform::Input {
 
   // From the message pump: every SDL input event passes through here.
   void on_event(const SDL_Event& e);
+  // Ours (#781): observation never dispatches input; the pump keeps its event order.
+  void observe_photo_input(const SDL_Event& event);
+  void set_photo_quarantine(bool active);
+  void reserve_photo_key(uint8_t scan);
+  bool photo_quarantined() const { return photo_quarantine_; }
+  bool photo_key_blocked(uint32_t scan) const { return scan < 256 && photo_blocked_keys_[scan]; }
+  bool photo_input_enabled = false;
+  // Ours (#781): authored fixtures may supply the physical state sampled on focus regain.
+  // Unset uses SDL's current scancodes and button mask, never the stale event history.
+  std::function<void(bool*, uint32_t*)> photo_focus_state;
   void discard_loading_input();  // Clear transients without changing capture or acquisition.
 
   // The keys held now, by DIK code (kept from the events, for tools).
@@ -198,6 +211,16 @@ class SdlInput : public platform::Input {
   static constexpr uint32_t kBufferSize = 0x80;  // DIPROP_BUFFERSIZE (0x0051a170)
 
  private:
+  // Ours (#781): transitions keep release gates; focus loss requires fresh physical state.
+  bool photo_quarantine_ = false;
+  bool photo_release_event_ = false;
+  bool photo_keys_[256] = {};
+  bool photo_blocked_keys_[256] = {};
+  uint32_t photo_buttons_ = 0, photo_blocked_buttons_ = 0;
+  bool photo_joystick_gate_ = false;
+  bool photo_focus_recovery_ = false;
+  void clear_photo_focus_input();
+  void restore_photo_focus_input();
   void capture(bool on);
   int axis_count() const;
   bool open_joystick();

@@ -109,6 +109,7 @@ class MechAction : public MechAnim {
   bool started() const;             // 0x00421000
   void stop();                      // 0x00421060
 };
+MechAction* load_stock_action(const char* name, uint32_t frames);
 MechAction* load_action(const char* name, uint32_t frames);  // 0x00420d00 (0x00420df0)
 
 // The motion archive (motion.zbd, 0x00736588), opened at mission load.

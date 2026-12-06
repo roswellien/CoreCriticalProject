@@ -1,0 +1,3 @@
+name=Bastion authored complete mech
+for=mw3 1.2
+mech=bastion tech=sphere mass=50 class=medium model=bastion title=Bastion

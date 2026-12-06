@@ -16,6 +16,9 @@
 // each member's offset in the original's 0x22e40-byte object.
 namespace mech3 {
 
+// Ours (#781): draw a frozen primitive, preserving lazy text ownership and image queues.
+void draw_frozen_hud_primitive(ztwod::Object2D &object);
+
 struct Mech;
 class Hud;
 struct Objectives;
@@ -293,6 +296,9 @@ class HudRadar : public ztwod::FilledBox {
   void set_heading(const float* v);  // 0x0043f2d0: the mech's facing, a red line over the mission map
   void update(float dt) override;    // +0x24  0x0043dd00 (part 1: the radar; the contacts part 2)
   void update_contacts(float dt, float noise_px);  // 0x0043dd00 from 0x0043e445: the contacts, the projectiles, the network's
+  // Ours (#781): draw frozen radar, map, contacts, marker and projectiles without mutating state.
+  void draw_photo();
+  void draw_contacts_photo(float static_px);
   uint16_t x58 = 0;                  // +0x58
   uint16_t zoomed = 0;               // +0x5a
   uint8_t active = 0;                // +0x5c the mission map shown (the radar over it)
@@ -422,6 +428,8 @@ class HudMfd : public ztwod::Object2D {
   HudText title;                     // +0x828
 };
 
+class HudZoomWindow;
+
 // TARGET (vtable 0x005c03e8, 0x2414 bytes): an MFD for the target, with its
 // arrows, markers and three texts above it.
 class HudTarget : public HudMfd {
@@ -442,6 +450,11 @@ class HudTarget : public HudMfd {
   int32_t shown_mode() override;     // +0x80  0x004413a0: none without a live target
   void track(float dt);              // 0x00440b00: the camera, the arrow or circle, the triangle (hud.md section 14)
   void triangle(int32_t team, float dt, bool zoomed);  // 0x00440510: the three lines around the target
+  // Ours (#715): around a frame drawn between fixed steps, the step's triangle
+  // in the zoom window cut to the window as drawn (HudZoomWindow::draw_begin),
+  // then the step's cut put back. Its corners stay where the step put them.
+  void cut_to_drawn_window(const HudZoomWindow& z);
+  void cut_back();
   void draw3d(float dt) override;    // +0x28  0x00441410: mode 1 the target through the view
   ztwod::Shape shape1;               // +0xcd8
   ztwod::Line2D lines[3];            // +0xdfc (0x004400e0: all zero)
@@ -455,6 +468,18 @@ class HudTarget : public HudMfd {
   float x240c = 0.0f;                // +0x240c the new target's pulse: the triangle starts large and shrinks
   float since_set = 0.0f;            // ours: seconds since the target last changed, for the shots' log
   int32_t line_h = 0;                // +0x2410
+
+  // Ours (#715): the last step's triangle, for cut_to_drawn_window.
+  bool triangle_in_zoom = false;     // ours: this step's triangle was cut to the zoom window
+  bool triangle_round = false;       // ours: to its circle (else its rect, at draw time)
+  float triangle_corners[3][2] = {}; // ours: the corners before the cut
+  ztwod::Rect triangle_step_rect{};  // ours: the step's cut rect (g_triangle_rect)
+  struct LineState {
+    int32_t x0, y0, x1, y1;
+    bool hidden;
+  };
+  LineState triangle_step_lines[3] = {};  // ours: the step's cut lines, while the draw has others
+  bool triangle_recut = false;       // ours: between cut_to_drawn_window and cut_back
 };
 
 // The reticle's zoom window (0x00442ac0, vtable 0x005c0608): the zoom
@@ -488,6 +513,8 @@ class HudZoomWindow : public HudZoomView {
   // +0x28 0x00442f50: the zoom's 3D pass (hud.md section 23). Direct3D only
   // (the software path is not ported, CLAUDE.md Rendering).
   void draw3d(float dt) override;
+  // Ours (#781): draw frozen zoom subview without re-placing camera or mutating text.
+  void draw3d_photo();
   // Its zView's vt+0x04 (vtable 0x005c0600: 0x00443320, not zView's
   // 0x004b52c0): the camera drawn with the world's fog pushed back, its near
   // range half way to its far, then restored.
@@ -500,6 +527,37 @@ class HudZoomWindow : public HudZoomView {
   HudLight light{4};                 // +0x630 hud_zoomoff, on, over, cant
   ztwod::Frame frame;                // +0x700 the circle
   ztwod::PolyLine box;               // +0x754 (vtable 0x005c0580)
+
+  // Ours (#715): the window drawn between fixed steps at the blend of its last
+  // two step sizes. A step sizes it (follow, from the mech update) before it
+  // grows the scale (Hud::lock_step), so the rect a step leaves uses the scale
+  // from before that step's grow: the blend is of the scale set_rect used.
+  // Called once a step from Hud::lock_step, after grow.
+  void step_done(uint32_t step_number);
+  // Around a frame drawn between steps (CoreState::frame): draw_begin sizes the
+  // window at the blend and gives the draw's other readers the blended scale;
+  // draw_end puts back exactly what the step left, by calling set_rect with the
+  // step's own inputs, never through follow's shown-or-scaled check.
+  void draw_begin(float alpha);
+  void draw_end();
+  int32_t rect_args[4] = {};         // ours: the last step's set_rect inputs (x, y, width, height)
+  float rect_zoom_used = 0.0f;       // ours: the scale that set_rect call used
+  bool shut_this_step = false;       // ours: follow found the window shut in the step now running
+  bool left_steps = false;           // ours: follow ran outside the fixed steps since the last step
+  uint32_t last_step_number = 0;     // ours: the HUD step count at this window's last step_done
+  float rect_zoom_previous = 0.0f;   // ours: rect_zoom_used as of the step before the last
+  float rect_zoom_current = 0.0f;    // ours: rect_zoom_used as of the last step
+  float zoom_before_step = 0.0f;     // ours: the scale before the last step's grow
+  float zoom_exact = 0.0f;           // ours: the step's scale, kept while the draw has the blend
+  bool drawing_blended = false;      // ours: between draw_begin and draw_end
+  // Ours (#860): the window's place (rect_args' x, y: the reticle's, from
+  // follow) as of the step before the last and the last step, so a frame
+  // drawn between steps puts the window at their blend. The mouse moves the
+  // reticle once a step; drawn at the step's place, the window moved at 30 Hz
+  // while the world and its own picture moved at the frame rate.
+  int32_t rect_xy_previous[2] = {};
+  int32_t rect_xy_current[2] = {};
+  bool shown_last_step = false;      // ours: the last step's follow placed the window (not shut)
 };
 
 // The reticle (vtable 0x005c0688, 0x95c bytes): its images by state and the
@@ -542,6 +600,20 @@ class HudReticle : public ztwod::Image {
   void aim_state(bool over);         // 0x00443d20: the lock and the reticle's image
   void lock_tick(float dt);          // ours (#485): update's lock timers, on their own
   void* source = nullptr;            // +0x958 (not set by the constructor)
+
+  // Ours (#860): the reticle image drawn between fixed steps at the blend of
+  // its last two step places, as the zoom window is (its step_done and
+  // draw_begin). Called from Hud::lock_step before the zoom window's
+  // step_done, whose left_steps it reads (place runs follow, which sets it).
+  void step_done(uint32_t step_number);
+  void draw_begin(float alpha);
+  void draw_end();
+  int32_t step_xy_previous[2] = {};  // ours: x, y as of the step before the last
+  int32_t step_xy_current[2] = {};   // ours: x, y as of the last step
+  uint32_t last_step_number = 0;     // ours: the HUD step count at the last step_done
+  bool has_stepped = false;          // ours: a step_done has run (the count starts at 0 too)
+  int32_t xy_exact[2] = {};          // ours: the step's x, y, kept while the draw has the blend
+  bool drawing_blended = false;      // ours: between draw_begin and draw_end
 };
 
 // What the HUD calls outside it.
@@ -720,6 +792,8 @@ class HudHooks : public zgame::Unported {
   virtual bool hud_sound_playing(int32_t channel) { return unported("0x0041e800", {channel}) != 0; }
   virtual void hud_sound_play(int32_t channel) { unported("0x0041e770", {channel}); }
   virtual void nav_list_update(uint32_t nav, float dt) { unported("nav.vt+0x24", {nav, zgame::bits(dt)}); }
+  // Ours (#781): draw frozen mode-3 armor bars without Object2D::update().
+  virtual void nav_list_draw_photo(uint32_t nav) { (void)nav; }
   virtual void network_hud() {
     if (unported("peek32", {0x609980})) unported("0x00479ed0", {});
   }
@@ -783,6 +857,8 @@ class HudHooks : public zgame::Unported {
     unported("0x004f2440", {world, zgame::bits(near_range), zgame::bits(far_range)});
   }
   virtual void world_push_fog(uint32_t world) { unported("0x004f1df0", {world}); }
+  virtual void capture_zoom_flare_depth(bool /*before_zoom*/, int32_t /*x*/, int32_t /*y*/,
+                                        int32_t /*width*/, int32_t /*height*/) {}
   virtual void mask_fan(const float* xyz, int32_t count) {
     for (int32_t i = 0; i < count; ++i)
       unported("[0x0072f3ac]", {zgame::bits(xyz[3 * i]), zgame::bits(xyz[3 * i + 1]), zgame::bits(xyz[3 * i + 2])});
@@ -938,6 +1014,8 @@ class HudHooks : public zgame::Unported {
     return (ok & 0xff) != 0;
   }
   virtual void map_update(void* map, float dt) { unported("map.vt+0x24", {id(map), zgame::bits(dt)}); }
+  // Ours (#781): draw frozen mission map without Image::update().
+  virtual void map_draw_photo(void *map) { (void)map; }
   virtual float mech_sensor_range(Mech* m) { return zgame::from_bits(unported("peek32", {id(m) + 0x9c})); }
   virtual uint8_t mech_bc(Mech* m) { return static_cast<uint8_t>(unported("peek8", {id(m) + 0xbc})); }
   virtual void mech_orientation(Mech* m, float q[4]) {
@@ -987,6 +1065,11 @@ class HudHooks : public zgame::Unported {
   virtual void* object_blip(void* o, int32_t kind) { return ptr(unported("obj.vt+0x3c", {id(o), static_cast<uint32_t>(kind)})); }
   virtual void blip_place(void* b, int32_t x, int32_t y) { unported("blip.vt+0xc", {id(b), static_cast<uint32_t>(x), static_cast<uint32_t>(y)}); }
   virtual void blip_draw(void* b) { unported("blip.vt+0x4", {id(b)}); }
+  // Ours (#781): draw a radar blip at (x, y) while restoring shared blip image state.
+  virtual void blip_draw_photo(void *b, int32_t x, int32_t y) {
+      blip_place(b, x, y);
+      blip_draw(b);
+  }
   virtual void* network_marker() {
     const uint32_t net = unported("peek32", {0x609980});
     if (!net) return nullptr;
@@ -1081,6 +1164,10 @@ void set_hud_hooks(HudHooks* h);
 // once a step; the drawn frame's HUD update then leaves both out.
 void set_hud_in_steps(bool in_steps);
 bool hud_in_steps();
+// Ours (#715): every fixed step counted (program_hud_step, whatever the view),
+// so a zoom window can tell whether it was stepped on the step just before.
+void count_hud_step();
+uint32_t hud_step_number();
 
 // The timer (+0x18410): a FontText "00:00:00.00" at (0x244, 0x0f) in
 // mech_string, set as it is made (vtable 0x005bc598, FontText's slots).
@@ -1103,9 +1190,18 @@ class Hud : public ztwod::Layer {
   bool power_down();             // 0x0043bb20: true when it was on
   void power_up(uint8_t saved);  // 0x0043bb50
   void update(float dt) override;    // +0x00  0x0043c820: the HUD's frame
+  // Ours (#781): draw existing frozen HUD primitives without Object2D::update,
+  // aiming, missile lock, zoom growth, radar stepping or timed-object changes.
+  void draw_photo();
+  void draw3d_photo();
+  void draw_zoom_photo();
   // Ours (#485): update's missile lock (the reticle's aim state, its timers),
   // once a fixed step while hud_in_steps(); update then leaves it out.
   void lock_step(float dt);
+  // Ours (#715): around a frame drawn between fixed steps, the zoom window at
+  // its blended size, then back as the step left it (HudZoomWindow::draw_begin).
+  void draw_begin(float alpha);
+  void draw_end();
   void draw3d(float dt);             // 0x0043c6b0: the Direct3D pass (from the mech's 0x0041cd90)
   void data_update(float dt);        // 0x0043c390: the game's numbers into the pieces (from 0x0040f8d0)
   void reset();                      // 0x0043be10

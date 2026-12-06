@@ -1,6 +1,8 @@
 #include "upgrades/mods/salvage_chance.h"
 #include "upgrades/mods/entry_archives.h"
 #include "upgrades/mods/mp_mods.h"
+#include "upgrades/mods/named_overlays.h"
+#include "upgrades/mods/mech_stock_shares.h"
 #include "upgrades/mods/marked_remove.h"
 #include "mech3/mods.h"
 #include "mech3/mod_install.h"
@@ -435,11 +437,13 @@ std::vector<std::string> mods_mount(const std::string& write_dir, const std::vec
   // A remount starts from the exe's tables (the mods' rows and their cached definitions gone).
   free_dfns_above(kBuiltinMechs);
   mech_rows_clear();
+  clear_stock_shares(later);
   weapon_rows_clear();
   salvage_rules_clear();  // ours (salvage_chance.h): each mount's own
   mod_campaigns().clear();
   std::vector<ModCampaign> campaigns;  // checked against the worlds once every mod's are known
   std::vector<std::string> done;
+  size_t share_records = 0, share_roots = 0;
   for (const std::string& want : enabled) {
     if (std::find(done.begin(), done.end(), want) != done.end()) continue;  // named twice: the first place counts
     done.push_back(want);
@@ -493,17 +497,29 @@ std::vector<std::string> mods_mount(const std::string& write_dir, const std::vec
           f != found.end() && f->error.empty() && std::find(roots.begin(), roots.end(), f->path) == roots.end())
         roots.push_back(f->path);
     roots.insert(roots.end(), later.begin(), later.end());
+    std::vector<StockShare> shares;
+    auto shares_error = check_stock_shares(fs::u8path(it->path), later, &shares);
+    if (shares_error.empty()) {
+      if (!shares.empty()) {
+        if (++share_roots > 64 || shares.size() > 4096 - share_records)
+          shares_error = "combined stock shares exceed 64 roots or 4096 records";
+        else share_records += shares.size();
+      }
+    }
     for (const std::string& line : it->mechs) {
       ModMech row;
       std::string why;
       bool ok = mech_row_parse(line, &row, &why);
       if (ok && mech_index(row.name.c_str()) >= 0) ok = false, why = "there is a mech " + row.name + " already";  // said before its files
+      if (ok && !shares_error.empty()) { ok = false; why = "stock shares refused: " + shares_error; }
       if (ok && !(why = mech_row_missing(row, roots, write_dir)).empty()) ok = false;
       if (!ok || !mech_row_add(row, &why))
         log.push_back("  mech " + line + ": " + why + ", left out"), left(want, "mech " + (row.name.empty() ? line : row.name) + ": " + why);
-      else
+      else {
+        take_stock_shares(shares, row.name);
         log.push_back("  mech " + row.name + " added (mech " + std::to_string(mech_count() - 1) + ", " + std::to_string(row.mass) +
                       " t, the models of " + row.model + ")");
+      }
     }
     for (const std::string& line : it->weapons) {
       ModWeapon row;
@@ -634,7 +650,7 @@ bool mod_file_is_gameplay(const std::string& rel) {
   auto starts = [&](const char* b) { return name.rfind(b, 0) == 0; };
   if (name == "mod.txt" || name == "strings.txt" || !zutl::mod_may_serve(rel)) return false;
   if (p.rfind("music/", 0) == 0 || p.rfind("video/", 0) == 0) return false;
-  if (ends(".png") || ends(".wav") || ends(".ogg") || ends(".txt") || ends(".avi")) return false;
+  if (ends(".png") || ends(".wav") || ends(".ogg") || ends(".txt") || ends(".avi") || ends(".zimg")) return false;
   if (ends(".zbd") && (starts("rimage") || starts("rmechtex") || starts("rtexture") || starts("texture") || starts("mechtex") ||
                        starts("sounds")))
     return false;
@@ -694,6 +710,22 @@ uint64_t mods_gameplay_hash(const std::string& write_dir, const std::vector<std:
     }
     for (const std::string& rel : files) {
       if (!mod_file_is_gameplay(rel)) continue;
+      if (lower(rel) == kStockShareFile) {
+        const auto bytes = stock_share_gameplay_part(fs::u8path(it->path));
+        any = true;
+        mix(kStockShareFile, std::strlen(kStockShareFile) + 1);
+        mix(bytes.data(), bytes.size());
+        continue;
+      }
+      if (lower(rel) == kNamedOverlayFile) {
+        const std::string bytes = named_overlay_gameplay_part(fs::path(it->path));
+        if (!bytes.empty()) {
+          any = true;
+          mix(kNamedOverlayFile, std::strlen(kNamedOverlayFile) + 1);
+          mix(bytes.data(), bytes.size());
+        }
+        continue;
+      }
       any = true;
       const std::string key = lower(rel);
       mix(key.data(), key.size() + 1);
@@ -737,6 +769,14 @@ std::vector<std::string> mod_files(const std::string& path) {
     if (f->is_regular_file(ec)) {
       const std::string rel = lower(fs::relative(f->path(), path, ec).generic_string());
       if (mod_own_file(rel)) continue;
+      // Stock shares belong to the declaring mech row. Duplicate rows are
+      // already reported by rows_taken; independent registries compose.
+      if (rel == kStockShareFile) continue;
+      if (rel == kNamedOverlayFile) {
+        const auto keys = named_overlay_file_keys(fs::path(path));
+        files.insert(files.end(), keys.begin(), keys.end());
+        continue;
+      }
       // Ours: model libraries share model entries, not the whole file. Their
       // shared headers/materials are validated/combined rather than shadowed.
       if (rel == "zbd/mechlib.zbd") {
@@ -1238,6 +1278,8 @@ std::vector<std::string> mod_check(const std::string& dir, const std::string& in
     else out.push_back("mission_salvage " + ms.world + " " + std::to_string(ms.number) + " " + std::to_string(ms.chance) + ": ok"), ++usable_rows;
   }
   fx.salvage = salvage_chance_sentence(m);
+  const auto shares_error = check_stock_shares(fs::u8path(dir), install.empty() ? std::vector<std::string>{} : std::vector<std::string>{install});
+  if (!shares_error.empty()) error("stock shares refused: " + shares_error);
   for (const std::string& line : m.mechs) {
     ModMech r;
     std::string why;

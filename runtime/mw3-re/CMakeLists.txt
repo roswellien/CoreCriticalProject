@@ -144,6 +144,9 @@ add_library(mw3core STATIC
   src/gamez/zutil/zutl_zar.cpp
   src/gamez/zutil/zutl_zip.cpp
   src/gamez/zutil/zutl_json.cpp
+  src/upgrades/mods/named_overlays.cpp
+  src/upgrades/mods/mech_stock_shares.cpp
+  src/upgrades/mods/mech_source.cpp
   src/gamez/zsave/zsave.cpp
   src/gamez/zclass/camera.cpp
   src/gamez/zclass/class.cpp
@@ -370,6 +373,9 @@ add_library(mw3core STATIC
   src/mech3/arena_catalog.cpp
   src/mech3/arena.cpp
   src/mech3/arena_camera.cpp  # ours (#529): spectator camera motion
+  src/mech3/photo_camera.cpp  # Ours (#781): pure detached photo-camera math
+  src/mech3/photo_mode.cpp  # Ours (#781): mission-owned clock and sound lifecycle
+  src/mech3/app_photo.cpp  # Ours (#781): frozen photo-frame rendering and camera borrowing
   src/mech3/arena_log.cpp
   src/mech3/zai_repair.cpp
   src/mech3/zai_node.cpp
@@ -862,6 +868,8 @@ add_executable(mw3tests
   tests/test_hunt.cpp
   tests/test_arena.cpp
   tests/test_arena_camera.cpp
+  tests/test_photo_camera.cpp
+  tests/test_photo_mode.cpp  # Ours (#781): freeze, resume and retirement lifecycle
   tests/test_arena_benchmark.cpp
   tests/test_replay.cpp
   tests/test_replay_game.cpp
@@ -883,6 +891,8 @@ add_executable(mw3tests
   tests/test_fmv_stream.cpp
   tests/test_hd_movie.cpp
   tests/test_mods.cpp
+  tests/test_mech_stock_shares.cpp
+  tests/test_complete_mech.cpp
   src/upgrades/mods/tests/test_pack_library.cpp
   src/upgrades/mods/tests/test_content_report.cpp
   src/upgrades/hud/test_hud_records.cpp
@@ -1031,6 +1041,7 @@ if(SDL3_FOUND)
     src/frontend/sdl/editor_context.cpp
     src/frontend/sdl/editor_forms_imgui.cpp
     src/frontend/sdl/sdl_render3d.cpp
+    src/frontend/sdl/screenshot.cpp  # Ours (#781): owned PNG publication
     src/frontend/sdl/sdl_sound.cpp
     src/frontend/sdl/sdl_vfw.cpp
     src/frontend/sdl/net_enet.cpp
@@ -1178,10 +1189,17 @@ if(SDL3_FOUND)
       src/frontend/sdl/replay_view.cpp
       src/frontend/sdl/replay_ui.cpp
       src/frontend/sdl/replay3d_view.cpp
+      src/frontend/sdl/photo_mode_view.cpp  # Ours (#781): mission photo controls
       src/frontend/sdl/arena_camera_view.cpp  # ours (#529): the watched arena's spectator camera
       src/frontend/sdl/watch_launch.cpp
     )
     target_link_libraries(mw3 PRIVATE mw3rmlui mw3text mw3sdl mw3core SDL3::SDL3)
+    add_test(NAME mw3_lens_flare_cli
+             COMMAND "${CMAKE_COMMAND}" "-DMW3=$<TARGET_FILE:mw3>"
+                     -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_lens_flare_cli.cmake")
+    add_test(NAME mw3_sun_test_cli
+             COMMAND "${CMAKE_COMMAND}" "-DMW3=$<TARGET_FILE:mw3>"
+                     -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_sun_test_cli.cmake")
     if(MSVC)
       target_compile_options(mw3text PRIVATE /EHsc)
       target_compile_options(mw3 PRIVATE /EHsc)
@@ -1317,10 +1335,14 @@ if(SDL3_FOUND)
       tests/test_quiet_music.cpp  # ours: no music aloud in a run no player hears
       tests/test_sdl_frontend.cpp
       tests/test_input_bindings.cpp
+      tests/test_photo_mode_view.cpp  # Ours (#781): actual pump/controller regression
+      src/frontend/sdl/photo_mode_view.cpp
+      src/frontend/sdl/replay_ui.cpp
       tests/test_loading.cpp
       tests/test_sdl_new_world.cpp
       tests/test_win_cmdline.cpp
       tests/test_log_start.cpp
+      tests/test_screenshot.cpp  # Ours (#781): authored pixels and real writer failures
       src/frontend/sdl/sdl_update.cpp
       src/frontend/sdl/sdl_games.cpp
       src/frontend/sdl/sdl_catalog.cpp

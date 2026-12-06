@@ -1216,6 +1216,7 @@ bool SdlPump::peek() {
   SDL_PumpEvents();
   const bool waiting = !quit_ && SDL_PeepEvents(nullptr, 0, SDL_PEEKEVENT, SDL_EVENT_FIRST, SDL_EVENT_LAST) > 0;
   if (each_pass && !waiting) each_pass();
+  if (photo_idle && !waiting) photo_idle();  // Ours (#781): no callback on excluded launches.
   if (!quit_ && should_quit && should_quit()) post_quit();
   if (quit_) return true;
   return waiting;
@@ -1229,6 +1230,7 @@ bool SdlPump::pump() {
 }
 
 void SdlPump::handle(const SDL_Event& e) {
+  if (input_) input_->observe_photo_input(e);  // Ours (#781): physical release observation only.
   // Ours: Alt+Enter toggles fullscreen and a window. Neither key is the
   // game's then: the Enter would press a menu's default button.
   if ((e.type == SDL_EVENT_KEY_DOWN || e.type == SDL_EVENT_KEY_UP) &&

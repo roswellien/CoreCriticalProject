@@ -452,7 +452,7 @@ void shader_layout(const std::uint32_t *words, std::size_t count) {
     at += length;
   }
   require(block != 0, "POM production shader has no SunLighting block");
-  std::array<unsigned, 35> offsets;
+  std::array<unsigned, 36> offsets;
   offsets.fill(UINT32_MAX);
   for (std::size_t at = 5; at < count;) {
     const auto length = words[at] >> 16, opcode = words[at] & 65535;
@@ -468,12 +468,13 @@ void shader_layout(const std::uint32_t *words, std::size_t count) {
   }
 }
 void uniform_layout_and_rgba16_roundtrip() {
-  require(sizeof(mw34::sun::Uniform) == 1056 && alignof(mw34::sun::Uniform) == 16 &&
+  require(sizeof(mw34::sun::Uniform) == 1072 && alignof(mw34::sun::Uniform) == 16 &&
       offsetof(mw34::sun::Uniform, tiled_lights) == 976 &&
       offsetof(mw34::sun::Uniform, pom_params) == 992 &&
       offsetof(mw34::sun::Uniform, pom_uv) == 1008 &&
       offsetof(mw34::sun::Uniform, pom_atlas) == 1024 &&
-      offsetof(mw34::sun::Uniform, pom_policy) == 1040,
+      offsetof(mw34::sun::Uniform, pom_policy) == 1040 &&
+      offsetof(mw34::sun::Uniform, hemisphere) == 1056,
       "POM host uniform layout changed");
   for (const auto module : {std::pair{effect_scene_frag_spv, std::size(effect_scene_frag_spv)},
       std::pair{sun_model_vert_spv, std::size(sun_model_vert_spv)},
@@ -1168,6 +1169,45 @@ void region_catalog_bwsfm1_validation() {
   }
   std::printf("pom_region_catalog_bwsfm1_validation pass\n");
 }
+
+void mech_normal_strength_reaches_the_shader(vk::Renderer &full, vk::Renderer &mech_off,
+                                             vk::Renderer &ground_off) {
+  // #771: the renderer must shade mech draws with the mech strength and every
+  // other draw with the ground strength. A prepared mech draw in legacy
+  // geometry is a TL draw with no model, so only its prepared_model flag says
+  // it is a mech. full has both strengths at 1, mech_off has mech 0, and
+  // ground_off has ground 0. A draw that picks the wrong strength in either
+  // the sun uniform or the normal descriptor shows up as a pixel change.
+  enum class Kind { prepared_tl, plain_tl, mech_model, world_model };
+  for (auto kind : {Kind::prepared_tl, Kind::plain_tl, Kind::mech_model, Kind::world_model}) {
+    const bool tl_route = kind == Kind::prepared_tl || kind == Kind::plain_tl;
+    const auto route = tl_route ? Route::tl
+                       : kind == Kind::world_model ? Route::world
+                                                   : Route::model;
+    const bool mech_draw = kind == Kind::prepared_tl || kind == Kind::mech_model;
+    const auto render = [&](vk::Renderer &renderer) {
+      auto test = fixture(route, Height::constant, .04f, .5f, .7, {1, 1}, {0, 0}, {1, 1}, true);
+      test.scene.pom_diagnostic_mode = 0;
+      test.scene.pom_raw_readback = false;
+      test.scene.draws[0].height_binding.reset();
+      test.scene.draws[0].prepared_model = kind == Kind::prepared_tl;
+      renderer.render(test.scene);
+      return test.scene.color;
+    };
+    const auto with_both = render(full);
+    const auto without_mech = render(mech_off);
+    const auto without_ground = render(ground_off);
+    if (mech_draw) {
+      require(without_mech != with_both, "Mech draw ignored the mech normal strength");
+      require(without_ground == with_both, "Mech draw used the ground normal strength");
+    } else {
+      require(without_mech == with_both, "Non-mech draw used the mech normal strength");
+      require(without_ground != with_both, "Non-mech draw ignored the ground normal strength");
+    }
+  }
+  std::printf("mech_normal_strength_reaches_the_shader pass\n");
+}
+
 } // namespace pom_checks
 
 void check_parallax(SDL_Window *window, sdlfe::RendererBackend backend) {
@@ -1223,6 +1263,14 @@ void check_parallax(SDL_Window *window, sdlfe::RendererBackend backend) {
     uncombined_config.tl_combine = false;
     vk::Renderer uncombined(vk::Renderer::ColorTarget::rgba8, source(),
         {1, 1, 1, false}, true, settings, true, uncombined_config);
+    auto mech_off_settings = settings;
+    mech_off_settings.normal_strength = 0;
+    vk::Renderer mech_off(vk::Renderer::ColorTarget::rgba8, source(),
+        {1, 1, 1, false}, true, mech_off_settings, true, config);
+    auto ground_off_settings = settings;
+    ground_off_settings.ground_normal_strength = 0;
+    vk::Renderer ground_off(vk::Renderer::ColorTarget::rgba8, source(),
+        {1, 1, 1, false}, true, ground_off_settings, true, config);
     require(renderer.max_texture_dimension(native) >= 64 &&
                 low_renderer.max_texture_dimension(native) >= 64 &&
                 disabled.max_texture_dimension(native) >= 64 &&
@@ -1239,6 +1287,10 @@ void check_parallax(SDL_Window *window, sdlfe::RendererBackend backend) {
     height_replacement_and_queued_retirement(renderer);
     height_staging_allocation_fallback(renderer);
     parallax_stand_in_while_texture_waits(renderer);
+    require(mech_off.max_texture_dimension(native) >= 32 &&
+                ground_off.max_texture_dimension(native) >= 32,
+            "Mech normal strength fixture cannot select its WSI device");
+    mech_normal_strength_reaches_the_shader(disabled, mech_off, ground_off);
     for (const auto quality : {vk::Renderer::Quality{1, 1, 16, true},
                                vk::Renderer::Quality{2, 1, 16, false},
                                vk::Renderer::Quality{2, 2, 16, false}}) {
@@ -1273,5 +1325,5 @@ void check_parallax(SDL_Window *window, sdlfe::RendererBackend backend) {
     worker.join();
     if (failure) std::rethrow_exception(failure);
   } else run();
-  require(created == 7, "POM qualification did not select its seven actual SDL WSI devices");
+  require(created == 9, "POM qualification did not select its nine actual SDL WSI devices");
 }

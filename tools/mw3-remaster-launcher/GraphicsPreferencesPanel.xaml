@@ -53,15 +53,8 @@
         <TextBlock Text="2400m and 3200m cost much more GPU time."
                    FontSize="11" Opacity="0.7" TextWrapping="Wrap" Margin="0,0,0,16" />
 
-        <TextBlock Text="MW3-RE Lens Flare Alpha:" FontWeight="SemiBold" Margin="0,0,0,6" />
-        <ComboBox x:Name="ComboFlareStyle" Margin="0,0,0,6" SelectionChanged="ControlChanged">
-            <ComboBoxItem Content="Smooth (Recommended)" Tag="modern" />
-            <ComboBoxItem Content="Original" Tag="original" />
-        </ComboBox>
-        <TextBlock Text="Smooths the alpha edges of lflare1–4 while preserving their colors and shape. Original restores the source alpha." FontSize="11" Opacity="0.7" TextWrapping="Wrap" Margin="0,0,0,16" />
-
         <CheckBox x:Name="ChkDynamicLighting" Content="Dynamic Lighting" Margin="0,0,0,6" Checked="ControlChanged" Unchecked="ControlChanged" />
-        <TextBlock Text="Adds lighting from weapons and scene fixtures. Works with stock assets or enabled packs. Off retains original lighting. Applies on the next launch." FontSize="11" Opacity="0.7" TextWrapping="Wrap" Margin="0,0,0,16" />
+        <TextBlock Text="Adds lighting from weapons and scene fixtures, sun glare and lamp glows. Works with stock assets or enabled packs. Off retains original lighting. Applies on the next launch." FontSize="11" Opacity="0.7" TextWrapping="Wrap" Margin="0,0,0,16" />
         <CheckBox x:Name="ChkHeadlights" Content="Headlights" Margin="0,0,0,6" Checked="ControlChanged" Unchecked="ControlChanged" />
         <TextBlock Text="Enables headlights on equipped mechs. Assign the toggle in Controls. Requires Dynamic Lighting; your choice is kept when lighting is off. Applies on the next launch." FontSize="11" Opacity="0.7" TextWrapping="Wrap" Margin="0,0,0,16" />
         <CheckBox x:Name="ChkShadows" Content="Shadows" Margin="0,0,0,6" Checked="ControlChanged" Unchecked="ControlChanged" />
@@ -78,13 +71,23 @@
             <ComboBoxItem Content="High (Full detail and range)" Tag="high" />
         </ComboBox>
         <TextBlock Text="Adds surface depth relief on terrain, rocks, buildings and mechs when an enabled pack provides BWSFM1 height maps. Off is bit-identical to normal mapping." FontSize="11" Opacity="0.7" TextWrapping="Wrap" Margin="0,0,0,16" />
+
+        <TextBlock Text="Mech normal maps:" FontWeight="SemiBold" Margin="0,0,0,6" />
+        <ComboBox x:Name="ComboMechNormalMaps" Margin="0,0,0,6" SelectionChanged="ControlChanged">
+            <ComboBoxItem Content="Off" Tag="off" />
+            <ComboBoxItem Content="Light (2x) (Default)" Tag="light" />
+            <ComboBoxItem Content="Normal (4x)" Tag="normal" />
+            <ComboBoxItem Content="Strong (8x)" Tag="strong" />
+            <ComboBoxItem Content="Ultra Strong (12x)" Tag="ultra" />
+        </ComboBox>
+        <TextBlock Text="How strongly panel lines and surface relief show on the replacement mechs. Needs Normal lighting. Off turns the mech normal maps off; parallax relief, when on, still shows." FontSize="11" Opacity="0.7" TextWrapping="Wrap" Margin="0,0,0,16" />
         <CheckBox x:Name="ChkLoadCache" Content="Load Cache" Margin="0,0,0,6" Checked="ControlChanged" Unchecked="ControlChanged" />
         <TextBlock Text="Remembers which environment pack files were already fully checked, so later launches skip re-hashing unchanged packs (about 90 seconds with all campaign packs). A file is checked again whenever it changes or the game updates. Applies on the next launch." FontSize="11" Opacity="0.7" TextWrapping="Wrap" Margin="0,0,0,16" />
         <CheckBox x:Name="ChkVsync" Content="VSync" Margin="0,0,0,6" Checked="ControlChanged" Unchecked="ControlChanged"
                   ToolTip="Limits frame rate to the monitor refresh rate and prevents tearing. Off: uncapped frame rate." />
         <TextBlock Text="Limits frame rate to the monitor refresh rate and prevents tearing. Off: uncapped frame rate." FontSize="11" Opacity="0.7" TextWrapping="Wrap" Margin="0,0,0,16" />
         <CheckBox x:Name="ChkUpscaledCutscenes" Content="Upscaled cutscenes" Margin="0,0,0,6" Checked="ControlChanged" Unchecked="ControlChanged"
-                  ToolTip="Plays the HD intro from an enabled cinematics pack in place of the original. Other cutscenes stay original for now." />
-        <TextBlock Text="Plays the HD intro from an enabled cinematics pack in place of the original. Only the intro is covered for now; the other cutscenes stay original. Off, or without such a pack, the original intro plays." FontSize="11" Opacity="0.7" TextWrapping="Wrap" Margin="0,0,0,16" />
+                  ToolTip="Plays HD cutscenes from an enabled cinematics pack in place of the originals, where the pack has a clip." />
+        <TextBlock Text="Plays the intro, campaign, mission and ending cutscenes in HD wherever an enabled cinematics pack has a verified clip for them. Cutscenes without one, or with the setting off, play the originals." FontSize="11" Opacity="0.7" TextWrapping="Wrap" Margin="0,0,0,16" />
     </StackPanel>
 </UserControl>

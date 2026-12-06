@@ -31,6 +31,7 @@ struct RendererBridgeConfig {
   unsigned samples_x{1};
   unsigned samples_y{1};
   bool fxaa{false};
+  bool lens_flare{false};
   unsigned af_level{1};
 
   // Geometry / Model / Threading

@@ -32,6 +32,7 @@ using zgeo::X;
 namespace {
 const char kFile[] = "C:\\zipper\\GameZMech3\\zModel\\gmod_const.c";
 ModelPool g_pool;
+uint64_t next_light_life = 1;
 
 ReadBound g_bound;
 
@@ -216,6 +217,7 @@ int read_model_body(std::FILE* f, Model& m, zcls::ZbdReadContext* proof) {
     if (proof) { proof->span(f, std::uint64_t(lights) * 0x4c); proof->allocate(std::uint64_t(lights) * sizeof(Light)); }
     if (!g_bound.fits(f, uint64_t{lights} * 0x4c, "a light list")) return stop({0x20, 0x10});
     m.lights = static_cast<Light*>(std::calloc(lights, sizeof(Light)));
+    m.light_life = next_light_life++;
     if (proof) proof->own_malloc(m.lights);
     for (uint32_t i = 0; i < lights; ++i)
       if (std::fread(m.lights[i].raw, 0x4c, 1, f) != 1) {
@@ -479,6 +481,7 @@ Model* model_copy(const Model& m, int32_t own_materials, int32_t shared) {
   put32(h, 0x20, lights);
   if (lights) {
     c->lights = static_cast<Light*>(std::malloc(lights * sizeof(Light)));
+    c->light_life = next_light_life++;
     for (uint32_t i = 0; i < lights; ++i) {
       c->lights[i] = m.lights[i];
       int32_t n;
