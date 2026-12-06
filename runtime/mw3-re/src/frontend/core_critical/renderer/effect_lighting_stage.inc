@@ -25,6 +25,10 @@ namespace effects {
 
 // Inline, named namespace (no anonymous namespace) so renderer and tests
 // share one definition without ODR mismatch.
+// Strength of the game's own local lights relative to what the game asks
+// for. See collect_native_lights.
+inline constexpr double kNativeLightGain = 0.2;
+
 namespace native_light_detail {
 
 constexpr int kMaxLightDepth = 64;
@@ -194,7 +198,12 @@ collect_native_lights(const zmod::LightList &list) {
         static_cast<double>(diffuse) + static_cast<double>(ambient);
     if (power_sum > static_cast<double>(FLT_MAX))
       throw std::runtime_error("Local lights: native intensity out of range");
-    const float power = static_cast<float>(power_sum);
+    // The game's own local lights (explosion and impact lights from its
+    // animations, among others) were the main reason explosions turned the
+    // ground white: at full strength they add to full sunlight. The owner
+    // chose 0.2 from in-game captures on 2026-12-06 (#882); turning them off
+    // looked the same but would also lose any other light the game places.
+    const float power = static_cast<float>(power_sum * kNativeLightGain);
     if (power == 0 || color == std::array<float, 3>{})
       continue;
     const auto world = light_world_transform(*entry.node);
