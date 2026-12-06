@@ -322,6 +322,21 @@ void check_local_light_core() {
                 fires[0].light.end[3] == 0,
             "merged fire stays a point light");
     require(fabs(fires[1].light.start[0] - 100.0f) < 1e-5, "far fire keeps its place");
+    // A fire spread out in a chain, each sprite within the merge distance (14)
+    // of the next but the ends 40 apart, is still one fire, seen in any order.
+    for (const vector<Point> &order :
+         {vector<Point>{{0.0f, 0.0f, 0.0f}, {20.0f, 0.0f, 0.0f}, {10.0f, 0.0f, 0.0f},
+                        {30.0f, 0.0f, 0.0f}, {40.0f, 0.0f, 0.0f}},
+          vector<Point>{{40.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f}, {30.0f, 0.0f, 0.0f},
+                        {20.0f, 0.0f, 0.0f}, {10.0f, 0.0f, 0.0f}}}) {
+      ObservedLights chain;
+      for (const Point &sprite : order)
+        chain.observe(fire, {sprite}, 0.0);
+      const auto chained = chain.candidates(0.0);
+      require(chained.size() == 1 && fabs(chained[0].light.start[0] - 20.0f) < 1e-4 &&
+                  fabs(chained[0].light.color[3] - 0.75f) < 1e-5,
+              "a chain of fire sprites is one fire whatever the order");
+    }
     // The ranker rejects malformed lights, so this also proves the merged light is valid.
     Uniform ranked = rank_frame_lights(fires, Point{0.0f, 0.0f, 0.0f}, 64, 16);
     require(ranked.params[0] == 2, "merged fire lights rank");
