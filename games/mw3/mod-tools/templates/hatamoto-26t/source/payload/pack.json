@@ -3,7 +3,7 @@
   "game_id": "mw3",
   "id": "corecritical-hatamoto-chi",
   "name": "Hatamoto-Chi HTM-26T",
-  "version": "0.1.4",
+  "version": "0.1.5",
   "gameplay": {
     "root": "mod"
   },

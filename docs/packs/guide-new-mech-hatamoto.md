@@ -85,27 +85,55 @@ the placeholder geometry with the corresponding prepared LOD in each native
 drawable's own frame:
 
 ```powershell
-python games/mw3/mod-tools/build_mech_base.py --controller local/hatamoto/controller-close.flt.json --mesh local/hatamoto/export/hatamoto-lod0.bwmesh --textures local/hatamoto/export/hatamoto-lod0.bwtex --output local/hatamoto/base-close.flt.json --materials-output local/hatamoto/base-close-materials.json
-python games/mw3/mod-tools/build_mech_base.py --controller local/hatamoto/controller-distance.flt.json --mesh local/hatamoto/export/hatamoto-lod1.bwmesh --textures local/hatamoto/export/hatamoto-lod1.bwtex --output local/hatamoto/base-distance.flt.json --materials-output local/hatamoto/base-distance-materials.json
+python games/mw3/mod-tools/build_mech_base.py --controller local/hatamoto/controller-close.flt.json --mesh local/hatamoto/export/hatamoto-lod0.bwmesh --textures local/hatamoto/export/hatamoto-lod0.bwtex --lod 0 --target-triangles 600 --output local/hatamoto/base-close.flt.json --materials-output local/hatamoto/base-close-materials.json
+python games/mw3/mod-tools/build_mech_base.py --controller local/hatamoto/controller-distance.flt.json --mesh local/hatamoto/export/hatamoto-lod1.bwmesh --textures local/hatamoto/export/hatamoto-lod1.bwtex --lod 1 --target-triangles 300 --materials-input local/hatamoto/base-close-materials.json --output local/hatamoto/base-distance.flt.json --materials-output local/hatamoto/materials.json
 ```
 
-The base exporter retains controls and markers, samples albedo into native
-per-triangle palette materials, deduplicates vertices at micrometre precision and rebuilds
-bounds. It splits geometry into identity child meshes of at most 1,023 triangle
-corners. Native shadow rendering uses a fixed 1,024-vertex workspace even when
-HD replaces the exterior; exceeding it corrupts memory. This split preserves
-every triangle and the original control frames. It changes no animation.
-This preserves the silhouette and broad paint colours with HD off;
-texture detail between vertices and tangent normals remain HD features. Use
-the emitted material table as native `materials.json` for both LODs. It has
-white at zero for the supplied cockpit and a fixed 216-colour palette. The
-legacy flat-colour path ignores per-corner albedo, so the fallback's colour
-comes from its polygon materials. Additional cockpit materials need explicit
-index remapping if your cockpit uses more than material zero.
+Recommended total base budgets are **600 close / 300 distance triangles**;
+`--lod 0/1` selects these defaults. The read-only MW3 1.2 survey found Orion
+569/267 triangles (17/13 models), Thor 482/285 (13/13), Mad Cat 498/312
+(19/13), and Annihilator 580/304 (19/13). Models include all native drawables.
+`--target-triangles` overrides the selected LOD's total. Surface area distributes
+the budget across rigid owner/visibility/material parts, reserving
+`--min-part-triangles 8` (or the original count if smaller). A budget below the
+sum of those minima is refused. Deterministic quadric edge collapse operates
+within each part, baking source-bone rest positions without crossing native
+control boundaries. It rejects inverted/degenerate replacement faces; if it
+cannot reach the budget it fails and asks for an authored mesh. It retains
+controls, markers and animation, deduplicates positions at micrometre precision
+and rebuilds nested bounds. Native projected shadows still use this base with
+HD on, so full HD geometry slows **both** modes. The initial 35,198/19,937
+triangle base took about 60 seconds for 720 HD-off frames versus about 4 seconds
+for stock Orion. Triangle chunking alone does not reduce that CPU cost.
+
+For better quality, author a separate low-poly close/distance pair in Blender or
+GLB using the same rig, scale and rigid ownership. Apply modifiers, preserve joint
+boundaries and export it with a separate converter project. Pass that pair's
+BWMESH4/BWTEX1 files to the same commands with **`--authored-base`** on each:
+this skips decimation and refuses geometry above the selected budget. Keep the
+HD pair in the visual bindings. Check the HD-off silhouette, feet and muzzles in
+game; automatic collapse cannot replace artistic LOD decisions.
+
+Stock bases predominantly use textured materials, with a few coloured faces.
+This exporter emits full 8-bit RGB **face materials**: a 15-point barycentric
+texture sample replaces corner-only sampling and 51-step quantization;
+area-weighted colour travels through collapses. Native flat-colour drawing
+ignores per-corner albedo. The result preserves broad paint, with no texture
+detail inside a face or tangent normals. Those remain HD features in this tool;
+the native format itself does support textures. Use the final distance table as
+native `materials.json` for **both** LODs: `--materials-input` retains the close
+indices and appends distance colours. White stays at zero for the supplied
+cockpit. Additional cockpit materials need explicit remapping.
+
+Remaining geometry is split into identity children of at most 1,023 triangle
+corners for the native 1,024-vertex draw/shadow workspace. Raising the budget can
+increase model/draw-call counts through chunking, even if the silhouette looks
+the same. Chunking makes a model safe; it does not make it fast.
 The native loose JSON reader has a 16 MiB limit. Do not raise it to hide an
 inefficient export. The initial export exposed a missing admission check for
 the shadow workspace. Complete-source admission now refuses models over 1,024
-vertices or normals; bounded models and live checks are both required.
+vertices or normals and morph counts above the vertex count, including authored
+effect trees; bounded models and live checks are both required.
 
 Write the base pair to `payload/mod/zbd/mechlib/mech_hatamoto.flt.json` and
 `mech_hatamoto_1.flt.json`, with the required `mech_hatamoto_hud.flt.json` and
