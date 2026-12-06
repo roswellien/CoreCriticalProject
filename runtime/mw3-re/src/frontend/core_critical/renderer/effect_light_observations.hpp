@@ -27,12 +27,13 @@ class ObservedLights {
   // catalog). The catalog gives fire a strength of 2.5 and explosions 4, and
   // that light is added on top of full sunlight (about 0.85 to 1.35), so a
   // fire lit the ground brighter than the sun (#882). The owner compared
-  // in-game captures on 2026-12-06 and chose 0.1: a steady fire at 0.25 and an
-  // explosion flash at 0.4, so the ground near a blast warms without turning
-  // white. 0.3 was tried first and was still far too bright. The gain is
-  // applied here so installed catalogs keep working without being rebuilt.
+  // in-game captures on 2026-12-06 and chose 0.03: a steady fire at 0.075 and
+  // an explosion flash at 0.12, a small warm glow at the fire. 0.3 and 0.1 were
+  // tried first and were still too bright, together with the game's own
+  // explosion lights (kNativeLightGain in effect_lighting_stage.inc). The gain
+  // is applied here so installed catalogs keep working without being rebuilt.
   static constexpr unsigned fire_kind = 6;
-  static constexpr double fire_gain = 0.1;
+  static constexpr double fire_gain = 0.03;
   // Emitter kind 5 is a weapon impact flash (impact*, laser_impact_*,
   // starbursts). Its catalog strength reaches 2.6 and lit a bright orange pool
   // around a hit mech; the same comparison chose 0.3, bringing it to about 0.8
