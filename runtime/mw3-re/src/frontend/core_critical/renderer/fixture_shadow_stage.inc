@@ -222,6 +222,7 @@ void init_fixture_shadow() {
 
 mw34::effects::Uniform
 prepare_fixture_shadows(const Scene &scene, const std::vector<Tex *> &bound,
+                        const std::vector<TextureRef> &texture_refs,
                         const std::vector<unsigned char> &vertices) {
   auto lights = scene.effect_lights;
   for (auto &meta : lights.shadow)
@@ -335,15 +336,22 @@ prepare_fixture_shadows(const Scene &scene, const std::vector<Tex *> &bound,
         if (failure != mw34::effects::PlaceFailure::none) {
           // One unplaceable vertex leaves this draw out of the shadows instead of
           // ending the game (#859). caster is this draw's local copy, so dropping it
-          // here leaves fixtureCasters as it was. The scene's bound textures carry no
-          // name, so the warning names the bound slot.
-          const std::string slot = "slot " + std::to_string(draw.texture);
-          if (fixtureShadowSkips.first(slot))
-            MW3_LOG(W, "%s",
-                    mw34::effects::skip_message("fixture-shadow", slot, int(i),
-                                                int(draw.count), v.x, v.y, v.z,
-                                                failure)
-                        .c_str());
+          // here leaves fixtureCasters as it was. Surface keys survive changes to
+          // the submission's texture slots, so repeated skips warn only once.
+          std::string texture_name = "untextured";
+          if (draw.texture >= 0) {
+            char surface[32];
+            std::snprintf(surface, sizeof(surface), "surface 0x%llx",
+                          static_cast<unsigned long long>(
+                              texture_refs.at(size_t(draw.texture)).key));
+            texture_name = surface;
+          }
+          // SkipReport already deduplicates; a call-site throttle would lose first warnings.
+          if (fixtureShadowSkips.first(texture_name))
+            sdlfe::log::line(sdlfe::log::Level::warn, "%s",
+                            mw34::effects::skip_message("fixture-shadow", texture_name, int(i),
+                                                       int(draw.count), v.x, v.y, v.z, failure)
+                                .c_str());
           placed = false;
           break;
         }
@@ -592,8 +600,9 @@ void drop_fixture_shadow() {
                  (unsigned long long)fixtureAtlasHits,
                  (unsigned long long)fixtureAtlasBuilds,
                  (unsigned long long)fixtureAtlasAudits);
-  MW3_LOG(I, "Fixture shadows: skipped=%llu draws the effect lighting can't place\n",
-          (unsigned long long)fixtureShadowSkips.count());
+  if (fixtureTile != 0 || fixtureShadowSkips.count() != 0)
+    MW3_LOG(I, "Fixture shadows: skipped=%llu draws the effect lighting can't place\n",
+            (unsigned long long)fixtureShadowSkips.count());
   fixtureShadowSkips = {};
   fixtureAtlasValid = false;
   fixtureAtlasRecorded = false;

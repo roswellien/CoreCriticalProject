@@ -61,8 +61,10 @@ void check_local_light_core() {
                 message.find("texture laser") != string::npos &&
                 message.find("vertex 2 of 4") != string::npos &&
                 message.find("sz -1") != string::npos &&
-                message.find("invalid projection") != string::npos && message.ends_with("\n"),
-            "The skip warning lost the site, texture, vertex values or failure kind");
+                message.find("invalid projection") != string::npos &&
+                message.ends_with("); it is left out of the effect lighting "
+                                  "(logged once per texture)\n"),
+            "The skip warning lost the site, texture, vertex values, failure kind or ending");
   }
 
   {

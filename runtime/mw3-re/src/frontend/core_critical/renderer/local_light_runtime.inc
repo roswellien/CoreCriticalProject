@@ -1061,12 +1061,13 @@ void local_lights_observe(const TLVertex *vertices, int count,
       const std::string &name = textures_[state.texture].name;
       const std::string texture_name =
           name.empty() ? "handle " + std::to_string(state.texture) : name;
+      // SkipReport already deduplicates; a call-site throttle would lose first warnings.
       if (local_skips_.first(texture_name))
-        MW3_LOG(W, "%s",
-                mw34::effects::skip_message("weapon-glow", texture_name, i, count,
-                                            vertices[i].sx, vertices[i].sy,
-                                            vertices[i].sz, failure)
-                    .c_str());
+        sdlfe::log::line(sdlfe::log::Level::warn, "%s",
+                        mw34::effects::skip_message("weapon-glow", texture_name, i, count,
+                                                   vertices[i].sx, vertices[i].sy,
+                                                   vertices[i].sz, failure)
+                            .c_str());
       return;
     }
     points.push_back(point);

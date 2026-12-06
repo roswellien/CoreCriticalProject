@@ -114,7 +114,8 @@ void check_local_light_gpu(SDL_Window *window, sdlfe::RendererBackend backend) {
                     bool overlay_before_emitter = false,
                     bool ambient_only = false,
                     bool canvas_transition = false,
-                    bool pack_source = false) {
+                    bool pack_source = false, float source_bad_depth = .8f,
+                    bool good_source_after_bad = false) {
     data = original;
     if (ambient_only) {
       data.put<float>(0x9c, 0);
@@ -313,7 +314,15 @@ void check_local_light_gpu(SDL_Window *window, sdlfe::RendererBackend backend) {
       source.depth_write = false;
       source.sharp = sharp_source;
       // The sprite never covers the sampled receiver pixel.
-      quad(*renderer, 24, 28, .8f, 0xffffffff, source);
+      // Put the bad vertex last so a partial observation cannot pass the check.
+      const platform::TLVertex source_vertices[] = {
+          {24, 24, .8f, 1, 0xffffffff, 0, 0, 0},
+          {28, 24, .8f, 1, 0xffffffff, 0, 1, 0},
+          {28, 28, .8f, 1, 0xffffffff, 0, 1, 1},
+          {24, 28, source_bad_depth, 1, 0xffffffff, 0, 0, 1}};
+      renderer->draw(platform::Primitive::kFan, source_vertices, 4, source);
+      if (good_source_after_bad)
+        quad(*renderer, 24, 28, .8f, 0xffffffff, source);
     }
     renderer->end_scene();
     std::vector<uint32_t> pixels;
@@ -350,6 +359,13 @@ void check_local_light_gpu(SDL_Window *window, sdlfe::RendererBackend backend) {
   const auto weapon = render(true, false, true);
   require(weapon != off,
           "Authenticated emitter did not illuminate the receiver");
+  for (float bad_depth : {0.0f, 1e-9f}) {
+    require(render(true, false, true, false, false, false, false, false, bad_depth) == off,
+            "Unplaceable weapon draw added an effect-light observation");
+    require(render(true, false, true, false, false, false, false, false, bad_depth, true) ==
+                weapon,
+            "Unplaceable weapon draw prevented a later valid emitter from lighting");
+  }
   require(render(true, false, true, false, true) == weapon,
           "Overlay submission omitted a later emitter from earlier receivers");
   require(render(true, false, false, false, false, true) == on,

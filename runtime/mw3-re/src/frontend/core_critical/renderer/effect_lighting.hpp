@@ -82,7 +82,7 @@ inline std::string skip_message(const char *site, const std::string &texture, in
     return std::string("Effect lights: warning: skipped a draw the effect lighting can't place "
                        "(site ") +
            site + ", texture " + texture + ", " + values + "; " + place_failure_name(why) +
-           "); its effect light is left out (logged once per texture)\n";
+           "); it is left out of the effect lighting (logged once per texture)\n";
 }
 
 // Counts skipped draws and remembers which keys (textures) were already logged. Holds no
