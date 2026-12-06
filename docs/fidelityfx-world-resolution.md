@@ -1,5 +1,58 @@
 # Independent world resolution (FidelityFX P1)
 
+## MW3-RE runtime (December 2026)
+
+Everything below this section describes the old translated host of October 2026.
+This section says what holds in the MW3-RE runtime today
+([issue #896](https://github.com/roswellien/CoreCriticalProject/issues/896), phase
+P1a of the [FidelityFX plan](fidelityfx-implementation-plan.md)).
+
+**Switching it on.** Development builds of `mw3.exe` accept
+`--cc-world-scale N`, an integer from 50 to 100: the percentage of each output
+dimension the world is shaded at. Packaged builds reject the option, the launcher
+never passes it, and the old `MW34_WORLD_SCALE_PERCENT` variable is no longer
+read. Without the option, or at 100, the renderer allocates and draws exactly as
+before. Reduced scale needs `--cc-aa fxaa` or `--cc-aa off`; with SSAA the game
+stops with "--cc-world-scale below 100 requires AA off or FXAA, not SSAA".
+
+**What was fixed to get here.**
+
+- Tinted (damaged) parts keep their tint weight in `mode.z`. The coverage replay
+  shader read that word as the alpha operation; it now chooses the alpha
+  operation the way the two scene shaders do.
+- The reduced path demanded an explicit output resolution, which the live game
+  never sets. It now uses the output size the renderer already has.
+
+**What was measured** (December 6, 2026, integrated AMD Radeon(TM) Graphics,
+2560x1440 output, FXAA, `--seed 1 --frame-ms 33`):
+
+- At 100%, frame 400 of `c2m1` is byte-identical between `develop`, this change
+  with no option, and this change with `--cc-world-scale 100`. Two runs of the
+  same build are byte-identical to each other, so this comparison is exact.
+- At 75% and 50%, `c2m1` and the first Training mission (`t1`) run without
+  errors. The world is visibly softer; HUD text, panels and the reticle stay
+  sharp. Of the saturated-green HUD pixels in the 100% capture, 95.7% are
+  identical at 75% and at 50% in `c2m1`. The rest were not examined one by
+  one; the colour test also catches some bright grass and blended HUD edges.
+- Per presented mission frame in `c2m1` at 75%: 2 scenes rendered at reduced
+  resolution, 2 promotions to output size and 1 coverage replay (390 frames, 782
+  scenes, 779 promotions, 389 replays). In `t1` there are 2 promotions per frame
+  and no coverage replay. The exit log prints these counts as
+  "World resolution: reduced frames ..."; the frame count is of presented
+  frames, so a hidden `--shot` capture run reports 0 frames.
+
+**Limits.**
+
+- No speed gain is claimed. The extra transfers and the replay cost time, and an
+  early experiment on the RX 9070 was not faster at 75% than at 100%.
+- After a coverage replay the depth buffer is at output resolution, and the world
+  is promoted more than once per frame. Temporal upscaling needs the world kept
+  at internal resolution and upscaled once, before the HUD. That is P1b.
+- SSAA cannot be combined with reduced scale.
+- Not yet shown at the time of writing: the same runs on the RX 9070, Instant
+  Action, a menu or Mech Lab transition, the zoom window and the sun glare at
+  reduced scale. The pull request for #896 records which of these were run.
+
 This development-only renderer step separates world raster dimensions from the
 output/HUD target. It implements issue #99, following the
 [implementation plan in PR #96](https://github.com/roswellien/MW3Recomp-Private/pull/96)
