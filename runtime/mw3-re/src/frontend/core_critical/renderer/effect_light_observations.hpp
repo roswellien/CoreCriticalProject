@@ -33,15 +33,14 @@ class ObservedLights {
   static constexpr double fire_gain = 0.3;
   // One fire is drawn as several sprites a few world units apart. Sprites
   // closer together than this fraction of their light radius count as the same
-  // fire and share one light, so their strengths no longer add up.
+  // fire, and so does a chain of such sprites, so a fire spread over a wide
+  // area still shares one light and the strengths no longer add up.
   static constexpr double fire_merge_radius_fraction = 0.5;
 
-  // One light standing in for every sprite of the same fire.
-  struct FireLight {
-    size_t candidate_index; // where its Candidate sits in the output list
-    Point anchor;           // first sprite's position; later sprites join by distance to it
-    std::array<double, 3> weighted_position_sum;
-    double weight_sum;
+  // A fire sprite still lit this frame, waiting to be grouped into a fire.
+  struct FireSprite {
+    const Entry *entry;
+    double power; // after the fire gain and fade
   };
 
 private:
@@ -87,7 +86,7 @@ public:
   std::vector<Candidate> candidates(double time) {
     expire(time);
     std::vector<Candidate> out;
-    std::vector<FireLight> fire_lights;
+    std::vector<FireSprite> fire_sprites;
     for (const Entry &e : entries_) {
       const double fade =
           std::clamp(1.0 - (time - e.observed) / e.emitter.lifetime, 0.0, 1.0);
@@ -103,8 +102,10 @@ public:
         throw std::runtime_error("ObservedLights: non-finite power");
       if (power <= 0.0001)
         continue;
-      if (fire && join_fire_light(e, power, fire_lights, out))
+      if (fire) {
+        fire_sprites.push_back(FireSprite{&e, power});
         continue;
+      }
       Candidate c;
       c.weapon = true;
       c.source = e.source;
@@ -112,54 +113,78 @@ public:
       c.light.end = {e.b[0], e.b[1], e.b[2], e.emitter.kind == 1 ? 1.f : 0.f};
       c.light.color = {e.emitter.color[0], e.emitter.color[1],
                        e.emitter.color[2], static_cast<float>(power)};
-      if (fire) {
-        fire_lights.push_back(FireLight{out.size(),
-                                        e.a,
-                                        {e.a[0] * power, e.a[1] * power, e.a[2] * power},
-                                        power});
-      }
       out.push_back(std::move(c));
     }
+    append_fire_lights(fire_sprites, out);
     return out;
   }
 
 private:
-  // Adds a fire sprite to a fire light that is already in `out`, if one of the
-  // same colour and radius is close enough. Returns false when the sprite is
-  // the first of a new fire and needs its own light.
-  static bool join_fire_light(const Entry &sprite, double power,
-                              std::vector<FireLight> &fire_lights,
-                              std::vector<Candidate> &out) {
-    const double merge_distance =
-        static_cast<double>(sprite.emitter.radius) * fire_merge_radius_fraction;
-    for (FireLight &fire_light : fire_lights) {
-      Light &light = out[fire_light.candidate_index].light;
-      const bool same_look = light.start[3] == sprite.emitter.radius &&
-                             light.color[0] == sprite.emitter.color[0] &&
-                             light.color[1] == sprite.emitter.color[1] &&
-                             light.color[2] == sprite.emitter.color[2];
-      if (!same_look ||
-          squared(fire_light.anchor, sprite.a) >= merge_distance * merge_distance)
-        continue;
-      // The light sits at the strength-weighted middle of its sprites, so it
-      // drifts smoothly as sprites fade in and out instead of jumping.
-      fire_light.weight_sum += power;
-      for (size_t axis = 0; axis < 3; ++axis) {
-        fire_light.weighted_position_sum[axis] += sprite.a[axis] * power;
-        const float middle =
-            static_cast<float>(fire_light.weighted_position_sum[axis] / fire_light.weight_sum);
-        light.start[axis] = middle;
-        light.end[axis] = middle; // a point light must have end equal to start
+  // Groups fire sprites into fires and adds one light per fire to `out`. Two
+  // sprites belong to the same fire when they come from the same catalog entry
+  // look (radius and colour, which are catalog constants, so they compare
+  // exactly) and are closer than the merge distance; a chain of such sprites is
+  // one fire. The grouping does not depend on the order the sprites were seen.
+  static void append_fire_lights(const std::vector<FireSprite> &sprites,
+                                 std::vector<Candidate> &out) {
+    // group[i] points towards the first sprite of sprite i's fire.
+    std::vector<size_t> group(sprites.size());
+    for (size_t i = 0; i < sprites.size(); ++i)
+      group[i] = i;
+    const auto find_first = [&group](size_t i) {
+      while (group[i] != i)
+        i = group[i] = group[group[i]];
+      return i;
+    };
+    for (size_t i = 0; i < sprites.size(); ++i) {
+      const Emitter &first = sprites[i].entry->emitter;
+      const double merge_distance = static_cast<double>(first.radius) * fire_merge_radius_fraction;
+      for (size_t j = i + 1; j < sprites.size(); ++j) {
+        const Emitter &second = sprites[j].entry->emitter;
+        const bool same_look = first.radius == second.radius && first.color == second.color;
+        if (!same_look ||
+            squared(sprites[i].entry->a, sprites[j].entry->a) >= merge_distance * merge_distance)
+          continue;
+        const size_t a = find_first(i), b = find_first(j);
+        group[std::max(a, b)] = std::min(a, b);
       }
-      // The brightest sprite sets the strength; adding them is what made one
-      // fire brighter than the sun.
-      light.color[3] = std::max(light.color[3], static_cast<float>(power));
-      // Keep the lowest source id so the light keeps one identity between frames.
-      Candidate &merged = out[fire_light.candidate_index];
-      merged.source = std::min(merged.source, sprite.source);
-      return true;
     }
-    return false;
+    // One light per fire: at the strength-weighted middle of its sprites, so
+    // it drifts smoothly as sprites fade in and out instead of jumping, with
+    // the brightest sprite's strength, because adding them is what made one
+    // fire brighter than the sun.
+    for (size_t first = 0; first < sprites.size(); ++first) {
+      if (find_first(first) != first)
+        continue;
+      std::array<double, 3> weighted_position_sum{};
+      double weight_sum = 0, brightest = 0;
+      std::uint64_t source = sprites[first].entry->source;
+      for (size_t i = first; i < sprites.size(); ++i) {
+        if (find_first(i) != first)
+          continue;
+        const FireSprite &sprite = sprites[i];
+        for (size_t axis = 0; axis < 3; ++axis)
+          weighted_position_sum[axis] += sprite.entry->a[axis] * sprite.power;
+        weight_sum += sprite.power;
+        brightest = std::max(brightest, sprite.power);
+        // The lowest source id keeps the light one identity between frames.
+        source = std::min(source, sprite.entry->source);
+      }
+      const Emitter &look = sprites[first].entry->emitter;
+      Candidate c;
+      c.weapon = true;
+      c.source = source;
+      for (size_t axis = 0; axis < 3; ++axis) {
+        const float middle = static_cast<float>(weighted_position_sum[axis] / weight_sum);
+        c.light.start[axis] = middle;
+        c.light.end[axis] = middle; // a point light must have end equal to start
+      }
+      c.light.start[3] = look.radius;
+      c.light.end[3] = 0.f;
+      c.light.color = {look.color[0], look.color[1], look.color[2],
+                       static_cast<float>(brightest)};
+      out.push_back(std::move(c));
+    }
   }
 
 public:
