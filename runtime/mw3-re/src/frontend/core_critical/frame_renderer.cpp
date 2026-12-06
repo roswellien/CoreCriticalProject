@@ -24,6 +24,7 @@
 #include "prepared_draw.hpp"
 #include "prepared_draw_cache.hpp"
 #include "prepared_models.hpp"
+#include "scenery_placeholder.hpp"
 #include "render_worker.hpp"
 
 #include "frontend/sdl/arena_benchmark.h"
@@ -561,6 +562,19 @@ public:
       request.model_slots.insert(group.model_slots.begin(),
                                  group.model_slots.end());
       requests.push_back(std::move(request));
+    }
+    if (scenery_placeholder_enabled_) {
+      auto scenery = scenery_placeholder::source_request();
+      const auto existing = std::find_if(requests.begin(), requests.end(), [&](const auto &request) {
+        return request.member == scenery.member;
+      });
+      if (existing == requests.end()) {
+        requests.push_back(std::move(scenery));
+      } else if (existing->sha256 == scenery.sha256 && existing->bytes == scenery.bytes) {
+        existing->model_slots.insert(scenery.model_slots.begin(), scenery.model_slots.end());
+      } else {
+        MW3_LOG(W, "[SCENERY_PLACEHOLDER] existing c1 archive pin conflicts; using stock scenery\n");
+      }
     }
     observation_session_ = zcls::observe_zbd_sources(std::move(requests));
     // The callback looks up the bound receiver at the call site. A renderer
@@ -1142,7 +1156,7 @@ public:
              bridge_config_.trace_native_bindings));
   }
   bool wants_model_context() const override {
-    return !prepared_.empty() || wants_material_context();
+    return scenery_placeholder_enabled_ || !prepared_.empty() || wants_material_context();
   }
   void
   begin_material_draw(const ::platform::MaterialDrawContext &context) override {
@@ -1219,6 +1233,22 @@ public:
                  static_cast<unsigned long long>(budget->peak()));
   }
 
+  int scenery_part(const ::platform::ModelDrawContext &context) const {
+    if (!scenery_placeholder_enabled_ || context.morphing || context.overlay ||
+        !context.model_to_camera || !context.model_to_world)
+      return -1;
+    return scenery_placeholder::bound_part(static_cast<const zcls::Node *>(context.node));
+  }
+
+  void note_scenery_draw(const ::platform::ModelDrawContext &context, int part) {
+    const auto *node = static_cast<const zcls::Node *>(context.node);
+    const auto slot = node->source_asset->world->model_slot;
+    const auto *world = context.model_to_world;
+    if (scenery_drawn_.insert(slot).second)
+      MW3_LOG(I, "[SCENERY_PLACEHOLDER] draw slot=%u part=%d at %.2f,%.2f,%.2f\n",
+              slot, part, world[9], world[10], world[11]);
+  }
+
   void begin_model_draw(const ::platform::ModelDrawContext &context) override {
     // Visual retargeting/fog must not leak exception flags or rounding state
     // into the native polygon producer that resumes after this callback.
@@ -1235,6 +1265,13 @@ public:
     fixture_model_scope(context);
     if(fixture_trace_run().open()) fixture_trace_model(context);
     ensure_extent();
+    if (const int part = scenery_part(context); part >= 0) {
+      ensure_geometry_scene();
+      emit_prepared(scenery_placeholder::draw(unsigned(part), context), context);
+      note_scenery_draw(context, part);
+      suppress_model_draws_ = true;
+      return;
+    }
     const auto draws = prepared_.draw(context, false, lab_preview_lighting_);
     if (!draws.replace)
       return;
@@ -1260,6 +1297,27 @@ public:
   void mission_scene_changed(const ::platform::MissionIdentity& identity, bool world_loaded) override {
     mission_world_loaded_ = world_loaded;
     mission_changed(identity);
+    scenery_drawn_.clear();
+    if (!scenery_placeholder_enabled_ || !world_loaded)
+      return;
+    std::string loaded(zcls::zbd_path());
+    std::replace(loaded.begin(), loaded.end(), '\\', '/');
+    if (loaded != scenery_placeholder::member)
+      return;
+    const auto epoch = zcls::world_source_epoch();
+    std::size_t verified = 0;
+    for (const auto slot : scenery_placeholder::source_request().model_slots) {
+      const auto *model = zmod::model_at(static_cast<std::int32_t>(slot));
+      if (model && model->world_source_asset && model->world_source_asset->world) {
+        const auto &source = *model->world_source_asset->world;
+        if (source.model_slot == slot && scenery_placeholder::pinned(source, epoch))
+          ++verified;
+      }
+    }
+    MW3_LOG(I, "[SCENERY_PLACEHOLDER] c1 mission world=%d number=%d binds %zu/%zu slots\n",
+            int(identity.world_index), int(identity.number), verified, scenery_placeholder::replacement_count);
+    if (verified != scenery_placeholder::replacement_count)
+      MW3_LOG(W, "[SCENERY_PLACEHOLDER] c1 archive or slot proof unavailable; using stock scenery\n");
   }
   void mission_changed(const ::platform::MissionIdentity &identity) override {
     VisualFloatScope fp_guard;
@@ -3678,6 +3736,11 @@ private:
   std::optional<std::tuple<std::uint64_t, std::uint32_t, int32_t, int32_t>> streamed_height_cell_;
   std::vector<std::size_t> streamed_height_deferred_;
   std::uint64_t streamed_height_sample_{};
+  const bool scenery_placeholder_enabled_ = [] {
+    const auto *value = SDL_getenv("MW34_SCENERY_PLACEHOLDER");
+    return value && std::string_view(value) == "1";
+  }();
+  std::set<std::uint32_t> scenery_drawn_;
   std::shared_ptr<const zcls::ZbdObservationSession> observation_session_;
   // Owned current-mission state: canonical mission ID plus resolved campaign
   // lighting/policy. The profile pointer refers only to the static campaign
