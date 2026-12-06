@@ -2499,10 +2499,14 @@ private:
     // Effect sprites fade where they meet a surface (#892); vk_scene copies the
     // depth they need and drops the flag where it cannot.
     if (state.texture >= 0) {
+      const auto &slot = textures_.at(std::size_t(state.texture));
+      const auto catalog_entry = local_catalog_.find(slot.surface_key);
+      const unsigned catalog_kind =
+          catalog_entry == local_catalog_.end() ? 0U : catalog_entry->second.kind;
       const mw34::soft_edges::SpriteDraw sprite{
           hud,         sharp,          state.blend,    state.depth_write,
           state.additive, state.multiply, state.brighten, state.subtract,
-          textures_.at(std::size_t(state.texture)).name};
+          slot.name,   catalog_kind};
       draw.push.mode[0] |= mw34::soft_edges::flags_for(sprite);
     }
     constexpr unsigned texture = 2U << 8;

@@ -3,7 +3,7 @@
 // Soft sprite edges (#892): which draws are softened and how much remains.
 void check_soft_sprite_edges() {
   using namespace mw34::soft_edges;
-  const SpriteDraw fire{false, false, true, false, false, false, false, false, "fire_f03"};
+  const SpriteDraw fire{false, false, true, false, false, false, false, false, "fire_f03", 0};
   require(flags_for(fire) == (kSoftEdgeFlag | kFireballFlag),
           "A blended fire sprite was not softened and dimmed");
   auto additive = fire;
@@ -22,6 +22,21 @@ void check_soft_sprite_edges() {
     require((flags_for(sprite) & kFireballFlag) == 0, "A smoke or impact sprite was dimmed");
   }
   require(kFireballBrightness == 0.5f, "Fireball brightness is not the chosen half");
+  // An animated fire keeps the slot's first name ("crate04" in c1mp1); its
+  // pixels, through the catalog, still mark it as a fire or an impact.
+  auto renamed_fire = fire;
+  renamed_fire.texture_name = "crate04";
+  require(flags_for(renamed_fire) == 0, "A crate texture was softened");
+  renamed_fire.catalog_kind = kCatalogFireKind;
+  require(flags_for(renamed_fire) == (kSoftEdgeFlag | kFireballFlag),
+          "A fire recognised by its pixels was not softened and dimmed");
+  auto renamed_impact = renamed_fire;
+  renamed_impact.catalog_kind = kCatalogImpactKind;
+  require(flags_for(renamed_impact) == kSoftEdgeFlag,
+          "An impact recognised by its pixels was not softened, or was dimmed");
+  auto beam = renamed_fire;
+  beam.catalog_kind = 1; // laser beams and muzzle flashes stay as they are
+  require(flags_for(beam) == 0, "A beam was softened");
   for (const char *name : {"FIRE_F01", "nuke2", "bsmok1", "kickdust3", "sparkpuff10",
                            "mgun_impact2", "laser_impact_red", "blue_starburst", "splashup"}) {
     auto sprite = fire;

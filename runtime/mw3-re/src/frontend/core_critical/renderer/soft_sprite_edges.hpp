@@ -71,19 +71,32 @@ inline bool is_effect_texture(std::string_view name) {
 // Which sprites are softened: an effect texture blended over the scene
 // without writing depth, in the 3D world (not the HUD or a 2D layer). The
 // shadow, brighten and subtract passes are not sprites and keep their look.
+//
+// Names alone are not enough. The game plays an animated texture, such as a
+// fire, by loading each frame's pixels into one texture slot, and the slot
+// keeps the name of whatever texture first had it: a burning wreck's flames
+// arrive named "crate04". The effect-light catalog recognises the frame by
+// its pixels instead, so its emitter kind (effect_light_catalog.hpp: 5 an
+// impact flash, 6 a fire or explosion, 0 not in the catalog) identifies
+// those sprites. The catalog is loaded with dynamic lighting.
+inline constexpr unsigned kCatalogImpactKind = 5;
+inline constexpr unsigned kCatalogFireKind = 6;
 struct SpriteDraw {
   bool hud, sharp, blend, depth_write, additive, multiply, brighten, subtract;
   std::string_view texture_name;
+  unsigned catalog_kind; // effect-light catalog kind of the texture's pixels, 0 if none
 };
 inline std::uint32_t flags_for(const SpriteDraw &draw) {
   const bool special_blend = draw.multiply || draw.brighten || draw.subtract;
-  if (draw.hud || draw.sharp || !draw.blend || draw.depth_write || special_blend ||
-      !is_effect_texture(draw.texture_name))
+  const bool fire_pixels = draw.catalog_kind == kCatalogFireKind;
+  const bool effect = is_effect_texture(draw.texture_name) || fire_pixels ||
+                      draw.catalog_kind == kCatalogImpactKind;
+  if (draw.hud || draw.sharp || !draw.blend || draw.depth_write || special_blend || !effect)
     return 0;
   std::uint32_t flags = kSoftEdgeFlag;
   if (draw.additive)
     flags |= kSoftEdgeAdditiveFlag;
-  if (is_fireball_texture(draw.texture_name))
+  if (is_fireball_texture(draw.texture_name) || fire_pixels)
     flags |= kFireballFlag;
   return flags;
 }
