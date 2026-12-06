@@ -242,7 +242,7 @@ marks issues waiting on more detail from the reporter.
 
 ### The PR conventions check
 
-A PR into `main` from any branch other than `develop` fails the check. A branch
+A PR into `main` from any branch other than `develop` fails the check, except for the single-file MechLab route described below. A branch
 name or title that doesn't follow the formats above, or a branch whose username
 doesn't match the PR author, gets a warning on the PR but doesn't block it.
 
@@ -461,6 +461,15 @@ steps on the same Release checklist issue.
 [release-target-marker]:
    ../tools/github/discord-release-announcement.md#labeling-releases
 
+## MechLab-only publication
+
+The maintainer authorizes each nightly MechLab post to use a fresh same-repository
+topic branch with one commit based on current `main`, with one PR to `main`. The change must
+add exactly one regular Markdown file at `docs/mechlab/YYYY-MM-DD.md`.
+Independent review, the site preview, passing checks and post-deploy verification
+still apply. Do not include corrections, site changes, release assets, code, or
+any other files in this route. The normal `develop` release route is unchanged.
+
 ## Synchronize the branches
 
 `develop` advances through feature PRs; `main` advances through release PRs.
@@ -495,7 +504,7 @@ GitHub currently rejects branch-protection and ruleset access for this private
 repository with HTTP 403 as of October 27, 2026, requesting GitHub Pro or a public
 repository. The repository remains private. Until the owner enables a supporting plan, the PR
 requirement is a project rule rather than a GitHub-enforced restriction. The PR
-conventions check fails PRs into `main` that don't come from `develop`, but it
+conventions check fails PRs into `main` that don't come from `develop` or the verified MechLab route, but it
 cannot stop a direct push. Once
 available, protect both shared branches against direct pushes, force-pushes and
 deletion, and require PRs and the applicable passing CI checks. Keep `develop`
