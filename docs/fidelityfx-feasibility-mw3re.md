@@ -51,9 +51,13 @@ Both DLLs carry valid Authenticode signatures.
 is given `MW3_FIDELITYFX_SDK_DIR`
 ([how to run it](../tools/fidelityfx-probe/README.md)). It:
 
-1. checks every pinned SDK file's SHA-256 and both DLL signatures, and stops if an
-   `amd_fidelityfx_*.dll` sits beside the executable (the SDK loader would pick
-   that file first);
+1. requires the SDK folder to be the one it was compiled against, opens both DLLs
+   so that no other program can change them while it runs, checks every pinned
+   SDK file's SHA-256 and both DLL signatures, and stops if an
+   `amd_fidelityfx_*.dll` sits beside the executable. It then loads the verified
+   upscaler DLL itself by full path before any SDK call, so the SDK's loader
+   cannot pick another copy, and unloads the SDK before each renderer's device is
+   destroyed;
 2. constructs the renderer offscreen in two configurations and takes the device it
    created, together with the features and extensions the renderer recorded when
    it created that device;
@@ -98,11 +102,13 @@ Failure cases, each run and seen to exit with code 1:
 | Case | Message |
 | --- | --- |
 | Built without the SDK | `mw3ccvulkan_checks was built without the FidelityFX SDK; configure with -DMW3_FIDELITYFX_SDK_DIR=<Kits/FidelityFX>` |
-| SDK folder missing | `cannot open file: ...\api/include/ffx_api.h` |
+| SDK folder missing, or not the folder the probe was compiled against | `FSR probe was compiled against SDK folder ... but asked to verify another SDK folder` |
 | Pin file missing | `Cannot open FSR pin file` |
 | One header changed by a byte | `SDK SHA-256 mismatch: api/include/ffx_api.h` |
 | DLL changed inside its signed content, pins edited to match | `SDK signature verification failed ... status=0x80096010` |
 | SDK DLL beside the executable | `Unchecked SDK DLL beside executable` |
+| An SDK DLL open for writing in another program | `Cannot lock FSR SDK file` |
+| Upscaler DLL loaded is not the verified file (shown with a deliberately wrong expected path in a local build) | `FSR SDK module mismatch` |
 | Device filter matching no GPU | `Vulkan scene renderer: no graphics device` |
 
 ## What FSR needs from the device
