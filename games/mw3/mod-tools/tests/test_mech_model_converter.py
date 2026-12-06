@@ -1064,6 +1064,23 @@ class ConverterTests(unittest.TestCase):
         start = 64 + 12 * 196 + 12 * 160 + 76
         self.assertEqual(struct.unpack_from("<2f", raw, start + 32)[0:2], (0, 1.25))
 
+        # Equal rest transforms isolate winding from the mixed seam's bone identities.
+        bone = copy.deepcopy(self.project["rig"]["bones"][0])
+        bone.update(name="armor_child", control="", parent=0)
+        self.project["rig"]["bones"].append(bone)
+        child = len(self.project["rig"]["bones"]) - 1
+        for lod in self.project["lods"]:
+            lod["parts"]["armor"]["groups"]["artist_child"] = "armor_child"
+        self.scene["objects"][0]["vertices"][2]["weights"] = [["artist_child", 1]]
+        self.run_conversion("reflected-mixed")
+        mixed = (self.root / "reflected-mixed/walker-lod0.bwmesh").read_bytes()
+        batch = 64 + len(self.project["rig"]["bones"]) * 196
+        batch += len(self.project["rig"]["references"]) * 160
+        self.assertEqual(struct.unpack_from("<III", mixed, batch + 64), (0xFFFFFFFF, 3, 0xFFFFFFFF))
+        self.assertEqual(mixed[batch + 76 : batch + 76 + 96], raw[start : start + 96])
+        self.assertEqual(struct.unpack_from("<3I", mixed, batch + 76 + 96), (0, child, 0))
+        self.assertEqual(len(mixed), batch + 76 + 96 + 12)
+
     def test_duplicate_keys_and_existing_output(self):
         self.run_conversion()
         with self.assertRaisesRegex(ConversionError, "already exists"):

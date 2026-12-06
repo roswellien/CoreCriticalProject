@@ -52,11 +52,12 @@ corner one rigid influence. Do not let a simplifier blend joints. Hatamoto's
 tested export has 35,198 close triangles and 19,937 distance triangles.
 
 Use a current converter when rebuilding HD LODs. It writes single-bone triangles
-as rigid BWMESH4 batches rather than marking every batch as mixed. The latter
-forces CPU deformation, clipping and vertex assembly each frame even for rigid
-art. This fixes the Hatamoto HD cost without decimating either LOD or reducing
+as rigid BWMESH4 batches using the per-batch GPU geometry path. Marking every batch
+as mixed forces CPU deformation, clipping and vertex assembly each frame even for
+rigid art. This fixes the Hatamoto HD cost without decimating either LOD or reducing
 the worn colour/normal maps. Genuine cross-bone seam triangles retain the CPU
-path; keep their count small and measure a live run. Regenerate BWTEX1 and BWNRM2
+path; keep their count small and measure a live run. Whole-model early GPU admission
+still declines while any mixed seam batch remains. Regenerate BWTEX1 and BWNRM2
 with the mesh, since their binding tables must match the new batch order/count.
 
 The conversion project records the part-to-bone mappings, visibility nodes,
