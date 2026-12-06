@@ -48,7 +48,7 @@ the same inputs (P2-P3) and are out of scope here.
 
 | Phase | Deliverable | Current runtime status |
 | --- | --- | --- |
-| P0 | SDK pin and device/context feasibility | Host-era probe only ([#97](https://github.com/roswellien/CoreCriticalProject/issues/97)). Redo against MW3-RE's Vulkan device, after the capability check. |
+| P0 | SDK pin and device/context feasibility | Done for context creation ([#869](https://github.com/roswellien/CoreCriticalProject/issues/869)): every offered FSR provider creates a context on the renderer's own Vulkan 1.1 device on the RX 9070 and the integrated GPU, with no added feature. Results, the coverage table and baselines are in [the P0 results](fidelityfx-feasibility-mw3re.md). Dispatch requirements are still unknown until P4. |
 | P1 | World at its own internal resolution, HUD at output resolution | Code present (`renderer/world_resolution_stage.inc`, `shaders/world_coverage.frag`) but **pinned off**: `frame_renderer.cpp` sets `world_scale_percent = 100` (and `remaster_width`/`remaster_height = 0`), because tinted world draws reuse `mode.z` for tint weight while coverage replay reads it as the alpha operation. |
 | P2a | Camera history | `renderer/camera_history.hpp` present, but `frame_renderer.cpp` forces `config.temporal_inputs = false` and nothing calls `complete_camera_history()`. |
 | P2b | Jitter, sampled depth, camera motion for static scenery | Not implemented in MW3-RE. |

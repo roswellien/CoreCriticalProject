@@ -2115,17 +2115,17 @@ private:
             "Reconstructed scene is missing its shadow source");
       if (!world_shadow_inputs_ready) {
         world_shadow_frame = prepare_shadow(*world_shadow_scene, environment);
-        // Batching owns the full captured vertex buffer while the source
-        // scene retains every draw needed to prepare shared shadow maps.
+        // Batching owns the captured vertices and texture references while the
+        // source scene retains every draw needed to prepare shared shadow maps.
         world_fixture_lights =
-            prepare_fixture_shadows(*world_shadow_scene, bound, s.vertices);
+            prepare_fixture_shadows(*world_shadow_scene, bound, s.textures, s.vertices);
         world_shadow_inputs_ready = true;
       }
       shadowFrame = &world_shadow_frame;
       fixtureLights = &world_fixture_lights;
     } else if (!recording_backdrop) {
       localShadowFrame = prepare_shadow(s, environment);
-      localFixtureLights = prepare_fixture_shadows(s, bound, s.vertices);
+      localFixtureLights = prepare_fixture_shadows(s, bound, s.textures, s.vertices);
     }
     // Upload memory can be write-combined: never read it for CPU comparisons.
     mw34::submission::ExactUniformRuns<mw34::sun::Uniform> uniformRuns;
@@ -3301,6 +3301,9 @@ private:
   VkPhysicalDeviceMemoryProperties memory{};
   VkDevice device{};
   VkQueue queue{};
+  VkPhysicalDeviceFeatures enabled_device_features_{};
+  std::uint32_t instance_api_version_{};
+  std::vector<std::string> enabled_device_extensions_;
   unsigned family{}, width{}, height{}, descriptorCapacity{};
   bool rgba{};
   Buffer upload, readback, vertexBuffer, normalBuffer, fogBuffer, texUpload, sunBuffer,
@@ -4937,6 +4940,22 @@ public:
   void set_health_session(sdlfe::HealthSession &session) { health_session_ = &session; }
   // For checks: the device fault report's registration.
   static Renderer *device_fault_owner_for_test() { return fault_owner().load(); }
+  // For the FSR probe in the adapter checks. Handles are borrowed; the renderer still owns them.
+  struct VulkanDeviceForTest {
+    VkInstance instance;
+    VkPhysicalDevice physical_device;
+    VkDevice device;
+    VkQueue queue;
+    unsigned queue_family_index;
+    PFN_vkGetDeviceProcAddr get_device_proc_addr;
+    VkPhysicalDeviceFeatures enabled_features;
+    std::uint32_t instance_api_version;
+    std::vector<std::string> enabled_extensions;
+  };
+  VulkanDeviceForTest vulkan_device_for_test() const {
+    return {instance, gpu, device, queue, family, f.vkGetDeviceProcAddr,
+            enabled_device_features_, instance_api_version_, enabled_device_extensions_};
+  }
   bool device_fault_enabled_for_test() const { return device_fault_info_ != DeviceFaultInfoFn{}; }
   // #521 test switch MW3_TEST_DEVICE_LOST: from this long after the call, the
   // next present first submits a compute dispatch that never ends, so the GPU
@@ -5055,7 +5074,8 @@ private:
     VkApplicationInfo app{};
     app.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
     app.pApplicationName = "MW34 Direct3D scene renderer";
-    app.apiVersion = VK_API_VERSION_1_1;
+    instance_api_version_ = VK_API_VERSION_1_1;
+    app.apiVersion = instance_api_version_;
     VkInstanceCreateInfo ici{};
     ici.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
     ici.pApplicationInfo = &app;
@@ -5335,6 +5355,10 @@ private:
     }
     dci.enabledExtensionCount = unsigned(deviceExtensions.size());
     dci.ppEnabledExtensionNames = deviceExtensions.data();
+    enabled_device_features_ = *dci.pEnabledFeatures;
+    enabled_device_extensions_.clear();
+    for (const auto *extension : deviceExtensions)
+      enabled_device_extensions_.emplace_back(extension);
     check(f.vkCreateDevice(gpu, &dci, nullptr, &device), "create device");
 #ifdef VK_EXT_DEVICE_FAULT_EXTENSION_NAME
     if (device_fault_features_.deviceFault)

@@ -520,7 +520,14 @@ def _lod(project, lod, scene, base, glb, budget=None):
             visibility = part["visibility"][control]
             if determinant < 0:
                 corners[1], corners[2] = corners[2], corners[1]
-            grouped[control, visibility, material].extend(corners)
+            # A uniform triangle needs only one donor transform. Keep exact bone
+            # identity (not just its native owner) so articulated child parts
+            # retain their motion. Only genuine cross-bone seams need the CPU
+            # deformation stream; marking every batch mixed disables GPU geometry.
+            triangle_bone = corners[0][0]
+            if any(index != triangle_bone for index, _ in corners):
+                triangle_bone = 0xFFFFFFFF
+            grouped[control, visibility, material, triangle_bone].extend(corners)
             require(
                 sum((len(v) + MAX_CORNERS - 1) // MAX_CORNERS for v in grouped.values())
                 <= MAX_BATCHES,
@@ -570,14 +577,15 @@ def _lod(project, lod, scene, base, glb, budget=None):
         )
     for reference in references:
         mesh.extend(_field(reference["name"]) + struct.pack("<16d", *reference["rest"]))
-    for (owner, visibility, material), corners in batches:
+    for (owner, visibility, material, donor_bone), corners in batches:
         mesh.extend(
             _field(owner)
             + _field(visibility)
-            + struct.pack("<III", 0xFFFFFFFF, len(corners), 0xFFFFFFFF)
+            + struct.pack("<III", donor_bone, len(corners), 0xFFFFFFFF)
         )
         mesh.extend(b"".join(packed for _, packed in corners))
-        mesh.extend(struct.pack(f"<{len(corners)}I", *(index for index, _ in corners)))
+        if donor_bone == 0xFFFFFFFF:
+            mesh.extend(struct.pack(f"<{len(corners)}I", *(index for index, _ in corners)))
     used = sorted({key[2] for key, _ in batches})
     textures = write_textures(
         project["materials"],
