@@ -13947,6 +13947,8 @@ TEST(mission_c1m1_lrm_bodies_listed_while_flying) {
           const float alignment = -(body.axis[0] * shot->direction.x + body.axis[1] * shot->direction.y +
                                     body.axis[2] * shot->direction.z);
           worst_alignment = std::min(worst_alignment, alignment);
+          // Only the missile itself, not the round mesh beside it in the model.
+          EXPECT(body.length >= 4.0f * body.radius && body.radius < 0.2f);
         }
       }
     }

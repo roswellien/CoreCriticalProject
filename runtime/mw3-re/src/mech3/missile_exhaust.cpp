@@ -25,6 +25,10 @@ constexpr uint32_t kMaxBodyVertices = 4096;
 // Shot node trees are shallow (shot node, pooled model, its parts).
 constexpr int kMaxTreeDepth = 8;
 constexpr std::size_t kMaxBodiesPerShot = 32;
+// A rocket body is long and thin. An LRM shot's model also holds a round
+// mesh about 1 m across (length 0.96, radius 0.48) that is not a body; the
+// missile itself is 1.27 long with a radius of 0.06.
+constexpr float kMinBodyLengthPerRadius = 4.0f;
 
 // The body's extent in its own space. The rear of an original rocket model
 // points along local +Z.
@@ -56,7 +60,8 @@ bool body_bounds(const zmod::Model& model, BodyBounds& out) {
     const float dy = model.vertices[3 * i + 1] - out.center_y;
     out.radius = std::max(out.radius, std::sqrt(dx * dx + dy * dy));
   }
-  return max_z > min_z;
+  const float length = max_z - min_z;
+  return length > 0 && length >= kMinBodyLengthPerRadius * out.radius;
 }
 
 // One record for a body: its nozzle (rear centre) and a point one body length
