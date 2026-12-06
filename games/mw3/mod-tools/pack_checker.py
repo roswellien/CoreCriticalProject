@@ -626,6 +626,9 @@ def format_report(report: dict[str, Any], source: dict[str, Any]) -> tuple[list[
 def check_pack_folder(pack: Path, runtime: str | None, install: str | None) -> int:
     """Run the whole check on a pack folder and return the exit code."""
     _reject_unsafe_entries(pack)
+    if install is not None and not Path(install).is_dir():
+        print(f"no game folder at {Path(install)}")
+        return 2
     problems = check_pack.check_pack(
         pack,
         native_runtime=Path(runtime) if runtime is not None else None,
@@ -645,9 +648,6 @@ def check_pack_folder(pack: Path, runtime: str | None, install: str | None) -> i
         print("--runtime needs --install <game folder>")
         return 2
     install_dir = Path(install)
-    if not install_dir.is_dir():
-        print(f"no game folder at {install_dir}")
-        return 2
     # The check passed, so pack.json is valid and has an id; the pack's folder in
     # the temporary library is named by it (contract 2).
     manifest = json.loads((pack / MANIFEST_NAME).read_text(encoding="utf-8"))

@@ -54,15 +54,20 @@ class CompleteMechBuilderTests(unittest.TestCase):
         runtime = Path(os.environ["MW3_COMPLETE_RUNTIME"])
         stock = Path(os.environ["MW3_COMPLETE_STOCK"])
         builder = self.builder()
-        for suffix in ("", "_1", "_hud"):
-            path = source / f"payload/mod/zbd/mechlib/mech_bastion{suffix}.flt.json"
+        paths = [f"mechlib/mech_bastion{suffix}.flt.json" for suffix in ("", "_1", "_hud")]
+        paths.append("anim/bastion_print.flt.json")
+        for case, relative in enumerate(paths):
+            suffix = str(case)
+            path = source / f"payload/mod/zbd/{relative}"
             original = path.read_bytes()
-            for field in ("vertices", "normals"):
+            for field in ("vertices", "normals", "morphs"):
                 with self.subTest(lod=suffix, field=field):
                     value = json.loads(original)
                     values = value["models"][0][field]
                     sample = values[0] if values else {"x": 0, "y": 0, "z": 1}
                     values.extend([sample] * (1024 - len(values)))
+                    if field == "morphs":
+                        value["models"][0]["vertices"] = [sample] * 1024
                     path.write_text(json.dumps(value), encoding="utf-8")
                     # Exact boundary is safe; unused entries still count toward
                     # the native transform workspace, just as used ones do.
@@ -72,6 +77,17 @@ class CompleteMechBuilderTests(unittest.TestCase):
                         native_runtime=runtime,
                         stock_root=stock,
                     )
+                    if field == "morphs":
+                        value["models"][0]["vertices"].pop()
+                        path.write_text(json.dumps(value), encoding="utf-8")
+                        with self.assertRaisesRegex(pack_builder.PackBuildError, "draw workspace"):
+                            builder.build_complete_mech(
+                                source,
+                                self.root / f"short{suffix}",
+                                native_runtime=runtime,
+                                stock_root=stock,
+                            )
+                        value["models"][0]["vertices"].append(sample)
                     values.append(sample)
                     path.write_text(json.dumps(value), encoding="utf-8")
                     output = self.root / f"overflow{suffix}-{field}"

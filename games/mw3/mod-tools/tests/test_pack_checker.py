@@ -241,6 +241,11 @@ class PackCheckerTests(unittest.TestCase):
         exit_code, output = self.run_checker([str(pack)])
         self.assertEqual(exit_code, 1)
         self.assertIn("resolution not verified", output)
+        exit_code, output = self.run_checker(
+            [str(pack), "--runtime", "mw3", "--install", str(self.root / "absent")]
+        )
+        self.assertEqual(exit_code, 2, output)
+        self.assertIn("no game folder", output)
 
     def test_valid_example_packs_pass_and_print_the_report(self) -> None:
         for fixture in sorted((EXAMPLES / "valid").iterdir()):

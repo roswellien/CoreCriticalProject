@@ -16,6 +16,7 @@ from build_mech_base import Reader
 from PIL import Image
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "tools/remaster-launcher"))
+sys.path.insert(0, str(Path(__file__).with_name("muzzle-marker-studio")))
 from normal_materials import pack_normals
 
 
