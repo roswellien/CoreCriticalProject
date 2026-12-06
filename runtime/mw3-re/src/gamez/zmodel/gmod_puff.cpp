@@ -259,10 +259,16 @@ void puffer_update(Puffer& p, float dt) {
         q.colors = p.colors;
         q.growth = p.growth;
         q.texture_at = q.color_at = q.growth_at = 0;
+        q.presentation_tag = p.presentation_tag;
         g_state.particles.push_back(std::move(q));
       }
     }
     p.accum = p.accum - static_cast<float>(n) * p.interval;
+  }
+  if (!p.has_prev) {
+    // Ours (#895): switched on since the last update; tag it for the renderer.
+    const PuffHooks& h = puff_hooks();
+    p.presentation_tag = h.classify ? h.classify(h.ctx, &p) : kPuffTagNone;
   }
   p.has_prev = true;
   copy3(p.prev, cur);

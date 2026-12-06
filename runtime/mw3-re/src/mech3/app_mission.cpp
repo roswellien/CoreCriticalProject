@@ -61,6 +61,7 @@
 #include "gamez/zweapon/zweapon.h"
 #include "gamez/zentity/zent_init.h"
 #include "mech3/replay_hooks.h"
+#include "mech3/missile_exhaust.h"
 #include "mech3/cheats.h"
 #include "mech3/cockpit_sound.h"
 #include "mech3/landmines.h"
@@ -151,6 +152,7 @@ void wire_puff_node() {
     return zcls::node_set_action(n, tick ? +[](zcls::Node*) { zmod::puff_tick(); } : nullptr);
   };
   h.destroy_node = [](void*, zcls::Node* n) { zcls::node_delete(n); };
+  h.classify = [](void*, const zmod::Puffer* p) { return mech3::classify_puffer(p); };  // ours (#895)
 }
 
 namespace {

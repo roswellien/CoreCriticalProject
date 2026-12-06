@@ -13571,7 +13571,9 @@ struct LrmRun {
 };
 constexpr float kLrmRange = 150.0f;
 // observe (optional) runs once per counted frame after the LRMs are fired.
-static LrmRun lrm_after_lock(bool turn_away, const std::function<void(int)>& observe = {}) {
+// render (optional) becomes the platform's renderer, so the world is drawn.
+static LrmRun lrm_after_lock(bool turn_away, const std::function<void(int)>& observe = {},
+                             platform::Render3D* render = nullptr) {
   const PresentOnSteps on_steps;  // ours (#485): its frames counted are the game's ticks
   LrmRun r;
   SavedMounts keep;
@@ -13610,6 +13612,7 @@ static LrmRun lrm_after_lock(bool turn_away, const std::function<void(int)>& obs
   mech3::Platform p;
   p.window = &window, p.alert = &alert, p.clock = &clock, p.movie_clock = &fast_movie_clock(), p.screen = &screen, p.sound = &sound, p.files = &files;
   p.input = &keys;
+  p.render = render;
   {
     mech3::GameEngine engine(p, "mech3.exe -nofmv");
     engine.quiet = true;
@@ -13766,6 +13769,76 @@ TEST(mission_c1m1_lrm_trail_puffers_follow_the_shot) {
   EXPECT(r.lock_frame > 0);
   EXPECT(frames_with_trails > 10);
   EXPECT(owned_active > 0 && owned_at_anim_node == owned_active);
+}
+
+// Ours (#895): with a renderer that wants the missile exhaust, the LRMs'
+// trail puffers and their particles are tagged and no other puffer is; with
+// one that does not, nothing is. The smoke simulation is the same either way.
+TEST(mission_c1m1_lrm_trail_puffers_tagged) {
+  if (!have_game()) return;
+  struct Gpu : platform::Render3D {
+    bool wants = false;
+    int32_t create_texture(int, int, const uint8_t*, uint8_t) override { return 1; }
+    void release_texture(int32_t) override {}
+    void update_texture(int32_t, int, int, const uint8_t*) override {}
+    void set_viewport(int, int, int, int) override {}
+    void clear(bool, uint8_t, uint8_t, uint8_t) override {}
+    void begin_scene() override {}
+    void end_scene() override {}
+    void draw(platform::Primitive, const platform::TLVertex*, int, const platform::DrawState&) override {}
+    void set_fog_color(uint8_t, uint8_t, uint8_t) override {}
+    void present() override {}
+    bool wants_missile_exhaust() const override { return wants; }
+  };
+  struct Run {
+    int tagged_particles = 0, tagged_puffers = 0, untagged_trail_puffers = 0, wrongly_tagged = 0;
+    std::vector<double> smoke;  // per frame: the particle count and their summed positions
+  };
+  auto run = [](bool wants) {
+    Run r;
+    Gpu gpu;
+    gpu.wants = wants;
+    // The exe never resets the wind's angle and speed (docs/puffers.md), so a
+    // run starts with the last one's; start each from the same calm wind.
+    zmod::puff_state().wind = zmod::Wind{};
+    lrm_after_lock(true, [&](int) {
+      std::set<const zmod::Puffer*> trail;
+      for (zwep::WeaponDef& def : zwep::state().defs) {
+        if (!mech3::is_rocket_key(def.key)) continue;
+        for (zwep::Projectile* shot = def.active; shot; shot = shot->next) {
+          if (shot->state != 1) continue;
+          for (zwep::Handle handle : {shot->flyout_anim, shot->flyout_attached, shot->model_anim}) {
+            auto* anim = static_cast<zeff::AnimDef*>(handle);
+            for (int i = 1; anim && anim->puffers && i < anim->count(0x10c); ++i)
+              trail.insert(static_cast<const zmod::Puffer*>(anim->puffers[i].made));
+          }
+        }
+      }
+      for (const zmod::Puffer& puffer : zmod::puff_state().puffers) {
+        if (!puffer.active || !puffer.has_prev) continue;
+        const bool tagged = puffer.presentation_tag == zmod::kPuffTagMissileTrail;
+        r.tagged_puffers += tagged;
+        if (trail.count(&puffer) && !tagged) ++r.untagged_trail_puffers;
+        if (!trail.count(&puffer) && tagged) ++r.wrongly_tagged;
+      }
+      double sum = 0;
+      for (const zmod::Particle& q : zmod::puff_state().particles) {
+        r.tagged_particles += q.presentation_tag == zmod::kPuffTagMissileTrail;
+        sum += double(q.pos[0]) + double(q.pos[1]) + double(q.pos[2]);
+      }
+      r.smoke.push_back(double(zmod::puff_state().particles.size()));
+      r.smoke.push_back(sum);
+    }, &gpu);
+    return r;
+  };
+  const Run on = run(true), off = run(false);
+  std::printf("  trail tags: on %d puffers / %d particles (%d trail untagged, %d wrong); off %d / %d\n",
+              on.tagged_puffers, on.tagged_particles, on.untagged_trail_puffers, on.wrongly_tagged,
+              off.tagged_puffers, off.tagged_particles);
+  EXPECT(on.tagged_particles > 0 && on.tagged_puffers > 0);
+  EXPECT(on.wrongly_tagged == 0);
+  EXPECT(off.tagged_particles == 0 && off.tagged_puffers == 0);
+  EXPECT(on.smoke.size() > 20 && on.smoke == off.smoke);
 }
 
 // Ours (#895): the thirteen rocket keys get an exhaust, nothing else does.

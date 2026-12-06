@@ -6,7 +6,10 @@
 
 #include "gamez/zclass/class.h"
 #include "gamez/zclass/cls_node.h"
+#include "gamez/zeffect/zeff_anim_init.h"
 #include "gamez/zmodel/gmod_const.h"
+#include "gamez/zmodel/gmod_puff.h"
+#include "gamez/zvideo/zvid_ddd3d.h"
 #include "gamez/zweapon/zwep_init.h"
 
 namespace mech3 {
@@ -115,6 +118,25 @@ void collect_missile_exhausts(std::vector<platform::MissileExhaust>& out) {
       collect_bodies(static_cast<zcls::Node*>(shot->node), 0, shot_id, bodies, out);
     }
   }
+}
+
+uint8_t classify_puffer(const zmod::Puffer* puffer) {
+  const platform::Render3D* renderer = zvid::render3d();
+  if (!puffer || !renderer || !renderer->wants_missile_exhaust()) return zmod::kPuffTagNone;
+  for (zwep::WeaponDef& def : zwep::state().defs) {
+    if (!is_rocket_key(def.key)) continue;
+    for (zwep::Projectile* shot = def.active; shot; shot = shot->next) {
+      if (shot->state != 1) continue;
+      for (zwep::Handle handle : {shot->flyout_anim, shot->flyout_attached, shot->model_anim}) {
+        const auto* anim = static_cast<const zeff::AnimDef*>(handle);
+        if (!anim || !anim->puffers) continue;
+        // Ref 0 is the list's unused first entry (zeff_anim_puffer.cpp).
+        for (int i = 1; i < anim->count(0x10c); ++i)
+          if (anim->puffers[i].made == puffer) return zmod::kPuffTagMissileTrail;
+      }
+    }
+  }
+  return zmod::kPuffTagNone;
 }
 
 }  // namespace mech3
