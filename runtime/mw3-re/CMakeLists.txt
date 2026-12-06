@@ -33,6 +33,9 @@ endif()
 
 if(MSVC)
   add_compile_options(/W4 "$<$<COMPILE_LANGUAGE:CXX>:/EHsc>")  # build.cmd's own flags replace CMake's default
+  # A Debug build of the Vulkan renderer's frame_renderer.cpp passes MSVC's
+  # default object-file section limit (C1128); /bigobj raises it.
+  add_compile_options(/bigobj)
 else()
   add_compile_options(-Wall -Wextra -Wpedantic)
 endif()
