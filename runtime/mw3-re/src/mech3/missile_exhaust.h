@@ -26,4 +26,35 @@ void collect_missile_exhausts(std::vector<platform::MissileExhaust>& out);
 // missile exhaust.
 uint8_t classify_puffer(const zmod::Puffer* puffer);
 
+// The camera a flame is drawn through: puff_draw's view matrix with the
+// projection folded in (x * fx_near, y * fy_near, z * inv_near), the screen
+// centre, and the near plane in that space (near_z * inv_near).
+struct FlameView {
+  float m[12] = {};
+  float cx = 0, cy = 0;
+  float fx_near = 0, fy_near = 0;
+  float near_plane = 1;
+};
+
+// One flame polygon as screen vertices for a triangle fan: a quad cut by the
+// near plane has 3 to 5 corners. The renderer draws the flame from the UVs:
+// v runs 0 at the nozzle to 1 at the tail; u 0..1 across a ribbon, and
+// kFlameGlowU..kFlameGlowU + 1 across the round nozzle glow.
+constexpr float kFlameGlowU = 2.0f;
+struct FlameFan {
+  platform::TLVertex v[5] = {};
+  int count = 0;
+};
+
+// A body's flame: two crossed ribbons along its axis and a glow facing the
+// camera at the nozzle, each cut at the near plane; none behind the camera.
+// `time` (seconds) drives a slight flicker that differs per body.
+std::vector<FlameFan> flame_fans(const platform::MissileExhaust& body, const FlameView& view, float time);
+
+// The world render's puffer step, after zmod::puff_draw: when the renderer
+// wants the missile exhaust, queue every flying body's flame as transparent
+// polygons labelled EffectSpriteKind::MissileExhaust, then hand the bodies to
+// the renderer for its lights.
+void draw_missile_exhausts();
+
 }  // namespace mech3

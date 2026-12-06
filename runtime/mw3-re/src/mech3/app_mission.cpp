@@ -2067,7 +2067,10 @@ struct WiredMissionHooks : MissionHooks {
     h.flush_transparent = [](void*) { zvid::flush_transparent(); };
     h.flush_overlay = [](void*) { zvid::flush_overlay(); };
     h.draw_quad = [](void*) { zvid::draw_tint_quad(); };
-    h.puffers = [](void*) { zmod::puff_draw(); };
+    h.puffers = [](void*) {
+      zmod::puff_draw();
+      mech3::draw_missile_exhausts();  // ours (#895)
+    };
     h.world_sounds = [](void*, zcls::Node* world) { zcls::world_sounds(world); };  // 0x004f3170
     // 0x004eda10 at the camera: the ground below kept to one hit, its polygon's zone word.
     h.zone_probe = [](void*, zcls::Node* world, const float pos[3], uint32_t* zone) -> int32_t {

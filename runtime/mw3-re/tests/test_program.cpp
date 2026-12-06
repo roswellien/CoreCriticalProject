@@ -13786,9 +13786,15 @@ TEST(mission_c1m1_lrm_trail_puffers_tagged) {
     void begin_scene() override {}
     void end_scene() override {}
     int trail_draws[3] = {};  // by platform::DrawQueue
+    int exhaust_draws = 0, exhaust_lists = 0, exhaust_bodies = 0;
     void draw(platform::Primitive, const platform::TLVertex*, int, const platform::DrawState& s) override {
       if (s.effect_sprite.kind == platform::EffectSpriteKind::MissileTrail)
         ++trail_draws[static_cast<int>(s.queue)];
+      if (s.effect_sprite.kind == platform::EffectSpriteKind::MissileExhaust) ++exhaust_draws;
+    }
+    void missile_exhausts(const platform::MissileExhaust*, std::size_t count) override {
+      ++exhaust_lists;
+      exhaust_bodies += static_cast<int>(count);
     }
     void set_fog_color(uint8_t, uint8_t, uint8_t) override {}
     void present() override {}
@@ -13797,6 +13803,7 @@ TEST(mission_c1m1_lrm_trail_puffers_tagged) {
   struct Run {
     int tagged_particles = 0, tagged_puffers = 0, untagged_trail_puffers = 0, wrongly_tagged = 0;
     int trail_draws[3] = {};
+    int exhaust_draws = 0, exhaust_lists = 0, exhaust_bodies = 0;
     std::vector<double> smoke;  // per frame: the particle count and their summed positions
   };
   auto run = [](bool wants) {
@@ -13835,6 +13842,7 @@ TEST(mission_c1m1_lrm_trail_puffers_tagged) {
       r.smoke.push_back(sum);
     }, &gpu);
     std::copy(std::begin(gpu.trail_draws), std::end(gpu.trail_draws), std::begin(r.trail_draws));
+    r.exhaust_draws = gpu.exhaust_draws, r.exhaust_lists = gpu.exhaust_lists, r.exhaust_bodies = gpu.exhaust_bodies;
     return r;
   };
   const Run on = run(true), off = run(false);
@@ -13850,6 +13858,59 @@ TEST(mission_c1m1_lrm_trail_puffers_tagged) {
               on.trail_draws[1], on.trail_draws[2], off.trail_draws[0] + off.trail_draws[1] + off.trail_draws[2]);
   EXPECT(on.trail_draws[0] + on.trail_draws[1] + on.trail_draws[2] > 0);
   EXPECT(off.trail_draws[0] + off.trail_draws[1] + off.trail_draws[2] == 0);
+  // The flames are queued and the bodies handed over only when wanted.
+  std::printf("  exhaust: %d flame draws, %d lists with %d bodies (off: %d, %d)\n", on.exhaust_draws,
+              on.exhaust_lists, on.exhaust_bodies, off.exhaust_draws, off.exhaust_lists);
+  EXPECT(on.exhaust_draws > 0 && on.exhaust_bodies > 0);
+  EXPECT(off.exhaust_draws == 0 && off.exhaust_lists == 0);
+}
+
+// Ours (#895): a body's flame is two crossed ribbons and a camera-facing glow,
+// cut at the near plane, with nothing for a body behind the camera.
+TEST(missile_exhaust_flame_geometry) {
+  mech3::FlameView view;  // the camera at the origin looking down +z
+  view.m[0] = 100.0f, view.m[4] = 100.0f, view.m[8] = 1.0f;
+  view.cx = 320.0f, view.cy = 240.0f, view.fx_near = 100.0f, view.fy_near = 100.0f, view.near_plane = 1.0f;
+  platform::MissileExhaust body;
+  body.id = 7;
+  body.length = 1.0f, body.radius = 0.1f;
+  body.axis[0] = 1.0f;  // flying towards -x, across the view
+  body.nozzle[2] = 10.0f;
+  auto fans = mech3::flame_fans(body, view, 0.0f);
+  EXPECT(fans.size() == 3);
+  int glows = 0;
+  for (const auto& fan : fans) {
+    EXPECT(fan.count == 4);
+    for (int i = 0; i < fan.count; ++i) {
+      EXPECT(fan.v[i].sz > 0.0f && fan.v[i].sz <= 1.0f && fan.v[i].rhw == fan.v[i].sz);
+      EXPECT(fan.v[i].tv >= 0.0f && fan.v[i].tv <= 1.0f);
+    }
+    glows += fan.v[0].tu >= mech3::kFlameGlowU;
+  }
+  EXPECT(glows == 1);
+  // The glow is centred on the nozzle on screen: (0, 0, 10) -> (320, 240).
+  const auto& glow = fans.back();
+  EXPECT(std::fabs(0.5f * (glow.v[0].sx + glow.v[2].sx) - 320.0f) < 1e-3f);
+  EXPECT(std::fabs(0.5f * (glow.v[0].sy + glow.v[2].sy) - 240.0f) < 1e-3f);
+  // Behind the camera: nothing.
+  body.nozzle[2] = -10.0f;
+  EXPECT(mech3::flame_fans(body, view, 0.0f).empty());
+  // Nozzle just in front of the near plane, the flame pointing at the camera:
+  // the ribbons are cut, their kept corners on or beyond the plane; the glow,
+  // all of it inside the plane, is dropped.
+  body.nozzle[2] = 1.5f;
+  body.axis[0] = 0.0f, body.axis[2] = -1.0f;
+  fans = mech3::flame_fans(body, view, 0.0f);
+  EXPECT(fans.size() == 3);  // two cut ribbons and the glow (still in front at 1.5)
+  for (const auto& fan : fans)
+    for (int i = 0; i < fan.count; ++i) EXPECT(fan.v[i].sz <= 1.0f + 1e-5f);
+  body.nozzle[2] = 0.5f;
+  fans = mech3::flame_fans(body, view, 0.0f);
+  EXPECT(fans.empty());  // pointing at the camera from inside the near plane
+  // Flying straight up still makes a flame.
+  body.nozzle[2] = 10.0f;
+  body.axis[2] = 0.0f, body.axis[1] = -1.0f;
+  EXPECT(mech3::flame_fans(body, view, 0.0f).size() == 3);
 }
 
 // Ours (#895): the thirteen rocket keys get an exhaust, nothing else does.

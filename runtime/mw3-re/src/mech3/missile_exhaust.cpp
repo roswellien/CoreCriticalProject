@@ -5,6 +5,8 @@
 #include <cstring>
 
 #include "gamez/zclass/class.h"
+#include "gamez/zmath/zmth_matrix.h"
+#include "gamez/zutil/ztimer.h"
 #include "gamez/zclass/cls_node.h"
 #include "gamez/zeffect/zeff_anim_init.h"
 #include "gamez/zmodel/gmod_const.h"
@@ -92,7 +94,125 @@ void collect_bodies(zcls::Node* node, int depth, uint64_t shot_id, std::size_t& 
     collect_bodies(node->children[i], depth + 1, shot_id, bodies, out);
 }
 
+// Flame size against the body (the October exhaust's proportions, tuned with
+// the owner from captures): about four body lengths, a little over two body
+// radii wide on each side, the glow half again as wide.
+constexpr float kFlameLengthPerBody = 4.3f;
+constexpr float kFlameHalfWidthPerRadius = 4.4f;
+constexpr float kFlameMinHalfWidth = 0.2f;
+constexpr float kGlowPerHalfWidth = 1.5f;
+constexpr float kFlickerDepth = 0.075f;
+constexpr float kFlickerRate = 89.0f;  // radians per second
+
+struct ViewVertex {
+  float p[3];  // in FlameView space
+  float u, v;
+};
+
+ViewVertex to_view(const FlameView& view, const float world[3], float u, float v) {
+  const float* m = view.m;
+  ViewVertex out;
+  for (int c = 0; c < 3; ++c) out.p[c] = world[0] * m[c] + world[1] * m[3 + c] + world[2] * m[6 + c] + m[9 + c];
+  out.u = u, out.v = v;
+  return out;
+}
+
+// Cuts a quad at the near plane (Sutherland-Hodgman on one plane) and
+// projects what is left; false when nothing is in front.
+bool clip_and_project(const ViewVertex (&quad)[4], const FlameView& view, FlameFan& out) {
+  ViewVertex kept[5];
+  int count = 0;
+  for (int i = 0; i < 4; ++i) {
+    const ViewVertex& a = quad[i];
+    const ViewVertex& b = quad[(i + 1) % 4];
+    const bool a_in = a.p[2] >= view.near_plane, b_in = b.p[2] >= view.near_plane;
+    if (a_in) kept[count++] = a;
+    if (a_in != b_in) {
+      const float t = (view.near_plane - a.p[2]) / (b.p[2] - a.p[2]);
+      ViewVertex cut;
+      for (int c = 0; c < 3; ++c) cut.p[c] = a.p[c] + t * (b.p[c] - a.p[c]);
+      cut.p[2] = view.near_plane;
+      cut.u = a.u + t * (b.u - a.u), cut.v = a.v + t * (b.v - a.v);
+      kept[count++] = cut;
+    }
+  }
+  if (count < 3) return false;
+  out.count = count;
+  for (int i = 0; i < count; ++i) {
+    const float inv = 1.0f / kept[i].p[2];  // near / z, as the sprites' sz
+    platform::TLVertex& t = out.v[i];
+    t.sx = kept[i].p[0] * inv + view.cx;
+    t.sy = kept[i].p[1] * inv + view.cy;
+    t.sz = inv;
+    t.rhw = inv;
+    t.diffuse = 0xffffffffu;
+    t.specular = 0xff000000u;  // no fog
+    t.tu = kept[i].u, t.tv = kept[i].v;
+  }
+  return true;
+}
+
+void cross(const float a[3], const float b[3], float out[3]) {
+  out[0] = a[1] * b[2] - a[2] * b[1];
+  out[1] = a[2] * b[0] - a[0] * b[2];
+  out[2] = a[0] * b[1] - a[1] * b[0];
+}
+
+bool normalize(float v[3]) {
+  const float length = std::sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
+  if (!(length > 1e-6f)) return false;
+  for (int c = 0; c < 3; ++c) v[c] /= length;
+  return true;
+}
+
 }  // namespace
+
+std::vector<FlameFan> flame_fans(const platform::MissileExhaust& body, const FlameView& view, float time) {
+  std::vector<FlameFan> fans;
+  const float phase = static_cast<float>(body.id % 997);
+  const float flicker = 1.0f + kFlickerDepth * std::sin(time * kFlickerRate + phase);
+  const float length = body.length * kFlameLengthPerBody * flicker;
+  const float half_width = std::max(kFlameMinHalfWidth, body.radius * kFlameHalfWidthPerRadius);
+  // Two directions across the axis for the crossed ribbons.
+  const float up[3] = {0.0f, 1.0f, 0.0f}, east[3] = {1.0f, 0.0f, 0.0f};
+  float side_a[3], side_b[3];
+  cross(body.axis, up, side_a);
+  if (!normalize(side_a)) {  // flying straight up or down
+    cross(body.axis, east, side_a);
+    if (!normalize(side_a)) return fans;
+  }
+  cross(body.axis, side_a, side_b);
+  const float* n = body.nozzle;
+  const float tail[3] = {n[0] + body.axis[0] * length, n[1] + body.axis[1] * length, n[2] + body.axis[2] * length};
+  for (const float* side : {side_a, side_b}) {
+    float corner[4][3];
+    for (int c = 0; c < 3; ++c) {
+      corner[0][c] = n[c] - side[c] * half_width;
+      corner[1][c] = n[c] + side[c] * half_width;
+      corner[2][c] = tail[c] + side[c] * half_width;
+      corner[3][c] = tail[c] - side[c] * half_width;
+    }
+    const ViewVertex quad[4] = {to_view(view, corner[0], 0, 0), to_view(view, corner[1], 1, 0),
+                                to_view(view, corner[2], 1, 1), to_view(view, corner[3], 0, 1)};
+    FlameFan fan;
+    if (clip_and_project(quad, view, fan)) fans.push_back(fan);
+  }
+  // The glow: a square facing the camera, built in view space around the nozzle.
+  const ViewVertex centre = to_view(view, n, 0, 0);
+  const float glow = half_width * kGlowPerHalfWidth;
+  const float gx = glow * view.fx_near, gy = glow * view.fy_near;
+  const float dx[4] = {-gx, gx, gx, -gx}, dy[4] = {-gy, -gy, gy, gy};
+  const float gu[4] = {0, 1, 1, 0}, gv[4] = {0, 0, 1, 1};
+  ViewVertex quad[4];
+  for (int i = 0; i < 4; ++i) {
+    quad[i] = centre;
+    quad[i].p[0] += dx[i], quad[i].p[1] += dy[i];
+    quad[i].u = kFlameGlowU + gu[i], quad[i].v = gv[i];
+  }
+  FlameFan fan;
+  if (clip_and_project(quad, view, fan)) fans.push_back(fan);
+  return fans;
+}
 
 bool is_rocket_key(const char* key) {
   if (!key) return false;
@@ -137,6 +257,42 @@ uint8_t classify_puffer(const zmod::Puffer* puffer) {
     }
   }
   return zmod::kPuffTagNone;
+}
+
+void draw_missile_exhausts() {
+  platform::Render3D* renderer = zvid::render3d();
+  if (!renderer || !renderer->wants_missile_exhaust()) return;
+  static std::vector<platform::MissileExhaust> bodies;
+  collect_missile_exhausts(bodies);
+  if (!bodies.empty()) {
+    // puff_draw's camera (gmod_puff.cpp): the view with the projection folded in.
+    FlameView view;
+    const float* camera = zmth::view().view.m;
+    const zmth::Projection& projection = zmth::projection();
+    for (int row = 0; row < 4; ++row) {
+      view.m[3 * row] = camera[3 * row] * projection.fx_near;
+      view.m[3 * row + 1] = camera[3 * row + 1] * projection.fy_near;
+      view.m[3 * row + 2] = camera[3 * row + 2] * projection.inv_near;
+    }
+    view.cx = projection.cx, view.cy = projection.cy;
+    view.fx_near = projection.fx_near, view.fy_near = projection.fy_near;
+    view.near_plane = projection.near_z * projection.inv_near;
+    platform::EffectSprite effect;
+    effect.kind = platform::EffectSpriteKind::MissileExhaust;
+    const zvid::EffectSpriteScope label(effect);
+    const float time = ztimer::state().total_scaled;
+    for (const platform::MissileExhaust& body : bodies) {
+      for (const FlameFan& fan : flame_fans(body, view, time)) {
+        constexpr int32_t kFan = 6;  // D3DPT_TRIANGLEFAN
+        // Untextured: the renderer draws the flame from the UVs alone. The
+        // queue is full only when the original's smoke already filled it.
+        zvid::TLVertex* dst = zvid::queue_transparent(kFan, fan.count, nullptr);
+        if (!dst) break;
+        std::memcpy(dst, fan.v, sizeof(platform::TLVertex) * fan.count);
+      }
+    }
+  }
+  renderer->missile_exhausts(bodies.data(), bodies.size());
 }
 
 }  // namespace mech3
