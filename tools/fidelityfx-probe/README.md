@@ -56,6 +56,10 @@ It checks every `sdk_files` pin and both DLL signatures before loading anything,
 and ignores `vulkan_files`, which pin this standalone probe's headers. Without
 `MW3_FIDELITYFX_SDK_DIR` the option only reports that the SDK was not configured.
 
+Give the probe the same SDK folder that CMake was configured with. The pins are
+checked in the folder named on the command line; the headers compiled into the
+probe come from `MW3_FIDELITYFX_SDK_DIR`.
+
 ## Scope of results
 
 The probe requests Vulkan 1.3, a compute queue and all supported core 1.1/1.2/1.3

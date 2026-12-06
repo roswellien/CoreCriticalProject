@@ -116,8 +116,7 @@ This section is input for the GPU capability check.
   therefore far more than context creation needs. Because nothing was missing,
   the planned search for a smallest working profile was dropped (owner's
   decision, December 5, 2026): there is no profile smaller than "no features".
-- **Still unknown:** what dispatch needs. FSR's passes are compute shaders using
-  storage images and 16-bit float formats. P4 must run a real dispatch with the
+- **Still unknown:** what dispatch needs. Nothing here measured it. P4 must run a real dispatch with the
   validation layer on this same device before any requirement is written down.
   Until then, FSR adds no requirement to the capability check.
 - FSR 4 availability is decided by the SDK per device at run time. The provider
@@ -134,11 +133,11 @@ not from captured frames.
 
 | Producer | Camera for the draw | Stable identity across frames | Previous pose | Transparency information | Where missing data can be recovered |
 | --- | --- | --- | --- | --- | --- |
-| Legacy CPU-transformed (TL) geometry (`frontend/core_critical/frame_renderer.cpp`, draw submission) | Producer view on every draw. A world-space view (`sun_tl`) is attached only when dynamic lighting is on and the draw is opaque and textured | None: vertices arrive already projected to the screen, and draws are merged by state | None | Blend, multiply and depth-write state in the draw's pipeline key | Static scenery: camera-only motion from depth and the producer view, attached regardless of lighting. Moving objects: the model scope's `node` pointer (below) must be carried onto the draw; otherwise mark the pixels as having no valid motion |
-| GPU models in `partial` and `gpu` modes (`frontend/core_critical/geometry_frame_adapter.inc`) | Model-to-camera and model-to-world per draw; the scene's world-to-camera when the producer supplies it | The geometry resource is stable. The model scope carries a `node` pointer (`platform/render3d.h`, `ModelDrawContext`), but it is borrowed for the call and not stored on the draw | None stored | Not applicable: only opaque, rigid, non-morphing models at full opacity take this path | Keep the previous model-to-world per node, with a generation counter so a reused pointer is never mistaken for the same object. This is P3's first target |
+| Legacy CPU-transformed (TL) geometry (`frontend/core_critical/frame_renderer.cpp`, draw submission) | Producer view on every draw. A world-space view (`sun_tl`) is attached only when dynamic lighting is on, the draw is neither blended nor a multiply pass, and its texture carries a surface key from the current load group | None: vertices arrive already projected to the screen, and draws are merged by state | None | Blend, multiply and depth-write state in the draw's pipeline key | Static scenery: camera-only motion from depth and the producer view, attached regardless of lighting. Moving objects: the model scope's `node` pointer (below) must be carried onto the draw; otherwise mark the pixels as having no valid motion |
+| GPU models in `partial` and `gpu` modes (`frontend/core_critical/geometry_frame_adapter.inc`) | Model-to-camera and model-to-world per draw; the scene's world-to-camera when the producer supplies it | The geometry resource is stable. The model scope carries a `node` pointer (`platform/render3d.h`, `ModelDrawContext`), but it is borrowed for the call and not stored on the draw | None stored | Not applicable: a model takes this path only when it is `ordinary`, not `morphing`, not `overlay`, has `opacity == 1` and has no prepared (replacement) binding | Keep the previous model-to-world per node, with a generation counter so a reused pointer is never mistaken for the same object. This is P3's first target |
 | `cpu-reference` mode (`frontend/core_critical/geometry_reference_adapter.inc`) | Same model scope as GPU models, then emitted as TL draws | Same as GPU models at the point of submission; lost once emitted as TL | None | As legacy TL | As GPU models, captured before the TL emission |
 | Prepared (replacement) mech parts and fixtures (`frontend/core_critical/prepared_gpu_adapter.inc`) | Model-to-camera and model-to-world per part; world-to-camera when supplied | Part batches belong to a prepared model; draws are flagged `prepared_model`. No per-instance key is stored on the draw | None stored | Alpha comes from the staged diffuse texture | Key previous transforms by mech instance and part; reset on damage and level-of-detail swaps |
-| Sky and horizon band (`frame_renderer.cpp`, `renderer/range_backdrop.inc`) | Producer view; a sky view is attached only when dynamic lighting is on. One backdrop is kept per view purpose | The `native_sky` flag and the view purpose | Not needed: the sky is at infinite distance, so its motion follows from camera rotation alone | Opaque | Compute sky motion from the previous and current camera rotation per view; attach the view regardless of lighting |
+| Sky and horizon band (`frontend/core_critical/frame_renderer.cpp`, `frontend/core_critical/renderer/range_backdrop.inc`) | Producer view; a sky view is attached only when dynamic lighting is on. One backdrop is kept per view purpose | The `native_sky` flag and the view purpose | Not needed: the sky is at infinite distance, so its motion follows from camera rotation alone | Opaque | Compute sky motion from the previous and current camera rotation per view; attach the view regardless of lighting |
 | Billboards, particles, smoke and weapon effects (emitted as blended TL draws) | Producer view | None | None | Blend state marks them; there is no separate effect mask | No motion vectors. Write them into the reactive and transparency masks from blend state (P3) |
 | Cockpit (drawn in passes of its own inside the main view, `mech3/app_states.cpp`, `mech3/app_mission.cpp`) | Its own camera refresh, through the same model and TL producers | As the producer it uses | None | As the producer it uses | The cockpit moves with the camera, so camera-only motion is wrong for it. Tag cockpit passes at the producer and give them their own transform history. Not traced further in P0 |
 | HUD (`mech3/hud.cpp`, `mech3/app_hud.cpp`) | None needed | Scene-level `hud` flag | Not applicable | Not applicable | Compose after reconstruction at output resolution (P1 and P4); never an FSR input |
@@ -170,14 +169,15 @@ is `develop` at `0eeb5e14`; this change does not alter `mw3.exe`.
 
 | GPU | Conditions | Mean | Median | p95 | p99 | Max |
 | --- | --- | --- | --- | --- | --- | --- |
-| RX 9070 | Card otherwise idle, 15.4 GiB driver budget (run 4) | 7.87 ms | 6.93 ms | 14.83 ms | 20.10 ms | 23.18 ms |
+| RX 9070 | Card otherwise idle, driver budget 15,419 MiB (run 4) | 7.87 ms | 6.93 ms | 14.83 ms | 20.10 ms | 23.18 ms |
 | RX 9070 | Same (run 5) | 7.76 ms | 6.77 ms | 14.14 ms | 20.73 ms | 22.92 ms |
-| RX 9070 | A local model server holding about 6.7 GB of video memory (runs 1 and 3) | 10.38 / 10.05 ms | 8.86 / 9.05 ms | 22.22 / 17.54 ms | 24.12 / 22.03 ms | 25.64 / 23.10 ms |
+| RX 9070 | A local model server also using the card; driver budget 7,499 MiB (run 1) and 11,311 MiB (run 3) | 10.38 / 10.05 ms | 8.86 / 9.05 ms | 22.22 / 17.54 ms | 24.12 / 22.03 ms | 25.64 / 23.10 ms |
 | Integrated | Same settings | 85.63 ms | 85.57 ms | 88.69 ms | 95.54 ms | 102.42 ms |
 
-- The game used about 6.8 GiB of video memory in this mission. With the model
-  server running, one RX 9070 attempt (run 2) failed during mission load with
-  `image memory failed (-2)` when the driver's budget fell to 2.1 GiB. Compare
+- The game used 6,805 MiB of video memory in this mission (driver usage after
+  mission preload). With the model server running, one RX 9070 attempt (run 2)
+  failed during mission load with `image memory failed (-2)` when the driver's
+  budget fell to 2,119 MiB. Compare
   future FSR measurements only against runs taken with the card free.
 - The integrated GPU did not run out of memory at these settings. Its median of
   about 86 ms (under 12 fps) at 1440p is the case upscaling is meant to help.
