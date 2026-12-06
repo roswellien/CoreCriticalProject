@@ -30,9 +30,8 @@ pulled, and the next pull conflicts on everything again.
 
 - Upstream's setup kit is a submodule at `extern/re-setup-kit`. Run `git submodule update --init` once per clone;
   each pull may move it.
-- The runtime's CMake needs FreeType 2.14.3 found when configuring (upstream's launcher uses it).
+- The runtime needs a static FreeType 2.14.3 (RmlUi draws the game's find screen with it).
   `tools/windows/build_deps_ttf.cmd` builds it into `deps\ttf`; pass that folder as `Freetype_ROOT`.
-  The game itself (`mw3.exe`) doesn't link it.
 - `MW3_CORE_CRITICAL_NO_UPSTREAM_UPDATES` (ON by default) leaves out upstream's in-game update check, update
   offer and install counts; Core Critical's launcher handles updates (`src/frontend/sdl/core_critical_updates.h`).
 

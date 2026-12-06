@@ -45,7 +45,7 @@ class InstalledPreparationTests(unittest.TestCase):
         components = producer._vendored_components(native)
         names = [name for name, _, _ in components]
         # Everything mw3.exe compiles in from the tree, the setup kit and its libraries included (#766).
-        self.assertEqual(names, ["pl_mpeg", "enet", "miniupnpc", "imgui", "re-setup-kit", "miniz",
+        self.assertEqual(names, ["pl_mpeg", "enet", "miniupnpc", "imgui", "rmlui", "re-setup-kit", "miniz",
                                  "monocypher", "stb", "saira-condensed"])
         for name, _, files in components:
             for path in files.values():
@@ -63,7 +63,8 @@ class InstalledPreparationTests(unittest.TestCase):
                     destination.parent.mkdir(parents=True, exist_ok=True)
                     shutil.copyfile(path, destination)
             for relative in ("third_party/enet/include/enet/enet.h", "third_party/miniupnpc/VERSION",
-                             "third_party/imgui/VERSION.txt", "extern/re-setup-kit/third_party/miniz/README.md",
+                             "third_party/imgui/VERSION.txt", "third_party/rmlui/VERSION.txt",
+                             "extern/re-setup-kit/third_party/miniz/README.md",
                              "extern/re-setup-kit/THIRD-PARTY.md",
                              "extern/re-setup-kit/third_party/stb/stb_truetype.h",
                              "extern/re-setup-kit/third_party/stb/stb_image.h"):
@@ -203,7 +204,7 @@ class InstalledPreparationTests(unittest.TestCase):
                 "zlib_lib": root / "zlib.lib", "lzma_lib": root / "lzma.lib", "freetype": root / "freetype"})
             # Like SDL3 and SDL3_ttf, --sdl3-sound names the package's cmake directory.
             self.assertEqual(options["SDL3_sound_DIR"], root / "sdl3-sound" / "cmake")
-            # --freetype is an install prefix, only for configuring (the launcher's RmlUi needs it found).
+            # --freetype is a static FreeType install prefix: mw3 links it through RmlUi.
             self.assertEqual(options["Freetype_ROOT"], root / "freetype")
             self.assertEqual(options["CMAKE_DISABLE_FIND_PACKAGE_SDL3_sound"], "FALSE")
 

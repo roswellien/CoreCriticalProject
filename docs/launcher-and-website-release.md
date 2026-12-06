@@ -35,8 +35,8 @@ For an MW3-RE runtime-only update with no new launcher or installer:
    include its `runtime.json` receipt. The clone needs `git submodule update --init`
    first (the setup kit in `runtime/mw3-re/extern/re-setup-kit`), and `--freetype`
    names a FreeType 2.14.3 install prefix, such as the `deps\ttf` folder that
-   `runtime/mw3-re/tools/windows/build_deps_ttf.cmd` builds; the runtime's CMake
-   needs it found to configure, and `mw3.exe` doesn't link it. The runtime is
+   `runtime/mw3-re/tools/windows/build_deps_ttf.cmd` builds; `mw3.exe` links it
+   statically through RmlUi, and the script ships its notices. The runtime is
    generated output and stays local. The release builder validates it before packaging. The maintainer also
    supplies, outside the clone, the update signing PEM and key ID, plus Azure
    Artifact Signing's SignTool Dlib and metadata file and its locally authenticated

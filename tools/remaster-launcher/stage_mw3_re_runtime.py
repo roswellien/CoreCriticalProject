@@ -32,8 +32,7 @@ _DEFAULT_CAPABILITIES = (("controller-profile", (1,)), ("input-bindings", (1,)),
 _TOOL_NAMES = {"git": "git.exe", "cmake": "cmake.exe", "ninja": "ninja.exe",
                "clang_cl": "clang-cl.exe", "glslang": "glslangValidator.exe",
                "dxc": "dxc.exe", "dumpbin": "dumpbin.exe"}
-# freetype: only for configuring (runtime/mw3-re's CMakeLists finds it for the launcher's RmlUi). mw3.exe
-# never links it, and _validate_edges keeps it out of the allowed roots, so a change that linked it fails here.
+# freetype: a static FreeType 2.14.3 install prefix, linked into mw3.exe through RmlUi (see _notice_inputs).
 _DIRECTORIES = ("source", "vs", "sdl3", "sdl3_ttf", "sdl3_sound", "archive_prefix", "crt_root",
                 "vulkan_headers", "ttf_notices", "freetype")
 _WINDOWS_KEYS = ("SystemRoot", "WINDIR", "SystemDrive", "COMSPEC", "ProgramFiles",
@@ -1303,9 +1302,9 @@ def _distribution_version(cmake_directory, name):
 def _vendored_components(native):
     """Code compiled into mw3.exe from the source tree, each as (name, version, {notice basename: path}).
 
-    runtime/mw3-re/third_party, and the shared setup kit (extern/re-setup-kit, a submodule) with its own
-    third_party and the launcher font it embeds in rekit_sdl. RmlUi and FreeType are linked only by
-    upstream's mw3launcher, which is not staged.
+    runtime/mw3-re/third_party (RmlUi among them: mw3 links it for the game's own find screen), and the shared
+    setup kit (extern/re-setup-kit, a submodule) with its own third_party and the launcher font it embeds in
+    rekit_sdl. FreeType, which RmlUi draws with, comes from the --freetype prefix (_notice_inputs).
     """
     third_party = native / "third_party"
     kit = native / "extern/re-setup-kit"
@@ -1315,6 +1314,8 @@ def _vendored_components(native):
         ("enet", "1.3.18", {"LICENSE": third_party / "enet/LICENSE"}),
         ("miniupnpc", "2.2.8", {"LICENSE": third_party / "miniupnpc/LICENSE"}),
         ("imgui", "1.93.0", {"LICENSE.txt": third_party / "imgui/LICENSE.txt"}),
+        ("rmlui", "6.3", {"LICENSE.txt": third_party / "rmlui/LICENSE.txt",
+                          "containers-LICENSE.txt": third_party / "rmlui/Include/RmlUi/Core/Containers/LICENSE.txt"}),
         ("re-setup-kit", "observed-source", {"LICENSE": kit / "LICENSE"}),
         ("miniz", "3.0.2", {"LICENSE": kit / "third_party/miniz/LICENSE"}),
         ("monocypher", "4.0.2", {"LICENCE.md": kit / "third_party/monocypher/LICENCE.md"}),
@@ -1326,6 +1327,7 @@ def _vendored_components(native):
             or _small_text(third_party / "miniupnpc/VERSION").strip() != "2.2.8"
             or pl_mpeg_commit not in _small_text(third_party / "pl_mpeg/README.md")
             or not _small_text(third_party / "imgui/VERSION.txt").startswith("Dear ImGui v1.93.0 ")
+            or not _small_text(third_party / "rmlui/VERSION.txt").startswith("RmlUi 6.3, ")
             or "tag 3.0.2" not in _small_text(kit / "third_party/miniz/README.md")
             # Monocypher's files carry no version; the kit's notice table names the one it copied.
             or "| Monocypher 4.0.2 " not in _small_text(kit / "THIRD-PARTY.md")
@@ -1428,7 +1430,24 @@ def _notice_inputs(paths, source_commit):
             if stream.read(8) != b"!<arch>\n":
                 raise ValueError("Selected archive input is not a static COFF archive")
         inputs[key] = library
-    for key, directory in (("archive-include", prefix / "include"), ("vulkan", paths["vulkan_headers"])):
+    # FreeType 2.14.3, static in mw3.exe through RmlUi (the game's own find screen and launcher pages). A prefix
+    # as runtime/mw3-re/tools/windows/build_deps_ttf.cmd installs it. Its notices go apart from SDL3_ttf's
+    # licenses/freetype (the copy inside SDL3_ttf.dll, another version).
+    freetype = paths["freetype"]
+    freetype_header = _small_text(freetype / "include/freetype2/freetype/freetype.h")
+    if not all(re.search(r"#define FREETYPE_" + key + r"\s+" + value + r"\b", freetype_header)
+               for key, value in (("MAJOR", "2"), ("MINOR", "14"), ("PATCH", "3"))):
+        raise ValueError("Static FreeType prefix version mismatch")
+    freetype_lib = _regular(freetype / "lib/freetype.lib")
+    with freetype_lib.open("rb") as stream:
+        if stream.read(8) != b"!<arch>\n":
+            raise ValueError("Selected FreeType input is not a static COFF archive")
+    inputs["freetype_lib"] = freetype_lib
+    component("freetype-static", "2.14.3", "selected-static-prefix:freetype-2.14.3",
+              {"licenses/freetype-static/" + basename: freetype / "share/licenses/freetype-2.14.3" / basename
+               for basename in ("LICENSE.TXT", "FTL.TXT")})
+    for key, directory in (("archive-include", prefix / "include"), ("vulkan", paths["vulkan_headers"]),
+                           ("freetype-include", freetype / "include")):
         for path in _directory(directory).rglob("*"):
             _unlinked(path)
             if path.is_file():
@@ -1445,6 +1464,8 @@ def _notice_inputs(paths, source_commit):
         next(item for item in components if item["name"] == name)["source"] = "sha256:" + file_hash(distributions[name][2])
     for name, key in (("libarchive", "archive_lib"), ("zlib", "zlib_lib"), ("xz", "lzma_lib")):
         next(item for item in components if item["name"] == name)["source"] = "selected-static-input-sha256:" + file_hash(paths[key])
+    next(item for item in components if item["name"] == "freetype-static")["source"] = (
+        "selected-static-input-sha256:" + file_hash(freetype_lib))
     _json(components)
     return notices, components, inputs, distributions
 
@@ -1610,7 +1631,7 @@ def _validate_edges(paths, environment, allowed_system, build, *, target="mw3"):
     if target != "mw3":
         allowed += (configured_source,)
     allowed += tuple(paths[name].parent for name in ("sdl3", "sdl3_ttf", "sdl3_sound") if name in paths)
-    allowed += tuple(paths[name] for name in ("archive_prefix", "vulkan_headers") if name in paths)
+    allowed += tuple(paths[name] for name in ("archive_prefix", "vulkan_headers", "freetype") if name in paths)
     library_search = (build, *( _directory(value) for value in environment["LIB"].split(";")))
     def path_allowed(path, *, directory=False):
         if directory and _unlinked(path).is_relative_to(build):
