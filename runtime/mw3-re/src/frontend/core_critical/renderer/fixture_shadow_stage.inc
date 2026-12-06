@@ -21,9 +21,6 @@ std::vector<FixtureCaster *> fixtureFrameCasters;
 // only, never shared with the producer's weapon-glow report; reported and reset when
 // the shadow stage is torn down.
 mw34::effects::SkipReport fixtureShadowSkips;
-// Per-draw scratch for the placed TL vertices, cleared (not freed) each draw.
-std::vector<mw34::effects::Point> fixtureShadowPoints;
-std::vector<std::array<float, 2>> fixtureShadowUvs;
 std::uint64_t fixtureGeneration{~0ULL}, fixtureContext{~0ULL};
 Buffer fixtureTlBuffer;
 VkImage fixtureShadowImage{};
@@ -322,11 +319,7 @@ prepare_fixture_shadows(const Scene &scene, const std::vector<Tex *> &bound,
                                       : instance.geometry->key,
                instance.geometry->key};
     } else if (draw.sun_tl) {
-      // Place every vertex before touching the caster, so a draw with one vertex
-      // the effect lighting can't place is left out whole instead of ending the
-      // game (#859).
-      fixtureShadowPoints.clear();
-      fixtureShadowUvs.clear();
+      std::uint64_t hash = 0xcbf29ce484222325ULL;
       bool placed = true;
       for (unsigned i = 0; i < draw.count; ++i) {
         TlVertex v;
@@ -340,6 +333,10 @@ prepare_fixture_shadows(const Scene &scene, const std::vector<Tex *> &bound,
             v.x, v.y, v.z, draw.sun_tl->projection, draw.sun_tl->camera_world,
             p);
         if (failure != mw34::effects::PlaceFailure::none) {
+          // One unplaceable vertex leaves this draw out of the shadows instead of
+          // ending the game (#859). caster is this draw's local copy, so dropping it
+          // here leaves fixtureCasters as it was. The scene's bound textures carry no
+          // name, so the warning names the bound slot.
           const std::string slot = "slot " + std::to_string(draw.texture);
           if (fixtureShadowSkips.first(slot))
             MW3_LOG(W, "%s",
@@ -350,17 +347,8 @@ prepare_fixture_shadows(const Scene &scene, const std::vector<Tex *> &bound,
           placed = false;
           break;
         }
-        fixtureShadowPoints.push_back(p);
-        fixtureShadowUvs.push_back({v.u, v.v});
-      }
-      if (!placed)
-        continue;
-      std::uint64_t hash = 0xcbf29ce484222325ULL;
-      for (size_t i = 0; i < fixtureShadowPoints.size(); ++i) {
-        const auto &p = fixtureShadowPoints[i];
         caster.bounds.add(p);
-        caster.tl.push_back({p[0], p[1], p[2], 0, 0, 0, fixtureShadowUvs[i][0],
-                             fixtureShadowUvs[i][1]});
+        caster.tl.push_back({p[0], p[1], p[2], 0, 0, 0, v.u, v.v});
         for (float x : p) {
           std::uint32_t bits;
           std::memcpy(&bits, &x, 4);
@@ -368,6 +356,8 @@ prepare_fixture_shadows(const Scene &scene, const std::vector<Tex *> &bound,
           hash *= 0x100000001b3ULL;
         }
       }
+      if (!placed)
+        continue;
       caster.count = unsigned(caster.tl.size());
       key = {0, hash};
     } else

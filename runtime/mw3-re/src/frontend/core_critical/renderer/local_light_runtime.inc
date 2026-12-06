@@ -1057,7 +1057,10 @@ void local_lights_observe(const TLVertex *vertices, int count,
     if (failure != mw34::effects::PlaceFailure::none) {
       // One unplaceable vertex leaves this draw's glow out instead of ending the
       // game (#859); the warning names the texture so the cause can be found.
-      const std::string &texture_name = textures_[state.texture].name;
+      // Unnamed textures fall back to their handle, so each still warns once.
+      const std::string &name = textures_[state.texture].name;
+      const std::string texture_name =
+          name.empty() ? "handle " + std::to_string(state.texture) : name;
       if (local_skips_.first(texture_name))
         MW3_LOG(W, "%s",
                 mw34::effects::skip_message("weapon-glow", texture_name, i, count,
