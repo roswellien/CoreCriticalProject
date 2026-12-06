@@ -559,6 +559,71 @@ class NativePreviewPlanTests(unittest.TestCase):
             "preview": preview,
         }
 
+    @unittest.skipUnless(os.name == "nt", "pack translation reads Windows paths")
+    def test_scenery_pack_requires_native_support_and_registry_integrity(self):
+        registry = "scenery/scenery.json"
+        roles = [{"node": 6048 + index, "slot": 605 + index, "resource": 0} for index in range(11)]
+        roles[1]["slot"] = 680  # A well-formed wrong role claim must still reach native fallback.
+        data = json.dumps({
+            "version": 1,
+            "archive": {"member": "zbd/c1/gamez.zbd", "bytes": 11412064,
+                        "sha256": "552fd635bb6ee506c4d0aa85299bb672c3e4aa79e1cdb3f0b0a0d7f6f98fd64f"},
+            "resources": [{"mesh": "scenery/tree.bin", "textures": "scenery/tree.bin"}],
+            "placements": [{"root": 6045, "roles": roles}],
+        }).encode("utf-8")
+        self.write(f"trees/{registry}", data)
+        manifest = {
+            "id": "fixture.trees", "schema_version": 2, "game_id": "mw3",
+            "native_payload": {"profile": "prepared-scenery-v1", "path_base": "pack-root",
+                               "registry": registry},
+            "files": {registry: {"bytes": len(data), "sha256": hashlib.sha256(data).hexdigest().upper()},
+                      "scenery/tree.bin": {"bytes": 1, "sha256": hashlib.sha256(b"x").hexdigest()}},
+        }
+        self.write("trees/pack.json", manifest)
+        root = os.path.join(self.root, "trees")
+        runtime = os.path.join(self.root, "runtime")
+        request = self.request(scenery_packs=[root])
+        request.update(runtime_root=runtime, executable=os.path.join(runtime, "bin", "mw3.exe"))
+        self.write("runtime/runtime.json", {"capabilities": {}})
+        unsupported = self.plan(request)
+        self.assertTrue(unsupported["ok"])
+        self.assertNotIn("--cc-scenery-pack", unsupported["argv"])
+        self.assertIn("scenery-replacements version 1", unsupported["skipped_packs"][0]["reason"])
+
+        self.write("runtime/runtime.json", {"capabilities": {"scenery-replacements": [1]}})
+        supported = self.plan(request)
+        self.assertTrue(supported["ok"])
+        argv = supported["argv"]
+        self.assertEqual(argv[argv.index("--cc-scenery-pack") + 1], root)
+        self.assertEqual(supported["skipped_packs"], [])
+
+        changed = data.replace(b'"version": 1', b'"version": 2')
+        self.write(f"trees/{registry}", changed)
+        corrupt = self.plan(request)
+        self.assertNotIn("--cc-scenery-pack", corrupt["argv"])
+        self.assertIn("digest mismatch", corrupt["skipped_packs"][0]["reason"])
+
+        invalid = b'{"version":1}'
+        self.write(f"trees/{registry}", invalid)
+        manifest["files"][registry] = {"bytes": len(invalid), "sha256": hashlib.sha256(invalid).hexdigest()}
+        self.write("trees/pack.json", manifest)
+        missing_structure = self.plan(request)
+        self.assertNotIn("--cc-scenery-pack", missing_structure["argv"])
+        self.assertIn("Invalid scenery registry", missing_structure["skipped_packs"][0]["reason"])
+
+        self.write(f"trees/{registry}", data)
+        manifest["files"][registry] = None
+        self.write("trees/pack.json", manifest)
+        malformed = self.plan(request)
+        self.assertTrue(malformed["ok"])
+        self.assertNotIn("--cc-scenery-pack", malformed["argv"])
+        self.assertIn("registry size", malformed["skipped_packs"][0]["reason"])
+
+        request["preview"]["scenery_packs"] = []
+        disabled = self.plan(request)
+        self.assertNotIn("--cc-scenery-pack", disabled["argv"])
+        self.assertEqual(disabled["skipped_packs"], [])
+
     def skin_bindings(self, result):
         path = result["argv"][result["argv"].index("--cc-skin-bindings") + 1]
         blob = Path(path).read_bytes()

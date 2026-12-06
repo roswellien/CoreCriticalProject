@@ -34,6 +34,13 @@ struct SourceAsset {
   std::optional<WorldSourceIdentity> world;
 };
 
+struct VerifiedWorldNode {
+  std::uint64_t epoch = 0;
+  std::uint32_t index = 0;
+  std::int32_t model_slot = -1;
+  const zmod::Model* model = nullptr;
+};
+
 struct Node {                      // 0xd4-byte pool slot
   uint8_t raw[0xd0];               // as stored; the fields below replace its pointers
   uint32_t link;                   // +0xd0  bits 0-23 free link, bit 24 live
@@ -54,6 +61,7 @@ struct Node {                      // 0xd4-byte pool slot
   uint32_t source_model_vertices = 0;
   int32_t prepared_skin_index = 0; // Host-only per-instance visual selection.
   std::uint64_t fixture_life = 0; // Never serialized or copied by copy_node_base.
+  VerifiedWorldNode world_node_proof; // Original placement only; copies leave this empty.
 
   template <typename T> T get(int off) const {
     T v;

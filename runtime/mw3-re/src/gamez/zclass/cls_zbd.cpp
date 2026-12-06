@@ -177,6 +177,19 @@ void ZbdReadContext::publish_checked() {
         }
       }
     }
+  // A bad pack-supplied node index is a local miss. The archive and its
+  // membership graph have already been verified independently of these indices.
+  for (const auto index : expected.observed_nodes) {
+    if (index >= color.size() || color[index] != 2 || !node_ok[index])
+      continue;
+    auto* node = node_at(static_cast<std::int32_t>(index));
+    const auto slot = node_models[index];
+    if (slot < 0 ? node->model != nullptr
+                 : (static_cast<std::size_t>(slot) >= model_ok.size() ||
+                    !model_ok[slot] || node->model != zmod::model_at(slot)))
+      continue;
+    node->world_node_proof = {load_epoch, index, slot, node->model};
+  }
   std::vector<std::pair<std::uint32_t, std::shared_ptr<const SourceAsset>>> ready;
   for (const auto slot : expected.model_slots) {
     require(slot < model_ok.size() && model_ok[slot], "requested original model was not decoded");
@@ -641,7 +654,8 @@ std::FILE* open_zbd(const char* path, ZbdHeader* header, ZbdReadContext* proof) 
       if (from_mod) proof->transformed = true;
       proof->require(!proof->expected.member.empty() && proof->expected.member.size() <= 1024 &&
           proof->expected.sha256.size() == 64 && proof->expected.bytes > 0 &&
-          proof->expected.bytes <= kProofLimit && proof->expected.model_slots.size() <= 4096,
+          proof->expected.bytes <= kProofLimit && proof->expected.model_slots.size() <= 4096 &&
+          proof->expected.observed_nodes.size() <= 4096,
           "source request exceeds export contract bounds");
       try { proof->member = logical_member(path); }
       catch (const std::bad_alloc&) { proof->require(false, "optional source name allocation failed"); }

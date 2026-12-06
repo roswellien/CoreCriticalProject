@@ -49,6 +49,7 @@ not authenticate the author. No signature or executable hash is required.
 | prepared-ui-v1 | ui-artwork version 1 |
 | prepared-native-v1 | prepared-mechs version 1 |
 | prepared-environment-v1 | environment-resources version 1 |
+| prepared-scenery-v1 | scenery-replacements version 1 |
 | prepared-cinematic-v1 | cinematic-replacements version 1 for in-game replacements |
 | prepared-music-v1 | soundtrack version 1 when enabled |
 
@@ -65,6 +66,26 @@ pack conflicts and game targeting also remain checked. Movie replacements
 retain the original decoder, AVI contract and existing original movie targets;
 this change creates no new story hooks. Standalone movie-library additions
 continue to use launcher playback and need no in-game replacement capability.
+
+## Scenery replacements
+
+A `prepared-scenery-v1` pack uses `scenery/scenery.json` under the pack root.
+List the registry and every resource file in `pack.json` with their byte count
+and SHA-256. The version-1 registry has three sections besides its `version`:
+
+- `archive` pins the original logical member, byte count, and SHA-256.
+- `resources` lists pairs of `mesh` and `textures` paths. The runtime accepts
+  a single opaque rigid BWMESH2 batch and its BWTEX1 texture bindings.
+- `placements` lists original root node indices. Each root has ordered
+  `roles`: near, far, stump, and the eight debris pieces. Every role
+  specifies the original `node`, the original model `slot`, and an index
+  into `resources`.
+
+Version 1 supports the large dry trees in the Operation 1 MW3 1.2 archive.
+The runtime checks the complete placement before activating replacements.
+A bad role keeps that tree stock. A missing shared resource keeps each tree that
+needs it stock. The game's stock shadow, visibility, collision, and destruction
+behavior still apply. Disabling the pack restores stock geometry.
 
 ## Runtime migration and release
 

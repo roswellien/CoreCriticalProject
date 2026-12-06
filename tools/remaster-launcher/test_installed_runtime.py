@@ -49,6 +49,7 @@ class InstalledPreparationTests(unittest.TestCase):
         self.assertEqual(repo_caps, repo_defaults + (
             ("prepared-mechs", (1,)), ("mesh-payload", (1, 2, 3, 4, 5, 6, 7)),
             ("normal-map", (1, 2, 3)), ("surface-materials", (1,)),
+            ("scenery-replacements", (1,)),
             ("environment-resources", (1,)), ("c1-height-stream", (1,)), ("hd-movie", (1,)),
             ("mech-normal-maps", (1,)),
         ))

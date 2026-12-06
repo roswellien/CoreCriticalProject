@@ -230,6 +230,7 @@ Node* node_alloc() {
 
 // Mech3.exe 1.2 @ 0x004f8de0. The slot keeps its contents and lists.
 void node_slot_free(Node* node) {
+  node->world_node_proof = {};
   fixture_source_retire(node);
   interp::forget(node);  // ours (#485): a node made in this slot starts its own records
   NodePool& p = g_pool;
@@ -647,6 +648,7 @@ int32_t& immediate_delete() { return g_immediate; }
 int node_set_model(Node* node, zmod::Model* model) {
   if (!node) return zerr::report(0x400, kClassFile, 0x52a, "Null node pointer."), 5;
   if (node->model) add_uses(node->model->header, -1);  // 0x00539d60
+  if (node->model != model) node->world_node_proof = {};
   node->model = model;
   if (model && model->world_source_asset)
     node->source_asset = model->world_source_asset;

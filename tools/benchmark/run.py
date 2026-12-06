@@ -21,6 +21,7 @@ PACK_FIELDS = {
     "prepared-native-v1": "model_packs",
     "prepared-skins-v1": "skin_packs",
     "prepared-environment-v1": "environment_packs",
+    "prepared-scenery-v1": "scenery_packs",
     "prepared-ui-v1": "ui_packs",
 }
 

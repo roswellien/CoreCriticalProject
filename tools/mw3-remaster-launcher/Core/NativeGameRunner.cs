@@ -184,7 +184,11 @@ public sealed class NativeGameRunner
     }
 
     /// <summary>Split the enabled packs into the two kinds the native runtime reads.</summary>
-    public static (List<string> Models, List<string> Environments) SelectPreviewPacks(IEnumerable<string> activeModDirs)
+    public static (List<string> Models, List<string> Environments) SelectPreviewPacks(IEnumerable<string> activeModDirs) =>
+        SelectPreviewPacks(activeModDirs, null);
+
+    public static (List<string> Models, List<string> Environments) SelectPreviewPacks(
+        IEnumerable<string> activeModDirs, List<string>? scenery)
     {
         var models = new List<string>();
         var environments = new List<string>();
@@ -207,6 +211,7 @@ public sealed class NativeGameRunner
             if (manifest.SchemaVersion != 2) continue;
             if (manifest.NativePayload?.Profile == "prepared-native-v1") models.Add(root);
             else if (manifest.NativePayload?.Profile == "prepared-environment-v1") environments.Add(root);
+            else if (manifest.NativePayload?.Profile == "prepared-scenery-v1") scenery?.Add(root);
         }
         return (models, environments);
     }
@@ -371,7 +376,8 @@ public sealed class NativeGameRunner
     public static Mw3RePlanningOptions PlanningOptionsForSettings(LauncherSettings settings,
         Mw3ReRuntimeContract contract, int drawDistance, IReadOnlyList<string> models,
         IReadOnlyList<string> environments, string? headlightBindings,
-        IReadOnlyList<string>? uiPacks = null, IReadOnlyList<string>? skinPacks = null)
+        IReadOnlyList<string>? uiPacks = null, IReadOnlyList<string>? skinPacks = null,
+        IReadOnlyList<string>? sceneryPacks = null)
     {
         var selectedUiPacks = uiPacks ?? Array.Empty<string>();
         if (settings.MechNormalMaps is not ("off" or "light" or "normal" or "strong" or "ultra"))
@@ -401,6 +407,7 @@ public sealed class NativeGameRunner
                 ModelPacks = models,
                 SkinPacks = skinPacks ?? Array.Empty<string>(),
                 EnvironmentPacks = environments,
+                SceneryPacks = sceneryPacks ?? Array.Empty<string>(),
                 UiPacks = selectedUiPacks,
                 // The launcher has no HUD setting; UI artwork needs this HUD, otherwise the
                 // runtime profile's saved cc_hud and cc_hud_text settings must apply.
@@ -574,7 +581,8 @@ public sealed class NativeGameRunner
 
         var drawDistance = PreviewDrawDistance(settings.DrawDistance, out _);
         var activePacks = activeModDirs.ToList();
-        var (models, environments) = SelectPreviewPacks(activePacks);
+        var scenery = new List<string>();
+        var (models, environments) = SelectPreviewPacks(activePacks, scenery);
         var uiPacks = SelectUiPacks(activePacks, log);
         var skinPacks = SelectSkinPacks(activePacks, log);
         var writeDirectory = StandardWriteDirectory(_dataRoot);
@@ -582,7 +590,7 @@ public sealed class NativeGameRunner
         var (inputBindings, headlightBindings) = PrepareLaunchControls(launchControls, _dataRoot,
             writeDirectory, validation.GameDirectory, settings, controllerProfile, log, contract);
         var options = PlanningOptionsForSettings(settings, contract, drawDistance, models,
-            environments, headlightBindings, uiPacks, skinPacks);
+            environments, headlightBindings, uiPacks, skinPacks, scenery);
         if (!contract.SupportsMechNormalMaps)
             log("Mech normal maps: this runtime has no strength setting; using its built-in strength.");
         var indeoCodec = GameInstallation.FindVerifiedIndeoCodec(validation.GameDirectory, _dataRoot);
@@ -669,6 +677,7 @@ public sealed class NativeGameRunner
             CreateNoWindow = true
         };
         ApplyCacheEnvironment(start, plan.RootElement);
+        if (scenery.Count > 0) start.Environment.Remove("MW34_SCENERY_PLACEHOLDER");
         // The launcher can show the captured crash and offer a report after the process exits.
         start.Environment["MW3_LAUNCHER_WATCHES"] = "1";
         if (extraArguments is { Count: > 0 })
