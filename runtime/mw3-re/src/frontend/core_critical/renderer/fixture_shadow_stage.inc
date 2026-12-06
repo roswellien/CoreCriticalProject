@@ -17,6 +17,13 @@ struct FixtureCaster {
 };
 std::map<std::pair<std::uint64_t, std::uint64_t>, FixtureCaster> fixtureCasters;
 std::vector<FixtureCaster *> fixtureFrameCasters;
+// Sun-lit TL draws left out because a vertex couldn't be placed (#859). Render thread
+// only, never shared with the producer's weapon-glow report; reported and reset when
+// the shadow stage is torn down.
+mw34::effects::SkipReport fixtureShadowSkips;
+// Per-draw scratch for the placed TL vertices, cleared (not freed) each draw.
+std::vector<mw34::effects::Point> fixtureShadowPoints;
+std::vector<std::array<float, 2>> fixtureShadowUvs;
 std::uint64_t fixtureGeneration{~0ULL}, fixtureContext{~0ULL};
 Buffer fixtureTlBuffer;
 VkImage fixtureShadowImage{};
@@ -315,7 +322,12 @@ prepare_fixture_shadows(const Scene &scene, const std::vector<Tex *> &bound,
                                       : instance.geometry->key,
                instance.geometry->key};
     } else if (draw.sun_tl) {
-      std::uint64_t hash = 0xcbf29ce484222325ULL;
+      // Place every vertex before touching the caster, so a draw with one vertex
+      // the effect lighting can't place is left out whole instead of ending the
+      // game (#859).
+      fixtureShadowPoints.clear();
+      fixtureShadowUvs.clear();
+      bool placed = true;
       for (unsigned i = 0; i < draw.count; ++i) {
         TlVertex v;
         const size_t offset = size_t(draw.first + i) * sizeof(TlVertex);
@@ -323,10 +335,32 @@ prepare_fixture_shadows(const Scene &scene, const std::vector<Tex *> &bound,
           throw std::runtime_error(
               "Fixture shadow TL source outside captured vertices");
         std::memcpy(&v, vertices.data() + offset, sizeof(v));
-        const auto p = mw34::effects::reconstruct(
-            v.x, v.y, v.z, draw.sun_tl->projection, draw.sun_tl->camera_world);
+        mw34::effects::Point p{};
+        const auto failure = mw34::effects::try_reconstruct(
+            v.x, v.y, v.z, draw.sun_tl->projection, draw.sun_tl->camera_world,
+            p);
+        if (failure != mw34::effects::PlaceFailure::none) {
+          const std::string slot = "slot " + std::to_string(draw.texture);
+          if (fixtureShadowSkips.first(slot))
+            MW3_LOG(W, "%s",
+                    mw34::effects::skip_message("fixture-shadow", slot, int(i),
+                                                int(draw.count), v.x, v.y, v.z,
+                                                failure)
+                        .c_str());
+          placed = false;
+          break;
+        }
+        fixtureShadowPoints.push_back(p);
+        fixtureShadowUvs.push_back({v.u, v.v});
+      }
+      if (!placed)
+        continue;
+      std::uint64_t hash = 0xcbf29ce484222325ULL;
+      for (size_t i = 0; i < fixtureShadowPoints.size(); ++i) {
+        const auto &p = fixtureShadowPoints[i];
         caster.bounds.add(p);
-        caster.tl.push_back({p[0], p[1], p[2], 0, 0, 0, v.u, v.v});
+        caster.tl.push_back({p[0], p[1], p[2], 0, 0, 0, fixtureShadowUvs[i][0],
+                             fixtureShadowUvs[i][1]});
         for (float x : p) {
           std::uint32_t bits;
           std::memcpy(&bits, &x, 4);
@@ -568,6 +602,9 @@ void drop_fixture_shadow() {
                  (unsigned long long)fixtureAtlasHits,
                  (unsigned long long)fixtureAtlasBuilds,
                  (unsigned long long)fixtureAtlasAudits);
+  MW3_LOG(I, "Fixture shadows: skipped=%llu draws the effect lighting can't place\n",
+          (unsigned long long)fixtureShadowSkips.count());
+  fixtureShadowSkips = {};
   fixtureAtlasValid = false;
   fixtureAtlasRecorded = false;
   fixtureAtlasIdentity.clear();
