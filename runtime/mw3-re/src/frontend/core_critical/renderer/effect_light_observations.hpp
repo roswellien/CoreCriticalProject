@@ -24,13 +24,21 @@ class ObservedLights {
   static constexpr size_t max_entries = 256;
   static constexpr double dedup2 = 0.75 * 0.75;
   // Emitter kind 6 is a fire or explosion sprite (fire_f*, nuke* in the
-  // catalog). The catalog gives fire a strength of 2.5 and explosions 4, while
-  // direct sunlight is about 0.85 to 1.35, so a fire outshone the sun (#882).
-  // This gain brings a steady fire to 0.75, clearly below sunlight, and an
-  // explosion flash to 1.2, about as bright as the sun. It is applied here so
-  // installed catalogs keep working without being rebuilt.
+  // catalog). The catalog gives fire a strength of 2.5 and explosions 4, and
+  // that light is added on top of full sunlight (about 0.85 to 1.35), so a
+  // fire lit the ground brighter than the sun (#882). The owner compared
+  // in-game captures on 2026-12-06 and chose 0.1: a steady fire at 0.25 and an
+  // explosion flash at 0.4, so the ground near a blast warms without turning
+  // white. 0.3 was tried first and was still far too bright. The gain is
+  // applied here so installed catalogs keep working without being rebuilt.
   static constexpr unsigned fire_kind = 6;
-  static constexpr double fire_gain = 0.3;
+  static constexpr double fire_gain = 0.1;
+  // Emitter kind 5 is a weapon impact flash (impact*, laser_impact_*,
+  // starbursts). Its catalog strength reaches 2.6 and lit a bright orange pool
+  // around a hit mech; the same comparison chose 0.3, bringing it to about 0.8
+  // at most. Laser, PPC and Gauss muzzle and trail lights are unchanged.
+  static constexpr unsigned impact_kind = 5;
+  static constexpr double impact_gain = 0.3;
   // One fire is drawn as several sprites a few world units apart. Sprites
   // closer together than this fraction of their light radius count as the same
   // fire, and so does a chain of such sprites, so a fire spread over a wide
@@ -139,7 +147,13 @@ private:
           e.emitter.kind == 3 ||
           (e.emitter.kind == 2 && e.emitter.color == Point{.15f, .4f, 1.f});
       const bool fire = e.emitter.kind == fire_kind;
-      const double kind_gain = ppc ? 1.25 : (fire ? fire_gain : 1.0);
+      double kind_gain = 1.0;
+      if (ppc)
+        kind_gain = 1.25;
+      else if (fire)
+        kind_gain = fire_gain;
+      else if (e.emitter.kind == impact_kind)
+        kind_gain = impact_gain;
       const double power = e.emitter.intensity * kind_gain * fade * fade;
       if (!std::isfinite(power))
         throw std::runtime_error("ObservedLights: non-finite power");
