@@ -127,6 +127,8 @@ vec3 effectIllumination(vec3 p,vec3 n){
 
 layout(set=0,binding=0) uniform sampler2D image;
 layout(set=1,binding=1) uniform sampler2DShadow shadowMap;
+// The scene depth copied before effect sprites (#892), at the render size.
+layout(set=1,binding=5) uniform sampler2D softEdgeDepth;
 layout(set=2,binding=0) uniform sampler2D normalMap;
 layout(set=2,binding=1) uniform sampler2D heightMap;
 layout(location=0) out vec4 result;
@@ -135,7 +137,13 @@ layout(location=0) out vec4 result;
 // Normally mode.y/z hold colour/alpha operations. With tint, mode.y packs RGB8
 // and mode.z stores the float weight; bit 512 retains textured alpha selection.
 // mode.w alpha function | reference << 8.
-layout(push_constant) uniform Push { vec4 target; vec4 fogColor; vec4 factor; uvec4 mode; } draw;
+// TL draws push radialProjection and softEdge after mode (vk_scene TlPush);
+// model draws push other data there and never set the soft-edge flags.
+// softEdge: x the camera's near plane, y the fade distance, z the fireball
+// brightness (#892, soft_sprite_edges.hpp).
+layout(push_constant) uniform Push {
+    vec4 target; vec4 fogColor; vec4 factor; uvec4 mode; vec4 radialProjection; vec4 softEdge;
+} draw;
 vec4 diffuse, specular, texel;
 #include "parallax_material.glsl"
 vec4 argument(uint a) {
@@ -597,6 +605,20 @@ void shadeScene() {
                     (f == 5u && alpha > r) || (f == 6u && alpha != r) || (f == 7u && alpha >= r);
         if (!pass) discard;
     }
+    // Effect sprites routed here by campaign haze (#892): the same fade and
+    // fireball brightness as d3d_scene.frag's MW34_SOFT_EDGES variant.
+    if ((flags & 1024u) != 0u && draw.softEdge.x > 0.0 && draw.softEdge.y > 0.0 &&
+        gl_FragCoord.z > 0.0) {
+        float sceneDepth = texelFetch(softEdgeDepth, ivec2(gl_FragCoord.xy), 0).r;
+        if (sceneDepth > 0.0) {
+            float spriteDistance = draw.softEdge.x / gl_FragCoord.z;
+            float sceneDistance = draw.softEdge.x / sceneDepth;
+            float remaining = clamp((sceneDistance - spriteDistance) / draw.softEdge.y, 0.0, 1.0);
+            if ((flags & 2048u) != 0u) rgb *= remaining;
+            else alpha *= remaining;
+        }
+    }
+    if ((flags & 4096u) != 0u) rgb *= draw.softEdge.z;
     result = vec4(rgb, alpha);
 }
 

@@ -2505,7 +2505,7 @@ private:
           shadowSampler, shadowView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
       VkDescriptorBufferInfo effectInfo{effectBuffer.buffer, 0,
                                         sizeof(mw34::effects::Uniform)};
-      std::array<VkWriteDescriptorSet, 5> w{};
+      std::array<VkWriteDescriptorSet, 6> w{};
       for (auto &x : w) {
         x.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
         x.dstSet = sunSet;
@@ -2529,7 +2529,14 @@ private:
       w[4].dstBinding = 4;
       w[4].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
       w[4].pBufferInfo = &tileInfo;
-      f.vkUpdateDescriptorSets(device, 5, w.data(), 0, nullptr);
+      if (!softDepthImage.view)
+        throw std::runtime_error("Soft sprite edges: lit scene without its depth copy");
+      VkDescriptorImageInfo softDepthInfo{sampler((3U << 4) | (3U << 8)), softDepthImage.view,
+                                          VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+      w[5].dstBinding = 5;
+      w[5].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+      w[5].pImageInfo = &softDepthInfo;
+      f.vkUpdateDescriptorSets(device, 6, w.data(), 0, nullptr);
     }
     check(f.vkResetCommandPool(device, commandPool, 0), "reset command pool");
     VkCommandBufferBeginInfo bi{};
@@ -2831,8 +2838,9 @@ private:
       }
       const bool model = bool(d.model), lit = !s.hud && sun_lit(d);
       const auto& view = d.producer_view;
-      // Blended sprites take the unlit path (sun_tl is set only for opaque draws).
-      bool soft_edge = !model && !lit && soft_edges_possible &&
+      // Blended sprites take the unlit path, except that campaign haze routes
+      // fogged ones through the lit shader; both shaders fade them.
+      bool soft_edge = !model && soft_edges_possible &&
                        (d.push.mode[0] & mw34::soft_edges::kSoftEdgeFlag) != 0;
       if (soft_edge && !soft_depth_current) {
         if (soft_depth_copies < mw34::soft_edges::kMaxDepthCopiesPerScene)
@@ -5721,7 +5729,7 @@ private:
             std::max(sizeof(mw34::sun::Uniform),
                      sizeof(mw34::effects::Uniform)))
           throw std::runtime_error("Sun uniform range unavailable");
-        const std::array<VkDescriptorSetLayoutBinding, 5> sb{
+        const std::array<VkDescriptorSetLayoutBinding, 6> sb{
             {{0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 1,
               VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
              {1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT,
@@ -5729,10 +5737,14 @@ private:
              {2, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
              {3, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT,
               nullptr},
-             {4, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}}};
+             {4, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+             // Soft sprite edges (#892): campaign haze sends blended sprites
+             // down the lit path, so the lit shader reads the depth copy too.
+             {5, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT,
+              nullptr}}};
         VkDescriptorSetLayoutCreateInfo si{};
         si.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
-        si.bindingCount = 5;
+        si.bindingCount = 6;
         si.pBindings = sb.data();
         check(
             f.vkCreateDescriptorSetLayout(device, &si, nullptr, &sunSetLayout),
@@ -6371,7 +6383,8 @@ private:
     if (descriptorPool)
       f.vkDestroyDescriptorPool(device, descriptorPool, nullptr);
     const std::array<VkDescriptorPoolSize, 4> ps{
-        {{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, counts[0]},
+        // One more sampler for the sun set's soft-edge depth copy (#892).
+        {{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, counts[0] + 1},
          {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 1},
          {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1},
          {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1}}};
