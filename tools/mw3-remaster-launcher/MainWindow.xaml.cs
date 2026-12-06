@@ -1026,34 +1026,8 @@ namespace MW3RemasterLauncher
                 return;
             }
 
-            // A game the launcher lost track of (a restart it could not follow) may still be running: a second
-            // one would start beside it. PLAY is busy from here, so a second click while the check runs does
-            // nothing (the guard at the top reads _launchPreparing). NativeGameRunner.Launch checks again for
-            // every launch; this one only gives PLAY a plain message instead of a launch error. The flag alone,
-            // not SetLaunchPreparing, which would also suspend the content report with nothing to bring it back.
-            _launchPreparing = true;
-            BtnLaunchGame.IsEnabled = false;
-            IReadOnlyList<int> running;
-            try
-            {
-                running = await System.Threading.Tasks.Task.Run(() =>
-                    NativeGameRunner.RunningGamesOrNone(_dataRoot, line => Debug.WriteLine(line)));
-            }
-            catch (Exception error)
-            {
-                // Whatever went wrong, PLAY must not stay disabled: the guard is skipped, and Launch checks again.
-                Debug.WriteLine("Running-game check failed: " + error.Message);
-                running = Array.Empty<int>();
-            }
-            finally { _launchPreparing = false; }
-            if (running.Count > 0)
-            {
-                BtnLaunchGame.IsEnabled = true;
-                MessageBox.Show(this, NativeGameRunner.GameAlreadyRunningMessage(running), "Game already running",
-                    MessageBoxButton.OK, MessageBoxImage.Information);
-                return;
-            }
-
+            // NativeGameRunner.Launch refuses a launch while a game on these profiles is still
+            // running (GameAlreadyRunningException, caught below), so PLAY needs no check of its own.
             try
             {
                 SettingControl_Changed(sender, e);
@@ -1102,6 +1076,16 @@ namespace MW3RemasterLauncher
                     _nativeGameRunner.LastRuntimeVersion ?? "unknown");
                 _lastReportSession = sessionContext;
                 _ = ObserveNativeGameCompletionAsync(process, _nativeGameRunner.LastSessionCompletion, sessionContext);
+            }
+            catch (GameAlreadyRunningException error)
+            {
+                // Refused before the launch made anything: leave the texts as a ready
+                // launcher, not a failed one.
+                ResetNativeLaunchControls();
+                TxtStatusReady.Text = "GAME STATUS: READY";
+                TxtStartupProgress.Text = "";
+                MessageBox.Show(this, error.Message, "Game already running",
+                    MessageBoxButton.OK, MessageBoxImage.Information);
             }
             catch (Exception error)
             {

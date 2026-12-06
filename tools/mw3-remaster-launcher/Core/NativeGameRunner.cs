@@ -6,6 +6,16 @@ using System.Text.Json;
 namespace MW3RemasterLauncher.Core;
 
 /// <summary>
+/// A launch refused because a game on this launcher's profiles is still running. Thrown by
+/// <see cref="NativeGameRunner.Launch"/>; the message names the running process.
+/// </summary>
+public sealed class GameAlreadyRunningException : InvalidOperationException
+{
+    public GameAlreadyRunningException(IReadOnlyList<int> running)
+        : base(NativeGameRunner.GameAlreadyRunningMessage(running)) { }
+}
+
+/// <summary>
 /// Starts MW3-RE Native with the player's saved settings.
 /// </summary>
 /// <remarks>
@@ -418,8 +428,11 @@ public sealed class NativeGameRunner
         // Every launch (PLAY, arena matches, replays) comes through here: never a second game beside one the
         // launcher lost track of, for example after a restart it could not follow (issue 854). Checked before
         // anything of this launch exists, so a refused launch leaves no session folder.
-        var running = RunningGamesOrNone(_dataRoot, log);
-        if (running.Count > 0) throw new InvalidOperationException(GameAlreadyRunningMessage(running));
+        // The check runs before this session's log exists, so a skipped check is captured
+        // here and written through Log once that exists, where it reaches mw3-re.log.
+        string? skippedCheck = null;
+        var running = RunningGamesOrNone(_dataRoot, line => skippedCheck = line);
+        if (running.Count > 0) throw new GameAlreadyRunningException(running);
         var session = Path.Combine(_dataRoot, "sessions", Guid.NewGuid().ToString("N"));
         // Guards the pending-log buffer shared by process reader threads and the launch thread.
         var logLock = new object();
@@ -440,6 +453,7 @@ public sealed class NativeGameRunner
             try { log?.Invoke(line); }
             catch (Exception error) { Debug.WriteLine("Native log callback failed: " + error.Message); }
         }
+        if (skippedCheck != null) Log(skippedCheck);
 
         void PublishLog()
         {

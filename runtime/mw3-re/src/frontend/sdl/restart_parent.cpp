@@ -52,6 +52,13 @@ ULONGLONG created(HANDLE process) {
 
 RestartParent restart_wait_parent(unsigned long pid, unsigned long wait_ms) {
   RestartParent r;
+  // A malformed MW3_RESTARTED_FROM must never make this process wait on or close
+  // itself: those ids are answered without opening anything.
+  if (pid == 0) return r;  // kGone: no such process
+  if (pid == GetCurrentProcessId()) {
+    r.outcome = RestartParent::kNotOurs;
+    return r;
+  }
   const HANDLE p = OpenProcess(SYNCHRONIZE | PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, static_cast<DWORD>(pid));
   if (!p) {
     // An id no process has answers ERROR_INVALID_PARAMETER: it had ended. Anything else (access denied) is a
@@ -81,8 +88,10 @@ RestartParent restart_wait_parent(unsigned long pid, unsigned long wait_ms) {
     r.outcome = RestartParent::kEnded;
   } else if (!TerminateProcess(p, static_cast<UINT>(kStartedAgainExit))) {
     const DWORD why = GetLastError();
-    // It may have ended between the wait and the close (the close then fails): that is an end, not a failure.
-    if (WaitForSingleObject(p, 0) == WAIT_OBJECT_0) {
+    // It may have been ending already when the close failed: wait briefly for that
+    // end before calling it a failure. (A close can also fail because it ended between
+    // the wait and the close.)
+    if (WaitForSingleObject(p, 500) == WAIT_OBJECT_0) {
       r.outcome = RestartParent::kEnded;
     } else {
       r.outcome = RestartParent::kCouldNotClose;

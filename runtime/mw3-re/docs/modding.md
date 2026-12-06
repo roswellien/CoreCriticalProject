@@ -1362,7 +1362,7 @@ one ends:
   closes stdout and stderr, and only then lets the new process run
   (`ResumeThread`); the new one cannot reach the log while the old one holds
   it. `AllowSetForegroundWindow` lets its window come to the front. Then
-  `ExitProcess(0)`;
+  `ExitProcess(kStartedAgainExit)` (exit code 93);
 - the new process's own standard handles: without `STARTF_USESTDHANDLES`
   Windows gives a console program copies of its parent's standard handles
   even when no handles are inherited, so the new process started out holding

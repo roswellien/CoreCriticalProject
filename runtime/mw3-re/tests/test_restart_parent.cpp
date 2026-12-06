@@ -50,13 +50,14 @@ int outcome_in(const std::string& file) {
   return outcome;
 }
 
-// The old run: starts the new run on itself, then stays (stuck) or ends at once.
+// The old run: starts the new run on itself, then stays (stuck) or ends soon after.
 int old_run(const std::string& file, bool stuck) {
   const std::string line = quoted(own_path()) + " --new " + std::to_string(GetCurrentProcessId()) + " " + quoted(file);
   const HANDLE child = start(line);
   if (!child) return 2;
   CloseHandle(child);
   if (stuck) Sleep(30000);  // far past the new run's wait: only being closed ends it early
+  else Sleep(150);  // past the start, inside the new run's 300 ms wait: it usually sees the end
   return 0;
 }
 
@@ -119,12 +120,13 @@ bool check_later(const std::string& dir) {
   return ok;
 }
 
-// A process id that names another program (here cmd.exe): left running, whatever its age.
+// A process id that names another program (here ping.exe, started directly so only it runs): left
+// running, whatever its age.
 bool check_not_ours(const std::string& dir) {
   const std::string file = dir + "\\other.txt";
   DeleteFileA(file.c_str());
-  const HANDLE other = start("cmd.exe /c ping -n 30 127.0.0.1 >nul");
-  if (!other) return std::printf("could not start cmd.exe\n"), false;
+  const HANDLE other = start("ping.exe -n 30 127.0.0.1");
+  if (!other) return std::printf("could not start ping.exe\n"), false;
   const unsigned long id = GetProcessId(other);
   const HANDLE checker = start(quoted(own_path()) + " --new " + std::to_string(id) + " " + quoted(file));
   bool ok = checker != nullptr;
@@ -154,9 +156,22 @@ int main(int argc, char** argv) {
   CreateDirectoryA(dir.c_str(), nullptr);
   bool ok = check_old(dir, true, sdlfe::RestartParent::kClosed, sdlfe::RestartParent::kClosed,
                       static_cast<DWORD>(sdlfe::kStartedAgainExit));
-  // The old run that ends by itself may be gone before the new one looks: either outcome is right, and
-  // its exit code is its own.
+  // The quick old run stays about 150 ms after starting the new run (which waits 300 ms),
+  // so the new run usually sees it end within the wait; it can still be gone before the new
+  // one looks, so either outcome is right. Its exit code is its own.
   if (!check_old(dir, false, sdlfe::RestartParent::kEnded, sdlfe::RestartParent::kGone, 0)) ok = false;
+  // A malformed MW3_RESTARTED_FROM (pid 0, or this process's own id) is answered without
+  // opening anything.
+  const sdlfe::RestartParent zero = sdlfe::restart_wait_parent(0, 0);
+  if (zero.outcome != sdlfe::RestartParent::kGone) {
+    std::printf("pid 0: outcome %d, want %d\n", int{zero.outcome}, int{sdlfe::RestartParent::kGone});
+    ok = false;
+  }
+  const sdlfe::RestartParent self = sdlfe::restart_wait_parent(GetCurrentProcessId(), 0);
+  if (self.outcome != sdlfe::RestartParent::kNotOurs) {
+    std::printf("own pid: outcome %d, want %d\n", int{self.outcome}, int{sdlfe::RestartParent::kNotOurs});
+    ok = false;
+  }
   if (!check_not_ours(dir)) ok = false;
   if (!check_later(dir)) ok = false;
   std::puts(ok ? "restart parent checks passed" : "restart parent checks failed");

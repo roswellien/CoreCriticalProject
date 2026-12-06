@@ -27,7 +27,10 @@ struct RestartParent {
 };
 
 // Waits up to `wait_ms` for process `pid` to end, then closes it if it still runs this same program file and
-// was started before this process. Elsewhere than Windows the restart is an exec (one process): kGone.
+// was started before this process. A pid of 0 or this process's own id returns at once
+// (kGone / kNotOurs) without opening anything: a malformed MW3_RESTARTED_FROM must
+// never make the process close itself.
+// Elsewhere than Windows the restart is an exec (one process): kGone.
 RestartParent restart_wait_parent(unsigned long pid, unsigned long wait_ms);
 
 }  // namespace sdlfe
