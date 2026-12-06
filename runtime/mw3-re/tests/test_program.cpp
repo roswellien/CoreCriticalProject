@@ -75,6 +75,7 @@
 #include "gamez/ztwod/twod_weather.h"
 #include "gamez/zweapon/zweapon.h"
 #include "gamez/zweapon/zwep_init.h"
+#include "mech3/missile_exhaust.h"
 #include "gamez/zeffect/zeff_anim_run.h"
 #include "mech3/app.h"
 #include "mech3/fixed_step.h"
@@ -13765,6 +13766,51 @@ TEST(mission_c1m1_lrm_trail_puffers_follow_the_shot) {
   EXPECT(r.lock_frame > 0);
   EXPECT(frames_with_trails > 10);
   EXPECT(owned_active > 0 && owned_at_anim_node == owned_active);
+}
+
+// Ours (#895): the thirteen rocket keys get an exhaust, nothing else does.
+TEST(missile_exhaust_rocket_keys) {
+  for (const char* key : {"LRM5", "LRM10", "LRM15", "LRM20", "SRM2", "SRM4", "SRM6", "StreakSRM2",
+                          "StreakSRM4", "StreakSRM6", "NARC", "TAG_MISSILE", "LRM_BG"})
+    EXPECT(mech3::is_rocket_key(key));
+  for (const char* key : {"ERLargeLaser", "LANDMINE", "NUKE", "MGUN", "Gauss", "LRM", "lrm5", ""})
+    EXPECT(!mech3::is_rocket_key(key));
+  EXPECT(!mech3::is_rocket_key(nullptr));
+}
+
+// Ours (#895): while the LRMs fly, each flying body has a record whose flame
+// axis points back along its flight (the body as drawn), and none is left
+// once they have all hit.
+TEST(mission_c1m1_lrm_bodies_listed_while_flying) {
+  if (!have_game()) return;
+  int frames_listed = 0, last_listed = -1, last_frame = 0;
+  float worst_alignment = 1.0f;
+  std::vector<platform::MissileExhaust> bodies;
+  lrm_after_lock(true, [&](int frame) {
+    last_frame = frame;
+    mech3::collect_missile_exhausts(bodies);
+    if (bodies.empty()) return;
+    ++frames_listed;
+    last_listed = frame;
+    for (zwep::WeaponDef& def : zwep::state().defs) {
+      if (!mech3::is_rocket_key(def.key)) continue;
+      for (zwep::Projectile* shot = def.active; shot; shot = shot->next) {
+        if (shot->state != 1) continue;
+        const uint64_t shot_id = static_cast<uint64_t>(shot - zwep::state().pool.data()) + 1;
+        for (const auto& body : bodies) {
+          if ((body.id >> 8) != shot_id) continue;
+          const float alignment = -(body.axis[0] * shot->direction.x + body.axis[1] * shot->direction.y +
+                                    body.axis[2] * shot->direction.z);
+          worst_alignment = std::min(worst_alignment, alignment);
+        }
+      }
+    }
+  });
+  std::printf("  lrm bodies: listed on %d frames, last on %d of %d; worst axis alignment %.4f\n",
+              frames_listed, last_listed, last_frame, worst_alignment);
+  EXPECT(frames_listed > 10);
+  EXPECT(last_listed > 0 && last_listed < last_frame - 30);  // all gone well before the run ends
+  EXPECT(worst_alignment > 0.9f);
 }
 
 // Ours (#485): a mission polls input once per 1/30 s step, so a drawn frame

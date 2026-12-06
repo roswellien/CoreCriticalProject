@@ -112,6 +112,17 @@ struct PlayerHeadlightTick {
   uint64_t generation = 0;
 };
 
+// Ours (#895): one rocket body in flight, for the Core Critical missile
+// exhaust. World units; `axis` is a unit vector from the nozzle backwards
+// (the way the flame points). `id` stays the same while that body flies.
+struct MissileExhaust {
+  uint64_t id = 0;
+  float nozzle[3] = {};
+  float axis[3] = {};
+  float length = 0;  // the body's length along its axis
+  float radius = 0;  // the body's largest distance from its axis
+};
+
 struct HeadlightBinding {
   unsigned key = 0;
   int button = -1;
@@ -211,6 +222,13 @@ class Render3D {
   // replay has no player mech, so player_headlight_tick never runs.
   virtual void replay_headlights(const void* const* /*nodes*/, std::size_t /*count*/) {}
   virtual void retire_headlight_node(std::uintptr_t /*node*/) {}
+  // Ours (#895): whether the game should draw missile exhaust flames and
+  // hand over the rocket bodies in flight. Off by default: other renderers
+  // see the original missiles.
+  virtual bool wants_missile_exhaust() const { return false; }
+  // The rocket bodies flying in the view being drawn, replacing the last
+  // call's for that view (one call per world render, so the zoom view too).
+  virtual void missile_exhausts(const MissileExhaust* /*bodies*/, std::size_t /*count*/) {}
   virtual bool wants_material_context() const { return false; }
   virtual std::shared_ptr<const DeferredMaterialBinding>
   capture_deferred_material_binding(int32_t) {
