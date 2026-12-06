@@ -34,10 +34,15 @@ TEST(prepared_skin_index_follows_instance_clone_and_both_lods) {
     void* active = skins.mech_skin(0, &close);
     EXPECT(active != nullptr);
     if (!active) continue;
+    if (textureless)
+      EXPECT(static_cast<mech3::Skin*>(active)->selection_id == "native:authored:0:primary");
     EXPECT(skins.set_mech_skin(&active, &close, &distance, skins.skins[1]));
     EXPECT(close.prepared_skin_index == alternate_index && child.prepared_skin_index == alternate_index);
     EXPECT(distance.prepared_skin_index == alternate_index && untouched.prepared_skin_index == 0);
     EXPECT(static_cast<mech3::Skin*>(active)->prepared_skin_index == alternate_index);
+    if (textureless)
+      EXPECT(static_cast<mech3::Skin*>(active)->selection_id ==
+             mech3::prepared_skin_selection_id("authored", "alternate"));
     // The Lab uses the same apply path on a cloned tree without a mission actor.
     static_cast<mech3::Skin*>(active)->apply(&close, skins.skins[0]);
     EXPECT(close.prepared_skin_index == 0 && child.prepared_skin_index == 0);
