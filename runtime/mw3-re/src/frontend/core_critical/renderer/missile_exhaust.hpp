@@ -9,6 +9,10 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <unordered_map>
+#include <vector>
+
+#include "renderer/effect_light_ranking.hpp"
 
 namespace mw34::missile_exhaust {
 
@@ -70,5 +74,72 @@ inline std::uint32_t pack_corner(const std::array<float, 3> &colour, std::uint32
   auto byte = [](float v) { return std::uint32_t(std::lround(std::clamp(v, 0.0f, 1.0f) * 255.0f)); };
   return (original & 0xff000000U) | byte(colour[0]) << 16 | byte(colour[1]) << 8 | byte(colour[2]);
 }
+
+// A nozzle light's source ids: weapon lights, apart from the observed effect
+// lights (low ids), fixtures (1 << 62) and headlights (1 << 63).
+inline constexpr std::uint64_t kLightSourceBase = 1ULL << 61;
+// The light sits a little behind the nozzle, inside the flame (October's
+// 0.15 body lengths).
+inline constexpr float kLightBehindNozzle = 0.15f;
+
+struct Nozzle {
+  std::uint64_t id = 0;  // stable while the body flies (StableIds)
+  std::array<float, 3> position{};
+};
+
+// The rocket lights for a frame: the kMaxLights nozzles nearest the eye, as
+// weapon point lights. Ties keep the bodies' order.
+inline std::vector<effects::Candidate> nozzle_lights(std::vector<Nozzle> nozzles, const effects::Point &eye) {
+  auto distance2 = [&](const Nozzle &nozzle) {
+    float sum = 0;
+    for (int c = 0; c < 3; ++c) {
+      const float d = nozzle.position[c] - eye[c];
+      sum += d * d;
+    }
+    return sum;
+  };
+  std::stable_sort(nozzles.begin(), nozzles.end(),
+                   [&](const Nozzle &a, const Nozzle &b) { return distance2(a) < distance2(b); });
+  if (nozzles.size() > kMaxLights)
+    nozzles.resize(kMaxLights);
+  std::vector<effects::Candidate> out;
+  out.reserve(nozzles.size());
+  for (const Nozzle &nozzle : nozzles) {
+    effects::Candidate light{};
+    light.weapon = true;
+    light.source = kLightSourceBase + nozzle.id;
+    light.light.start = {nozzle.position[0], nozzle.position[1], nozzle.position[2], kLightRadius};
+    light.light.end = {nozzle.position[0], nozzle.position[1], nozzle.position[2], 0.0f};  // a point
+    light.light.color = {kLightColor[0], kLightColor[1], kLightColor[2], kMissileLightStrength};
+    out.push_back(light);
+  }
+  return out;
+}
+
+// Ids that stay the same while a body keeps appearing, frame after frame. A
+// body missing for one update gets a new id when it comes back (its pool slot
+// may hold a new shot by then), so a light's smoothing never jumps between
+// rockets.
+class StableIds {
+public:
+  std::vector<std::uint64_t> assign(const std::vector<std::uint64_t> &keys) {
+    std::unordered_map<std::uint64_t, std::uint64_t> kept;
+    std::vector<std::uint64_t> out;
+    out.reserve(keys.size());
+    for (std::uint64_t key : keys) {
+      auto found = ids_.find(key);
+      const std::uint64_t id = found != ids_.end() ? found->second : next_++;
+      kept[key] = id;
+      out.push_back(id);
+    }
+    ids_ = std::move(kept);
+    return out;
+  }
+  void clear() { ids_.clear(); }
+
+private:
+  std::unordered_map<std::uint64_t, std::uint64_t> ids_;
+  std::uint64_t next_ = 1;
+};
 
 } // namespace mw34::missile_exhaust

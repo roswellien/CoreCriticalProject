@@ -1157,6 +1157,29 @@ public:
     native_context_.material_active = false;
   }
   bool wants_missile_exhaust() const override { return bridge_config_.missile_exhaust; }
+  // Ours (#895): the rocket bodies of the view being drawn. Only the main
+  // world view feeds the nozzle lights; the zoom view draws the same rockets
+  // again and must not light them twice.
+  void missile_exhausts(const ::platform::MissileExhaust *bodies, std::size_t count) override {
+    if (producer_view_.present && producer_view_.purpose == ::platform::ProducerPurpose::WorldZoom)
+      return;
+    std::vector<std::uint64_t> keys;
+    keys.reserve(count);
+    for (std::size_t i = 0; i < count; ++i)
+      keys.push_back(bodies[i].id);
+    const auto ids = missile_light_ids_.assign(keys);
+    missile_nozzles_.clear();
+    for (std::size_t i = 0; i < count; ++i) {
+      const auto &body = bodies[i];
+      mw34::missile_exhaust::Nozzle nozzle;
+      nozzle.id = ids[i];
+      const float behind = body.length * mw34::missile_exhaust::kLightBehindNozzle;
+      for (int c = 0; c < 3; ++c)
+        nozzle.position[c] = body.nozzle[c] + body.axis[c] * behind;
+      missile_nozzles_.push_back(nozzle);
+    }
+    missile_nozzles_frame_ = presented_frames_.load();
+  }
   bool replaces_model_geometry() const override {
     return suppress_model_draws_;
   }
@@ -1266,6 +1289,8 @@ public:
   }
   void mission_changed(const ::platform::MissionIdentity &identity) override {
     VisualFloatScope fp_guard;
+    missile_nozzles_.clear();  // ours (#895): no rocket outlives its mission
+    missile_light_ids_.clear();
     // The same mission identity can be loaded with fresh scene resources.
     hemisphere_log_no_terrain();
     terrain_albedo_ = {};

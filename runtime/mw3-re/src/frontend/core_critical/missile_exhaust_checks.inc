@@ -68,6 +68,32 @@ void check_missile_exhaust() {
           "A shaded trail corner lost its alpha or colour");
   require(pack_corner({2.0f, -1.0f, 0.25f}, 0x40000000U) == 0x40ff0040U,
           "A trail corner colour was not clamped when packed");
+  // The nearest kMaxLights nozzles become weapon point lights with distinct ids.
+  std::vector<Nozzle> nozzles;
+  for (std::uint64_t id = 1; id <= 12; ++id)
+    nozzles.push_back({id, {float(id) * 10.0f, 0.0f, 0.0f}});
+  std::reverse(nozzles.begin(), nozzles.end());  // farthest first
+  const auto lights = nozzle_lights(nozzles, {0.0f, 0.0f, 0.0f});
+  require(lights.size() == kMaxLights, "More or fewer than the allowed rocket lights");
+  for (std::size_t i = 0; i < lights.size(); ++i) {
+    require(lights[i].weapon && lights[i].source == kLightSourceBase + i + 1,
+            "Rocket lights were not the nearest, in order, with their own ids");
+    require(lights[i].light.end[3] == 0.0f && lights[i].light.start[3] == kLightRadius &&
+                lights[i].light.color[3] == kMissileLightStrength,
+            "A rocket light is not an orange point light of the chosen reach and strength");
+  }
+  require(nozzle_lights({}, {0, 0, 0}).empty(), "No rockets gave a light");
+  // Ids stay while a body keeps flying; a body missing for an update comes
+  // back with a new one.
+  StableIds ids;
+  const auto first = ids.assign({0x101, 0x201});
+  const auto second = ids.assign({0x201, 0x101, 0x301});
+  require(second[0] == first[1] && second[1] == first[0] && second[2] != first[0] && second[2] != first[1],
+          "A flying body's light id changed, or a new body reused one");
+  const auto third = ids.assign({0x301});
+  const auto fourth = ids.assign({0x301, 0x101});
+  require(third[0] == second[2] && fourth[0] == second[2] && fourth[1] != first[0],
+          "A body that went missing kept its old light id");
   // The light constants the owner picks from: the October orange and reach.
   require(kMaxLights == 8 && kLightRadius == 8.0f && kMissileLightStrength > 0.0f,
           "The missile light budget, reach or strength changed");
