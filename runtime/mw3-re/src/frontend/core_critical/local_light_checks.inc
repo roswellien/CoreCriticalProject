@@ -309,10 +309,21 @@ void check_local_light_core() {
     require(obs.size() == 4, "fire sprites observed separately");
     auto fires = obs.candidates(0.0);
     require(fires.size() == 2, "nearby fire sprites share one light");
-    // 2.5 catalog strength * 0.03 fire gain: a small glow, far below sunlight (0.85..1.35).
-    require(fabs(fires[0].light.color[3] - 0.075f) < 1e-5,
+    // A burning fire (reach 28): 2.5 catalog strength * 0.2 = 0.5, below sunlight (0.85..1.35).
+    require(fabs(fires[0].light.color[3] - 0.5f) < 1e-5,
             "merged fire strength is one sprite's, not the sum");
-    require(fabs(fires[1].light.color[3] - 0.075f) < 1e-5, "far fire strength");
+    require(fabs(fires[1].light.color[3] - 0.5f) < 1e-5, "far fire strength");
+    // An explosion flash (reach 45, strength 4) stays at the 0.03 gain: 0.12.
+    {
+      ObservedLights blast;
+      Emitter nuke = fire;
+      nuke.radius = 45.0f;
+      nuke.intensity = 4.0f;
+      blast.observe(nuke, {{0.0f, 0.0f, 0.0f}}, 0.0);
+      const auto flash = blast.candidates(0.0);
+      require(flash.size() == 1 && fabs(flash[0].light.color[3] - 0.12f) < 1e-5,
+              "an explosion flash is dimmed more than a burning fire");
+    }
     require(fabs(fires[0].light.start[0] - 2.0f) < 1e-5 &&
                 fabs(fires[0].light.start[1] - 2.0f) < 1e-5,
             "merged fire sits in the middle of its sprites");
@@ -334,7 +345,7 @@ void check_local_light_core() {
         chain.observe(fire, {sprite}, 0.0);
       const auto chained = chain.candidates(0.0);
       require(chained.size() == 1 && fabs(chained[0].light.start[0] - 20.0f) < 1e-4 &&
-                  fabs(chained[0].light.color[3] - 0.075f) < 1e-5,
+                  fabs(chained[0].light.color[3] - 0.5f) < 1e-5,
               "a chain of fire sprites is one fire whatever the order");
     }
     // The ranker rejects malformed lights, so this also proves the merged light is valid.

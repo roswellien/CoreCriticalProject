@@ -34,6 +34,14 @@ class ObservedLights {
   // is applied here so installed catalogs keep working without being rebuilt.
   static constexpr unsigned fire_kind = 6;
   static constexpr double fire_gain = 0.03;
+  // A burning fire (a wreck's flames, fire_f*) is lit separately from an
+  // explosion flash (nuke*): at 0.03 the owner found a burning wreck gave
+  // almost no light, even at night (2026-12-06). The catalog tells them apart
+  // only by reach: prepare_effect_lights.py gives fire 28 and explosions 45.
+  static constexpr float burning_fire_max_radius = 36.0f;
+  // Brings a burning fire's light to 0.5: a clear warm pool at night, still
+  // well below sunlight by day.
+  static constexpr double burning_fire_gain = 0.2;
   // Emitter kind 5 is a weapon impact flash (impact*, laser_impact_*,
   // starbursts). Its catalog strength reaches 2.6 and lit a bright orange pool
   // around a hit mech; the same comparison chose 0.3, bringing it to about 0.8
@@ -109,7 +117,7 @@ public:
       if (ppc)
         kind_gain = 1.25;
       else if (fire)
-        kind_gain = fire_gain;
+        kind_gain = e.emitter.radius <= burning_fire_max_radius ? burning_fire_gain : fire_gain;
       else if (e.emitter.kind == impact_kind)
         kind_gain = impact_gain;
       const double power = e.emitter.intensity * kind_gain * fade * fade;
