@@ -62,6 +62,82 @@ void check_scene_bindings(SDL_Window *window, sdlfe::RendererBackend backend) {
   require(SDL_SetWindowSize(window, 64, 64) && SDL_SyncWindow(window),
           SDL_GetError());
 
+  {
+    constexpr char scenery_env[] = "MW34_SCENERY_PLACEHOLDER";
+    auto *env = SDL_GetEnvironment();
+    std::optional<std::string> saved;
+    if (const auto *value = SDL_GetEnvironmentVariable(env, scenery_env))
+      saved = value;
+    Restore restore_env{[&] {
+      if (saved)
+        SDL_SetEnvironmentVariable(env, scenery_env, saved->c_str(), true);
+      else
+        SDL_UnsetEnvironmentVariable(env, scenery_env);
+    }};
+    require(SDL_SetEnvironmentVariable(env, scenery_env, "1", true), SDL_GetError());
+    namespace scenery = cc_mw3_re::scenery_placeholder;
+    const auto slot = scenery::slot_bases.front() + scenery::far_mesh;
+    auto &slots = zmod::models().slots;
+    require(slots.empty(), "Scenery fixture needs an empty model pool");
+    Restore clear_models{[&] { slots.clear(); }};
+    slots.resize(slot + 1);
+    const auto epoch = zcls::invalidate_world_source_proofs();
+    auto identity = std::make_shared<zcls::SourceAsset>();
+    identity->world = zcls::WorldSourceIdentity{
+        "gamez-zbd-v27", std::string(scenery::member), std::string(scenery::sha256),
+        scenery::bytes, epoch, slot};
+    zcls::Node facade{};
+    facade.model = zmod::model_at(slot);
+    facade.source_asset = facade.model->world_source_asset = identity;
+
+    platform::ModelDrawContext scenery_context{};
+    scenery_context.node = &facade;
+    scenery_context.model_to_camera = scenery_context.model_to_world = identity_matrix;
+    scenery_context.near_z = scenery_context.clip_near = 1;
+    scenery_context.far_z = 100;
+    scenery_context.fx_near = scenery_context.fy_near = 16;
+    scenery_context.cx = scenery_context.cy = 32;
+
+    for (const char *mode : {"legacy", "cpu-reference"}) {
+      sdlfe::CoreCriticalAssets assets{};
+      assets.geometry = mode;
+      auto renderer = make_check_renderer(window, backend, {}, assets);
+      renderer->set_viewport(0, 0, 64, 64);
+      renderer->clear(true, 0, 0, 0);
+      renderer->begin_scene();
+      auto check = [&](bool expected) {
+        require(renderer->wants_scenery_facade(scenery_context) == expected,
+                "Wrong scenery facade admission");
+        if (std::string_view(mode) == "legacy") {
+          renderer->begin_model_draw(scenery_context);
+          require(renderer->replaces_model_geometry() == expected,
+                  "Wrong scenery legacy admission");
+          renderer->end_model_draw();
+        } else {
+          require(renderer->submit_prepared_geometry(scenery_context, {}) ==
+                      (expected ? cc::geometry::Submission::submitted
+                                : cc::geometry::Submission::unsupported),
+                  "Wrong scenery prepared admission");
+        }
+      };
+      scenery_context.second_pass = true;
+      check(false);
+      scenery_context.second_pass = false;
+      identity->world->model_slot = slot - 1; // Stock shadow.
+      check(false);
+      identity->world->model_slot = slot + 10000;
+      check(false);
+      identity->world.reset();
+      check(false);
+      identity->world = zcls::WorldSourceIdentity{
+          "gamez-zbd-v27", std::string(scenery::member), std::string(scenery::sha256),
+          scenery::bytes, epoch, slot};
+      check(true);
+      renderer->end_scene();
+    }
+    std::fprintf(stderr, "scene-bindings: scenery admission controls=10\n");
+  }
+
   std::unique_ptr<zcls::Node, int (*)(zcls::Node *)> root(
       zcls::object3d_create(), zcls::tree_destroy);
   auto *control = zcls::object3d_create(), *panel = zcls::object3d_create();
