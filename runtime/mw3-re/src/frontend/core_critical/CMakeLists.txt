@@ -102,7 +102,9 @@ if(MW3_FIDELITYFX_SDK_DIR)
   target_include_directories(mw3ccvulkan_checks PRIVATE
     "${MW3_FIDELITYFX_SDK_DIR}/api/include"
     "${MW3_FIDELITYFX_SDK_DIR}/upscalers/include")
-  target_compile_definitions(mw3ccvulkan_checks PRIVATE MW3_FIDELITYFX_SDK)
+  file(TO_CMAKE_PATH "${MW3_FIDELITYFX_SDK_DIR}" MW3_FIDELITYFX_SDK_DIR_CONFIGURED)
+  target_compile_definitions(mw3ccvulkan_checks PRIVATE MW3_FIDELITYFX_SDK
+    "MW3_FIDELITYFX_SDK_DIR_CONFIGURED=\"${MW3_FIDELITYFX_SDK_DIR_CONFIGURED}\"")
   if(WIN32)
     target_link_libraries(mw3ccvulkan_checks PRIVATE wintrust)
   endif()

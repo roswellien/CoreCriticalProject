@@ -21,6 +21,30 @@
 
 namespace {
 
+class SdkFileGuard {
+  public:
+    explicit SdkFileGuard(const std::filesystem::path &path) {
+        handle_ = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                              FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (handle_ == INVALID_HANDLE_VALUE) {
+            const DWORD error = GetLastError();
+            throw std::runtime_error("Cannot lock FSR SDK file: " + path.string() +
+                                     " error=" + std::to_string(error));
+        }
+    }
+
+    SdkFileGuard(const SdkFileGuard &) = delete;
+    SdkFileGuard &operator=(const SdkFileGuard &) = delete;
+
+    ~SdkFileGuard() {
+        if (handle_ != INVALID_HANDLE_VALUE)
+            CloseHandle(handle_);
+    }
+
+  private:
+    HANDLE handle_{INVALID_HANDLE_VALUE};
+};
+
 void verify_sdk_pins(const std::filesystem::path &sdk_folder,
                      const std::filesystem::path &pin_file) {
     std::ifstream input(pin_file);
@@ -82,9 +106,11 @@ void verify_sdk_signature(const std::filesystem::path &dll_path) {
     // Revocation is checked for the whole certificate chain. Provider flags stay zero, so
     // Windows decides by its own policy whether that check may use the network.
     GUID policy = WINTRUST_ACTION_GENERIC_VERIFY_V2;
-    const LONG status = WinVerifyTrust(nullptr, &policy, &trust);
+    // INVALID_HANDLE_VALUE tells the trust provider that this caller has no interactive user.
+    const LONG status = WinVerifyTrust(static_cast<HWND>(INVALID_HANDLE_VALUE), &policy, &trust);
     trust.dwStateAction = WTD_STATEACTION_CLOSE;
-    const LONG close_status = WinVerifyTrust(nullptr, &policy, &trust);
+    const LONG close_status =
+        WinVerifyTrust(static_cast<HWND>(INVALID_HANDLE_VALUE), &policy, &trust);
     if (status != ERROR_SUCCESS)
         throw std::runtime_error("SDK signature verification failed: " + dll_path.string() +
                                  " status=" + fsr_hex_status(status));
@@ -101,10 +127,12 @@ std::filesystem::path verify_loaded_sdk_module(HMODULE module,
     std::vector<wchar_t> filename(32768);
     const DWORD length =
         GetModuleFileNameW(module, filename.data(), static_cast<DWORD>(filename.size()));
-    if (!length || length >= filename.size())
+    if (!length || length >= filename.size()) {
+        const DWORD error = GetLastError();
         throw std::runtime_error(
             "Cannot locate FSR SDK module: loaded=<path unavailable> expected=" +
-            expected_path.string() + " error=" + std::to_string(GetLastError()));
+            expected_path.string() + " error=" + std::to_string(error));
+    }
     const std::filesystem::path loaded_path(std::wstring(filename.data(), length));
     std::error_code error;
     const bool same_file = std::filesystem::equivalent(loaded_path, expected_path, error);
@@ -118,9 +146,11 @@ void reject_stray_sdk_dlls() {
     std::vector<wchar_t> executable(32768);
     const DWORD length =
         GetModuleFileNameW(nullptr, executable.data(), static_cast<DWORD>(executable.size()));
-    if (!length || length >= executable.size())
+    if (!length || length >= executable.size()) {
+        const DWORD error = GetLastError();
         throw std::runtime_error("Cannot locate FSR probe executable: error=" +
-                                 std::to_string(GetLastError()));
+                                 std::to_string(error));
+    }
     const auto folder =
         std::filesystem::path(std::wstring(executable.data(), length)).parent_path();
     for (const auto &entry : std::filesystem::directory_iterator(folder)) {
@@ -155,12 +185,29 @@ class FsrProbeSdk {
     FsrProbeSdk(const std::filesystem::path &loader_path,
                 const std::filesystem::path &upscaler_path)
         : upscaler_path_(upscaler_path) {
+        for (const auto *name :
+             {L"amd_fidelityfx_loader_vk.dll", L"amd_fidelityfx_upscaler_vk.dll"}) {
+            if (GetModuleHandleW(name))
+                throw std::runtime_error("FSR SDK DLL already loaded: " +
+                                         std::filesystem::path(name).string());
+        }
+        upscaler_library_.handle =
+            LoadLibraryExW(upscaler_path.c_str(), nullptr,
+                           LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
+        if (!upscaler_library_.handle) {
+            const DWORD error = GetLastError();
+            throw std::runtime_error("Cannot load FSR upscaler: " + upscaler_path.string() +
+                                     " error=" + std::to_string(error));
+        }
+        verify_loaded_sdk_module(upscaler_library_.handle, upscaler_path);
         library_.handle =
             LoadLibraryExW(loader_path.c_str(), nullptr,
                            LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
-        if (!library_.handle)
+        if (!library_.handle) {
+            const DWORD error = GetLastError();
             throw std::runtime_error("Cannot load FSR SDK: " + loader_path.string() +
-                                     " error=" + std::to_string(GetLastError()));
+                                     " error=" + std::to_string(error));
+        }
         verify_loaded_sdk_module(library_.handle, loader_path);
         create_ = load_export<PfnFfxCreateContext>("ffxCreateContext");
         destroy_ = load_export<PfnFfxDestroyContext>("ffxDestroyContext");
@@ -246,10 +293,17 @@ class FsrProbeSdk {
                 continue;
 
             try {
-                // The SDK loads the upscaler by name, so verify its identity on the first
-                // successful create. If none can be created, no upscaler module check runs.
+                // The loader resolves the upscaler by name; require our verified module even
+                // after context creation so a different copy cannot silently replace it.
                 if (!upscaler_module_checked_) {
                     const auto module = GetModuleHandleW(L"amd_fidelityfx_upscaler_vk.dll");
+                    if (!module) {
+                        const DWORD error = GetLastError();
+                        throw std::runtime_error("FSR upscaler module unavailable: error=" +
+                                                 std::to_string(error));
+                    }
+                    if (module != upscaler_library_.handle)
+                        throw std::runtime_error("FSR loader did not use the preloaded upscaler");
                     const auto loaded_path = verify_loaded_sdk_module(module, upscaler_path_);
                     std::printf("fsr.upscaler_module=%s\n", loaded_path.string().c_str());
                     upscaler_module_checked_ = true;
@@ -272,8 +326,15 @@ class FsrProbeSdk {
                 std::printf("%s.context_memory_bytes=%llu\n", prefix.c_str(),
                             static_cast<unsigned long long>(result.memory_bytes));
             } catch (...) {
-                // Verification or query failure must release the context before its device unwinds.
-                check_fsr_result(destroy_(&context, nullptr), prefix, "destroy_after_failure");
+                // Cleanup must preserve the verification or query failure that caused unwinding.
+                if (context) {
+                    const auto destroy_result = destroy_(&context, nullptr);
+                    std::printf("%s.destroy_after_failure=%u\n", prefix.c_str(),
+                                unsigned(destroy_result));
+                    if (destroy_result != FFX_API_RETURN_OK)
+                        std::fprintf(stderr, "%s.destroy_after_failure failed: %u\n",
+                                     prefix.c_str(), unsigned(destroy_result));
+                }
                 throw;
             }
             check_fsr_result(destroy_(&context, nullptr), prefix, "destroy_result");
@@ -288,7 +349,10 @@ class FsrProbeSdk {
             if (handle)
                 FreeLibrary(handle);
         }
-    } library_;
+    };
+    // Members unwind in reverse order: the loader must release its references first.
+    LibraryOwner upscaler_library_;
+    LibraryOwner library_;
     std::filesystem::path upscaler_path_;
     bool upscaler_module_checked_{};
     PfnFfxCreateContext create_{};
@@ -297,8 +361,11 @@ class FsrProbeSdk {
 
     template <typename Function> Function load_export(const char *name) const {
         const auto function = reinterpret_cast<Function>(GetProcAddress(library_.handle, name));
-        if (!function)
-            throw std::runtime_error(std::string("Missing FSR export: ") + name);
+        if (!function) {
+            const DWORD error = GetLastError();
+            throw std::runtime_error(std::string("Missing FSR export: ") + name +
+                                     " error=" + std::to_string(error));
+        }
         return function;
     }
 };
@@ -433,23 +500,42 @@ int run_fsr_probe(const std::filesystem::path &sdk_folder, const std::filesystem
     namespace vk = mw34::vkscene;
     // Preserve the last SDK operation if a provider fails inside its own code.
     std::setvbuf(stdout, nullptr, _IONBF, 0);
-    const auto sdk_path = std::filesystem::absolute(sdk_folder);
+    if (sdk_folder.empty())
+        throw std::runtime_error("FSR SDK folder must not be empty");
+    auto sdk_path = std::filesystem::absolute(sdk_folder).lexically_normal();
+    sdk_path.make_preferred();
+    if (!sdk_path.is_absolute())
+        throw std::runtime_error("FSR SDK folder must be absolute: " + sdk_path.string());
+    const std::filesystem::path configured_sdk_path(MW3_FIDELITYFX_SDK_DIR_CONFIGURED);
+    std::error_code sdk_path_error;
+    const bool same_sdk =
+        std::filesystem::equivalent(sdk_path, configured_sdk_path, sdk_path_error);
+    // The API structs have no size field to detect a header/DLL mismatch at runtime.
+    if (sdk_path_error || !same_sdk)
+        throw std::runtime_error("FSR probe was compiled against SDK folder " +
+                                 configured_sdk_path.string() +
+                                 " but asked to verify another SDK folder: " + sdk_path.string());
+    const auto loader_path = sdk_path / "signedbin" / "amd_fidelityfx_loader_vk.dll";
+    const auto upscaler_path = sdk_path / "signedbin" / "amd_fidelityfx_upscaler_vk.dll";
+    // Denying write/delete sharing keeps the bytes hashed, signature-checked and loaded identical.
+    // These guards outlive every SDK instance, including its DLL unloads.
+    const SdkFileGuard loader_guard(loader_path);
+    const SdkFileGuard upscaler_guard(upscaler_path);
     verify_sdk_pins(sdk_path, pin_file);
-    const auto loader_path = sdk_path / "signedbin/amd_fidelityfx_loader_vk.dll";
-    const auto upscaler_path = sdk_path / "signedbin/amd_fidelityfx_upscaler_vk.dll";
     verify_sdk_signature(loader_path);
     verify_sdk_signature(upscaler_path);
     reject_stray_sdk_dlls();
-    FsrProbeSdk sdk(loader_path, upscaler_path);
 
     struct ConfigurationResult {
         const char *label;
         std::vector<FsrProviderResult> providers;
     };
     std::array<ConfigurationResult, 2> configurations{{{"minimal", {}}, {"game-full", {}}}};
-    const auto probe = [&sdk](vk::Renderer &renderer, const char *label) {
+    const auto probe = [&loader_path, &upscaler_path](vk::Renderer &renderer, const char *label) {
         // Device creation is lazy. An empty canvas preparation initializes it without a scene.
         renderer.prepare_canvas_textures({});
+        // Unload the SDK while this renderer's Vulkan device is still alive.
+        FsrProbeSdk sdk(loader_path, upscaler_path);
         const auto device = renderer.vulkan_device_for_test();
         describe_device(device, label);
         const VkDeviceContext context{device.device, device.physical_device,
@@ -463,8 +549,14 @@ int run_fsr_probe(const std::filesystem::path &sdk_folder, const std::filesystem
     {
         cc_mw3_re::RendererBridgeConfig config;
         config.lens_flare = true;
-        vk::Renderer renderer(vk::Renderer::ColorTarget::rgba8, {}, {1, 1, 16, false}, false, {},
-                              true, config);
+        const vk::Renderer::WindowSurface surface{};
+        const vk::Renderer::Quality quality{
+            .samples_x = 1, .samples_y = 1, .anisotropy = 16, .fxaa = false};
+        const bool models = false;
+        const mw34::sun::Settings lighting{};
+        const bool native_geometry = true;
+        vk::Renderer renderer(vk::Renderer::ColorTarget::rgba8, surface, quality, models, lighting,
+                              native_geometry, config);
         configurations[1].providers = probe(renderer, configurations[1].label);
     }
 
