@@ -93,6 +93,22 @@ target_compile_definitions(mw3ccvulkan_checks PRIVATE NOMINMAX WIN32_LEAN_AND_ME
 target_link_libraries(mw3platform_nonwin_check PRIVATE SDL3::SDL3)
 target_link_libraries(mw3ccvulkan_checks PRIVATE mw3sdl mw3platform_nonwin_check mw3scene_binding_slot_checks)
 target_include_directories(mw3ccvulkan_checks PRIVATE "${PROJECT_SOURCE_DIR}/src" "${PROJECT_SOURCE_DIR}" "${MW3_VULKAN_HEADERS}" . platform renderer "${CMAKE_CURRENT_BINARY_DIR}")
+set(MW3_FIDELITYFX_SDK_DIR "" CACHE PATH
+  "Kits/FidelityFX folder of a local FidelityFX SDK; enables mw3ccvulkan_checks --fsr-probe")
+if(MW3_FIDELITYFX_SDK_DIR)
+  if(NOT EXISTS "${MW3_FIDELITYFX_SDK_DIR}/api/include/ffx_api.h")
+    message(FATAL_ERROR "MW3_FIDELITYFX_SDK_DIR must contain api/include/ffx_api.h")
+  endif()
+  target_include_directories(mw3ccvulkan_checks PRIVATE
+    "${MW3_FIDELITYFX_SDK_DIR}/api/include"
+    "${MW3_FIDELITYFX_SDK_DIR}/upscalers/include")
+  file(TO_CMAKE_PATH "${MW3_FIDELITYFX_SDK_DIR}" MW3_FIDELITYFX_SDK_DIR_CONFIGURED)
+  target_compile_definitions(mw3ccvulkan_checks PRIVATE MW3_FIDELITYFX_SDK
+    "MW3_FIDELITYFX_SDK_DIR_CONFIGURED=\"${MW3_FIDELITYFX_SDK_DIR_CONFIGURED}\"")
+  if(WIN32)
+    target_link_libraries(mw3ccvulkan_checks PRIVATE wintrust)
+  endif()
+endif()
 if(MSVC)
   target_compile_options(mw3ccvulkan_checks PRIVATE /EHsc)
   # Preserve the existing UTF-8 std::string fixture API with C++20 headers.

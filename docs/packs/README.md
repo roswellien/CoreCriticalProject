@@ -23,6 +23,10 @@ pack check and visual kind table, the pack builder, schema 3 install and uninsta
 file, runtime gameplay payload discovery, visual declaration discovery, the runtime
 binding HD models and skins from
 the packs listed in `visuals.txt`, content report 1.4 and skins keyed by model name.
+Schema 3 skins can carry their own normal maps at both LODs. Missing LODs inherit
+the winning binding's textures and normals together; skins without normals retain
+the model's normals. Invalid skin normals report the failure and fall back to the
+primary appearance.
 "What exists today" below is kept as the starting point it was written from.
 
 ## Decisions

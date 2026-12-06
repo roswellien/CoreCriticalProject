@@ -100,6 +100,21 @@ line), 1 the pack has errors, 2 the check itself could not run. With no `--runti
 only the contract 1 check runs and the output says plainly that the game was not
 asked.
 
+For packs with explicit stock sharing, supply both runtime and installation:
+these inputs also reach the native stock-share validation stage. The temporary
+profile enables the pack's gameplay for Instant Action, matching fresh launcher
+installation, so a new mech's own HD target can resolve. No player tick files
+are edited. Runtime validation remains required for these packs.
+
+For the complete Hatamoto authoring process and metadata-only template, see the
+[draft new-mech chapter](../../../docs/packs/guide-new-mech-hatamoto.md).
+`build_mech_base.py` exports the matching prepared LOD into an existing native
+controller with full-RGB face paint and a stock-sized per-LOD triangle budget. It splits geometry
+to respect the native shadow renderer's 1,024-vertex workspace. It does not
+change controls or animation. `prepare_mech_normals.py` creates BWNRM2 from an
+explicit material-to-map recipe, with separate per-map slope strength and
+disabled-material bindings. Both require native admission and live validation.
+
 The checker treats the pack as untrusted and the runtime you name as trusted: it is
 your own `mw3` executable. A runtime that misbehaves — keeps writing until the time
 limit, or leaves a child process running — is not something the checker defends

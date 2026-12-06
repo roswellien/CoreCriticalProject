@@ -398,8 +398,10 @@ PreparedModels::PreparedModels(const sdlfe::CoreCriticalAssets &options,
                 const auto key = files ? path : PreparedSkinCache::normalize_key(path);
                 if (!model.skins.emplace(prepared_index, key).second)
                     throw std::runtime_error("Prepared catalog skin overrides a selected skin index");
-                if (files)
+                if (files) {
                     model.skin_sources.emplace(prepared_index, files);
+                    model.skin_normals.emplace(prepared_index, skin.normals[lod]);
+                }
             });
         if (!selected.insert(model.source_asset).second)
             throw std::runtime_error("Duplicate prepared model selection");
@@ -534,7 +536,7 @@ PreparedModels::PreparedModels(const sdlfe::CoreCriticalAssets &options,
         if ((has_explicit_models && !has_explicit_normals) || (!has_pack_models && options.normals.empty()))
             throw std::runtime_error("Normal lighting requires --cc-model-normals");
         if (!has_explicit_models && options.normals.empty())
-            MW3_LOG(I, "Pack visuals: no normal maps; using model vertex normals\n");
+            MW3_LOG(I, "Pack visuals: no model normal maps; default uses model vertex normals\n");
     }
 }
 
@@ -548,17 +550,30 @@ const platform::prepared::Image *PreparedModels::named_texture(const char *name)
 
 std::shared_ptr<const platform::prepared::Textures>
 PreparedModels::resolve_skin(const std::string &source_asset, int32_t index) const {
+    const auto visual = resolve_skin_visual(source_asset, index);
+    if (!visual)
+        return {};
+    return {visual, &visual->textures};
+}
+
+std::shared_ptr<const PreparedSkinVisual>
+PreparedModels::resolve_skin_visual(const std::string &source_asset, int32_t index) const {
     const auto *model = model_for_asset(source_asset);
     if (!model || index == 0)
         return {};
     const auto found = model->skins.find(index);
-    std::string problem_code;
+    std::string problem_code, problem_detail;
     if (found != model->skins.end() && !model->failed_skins.count(index)) {
         try {
             const auto prior_evictions = skin_cache_.evictions();
             const auto source = model->skin_sources.find(index);
             const auto *files = source == model->skin_sources.end() ? nullptr : source->second.get();
-            auto textures = skin_cache_.resolve_normalized(found->second, model->mesh, files);
+            const auto normal = model->skin_normals.find(index);
+            const std::string no_normals;
+            const auto &normal_path =
+                normal == model->skin_normals.end() ? no_normals : normal->second;
+            auto visual = skin_cache_.resolve_visual_normalized(
+                found->second, model->mesh, files, normal_path);
             if (skin_cache_.evictions() > prior_evictions && !warned_skin_eviction_) {
                 MW3_LOG(I,
                              "Prepared skin cache eviction: %zu bytes decoded, budget %zu, %zu evictions\n",
@@ -568,22 +583,27 @@ PreparedModels::resolve_skin(const std::string &source_asset, int32_t index) con
             }
             if (model->logged_skins.insert(index).second)
                 MW3_LOG(I, "Prepared skin selected: %s index %d\n", model->source_asset.c_str(), index);
-            return textures;
+            return visual;
         } catch (const std::exception &error) {
             const auto *problem = dynamic_cast<const platform::prepared::PackVisualError *>(&error);
             if (problem)
                 problem_code = problem->code;
+            if (model->skin_sources.count(index))
+                problem_detail = std::string(" (") + error.what() + ")";
             model->failed_skins.insert(index);
         }
     }
-    if (!model->warned_skin_fallback) {
-        if (!problem_code.empty()) {
+    if (!model->warned_skin_fallback || !problem_detail.empty()) {
+        if (!problem_code.empty() || !problem_detail.empty()) {
+            const auto prefix = problem_code.empty() ? std::string{} : problem_code + ": ";
             sdlfe::log::line(sdlfe::log::Level::warn,
-                            "%s: Prepared skin fallback: %s index %d missing or invalid; using primary\n",
-                            problem_code.c_str(), model->source_asset.c_str(), index);
+                            "%sPrepared skin fallback: %s index %d missing or invalid; "
+                            "using primary%s\n",
+                            prefix.c_str(), model->source_asset.c_str(), index,
+                            problem_detail.c_str());
         } else {
-            MW3_LOG(W, "Prepared skin fallback: %s index %d missing or invalid; using primary\n",
-                         model->source_asset.c_str(), index);
+            MW3_LOG(W, "Prepared skin fallback: %s index %d missing or invalid; using primary%s\n",
+                         model->source_asset.c_str(), index, problem_detail.c_str());
         }
         model->warned_skin_fallback = true;
     }
@@ -818,8 +838,12 @@ PreparedModelDraw PreparedModels::draw_impl(const platform::ModelDrawContext &co
         }
     }
     output.replace = true;
-    const auto skin_owner = resolve_skin(selected->source_asset, node->prepared_skin_index);
-    const auto &textures = skin_owner ? *skin_owner : selected->textures;
+    const auto skin = resolve_skin_visual(selected->source_asset, node->prepared_skin_index);
+    const std::shared_ptr<const platform::prepared::Textures> skin_owner =
+        skin ? std::shared_ptr<const platform::prepared::Textures>(skin, &skin->textures) : nullptr;
+    const auto &textures = skin ? skin->textures : selected->textures;
+    const auto &normals =
+        skin && !skin->normals.bindings.empty() ? skin->normals : selected->normals;
     for (size_t index = 0; index < selected->mesh.batches.size(); ++index) {
         const auto &batch = selected->mesh.batches[index];
         const auto &visibility = batch.visibility.empty() ? batch.owner : batch.visibility;
@@ -832,10 +856,13 @@ PreparedModelDraw PreparedModels::draw_impl(const platform::ModelDrawContext &co
         draw.texture = &textures.images.at(textures.bindings[index]);
         if (!skin_owner && index < selected->height_bindings.size())
             draw.height_binding = selected->height_bindings[index];
-        if (!selected->normals.bindings.empty()) {
-            const auto normal = selected->normals.bindings[index];
-            if (normal != platform::prepared::no_normal)
-                draw.normal = &selected->normals.images.at(normal);
+        if (!normals.bindings.empty()) {
+            const auto normal = normals.bindings[index];
+            if (normal != platform::prepared::no_normal) {
+                draw.normal = &normals.images.at(normal);
+                if (skin && &normals == &skin->normals)
+                    draw.normal_owner = skin_owner;
+            }
         }
         if (!skin_owner && selected->surface_materials && !selected->surface_materials->bindings.empty()) {
             const auto sm_index = selected->surface_materials->bindings[index];
