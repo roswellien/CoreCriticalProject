@@ -119,6 +119,9 @@ class PreparedSkinCache {
     std::size_t evictions() const { return evictions_; }
 
   private:
+    // Pack-backed callers must retain admissions while keys are cached.
+    // PreparedModels::Model::skin_sources owns every admission until after
+    // skin_cache_ is destroyed, preventing address reuse in entries_ and failed_.
     using CacheKey = std::tuple<std::string, std::string, const platform::prepared::PackFileSet *>;
     struct Entry {
         std::shared_ptr<const PreparedSkinVisual> visual;

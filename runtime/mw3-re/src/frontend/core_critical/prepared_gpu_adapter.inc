@@ -61,8 +61,9 @@ void emit_gpu_prepared(const PreparedBatchDraw &source,
       throw std::runtime_error("Nonfinite prepared projection");
   const auto geometry = prepared_geometry(*source.batch);
   const auto texture = prepared_texture(*source.texture, source.texture_owner);
-  const auto normal =
-      source.normal && lighting_.normals ? prepared_normal(*source.normal, source.normal_owner) : -1;
+  const auto normal = source.normal && lighting_.normals
+                          ? prepared_normal(*source.normal, source.normal_owner)
+                          : -1;
   if (geometry_mode_ == cc::geometry::Mode::cpu_reference) {
     // This deliberately slow oracle evaluates the same modern fog/material
     // policy and hardware clipping inputs, independently of the GPU stream.

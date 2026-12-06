@@ -632,7 +632,7 @@ static void check_pack_visuals(const std::string &rework_case = "") {
     // Exercise the real registered catalogue, lazy cache and draw for both LODs.
     if (rework_case.empty() || rework_case.rfind("skin_lod_normals_", 0) == 0) {
         for (const auto *name : {"pair", "legacy", "fallback", "fallback_far", "absent",
-                                 "absent_far", "bad", "bad_far", "bytes"}) {
+                                 "absent_far", "bad", "bad_far", "bad_hash", "warnings", "bytes"}) {
             if (!rework_case.empty() && rework_case != std::string("skin_lod_normals_") + name)
                 continue;
             reset_catalog();
@@ -644,6 +644,7 @@ static void check_pack_visuals(const std::string &rework_case = "") {
             if (test_case == "absent_far") absent_lod = 1;
             if (test_case == "bad") bad_lod = 0;
             if (test_case == "bad_far") bad_lod = 1;
+            if (test_case == "bad_hash" || test_case == "warnings") bad_lod = 0;
             const auto normal_lod_for = [&](int lod) {
                 if (missing_lod) return source_lod;
                 if (test_case == "legacy") return 0;
@@ -671,16 +672,38 @@ static void check_pack_visuals(const std::string &rework_case = "") {
                 // Albedo fixture is 2 x 1. Preserve BWNRM2 content validation.
                 bytes[52] = wrong_size ? 1 : 2;
                 if (!wrong_size) bytes += bytes.substr(bytes.size() - 4);
-                const auto hash = mw34::materials::normal_hash(bytes.data() + 68, bytes.size() - 68);
+                const auto hash =
+                    mw34::materials::normal_hash(bytes.data() + 68, bytes.size() - 68);
                 for (unsigned i = 0; i != 8; ++i) bytes[60 + i] = char(hash >> (i * 8));
                 return bytes;
             };
             review_store(document, "skin-normals", "near.nrm", normal_bytes(0xffff80ff));
             review_store(document, "skin-normals", "far.nrm", normal_bytes(0xffff0080));
-            review_store(document, "skin-normals", "bad.nrm", normal_bytes(0xffff80ff, true));
+            auto bad_normal = normal_bytes(0xffff80ff, test_case != "bad_hash");
+            if (test_case == "bad_hash") bad_normal.back() ^= 1;
+            review_store(document, "skin-normals", "bad.nrm", bad_normal);
             sdlfe::CoreCriticalAssets options;
             std::vector<std::string> messages;
-            register_selected_pack_visuals(directory.string(), {"skin-normals"}, {}, options, messages);
+            register_selected_pack_visuals(
+                directory.string(), {"skin-normals"}, {}, options, messages);
+            if (test_case == "warnings") {
+                // Each new model cache reports its own decode refusal. More than
+                // ten failures must survive the shared MW3_LOG call-site limit.
+                for (int attempt = 0; attempt != 12; ++attempt) {
+                    cc_mw3_re::PreparedModels refused(options);
+                    prepared_fixture::DonorTree tree("", false);
+                    tree.asset->name = "mech_authored.flt";
+                    tree.controls.at("panel")->prepared_skin_index = -2;
+                    const auto warning =
+                        capture_visual_warning([&] { refused.draw(tree.context()); });
+                    require(warning.find("normal-map/albedo dimensions mismatch") !=
+                                std::string::npos,
+                            "Pack skin decode warning was suppressed");
+                    require(capture_visual_stderr([&] { refused.draw(tree.context()); }).empty(),
+                            "Cached pack skin failure logged twice");
+                }
+                continue;
+            }
             const auto &record = platform::prepared::configured_skin_catalog()->front();
             for (int lod = 0; lod != 2; ++lod) {
                 const int normal_lod = normal_lod_for(lod);
@@ -700,15 +723,21 @@ static void check_pack_visuals(const std::string &rework_case = "") {
                 const auto primary = loaded.draw(tree.context());
                 tree.controls.at("panel")->prepared_skin_index = -2;
                 cc_mw3_re::PreparedModelDraw selected;
-                const auto warning = capture_visual_stderr([&] { selected = loaded.draw(tree.context()); });
+                const auto warning =
+                    capture_visual_stderr([&] { selected = loaded.draw(tree.context()); });
                 require(selected.batches.size() == 1, "Skin normal fixture did not draw");
                 const auto &batch = selected.batches[0];
                 if (lod == bad_lod) {
-                    require(!batch.texture_owner && batch.normal == primary.batches[0].normal &&
-                                warning.find("normal-map/albedo dimensions mismatch") != std::string::npos,
-                            "Bad skin normals were not refused with a clear dimensions message");
+                    const auto problem = test_case == "bad_hash"
+                        ? "normal-map content hash mismatch"
+                        : "normal-map/albedo dimensions mismatch";
+                    require(!batch.texture_owner && !batch.normal_owner &&
+                                batch.normal == primary.batches[0].normal &&
+                                warning.find(problem) != std::string::npos,
+                            "Bad skin normals were not refused with a clear message");
                 } else if (lod == absent_lod) {
-                    require(batch.texture_owner && batch.normal == primary.batches[0].normal,
+                    require(batch.texture_owner && !batch.normal_owner &&
+                                batch.normal == primary.batches[0].normal,
                             "Skin without normals did not retain model normals");
                 } else {
                     const int normal_lod = normal_lod_for(lod);

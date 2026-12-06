@@ -1401,6 +1401,19 @@ void check_gpu_prepared_skin_eviction(SDL_Window *window, sdlfe::RendererBackend
     context.cx = context.cy = 32;
     auto renderer = make_check_renderer(window, backend, {}, options);
     renderer->set_viewport(0, 0, 64, 64);
+    panel->prepared_skin_index = -2;
+    renderer->mission_changed({});
+    std::size_t preloaded_normals = 0;
+    for (const auto handle :
+         cc_mw3_re::testing::preload_test_state(*renderer).completed_texture_handles)
+        if (cc_mw3_re::testing::is_texture_gpu_resident(*renderer, handle) &&
+            cc_mw3_re::testing::texture_source(*renderer, handle) ==
+                mw34::vkscene::TextureSource::normal)
+            ++preloaded_normals;
+    require(preloaded_normals == 2,
+            "Mission preload omitted the selected skin normal from resident texture memory");
+    // Retain the warmed slots: the eviction checks below also verify preload
+    // attached skin ownership, so both warmed planes retire with their skin.
     cc_mw3_re::testing::set_skin_cache_budget(*renderer, 1);
     renderer->clear(true, 0, 0, 0);
     // Skin 1, then 2 (evicting 1), then 1 again (evicting 2, possibly reusing its

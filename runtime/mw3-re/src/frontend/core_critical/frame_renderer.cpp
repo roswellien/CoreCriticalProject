@@ -2764,7 +2764,8 @@ private:
       }
       it = prepared_skin_owners_.erase(it);
     }
-    for (auto it = prepared_skin_normal_owners_.begin(); it != prepared_skin_normal_owners_.end();) {
+    for (auto it = prepared_skin_normal_owners_.begin();
+         it != prepared_skin_normal_owners_.end();) {
       if (!it->second.expired()) {
         ++it;
         continue;
@@ -3472,7 +3473,7 @@ private:
               }
               preload_texture_handle(handle, PreloadTextureStage::prepared, pending_receipts);
             }
-          // A selected skin replaces the primary albedos at draw time. Resolve it
+          // A selected skin replaces primary albedo and optional normals. Resolve it
           // through the same skin cache and prepared texture slots the draw uses,
           // so its first appearance reuses these uploads. A missing or invalid
           // skin resolves to nothing and draws the primary set warmed above.
@@ -3481,13 +3482,15 @@ private:
             for (const auto skin_index : selected_skins->second) {
               if (renderer_->preload_stopped())
                 break;
-              std::shared_ptr<const ::platform::prepared::Textures> skin;
+              std::shared_ptr<const PreparedSkinVisual> visual;
               {
                 mw34::timing::ScopedDuration cpu_timer(prepared_cpu_target);
-                skin = prepared_.resolve_skin(asset, skin_index);
+                visual = prepared_.resolve_skin_visual(asset, skin_index);
               }
-              if (!skin)
+              if (!visual)
                 continue;
+              const std::shared_ptr<const ::platform::prepared::Textures> skin(
+                  visual, &visual->textures);
               std::set<std::uint32_t> bound_images(skin->bindings.begin(), skin->bindings.end());
               for (const auto image_index : bound_images) {
                 if (renderer_->preload_stopped())
@@ -3499,6 +3502,23 @@ private:
                 }
                 preload_texture_handle(handle, PreloadTextureStage::prepared, pending_receipts);
                 ++albedos;
+              }
+              if (lighting_.enabled && lighting_.normals) {
+                const auto &bindings = visual->normals.bindings;
+                const std::set<std::uint32_t> bound_normals(bindings.begin(), bindings.end());
+                for (const auto normal_index : bound_normals) {
+                  if (renderer_->preload_stopped())
+                    break;
+                  if (normal_index == ::platform::prepared::no_normal)
+                    continue;
+                  int32_t handle;
+                  {
+                    mw34::timing::ScopedDuration cpu_timer(prepared_cpu_target);
+                    handle = prepared_normal(visual->normals.images.at(normal_index), skin);
+                  }
+                  preload_texture_handle(handle, PreloadTextureStage::prepared, pending_receipts);
+                  ++normals;
+                }
               }
             }
         }

@@ -64,7 +64,9 @@ class PreparedModels {
     const ::platform::prepared::Image *named_texture(const char *name) const;
     PreparedTextureResources
     resources_for_assets(const std::vector<std::string> &source_assets) const;
-    // Also used by a future mission preloader; draw uses the identical cache.
+    // Mission preload and draw share the decoded visual and its ownership.
+    std::shared_ptr<const PreparedSkinVisual>
+    resolve_skin_visual(const std::string &source_asset, int32_t index) const;
     std::shared_ptr<const ::platform::prepared::Textures>
     resolve_skin(const std::string &source_asset, int32_t index) const;
     void clear_skin_cache() const {
@@ -102,8 +104,6 @@ class PreparedModels {
         std::shared_ptr<::mw34::materials::SurfaceMaterialPack> surface_materials;
         std::vector<std::shared_ptr<const ::mw34::materials::HeightBinding>> height_bindings;
     };
-    std::shared_ptr<const PreparedSkinVisual>
-    resolve_skin_visual(const std::string &source_asset, int32_t index) const;
     void disable_pack_model(const Model &, const std::exception &) const;
     PreparedModelDraw draw_impl(const ::platform::ModelDrawContext &, bool, bool) const;
     std::optional<::platform::prepared::Matrix> donor_headlight_socket_impl(
