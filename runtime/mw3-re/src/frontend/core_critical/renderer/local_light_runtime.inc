@@ -780,6 +780,9 @@ std::array<float, 12> local_camera_{};
 bool local_active_{};
 double local_time_{};
 std::uint64_t local_observations_{}, local_native_peak_{}, local_packet_peak_{};
+// Weapon-glow draws left out because a vertex couldn't be placed (#859). Producer thread
+// only, like the counters above; never reset, so each texture warns once per run.
+mw34::effects::SkipReport local_skips_;
 
 void local_lights_load() {
   if (!bridge_config_.effect_lights) {
@@ -1047,9 +1050,23 @@ void local_lights_observe(const TLVertex *vertices, int count,
   std::vector<mw34::effects::Point> points;
   points.reserve(static_cast<size_t>(count));
   for (int i = 0; i < count; ++i) {
-    points.push_back(mw34::effects::reconstruct(
+    mw34::effects::Point point{};
+    const auto failure = mw34::effects::try_reconstruct(
         vertices[i].sx, vertices[i].sy, vertices[i].sz, local_projection_,
-        local_camera_));
+        local_camera_, point);
+    if (failure != mw34::effects::PlaceFailure::none) {
+      // One unplaceable vertex leaves this draw's glow out instead of ending the
+      // game (#859); the warning names the texture so the cause can be found.
+      const std::string &texture_name = textures_[state.texture].name;
+      if (local_skips_.first(texture_name))
+        MW3_LOG(W, "%s",
+                mw34::effects::skip_message("weapon-glow", texture_name, i, count,
+                                            vertices[i].sx, vertices[i].sy,
+                                            vertices[i].sz, failure)
+                    .c_str());
+      return;
+    }
+    points.push_back(point);
   }
   local_observed_.observe(it->second, points, local_time_);
   ++local_observations_;
@@ -1104,10 +1121,12 @@ void local_lights_report() {
   }
   MW3_LOG(
       I,
-      "[LOCAL_LIGHTS] observations=%llu native_peak=%llu packet_peak=%llu\n",
+      "[LOCAL_LIGHTS] observations=%llu native_peak=%llu packet_peak=%llu "
+      "skipped=%llu\n",
       static_cast<unsigned long long>(local_observations_),
       static_cast<unsigned long long>(local_native_peak_),
-      static_cast<unsigned long long>(local_packet_peak_));
+      static_cast<unsigned long long>(local_packet_peak_),
+      static_cast<unsigned long long>(local_skips_.count()));
   MW3_LOG(I, "[NATIVE_FIXTURES] observations=%llu rejected=%llu vehicle_pending=%llu\n",
       (unsigned long long)fixture_observations_, (unsigned long long)fixture_rejections_,
       (unsigned long long)fixture_vehicle_pending_);
