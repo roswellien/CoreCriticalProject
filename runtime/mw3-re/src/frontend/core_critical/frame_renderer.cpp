@@ -31,6 +31,7 @@
 #include "renderer/terrain_albedo.hpp"
 #include "renderer/effect_light_observations.hpp"
 #include "renderer/lens_flare.hpp"
+#include "renderer/soft_sprite_edges.hpp"
 #include "renderer/effect_lighting_stage.inc"
 #include "renderer/geometry/reference.hpp"
 #include "renderer/headlight_original_binding.hpp"
@@ -1581,6 +1582,10 @@ public:
         static_cast<unsigned long long>(quality.fxaa_passes),
         static_cast<unsigned long long>(quality.anisotropic_samplers),
         static_cast<unsigned long long>(quality.mip_levels));
+    // Retired renderers' copies are not added: the count shows whether soft
+    // sprite edges (#892) ran at all, not an exact total.
+    MW3_LOG(I, "[SOFT_EDGES] depth_copies=%llu\n",
+            static_cast<unsigned long long>(renderer_->soft_depth_copy_count));
     const auto assets = asset_statistics();
     if (lighting_.normals)
       MW3_LOG(
@@ -2490,6 +2495,15 @@ private:
     draw.push.mode[0] = 2 | (draw.texture >= 0 ? 4 : 0) | (state.fog ? 16 : 0);
     if (sharp)
       draw.push.mode[0] |= 64;
+    // Effect sprites fade where they meet a surface (#892); vk_scene copies the
+    // depth they need and drops the flag where it cannot.
+    if (state.texture >= 0) {
+      const mw34::soft_edges::SpriteDraw sprite{
+          hud,         sharp,          state.blend,    state.depth_write,
+          state.additive, state.multiply, state.brighten, state.subtract,
+          textures_.at(std::size_t(state.texture)).name};
+      draw.push.mode[0] |= mw34::soft_edges::flags_for(sprite);
+    }
     constexpr unsigned texture = 2U << 8;
     constexpr unsigned diffuse = 0;
     draw.push.mode[1] = draw.texture < 0     ? 2 | diffuse

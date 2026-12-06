@@ -20,7 +20,16 @@ layout(location=0) out vec4 result;
 // Normally mode.y/z hold colour/alpha operations. With tint, mode.y packs RGB8
 // and mode.z stores the float weight; bit 512 retains textured alpha selection.
 // mode.w alpha function | reference << 8.
+#ifdef MW34_SOFT_EDGES
+// softEdge: x the camera's near plane in world units, y the fade distance (#892).
+layout(push_constant) uniform Push {
+    vec4 target; vec4 fogColor; vec4 factor; uvec4 mode; vec4 radialProjection; vec4 softEdge;
+} draw;
+// The scene depth copied before effect sprites, at the render size.
+layout(set=1,binding=0) uniform sampler2D softEdgeDepth;
+#else
 layout(push_constant) uniform Push { vec4 target; vec4 fogColor; vec4 factor; uvec4 mode; } draw;
+#endif
 vec4 diffuse, specular, texel;
 vec4 argument(uint a) {
     vec4 v;
@@ -94,6 +103,24 @@ void shadeScene() {
                     (f == 5u && alpha > r) || (f == 6u && alpha != r) || (f == 7u && alpha >= r);
         if (!pass) discard;
     }
+#ifdef MW34_SOFT_EDGES
+    // Soft sprite edges (#892, soft_sprite_edges.hpp): an effect sprite fades
+    // over the last few metres before the surface behind it instead of
+    // cutting off. Depth is near / distance (reversed). Scene depth 0 behind
+    // the sprite is the cleared sky: nothing to meet.
+    if ((flags & 1024u) != 0u && draw.softEdge.x > 0.0 && draw.softEdge.y > 0.0 &&
+        gl_FragCoord.z > 0.0) {
+        float sceneDepth = texelFetch(softEdgeDepth, ivec2(gl_FragCoord.xy), 0).r;
+        if (sceneDepth > 0.0) {
+            float spriteDistance = draw.softEdge.x / gl_FragCoord.z;
+            float sceneDistance = draw.softEdge.x / sceneDepth;
+            float remaining = clamp((sceneDistance - spriteDistance) / draw.softEdge.y, 0.0, 1.0);
+            // Added light fades through its colour; blended sprites through alpha.
+            if ((flags & 2048u) != 0u) rgb *= remaining;
+            else alpha *= remaining;
+        }
+    }
+#endif
     result = vec4(rgb, alpha);
 }
 

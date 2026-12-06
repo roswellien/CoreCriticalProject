@@ -170,7 +170,11 @@ void check_device_fault_print() {
 #endif
 }
 
+}  // namespace
+#include "renderer/soft_sprite_edges.hpp"
+namespace {
 #include "local_light_checks.inc"
+#include "soft_edge_checks.inc"
 #include "native_fixture_checks.inc"
 #include "owned_rigid_capture_checks.inc"
 
@@ -6101,6 +6105,7 @@ int main(int argc, char **argv) {
   int result = 0;
   try {
     check_local_light_core();
+    check_soft_sprite_edges();
     check_native_fixture_core();
     check_native_fixture_sources_core();
     check_renderer_bridge_config();
