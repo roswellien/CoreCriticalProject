@@ -375,7 +375,7 @@ void check_local_light_core() {
     obs.observe(fire, {{4.0f, 0.0f, 0.0f}}, 0.0);
     const auto first = obs.fire_glows(0.0);
     require(first.size() == 1, "one glow per fire");
-    require(fabs(first[0].power - 0.25f) < 1e-5 && first[0].light_radius == 28.0f,
+    require(fabs(first[0].power - 0.075f) < 1e-5 && first[0].light_radius == 28.0f,
             "glow carries the fire light's strength and reach");
     // The first sprite expires; a new one appears a little to the side.
     obs.observe(fire, {{4.0f, 0.0f, 0.0f}}, 0.15);

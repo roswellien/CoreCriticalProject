@@ -128,7 +128,7 @@ struct WorldGlow {
   std::array<float, 3> position; // world units
   std::array<float, 3> color;
   float light_radius; // how far its light reaches, world units
-  float power;        // its light strength; a steady fire is 0.25, a blast 0.4
+  float power;        // its light strength; a steady fire is 0.075, a blast 0.12
 };
 
 // The glow is this fraction of the light's reach: a fire lighting 28 units
