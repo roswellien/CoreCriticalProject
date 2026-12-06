@@ -74,14 +74,15 @@ inline Point reconstruct(float x, float y, float depth, const std::array<float, 
 // player's log names the texture and the bad vertex values.
 inline std::string skip_message(const char *site, const std::string &texture, int vertex,
                                 int count, float x, float y, float depth, PlaceFailure why) {
-    char text[512];
-    std::snprintf(text, sizeof(text),
-                  "Effect lights: warning: skipped a draw the effect lighting can't place "
-                  "(site %s, texture %s, vertex %d of %d: sx %g sy %g sz %g; %s); its effect "
-                  "light is left out (logged once per texture)\n",
-                  site, texture.c_str(), vertex, count, static_cast<double>(x),
-                  static_cast<double>(y), static_cast<double>(depth), place_failure_name(why));
-    return text;
+    // Only the numbers go through a fixed buffer; the texture name is appended as a
+    // string, so a long name can never cut off the failure kind or the newline.
+    char values[160];
+    std::snprintf(values, sizeof(values), "vertex %d of %d: sx %g sy %g sz %g", vertex, count,
+                  static_cast<double>(x), static_cast<double>(y), static_cast<double>(depth));
+    return std::string("Effect lights: warning: skipped a draw the effect lighting can't place "
+                       "(site ") +
+           site + ", texture " + texture + ", " + values + "; " + place_failure_name(why) +
+           "); its effect light is left out (logged once per texture)\n";
 }
 
 // Counts skipped draws and remembers which keys (textures) were already logged. Holds no
