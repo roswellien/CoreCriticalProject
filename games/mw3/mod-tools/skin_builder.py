@@ -74,8 +74,7 @@ def inside(root, relative):
 
 
 def read_payload(path):
-    for component in (path, *path.parents):
-        require(not pack_builder._is_link(component), path, "symbolic link or junction refused")
+    require(not pack_builder._is_link(path), path, "symbolic link or junction refused")
     require(
         path.is_file() and path.stat().st_size <= 512 * 1024**2,
         path.name,
@@ -97,9 +96,10 @@ def fresh_output(output, inputs=()):
             pack_builder.check_output_location(source, output, allow_parent=False)
     missing_parents = []
     parent = output.parent
-    while not parent.exists():
+    while not parent.exists() and parent != parent.parent:
         missing_parents.append(parent)
         parent = parent.parent
+    require(parent.exists(), output, "output root does not exist")
     created_parents = []
     try:
         for parent in reversed(missing_parents):
@@ -189,6 +189,13 @@ def export_template(source, target, output, *, prepared=None, skin=None):
             "source",
             "use pack/library or two explicit prepared LOD pairs",
         )
+        for pair in prepared:
+            for path in pair:
+                require(
+                    not pack_builder._is_link(Path(path).parent),
+                    path,
+                    "symbolic link or junction refused",
+                )
         pairs = [
             (read_payload(Path(mesh)), read_payload(Path(texture)), "BWNRM2")
             for mesh, texture in prepared

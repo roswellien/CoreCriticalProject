@@ -406,6 +406,27 @@ class SkinBuilderTests(unittest.TestCase):
             skins.import_skin(self.project, "mech-model:walker", existing / "new" / "output")
         self.assertEqual(list(existing.iterdir()), [])
 
+    def test_output_refuses_missing_filesystem_root(self):
+        output = self.root / "missing-root" / "output"
+        visited = {}
+
+        def missing(path):
+            # Model an unmounted drive on every platform, stopping the old loop
+            # before it can consume unbounded memory at the missing root.
+            visited[path] = visited.get(path, 0) + 1
+            self.assertLessEqual(
+                visited[path], 2, "output parent walk repeated the filesystem root"
+            )
+            return False
+
+        with (
+            patch.object(Path, "exists", missing),
+            self.assertRaisesRegex(ValueError, "output root does not exist"),
+            skins.fresh_output(output),
+        ):
+            self.fail("missing output root accepted")
+        self.assertFalse(output.parent.exists())
+
     def test_subfolder_normal_paths(self):
         document = json.loads(self.project.read_text())
         (self.project_dir / "paint").mkdir()
@@ -465,6 +486,28 @@ class SkinBuilderTests(unittest.TestCase):
                             self.root / "linked-output",
                             prepared=prepared,
                         )
+
+    def test_inputs_below_linked_ancestor_are_accepted(self):
+        linked = self.root / "linked-ancestor"
+        self.make_link(linked, self.root, directory=True)
+        for index, source in enumerate((linked / "source", linked / "packs" / self.archive.name)):
+            with self.subTest(source=source):
+                project = skins.export_template(
+                    source, "mech-model:walker", self.root / f"ancestor-export-{index}"
+                )
+                self.assertEqual(project["provider"], "walker-model")
+        skins.import_skin(
+            linked / "paint" / "skin-project.json",
+            "mech-model:walker",
+            self.root / "ancestor-import",
+        )
+        prepared = [
+            [linked / "source" / f"walker-lod{i}.{suffix}" for suffix in ("bwmesh", "bwtex")]
+            for i in (0, 1)
+        ]
+        skins.export_template(
+            None, "mech-model:walker", self.root / "ancestor-prepared", prepared=prepared
+        )
 
     def test_normal_and_albedo_budgets_are_independent(self):
         document = json.loads(self.project.read_text())
