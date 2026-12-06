@@ -158,8 +158,11 @@ void register_pack_visuals(const std::string &library, const std::vector<std::st
                 if (wins[slot]) {
                     found->textures[slot] = visual.files.at("textures");
                     found->pack_files[slot] = binding.files;
-                    if (visual.files.count("normals"))
-                        found->normals[slot] = visual.files.at("normals");
+                    // A won slot always starts empty, but clearing it keeps a skin without
+                    // normals on the model's normals even if that invariant changes.
+                    const auto normals = visual.files.find("normals");
+                    found->normals[slot] =
+                        normals == visual.files.end() ? std::string{} : normals->second;
                     skin_owners[index][slot] = binding.pack;
                 }
             }

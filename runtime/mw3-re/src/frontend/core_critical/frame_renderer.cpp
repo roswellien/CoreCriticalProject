@@ -2163,9 +2163,17 @@ private:
       const std::shared_ptr<const ::platform::prepared::Textures> &owner = {}) {
     auto found = prepared_normals_.find(&image);
     const auto prior_owner = prepared_skin_normal_owners_.find(&image);
-    // Cache eviction can reuse an image address before the current scene ends.
-    if (found != prepared_normals_.end() && prior_owner != prepared_skin_normal_owners_.end() &&
-        prior_owner->second.lock() != owner) {
+    // Cache eviction can reuse an image address before the current scene ends. An expired
+    // skin owner means the cached slot holds an evicted skin's pixels, so it is retired even
+    // when the caller is a model normal (null owner); comparing two null owners would
+    // otherwise treat the stale slot as a match.
+    const auto prior_skin = prior_owner == prepared_skin_normal_owners_.end()
+                                ? nullptr
+                                : prior_owner->second.lock();
+    const bool stale_skin_slot = found != prepared_normals_.end() &&
+                                 prior_owner != prepared_skin_normal_owners_.end() &&
+                                 (!prior_skin || prior_skin != owner);
+    if (stale_skin_slot) {
       retiring_skin_textures_.push_back(found->second);
       prepared_normals_.erase(found);
       prepared_skin_normal_owners_.erase(prior_owner);
