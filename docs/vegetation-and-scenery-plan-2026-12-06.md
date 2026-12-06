@@ -67,15 +67,24 @@ Limits of the count: an object using an unrelated texture would be missed, and
 each operation's world is shared by its missions and Instant Action maps.
 
 The installed 1.2 archives match the 293 inventoried nodes and 15 example
-layouts. The large Operation 1 dry tree has seven slot sets across 28
-placements, including one Instant Action-only set. Each has a near mesh, a
-far billboard, a separate blob shadow, a stump and eight rigid debris parts.
-The three Training shrub placements use slot 50, which the first placement
-export omitted. Operation 3's 23 placements use different model slots in the
-staged 1.0 archive. Use the effective archive read by the runtime for each
-binding, including any compatibility edits. The Operation 3 shared reader
-contains `c3_trees.zrd`, which selects `tree**` and controls debris motion.
-Mission-specific visibility still needs live native checks.
+layouts. A native loader probe also matched the placement subtrees and
+published the requested world source identities. The large Operation 1 dry
+tree has seven slot sets across 28 placements, including one Instant
+Action-only set. Each set has a near mesh, a far billboard, a separate blob
+shadow, a stump and eight rigid debris parts. The first prototype covers 77
+replacement slots and leaves the seven blob-shadow slots alone.
+
+The three Training shrub placements use slot 50. Their translations are on
+their child nodes, so a zero position in the placement export is insufficient
+to identify baked geometry. All eight Operation 1 shrub-on-rock placements
+have baked positions and need an owner decision before replacement authoring.
+
+Operation 3's 23 placements use different model slots in the staged 1.0
+archive. The existing observer withholds identities when the compatibility
+hook transforms a 1.0 archive, so target the installed 1.2 archive first.
+The Operation 3 shared reader contains `c3_trees.zrd`, which selects `tree**`
+and controls debris motion. Mission-specific visibility still needs live
+native checks.
 
 ## Part 1: upgraded original trees and shrubs
 
