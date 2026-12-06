@@ -351,6 +351,87 @@ void check_local_light_core() {
     require(obs.size() == 0, "obs cleared");
   }
 
+  // --- Part 2b: one fire drawn as several sprites is one light (#882) ---
+  {
+    ObservedLights obs;
+    Emitter fire{};
+    fire.kind = 6;
+    fire.radius = 28.0f;
+    fire.intensity = 2.5f;
+    fire.lifetime = 1.0f;
+    fire.color = {1.0f, 0.42f, 0.08f};
+    // Three sprites of one fire, a few units apart, and a second fire far away.
+    obs.observe(fire, {{0.0f, 0.0f, 0.0f}}, 0.0);
+    obs.observe(fire, {{4.0f, 0.0f, 0.0f}}, 0.0);
+    obs.observe(fire, {{2.0f, 6.0f, 0.0f}}, 0.0);
+    obs.observe(fire, {{100.0f, 0.0f, 0.0f}}, 0.0);
+    require(obs.size() == 4, "fire sprites observed separately");
+    auto fires = obs.candidates(0.0);
+    require(fires.size() == 2, "nearby fire sprites share one light");
+    // A burning fire (reach 28): 2.5 catalog strength * 0.2 = 0.5, below sunlight (0.85..1.35).
+    require(fabs(fires[0].light.color[3] - 0.5f) < 1e-5,
+            "merged fire strength is one sprite's, not the sum");
+    require(fabs(fires[1].light.color[3] - 0.5f) < 1e-5, "far fire strength");
+    // An explosion flash (reach 45, strength 4) stays at the 0.03 gain: 0.12.
+    {
+      ObservedLights blast;
+      Emitter nuke = fire;
+      nuke.radius = 45.0f;
+      nuke.intensity = 4.0f;
+      blast.observe(nuke, {{0.0f, 0.0f, 0.0f}}, 0.0);
+      const auto flash = blast.candidates(0.0);
+      require(flash.size() == 1 && fabs(flash[0].light.color[3] - 0.12f) < 1e-5,
+              "an explosion flash is dimmed more than a burning fire");
+    }
+    require(fabs(fires[0].light.start[0] - 2.0f) < 1e-5 &&
+                fabs(fires[0].light.start[1] - 2.0f) < 1e-5,
+            "merged fire sits in the middle of its sprites");
+    require(fires[0].light.end[0] == fires[0].light.start[0] &&
+                fires[0].light.end[1] == fires[0].light.start[1] &&
+                fires[0].light.end[2] == fires[0].light.start[2] &&
+                fires[0].light.end[3] == 0,
+            "merged fire stays a point light");
+    require(fabs(fires[1].light.start[0] - 100.0f) < 1e-5, "far fire keeps its place");
+    // A fire spread out in a chain, each sprite within the merge distance (14)
+    // of the next but the ends 40 apart, is still one fire, seen in any order.
+    for (const vector<Point> &order :
+         {vector<Point>{{0.0f, 0.0f, 0.0f}, {20.0f, 0.0f, 0.0f}, {10.0f, 0.0f, 0.0f},
+                        {30.0f, 0.0f, 0.0f}, {40.0f, 0.0f, 0.0f}},
+          vector<Point>{{40.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f}, {30.0f, 0.0f, 0.0f},
+                        {20.0f, 0.0f, 0.0f}, {10.0f, 0.0f, 0.0f}}}) {
+      ObservedLights chain;
+      for (const Point &sprite : order)
+        chain.observe(fire, {sprite}, 0.0);
+      const auto chained = chain.candidates(0.0);
+      require(chained.size() == 1 && fabs(chained[0].light.start[0] - 20.0f) < 1e-4 &&
+                  fabs(chained[0].light.color[3] - 0.5f) < 1e-5,
+              "a chain of fire sprites is one fire whatever the order");
+    }
+    // The ranker rejects malformed lights, so this also proves the merged light is valid.
+    Uniform ranked = rank_frame_lights(fires, Point{0.0f, 0.0f, 0.0f}, 64, 16);
+    require(ranked.params[0] == 2, "merged fire lights rank");
+
+    // A weapon flash of the same strength keeps its full catalog strength.
+    Emitter flash = fire;
+    flash.kind = 2;
+    ObservedLights weapon;
+    weapon.observe(flash, {{0.0f, 0.0f, 0.0f}}, 0.0);
+    weapon.observe(flash, {{4.0f, 0.0f, 0.0f}}, 0.0);
+    auto flashes = weapon.candidates(0.0);
+    require(flashes.size() == 2 && fabs(flashes[0].light.color[3] - 2.5f) < 1e-5,
+            "weapon lights are not merged or dimmed");
+
+    // A weapon impact flash is dimmed to 0.3 of its catalog strength, not merged.
+    Emitter impact = fire;
+    impact.kind = 5;
+    ObservedLights impacts;
+    impacts.observe(impact, {{0.0f, 0.0f, 0.0f}}, 0.0);
+    impacts.observe(impact, {{4.0f, 0.0f, 0.0f}}, 0.0);
+    auto impact_lights = impacts.candidates(0.0);
+    require(impact_lights.size() == 2 && fabs(impact_lights[0].light.color[3] - 0.75f) < 1e-5,
+            "impact flashes are dimmed but not merged");
+  }
+
   // --- Part 3: Beam kind 1 ---
   {
     ObservedLights obs;
@@ -405,8 +486,9 @@ void check_local_light_core() {
     list.list[0].data = &data;
     const auto before = data;
     const auto lights = collect_native_lights(list);
-    require(lights.size() == 1 && lights[0].light.color[3] == 1,
-            "Ambient-only native light discarded");
+    // Ambient 1 counts, at the game-light gain of 0.2 (#882).
+    require(lights.size() == 1 && std::fabs(lights[0].light.color[3] - 0.2f) < 1e-6f,
+            "Ambient-only native light discarded or not dimmed");
     require(!std::memcmp(before.raw, data.raw, sizeof data.raw),
             "Ambient light collection mutated native data");
     data.put<float>(0x9c, std::numeric_limits<float>::max());
