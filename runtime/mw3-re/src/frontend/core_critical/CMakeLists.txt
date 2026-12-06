@@ -32,6 +32,9 @@ endfunction()
 
 mw3_cc_shader(d3d_scene_vert d3d_scene.vert)
 mw3_cc_shader(d3d_scene_frag d3d_scene.frag)
+# Unlit TL sprites, with soft edges against the scene depth (#892). Model
+# draws keep d3d_scene_frag: their layout has no soft-edge set.
+mw3_cc_shader(soft_scene_frag d3d_scene.frag -DMW34_SOFT_EDGES=1)
 mw3_cc_shader(effect_scene_frag sun_scene.frag -DMW34_EFFECT_LIGHTING=1)
 mw3_cc_shader(light_cull_tiled_comp light_cull_tiled.comp)
 mw3_cc_shader(test_gpu_hang_comp test_gpu_hang.comp)

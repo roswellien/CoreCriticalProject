@@ -25,6 +25,7 @@
 #include "buffer_reserve.hpp"
 #include "camera_history.hpp"
 #include "d3d_scene_frag.h"
+#include "soft_scene_frag.h"
 #include "d3d_scene_vert.h"
 #include "draw_emissions.hpp"
 #include "effect_lighting_settings.hpp"
@@ -54,6 +55,7 @@
 #include "platform/wsi_surface.hpp"
 #include "platform/wsi_win32_dxgi.hpp"
 #include "preload_budget.hpp"
+#include "soft_sprite_edges.hpp"
 #include "renderer_bridge_config.hpp"
 #include "resource_timing.hpp"
 #include "shadow_anchor.hpp"
@@ -165,8 +167,13 @@ static_assert(sizeof(Push) == 64);
 struct TlPush {
   Push base;
   std::array<float, 4> radial_projection;
+  // Effect sprites (#892): x the camera's near plane in world units and y the
+  // fade distance, zero unless the draw keeps kSoftEdgeFlag; z the fireball
+  // brightness, read only with kFireballFlag.
+  std::array<float, 4> soft_edge;
 };
-static_assert(sizeof(TlPush) == 80 && offsetof(TlPush, radial_projection) == 64);
+static_assert(sizeof(TlPush) == 96 && offsetof(TlPush, radial_projection) == 64 &&
+              offsetof(TlPush, soft_edge) == 80);
 using ModelVertex = cc::geometry::Vertex;
 static_assert(sizeof(ModelVertex) == 32);
 struct ModelGeometry {
@@ -1327,6 +1334,7 @@ public:
     scene_pending = true;
   }
   std::uint64_t fxaa_passes{}, af_samplers{}, mip_levels_uploaded{}, menu_ripple_passes{};
+  std::uint64_t soft_depth_copy_count{}; // depth copies for soft sprite edges (#892)
   void set_lens_flare_sky(bool enabled) {
     flare_sky_requested_ = enabled && bridge_config.lens_flare;
     flare_sky_generation_ = 0;
@@ -2669,6 +2677,15 @@ private:
       if (world_scene_prepared)
         world_shadow_recorded = true;
     }
+    // Unlit draws always have the soft-edge depth copy bound, so it must be in
+    // a readable layout even before its first copy (#892).
+    if (softDepthImage.image && softDepthLayout == VK_IMAGE_LAYOUT_UNDEFINED) {
+      barrier(softDepthImage.image, VK_IMAGE_LAYOUT_UNDEFINED,
+              VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, 0, VK_ACCESS_SHADER_READ_BIT,
+              VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+              VK_IMAGE_ASPECT_DEPTH_BIT);
+      softDepthLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    }
     VkRenderPassBeginInfo rb{};
     rb.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
     rb.renderPass = renderPass;
@@ -2680,6 +2697,49 @@ private:
     VkDeviceSize zero = 0;
     f.vkCmdBindVertexBuffers(cmd, 0, 1, &vertexBuffer.buffer, &zero);
     VkBuffer boundVertices = vertexBuffer.buffer;
+    // Soft sprite edges (#892): only the ordinary full-resolution world pass
+    // has a depth copy that matches what it draws.
+    const bool soft_edges_possible = softDepthSet && !recording_backdrop &&
+        reconstruction_stage == ReconstructionStage::normal && s.has_depth && !s.hud &&
+        !s.frontend_canvas && !s.guest_surface_write;
+    bool soft_depth_current = false; // the copy holds every depth written so far
+    unsigned soft_depth_copies = 0;
+    const auto copy_soft_depth = [&] {
+      f.vkCmdEndRenderPass(cmd);
+      barrier(depthImage.image, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+              VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+              VK_ACCESS_TRANSFER_READ_BIT, VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
+              VK_PIPELINE_STAGE_TRANSFER_BIT, VK_IMAGE_ASPECT_DEPTH_BIT);
+      barrier(softDepthImage.image, softDepthLayout, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+              VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+              VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+              VK_IMAGE_ASPECT_DEPTH_BIT);
+      VkImageCopy region{};
+      region.srcSubresource = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0, 1};
+      region.dstSubresource = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0, 1};
+      region.extent = {rw, rh, 1};
+      f.vkCmdCopyImage(cmd, depthImage.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                       softDepthImage.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+      barrier(depthImage.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+              VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, VK_ACCESS_TRANSFER_READ_BIT,
+              VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
+                  VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+              VK_PIPELINE_STAGE_TRANSFER_BIT,
+              VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
+                  VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
+              VK_IMAGE_ASPECT_DEPTH_BIT);
+      barrier(softDepthImage.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+              VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT,
+              VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+              VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_IMAGE_ASPECT_DEPTH_BIT);
+      softDepthLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+      // The render pass loads its attachments, so the picture carries on.
+      f.vkCmdBeginRenderPass(cmd, &rb, VK_SUBPASS_CONTENTS_INLINE);
+      f.vkCmdSetViewport(cmd, 0, 1, &vp);
+      soft_depth_current = true;
+      ++soft_depth_copies;
+      ++soft_depth_copy_count;
+    };
     const bool capture_flare_sky = flare_sky_requested_ && !recording_backdrop &&
         reconstruction_stage == ReconstructionStage::normal && rgba && s.has_depth &&
         !s.hud && !s.frontend_canvas && !s.guest_surface_write && !s.pom_diagnostic_mode;
@@ -2724,6 +2784,7 @@ private:
           at.push_back(a);
         }
         if ((c.flags & 2) && s.has_depth) {
+          soft_depth_current = false;
           VkClearAttachment a{VK_IMAGE_ASPECT_DEPTH_BIT, 0, {}};
           a.clearValue.depthStencil.depth = c.z;
           at.push_back(a);
@@ -2770,6 +2831,18 @@ private:
       }
       const bool model = bool(d.model), lit = !s.hud && sun_lit(d);
       const auto& view = d.producer_view;
+      // Blended sprites take the unlit path (sun_tl is set only for opaque draws).
+      bool soft_edge = !model && !lit && soft_edges_possible &&
+                       (d.push.mode[0] & mw34::soft_edges::kSoftEdgeFlag) != 0;
+      if (soft_edge && !soft_depth_current) {
+        if (soft_depth_copies < mw34::soft_edges::kMaxDepthCopiesPerScene)
+          copy_soft_depth();
+        else
+          soft_edge = false;
+      }
+      // Any depth this draw writes is missing from the copy until the next one.
+      if (d.key.zenable && d.key.zwrite)
+        soft_depth_current = false;
       // Opaque reduced shading supplies surface RGB. Its full-resolution replay
       // makes the single coverage/depth decision for each output sample.
       const unsigned radial_far = reconstruction_stage != ReconstructionStage::shading &&
@@ -2783,6 +2856,8 @@ private:
       f.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, draw_pipeline);
       f.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0,
                                 1, &drawSets[o.index], 0, nullptr);
+      if (layout == pipelineLayout)
+        bind_soft_edge_set();
       if (lit) {
         if (d.normal_texture >= 0)
           ++normal_draws;
@@ -2863,7 +2938,15 @@ private:
           f.vkCmdBindVertexBuffers(cmd, 0, 1, &vertexBuffer.buffer, &zero);
           boundVertices = vertexBuffer.buffer;
         }
-        TlPush tl{d.push, {}};
+        TlPush tl{d.push, {}, {}};
+        tl.soft_edge[2] = mw34::soft_edges::kFireballBrightness;
+        if (soft_edge && view.projection.near_z > 0 && std::isfinite(view.projection.near_z)) {
+          tl.soft_edge[0] = view.projection.near_z;
+          tl.soft_edge[1] = mw34::soft_edges::kFadeDistance;
+        } else {
+          tl.base.mode[0] &= ~(mw34::soft_edges::kSoftEdgeFlag |
+                               mw34::soft_edges::kSoftEdgeAdditiveFlag);
+        }
         tl.base.mode[0] |= visibility_flags[o.index];
         tl.base.target[3] = 0;
         if (radial_far && view.canvas_available) {
@@ -3907,6 +3990,63 @@ private:
   std::size_t video_memory_full_log_count_{};
 #include "fixture_shadow_stage.inc"
   Image colorImage, depthImage;
+  // A copy of the scene depth that effect sprites read to fade where they
+  // meet a surface (#892). The live depth cannot be read while the render
+  // pass writes it, so the pass is paused for the copy. Made with the sun
+  // lighting path, which is the only one that softens sprites.
+  Image softDepthImage;
+  VkImageLayout softDepthLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+  // Set 1 of the unlit pipeline layout: the depth copy, in its own small pool
+  // so material pools are unchanged. One set, rewritten when the image is.
+  VkDescriptorSetLayout softDepthSetLayout{};
+  VkDescriptorPool softDepthPool{};
+  VkDescriptorSet softDepthSet{};
+  void create_soft_edge_set() {
+    const VkDescriptorSetLayoutBinding binding{0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1,
+                                               VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
+    VkDescriptorSetLayoutCreateInfo li{};
+    li.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+    li.bindingCount = 1;
+    li.pBindings = &binding;
+    check(f.vkCreateDescriptorSetLayout(device, &li, nullptr, &softDepthSetLayout),
+          "soft edge descriptor layout");
+    const VkDescriptorPoolSize size{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1};
+    VkDescriptorPoolCreateInfo pi{};
+    pi.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+    pi.maxSets = 1;
+    pi.poolSizeCount = 1;
+    pi.pPoolSizes = &size;
+    check(f.vkCreateDescriptorPool(device, &pi, nullptr, &softDepthPool),
+          "soft edge descriptor pool");
+    VkDescriptorSetAllocateInfo ai{};
+    ai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+    ai.descriptorPool = softDepthPool;
+    ai.descriptorSetCount = 1;
+    ai.pSetLayouts = &softDepthSetLayout;
+    check(f.vkAllocateDescriptorSets(device, &ai, &softDepthSet), "soft edge descriptor set");
+    update_soft_edge_set();
+  }
+  void update_soft_edge_set() {
+    if (!softDepthSet || !softDepthImage.view)
+      return;
+    const VkDescriptorImageInfo info{sampler((3U << 4) | (3U << 8)), softDepthImage.view,
+                                     VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    VkWriteDescriptorSet w{};
+    w.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    w.dstSet = softDepthSet;
+    w.dstBinding = 0; // the set's only binding; spelled out though w{} already zeroes it
+    w.descriptorCount = 1;
+    w.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    w.pImageInfo = &info;
+    f.vkUpdateDescriptorSets(device, 1, &w, 0, nullptr);
+  }
+  // The unlit shader reads set 1, so every unlit draw needs it bound.
+  void bind_soft_edge_set() {
+    if (!softDepthSet || !softDepthImage.view)
+      throw std::runtime_error("Soft sprite edges: unlit draw without its depth copy");
+    f.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelineLayout, 1, 1,
+                              &softDepthSet, 0, nullptr);
+  }
   Image qualitySource;
   Image menuRippleSource;
   unsigned menu_ripple_rw{}, menu_ripple_rh{};
@@ -3942,7 +4082,7 @@ private:
   VkDescriptorSetLayout setLayout{};
   VkDescriptorPool descriptorPool{};
   VkPipelineLayout pipelineLayout{}, modelLayout{};
-  VkShaderModule vert{}, frag{}, modelVert{}, worldVert{};
+  VkShaderModule vert{}, frag{}, softFrag{}, modelVert{}, worldVert{};
   VkCommandPool commandPool{};
   VkCommandBuffer cmd{};
   VkFence fence{};
@@ -5548,10 +5688,12 @@ private:
     VkPushConstantRange pr{VK_SHADER_STAGE_VERTEX_BIT |
                                VK_SHADER_STAGE_FRAGMENT_BIT,
                            0, sizeof(TlPush)};
+    create_soft_edge_set();
+    const std::array<VkDescriptorSetLayout, 2> unlitSets{setLayout, softDepthSetLayout};
     VkPipelineLayoutCreateInfo pli{};
     pli.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
-    pli.setLayoutCount = 1;
-    pli.pSetLayouts = &setLayout;
+    pli.setLayoutCount = 2;
+    pli.pSetLayouts = unlitSets.data();
     pli.pushConstantRangeCount = 1;
     pli.pPushConstantRanges = &pr;
     check(f.vkCreatePipelineLayout(device, &pli, nullptr, &pipelineLayout),
@@ -5638,6 +5780,7 @@ private:
     };
     vert = module(d3d_scene_vert_spv, sizeof(d3d_scene_vert_spv));
     frag = module(d3d_scene_frag_spv, sizeof(d3d_scene_frag_spv));
+    softFrag = module(soft_scene_frag_spv, sizeof(soft_scene_frag_spv));
     if (world_scale_percent() < 100)
       coverageFrag =
           module(world_coverage_frag_spv, sizeof(world_coverage_frag_spv));
@@ -6105,7 +6248,8 @@ private:
     if (framebuffer)
       f.vkDestroyFramebuffer(device, framebuffer, nullptr);
     for (Image *i :
-         {&colorImage, &depthImage, &colorLo, &depthLo, &qualitySource, &menuRippleSource}) {
+         {&colorImage, &depthImage, &softDepthImage, &colorLo, &depthLo, &qualitySource,
+          &menuRippleSource}) {
         if (i->view)
             f.vkDestroyImageView(device, i->view, nullptr);
         if (i->image)
@@ -6185,6 +6329,11 @@ private:
               VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
               lens_flare_depth_usage(),
           VK_IMAGE_ASPECT_DEPTH_BIT);
+    softDepthLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    image(softDepthImage.image, softDepthImage.memory, softDepthImage.view, rw, rh,
+          VK_FORMAT_D32_SFLOAT, VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+          VK_IMAGE_ASPECT_DEPTH_BIT);
+    update_soft_edge_set();
     const std::array<VkImageView, 2> views{colorImage.view, depthImage.view};
     VkFramebufferCreateInfo fi{};
     fi.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO;
@@ -6294,7 +6443,8 @@ private:
           lit ? (i ? sunFrag
                    : (world ? sunWorldVert
                             : (model ? sunModelVert : sunTlVert)))
-              : (i ? frag : (world ? worldVert : (model ? modelVert : vert)));
+              : (i ? (model ? frag : softFrag)
+                   : (world ? worldVert : (model ? modelVert : vert)));
       if (i && reconstruction_stage == ReconstructionStage::coverage)
         st[i].module = coverageFrag;
       if (!i && native_geometry)
@@ -6935,7 +7085,8 @@ private:
     if (framebuffer)
       f.vkDestroyFramebuffer(device, framebuffer, nullptr);
     for (Image *i :
-         {&colorImage, &depthImage, &colorLo, &depthLo, &qualitySource, &menuRippleSource}) {
+         {&colorImage, &depthImage, &softDepthImage, &colorLo, &depthLo, &qualitySource,
+          &menuRippleSource}) {
         if (i->view)
             f.vkDestroyImageView(device, i->view, nullptr);
         if (i->image)
@@ -6948,6 +7099,10 @@ private:
     if (modelLayout)
       f.vkDestroyPipelineLayout(device, modelLayout, nullptr);
     f.vkDestroyPipelineLayout(device, pipelineLayout, nullptr);
+    if (softDepthPool)
+      f.vkDestroyDescriptorPool(device, softDepthPool, nullptr);
+    if (softDepthSetLayout)
+      f.vkDestroyDescriptorSetLayout(device, softDepthSetLayout, nullptr);
     f.vkDestroyDescriptorSetLayout(device, setLayout, nullptr);
     drop_fixture_shadow();
     if (shadowPipeline)
@@ -6988,6 +7143,7 @@ private:
       f.vkDestroyShaderModule(device, worldVert, nullptr);
     f.vkDestroyShaderModule(device, vert, nullptr);
     f.vkDestroyShaderModule(device, frag, nullptr);
+    f.vkDestroyShaderModule(device, softFrag, nullptr);
     f.vkDestroyFence(device, fence, nullptr);
     f.vkDestroyCommandPool(device, commandPool, nullptr);
     f.vkDestroyDevice(device, nullptr);

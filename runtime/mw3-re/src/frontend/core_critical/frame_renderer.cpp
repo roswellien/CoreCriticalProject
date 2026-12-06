@@ -31,6 +31,7 @@
 #include "renderer/terrain_albedo.hpp"
 #include "renderer/effect_light_observations.hpp"
 #include "renderer/lens_flare.hpp"
+#include "renderer/soft_sprite_edges.hpp"
 #include "renderer/effect_lighting_stage.inc"
 #include "renderer/geometry/reference.hpp"
 #include "renderer/headlight_original_binding.hpp"
@@ -1583,6 +1584,11 @@ public:
         static_cast<unsigned long long>(quality.fxaa_passes),
         static_cast<unsigned long long>(quality.anisotropic_samplers),
         static_cast<unsigned long long>(quality.mip_levels));
+    // Soft sprite edges (#892): depth copies over the whole run, including
+    // renderers retired by a resize or a mission change.
+    MW3_LOG(I, "[SOFT_EDGES] depth_copies=%llu\n",
+            static_cast<unsigned long long>(retired_soft_depth_copies_ +
+                                            renderer_->soft_depth_copy_count));
     const auto assets = asset_statistics();
     if (lighting_.normals)
       MW3_LOG(
@@ -2511,6 +2517,19 @@ private:
     draw.push.mode[0] = 2 | (draw.texture >= 0 ? 4 : 0) | (state.fog ? 16 : 0);
     if (sharp)
       draw.push.mode[0] |= 64;
+    // Effect sprites fade where they meet a surface (#892); vk_scene copies the
+    // depth they need and drops the flag where it cannot.
+    if (state.texture >= 0) {
+      const auto &slot = textures_.at(std::size_t(state.texture));
+      const auto catalog_entry = local_catalog_.find(slot.surface_key);
+      const unsigned catalog_kind =
+          catalog_entry == local_catalog_.end() ? 0U : catalog_entry->second.kind;
+      const mw34::soft_edges::SpriteDraw sprite{
+          hud,         sharp,          state.blend,    state.depth_write,
+          state.additive, state.multiply, state.brighten, state.subtract,
+          slot.name,   catalog_kind};
+      draw.push.mode[0] |= mw34::soft_edges::flags_for(sprite);
+    }
     constexpr unsigned texture = 2U << 8;
     constexpr unsigned diffuse = 0;
     draw.push.mode[1] = draw.texture < 0     ? 2 | diffuse
@@ -2994,6 +3013,7 @@ private:
       }
       drain();
       retired_draws_ += renderer_->draws;
+      retired_soft_depth_copies_ += renderer_->soft_depth_copy_count;
       retired_presents_ += renderer_->resident_presents;
       retired_quality_ = quality_statistics();
       retired_model_draws_ += renderer_->model_draws;
@@ -3797,6 +3817,7 @@ private:
   std::vector<uint32_t> held_;
   std::string capture_path_;
   std::uint64_t texture_version_{}, retired_draws_{}, retired_presents_{};
+  std::uint64_t retired_soft_depth_copies_{}; // soft sprite edges (#892)
   std::atomic<std::uint64_t> presented_frames_{}, resident_draws_{};
   std::uint64_t retired_geometry_buffers_{};
   QualityStatistics retired_quality_{};
