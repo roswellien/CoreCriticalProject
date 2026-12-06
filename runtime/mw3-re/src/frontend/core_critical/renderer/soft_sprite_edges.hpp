@@ -20,6 +20,14 @@ inline constexpr std::uint32_t kSoftEdgeFlag = 1U << 10;
 // The sprite adds its colour (ONE, ONE). Its colour, not its alpha, carries
 // the fade; an alpha-blended sprite fades through its alpha alone.
 inline constexpr std::uint32_t kSoftEdgeAdditiveFlag = 1U << 11;
+// A fire or explosion sprite, drawn at kFireballBrightness. Unlike the soft
+// edge it needs no depth copy, so it stays on when the edge is dropped.
+inline constexpr std::uint32_t kFireballFlag = 1U << 12;
+
+// The fire and explosion artwork drew a white-hot blob over the scene. The
+// owner chose half brightness from in-game captures on 2026-12-06, together
+// with the dimmed fire and game lights of #882.
+inline constexpr float kFireballBrightness = 0.5f;
 
 // How far in front of a surface, in world units (metres), a sprite starts to
 // fade. A fire sprite is a few metres across, so 3 hides the cut line without
@@ -34,20 +42,29 @@ inline constexpr unsigned kMaxDepthCopiesPerScene = 4;
 // The game's effect textures, by name prefix, as named in the shipped texture
 // banks (zbd/*/rtexture.zbd). Names ending in a frame number match by prefix.
 // Muzzle flashes are left out: they sit on the weapon, not on a surface.
+inline bool starts_with_lowercase(std::string_view name, std::string_view prefix) {
+  if (name.size() < prefix.size())
+    return false;
+  for (std::size_t i = 0; i < prefix.size(); ++i)
+    if (std::tolower(static_cast<unsigned char>(name[i])) != prefix[i])
+      return false;
+  return true;
+}
+
+// Fire and explosion sprites: the ones drawn at kFireballBrightness.
+inline bool is_fireball_texture(std::string_view name) {
+  return starts_with_lowercase(name, "fire_f") || starts_with_lowercase(name, "nuke") ||
+         starts_with_lowercase(name, "green_exp");
+}
+
 inline bool is_effect_texture(std::string_view name) {
   constexpr std::array<std::string_view, 17> prefixes{
       "fire_f",    "nuke",          "green_exp", "bsmok",       "wsmok",      "wtsmoke",
       "dust",      "kickdust",      "spark_part", "sparkpuff",  "impact",     "mgun_impact",
       "laser_impact_", "blue_starburst", "red_starburst", "ric_yellow", "splashup"};
-  for (const auto prefix : prefixes) {
-    if (name.size() < prefix.size())
-      continue;
-    bool same = true;
-    for (std::size_t i = 0; i < prefix.size() && same; ++i)
-      same = std::tolower(static_cast<unsigned char>(name[i])) == prefix[i];
-    if (same)
+  for (const auto prefix : prefixes)
+    if (starts_with_lowercase(name, prefix))
       return true;
-  }
   return false;
 }
 
@@ -63,7 +80,12 @@ inline std::uint32_t flags_for(const SpriteDraw &draw) {
   if (draw.hud || draw.sharp || !draw.blend || draw.depth_write || special_blend ||
       !is_effect_texture(draw.texture_name))
     return 0;
-  return kSoftEdgeFlag | (draw.additive ? kSoftEdgeAdditiveFlag : 0);
+  std::uint32_t flags = kSoftEdgeFlag;
+  if (draw.additive)
+    flags |= kSoftEdgeAdditiveFlag;
+  if (is_fireball_texture(draw.texture_name))
+    flags |= kFireballFlag;
+  return flags;
 }
 
 // What the shader computes (d3d_scene.frag, MW34_SOFT_EDGES), for tests: how much of the sprite remains at a

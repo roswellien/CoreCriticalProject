@@ -167,8 +167,9 @@ static_assert(sizeof(Push) == 64);
 struct TlPush {
   Push base;
   std::array<float, 4> radial_projection;
-  // Soft sprite edges (#892): x the camera's near plane in world units, y the
-  // fade distance. Zero unless the draw carries kSoftEdgeFlag.
+  // Effect sprites (#892): x the camera's near plane in world units and y the
+  // fade distance, zero unless the draw keeps kSoftEdgeFlag; z the fireball
+  // brightness, read only with kFireballFlag.
   std::array<float, 4> soft_edge;
 };
 static_assert(sizeof(TlPush) == 96 && offsetof(TlPush, radial_projection) == 64 &&
@@ -2938,11 +2939,14 @@ private:
           boundVertices = vertexBuffer.buffer;
         }
         TlPush tl{d.push, {}, {}};
-        if (soft_edge && view.projection.near_z > 0 && std::isfinite(view.projection.near_z))
-          tl.soft_edge = {view.projection.near_z, mw34::soft_edges::kFadeDistance, 0, 0};
-        else
+        tl.soft_edge[2] = mw34::soft_edges::kFireballBrightness;
+        if (soft_edge && view.projection.near_z > 0 && std::isfinite(view.projection.near_z)) {
+          tl.soft_edge[0] = view.projection.near_z;
+          tl.soft_edge[1] = mw34::soft_edges::kFadeDistance;
+        } else {
           tl.base.mode[0] &= ~(mw34::soft_edges::kSoftEdgeFlag |
                                mw34::soft_edges::kSoftEdgeAdditiveFlag);
+        }
         tl.base.mode[0] |= visibility_flags[o.index];
         tl.base.target[3] = 0;
         if (radial_far && view.canvas_available) {

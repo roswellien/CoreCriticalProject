@@ -4,11 +4,24 @@
 void check_soft_sprite_edges() {
   using namespace mw34::soft_edges;
   const SpriteDraw fire{false, false, true, false, false, false, false, false, "fire_f03"};
-  require(flags_for(fire) == kSoftEdgeFlag, "A blended fire sprite was not softened");
+  require(flags_for(fire) == (kSoftEdgeFlag | kFireballFlag),
+          "A blended fire sprite was not softened and dimmed");
   auto additive = fire;
   additive.additive = true;
-  require(flags_for(additive) == (kSoftEdgeFlag | kSoftEdgeAdditiveFlag),
+  require(flags_for(additive) == (kSoftEdgeFlag | kSoftEdgeAdditiveFlag | kFireballFlag),
           "An additive sprite did not fade through its colour");
+  // Only fire and explosion artwork is dimmed; smoke and impacts keep theirs.
+  for (const char *name : {"NUKE3", "green_exp01"}) {
+    auto sprite = fire;
+    sprite.texture_name = name;
+    require((flags_for(sprite) & kFireballFlag) != 0, "An explosion sprite was not dimmed");
+  }
+  for (const char *name : {"bsmok1", "impact3", "sparkpuff2"}) {
+    auto sprite = fire;
+    sprite.texture_name = name;
+    require((flags_for(sprite) & kFireballFlag) == 0, "A smoke or impact sprite was dimmed");
+  }
+  require(kFireballBrightness == 0.5f, "Fireball brightness is not the chosen half");
   for (const char *name : {"FIRE_F01", "nuke2", "bsmok1", "kickdust3", "sparkpuff10",
                            "mgun_impact2", "laser_impact_red", "blue_starburst", "splashup"}) {
     auto sprite = fire;
@@ -42,7 +55,7 @@ void check_soft_sprite_edges() {
   require(fade(1.f / 20.f, 1.f / 21.f, 0.f) == 1.f, "A sprite without a near plane faded");
   // The flags must not collide with the bits the shaders already read.
   constexpr std::uint32_t taken = 1 | 2 | 4 | 8 | 16 | 32 | 64 | 128 | 512 | (1U << 14) | (1U << 15);
-  require((taken & (kSoftEdgeFlag | kSoftEdgeAdditiveFlag)) == 0,
+  require((taken & (kSoftEdgeFlag | kSoftEdgeAdditiveFlag | kFireballFlag)) == 0,
           "Soft-edge flags reuse a draw flag bit");
   std::puts("check_soft_sprite_edges: passed");
 }

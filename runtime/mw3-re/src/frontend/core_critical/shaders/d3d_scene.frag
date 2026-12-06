@@ -21,7 +21,8 @@ layout(location=0) out vec4 result;
 // and mode.z stores the float weight; bit 512 retains textured alpha selection.
 // mode.w alpha function | reference << 8.
 #ifdef MW34_SOFT_EDGES
-// softEdge: x the camera's near plane in world units, y the fade distance (#892).
+// softEdge: x the camera's near plane in world units, y the fade distance,
+// z the fireball brightness (#892).
 layout(push_constant) uniform Push {
     vec4 target; vec4 fogColor; vec4 factor; uvec4 mode; vec4 radialProjection; vec4 softEdge;
 } draw;
@@ -120,6 +121,8 @@ void shadeScene() {
             else alpha *= remaining;
         }
     }
+    // Fire and explosion artwork at reduced brightness (kFireballBrightness).
+    if ((flags & 4096u) != 0u) rgb *= draw.softEdge.z;
 #endif
     result = vec4(rgb, alpha);
 }
