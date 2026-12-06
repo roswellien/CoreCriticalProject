@@ -23,42 +23,48 @@ stops with "--cc-world-scale below 100 requires AA off or FXAA, not SSAA".
 - The reduced path demanded an explicit output resolution, which the live game
   never sets. It now uses the output size the renderer already has.
 
-**What was measured** (December 6, 2026, integrated AMD Radeon(TM) Graphics,
-2560x1440 output, FXAA, `--seed 1 --frame-ms 33`):
+**What was measured** (December 6, 2026; 2560x1440 mission size, the owner's
+installed packs; captures with `--seed 1 --frame-ms 33`):
 
 - At 100%, frame 400 of `c2m1` is byte-identical between `develop`, this change
-  with no option, and this change with `--cc-world-scale 100`. Two runs of the
-  same build are byte-identical to each other, so this comparison is exact.
-- At 75% and 50%, `c2m1` and the first Training mission (`t1`) run without
-  errors. The world is visibly softer; HUD text, panels and the reticle stay
-  sharp. Of the saturated-green HUD pixels in the 100% capture, 95.7% are
-  identical at 75% and at 50% in `c2m1`. The rest were not examined one by
-  one; the colour test also catches some bright grass and blended HUD edges.
-- Per presented mission frame in `c2m1` at 75%: 2 scenes rendered at reduced
-  resolution, 2 promotions to output size and 1 coverage replay (390 frames, 782
-  scenes, 779 promotions, 389 replays). In `t1` there are 2 promotions per frame
-  and no coverage replay. The exit log prints these counts as
-  "World resolution: reduced frames ..."; the frame count is of presented
+  with no option, and this change with `--cc-world-scale 100`, on the RX 9070 and
+  on the integrated GPU. Two runs of the same build are byte-identical to each
+  other, so this comparison is exact.
+- On the RX 9070, `c2m1` and the first Training mission (`t1`) ran without errors
+  at 100, 75 and 50, with FXAA and with AA off, with dynamic lighting on and off
+  (24 runs). The world is visibly softer at reduced scale; HUD text, panels and
+  the reticle stay sharp. Of the saturated-green HUD pixels in each 100% capture,
+  about 95.8% are identical at 75% and 50% in `c2m1`, and 835 to 838 of 855 in
+  `t1`. The rest were not examined one by one; the colour test also catches some
+  bright grass and blended HUD edges.
+- Scripted play-throughs on the RX 9070 at 100, 75 and 50 with FXAA ran without
+  errors: one Instant Action scenario from the main menu to the win screen, and a
+  new campaign's first mission from the menus through the Mech Lab, the mission
+  and the debriefing to the next briefing. The renderer recreated the reduced
+  world target at each change between menu and mission size.
+- Per presented mission frame in `c2m1`: 2 scenes rendered at reduced resolution,
+  2 promotions to output size and 1 coverage replay. In `t1` there are 2
+  promotions per frame and no coverage replay. The exit log prints these counts
+  as "World resolution: reduced frames ..."; the frame count is of presented
   frames, so a hidden `--shot` capture run reports 0 frames.
+- Frame time on the RX 9070 (`c2m1`, 300 timed frames, two runs per setting):
+  7.4 to 9.0 ms mean at every scale and AA mode, with runs of one setting
+  differing by up to about 1.3 ms. The reduced scale makes no measurable
+  difference there.
 
 **Limits.**
 
-- No speed gain is claimed. The extra transfers and the replay cost time, and an
-  early experiment on the RX 9070 was not faster at 75% than at 100%.
+- No speed gain is claimed. On the RX 9070 there is none. Integrated-GPU timings
+  taken so far were disturbed by another program and are not reliable.
 - After a coverage replay the depth buffer is at output resolution, and the world
   is promoted more than once per frame. Temporal upscaling needs the world kept
   at internal resolution and upscaled once, before the HUD. That is P1b.
 - SSAA cannot be combined with reduced scale.
-- Not yet shown at the time of writing: the same runs on the RX 9070, Instant
-  Action, a menu or Mech Lab transition, the zoom window and the sun glare at
-  reduced scale. The pull request for #896 records which of these were run.
-
-This development-only renderer step separates world raster dimensions from the
-output/HUD target. It implements issue #99, following the
-[implementation plan in PR #96](https://github.com/roswellien/MW3Recomp-Private/pull/96)
-and the [P0 feasibility work in PR #98](https://github.com/roswellien/MW3Recomp-Private/pull/98).
-It does not load FidelityFX, dispatch FSR, add motion vectors or generate frames.
-Neither earlier PR is implicitly merged by this change.
+- Not shown: the zoom window and the sun glare at reduced scale in a scripted
+  run, and Instant Action or the campaign play-through with AA off or lighting
+  off. One integrated-GPU run at 50% with AA off stopped with an out-of-memory
+  error while another game was running; it did not repeat, and the same setting
+  ran cleanly on the RX 9070, but its cause is not known.
 
 ## Contract
 
