@@ -15,8 +15,9 @@ namespace mech3 {
 bool is_rocket_key(const char* key);
 
 // Every rocket body flying now, one record per body mesh under each flying
-// shot's node (a multi-rocket model gives several). Called while the world
-// is drawn, so the node matrices are the drawn ones.
+// shot's node (a multi-rocket model gives several). Call it while the world
+// is drawn: only then are the nodes' matrices the frame's interpolated pose
+// (docs/fixed-step.md); elsewhere they are the last simulation step's.
 void collect_missile_exhausts(std::vector<platform::MissileExhaust>& out);
 
 // PuffHooks::classify: kPuffTagMissileTrail for a puffer that belongs to a

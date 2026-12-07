@@ -65,8 +65,11 @@ bool body_bounds(const zmod::Model& model, BodyBounds& out) {
 }
 
 // One record for a body: its nozzle (rear centre) and a point one body length
-// behind it, both taken to world space with the node's drawn matrix, so
-// rotation and scale follow the body as it is drawn.
+// behind it, both taken to world space by zcls::node_world_point, so rotation
+// and scale follow the body. node_world_point chains the nodes' local
+// matrices (node_to_world); those are the drawn pose only because this runs
+// inside the world render, where zcls::interp has blended them for the frame
+// (docs/fixed-step.md). Called outside a render, it gives the last step's pose.
 bool body_exhaust(zcls::Node* node, const BodyBounds& b, uint64_t id, platform::MissileExhaust& out) {
   const float length = b.max_z - b.min_z;
   float nozzle[3] = {b.center_x, b.center_y, b.max_z};
