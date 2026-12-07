@@ -10,6 +10,7 @@ Home for MechWarrior 3 modding tools built on the native recompilation (`MW34Rec
 | [Pack builder](pack_builder.py) | **Working**, 2026-11-27 | Turns a folder of authored content into a schema 3 `.mw3pack`; see [Build a pack](#build-a-pack) |
 | [Pack checker](pack_checker.py) | **Working**, 2026-11-28 | Runs the contract 1 check, then shows the runtime's content report on the pack; see [Check a pack](#check-a-pack) |
 | [Skin builder](skin_builder.py) | **CLI core** | Paint templates, validated PNG import, schema 3 skin builds and versioned updates; see [Paint a mech skin](#paint-a-mech-skin) |
+| [Core Critical Mod Studio](../../../tools/core-critical-mod-studio/CoreCriticalModStudio.csproj) | **Working shell (PR 1)** | WPF desktop app to create/open/save a mech project folder, import LOD 0/1 `.glb` or `.blend` models via [`studio_bridge.py`](studio_bridge.py), and inspect objects in 3D; see [Core Critical Mod Studio](#core-critical-mod-studio) |
 
 ## Quick Start: Launching the Editor
 
@@ -209,6 +210,42 @@ Run the small authored-fixture suite (no game installation):
 ```powershell
 python -m unittest discover -s games/mw3/mod-tools/tests -p test_skin_builder.py -v
 ```
+
+## Core Critical Mod Studio
+
+Core Critical Mod Studio (`tools/core-critical-mod-studio/CoreCriticalModStudio.csproj`, WPF on
+`net8.0-windows`) is the desktop front end for the mech mod tools. In PR 1 it opens, creates and
+saves a mech project folder, imports LOD 0 and LOD 1 `.glb` or `.blend` sources through
+[`studio_bridge.py`](studio_bridge.py), and shows each LOD's meshes in a HelixToolkit.Wpf.SharpDX
+3D view with two-way selection between the viewport and object list. Bone mapping, conversion, pack
+export, pack installation and game launch are not in PR 1 (follow-up PRs of #824). Rig fitting,
+vertex groups, controller decoding and native base building remain external steps.
+
+A mech project is a plain folder that also works with the command-line tools:
+
+- `project.json` — version 1 converter project with two LOD entries
+  ([`mech-model-project-v1.schema.json`](../../../docs/packs/schemas/mech-model-project-v1.schema.json)).
+  Creating a new project copies the bundled [`templates/hatamoto-26t/`](templates/hatamoto-26t/)
+  files into an empty folder (`project.example.json` becomes `project.json`).
+- `source/mech-source.json` and `source/payload/` — complete mech source layout
+  ([`complete-mech-source.md`](../../../docs/packs/complete-mech-source.md)).
+- `studio.json` — app-only settings (`blender`, `camera`, `layout`), written on first save.
+- `build/` — app-written conversion and pack build outputs (used in later PRs).
+
+Saving a project without edits leaves `project.json`, `source/mech-source.json` and
+`source/payload/pack.json` byte-identical; saving after edits writes only the changed files and
+refuses to overwrite files modified externally on disk.
+
+Run from a repository checkout on Windows (source mode, requiring the .NET 8 SDK and Python 3.11+
+on `PATH`):
+
+```powershell
+dotnet run --project tools/core-critical-mod-studio/CoreCriticalModStudio.csproj -c Release
+```
+
+In source mode, Mod Studio walks up from its executable directory to locate
+`games/mw3/mod-tools/studio_bridge.py` and runs Python with `-I`. For `.blend` import, choose a
+local Blender 4.2–5.x executable with **Set Blender** (saved in `studio.json`).
 
 ## Ground rules for every mod tool
 
