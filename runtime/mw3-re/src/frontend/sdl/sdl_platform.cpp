@@ -959,7 +959,8 @@ void SdlScreen2D::set_menu_layout_active(bool active) noexcept {
   if (hud_shape_) hud_shape_->menu_layout_active = active;
 }
 
-SdlScreen2D::SdlScreen2D(FrameRenderer* render, const HudOptions& options, SDL_Window* window, const FrameShape* shape)
+SdlScreen2D::SdlScreen2D(FrameRenderer* render, const HudOptions& options, SDL_Window* window,
+                         const FrameShape* shape, const HudArtworkSelection& hud_selection)
     : render_(render), hud_window_(window), hud_shape_(shape) {
   menu_observation_enabled_ = options.observe_menu;
   if (options.mode != "original" && options.mode != "core-critical")
@@ -976,7 +977,8 @@ SdlScreen2D::SdlScreen2D(FrameRenderer* render, const HudOptions& options, SDL_W
       hud_options.text = false;
       hud_options.artwork.clear();
     }
-    hud_ = std::make_unique<GpuHud>(*render_, hud_options);
+    hud_ = std::make_unique<GpuHud>(
+        *render_, hud_options, hud_overlay_enabled_ ? hud_selection : HudArtworkSelection{});
   }
   if (!options.menu_background.empty()) {
     if (!render_) throw std::runtime_error("Menu HD background requires a renderer");

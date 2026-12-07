@@ -66,6 +66,8 @@
 #include "crt/msvc_rand.h"
 #include "upgrades/mods/content_report.h"
 #include "upgrades/mods/pack_visuals_selection.h"
+#include "upgrades/hud/hud_startup.h"
+#include "frontend/sdl/hud_selection_adapter.h"
 #include "light_invariance.h"
 #include "platform/prepared_visuals.h"
 #include "platform/prepared_skins.h"
@@ -309,6 +311,7 @@ struct Args {
   // --original turns all five off for the run whatever it says.
   bool play_original = false;
   sdlfe::HudOptions hud;
+  sdlfe::HudArtworkSelection hud_selection;
   bool hud_mode_given = false, hud_artwork_given = false, hud_text_given = false;
   bool cfg_hud_mode = false;  // mw3.cfg named cc_hud=
   upgrades::Config cfg_upgrades;
@@ -434,7 +437,7 @@ void usage() {
       "    [--cc-input FILE] (launcher-exported extended mouse and combo bindings)\n"
       "    [--pack-library DIR] (the library's visuals.txt selects the packs' visuals, first listed wins)\n"
       "    [--launcher-ticks] (load saved IA/MP gameplay ticks at the normal main menu)\n"
-      "    [--content-report --install DIR --write-dir DIR --pack-library DIR] (JSON inventory, then exit)\n"
+      "    [--content-report --install DIR --write-dir DIR --pack-library DIR [--cc-hud original|core-critical] [--entry ID] [--game-mode single|network] [--cc-hud-artwork DIR]...] (JSON inventory, then exit)\n"
       "    [--windowed] [--cc-vulkan | --cc-vulkan-wsi] [--cc-aa MODE] [--cc-af LEVEL] [--original] [--import | --no-import] [--no-launcher] [--status] [--setup] [--launcher-shot F [--launcher-screen S]] [--debug-camera] [--wide-menus | --no-wide-menus] [--raw-mouse | --no-raw-mouse] [--mod NAME]... [--no-mods] [--mods] [--entry ID [--entry-play | --entry-ia | --entry-mission WORLD N [--edit]]] [--entry-pilot NAME] [--open-mods [--mods-entry ID] | --open-ia] [--check-mod DIR] [--check-stock-shares DIR --install STOCK] [--check-mech-source SOURCE --install STOCK] [--mod-report DIR] [--build-anim DIR] [--make-starter mech|weapon|translation|mission|salvage] [--reference FILE] [--editor-guide FILE] [--pick PATH] [--save-pick PATH] [--patch ZIP|DIR] [--vfw-helper EXE | --no-vfw-helper] [--hd-movie NAME PATH]... [--briefing c1m2] [--click N[:M]] [--click-at X,Y@N]... [--mouse-at X,Y@N[c]]... [--then ...] [--click-players X,Y@N/P]... [--click-sessions X,Y@N/S]... [--click-return X,Y@N]... [--walk] [--tap DIK@N[:M]]... [--frames N] [--frame-ms N] [--variable-step] [--step-log FILE] [--frame-times N] [--seed N] [--window WxH] [--nosound] [--hidden] [--verbose]\n"
       "    [--benchmark DEF.json --benchmark-scene ID --benchmark-out DIR]\n"
       "    [--benchmark-strict [--benchmark-strict-capture TICK]]\n"
@@ -1990,6 +1993,21 @@ int program(int argc, char** argv) {
                                           zutl::mounts().mods, a.cc_assets, visual_log,
                                           a.backend != sdlfe::RendererBackend::sdl,
                                           selection.first_lines);
+  if (!a.pack_library.empty() && selection.present) {
+    mech3::HudStartupInput hud_input;
+    hud_input.pack_library = a.pack_library;
+    hud_input.write_dir = a.write_dir;
+    hud_input.selection = selection;
+    hud_input.mode =
+        a.hud.mode == "core-critical" ? mech3::HudMode::core_critical : mech3::HudMode::original;
+    hud_input.mounted_mod_roots = zutl::mounts().mods;
+    hud_input.entry = a.entry.empty() ? "mw3" : a.entry;
+    hud_input.game_mode = (a.net_host || !a.net_join.empty() || a.entry_mp) ? "network" : "single";
+    hud_input.standalone_legacy_inputs = a.hud.artwork;
+    const auto hud_startup = mech3::prepare_hud_startup(hud_input);
+    visual_log.insert(visual_log.end(), hud_startup.log_lines.begin(), hud_startup.log_lines.end());
+    a.hud_selection = sdlfe::build_hud_artwork_selection(hud_startup);
+  }
   platform::prepared::log_pack_visuals(visual_log);
   if (!a.entry.empty()) {  // a saved game records its entry, bases and ticks (upgrades/mods/save_mods.h)
     const std::vector<mech3::CampaignEntry> all = mech3::campaign_entries(a.write_dir);
@@ -2714,7 +2732,7 @@ int run(const Args& a, platform::VideoForWindows* vfw) {
   platform::Render3D* const render3d = r3d_record ? static_cast<platform::Render3D*>(r3d_record.get()) : window.render();
   // Ours: the screen takes the frame renderer itself (Core Critical's HUD, menu background and editor calls), so the
   // recording holds the game's calls, not the screen's present.
-  sdlfe::SdlScreen2D screen(window.render(), a.hud, window.sdl(), &window.shape());
+  sdlfe::SdlScreen2D screen(window.render(), a.hud, window.sdl(), &window.shape(), a.hud_selection);
   std::unique_ptr<platform::SoundOutput> sound;
   if (a.nosound) {
     auto silent = std::make_unique<platform::SilentSoundOutput>();

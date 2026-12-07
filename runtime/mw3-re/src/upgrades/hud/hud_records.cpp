@@ -492,6 +492,25 @@ HudRegistry read_hud_registry(const std::string &folder, const PackManifest &man
                                  "The HUD artwork name is not in the catalogue.", registry));
             continue;
         }
+        if (!options.check_image_headers) {
+            const auto path = fs::u8path(record.image);
+            const auto format = manifest.file_formats.find(record.image);
+            const bool metadata_valid = pack_relative_path_valid(record.image) &&
+                                        path.extension() == ".rgba" &&
+                                        path.filename() != ".rgba" &&
+                                        manifest.file_bytes.count(record.image) != 0 &&
+                                        format != manifest.file_formats.end() &&
+                                        format->second == "MW3H-v1";
+            if (metadata_valid) {
+                record.valid = true;
+                record.decoded_bytes = 0;
+            } else {
+                result.problems.push_back(registry_problem(
+                    source, "hud-resource-invalid",
+                    "The HUD image path, declaration, header or size is invalid.", registry));
+            }
+            continue;
+        }
         try {
             const auto bytes = image_bytes(root, manifest, record.image, options.budget);
             if (bytes) {

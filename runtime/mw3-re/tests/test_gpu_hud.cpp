@@ -19,6 +19,7 @@
 #endif
 
 #include "frontend/sdl/gpu_hud.h"
+#include "frontend/sdl/hud_selection_adapter.h"
 #include "frontend/sdl/sdl_input.h"
 #include "frontend/sdl/sdl_render3d.h"
 #include "frontend/sdl/sdl_platform.h"
@@ -2972,6 +2973,91 @@ struct ScopedHost {
   ~ScopedHost() { ztwod::set_host(saved); }
 };
 
+void startup_selection_checks(const std::filesystem::path& directory) {
+  namespace fs = std::filesystem;
+  std::vector<mech3::PackManifest> manifests(2);
+  std::vector<mech3::HudInstalledPackRef> installed;
+  for (size_t index = 0; index < manifests.size(); ++index) {
+    auto& manifest = manifests[index];
+    manifest.id = index == 0 ? "compass" : "heat";
+    const std::string key = index == 0 ? "compass/frame" : "heat/meter";
+    const auto folder = directory / manifest.id;
+    fs::create_directories(folder);
+    write_mw3h(folder / "image.rgba", 1, 1, 0, 0, 1, 1, {255, 0, 0, 255});
+    const std::string registry =
+        "{\"schema_version\":1,\"profile\":\"modular-hud-v1\",\"artwork\":[{\"name\":\"" +
+        key + "\",\"image\":\"image.rgba\"}]}";
+    std::ofstream(folder / "hud.json", std::ios::binary) << registry;
+    manifest.file_bytes = {{"hud.json", registry.size()}, {"image.rgba", 32}};
+    manifest.file_formats["image.rgba"] = "MW3H-v1";
+    mech3::PackVisual visual;
+    visual.kind = "ui";
+    visual.target = "game:mw3";
+    visual.files["registry"] = "hud.json";
+    std::string why;
+    require(zutl_json::parse("{\"hud_profile\":\"modular-hud-v1\"}", &visual.options, &why),
+            "Cannot author startup fixture options");
+    manifest.visuals.push_back(visual);
+    mech3::HudInstalledPackRef ref;
+    ref.folder = folder.generic_string();
+    ref.installed_folder = manifest.id;
+    ref.manifest = &manifest;
+    installed.push_back(ref);
+  }
+  // A legacy sprite remains an identity lookup, carried after this pack's named records.
+  const auto compass_folder = directory / "compass";
+  write_mw3h(compass_folder / "legacy.rgba", 1, 1, 0, 0, 1, 1, {0, 255, 0, 255});
+  const std::string legacy_registry =
+      "{\"schema_version\":2,\"payload_profile\":\"prepared-ui-v1\",\"kind\":\"hud\","
+      "\"sprites\":{\"0000000000000001\":\"legacy.rgba\"},\"background\":null}";
+  std::ofstream(compass_folder / "legacy.json", std::ios::binary) << legacy_registry;
+  manifests[0].file_bytes["legacy.json"] = legacy_registry.size();
+  manifests[0].file_bytes["legacy.rgba"] = 32;
+  manifests[0].file_formats["legacy.rgba"] = "MW3H-v1";
+  mech3::PackVisual legacy;
+  legacy.kind = "ui";
+  legacy.target = "game:mw3";
+  legacy.files["registry"] = "legacy.json";
+  manifests[0].visuals.push_back(legacy);
+
+  mech3::PackVisualsSelection selected;
+  selected.present = true;
+  selected.ids = {"heat", "compass"};
+  const auto evaluate = [&](mech3::HudMode mode) {
+    return mech3::evaluate_hud_packs(installed, selected, true, mode, "mw3", "single", {},
+                                    mode == mech3::HudMode::core_critical,
+                                    mode == mech3::HudMode::core_critical);
+  };
+  const auto startup = evaluate(mech3::HudMode::core_critical);
+  auto selection = sdlfe::build_hud_artwork_selection(startup);
+  require(selection.packs.size() == 2 && selection.packs[0].source == "heat" &&
+              selection.packs[1].source == "compass",
+          "SDL startup selection changed visuals.txt order");
+  require(selection.packs[0].named.size() == 1 &&
+              selection.packs[0].named[0].key == "heat/meter" &&
+              fs::u8path(selection.packs[0].named[0].path).is_absolute(),
+          "SDL startup selection lost the named image or its absolute open path");
+  require(selection.packs[1].legacy.size() == 1 &&
+              selection.packs[1].legacy[0].binding == 1 &&
+              selection.packs[1].legacy[0].files.size() == 1 &&
+              selection.packs[1].legacy[0].files[0].image_path == "legacy.rgba",
+          "SDL startup selection lost the pending legacy binding");
+  sdlfe::HudOptions options;
+  options.mode = "core-critical";
+  options.text = false;
+  Recorder recorder;
+  sdlfe::GpuHud hud(recorder, options, selection);
+  require(hud.decoded_bytes() == 12, "Deferred legacy file was not decoded with named images");
+  selection.decoded_limit_bytes = 8;
+  sdlfe::GpuHud limited(recorder, options, selection);
+  require(limited.decoded_bytes() == 8, "Deferred legacy file exceeded the combined budget");
+  require(sdlfe::build_hud_artwork_selection(evaluate(mech3::HudMode::original)).packs.empty(),
+          "Original mode constructed a pack artwork selection");
+  selected.present = false;
+  require(sdlfe::build_hud_artwork_selection(evaluate(mech3::HudMode::core_critical)).packs.empty(),
+          "Missing visuals.txt constructed a pack artwork selection");
+}
+
 void named_artwork_checks(const std::filesystem::path& directory) {
   std::filesystem::create_directories(directory);
   zrndr::set_menu_background_source(nullptr);
@@ -4177,6 +4263,7 @@ int main(int argc, char** argv) {
       std::filesystem::temp_directory_path() /
       std::filesystem::path("mw3-hud-check-" + std::to_string(SDL_GetPerformanceCounter()));
   try {
+    startup_selection_checks(directory / "startup-selection");
     const bool named_only = argc == 2 && std::string(argv[1]) == "--named-only";
     if (named_only) {
       named_artwork_checks(directory);
