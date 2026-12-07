@@ -20,6 +20,9 @@ function(mw3_cc_shader name source)
   if(source MATCHES "^(sun_scene|d3d_scene|world_coverage)[.]frag$")
     list(APPEND shader_dependencies "${CMAKE_CURRENT_SOURCE_DIR}/shaders/radial_visibility.glsl")
   endif()
+  if(source MATCHES "^(sun_scene|d3d_scene)[.]frag$")
+    list(APPEND shader_dependencies "${CMAKE_CURRENT_SOURCE_DIR}/shaders/soft_sprite_edges.glsl")
+  endif()
   if(source STREQUAL "sun_scene.frag")
     list(APPEND shader_dependencies "${CMAKE_CURRENT_SOURCE_DIR}/shaders/parallax_material.glsl")
   endif()
@@ -32,6 +35,9 @@ endfunction()
 
 mw3_cc_shader(d3d_scene_vert d3d_scene.vert)
 mw3_cc_shader(d3d_scene_frag d3d_scene.frag)
+# Unlit TL sprites, with soft edges against the scene depth (#892). Model
+# draws keep d3d_scene_frag: their layout has no soft-edge set.
+mw3_cc_shader(soft_scene_frag d3d_scene.frag -DMW34_SOFT_EDGES=1)
 mw3_cc_shader(effect_scene_frag sun_scene.frag -DMW34_EFFECT_LIGHTING=1)
 mw3_cc_shader(light_cull_tiled_comp light_cull_tiled.comp)
 mw3_cc_shader(test_gpu_hang_comp test_gpu_hang.comp)
@@ -93,6 +99,22 @@ target_compile_definitions(mw3ccvulkan_checks PRIVATE NOMINMAX WIN32_LEAN_AND_ME
 target_link_libraries(mw3platform_nonwin_check PRIVATE SDL3::SDL3)
 target_link_libraries(mw3ccvulkan_checks PRIVATE mw3sdl mw3platform_nonwin_check mw3scene_binding_slot_checks)
 target_include_directories(mw3ccvulkan_checks PRIVATE "${PROJECT_SOURCE_DIR}/src" "${PROJECT_SOURCE_DIR}" "${MW3_VULKAN_HEADERS}" . platform renderer "${CMAKE_CURRENT_BINARY_DIR}")
+set(MW3_FIDELITYFX_SDK_DIR "" CACHE PATH
+  "Kits/FidelityFX folder of a local FidelityFX SDK; enables mw3ccvulkan_checks --fsr-probe")
+if(MW3_FIDELITYFX_SDK_DIR)
+  if(NOT EXISTS "${MW3_FIDELITYFX_SDK_DIR}/api/include/ffx_api.h")
+    message(FATAL_ERROR "MW3_FIDELITYFX_SDK_DIR must contain api/include/ffx_api.h")
+  endif()
+  target_include_directories(mw3ccvulkan_checks PRIVATE
+    "${MW3_FIDELITYFX_SDK_DIR}/api/include"
+    "${MW3_FIDELITYFX_SDK_DIR}/upscalers/include")
+  file(TO_CMAKE_PATH "${MW3_FIDELITYFX_SDK_DIR}" MW3_FIDELITYFX_SDK_DIR_CONFIGURED)
+  target_compile_definitions(mw3ccvulkan_checks PRIVATE MW3_FIDELITYFX_SDK
+    "MW3_FIDELITYFX_SDK_DIR_CONFIGURED=\"${MW3_FIDELITYFX_SDK_DIR_CONFIGURED}\"")
+  if(WIN32)
+    target_link_libraries(mw3ccvulkan_checks PRIVATE wintrust)
+  endif()
+endif()
 if(MSVC)
   target_compile_options(mw3ccvulkan_checks PRIVATE /EHsc)
   # Preserve the existing UTF-8 std::string fixture API with C++20 headers.

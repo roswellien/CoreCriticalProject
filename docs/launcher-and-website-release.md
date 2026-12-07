@@ -249,6 +249,22 @@ For an MW3-RE runtime-only update with no new launcher or installer:
     to verify the GitHub Release and Discord announcement and record their
     URLs and the signed catalog sequence on the release checklist issue.
 
+
+## Asset pack updates
+
+Asset pack archives and their signed catalog are published separately from
+launcher and runtime releases, on the `core-critical-asset-catalog` Worker.
+The launcher downloads an installed pack's update itself, checks it against the
+signed catalog and installs it. Archives are public at
+`/packs/<release>/<file>.mw3pack` on that Worker (owner decision 2026-12-05,
+issue #852); the catalog is a static asset. Worker source, what is public and
+the publish steps are in
+[`tools/asset-catalog-service/README.md`](../tools/asset-catalog-service/README.md).
+Upload each new archive to a new `packs/<release>/` folder in
+`core-critical-playtests`, point the catalog entry's `archive.url` at the
+Worker, then re-sign and promote the catalog. Never promote a catalog whose
+entries need a newer runtime before that runtime update is live.
+
 ## Website deployment
 
 The public project site at `corecritical.dev` uses the existing Cloudflare Pages

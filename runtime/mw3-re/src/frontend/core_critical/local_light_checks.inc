@@ -9,6 +9,65 @@ void check_local_light_core() {
   using namespace std;
 
   {
+    // #859: a vertex the effect lighting can't place is reported, not thrown, so the
+    // callers can skip one draw instead of ending the game.
+    const array<float, 6> projection{1, 400, 400, 320, 240, 1000};
+    const array<float, 12> identity{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0};
+    const float nan = numeric_limits<float>::quiet_NaN();
+    const float inf = numeric_limits<float>::infinity();
+    Point out{9, 9, 9};
+    for (float depth : {0.0f, -1.0f, nan, inf})
+      require(try_reconstruct(320, 240, depth, projection, identity, out) ==
+                  PlaceFailure::projection,
+              "A bad depth was not reported as an invalid projection");
+    for (float bad : {nan, inf}) {
+      require(try_reconstruct(bad, 240, 0.5f, projection, identity, out) ==
+                  PlaceFailure::projection,
+              "A bad screen x was not reported as an invalid projection");
+      require(try_reconstruct(320, bad, 0.5f, projection, identity, out) ==
+                  PlaceFailure::projection,
+              "A bad screen y was not reported as an invalid projection");
+    }
+    require(try_reconstruct(320, 240, 1e-9f, projection, identity, out) ==
+                PlaceFailure::outside_world,
+            "A point past the supported world was not reported");
+    require(out == Point{9, 9, 9}, "A failed placement wrote its output point");
+    require(try_reconstruct(320, 240, 0.5f, projection, identity, out) == PlaceFailure::none &&
+                out == Point{0, 0, 2} && out == reconstruct(320, 240, 0.5f, projection, identity),
+            "A good vertex was not placed where reconstruct places it");
+
+    auto throws = [&](float depth, const string &expected) {
+      try {
+        (void)reconstruct(320, 240, depth, projection, identity);
+      } catch (const runtime_error &error) {
+        return expected == error.what();
+      }
+      return false;
+    };
+    require(throws(0, "Invalid effect source projection"),
+            "reconstruct lost its invalid projection message");
+    require(throws(1e-9f, "Effect source position outside supported world"),
+            "reconstruct lost its outside world message");
+
+    SkipReport report;
+    const bool a1 = report.first("a"), a2 = report.first("a"), a3 = report.first("a");
+    const bool b1 = report.first("b");
+    require(a1 && !a2 && !a3 && b1 && report.count() == 4,
+            "SkipReport did not log once per texture while counting every skip");
+
+    const string message =
+        skip_message("weapon-glow", "laser", 2, 4, 1.5f, 2.5f, -1.0f, PlaceFailure::projection);
+    require(message.find("site weapon-glow") != string::npos &&
+                message.find("texture laser") != string::npos &&
+                message.find("vertex 2 of 4") != string::npos &&
+                message.find("sz -1") != string::npos &&
+                message.find("invalid projection") != string::npos &&
+                message.ends_with("); it is left out of the effect lighting "
+                                  "(logged once per texture)\n"),
+            "The skip warning lost the site, texture, vertex values, failure kind or ending");
+  }
+
+  {
     auto parse = [](const char *text) {
       std::istringstream stream(text);
       return platform::HeadlightBinding::read(stream, zin::kKeys);
@@ -250,6 +309,125 @@ void check_local_light_core() {
     require(u3.params[2] == 48, "rank fixtures 48 all fixture");
   }
 
+  // --- Part 1b: headlights are admitted first (#913) ---
+  {
+    auto light = [](uint64_t source, float x, bool weapon, bool headlight) {
+      Candidate c{};
+      c.cone = {1.0f, 1.0f, 1.0f, 1.0f};
+      c.source = source;
+      c.weapon = weapon;
+      c.headlight = headlight;
+      c.light.start = {x, 0.0f, 0.0f, 10.0f};
+      c.light.end = {x, 0.0f, 0.0f, 0.0f};
+      c.light.color = {1.0f, 1.0f, 1.0f, 1.0f};
+      return c;
+    };
+    vector<Candidate> cands;
+    // 80 weapon lights near the eye, 3 headlights far away (lowest scores).
+    for (int i = 0; i < 80; ++i)
+      cands.push_back(light(uint64_t(i + 1), float(i) * 0.1f, true, false));
+    for (int i = 0; i < 3; ++i)
+      cands.push_back(light((1ULL << 63) + uint64_t(i), 500.0f + float(i), false, true));
+    const Point eye{0.0f, 0.0f, 0.0f};
+    const Uniform u = rank_frame_lights(cands, eye, 64, 16);
+    require(u.params[0] == 64 && u.params[1] == 61 && u.params[2] == 3,
+            "Headlights were not admitted ahead of weapon lights");
+    for (int i = 0; i < 3; ++i)
+      require(u.lights[61 + i].start[0] == 500.0f + float(i),
+              "Headlights do not follow the weapon prefix in order");
+    // Headlights and lamps share the non-weapon slots: 3 headlights leave 45 lamps.
+    vector<Candidate> lamps;
+    for (int i = 0; i < 100; ++i)
+      lamps.push_back(light(uint64_t(i + 1), float(i), false, false));
+    for (int i = 0; i < 3; ++i)
+      lamps.push_back(light((1ULL << 63) + uint64_t(i), 900.0f, false, true));
+    lamps.back().light.start[0] = lamps.back().light.end[0] = 901.0f;
+    const Uniform v = rank_frame_lights(lamps, eye, 64, 16);
+    require(v.params[0] == 48 && v.params[1] == 0 && v.params[2] == 48,
+            "Headlights and lamps took more than the non-weapon slots");
+    // A headlight cannot also be a weapon light.
+    bool refused = false;
+    try {
+      (void)rank_frame_lights({light(1, 0.0f, true, true)}, eye, 64, 16);
+    } catch (const std::runtime_error &) {
+      refused = true;
+    }
+    require(refused, "A headlight weapon light was accepted");
+  }
+
+  // --- Part 1d: the 192-light budget with its defaults (#913) ---
+  {
+    auto light = [](uint64_t source, float x, bool weapon, bool headlight) {
+      Candidate c{};
+      c.cone = {1.0f, 1.0f, 1.0f, 1.0f};
+      c.source = source;
+      c.weapon = weapon;
+      c.headlight = headlight;
+      c.light.start = {x, 0.0f, 0.0f, 10.0f};
+      c.light.end = {x, 0.0f, 0.0f, 0.0f};
+      c.light.color = {1.0f, 1.0f, 1.0f, 1.0f};
+      return c;
+    };
+    auto set = [&](unsigned headlights, unsigned weapons, unsigned lamps) {
+      vector<Candidate> out;
+      uint64_t id = 1;
+      for (unsigned i = 0; i < weapons; ++i)
+        out.push_back(light(id++, float(i) * 0.1f, true, false));
+      for (unsigned i = 0; i < lamps; ++i)
+        out.push_back(light(id++, float(i) * 0.1f, false, false));
+      for (unsigned i = 0; i < headlights; ++i)
+        out.push_back(light((1ULL << 63) + i, 800.0f + float(i), false, true));
+      return out;
+    };
+    const Point eye{0.0f, 0.0f, 0.0f};
+    require(capacity == 192 && kWeaponReserve == 48 && sizeof(Uniform) == 15376,
+            "The effect light budget is not 192 lights in 15,376 bytes");
+    // Weapons alone exceed the budget: every headlight still gets in.
+    Uniform a = rank_frame_lights(set(5, 230, 140), eye);
+    require(a.params[0] == 192 && a.params[1] == 187 && a.params[2] == 5,
+            "Headlights lost their slots to weapon lights at 192");
+    // Lamps alone stop at 144, leaving 48 for weapon lights.
+    Uniform b = rank_frame_lights(set(0, 0, 200), eye);
+    require(b.params[0] == 144 && b.params[1] == 0 && b.params[2] == 144,
+            "Lamps took more than 144 slots");
+    // 48 weapons, 5 headlights and many lamps fill the budget exactly.
+    Uniform c = rank_frame_lights(set(5, 48, 200), eye);
+    require(c.params[0] == 192 && c.params[1] == 48 && c.params[2] == 144,
+            "The 48-weapon, 144-non-weapon split did not fill the budget");
+    require(c.lights[48].start[0] == 800.0f, "Headlights do not follow the weapon prefix");
+    // Shadow slots stop at the atlas's 64 lights: 10 weapons and 100 lamps.
+    Uniform s{};
+    s.params = {110, 10, 100, 0};
+    for (unsigned i = 0; i < 110; ++i)
+      s.lights[i].start = {float(i), 0.0f, 0.0f, 5.0f};
+    mw34::fixture_shadow::assign_shadow_slots(s);
+    require(s.shadow[73][0] == 64.0f && s.shadow[74][0] == 0.0f && s.shadow[109][0] == 0.0f,
+            "Shadow slots ran past the atlas's 64 lights");
+  }
+
+  // --- Part 1c: fixture shadow slots (#913) ---
+  {
+    // Built directly, not through ranking: lights after the weapon prefix get
+    // slots 1.. in list order, up to the atlas's kShadowSlots.
+    Uniform u{};
+    u.params = {64, 10, 54, 0};
+    for (unsigned i = 0; i < 64; ++i)
+      u.lights[i].start = {float(i), 0.0f, 0.0f, 5.0f + float(i)};
+    mw34::fixture_shadow::assign_shadow_slots(u);
+    for (unsigned i = 0; i < 10; ++i)
+      require(u.shadow[i][0] == 0.0f, "A weapon light got a shadow slot");
+    for (unsigned i = 10; i < 64; ++i)
+      require(u.shadow[i][0] == float(i - 9) && u.shadow[i][2] == u.lights[i].start[3],
+              "A lamp's shadow slot or reach is wrong");
+    u.params = {64, 0, 64, 0};
+    mw34::fixture_shadow::assign_shadow_slots(u);
+    require(u.shadow[0][0] == 1.0f && u.shadow[63][0] == float(mw34::fixture_shadow::kShadowSlots),
+            "Shadow slots do not run 1..kShadowSlots");
+    require(mw34::fixture_shadow::atlas_tile(u.shadow[63][0], 5) ==
+                mw34::fixture_shadow::columns * mw34::fixture_shadow::rows - 1,
+            "The last slot's last face is not the atlas's last tile");
+  }
+
   // --- Part 2: ObservedLights ---
   {
     ObservedLights obs;
@@ -290,6 +468,175 @@ void check_local_light_core() {
 
     obs.clear();
     require(obs.size() == 0, "obs cleared");
+  }
+
+  // --- Part 2b: one fire drawn as several sprites is one light (#882) ---
+  {
+    ObservedLights obs;
+    Emitter fire{};
+    fire.kind = 6;
+    fire.radius = 28.0f;
+    fire.intensity = 2.5f;
+    fire.lifetime = 1.0f;
+    fire.color = {1.0f, 0.42f, 0.08f};
+    // Three sprites of one fire, a few units apart, and a second fire far away.
+    obs.observe(fire, {{0.0f, 0.0f, 0.0f}}, 0.0);
+    obs.observe(fire, {{4.0f, 0.0f, 0.0f}}, 0.0);
+    obs.observe(fire, {{2.0f, 6.0f, 0.0f}}, 0.0);
+    obs.observe(fire, {{100.0f, 0.0f, 0.0f}}, 0.0);
+    require(obs.size() == 4, "fire sprites observed separately");
+    auto fires = obs.candidates(0.0);
+    require(fires.size() == 2, "nearby fire sprites share one light");
+    // A burning fire (reach 28): 2.5 catalog strength * 0.2 = 0.5, below sunlight (0.85..1.35).
+    require(fabs(fires[0].light.color[3] - 0.5f) < 1e-5,
+            "merged fire strength is one sprite's, not the sum");
+    require(fabs(fires[1].light.color[3] - 0.5f) < 1e-5, "far fire strength");
+    // An explosion flash (reach 45, strength 4) stays at the 0.03 gain: 0.12.
+    {
+      ObservedLights blast;
+      Emitter nuke = fire;
+      nuke.radius = 45.0f;
+      nuke.intensity = 4.0f;
+      blast.observe(nuke, {{0.0f, 0.0f, 0.0f}}, 0.0);
+      const auto flash = blast.candidates(0.0);
+      require(flash.size() == 1 && fabs(flash[0].light.color[3] - 0.12f) < 1e-5,
+              "an explosion flash is dimmed more than a burning fire");
+    }
+    require(fabs(fires[0].light.start[0] - 2.0f) < 1e-5 &&
+                fabs(fires[0].light.start[1] - 2.0f) < 1e-5,
+            "merged fire sits in the middle of its sprites");
+    require(fires[0].light.end[0] == fires[0].light.start[0] &&
+                fires[0].light.end[1] == fires[0].light.start[1] &&
+                fires[0].light.end[2] == fires[0].light.start[2] &&
+                fires[0].light.end[3] == 0,
+            "merged fire stays a point light");
+    require(fabs(fires[1].light.start[0] - 100.0f) < 1e-5, "far fire keeps its place");
+    // A fire spread out in a chain, each sprite within the merge distance (14)
+    // of the next but the ends 40 apart, is still one fire, seen in any order.
+    for (const vector<Point> &order :
+         {vector<Point>{{0.0f, 0.0f, 0.0f}, {20.0f, 0.0f, 0.0f}, {10.0f, 0.0f, 0.0f},
+                        {30.0f, 0.0f, 0.0f}, {40.0f, 0.0f, 0.0f}},
+          vector<Point>{{40.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f}, {30.0f, 0.0f, 0.0f},
+                        {20.0f, 0.0f, 0.0f}, {10.0f, 0.0f, 0.0f}}}) {
+      ObservedLights chain;
+      for (const Point &sprite : order)
+        chain.observe(fire, {sprite}, 0.0);
+      const auto chained = chain.candidates(0.0);
+      require(chained.size() == 1 && fabs(chained[0].light.start[0] - 20.0f) < 1e-4 &&
+                  fabs(chained[0].light.color[3] - 0.5f) < 1e-5,
+              "a chain of fire sprites is one fire whatever the order");
+    }
+    // The ranker rejects malformed lights, so this also proves the merged light is valid.
+    Uniform ranked = rank_frame_lights(fires, Point{0.0f, 0.0f, 0.0f}, 64, 16);
+    require(ranked.params[0] == 2, "merged fire lights rank");
+
+    // A weapon flash of the same strength keeps its full catalog strength.
+    Emitter flash = fire;
+    flash.kind = 2;
+    ObservedLights weapon;
+    weapon.observe(flash, {{0.0f, 0.0f, 0.0f}}, 0.0);
+    weapon.observe(flash, {{4.0f, 0.0f, 0.0f}}, 0.0);
+    auto flashes = weapon.candidates(0.0);
+    require(flashes.size() == 2 && fabs(flashes[0].light.color[3] - 2.5f) < 1e-5,
+            "weapon lights are not merged or dimmed");
+
+    // A weapon impact flash is dimmed to 0.3 of its catalog strength, not merged.
+    Emitter impact = fire;
+    impact.kind = 5;
+    ObservedLights impacts;
+    impacts.observe(impact, {{0.0f, 0.0f, 0.0f}}, 0.0);
+    impacts.observe(impact, {{4.0f, 0.0f, 0.0f}}, 0.0);
+    auto impact_lights = impacts.candidates(0.0);
+    require(impact_lights.size() == 2 && fabs(impact_lights[0].light.color[3] - 0.75f) < 1e-5,
+            "impact flashes are dimmed but not merged");
+  }
+
+  // --- Part 2c: a fire keeps one id while its sprites come and go (#885) ---
+  {
+    ObservedLights obs;
+    Emitter fire{};
+    fire.kind = 6;
+    fire.radius = 28.0f;
+    fire.intensity = 2.5f;
+    fire.lifetime = 0.18f;
+    fire.color = {1.0f, 0.42f, 0.08f};
+    obs.observe(fire, {{0.0f, 0.0f, 0.0f}}, 0.0);
+    obs.observe(fire, {{4.0f, 0.0f, 0.0f}}, 0.0);
+    const auto first = obs.fire_glows(0.0);
+    require(first.size() == 1, "one glow per fire");
+    // A burning fire's ground light is 0.5, but its glow keeps the 0.03 gain:
+    // 2.5 x 0.03 = 0.075.
+    require(fabs(first[0].power - 0.075f) < 1e-5 && first[0].light_radius == 28.0f,
+            "glow carries the fire's glow strength and reach");
+    // The first sprite expires; a new one appears a little to the side.
+    obs.observe(fire, {{4.0f, 0.0f, 0.0f}}, 0.15);
+    obs.observe(fire, {{6.0f, 1.0f, 0.0f}}, 0.15);
+    const auto later = obs.fire_glows(0.2);
+    require(later.size() == 1 && later[0].source == first[0].source,
+            "a burning fire keeps its id when its sprites change");
+    // A fire elsewhere is a different fire.
+    obs.observe(fire, {{200.0f, 0.0f, 0.0f}}, 0.2);
+    const auto two = obs.fire_glows(0.2);
+    require(two.size() == 2 && two[0].source != two[1].source, "separate fires, separate ids");
+    // Lights and glows agree on the id, so the ranker still sees unique sources.
+    const auto lights = obs.candidates(0.2);
+    require(lights.size() == 2 && (lights[0].source == two[0].source ||
+                                   lights[0].source == two[1].source),
+            "fire light and glow share an id");
+    rank_frame_lights(lights, Point{0.0f, 0.0f, 0.0f}, 64, 16);
+    // An explosion flash glows at its light strength: 4 x 0.03 = 0.12, brighter
+    // than a burning fire's glow.
+    ObservedLights blast_lights;
+    Emitter blast = fire;
+    blast.radius = 45.0f;
+    blast.intensity = 4.0f;
+    blast_lights.observe(blast, {{0.0f, 0.0f, 0.0f}}, 0.0);
+    const auto blast_glows = blast_lights.fire_glows(0.0);
+    require(blast_glows.size() == 1 && fabs(blast_glows[0].power - 0.12f) < 1e-5,
+            "an explosion flash glows at its light strength");
+    // A wide fire chained from five sprites keeps its id while one end keeps
+    // burning and the rest fade, although its middle moves further (from 20
+    // towards 40) than the 14-unit merge distance.
+    ObservedLights chain;
+    for (float x : {0.0f, 10.0f, 20.0f, 30.0f, 40.0f})
+      chain.observe(fire, {{x, 0.0f, 0.0f}}, 0.0);
+    const auto wide = chain.fire_glows(0.0);
+    require(wide.size() == 1 && fabs(wide[0].position[0] - 20.0f) < 1e-3,
+            "a chained fire has one glow at its middle");
+    chain.observe(fire, {{40.0f, 0.0f, 0.0f}}, 0.15);
+    const auto turned = chain.fire_glows(0.15);
+    require(turned.size() == 1 && turned[0].position[0] - 20.0f > 14.0f,
+            "the chained fire's middle moved past the merge distance");
+    require(turned[0].source == wide[0].source,
+            "a chained fire keeps its id while one of its sprites still burns");
+    // When a fire splits, the part that keeps most of its sprites keeps the id,
+    // whichever part is listed first (#885 review). The bridge sprite at 10
+    // fades out, leaving a faint piece at 0 and a strong part at 20 to 40.
+    for (const bool reversed : {false, true}) {
+      ObservedLights split;
+      std::vector<float> places{0.0f, 10.0f, 20.0f, 30.0f, 40.0f};
+      if (reversed)
+        std::reverse(places.begin(), places.end());
+      for (float x : places)
+        split.observe(fire, {{x, 0.0f, 0.0f}}, 0.0);
+      split.observe(fire, {{0.0f, 0.0f, 0.0f}}, 0.03);
+      for (float x : {20.0f, 30.0f, 40.0f})
+        split.observe(fire, {{x, 0.0f, 0.0f}}, 0.15);
+      const auto whole = split.fire_glows(0.15);
+      require(whole.size() == 1, "the fire is still one piece before it splits");
+      const auto parts = split.fire_glows(0.19);
+      require(parts.size() == 2, "the fire split in two");
+      const auto &strong = parts[0].position[0] > 10.0f ? parts[0] : parts[1];
+      const auto &faint = parts[0].position[0] > 10.0f ? parts[1] : parts[0];
+      require(strong.source == whole[0].source && faint.source != whole[0].source,
+              "the larger part of a split fire keeps its id");
+    }
+    // Weapon flashes never become glows.
+    ObservedLights weapon;
+    Emitter flash = fire;
+    flash.kind = 5;
+    weapon.observe(flash, {{0.0f, 0.0f, 0.0f}}, 0.0);
+    require(weapon.fire_glows(0.0).empty(), "impact flashes do not glow");
   }
 
   // --- Part 3: Beam kind 1 ---
@@ -346,8 +693,9 @@ void check_local_light_core() {
     list.list[0].data = &data;
     const auto before = data;
     const auto lights = collect_native_lights(list);
-    require(lights.size() == 1 && lights[0].light.color[3] == 1,
-            "Ambient-only native light discarded");
+    // Ambient 1 counts, at the game-light gain of 0.2 (#882).
+    require(lights.size() == 1 && std::fabs(lights[0].light.color[3] - 0.2f) < 1e-6f,
+            "Ambient-only native light discarded or not dimmed");
     require(!std::memcmp(before.raw, data.raw, sizeof data.raw),
             "Ambient light collection mutated native data");
     data.put<float>(0x9c, std::numeric_limits<float>::max());

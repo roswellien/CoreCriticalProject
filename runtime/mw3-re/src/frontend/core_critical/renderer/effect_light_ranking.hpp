@@ -1,9 +1,16 @@
 #pragma once
 // WP04A bounded unit3: deterministic per-frame ranking of Candidate effect
-// lights into the effect_lighting.hpp Uniform ABI. Weapons are ranked first
-// and fixtures fill the remaining slots; params.y carries the weapon prefix
-// count that the fixture shadow consumer (reference fixture_slots) reads.
-// No game state, RNG or clock is touched and the Uniform ABI is unchanged.
+// lights into the effect_lighting.hpp Uniform ABI. No game state, RNG or
+// clock is touched.
+//
+// Admission (#913): headlights first, so a busy fight can never switch the
+// mech's lamps off; then weapon lights; then map lamps. Headlights and lamps
+// together take at most limit - weapon_reserve slots, so weapon lights always
+// have weapon_reserve of their own.
+//
+// List order is separate from admission: weapon lights come first, then
+// headlights, then lamps. params.y carries that weapon prefix count, and the
+// fixture shadow code shadows only lights after it.
 #include "effect_lighting.hpp"
 #include <algorithm>
 #include <array>
@@ -20,13 +27,15 @@ struct Candidate {
   std::array<float, 4> cone{};
   std::uint64_t source{};
   bool weapon{};
+  // A mech headlight spotlight (headlight_spotlight.hpp). Never a weapon light.
+  bool headlight{};
 };
 
 inline Uniform rank_frame_lights(const std::vector<Candidate> &sources,
                                  const Point &eye, unsigned limit = capacity,
-                                 unsigned weapon_reserve = 16) {
+                                 unsigned weapon_reserve = kWeaponReserve) {
   if (limit < 1 || limit > capacity)
-    throw std::runtime_error("rank_frame_lights: limit outside 1..64");
+    throw std::runtime_error("rank_frame_lights: limit outside 1..capacity");
   if (weapon_reserve > limit)
     throw std::runtime_error("rank_frame_lights: weapon reserve exceeds limit");
   if (sources.size() > 384)
@@ -45,6 +54,8 @@ inline Uniform rank_frame_lights(const std::vector<Candidate> &sources,
     if (!finite4(c.light.start) || !finite4(c.light.end) ||
         !finite4(c.light.color) || !finite4(c.cone))
       throw std::runtime_error("rank_frame_lights: non-finite candidate");
+    if (c.headlight && c.weapon)
+      throw std::runtime_error("rank_frame_lights: a headlight cannot be a weapon light");
     if (c.source == 0 || !ids.insert({c.weapon, c.source}).second)
       throw std::runtime_error(
           "rank_frame_lights: zero or duplicate source id");
@@ -78,11 +89,17 @@ inline Uniform rank_frame_lights(const std::vector<Candidate> &sources,
     Candidate value;
     double score;
   };
+  std::vector<Entry> headlights;
   std::vector<Entry> weapons;
   std::vector<Entry> fixtures;
-  for (const Candidate &c : sources)
-    if (c.light.color[3] > 0)
+  for (const Candidate &c : sources) {
+    if (!(c.light.color[3] > 0))
+      continue;
+    if (c.headlight)
+      headlights.push_back({c, 0});
+    else
       (c.weapon ? weapons : fixtures).push_back({c, 0});
+  }
   auto score = [](const Candidate &c, const Point &eye) {
     const auto &l = c.light;
     double cx = 0, cy = 0, cz = 0;
@@ -127,6 +144,8 @@ inline Uniform rank_frame_lights(const std::vector<Candidate> &sources,
       throw std::runtime_error("rank_frame_lights: non-finite score");
     return value;
   };
+  for (Entry &e : headlights)
+    e.score = score(e.value, eye);
   for (Entry &e : weapons)
     e.score = score(e.value, eye);
   for (Entry &e : fixtures)
@@ -136,25 +155,32 @@ inline Uniform rank_frame_lights(const std::vector<Candidate> &sources,
       return a.score > b.score;
     return a.value.source < b.value.source;
   };
+  std::sort(headlights.begin(), headlights.end(), ordered);
   std::sort(weapons.begin(), weapons.end(), ordered);
   std::sort(fixtures.begin(), fixtures.end(), ordered);
+  // Admission: headlights, then weapons, then lamps. Headlights and lamps
+  // share the non-weapon share of the slots.
+  const size_t nonWeaponSlots = static_cast<size_t>(limit - weapon_reserve);
+  const size_t headlightCount = std::min(headlights.size(), nonWeaponSlots);
   const size_t weaponCount =
-      std::min(weapons.size(), static_cast<size_t>(limit));
+      std::min(weapons.size(), static_cast<size_t>(limit) - headlightCount);
   const size_t fixtureCount =
-      std::min({fixtures.size(), static_cast<size_t>(limit - weaponCount),
-                static_cast<size_t>(limit - weapon_reserve)});
+      std::min({fixtures.size(), nonWeaponSlots - headlightCount,
+                static_cast<size_t>(limit) - headlightCount - weaponCount});
   Uniform out{};
-  const size_t total = weaponCount + fixtureCount;
-  for (size_t i = 0; i < weaponCount; ++i) {
-    out.lights[i] = weapons[i].value.light;
-    out.cones[i] = weapons[i].value.cone;
-  }
-  for (size_t i = 0; i < fixtureCount; ++i) {
-    out.lights[weaponCount + i] = fixtures[i].value.light;
-    out.cones[weaponCount + i] = fixtures[i].value.cone;
-  }
-  out.params = {static_cast<float>(total), static_cast<float>(weaponCount),
-                static_cast<float>(fixtureCount), 0};
+  size_t at = 0;
+  auto write = [&](const std::vector<Entry> &group, size_t count) {
+    for (size_t i = 0; i < count; ++i, ++at) {
+      out.lights[at] = group[i].value.light;
+      out.cones[at] = group[i].value.cone;
+    }
+  };
+  // List order: the weapon prefix, then headlights, then lamps.
+  write(weapons, weaponCount);
+  write(headlights, headlightCount);
+  write(fixtures, fixtureCount);
+  out.params = {static_cast<float>(at), static_cast<float>(weaponCount),
+                static_cast<float>(headlightCount + fixtureCount), 0};
   return out;
 }
 

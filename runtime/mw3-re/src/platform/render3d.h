@@ -86,6 +86,7 @@ struct ModelDrawContext {
   float damage_tint_weight = 0;
   bool ordinary = false, morphing = false, overlay = false;
   uint32_t source_vertices = 0, source_polygons = 0;
+  bool second_pass = false;
 };
 
 // Borrowed native material scope. Valid only inside the synchronous model
@@ -170,6 +171,8 @@ class Render3D {
   // outside this 3D eye radius before it can write color or depth.
   virtual unsigned opaque_world_range() const { return 0; }
   virtual cc::geometry::Mode geometry_mode() const { return cc::geometry::Mode::legacy; }
+  // Dedicated admission for a rigid replacement of a stock scenery facade.
+  virtual bool wants_scenery_facade(const ModelDrawContext&) const { return false; }
   virtual cc::geometry::Submission submit_prepared_geometry(const ModelDrawContext&,
                                                             const cc::geometry::Fog&) {
     return cc::geometry::Submission::unsupported;

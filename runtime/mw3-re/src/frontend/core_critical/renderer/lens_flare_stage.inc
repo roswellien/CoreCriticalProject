@@ -168,6 +168,8 @@ void record_flare_sky_depth(const Scene &scene, const std::vector<FlareSkyDraw> 
     f.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, sky_draw.pipeline);
     f.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout,
                               0, 1, &materials[sky_draw.index], 0, nullptr);
+    if (layout == pipelineLayout)
+      bind_soft_edge_set(); // the unlit shader reads set 1 (#892)
     if (sky_draw.lit) {
       const auto offset = std::uint32_t(sky_draw.index * sunStride);
       f.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout,

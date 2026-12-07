@@ -1,0 +1,35 @@
+{
+  "schema_version": 3,
+  "game_id": "mw3",
+  "id": "corecritical-hatamoto-chi",
+  "name": "Hatamoto-Chi HTM-26T",
+  "version": "0.1.5",
+  "gameplay": {
+    "root": "mod"
+  },
+  "visuals": [
+    {
+      "target": "mech-model:hatamoto",
+      "kind": "model",
+      "lod": 0,
+      "needs_gameplay": true,
+      "files": {
+        "mesh": "visuals/lod0.bwmesh",
+        "textures": "visuals/lod0.bwtex",
+        "normals": "visuals/lod0.bwnrm"
+      }
+    },
+    {
+      "target": "mech-model:hatamoto",
+      "kind": "model",
+      "lod": 1,
+      "needs_gameplay": true,
+      "files": {
+        "mesh": "visuals/lod1.bwmesh",
+        "textures": "visuals/lod1.bwtex",
+        "normals": "visuals/lod1.bwnrm"
+      }
+    }
+  ],
+  "description": "Development candidate: 80 tons, standard structure, 16 single heat sinks, two PPCs and two SRM-6s."
+}

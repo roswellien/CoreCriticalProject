@@ -168,6 +168,48 @@ public static class NativeGameSession
         return null;
     }
 
+    /// <summary>
+    /// The ids of MW3-RE games still running on a save folder inside <paramref name="profilesRoot"/>,
+    /// whoever started them. PLAY checks this so a second game never starts beside one the launcher
+    /// lost track of, for example after a restart it could not follow (playtest, 2026-12-04: two
+    /// copies of the game running side by side). Content reports are quick and not games: left out.
+    /// </summary>
+    public static IReadOnlyList<int> RunningGames(string profilesRoot)
+    {
+        var root = Path.TrimEndingDirectorySeparator(Path.GetFullPath(profilesRoot)) + Path.DirectorySeparatorChar;
+        var found = new List<int>();
+        using var search = new ManagementObjectSearcher(new ManagementScope("root\\CIMV2"),
+            new ObjectQuery("SELECT ProcessId, CommandLine FROM Win32_Process WHERE CommandLine LIKE '%--write-dir%'"),
+            new System.Management.EnumerationOptions { ReturnImmediately = true, Timeout = TimeSpan.FromSeconds(5) });
+        using var processes = search.Get();
+        foreach (ManagementObject process in processes)
+        {
+            using (process)
+            {
+                // Any program's command line may hold --write-dir: one that can't be read or split is not a game.
+                try
+                {
+                    if (process["ProcessId"] is not uint rawId || process["CommandLine"] is not string commandLine) continue;
+                    var id = checked((int)rawId);
+                    if (id == Environment.ProcessId) continue;
+                    var arguments = SplitCommandLine(commandLine);
+                    if (arguments.Contains("--content-report")) continue;
+                    var writeDirectory = ArgumentValue(arguments, "--write-dir");
+                    if (writeDirectory == null || !Path.IsPathFullyQualified(writeDirectory)) continue;
+                    var insideProfiles = (Path.TrimEndingDirectorySeparator(Path.GetFullPath(writeDirectory)) +
+                        Path.DirectorySeparatorChar).StartsWith(root, StringComparison.OrdinalIgnoreCase);
+                    if (insideProfiles) found.Add(id);
+                }
+                catch (Exception error) when (error is Win32Exception or ArgumentException or NotSupportedException or
+                    IOException or OverflowException or ManagementException)
+                {
+                    // Skipped: it may have closed while being read, or its arguments are not a path.
+                }
+            }
+        }
+        return found;
+    }
+
     private static string? ArgumentValue(IReadOnlyList<string> arguments, string option)
     {
         // Match complete Windows arguments, not substrings of another path or flag value.
