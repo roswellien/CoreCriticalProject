@@ -1,0 +1,60 @@
+Third-party software included with Core Critical Mod Studio
+
+HelixToolkit.Wpf.SharpDX 3.1.2 and HelixToolkit, HelixToolkit.Maths,
+HelixToolkit.Geometry and HelixToolkit.SharpDX 3.1.2
+Copyright (c) 2023 Helix Toolkit contributors
+License: MIT
+Source: https://github.com/helix-toolkit/helix-toolkit
+NuGet: https://www.nuget.org/packages/HelixToolkit.Wpf.SharpDX/3.1.2
+Purpose: WPF Direct3D viewport, mesh rendering and picking. The launcher's
+existing dependencies do not supply a 3D model viewport.
+
+SharpDX, SharpDX.D3DCompiler, SharpDX.DXGI, SharpDX.Direct2D1,
+SharpDX.Direct3D11 and SharpDX.Direct3D9 4.2.0
+Copyright (c) 2010-2016 Alexandre Mutel
+License: MIT
+Source: https://github.com/sharpdx/SharpDX/tree/8e5df9f17b1d328c595a9df5851dbb2537b55621
+NuGet: https://www.nuget.org/packages/SharpDX/4.2.0
+
+CommunityToolkit.Common, CommunityToolkit.Diagnostics and
+CommunityToolkit.Mvvm 8.3.2
+Copyright (c) .NET Foundation and Contributors. All rights reserved.
+License: MIT
+Source: https://github.com/CommunityToolkit/dotnet
+
+Cyotek.Drawing.BitmapFont 2.0.4
+Copyright (c) 2012-2022 Cyotek Ltd. All Rights Reserved.
+License: MIT
+Source: https://github.com/cyotek/Cyotek.Drawing.BitmapFont
+
+Microsoft.Extensions.Logging.Abstractions 8.0.2,
+Microsoft.Extensions.DependencyInjection.Abstractions 8.0.2,
+System.Management and System.CodeDom 8.0.0, and .NET runtime libraries
+Copyright (c) .NET Foundation and Contributors
+License: MIT
+Source: https://github.com/dotnet/runtime
+
+Exact dependency versions and integrity hashes are in packages.lock.json.
+The MIT license below applies to each component listed above, with its
+respective copyright notice.
+
+The MIT License (MIT)
+
+Permission is hereby granted, free of charge, to any person obtaining a
+copy of this software and associated documentation files (the
+"Software"), to deal in the Software without restriction, including
+without limitation the rights to use, copy, modify, merge, publish,
+distribute, sublicense, and/or sell copies of the Software, and to
+permit persons to whom the Software is furnished to do so, subject to
+the following conditions:
+
+The above copyright notice and this permission notice shall be included
+in all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS
+OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.
+IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,
+TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE
+SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
