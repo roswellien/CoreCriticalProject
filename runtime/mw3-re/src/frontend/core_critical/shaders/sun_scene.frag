@@ -61,7 +61,8 @@ float fixtureVisibility(int index,vec3 p,vec3 n){
  float nearPlane=meta.y,farPlane=meta.z;
  if(facePosition.z<=nearPlane||facePosition.z>=farPlane)return 1.0;
  float reference=farPlane/(farPlane-nearPlane)-farPlane*nearPlane/((farPlane-nearPlane)*facePosition.z)-0.00005;
- int tile=index*6+face;ivec2 atlas=textureSize(fixtureShadowAtlas,0);
+ // shadowMeta.x is the light's atlas slot + 1 (fixture_shadow.hpp, #913).
+ int tile=(int(meta.x+0.5)-1)*6+face;ivec2 atlas=textureSize(fixtureShadowAtlas,0);
  vec2 size=vec2(atlas)/vec2(16,24),origin=vec2(tile%16,tile/16)*size;
  vec2 local=(facePosition.xy/facePosition.z*.5+.5)*size;
  float visibility=0.0;

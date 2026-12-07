@@ -309,6 +309,75 @@ void check_local_light_core() {
     require(u3.params[2] == 48, "rank fixtures 48 all fixture");
   }
 
+  // --- Part 1b: headlights are admitted first (#913) ---
+  {
+    auto light = [](uint64_t source, float x, bool weapon, bool headlight) {
+      Candidate c{};
+      c.cone = {1.0f, 1.0f, 1.0f, 1.0f};
+      c.source = source;
+      c.weapon = weapon;
+      c.headlight = headlight;
+      c.light.start = {x, 0.0f, 0.0f, 10.0f};
+      c.light.end = {x, 0.0f, 0.0f, 0.0f};
+      c.light.color = {1.0f, 1.0f, 1.0f, 1.0f};
+      return c;
+    };
+    vector<Candidate> cands;
+    // 80 weapon lights near the eye, 3 headlights far away (lowest scores).
+    for (int i = 0; i < 80; ++i)
+      cands.push_back(light(uint64_t(i + 1), float(i) * 0.1f, true, false));
+    for (int i = 0; i < 3; ++i)
+      cands.push_back(light((1ULL << 63) + uint64_t(i), 500.0f + float(i), false, true));
+    const Point eye{0.0f, 0.0f, 0.0f};
+    const Uniform u = rank_frame_lights(cands, eye, 64, 16);
+    require(u.params[0] == 64 && u.params[1] == 61 && u.params[2] == 3,
+            "Headlights were not admitted ahead of weapon lights");
+    for (int i = 0; i < 3; ++i)
+      require(u.lights[61 + i].start[0] == 500.0f + float(i),
+              "Headlights do not follow the weapon prefix in order");
+    // Headlights and lamps share the non-weapon slots: 3 headlights leave 45 lamps.
+    vector<Candidate> lamps;
+    for (int i = 0; i < 100; ++i)
+      lamps.push_back(light(uint64_t(i + 1), float(i), false, false));
+    for (int i = 0; i < 3; ++i)
+      lamps.push_back(light((1ULL << 63) + uint64_t(i), 900.0f, false, true));
+    lamps.back().light.start[0] = lamps.back().light.end[0] = 901.0f;
+    const Uniform v = rank_frame_lights(lamps, eye, 64, 16);
+    require(v.params[0] == 48 && v.params[1] == 0 && v.params[2] == 48,
+            "Headlights and lamps took more than the non-weapon slots");
+    // A headlight cannot also be a weapon light.
+    bool refused = false;
+    try {
+      (void)rank_frame_lights({light(1, 0.0f, true, true)}, eye, 64, 16);
+    } catch (const std::runtime_error &) {
+      refused = true;
+    }
+    require(refused, "A headlight weapon light was accepted");
+  }
+
+  // --- Part 1c: fixture shadow slots (#913) ---
+  {
+    // Built directly, not through ranking: lights after the weapon prefix get
+    // slots 1.. in list order, up to the atlas's kShadowSlots.
+    Uniform u{};
+    u.params = {64, 10, 54, 0};
+    for (unsigned i = 0; i < 64; ++i)
+      u.lights[i].start = {float(i), 0.0f, 0.0f, 5.0f + float(i)};
+    mw34::fixture_shadow::assign_shadow_slots(u);
+    for (unsigned i = 0; i < 10; ++i)
+      require(u.shadow[i][0] == 0.0f, "A weapon light got a shadow slot");
+    for (unsigned i = 10; i < 64; ++i)
+      require(u.shadow[i][0] == float(i - 9) && u.shadow[i][2] == u.lights[i].start[3],
+              "A lamp's shadow slot or reach is wrong");
+    u.params = {64, 0, 64, 0};
+    mw34::fixture_shadow::assign_shadow_slots(u);
+    require(u.shadow[0][0] == 1.0f && u.shadow[63][0] == float(mw34::fixture_shadow::kShadowSlots),
+            "Shadow slots do not run 1..kShadowSlots");
+    require(mw34::fixture_shadow::atlas_tile(u.shadow[63][0], 5) ==
+                mw34::fixture_shadow::columns * mw34::fixture_shadow::rows - 1,
+            "The last slot's last face is not the atlas's last tile");
+  }
+
   // --- Part 2: ObservedLights ---
   {
     ObservedLights obs;
