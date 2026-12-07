@@ -9,6 +9,9 @@
 
 namespace mw34::effects {
 inline constexpr unsigned capacity = 64;
+// Slots only weapon lights may use (#913): headlights and map lamps together
+// take at most capacity - kWeaponReserve.
+inline constexpr unsigned kWeaponReserve = 48;
 struct alignas(16) Light {
     std::array<float, 4> start{}, end{}, color{};
 };
