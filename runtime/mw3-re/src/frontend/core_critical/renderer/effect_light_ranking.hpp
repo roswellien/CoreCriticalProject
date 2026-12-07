@@ -33,9 +33,9 @@ struct Candidate {
 
 inline Uniform rank_frame_lights(const std::vector<Candidate> &sources,
                                  const Point &eye, unsigned limit = capacity,
-                                 unsigned weapon_reserve = 16) {
+                                 unsigned weapon_reserve = kWeaponReserve) {
   if (limit < 1 || limit > capacity)
-    throw std::runtime_error("rank_frame_lights: limit outside 1..64");
+    throw std::runtime_error("rank_frame_lights: limit outside 1..capacity");
   if (weapon_reserve > limit)
     throw std::runtime_error("rank_frame_lights: weapon reserve exceeds limit");
   if (sources.size() > 384)

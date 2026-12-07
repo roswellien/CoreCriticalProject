@@ -37,9 +37,10 @@ layout(set=1,binding=0,std140) uniform SunLighting {
 struct EffectLight {vec4 start;vec4 end;vec4 color;};
 layout(set=1,binding=2,std140) uniform EffectLighting {
  vec4 params;
- EffectLight lights[64];
- vec4 shadowMeta[64];
- vec4 cones[64];
+ // 192: mw34::effects::capacity (effect_lighting.hpp, #913).
+ EffectLight lights[192];
+ vec4 shadowMeta[192];
+ vec4 cones[192];
 } effects;
 layout(set = 1, binding = 4, std430) readonly buffer TileLists { uint words[]; }
 tiles;
@@ -79,13 +80,13 @@ vec3 effectIllumination(vec3 p,vec3 n){
    return illumination;
  bool allLights = sun.tiledLights.w == 2u;
  uint base = 0u;
- uint count = uint(clamp(effects.params.x, 0.0, 64.0));
+ uint count = uint(clamp(effects.params.x, 0.0, 192.0));
  if (!allLights) {
    uvec2 tile = uvec2(gl_FragCoord.xy) / 16u;
    if (any(greaterThanEqual(tile, sun.tiledLights.xy)))
      return illumination;
-   base = sun.tiledLights.z + (tile.y * sun.tiledLights.x + tile.x) * 65u;
-   count = min(tiles.words[base], 64u);
+   base = sun.tiledLights.z + (tile.y * sun.tiledLights.x + tile.x) * 193u;  // capacity + 1
+   count = min(tiles.words[base], 192u);
  }
  for (uint at = 0u; at < count; ++at) {
    int i;
@@ -93,7 +94,7 @@ vec3 effectIllumination(vec3 p,vec3 n){
      i = int(at);
    else
      i = int(tiles.words[base + 1u + at]);
-   if (i < 0 || i >= min(int(effects.params.x), 64))
+   if (i < 0 || i >= min(int(effects.params.x), 192))
      continue;
    EffectLight l = effects.lights[i];
    vec3 delta;

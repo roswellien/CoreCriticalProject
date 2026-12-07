@@ -8,7 +8,11 @@
 #include <unordered_set>
 
 namespace mw34::effects {
-inline constexpr unsigned capacity = 64;
+// Effect lights per frame (#913). 192 keeps the std140 uniform below at
+// 15,376 bytes, inside the 16,384 bytes every Vulkan device must allow for a
+// uniform buffer, so every GPU gets the same limit. The tile culling shader
+// (light_cull_tiled.comp) and sun_scene.frag size their arrays from it.
+inline constexpr unsigned capacity = 192;
 // Slots only weapon lights may use (#913): headlights and map lamps together
 // take at most capacity - kWeaponReserve.
 inline constexpr unsigned kWeaponReserve = 48;
@@ -23,6 +27,7 @@ struct alignas(16) Uniform {
     std::array<std::array<float, 4>, capacity> cones{};
 };
 static_assert(sizeof(Light) == 48 && sizeof(Uniform) == 16 + 80 * capacity);
+static_assert(sizeof(Uniform) <= 16384, "The effect light uniform must fit Vulkan's guaranteed uniform range");
 using Point = std::array<float, 3>;
 
 // Why a screen-space vertex could not be turned back into a world position.

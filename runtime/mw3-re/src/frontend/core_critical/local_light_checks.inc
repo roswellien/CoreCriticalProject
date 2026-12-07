@@ -355,6 +355,56 @@ void check_local_light_core() {
     require(refused, "A headlight weapon light was accepted");
   }
 
+  // --- Part 1d: the 192-light budget with its defaults (#913) ---
+  {
+    auto light = [](uint64_t source, float x, bool weapon, bool headlight) {
+      Candidate c{};
+      c.cone = {1.0f, 1.0f, 1.0f, 1.0f};
+      c.source = source;
+      c.weapon = weapon;
+      c.headlight = headlight;
+      c.light.start = {x, 0.0f, 0.0f, 10.0f};
+      c.light.end = {x, 0.0f, 0.0f, 0.0f};
+      c.light.color = {1.0f, 1.0f, 1.0f, 1.0f};
+      return c;
+    };
+    auto set = [&](unsigned headlights, unsigned weapons, unsigned lamps) {
+      vector<Candidate> out;
+      uint64_t id = 1;
+      for (unsigned i = 0; i < weapons; ++i)
+        out.push_back(light(id++, float(i) * 0.1f, true, false));
+      for (unsigned i = 0; i < lamps; ++i)
+        out.push_back(light(id++, float(i) * 0.1f, false, false));
+      for (unsigned i = 0; i < headlights; ++i)
+        out.push_back(light((1ULL << 63) + i, 800.0f + float(i), false, true));
+      return out;
+    };
+    const Point eye{0.0f, 0.0f, 0.0f};
+    require(capacity == 192 && kWeaponReserve == 48 && sizeof(Uniform) == 15376,
+            "The effect light budget is not 192 lights in 15,376 bytes");
+    // Weapons alone exceed the budget: every headlight still gets in.
+    Uniform a = rank_frame_lights(set(5, 230, 140), eye);
+    require(a.params[0] == 192 && a.params[1] == 187 && a.params[2] == 5,
+            "Headlights lost their slots to weapon lights at 192");
+    // Lamps alone stop at 144, leaving 48 for weapon lights.
+    Uniform b = rank_frame_lights(set(0, 0, 200), eye);
+    require(b.params[0] == 144 && b.params[1] == 0 && b.params[2] == 144,
+            "Lamps took more than 144 slots");
+    // 48 weapons, 5 headlights and many lamps fill the budget exactly.
+    Uniform c = rank_frame_lights(set(5, 48, 200), eye);
+    require(c.params[0] == 192 && c.params[1] == 48 && c.params[2] == 144,
+            "The 48-weapon, 144-non-weapon split did not fill the budget");
+    require(c.lights[48].start[0] == 800.0f, "Headlights do not follow the weapon prefix");
+    // Shadow slots stop at the atlas's 64 lights: 10 weapons and 100 lamps.
+    Uniform s{};
+    s.params = {110, 10, 100, 0};
+    for (unsigned i = 0; i < 110; ++i)
+      s.lights[i].start = {float(i), 0.0f, 0.0f, 5.0f};
+    mw34::fixture_shadow::assign_shadow_slots(s);
+    require(s.shadow[73][0] == 64.0f && s.shadow[74][0] == 0.0f && s.shadow[109][0] == 0.0f,
+            "Shadow slots ran past the atlas's 64 lights");
+  }
+
   // --- Part 1c: fixture shadow slots (#913) ---
   {
     // Built directly, not through ranking: lights after the weapon prefix get
