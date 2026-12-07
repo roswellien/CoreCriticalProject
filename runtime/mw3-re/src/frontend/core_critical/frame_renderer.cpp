@@ -3953,9 +3953,10 @@ RendererBridgeConfig configure_bridge(sdlfe::RendererBackend backend,
   config.strict_swapchain_readback = assets.benchmark_run && assets.benchmark_run->strict();
   if (assets.benchmark_run && (config.cpu_profile || config.gpu_profile ||
                               config.vk_validation || config.detail_fixed_time ||
-                              config.buffer_growth_trace || config.trace_native_bindings ||
-                              config.world_scale_percent != 100))
+                              config.buffer_growth_trace || config.trace_native_bindings))
     throw std::runtime_error("Benchmark does not allow active renderer diagnostics");
+  if (assets.benchmark_run && config.world_scale_percent != 100)
+    throw std::runtime_error("Benchmark requires --cc-world-scale 100");
   config.temporal_inputs = false;
   config.gpu_models = (assets.geometry != "legacy");
   config.geometry = assets.geometry;
