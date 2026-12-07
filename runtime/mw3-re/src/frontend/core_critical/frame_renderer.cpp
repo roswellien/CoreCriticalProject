@@ -1728,6 +1728,8 @@ public:
   // Ours (#781): detail time belongs to presentation, never the held guest timer.
   void set_photo_time_hold(bool held) override {
     if (benchmark_run_ && benchmark_run_->armed()) return;
+    // The wall-clock conversion raises FE_INEXACT on the guest thread.
+    VisualFloatScope fp_guard;
     const double wall_seconds = bridge_config_.detail_fixed_time ? 0.0 :
         std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
     photo_detail_time_.hold(held, wall_seconds);
@@ -3111,15 +3113,21 @@ private:
       apply_pending_test_switches();
     }
     scene_.detail_settings = surface_detail_settings();
-    // Ours (#781): benchmark playback retains its original timestamp/counter path.
-    if (benchmark_time_ || (benchmark_run_ && benchmark_run_->armed())) {
-      scene_.detail_time = mw34::detail::presentation_time(
-          detail_frame_++, bridge_config_.detail_fixed_time, benchmark_time_);
-    } else if (photo_detail_time_.held()) {
-      scene_.detail_time = photo_detail_time_.sample(0.0);
-    } else {
-      scene_.detail_time = photo_detail_time_.sample(mw34::detail::presentation_time(
-          detail_frame_++, bridge_config_.detail_fixed_time, benchmark_time_));
+    {
+      // Every scene start, canvas scenes included, runs here on the guest
+      // thread. Converting the host clock to seconds and rebasing it raise
+      // FE_INEXACT, which the guest can observe; keep that host-only.
+      VisualFloatScope fp_guard;
+      // Ours (#781): benchmark playback retains its original timestamp/counter path.
+      if (benchmark_time_ || (benchmark_run_ && benchmark_run_->armed())) {
+        scene_.detail_time = mw34::detail::presentation_time(
+            detail_frame_++, bridge_config_.detail_fixed_time, benchmark_time_);
+      } else if (photo_detail_time_.held()) {
+        scene_.detail_time = photo_detail_time_.sample(0.0);
+      } else {
+        scene_.detail_time = photo_detail_time_.sample(mw34::detail::presentation_time(
+            detail_frame_++, bridge_config_.detail_fixed_time, benchmark_time_));
+      }
     }
     if (scene_.width) {
       return;
