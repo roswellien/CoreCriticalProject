@@ -13,7 +13,8 @@ dimension the world is shaded at. Packaged builds reject the option, the launche
 never passes it, and the old `MW34_WORLD_SCALE_PERCENT` variable is no longer
 read. Without the option, or at 100, the renderer allocates and draws exactly as
 before. Reduced scale needs `--cc-aa fxaa` or `--cc-aa off`; with SSAA the game
-stops with "--cc-world-scale below 100 requires AA off or FXAA, not SSAA".
+stops at renderer setup with "--cc-world-scale below 100 requires AA off or
+FXAA, not SSAA". A benchmark run refuses a reduced scale.
 
 **What was fixed to get here.**
 
@@ -49,7 +50,10 @@ installed packs; captures with `--seed 1 --frame-ms 33`):
   scenes (1,360 against 682) for the same 679 promotions and 339 replays, which
   was not looked into. The exit log prints these counts
   as "World resolution: reduced frames ..."; the frame count is of presented
-  frames, so a hidden `--shot` capture run reports 0 frames.
+  frames, so a hidden `--shot` capture run reports 0 frames. The line is printed
+  once for each renderer the game creates, so a run that passes through menus
+  can log it more than once; the mission's counts are in the line with nonzero
+  values.
 - Frame time on the RX 9070 (`c2m1`, 300 timed frames, two runs per setting):
   7.4 to 9.0 ms mean at every scale and AA mode, with runs of one setting
   differing by up to about 1.3 ms. The reduced scale makes no measurable
