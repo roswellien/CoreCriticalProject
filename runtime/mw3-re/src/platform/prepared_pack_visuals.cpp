@@ -3,6 +3,7 @@
 #include "platform/sha256.hpp"
 #include "upgrades/hud/hud_records.h"
 #include "upgrades/mods/content_io.h"
+#include "upgrades/mods/mod_declaration.h"
 #include "frontend/sdl/log.h"
 
 #include <array>
@@ -398,6 +399,26 @@ select_pack_visuals(const std::string &library, const std::vector<std::string> &
                     message += " (" + std::to_string(pack.problems.size() - 1) +
                                " further manifest problems; pack skipped)";
                 log.push_back(std::move(message));
+                continue;
+            }
+            // A pack whose gameplay mod.txt would not load is left out and named, as in
+            // the content report (whose source `used` is then false) and the HUD
+            // selection (upgrades/hud/hud_startup), which read it with the same reader.
+            mech3::PackGameplayFault gameplay_fault;
+            try {
+                gameplay_fault = mech3::pack_gameplay_fault(folder, pack.gameplay_root);
+            } catch (const std::exception &) {
+                // Not a manifest fault: name it as the payload's, as HUD startup does.
+                gameplay_fault = {"mod-unreadable",
+                                  "The gameplay payload could not be inspected safely."};
+            }
+            // The payload read follows a path under the pack folder; recheck the folder
+            // is still the one the manifest came from before trusting any of it.
+            guard.verify();
+            if (!gameplay_fault.code.empty()) {
+                log.push_back(
+                    gameplay_fault.code + ": Pack visuals " + id +
+                    ": skipped; its gameplay payload would not load: " + gameplay_fault.message);
                 continue;
             }
             const auto gameplay = folder / fs::u8path(pack.gameplay_root);

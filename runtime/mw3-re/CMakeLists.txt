@@ -384,6 +384,7 @@ add_library(mw3core STATIC
   src/upgrades/mods/mod_needs.cpp
   src/upgrades/mods/campaign_entries.cpp
   src/upgrades/mods/content_report.cpp
+  src/upgrades/mods/mod_declaration.cpp
   src/upgrades/hud/hud_records.cpp
   src/upgrades/hud/hud_resolver.cpp
   src/upgrades/hud/hud_startup.cpp

@@ -651,7 +651,18 @@ in the command's report. Only live status can call it `resolved` after draw look
 
 The selected pack order is [contract 2](#2-installed-layout)'s `visuals.txt`.
 `pack_order` holds the usable packs listed there, in file order. A pack that is not
-listed is not selected. When the file is there, a start reads the same file, so report
+listed is not selected. For HUD selection a pack is usable when its manifest is usable,
+its gameplay `mod.txt` (if it has a gameplay root) loads, and it passes the player-mod
+clash check and its required dependencies for the context's entry. Report and launch read
+that `mod.txt` with the same reader, so a pack whose gameplay payload would not load is
+left out of both and named: the report as a source problem, the launch as a log line.
+The selection does not stop the game; the next listed pack can win. Other faults that make
+a source's `used` false (an unreadable tick file, a content lookup, a campaign path) do
+not change HUD selection on either path; the source row still names them. Model and skin
+registration skips the same broken-`mod.txt` pack. A link or junction on any folder of the
+gameplay root counts as a `mod.txt` that would not load. `mod-report-limit` is a
+report-only bound: a source that exceeds the report's read budget is left out of the
+report's HUD context, while a start, which has no such budget, can still select it. When the file is there, a start reads the same file, so report
 and launch agree on the order. When it is absent there is no selected order: the
 report is the plain inventory described under [Rules](#rules-2), it omits `context`,
 and `resolution` is `unavailable`. Report and launch must also receive the same mode,
