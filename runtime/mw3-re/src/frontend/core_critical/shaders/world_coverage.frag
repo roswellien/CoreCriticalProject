@@ -65,8 +65,14 @@ void shadeScene() {
     // Match d3d_scene.frag and sun_scene.frag so the same pixels pass the alpha
     // test in both the shading pass and this coverage replay.
     bool tinted = (flags & 128u) != 0u;
-    uint alphaOperation = tinted ? ((flags & 512u) != 0u ? (2u | (2u << 8)) : 2u)
-                                 : draw.mode.z;
+    const uint selectDiffuseAlpha = 2u;
+    const uint selectTextureAlpha = 2u | (2u << 8);
+    uint alphaOperation = draw.mode.z;
+    if (tinted) {
+        alphaOperation = selectDiffuseAlpha;
+        if ((flags & 512u) != 0u)
+            alphaOperation = selectTextureAlpha;
+    }
     float alpha = operation(alphaOperation).a;
     if ((flags & 32u) != 0u) {
         uint f = draw.mode.w & 255u;

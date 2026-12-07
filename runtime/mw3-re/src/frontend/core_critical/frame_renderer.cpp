@@ -3953,7 +3953,8 @@ RendererBridgeConfig configure_bridge(sdlfe::RendererBackend backend,
   config.strict_swapchain_readback = assets.benchmark_run && assets.benchmark_run->strict();
   if (assets.benchmark_run && (config.cpu_profile || config.gpu_profile ||
                               config.vk_validation || config.detail_fixed_time ||
-                              config.buffer_growth_trace || config.trace_native_bindings))
+                              config.buffer_growth_trace || config.trace_native_bindings ||
+                              config.world_scale_percent != 100))
     throw std::runtime_error("Benchmark does not allow active renderer diagnostics");
   config.temporal_inputs = false;
   config.gpu_models = (assets.geometry != "legacy");
@@ -3983,6 +3984,10 @@ RendererBridgeConfig configure_bridge(sdlfe::RendererBackend backend,
   } else if (quality.antialiasing != "off") {
     throw std::runtime_error("--cc-aa supports off, fxaa, ssaa2 or ssaa4");
   }
+  if (config.world_scale_percent < 100 &&
+      (config.samples_x != 1 || config.samples_y != 1))
+    throw std::runtime_error(
+        "--cc-world-scale below 100 requires AA off or FXAA, not SSAA");
   if (quality.anisotropy != "1" && quality.anisotropy != "2" &&
       quality.anisotropy != "4" && quality.anisotropy != "8" &&
       quality.anisotropy != "16") {

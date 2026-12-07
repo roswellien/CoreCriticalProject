@@ -683,6 +683,8 @@ public:
       if (dxgi.present(bridge_config.vsync)) {
         ++presents;
         count_reduced_world_frame();
+      } else {
+        frame_has_reduced_world = false;
       }
       return true;
     }
@@ -699,6 +701,8 @@ public:
     if (r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR) {
       ++presents;
       count_reduced_world_frame();
+    } else {
+      frame_has_reduced_world = false;
     }
     if ((r == VK_ERROR_OUT_OF_DATE_KHR ||
          r == VK_ERROR_FULL_SCREEN_EXCLUSIVE_MODE_LOST_EXT) ||
@@ -971,6 +975,8 @@ public:
         ++presents;
         count_reduced_world_frame();
         ++resident_presents;
+      } else {
+        frame_has_reduced_world = false;
       }
       return true;
     }
@@ -991,6 +997,8 @@ public:
       ++presents;
       count_reduced_world_frame();
       ++resident_presents;
+    } else {
+      frame_has_reduced_world = false;
     }
     if (read_strict_pixels && r != VK_SUCCESS) {
       presentInFlight = true; // The command buffer was submitted before WSI failed.
@@ -1471,7 +1479,8 @@ public:
   float current_scale() const { return scale; }
   void request_scale(float s) { scale_req = s; }
   std::uint64_t readbacks{}, target_uploads{};
-  // Presented frames in which at least one scene was rendered at reduced resolution.
+  // Successful DXGI/WSI presents (including WSI suboptimal) with pending reduced world work.
+  // Failed DXGI/WSI presents and world-target destruction discard that pending work.
   std::uint64_t reduced_world_frames{};
   std::uint64_t reduced_world_scenes{}, world_promotions{}, coverage_scenes{},
       coverage_draws{};
@@ -6942,7 +6951,8 @@ private:
         f.vkDestroyBuffer(device, b->buffer, nullptr);
         release_memory(device, b->memory, nullptr);
       }
-    if (worldColor.image) {
+    if (worldColor.image || reduced_world_frames || reduced_world_scenes ||
+        world_promotions || coverage_scenes) {
       MW3_LOG(I,
                    "World resolution: reduced frames %llu, reduced scenes %llu, "
                    "promotions %llu, coverage replays %llu\n",

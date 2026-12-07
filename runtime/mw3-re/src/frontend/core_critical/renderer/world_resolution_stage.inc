@@ -263,6 +263,7 @@ static unsigned leading_full_clear(const Scene &scene) {
   return scene.has_depth ? cleared : 0;
 }
 void destroy_world_target() {
+  frame_has_reduced_world = false;
   destroy_range_backdrops();
   destroy_range_image(zoom_main_depth_.depth);
   destroy_range_image(zoom_pass_depth_.depth);
