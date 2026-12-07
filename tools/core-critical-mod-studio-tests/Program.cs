@@ -1,0 +1,300 @@
+using System.IO;
+using System.Text;
+using System.Text.Json.Nodes;
+using CoreCriticalModStudio.Core;
+using MW3RemasterLauncher.Core;
+
+if (args.Contains("--fake-bridge-error"))
+{
+    Console.WriteLine("""{"ok":false,"context":"LOD 1, object Torso","message":"bad: geometry"}""");
+    return 1;
+}
+if (args.Contains("--fake-bridge-delay"))
+{
+    await Task.Delay(TimeSpan.FromSeconds(30));
+    Console.WriteLine("""{"ok":true}""");
+    return 0;
+}
+
+var root = Path.Combine(Path.GetTempPath(), "ModStudioChecks-" + Guid.NewGuid().ToString("N"));
+Directory.CreateDirectory(root);
+int passed = 0;
+try
+{
+    Check("project byte preservation, field edit and external-edit protection", ProjectRoundTrip);
+    Check("new project template and non-empty folder refusal", NewProject);
+    Check("installed and source tool layouts", LayoutModes);
+    Check("normalized scene and version, size and vertex limits", SceneLimits);
+    await CheckAsync("bridge arguments, response validation and structured errors", BridgeContract);
+    await CheckAsync("content process error and optional deadline", ContentProcess);
+    Console.WriteLine($"Mod Studio checks: {passed} passed.");
+    return 0;
+}
+catch (Exception error)
+{
+    Console.Error.WriteLine(error);
+    return 1;
+}
+finally
+{
+    Directory.Delete(root, recursive: true);
+}
+
+void Check(string name, Action action)
+{
+    action();
+    passed++;
+    Console.WriteLine($"PASS {name}");
+}
+
+async Task CheckAsync(string name, Func<Task> action)
+{
+    await action();
+    passed++;
+    Console.WriteLine($"PASS {name}");
+}
+
+string Folder(string name)
+{
+    var path = Path.Combine(root, name);
+    Directory.CreateDirectory(path);
+    return path;
+}
+
+void ProjectRoundTrip()
+{
+    var folder = Folder("round-trip");
+    string[] paths = ["project.json", "source/mech-source.json", "source/payload/pack.json"];
+    string[] texts =
+    [
+        "{\r\n  \"version\": 1, \"lods\": [{\"source\":\"first.glb\",\"parts\":{}}, {}],"
+            + " \"model\":\"authored\", \"future\":{\"keep\":42}\r\n}\r\n",
+        "{ \"unknown_source_field\": [1, 2, 3] }\n",
+        "{\"visuals\":[],\"unknown_pack_field\":true}\r\n"
+    ];
+    for (int index = 0; index < paths.Length; index++)
+    {
+        var path = Path.Combine(folder, paths[index]);
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        File.WriteAllText(path, texts[index],
+            new UTF8Encoding(encoderShouldEmitUTF8Identifier: true));
+    }
+    var bytes = paths.Select(path => File.ReadAllBytes(Path.Combine(folder, path))).ToArray();
+    var project = MechProject.Open(folder);
+    project.Save();
+    for (int index = 0; index < paths.Length; index++)
+        Require(bytes[index].SequenceEqual(File.ReadAllBytes(Path.Combine(folder, paths[index]))),
+            $"Unedited {paths[index]} changed bytes.");
+    Require(File.Exists(Path.Combine(folder, "studio.json")),
+        "First save must create studio.json.");
+
+    var expected = project.Project.DeepClone();
+    expected["lods"]![0]!["source"] = "second.glb";
+    project.Lod(0)["source"] = "second.glb";
+    project.Blender = "C:/authored path/blender.exe";
+    project.Save();
+    var reopened = MechProject.Open(folder);
+    Require(JsonNode.DeepEquals(expected, reopened.Project),
+        "Save changed an unedited project field.");
+    Require(reopened.Blender == project.Blender, "Blender setting did not round-trip.");
+    for (int index = 1; index < paths.Length; index++)
+        Require(bytes[index].SequenceEqual(File.ReadAllBytes(Path.Combine(folder, paths[index]))),
+            $"Editing project.json changed {paths[index]}.");
+
+    File.AppendAllText(Path.Combine(folder, "source/mech-source.json"), " ");
+    reopened.Project["model"] = "another";
+    Expect<IOException>(reopened.Save);
+    Require(JsonNode.DeepEquals(expected, MechProject.Open(folder).Project),
+        "A conflict must be detected before writing any document.");
+}
+
+void NewProject()
+{
+    var template = Folder("template");
+    Directory.CreateDirectory(Path.Combine(template, "source", "payload"));
+    File.WriteAllText(Path.Combine(template, "project.example.json"),
+        """{"version":1,"lods":[{},{}],"model":"authored"}""");
+    File.WriteAllText(Path.Combine(template, "README.md"), "Instructions, not project data.");
+    File.WriteAllText(Path.Combine(template, "normal-maps.example.json"), "{}");
+    File.WriteAllText(Path.Combine(template, "source", "mech-source.json"), "{}");
+    File.WriteAllText(Path.Combine(template, "source", "payload", "pack.json"), "{}");
+    var target = Path.Combine(root, "created");
+    var project = MechProject.Create(target, template);
+    Require(project.Project["model"]!.GetValue<string>() == "authored",
+        "Template project not loaded.");
+    Require(File.Exists(Path.Combine(target, "source", "payload", "pack.json")),
+        "Nested template files were not copied.");
+    Require(!File.Exists(Path.Combine(target, "project.example.json"))
+        && !File.Exists(Path.Combine(target, "normal-maps.example.json"))
+        && !File.Exists(Path.Combine(target, "README.md")), "Template examples were copied.");
+    Expect<IOException>(() => MechProject.Create(target, template));
+    var occupied = Folder("occupied");
+    File.WriteAllText(Path.Combine(occupied, "owner.txt"), "keep");
+    Expect<IOException>(() => MechProject.Create(occupied, template));
+    Require(Directory.GetFiles(occupied).Length == 1, "Refused creation changed the target.");
+}
+
+void LayoutModes()
+{
+    var install = Folder("install");
+    var app = Path.Combine(install, "ModStudio");
+    var tools = Path.Combine(install, "Tools", "ModTools");
+    var python = Path.Combine(install, "Tools", "PlannerPython", "python.exe");
+    var bridge = Path.Combine(tools, "games", "mw3", "mod-tools", "studio_bridge.py");
+    Directory.CreateDirectory(app);
+    Directory.CreateDirectory(Path.GetDirectoryName(python)!);
+    Directory.CreateDirectory(Path.GetDirectoryName(bridge)!);
+    File.WriteAllText(python, "fake executable; layout tests never run it");
+    File.WriteAllText(bridge, "fake bridge; layout tests never run it");
+    var installed = ModStudioLayout.Discover(app, () => throw new Exception("Used source Python."));
+    Require(installed.IsInstalled && installed.InstallRoot == install
+        && installed.ToolsRoot == tools
+        && installed.PythonExecutable == python, "Installed layout used the wrong root.");
+    File.Delete(python);
+    Expect<FileNotFoundException>(() => ModStudioLayout.Discover(app));
+
+    var source = Folder("checkout");
+    var sourceBridge = Path.Combine(source, "games", "mw3", "mod-tools", "studio_bridge.py");
+    Directory.CreateDirectory(Path.GetDirectoryName(sourceBridge)!);
+    File.WriteAllText(sourceBridge, "fake");
+    File.WriteAllText(python, "fake");
+    var executableDirectory = Path.Combine(source, "local", "artifacts", "bin", "studio");
+    Directory.CreateDirectory(executableDirectory);
+    var discovered = ModStudioLayout.Discover(executableDirectory, () => python);
+    Require(!discovered.IsInstalled && discovered.ToolsRoot == source
+        && discovered.InstallRoot == source && discovered.BridgePath == sourceBridge,
+        "Source layout failed to walk up to the repository root.");
+    Require(discovered.TemplatePath == Path.Combine(source, "games", "mw3", "mod-tools",
+        "templates", "hatamoto-26t"), "Template layout is wrong.");
+    Expect<FileNotFoundException>(() => ModStudioLayout.Discover(executableDirectory, () => null));
+}
+
+void SceneLimits()
+{
+    var scenePath = Path.Combine(root, "scene.json");
+    const string vertex = """{"position":[0,1,2],"normal":[0,1,0],"uv":[0,1],"weights":[]}""";
+    var valid = """{"version":1,"objects":[{"name":"Torso","material":"Paint","vertices":["""
+        + string.Join(",", Enumerable.Repeat(vertex, 3)) + "]}]}";
+    File.WriteAllText(scenePath, valid);
+    var scene = SceneFile.Read(scenePath);
+    Require(scene.Objects.Count == 1 && scene.Objects[0].Vertices.Count == 3
+        && scene.Objects[0].Vertices[0].Position[2] == 2, "Normalized geometry was not read.");
+    foreach (var invalid in new[]
+    {
+        valid.Replace("\"version\":1", "\"version\":2"),
+        valid.Replace("[0,1,2]", "[0,1]"),
+        """{"version":1,"objects":null}"""
+    })
+    {
+        File.WriteAllText(scenePath, invalid);
+        Expect<InvalidDataException>(() => SceneFile.Read(scenePath));
+    }
+    using (var large = File.Create(scenePath)) large.SetLength(SceneFile.MaximumBytes + 1);
+    Expect<InvalidDataException>(() => SceneFile.Read(scenePath));
+}
+
+async Task BridgeContract()
+{
+    var projectPath = Path.Combine(root, "path with spaces", "project.json");
+    var geometryPath = Path.Combine(root, "geometry.json");
+    string[]? actualArguments = null;
+    var client = new BridgeClient("bridge path.py", (arguments, timeout, token) =>
+    {
+        Require(timeout == TimeSpan.FromMinutes(6),
+            "Inspect deadline must exceed Blender's deadline.");
+        actualArguments = arguments.ToArray();
+        return Task.FromResult(new JsonObject
+        {
+            ["ok"] = true,
+            ["lod"] = 1,
+            ["geometry"] = geometryPath,
+            ["objects"] = new JsonArray(new JsonObject
+            {
+                ["name"] = "Torso",
+                ["material"] = "Paint",
+                ["triangles"] = 1
+            })
+        });
+    });
+    var result = await client.InspectAsync(projectPath, 1, geometryPath, "my blender.exe");
+    string[] expectedArguments =
+    [
+        "-I", "bridge path.py", "inspect-source", "--project", projectPath,
+        "--lod", "1", "--geometry-out", geometryPath, "--blender", "my blender.exe"
+    ];
+    Require(actualArguments!.SequenceEqual(expectedArguments),
+        "Bridge arguments were split or reordered.");
+    Require(result.Objects[0] == new InspectedObject("Torso", "Paint", 1),
+        "Summary parsing failed.");
+
+    foreach (var context in new[] { "LOD 1, object Torso", "Torso" })
+    {
+        var failure = new JsonObject
+        {
+            ["ok"] = false,
+            ["context"] = context,
+            ["message"] = "bad: geometry"
+        };
+        var failing = new BridgeClient("fake", (_, _, _) => Task.FromResult(failure));
+        try
+        {
+            await failing.InspectAsync(projectPath, 1, geometryPath, null);
+            throw new Exception("Bridge failure was accepted.");
+        }
+        catch (BridgeException error)
+        {
+            Require(error.Context == context && error.Detail == "bad: geometry",
+                "Bridge context/message parsing lost information.");
+        }
+    }
+    var wrongPath = new BridgeClient("fake", (_, _, _) => Task.FromResult(new JsonObject
+    {
+        ["ok"] = true,
+        ["lod"] = 1,
+        ["geometry"] = Path.Combine(root, "other.json"),
+        ["objects"] = new JsonArray()
+    }));
+    await ExpectAsync<InvalidDataException>(() => wrongPath.InspectAsync(projectPath, 1,
+        geometryPath, null));
+}
+
+async Task ContentProcess()
+{
+    var executable = Environment.ProcessPath
+        ?? throw new Exception("Cannot find this test executable.");
+    var transport = new ContentToolClient(executable);
+    var client = new BridgeClient("fake", (_, timeout, token) =>
+        transport.RunAsync(["--fake-bridge-error"], token, timeout));
+    try
+    {
+        await client.InspectAsync(Path.Combine(root, "project.json"), 1,
+            Path.Combine(root, "scene.json"), null);
+        throw new Exception("Nonzero process exit was accepted.");
+    }
+    catch (BridgeException error)
+    {
+        Require(error.Context == "LOD 1, object Torso" && error.Detail == "bad: geometry",
+            "ContentToolException was not translated to the bridge error.");
+    }
+    await ExpectAsync<OperationCanceledException>(() => transport.RunAsync(
+        ["--fake-bridge-delay"], timeout: TimeSpan.FromMilliseconds(500)));
+}
+
+static void Require(bool condition, string message)
+{
+    if (!condition) throw new Exception(message);
+}
+
+static void Expect<T>(Action action) where T : Exception
+{
+    try { action(); }
+    catch (T) { return; }
+    throw new Exception($"Expected {typeof(T).Name}.");
+}
+
+static async Task ExpectAsync<T>(Func<Task> action) where T : Exception
+{
+    try { await action(); }
+    catch (T) { return; }
+    throw new Exception($"Expected {typeof(T).Name}.");
+}

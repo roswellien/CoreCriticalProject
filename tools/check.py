@@ -231,6 +231,14 @@ def check_launcher_dispatch(earlier: EarlierResults) -> Result:
     return pass_or_fail("launcher-dispatch", run_command(command))
 
 
+def check_mod_studio(earlier: EarlierResults) -> Result:
+    if find_on_path("dotnet") is None:
+        return Result("mod-studio", NOT_RUN, missing("dotnet"))
+    command = ["dotnet", "run", "--project", "tools/core-critical-mod-studio-tests"]
+    command += ["-c", "Release", "--artifacts-path", str(REPO_ROOT / "local/mod-studio-artifacts")]
+    return pass_or_fail("mod-studio", run_command(command))
+
+
 def check_pack_contracts(earlier: EarlierResults) -> Result:
     # The example packs in tests/fixtures/packs against docs/packs/contracts.md.
     # Standard library only, so it needs no setup step.
@@ -256,9 +264,10 @@ CHECKS = (
     Check("pack-contracts", check_pack_contracts),
     Check("launcher-wpf", check_launcher_wpf, needs=("sdl3",), windows_only=True),
     Check("launcher-dispatch", check_launcher_dispatch),
+    Check("mod-studio", check_mod_studio, windows_only=True),
 )
 DEFAULT_CHECKS = ("build", "ctest", "format-check", "style", "pack-contracts")
-AREAS = {"launcher": ("launcher-wpf", "launcher-dispatch")}
+AREAS = {"launcher": ("launcher-wpf", "launcher-dispatch", "mod-studio")}
 
 
 def selected_checks(only: list[str] | None, areas: list[str] | None) -> list[Check]:
