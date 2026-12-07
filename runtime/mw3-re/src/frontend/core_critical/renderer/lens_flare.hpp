@@ -128,7 +128,7 @@ struct WorldGlow {
   std::array<float, 3> position; // world units
   std::array<float, 3> color;
   float light_radius; // how far its light reaches, world units
-  float power;        // its light strength; a steady fire is 0.075, a blast 0.12
+  float power;        // its light strength; a steady fire is 0.5, a blast 0.12
 };
 
 // The glow is this fraction of the light's reach: a fire lighting 28 units
@@ -137,8 +137,11 @@ struct WorldGlow {
 inline constexpr float kGlowRadiusPerLightRadius = .25f;
 // Glow brightness per unit of light strength. The glow is added on top of the
 // picture, so it stays well under 1 to tint the flames' surroundings without
-// washing them out.
-inline constexpr float kGlowGainPerPower = .35f;
+// washing them out. The owner asked for a faint glow; it was set at 0.35 when a
+// steady fire's light was 0.075. #882 then raised that light to 0.5 so wrecks
+// light the ground at night, and this was cut to match, so the steady fire's
+// glow (0.5 x 0.0525) stays as faint as before.
+inline constexpr float kGlowGainPerPower = .0525f;
 // A fire right in front of the camera must not cover the whole screen.
 inline constexpr float kGlowMaxRadius = .30f;
 inline constexpr float kGlowMinRadius = .002f;
