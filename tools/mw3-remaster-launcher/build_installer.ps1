@@ -12,10 +12,361 @@ param(
     [string]$WindowsSignTool = '',
     [string]$SigningDlib = '',
     [string]$SigningMetadata = '',
-    [string]$InstallerId = '6B5D7A9E-3D8B-4C2E-99F1-23F7E5A4B101'
+    [string]$InstallerId = '6B5D7A9E-3D8B-4C2E-99F1-23F7E5A4B101',
+    [switch]$IncludeModStudio,
+    [string]$PillowWheel = ''
 )
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'native_preview_helpers.ps1')
+
+function Get-DirectoryFileHashes {
+    param(
+        [Parameter(Mandatory = $true)][string]$Root
+    )
+
+    $hashes = @{}
+    foreach ($entry in @(Get-UnlinkedFiles -Root $Root)) {
+        $sha256 = (Get-FileHash -LiteralPath $entry.FullName -Algorithm SHA256).Hash
+        $hashes[$entry.RelativePath] = $sha256.ToLowerInvariant()
+    }
+    return $hashes
+}
+
+function Assert-LauncherPublishUnchanged {
+    param(
+        [Parameter(Mandatory = $true)][hashtable]$BeforeHashes,
+        [Parameter(Mandatory = $true)][string]$PublishDirectory,
+        [Parameter(Mandatory = $true)][string]$AllowedNewPrefix
+    )
+
+    $afterHashes = Get-DirectoryFileHashes -Root $PublishDirectory
+    foreach ($relativePath in $BeforeHashes.Keys) {
+        if (-not $afterHashes.ContainsKey($relativePath)) {
+            throw "Mod Studio publish removed a launcher file: $relativePath"
+        }
+        if ($afterHashes[$relativePath] -cne $BeforeHashes[$relativePath]) {
+            throw "Mod Studio publish modified a launcher file: $relativePath"
+        }
+    }
+    foreach ($relativePath in $afterHashes.Keys) {
+        $isNew = -not $BeforeHashes.ContainsKey($relativePath)
+        $isAllowed = $relativePath.StartsWith(
+            $AllowedNewPrefix,
+            [System.StringComparison]::OrdinalIgnoreCase
+        )
+        if ($isNew -and -not $isAllowed) {
+            throw "Mod Studio publish added a file outside ${AllowedNewPrefix}: $relativePath"
+        }
+    }
+}
+
+function Get-ModStudioVersion {
+    param(
+        [Parameter(Mandatory = $true)][string]$ProjectPath
+    )
+
+    [xml]$projectXml = Get-Content -LiteralPath $ProjectPath -Raw
+    $version = ''
+    foreach ($group in @($projectXml.Project.PropertyGroup)) {
+        if ($group -and $group.Version) {
+            $candidate = ([string]$group.Version).Trim()
+            if ($candidate) {
+                $version = $candidate
+                break
+            }
+        }
+    }
+    if ($version -notmatch '^\d+\.\d+\.\d+(-[a-zA-Z0-9.]+)?$') {
+        throw "Invalid or missing <Version> in Mod Studio project: $ProjectPath"
+    }
+    return $version
+}
+
+function Get-PillowPin {
+    param(
+        [Parameter(Mandatory = $true)][string]$RequirementsPath
+    )
+
+    if (-not (Test-Path -LiteralPath $RequirementsPath -PathType Leaf)) {
+        throw "Missing Mod Tools requirements file: $RequirementsPath"
+    }
+
+    # Join backslash-continued lines after stripping comments, matching pip's requirement syntax.
+    $logicalLines = New-Object 'System.Collections.Generic.List[string]'
+    $buffer = ''
+    foreach ($rawLine in @(Get-Content -LiteralPath $RequirementsPath)) {
+        $withoutComment = ($rawLine -replace '#.*$', '').Trim()
+        if (-not $withoutComment) {
+            continue
+        }
+        if ($withoutComment.EndsWith('\')) {
+            $continued = $withoutComment.Substring(0, $withoutComment.Length - 1).TrimEnd()
+            $buffer = ($buffer + ' ' + $continued).Trim()
+            continue
+        }
+        $fullLine = ($buffer + ' ' + $withoutComment).Trim()
+        $logicalLines.Add($fullLine)
+        $buffer = ''
+    }
+    if ($buffer) {
+        $logicalLines.Add($buffer)
+    }
+
+    $pillowLines = @($logicalLines | Where-Object { $_ -match '^Pillow==' })
+    if ($pillowLines.Count -ne 1) {
+        throw "Expected exactly one Pillow== requirement in $RequirementsPath"
+    }
+    $requirement = $pillowLines[0]
+    if (-not ($requirement -match '^Pillow==([0-9]+(?:\.[0-9]+)+)\b')) {
+        throw "Could not parse pinned Pillow version in $RequirementsPath"
+    }
+    $version = $Matches[1]
+
+    $hashes = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
+    foreach ($match in [regex]::Matches($requirement, '--hash=sha256:([0-9a-fA-F]{64})\b')) {
+        $null = $hashes.Add($match.Groups[1].Value.ToLowerInvariant())
+    }
+    if ($hashes.Count -eq 0) {
+        throw "No SHA-256 hashes found for Pillow $version in $RequirementsPath"
+    }
+
+    return [pscustomobject]@{
+        Version   = $version
+        WheelName = "pillow-$version-cp314-cp314-win_amd64.whl"
+        Hashes    = $hashes
+    }
+}
+
+function Resolve-PillowWheel {
+    param(
+        [Parameter(Mandatory = $true)]$PillowPin,
+        [Parameter(Mandatory = $true)][string]$DownloadDirectory,
+        [string]$WheelPath = ''
+    )
+
+    if ($WheelPath) {
+        $resolvedWheel = [IO.Path]::GetFullPath($WheelPath)
+        if (-not (Test-Path -LiteralPath $resolvedWheel -PathType Leaf)) {
+            throw "Supplied Pillow wheel does not exist: $resolvedWheel"
+        }
+        Assert-UnlinkedPath -Path $resolvedWheel -IncludeParents
+        $actualFileName = [IO.Path]::GetFileName($resolvedWheel)
+        if ($actualFileName -ine $PillowPin.WheelName) {
+            throw "Expected Pillow wheel $($PillowPin.WheelName), got: $actualFileName"
+        }
+        $actualHash = (
+            Get-FileHash -LiteralPath $resolvedWheel -Algorithm SHA256
+        ).Hash.ToLowerInvariant()
+        if (-not $PillowPin.Hashes.Contains($actualHash)) {
+            throw "Supplied Pillow wheel differs from its pinned SHA-256: $resolvedWheel"
+        }
+        return [pscustomobject]@{
+            Path   = $resolvedWheel
+            Sha256 = $actualHash
+        }
+    }
+
+    # Windows PowerShell 5.1 can default to legacy TLS; PyPI requires TLS 1.2 or newer.
+    if ($PSVersionTable.PSVersion.Major -lt 6) {
+        [Net.ServicePointManager]::SecurityProtocol = (
+            [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+        )
+    }
+
+    $metadataUrl = "https://pypi.org/pypi/pillow/$($PillowPin.Version)/json"
+    $metadata = Invoke-RestMethod -Uri $metadataUrl
+    $wheelEntries = @($metadata.urls | Where-Object {
+            $_.packagetype -eq 'bdist_wheel' -and $_.filename -ceq $PillowPin.WheelName
+        })
+    if ($wheelEntries.Count -ne 1) {
+        $wheelName = $PillowPin.WheelName
+        throw "PyPI metadata for Pillow $($PillowPin.Version) did not list a unique $wheelName"
+    }
+    $wheelUrl = [string]$wheelEntries[0].url
+    $expectedHost = 'https://files.pythonhosted.org/'
+    if (-not $wheelUrl.StartsWith($expectedHost, [System.StringComparison]::OrdinalIgnoreCase)) {
+        throw "Unexpected Pillow wheel download URL: $wheelUrl"
+    }
+    $expectedHash = ([string]$wheelEntries[0].digests.sha256).ToLowerInvariant()
+    if (-not $PillowPin.Hashes.Contains($expectedHash)) {
+        $wheelName = $PillowPin.WheelName
+        throw "PyPI SHA-256 for $wheelName is not pinned in tools/release/mod-tools-requirements.txt"
+    }
+
+    $downloadedWheel = Join-Path $DownloadDirectory $PillowPin.WheelName
+    Invoke-WebRequest -Uri $wheelUrl -OutFile $downloadedWheel
+    $actualHash = (
+        Get-FileHash -LiteralPath $downloadedWheel -Algorithm SHA256
+    ).Hash.ToLowerInvariant()
+    if ($actualHash -cne $expectedHash) {
+        throw "Downloaded $($PillowPin.WheelName) differs from its pinned SHA-256"
+    }
+    return [pscustomobject]@{
+        Path   = $downloadedWheel
+        Sha256 = $actualHash
+    }
+}
+
+function Expand-WheelArchive {
+    param(
+        [Parameter(Mandatory = $true)][string]$WheelPath,
+        [Parameter(Mandatory = $true)][string]$Destination
+    )
+
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $destFull = [IO.Path]::GetFullPath($Destination)
+    Assert-UnlinkedPath -Path $destFull -IncludeParents
+    if (Test-Path -LiteralPath $destFull) {
+        throw "Wheel extraction target already exists: $destFull"
+    }
+    New-Item -ItemType Directory -Path $destFull | Out-Null
+    $destPrefix = $destFull.TrimEnd('\', '/') + [IO.Path]::DirectorySeparatorChar
+    $seenEntries = [System.Collections.Generic.HashSet[string]]::new(
+        [System.StringComparer]::OrdinalIgnoreCase
+    )
+
+    $archive = [System.IO.Compression.ZipFile]::OpenRead($WheelPath)
+    try {
+        foreach ($entry in $archive.Entries) {
+            $entryName = $entry.FullName.Replace('\', '/')
+            if (-not $entryName -or $entryName.EndsWith('/')) {
+                continue
+            }
+            if ($entryName.StartsWith('/') -or $entryName.Contains(':')) {
+                throw "Wheel entry uses an absolute path: $entryName"
+            }
+            foreach ($segment in $entryName.Split('/')) {
+                if (-not $segment -or $segment -eq '.' -or $segment -eq '..') {
+                    throw "Wheel entry contains an invalid path segment: $entryName"
+                }
+            }
+            if (-not $seenEntries.Add($entryName)) {
+                throw "Wheel contains duplicate or case-colliding entries: $entryName"
+            }
+            $targetPath = [IO.Path]::GetFullPath(
+                (Join-Path $destFull ($entryName.Replace('/', '\')))
+            )
+            $escapesRoot = -not $targetPath.StartsWith(
+                $destPrefix,
+                [System.StringComparison]::OrdinalIgnoreCase
+            )
+            if ($escapesRoot) {
+                throw "Wheel entry escapes extraction root: $entryName"
+            }
+            $targetDir = [IO.Path]::GetDirectoryName($targetPath)
+            if (-not (Test-Path -LiteralPath $targetDir -PathType Container)) {
+                [IO.Directory]::CreateDirectory($targetDir) | Out-Null
+            }
+            [System.IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $targetPath, $false)
+        }
+    } finally {
+        $archive.Dispose()
+    }
+}
+
+function Copy-ModToolsFiles {
+    param(
+        [Parameter(Mandatory = $true)][string]$RepoRoot,
+        [Parameter(Mandatory = $true)][string]$ManifestPath,
+        [Parameter(Mandatory = $true)][string]$Destination
+    )
+
+    if (-not (Test-Path -LiteralPath $ManifestPath -PathType Leaf)) {
+        throw "Missing Mod Tools file manifest: $ManifestPath"
+    }
+    $manifest = [IO.File]::ReadAllText($ManifestPath) | ConvertFrom-Json
+    if ($manifest.schema_version -ne 1 -or -not $manifest.files -or @($manifest.files).Count -eq 0) {
+        throw "Unsupported or empty Mod Tools file manifest: $ManifestPath"
+    }
+
+    $repoFull = [IO.Path]::GetFullPath($RepoRoot)
+    $repoPrefix = $repoFull.TrimEnd('\', '/') + [IO.Path]::DirectorySeparatorChar
+    $destFull = [IO.Path]::GetFullPath($Destination)
+    Assert-UnlinkedPath -Path $destFull -IncludeParents
+    if (Test-Path -LiteralPath $destFull) {
+        throw "Mod Tools destination already exists: $destFull"
+    }
+    New-Item -ItemType Directory -Path $destFull | Out-Null
+    $destPrefix = $destFull.TrimEnd('\', '/') + [IO.Path]::DirectorySeparatorChar
+
+    $seenFiles = [System.Collections.Generic.HashSet[string]]::new(
+        [System.StringComparer]::OrdinalIgnoreCase
+    )
+    foreach ($rawPath in @($manifest.files)) {
+        $rel = [string]$rawPath
+        if ([string]::IsNullOrWhiteSpace($rel) -or $rel.Contains('\') -or
+            $rel.Contains(':') -or $rel.StartsWith('/') -or $rel.EndsWith('/')) {
+            throw "Invalid Mod Tools manifest path: $rel"
+        }
+        foreach ($segment in $rel.Split('/')) {
+            if (-not $segment -or $segment -eq '.' -or $segment -eq '..') {
+                throw "Invalid Mod Tools manifest path segment: $rel"
+            }
+        }
+        if (-not $seenFiles.Add($rel)) {
+            throw "Duplicate or case-colliding Mod Tools manifest entry: $rel"
+        }
+
+        $sourcePath = [IO.Path]::GetFullPath((Join-Path $repoFull ($rel.Replace('/', '\'))))
+        $escapesRepo = -not $sourcePath.StartsWith(
+            $repoPrefix,
+            [System.StringComparison]::OrdinalIgnoreCase
+        )
+        if ($escapesRepo) {
+            throw "Mod Tools manifest path escapes repository root: $rel"
+        }
+        if (-not (Test-Path -LiteralPath $sourcePath -PathType Leaf)) {
+            throw "Missing Mod Tools file from manifest: $rel"
+        }
+        Assert-UnlinkedPath -Path $sourcePath
+
+        $targetPath = [IO.Path]::GetFullPath((Join-Path $destFull ($rel.Replace('/', '\'))))
+        $escapesDest = -not $targetPath.StartsWith(
+            $destPrefix,
+            [System.StringComparison]::OrdinalIgnoreCase
+        )
+        if ($escapesDest) {
+            throw "Mod Tools destination escapes Tools/ModTools: $rel"
+        }
+        $targetDir = [IO.Path]::GetDirectoryName($targetPath)
+        if (-not (Test-Path -LiteralPath $targetDir -PathType Container)) {
+            [IO.Directory]::CreateDirectory($targetDir) | Out-Null
+        }
+        [IO.File]::Copy($sourcePath, $targetPath, $false)
+    }
+}
+
+function Write-ModToolsVersionManifest {
+    param(
+        [Parameter(Mandatory = $true)][string]$ModToolsRoot,
+        [Parameter(Mandatory = $true)][string]$ToolsVersion,
+        [Parameter(Mandatory = $true)][string]$MinModStudioVersion,
+        [Parameter(Mandatory = $true)][string]$PillowVersion,
+        [Parameter(Mandatory = $true)][string]$PillowWheelSha256
+    )
+
+    $files = [ordered]@{}
+    foreach ($entry in @(Get-UnlinkedFiles -Root $ModToolsRoot)) {
+        $sha256 = (Get-FileHash -LiteralPath $entry.FullName -Algorithm SHA256).Hash
+        $files[$entry.RelativePath] = [ordered]@{
+            bytes  = (Get-Item -LiteralPath $entry.FullName -Force).Length
+            sha256 = $sha256.ToLowerInvariant()
+        }
+    }
+
+    # Future independent mod-tools updates (#904) read this manifest before replacing Tools/ModTools.
+    $versionManifest = [ordered]@{
+        schema_version         = 1
+        tools_version          = $ToolsVersion
+        min_mod_studio_version = $MinModStudioVersion
+        pillow_version         = $PillowVersion
+        pillow_wheel_sha256    = $PillowWheelSha256
+        files                  = $files
+    }
+    $manifestJson = ($versionManifest | ConvertTo-Json -Depth 5) + "`n"
+    $manifestPath = Join-Path $ModToolsRoot 'tools-version.json'
+    [IO.File]::WriteAllText($manifestPath, $manifestJson, [Text.UTF8Encoding]::new($false))
+}
 
 if ($MyInvocation.InvocationName -ne '.') {
     if ([string]::IsNullOrWhiteSpace($Compiler) -or [string]::IsNullOrWhiteSpace($OutputDirectory)) {
@@ -24,6 +375,8 @@ if ($MyInvocation.InvocationName -ne '.') {
     $Compiler = [IO.Path]::GetFullPath($Compiler)
     if ($PreparationBundle -and $NativePreviewDirectory) { throw 'Choose source preparation or the MW3-RE runtime, not both' }
     if ($NativePreviewUpgradeOnly -and !$NativePreviewDirectory) { throw 'An in-place MW3-RE update requires a staged runtime' }
+    if ($IncludeModStudio -and $NativePreviewUpgradeOnly) { throw 'Cannot combine -IncludeModStudio with -NativePreviewUpgradeOnly' }
+    if ($PillowWheel -and !$IncludeModStudio) { throw 'Supply -IncludeModStudio when providing -PillowWheel' }
     if (!(Test-Path -LiteralPath $Compiler -PathType Leaf)) { throw 'Select an installed Inno Setup ISCC.exe compiler. No compiler is downloaded or installed by this build.' }
     if ($InstallerVersion -notmatch '^\d+\.\d+\.\d+(-[a-zA-Z0-9.]+)?$') { throw 'Invalid installer version' }
     $id = [Guid]::Parse($InstallerId).ToString().ToUpperInvariant()
@@ -58,8 +411,8 @@ if ($MyInvocation.InvocationName -ne '.') {
     foreach ($name in @('Core Critical Launcher.exe', 'hostfxr.dll', 'SDL3.dll', 'SDL3-LICENSE.txt', 'Tools/Unshield/unshield.exe', 'Tools/Unshield/provenance.json')) {
         if (!(Test-Path -LiteralPath (Join-Path $PublishDirectory $name) -PathType Leaf)) { throw "Incomplete launcher publication: $name" }
     }
-    # A fresh publication only: the MW3-RE runtime and planner are copied in below, never reused.
-    foreach ($name in @('Runtime', 'user', 'native-inputs', 'NativePreview', 'Planner', 'Benchmark', 'Tools/PlannerPython')) {
+    # A fresh publication only: the MW3-RE runtime, planner and Mod Studio are copied in below, never reused.
+    foreach ($name in @('Runtime', 'user', 'native-inputs', 'NativePreview', 'Planner', 'Benchmark', 'Tools/PlannerPython', 'ModStudio', 'Tools/ModTools')) {
         if (Test-Path -LiteralPath (Join-Path $PublishDirectory $name)) { throw "Use a fresh launcher publication; it must not already contain: $name" }
     }
     if ($NativePreviewDirectory) {
@@ -120,14 +473,86 @@ if ($MyInvocation.InvocationName -ne '.') {
             Copy-Item -LiteralPath $source -Destination $target
         }
     }
+    $modToolsStaged = $false
+    if ($IncludeModStudio) {
+        $repoRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '../..'))
+        $modStudioProject = Join-Path $repoRoot 'tools/core-critical-mod-studio/CoreCriticalModStudio.csproj'
+        if (!(Test-Path -LiteralPath $modStudioProject -PathType Leaf)) {
+            throw "Missing Mod Studio project: $modStudioProject"
+        }
+        $modStudioVersion = Get-ModStudioVersion -ProjectPath $modStudioProject
+
+        # Record launcher publish hashes before publishing Mod Studio so a project reference
+        # or publish target cannot overwrite or modify launcher files silently.
+        $launcherHashesBefore = Get-DirectoryFileHashes -Root $PublishDirectory
+        $modStudioPublish = [IO.Path]::GetFullPath((Join-Path $PublishDirectory 'ModStudio'))
+        $modStudioArtifacts = Join-Path $OutputDirectory 'mod-studio-artifacts'
+        & dotnet publish $modStudioProject -c Release -r win-x64 --self-contained true `
+            -o $modStudioPublish --artifacts-path $modStudioArtifacts -v quiet
+        if ($LASTEXITCODE) { throw 'Core Critical Mod Studio publish failed' }
+
+        foreach ($name in @('Core Critical Mod Studio.exe', 'hostfxr.dll', 'THIRD-PARTY-NOTICES.txt')) {
+            if (!(Test-Path -LiteralPath (Join-Path $modStudioPublish $name) -PathType Leaf)) {
+                throw "Incomplete Mod Studio publication: $name"
+            }
+        }
+        Assert-LauncherPublishUnchanged `
+            -BeforeHashes $launcherHashesBefore `
+            -PublishDirectory $PublishDirectory `
+            -AllowedNewPrefix 'ModStudio/'
+
+        $bundledPython = Join-Path $pythonRoot 'python.exe'
+        if (Test-Path -LiteralPath $bundledPython -PathType Leaf) {
+            $modToolsRoot = [IO.Path]::GetFullPath((Join-Path $PublishDirectory 'Tools/ModTools'))
+            $manifestPath = Join-Path $repoRoot 'tools/release/mod-tools-files.json'
+            $requirementsPath = Join-Path $repoRoot 'tools/release/mod-tools-requirements.txt'
+            Copy-ModToolsFiles `
+                -RepoRoot $repoRoot `
+                -ManifestPath $manifestPath `
+                -Destination $modToolsRoot
+
+            $pillowPin = Get-PillowPin -RequirementsPath $requirementsPath
+            $pillowWheelInfo = Resolve-PillowWheel `
+                -PillowPin $pillowPin `
+                -DownloadDirectory $OutputDirectory `
+                -WheelPath $PillowWheel
+            $sitePackagesRoot = [IO.Path]::GetFullPath((Join-Path $modToolsRoot 'site-packages'))
+            Expand-WheelArchive -WheelPath $pillowWheelInfo.Path -Destination $sitePackagesRoot
+
+            Write-ModToolsVersionManifest `
+                -ModToolsRoot $modToolsRoot `
+                -ToolsVersion $InstallerVersion `
+                -MinModStudioVersion $modStudioVersion `
+                -PillowVersion $pillowPin.Version `
+                -PillowWheelSha256 $pillowWheelInfo.Sha256
+
+            # Pass -B so the smoke test does not leave __pycache__ files inside Tools/ModTools.
+            $bridgeScript = Join-Path $modToolsRoot 'games/mw3/mod-tools/studio_bridge.py'
+            $bridgeLines = & $bundledPython -I -B $bridgeScript version
+            if ($LASTEXITCODE) {
+                throw "Bundled studio_bridge.py version check failed (exit $LASTEXITCODE)"
+            }
+            $bridgeText = ($bridgeLines -join "`n").Trim()
+            $bridgeInfo = $bridgeText | ConvertFrom-Json
+            if (-not $bridgeInfo.ok -or ([string]$bridgeInfo.pillow -cne $pillowPin.Version)) {
+                $expectedVersion = $pillowPin.Version
+                throw "Bundled studio_bridge.py did not report pinned Pillow ${expectedVersion}: $bridgeText"
+            }
+            $modToolsStaged = $true
+        } elseif ($PillowWheel) {
+            throw 'Supply -PlannerPythonArchive or -NativePreviewDirectory when providing -PillowWheel'
+        }
+    }
     if ($WindowsSignTool -or $SigningDlib -or $SigningMetadata) {
         # Preserve the staged native runtime pins and the verified upstream Python package bytes.
-        $previewPrefix = (Join-Path $PublishDirectory 'NativePreview') + [IO.Path]::DirectorySeparatorChar
-        $pythonPrefix = $pythonRoot + [IO.Path]::DirectorySeparatorChar
+        $previewPrefix = [IO.Path]::GetFullPath((Join-Path $PublishDirectory 'NativePreview')).TrimEnd('\', '/') + [IO.Path]::DirectorySeparatorChar
+        $pythonPrefix = [IO.Path]::GetFullPath($pythonRoot).TrimEnd('\', '/') + [IO.Path]::DirectorySeparatorChar
+        $sitePackagesPrefix = [IO.Path]::GetFullPath((Join-Path $PublishDirectory 'Tools/ModTools/site-packages')).TrimEnd('\', '/') + [IO.Path]::DirectorySeparatorChar
         $peFiles = @(Get-ChildItem -LiteralPath $PublishDirectory -Recurse -File | Where-Object {
                 $_.Extension -in @('.exe', '.dll', '.pyd') -and
                 !$_.FullName.StartsWith($previewPrefix, [StringComparison]::OrdinalIgnoreCase) -and
-                !$_.FullName.StartsWith($pythonPrefix, [StringComparison]::OrdinalIgnoreCase)
+                !$_.FullName.StartsWith($pythonPrefix, [StringComparison]::OrdinalIgnoreCase) -and
+                !$_.FullName.StartsWith($sitePackagesPrefix, [StringComparison]::OrdinalIgnoreCase)
             } | Select-Object -ExpandProperty FullName)
         & (Join-Path $PSScriptRoot 'sign_windows.ps1') -File $peFiles -SignTool $WindowsSignTool -Dlib $SigningDlib -Metadata $SigningMetadata -ReceiptPath (Join-Path $OutputDirectory 'application-signatures.json')
     }
@@ -147,6 +572,7 @@ if ($MyInvocation.InvocationName -ne '.') {
     if ($PreparationBundle) { $arguments = @('/DSourcePreparationIncluded=1') + $arguments }
     if ($NativePreviewDirectory) { $arguments = @('/DNativePreviewIncluded=1') + $arguments }
     if ($NativePreviewUpgradeOnly) { $arguments = @('/DNativePreviewUpgradeOnly=1') + $arguments }
+    if ($IncludeModStudio) { $arguments = @('/DIncludeModStudio=1') + $arguments }
     if ($WindowsSignTool) {
         $signCommand = '$q' + [IO.Path]::GetFullPath($WindowsSignTool) + '$q sign /fd SHA256 /tr http://timestamp.acs.microsoft.com /td SHA256 /dlib $q' + [IO.Path]::GetFullPath($SigningDlib) + '$q /dmdf $q' + [IO.Path]::GetFullPath($SigningMetadata) + '$q $f'
         $arguments = @('/DWindowsSigning=1', ('/Sartifact-signing=' + $signCommand)) + $arguments
@@ -166,7 +592,7 @@ if ($MyInvocation.InvocationName -ne '.') {
     $publishedPreviewManifest = $(if ($NativePreviewDirectory) {
             [System.IO.File]::ReadAllText((Join-Path $PublishDirectory 'NativePreview/runtime.json')) | ConvertFrom-Json
         } else { $null })
-    @{
+    $receipt = [ordered]@{
         kind                         = $(if ($NativePreviewUpgradeOnly) { 'mw3-re-in-place-update' } elseif ($NativePreviewDirectory) { 'mw3-re-playtest-preview' } elseif ($PreparationBundle) { 'private-source-preparation-playtest-preview' } else { 'local-launcher-preview-not-playable-release' })
         version                      = $InstallerVersion
         setup_filename               = $setupFilename
@@ -179,6 +605,11 @@ if ($MyInvocation.InvocationName -ne '.') {
         native_preview_source_commit = $(if ($publishedPreviewManifest) { [string]$publishedPreviewManifest.provenance.source_commit } else { $null })
         windows_signed               = [bool]$WindowsSignTool
         clean_windows_verified       = $false
-    } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $OutputDirectory 'installer-build.json')
+    }
+    if ($IncludeModStudio) {
+        $receipt['mod_studio_included'] = $true
+        $receipt['mod_tools_included'] = [bool]$modToolsStaged
+    }
+    $receipt | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $OutputDirectory 'installer-build.json')
     Write-Output "Launcher preview installer: $setup"
 }
