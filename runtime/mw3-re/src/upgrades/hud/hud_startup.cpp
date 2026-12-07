@@ -11,6 +11,7 @@
 #include <nlohmann-json/json.hpp>
 
 #include "upgrades/mods/content_io.h"
+#include "upgrades/mods/mod_declaration.h"
 #include "upgrades/update/update.h"
 
 namespace mech3 {
@@ -433,6 +434,8 @@ HudStartupResult prepare_hud_startup(const HudStartupInput &input) {
         std::string folder;
         std::string installed_folder;
         PackManifest manifest;
+        // Set when the gameplay mod.txt would not load; the pack is then left out.
+        PackGameplayFault gameplay_fault;
         bool gameplay_mounted = false;
     };
     std::vector<LoadedPack> loaded;
@@ -461,7 +464,13 @@ HudStartupResult prepare_hud_startup(const HudStartupInput &input) {
         // Recognized legacy schema 1/2 assets are outside schema 3 HUD selection.
         if (!item.manifest.installed && item.manifest.problems.empty())
             continue;
-        if (item.manifest.usable() && !item.manifest.gameplay_root.empty()) {
+        // The content report reads the same mod.txt with the same reader
+        // (read_report_mod), so a pack whose gameplay payload would not load is left out
+        // of both the report's pack_order and this launch selection (contract 3).
+        if (item.manifest.usable())
+            item.gameplay_fault = pack_gameplay_fault(folder, item.manifest.gameplay_root);
+        if (item.manifest.usable() && item.gameplay_fault.code.empty() &&
+            !item.manifest.gameplay_root.empty()) {
             const fs::path gameplay = folder / fs::u8path(item.manifest.gameplay_root);
             item.gameplay_mounted = std::any_of(
                 input.mounted_mod_roots.begin(), input.mounted_mod_roots.end(),
@@ -480,7 +489,7 @@ HudStartupResult prepare_hud_startup(const HudStartupInput &input) {
         PackEligibilityInput entry;
         entry.id = item.manifest.id;
         entry.version = item.manifest.version;
-        entry.usable = item.manifest.usable();
+        entry.usable = item.manifest.usable() && item.gameplay_fault.code.empty();
         entry.has_gameplay = !item.manifest.gameplay_root.empty();
         entry.selected = listed.count(item.installed_folder) != 0;
         entry.gameplay_on = item.gameplay_mounted;
@@ -493,6 +502,14 @@ HudStartupResult prepare_hud_startup(const HudStartupInput &input) {
     std::vector<HudInstalledPackRef> refs;
     refs.reserve(loaded.size());
     std::vector<std::string> eligibility_logs;
+    for (const auto &item : loaded)
+        // Name a listed pack this rule leaves out; an unlisted one draws nothing anyway.
+        if (!item.gameplay_fault.code.empty() && listed.count(item.installed_folder))
+            eligibility_logs.push_back(format_hud_startup_problem(
+                {item.gameplay_fault.code, "error",
+                 item.manifest.id + " skipped; its gameplay payload would not load: " +
+                     item.gameplay_fault.message,
+                 item.manifest.gameplay_root + "/mod.txt", 0}));
     for (size_t i = 0; i < loaded.size(); ++i) {
         HudInstalledPackRef ref;
         ref.folder = loaded[i].folder;

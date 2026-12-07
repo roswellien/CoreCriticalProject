@@ -23,6 +23,7 @@
 #include "upgrades/mods/campaign_entries.h"
 #include "upgrades/mods/content_io.h"
 #include "upgrades/mods/found_worlds.h"
+#include "upgrades/mods/mod_declaration.h"
 #include "upgrades/mods/mod_needs.h"
 #include "upgrades/mods/pack_manifest.h"
 #include "upgrades/mods/pack_visuals_selection.h"
@@ -116,6 +117,9 @@ struct Source {
     std::vector<CampaignEntry> entries;
     bool owns_entry = false;
     bool limited = false;
+    // False when a pack's gameplay mod.txt would not load (read_mod_declaration). The HUD
+    // selection uses this, not `used`, so it matches native startup (contract 3).
+    bool gameplay_declaration_loads = true;
     content_io::Budget budget;
     std::map<std::string, ModCampaign> campaign_cache;
     size_t mission_rows = 0;
@@ -319,38 +323,28 @@ std::vector<fs::path> report_folders(const fs::path &root, bool required, Json &
 
 void read_report_mod(Source &source, const fs::path &folder, bool from_pack) {
     ModInfo mod;
+    try {
+        // The same reader as native startup's HUD selection (mod_declaration.h), so both
+        // agree on which pack gameplay payloads would not load.
+        auto declaration = read_mod_declaration(folder, from_pack, &source.budget);
+        mod = std::move(declaration.mod);
+        if (!declaration.problem_code.empty())
+            mod_problem(source, declaration.problem_code.c_str(), mod.error, true);
+        else
+            prepare_rows(mod);
+    } catch (const content_io::Limit &error) {
+        mod.error = error.what();
+        reject_source_limit(source, error.what());
+    } catch (const std::system_error &) {
+        mod.error = "The runtime cannot represent a declaration path.";
+        mod_problem(source, "mod-path-unrepresentable", mod.error, true);
+    }
     mod.folder = from_pack ? source.pack.id : content_io::utf8(folder.filename());
     mod.from_pack = from_pack;
-    if (content_io::is_link(folder)) {
-        mod.error = "The mod folder is a link or junction.";
-        mod_problem(source, "mod-unreadable", mod.error, true);
-    } else if (!content_io::utf8(folder, &mod.path) ||
-               !content_io::runtime_path_supported(folder)) {
-        mod.error = "The runtime cannot represent this content path.";
-        mod_problem(source, "mod-path-unrepresentable", mod.error, true);
-    } else
-        try {
-            std::string text;
-            if (!content_io::read_text(folder / "mod.txt", content_io::kTextLimit, &text,
-                                       &mod.error, &source.budget))
-                mod_problem(source, "mod-text-unreadable", mod.error, true);
-            else {
-                // Match discovery: only pack mod.txt has a BOM-aware reader. Tick
-                // and campaign parsing must receive the same bytes as normal startup.
-                if (from_pack && text.compare(0, 3, "\xef\xbb\xbf") == 0)
-                    text.erase(0, 3);
-                mod_parse(text, &mod);
-                prepare_rows(mod);
-            }
-        } catch (const content_io::Limit &error) {
-            mod.error = error.what();
-            reject_source_limit(source, error.what());
-        } catch (const std::system_error &) {
-            mod.error = "The runtime cannot represent a declaration path.";
-            mod_problem(source, "mod-path-unrepresentable", mod.error, true);
-        }
     if (!mod.error.empty())
         source.value["used"] = false;
+    if (from_pack)
+        source.gameplay_declaration_loads = mod.error.empty();
     source.mod = std::move(mod);
 }
 
@@ -900,7 +894,12 @@ std::string content_report(const std::string &install, const std::string &write_
     // Evaluate named and legacy HUD bindings once, reusing the already-read
     // manifests and source admission facts without decoding pixels.
     std::vector<HudInstalledPackRef> hud_pack_refs;
+    std::vector<bool> hud_pack_on_any_entry;
     std::map<std::string, size_t> pack_source_by_folder;
+    const auto pack_selected = [&](const std::string &folder) {
+        const auto found = pack_source_by_folder.find(folder);
+        return found != pack_source_by_folder.end() && sources[found->second].selected;
+    };
     for (size_t i = 0; i < sources.size(); ++i) {
         auto &source = sources[i];
         if (source.value["origin"] != "pack")
@@ -914,16 +913,44 @@ std::string content_report(const std::string &install, const std::string &write_
         const bool ticked_for_context_entry = std::any_of(
             source.value["ticked_for"].begin(), source.value["ticked_for"].end(),
             [&](const Json &value) { return value == options.entry; });
+        // HUD selection admits a pack on the same facts native startup has
+        // (prepare_hud_startup): a usable manifest and, with a gameplay root, a mod.txt
+        // that loads. Other faults that clear the source's `used` (an unreadable tick
+        // file, a content lookup, a campaign path) do not change the HUD selection on
+        // either path; the source row still names them.
+        const bool hud_usable = source.pack.usable() && source.gameplay_declaration_loads;
         HudInstalledPackRef ref;
         ref.folder = source.value["location"].get<std::string>();
         ref.installed_folder = source.folder_id;
         ref.manifest = &source.pack;
-        ref.eligible = source.value["used"].get<bool>();
-        ref.gameplay_mounted = !source.pack.gameplay_root.empty() &&
-                               source.value["used"].get<bool>() &&
+        ref.eligible = hud_usable;
+        ref.gameplay_mounted = !source.pack.gameplay_root.empty() && hud_usable &&
                                (owns_context_entry || ticked_for_context_entry);
         ref.budget = &source.budget;
         hud_pack_refs.push_back(std::move(ref));
+        hud_pack_on_any_entry.push_back(!source.value["ticked_for"].empty() || source.owns_entry);
+    }
+    // Inventory admission for the HUD: the shared player-mod clash check and dependency
+    // fixpoint over the HUD facts above, for any entry, so `eligible` (the resolver's
+    // `valid`) keeps answering for any entry as the source rows do.
+    {
+        std::vector<PackEligibilityInput> hud_inventory_inputs;
+        for (size_t i = 0; i < hud_pack_refs.size(); ++i) {
+            const auto &ref = hud_pack_refs[i];
+            PackEligibilityInput input;
+            input.id = ref.manifest->id;
+            input.version = ref.manifest->version;
+            input.usable = ref.eligible;
+            input.has_gameplay = !ref.manifest->gameplay_root.empty();
+            input.selected = pack_selected(ref.installed_folder);
+            input.gameplay_on = hud_pack_on_any_entry[i];
+            input.dependencies = ref.manifest->dependencies;
+            hud_inventory_inputs.push_back(std::move(input));
+        }
+        const auto hud_inventory =
+            resolve_pack_eligibility(hud_inventory_inputs, player_mod_ids_lower);
+        for (size_t i = 0; i < hud_pack_refs.size(); ++i)
+            hud_pack_refs[i].eligible = hud_inventory[i].usable;
     }
     // Inventory admission asks whether gameplay is on for any entry. HUD context
     // must instead apply the same dependency rule to this entry's mounted payloads.

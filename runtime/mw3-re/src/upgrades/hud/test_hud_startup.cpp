@@ -85,8 +85,10 @@ struct HudStartupFixture {
         write_bytes(library / folder_name / "pack.json", manifest.dump());
     }
 
+    // gameplay_mod_txt, when not empty, gives the pack a gameplay root `mod` holding that
+    // mod.txt without making the binding need it.
     void add_named_pack(const std::string &id, const std::map<std::string, std::string> &artwork,
-                        bool needs_gameplay = false) {
+                        bool needs_gameplay = false, const std::string &gameplay_mod_txt = "") {
         Json records = Json::array();
         std::map<std::string, std::string> files;
         for (const auto &[key, rel_image] : artwork) {
@@ -104,6 +106,10 @@ struct HudStartupFixture {
             visual["needs_gameplay"] = true;
             manifest["gameplay"] = {{"root", "mod"}};
             files["mod/mod.txt"] = "name=" + id + "\n";
+        }
+        if (!gameplay_mod_txt.empty()) {
+            manifest["gameplay"] = {{"root", "mod"}};
+            files["mod/mod.txt"] = gameplay_mod_txt;
         }
         manifest["visuals"] = Json::array({visual});
         add_pack(id, manifest, files);
@@ -397,5 +403,68 @@ TEST(hud_startup_report_original_mode_still_reports_bad_image_header) {
         EXPECT(reported);
         EXPECT(report["hud"]["artwork"][0]["candidates"][0]["valid"] == false);
         EXPECT(report["hud"]["artwork"][0]["candidates"][0]["reason"] == "invalid");
+    }
+}
+
+// Contract 3: the report's HUD context matches the launch selection. A listed pack with a
+// valid manifest whose gameplay mod.txt would not load is left out of both, and named; the
+// next listed pack wins. Its binding does not need gameplay, so only this rule removes it.
+TEST(hud_startup_and_report_leave_out_a_pack_whose_gameplay_mod_does_not_load) {
+    struct Case {
+        std::string mod_txt;
+        bool loads;
+    };
+    const std::vector<Case> cases = {
+        {"name=Broken\n", true},
+        // Past content_io::kTextLimit: valid in the file table, unreadable as mod.txt.
+        {"name=Broken\n" + std::string(1024 * 1024, '#'), false},
+        // Read, but mod_parse refuses it.
+        {"version=1.0\n", false},
+    };
+    for (const auto &test_case : cases) {
+        HudStartupFixture fixture;
+        fixture.add_named_pack("broken", {{"compass/frame", "ui/compass.rgba"}},
+                               /*needs_gameplay=*/false, test_case.mod_txt);
+        fixture.add_named_pack("fallback", {{"compass/frame", "ui/compass.rgba"}});
+        write_bytes(fixture.library / "visuals.txt", "pack=broken\npack=fallback\n");
+
+        HudStartupInput input;
+        input.pack_library = fixture.library.generic_string();
+        input.write_dir = fixture.write_dir.generic_string();
+        input.selection = read_pack_visuals_selection(input.pack_library);
+        input.mode = HudMode::core_critical;
+        const auto startup = prepare_hud_startup(input);
+
+        ContentReportOptions options;
+        options.hud_mode = "core-critical";
+        const auto report = Json::parse(
+            content_report(fixture.install.generic_string(), fixture.write_dir.generic_string(),
+                           fixture.library.generic_string(), "test-1.0", options));
+
+        const std::vector<std::string> expected_order =
+            test_case.loads ? std::vector<std::string>{"broken", "fallback"}
+                            : std::vector<std::string>{"fallback"};
+        const std::string expected_winner = test_case.loads ? "broken" : "fallback";
+        EXPECT(startup.pack_order == expected_order);
+        EXPECT(report["hud"]["context"]["pack_order"] == Json(startup.pack_order));
+        EXPECT(startup.resolution.artwork.size() == 1);
+        EXPECT(startup.resolution.artwork[0].named_winner.has_value());
+        EXPECT(startup.resolution.artwork[0].named_winner->pack_id == expected_winner);
+        EXPECT(report["hud"]["artwork"][0]["named_winner"]["pack_id"] == expected_winner);
+
+        const bool launch_named_it = std::any_of(
+            startup.log_lines.begin(), startup.log_lines.end(), [](const std::string &line) {
+                return line.find("broken skipped; its gameplay payload would not load") !=
+                       std::string::npos;
+            });
+        EXPECT(launch_named_it == !test_case.loads);
+        bool report_listed_it = false;
+        for (const auto &source : report["sources"])
+            if (source["id"] == "broken") {
+                report_listed_it = true;
+                EXPECT(source["used"] == test_case.loads);
+                EXPECT(source["problems"].empty() == test_case.loads);
+            }
+        EXPECT(report_listed_it);
     }
 }
