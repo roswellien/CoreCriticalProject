@@ -4974,6 +4974,9 @@ void check_campaign_lighting_and_policy() {
         display_assets.display_mode = mode;
         require(!display_assets.empty(), "Forced display lighting requires Core Critical");
       }
+      auto world_scale_assets = default_assets;
+      world_scale_assets.world_scale_percent = 75;
+      require(!world_scale_assets.empty(), "A reduced world scale requires Core Critical");
       auto explicit_defaults = default_assets;
       explicit_defaults.hemisphere_explicit = true;
       require(!explicit_defaults.empty(), "Explicit hemisphere on requires Core Critical");
@@ -5602,6 +5605,12 @@ void check_renderer_bridge_config() {
           "sun_elevation propagation mismatch");
   require(cfg_dxgi.world_scale_percent == 100,
           "world_scale_percent propagation mismatch");
+  auto reduced_world_assets = assets;
+  reduced_world_assets.world_scale_percent = 75;
+  const auto reduced_world_config = cc_mw3_re::configure_bridge(
+      sdlfe::RendererBackend::core_critical_dxgi, quality, reduced_world_assets);
+  require(reduced_world_config.world_scale_percent == 75,
+          "--cc-world-scale did not reach the renderer configuration");
   require(cfg_dxgi.temporal_inputs == false,
           "temporal_inputs propagation mismatch");
   require(cfg_dxgi.fixture_lights == false,

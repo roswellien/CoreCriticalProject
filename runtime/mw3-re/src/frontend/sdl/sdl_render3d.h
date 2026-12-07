@@ -118,6 +118,7 @@ struct CoreCriticalAssets {
     return environment_packs.empty() && !environment_packs_explicit &&
            !environment && !sun_explicit && !sun_test_explicit &&
            display_mode == DisplayMode::automatic &&
+           world_scale_percent == 100 &&
            !hemisphere_explicit && hemisphere && !hemisphere_gains_explicit &&
            hemisphere_sky_gain == 1.f && hemisphere_ground_gain == 1.f &&
            !sun_shadows_explicit && !dynamic_lighting_explicit && !water_detail_explicit &&
