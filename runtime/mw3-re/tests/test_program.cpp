@@ -13805,6 +13805,7 @@ TEST(mission_c1m1_lrm_trail_puffers_tagged) {
     int trail_draws[3] = {};
     int exhaust_draws = 0, exhaust_lists = 0, exhaust_bodies = 0;
     std::vector<double> smoke;  // per frame: the particle count and their summed positions
+    std::vector<double> weapons;  // per frame and shot: state, age, health, summed vectors
   };
   auto run = [](bool wants) {
     Run r;
@@ -13840,6 +13841,17 @@ TEST(mission_c1m1_lrm_trail_puffers_tagged) {
       }
       r.smoke.push_back(double(zmod::puff_state().particles.size()));
       r.smoke.push_back(sum);
+      // Every shot of every weapon, so the exhaust's reads are seen to leave
+      // the weapons alone too.
+      for (const zwep::WeaponDef& def : zwep::state().defs) {
+        for (const zwep::Projectile* shot = def.active; shot; shot = shot->next) {
+          r.weapons.push_back(double(shot->state));
+          r.weapons.push_back(double(shot->age));
+          r.weapons.push_back(double(shot->health));
+          for (const zwep::Vec3f3* v : {&shot->position, &shot->velocity, &shot->direction})
+            r.weapons.push_back(double(v->x) + double(v->y) + double(v->z));
+        }
+      }
     }, &gpu);
     std::copy(std::begin(gpu.trail_draws), std::end(gpu.trail_draws), std::begin(r.trail_draws));
     r.exhaust_draws = gpu.exhaust_draws, r.exhaust_lists = gpu.exhaust_lists, r.exhaust_bodies = gpu.exhaust_bodies;
@@ -13853,6 +13865,7 @@ TEST(mission_c1m1_lrm_trail_puffers_tagged) {
   EXPECT(on.wrongly_tagged == 0);
   EXPECT(off.tagged_particles == 0 && off.tagged_puffers == 0);
   EXPECT(on.smoke.size() > 20 && on.smoke == off.smoke);
+  EXPECT(on.weapons.size() > 20 && on.weapons == off.weapons);
   // The labels reach the renderer, through whichever queue the sprite took.
   std::printf("  trail draws: immediate %d, transparent %d, overlay %d (off: %d)\n", on.trail_draws[0],
               on.trail_draws[1], on.trail_draws[2], off.trail_draws[0] + off.trail_draws[1] + off.trail_draws[2]);

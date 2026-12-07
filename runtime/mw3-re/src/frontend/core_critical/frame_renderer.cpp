@@ -2024,16 +2024,14 @@ public:
 private:
   // Ours (#895): the sun and fill a trail puff is shaded with.
   mw34::missile_exhaust::TrailLight trail_light() const {
-    constexpr double radians = 3.14159265358979323846 / 180;
-    const double azimuth = lighting_.azimuth * radians, elevation = lighting_.elevation * radians;
+    // The lit path's own sun direction, colour and fill (the hemisphere sky
+    // when that is on), so a trail puff is lit like the world around it.
+    const auto sun = mw34::sun::uniform({}, lighting_);
     mw34::missile_exhaust::TrailLight light;
-    // The same direction mw34::sun::uniform gives the lit path.
-    light.sun_direction = {float(std::cos(elevation) * std::cos(azimuth)), float(std::sin(elevation)),
-                           float(std::cos(elevation) * std::sin(azimuth))};
     for (int c = 0; c < 3; ++c) {
-      light.sun_color[c] = lighting_.color[c] * lighting_.strength;
-      light.ambient[c] = lighting_.hemisphere ? lighting_.hemisphere_sky[c]
-                                              : lighting_.ambient * lighting_.ambient_color[c];
+      light.sun_direction[c] = sun.direction[c];
+      light.sun_color[c] = sun.color[c] * sun.direction[3];  // direction.w is the strength
+      light.ambient[c] = sun.ambient[c];
     }
     light.warm = bridge_config_.effect_lights;
     return light;
