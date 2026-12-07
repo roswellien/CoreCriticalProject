@@ -404,7 +404,17 @@ select_pack_visuals(const std::string &library, const std::vector<std::string> &
             // A pack whose gameplay mod.txt would not load is left out and named, as in
             // the content report (whose source `used` is then false) and the HUD
             // selection (upgrades/hud/hud_startup), which read it with the same reader.
-            const auto gameplay_fault = mech3::pack_gameplay_fault(folder, pack.gameplay_root);
+            mech3::PackGameplayFault gameplay_fault;
+            try {
+                gameplay_fault = mech3::pack_gameplay_fault(folder, pack.gameplay_root);
+            } catch (const std::exception &) {
+                // Not a manifest fault: name it as the payload's, as HUD startup does.
+                gameplay_fault = {"mod-unreadable",
+                                  "The gameplay payload could not be inspected safely."};
+            }
+            // The payload read follows a path under the pack folder; recheck the folder
+            // is still the one the manifest came from before trusting any of it.
+            guard.verify();
             if (!gameplay_fault.code.empty()) {
                 log.push_back(
                     gameplay_fault.code + ": Pack visuals " + id +

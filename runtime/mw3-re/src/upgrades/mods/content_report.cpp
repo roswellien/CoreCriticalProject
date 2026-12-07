@@ -321,12 +321,22 @@ std::vector<fs::path> report_folders(const fs::path &root, bool required, Json &
     return folders;
 }
 
-void read_report_mod(Source &source, const fs::path &folder, bool from_pack) {
+// Reads a mod's declaration. For a pack, `folder` is the pack folder and gameplay_root
+// names the payload; for a player mod, gameplay_root is null and `folder` is the mod.
+void read_report_mod(Source &source, const fs::path &folder,
+                     const std::string *gameplay_root = nullptr) {
+    const bool from_pack = gameplay_root != nullptr;
     ModInfo mod;
     try {
         // The same reader as native startup's HUD selection (mod_declaration.h), so both
         // agree on which pack gameplay payloads would not load.
-        auto declaration = read_mod_declaration(folder, from_pack, &source.budget);
+        auto declaration =
+            from_pack ? read_pack_gameplay_declaration(folder, *gameplay_root, &source.budget)
+                      : read_mod_declaration(folder, false, &source.budget);
+        // Record the shared answer before the report's own row caps, so a later
+        // report-only limit cannot change what HUD selection sees.
+        if (from_pack)
+            source.gameplay_declaration_loads = declaration.mod.error.empty();
         mod = std::move(declaration.mod);
         if (!declaration.problem_code.empty())
             mod_problem(source, declaration.problem_code.c_str(), mod.error, true);
@@ -343,8 +353,6 @@ void read_report_mod(Source &source, const fs::path &folder, bool from_pack) {
     mod.from_pack = from_pack;
     if (!mod.error.empty())
         source.value["used"] = false;
-    if (from_pack)
-        source.gameplay_declaration_loads = mod.error.empty();
     source.mod = std::move(mod);
 }
 
@@ -571,7 +579,7 @@ std::string content_report(const std::string &install, const std::string &write_
         Source source;
         source.value = source_value(content_io::utf8(folder.filename()), "player-mod",
                                     content_io::utf8(folder));
-        read_report_mod(source, folder, false);
+        read_report_mod(source, folder);
         if (!source.limited) {
             try {
                 inspect_player_files(source, folder);
@@ -627,7 +635,7 @@ std::string content_report(const std::string &install, const std::string &write_
             source.value["problems"].push_back(
                 issue(problem.code, problem.severity, problem.message, problem.file));
         if (source.pack.usable() && !source.pack.gameplay_root.empty())
-            read_report_mod(source, folder / fs::u8path(source.pack.gameplay_root), true);
+            read_report_mod(source, folder, &source.pack.gameplay_root);
         if (source.limited) {
             sources.push_back(std::move(source));
             continue;

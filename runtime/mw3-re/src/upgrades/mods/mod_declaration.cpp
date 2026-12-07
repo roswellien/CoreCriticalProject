@@ -32,12 +32,33 @@ ModDeclaration read_mod_declaration(const fs::path &folder, bool from_pack,
         if (from_pack && text.compare(0, 3, "\xef\xbb\xbf") == 0)
             text.erase(0, 3);
         mod_parse(text, &mod);
-        result.text_read = true;
     } catch (const std::system_error &) {
         mod.error = "The runtime cannot represent a declaration path.";
         result.problem_code = "mod-path-unrepresentable";
     }
     return result;
+}
+
+ModDeclaration read_pack_gameplay_declaration(const fs::path &pack_folder,
+                                              const std::string &gameplay_root,
+                                              content_io::Budget *budget) {
+    // Walk each folder of the root, not just the last: a link at `nested` in
+    // `nested/mod` would otherwise send the read outside the pack. The mods library
+    // keeps its own walk rather than depend on upgrades/hud.
+    fs::path at = pack_folder;
+    for (const auto &part : fs::u8path(gameplay_root)) {
+        if (budget)
+            budget->metadata();
+        at /= part;
+        if (content_io::is_link(at)) {
+            ModDeclaration result;
+            result.mod.from_pack = true;
+            result.mod.error = "The gameplay root or one of its folders is a link or junction.";
+            result.problem_code = "mod-unreadable";
+            return result;
+        }
+    }
+    return read_mod_declaration(at, true, budget);
 }
 
 PackGameplayFault pack_gameplay_fault(const fs::path &pack_folder,
@@ -47,7 +68,7 @@ PackGameplayFault pack_gameplay_fault(const fs::path &pack_folder,
         return fault;
     ModDeclaration declaration;
     try {
-        declaration = read_mod_declaration(pack_folder / fs::u8path(gameplay_root), true);
+        declaration = read_pack_gameplay_declaration(pack_folder, gameplay_root);
     } catch (const std::system_error &) {
         declaration.mod.error = "The runtime cannot represent a declaration path.";
         declaration.problem_code = "mod-path-unrepresentable";

@@ -2,6 +2,8 @@
 
 #include <algorithm>
 #include <array>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -14,6 +16,7 @@
 #include "platform/sha256.hpp"
 #include "upgrades/hud/hud_startup.h"
 #include "upgrades/mods/content_report.h"
+#include "upgrades/mods/mod_declaration.h"
 #include "upgrades/mods/pack_visuals_selection.h"
 
 namespace {
@@ -406,20 +409,71 @@ TEST(hud_startup_report_original_mode_still_reports_bad_image_header) {
     }
 }
 
+namespace {
+// Runs launch selection and the content report over one fixture with the same inputs.
+struct ParityRun {
+    HudStartupResult startup;
+    Json report;
+};
+
+ParityRun run_parity(const HudStartupFixture &fixture, const std::string &entry = "mw3",
+                     const std::vector<std::string> &mounted_mod_roots = {}) {
+    ParityRun run;
+    HudStartupInput input;
+    input.pack_library = fixture.library.generic_string();
+    input.write_dir = fixture.write_dir.generic_string();
+    input.selection = read_pack_visuals_selection(input.pack_library);
+    input.mode = HudMode::core_critical;
+    input.entry = entry;
+    input.mounted_mod_roots = mounted_mod_roots;
+    run.startup = prepare_hud_startup(input);
+    ContentReportOptions options;
+    options.hud_mode = "core-critical";
+    options.entry = entry;
+    run.report = Json::parse(content_report(fixture.install.generic_string(),
+                                            fixture.write_dir.generic_string(),
+                                            fixture.library.generic_string(), "test-1.0", options));
+    return run;
+}
+
+bool log_has(const std::vector<std::string> &lines, const std::string &text) {
+    return std::any_of(lines.begin(), lines.end(), [&](const std::string &line) {
+        return line.find(text) != std::string::npos;
+    });
+}
+
+// The report's problem codes for the source with this id; empty if it is not listed.
+std::vector<std::string> report_problem_codes(const Json &report, const std::string &id) {
+    std::vector<std::string> codes;
+    for (const auto &source : report["sources"])
+        if (source["id"] == id)
+            for (const auto &problem : source["problems"])
+                codes.push_back(problem["code"].get<std::string>());
+    return codes;
+}
+
+bool contains(const std::vector<std::string> &values, const std::string &value) {
+    return std::find(values.begin(), values.end(), value) != values.end();
+}
+} // namespace
+
 // Contract 3: the report's HUD context matches the launch selection. A listed pack with a
-// valid manifest whose gameplay mod.txt would not load is left out of both, and named; the
-// next listed pack wins. Its binding does not need gameplay, so only this rule removes it.
+// valid manifest whose gameplay mod.txt would not load is left out of both, and named with
+// the same code; the next listed pack wins. Its binding does not need gameplay, so only
+// this rule removes it.
 TEST(hud_startup_and_report_leave_out_a_pack_whose_gameplay_mod_does_not_load) {
     struct Case {
         std::string mod_txt;
-        bool loads;
+        std::string code; // empty when the mod.txt loads
     };
     const std::vector<Case> cases = {
-        {"name=Broken\n", true},
+        {"name=Broken\n", ""},
+        // A pack mod.txt may start with a UTF-8 BOM; startup's pack reader strips it.
+        {"\xef\xbb\xbfname=Good\n", ""},
         // Past content_io::kTextLimit: valid in the file table, unreadable as mod.txt.
-        {"name=Broken\n" + std::string(1024 * 1024, '#'), false},
+        {"name=Broken\n" + std::string(1024 * 1024, '#'), "mod-text-unreadable"},
         // Read, but mod_parse refuses it.
-        {"version=1.0\n", false},
+        {"version=1.0\n", "mod-invalid"},
     };
     for (const auto &test_case : cases) {
         HudStartupFixture fixture;
@@ -427,44 +481,106 @@ TEST(hud_startup_and_report_leave_out_a_pack_whose_gameplay_mod_does_not_load) {
                                /*needs_gameplay=*/false, test_case.mod_txt);
         fixture.add_named_pack("fallback", {{"compass/frame", "ui/compass.rgba"}});
         write_bytes(fixture.library / "visuals.txt", "pack=broken\npack=fallback\n");
+        const auto run = run_parity(fixture);
 
-        HudStartupInput input;
-        input.pack_library = fixture.library.generic_string();
-        input.write_dir = fixture.write_dir.generic_string();
-        input.selection = read_pack_visuals_selection(input.pack_library);
-        input.mode = HudMode::core_critical;
-        const auto startup = prepare_hud_startup(input);
-
-        ContentReportOptions options;
-        options.hud_mode = "core-critical";
-        const auto report = Json::parse(
-            content_report(fixture.install.generic_string(), fixture.write_dir.generic_string(),
-                           fixture.library.generic_string(), "test-1.0", options));
-
+        const bool loads = test_case.code.empty();
         const std::vector<std::string> expected_order =
-            test_case.loads ? std::vector<std::string>{"broken", "fallback"}
-                            : std::vector<std::string>{"fallback"};
-        const std::string expected_winner = test_case.loads ? "broken" : "fallback";
-        EXPECT(startup.pack_order == expected_order);
-        EXPECT(report["hud"]["context"]["pack_order"] == Json(startup.pack_order));
-        EXPECT(startup.resolution.artwork.size() == 1);
-        EXPECT(startup.resolution.artwork[0].named_winner.has_value());
-        EXPECT(startup.resolution.artwork[0].named_winner->pack_id == expected_winner);
-        EXPECT(report["hud"]["artwork"][0]["named_winner"]["pack_id"] == expected_winner);
+            loads ? std::vector<std::string>{"broken", "fallback"}
+                  : std::vector<std::string>{"fallback"};
+        const std::string expected_winner = loads ? "broken" : "fallback";
+        EXPECT(run.startup.pack_order == expected_order);
+        EXPECT(run.report["hud"]["context"]["pack_order"] == Json(run.startup.pack_order));
+        EXPECT(run.startup.resolution.artwork.size() == 1);
+        EXPECT(run.startup.resolution.artwork[0].named_winner.has_value());
+        EXPECT(run.startup.resolution.artwork[0].named_winner->pack_id == expected_winner);
+        EXPECT(run.report["hud"]["artwork"][0]["named_winner"]["pack_id"] == expected_winner);
 
-        const bool launch_named_it = std::any_of(
-            startup.log_lines.begin(), startup.log_lines.end(), [](const std::string &line) {
-                return line.find("broken skipped; its gameplay payload would not load") !=
-                       std::string::npos;
-            });
-        EXPECT(launch_named_it == !test_case.loads);
+        const auto codes = report_problem_codes(run.report, "broken");
         bool report_listed_it = false;
-        for (const auto &source : report["sources"])
+        for (const auto &source : run.report["sources"])
             if (source["id"] == "broken") {
                 report_listed_it = true;
-                EXPECT(source["used"] == test_case.loads);
-                EXPECT(source["problems"].empty() == test_case.loads);
+                EXPECT(source["used"] == loads);
             }
         EXPECT(report_listed_it);
+        if (loads) {
+            EXPECT(codes.empty());
+            EXPECT(!log_has(run.startup.log_lines, "broken skipped"));
+        } else {
+            EXPECT(contains(codes, test_case.code));
+            EXPECT(log_has(run.startup.log_lines,
+                           test_case.code +
+                               ": Pack visuals: broken skipped; its gameplay payload would not "
+                               "load"));
+        }
     }
+}
+
+// The player-mod clash check applies to HUD selection in the report as at launch.
+TEST(hud_startup_and_report_agree_on_a_pack_id_clash) {
+    HudStartupFixture fixture;
+    fixture.add_named_pack("clashed", {{"compass/frame", "ui/compass.rgba"}});
+    fixture.add_named_pack("fallback", {{"compass/frame", "ui/compass.rgba"}});
+    write_bytes(fixture.write_dir / "mods/clashed/mod.txt", "name=Player Clashed\n");
+    write_bytes(fixture.library / "visuals.txt", "pack=clashed\npack=fallback\n");
+    const auto run = run_parity(fixture);
+    EXPECT(run.startup.pack_order == std::vector<std::string>({"fallback"}));
+    EXPECT(run.report["hud"]["context"]["pack_order"] == Json(run.startup.pack_order));
+    EXPECT(run.report["hud"]["artwork"][0]["named_winner"]["pack_id"] == "fallback");
+}
+
+// A listed HUD pack that requires an unlisted pack whose gameplay mod.txt would not load:
+// the provider's payload is not mounted on either path, so the dependent is left out of
+// both. The control case with a good mod.txt admits it on both.
+TEST(hud_startup_and_report_agree_on_a_dependency_with_a_broken_gameplay_mod) {
+    for (const bool provider_loads : {true, false}) {
+        HudStartupFixture fixture;
+        fixture.add_pack("provider", {{"gameplay", {{"root", "mod"}}}},
+                         {{"mod/mod.txt", provider_loads ? "name=Provider\n" : "version=1\n"}});
+        fixture.add_named_pack("dependent", {{"compass/frame", "ui/compass.rgba"}});
+        const auto manifest_path = fixture.library / "dependent/pack.json";
+        Json manifest;
+        std::ifstream(manifest_path) >> manifest;
+        manifest["dependencies"] = Json::array({{{"id", "provider"}}});
+        write_bytes(manifest_path, manifest.dump());
+        write_bytes(fixture.library / "visuals.txt", "pack=dependent\n");
+        write_bytes(fixture.write_dir / "campaigns/ia/mods.txt", "mod=provider\n");
+        // Give launch the provider's root as mounted even when broken: the rule, not the
+        // mount list, must decide.
+        const auto run =
+            run_parity(fixture, "ia", {(fixture.library / "provider/mod").generic_string()});
+        const auto expected =
+            provider_loads ? std::vector<std::string>{"dependent"} : std::vector<std::string>{};
+        EXPECT(run.startup.pack_order == expected);
+        EXPECT(run.report["hud"]["context"]["pack_order"] == Json(run.startup.pack_order));
+    }
+}
+
+// Every folder of a multi-segment gameplay root is checked for a link, not only the last.
+// A full pack cannot hold a link (its manifest is then unusable), so this calls the shared
+// reader directly, as if `nested` became a junction after the manifest was read.
+TEST(pack_gameplay_fault_refuses_a_link_on_any_gameplay_root_folder) {
+    HudStartupFixture fixture;
+    const auto pack = fixture.library / "linked";
+    const auto target = fixture.root / "outside-nested";
+    write_bytes(target / "mod/mod.txt", "name=Outside\n");
+    fs::create_directories(pack);
+    const auto alias = pack / "nested";
+#if defined(_WIN32)
+    const auto command = "mklink /J \"" + alias.string() + "\" \"" + target.string() + "\" >nul";
+    const bool linked = std::system(command.c_str()) == 0;
+#else
+    std::error_code error;
+    fs::create_directory_symlink(target, alias, error);
+    const bool linked = !error;
+#endif
+    if (!linked) {
+        std::printf("SKIP gameplay root link: cannot create a junction/symlink.\n");
+        return;
+    }
+    const auto fault = pack_gameplay_fault(pack, "nested/mod");
+    EXPECT(fault.code == "mod-unreadable");
+    // The same folder reached without the link loads, so the link alone is refused.
+    EXPECT(pack_gameplay_fault(fixture.root, "outside-nested/mod").code.empty());
+    fs::remove(alias);
 }

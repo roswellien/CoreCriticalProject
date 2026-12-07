@@ -659,7 +659,10 @@ left out of both and named: the report as a source problem, the launch as a log 
 The selection does not stop the game; the next listed pack can win. Other faults that make
 a source's `used` false (an unreadable tick file, a content lookup, a campaign path) do
 not change HUD selection on either path; the source row still names them. Model and skin
-registration skips the same broken-`mod.txt` pack. When the file is there, a start reads the same file, so report
+registration skips the same broken-`mod.txt` pack. A link or junction on any folder of the
+gameplay root counts as a `mod.txt` that would not load. `mod-report-limit` is a
+report-only bound: a source that exceeds the report's read budget is left out of the
+report's HUD context, while a start, which has no such budget, can still select it. When the file is there, a start reads the same file, so report
 and launch agree on the order. When it is absent there is no selected order: the
 report is the plain inventory described under [Rules](#rules-2), it omits `context`,
 and `resolution` is `unavailable`. Report and launch must also receive the same mode,

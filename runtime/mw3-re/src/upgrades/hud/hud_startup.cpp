@@ -467,8 +467,16 @@ HudStartupResult prepare_hud_startup(const HudStartupInput &input) {
         // The content report reads the same mod.txt with the same reader
         // (read_report_mod), so a pack whose gameplay payload would not load is left out
         // of both the report's pack_order and this launch selection (contract 3).
-        if (item.manifest.usable())
-            item.gameplay_fault = pack_gameplay_fault(folder, item.manifest.gameplay_root);
+        if (item.manifest.usable()) {
+            try {
+                item.gameplay_fault = pack_gameplay_fault(folder, item.manifest.gameplay_root);
+            } catch (const std::exception &) {
+                // As for the manifest read above: an unexpected fault leaves this pack
+                // out and names it, and never stops the selection of the others.
+                item.gameplay_fault = {"mod-unreadable",
+                                       "The gameplay payload could not be inspected safely."};
+            }
+        }
         if (item.manifest.usable() && item.gameplay_fault.code.empty() &&
             !item.manifest.gameplay_root.empty()) {
             const fs::path gameplay = folder / fs::u8path(item.manifest.gameplay_root);
