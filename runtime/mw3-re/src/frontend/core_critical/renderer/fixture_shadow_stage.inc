@@ -17,6 +17,10 @@ struct FixtureCaster {
 };
 std::map<std::pair<std::uint64_t, std::uint64_t>, FixtureCaster> fixtureCasters;
 std::vector<FixtureCaster *> fixtureFrameCasters;
+// Sun-lit TL draws left out because a vertex couldn't be placed (#859). Render thread
+// only, never shared with the producer's weapon-glow report; reported and reset when
+// the shadow stage is torn down.
+mw34::effects::SkipReport fixtureShadowSkips;
 std::uint64_t fixtureGeneration{~0ULL}, fixtureContext{~0ULL};
 Buffer fixtureTlBuffer;
 VkImage fixtureShadowImage{};
@@ -212,12 +216,13 @@ void init_fixture_shadow() {
   MW3_LOG(I,
                "Fixture shadows: %u lights, six %ux%u views each, %ux%u atlas; "
                "original world and model casters, alpha-tested cutouts\n",
-               mw34::effects::capacity, fixtureTile, fixtureTile,
+               mw34::fixture_shadow::kShadowSlots, fixtureTile, fixtureTile,
                fixtureAtlasWidth, fixtureAtlasHeight);
 }
 
 mw34::effects::Uniform
 prepare_fixture_shadows(const Scene &scene, const std::vector<Tex *> &bound,
+                        const std::vector<TextureRef> &texture_refs,
                         const std::vector<unsigned char> &vertices) {
   auto lights = scene.effect_lights;
   for (auto &meta : lights.shadow)
@@ -239,6 +244,9 @@ prepare_fixture_shadows(const Scene &scene, const std::vector<Tex *> &bound,
                  weapons = std::min(unsigned(lights.params[1]), count);
   if (count == weapons)
     return lights;
+  // Only lights that get an atlas slot cast shadows, so only they need casters.
+  const unsigned shadowed_end =
+      std::min(count, weapons + mw34::fixture_shadow::kShadowSlots);
   mw34::fixture_shadow::Point eye{};
   bool camera = false;
   for (const auto &draw : scene.draws) {
@@ -316,6 +324,7 @@ prepare_fixture_shadows(const Scene &scene, const std::vector<Tex *> &bound,
                instance.geometry->key};
     } else if (draw.sun_tl) {
       std::uint64_t hash = 0xcbf29ce484222325ULL;
+      bool placed = true;
       for (unsigned i = 0; i < draw.count; ++i) {
         TlVertex v;
         const size_t offset = size_t(draw.first + i) * sizeof(TlVertex);
@@ -323,8 +332,32 @@ prepare_fixture_shadows(const Scene &scene, const std::vector<Tex *> &bound,
           throw std::runtime_error(
               "Fixture shadow TL source outside captured vertices");
         std::memcpy(&v, vertices.data() + offset, sizeof(v));
-        const auto p = mw34::effects::reconstruct(
-            v.x, v.y, v.z, draw.sun_tl->projection, draw.sun_tl->camera_world);
+        mw34::effects::Point p{};
+        const auto failure = mw34::effects::try_reconstruct(
+            v.x, v.y, v.z, draw.sun_tl->projection, draw.sun_tl->camera_world,
+            p);
+        if (failure != mw34::effects::PlaceFailure::none) {
+          // One unplaceable vertex leaves this draw out of the shadows instead of
+          // ending the game (#859). caster is this draw's local copy, so dropping it
+          // here leaves fixtureCasters as it was. Surface keys survive changes to
+          // the submission's texture slots, so repeated skips warn only once.
+          std::string texture_name = "untextured";
+          if (draw.texture >= 0) {
+            char surface[32];
+            std::snprintf(surface, sizeof(surface), "surface 0x%llx",
+                          static_cast<unsigned long long>(
+                              texture_refs.at(size_t(draw.texture)).key));
+            texture_name = surface;
+          }
+          // SkipReport already deduplicates; a call-site throttle would lose first warnings.
+          if (fixtureShadowSkips.first(texture_name))
+            sdlfe::log::line(sdlfe::log::Level::warn, "%s",
+                            mw34::effects::skip_message("fixture-shadow", texture_name, int(i),
+                                                       int(draw.count), v.x, v.y, v.z, failure)
+                                .c_str());
+          placed = false;
+          break;
+        }
         caster.bounds.add(p);
         caster.tl.push_back({p[0], p[1], p[2], 0, 0, 0, v.u, v.v});
         for (float x : p) {
@@ -334,12 +367,14 @@ prepare_fixture_shadows(const Scene &scene, const std::vector<Tex *> &bound,
           hash *= 0x100000001b3ULL;
         }
       }
+      if (!placed)
+        continue;
       caster.count = unsigned(caster.tl.size());
       key = {0, hash};
     } else
       continue;
     bool relevant = false;
-    for (unsigned i = weapons; i < count; ++i)
+    for (unsigned i = weapons; i < shadowed_end; ++i)
       relevant |= caster.bounds.overlaps({lights.lights[i].start[0],
                                           lights.lights[i].start[1],
                                           lights.lights[i].start[2]},
@@ -357,7 +392,7 @@ prepare_fixture_shadows(const Scene &scene, const std::vector<Tex *> &bound,
   std::vector<ModelVertex> tl;
   for (auto &[key, caster] : fixtureCasters) {
     bool relevant = false;
-    for (unsigned i = weapons; i < count; ++i)
+    for (unsigned i = weapons; i < shadowed_end; ++i)
       relevant |= caster.bounds.overlaps({lights.lights[i].start[0],
                                           lights.lights[i].start[1],
                                           lights.lights[i].start[2]},
@@ -387,8 +422,7 @@ prepare_fixture_shadows(const Scene &scene, const std::vector<Tex *> &bound,
         caster->buffer = fixtureTlBuffer.buffer;
   }
   if (!fixtureFrameCasters.empty())
-    for (unsigned i = weapons; i < count; ++i)
-      lights.shadow[i] = {1, .10f, lights.lights[i].start[3], .025f};
+    mw34::fixture_shadow::assign_shadow_slots(lights);
   return lights;
 }
 
@@ -446,7 +480,7 @@ void record_fixture_shadows(const mw34::effects::Uniform &lights) {
       continue;
     const auto &light = lights.lights[i];
     for (unsigned side = 0; side < 6; ++side) {
-      const unsigned tile = i * 6 + side,
+      const unsigned tile = mw34::fixture_shadow::atlas_tile(lights.shadow[i][0], side),
                      x = tile % mw34::fixture_shadow::columns * fixtureTile,
                      y = tile / mw34::fixture_shadow::columns * fixtureTile;
       VkViewport viewport{float(x),           float(y), float(fixtureTile),
@@ -568,6 +602,10 @@ void drop_fixture_shadow() {
                  (unsigned long long)fixtureAtlasHits,
                  (unsigned long long)fixtureAtlasBuilds,
                  (unsigned long long)fixtureAtlasAudits);
+  if (fixtureTile != 0 || fixtureShadowSkips.count() != 0)
+    MW3_LOG(I, "Fixture shadows: skipped=%llu draws the effect lighting can't place\n",
+            (unsigned long long)fixtureShadowSkips.count());
+  fixtureShadowSkips = {};
   fixtureAtlasValid = false;
   fixtureAtlasRecorded = false;
   fixtureAtlasIdentity.clear();

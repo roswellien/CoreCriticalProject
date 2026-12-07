@@ -1,5 +1,6 @@
 #include "frame_renderer.hpp"
 #include "prepared_models.hpp"
+#include "scenery_placeholder.hpp"
 #include "renderer/device_diagnostics.hpp"
 
 #include "frontend/sdl/sdl_child.h"
@@ -170,7 +171,11 @@ void check_device_fault_print() {
 #endif
 }
 
+}  // namespace
+#include "renderer/soft_sprite_edges.hpp"
+namespace {
 #include "local_light_checks.inc"
+#include "soft_edge_checks.inc"
 #include "native_fixture_checks.inc"
 #include "owned_rigid_capture_checks.inc"
 
@@ -4246,6 +4251,7 @@ void check_prepared(SDL_Window *window, sdlfe::RendererBackend backend,
 #include "prepared_gpu_checks.inc"
 #include "ultrawide_checks.inc"
 #include "lens_flare_checks.inc"
+#include "fsr_probe_checks.inc"
 
 void check_hemisphere_colours() {
   using namespace mw34::campaign;
@@ -6027,6 +6033,8 @@ void check_mech_normal_levels() {
 }
 
 int main(int argc, char **argv) {
+  bool fsr_probe = false;
+  std::filesystem::path fsr_sdk_folder, fsr_pin_file;
   bool geometry_check = false, ultrawide_check = false;
   bool native_wsi = false, quality_check = false, prepared_check = false, material_check = false,
        scene_bindings_check = false, pom_check = false, producer_view_check = false,
@@ -6056,7 +6064,11 @@ int main(int argc, char **argv) {
       ultrawide_check = true;
     else if (option == "--materials")
       prepared_check = material_check = true;
-    else if (option == "--quality" && i + 1 < argc) {
+    else if (option == "--fsr-probe" && i + 2 < argc) {
+      fsr_probe = true;
+      fsr_sdk_folder = argv[++i];
+      fsr_pin_file = argv[++i];
+    } else if (option == "--quality" && i + 1 < argc) {
       quality.antialiasing = argv[++i];
       quality.anisotropy = "16";
       quality_check = true;
@@ -6064,7 +6076,7 @@ int main(int argc, char **argv) {
         std::fprintf(
             stderr, "usage: mw3ccvulkan_checks [--wsi] "
                     "[--menu-ripple|--lens-flare|--prepared|--materials|--scene-bindings|--producer-view|--pom] "
-                    "[--quality MODE]\n");
+                    "[--quality MODE] [--fsr-probe <sdk folder> <pin file>]\n");
         return 1;
     }
   }
@@ -6072,12 +6084,29 @@ int main(int argc, char **argv) {
     std::fprintf(stderr, "%s\n", SDL_GetError());
     return 1;
   }
+  if (fsr_probe) {
+    int result = 1;
+#if defined(_WIN32) && defined(MW3_FIDELITYFX_SDK)
+    try {
+      result = run_fsr_probe(fsr_sdk_folder, fsr_pin_file);
+    } catch (const std::exception &error) {
+      std::fprintf(stderr, "FAIL: %s\n", error.what());
+      std::puts("FAIL FSR probe: context creation only; no dispatch");
+    }
+#else
+    std::fprintf(stderr, "mw3ccvulkan_checks was built without the FidelityFX SDK; "
+                         "configure with -DMW3_FIDELITYFX_SDK_DIR=<Kits/FidelityFX>\n");
+#endif
+    SDL_Quit();
+    return result;
+  }
   auto *window = SDL_CreateWindow("Core Critical adapter checks", 32, 32,
                                   SDL_WINDOW_HIDDEN |
                                       (native_wsi ? SDL_WINDOW_VULKAN : 0));
   int result = 0;
   try {
     check_local_light_core();
+    check_soft_sprite_edges();
     check_native_fixture_core();
     check_native_fixture_sources_core();
     check_renderer_bridge_config();

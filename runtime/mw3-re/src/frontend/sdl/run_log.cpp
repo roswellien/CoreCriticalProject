@@ -11,6 +11,7 @@
 
 #include "frontend/sdl/log_lines.h"
 #include "frontend/sdl/log_start.h"
+#include "frontend/sdl/restart_parent.h"
 #include "platform/loading.hpp"
 
 #if defined(_WIN32)
@@ -95,23 +96,18 @@ LogStart move_aside(const std::string& path, const std::string& old, int tries) 
 }
 
 // A restarted run (sdl_restart.h; restart_into names the process it comes from) waits for that process to be
-// gone before it moves the logs (2 s at most). Returns whether it restarted, and says how in `note`.
+// gone before it moves the logs (2 s at most), and closes it if it is still there (restart_parent.h).
+// Returns whether it restarted, and says how in `note`.
 bool wait_for_restart_parent(std::string& note) {
 #if defined(_WIN32)
   wchar_t from[32] = L"";
   if (GetEnvironmentVariableW(wide(kRestartedFromEnv).c_str(), from, 32) == 0) return false;
   SetEnvironmentVariableW(wide(kRestartedFromEnv).c_str(), nullptr);  // this start's alone, not its children's
-  DWORD waited_ms = 0;
-  bool was_alive = false;
-  if (HANDLE p = OpenProcess(SYNCHRONIZE, FALSE, static_cast<DWORD>(wcstoul(from, nullptr, 10)))) {
-    const DWORD t0 = GetTickCount();
-    was_alive = WaitForSingleObject(p, 2000) != WAIT_FAILED;
-    waited_ms = GetTickCount() - t0;
-    CloseHandle(p);
-  }
-  char text[160];
+  // The old process is closed if it is still there after the wait (restart_parent.h): two games never run.
+  const RestartParent parent = restart_wait_parent(wcstoul(from, nullptr, 10), 2000);
+  char text[200];
   std::snprintf(text, sizeof text, "mw3: started again from process %ls (%s, %lu ms)", from,
-                was_alive ? "waited for its end" : "already gone", static_cast<unsigned long>(waited_ms));
+                parent.words().c_str(), parent.waited_ms);
   note = text;
   return true;
 #else

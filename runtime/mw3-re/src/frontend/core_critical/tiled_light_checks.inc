@@ -139,6 +139,32 @@ void check_tiled_view_render() {
   renderer.render(degenerate);
   require(degenerate.color[first] != off.color[first],
           "Degenerate tiled view did not preserve the draw through all-light fallback");
+
+  config.fixture_shadows = true;
+  config.fixture_lights = true;
+  vkscene::Renderer shadow_renderer(vkscene::Renderer::ColorTarget::rgba8, {},
+                                   vkscene::Renderer::Quality{1, 1, 1, false}, true,
+                                   settings, false, config);
+  auto shadow_scene = make_tiled_view_scene(true);
+  shadow_scene.draws.resize(1);
+  shadow_scene.order.resize(1);
+  shadow_scene.vertices.resize(6 * sizeof(platform::TLVertex));
+  auto invalid_shadow = shadow_scene;
+  // A bad last vertex must discard the entire caster, including earlier valid vertices.
+  const auto last_vertex_offset = 5 * sizeof(platform::TLVertex);
+  platform::TLVertex invalid_vertex;
+  std::memcpy(&invalid_vertex, invalid_shadow.vertices.data() + last_vertex_offset,
+              sizeof(invalid_vertex));
+  invalid_vertex.sz = 0;
+  std::memcpy(invalid_shadow.vertices.data() + last_vertex_offset, &invalid_vertex,
+              sizeof(invalid_vertex));
+  shadow_renderer.render(invalid_shadow);
+  require(shadow_renderer.fixture_casters_using_texture_for_test(1) == 0,
+          "Unplaceable TL draw added a fixture shadow caster");
+  // This positive control proves the fixture light and shadow gate are active.
+  shadow_renderer.render(shadow_scene);
+  require(shadow_renderer.fixture_casters_using_texture_for_test(1) > 0,
+          "Valid TL draw did not add a fixture shadow caster");
 }
 
 void check_tiled_view_budget() {
@@ -227,8 +253,16 @@ void check_tiled_view_budget() {
 
   const auto wide = tiled::make_view(identity, {1720, -720, 1720, 720}, 1, 100, 3440, 1440);
   tiled::ViewBudget legacy{128ULL * 1024 * 1024, 256};
+  // How many ultrawide views the smallest storage range Vulkan allows (128 MiB)
+  // holds: each list block rounded up to the 256-byte alignment. At 192 lights
+  // a 3440x1440 view takes about 15 MB, so eight fit (26 at 64 lights); a frame
+  // needs at most its world and zoom views.
+  const uint64_t wide_bytes = tiled::bytes(wide);
+  const uint64_t wide_stride = (wide_bytes + legacy.alignment - 1) / legacy.alignment * legacy.alignment;
+  const unsigned fits = unsigned((legacy.range - wide_bytes) / wide_stride + 1);
+  require(fits >= 2, "128 MiB no longer holds a world and a zoom ultrawide view");
   unsigned admitted = 0;
-  for (unsigned i = 0; i < 27; ++i) {
+  for (unsigned i = 0; i < fits + 1; ++i) {
     const auto used = legacy.used;
     const auto views = legacy.views;
     const auto offset = legacy.reserve(tiled::bytes(wide));
@@ -241,7 +275,7 @@ void check_tiled_view_budget() {
               "Tiled ultrawide budget failure changed state");
     }
   }
-  require(admitted == 26, "128 MiB tiled budget did not reject the 27th ultrawide view");
+  require(admitted == fits, "128 MiB tiled budget did not reject the ultrawide view past its range");
   require(legacy.reserve(4).has_value(), "Failed large reservation poisoned smaller reuse");
 
   tiled::ViewBudget padding{512, 256};
@@ -325,7 +359,7 @@ void check_tiled_overflow_render() {
                              config);
   auto off = make_tiled_overflow_scene(0);
   renderer.render(off);
-  for (unsigned light_count : {6u, 64u}) {
+  for (unsigned light_count : {6u, 64u, unsigned(effects::capacity)}) {
     const auto input = make_tiled_overflow_scene(light_count);
     auto expected = off.color;
     // Every reference render admits only one exact tiled view. It cannot enter
@@ -692,7 +726,7 @@ void check_tiled_gpu() {
     fx.params[0] = 1;
     fx.lights[0] = {{1, 0, 10, 1}, {1, 0, 10, 0}, {1, 1, 1, 1}};
     auto data = renderer.probe_tiled_lists({v}, fx);
-    std::uint32_t offset = (1 * v.extent[2] + 1) * 65;
+    std::uint32_t offset = (1 * v.extent[2] + 1) * tiled::words_per_tile;
     require(renderer.tiled_lists_device_local(), "Tiled lists did not allocate in device-local memory");
     require(data[0][offset] == 1 && data[0][offset + 1] == 0,
             "Tiled camera norm bound lost tangent light");
@@ -706,7 +740,7 @@ void check_tiled_gpu() {
       require(data[view].size() * 4 == tiled::bytes(v), "Tiled producer readback size");
       for (unsigned y = 0; y < v.extent[3]; ++y)
         for (unsigned x = 0; x < v.extent[2]; ++x) {
-          const auto offset = (y * v.extent[2] + x) * 65;
+          const auto offset = (y * v.extent[2] + x) * tiled::words_per_tile;
           std::vector<uint32_t> expected;
           for (unsigned i = 0; i < unsigned(fx.params[0]); ++i)
             if (tiled_expected(v, fx.lights[i], x, y))
@@ -728,7 +762,8 @@ void check_tiled_gpu() {
   require(coverage[0] > 0 && coverage[1] > 0, "Tiled fixture failed to exercise actual culling");
   std::reverse(views.begin(), views.end());
   verify(views, lights);
-  lights.params[0] = 64;
+  // A full budget: every lane tests three lights (light_cull_tiled.comp, #913).
+  lights.params[0] = float(effects::capacity);
   for (auto &l : lights.lights)
     l = lights.lights[0];
   verify(views, lights);
@@ -766,7 +801,7 @@ void check_tiled_gpu() {
   auto malformed = base;
   malformed.extent[2]++;
   rejects(std::vector<tiled::View>{malformed}, lights);
-  lights.params[0] = 65;
+  lights.params[0] = float(effects::capacity + 1);  // one past the budget
   rejects(views, lights);
   lights.params[0] = 1;
   lights.lights[0].start[0] = 1e30f;

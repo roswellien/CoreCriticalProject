@@ -11,6 +11,7 @@ if (args.Length is 5 or 7 or 9 && args[0] == "--native-session-fixture")
 if (args.Length is 1 or 2 && args[0] == "--native-session-only")
 {
     await NativeSessionChecks.Run(args.Length == 2 ? args[1] : null);
+    await NativeSessionChecks.RunRunningGames();
     return;
 }
 
@@ -39,6 +40,12 @@ if (args.Length == 2 && args[0] == "--read-game-log")
 if (args.Length == 2 && args[0] == "--modular-content-only") { await ModProfilesChecks.Run(args[1]); return; }
 
 if(args.Length==3 && args[0]=="--check-update-notification") { UpdateNotificationUiChecks.Run(args[1],args[2]); return; }
+
+if (args.Length == 2 && args[0] == "--check-mods-layout")
+{
+    GraphicsSetupUiChecks.RunModsLayout(args[1]);
+    return;
+}
 
 if(args.Length==1 && args[0]=="--benchmark-only") { BenchmarkRunnerChecks.Run(); BenchmarkUiChecks.Run(); return; }
 if(args.Length==1 && args[0]=="--steam-only") { SteamShortcutChecks.Run(); return; }
@@ -513,6 +520,7 @@ GraphicsPreferencesChecks.Run();
 ArtworkCinematicChecks.Run();
 PlaytestSupportChecks.Run();
 await NativeSessionChecks.Run();
+await NativeSessionChecks.RunRunningGames();
 GameInstallationChecks.Run();
 GameValidatorChecks.Run();
 OriginalSupportChecks.Run();

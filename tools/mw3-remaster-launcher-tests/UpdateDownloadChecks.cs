@@ -126,9 +126,26 @@ static class UpdateDownloadChecks
                 catch (InvalidOperationException) { }
             }
             using (GameUpdateGate.Acquire(root)) { }
+
+            // Runtime payloads keep the 512 MB release limit; asset pack archives pass their own,
+            // larger limit. The size is refused before any request, and allowed sizes reach the network.
+            var largePack = artifact with { Url = "https://updates.example.test/packs/large.mw3pack",
+                Filename = "large.mw3pack", Bytes = ReleaseCatalog.MaximumPayloadBytes + 1 };
+            var sizeProbe = new Handler((_, _) => new HttpResponseMessage(HttpStatusCode.NotFound));
+            using (var downloader = new OnlineUpdateDownloader(root, config, root, handler: sizeProbe))
+            {
+                await Reject<InvalidDataException>(() => downloader.DownloadAsync("mw3", 9, largePack));
+                if (sizeProbe.Calls != 0) throw new Exception("An oversized runtime payload was requested.");
+                await Reject<HttpRequestException>(() => downloader.DownloadAsync("mw3", 9, largePack,
+                    maximumBytes: PackStorage.MaxExpandedBytes));
+                if (sizeProbe.Calls == 0) throw new Exception("A pack-sized archive was refused by the payload limit.");
+                await Reject<InvalidDataException>(() => downloader.DownloadAsync("mw3", 9,
+                    largePack with { Bytes = PackStorage.MaxExpandedBytes + 1 },
+                    maximumBytes: PackStorage.MaxExpandedBytes));
+            }
         }
         finally { Directory.Delete(root, true); }
-        Console.WriteLine("Update transfer checks passed: byte progress, interrupted Range resume, full-response restart, malformed range, cache tampering, size/hash rejection, Access/HTML detection, inactivity/cancellation and launch/install exclusion.");
+        Console.WriteLine("Update transfer checks passed: byte progress, interrupted Range resume, full-response restart, malformed range, cache tampering, size/hash rejection, Access/HTML detection, inactivity/cancellation, launch/install exclusion and per-caller size limits.");
     }
 
     private sealed class InlineProgress(List<UpdateTransferProgress> output) : IProgress<UpdateTransferProgress>

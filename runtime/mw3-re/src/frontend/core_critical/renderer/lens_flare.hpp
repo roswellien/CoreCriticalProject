@@ -118,7 +118,86 @@ struct Source {
   float gain;
   unsigned slot;  // zero is reserved for the sun
   bool reset;
+  // Size of the drawn glow as a fraction of the screen's short side. Zero
+  // keeps the fixed lamp size; fires and explosions set it (#885).
+  float glow_radius{0};
 };
+
+// A fire or explosion in the world that should show a soft glow (#885).
+struct WorldGlow {
+  std::array<float, 3> position; // world units
+  std::array<float, 3> color;
+  float light_radius; // how far its light reaches, world units
+  float power;        // its glow strength; a steady fire is 0.075, a blast 0.12
+};
+
+// The glow is this fraction of the light's reach: a fire lighting 28 units
+// around it shows a glow about 7 units across its radius, a little larger
+// than the flames themselves.
+inline constexpr float kGlowRadiusPerLightRadius = .25f;
+// Glow brightness per unit of glow strength. The glow is added on top of the
+// picture, so it stays well under 1 to tint the flames' surroundings without
+// washing them out. The owner asked for a faint glow: a steady fire glows at
+// 0.075 x 0.35 and a blast at 0.12 x 0.35. #882 later raised a burning fire's
+// ground light to 0.5; FireGlow::power leaves that out (see
+// ObservedLights::FireGlow), so neither glow changed.
+inline constexpr float kGlowGainPerPower = .35f;
+// A fire right in front of the camera must not cover the whole screen.
+inline constexpr float kGlowMaxRadius = .30f;
+inline constexpr float kGlowMinRadius = .002f;
+// The fire's own sprites and the wreck under it sit around the light's centre
+// and would hide it from the depth test, so the test point is moved this
+// fraction of the light's reach towards the camera. It matches how far apart
+// sprites of one fire may be. The point never comes nearer than halfway between
+// the near plane and the fire: otherwise a fire within that lead of the camera
+// would be tested at the near plane, where nothing can hide it, and would glow
+// through the cockpit and through cover right in front of the player.
+inline constexpr float kGlowDepthLeadPerLightRadius = .5f;
+
+// Where a fire's glow lands on screen, or nothing when it is behind the camera
+// or off screen. The slot and reset fields are filled in by the caller.
+inline std::optional<Source> project_glow(const WorldGlow &glow,
+                                         const platform::ProducerView &view) {
+  if (!view.canvas_available || view.canvas.width <= 0 || view.canvas.height <= 0)
+    return {};
+  const auto &p = view.projection;
+  if (!(p.near_z > 0) || !(p.fx_near > 0) || !(p.fy_near > 0))
+    return {};
+  // The camera matrix holds three axis rows, then the camera's position.
+  const std::array<float, 3> from_camera{glow.position[0] - view.camera[9],
+                                         glow.position[1] - view.camera[10],
+                                         glow.position[2] - view.camera[11]};
+  const auto along_axis = [&](unsigned row) {
+    return from_camera[0] * view.camera[row] + from_camera[1] * view.camera[row + 1] +
+           from_camera[2] * view.camera[row + 2];
+  };
+  const float distance = along_axis(6);
+  if (!(distance > p.near_z))
+    return {};
+  const float inverse_distance = p.near_z / distance;
+  const Point pixel{p.cx + along_axis(0) * p.fx_near * inverse_distance,
+                    p.cy + along_axis(3) * p.fy_near * inverse_distance};
+  if (!std::isfinite(pixel.x) || !std::isfinite(pixel.y))
+    return {};
+  const Point uv = framebuffer_point(pixel, view.canvas, {1, 1});
+  if (!(uv.x >= 0 && uv.x <= 1 && uv.y >= 0 && uv.y <= 1))
+    return {};
+
+  const float world_radius = glow.light_radius * kGlowRadiusPerLightRadius;
+  const float pixel_radius = world_radius * p.fx_near * inverse_distance;
+  const float short_side = float(std::min(view.canvas.width, view.canvas.height));
+  const float glow_radius = std::min(pixel_radius / short_side, kGlowMaxRadius);
+  const float gain = std::clamp(glow.power * kGlowGainPerPower, 0.f, 1.f) * edge_fade(uv);
+  if (!(glow_radius >= kGlowMinRadius) || !(gain > 0))
+    return {};
+
+  // Scene depth is near/distance, so larger values are nearer the camera.
+  const float depth_lead = glow.light_radius * kGlowDepthLeadPerLightRadius;
+  const float halfway_to_fire = (distance + p.near_z) * .5f;
+  const float test_distance = std::max(distance - depth_lead, halfway_to_fire);
+  const float depth = p.near_z / test_distance;
+  return Source{uv, glow.color, depth, gain, 0, true, glow_radius};
+}
 
 struct Frame {
   std::vector<Source> sources;
@@ -151,7 +230,11 @@ inline void append_sprites(std::vector<Sprite> &sprites, const Source &source,
   };
   constexpr std::array<float, 3> white{1.f, 1.f, 1.f};
   if (source.slot != 0) {
-    append(source.uv, .027f, .23f, white, 0);
+    const bool fire_glow = source.glow_radius > 0;
+    // A fire's glow carries its own size and its full brightness in the gain.
+    const float radius = fire_glow ? source.glow_radius : .027f;
+    const float brightness = fire_glow ? 1.f : .23f;
+    append(source.uv, radius, brightness, white, 0);
     return;
   }
   append(source.uv, .031f, .29f, white, 0);

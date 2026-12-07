@@ -550,6 +550,14 @@ class HudZoomWindow : public HudZoomView {
   float zoom_before_step = 0.0f;     // ours: the scale before the last step's grow
   float zoom_exact = 0.0f;           // ours: the step's scale, kept while the draw has the blend
   bool drawing_blended = false;      // ours: between draw_begin and draw_end
+  // Ours (#860): the window's place (rect_args' x, y: the reticle's, from
+  // follow) as of the step before the last and the last step, so a frame
+  // drawn between steps puts the window at their blend. The mouse moves the
+  // reticle once a step; drawn at the step's place, the window moved at 30 Hz
+  // while the world and its own picture moved at the frame rate.
+  int32_t rect_xy_previous[2] = {};
+  int32_t rect_xy_current[2] = {};
+  bool shown_last_step = false;      // ours: the last step's follow placed the window (not shut)
 };
 
 // The reticle (vtable 0x005c0688, 0x95c bytes): its images by state and the
@@ -592,6 +600,20 @@ class HudReticle : public ztwod::Image {
   void aim_state(bool over);         // 0x00443d20: the lock and the reticle's image
   void lock_tick(float dt);          // ours (#485): update's lock timers, on their own
   void* source = nullptr;            // +0x958 (not set by the constructor)
+
+  // Ours (#860): the reticle image drawn between fixed steps at the blend of
+  // its last two step places, as the zoom window is (its step_done and
+  // draw_begin). Called from Hud::lock_step before the zoom window's
+  // step_done, whose left_steps it reads (place runs follow, which sets it).
+  void step_done(uint32_t step_number);
+  void draw_begin(float alpha);
+  void draw_end();
+  int32_t step_xy_previous[2] = {};  // ours: x, y as of the step before the last
+  int32_t step_xy_current[2] = {};   // ours: x, y as of the last step
+  uint32_t last_step_number = 0;     // ours: the HUD step count at the last step_done
+  bool has_stepped = false;          // ours: a step_done has run (the count starts at 0 too)
+  int32_t xy_exact[2] = {};          // ours: the step's x, y, kept while the draw has the blend
+  bool drawing_blended = false;      // ours: between draw_begin and draw_end
 };
 
 // What the HUD calls outside it.

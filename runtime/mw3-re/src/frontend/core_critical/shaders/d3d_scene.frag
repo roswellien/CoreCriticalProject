@@ -4,6 +4,7 @@
 // flat or Gouraud colour, perspective or affine texture coordinates, specular add, vertex fog (specular
 // alpha) and alpha test. Unmodelled states are refused on the host before a draw reaches this shader.
 #include "radial_visibility.glsl"
+#include "soft_sprite_edges.glsl"
 layout(location=11) in vec4 radialEye;
 layout(location=0) in vec2 uvPerspective;
 layout(location=1) noperspective in vec2 uvAffine;
@@ -20,7 +21,17 @@ layout(location=0) out vec4 result;
 // Normally mode.y/z hold colour/alpha operations. With tint, mode.y packs RGB8
 // and mode.z stores the float weight; bit 512 retains textured alpha selection.
 // mode.w alpha function | reference << 8.
+#ifdef MW34_SOFT_EDGES
+// softEdge: x the camera's near plane in world units, y the fade distance,
+// z the fireball brightness (#892).
+layout(push_constant) uniform Push {
+    vec4 target; vec4 fogColor; vec4 factor; uvec4 mode; vec4 radialProjection; vec4 softEdge;
+} draw;
+// The scene depth copied before effect sprites, at the render size.
+layout(set=1,binding=0) uniform sampler2D softEdgeDepth;
+#else
 layout(push_constant) uniform Push { vec4 target; vec4 fogColor; vec4 factor; uvec4 mode; } draw;
+#endif
 vec4 diffuse, specular, texel;
 vec4 argument(uint a) {
     vec4 v;
@@ -94,6 +105,9 @@ void shadeScene() {
                     (f == 5u && alpha > r) || (f == 6u && alpha != r) || (f == 7u && alpha >= r);
         if (!pass) discard;
     }
+#ifdef MW34_SOFT_EDGES
+    applySoftSpriteEdge(flags, draw.softEdge, softEdgeDepth, rgb, alpha);
+#endif
     result = vec4(rgb, alpha);
 }
 

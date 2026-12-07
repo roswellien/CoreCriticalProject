@@ -1,5 +1,11 @@
 # Authenticated camera history (FidelityFX P2a)
 
+> **Status, December 2026:** this describes the translated host before the MW3-RE cutover
+> ([#301](https://github.com/roswellien/CoreCriticalProject/issues/301)). `camera_history.hpp` was carried
+> into the MW3-RE runtime but is inactive there (`config.temporal_inputs` is forced off and
+> nothing completes a history frame). See the rewritten
+> [FidelityFX implementation plan](fidelityfx-implementation-plan.md) for the current state.
+
 Development work for [issue #107](https://github.com/roswellien/MW3Recomp-Private/issues/107),
 following [world/output separation](fidelityfx-world-resolution.md). P2a captures
 camera state and real-frame history. It does not implement jitter, sampled temporal

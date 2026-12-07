@@ -114,7 +114,8 @@ void check_local_light_gpu(SDL_Window *window, sdlfe::RendererBackend backend) {
                     bool overlay_before_emitter = false,
                     bool ambient_only = false,
                     bool canvas_transition = false,
-                    bool pack_source = false) {
+                    bool pack_source = false, float source_bad_depth = .8f,
+                    bool good_source_after_bad = false) {
     data = original;
     if (ambient_only) {
       data.put<float>(0x9c, 0);
@@ -189,9 +190,9 @@ void check_local_light_gpu(SDL_Window *window, sdlfe::RendererBackend backend) {
         return after_flags;
       };
       // Keep the real screen's first presentation cold. A separate renderer
-      // measures the shared operations so the failure can be attributed before
-      // changing either the canvas hook or the existing frontend boundary.
-      int baseline_canvas_flags = FE_DIVBYZERO;
+      // measures the shared operations so a leak can be attributed to a stage.
+      // The screen's FloatScope would hide a begin_canvas_scene leak, so that
+      // stage is checked directly; the other stages may raise flags here.
       {
         auto probe_renderer = make_check_renderer(window, backend, {}, assets);
         probe_renderer->mission_changed({5, 1});
@@ -203,22 +204,22 @@ void check_local_light_gpu(SDL_Window *window, sdlfe::RendererBackend backend) {
         canvas_state.address_u = canvas_state.address_v = 3;
         canvas_state.depth_write = false;
         canvas_state.depth_always = canvas_state.sharp = true;
-        baseline_canvas_flags |= preserve_float_state("probe-clear", [&] {
+        preserve_float_state("probe-clear", [&] {
           probe_renderer->clear(true, 0, 0, 0);
         }, false);
         preserve_float_state("probe-begin-canvas", [&] {
           probe_renderer->begin_canvas_scene();
         });
-        baseline_canvas_flags |= preserve_float_state("probe-draw", [&] {
+        preserve_float_state("probe-draw", [&] {
           quad(*probe_renderer, 0, 32, 1, 0xffffffff, canvas_state);
         }, false);
-        baseline_canvas_flags |= preserve_float_state("probe-end", [&] {
+        preserve_float_state("probe-end", [&] {
           probe_renderer->end_scene();
         }, false);
-        baseline_canvas_flags |= preserve_float_state("probe-present", [&] {
+        preserve_float_state("probe-present", [&] {
           probe_renderer->present();
         }, false);
-        baseline_canvas_flags |= preserve_float_state("probe-readback", [&] {
+        preserve_float_state("probe-readback", [&] {
           std::vector<uint32_t> pixels;
           int width = 0, height = 0;
           require(probe_renderer->read_back(&pixels, &width, &height),
@@ -237,14 +238,11 @@ void check_local_light_gpu(SDL_Window *window, sdlfe::RendererBackend backend) {
       sdlfe::HudOptions hud_options;
       hud_options.mode = "core-critical";
       sdlfe::SdlScreen2D screen(renderer.get(), hud_options);
-      // Unchanged renderer stages can raise flags, including synchronous
-      // submission. Compare their measured effects exactly; the new canvas
-      // hook still requires the original flags unchanged.
-      const auto screen_flags = preserve_float_state("screen-present-16", [&] {
+      // present_16 runs every renderer stage inside its FloatScope, so the
+      // guest's own rounding and exception flags must come back unchanged.
+      preserve_float_state("screen-present-16", [&] {
         screen.present_16(canvas.data(), 32, 32, 32 * 2, true);
-      }, false);
-      require(screen_flags == baseline_canvas_flags,
-              "Loading canvas FP flags differ from its renderer-stage baseline");
+      });
       const auto loading_pixels = read_canvas();
       require(loading_pixels.front() == 0xffff0000 &&
                   loading_pixels.at(16 * 32 + 16) == 0xffff0000 &&
@@ -313,7 +311,15 @@ void check_local_light_gpu(SDL_Window *window, sdlfe::RendererBackend backend) {
       source.depth_write = false;
       source.sharp = sharp_source;
       // The sprite never covers the sampled receiver pixel.
-      quad(*renderer, 24, 28, .8f, 0xffffffff, source);
+      // Put the bad vertex last so a partial observation cannot pass the check.
+      const platform::TLVertex source_vertices[] = {
+          {24, 24, .8f, 1, 0xffffffff, 0, 0, 0},
+          {28, 24, .8f, 1, 0xffffffff, 0, 1, 0},
+          {28, 28, .8f, 1, 0xffffffff, 0, 1, 1},
+          {24, 28, source_bad_depth, 1, 0xffffffff, 0, 0, 1}};
+      renderer->draw(platform::Primitive::kFan, source_vertices, 4, source);
+      if (good_source_after_bad)
+        quad(*renderer, 24, 28, .8f, 0xffffffff, source);
     }
     renderer->end_scene();
     std::vector<uint32_t> pixels;
@@ -350,6 +356,13 @@ void check_local_light_gpu(SDL_Window *window, sdlfe::RendererBackend backend) {
   const auto weapon = render(true, false, true);
   require(weapon != off,
           "Authenticated emitter did not illuminate the receiver");
+  for (float bad_depth : {0.0f, 1e-9f}) {
+    require(render(true, false, true, false, false, false, false, false, bad_depth) == off,
+            "Unplaceable weapon draw added an effect-light observation");
+    require(render(true, false, true, false, false, false, false, false, bad_depth, true) ==
+                weapon,
+            "Unplaceable weapon draw prevented a later valid emitter from lighting");
+  }
   require(render(true, false, true, false, true) == weapon,
           "Overlay submission omitted a later emitter from earlier receivers");
   require(render(true, false, false, false, false, true) == on,

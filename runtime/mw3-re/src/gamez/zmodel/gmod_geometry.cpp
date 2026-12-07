@@ -422,6 +422,7 @@ bool submit_geometry(zcls::Node &node) {
     context.ordinary = model.count(0) == 0;
     context.morphing = model.count(0x20) != 0;
     context.overlay = draw_state().overlay != 0;
+    context.second_pass = draw_state().second_pass != 0;
     context.source_vertices = model.count(0x14);
     context.source_polygons = model.count(0x10);
     const auto &source_fog = render_fog();
@@ -438,8 +439,8 @@ bool submit_geometry(zcls::Node &node) {
     // Prepared assets own their materials. Admit their rigid draw before stock
     // registration and all native vertex/polygon loops, retaining effect-bearing
     // producers until their side effects have an explicit GPU contract.
-    if (context.ordinary && !context.morphing && !context.overlay && !model.count(0x1c) &&
-        !draw_state().second_pass) {
+    if (!context.morphing && !context.overlay && !model.count(0x1c) && !context.second_pass &&
+        (context.ordinary || (model.count(0) == 1 && renderer->wants_scenery_facade(context)))) {
         if (zvid::submit_prepared_geometry_for_current_view(renderer, context,
                                                              fog_state) ==
             cc::geometry::Submission::submitted)

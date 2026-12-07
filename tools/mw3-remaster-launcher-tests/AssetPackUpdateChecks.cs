@@ -2,6 +2,7 @@ using System.IO;
 using System.IO.Compression;
 using System.Net;
 using System.Net.Http;
+using System.Net.Http.Headers;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -11,10 +12,20 @@ static class AssetPackUpdateChecks
 {
     private static readonly JsonSerializerOptions Json = new() { PropertyNamingPolicy = JsonNamingPolicy.SnakeCaseLower };
 
-    private sealed class Feed(byte[] body) : HttpMessageHandler
+    private const string ArchiveUrl = "https://private.example.test/1.1.0.mw3pack";
+
+    /// <summary>Serves the signed catalog and, when given, the pack archive it points to.</summary>
+    private sealed class Feed(byte[] body, Func<HttpRequestMessage, HttpResponseMessage>? archive = null) : HttpMessageHandler
     {
+        public int ArchiveRequests;
+
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
         {
+            if (request.Method == HttpMethod.Get && archive != null && request.RequestUri?.AbsoluteUri == ArchiveUrl)
+            {
+                ArchiveRequests++;
+                return Task.FromResult(archive(request));
+            }
             if (request.Method != HttpMethod.Get || request.RequestUri?.AbsoluteUri != "https://updates.example.test/assets.json")
                 throw new Exception("Asset check sent an unexpected request.");
             return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent(body) });
@@ -87,7 +98,7 @@ static class AssetPackUpdateChecks
             var predecessor = File.ReadAllBytes(manifestPath);
             var installed = new InstalledAssetPack(id, GameCatalog.Mw3, "1.0.0", Sha(predecessor));
             var release = new AssetPackRelease(id, GameCatalog.Mw3, "1.1.0", "1.2.0",
-                new("https://private.example.test/1.1.0.mw3pack", "1.1.0.mw3pack",
+                new(ArchiveUrl, "1.1.0.mw3pack",
                     new FileInfo(newPath).Length, Sha(File.ReadAllBytes(newPath))), new[] { installed.ManifestSha256 });
             var document = new AssetPackCatalogDocument(1, "corecritical-asset-pack-catalog-v1", "playtest", 10,
                 now.AddMinutes(-1), now.AddDays(1), new[] { release });
@@ -151,22 +162,124 @@ static class AssetPackUpdateChecks
             File.WriteAllText(profile, supportedProfile.Replace("[2]", "[1]"));
             Reject(() => service.InstallDownloaded(id, newPath));
             File.WriteAllText(profile, supportedProfile);
-            var result = service.InstallDownloaded(id, newPath);
+            // The launcher downloads the signed archive itself. A download that disagrees with the
+            // signed hash must never install; the next attempt fetches it again from the start.
+            var archiveBytes = File.ReadAllBytes(newPath);
+            var corrupt = (byte[])archiveBytes.Clone();
+            corrupt[^1] ^= 0xff;
+            var served = corrupt;
+            var rangedRequests = 0;
+            var signedFeed = new Feed(Sign(document), request =>
+            {
+                if (request.Headers.Range != null) rangedRequests++;
+                var reply = new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent(served) };
+                reply.Headers.ETag = new EntityTagHeaderValue("\"fixture-archive\"");
+                return reply;
+            });
+            using var downloading = new AssetPackUpdateService(app, root, manager, signedFeed);
+            await downloading.CheckAsync();
+            try { await downloading.DownloadAndInstallAsync(id); throw new Exception("A corrupt download was installed."); }
+            catch (InvalidDataException) { }
+            if (PackStorage.ReadManifest(manifestPath).Version != "1.0.0")
+                throw new Exception("A rejected download changed the installed pack.");
+            string[] CachedArchiveFiles() => Directory.EnumerateFiles(root, "1.1.0.mw3pack*", SearchOption.AllDirectories)
+                .Where(path => path.Contains("online-updates")).ToArray();
+            if (CachedArchiveFiles().Length != 0)
+                throw new Exception("A download that failed its hash check was left in the cache.");
+
+            var signIn = new Feed(Sign(document), _ =>
+            {
+                var redirect = new HttpResponseMessage(HttpStatusCode.Found);
+                redirect.Headers.Location = new Uri("https://team.cloudflareaccess.com/cdn-cgi/access/login");
+                return redirect;
+            });
+            using (var protectedHost = new AssetPackUpdateService(app, root, manager, signIn))
+            {
+                await protectedHost.CheckAsync();
+                try { await protectedHost.DownloadAndInstallAsync(id); throw new Exception("Access sign-in page was accepted."); }
+                catch (UpdateSignInRequiredException) { }
+            }
+
+            // An interrupted download keeps its partial file. Re-signing the catalog (a new
+            // sequence for the same archive) must resume it, not start the multi-GB transfer again.
+            // Its first request is also the retry after the hash failure above, which must start
+            // from the first byte: the corrupt file was discarded, so there is nothing to resume.
+            var firstInterruptedRequestRanged = (bool?)null;
+            var interrupted = new Feed(Sign(document), request =>
+            {
+                firstInterruptedRequestRanged ??= request.Headers.Range != null || request.Headers.IfRange != null;
+                var reply = new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StreamContent(new InterruptedStream(archiveBytes))
+                };
+                reply.Headers.ETag = new EntityTagHeaderValue("\"fixture-archive\"");
+                return reply;
+            });
+            using (var dropped = new AssetPackUpdateService(app, root, manager, interrupted))
+            {
+                await dropped.CheckAsync();
+                try { await dropped.DownloadAsync(id); throw new Exception("An interrupted download was accepted."); }
+                catch (IOException) { }
+            }
+            if (firstInterruptedRequestRanged != false)
+                throw new Exception("The download after a hash mismatch did not start again from the first byte.");
+            var resignedDocument = document with { Sequence = 11 };
+            var resumedFeed = new Feed(Sign(resignedDocument), request =>
+            {
+                if (request.Headers.Range?.ToString() != "bytes=4-" ||
+                    request.Headers.IfRange?.ToString() != "\"fixture-archive\"")
+                    throw new Exception("The download did not resume after the catalog was re-signed.");
+                var reply = new HttpResponseMessage(HttpStatusCode.PartialContent)
+                {
+                    Content = new ByteArrayContent(archiveBytes[4..])
+                };
+                reply.Headers.ETag = new EntityTagHeaderValue("\"fixture-archive\"");
+                reply.Content.Headers.ContentRange = new ContentRangeHeaderValue(4, archiveBytes.Length - 1, archiveBytes.Length);
+                return reply;
+            });
+            using var resumed = new AssetPackUpdateService(app, root, manager, resumedFeed);
+            await resumed.CheckAsync();
+            var download = new List<UpdateTransferProgress>();
+            var result = await resumed.DownloadAndInstallAsync(id, new InlineProgress(download));
+            if (download.Last().Phase != "Ready" || resumedFeed.ArchiveRequests != 1 ||
+                signedFeed.ArchiveRequests != 1 || rangedRequests != 0)
+                throw new Exception("The resumed download did not finish with one ranged request.");
+            var cached = CachedArchiveFiles();
+            if (cached.Length != 0)
+                throw new Exception("The installed archive was left in the download cache: " + cached[0]);
             manager.RefreshPacks(new() { id });
             if (result.Version != "1.1.0" || manager.Packs.Single().Version != "1.1.0" ||
                 manager.GetActivePackIds().Single() != id ||
                 PackStorage.ReadManifest(Path.Combine(manager.ModsRoot, ".rollback-" + id, "pack.json")).Version != "1.0.0")
                 throw new Exception("Verified pack update did not preserve the installed ID, selection, and rollback.");
-            if ((await service.CheckAsync()).Count != 0)
-                throw new Exception("Already installed release was offered again.");
+            using (var afterUpdate = new AssetPackUpdateService(app, root, manager, new Feed(Sign(resignedDocument))))
+            {
+                if ((await afterUpdate.CheckAsync()).Count != 0)
+                    throw new Exception("Already installed release was offered again.");
+            }
             using var replay = new AssetPackUpdateService(app, root, manager, new Feed(Sign(document with { Sequence = 9 })));
             try { await replay.CheckAsync(); throw new Exception("Saved catalog sequence was not enforced."); }
             catch (InvalidDataException) { }
             if (new LauncherSettings().AutomaticAssetPackChecks)
                 throw new Exception("Asset update notifications should be opt-in.");
-            Console.WriteLine("Asset pack updates passed signature, freshness, compatibility, lineage, game exclusion, and in-place upgrade checks.");
+            Console.WriteLine("Asset pack updates passed signature, freshness, compatibility, lineage, game exclusion, download verification, and in-place upgrade checks.");
         }
         finally { PackStorage.DeleteOwnedTree(root); }
+    }
+
+    /// <summary>Delivers four bytes, then fails like a dropped connection.</summary>
+    private sealed class InterruptedStream(byte[] bytes) : MemoryStream(bytes)
+    {
+        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellation = default)
+        {
+            if (Position >= 4) throw new IOException("Authored interrupted connection");
+            return base.ReadAsync(buffer[..Math.Min(4, buffer.Length)], cancellation);
+        }
+    }
+
+    private sealed class InlineProgress(List<UpdateTransferProgress> output) : IProgress<UpdateTransferProgress>
+    {
+        public void Report(UpdateTransferProgress value) => output.Add(value);
     }
 
     private static string Sha(byte[] bytes) => Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant();
