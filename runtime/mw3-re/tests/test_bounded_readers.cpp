@@ -854,24 +854,45 @@ TEST(bounded_anim_fuzz_never_crashes) {
 // motion comes from the next copy (the install's), read whole; with no
 // other copy it is refused. Every other motion is the mod's own.
 TEST(bounded_motion_falls_back_to_the_next_copy) {
-  const std::string install = MW3_GAME_DIR;
   std::error_code ec;
-  if (!fs::exists(install + "/zbd/motion.zbd", ec)) return;
   const zutl::Mounts saved = zutl::mounts();
   const std::string wd = std::string(MW3_TEST_TMP) + "/motion_fallback";
+  const std::string install = wd + u8"/install-\u6e2c\u8a66";
   fs::remove_all(wd, ec);
+  // UTF-8 host paths must also work on Windows without a UTF-8 ANSI code page.
+  fs::create_directories(fs::u8path(install + "/zbd"), ec);
+  EXPECT(!ec);
   fs::create_directories(wd + "/mods/brokenwalk/zbd", ec);
-  std::ofstream(wd + "/mods/brokenwalk/mod.txt") << "name=Broken walk\n";
-  std::vector<Entry> all = read_all(install + "/zbd/motion.zbd");
-  size_t walk_frames = 0;
+  // Authored single-part keys make this regression run without a game install.
+  // Use different frame counts to identify which mounted copy answered.
+  auto motion = [](int frames) {
+    const std::string frame = R"({"translation":{"x":0,"y":0,"z":0},)"
+                              R"("rotation":{"x":0,"y":0,"z":0,"w":1}})";
+    std::string keys;
+    for (int i = 0; i < frames; ++i) {
+      if (i) keys += ",";
+      keys += frame;
+    }
+    std::vector<uint8_t> bytes;
+    std::string why;
+    EXPECT(zsis::motion_from_json("{\"loop_time\":1,\"frame_count\":" + std::to_string(frames) +
+                                 ",\"parts\":[{\"name\":\"hip\",\"frames\":[" + keys + "]}]}", &bytes, &why));
+    return bytes;
+  };
+  write_all(install + "/zbd/motion.zbd",
+            {{"madcat_walk", motion(3)}, {"stock_only", motion(4)}, {"madcat_run", motion(5)}});
+  std::vector<Entry> all{{"madcat_walk", motion(2)}, {"madcat_run", motion(2)}};
   for (Entry& e : all)
     if (e.name == "madcat_walk") e.data.resize(e.data.size() / 2);  // cut short: refused
   write_all(wd + "/mods/brokenwalk/zbd/motion.zbd", all);
-  auto load = [&](bool with_install, const char* name, uint32_t* frames) {
+  auto load = [&](bool confined, bool with_install, const char* name, uint32_t* frames) {
     zutl::mounts() = zutl::Mounts{};
     zutl::set_write_dir(wd);
-    mech3::mods_mount(wd, {"brokenwalk"}, {install});
+    // Mount directly so unrelated mod discovery's narrow filesystem calls do
+    // not mask this archive-open regression on older Windows code pages.
+    zutl::mount_mod(wd + "/mods/brokenwalk");
     if (with_install) zutl::mount(install);
+    zutl::mounts().confined = confined;
     bool ok = false;
     if (mech3::open_motions("zbd\\motion.zbd")) {
       zsis::Script s;
@@ -893,16 +914,38 @@ TEST(bounded_motion_falls_back_to_the_next_copy) {
       mech3::close_motions();
     }
   }
-  (void)walk_frames;
-  EXPECT(whole > 0);
-  EXPECT(load(true, "madcat_walk", &frames) && frames == whole);   // the install's copy
-  EXPECT(!mech3::motion_broken("madcat_walk"));
-  EXPECT(!load(false, "madcat_walk", &frames));                    // no other copy: refused
-  EXPECT(mech3::motion_broken("madcat_walk"));                     // broken, so the mech is refused
-  EXPECT(load(false, "madcat_run", &frames) && frames > 0);        // the mod's own others
-  // Missing from every copy (the shipped data has no elemental_limp): not
-  // broken, so the Elemental keeps the exe's null limp and is not refused.
-  EXPECT(!load(true, "elemental_limp", &frames) && !mech3::motion_broken("elemental_limp"));
+  EXPECT(whole == 3);
+  for (bool confined : {false, true}) {
+    EXPECT(load(confined, true, "madcat_walk", &frames) && frames == whole);
+    EXPECT(!mech3::motion_broken("madcat_walk"));
+    EXPECT(load(confined, true, "stock_only", &frames) && frames == 4);
+    EXPECT(load(confined, true, "madcat_run", &frames) && frames == 2);
+    EXPECT(!load(confined, false, "madcat_walk", &frames));
+    EXPECT(mech3::motion_broken("madcat_walk"));
+    EXPECT(load(confined, false, "madcat_run", &frames) && frames == 2);
+    EXPECT(!load(confined, true, "elemental_limp", &frames) && !mech3::motion_broken("elemental_limp"));
+    EXPECT(zutl::mounts().confined == confined);
+    if (confined) {
+      for (const std::string& path : {install + "/zbd/motion.zbd", std::string("../install/zbd/motion.zbd")}) {
+        std::FILE* forbidden = zutl::open(path.c_str(), "rb");
+        EXPECT(forbidden == nullptr);
+        if (forbidden) std::fclose(forbidden);
+      }
+      // A real archive exists one level above this mount: refusal must come
+      // from confinement, not from a missing file.
+      fs::create_directories(fs::u8path(install + "/inside"), ec);
+      EXPECT(!ec);
+      zutl::mounts() = zutl::Mounts{};
+      zutl::mount(install + "/inside");
+      zutl::mounts().confined = true;
+      EXPECT(!mech3::open_motions("../zbd/motion.zbd"));
+      zsis::Script s;
+      EXPECT(!mech3::load_motion(s, "madcat_walk"));
+      mech3::script_free_parts(s);
+      mech3::close_motions();
+      EXPECT(zutl::mounts().confined);
+    }
+  }
   zutl::mounts() = saved;
 }
 
@@ -1245,7 +1288,8 @@ TEST(bounded_mechlib_json_in_a_folder_or_a_zip) {
   fs::remove_all(mod + "/zbd/mechlib", ec);
   fs::remove(mod + "/zbd/mechlib.zip", ec);
   fs::copy_file(install + "/zbd/mechlib.zbd", mod + "/zbd/mechlib.zbd", ec);
-  EXPECT(second_y() == -1.0f);  // the mod's own archive stops the search: the later mod's not read
+  // Ours (#664): an earlier whole archive no longer hides a later JSON entry it lacks.
+  EXPECT(second_y() == 9.0f);
   zutl::mounts() = saved;
 }
 

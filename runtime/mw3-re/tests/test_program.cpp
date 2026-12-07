@@ -79,6 +79,7 @@
 #include "gamez/zweapon/zwep_init.h"
 #include "gamez/zeffect/zeff_anim_run.h"
 #include "mech3/app.h"
+#include "mech3/fixed_step.h"
 #include "mech3/app_engine.h"
 #include "mech3/app_hud.h"
 #include "mech3/mission_map.h"
@@ -146,6 +147,8 @@
 #include "mech3/salvage_screen.h"
 #include "mech3/action_menu.h"
 #include "mech3/pilot_menu.h"
+#include "upgrades/mods/entry_pilot_copy.h"
+#include "upgrades/mods/ia_mods_menu.h"
 #include "gamez/ztwod/twod.h"
 #include "gamez/ztwod/twod_host.h"
 #include "mech3/player.h"
@@ -3261,8 +3264,14 @@ TEST(mods_screen_add_mod_headless) {
     EXPECT(std::filesystem::equivalent(opened, wd + "/mods"));
     std::printf("  export: offered %s; %s; %s; %s\n", offered.c_str(), exporting_note.c_str(), exported_note.c_str(), cancelled_note.c_str());
     EXPECT(offered == "Desert Pack.zip" && exporting_note == "Exporting to Desert Pack.zip...");
+#if MW3_HAVE_LIBARCHIVE
     EXPECT(exported_note.find("Exported Desert Pack to Desert Pack.zip (2 files).") == 0);  // notes.txt and the mod.txt written at its add
     EXPECT(std::filesystem::is_regular_file(src + "/out/Desert Pack.zip") && cancelled_note == "Not exported.");
+#else
+    // A build without libarchive can't write a zip: EXPORT says so and writes nothing.
+    EXPECT(exported_note.find("Not exported: this build cannot write archives.") == 0);
+    EXPECT(!std::filesystem::exists(src + "/out/Desert Pack.zip") && cancelled_note == "Not exported.");
+#endif
     app.stop_game();
     app.exit_instance();
     mech3::set_app(nullptr);
@@ -5616,6 +5625,7 @@ TEST(mission_c1m1_hud_zoom_drawn_headless) {
   p.render = &gpu;
   mech3::HudReport r, at10;
   int gpu_rects_from5 = 0;
+  int light_frames = 0, lights_out_of_range = 0, no_gauge_seen = -1;
   struct ModeHost : ztwod::Host {  // the zTwoD host's video mode and messages, the engine's (as the SDL host's)
     mech3::GameEngine* e = nullptr;
     int32_t video_mode() override { return e->video_mode(); }
@@ -5644,9 +5654,26 @@ TEST(mission_c1m1_hud_zoom_drawn_headless) {
       if (frames == 4) mech3::program_hud_mfd_mode(2), mech3::program_hud_zoom_show();  // no MFD view; the zoom up
       if (frames == 5) mech3::program_hud_report(&r), gpu_rects_from5 = gpu.depth_rects;  // the counts from here
       if (frames == 10) mech3::program_hud_report(&at10), gpu_rects_from5 = gpu.depth_rects - gpu_rects_from5;
+      // Ours (#485): the window at full size picks its light from the
+      // reticle's state, one of its four images, with the lock in the steps too.
+      auto* h = static_cast<mech3::Hud*>(mech3::program_mech_hud(mech3::mech_mission_player()));
+      // Ours (#715): the light shows once the window is drawn at full size,
+      // both its step ends full, not the step its scale reaches 1.
+      if (h && h->reticle.zoom.zoom == 1.0f && h->reticle.zoom.zoom_before_step == 1.0f) {
+        ++light_frames;
+        const int32_t light = h->reticle.zoom.light.current;
+        if (light < 0 || light > 3) ++lights_out_of_range;
+      }
+      // A step whose lists set no aim state (no ammo gauge ran): the lock
+      // sets one, and the light's copy is that, never the "none" 5.
+      if (h && frames == 20) {
+        h->reticle.state = 5;
+        h->lock_step(1.0f / 30.0f);
+        no_gauge_seen = h->reticle.state_seen;
+      }
     };
     CountingPump pump;
-    pump.stop = [&] { return frames >= 10; };
+    pump.stop = [&] { return frames >= 40; };
     pump.limit = 3000;
     app.run(pump);
     mech3::missions().cleanup(false);
@@ -5662,6 +5689,319 @@ TEST(mission_c1m1_hud_zoom_drawn_headless) {
   EXPECT(at10.zoom_round ? at10.depth_fills == 10 && at10.mask_fans == 20 : at10.depth_fills == 5 && at10.mask_fans == 0);
   EXPECT(at10.zoom_cam_off >= 0.0f && at10.zoom_cam_off < 1e-3f);  // at the player camera's place
   EXPECT(at10.zoom_text[0] != 0);  // the distance (and the aimed object's name)
+  std::printf("  zoom light: %d frames at full size, %d out of 0..3; a step with no gauge leaves it %d\n", light_frames,
+              lights_out_of_range, no_gauge_seen);
+  EXPECT(light_frames > 0 && lights_out_of_range == 0);
+  EXPECT(no_gauge_seen >= 0 && no_gauge_seen <= 3);
+  zrdr::close_archives(true);
+  mech3::reset_states();
+  reset_process_state();
+  mech3::options() = mech3::Options{};
+}
+
+// Ours (#715): between fixed steps the zoom window is drawn at the blend of its
+// last two step sizes, so it opens smoothly at any frame rate; each step still
+// sees its own exact scale, grown once a step.
+TEST(mission_c1m1_hud_zoom_opens_between_steps_headless) {
+  if (!have_game()) return;
+  // The blend between fixed steps: nothing to check when each frame is a step.
+  if (!mech3::fixed_step_enabled()) return;
+  SavedMounts keep;
+  zutl::mounts() = zutl::Mounts{};
+  zutl::mount(MW3_GAME_DIR);
+  zutl::set_write_dir(temp_dir("mission_zoom_blend_write"));
+  mech3::reset_states();
+  reset_process_state();
+  mech3::missions() = mech3::Missions{};
+  mech3::mech_types_forget();
+  mech3::player_controls_instance() = nullptr;
+  mech3::options() = mech3::Options{};
+  struct WidthGpu : platform::Render3D {  // a device, so the Direct3D paths run
+    int32_t drawn_width = -1;  // the zoom pass's depth clear: the window as drawn
+    int32_t create_texture(int, int, const uint8_t*, uint8_t) override { return 1; }
+    void release_texture(int32_t) override {}
+    void update_texture(int32_t, int, int, const uint8_t*) override {}
+    void set_viewport(int, int, int, int) override {}
+    void clear(bool, uint8_t, uint8_t, uint8_t) override {}
+    void clear_depth_rect(int, int, int width, int) override { drawn_width = width; }
+    void begin_scene() override {}
+    void end_scene() override {}
+    void draw(platform::Primitive, const platform::TLVertex*, int, const platform::DrawState&) override {}
+    void set_fog_color(uint8_t, uint8_t, uint8_t) override {}
+    void present() override {}
+  } gpu;
+  FakeWindow window;
+  FakeAlert alert;
+  FakeClock clock;
+  FakeScreen screen;
+  platform::SilentSoundOutput sound;
+  mech3::MountFiles files;
+  mech3::Platform p;
+  p.window = &window, p.alert = &alert, p.clock = &clock, p.movie_clock = &fast_movie_clock(), p.screen = &screen, p.sound = &sound, p.files = &files;
+  p.render = &gpu;
+  struct ModeHost : ztwod::Host {
+    mech3::GameEngine* e = nullptr;
+    int32_t video_mode() override { return e->video_mode(); }
+    const char* message_text(uint32_t id) override { return e->message(static_cast<int32_t>(id)); }
+    uint32_t format_message(char* buf, uint32_t size, uint32_t id, va_list args) override {
+      const std::string t = zutl::format_message_v(static_cast<int32_t>(id), args);
+      std::snprintf(buf, size, "%s", t.c_str());
+      return static_cast<uint32_t>(t.size());
+    }
+  } host;
+  std::vector<int32_t> step_widths;   // the window's width each step leaves
+  std::vector<float> step_scales;     // its scale each step leaves
+  int drawn_between = 0;              // draws after the same step as the last draw, at another width
+  size_t last_drawn_steps = 0;
+  int32_t last_drawn_width = -1;
+  bool closed = false, shut_seen = false, reopened = false;  // shut_seen: a step left it at scale 0
+  int drawn_after_reopen = 0;
+  int shut_steps = 0;  // steps that left it at scale 0 after closing
+  int reopen_shrinks = 0;  // drawn frames after the reopening narrower than the one before
+  // A window not stepped on the step before (the view was on another mech) or
+  // run outside the steps since (fixed step off) blends from nothing out of
+  // date: its first step back has both ends at that step's size.
+  int missed_step_blends = 0;
+  auto check_missed_steps = [&](mech3::HudZoomWindow& z) {
+    struct Kept {
+      float previous, current, used;
+      bool left_steps, shut;
+      uint32_t last_step_number;
+    } const kept{z.rect_zoom_previous, z.rect_zoom_current, z.rect_zoom_used, z.left_steps, z.shut_this_step,
+                 z.last_step_number};
+    auto first_step_back = [&](uint32_t step_number, bool left_steps) {
+      z.rect_zoom_current = 0.25f;  // out of date
+      z.rect_zoom_used = 1.0f;      // this step's
+      z.left_steps = left_steps;
+      z.step_done(step_number);
+      if (z.rect_zoom_previous != 1.0f || z.rect_zoom_current != 1.0f) ++missed_step_blends;
+    };
+    first_step_back(z.last_step_number + 3, false);  // steps went to another HUD
+    first_step_back(z.last_step_number + 1, true);   // the fixed step was off
+    z.rect_zoom_current = 0.25f;
+    z.rect_zoom_used = 1.0f;
+    z.step_done(z.last_step_number + 1);  // the very next step: blended as usual
+    if (z.rect_zoom_previous != 0.25f) ++missed_step_blends;
+    // follow outside the steps (fixed step off) marks the window, so its next
+    // step is a cut; at its own last place, so its size doesn't change.
+    z.left_steps = false;
+    const bool was_in_steps = mech3::hud_in_steps();
+    mech3::set_hud_in_steps(false);
+    z.follow(z.rect_args[0] + z.base_w / 2, z.rect_args[1] + z.base_h / 2);
+    mech3::set_hud_in_steps(was_in_steps);
+    if (!z.left_steps) ++missed_step_blends;
+    auto same_rect = [](const ztwod::Rect& a, const ztwod::Rect& b) {
+      return a.left == b.left && a.top == b.top && a.right == b.right && a.bottom == b.bottom;
+    };
+    const float kept_zoom_exact = z.zoom_exact;
+    // A frame drawn before such a window's first step back: drawn at its own
+    // size, not a blend of out-of-date ends. Fully open, and part-way (sized
+    // at 0.6 by follow, as a step would).
+    auto check_own_size = [&](float scale) {
+      z.zoom = scale;
+      z.follow(z.rect_args[0] + z.base_w / 2, z.rect_args[1] + z.base_h / 2);
+      z.left_steps = false;
+      z.last_step_number = mech3::hud_step_number() - 2;  // missed the latest step
+      z.rect_zoom_previous = 0.0f, z.rect_zoom_current = 0.5f;  // out of date
+      const ztwod::Rect own = z.rect;
+      z.draw_begin(0.5f);
+      const bool drawn_at_own_size = same_rect(z.rect, own);
+      z.draw_end();
+      if (!drawn_at_own_size || z.drawing_blended) ++missed_step_blends;
+    };
+    check_own_size(1.0f);
+    check_own_size(0.6f);
+    // A window current with the steps, part-way open: the draw blends to
+    // another size, and draw_end puts the step's size and scale back exactly.
+    z.left_steps = false;
+    z.last_step_number = mech3::hud_step_number();
+    z.rect_zoom_previous = 0.3f, z.rect_zoom_current = 0.6f;  // rect_zoom_used is 0.6 from the last follow
+    const ztwod::Rect step_rect = z.rect;
+    z.zoom = 0.7f;  // the step's scale after its grow, unlike the 0.6 its set_rect used
+    z.draw_begin(0.5f);
+    const bool blended_to_another_size = !same_rect(z.rect, step_rect) && z.zoom != 0.7f;
+    z.draw_end();
+    const bool put_back = same_rect(z.rect, step_rect) && z.zoom == 0.7f && !z.drawing_blended;
+    if (!blended_to_another_size || !put_back) ++missed_step_blends;
+    // Closing: the step that finds the window shut still has the last size the
+    // rect lagged at (0.07), so it is drawn shrinking from that to nothing, and
+    // nothing at the step's end; a step after that draws nothing at all.
+    const auto kept_flags = z.flags;
+    const float kept_zoom_before_step = z.zoom_before_step;
+    z.flags |= ztwod::kHidden;
+    z.zoom = 0.07f;
+    z.follow(z.rect_args[0] + z.base_w / 2, z.rect_args[1] + z.base_h / 2);  // the last sized step
+    const int32_t last_sized_width = z.rect.right - z.rect.left;
+    z.left_steps = false, z.shut_this_step = false;
+    z.last_step_number = mech3::hud_step_number();
+    z.zoom = 0.0f, z.zoom_before_step = 0.0f;
+    z.rect_zoom_previous = 0.07f, z.rect_zoom_current = 0.0f;
+    z.draw_begin(0.5f);
+    const bool tail_drawn = z.drawing_blended && z.zoom > 0.0f && z.zoom < 0.07f &&
+                            z.rect.right - z.rect.left < last_sized_width;
+    z.draw_end();
+    const bool tail_put_back = z.zoom == 0.0f && !z.drawing_blended && z.rect.right - z.rect.left == last_sized_width;
+    z.draw_begin(1.0f);
+    const bool gone_at_step = z.zoom == 0.0f;
+    z.draw_end();
+    z.rect_zoom_previous = 0.0f;
+    z.draw_begin(0.5f);
+    const bool nothing_after = !z.drawing_blended && z.zoom == 0.0f;
+    z.draw_end();
+    if (!tail_drawn || !tail_put_back || !gone_at_step || !nothing_after) ++missed_step_blends;
+    z.flags = kept_flags;
+    z.zoom_before_step = kept_zoom_before_step;
+    z.zoom_exact = kept_zoom_exact;
+    // Back at full size: this check runs only while the window is fully open
+    // (zoom and zoom_before_step 1), so follow at scale 1 from its own last
+    // place writes the rect, light, text and box exactly as the step left them.
+    z.zoom = 1.0f;
+    z.follow(z.rect_args[0] + z.base_w / 2, z.rect_args[1] + z.base_h / 2);
+    z.rect_zoom_previous = kept.previous, z.rect_zoom_current = kept.current, z.rect_zoom_used = kept.used;
+    z.left_steps = kept.left_steps, z.shut_this_step = kept.shut, z.last_step_number = kept.last_step_number;
+  };
+  // The triangle's cut (#715): a step's triangle around the zoom window's
+  // center, larger than it, cut to the window at a smaller drawn size, then
+  // the step's cut put back. Round: the lines inside the drawn circle; box:
+  // the cut rect is the drawn one. Either way, back exactly after cut_back.
+  bool triangle_checked = false;
+  int triangle_cut_wrong = 0, triangle_not_put_back = 0;
+  auto check_triangle_cut = [&](mech3::Hud& h, bool round) {
+    mech3::HudZoomWindow& z = h.reticle.zoom;
+    mech3::HudTarget& t = h.target;
+    const ztwod::Rect full = z.rect;
+    const float cx = (full.left + full.right) * 0.5f, cy = (full.top + full.bottom) * 0.5f;
+    // Corners outside the drawn circle (radius a quarter of the width), and
+    // the two slanted edges crossing it (0.4 / sqrt 5 of the width from the
+    // center), so the round cut keeps visible pieces of lines.
+    const float reach = static_cast<float>(full.right - full.left) * 0.4f;
+    const float corners[3][2] = {{cx, cy - reach}, {cx - reach, cy + reach}, {cx + reach, cy + reach}};
+    t.triangle_in_zoom = true;
+    t.triangle_round = round;
+    std::memcpy(t.triangle_corners, corners, sizeof corners);
+    t.triangle_step_rect = full;
+    mech3::triangle_rect() = full;
+    for (int i = 0; i < 3; ++i) t.lines[i].set(1 + i, 2, 3, 4 + i), t.lines[i].show_for(-1.0f);
+    const int32_t inset = (full.right - full.left) / 4;
+    z.rect = {full.left + inset, full.top + inset, full.right - inset, full.bottom - inset};  // the drawn size
+    t.cut_to_drawn_window(z);
+    const ztwod::Rect drawn = z.rect;
+    const bool rect_followed = mech3::triangle_rect().left == drawn.left && mech3::triangle_rect().right == drawn.right;
+    if (!rect_followed) ++triangle_cut_wrong;
+    if (round) {
+      const float radius = (drawn.right - drawn.left) * 0.5f + 1.5f;
+      int visible = 0;
+      for (ztwod::Line2D& l : t.lines) {
+        if (l.flags & ztwod::kHidden) continue;
+        ++visible;
+        const float ends[2][2] = {{static_cast<float>(l.get_x()), static_cast<float>(l.get_y())},
+                                  {static_cast<float>(l.end_x), static_cast<float>(l.end_y)}};
+        for (const auto& e : ends)
+          if (std::hypot(e[0] - cx, e[1] - cy) > radius) ++triangle_cut_wrong;
+      }
+      if (visible < 2) ++triangle_cut_wrong;  // the two slanted edges cross the circle
+    }
+    t.cut_back();
+    z.rect = full;
+    if (mech3::triangle_rect().left != full.left || mech3::triangle_rect().right != full.right) ++triangle_not_put_back;
+    for (int i = 0; i < 3; ++i) {
+      ztwod::Line2D& l = t.lines[i];
+      const bool back = l.get_x() == 1 + i && l.get_y() == 2 && l.end_x == 3 && l.end_y == 4 + i && !(l.flags & ztwod::kHidden);
+      if (!back) ++triangle_not_put_back;
+    }
+    t.triangle_in_zoom = false;
+  };
+  int steps_left_blended = 0;         // steps that found a draw's blend still in place
+  bool opened = false;
+  {
+    mech3::GameEngine engine(p, "mech3.exe -nofmv");
+    engine.quiet = true;
+    host.e = &engine;
+    ztwod::set_host(&host);
+    mech3::Mech3App app(&engine);
+    mech3::set_app(&app);
+    EXPECT(app.init_instance());
+    mech3::GameEngine::Launch l;  // c1m1
+    engine.set_launch(l);
+    app.post_intro_ = &mech3::states().load;
+    auto zoom_window = []() -> mech3::HudZoomWindow* {
+      auto* h = static_cast<mech3::Hud*>(mech3::program_mech_hud(mech3::mech_mission_player()));
+      return h ? &h->reticle.zoom : nullptr;
+    };
+    mech3::after_each_step() = [&] {
+      mech3::HudZoomWindow* z = zoom_window();
+      if (!z || !opened) return;
+      if (z->drawing_blended) ++steps_left_blended;
+      step_widths.push_back(z->rect.right - z->rect.left);
+      step_scales.push_back(z->zoom);
+      if (closed && !reopened && z->zoom == 0.0f) ++shut_steps;
+      shut_seen = shut_steps >= 3;  // shut for a few steps, the closing drawn to its end
+      if (!triangle_checked && z->zoom == 1.0f && z->zoom_before_step == 1.0f) {
+        triangle_checked = true;
+        auto* h = static_cast<mech3::Hud*>(mech3::program_mech_hud(mech3::mech_mission_player()));
+        check_triangle_cut(*h, true);
+        check_triangle_cut(*h, false);
+        check_missed_steps(*z);
+      }
+    };
+    int frames = 0;
+    engine.on_present = [&](int) {
+      if (app.current() != &mech3::states().core) return;
+      ++frames;
+      if (frames == 4) mech3::program_hud_mfd_mode(2), mech3::program_hud_zoom_show(), opened = true;
+      // Shut fully, then opened again: the reopening grows from nothing,
+      // never first shrinking from the size it had while it closed.
+      if (mech3::HudZoomWindow* z = zoom_window(); z && frames == 30) z->hide(), closed = true;
+      // Opened again once steps have kept it fully shut for a while (not at a
+      // fixed frame, which depends on how much step time each headless frame runs).
+      if (shut_seen && !reopened) mech3::program_hud_zoom_show(), reopened = true, last_drawn_width = -1;
+      // on_present runs once the draw is over and the step's exact window is
+      // back; the size the zoom pass drew is its depth clear's.
+      // In render pixels (scaled from the window's), so drawn sizes are
+      // compared with each other: two draws after the same step that differ
+      // mean the size moved between steps.
+      if (gpu.drawn_width < 0) return;
+      const int32_t drawn = gpu.drawn_width;
+      gpu.drawn_width = -1;
+      if (step_widths.size() == last_drawn_steps && drawn != last_drawn_width) ++drawn_between;
+      if (reopened) ++drawn_after_reopen;
+      if (reopened && last_drawn_width >= 0 && drawn < last_drawn_width) ++reopen_shrinks;
+      last_drawn_steps = step_widths.size();
+      last_drawn_width = drawn;
+    };
+    CountingPump pump;
+    pump.stop = [&] { return frames >= 90; };
+    pump.limit = 3000;
+    app.run(pump);
+    mech3::after_each_step() = nullptr;
+    mech3::missions().cleanup(false);
+    app.stop_game();
+    app.exit_instance();
+    mech3::set_app(nullptr);
+    ztwod::set_host(nullptr);
+  }
+  // grow once a step: the scale moves by at most one step's 4.8/30 s.
+  int steps_grown_too_far = 0;
+  for (size_t i = 1; i < step_scales.size(); ++i)
+    if (step_scales[i] - step_scales[i - 1] > 4.8f / 30.0f + 1e-5f) ++steps_grown_too_far;
+  std::printf("  zoom blend: %zu steps, final scale %.2f, %d draws between step sizes, %d steps left blended, %d grown too far\n",
+              step_scales.size(), step_scales.empty() ? -1.0 : static_cast<double>(step_scales.back()), drawn_between,
+              steps_left_blended, steps_grown_too_far);
+  EXPECT(!step_scales.empty() && step_scales.back() == 1.0f);  // fully open
+  // The window takes 7 steps to open. Drawn at each step's size alone, at most
+  // the frame it first shows differs (1 seen without the blend); with it, most
+  // of the opening steps' second draws do (8 seen).
+  EXPECT(drawn_between >= 4);
+  EXPECT(steps_left_blended == 0);
+  EXPECT(steps_grown_too_far == 0);
+  std::printf("  zoom reopened: shut first %d, %d frames drawn after, %d narrower than the one before\n", shut_seen,
+              drawn_after_reopen, reopen_shrinks);
+  EXPECT(shut_seen && drawn_after_reopen >= 10 && reopen_shrinks == 0);
+  std::printf("  triangle cut: checked %d, %d cut wrong, %d not put back\n", triangle_checked, triangle_cut_wrong,
+              triangle_not_put_back);
+  EXPECT(triangle_checked && triangle_cut_wrong == 0 && triangle_not_put_back == 0);
+  std::printf("  zoom missed steps: %d wrong blends\n", missed_step_blends);
+  EXPECT(missed_step_blends == 0);
   zrdr::close_archives(true);
   mech3::reset_states();
   reset_process_state();
@@ -6425,6 +6765,244 @@ TEST(mission_with_its_files_gone_fails_with_a_box_headless) {
   }
 }
 
+TEST(per_mech_skin_slot_choice) {
+  mech3::SkinSet skins(3);
+  auto* stock = new mech3::Skin("Stock", 0);
+  auto* alternate = new mech3::Skin("Alternate", 0);
+  auto* prepared = new mech3::Skin("Paint", 0);
+  skins.add(stock);
+  skins.add(alternate);
+  skins.add(prepared);
+  prepared->prepared_skin_index = -2;
+  prepared->selection_id = mech3::prepared_skin_selection_id("raven", "Paint");
+
+  mech3::GameSlot first(7);
+  mech3::GameSlot second(7);
+  second.skin_choice = prepared->selection_id;
+  EXPECT(first.selected_skin(skins) == stock);
+  EXPECT(second.selected_skin(skins) == prepared);
+
+  mech3::GameSlot legacy_stock(7, nullptr, 1);
+  mech3::GameSlot legacy_prepared(7, nullptr, 2);
+  EXPECT(legacy_stock.selected_skin(skins) == alternate);
+  EXPECT(legacy_prepared.selected_skin(skins) == stock);
+
+  mech3::GameSlot copied;
+  copied.copy_from(second);
+  second.skin_choice.clear();
+  EXPECT(copied.selected_skin(skins) == prepared);
+  EXPECT(second.selected_skin(skins) == stock);
+}
+
+TEST(per_mech_skin_pilot_round_trip) {
+  SavedMounts keep;
+  zutl::mounts() = zutl::Mounts{};
+  zutl::set_write_dir(temp_dir("skin_pilot_write"));
+  const mech3::ActionSetup previous_setup = mech3::action_setup();
+  const std::string paint = mech3::prepared_skin_selection_id(mech3::mech_name(3), "Oxide \"Night\"\n1");
+  const std::string other = mech3::prepared_skin_selection_id(mech3::mech_name(3), "Cobalt");
+  mech3::Pilot original("SkinRoundTrip");
+  auto* campaign = mech3::new_campaign_game(&original, 1, 2);
+  original.campaigns.push_back(campaign);
+  for (const std::string& choice : {paint, other}) {
+    auto* mate = new mech3::GameSlot(3, nullptr, 0);
+    mate->skin_choice = choice;
+    campaign->lancemates.push_back(mate);
+  }
+  // Saved campaigns are kept on pilot load only when their world file exists.
+  const auto world = std::filesystem::path(zutl::write_path(campaign->path()));
+  std::filesystem::create_directories(world.parent_path());
+  std::ofstream(world, std::ios::binary).put('\0');
+  EXPECT(campaign->slot_count() == 1);
+  original.action_game->slot.skin_choice = paint;
+  original.multi->slot.skin_choice = other;
+  original.lab->slot.skin = 2;
+  EXPECT(original.save());
+  const auto sidecar = [](const mech3::Pilot& p) { return zutl::write_path((p.file_path() + ".skins").c_str()); };
+  EXPECT(std::filesystem::is_regular_file(sidecar(original)));
+
+  const std::string entry = "campaigns/paint-copy";
+  const std::string entry_path = zutl::write_path(entry.c_str());
+  touch(entry_path + "/" + mech3::kCampaignMarker);
+  const auto copy = mech3::entry_copy_pilot(zutl::write_path("."), original.name, entry_path, "", false);
+  EXPECT(copy.ok);
+  if (copy.ok) {
+    const std::string previous_folder = mech3::pilots_folder();
+    mech3::set_pilots_folder(entry + "/pilots");
+    {
+      mech3::Pilot copied("SkinRoundTrip");
+      EXPECT(copied.open() && copied.read());
+      copied.close();
+      copied.dirty = 0;
+      EXPECT(copied.action_game->slot.skin_choice == paint);
+      EXPECT(copied.multi->slot.skin_choice == other);
+      EXPECT(copied.campaigns.size() == 1);  // This entry skips world saves.
+    }
+    mech3::set_pilots_folder(previous_folder);
+  }
+
+  mech3::Pilot loaded("SkinRoundTrip");
+  EXPECT(loaded.open() && loaded.read());
+  loaded.close();
+  loaded.dirty = 0;
+  EXPECT(loaded.action_game->slot.skin_choice == paint);
+  EXPECT(loaded.multi->slot.skin_choice == other);
+  EXPECT(loaded.lab->slot.skin_choice.empty() && loaded.lab->slot.skin == 2);
+  EXPECT(loaded.campaigns.size() == 2);
+  if (loaded.campaigns.size() == 2) {
+    const auto* restored = static_cast<const mech3::CampaignGame*>(loaded.campaigns[1]);
+    EXPECT(restored->slot_count() == 1);
+    EXPECT(restored->lancemates.size() == 2);
+    if (restored->lancemates.size() == 2) {
+      EXPECT(restored->lancemates[0]->skin_choice == paint);
+      EXPECT(restored->lancemates[1]->skin_choice == other);
+    }
+  }
+
+  const std::string old = sidecar(loaded);
+  EXPECT(loaded.rename("SkinRenamed"));
+  EXPECT(!std::filesystem::exists(old) && std::filesystem::is_regular_file(sidecar(loaded)));
+  {
+    mech3::Pilot renamed("SkinRenamed");
+    EXPECT(renamed.open() && renamed.read());
+    renamed.close();
+    renamed.dirty = 0;
+    EXPECT(renamed.action_game->slot.skin_choice == paint && renamed.multi->slot.skin_choice == other);
+  }
+  {
+    // Changing the legacy file makes the sidecar inapplicable while preserving
+    // the stock choices and the legacy loader's behavior.
+    std::ofstream out(zutl::write_path(loaded.file_path().c_str()), std::ios::binary | std::ios::app);
+    out.put('\0');
+  }
+  mech3::Pilot changed("SkinRenamed");
+  EXPECT(changed.open() && changed.read());
+  changed.close();
+  changed.dirty = 0;
+  EXPECT(changed.action_game->slot.skin_choice.empty());
+  EXPECT(changed.multi->slot.skin_choice.empty());
+  EXPECT(changed.lab->slot.skin == 2);
+  EXPECT(changed.delete_files() && !std::filesystem::exists(sidecar(changed)));
+  mech3::action_setup() = previous_setup;
+}
+
+TEST(per_mech_skin_custom_campaign_save_identity) {
+  SavedMounts keep;
+  zutl::mounts() = zutl::Mounts{};
+  zutl::set_write_dir(temp_dir("skin_repeat_mission_write"));
+  const mech3::ActionSetup previous_setup = mech3::action_setup();
+  mech3::ModCampaign campaign;
+  campaign.mod = "paint-test";
+  campaign.id = "repeat-mission";
+  const bool parsed = mech3::campaign_parse("name=Repeat Mission\nmission=c1 1\nmission=c1 2\nmission=c1 2\n", &campaign);
+  EXPECT(parsed);
+  if (!parsed) return;
+  std::string why;
+  const bool entered = mech3::campaign_enter(campaign, &why);
+  EXPECT(entered);
+  if (!entered) return;
+  {
+    const std::string first = mech3::prepared_skin_selection_id(mech3::mech_name(3), "Oxide");
+    const std::string second = mech3::prepared_skin_selection_id(mech3::mech_name(3), "Cobalt");
+    mech3::Pilot original("RepeatPaint");
+    auto* earlier = mech3::new_campaign_game(&original, 1, 2);
+    auto* later = mech3::new_campaign_game(&original, 1, 3);
+    original.campaigns.push_back(earlier);
+    original.campaigns.push_back(later);
+    auto add_mate = [](mech3::CampaignGame& game, const std::string& paint) {
+      auto* mate = new mech3::GameSlot(3, nullptr, 0);
+      mate->skin_choice = paint;
+      game.lancemates.push_back(mate);
+      touch(zutl::write_path(game.path()));
+    };
+    add_mate(*earlier, first);
+    add_mate(*later, second);
+    EXPECT(earlier->operation() == later->operation() && earlier->mission_number() == later->mission_number());
+    EXPECT(earlier->mission != later->mission);
+    EXPECT(original.save());
+    mech3::Pilot loaded("RepeatPaint");
+    EXPECT(loaded.open() && loaded.read());
+    loaded.close();
+    loaded.dirty = 0;
+    EXPECT(loaded.campaigns.size() == 3);
+    if (loaded.campaigns.size() == 3) {
+      auto* earlier_mate = static_cast<mech3::CampaignGame*>(loaded.campaigns[1])->slot_at(1);
+      auto* later_mate = static_cast<mech3::CampaignGame*>(loaded.campaigns[2])->slot_at(1);
+      EXPECT(earlier_mate && earlier_mate->skin_choice == first);
+      EXPECT(later_mate && later_mate->skin_choice == second);
+    }
+  }
+  mech3::campaign_leave();
+  mech3::action_setup() = previous_setup;
+}
+
+TEST(pilot_loadout_item_stream_round_trip) {
+  std::FILE* file = std::tmpfile();
+  EXPECT(file != nullptr);
+  if (!file) return;
+  mech3::EquipmentItem equipment;
+  equipment.tech = 2;
+  equipment.equipment = 9;
+  equipment.count = 1;
+  equipment.part = 8;
+  mech3::WeaponItem weapon;
+  weapon.weapon = 28;
+  weapon.tech = 2;
+  weapon.count = 1;
+  mech3::EngineItem engine;
+  engine.engine = 21;
+  engine.xl = 1;
+  std::list<mech3::ConfigItem*> written{&equipment, &weapon, &engine};
+  mech3::save_item_list(written, 0, file);
+  std::rewind(file);
+  std::list<mech3::ConfigItem*> loaded;
+  mech3::load_item_list(loaded, file);
+  EXPECT(loaded.size() == written.size());
+  if (loaded.size() == written.size()) {
+    const auto* first = dynamic_cast<const mech3::EquipmentItem*>(loaded.front());
+    const auto* second = dynamic_cast<const mech3::WeaponItem*>(*std::next(loaded.begin()));
+    const auto* third = dynamic_cast<const mech3::EngineItem*>(loaded.back());
+    EXPECT(first && first->equipment == 9 && first->part == 8 && first->tech == 2);
+    EXPECT(second && second->weapon == 28 && second->tech == 2);
+    EXPECT(third && third->engine == 21 && third->xl == 1);
+  }
+  for (auto* item : loaded) delete item;
+  std::fclose(file);
+}
+
+TEST(per_mech_skin_identity) {
+  // Asset-free: entry-less skins, owned by their sets.
+  mech3::SkinSet set(3);
+  const bool added = set.add(new mech3::Skin("camo", 0)) &&
+                     set.add(new mech3::Skin("camo", 0)) && set.add(new mech3::Skin("desert", 0));
+  EXPECT(added);
+  if (!added || set.skins.size() != 3) return;
+  set.skins[0]->selection_id = "native:test:0:camo";
+  set.skins[1]->selection_id = "native:test:1:camo";
+  const std::string desert = mech3::prepared_skin_selection_id("test", "desert");
+  set.skins[2]->selection_id = desert;
+  EXPECT(set.resolve_selection(desert) == set.skins[2]);
+  EXPECT(set.resolve_selection(mech3::prepared_skin_selection_id("test", "Desert")) == set.skins[0]);
+  EXPECT(set.resolve_selection(mech3::prepared_skin_selection_id("other", "desert")) == set.skins[0]);
+  EXPECT(mech3::prepared_skin_selection_id("a", "b:c") != mech3::prepared_skin_selection_id("a:b", "c"));
+  mech3::Skin* const first = set.skins[0];
+  mech3::Skin* const second = set.skins[1];
+  // Duplicate labels: the name finds only the first, the identity each one.
+  EXPECT(set.named("camo") == first);
+  EXPECT(set.resolve_selection("native:test:0:camo") == first);
+  EXPECT(set.resolve_selection("native:test:1:camo") == second);
+  // A missing or empty identity falls back to the first valid skin.
+  EXPECT(set.resolve_selection("native:test:2:camo") == first);
+  EXPECT(set.resolve_selection("") == first);
+  // The same identity survives a reorder.
+  std::swap(set.skins[0], set.skins[1]);
+  EXPECT(set.resolve_selection("native:test:1:camo") == second);
+  EXPECT(set.resolve_selection("native:test:0:camo") == first);
+  EXPECT(set.resolve_selection("missing") == second);
+  mech3::SkinSet empty(0);
+  EXPECT(empty.resolve_selection("native:test:0:camo") == nullptr);
+}
+
 TEST(net_mech_made_from_a_record_c1m1_headless) {
   if (!have_game()) return;
   SavedMounts keep;
@@ -6650,7 +7228,8 @@ TEST(net_lobby_screen_headless) {
     // Upgrades page's word: "UPGR", the five (all on here).
     // then each mod's own hash: "MOD1", none (upgrades/mods/mp_mods.h).
     uint32_t mine[16] = {}, size = sizeof mine;
-    EXPECT(znet::get_player_data(1, mine, &size) && size == 0x38 && mine[12] == 0x31444f4d && mine[13] == 0);
+    EXPECT(znet::get_player_data(1, mine, &size) && size == 0x3c && mine[12] == 0x31444f4d && mine[13] == 0 &&
+           mine[14] == 0x314e4b53u);
     EXPECT(mine[0] == 1 && mine[1] == 1 && mine[2] == 0 && mine[3] == 2 && mine[4] == 0x302 && mine[5] == 0x402);
     EXPECT(mine[6] == 0x53444f4d && mine[7] == 0 && mine[8] == 0 && mine[9] == 0);
     EXPECT(mine[10] == 0x52475055 && mine[11] == upgrades::bits());
@@ -7380,6 +7959,37 @@ TEST(net_lobby_start_host_headless) {
   r.game.set_kills(1, 9);
   znet::poll(-1);
   EXPECT(r.game.kills_of(1) == 9);
+}
+
+TEST(net_lobby_paint_negotiated_headless) {
+  if (!have_game()) return;
+  LobbyRig r("net_skin_start_write");
+  if (!r.l) return;
+  znet::SessionDesc desc;
+  desc.name = "Skins";
+  desc.max_players = 4;
+  desc.user[1] = mech3::kGameVersion;
+  EXPECT(znet::host_session(desc, "Ann"));
+  znet::Transport* bob = r.hub.endpoint();
+  EXPECT(bob->join("loopback") && bob->create_player("Bob", "Bob") == 2);
+  znet::poll(-1);
+  r.enter();
+  // Both new clients send the same capability block, through the real lobby record.
+  std::vector<uint32_t> record(128);
+  uint32_t size = static_cast<uint32_t>(record.size() * sizeof(uint32_t));
+  EXPECT(znet::get_player_data(1, record.data(), &size));
+  EXPECT(bob->set_data(false, 2, record.data(), size));
+  znet::poll(-1);
+  r.l->update(0.1f);
+  r.l->start();
+  znet::Packet packet;
+  bool sent = false;
+  while (bob->receive(&packet)) {
+    if (packet.from == 1 && packet.data.size() == 0x28 && packet.data[0] == 0x1e) {
+      sent = word_at(packet.data, 0x24) == 0x314e4b53u;
+    }
+  }
+  EXPECT(r.game.net_skin_selection && sent);
 }
 
 // A joiner's start (piece 11c): the host's places taken, then START our own;
@@ -8241,7 +8851,12 @@ TEST(mission_c1m1_frames_fire_bramps_timers_headless) {
     engine.on_present = [&](int) {
       if (app.current() != &mech3::states().core) return;
       const float now = mech3::missions().time;
-      if (seen.frames > 0 && now != seen.last + engine.frame_dt()) seen.time_steps = false;
+      // Ours (#485): the mission runs in whole 1/30 s steps, as many as the
+      // frame's time holds, so a drawn frame adds a whole number of steps.
+      if (seen.frames > 0) {
+        const float steps = (now - seen.last) * 30.0f;
+        if (std::fabs(steps - std::round(steps)) > 1e-2f) seen.time_steps = false;
+      }
       if (seen.frames == 0) {
         if (mech3::ai::Valve* b = valve_find("bramp")) {
           b->set(1);
@@ -8762,12 +9377,18 @@ TEST(mission_c4b_m6_camera_zone_follows_the_ground_headless) {
         std::fprintf(stderr, "ZONE set %d cam %d %d %d %d render %d %d %d %d mech %d %d %d %d node %d visible 1:%d 22:%d 44:%d\n", n->set,
                      n->cam[0], n->cam[1], n->cam[2], n->cam[3], n->render[0], n->render[1], n->render[2], n->render[3],
                      n->mech[0], n->mech[1], n->mech[2], n->mech[3], n->node_zone, n->v1, n->v22, n->v44);
-    const uint8_t one[4] = {1, 1, 0xff, 0xff}, tunnel[4] = {2, 1, 44, 0xff};
+    // Inside: the ground's zone and the tunnel's (1 and 44), the one under the
+    // mech's node first. Which that is depends on where the dropped mech
+    // settles at the tunnel's mouth: with 1/30 s steps (ours, #485) it settles
+    // further in, over 44; with a step per 16 ms frame, over 1.
+    const uint8_t under = static_cast<uint8_t>(inside.node_zone);
+    const uint8_t one[4] = {1, 1, 0xff, 0xff}, tunnel[4] = {2, under, static_cast<uint8_t>(under == 1 ? 44 : 1), 0xff};
     EXPECT(outside.set == 1 && !std::memcmp(outside.cam, one, 4) && !std::memcmp(outside.render, one, 4));
     EXPECT(!std::memcmp(outside.mech, one, 4) && outside.node_zone == 1);
     EXPECT(outside.v1 == 1 && outside.v22 == 0 && outside.v44 == 0);
+    EXPECT(inside.node_zone == (mech3::fixed_step_enabled() ? 44 : 1));
     EXPECT(inside.set == 1 && !std::memcmp(inside.cam, tunnel, 4) && !std::memcmp(inside.render, tunnel, 4));
-    EXPECT(!std::memcmp(inside.mech, tunnel, 4) && inside.node_zone == 1);
+    EXPECT(!std::memcmp(inside.mech, tunnel, 4));
     EXPECT(inside.v1 == 1 && inside.v22 == 0 && inside.v44 == 1);
     EXPECT(nan_query_ended);
     EXPECT(outside.anim_known == 1 && !std::memcmp(outside.anim, one, 4) && !std::memcmp(inside.anim, tunnel, 4));
@@ -9244,8 +9865,13 @@ TEST(mission_c1m1_vehicles_run_their_frames_headless) {
     // ttruck_01 waits for truck_go at its net's node_08.
     for (const Track& k : tracks)
       if (k.name == "ttruck_01") {
+        // The node step lets it stop within its stopping distance (0x004cf140),
+        // so where it waits depends on the step: 3.6 m off at 1/30 s steps
+        // (ours, #485), 0.7 m with a step per 16 ms frame.
         const float node08[3] = {-1826.3f, -20.0f, -1571.9f};
-        EXPECT(dist(k.at_go, node08) < 3.0f);
+        const float off = dist(k.at_go, node08);
+        if (mech3::fixed_step_enabled()) EXPECT(off > 3.4f && off < 3.8f);
+        else EXPECT(off < 3.0f);
     }
     app.stop_game();
     app.exit_instance();
@@ -9572,6 +10198,7 @@ ParkRun c2m1_park_run(bool bugs) {
     mech3::Pilot* was_pilot = mech3::current_pilot();
     mech3::current_pilot() = &pilot;
     int frames = 0, phase = 0, at_phase = 0, repair_fronts = 0;
+    bool dominic_seen = false;
     void* dominic = nullptr;
     mech3::ai::Brain* brain = nullptr;
     float point[3] = {};
@@ -9626,12 +10253,17 @@ ParkRun c2m1_park_run(bool bugs) {
           }
           break;
         case 2:  // Dominic docks and is repaired; parked again
+          // His wear as the repair ends (the dock's close begins): the mission's
+          // enemies go on shooting, and a hit while the dock closes is theirs.
+          if (repair_fronts == 2 && d.front == 5 && !dominic_seen) {
+            const mech3::MechWear w = mech3::program_mech_wear(dominic);
+            std::printf("  Dominic after the repair: armour %.2f internals %.2f\n", w.armor, w.internal);
+            out.dominic_repaired = w.armor == 1.0f && w.internal == 1.0f;
+            dominic_seen = true;
+          }
           if (!out.refit_taken || frames > at_phase + 3000) {
             phase = 9;
           } else if (repair_fronts == 2 && d.front == 7) {
-            const mech3::MechWear w = mech3::program_mech_wear(dominic);
-            std::printf("  Dominic after the dock: armour %.2f internals %.2f\n", w.armor, w.internal);
-            out.dominic_repaired = w.armor == 1.0f && w.internal == 1.0f;
             put(player, point[0], point[2]);  // the player back on the dock, powered down
             mech3::mech_power(player, 1);
             phase = 3, at_phase = frames;
@@ -11524,6 +12156,7 @@ TEST(mission_c1m1_camera_follows_the_cockpit_headless) {
 }
 
 TEST(mission_c1m1_sensors_fill_the_contacts_headless) {
+  const PresentOnSteps on_steps;  // ours (#485): its frames counted are the game's ticks
   if (!have_game()) return;
   SavedMounts keep;
   zutl::mounts() = zutl::Mounts{};
@@ -12798,6 +13431,7 @@ TEST(mission_c2m2_gas_destroys_the_mechs_headless) {
 // on c1m1, T between them. Each new target starts TARGET's pulse
 // (0.3 s) and the target sound on the new target's mech.
 TEST(mission_c1m1_target_keys_tell_the_hud_headless) {
+  const PresentOnSteps on_steps;  // ours (#485): its frames counted are the game's ticks
   if (!have_game()) return;
   SavedMounts keep;
   zutl::mounts() = zutl::Mounts{};
@@ -12938,6 +13572,7 @@ struct LrmRun {
 };
 constexpr float kLrmRange = 150.0f;
 static LrmRun lrm_after_lock(bool turn_away) {
+  const PresentOnSteps on_steps;  // ours (#485): its frames counted are the game's ticks
   LrmRun r;
   SavedMounts keep;
   zutl::mounts() = zutl::Mounts{};
@@ -13025,11 +13660,18 @@ static LrmRun lrm_after_lock(bool turn_away) {
         yaw0 = me.yaw_sin;
         if (turn_away) keys.key(left, true);
       }
-      if (r.lock_frame > 0 && fire_frame < 0 && frames == r.lock_frame + (turn_away ? 25 : 1)) {
-        keys.key(left, false);
+      // Turned away until the reticle is 10 degrees off (ours, #485: by the
+      // angle, not a count of ticks), at most 3 s, inside the lock's 3.5 s.
+      float turned_now = 0.0f;
+      if (r.lock_frame > 0 && fire_frame < 0) {
         mech3::LaunchedMech me;
         mech3::describe_mech(player, &me);
-        r.turned = 2.0f * (std::asin(std::clamp(me.yaw_sin, -1.0f, 1.0f)) - std::asin(std::clamp(yaw0, -1.0f, 1.0f)));
+        turned_now = 2.0f * (std::asin(std::clamp(me.yaw_sin, -1.0f, 1.0f)) - std::asin(std::clamp(yaw0, -1.0f, 1.0f)));
+      }
+      const bool turned_enough = !turn_away || std::fabs(turned_now) > 0.17f || frames >= r.lock_frame + 90;
+      if (r.lock_frame > 0 && fire_frame < 0 && frames > r.lock_frame && turned_enough) {
+        keys.key(left, false);
+        r.turned = turned_now;
         r.locked = mech3::mech_lock_shown(player);
         mech3::describe_mech(owens, &o);
         r.armor0 = o.armor;
@@ -13066,6 +13708,84 @@ TEST(mission_c1m1_lrm_homes_on_the_lock_headless) {
   EXPECT(r.targeted && r.lock_frame > 0 && r.locked);
   EXPECT(std::fabs(r.turned) > 0.14f);  // the reticle off the Owens (8 degrees: 20 m at 150 m)
   EXPECT(r.armor1 < r.armor0);          // and the missiles found it
+}
+
+// Ours (#485): a mission polls input once per 1/30 s step, so a drawn frame
+// follows none, one or several polls. A fresh key press (state 1 at a poll)
+// counts once for the drawn frame however many polls it ran, and not again in
+// the next frame while the key is held: the multiplayer quit box's Escape,
+// Y and N (quit_box.cpp), which toggled on every frame between two steps at
+// 60 fps and above, and could be missed below 30.
+TEST(engine_key_pressed_this_frame_counts_a_press_once) {
+  if (!have_game()) return;
+  SavedMounts keep;
+  zutl::mounts() = zutl::Mounts{};
+  zutl::mount(MW3_GAME_DIR);
+  zutl::set_write_dir(temp_dir("key_frame_write"));
+  mech3::reset_states();
+  reset_process_state();
+  mech3::options() = mech3::Options{};
+  struct Keys : platform::Input {
+    std::vector<platform::KeyEvent> queue;
+    uint32_t t = 0;
+    void key(uint32_t dik, bool down) { queue.push_back({dik, down ? 0x80u : 0u, ++t, t}); }
+    bool open(Device d) override { return d == kKeyboard; }
+    void close(Device) override {}
+    int32_t acquire(Device) override { return 0; }
+    int32_t unacquire(Device) override { return 0; }
+    int32_t keyboard_data(platform::KeyEvent* out, uint32_t* count) override {
+      const uint32_t n = std::min<uint32_t>(*count, static_cast<uint32_t>(queue.size()));
+      std::copy(queue.begin(), queue.begin() + n, out);
+      queue.erase(queue.begin(), queue.begin() + n);
+      *count = n;
+      return 0;
+    }
+    int32_t mouse_state(platform::MouseState*) override { return kNotAcquired; }
+    int32_t joystick_state(platform::JoyState*) override { return kNotAcquired; }
+  } keys;
+  FakeWindow window;
+  FakeAlert alert;
+  FakeClock clock;
+  FakeScreen screen;
+  platform::SilentSoundOutput sound;
+  mech3::MountFiles files;
+  mech3::Platform p;
+  p.window = &window, p.alert = &alert, p.clock = &clock, p.movie_clock = &fast_movie_clock(), p.screen = &screen, p.sound = &sound, p.files = &files;
+  p.input = &keys;
+  {
+    mech3::GameEngine engine(p, "mech3.exe -nofmv");
+    engine.quiet = true;
+    mech3::Mech3App app(&engine);
+    mech3::set_app(&app);
+    EXPECT(app.init_instance());
+    constexpr int32_t kEscape = 0x01;
+    // A frame of two steps: pressed at the first poll, held at the second.
+    engine.frame_keys_begin();
+    keys.key(kEscape, true);
+    engine.input_poll(0);
+    engine.input_poll(0);
+    const bool raw_held = engine.key_state(kEscape) == 2;
+    EXPECT(raw_held && engine.key_pressed_this_frame(kEscape));
+    // The next frame, still held: no fresh press.
+    engine.frame_keys_begin();
+    engine.input_poll(0);
+    EXPECT(!engine.key_pressed_this_frame(kEscape));
+    // A frame of no step after a press: nothing counted twice.
+    keys.key(kEscape, false);
+    engine.input_poll(0);
+    engine.frame_keys_begin();
+    EXPECT(!engine.key_pressed_this_frame(kEscape));
+    // A frame of one step, as before the fixed step: key_state's own 1.
+    keys.key(kEscape, true);
+    engine.input_poll(0);
+    EXPECT(engine.key_state(kEscape) == 1 && engine.key_pressed_this_frame(kEscape));
+    app.exit_instance();
+    mech3::set_app(nullptr);
+  }
+  zrdr::close_archives(true);
+  mech3::reset_states();
+  reset_process_state();
+  mech3::options() = mech3::Options{};
 }
 
 // The Options screen's Difficulty reaches the damage (0x00608e5c, one store, options().intensity[2]; the differential
@@ -13350,6 +14070,9 @@ TEST(mission_c1m1_short_clicks_fire_headless) {
   p.window = &window, p.alert = &alert, p.clock = &clock, p.movie_clock = &fast_movie_clock(), p.screen = &screen, p.sound = &sound, p.files = &files;
   p.input = &keys;
   int mouse_clicks = 0, mouse_volleys = 0, key_clicks = 0, key_volleys = 0, slowest = 0;
+  // Ours (#485): the game time from a click to its volley. Drawn frames come
+  // faster than the 1/30 s steps, so the lag is counted in steps, not frames.
+  float clicked_time = 0.0f, slowest_time = 0.0f;
   {
     mech3::GameEngine engine(p, "mech3.exe -nofmv");
     engine.quiet = true;
@@ -13375,13 +14098,14 @@ TEST(mission_c1m1_short_clicks_fire_headless) {
       if (clicked_at >= 0) {  // the last click: fired once it reloads, within 10 frames
         if (reloading) {
           if (frames - clicked_at > slowest) slowest = frames - clicked_at;
+          slowest_time = std::max(slowest_time, mech3::missions().time - clicked_time);
           ++(clicks <= 5 ? mouse_volleys : key_volleys), clicked_at = -1;
         }
         else if (frames - clicked_at > 10) clicked_at = -1;
         return;
       }
       if (clicks >= 10 || reloading || mech3::mech_group_ready(player, 1) < 1.0f) return;  // charging: wait for the full bar
-      ++clicks, clicked_at = frames;
+      ++clicks, clicked_at = frames, clicked_time = mech3::missions().time;
       if (clicks <= 5) keys.left_reads = 1, ++mouse_clicks;
       else keys.key(fire, true), keys.key(fire, false), ++key_clicks;
     };
@@ -13394,11 +14118,12 @@ TEST(mission_c1m1_short_clicks_fire_headless) {
     app.exit_instance();
     mech3::set_app(nullptr);
   }
-  std::printf("  clicks: mouse %d / %d volleys, key %d / %d volleys, the slowest %d frame(s) after its click\n",
-              mouse_clicks, mouse_volleys, key_clicks, key_volleys, slowest);
+  std::printf("  clicks: mouse %d / %d volleys, key %d / %d volleys, the slowest %d frame(s), %.4f s after its click\n",
+              mouse_clicks, mouse_volleys, key_clicks, key_volleys, slowest, slowest_time);
   EXPECT(mouse_volleys == mouse_clicks);
   EXPECT(key_volleys == key_clicks);
-  EXPECT(slowest == 1);  // from a full charge the next frame fires (playtest #23's lag is not the game's)
+  // From a full charge the next step fires (playtest #23's lag is not the game's).
+  EXPECT(std::fabs(slowest_time - 1.0f / 30.0f) < 1e-4f);
   zrdr::close_archives(true);
   mech3::reset_states();
   reset_process_state();
@@ -13417,6 +14142,7 @@ struct LaserAim {
   float beam_off2 = -1.0f;  // the aim point a frame later
   float beam_held = -1.0f;  // that one off the held beam's line the frame after
   float armor0 = 0, armor1 = 0;
+  bool step_skipped = false;  // a drawn frame held two steps, so a step went unseen
   std::string names;
 };
 static LaserAim laser_on_the_reticle(bool turning) {
@@ -13474,6 +14200,8 @@ static LaserAim laser_on_the_reticle(bool turning) {
     void* player = nullptr;
     void* owens = nullptr;
     uint32_t fire = 0, left = 0;
+    uint32_t clicked_step = 0;  // the step count at the click
+    bool fire_seen = false, held_seen = false;
     engine.on_present = [&](int) {
       if (app.current() != &mech3::states().core) return;
       ++frames;
@@ -13504,9 +14232,20 @@ static LaserAim laser_on_the_reticle(bool turning) {
         mech3::program_hud_aim(ret, aim_pt, &aim_hit);
         mech3::describe_mech(owens, &before);
         keys.key(fire, true);
-      } else if (frames == 81 || frames == 82) {  // fired on 81, held on 82: the aim point off the beam's line
-        if (frames == 82) keys.key(fire, false);
-        if (frames == 81) {
+        clicked_step = zcls::frames().step;
+      } else if (clicked_step && zcls::frames().step > clicked_step && !held_seen) {
+        // Ours (#485): fired on the step after the click, held on the next;
+        // counted in 1/30 s steps, as drawn frames may come between them.
+        const uint32_t after = zcls::frames().step - clicked_step;
+        if (after == 1 && fire_seen) return;  // a drawn frame between steps
+        if (after > 2 || (after == 2 && !fire_seen)) {
+          r.step_skipped = true;
+          return;
+        }
+        const bool firing = after == 1;
+        (firing ? fire_seen : held_seen) = true;
+        if (!firing) keys.key(fire, false);
+        if (firing) {
           int32_t ret[2];
           bool hit2 = false;
           mech3::program_hud_aim(ret, aim_pt2, &hit2);
@@ -13521,10 +14260,10 @@ static LaserAim laser_on_the_reticle(bool turning) {
           return along > 0.0f ? std::sqrt(q[0] * q[0] + q[1] * q[1] + q[2] * q[2]) : 1e9f;
         };
         if (mech3::mech_group_muzzle(player, g, m, d)) {
-          if (frames == 81) r.beam_off = off(aim_pt, m, d), r.beam_off2 = off(aim_pt2, m, d);
+          if (firing) r.beam_off = off(aim_pt, m, d), r.beam_off2 = off(aim_pt2, m, d);
           else r.beam_held = off(aim_pt2, m, d);
         }
-        if (turning && frames == 82) keys.key(left, false);
+        if (turning && !firing) keys.key(left, false);
       } else if (frames == 140) {
         mech3::describe_mech(owens, &after);
       }
@@ -13550,7 +14289,7 @@ TEST(mission_c1m1_laser_lands_on_the_reticle_headless) {
   const LaserAim r = laser_on_the_reticle(false);
   std::printf("  laser (%s): the aim point (hit %d) %.3f m off the beam's line; the Owens' armour %.3f -> %.3f\n",
               r.names.c_str(), r.aim_hit, r.beam_off, r.armor0, r.armor1);
-  EXPECT(r.aim_hit);
+  EXPECT(r.aim_hit && !r.step_skipped);
   EXPECT(r.beam_off >= 0.0f && r.beam_off < 0.25f);  // the beam goes where the reticle points
   EXPECT(r.armor1 < r.armor0);                       // through the Owens in front
 }
@@ -13562,7 +14301,7 @@ TEST(mission_c1m1_laser_turning_on_the_reticle_headless) {
   const LaserAim r = laser_on_the_reticle(true);
   std::printf("  laser turning: off the fired beam's line, the click's aim point %.3f m, the fire frame's %.3f m; "
               "the held beam off the fire frame's %.3f m\n", r.beam_off, r.beam_off2, r.beam_held);
-  EXPECT(r.beam_off >= 0.0f && r.beam_off < 0.25f);
+  EXPECT(r.beam_off >= 0.0f && r.beam_off < 0.25f && !r.step_skipped);
   EXPECT(r.beam_off2 > 1.0f);  // the turn moved the reticle meanwhile
   EXPECT(r.beam_held >= 0.0f && r.beam_held < 0.25f);
 }
@@ -13992,9 +14731,20 @@ TEST(mission_c1m1_jump_jets_lift_in_every_state_headless) {
       EXPECT(r.firing == (c.fuel > 0.25f));
       if (r.firing && r.climb < 3.0f) ++(fixes ? hovers : original_hovers);
     }
-  // The original's path skims the ground walking at 144 fps (0x00477940).
+  // Ours (#485): with the fixed step the simulation runs in 1/30 s steps at any
+  // frame rate, so the original's path lifts at every rate too.
   EXPECT(hovers == 0);
-  EXPECT(original_hovers > 0);
+  EXPECT(original_hovers == 0);
+  // With --variable-step (one step per frame drawn, as before #485) the
+  // original's path still skims the ground walking at 144 fps (0x00477940).
+  const bool fixed_was = mech3::fixed_step_enabled();
+  mech3::set_fixed_step_enabled(false);
+  JetCase skim = {"144 fps, walking", 7, 1.0f, 0, true};
+  skim.fixes = false;
+  const JetRun r = jets_run(skim);
+  mech3::set_fixed_step_enabled(fixed_was);
+  std::printf("  jets %-20s fixes 0, variable step: firing %d, climb %6.2f m\n", skim.what, r.firing, r.climb);
+  EXPECT(r.firing && r.climb < 3.0f);
 }
 // The view leaving the player's mech (0x0041b980, the mech's vt+0x104 from the view's attach 0x0040adf0)
 // suspends it (state 14: Mech::update returns at once) and hides its HUD; coming back (0x0041b930, vt+0x100)
@@ -14153,7 +14903,7 @@ TEST(mission_c1m1_reticle_picks_out_to_the_weapons_range_headless) {
           k.on_owens = k.node && mech3::program_hud_node_object(k.node) == owens;
           // The sky 300 m over the Owens: a miss. Each group in turn, the ER lasers' last.
           const float sky[3] = {o.pos[0], o.pos[1] + 300.0f, o.pos[2]};
-          for (int g : {1, 2, 4, 5, 3}) {
+          for (int g : {0, 1, 2, 4, 3}) {  // the groups are 0..4 (groups[5])
             if (!mech3::mech_select_group(player, g)) continue;
             Sky y;
             y.group = g;
@@ -15395,6 +16145,8 @@ TEST(instant_action_menus_to_wave1_tallies_headless) {
   mech3::player_controls_instance() = nullptr;
   mech3::options() = mech3::Options{};
   mech3::action_setup() = mech3::ActionSetup{};
+  const std::string previous_mods_dir = mech3::mods_menu_write_dir();
+  mech3::mods_menu_write_dir() = zutl::write_path(".");
   FakeWindow window;
   FakeAlert alert;
   FakeClock clock;
@@ -15438,6 +16190,28 @@ TEST(instant_action_menus_to_wave1_tallies_headless) {
         mech3::ActionScreen* a = action_screen();
         // (not inside the resume's own flip: the pilot screen's pop still running)
         if (!a || !app.pending_list().empty()) return;
+        auto* action = mech3::current_pilot()->action();
+        action->lineup_skins[2] = {"champion", "native:champion:0:paint-fixture"};
+        a->reset();
+        EXPECT(a->allies[2].selected_value() == 5);
+        a->allies[2].step(-a->allies[2].index);  // Select None through the normal cycle handler.
+        EXPECT(a->allies[2].selected_value() == -1);
+        stage = 20;
+        a->on_button(5, 0, 0);  // MODS
+      } else if (stage == 20) {
+        auto* state = dynamic_cast<mech3::IaModsState*>(app.current());
+        if (!state || !app.pending_list().empty()) return;
+        auto* mods = dynamic_cast<mech3::IaModsScreen*>(engine.screen_of(state->screen_));
+        if (!mods) return;
+        stage = 21;
+        mods->on_button(mech3::IaModsScreen::kBack, 0, 0);
+      } else if (stage == 21) {
+        mech3::ActionScreen* a = action_screen();
+        if (!a || !app.pending_list().empty()) return;
+        EXPECT(a->allies[2].selected_value() == -1);
+        auto* action = mech3::current_pilot()->action();
+        EXPECT(action->lineup_skins[2].id == "native:champion:0:paint-fixture");
+        action->lineup_skins[2] = {};
         a->scenarios.step(2);   // Battle -> Battle Waves -> Battle Progression
         a->allies[2].select(6);  // Lancemate: the Champion (mech 5; none is row 0)
         wave_row = label(a->waves);
@@ -15530,6 +16304,7 @@ TEST(instant_action_menus_to_wave1_tallies_headless) {
     mech3::set_app(nullptr);
   }
   zrdr::close_archives(true);
+  mech3::mods_menu_write_dir() = previous_mods_dir;
   mech3::reset_states();
   reset_process_state();
   mech3::options() = mech3::Options{};
@@ -16012,7 +16787,7 @@ TEST(mission_c2m1_lancemate_made_from_his_slot_headless) {
       if (seen.frames == 60) {
         mech3::player_command(0x4f);  // the command mode
       } else if (seen.frames == 62 && pocket) {
-        pocket->command(0x1b);  // the number key: lancemate 1
+        pocket->command(167);  // the lancemate 1 key (#693)
         mech3::PocketUnit u[4];
         const int32_t n = mech3::pocket_panel_units(*pocket, u, 4);
         for (int32_t q = 0; q < n; ++q) {
@@ -16175,6 +16950,7 @@ struct NavAllies {
   ~NavAllies() { zfix::options().nav_allies = was; }
 };
 TEST(mission_c1m4_pocket_commander_sends_dominic_to_a_spot_headless) {
+  const PresentOnSteps on_steps;  // ours (#485): its frames counted are the game's ticks
   if (!have_game()) return;
   const NavAllies nav_off(false);  // the W17/W27 walk it pins (W58 measures the grid)
   SavedMounts keep;
@@ -16281,7 +17057,7 @@ TEST(mission_c1m4_pocket_commander_sends_dominic_to_a_spot_headless) {
         pc = mech3::mech_controls(seen.player);
         seen.mode = pc && pc->pocket() && pc->pocket()->panel;
       } else if (seen.frames == 62 && pocket) {
-        pocket->command(0x1b);  // the number key: lancemate 1
+        pocket->command(167);  // the lancemate 1 key (#693)
         mech3::PocketUnit u[4];
         const int32_t n = mech3::pocket_panel_units(*pocket, u, 4);
         for (int32_t q = 0; q < n; ++q)
@@ -16338,7 +17114,9 @@ TEST(mission_c1m4_pocket_commander_sends_dominic_to_a_spot_headless) {
       }
     };
     CountingPump pump;
-    pump.limit = 1100;
+    // Ours (#485): 1,100 steps (the passes only a ceiling; a pass runs 0 to 4).
+    pump.stop = [&] { return seen.frames >= 1100; };
+    pump.limit = 4 * 1100;
     // The marker within 100 m of the player casts (0x004814e0: vt+0x2c itself,
     // vt+0x50 0): at the quit its node is moved by the player and the upkeep
     // run once, before the mission's cleanup.
@@ -16362,12 +17140,14 @@ TEST(mission_c1m4_pocket_commander_sends_dominic_to_a_spot_headless) {
     EXPECT(seen.ordered && (seen.marker_team & seen.dominic_enemies));
     // He heads for it (exact: the run repeats with reset_process_state's
     // fixed seed).
-    EXPECT(seen.follows_marker == 902 && std::fabs(seen.d0 - 199.349f) < 1e-3f);
+    EXPECT(seen.follows_marker == 1034 && std::fabs(seen.d0 - 199.819f) < 1e-3f);
     // His range is 60..80 m, but at about 120 m he bounces off something and
     // the exe leaves him there (120.879; 120.729 before the AI's wall reverse,
-    // 0x004231c0): playtest W17. With W17's detour (bugs) he works round it,
-    // 114.758 by the run's end.
-    EXPECT(std::fabs(seen.closest - 114.758f) < 1e-3f);
+    // 0x004231c0): playtest W17. With W17's detour (bugs) he works round it
+    // and stops in his range, 62.0 m off, by the run's end (ours, #485: 1,100
+    // steps, 37 s; the 16 ms frames' 1,100 were 18 s, 114.758 m by then,
+    // following 902 of them, d0 199.349).
+    EXPECT(std::fabs(seen.closest - 62.0009f) < 1e-3f);
     EXPECT(seen.marker_cast == 1);
     mech3::missions().cleanup(false);
     app.stop_game();
@@ -16493,7 +17273,7 @@ static void c1m4_map_spot_run(bool grid) {
       } else if (seen.frames == 60) {
         mech3::player_command(0x4f);  // the command mode
       } else if (seen.frames == 62 && pocket) {
-        pocket->command(0x1b);  // lancemate 1
+        pocket->command(167);  // lancemate 1 (#693)
       } else if (seen.frames == 64 && pocket) {
         // The cursor on the pixel, the trigger down for one frame.
         if (mech3::Hud* h = hud_of()) h->reticle.set_pos(seen.pixel[0], seen.pixel[1]);
@@ -16584,6 +17364,7 @@ struct EditorRun {
   float stealth_moved = 0, mech_moved = 0, seconds = 0;
 };
 EditorRun run_editor_on_c1m1(bool flag) {
+  const PresentOnSteps on_steps;  // ours (#485): its frames counted are the game's ticks
   EditorRun out;
   SavedMounts keep;
   zutl::mounts() = zutl::Mounts{};
@@ -17913,6 +18694,7 @@ TEST(mission_c1m4_lance_orders_reach_dominic_and_he_answers_headless) {
 }
 
 TEST(mission_c1m4_dominic_takes_the_order_and_the_lance_turns_headless) {
+  const PresentOnSteps on_steps;  // ours (#485): its frames counted are the game's ticks
   if (!have_game()) return;
   SavedMounts keep;
   zutl::mounts() = zutl::Mounts{};
@@ -18082,7 +18864,9 @@ TEST(mission_c1m4_dominic_takes_the_order_and_the_lance_turns_headless) {
       }
     };
     CountingPump pump;
-    pump.limit = 2300;
+    // Ours (#485): 2,300 steps (the passes only a ceiling; a pass runs 0 to 4).
+    pump.stop = [&] { return seen.frames >= 2300; };
+    pump.limit = 4 * 2300;
     app.run(pump);
     if (std::getenv("MW3_LANCE_LOG"))
       std::fprintf(stderr,
@@ -18116,12 +18900,15 @@ TEST(mission_c1m4_dominic_takes_the_order_and_the_lance_turns_headless) {
     // the plan in hand kept to its end before the next pick; before, 53 / 1009
     // / 1139, 71.189, 385, phases 2 2 1009 126. The throttle's snap by the frame
     // (fixes.md): he eases a little longer at these 16 ms frames; closest was 86.592.
+    // Ours (#485): counted in 1/30 s steps, the run 2,300 of them (77 s; the
+    // 16 ms frames' run was half that): at those, 0 / 901, 1133, d0 399.597,
+    // closest 86.789, 186 on the player, phases 103 3 901 132.
     if (!std::getenv("MW3_LANCE_AT") && !std::getenv("MW3_LANCE_DIR") && data_is_12()) {
-      EXPECT(seen.fired_before == 0 && seen.fired_after == 901 && seen.on_enemy == 1133);
-      EXPECT(std::fabs(seen.d0 - 399.597f) < 1e-3f && std::fabs(seen.closest - 86.789f) < 1e-3f);
+      EXPECT(seen.fired_before == 0 && seen.fired_after == 985 && seen.on_enemy == 1100);
+      EXPECT(std::fabs(seen.d0 - 399.425f) < 1e-3f && std::fabs(seen.closest - 63.556f) < 1e-3f);
       EXPECT(seen.enemies_before == 0xfffffffcu && seen.enemies_after == 0x7ffffffeu);
-      EXPECT(seen.on_player == 186);  // his next pick, once the player is 30 m off
-      EXPECT(seen.phases[2] == 103 && seen.phases[3] == 3 && seen.phases[4] == 901 && seen.phases[5] == 132);
+      EXPECT(seen.on_player == 490);  // his next pick, once the player is 30 m off
+      EXPECT(seen.phases[2] == 59 && seen.phases[3] == 4 && seen.phases[4] == 985 && seen.phases[5] == 91);
     }
     mech3::missions().cleanup(false);
     app.stop_game();
@@ -18305,6 +19092,7 @@ TEST(mission_c1m4_a_wreck_is_deleted_and_forgotten_headless) {
 }
 
 TEST(mission_c1m4_dominic_fires_on_a_target_headless) {
+  const PresentOnSteps on_steps;  // ours (#485): its frames counted are the game's ticks
   if (!have_game()) return;
   SavedMounts keep;
   zutl::mounts() = zutl::Mounts{};
@@ -18430,7 +19218,9 @@ TEST(mission_c1m4_dominic_fires_on_a_target_headless) {
       seen.health = lowest;
     };
     CountingPump pump;
-    pump.limit = 1200;  // 40 s
+    // 40 s: 1,200 steps (ours, #485; the passes only a ceiling, a pass runs 0 to 4).
+    pump.stop = [&] { return seen.frames >= 1200; };
+    pump.limit = 4 * 1200;
     app.run(pump);
     if (std::getenv("MW3_LANCE_LOG"))
       std::fprintf(stderr, "TARGET %s: contacts %d on it %d aiming %d firing %d health %g -> %g frames %d\n",
@@ -18450,14 +19240,17 @@ TEST(mission_c1m4_dominic_fires_on_a_target_headless) {
     // Since the probes land in the frame's own step above 30 fps (W31,
     // Skis::integrate) his walk differs: longer aiming, fewer firing frames.
     // Since the firing's real waits (W34, 3/6/1 s for the port's zeros) he
-    // keeps a plan to its end and rests between bursts: his first pick is
-    // ghsD5 (was ghsD2), his walk and contacts differ, the hut still falls.
+    // keeps a plan to its end and rests between bursts, so his walk and
+    // contacts differ and the hut still falls. Collision responses scaled to
+    // 1/30 s steps (#484) change his walk again: his first pick is ghsD3.
     std::printf("  dominic's target: contacts %d, first %s, on target %d, aiming %d, firing %d, health %.5f\n",
                 seen.target_contacts, seen.first_target.c_str(), seen.on_target, seen.aiming, seen.firing, seen.health);
     EXPECT(seen.hut != 0 && seen.health0 == 30.0f && seen.on_target > 0 && seen.firing > 0 && seen.health < seen.health0);
+    // Ours (#485): counted in 1/30 s steps, 40 s of them (the 16 ms frames'
+    // 1,200 were 19 s): 4706 contacts, 938 on target, aiming 235, firing 694 there.
     if (data_is_12()) {
-      EXPECT(seen.target_contacts == 4869 && seen.first_target == "ghsD5");
-      EXPECT(seen.on_target == 938 && seen.aiming == 72 && seen.firing == 804);
+      EXPECT(seen.target_contacts == 3772 && seen.first_target == "ghsD3");
+      EXPECT(seen.on_target == 964 && seen.aiming == 97 && seen.firing == 824);
       EXPECT(std::fabs(seen.health - 0.0f) < 1e-3f);
     }
     mech3::missions().cleanup(false);
@@ -18472,6 +19265,7 @@ TEST(mission_c1m4_dominic_fires_on_a_target_headless) {
 }
 
 TEST(mission_c1m4_dominic_stops_at_a_no_go_patch_headless) {
+  const PresentOnSteps on_steps;  // ours (#485): its frames counted are the game's ticks
   if (!have_game()) return;
   const NavAllies nav_off(false);  // the exe's stop at the edge (the grid walks on: W58)
   SavedMounts keep;
@@ -18599,7 +19393,9 @@ TEST(mission_c1m4_dominic_stops_at_a_no_go_patch_headless) {
       std::memcpy(seen.last, d.pos, 12);
     };
     CountingPump pump;
-    pump.limit = 1500;  // 50 s
+    // 50 s: 1,500 steps (ours, #485; the passes only a ceiling, a pass runs 0 to 4).
+    pump.stop = [&] { return seen.frames >= 1500; };
+    pump.limit = 4 * 1500;
     app.run(pump);
     const float east_gap = seen.last[0] - seen.east;
     if (std::getenv("MW3_LANCE_LOG"))
@@ -18609,11 +19405,13 @@ TEST(mission_c1m4_dominic_stops_at_a_no_go_patch_headless) {
     EXPECT(seen.patch && seen.frames > 1000 && std::fabs(seen.d0 - 496.0f) < 1.0f);
     // He walks at it, is pulled up 3 m short of the edge (the far point), runs
     // on 17 m into the patch as he slows, is sent back out to its pushed-out
-    // outline (from inside: the nearest point) and stops there, 5.7 m east of
+    // outline (from inside: the nearest point) and stops there, 3.1 m east of
     // the patch (exact: the run repeats with reset_process_state's fixed seed).
     // 5.72693 before the throttle's snap went by the frame, the same frames inside.
-    EXPECT(seen.inside == 287 && seen.first_in == 837 && seen.last_in == 1123);
-    EXPECT(std::fabs(seen.west - 1004.9f) < 0.05f && std::fabs(east_gap - 5.79883f) < 1e-3f);
+    // Ours (#485): in 1/30 s steps; at 16 ms frames inside 287 (837..1123) and
+    // stopped 5.79883 m east.
+    EXPECT(seen.inside == 270 && seen.first_in == 403 && seen.last_in == 981);
+    EXPECT(std::fabs(seen.west - 1004.85f) < 0.05f && std::fabs(east_gap - 3.10425f) < 1e-3f);
     mech3::missions().cleanup(false);
     app.stop_game();
     app.exit_instance();
@@ -18628,6 +19426,7 @@ TEST(mission_c1m4_dominic_stops_at_a_no_go_patch_headless) {
 // W34: was ..._shoots_a_near_enemy_unordered_; with the firing's real
 // thresholds he aims at it and holds his fire (below).
 TEST(mission_c1m4_dominic_aims_at_a_near_enemy_unordered_headless) {
+  const PresentOnSteps on_steps;  // ours (#485): its frames counted are the game's ticks
   if (!have_game()) return;
   const NavAllies nav_off(false);  // the exe's aim and walk it pins
   SavedMounts keep;
@@ -18758,9 +19557,13 @@ TEST(mission_c1m4_dominic_aims_at_a_near_enemy_unordered_headless) {
       }
     };
     CountingPump pump;
-    pump.limit = 900;  // 30 s
+    // 15 s: 450 steps (ours, #485; the passes only a ceiling, a pass runs 0 to
+    // 4). Written as 900 frames of FakeClock's 16 ms, 15 s of game time; the
+    // enemy powers up at 16 s and walks at him, and he fires then.
+    pump.stop = [&] { return seen.frames >= 450; };
+    pump.limit = 4 * 450;
     app.run(pump);
-    EXPECT(seen.frames >= 600 && seen.brain && seen.enemy);
+    EXPECT(seen.frames >= 450 && seen.brain && seen.enemy);
     if (std::getenv("MW3_LANCE_LOG"))
       std::fprintf(stderr,
                    "DOMINIC vs %s: engage %d attacks %d targeted %d on it %d aiming %d firing %d moved %g"
@@ -18777,9 +19580,9 @@ TEST(mission_c1m4_dominic_aims_at_a_near_enemy_unordered_headless) {
     // 0.707, 0x004b6500). With the port's zero thresholds (90 degrees) he
     // fired 658 frames, his shots along the torso's facing, not at it.
     if (!std::getenv("MW3_LANCE_AT")) {
-      EXPECT(seen.down == 0 && seen.on_enemy > 600 && seen.aiming > 600 && seen.firing == 0);
+      EXPECT(seen.down == 0 && seen.on_enemy > 300 && seen.aiming > 300 && seen.firing == 0);
       EXPECT(seen.engage == 0 && seen.attacks == 0);
-      EXPECT(seen.follows_player > 600 && seen.closest > 59.0f);
+      EXPECT(seen.follows_player > 300 && seen.closest > 59.0f);
       // Exact, the run repeating (reset_process_state's fixed seed). The
       // player is across a no-go patch of the mission boundary from him: the
       // follow is pulled round its corner (ai.md section 11; 63.3 m without).
@@ -18790,10 +19593,12 @@ TEST(mission_c1m4_dominic_aims_at_a_near_enemy_unordered_headless) {
       EXPECT(seen.targeted > 0 && seen.on_enemy > 0 && seen.follows > 0);
       if (data_is_12()) {
         // W34: before, 764 / 764, aiming 43, firing 658, moved 69.1506.
-        EXPECT(seen.targeted == 702 && seen.on_enemy == 702 && seen.aiming == 639 && seen.firing == 0);
-        EXPECT(seen.follows == 765 && seen.follows_player == 765 && seen.enemy_contacts == 765);
+        // Ours (#485): in 1/30 s steps; at 16 ms frames 702 / 702, aiming 639,
+        // follows 765, moved 69.3756.
+        EXPECT(seen.targeted == 417 && seen.on_enemy == 417 && seen.aiming == 361 && seen.firing == 0);
+        EXPECT(seen.follows == 447 && seen.follows_player == 447 && seen.enemy_contacts == 447);
         // The AI at the reference's 53 bits (ai.md 17.4b): moved 69.3653 before.
-        EXPECT(std::fabs(seen.moved - 69.3756f) < 1e-3f && std::fabs(seen.closest - 60.0f) < 1e-3f);
+        EXPECT(std::fabs(seen.moved - 69.4435f) < 1e-3f && std::fabs(seen.closest - 60.0f) < 1e-3f);
       }
     }
     mech3::missions().cleanup(false);
@@ -18980,6 +19785,7 @@ void key_count(int32_t cmd) {
 }  // namespace
 
 TEST(mission_c1m1_default_keys_fire_headless) {
+  const PresentOnSteps on_steps;  // ours (#485): its frames counted are the game's ticks
   if (!have_game()) return;
   SavedMounts keep;
   zutl::mounts() = zutl::Mounts{};
@@ -19192,6 +19998,7 @@ TEST(mission_c1m1_default_keys_fire_headless) {
 // and powers up again at 0.4 (docs/heat.md). The heat is held at 1.6 until
 // then: cooled to 0.9 first, the shutdown is called off (as in the exe).
 TEST(mission_c1m1_heat_shutdown_stops_the_mech_headless) {
+  const PresentOnSteps on_steps;  // ours (#485): its frames counted are the game's ticks
   if (!have_game()) return;
   SavedMounts keep;
   zutl::mounts() = zutl::Mounts{};
@@ -19240,7 +20047,9 @@ TEST(mission_c1m1_heat_shutdown_stops_the_mech_headless) {
         seen.down = seen.frames;
         std::copy(d.pos, d.pos + 3, seen.at_down);
       }
-      if (seen.down && seen.frames == seen.down + 30)
+      // The whole time down, to the power-up (ours, #485: half a second, 15 steps;
+      // a fixed count of ticks after the shutdown can land past it).
+      if (seen.down && !seen.up && d.powering_down)
         seen.moved_down = std::hypot(d.pos[0] - seen.at_down[0], d.pos[2] - seen.at_down[2]);
       if (seen.down && !seen.up && !d.powering_down) seen.up = seen.frames;
       std::copy(d.pos, d.pos + 3, last);
@@ -19250,7 +20059,7 @@ TEST(mission_c1m1_heat_shutdown_stops_the_mech_headless) {
     pump.stop = [&] { return seen.up != 0; };
     app.run(pump);
     if (std::getenv("MW3_SURVEY"))
-      std::fprintf(stderr, "heat: walked %.3f/frame, asked %d, down %d, moved %.3f in 30 frames down, up %d\n",
+      std::fprintf(stderr, "heat: walked %.3f/frame, asked %d, down %d, moved %.3f while down, up %d\n",
                    seen.walked, seen.asked, seen.down, seen.moved_down, seen.up);
     EXPECT(seen.walked > 0.01f);         // walking before
     EXPECT(seen.asked > 60);             // "shutting down" asked for the power-down
@@ -20595,7 +21404,7 @@ struct SavedMapHost : zin::Host {  // the SDL host's: the map is the settings' b
 std::vector<uint8_t> w40_run(const std::string& dir, const std::function<void(platform::RegFile&)>& before,
                              const std::function<void()>& at_start,
                              const std::function<bool(mech3::GameEngine&, mech3::Mech3App&)>& frame,
-                             platform::Input* input = nullptr) {
+                             platform::Input* input = nullptr, BoxHost* image_host = nullptr) {
   platform::RegFile settings(dir + "/settings.reg");
   if (before) before(settings);
   mech3::reset_states();
@@ -20614,7 +21423,8 @@ std::vector<uint8_t> w40_run(const std::string& dir, const std::function<void(pl
   {
     mech3::GameEngine engine(p, "mech3.exe -nofmv");
     engine.quiet = true;
-    BoxHost host;
+    BoxHost default_host;
+    BoxHost& host = image_host ? *image_host : default_host;  // a test's own, for its images
     host.e = &engine;
     ztwod::set_host(&host);
     mech3::Mech3App app(&engine);
@@ -23854,7 +24664,9 @@ TEST(mission_c1m2_damage_decals_are_painted_headless) {
   std::printf("  c1m2: %d bullet holes loaded; %d decals painted (%d at the UV's (0, 0)) on%s; %d texture updates\n",
               holes_loaded, painted, at_corner, names.c_str(), updates);
   EXPECT(holes_loaded == 8 && painted > 0);
-  EXPECT(at_corner < painted / 10);
+  // Fewer than a tenth of them at the corner, without the integer division
+  // that read 0 < 0 when fewer than ten were painted.
+  EXPECT(at_corner * 10 < painted);
   zrdr::close_archives(true);
   mech3::reset_states();
   reset_process_state();
@@ -24366,6 +25178,7 @@ TEST(cheat_food_for_thought_wins_the_salvage_coins) {
 // the mouse on the torso. With the fix a key typed into the box is the box's,
 // press and release; with the bug-fix switch off, the original's.
 TEST(mission_c1m2_cheat_box_keys_stay_in_the_box_headless) {
+  const PresentOnSteps on_steps;  // ours (#485): its keys go in tick by tick
   if (!have_game()) return;
   struct TypedHost : zin::Host {
     uint32_t map_virtual_key(uint32_t scan) override { return scan; }
@@ -24431,6 +25244,7 @@ TEST(mission_c1m2_cheat_box_keys_stay_in_the_box_headless) {
 }
 
 TEST(mission_c1m2_cheat_codes_headless) {
+  const PresentOnSteps on_steps;  // ours (#485): its reload drop is one tick's
   if (!have_game()) return;
   std::vector<std::string> lines;
   void (*kept_line)(float, const char*) = nullptr;
@@ -24441,7 +25255,7 @@ TEST(mission_c1m2_cheat_codes_headless) {
   bool escape_closes = false, escape_nothing = false, wrong_closes = false, wrong_nothing = false;
   bool invincible = false, invincible_off = false;
   int32_t blips_off = -1, blips_on = -1, unsensed = -1;
-  float heat_off = 0, heat_on = 0, drop_off = 0, drop_on = 0;
+  float heat_off = 0, heat_on = 0, drop_off = 0, drop_on = 0, drop_on_expected = -1;
   bool salvage_on = false, salvage_off = false, lost = false, lost_line = false;
   const void* weapon_before = nullptr;
   float reload_was = 0;
@@ -24517,8 +25331,9 @@ TEST(mission_c1m2_cheat_codes_headless) {
       heat_off = mech3::mech_heat_dissipation(me);
       k.press(0x37);
     }
-    // On, fired again (the short reload empties in two frames at 10x): the
-    // largest drop of a frame that left some reload.
+    // On, fired again: the largest drop of a tick, ten ticks' worth or all that
+    // was left (ours, #485: at 1/30 s ticks the short reload, about 0.32 s,
+    // empties in one at 10x; at 16 ms frames it took two).
     if (f == 37) {
       mech3::cheat_box_type(me, "operation cwal");
       const uint32_t fire = zin::key1_of(0x3d) & 0xff;
@@ -24527,7 +25342,10 @@ TEST(mission_c1m2_cheat_codes_headless) {
     if (f >= 38 && f <= 41) {
       float r = 0;
       mech3::program_pilot_fire_probe(&trigger, &r);
-      if (f > 38 && r > 0 && reload_was - r > drop_on) drop_on = reload_was - r;
+      if (f > 38 && reload_was > 0 && reload_was - r > drop_on) {
+        drop_on = reload_was - r;
+        drop_on_expected = std::min(10.0f * drop_off, reload_was);
+      }
       reload_was = r;
     }
     if (f == 41) {
@@ -24574,7 +25392,7 @@ TEST(mission_c1m2_cheat_codes_headless) {
   EXPECT(invincible && invincible_off);
   EXPECT(!lines.empty() && lines[0] == "Cheat enabled: power overwhelming");
   EXPECT(unsensed > 0 && blips_on >= blips_off + unsensed);
-  EXPECT(drop_off > 0 && std::fabs(drop_on / drop_off - 10.0f) < 0.05f);
+  EXPECT(drop_off > 0 && drop_on > 5.0f * drop_off && std::fabs(drop_on - drop_on_expected) < 1e-3f);
   EXPECT(heat_off > 0 && std::fabs(heat_on / heat_off - 10.0f) < 0.05f);
   EXPECT(salvage_on && salvage_off);
   EXPECT(lost && lost_line);
@@ -24784,6 +25602,7 @@ TEST(mission_c1m2_lock_drops_on_a_new_target_headless) {
 // 7 m/s; the locked LRMs, slow off the rail and slow to turn (0x00585900, as the exe: test_weapons_fly.py), pass
 // 4 m beside it and miss, as the original's would; unlocked ones that cross its body hit (the armour line).
 TEST(mission_c1m2_lock_after_e_and_aiming_at_the_new_target_headless) {
+  const PresentOnSteps on_steps;  // ours (#485): its frames counted are the game's ticks
   if (!have_game()) return;
   SavedMounts keep;
   zutl::mounts() = zutl::Mounts{};
@@ -24832,8 +25651,10 @@ TEST(mission_c1m2_lock_after_e_and_aiming_at_the_new_target_headless) {
     bool locked = true, shot_lock = true, shot_seen = false, changed = false, aim_hit = false;
     float since = -1, near_b = 1e9f, near_a = 1e9f, aim_off = -1, armor0 = 0, armor1 = 0;
   };
-  const int delays[4] = {6, 18, 36, 60};  // frames of 1/60 s after E
-  constexpr int kE = 196;  // A's lock (3.5 s from frame 10) still held
+  // Ours (#485): in 1/30 s steps, the same game time as the 1/60 s frames it
+  // was written in (6, 18, 36, 60 after E at 196): 0.10, 0.30, 0.57, 1.0 s.
+  const int delays[4] = {3, 9, 17, 30};  // steps after E
+  constexpr int kE = 103;  // 3.1 s from step 10: A's lock (3.5 s) still held
   Run runs[4];
   for (int k = 0; k < 4; ++k) {
     Run& r = runs[k];
@@ -24884,7 +25705,7 @@ TEST(mission_c1m2_lock_after_e_and_aiming_at_the_new_target_headless) {
         for (int i = 0; i < 3; ++i) a[i] = here[i] + d[i];
         mech3::program_reticle_lock(3, 3.5f, &has);
       }
-      if (f > 10 && f < kE && (f - 10) % 12 == 0) {  // turned and pitched onto the mech in steps, each once the view settles
+      if (f > 10 && f < kE && (f - 10) % 6 == 0) {  // turned and pitched onto the mech every 0.2 s, each once the view settles
         int32_t px[2];
         float pt[3];
         bool hit = false;
@@ -24892,12 +25713,16 @@ TEST(mission_c1m2_lock_after_e_and_aiming_at_the_new_target_headless) {
         if (mech3::program_hud_aim(px, pt, &hit)) {
           const float dp = std::hypot(pt[0] - here[0], pt[2] - here[2]), db = std::hypot(b_at[0] - here[0], b_at[2] - here[2]);
           heading += std::atan2(-(b_at[0] - here[0]), -(b_at[2] - here[2])) - std::atan2(-(pt[0] - here[0]), -(pt[2] - here[2]));
-          if (f >= 82) {  // the heading settled: the pitch bisected (+ is up); past it or the sky: lower
+          if (f >= 46) {  // the heading settled (1.2 s in): the pitch bisected (+ is up); past it or the sky: lower
             (!hit || dp > db + 3.0f ? pitch_hi : pitch_lo) = pitch;
             pitch = 0.5f * (pitch_lo + pitch_hi);
           }
-          r.aim_off = std::hypot(pt[0] - b_at[0], pt[2] - b_at[2]);
-          r.aim_hit = hit;
+          // The best of the looks in the last 0.6 s before the key (ours, #485):
+          // B sways as it walks, and the reticle, read from the frame drawn
+          // last, slips on and off its edge between looks (0.4, 2.7, then the
+          // ground 600 m behind it in one run).
+          const float off = std::hypot(pt[0] - b_at[0], pt[2] - b_at[2]);
+          if (f >= kE - 18 && (r.aim_off < 0 || off < r.aim_off)) r.aim_off = off, r.aim_hit = hit;
           mech3::move_mech(me, here, heading);
         }
       }
@@ -24928,7 +25753,7 @@ TEST(mission_c1m2_lock_after_e_and_aiming_at_the_new_target_headless) {
       }
     };
     CountingPump pump;
-    pump.stop = [&] { return f >= kE + r.delay + 240; };
+    pump.stop = [&] { return f >= kE + r.delay + 120; };  // 4 s on
     pump.limit = 4000;
     app.run(pump);
     mech3::missions().cleanup(false);
@@ -26261,21 +27086,127 @@ TEST(mission_c1m1_pause_at_16_9_is_the_same_after_the_options_headless) {
 // 0: Escape, OPTIONS, then GRAPHICS & AUDIO, at modes 5, 13 and 15, each
 // screen's origin and a widget's rect as at mode 5.
 namespace {
+// MW3_MENU_WIDE set (or unset, for null) for a scope: the owner's 4:3 menus
+// decision reads it (Engine::menu_vmode), so a test of either layout pins it.
+struct ScopedMenuWideEnv {
+  std::string saved_value;
+  bool had_saved = false;
+  explicit ScopedMenuWideEnv(const char* value) {
+    if (const char* current = std::getenv("MW3_MENU_WIDE")) {
+      had_saved = true;
+      saved_value = current;
+    }
+    set(value);
+  }
+  void set(const char* value) {
+#if defined(_WIN32)
+    _putenv_s("MW3_MENU_WIDE", value ? value : "");
+#else
+    if (value)
+      setenv("MW3_MENU_WIDE", value, 1);
+    else
+      unsetenv("MW3_MENU_WIDE");
+#endif
+  }
+  ~ScopedMenuWideEnv() { set(had_saved ? saved_value.c_str() : nullptr); }
+};
+
+// One object's place on its screen: its rect, or its point twice when it has none.
+struct ObjectPlace {
+  int32_t left, top, right, bottom;
+  bool operator==(const ObjectPlace&) const = default;
+};
+std::vector<ObjectPlace> object_places(mech3::MenuScreen* s) {
+  std::vector<ObjectPlace> places;
+  for (ztwod::Object2D* o = s->head; o; o = o->next) {
+    if (const ztwod::Rect* r = o->get_rect()) places.push_back({r->left, r->top, r->right, r->bottom});
+    else places.push_back({o->get_x(), o->get_y(), o->get_x(), o->get_y()});
+  }
+  return places;
+}
+// The widest right edge of a screen's objects (its rect or its point).
+int32_t rightmost(const std::vector<ObjectPlace>& places) {
+  int32_t right = 0;
+  for (const ObjectPlace& p : places) right = std::max(right, p.right);
+  return right;
+}
+
+// The shipped images, each fetch its own texture of the image's size: each
+// option page binds its own copy of the same BACKGROUND, and a test of which
+// one is the menu background source tells them apart by pointer.
+struct DistinctImageHost : BoxHost {
+  zimg::Texture* image_get(const char* n) override {
+    zimg::Texture* shipped = n && *n ? zimg::fetch_image(n) : nullptr;
+    return shipped ? image_new(shipped->width, shipped->height) : nullptr;
+  }
+  zimg::Texture* image_release(zimg::Texture*) override { return nullptr; }
+  void image_path(const char*) override {}
+  void texture_free(zimg::Texture*) override {}
+  zimg::Texture* image_new(int32_t w, int32_t h) override {
+    auto* t = static_cast<zimg::Texture*>(std::calloc(1, sizeof(zimg::Texture)));
+    t->flags = 1, t->width = static_cast<int16_t>(w), t->height = static_cast<int16_t>(h), t->width_again = t->width;
+    t->pixel_count = w * h;
+    t->pixels = std::calloc(static_cast<size_t>(w) * h, 2);
+    return t;
+  }
+};
+
+// Each option page's own backdrop and the menu background source while it shows.
+struct PageBackdrop {
+  const zimg::Texture* backdrop = nullptr;
+  const zimg::Texture* source = nullptr;
+  bool baked = false;  // FastMenu baked the page into one still picture, hiding the live source (#552)
+};
+
 struct OptionsPlace {
+  // The walk through every page (walk_all_pages): game options, upgrades,
+  // game options again, graphics and audio, game options, controls, game
+  // options, then RESUME to the mission.
+  PageBackdrop game, upgrades_page, game_after_upgrades, gfx, game_after_gfx, controls, game_after_controls;
+  bool resumed = false;
+  const zimg::Texture* source_after_resume = nullptr;
+  const zimg::Texture* source_after_teardown = nullptr;
   int32_t game_origin = -1, gfx_origin = -1;
   int32_t accept[4] = {}, resolution[4] = {};
   bool sensitivity = false, upgrades = false;  // ours on the game options: bound
   int32_t upgrades_origin = -1;                // the UPGRADES page, reached from them and left by BACK
+  std::vector<ObjectPlace> game_objects, gfx_objects, upgrades_objects;  // every object on each page
 };
-OptionsPlace c1m1_options_place(int32_t mode) {
+// `keep_wide_menus` leaves wide_menus (and any_resolution) on, as players have
+// them by default, with MW3_MENU_WIDE as `menu_wide_env`; otherwise the menus'
+// 4:3 frame is pinned with wide_menus off. `walk_all_pages` loads the shipped
+// images (DistinctImageHost) and walks every page and back to the mission,
+// recording each page's backdrop and the menu background source. With
+// `quit_on_gfx` it stops on Graphics & Audio instead and tears the engine down
+// with that page still on top. `fast_menu` runs with FastMenu (-seasick), which
+// bakes each page unless the screen reports the HD menu background ready
+// (`hd_ready`, #552).
+OptionsPlace c1m1_options_place(int32_t mode, bool keep_wide_menus = false, const char* menu_wide_env = nullptr,
+                                bool walk_all_pages = false, bool quit_on_gfx = false, bool fast_menu = false,
+                                bool hd_ready = false) {
   OptionsPlace out;
-  // The 4:3 menus' frame is what this pins (wide menus, on by default, off).
-  const bool wide = zfix::options().wide_menus;
-  zfix::options().wide_menus = false;
+  ScopedMenuWideEnv wide_env(menu_wide_env);
+  const zfix::Options saved_fix = zfix::options();
+  zfix::options().wide_menus = keep_wide_menus;
+  if (keep_wide_menus) zfix::options().any_resolution = true;
   SavedMounts keep;
   zutl::mounts() = zutl::Mounts{};
   zutl::mount(MW3_GAME_DIR);
-  zutl::set_write_dir(temp_dir("options_place_write"));
+  if (walk_all_pages) zutl::mount(std::string(MW3_GAME_DIR) + "/zbd");
+  const std::string dir = temp_dir("options_place_write");
+  zutl::set_write_dir(dir);
+  if (keep_wide_menus) {  // the saved InGameVMode, as regedit writes it (the menus' mode is taken from it at the start)
+    char text[256];
+    std::snprintf(text, sizeof text,
+                  "Windows Registry Editor Version 5.00\r\n\r\n"
+                  "[HKEY_CURRENT_USER\\Software\\MicroProse\\MechWarrior 3\\1.0]\r\n"
+                  "\"InGameVMode\"=dword:%08x\r\n", mode);
+    std::FILE* f = std::fopen((dir + "/settings.reg").c_str(), "wb");
+    std::fputc(0xff, f), std::fputc(0xfe, f);
+    for (const char* c = text; *c; ++c) std::fputc(*c, f), std::fputc(0, f);
+    std::fclose(f);
+  }
+  platform::RegFile settings(dir + "/settings.reg");
   mech3::reset_states();
   reset_process_state();
   mech3::missions() = mech3::Missions{};
@@ -26303,16 +27234,23 @@ OptionsPlace c1m1_options_place(int32_t mode) {
   FakeWindow window;
   FakeAlert alert;
   FakeClock clock;
-  FakeScreen screen;
+  struct HdScreen : FakeScreen {
+    bool hd_ready = false;
+    bool hd_menu_background_ready() const override { return hd_ready; }
+  } screen;
+  screen.hd_ready = hd_ready;
   platform::SilentSoundOutput sound;
   mech3::MountFiles files;
   mech3::Platform p;
   p.window = &window, p.alert = &alert, p.clock = &clock, p.movie_clock = &fast_movie_clock(), p.screen = &screen, p.sound = &sound, p.files = &files;
   p.input = &keys;
+  if (keep_wide_menus) p.settings = &settings;
   {
-    mech3::GameEngine engine(p, "mech3.exe -nofmv");
+    mech3::GameEngine engine(p, fast_menu ? "mech3.exe -nofmv -seasick" : "mech3.exe -nofmv");
     engine.quiet = true;
-    BoxHost host;
+    BoxHost plain_host;
+    DistinctImageHost image_host;
+    BoxHost& host = walk_all_pages ? image_host : plain_host;
     host.e = &engine;
     ztwod::set_host(&host);
     mech3::Mech3App app(&engine);
@@ -26328,27 +27266,58 @@ OptionsPlace c1m1_options_place(int32_t mode) {
       const ztwod::Rect* r = c.get_rect();
       o[0] = r->left, o[1] = r->top, o[2] = r->right, o[3] = r->bottom;
     };
+    auto backdrop_of = [](mech3::MenuScreen* s) {
+      const bool baked = !s->background.owner;  // the bake takes the live background off the page
+      return PageBackdrop{s->background.image, zrndr::menu_background_source(), baked};
+    };
     engine.on_present = [&](int) {
       zgame::State* now = app.current();
       ++frames;
+      if (now == &st.core && step == 8) {  // back in the mission after RESUME
+        out.resumed = true;
+        out.source_after_resume = zrndr::menu_background_source();
+        step = 3;
+        return;
+      }
       if (now == &st.core) {
         ++core;
         if (core == 5) keys.key(1, true);  // Escape
         if (core == 6) keys.key(1, false);
         return;
       }
-      if (now == &st.pause && step == 0) {
+      if (now == &st.pause && (step == 0 || step == 7)) {
         auto* ps = dynamic_cast<mech3::PauseScreen*>(engine.screen_of(st.pause.screen_));
-        if (ps) ps->on_button(mech3::PauseScreen::kOptions, 0, 0), step = 1;
+        if (ps && step == 0) ps->on_button(mech3::PauseScreen::kOptions, 0, 0), step = 1;
+        else if (ps) ps->on_button(mech3::PauseScreen::kResume, 0, 0), step = 8;
         return;
       }
       auto* os = dynamic_cast<mech3::OptionsState*>(now);
       if (!os) return;
       mech3::MenuScreen* scr = engine.screen_of(os->screen_);
-      if (os->kind == mech3::OptionsState::kGame && step == 1) {
+      if (walk_all_pages && os->kind == mech3::OptionsState::kGame && step == 4) {
         auto* g = dynamic_cast<mech3::GameOptionsScreen*>(scr);
         if (!g) return;
+        out.game_after_gfx = backdrop_of(g);
+        g->controls.on_left_up();
+        step = 5;
+      } else if (walk_all_pages && os->kind == mech3::OptionsState::kControls && step == 5) {
+        auto* c = dynamic_cast<mech3::ControlsScreen*>(scr);
+        if (!c) return;
+        out.controls = backdrop_of(c);
+        c->accept.on_left_up();
+        step = 6;
+      } else if (walk_all_pages && os->kind == mech3::OptionsState::kGame && step == 6) {
+        auto* g = dynamic_cast<mech3::GameOptionsScreen*>(scr);
+        if (!g) return;
+        out.game_after_controls = backdrop_of(g);
+        g->back.on_left_up();
+        step = 7;
+      } else if (os->kind == mech3::OptionsState::kGame && step == 1) {
+        auto* g = dynamic_cast<mech3::GameOptionsScreen*>(scr);
+        if (!g) return;
+        out.game = backdrop_of(g);
         out.game_origin = g->origin_x;
+        out.game_objects = object_places(g);
         rect(g->accept, out.accept);
         out.sensitivity = g->has_sensitivity, out.upgrades = g->has_upgrades;
         if (g->has_upgrades) g->upgrades.on_left_up(), step = 10;
@@ -26356,24 +27325,30 @@ OptionsPlace c1m1_options_place(int32_t mode) {
       } else if (os->kind == mech3::OptionsState::kUpgrades && step == 10) {
         auto* u = dynamic_cast<mech3::UpgradesScreen*>(scr);
         if (!u) return;
+        out.upgrades_page = backdrop_of(u);
         out.upgrades_origin = u->origin_x;
+        out.upgrades_objects = object_places(u);
         u->back.on_left_up();
         step = 11;
       } else if (os->kind == mech3::OptionsState::kGame && step == 11) {
         auto* g = dynamic_cast<mech3::GameOptionsScreen*>(scr);
         if (!g) return;
+        out.game_after_upgrades = backdrop_of(g);
         g->gfx_audio.on_left_up();
         step = 2;
       } else if (os->kind == mech3::OptionsState::kGfxAudio && step == 2) {
         auto* g = dynamic_cast<mech3::GfxAudioScreen*>(scr);
         if (!g) return;
+        out.gfx = backdrop_of(g);
         out.gfx_origin = g->origin_x;
+        out.gfx_objects = object_places(g);
         rect(g->resolution, out.resolution);
-        step = 3;
+        if (walk_all_pages && !quit_on_gfx) g->back.on_left_up(), step = 4;
+        else step = 3;
       }
     };
     CountingPump pump;
-    pump.limit = 900;
+    pump.limit = walk_all_pages ? 1500 : 900;
     pump.stop = [&] { return step == 3; };
     app.run(pump);
     mech3::missions().cleanup(false);
@@ -26382,11 +27357,12 @@ OptionsPlace c1m1_options_place(int32_t mode) {
     mech3::set_app(nullptr);
     ztwod::set_host(nullptr);
   }
+  out.source_after_teardown = zrndr::menu_background_source();
   zrdr::close_archives(true);
   mech3::reset_states();
   reset_process_state();
   mech3::options() = mech3::Options{};
-  zfix::options().wide_menus = wide;
+  zfix::options() = saved_fix;
   return out;
 }
 }  // namespace
@@ -26395,36 +27371,13 @@ OptionsPlace c1m1_options_place(int32_t mode) {
 // in a mission at 16:9 with the wide menus: each screen's canvas, origin and
 // its ACCEPT's rect, and the controls' DEFAULT buttons.
 namespace {
-struct ScopedMenuWideEnv {
-  std::string saved_value;
-  bool had_saved = false;
-  explicit ScopedMenuWideEnv(const char* value) {
-    if (const char* current = std::getenv("MW3_MENU_WIDE")) {
-      had_saved = true;
-      saved_value = current;
-    }
-    set(value);
-  }
-  void set(const char* value) {
-#if defined(_WIN32)
-    _putenv_s("MW3_MENU_WIDE", value ? value : "");
-#else
-    if (value)
-      setenv("MW3_MENU_WIDE", value, 1);
-    else
-      unsetenv("MW3_MENU_WIDE");
-#endif
-  }
-  ~ScopedMenuWideEnv() { set(had_saved ? saved_value.c_str() : nullptr); }
-};
-
 struct ControlsTrip {
   int32_t game_w = -1, game_origin = -1, ctl_w = -1, ctl_origin = -1;
   int32_t game_accept[4] = {}, ctl_accept[4] = {}, ctl_reset[4] = {};
   int32_t ctl_bg_w = -1, ctl_bg_x = -1, game_bg_w = -1;  // the backgrounds' image widths, the controls' x
 };
-ControlsTrip c1m1_controls_trip(int32_t mode, bool wide) {
-  ScopedMenuWideEnv wide_env("1");
+ControlsTrip c1m1_controls_trip(int32_t mode, bool wide, const char* menu_wide_env = "1") {
+  ScopedMenuWideEnv wide_env(menu_wide_env);
   ControlsTrip out;
   const zfix::Options saved_fix = zfix::options();
   zfix::options().any_resolution = true;
@@ -26580,6 +27533,151 @@ TEST(mission_c1m1_options_from_the_pause_keep_the_menus_frame_headless) {
   EXPECT(v5.accept[2] > 0 || v5.accept[0] > 0);
 }
 
+// Issue 519: with players' default settings (wide_menus on, MW3_MENU_WIDE
+// unset: the owner's 4:3 menus), the option pages a mission builds at its own
+// wide mode are shown on the menus' 640x480 canvas, so they must be laid out
+// for that canvas: every object where it is at mode 5, at 16:9 and 21:9 alike.
+// With MW3_MENU_WIDE=1 the menus' canvas is the mission's, and the pages
+// spread over it as before.
+TEST(mission_c1m1_options_from_the_pause_4x3_by_default_headless) {
+  if (!have_game()) return;
+  const OptionsPlace v5 = c1m1_options_place(5, true);
+  EXPECT(!v5.game_objects.empty() && !v5.gfx_objects.empty());
+  EXPECT(v5.accept[2] > 0 && v5.accept[2] <= 640);
+  for (const int32_t mode : {13, 17}) {
+    const OptionsPlace v = c1m1_options_place(mode, true);
+    std::printf("default options from the pause at mode %d: ACCEPT right %d (mode 5: %d), rightmost %d %d %d\n",
+                mode, v.accept[2], v5.accept[2], rightmost(v.game_objects), rightmost(v.gfx_objects),
+                rightmost(v.upgrades_objects));
+    EXPECT(v.game_objects == v5.game_objects);
+    EXPECT(v.gfx_objects == v5.gfx_objects);
+    EXPECT(v.upgrades_objects == v5.upgrades_objects);
+    // The controls page, reached the same way: its canvas, ACCEPT and DEFAULT as at 640x480.
+    const ControlsTrip c = c1m1_controls_trip(mode, true, nullptr);
+    std::printf("default controls from the pause at mode %d: canvas %d ACCEPT right %d MOUSE DEFAULT right %d\n", mode,
+                c.ctl_w, c.ctl_accept[2], c.ctl_reset[2]);
+    EXPECT(c.game_w == 640 && c.ctl_w == 640 && c.game_accept[2] == 431 && c.ctl_accept[2] == 430 &&
+           c.ctl_reset[2] == 45);
+  }
+  // The legacy wide menus: spread over the 853 canvas, as before.
+  const OptionsPlace wide = c1m1_options_place(13, true, "1");
+  std::printf("MW3_MENU_WIDE=1 options from the pause at mode 13: ACCEPT right %d, rightmost %d %d %d\n",
+              wide.accept[2], rightmost(wide.game_objects), rightmost(wide.gfx_objects),
+              rightmost(wide.upgrades_objects));
+  EXPECT(wide.accept[2] == 644);
+  EXPECT(wide.gfx_objects != v5.gfx_objects && rightmost(wide.gfx_objects) > 640);
+  EXPECT(wide.upgrades_objects.empty() || wide.upgrades_objects != v5.upgrades_objects);
+}
+
+// Issue 519: the option pages reached from the main menu borrow its image, so
+// their show and drop leave the main menu's HD background source alone: once
+// the main menu's option screens are built (main_menu_background registers it),
+// OPTIONS, GRAPHICS & AUDIO, BACK, BACK keep it registered, back at the main
+// menu too.
+TEST(main_menu_options_keep_the_main_menu_background_source_headless) {
+  if (!have_game()) return;
+  W40Setup w("519_main_menu_backdrop");
+  // A texture for every named image (no archive holds them loaded at the main
+  // menu here), so the main menu has an image to lend.
+  struct AnyImageHost : DistinctImageHost {
+    zimg::Texture* image_get(const char* n) override { return n && *n ? image_new(640, 480) : nullptr; }
+  } image_host;
+  int stage = 0;
+  const zimg::Texture* at_main = nullptr;
+  const zimg::Texture* on_game = nullptr;
+  const zimg::Texture* on_gfx = nullptr;
+  const zimg::Texture* game_again = nullptr;
+  const zimg::Texture* back_at_main = nullptr;
+  auto walk = [&](mech3::GameEngine& engine, mech3::Mech3App& app) {
+    auto* os = dynamic_cast<mech3::OptionsState*>(app.current());
+    if (stage == 0 && at_main_menu(app)) {
+      at_main = mech3::main_menu()->background.image;  // what its borrowers register (main_menu_background)
+      const_cast<mech3::MainMenu*>(mech3::main_menu())->buttons[mech3::MainMenuButton::kOptions].on_left_up();
+      stage = 1;
+    } else if (stage == 1 && os && os->kind == mech3::OptionsState::kGame) {
+      auto* g = dynamic_cast<mech3::GameOptionsScreen*>(engine.screen_of(os->screen_));
+      if (!g) return false;
+      on_game = zrndr::menu_background_source();
+      g->gfx_audio.on_left_up();
+      stage = 2;
+    } else if (stage == 2 && os && os->kind == mech3::OptionsState::kGfxAudio) {
+      on_gfx = zrndr::menu_background_source();
+      os->escape();  // back to the game options
+      stage = 3;
+    } else if (stage == 3 && os && os->kind == mech3::OptionsState::kGame) {
+      game_again = zrndr::menu_background_source();
+      os->escape();  // back to the main menu
+      stage = 4;
+    } else if (stage == 4 && at_main_menu(app)) {
+      back_at_main = zrndr::menu_background_source();
+      return true;
+    }
+    return false;
+  };
+  w40_run(w.dir, nullptr, nullptr, walk, nullptr, &image_host);
+  EXPECT(stage == 4);
+  EXPECT(at_main != nullptr);
+  EXPECT(on_game == at_main && on_gfx == at_main && game_again == at_main);
+  EXPECT(back_at_main == at_main);
+}
+
+// Issue 519: in a mission there is no main menu to register the menu
+// background source (Engine::main_menu_background), so the live GPU menu
+// never recognized the option pages' backdrop and drew no HD background. Each
+// page registers its own backdrop while it shows (its own copy: four textures,
+// one picture) and drops it when it leaves, the page below registering its own
+// again; after RESUME, and once the screens are freed, nothing is left registered.
+TEST(mission_c1m1_options_background_source_headless) {
+  if (!have_game()) return;
+  const OptionsPlace v = c1m1_options_place(13, true, nullptr, true);
+  auto shows_own = [](const PageBackdrop& page) { return page.backdrop && page.source == page.backdrop; };
+  std::printf("background source: game %d, upgrades %d, game %d, gfx %d, game %d, controls %d, game %d; resumed %d, after %p, teardown %p\n",
+              shows_own(v.game), v.upgrades_page.backdrop ? shows_own(v.upgrades_page) : -1,
+              v.upgrades_page.backdrop ? shows_own(v.game_after_upgrades) : -1,
+              shows_own(v.gfx), shows_own(v.game_after_gfx), shows_own(v.controls), shows_own(v.game_after_controls), v.resumed,
+              static_cast<const void*>(v.source_after_resume), static_cast<const void*>(v.source_after_teardown));
+  EXPECT(shows_own(v.game) && shows_own(v.gfx) && shows_own(v.controls));
+  EXPECT(shows_own(v.game_after_gfx) && shows_own(v.game_after_controls));
+  if (v.upgrades_page.backdrop) EXPECT(shows_own(v.upgrades_page) && shows_own(v.game_after_upgrades));
+  EXPECT(v.game.backdrop != v.gfx.backdrop && v.game.backdrop != v.controls.backdrop);
+  EXPECT(v.resumed && v.source_after_resume == nullptr && v.source_after_teardown == nullptr);
+}
+
+// Ours (issue 519): quitting with an in-mission options page still on top frees
+// its backdrop with the screens, so the engine clears the menu background
+// source as it deletes them; nothing is left pointing at the freed picture.
+TEST(mission_c1m1_options_quit_on_a_page_clears_the_background_source_headless) {
+  if (!have_game()) return;
+  const OptionsPlace v = c1m1_options_place(13, true, nullptr, true, true);
+  const bool gfx_was_the_source = v.gfx.backdrop && v.gfx.source == v.gfx.backdrop;
+  std::printf("quit on gfx: source was its backdrop %d, after teardown %p\n", gfx_was_the_source,
+              static_cast<const void*>(v.source_after_teardown));
+  EXPECT(gfx_was_the_source);
+  EXPECT(v.source_after_teardown == nullptr);
+}
+
+// Ours (issue 519 with #552): with FastMenu on and the HD menu background
+// ready, the in-mission option pages aren't baked, so each stays live with its
+// own backdrop registered as the source; with HD not ready they keep the
+// original bake.
+TEST(mission_c1m1_options_fast_menu_keep_the_hd_background_headless) {
+  if (!have_game()) return;
+  const OptionsPlace hd = c1m1_options_place(13, true, nullptr, true, false, true, true);
+  const OptionsPlace baked = c1m1_options_place(13, true, nullptr, true, false, true, false);
+  auto live_own = [](const PageBackdrop& page) {
+    return page.backdrop && page.source == page.backdrop && !page.baked;
+  };
+  std::printf("fast menu, hd ready: game %d, gfx %d, game %d, controls %d, game %d; resumed %d; "
+              "hd not ready baked: game %d, gfx %d\n",
+              live_own(hd.game), live_own(hd.gfx), live_own(hd.game_after_gfx), live_own(hd.controls),
+              live_own(hd.game_after_controls), hd.resumed, baked.game.baked, baked.gfx.baked);
+  EXPECT(live_own(hd.game) && live_own(hd.gfx) && live_own(hd.controls));
+  EXPECT(live_own(hd.game_after_gfx) && live_own(hd.game_after_controls));
+  EXPECT(hd.resumed && hd.source_after_resume == nullptr && hd.source_after_teardown == nullptr);
+  // Controls keeps its background in the list when baked (as Mech3.exe does), so only these two show it.
+  EXPECT(baked.game.baked && baked.gfx.baked);
+}
+
 // Ours (16:9 menus, wide_menus with any_resolution; resolution.md): at mode
 // 13 (853x480) the menu screens spread over the canvas by their groups.
 // Off, then on: main menu, CREDITS and back, OPTIONS, BACK (the second
@@ -26597,6 +27695,10 @@ struct WideMenus {
   int32_t campaign = -1, credits = -1, credits_line = -1, accept = -1, gfx = -1, level = -1;
   int32_t lines_w = -1, lines_x = -1, width = -1, width_after = -1;
   int32_t still_w = 0;  // the main menu's baked picture (FastMenu), 0 none
+  int32_t options_still_w = 0;  // ours (#552): also check the original OPTIONS bake when HD is off
+  bool main_background = false, options_background = false, background_still = false;  // ours (#552)
+  bool main_baked = false, options_baked = false, ripples_still = false;  // ours (#552)
+  bool restores_clear = false;  // ours (#552): live layers must not erase from a low-res grab
   int32_t gfx_accept = -1, gfx_resolution = -1, shadows_value = -1;  // the value: from its cycle
   int32_t ctl_accept = -1, ctl_reset = -1, ctl_keys = -1, ctl_lines_w = -1;
   int32_t popup_bar = -1, popup_label_dx = -1, popup_label_dy = -1;  // the load/save popup's name bar, its label from it
@@ -26621,8 +27723,19 @@ struct WideMenus {
   std::vector<std::pair<int32_t, int32_t>> mp_ripples;  // the multiplayer screens' ripple buttons: the ripple less the button's place
   int32_t tm_ok = -1, tm_backdrop = -1;  // the new team's dialog
 };
-WideMenus wide_menus_run(bool wide, int32_t frame_width = 0, int32_t frame_height = 0, bool fast = false) {
-  ScopedMenuWideEnv wide_env("1");
+// Ours (#552): test the real blits used by HD presentation, not just the image stored on the screen.
+// A baked picture can retain that image pointer while never drawing the source again.
+bool menu_frame_has_background(const mech3::GameEngine& engine, const mech3::MainMenu* menu) {
+  const zimg::Texture* source = zrndr::menu_background_source();
+  if (!menu || !source || source != menu->background.image) return false;
+  const auto& blits = zrndr::menu_background_blits();
+  int64_t area = 0;
+  for (const auto& blit : blits) area += int64_t(blit.width) * blit.height;
+  return !blits.empty() && area == int64_t(engine.buffer_width()) * engine.buffer_height();
+}
+WideMenus wide_menus_run(bool wide, int32_t frame_width = 0, int32_t frame_height = 0, bool fast = false,
+                        const char* menu_wide = "1", bool hd_background = false) {
+  ScopedMenuWideEnv wide_env(menu_wide);
   WideMenus out;
   SavedMounts keep;
   zutl::mounts() = zutl::Mounts{};
@@ -26656,7 +27769,12 @@ WideMenus wide_menus_run(bool wide, int32_t frame_width = 0, int32_t frame_heigh
   FakeWindow window;
   FakeAlert alert;
   FakeClock clock;
-  FakeScreen screen;
+  // Ours (#552): control presenter admission; shipped images still use the real blitter.
+  struct MenuOutput : FakeScreen {
+    bool hd_ready = false;
+    bool hd_menu_background_ready() const override { return hd_ready; }
+  } screen;
+  screen.hd_ready = hd_background;
   platform::SilentSoundOutput sound;
   mech3::MountFiles files;
   mech3::Platform p;
@@ -26811,6 +27929,18 @@ WideMenus wide_menus_run(bool wide, int32_t frame_width = 0, int32_t frame_heigh
         auto* os = dynamic_cast<mech3::OptionsState*>(now);
         auto* g = os ? dynamic_cast<mech3::GameOptionsScreen*>(engine.screen_of(os->screen_)) : nullptr;
         if (!g) return;
+        // Ours (#552): cached background blits last two frames. Wait past them so a bake cannot pass.
+        if (++wait <= 4) return;
+        wait = 0;
+        out.options_background = menu_frame_has_background(engine, mm);
+        out.options_still_w = g->still.image ? g->still.image->width : 0;
+        out.options_baked = g->behind && g->still.image && g->static_bg == g->still.image &&
+                            !g->background.owner && g->back.stashed;
+        out.restores_clear = !g->static_bg && !g->behind;
+        if (fast) {
+          g->back.restart_ripple();
+          out.ripples_still = !g->back.rippling;
+        }
         out.width = engine.buffer_width();
         out.accept = g->accept.get_rect()->left;
         out.gfx = g->gfx_audio.get_rect()->left;
@@ -26856,7 +27986,19 @@ WideMenus wide_menus_run(bool wide, int32_t frame_width = 0, int32_t frame_heigh
         mech3::options().in_game_vmode = 5;  // 640x480 picked in the menus (GRAPHICS' ACCEPT): for the next start
         g->back.on_left_up();
         stage = 2;
-      } else if (stage == 2 && now == &st.main && mm && ++wait > 3) {
+      } else if (stage == 2 && now == &st.main && mm && ++wait > 4) {
+        out.main_background = menu_frame_has_background(engine, mm);
+        out.background_still = mm->background.moving == 0 && !mm->title.image;
+        out.restores_clear = out.restores_clear && !mm->static_bg && !mm->behind;
+        out.main_baked = mm->behind && mm->still.image && mm->static_bg == mm->still.image &&
+                         !mm->background.owner && mm->buttons[mech3::MainMenuButton::kOptions].stashed &&
+                         (mm->still.flags & ztwod::kManaged) != 0;
+        if (fast) {
+          for (mech3::MainMenuButton& button : mm->buttons) {
+            button.restart_ripple();
+            out.ripples_still = out.ripples_still && !button.rippling;
+          }
+        }
         out.campaign = mm->buttons[mech3::MainMenuButton::kNewCampaign].get_rect()->left;
         out.credits = mm->buttons[mech3::MainMenuButton::kCredits].get_rect()->left;
         out.credits_line = mm->buttons[mech3::MainMenuButton::kCredits].line.get_x();
@@ -27327,6 +28469,37 @@ TEST(menus_wide_with_fast_menu_bake_after_the_layout_headless) {
   EXPECT(fast.ctl_accept == on.ctl_accept && fast.ctl_lines_w == on.ctl_lines_w && fast.ctl_keys == on.ctl_keys);
   EXPECT(fast.pil_accept == on.pil_accept && fast.pil_lines_w == on.pil_lines_w && fast.games_up == on.games_up);
   EXPECT(fast.cr_lines_w == on.cr_lines_w && fast.cr_back == on.cr_back);
+}
+
+// Ours (#552): wait past cached blits on the actual main/OPTIONS frames. A baked picture cannot
+// provide these source matches. Exercise the default centered 4:3 layout and MW3_MENU_WIDE=1.
+TEST(menus_fast_menu_hd_background_headless) {
+  if (!have_game()) return;
+  const char* layouts[] = {nullptr, "1"};
+  for (const char* layout : layouts) {
+    const WideMenus fast = wide_menus_run(true, 0, 0, true, layout, true);
+    const int32_t width = layout ? 853 : 640;
+    EXPECT(fast.width == width && fast.width_after == width);
+    EXPECT(fast.still_w == 0 && fast.options_still_w == 0 && fast.restores_clear);
+    EXPECT(fast.main_background);
+    EXPECT(fast.options_background);
+    EXPECT(fast.background_still && fast.ripples_still);
+  }
+}
+
+// Ours (#552): without HD admission both screens must retain the original snapshot, removal and
+// managed redraw behavior. This catches an unconditional bake removal even when the HD test passes.
+TEST(menus_fast_menu_without_hd_still_bakes_headless) {
+  if (!have_game()) return;
+  const char* layouts[] = {nullptr, "1"};
+  for (const char* layout : layouts) {
+    const WideMenus fast = wide_menus_run(true, 0, 0, true, layout, false);
+    const int32_t width = layout ? 853 : 640;
+    EXPECT(fast.still_w == width && fast.options_still_w == width);
+    EXPECT(fast.main_baked && fast.options_baked && !fast.restores_clear);
+    EXPECT(!fast.main_background && !fast.options_background);
+    EXPECT(fast.background_still && fast.ripples_still);
+  }
 }
 
 TEST(menus_wide_spread_by_their_groups_headless) {

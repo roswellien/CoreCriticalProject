@@ -60,6 +60,7 @@
 #include "gamez/zutil/ztimer.h"
 #include "gamez/zweapon/zweapon.h"
 #include "gamez/zentity/zent_init.h"
+#include "mech3/replay_hooks.h"
 #include "mech3/cheats.h"
 #include "mech3/cockpit_sound.h"
 #include "mech3/landmines.h"
@@ -445,6 +446,12 @@ struct WiredPlayerHooks : PlayerHooks {
     return d && d->skins ? static_cast<int32_t>(d->skins->skins.size()) : 0;
   }
   Handle dfn_skin(Handle dfn, int32_t i) override { return e->handle_of(as<MechDfn>(dfn)->skins->skins[i]); }
+  Handle roster_slot_skin(Handle slot, Handle definition) override {
+    if (!slots.count(slot)) return PlayerHooks::roster_slot_skin(slot, definition);
+    const MechDfn* d = as<MechDfn>(definition);
+    if (!d || !d->skins) return 0;
+    return e->handle_of(as<GameSlot>(slot)->selected_skin(*d->skins));
+  }
   int32_t mech_index(const char* name) override { return mech3::mech_index(name); }
   Handle znet_find(int32_t id) override { return e->handle_of(znet::find(id)); }
   Handle net_object(Handle o) override { return e->handle_of(dynamic_cast<ai::AiNet*>(as<znet::Object>(o))); }
@@ -755,6 +762,12 @@ WiredPlayerHooks g_player_hooks;
 }  // namespace
 
 void program_launch_lancemates() { launch_lancemates(); }
+// The mission's synthetic launch slot only exposes the old numeric fields.
+Skin* program_selected_launch_skin(const SkinSet& skins) {
+  const GameEngine* engine = g_player_hooks.e;
+  const Pilot* pilot = engine && engine->launch().keep_pilot ? current_pilot() : nullptr;
+  return pilot && pilot->current ? pilot->current->slot.selected_skin(skins) : nullptr;
+}
 void program_action_lineup(bool launch) { action_lineup(launch); }
 void* program_launch_campaign() { return g_player_hooks.e ? launch_campaign(g_player_hooks.e) : nullptr; }
 
@@ -1819,7 +1832,30 @@ struct WiredMissionHooks : MissionHooks {
   // back by zSave); the debug start has no game.
   uint8_t game_saved() override {
     Pilot* p = e->launch().keep_pilot ? current_pilot() : nullptr;
-    return p && p->current && p->current->restore() ? 1 : 0;
+    if (!p || !p->current || !p->current->restore()) return 0;
+    if (auto* game = dynamic_cast<CampaignGame*>(p->current)) {
+      auto apply = [](void* mech, const GameSlot& slot) {
+        if (!mech || program_mech_roster(mech) != slot.mech) return;
+        const MechDfn* dfn = mech3::mech_dfn(slot.mech);
+        if (dfn && dfn->skins) set_mech_skin(mech, slot.selected_skin(*dfn->skins));
+      };
+      apply(mech_mission_player(), game->slot);
+      int32_t count = 0;
+      const AiMechMade* mechs = mission_ai_mechs(&count);
+      ai::AivRecord record;
+      for (int32_t i = 1; i < game->slot_count(); ++i) {
+        const GameSlot* slot = game->slot_at(i);
+        const char* name = nullptr;
+        if (!slot || slot->mech < 0 || !record.read(slot->x14, &name) || !name) continue;
+        for (int32_t j = 0; j < count; ++j) {
+          if (mechs[j].name && std::strcmp(mechs[j].name, name) == 0) {
+            apply(mechs[j].mech, *slot);
+            break;
+          }
+        }
+      }
+    }
+    return 1;
   }
   void fn_484270(int32_t) override { mech3::mech_types_open(); }  // 0x00484270: mechlib and the voices
   // 0x00413e60, the mechs' set-up: the hit factors by the network flag
@@ -2516,8 +2552,10 @@ void wire_mission_hooks(GameEngine* e) {
   net_set_launch_game([](NetLaunchGame* out) {  // the network launch's (0x0046da80): slot 0 is +0x20 (0x00437800)
     MultiplayerGame* g = net_debug_game();
     if (!g) return false;
-    out->loadout = g->slot.config, out->skin = g->slot.skin;
+    out->loadout = g->slot.config, out->skin = 0;
     out->unlimited_ammo = g->b8d != 0, out->outside_view = g->b8e != 0;
+    out->skin_selection = g->net_skin_selection;
+    out->skin_choice = g->slot.skin_choice;
     return true;
   });
 }
@@ -2526,6 +2564,7 @@ void wire_mission_hooks(GameEngine* e) {
 // addition standing in for the briefing's Launch button) the Core state.
 void GameEngine::missions_start(uint32_t list) {
   if (list != 0x6098d0) return Engine::missions_start(list);
+  if (ReplayHooks* replay = replay_hooks()) replay->scene_load_enter();
   platform::loading::Session loading("mission-load", "Loading mission");
   Missions& m = missions();
   // zEntity's list: emptied by the last cleanup (0x0049dc40) but for the
@@ -2555,7 +2594,7 @@ void GameEngine::missions_start(uint32_t list) {
   zvid::producer_mission_changed(identity);
   if (auto *render = platform_parts().render) {
     platform::loading::Phase phase("renderer-mission-preparation");
-    render->mission_changed(identity);
+    render->mission_scene_changed(identity, !m.failed);
   }
   zcls::Node* cam = mission_node(*this, camera_);
   if (launch_.active && launch_.have_pos && cam) {  // as the debug viewer places it (render.md section 0)
@@ -2633,6 +2672,7 @@ void GameEngine::anim_enable(int32_t on) { zeff::anim_enable_save(on); }
 void GameEngine::weapons_set_mode(int32_t v) { zwep::set_network(v); }
 
 void GameEngine::timer_update() {
+  if (photo_mode_ && photo_mode_->update_clock()) return;  // Ours (#781): before any movie/CD or game-clock work.
   movie_cd_pending_step();  // ours (W47): a movie's held-back CD resume
   ztimer::update();
   sync_frame_step(ztimer::state().dt, ztimer::state().total_scaled);

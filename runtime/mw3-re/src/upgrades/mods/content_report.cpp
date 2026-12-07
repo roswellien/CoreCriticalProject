@@ -1,0 +1,1168 @@
+#include "upgrades/mods/content_report.h"
+
+#include <algorithm>
+#include <array>
+#include <cctype>
+#include <cstdio>
+#include <filesystem>
+#include <fstream>
+#include <map>
+#include <optional>
+#include <regex>
+#include <set>
+#include <stdexcept>
+#include <tuple>
+
+#include <nlohmann-json/json.hpp>
+
+#include "gamez/zutil/zutl_path.h"
+#include "mech3/mech_names.h"
+#include "mech3/mod_campaign.h"
+#include "mech3/mods.h"
+#include "upgrades/mods/campaign_entries.h"
+#include "upgrades/mods/content_io.h"
+#include "upgrades/mods/found_worlds.h"
+#include "upgrades/mods/mod_needs.h"
+#include "upgrades/mods/pack_manifest.h"
+#include "upgrades/mods/pack_visuals_selection.h"
+#include "upgrades/update/update.h"
+
+namespace mech3 {
+namespace {
+namespace fs = std::filesystem;
+using Json = nlohmann::json;
+
+// Mod text has no schema length limits. Keep its report representable even when
+// a player authored a very long name; cut only at a UTF-8 character boundary.
+std::string bounded(std::string text, size_t characters) {
+    size_t count = 0;
+    for (size_t i = 0; i < text.size(); ++i) {
+        if ((static_cast<unsigned char>(text[i]) & 0xc0) != 0x80 && count++ == characters) {
+            text.resize(i);
+            break;
+        }
+    }
+    return Json::parse(Json(text).dump(-1, ' ', false, Json::error_handler_t::replace))
+        .get<std::string>();
+}
+
+std::string safe_message(const std::string &message) {
+    // Existing mod warnings may quote arbitrary authored text, including another
+    // machine's paths. Do not just strip this invocation's three folder prefixes.
+    if (message.find('/') != std::string::npos || message.find('\\') != std::string::npos ||
+        message.find(':') != std::string::npos)
+        return "A mod entry could not be used; check its names, files and requirements.";
+    return bounded(message.empty() ? "A mod entry could not be used." : message, 400);
+}
+
+bool display_safe_skin_name(const std::string &name) {
+    // Keep in step with ContentReport.cs CheckDisplaySafety (Windows path rules
+    // even on other hosts). Resolution still uses the unchanged authored name.
+    const auto ascii_letter = [](unsigned char c) {
+        return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
+    };
+    if (!name.empty() && (name[0] == '/' || name[0] == '\\' ||
+        (name.size() >= 2 && ascii_letter(name[0]) && name[1] == ':')))
+        return false;
+    static const std::regex paths(R"([a-zA-Z]:[\\/]|\\\\|file:[\\/]+)",
+                                  std::regex::icase);
+    if (std::regex_search(name, paths))
+        return false;
+    // Decode UTF-8 so Char.IsControl and the regex's Unicode \S agree with .NET.
+    // Manifest strings have already passed JSON's UTF-8 validation.
+    for (size_t i = 0; i < name.size();) {
+        const size_t start = i;
+        const auto lead = static_cast<unsigned char>(name[i++]);
+        unsigned int codepoint = lead;
+        if (lead >= 0xc0) {
+            const int count = lead < 0xe0 ? 1 : lead < 0xf0 ? 2 : 3;
+            codepoint = lead & (0x7f >> (count + 1));
+            for (int j = 0; j < count; ++j)
+                codepoint = (codepoint << 6) | (static_cast<unsigned char>(name[i++]) & 0x3f);
+        }
+        if (codepoint <= 0x1f || (codepoint >= 0x7f && codepoint <= 0x9f))
+            return false;
+        if (start == 0 || name[start - 1] != '/')
+            continue;
+        const auto before_slash = start >= 2 ? static_cast<unsigned char>(name[start - 2]) : 0;
+        const bool allowed_prefix = start >= 2 &&
+            (ascii_letter(before_slash) || (before_slash >= '0' && before_slash <= '9') ||
+             before_slash == '_' || before_slash == ':' || before_slash == '/' ||
+             before_slash == '\\' || before_slash == '-');
+        const bool whitespace = codepoint == ' ' || codepoint == 0xa0 || codepoint == 0x1680 ||
+            (codepoint >= 0x2000 && codepoint <= 0x200a) || codepoint == 0x2028 ||
+            codepoint == 0x2029 || codepoint == 0x202f || codepoint == 0x205f || codepoint == 0x3000;
+        if (!allowed_prefix && !whitespace)
+            return false;
+    }
+    return true;
+}
+
+Json issue(const std::string &code, const std::string &severity, const std::string &message,
+           const std::string &file = "", int line = 0) {
+    Json value = {{"code", code}, {"severity", severity}, {"message", safe_message(message)}};
+    if (!file.empty())
+        value["file"] = file;
+    if (line > 0)
+        value["line"] = line;
+    return value;
+}
+
+struct Source {
+    Json value;
+    PackManifest pack;
+    std::optional<ModInfo> mod;
+    std::vector<CampaignEntry> entries;
+    bool owns_entry = false;
+    bool limited = false;
+    content_io::Budget budget;
+    std::map<std::string, ModCampaign> campaign_cache;
+    size_t mission_rows = 0;
+    using ItemKey = std::tuple<std::string, std::string, std::string, std::string, int>;
+    std::map<std::string, std::map<ItemKey, size_t>> item_index;
+    // Contract 2's visuals.txt selection and contract 4's first-wins bookkeeping.
+    bool selected = true;   // file present: the pack is listed (inventory default: yes)
+    std::string folder_id;  // the pack folder's own spelling, compared exactly with ids
+    struct VisualRecord {
+        std::string category;
+        ItemKey item;        // identity of the (possibly merged) report item
+        std::string binding; // first-wins key; empty for ui, which combines per image
+        bool used;
+        std::string textures;
+    };
+    std::vector<VisualRecord> visual_records;
+    std::set<std::string> models, worlds, missions;
+};
+
+void reject_source_limit(Source &source, const std::string &message) {
+    source.limited = true;
+    source.value["used"] = false;
+    source.value["adds"] = Json::object();
+    source.value["problems"] = Json::array({issue("mod-report-limit", "error", message)});
+    source.owns_entry = false;
+    source.campaign_cache.clear();
+    source.budget.metadata_results.clear();
+    source.item_index.clear();
+    source.visual_records.clear();
+    source.models.clear();
+    source.worlds.clear();
+    source.missions.clear();
+    if (source.mod)
+        source.mod->error = message;
+}
+
+Json source_value(const std::string &id, const std::string &origin, const std::string &location) {
+    return {{"id", bounded(id, 128)},
+            {"name", ""},
+            {"version", ""},
+            {"origin", origin},
+            {"location", location},
+            {"used", true},
+            {"counts_for_multiplayer", false},
+            {"adds", Json::object()},
+            {"ticked_for", Json::array()},
+            {"problems", Json::array()}};
+}
+
+Json &add_item(Source &source, const char *category, const std::string &name,
+               const std::string &title, bool used = true, const std::string &kind = "",
+               const std::string &target = "", int lod = -1) {
+    auto &items = source.value["adds"][category];
+    if (items.is_null())
+        items = Json::array();
+    const Source::ItemKey key{name, title, kind, target, lod};
+    auto &index = source.item_index[category];
+    if (const auto found = index.find(key); found != index.end()) {
+        auto &item = items[found->second];
+        item["used"] = item["used"].get<bool>() || used;
+        return item;
+    }
+    if (items.size() == kContentItemsPerKind)
+        throw content_io::Limit("The source exceeds the 4096 items per kind limit.");
+    Json item = {{"name", bounded(name.empty() ? "invalid-entry" : name, 80)}, {"used", used}};
+    if (!title.empty())
+        item["title"] = bounded(title, 80);
+    if (!kind.empty())
+        item["kind"] = bounded(kind, 40);
+    if (!target.empty())
+        item["target"] = bounded(target, 80);
+    if (lod >= 0)
+        item["lod"] = lod;
+    index.emplace(key, items.size());
+    items.push_back(std::move(item));
+    return items.back();
+}
+
+void mod_problem(Source &source, const char *code, const std::string &message, bool error = false) {
+    if (source.limited)
+        return;
+    source.value["problems"].push_back(
+        issue(code, error ? "error" : "warning", message, "mod.txt"));
+}
+
+template <class T> void unique_rows(std::vector<T> &rows) {
+    std::set<T> seen;
+    rows.erase(std::remove_if(rows.begin(), rows.end(),
+                              [&](const T &row) { return !seen.insert(row).second; }),
+               rows.end());
+}
+
+std::string campaign_key(const std::string &file) {
+    const auto path = fs::u8path(file);
+    // Match campaign_load's rejection before normalizing aliases. An invalid
+    // traversal row must never cache a failure under a valid file's identity.
+    if (file.find("..") != std::string::npos || path.is_absolute() || path.has_root_name())
+        return "invalid:" + file;
+    auto key = content_io::utf8(path.lexically_normal());
+#if defined(_WIN32)
+    key = content_io::lower(key);
+#endif
+    return key;
+}
+
+void prepare_rows(ModInfo &mod) {
+    for (const auto &[kind, count] :
+         std::vector<std::pair<std::string, size_t>>{{"campaign", mod.campaigns.size()},
+                                                     {"world", mod.worlds.size()},
+                                                     {"ia_world", mod.ia_worlds.size()},
+                                                     {"mech", mod.mechs.size()},
+                                                     {"weapon", mod.weapons.size()},
+                                                     {"needs", mod.needs.size()},
+                                                     {"conflicts", mod.conflicts.size()}})
+        if (count > kContentRowsPerKind)
+            throw content_io::Limit("The source exceeds the 1024 " + kind + " rows limit.");
+    std::set<std::string> files;
+    mod.campaigns.erase(std::remove_if(mod.campaigns.begin(), mod.campaigns.end(),
+                                       [&](const std::string &file) {
+                                           return !files.insert(campaign_key(file)).second;
+                                       }),
+                        mod.campaigns.end());
+    unique_rows(mod.worlds);
+    unique_rows(mod.ia_worlds);
+    unique_rows(mod.mechs);
+    unique_rows(mod.weapons);
+    unique_rows(mod.needs);
+    unique_rows(mod.conflicts);
+}
+
+const ModCampaign &report_campaign(Source &source, const std::string &file) {
+    const auto key = campaign_key(file);
+    const auto found = source.campaign_cache.find(key);
+    if (found != source.campaign_cache.end())
+        return found->second;
+    ModCampaign campaign;
+    const auto &mod = *source.mod;
+    try {
+        campaign_load(mod.path, mod.folder, file, &campaign, content_io::kTextLimit,
+                      &source.budget);
+    } catch (const content_io::Limit &) {
+        throw;
+    } catch (const std::system_error &) {
+        campaign.error = "A campaign path cannot be represented by the runtime.";
+    }
+    if (campaign.missions.size() > 16384 - source.mission_rows)
+        throw content_io::Limit("The source exceeds the 16384 total campaign mission rows limit.");
+    source.mission_rows += campaign.missions.size();
+    return source.campaign_cache.emplace(key, std::move(campaign)).first->second;
+}
+
+std::vector<fs::path> report_folders(const fs::path &root, bool required, Json &problems,
+                                  bool *complete = nullptr) {
+    if (complete)
+        *complete = true;
+    std::vector<fs::path> folders;
+    std::error_code error;
+    if (!required && !fs::exists(root, error) && !error)
+        return folders;
+    fs::path normalized_root = root.lexically_normal();
+    while (normalized_root.has_relative_path() && normalized_root.filename().empty())
+        normalized_root = normalized_root.parent_path();
+    if (content_io::is_link(normalized_root)) {
+        if (complete)
+            *complete = false;
+        problems.push_back(issue(
+            "mod-unreadable", "error",
+            complete ? "the pack library cannot be inspected; no pack visuals selected"
+                     : "A content directory is a link."));
+        return folders;
+    }
+    size_t count = 0;
+    for (fs::directory_iterator it(normalized_root, error), end; !error && it != end;
+         it.increment(error)) {
+        if (++count > content_io::kDirectoryLimit) {
+            if (complete)
+                *complete = false;
+            problems.push_back(
+                issue("mod-unreadable", "error", "A content directory exceeds 65536 entries."));
+            // Only the pack library walk asks whether it was complete. A game
+            // start selects no pack visuals from an over-full library, so the
+            // report drops the partial pack list to match. The player's mods
+            // and entries walks keep what they found, as before.
+            if (complete)
+                folders.clear();
+            break;
+        }
+        if (content_io::is_link(it->path()) || it->is_directory(error))
+            folders.push_back(it->path());
+    }
+    if (error) {
+        if (complete)
+            *complete = false;
+        if (required)
+            throw std::runtime_error("the content report pack library is missing or unreadable");
+        problems.push_back(issue("mod-unreadable", "error", "A content directory cannot be read."));
+    }
+    std::sort(folders.begin(), folders.end());
+    return folders;
+}
+
+void read_report_mod(Source &source, const fs::path &folder, bool from_pack) {
+    ModInfo mod;
+    mod.folder = from_pack ? source.pack.id : content_io::utf8(folder.filename());
+    mod.from_pack = from_pack;
+    if (content_io::is_link(folder)) {
+        mod.error = "The mod folder is a link or junction.";
+        mod_problem(source, "mod-unreadable", mod.error, true);
+    } else if (!content_io::utf8(folder, &mod.path) ||
+               !content_io::runtime_path_supported(folder)) {
+        mod.error = "The runtime cannot represent this content path.";
+        mod_problem(source, "mod-path-unrepresentable", mod.error, true);
+    } else
+        try {
+            std::string text;
+            if (!content_io::read_text(folder / "mod.txt", content_io::kTextLimit, &text,
+                                       &mod.error, &source.budget))
+                mod_problem(source, "mod-text-unreadable", mod.error, true);
+            else {
+                // Match discovery: only pack mod.txt has a BOM-aware reader. Tick
+                // and campaign parsing must receive the same bytes as normal startup.
+                if (from_pack && text.compare(0, 3, "\xef\xbb\xbf") == 0)
+                    text.erase(0, 3);
+                mod_parse(text, &mod);
+                prepare_rows(mod);
+            }
+        } catch (const content_io::Limit &error) {
+            mod.error = error.what();
+            reject_source_limit(source, error.what());
+        } catch (const std::system_error &) {
+            mod.error = "The runtime cannot represent a declaration path.";
+            mod_problem(source, "mod-path-unrepresentable", mod.error, true);
+        }
+    if (!mod.error.empty())
+        source.value["used"] = false;
+    source.mod = std::move(mod);
+}
+
+void inspect_player_files(Source &source, const fs::path &folder) {
+    size_t count = 0;
+    std::error_code error;
+    const auto fail = [&](const char *code, const char *message) {
+        source.value["used"] = false;
+        mod_problem(source, code, message, true);
+        if (source.mod)
+            source.mod->error = message;
+    };
+    if (content_io::is_link(folder)) {
+        fail("mod-unreadable", "The player mod folder is a link.");
+        return;
+    }
+    for (fs::recursive_directory_iterator it(folder, error), end; !error && it != end;
+         it.increment(error)) {
+        source.budget.metadata();
+        if (++count > content_io::kDirectoryLimit) {
+            fail("mod-unreadable", "The player mod exceeds the 65536 directory entry limit.");
+            return;
+        }
+        if (content_io::is_link(it->path())) {
+            it.disable_recursion_pending();
+            fail("mod-unreadable", "The player mod contains a link or junction.");
+            return;
+        }
+        std::string relative;
+        if (!content_io::utf8(it->path().lexically_relative(folder), &relative) ||
+            !content_io::runtime_path_supported(it->path())) {
+            fail("mod-path-unrepresentable", "The runtime cannot represent a player mod filename.");
+            return;
+        }
+        if (it->is_regular_file(error) && mod_file_is_gameplay(relative))
+            source.value["counts_for_multiplayer"] = true;
+    }
+    if (error)
+        fail("mod-unreadable", "The player mod cannot be read completely.");
+}
+
+bool report_world_available(const std::string &root, const std::string &world,
+                            content_io::Budget *budget) {
+    for (const char *suffix : {"/gamez.zbd", "/gamez/metadata.json", "/gamez.zip"})
+        if (content_io::metadata_file(fs::u8path(root), "zbd/" + world + suffix, budget))
+            return true;
+    return false;
+}
+
+bool on(const Source &source) {
+    if (!source.value["used"].get<bool>())
+        return false;
+    // A usable visual-only pack counts as on only when visuals.txt lists it
+    // (contract 2); gameplay packs stay on by ticks/owning an entry, whatever
+    // the selection says.
+    return source.value["origin"] == "pack" && source.pack.gameplay_root.empty()
+               ? source.selected
+               : source.owns_entry || !source.value["ticked_for"].empty();
+}
+
+void inventory_mod(Source &source, const std::vector<std::string> &roots) {
+    const ModInfo &mod = *source.mod;
+    if (!mod.error.empty()) {
+        source.value["used"] = false;
+        mod_problem(source, "mod-invalid", mod.error, true);
+        return;
+    }
+    std::set<std::string> names;
+    for (const auto &text : mod.mechs) {
+        ModMech row;
+        std::string why;
+        bool used = mech_row_parse(text, &row, &why);
+        if (used && (mech_index(row.name.c_str()) >= 0 || !names.insert(row.name).second)) {
+            used = false;
+            why = "There is already a mech with this name.";
+        }
+        // Inventory declarations without opening definition or model archives.
+        // Install checks payload integrity; asset availability is checked at load.
+        add_item(source, "mechs", row.name.empty() ? text.substr(0, text.find(' ')) : row.name,
+                 row.title, used);
+        if (used)
+            source.models.insert(row.model);
+        else
+            mod_problem(source, "mod-mech-invalid", why, true);
+    }
+    names.clear();
+    for (const auto &text : mod.weapons) {
+        ModWeapon row;
+        std::string why;
+        bool used = weapon_row_parse(text, &row, &why);
+        if (used && (weapon_row_taken(row.name) || !names.insert(row.name).second)) {
+            used = false;
+            why = "There is already a weapon with this name.";
+        }
+        add_item(source, "weapons", row.name.empty() ? text.substr(0, text.find(' ')) : row.name,
+                 row.title, used);
+        if (!used)
+            mod_problem(source, "mod-weapon-invalid", why, true);
+    }
+    for (const auto &world : mod.worlds) {
+        const bool used = world_name_ok(world) && !game_world_name(world) &&
+                          report_world_available(mod.path, world, &source.budget);
+        if (used)
+            source.worlds.insert(world);
+        else
+            mod_problem(source, "mod-world-invalid",
+                        "A world row has an invalid name or no usable world file.", true);
+        add_item(source, "maps", world, "", used, "world");
+    }
+    for (const auto &[world, title] : mod.ia_worlds) {
+        const bool used = game_world_name(world) || source.worlds.count(world);
+        add_item(source, "maps", world, title.empty() ? world : title, used, "instant-action");
+        if (!used)
+            mod_problem(source, "mod-map-invalid",
+                        "An Instant Action row names an unavailable world.", true);
+    }
+    // Use the entry builder itself: its id is the tick folder, while its name is
+    // the displayed title. It also supplies unticked whole-mod and broken entries.
+    const auto &entries = source.entries;
+    for (const auto &entry : entries) {
+        add_item(source, "campaigns", entry.id, entry.name,
+                 mod.campaigns.empty() && entry.error.empty());
+        if (!entry.error.empty())
+            mod_problem(source, "mod-campaign-invalid", entry.error, true);
+    }
+    names.clear();
+    for (size_t campaign_index = 0; campaign_index < mod.campaigns.size(); ++campaign_index) {
+        const auto &file = mod.campaigns[campaign_index];
+        const auto &campaign = report_campaign(source, file);
+        std::string campaign_error = campaign.error;
+        bool used = campaign_error.empty();
+        if (used && !names.insert(campaign.id).second) {
+            used = false;
+            campaign_error = "There is already a campaign with this id.";
+        }
+        if (used && campaign_missing_world(campaign, [&](const std::string &world) {
+                return std::any_of(roots.begin(), roots.end(), [&](const std::string &root) {
+                    return world_name_ok(world) &&
+                           report_world_available(root, world, &source.budget);
+                });
+            })) {
+            used = false;
+            campaign_error =
+                "A campaign mission names a world no enabled source or the game provides.";
+        }
+        if (!used) {
+            mod_problem(source, "mod-campaign-invalid", campaign_error, true);
+        }
+        if (campaign_index < entries.size())
+            add_item(source, "campaigns", entries[campaign_index].id, entries[campaign_index].name,
+                     used);
+        for (const auto &mission : campaign.missions) {
+            // Mission names are world/number from campaign rows, not entry ids.
+            // Several campaign entries can refer to the same mission; the source
+            // inventory deduplicates matching items rather than prefixing an entry.
+            const std::string name = mission.world + "/" + std::to_string(mission.number);
+            add_item(source, "missions", name, "", used);
+            if (used)
+                source.missions.insert(name);
+        }
+    }
+}
+
+void sort_unique(Json &values) {
+    std::sort(values.begin(), values.end(),
+              [](const Json &a, const Json &b) { return a.dump() < b.dump(); });
+    values.erase(std::unique(values.begin(), values.end()), values.end());
+}
+
+} // namespace
+
+std::string content_report(const std::string &install, const std::string &write_dir,
+                           const std::string &library, const std::string &runtime_version) {
+    if (install.empty() || write_dir.empty() || library.empty())
+        throw std::runtime_error(
+            "--content-report requires --install, --write-dir and --pack-library folders");
+    std::error_code ec;
+    if (!fs::is_directory(fs::u8path(install), ec) || ec)
+        throw std::runtime_error("the content report install folder is missing or unreadable");
+    Json global_problems = Json::array();
+    bool library_complete = false;
+    const auto folders =
+        report_folders(fs::u8path(library), true, global_problems, &library_complete);
+    // Contract 2's visuals.txt, read once; a start reads the same file. Its own
+    // problems belong to no source, so they go to the top level with file and
+    // line where they apply.
+    PackVisualsSelection selection;
+    // An incomplete inventory cannot classify selected ids. Do not follow a
+    // refused root or turn a partial folder list into unknown-pack warnings.
+    selection.present = true;
+    if (library_complete)
+        selection = read_pack_visuals_selection(library);
+    for (const auto &problem : selection.problems)
+        global_problems.push_back(
+            issue(problem.code, problem.severity, problem.message, problem.file, problem.line));
+    struct Restore {
+        std::string library = mods_pack_library();
+        std::string version = mods_program_version();
+        ~Restore() {
+            mods_pack_library() = library;
+            mods_program_version() = version;
+        }
+    } restore;
+    mods_pack_library() = library;
+    mods_program_version() = runtime_version;
+    std::vector<Source> sources;
+    // Discovery here uses native paths and bounded text. The actual mod grammar
+    // remains mod_parse's; legacy mods_found is unchanged for ordinary startup.
+    for (const auto &folder :
+         report_folders(fs::u8path(write_dir) / "mods", false, global_problems)) {
+        Source source;
+        source.value = source_value(content_io::utf8(folder.filename()), "player-mod",
+                                    content_io::utf8(folder));
+        read_report_mod(source, folder, false);
+        if (!source.limited) {
+            try {
+                inspect_player_files(source, folder);
+            } catch (const content_io::Limit &error) {
+                reject_source_limit(source, error.what());
+            }
+        }
+        source.value["name"] = bounded(source.mod->name, 80);
+        source.value["version"] = bounded(source.mod->version, 40);
+        if (!source.mod->mechs.empty() || !source.mod->weapons.empty())
+            source.value["counts_for_multiplayer"] = true;
+        sources.push_back(std::move(source));
+    }
+    for (const auto &folder : folders) {
+        Source source;
+        std::string location;
+        const bool representable = content_io::utf8(folder, &location);
+        source.folder_id = content_io::utf8(folder.filename());
+        source.value = source_value(source.folder_id, "pack", location);
+        try {
+            if (!representable) {
+                source.pack.problems.push_back({"path-unsafe", "error",
+                                                "A pack path cannot be represented as UTF-8.",
+                                                "pack.json"});
+            } else {
+                // Hashes are verified at install; this frequent inventory only
+                // checks metadata, even for multi-gigabyte prepared payloads.
+                PackManifestReadOptions options;
+                options.verify_payload_hashes = false;
+                options.budget = &source.budget;
+                source.pack = read_pack_manifest(location, options);
+            }
+        } catch (const content_io::Limit &error) {
+            reject_source_limit(source, error.what());
+            sources.push_back(std::move(source));
+            continue;
+        } catch (const std::system_error &) {
+            source.pack.problems.push_back({"path-unsafe", "error",
+                                            "A pack path cannot be represented by the runtime.",
+                                            "pack.json"});
+        }
+        // Recognized legacy assets have no schema 3 diagnostics. Their metadata
+        // and enable choice belong to the launcher, not this runtime inventory.
+        if (!source.pack.installed && source.pack.problems.empty())
+            continue;
+        if (!source.pack.id.empty())
+            source.value["id"] = source.pack.id;
+        source.value["name"] = source.pack.name;
+        source.value["version"] = source.pack.version;
+        source.value["used"] = source.pack.usable();
+        source.value["counts_for_multiplayer"] = !source.pack.gameplay_root.empty();
+        for (const auto &problem : source.pack.problems)
+            source.value["problems"].push_back(
+                issue(problem.code, problem.severity, problem.message, problem.file));
+        if (source.pack.usable() && !source.pack.gameplay_root.empty())
+            read_report_mod(source, folder / fs::u8path(source.pack.gameplay_root), true);
+        if (source.limited) {
+            sources.push_back(std::move(source));
+            continue;
+        }
+        for (const auto &player : sources) {
+            if (player.value["origin"] != "player-mod")
+                continue;
+            if (content_io::lower(player.value["id"].get<std::string>()) == source.pack.id) {
+                source.value["used"] = false;
+                source.value["problems"].push_back(issue(
+                    "pack-id-clash", "error",
+                    "The pack id is also a player mod folder; the player mod takes precedence.",
+                    "pack.json"));
+                break;
+            }
+        }
+        sources.push_back(std::move(source));
+    }
+    // Classify the selection against the library's actual folder names and each
+    // folder's manifest installed flag (broken schema 3 metadata included, not
+    // just a usable id): no pack.json or an explicit schema 1 or 2 manifest is
+    // not an installed pack, so a listed id naming it is pack-visuals-unknown.
+    std::map<std::string, bool> installed_folders;
+    for (const auto &source : sources)
+        if (source.value["origin"] == "pack")
+            installed_folders[source.folder_id] = source.pack.installed;
+    if (selection.present) {
+        const std::set<std::string> listed(selection.ids.begin(), selection.ids.end());
+        for (auto &source : sources)
+            if (source.value["origin"] == "pack")
+                source.selected = listed.count(source.folder_id) != 0;
+        for (const auto &id : selection.ids) {
+            const auto found = installed_folders.find(id);
+            if (found == installed_folders.end() || !found->second) {
+                const auto line = selection.first_lines.find(id);
+                global_problems.push_back(issue(
+                    "pack-visuals-unknown", "warning",
+                    "The visuals selection lists " + id + " which is not an installed pack.",
+                    "visuals.txt", line == selection.first_lines.end() ? 0 : line->second));
+            }
+        }
+    }
+    std::vector<ModInfo> mods;
+    std::set<std::string> entry_ids = {"mw3", "ia", "mp"};
+    for (auto &source : sources) {
+        if (!source.mod || source.limited)
+            continue;
+        mods.push_back(*source.mod);
+        try {
+            source.entries =
+                campaign_entries_for_mod(*source.mod, content_io::kTextLimit,
+                                         [&](const std::string &file, ModCampaign *out) {
+                                             *out = report_campaign(source, file);
+                                             return out->error.empty();
+                                         });
+            // Check distinct mission identities before constructing report items.
+            std::set<std::string> mission_names;
+            for (const auto &[file, campaign] : source.campaign_cache)
+                for (const auto &mission : campaign.missions) {
+                    mission_names.insert(mission.world + "/" + std::to_string(mission.number));
+                    if (mission_names.size() > kContentItemsPerKind)
+                        throw content_io::Limit("The source exceeds the 4096 mission items limit.");
+                }
+            for (const auto &entry : source.entries) {
+                entry_ids.insert(entry.id);
+                if (entry.error.empty())
+                    source.owns_entry = true;
+            }
+        } catch (const content_io::Limit &error) {
+            reject_source_limit(source, error.what());
+        } catch (const std::exception &) {
+            source.value["used"] = false;
+            source.mod->error = "The runtime cannot represent a campaign path.";
+            mod_problem(source, "mod-path-unrepresentable", source.mod->error, true);
+        }
+    }
+    // Marked orphan/copy entry folders still contribute literal ticks. Their
+    // ids come from the folder, without opening the marker or following links.
+    for (const auto &folder :
+         report_folders(fs::u8path(write_dir) / kEntriesFolder, false, global_problems)) {
+        std::string id;
+        if (!content_io::utf8(folder.filename(), &id) || content_io::is_link(folder)) {
+            global_problems.push_back(issue("mod-path-unrepresentable", "error",
+                                            "An entry folder is linked or cannot be represented."));
+            continue;
+        }
+        if (fs::is_regular_file(folder / kCampaignMarker, ec) &&
+            !content_io::is_link(folder / kCampaignMarker))
+            entry_ids.insert(id);
+    }
+    std::set<std::string> enabled;
+    std::map<std::string, std::vector<size_t>> source_ids;
+    for (size_t i = 0; i < sources.size(); ++i)
+        source_ids[sources[i].value["id"].get<std::string>()].push_back(i);
+    content_io::Budget unowned_text;
+    for (const auto &id : entry_ids) {
+        Source *owner = nullptr;
+        for (auto &source : sources)
+            if (find_entry(source.entries, id)) {
+                owner = &source;
+                break;
+            }
+        if (owner && owner->limited)
+            continue;
+        const fs::path entry_folder = fs::u8path(write_dir) / kEntriesFolder / fs::u8path(id);
+        const fs::path tick_path = entry_folder / kEntryTicksFile;
+        std::string text, why;
+        ec.clear();
+        const bool linked = content_io::is_link(fs::u8path(write_dir) / kEntriesFolder) ||
+                            content_io::is_link(entry_folder);
+        if (!linked && !fs::exists(tick_path, ec) && !ec)
+            continue;
+        bool readable = false;
+        try {
+            readable =
+                !linked && content_io::read_text(tick_path, content_io::kTextLimit, &text, &why,
+                                                 owner ? &owner->budget : &unowned_text);
+        } catch (const content_io::Limit &error) {
+            if (owner)
+                reject_source_limit(*owner, error.what());
+            else {
+                global_problems.push_back(
+                    issue("mod-report-limit", "error",
+                          "Unowned entry ticks exceed the 16 MiB total text read limit."));
+                break;
+            }
+            continue;
+        }
+        if (!readable) {
+            bool owned = false;
+            for (auto &source : sources) {
+                if (!find_entry(source.entries, id))
+                    continue;
+                owned = true;
+                source.value["used"] = false;
+                source.value["problems"].push_back(
+                    issue("mod-ticks-unreadable", "error",
+                          "An owned entry tick file is linked, unreadable or exceeds one MiB.",
+                          "mods.txt"));
+            }
+            if (!owned)
+                global_problems.push_back(
+                    issue("mod-ticks-unreadable", "error",
+                          "An entry tick file is linked, unreadable or exceeds one MiB."));
+            continue;
+        }
+        for (const auto &tick : entry_ticks_parse(text)) {
+            enabled.insert(tick);
+            const auto found = source_ids.find(tick);
+            if (found == source_ids.end())
+                continue;
+            for (const auto i : found->second) {
+                auto &source = sources[i];
+                if (source.mod || !source.pack.gameplay_root.empty())
+                    source.value["ticked_for"].push_back(bounded(id, 80));
+            }
+        }
+    }
+    // Dependencies may themselves become unusable, so propagate that fact until
+    // no source changes. This also makes the answer independent of folder order.
+    const auto resolve_dependencies = [&] {
+        bool changed = true;
+        while (changed) {
+            changed = false;
+            for (auto &source : sources) {
+                if (!source.value["used"].get<bool>())
+                    continue;
+                for (const auto &need : source.pack.dependencies) {
+                    if (need.optional)
+                        continue;
+                    const auto found =
+                        std::find_if(sources.begin(), sources.end(), [&](const Source &other) {
+                            return other.value["origin"] == "pack" && other.pack.id == need.id;
+                        });
+                    if (found == sources.end() || !on(*found) ||
+                        (!need.min_version.empty() &&
+                         upgrades::update::compare_versions(found->pack.version, need.min_version) <
+                             0)) {
+                        source.value["used"] = false;
+                        source.value["problems"].push_back(issue(
+                            "pack-dependency-missing", "error",
+                            "A required pack is absent, off, unusable or older than the required "
+                            "version.",
+                            "pack.json"));
+                        changed = true;
+                        break;
+                    }
+                }
+            }
+        }
+    };
+    resolve_dependencies();
+    std::vector<std::string> roots;
+    for (const auto &source : sources)
+        if (source.mod && on(source))
+            roots.push_back(source.mod->path);
+    roots.push_back(install);
+    for (auto &source : sources) {
+        if (!source.mod || source.limited)
+            continue;
+        auto own_roots = roots;
+        if (!on(source))
+            own_roots.insert(own_roots.begin(), source.mod->path);
+        try {
+            inventory_mod(source, own_roots);
+        } catch (const content_io::Limit &error) {
+            reject_source_limit(source, error.what());
+        } catch (const std::system_error &) {
+            source.value["used"] = false;
+            mod_problem(source, "mod-path-unrepresentable",
+                        "The runtime cannot represent a content path.", true);
+        } catch (const std::runtime_error &) {
+            source.value["used"] = false;
+            mod_problem(source, "mod-unreadable",
+                        "A content lookup is linked, unreadable or exceeds its directory limit.",
+                        true);
+        }
+        if (source.limited)
+            continue;
+        for (const auto &warning :
+             mod_needs_warnings(*source.mod, mods, {enabled.begin(), enabled.end()}))
+            mod_problem(source, "mod-needs-warning", warning);
+    }
+    resolve_dependencies();
+    roots.clear();
+    for (const auto &source : sources)
+        if (source.mod && on(source))
+            roots.push_back(source.mod->path);
+    roots.push_back(install);
+    // Resolve the finite target lookup plan before publishing providers. A source
+    // that exhausts its metadata budget must not leave apparently usable targets
+    // in another source's inventory. The replay below only reads this cache, and
+    // sees a subset of these roots after dependency failures are propagated.
+    for (auto &source : sources) {
+        if (!source.value["used"].get<bool>() || !source.pack.usable())
+            continue;
+        try {
+            for (const auto &visual : source.pack.visuals) {
+                const auto colon = visual.target.find(':');
+                const auto kind = visual.target.substr(0, colon);
+                const auto target =
+                    colon == std::string::npos ? "" : visual.target.substr(colon + 1);
+                for (const auto &root : roots) {
+                    if (kind == "world")
+                        report_world_available(root, target, &source.budget);
+                    if (kind == "mission") {
+                        const auto slash = target.find('/');
+                        if (slash == std::string::npos)
+                            continue;
+                        const auto file = "zbd/" + target.substr(0, slash) + "/readerm" +
+                                          target.substr(slash + 1);
+                        for (const char *form : {".zbd", ".zbd.entries", ".zip"})
+                            if (content_io::metadata_file(fs::u8path(root), file + form,
+                                                          &source.budget))
+                                break;
+                    }
+                }
+            }
+            source.budget.cached_queries_only = true;
+        } catch (const content_io::Limit &error) {
+            reject_source_limit(source, error.what());
+        } catch (const std::exception &) {
+            source.value["used"] = false;
+            mod_problem(source, "mod-unreadable", "A visual target lookup is unreadable.", true);
+        }
+    }
+    resolve_dependencies();
+    roots.clear();
+    for (const auto &source : sources)
+        if (source.mod && on(source))
+            roots.push_back(source.mod->path);
+    roots.push_back(install);
+    std::set<std::string> models, worlds, missions;
+    for (int i = 0; i < kBuiltinMechs; ++i)
+        models.insert(mech_model_name(i));
+    // The stock roster comes from the runtime, never a second list in the report.
+    for (const auto &source : sources) {
+        if (!on(source))
+            continue;
+        models.insert(source.models.begin(), source.models.end());
+        worlds.insert(source.worlds.begin(), source.worlds.end());
+        missions.insert(source.missions.begin(), source.missions.end());
+    }
+    for (auto &source : sources) {
+        if (source.limited)
+            continue;
+        // Reserve even later authored names before allocating replacement labels.
+        // Each target and source has its own counter; LOD never changes identity.
+        std::map<std::string, std::set<std::string>> authored_skin_names;
+        for (const auto &visual : source.pack.visuals)
+            if (visual.kind == "skin")
+                authored_skin_names[visual.target].insert(visual.name);
+        std::map<std::string, size_t> next_skin_label;
+        std::map<std::pair<std::string, std::string>, std::string> skin_labels;
+        for (const auto &visual : source.pack.visuals) {
+            const size_t colon = visual.target.find(':');
+            const std::string kind = visual.target.substr(0, colon);
+            const std::string target =
+                colon == std::string::npos ? "" : visual.target.substr(colon + 1);
+            bool known = kind == "game" && target == "mw3";
+            try {
+                if (kind == "mech-model")
+                    known = models.count(target);
+                if (source.pack.usable() && kind == "world")
+                    known = worlds.count(target) ||
+                            std::any_of(roots.begin(), roots.end(), [&](const std::string &root) {
+                                return report_world_available(root, target, &source.budget);
+                            });
+                if (source.pack.usable() && kind == "mission") {
+                    const size_t slash = target.find('/');
+                    if (slash != std::string::npos) {
+                        const std::string world = target.substr(0, slash),
+                                          number = target.substr(slash + 1);
+                        const std::string file = "zbd/" + world + "/readerm" + number;
+                        known =
+                            missions.count(target) ||
+                            std::any_of(roots.begin(), roots.end(), [&](const std::string &root) {
+                                // Match mods.cpp has_mission's accepted regular files.
+                                for (const char *form : {".zbd", ".zbd.entries", ".zip"})
+                                    if (content_io::metadata_file(fs::u8path(root), file + form,
+                                                                  &source.budget))
+                                        return true;
+                                return false;
+                            });
+                    }
+                }
+            } catch (const content_io::Limit &error) {
+                reject_source_limit(source, error.what());
+                break;
+            } catch (const std::exception &) {
+                source.value["used"] = false;
+                source.visual_records.clear();
+                mod_problem(source, "mod-unreadable",
+                            "A visual target lookup is unreadable or exceeds its directory limit.",
+                            true);
+            }
+            bool used = source.value["used"].get<bool>() && known;
+            // visuals.txt present and this pack unlisted: its visuals are off,
+            // while the source keeps its own used and its own errors are still
+            // reported below.
+            if (!source.selected)
+                used = false;
+            // needs_gameplay: listed, and ticked for or owning an entry (the
+            // report's form of the gameplay payload being mounted for a run).
+            if (visual.needs_gameplay &&
+                !(source.selected &&
+                  (source.owns_entry || !source.value["ticked_for"].empty())))
+                used = false;
+            std::string report_name = visual.name;
+            const auto texture_file = visual.files.find("textures");
+            const std::string textures = texture_file != visual.files.end() &&
+                pack_relative_path_valid(texture_file->second) ? texture_file->second : "";
+            if (visual.kind == "skin" && !display_safe_skin_name(visual.name)) {
+                auto &label = skin_labels[{visual.target, visual.name}];
+                if (label.empty()) {
+                    auto &next = next_skin_label[visual.target];
+                    do {
+                        label = "Skin " + std::to_string(++next);
+                    } while (authored_skin_names[visual.target].count(label));
+                    // Broken manifests use the report's source identifier, but
+                    // arbitrary folder text must never become message text.
+                    const std::string pack_id = source.pack.id.empty() ?
+                        source.value["id"].get<std::string>() : source.pack.id;
+                    const std::string attribution = content_io::pack_id_valid(pack_id) ?
+                        " from pack " + pack_id : "";
+                    // Rejected targets remain in the inventory; only quote a
+                    // model name that passed the skin target grammar.
+                    static const std::regex model_target("mech-model:[a-z0-9][a-z0-9_-]{0,31}");
+                    const bool valid_model = std::regex_match(visual.target, model_target);
+                    const std::string subject = valid_model ?
+                        "Model " + target + " shows a skin" : "A skin";
+                    const std::string action = valid_model ? " as " : " is shown as ";
+                    source.value["problems"].push_back(issue(
+                        "visual-skin-name-replaced", "warning",
+                        subject + attribution + action + label + ".", textures));
+                }
+                report_name = label;
+            }
+            const auto record_item = [&](const std::string &name, const std::string &binding,
+                                         int lod = -1) {
+                const char *category = visual.kind == "skin" ? "skins" : "visuals";
+                auto &item = add_item(source, category, name, "", used, visual.kind, visual.target, lod);
+                // Index by authored identity, so a replacement cannot merge with
+                // another skin actually named "Skin <n>" or change priority.
+                if (visual.kind == "skin") {
+                    item["name"] = bounded(report_name.empty() ? "invalid-entry" : report_name, 80);
+                    // Invalid manifests can retain targets with control characters
+                    // or paths. The optional display field must be safe too.
+                    if (!display_safe_skin_name(visual.target))
+                        item.erase("target");
+                }
+                source.visual_records.push_back(
+                    {category, Source::ItemKey{name, "", visual.kind, visual.target, lod},
+                     binding, used, textures});
+            };
+            if (visual.kind == "skin") {
+                for (int lod = 0; lod != 2; ++lod) {
+                    if (visual.lod == -1 || visual.lod == lod) {
+                        const auto binding = visual.target + "/skin/" + visual.name + "/lod/" +
+                                             std::to_string(lod);
+                        record_item(visual.name, binding, lod);
+                    }
+                }
+            } else {
+                const auto name = visual.target + "/" + visual.kind +
+                                  (visual.kind == "model" ? "/" + std::to_string(visual.lod) : "");
+                // UI combines per image, so it has no first-wins binding key.
+                record_item(name, visual.kind == "ui" ? "" : name);
+            }
+            if (source.value["used"].get<bool>() && !known)
+                source.value["problems"].push_back(issue(
+                    "visual-target-unknown", "error",
+                    "No enabled content or the game provides this visual target.", "pack.json"));
+        }
+    }
+    // Collapse repeated validation problems before adding one fallback warning
+    // per target/name. Distinct skins can have identical fallback messages/files.
+    for (auto &source : sources)
+        if (!source.limited)
+            sort_unique(source.value["problems"]);
+    // First wins, in visuals.txt order, after validation and before the stable
+    // sort: a listed binding loses only to an earlier listed binding of the same
+    // key that is itself used; an unusable, unknown or ineligible earlier
+    // binding shadows nothing. Output order stays sorted by origin/id and name,
+    // not by pack priority.
+    if (selection.present) {
+        std::map<std::string, size_t> pack_by_folder;
+        for (size_t i = 0; i < sources.size(); ++i)
+            if (sources[i].value["origin"] == "pack" && !sources[i].folder_id.empty())
+                pack_by_folder[sources[i].folder_id] = i;
+        std::set<std::string> won;
+        struct SkinWinner {
+            Source *source = nullptr;
+            std::string textures;
+        };
+        std::map<std::pair<std::string, std::string>, std::array<SkinWinner, 2>> skin_winners;
+        for (const auto &id : selection.ids) {
+            const auto found = pack_by_folder.find(id);
+            if (found == pack_by_folder.end())
+                continue;  // not installed: reported at the top level
+            auto &source = sources[found->second];
+            if (source.limited || !source.value["used"].get<bool>())
+                continue;
+            std::set<std::string> pack_won;
+            for (const auto &record : source.visual_records) {
+                if (record.binding.empty() || !record.used)
+                    continue;
+                if (won.count(record.binding)) {
+                    // add_item may have merged items; item_index still maps the
+                    // record's key to its (one) item before the sort below.
+                    const auto index = source.item_index[record.category].find(record.item);
+                    if (index != source.item_index[record.category].end())
+                        source.value["adds"][record.category][index->second]["used"] = false;
+                } else {
+                    pack_won.insert(record.binding);
+                    if (record.category == "skins") {
+                        const auto &[name, title, kind, target, lod] = record.item;
+                        skin_winners[{target, name}][lod] = {&source, record.textures};
+                    }
+                }
+            }
+            // A merged item may have several records in this pack. Only an
+            // earlier pack can shadow it, never another record of its own.
+            won.insert(pack_won.begin(), pack_won.end());
+        }
+        for (const auto &[key, winners] : skin_winners) {
+            if (bool(winners[0].source) == bool(winners[1].source))
+                continue;
+            const int missing = winners[0].source ? 1 : 0;
+            const auto &winner = winners[1 - missing];
+            auto &owner = *winner.source;
+            const auto model = key.first.substr(std::string("mech-model:").size());
+            owner.value["problems"].push_back(issue(
+                "visual-skin-lod-fallback", "warning",
+                skin_lod_fallback_message(model, missing, owner.folder_id), winner.textures));
+        }
+    }
+    for (auto &source : sources) {
+        if (source.limited)
+            continue;
+        sort_unique(source.value["ticked_for"]);
+        auto &problems = source.value["problems"];
+        std::sort(problems.begin(), problems.end(),
+                  [](const Json &a, const Json &b) { return a.dump() < b.dump(); });
+        for (auto &items : source.value["adds"]) {
+            std::sort(items.begin(), items.end(), [](const Json &a, const Json &b) {
+                if (a["name"] != b["name"])
+                    return a["name"] < b["name"];
+                return a.dump() < b.dump();
+            });
+            items.erase(std::unique(items.begin(), items.end()), items.end());
+            if (!source.value["used"].get<bool>())
+                for (auto &item : items)
+                    item["used"] = false;
+        }
+    }
+    std::sort(sources.begin(), sources.end(), [](const Source &a, const Source &b) {
+        return std::make_pair(a.value["origin"], a.value["id"]) <
+               std::make_pair(b.value["origin"], b.value["id"]);
+    });
+    Json document = {
+        {"report_version", "1.4"},
+        {"game_id", "mw3"},
+        {"runtime_version", bounded(runtime_version.empty() ? "unknown" : runtime_version, 40)},
+        {"sources", Json::array()},
+        {"problems", global_problems}};
+    for (const auto &source : sources)
+        document["sources"].push_back(source.value);
+    return document.dump(2, ' ', true, Json::error_handler_t::replace) + "\n";
+}
+
+int content_report_command(int argc, char **argv, const std::string &runtime_version) {
+    bool requested = false;
+    for (int i = 1; i < argc; ++i)
+        if (std::string(argv[i]) == "--content-report")
+            requested = true;
+    if (!requested)
+        return -1;
+    try {
+        std::map<std::string, std::string> folders;
+        for (int i = 1; i < argc; ++i) {
+            const std::string argument = argv[i];
+            if (argument == "--content-report")
+                continue;
+            if (argument != "--install" && argument != "--write-dir" &&
+                argument != "--pack-library")
+                throw std::runtime_error(
+                    "--content-report accepts only --install, --write-dir and --pack-library");
+            if (i + 1 >= argc || std::string(argv[i + 1]).rfind("--", 0) == 0 ||
+                folders.count(argument))
+                throw std::runtime_error(
+                    "each content report folder argument needs one value and may appear only once");
+            folders[argument] = argv[++i];
+        }
+        const std::string document = content_report(folders["--install"], folders["--write-dir"],
+                                                    folders["--pack-library"], runtime_version);
+        if (std::fwrite(document.data(), 1, document.size(), stdout) != document.size() ||
+            std::fflush(stdout))
+            return 1;
+        return 0;
+    } catch (const std::exception &error) {
+        std::fprintf(stderr, "mw3: content report: %s\n", safe_message(error.what()).c_str());
+        return 2;
+    }
+}
+} // namespace mech3

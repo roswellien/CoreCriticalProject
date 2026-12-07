@@ -91,6 +91,7 @@ void net_end() {
   zdec::craters().veto = nullptr;
   dead_calls().respawn = nullptr;
   g_net.running = false;
+  g_net.skin_selection = false;
   weapon_world().lock_targets = false;
   if (g_calls.player_mech_end) g_calls.player_mech_end();
   while (!g_net.mechs.empty()) {
@@ -665,7 +666,7 @@ void net_respawn_in(NetMech& m, const float pos[3]) {
 // its destructor run (vt+0 with 0: off the lists, its parts and models
 // gone; the controls kept), then the constructor 0x0046e280 with the same
 // player, controls and loadout, the type's data and name again; then its
-// sensors, its skin by the old one's name, its team, the state's snap bit
+// sensors, its selected skin, its team, the state's snap bit
 // off. Without controls or a loadout it is not made again.
 void net_mech_rebuild(NetMech& m) {
   const NetCalls& c = g_calls;
@@ -674,10 +675,9 @@ void net_mech_rebuild(NetMech& m) {
   if (!data) return;
   NetControls* ctl = static_cast<NetControls*>(m.controls);
   m.controls = nullptr;
-  char name[64] = {}, skin[64] = {};
+  char name[64] = {};
   if (const char* n = c.mech_name ? c.mech_name(m) : znet::player_name(m.owner)) std::snprintf(name, sizeof name, "%s", n);
-  const auto* old_skin = static_cast<const Skin*>(m.decals);
-  if (old_skin && old_skin->name) std::snprintf(skin, sizeof skin, "%s", old_skin->name);
+  const std::string skin_choice = m.skin_choice;
   const uint32_t owner = m.owner;
   Config* cfg = m.config;
   NetMech* self = &m;
@@ -690,7 +690,8 @@ void net_mech_rebuild(NetMech& m) {
   }
   if (c.sensor_range) c.sensor_range(*self);  // 0x004d6d20
   const MechDfn* dfn = c.dfn ? c.dfn(self->pilot ? self->pilot->roster : roster) : mech_dfn(roster);
-  Handle s = dfn && dfn->skins ? dfn->skins->named(skin) : nullptr;  // 0x00475b00
+  self->skin_choice = skin_choice;
+  Handle s = dfn && dfn->skins ? dfn->skins->resolve_selection(skin_choice) : nullptr;
   c.skin ? c.skin(*self, s) : (void)mech_set_skin(*self, s);
   self->set_team(c.team_of ? c.team_of(owner) : 0);
   self->state.flags &= ~1u;
@@ -1001,14 +1002,38 @@ void net_spawn_offset(float pos[3], int32_t slot) {
   else if (slot != 3 && slot != 7) pos[2] -= 10.0f;
 }
 
+namespace {
+constexpr size_t kMaxNetSkinChoice = 512;
+constexpr size_t kNetSkinHeaderSize = 6;
+
+void append_net_skin(std::vector<uint8_t>& record, std::string_view choice) {
+  if (choice.empty() || choice.size() > kMaxNetSkinChoice || choice.find('\0') != std::string_view::npos) return;
+  const auto length = static_cast<uint16_t>(choice.size());
+  record.insert(record.end(), {'S', 'K', 'N', '1', static_cast<uint8_t>(length), static_cast<uint8_t>(length >> 8)});
+  record.insert(record.end(), choice.begin(), choice.end());
+}
+
+std::string read_net_skin(const std::vector<uint8_t>& record, size_t at) {
+  if (at > record.size() || record.size() - at <= kNetSkinHeaderSize) return {};
+  const uint8_t* header = record.data() + at;
+  if (std::memcmp(header, "SKN1", 4) != 0) return {};
+  const size_t n = static_cast<size_t>(header[4]) | (static_cast<size_t>(header[5]) << 8);
+  if (n > kMaxNetSkinChoice || n != record.size() - at - kNetSkinHeaderSize) return {};
+  const char* bytes = reinterpret_cast<const char*>(header + kNetSkinHeaderSize);
+  return std::memchr(bytes, '\0', n) ? std::string{} : std::string(bytes, n);
+}
+}  // namespace
+
 // Mech3.exe 1.2 @ 0x0046d820
 bool net_read_record(uint32_t player, std::vector<uint8_t>* out) {
   out->clear();
   uint32_t size = znet::player_data_size(player);
   bool ok = false;
-  if (size > 7) {
+  if (size > 7 && size <= 0x10000 + 0xc + kNetSkinHeaderSize + kMaxNetSkinChoice) {
     out->resize(size);
     ok = znet::get_player_data(player, out->data(), &size);
+    if (ok && size <= out->size()) out->resize(size);
+    else ok = false;
   }
   if (!ok) out->clear();
   return ok;
@@ -1017,7 +1042,8 @@ bool net_read_record(uint32_t player, std::vector<uint8_t>* out) {
 // Mech3.exe 1.2 @ 0x0046da80. The mech's definition is loaded first
 // (0x004846a0) and not used. The record is made by 0x0046dd90 (kind 2,
 // zero-filled to its size).
-bool net_launch_player(Mech& m, const std::vector<uint32_t>& p, int32_t skin, bool unlimited_ammo, bool outside_view) {
+bool net_launch_player(Mech& m, const std::vector<uint32_t>& p, int32_t skin, bool unlimited_ammo, bool outside_view,
+                       std::string_view skin_choice) {
   const NetCalls& c = g_calls;
   const int32_t roster = m.pilot ? m.pilot->roster : 0;
   c.dfn ? (void)c.dfn(roster) : (void)mech_dfn(roster);
@@ -1033,6 +1059,7 @@ bool net_launch_player(Mech& m, const std::vector<uint32_t>& p, int32_t skin, bo
   std::memcpy(rec.data() + 0xc, p.data(), std::min<size_t>(n, 4 * p.size()));
   std::memcpy(rec.data() + 8, &roster, 4);
   std::memcpy(rec.data() + 4, &skin, 4);
+  if (g_net.skin_selection) append_net_skin(rec, skin_choice);
   m.set_team(c.team_of ? c.team_of(local) : 0);
   if (c.unlimited) c.unlimited(m, unlimited_ammo);
   else if (auto* w = static_cast<WeaponManager*>(m.ammo)) w->set_unlimited(unlimited_ammo);
@@ -1138,18 +1165,23 @@ void net_mech_create(uint32_t from) {
   const MechDfn* dfn = nullptr;
   Config* cfg = nullptr;
   uint32_t team = 0;
-  int32_t skin = 0;
+  std::string skin_choice;
   if (kind == 2) {
     std::memcpy(&roster, rec.data() + 8, 4);
     dfn = c.dfn ? c.dfn(roster) : mech_dfn(roster);
     team = c.team_of ? c.team_of(from) : 0;
-    std::memcpy(&skin, rec.data() + 4, 4);
     char cfg_name[0x80];
     std::snprintf(cfg_name, sizeof cfg_name, "%s's Config", name ? name : "(null)");
     if (size >= 0xc + 0x34) {
-      std::vector<uint32_t> packed((size - 0xc) / 4);
-      std::memcpy(packed.data(), rec.data() + 0xc, 4 * packed.size());
-      cfg = c.unpack ? c.unpack(packed.data(), packed.size()) : Config::unpacked(packed.data(), packed.size());
+      uint32_t head = 0;
+      std::memcpy(&head, rec.data() + 0xc, 4);
+      const size_t length = head & 0xffff;
+      if (length >= 0x34 && length % 4 == 0 && length <= size - 0xc) {
+        std::vector<uint32_t> packed(length / 4);
+        std::memcpy(packed.data(), rec.data() + 0xc, length);
+        cfg = c.unpack ? c.unpack(packed.data(), packed.size()) : Config::unpacked(packed.data(), packed.size());
+        if (g_net.skin_selection) skin_choice = read_net_skin(rec, 0xc + length);
+      }
     }
     if (cfg) {
       if (c.valid ? c.valid(*cfg) : cfg->validate(false)) {
@@ -1174,8 +1206,8 @@ void net_mech_create(uint32_t from) {
   NetMech* m = c.make ? c.make(from, data, ctl, cfg, name) : net_mech_new(from, data, ctl, cfg, name);
   if (!m) return;
   m->set_team(team);
-  Handle s = nullptr;
-  if (dfn->skins && skin >= 0 && skin < static_cast<int32_t>(dfn->skins->skins.size())) s = dfn->skins->skins[skin];
+  m->skin_choice = std::move(skin_choice);
+  Handle s = dfn->skins ? dfn->skins->resolve_selection(m->skin_choice) : nullptr;
   c.skin ? c.skin(*m, s) : (void)mech_set_skin(*m, s);
   if (c.sensor_range) c.sensor_range(*m);  // 0x004d6d20 with its own +0x9c
   m->latency = 0;

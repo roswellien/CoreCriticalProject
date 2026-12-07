@@ -1,4 +1,5 @@
 #pragma once
+#include <array>
 #include <cstdint>
 #include <cstdio>
 #include <initializer_list>
@@ -23,6 +24,8 @@ namespace mech3 {
 
 using zgame::Handle;
 class Pilot;
+struct Skin;
+struct SkinSet;
 
 // The calls out of the pilot module into parts not ported, by address.
 class PilotHooks : public zgame::Unported {
@@ -127,11 +130,16 @@ struct GameSlot {
   // one copied out of the store (`take`), cut to what it holds.
   bool set_config(const Config* c, Store* store, bool take);
 
+  // Native-only (not in the .mw3 stream): the skin this slot resolves to.
+  Skin* selected_skin(const SkinSet& skins) const;
+
   int32_t mech;                      // +0x04
   Config* config = nullptr;          // +0x08
   int32_t x0c = 0;                   // +0x0c
   int32_t skin;                      // +0x10
   int32_t x14 = 0;                   // +0x14
+  std::string skin_choice;           // native-only, not streamed
+  int32_t action_position = -1;     // un-compacted Instant Action lineup position
 };
 
 enum GameType : int32_t { kMechLab = 0, kCampaign = 1, kInstantAction = 2, kMultiplayer = 3, kTraining = 4 };
@@ -268,6 +276,13 @@ ActionSetup& action_setup();
 // Instant Action (0x00436650, vtable 0x005bed50), 0x17c bytes: its record.
 class ActionGame : public Game {
  public:
+  struct SkinChoice {
+    std::string mech;
+    std::string id;
+  };
+  using LineupSkins = std::array<SkinChoice, 11>;
+  LineupSkins lineup_skins{};
+
   explicit ActionGame(Pilot* p);     // 0x00436650
   ~ActionGame() override;            // 0x00436770
   void save() override;              // vt+0x18  0x00436b50
@@ -360,6 +375,7 @@ struct LobbyTeam : LobbyEntry {
 // Multiplayer (0x004353a0, vtable 0x005becf8), 0xb0 bytes.
 class MultiplayerGame : public Game {
  public:
+  bool net_skin_selection = false;
   explicit MultiplayerGame(Pilot* p);  // 0x004353a0
   ~MultiplayerGame() override;       // 0x00435500
   void save() override;              // vt+0x18  0x00435690
@@ -464,7 +480,7 @@ class Pilot {
   bool open();                       // 0x00478ce0: the file, its header checked or written
   bool write_header();               // 0x004794f0
   bool save();                       // the inline open / header / write / close of 0x004788b0 and others
-  void close();
+  bool close();
   std::string file_path() const;     // 0x00478c80: pilots\<name>.mw3
   bool rename(const char* name);     // 0x00477fe0
   bool delete_files();               // 0x004781e0: the campaigns' saved games, then its own
@@ -493,6 +509,9 @@ class Pilot {
   TrainingGame* training = nullptr;  // +0x78
   LabGame* lab = nullptr;            // +0x7c
   int32_t x80 = 0;                   // +0x80  the mech's +0xd4 +0x1c, kept across a respawn
+
+ private:
+  bool skin_save_pending_ = false;
 };
 
 // The pilots ([0x0060860c], their count [0x00608610]) and the current one.

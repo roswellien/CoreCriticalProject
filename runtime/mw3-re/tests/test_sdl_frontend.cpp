@@ -107,6 +107,79 @@
 #include <cstdio>
 #include <map>
 
+// The subprocess restart tests below are POSIX-only; argument preservation also runs on Windows.
+TEST(sdl_restart_keeps_pack_library) {
+  using Arguments = std::vector<std::string>;
+  const Arguments start = {"--pack-library", "C:/my packs/library", "--entry", "ia", "--entry-ia"};
+  sdlfe::RestartTo out;
+  out.open_mods = true;
+  const Arguments back = sdlfe::restart_args(start, out);
+  EXPECT((back == Arguments{"--pack-library", "C:/my packs/library", "--open-mods", "--restarted"}));
+  sdlfe::RestartTo ia;
+  ia.entry = "ia", ia.screen = sdlfe::RestartTo::kInstantAction;
+  EXPECT((sdlfe::restart_args(back, ia) ==
+          Arguments{"--pack-library", "C:/my packs/library", "--entry", "ia", "--entry-ia", "--restarted"}));
+}
+
+TEST(sdl_restart_keeps_launcher_policy_and_drops_stock_destination) {
+  using V = std::vector<std::string>;
+  const V start = {"--launcher-ticks", "--entry", "ia", "--entry-ia"};
+  sdlfe::RestartTo stock;
+  stock.open_campaign = true;
+  stock.launcher_stock = true;
+  const auto campaign = sdlfe::restart_args(start, stock);
+  EXPECT((campaign == V{"--launcher-ticks", "--open-campaign", "--launcher-stock", "--restarted"}));
+  stock.open_campaign = false;
+  stock.open_training = true;
+  const auto training = sdlfe::restart_args(campaign, stock);
+  EXPECT((training == V{"--launcher-ticks", "--open-training", "--launcher-stock", "--restarted"}));
+  sdlfe::RestartTo mp;
+  mp.entry = "mp", mp.screen = sdlfe::RestartTo::kMultiplayer;
+  EXPECT((sdlfe::restart_args(training, mp) == V{"--launcher-ticks", "--entry", "mp", "--entry-mp", "--restarted"}));
+}
+
+TEST(sdl_restart_launcher_plain_modes_keep_stock_policy) {
+  using V = std::vector<std::string>;
+  const V start = {"--launcher-ticks", "--entry", "mp", "--entry-mp", "--entry-pilot", "Old"};
+  sdlfe::RestartTo plain;
+  plain.launcher_stock = true;
+  plain.open_ia = true;
+  const auto ia = sdlfe::restart_args(start, plain);
+  EXPECT((ia == V{"--launcher-ticks", "--open-ia", "--launcher-stock", "--restarted"}));
+  plain.open_ia = false;
+  plain.open_mp = true;
+  const auto mp = sdlfe::restart_args(ia, plain);
+  EXPECT((mp == V{"--launcher-ticks", "--open-mp", "--launcher-stock", "--restarted"}));
+  plain.open_mp = false;
+  plain.open_ia = true;
+  EXPECT(sdlfe::restart_args(mp, plain) == ia);
+}
+
+// A benchmark scene's look never outlives the scene, also when it ends by an exception.
+TEST(arena_look_scope_restores_previous_look) {
+  platform::arena_lighting_mission() = "c3m1";
+  platform::arena_weather().clear();
+  platform::arena_headlights() = false;
+  {
+    platform::ArenaLookScope scene("c1m3", "rain", true);
+    EXPECT(platform::arena_lighting_mission() == "c1m3");
+    EXPECT(platform::arena_weather() == "rain");
+    EXPECT(platform::arena_headlights());
+  }
+  EXPECT(platform::arena_lighting_mission() == "c3m1");
+  EXPECT(platform::arena_weather().empty());
+  EXPECT(!platform::arena_headlights());
+  try {
+    platform::ArenaLookScope failing("t1m1", "rain", true);
+    throw std::runtime_error("scene failed");
+  } catch (const std::runtime_error&) {
+  }
+  EXPECT(platform::arena_lighting_mission() == "c3m1");
+  EXPECT(platform::arena_weather().empty());
+  EXPECT(!platform::arena_headlights());
+  platform::arena_lighting_mission().clear();
+}
+
 TEST(crash_report_rva_requires_address_inside_image) {
   uintptr_t rva = 99;
   EXPECT(sdlfe::crash_report_address_rva(0x1000, 0x200, 0x1000, &rva));

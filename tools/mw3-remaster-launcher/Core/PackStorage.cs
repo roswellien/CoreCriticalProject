@@ -2,6 +2,8 @@ using System.IO;
 using System.IO.Compression;
 using System.Security.Cryptography;
 using System.Text.Json;
+using System.Text.Json.Nodes;
+using System.Text.Json.Serialization.Metadata;
 using System.Text.RegularExpressions;
 using System.Text;
 using System.Runtime.InteropServices;
@@ -14,6 +16,11 @@ public sealed record PackInstallProgress(string Stage, long CompletedBytes, long
     public double Percent => TotalBytes > 0
         ? Math.Min(IsComplete ? 100 : 99, 100.0 * CompletedBytes / TotalBytes) : 0;
 }
+
+/// <summary>The verified catalog identity expected for an installed-pack update.</summary>
+public sealed record PackUpdateExpectation(string Id, string Version,
+    IReadOnlyList<string>? InstalledManifestSha256s = null, ReleaseArtifact? Archive = null,
+    JsonObject? NativeRuntime = null);
 
 /// <summary>Bounded pack extraction. Content is verified before replacing an owned installation.</summary>
 public static class PackStorage
@@ -93,19 +100,109 @@ public static class PackStorage
         }
     }
 
+    // These fields were unknown to legacy readers. Keep ignoring them in schema 1/2,
+    // even when their values would be invalid for the new schema 3 types.
+    private static readonly JsonSerializerOptions LegacyManifestOptions = new()
+    {
+        TypeInfoResolver = new DefaultJsonTypeInfoResolver
+        {
+            Modifiers =
+            {
+                type =>
+                {
+                    var ignored = Array.Empty<string>();
+                    if (type.Type == typeof(PackManifest))
+                        ignored = new[] { "gameplay", "visuals" };
+                    else if (type.Type == typeof(PackProvides))
+                        ignored = new[] { "weapons", "skins", "maps", "missions", "campaigns" };
+                    foreach (var property in type.Properties.Where(property => ignored.Contains(property.Name)).ToArray())
+                        type.Properties.Remove(property);
+                }
+            }
+        }
+    };
+
+    // Keep known legacy parsing behavior. If the header itself is incomplete, the
+    // normal parser must still supply a contract problem code for the damaged manifest.
+    private static double? ReadSchemaVersion(string json)
+    {
+        var reader = new Utf8JsonReader(Encoding.UTF8.GetBytes(json),
+            new JsonReaderOptions { MaxDepth = 1024 });
+        try
+        {
+            while (reader.Read())
+            {
+                if (reader.TokenType == JsonTokenType.PropertyName && reader.CurrentDepth == 1 &&
+                    reader.ValueTextEquals("schema_version") && reader.Read())
+                    return reader.TokenType == JsonTokenType.Number && reader.TryGetDouble(out var version)
+                        ? version : null;
+            }
+        }
+        catch (JsonException) { } // The normal parser supplies the actual error below.
+        return null;
+    }
+
+    private static readonly JsonSerializerOptions Schema3ManifestOptions = new() { MaxDepth = 1024 };
+
     public static PackManifest ReadManifest(string file)
     {
         EnsureNoLinks(file);
         if (new FileInfo(file).Length > MaxJsonBytes) throw new InvalidDataException("Pack manifest is too large.");
         var json = File.ReadAllText(file);
-        using (var document = JsonDocument.Parse(json)) ValidateUniqueProperties(document.RootElement);
-        var manifest = JsonSerializer.Deserialize<PackManifest>(json)
-            ?? throw new InvalidDataException("Empty pack manifest.");
+        var headerVersion = ReadSchemaVersion(json);
+        var isSchema3 = headerVersion == 3;
+        JsonDocument parsedDocument;
+        try
+        {
+            if (isSchema3)
+                json = new UTF8Encoding(false, true).GetString(File.ReadAllBytes(file));
+            parsedDocument = JsonDocument.Parse(json,
+                new JsonDocumentOptions { MaxDepth = isSchema3 ? 1024 : 64 });
+        }
+        catch (Exception error) when (error is JsonException && headerVersion is not (1 or 2) ||
+            isSchema3 && error is DecoderFallbackException)
+        {
+            // Optional legacy pack readers already isolate JsonException. Keep that
+            // exception type when damage prevents identifying a schema at all.
+            if (!isSchema3 && error is JsonException)
+                throw new JsonException("manifest-invalid: " + error.Message, error);
+            throw new InvalidDataException("manifest-invalid: " + error.Message, error);
+        }
+        using (var document = parsedDocument)
+        {
+            var root = document.RootElement;
+            if (isSchema3)
+            {
+                try { ValidateUniqueProperties(root); }
+                catch (InvalidDataException error)
+                {
+                    throw new InvalidDataException("manifest-invalid: " + error.Message, error);
+                }
+                var problems = PackCheck.CheckManifest(root);
+                if (problems.Count > 0) throw new InvalidDataException(problems[0].Line);
+                // Typed fields may deliberately fail the legacy schema. Report their
+                // profile/closed-schema code before strongly typed deserialization.
+                problems = PackCheck.CheckHudBindings(root);
+                if (problems.Count > 0) throw new InvalidDataException(problems[0].Line);
+            }
+            else ValidateUniqueProperties(root);
+        }
+        PackManifest manifest;
+        try
+        {
+            manifest = JsonSerializer.Deserialize<PackManifest>(json,
+                isSchema3 ? Schema3ManifestOptions : LegacyManifestOptions)
+                ?? throw new InvalidDataException("Empty pack manifest.");
+        }
+        catch (JsonException error) when (isSchema3)
+        {
+            throw new InvalidDataException("manifest-invalid: " + error.Message, error);
+        }
         ValidateId(manifest.Id);
         GameCatalog.Get(manifest.GameId);
         if (manifest.GameId != GameCatalog.Mw3 && manifest.SchemaVersion == 2)
             throw new InvalidDataException("Prepared content for this game is not supported yet.");
-        if (manifest.SchemaVersion != 1 && manifest.SchemaVersion != 2)
+        if (manifest.SchemaVersion != 1 && manifest.SchemaVersion != 2 && manifest.SchemaVersion != 3)
             throw new InvalidDataException("Unsupported pack schema.");
         if (manifest.SchemaVersion == 2)
         {
@@ -148,7 +245,10 @@ public static class PackStorage
             }
         }
         else if (value.ValueKind == JsonValueKind.Array)
-            foreach (var item in value.EnumerateArray()) ValidateUniqueProperties(item);
+        {
+            foreach (var element in value.EnumerateArray())
+                ValidateUniqueProperties(element);
+        }
     }
 
     public static FileStream Lock(string root)
@@ -171,8 +271,84 @@ public static class PackStorage
         }
     }
 
+    internal static Version ParseOnlineVersion(string? value)
+    {
+        if (string.IsNullOrEmpty(value) || value.Length > 48 || !Regex.IsMatch(value, @"\A[0-9]+\.[0-9]+\.[0-9]+(?:\.[0-9]+)?\z") ||
+            !Version.TryParse(value, out var parsed))
+        {
+            throw new InvalidDataException("Invalid numeric asset pack version.");
+        }
+        return new Version(parsed.Major, parsed.Minor, parsed.Build, Math.Max(0, parsed.Revision));
+    }
+
+    private static void RequireOnlineUpgrade(string root, string gameId, PackManifest incoming,
+        PackUpdateExpectation expected)
+    {
+        var id = ValidateId(expected.Id);
+        if (incoming.SchemaVersion != 2 || incoming.Id != id ||
+            ParseOnlineVersion(incoming.Version) != ParseOnlineVersion(expected.Version))
+        {
+            throw new InvalidDataException("Asset pack archive does not match the signed update identity.");
+        }
+
+        var installedPath = Resolve(root, id + "/pack.json");
+        if (!File.Exists(installedPath))
+        {
+            throw new InvalidDataException("The asset pack is no longer installed.");
+        }
+        var installed = ReadManifest(installedPath);
+        GameCatalog.RequirePackTarget(installed.GameId, gameId);
+        if (installed.Id != id)
+        {
+            throw new InvalidDataException("Installed asset pack has a different identity.");
+        }
+        if (expected.InstalledManifestSha256s != null)
+        {
+            using var stream = File.OpenRead(installedPath);
+            var installedHash = Convert.ToHexString(SHA256.HashData(stream));
+            if (!expected.InstalledManifestSha256s.Contains(installedHash, StringComparer.OrdinalIgnoreCase))
+            {
+                throw new InvalidDataException("Installed asset pack does not match the signed update lineage.");
+            }
+        }
+        if (ParseOnlineVersion(incoming.Version) <= ParseOnlineVersion(installed.Version))
+        {
+            throw new InvalidDataException("The asset pack update is not newer than the installed version.");
+        }
+        if (expected.NativeRuntime is { } native && incoming.NativePayload is { } payload)
+        {
+            RuntimeContentCapabilities.Require(native, payload, id);
+            if (payload.Profile == "prepared-native-v1")
+            {
+                var formats = new HashSet<string>(StringComparer.Ordinal) { "BWTEX1" };
+                if (RuntimeContentCapabilities.Advertised(native)["surface-materials"] is JsonArray versions &&
+                    versions.Any(item => item!.GetValue<int>() == 1))
+                {
+                    formats.Add("BWSFM1");
+                }
+                AddRuntimeFormats("mesh_payload_versions", "BWMESH");
+                AddRuntimeFormats("normal_map_formats", "BWNRM");
+                if (!payload.RequiredFormats.All(formats.Contains))
+                {
+                    throw new InvalidDataException("The selected runtime does not support the asset pack's mesh or material formats.");
+                }
+
+                void AddRuntimeFormats(string field, string prefix)
+                {
+                    if (native[field] is not JsonArray versions) return;
+                    foreach (var version in versions)
+                    {
+                        if (version is JsonValue value && value.TryGetValue<int>(out var number))
+                            formats.Add(prefix + number.ToString(System.Globalization.CultureInfo.InvariantCulture));
+                    }
+                }
+            }
+        }
+    }
+
     public static PackManifest Install(string root, string archivePath, string gameId = GameCatalog.Mw3,
-        IProgress<PackInstallProgress>? progress = null)
+        IProgress<PackInstallProgress>? progress = null, PackUpdateExpectation? expectation = null,
+        Action<PackManifest, bool>? activated = null)
     {
         root = Path.GetFullPath(root);
         EnsureNoLinks(root);
@@ -184,17 +360,38 @@ public static class PackStorage
         try
         {
             progress?.Report(new("Checking archive", 0, 0));
-            using var archive = ZipFile.OpenRead(archivePath);
-            if (archive.Entries.Count > 10000) throw new InvalidDataException("Too many pack members.");
-            var manifestEntry = archive.GetEntry("pack.json") ?? throw new InvalidDataException("pack.json must be at the archive root.");
-            if (manifestEntry.Length > MaxJsonBytes) throw new InvalidDataException("Pack manifest is too large.");
-            ExtractBounded(manifestEntry, Path.Combine(stage, "pack.json"));
+            using var source = new FileStream(archivePath, FileMode.Open, FileAccess.Read, FileShare.Read);
+            if (expectation?.Archive is { } artifact)
+            {
+                if (source.Length != artifact.Bytes ||
+                    !Convert.ToHexString(SHA256.HashData(source)).Equals(artifact.Sha256, StringComparison.OrdinalIgnoreCase))
+                {
+                    throw new InvalidDataException("Asset pack archive does not match the signed update download.");
+                }
+                source.Position = 0;
+            }
+            using var archive = new ZipArchive(source, ZipArchiveMode.Read);
+            if (archive.Entries.Count > 10000) throw new InvalidDataException("manifest-invalid: Too many pack members.");
+            var manifestEntry = archive.GetEntry("pack.json") ?? throw new InvalidDataException("manifest-invalid: pack.json must be at the archive root.");
+            if (manifestEntry.Length > MaxJsonBytes) throw new InvalidDataException("manifest-invalid: Pack manifest is too large.");
+            try { ExtractBounded(manifestEntry, Path.Combine(stage, "pack.json")); }
+            catch (InvalidDataException error)
+            {
+                throw new InvalidDataException("manifest-invalid: " + error.Message, error);
+            }
             var manifest = ReadManifest(Path.Combine(stage, "pack.json"));
             GameCatalog.RequirePackTarget(manifest.GameId, gameId, archivePath);
+            if (expectation != null)
+            {
+                RequireOnlineUpgrade(root, gameId, manifest, expectation);
+            }
             long expandedBytes = 0;
             foreach (var member in archive.Entries.Where(e => !e.FullName.EndsWith('/')))
-                expandedBytes = checked(expandedBytes + member.Length);
-            if (expandedBytes > MaxExpandedBytes) throw new InvalidDataException("Pack expanded size exceeds limit.");
+            {
+                if (member.Length > MaxExpandedBytes - expandedBytes)
+                    throw new InvalidDataException("manifest-invalid: Pack expanded size exceeds limit.");
+                expandedBytes += member.Length;
+            }
             long progressTotal = expandedBytes;
             if (manifest.SchemaVersion == 2)
                 foreach (var declaredFile in manifest.Files!.Values)
@@ -211,17 +408,34 @@ public static class PackStorage
             }
             ReportProgress("Extracting assets", force: true);
             var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var archiveFiles = archive.Entries.Where(entry => !entry.FullName.EndsWith('/'))
+                .Select(entry => entry.FullName).ToHashSet(StringComparer.OrdinalIgnoreCase);
             long total = 0;
             foreach (var entry in archive.Entries)
             {
                 var directory = entry.FullName.EndsWith('/');
                 var path = directory ? entry.FullName[..^1] : entry.FullName;
-                ValidatePath(path);
+                if (manifest.SchemaVersion == 3 && !PackCheck.PathIsSafe(path))
+                    throw new InvalidDataException("path-unsafe: " + path);
+                try { ValidatePath(path); }
+                catch (InvalidDataException error) when (manifest.SchemaVersion == 3)
+                {
+                    throw new InvalidDataException("path-unsafe: " + error.Message, error);
+                }
                 if (!seen.Add(path) || ((entry.ExternalAttributes >> 16) & 0xF000) == 0xA000 ||
                     (entry.ExternalAttributes & (int)FileAttributes.ReparsePoint) != 0)
-                    throw new InvalidDataException("Duplicate or linked archive member.");
-                total = checked(total + entry.Length);
-                if (total > MaxExpandedBytes) throw new InvalidDataException("Pack expanded size exceeds limit.");
+                    throw new InvalidDataException((manifest.SchemaVersion == 3 ? "path-unsafe: " : "") +
+                        "Duplicate or linked archive member.");
+                // A file cannot also be an ancestor directory, regardless of ZIP order or case.
+                if (manifest.SchemaVersion == 3)
+                {
+                    for (var slash = path.IndexOf('/'); slash >= 0; slash = path.IndexOf('/', slash + 1))
+                        if (archiveFiles.Contains(path[..slash]))
+                            throw new InvalidDataException("path-unsafe: An archive file is also a parent folder.");
+                }
+                if (entry.Length > MaxExpandedBytes - total)
+                    throw new InvalidDataException("manifest-invalid: Pack expanded size exceeds limit.");
+                total += entry.Length;
                 var dest = Resolve(stage, path);
                 if (directory)
                 {
@@ -235,7 +449,11 @@ public static class PackStorage
                 if (manifest.SchemaVersion == 2 && (!manifest.Files!.TryGetValue(path, out declared) || declared.Bytes != entry.Length))
                     throw new InvalidDataException("Undeclared member or incorrect size: " + path);
                 Directory.CreateDirectory(Path.GetDirectoryName(dest)!);
-                ExtractBounded(entry, dest, progress == null ? null : bytes => ReportProgress("Extracting assets", bytes));
+                try { ExtractBounded(entry, dest, progress == null ? null : bytes => ReportProgress("Extracting assets", bytes)); }
+                catch (InvalidDataException error) when (manifest.SchemaVersion == 3)
+                {
+                    throw new InvalidDataException("file-hash-mismatch: " + error.Message, error);
+                }
                 if (declared != null)
                 {
                     using var stream = File.OpenRead(dest);
@@ -304,15 +522,30 @@ public static class PackStorage
                         foreach (var detail in data.GetProperty("detail").EnumerateObject()) Declared(detail.Value.GetString()!);
                 }
             }
+            if (manifest.SchemaVersion == 3)
+            {
+                var problems = PackCheck.CheckPack(stage);
+                if (problems.Count > 0)
+                {
+                    throw new InvalidDataException($"{problems[0].Code}: {problems[0].Message}");
+                }
+            }
             ReportProgress("Activating assets", force: true);
             var target = Resolve(root, manifest.Id);
             var previous = Resolve(root, ".rollback-" + manifest.Id);
+            var replacing = Directory.Exists(target);
             // Retain a recoverable previous version until the next successful replacement.
             if (Directory.Exists(previous)) DeleteOwnedTree(previous);
             if (Directory.Exists(target)) Directory.Move(target, previous);
-            try { Directory.Move(stage, target); }
+            try
+            {
+                Directory.Move(stage, target);
+                manifest.DirectoryPath = target;
+                activated?.Invoke(manifest, replacing);
+            }
             catch
             {
+                if (!Directory.Exists(stage) && Directory.Exists(target)) DeleteOwnedTree(target);
                 if (!Directory.Exists(target) && Directory.Exists(previous)) Directory.Move(previous, target);
                 throw;
             }

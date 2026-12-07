@@ -90,6 +90,13 @@ bool parse_bot(const Json& j, const std::string& field, Bot* out, std::string* e
       return fail(error, field + ".loadout: needs a whole number, 0 to 15");
     out->loadout = static_cast<int32_t>(loadout->get<int64_t>());
   }
+  // Optional: a fixed spawn spot, so an authored setup can spread the fight
+  // over a chosen part of the map.
+  if (const auto spot = j.find("spot"); spot != j.end()) {
+    if (!spot->is_number_integer() || spot->get<int64_t>() < 0 || spot->get<int64_t>() >= kSpawnSpots)
+      return fail(error, field + ".spot: needs a whole number, 0 to 15");
+    out->spot = static_cast<int32_t>(spot->get<int64_t>());
+  }
   return parse_preset(*preset, field + ".preset", &out->preset, error);
 }
 
@@ -157,6 +164,13 @@ bool map_reader_ships(const std::string& dir, int32_t number) {
   return map.read(reader_path(dir, "mp" + std::to_string(number)));
 }
 
+// Ours (#507)
+const char* time_of_day_lighting(const std::string& name) {
+  for (const TimeOfDay& t : kTimesOfDay)
+    if (name == t.name) return t.lighting_mission;
+  return nullptr;
+}
+
 // Ours (#287): the setup file's fields, each refused by name.
 bool parse_arena_setup(const std::string& json_text, Setup* out, std::string* error) {
   *out = Setup{};
@@ -180,6 +194,21 @@ bool parse_arena_setup(const std::string& json_text, Setup* out, std::string* er
     return fail(error, "out: needs the match log's folder");
   out->out = folder->get<std::string>();
 
+  // Optional (#507); absent or null is the map's own lighting.
+  if (const auto time = j.find("time_of_day"); time != j.end() && !time->is_null()) {
+    std::string names;
+    for (const TimeOfDay& t : kTimesOfDay) names += std::string(names.empty() ? "" : ", ") + t.name;
+    if (!time->is_string() || !time_of_day_lighting(time->get<std::string>()))
+      return fail(error, "time_of_day: needs one of " + names + " (or null for the map's own lighting)");
+    out->time_of_day = time->get<std::string>();
+  }
+
+  const auto recording = j.find("record_every_update");
+  if (recording != j.end()) {
+    if (!recording->is_boolean()) return fail(error, "record_every_update: needs a boolean");
+    out->record_every_update = recording->get<bool>();
+  }
+
   const auto sides = j.find("sides");
   if (sides == j.end() || !sides->is_array() || sides->size() != kSides)
     return fail(error, "sides: needs two lists of bots");
@@ -196,6 +225,18 @@ bool parse_arena_setup(const std::string& json_text, Setup* out, std::string* er
       out->sides[side].push_back(bot);
     }
   }
+  // Spots are all given or all left to the seed, and each spot holds one bot.
+  int given = 0, total = 0;
+  bool taken[kSpawnSpots] = {};
+  for (const auto& list : out->sides)
+    for (const Bot& bot : list) {
+      ++total;
+      if (bot.spot < 0) continue;
+      ++given;
+      if (taken[bot.spot]) return fail(error, "spot: " + std::to_string(bot.spot) + " is given to two bots");
+      taken[bot.spot] = true;
+    }
+  if (given != 0 && given != total) return fail(error, "spot: give every bot a spot, or none");
   return true;
 }
 

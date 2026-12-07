@@ -3,10 +3,20 @@ submit_prepared_geometry(const ::platform::ModelDrawContext &context,
                          const cc::geometry::Fog &fog) override {
   VisualFloatScope preserve;
   validate_damage_tint(context);
-  if (geometry_mode_ == cc::geometry::Mode::legacy ||
-      !prepared_.has_binding(context))
+  if (geometry_mode_ == cc::geometry::Mode::legacy)
     return cc::geometry::Submission::unsupported;
-  const auto selected = prepared_.draw(context, true);
+  if (const auto binding = scenery_binding(context)) {
+    ensure_geometry_scene();
+    emit_gpu_prepared(scenery_placeholder::draw(unsigned(binding->part), context), context, fog);
+    note_scenery_draw(binding->slot, binding->part, binding->position);
+    ++geometry_statistics_.submitted_models;
+    geometry_statistics_.skipped_vertices += context.source_vertices;
+    geometry_statistics_.skipped_polygons += context.source_polygons;
+    return cc::geometry::Submission::submitted;
+  }
+  if (!prepared_.has_binding(context))
+    return cc::geometry::Submission::unsupported;
+  const auto selected = prepared_.draw(context, true, lab_preview_lighting_);
   if (!selected.replace)
     return cc::geometry::Submission::unsupported;
   ensure_geometry_scene();
@@ -61,8 +71,9 @@ void emit_gpu_prepared(const PreparedBatchDraw &source,
       throw std::runtime_error("Nonfinite prepared projection");
   const auto geometry = prepared_geometry(*source.batch);
   const auto texture = prepared_texture(*source.texture, source.texture_owner);
-  const auto normal =
-      source.normal && lighting_.normals ? prepared_normal(*source.normal) : -1;
+  const auto normal = source.normal && lighting_.normals
+                          ? prepared_normal(*source.normal, source.normal_owner)
+                          : -1;
   if (geometry_mode_ == cc::geometry::Mode::cpu_reference) {
     // This deliberately slow oracle evaluates the same modern fog/material
     // policy and hardware clipping inputs, independently of the GPU stream.
@@ -83,6 +94,9 @@ void emit_gpu_prepared(const PreparedBatchDraw &source,
                             source.world, fog, {admission}, false);
     for (auto index = first; index < scene_.draws.size(); ++index) {
       auto &draw = scene_.draws[index];
+      // emit_reference_geometry pushes each draw without merging, so this loop
+      // reaches every draw the call added.
+      draw.prepared_model = true;
       apply_surface_material(draw, source, lighting_.normals, bridge_config_.parallax_materials,
                              group_load_epoch_, textures_.at(texture).version);
       draw.sampler |= 0x10000U;

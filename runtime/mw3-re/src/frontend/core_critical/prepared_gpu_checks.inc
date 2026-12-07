@@ -538,7 +538,25 @@ void check_damage_tint_blend(SDL_Window *window, sdlfe::RendererBackend backend,
                     "Damage tint blend lost its readback extent");
             return pixels;
         };
+        // #771: legacy and cpu-reference prepared draws carry no model, so
+        // they must be flagged as mech draws to take the mech normal strength.
+        producer_view_checks::Observer mech_observer;
+        require(cc_mw3_re::testing::observe_producer_views(*renderer, &mech_observer),
+                "Mech normal observer unsupported");
         const auto baseline = render(false);
+        require(cc_mw3_re::testing::observe_producer_views(*renderer, nullptr),
+                "Mech normal observer removal failed");
+        const bool prepared_tl_route =
+            options.geometry == "legacy" || options.geometry == "cpu-reference";
+        if (prepared_tl_route) {
+            unsigned mech_draws = 0;
+            for (const auto &row : mech_observer.rows(producer_view_checks::Stage::packet, true)) {
+                if (!row.count) continue;
+                require(row.prepared_model, "Prepared mech draw lost its mech normal flag");
+                ++mech_draws;
+            }
+            require(mech_draws > 0, "Mech normal check saw no prepared draw");
+        }
         const auto portrait = render(true);
         const auto green_tint = render(true, 1.f, true);
         require(render(false) == baseline, "World draw inherited the preceding HUD portrait tint");
@@ -1315,14 +1333,35 @@ void check_gpu_prepared_skin_eviction(SDL_Window *window, sdlfe::RendererBackend
     options.models.push_back({"authored", "0", (folder / "mesh.bin").u8string(),
                               (folder / "textures.bin").u8string()});
     options.normals.push_back({"authored", "0", (folder / "normals.bin").u8string()});
+    const auto previous_catalog = platform::prepared::configured_skin_catalog();
+    struct RestoreSkinCatalog {
+        std::shared_ptr<const platform::prepared::SkinCatalog> previous;
+        ~RestoreSkinCatalog() { platform::prepared::configured_skin_catalog() = previous; }
+    } restore_catalog{previous_catalog};
+    platform::prepared::SkinCatalog catalog;
+    auto pack_files = std::make_shared<platform::prepared::PackFileSet>();
     for (int index = 1; index <= 2; ++index) {
         // Same layout as the primary, different pixels, so each is a separate set.
         auto bytes = prepared_fixture::textures();
         bytes[bytes.size() - 4] = char(index);
         const auto path = folder / ("skin-" + std::to_string(index) + ".bin");
         std::ofstream(path, std::ios::binary) << bytes;
-        options.skins.push_back({"authored", "0", path.u8string(), index});
+        const auto normal_path = folder / ("normal-" + std::to_string(index) + ".bin");
+        auto normals = prepared_fixture::normals(index == 1 ? 0xffff80ff : 0xffff0080);
+        normals[52] = 2; // Match the two-pixel albedo.
+        normals += normals.substr(normals.size() - 4);
+        const auto hash = mw34::materials::normal_hash(normals.data() + 68, 8);
+        for (unsigned byte = 0; byte != 8; ++byte) normals[60 + byte] = char(hash >> (byte * 8));
+        std::ofstream(normal_path, std::ios::binary) << normals;
+        const auto texture_key = path.generic_string(), normal_key = normal_path.generic_string();
+        pack_files->files[texture_key] = bytes.size();
+        pack_files->files[normal_key] = normals.size();
+        catalog.push_back({"authored:" + std::to_string(index), "Paint", "authored",
+                           {texture_key, texture_key}, {pack_files, pack_files},
+                           {normal_key, normal_key}});
     }
+    platform::prepared::configured_skin_catalog() =
+        std::make_shared<const platform::prepared::SkinCatalog>(std::move(catalog));
     std::unique_ptr<zcls::Node, int (*)(zcls::Node *)> root(zcls::object3d_create(),
                                                             zcls::tree_destroy);
     auto *control = zcls::object3d_create(), *panel = zcls::object3d_create();
@@ -1362,12 +1401,25 @@ void check_gpu_prepared_skin_eviction(SDL_Window *window, sdlfe::RendererBackend
     context.cx = context.cy = 32;
     auto renderer = make_check_renderer(window, backend, {}, options);
     renderer->set_viewport(0, 0, 64, 64);
+    panel->prepared_skin_index = -2;
+    renderer->mission_changed({});
+    std::size_t preloaded_normals = 0;
+    for (const auto handle :
+         cc_mw3_re::testing::preload_test_state(*renderer).completed_texture_handles)
+        if (cc_mw3_re::testing::is_texture_gpu_resident(*renderer, handle) &&
+            cc_mw3_re::testing::texture_source(*renderer, handle) ==
+                mw34::vkscene::TextureSource::normal)
+            ++preloaded_normals;
+    require(preloaded_normals == 2,
+            "Mission preload omitted the selected skin normal from resident texture memory");
+    // Retain the warmed slots: the eviction checks below also verify preload
+    // attached skin ownership, so both warmed planes retire with their skin.
     cc_mw3_re::testing::set_skin_cache_budget(*renderer, 1);
     renderer->clear(true, 0, 0, 0);
     // Skin 1, then 2 (evicting 1), then 1 again (evicting 2, possibly reusing its
     // address): every draw stays in the same producer scene with a usable projection.
     for (const int index : {1, 2, 1}) {
-        panel->prepared_skin_index = index;
+        panel->prepared_skin_index = -1 - index;
         require(renderer->submit_prepared_geometry(context, {}) ==
                     cc::geometry::Submission::submitted,
                 "Skinned prepared draw was not admitted");
@@ -1379,17 +1431,40 @@ void check_gpu_prepared_skin_eviction(SDL_Window *window, sdlfe::RendererBackend
     int width{}, height{};
     require(renderer->read_back(&pixels, &width, &height) && width == 64 && height == 64,
             "Skin eviction scene lost its extent");
+    // #518: the frontend tags each texture when it makes it, and the GPU copy
+    // keeps that tag, so the skins and their normal map are counted as what they are.
+    {
+        std::set<mw34::vkscene::TextureSource> sources;
+        bool skin_at_16_bits = false;
+        for (const auto handle :
+             cc_mw3_re::testing::preload_test_state(*renderer).completed_texture_handles)
+            for (const bool sharp : {false, true}) {
+                if (!cc_mw3_re::testing::is_texture_gpu_resident(*renderer, handle, sharp))
+                    continue;
+                const auto source = cc_mw3_re::testing::texture_source(*renderer, handle, sharp);
+                sources.insert(source);
+                // A skin is the prepared RGB565 plane widened, so it is stored as R5G6B5.
+                if (source == mw34::vkscene::TextureSource::prepared_skin &&
+                    cc_mw3_re::testing::texture_format(*renderer, handle, sharp) ==
+                        mw34::texture_staging::Pack16::r5g6b5)
+                    skin_at_16_bits = true;
+            }
+        require(sources.count(mw34::vkscene::TextureSource::prepared_skin) &&
+                    sources.count(mw34::vkscene::TextureSource::normal),
+                "A prepared skin or its normal map reached the card without its source");
+        require(skin_at_16_bits, "A prepared skin was not stored as R5G6B5");
+    }
     // Evicted sets' slots wait for a scene boundary; a mission reset releases all of
     // them once (no double release later) and a fresh scene draws normally.
-    require(cc_mw3_re::testing::pending_skin_retirements(*renderer) > 0,
-            "Same-scene skin evictions left nothing to retire");
+    require(cc_mw3_re::testing::pending_skin_retirements(*renderer) >= 4,
+            "Same-scene evictions failed to retire both skin albedo and normals");
     renderer->reset_scene_resources();
     require(cc_mw3_re::testing::pending_skin_retirements(*renderer) == 0,
             "Mission reset did not release retiring skin slots");
     renderer->set_viewport(0, 0, 64, 64);
     renderer->clear(true, 0, 0, 0);
     for (const int index : {2, 1}) {
-        panel->prepared_skin_index = index;
+        panel->prepared_skin_index = -1 - index;
         require(renderer->submit_prepared_geometry(context, {}) ==
                     cc::geometry::Submission::submitted,
                 "Skinned prepared draw after a reset was not admitted");

@@ -3,6 +3,7 @@
 // with zfix's any_resolution on and off (off: the original's).
 #include <array>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <string>
@@ -288,6 +289,33 @@ TEST(resolution_ultrawide_bounds_preserve_valid_aspects) {
   }
 }
 
+// #559: an HD movie's frame in the window, as fmv_stretch frames the 16-bit
+// movies. INTRO is letterboxed in rows 79-400 of 480, so 158-801 of its
+// 1280x960 HD clip.
+TEST(resolution_hd_movie_frame_keeps_the_movies_shape) {
+  struct Case {
+    float window_w, window_h;
+    int src_top, src_bottom;
+    float x, y, w, h;
+  };
+  const Case cases[] = {
+      {3440, 1440, 158, 801, 288.9f, 0, 2862.1f, 1440},   // height-capped, centred
+      {1920, 1080, 158, 801, 0, 57.0f, 1920, 966.0f},     // fills the width
+      {2560, 1080, 158, 801, 206.7f, 0, 2146.6f, 1080},   // height-capped
+      {1280, 960, 158, 801, 0, 0, 1280, 960},             // 4:3: the whole frame
+      {3440, 1440, -1, -1, 760, 0, 1920, 1440},           // no shape: the whole frame 4:3
+  };
+  for (const Case& c : cases) {
+    const sdlfe::FitRect r = sdlfe::movie_frame_fit(c.window_w, c.window_h, 1280, 960, c.src_top, c.src_bottom);
+    const bool matches = std::fabs(r.x - c.x) < 0.5f && std::fabs(r.y - c.y) < 0.5f &&
+                         std::fabs(r.w - c.w) < 0.5f && std::fabs(r.h - c.h) < 0.5f;
+    if (!matches)
+      std::printf("  %gx%g rows %d-%d: %.1f,%.1f %.1fx%.1f\n", c.window_w, c.window_h, c.src_top, c.src_bottom, r.x,
+                  r.y, r.w, r.h);
+    EXPECT(matches);
+  }
+}
+
 TEST(resolution_ultrawide_hud_and_pointer_share_the_frame) {
   ResolutionStateGuard state;
   FixOn enabled(true);
@@ -529,4 +557,162 @@ TEST(resolution_hud_zoom_window_maps_to_render_and_projection) {
     EXPECT(zcls::node_delete(*it) == 0);
   EXPECT(zcls::node_delete(main_camera_node) == 0);
   EXPECT(zcls::node_delete(main_window) == 0);
+}
+
+// Issue 467: as the zoom opens or closes, its window is held at its 2-pixel
+// minimum. At a screen edge, set_view_rect's clamp moved only one edge and
+// left it 0 wide or 0 high, which crashed the Core Critical renderer. With the
+// bug fixes on it keeps its size; with them off it plays as the exe did.
+TEST(resolution_hud_zoom_window_keeps_size_at_edges) {
+  ResolutionStateGuard state;
+  zfix::options().any_resolution = true;
+  mech3::options().screen_w = 3440;
+  mech3::options().screen_h = 1440;
+  mech3::set_vmode(mech3::kCustomVMode);
+
+  HudZoomProjectionHooks hooks;
+  HudZoomProjectionHost host;
+  mech3::set_hud_hooks(&hooks);
+  ztwod::set_host(&host);
+
+  struct ReticlePoint {
+    int32_t x, y;
+  };
+  // The reticle's extremes on the 1147 x 480 canvas: left, right, top, bottom.
+  constexpr ReticlePoint edges[] = {{0, 240}, {1146, 240}, {573, 0}, {573, 480}};
+  for (const bool fixes_on : {true, false}) {
+    zfix::options().fixed = fixes_on;
+    int collapsed_edges = 0;
+    for (const ReticlePoint& edge : edges) {
+      mech3::HudZoomWindow zoom(10, 0x172, 0x5a, 0x5a);
+      zoom.zoom = 0.01f;  // 90 x 0.01 rounds below 2, so the window is held at 2 x 2
+      zoom.follow(edge.x, edge.y);
+      const int32_t rect_width = zoom.rect.right - zoom.rect.left;
+      const int32_t rect_height = zoom.rect.bottom - zoom.rect.top;
+      int32_t x = 0, y = 0, width = 0, height = 0;
+      hooks.camera_window_rect(zoom.view.camera, &x, &y, &width, &height);
+      if (fixes_on) {
+        EXPECT(rect_width == 2 && rect_height == 2);
+        EXPECT(width > 0 && height > 0);
+      }
+      const bool collapsed = rect_width <= 0 || rect_height <= 0;
+      // The target marker projects through the zoom view only when it has area.
+      EXPECT(zoom.has_view_area() == !collapsed);
+      if (collapsed) ++collapsed_edges;
+    }
+    // Every edge collapses as in the exe with the fixes off.
+    if (!fixes_on) EXPECT(collapsed_edges == 4);
+  }
+  // A window wider than the space inside the border, wholly past its left
+  // edge, is cut to that space instead of overhanging the right border.
+  zfix::options().fixed = true;
+  {
+    mech3::HudZoomWindow zoom(10, 0x172, 0x5a, 0x5a);
+    int32_t x = -6000, y = 100, width = 5000, height = 10;
+    zoom.set_view_rect(&x, &y, &width, &height);
+    EXPECT(zoom.rect.left == 2 && zoom.rect.right == 1145);
+    EXPECT(x == 2 && width == 1143);
+  }
+  for (auto it = hooks.nodes.rbegin(); it != hooks.nodes.rend(); ++it)
+    EXPECT(zcls::node_delete(*it) == 0);
+}
+
+// Issue 860: the mouse moves the reticle once a fixed step. A frame drawn
+// between two steps puts the reticle and the zoom window at the blend of
+// their two step places, as the world is blended, so they move at the frame
+// rate; draw_end puts the step's own places back. A window reopened after a
+// shut step starts at its new place instead of sliding from where it closed.
+TEST(resolution_hud_reticle_and_zoom_window_drawn_between_step_places) {
+  ResolutionStateGuard state;
+  zfix::options().any_resolution = true;
+  mech3::options().screen_w = 3440;
+  mech3::options().screen_h = 1440;
+  mech3::set_vmode(mech3::kCustomVMode);
+
+  HudZoomProjectionHooks hooks;
+  HudZoomProjectionHost host;
+  mech3::set_hud_hooks(&hooks);
+  ztwod::set_host(&host);
+  const bool was_in_steps = mech3::hud_in_steps();
+  mech3::set_hud_in_steps(true);
+  {
+    mech3::HudReticle reticle("ret_on", "ret_off");
+    mech3::HudZoomWindow& zoom = reticle.zoom;
+    // A fixed step as HudReticle::place and Hud::lock_step run it: the
+    // reticle's place, the window following it, then both steps recorded.
+    auto step = [&](int32_t x, int32_t y) {
+      reticle.set_pos(x, y);
+      zoom.follow(x, y);
+      mech3::count_hud_step();
+      reticle.step_done(mech3::hud_step_number());
+      zoom.step_done(mech3::hud_step_number());
+    };
+    auto same_rect = [](const ztwod::Rect& a, const ztwod::Rect& b) {
+      return a.left == b.left && a.top == b.top && a.right == b.right && a.bottom == b.bottom;
+    };
+    // Before any step and on the first one, the reticle is drawn where it is:
+    // the step count starts at 0 like its last step's, and it must not slide
+    // in from the screen's corner.
+    reticle.set_pos(300, 200);
+    const int32_t first_x = reticle.x, first_y = reticle.y;
+    reticle.draw_begin(0.5f);
+    EXPECT(reticle.x == first_x && reticle.y == first_y && !reticle.drawing_blended);
+    reticle.draw_end();
+    zoom.zoom = 1.0f;  // open: both of its scale's step ends full size
+    zoom.zoom_before_step = 1.0f;
+    step(300, 200);
+    reticle.draw_begin(0.5f);
+    EXPECT(reticle.x == first_x && reticle.y == first_y);
+    reticle.draw_end();
+    step(340, 220);
+    const ztwod::Rect step_rect = zoom.rect;
+
+    reticle.draw_begin(0.5f);
+    zoom.draw_begin(0.5f);
+    EXPECT(reticle.x == 320 && reticle.y == 210);
+    EXPECT(zoom.rect.left == step_rect.left - 20 && zoom.rect.top == step_rect.top - 10);
+    EXPECT(zoom.rect.right - zoom.rect.left == step_rect.right - step_rect.left);
+    zoom.draw_end();
+    reticle.draw_end();
+    EXPECT(reticle.x == 340 && reticle.y == 220 && same_rect(zoom.rect, step_rect));
+    EXPECT(!reticle.drawing_blended && !zoom.drawing_blended);
+
+    // Shut for a step, then reopened elsewhere: drawn at the new place at once.
+    zoom.flags |= ztwod::kHidden;
+    zoom.zoom = 0.0f;
+    step(600, 300);
+    zoom.flags &= ~ztwod::kHidden;
+    zoom.zoom = 1.0f;
+    step(150, 120);
+    const ztwod::Rect reopened_rect = zoom.rect;
+    // It grows from nothing (its size is blended from 0), about its new centre.
+    auto centre_x = [](const ztwod::Rect& r) { return (r.left + r.right) / 2; };
+    auto centre_y = [](const ztwod::Rect& r) { return (r.top + r.bottom) / 2; };
+    zoom.draw_begin(0.5f);
+    EXPECT(std::abs(centre_x(zoom.rect) - centre_x(reopened_rect)) <= 1 &&
+           std::abs(centre_y(zoom.rect) - centre_y(reopened_rect)) <= 1);
+    zoom.draw_end();
+
+    // Reopened as the game does it: shown at scale 0 (follow places it before
+    // grow), then growing. The step after the reopening one already blends
+    // the place, so the opening window doesn't hop once at 30 Hz.
+    zoom.flags |= ztwod::kHidden;
+    zoom.zoom = 0.0f;
+    step(600, 300);
+    zoom.flags &= ~ztwod::kHidden;
+    step(200, 100);
+    const ztwod::Rect opening_rect = zoom.rect;
+    zoom.zoom = 0.5f;
+    step(240, 140);
+    const ztwod::Rect grown_rect = zoom.rect;
+    zoom.draw_begin(0.5f);
+    const int32_t middle_x = (centre_x(opening_rect) + centre_x(grown_rect)) / 2;
+    const int32_t middle_y = (centre_y(opening_rect) + centre_y(grown_rect)) / 2;
+    EXPECT(std::abs(centre_x(zoom.rect) - middle_x) <= 1 &&
+           std::abs(centre_y(zoom.rect) - middle_y) <= 1);
+    zoom.draw_end();
+  }
+  mech3::set_hud_in_steps(was_in_steps);
+  for (auto it = hooks.nodes.rbegin(); it != hooks.nodes.rend(); ++it)
+    EXPECT(zcls::node_delete(*it) == 0);
 }

@@ -18,6 +18,8 @@
 #include "gamez/zclass/cls_di.h"
 #include "gamez/zclass/cls_util.h"
 #include "gamez/zclass/cls_world.h"
+#include "gamez/zclass/cls_zbd.h"
+#include "gamez/zclass/interp.h"
 #include "gamez/zclass/list.h"
 #include "gamez/zclass/window.h"
 #include "gamez/zclass/object3d.h"
@@ -382,6 +384,7 @@ int32_t render_camera(Node* node, int32_t mode) {
 
 // Mech3.exe 1.2 @ 0x004f4730. Rotation zero, position +0x30.
 int32_t render_sound(Node* node, int32_t mode) {
+  if (interp::photo_drawing()) return 0;  // Ours (#781): no sound-node rendering while frozen.
   auto* d = static_cast<Sound*>(node->data);
   return render_posed(node, mode, d->floats(0x48), kZeros, d->floats(0x30));
 }
@@ -1001,6 +1004,10 @@ namespace {
 // 2), the node on the changed list, its children marked.
 void camera_mark_changed(Node* node, Camera* d) {
   d->put<uint32_t>(0x10, d->get<uint32_t>(0x10) | 4);
+  // Ours (#781): a photo-mode camera borrow needs only the dirty matrix bit;
+  // skip enqueueing list 7 and marking children so scene lists stay untouched.
+  if (interp::photo_drawing())
+      return;
   if (!(node->flags() & 1)) {
     push_front(kChanged, node);
     node->set_flags(node->flags() | 1);
@@ -1152,6 +1159,8 @@ int camera_matrices(Node* node, Camera* d, const float* offset) {
   zmth::matrix_to_euler(*mat(m), d->floats(0x38));
   zmth::load_identity();
   zmth::set_view(*mat(d->floats(0x44)));
+  if (interp::photo_drawing())
+      return 0; // Ours (#781): keep sound listener history frozen.
   if (!(d->get<uint32_t>(0x10) & 1)) return 0;
   if (frames().frame < g_walk.listener_frame) return 0;
   float v[3] = {0, 0, 0};
@@ -1171,6 +1180,72 @@ int camera_matrices(Node* node, Camera* d, const float* offset) {
   return 0;
 }
 
+// Ours (#815): the node this walk draws as its sky, for the renderer's sky marker
+// only (nothing is drawn differently). MW3 gives only the player's camera a
+// horizon (0x0040aca0); the HUD's zoom and TARGET cameras (0x004b5150) have
+// none, yet their walk of the same world draws that `horizon` dome too, as a
+// direct child of the world, where the player's camera last moved it
+// (render.md, The sky). Unmarked, the renderer took those polygons for
+// distant terrain and its range fade dropped them, so the main picture
+// showed through the zoom window's sky.
+template <typename Match>
+static bool visit_borrowed_horizons(const Node* world, Match match) {
+  for (ListItem* item = list_head(kCameras); item; item = item->next) {
+    const Camera* other = item->node ? cam_of(item->node) : nullptr;
+    if (!other || other->nodes[0] != world) continue;
+    Node* horizon = other->nodes[2];
+    if (horizon && match(horizon)) return true;
+  }
+  return false;
+}
+
+// Keep a snapshot for the duration of the scene walk. The node hot path
+// only compares pointers, and direct draws outside the walk use live cameras.
+class WalkSkyScope {
+ public:
+  explicit WalkSkyScope(const Camera* camera)
+      : camera_(camera), previous_(g_walk.sky_scope), own_horizon_(camera->nodes[2]) {
+    const Node* world = camera->nodes[0];
+    if (!own_horizon_ && world) {
+      visit_borrowed_horizons(world, [this](Node* horizon) {
+        borrowed_horizons_.push_back(horizon);
+        return false;
+      });
+    }
+    g_walk.sky_scope = this;
+  }
+
+  ~WalkSkyScope() { g_walk.sky_scope = previous_; }
+
+  bool applies_to(const Camera* camera) const { return camera_ == camera; }
+
+  bool contains(const Node* node) const {
+    return node == own_horizon_ ||
+           std::find(borrowed_horizons_.begin(), borrowed_horizons_.end(), node) !=
+               borrowed_horizons_.end();
+  }
+
+ private:
+  const Camera* camera_;
+  const WalkSkyScope* previous_;
+  const Node* own_horizon_;
+  std::vector<Node*> borrowed_horizons_;
+};
+
+static bool is_walk_sky_node(const Node* node) {
+  const Camera* camera = g_walk.camera;
+  if (!camera) return false;
+  if (g_walk.sky_scope && g_walk.sky_scope->applies_to(camera))
+    return g_walk.sky_scope->contains(node);
+
+  // Direct render_node callers can supply a camera without starting a walk.
+  const Node* own_horizon = camera->nodes[2];
+  if (own_horizon) return node == own_horizon;
+  const Node* world = camera->nodes[0];
+  if (!world) return false;
+  return visit_borrowed_horizons(world, [node](const Node* horizon) { return node == horizon; });
+}
+
 // Mech3.exe 1.2 @ 0x004f5910. EDX is not a mode the callers choose: every
 // caller leaves its child (or cell node) count there, so a node is culled
 // only when it has a sibling; the world's own children get 2 (0x004f6c29).
@@ -1178,7 +1253,7 @@ void render_node(Node* node, int32_t siblings) {
   FixtureWalkScope fixture_scope(node);
   if (!zmod::zone_visible(node->raw[0x30])) return;
   if ((nu(node, 0x2c) & 0x20) && g_walk.pre) g_walk.pre(node);
-  const bool horizon = g_walk.camera && node == g_walk.camera->nodes[2];
+  const bool horizon = !zvid::draw_state().native_sky && is_walk_sky_node(node);
   const bool previous_sky = horizon && zvid::set_native_sky(true);
   switch (node->cls()) {
     case 1: render_camera(node, siblings); break;
@@ -1237,6 +1312,8 @@ int pick_cells(Node* world, Camera* cam) {
   for (ScreenRing& r : g_walk.rings) r.count = 0;
   int32_t cx, cz;
   world_cell_clamped(world, &cx, cam->get<float>(0x2c), cam->get<float>(0x34), &cz);
+  if (auto *renderer = zvid::render3d())
+    renderer->select_terrain_cell(node_index_of(world), cx, cz);
   zmth::Mat34 local;
   zmth::push(&local);
   zmth::load_identity();
@@ -1276,6 +1353,8 @@ int pick_cells_virtual(Node* world, Camera* cam) {
   for (ScreenRing& r : g_walk.rings) r.count = 0;
   int32_t cx, cz, wx, wz, inside;
   world_cell_wrapped(world, &cx, cam->get<float>(0x2c), cam->get<float>(0x34), &cz, &wx, &wz, &inside);
+  if (auto *renderer = zvid::render3d())
+    renderer->select_terrain_cell(node_index_of(world), wx, wz);
   zmth::Mat34 local;
   zmth::push(&local);
   zmth::load_identity();
@@ -1469,11 +1548,50 @@ int render_scene(Node* world, Node* camera_node, Camera* cam) {
   return render_world_children(world);
 }
 
+void mark_subtree_stale(Node* node) {
+  if (!node) return;
+  set_nu(node, 0x2c, nu(node, 0x2c) | 1u);
+  if (node->cls() == 5 && node->data) {
+    auto* object_data = static_cast<Object3d*>(node->data);
+    object_data->put<uint32_t>(0, object_data->get<uint32_t>(0) | 0x20u);
+  }
+  for (int32_t i = 0; i < node->child_count(); ++i)
+    mark_subtree_stale(node->children[i]);
+}
+
 // Mech3.exe 1.2 @ 0x004f6d40. The horizon node (camera +8) is moved to the
 // camera's position; the XZ one (+0xc, unused by the game) keeps its own y.
 // Either runs the frame update of changed nodes (0x004f7f70).
 void horizon_follow() {
   Camera* cam = g_walk.camera;
+  if (interp::photo_drawing()) {
+      // Ours (#781): borrow horizon translation locally for frozen photo rendering
+      // without enqueueing list 7, calling frame_update(), or triggering fixture
+      // revision callbacks. Mark the entire follower subtree's bounds and world
+      // caches stale so descendants are placed and culled at the borrowed pose.
+      auto borrow_translation = [&](Node *node, float x, float y, float z) {
+          if (!node || node->cls() != 5 || !node->data)
+              return;
+          auto *object_data = static_cast<Object3d *>(node->data);
+          object_data->put(0x54, x), object_data->put(0x58, y), object_data->put(0x5c, z);
+          uint32_t flags = object_data->get<uint32_t>(0);
+          auto nonzero = [](float value) { return value < 0.0f || value > 0.0f; };
+          if ((flags & 8u) && (nonzero(x) || nonzero(y) || nonzero(z)))
+              flags &= ~8u;
+          object_data->put<uint32_t>(0, flags | 0x20u);
+          mark_subtree_stale(node);
+      };
+      if (cam->nodes[2]) {
+          borrow_translation(cam->nodes[2], cam->get<float>(0x2c), cam->get<float>(0x30),
+                             cam->get<float>(0x34));
+      }
+      if (cam->nodes[3]) {
+          float x = 0.0f, y = 0.0f, z = 0.0f;
+          object3d_get_translation(cam->nodes[3], &x, &y, &z);
+          borrow_translation(cam->nodes[3], cam->get<float>(0x2c), y, cam->get<float>(0x34));
+      }
+      return;
+  }
   bool moved = false;
   if (cam->nodes[2]) {
     object3d_set_translation(cam->nodes[2], cam->get<float>(0x2c), cam->get<float>(0x30), cam->get<float>(0x34));
@@ -1495,9 +1613,38 @@ int render_subtree(Node* camera_node, Node* node, int32_t hw) {
   return render_subtree(camera_node, node, hw, false);
 }
 
+// FIX (bug), ours (issue 467): a camera whose window has no area (the zoom
+// window, clamped at a screen edge for a frame) draws nothing. Drawing it would
+// write a zero focal length into the shared projection before any scene opens.
+// The check runs before the draw changes any state, so nothing needs undoing.
+namespace {
+enum class CameraWindow { kNotACamera, kNoWindow, kEmpty, kHasArea };
+// Class 1 is the camera class (check_class(node, 1, ...) above) and 3 the
+// window's, tested here without check_class's error report.
+CameraWindow camera_window(Node* camera_node, int32_t* width, int32_t* height) {
+  *width = 0, *height = 0;
+  const bool is_camera = camera_node && camera_node->data && camera_node->cls() == 1;
+  if (!is_camera) return CameraWindow::kNotACamera;
+  Node* window = cam_of(camera_node)->nodes[1];
+  const bool is_window = window && window->data && window->cls() == 3;
+  if (!is_window) return CameraWindow::kNoWindow;
+  return window_has_area(window, width, height) ? CameraWindow::kHasArea : CameraWindow::kEmpty;
+}
+}  // namespace
+
+static bool skip_camera_with_empty_window(Node* camera_node) {
+  // Not a usable camera or no window: left to the draw's own handling, as
+  // before this check.
+  int32_t width = 0, height = 0;
+  if (camera_window(camera_node, &width, &height) != CameraWindow::kEmpty) return false;
+  log_skipped_empty_window(width, height);
+  return true;
+}
+
 int render_subtree(Node* camera_node, Node* node, int32_t hw,
                    bool use_requested_producer_purpose) {
   if (!node || !camera_node) return 1;
+  if (skip_camera_with_empty_window(camera_node)) return 0;
   zvid::ProducerWorldScope producer_view(!use_requested_producer_purpose);
   struct EmissionScope {
     zvid::ProducerWorldScope* producer_view = nullptr;
@@ -1517,7 +1664,8 @@ int render_subtree(Node* camera_node, Node* node, int32_t hw,
   Camera* cam = cam_of(camera_node);
   g_walk.camera = cam;
   Node* world = camera_world(camera_node);
-  if (g_walk.lod_dynamic) {
+  // Ours (#781): a frozen photo frame leaves the dynamic detail factor alone.
+  if (g_walk.lod_dynamic && !interp::photo_drawing()) {
     if (ztimer::state().dt > g_walk.lod_target)
       g_walk.lod_factor = g_walk.lod_factor - g_walk.lod_step;
     else
@@ -1532,7 +1680,7 @@ int render_subtree(Node* camera_node, Node* node, int32_t hw,
   zmod::set_camera(g_walk.camera);
   EmissionScope emission(producer_view, use_requested_producer_purpose);
   zmod::world_update_lights(world);
-  if (g_hooks.world_sounds) g_hooks.world_sounds(g_hooks.ctx, world);
+  if (g_hooks.world_sounds && !interp::photo_drawing()) g_hooks.world_sounds(g_hooks.ctx, world);
   if (zmod::shadows_on()) {
     zmod::CullHooks& h = zmod::cull_hooks();
     if (h.collect_casters) h.collect_casters(h.ctx);
@@ -1551,7 +1699,10 @@ int render_subtree(Node* camera_node, Node* node, int32_t hw,
   zmth::push(&m);
   zmth::load_identity();
   if (node->parent_count() == 1) node_to_world(node->parents[0], 1);
-  render_node(node, 2);
+  {
+    const WalkSkyScope sky_scope(cam);
+    render_node(node, 2);
+  }
   zmth::pop();
   if (g_hooks.flush_transparent) g_hooks.flush_transparent(g_hooks.ctx);
   if (g_hooks.flush_overlay) g_hooks.flush_overlay(g_hooks.ctx);
@@ -1563,8 +1714,10 @@ int render_subtree(Node* camera_node, Node* node, int32_t hw,
 
 // Mech3.exe 1.2 @ 0x004f7350
 int camera_draw_flares(Camera* cam, int32_t from) {
+  const auto& hooks = zrndr::flare_hooks();
+  const bool host_active = hooks.host_active && hooks.host_active();
   if (g_hooks.begin_scene) g_hooks.begin_scene(g_hooks.ctx);
-  const int32_t n = zrndr::flares_pick(from);
+  const int32_t n = host_active ? 0 : zrndr::flares_pick(from);
   for (int32_t i = 0; i < n; ++i) {
     const zrndr::Flare* f = zrndr::flare_picked(i);
     SegmentOptions& o = segment_options();
@@ -1578,13 +1731,69 @@ int camera_draw_flares(Camera* cam, int32_t from) {
   }
   if (g_hooks.flush_transparent) g_hooks.flush_transparent(g_hooks.ctx);
   if (g_hooks.end_scene) g_hooks.end_scene(g_hooks.ctx);
+  if (host_active && hooks.frame) hooks.frame();
   return 0;
+}
+
+namespace {
+// The cameras render_world drew since rendered_cameras() was last emptied,
+// in the order first drawn (#485: camera_prepare's).
+std::vector<Node*> g_rendered_cameras;
+
+// Part of 0x004f7030: the zones the scene walk starts from. The camera's own
+// list (+0x1e4) while it has one set (+0x1e0, zone mode 1), else the ground's
+// below the camera (the probe), kept in the camera when found.
+void camera_zones(Camera* cam, Node* world) {
+  const int32_t mode = zmod::zones().mode;
+  if (!mode) return;
+  uint8_t* zl = cam->raw + 0x1e4;
+  if (cam->get<int32_t>(0x1e0) != 0 && mode == 1) {
+    std::memcpy(zmod::zones().list, zl, 4);
+  } else {
+    uint32_t zone = 0;
+    zmod::zones().mode = 0;
+    const int32_t hit = g_hooks.zone_probe ? g_hooks.zone_probe(g_hooks.ctx, world, cam->floats(0x2c), &zone) : 0;
+    zmod::zones().mode = mode;
+    if (!hit) {
+      zmod::zone_reset(zl);
+      std::memcpy(zmod::zones().list, zl, 4);
+    } else if (static_cast<uint8_t>(zone) != 0) {
+      std::memcpy(zl, &zone, 4);
+      std::memcpy(zmod::zones().list, &zone, 4);
+    }
+  }
+  g_walk.zone = cam->get<uint32_t>(0x1e4);
+}
+}  // namespace
+
+std::vector<Node*>& rendered_cameras() { return g_rendered_cameras; }
+
+bool camera_would_draw(Node* camera_node) {
+  int32_t width = 0, height = 0;
+  if (camera_window(camera_node, &width, &height) != CameraWindow::kHasArea) return false;
+  return camera_world(camera_node) != nullptr;
+}
+
+void camera_prepare(Node* camera_node) {
+  zmth::Mat34 local;
+  zmth::push(&local);
+  Camera* cam = cam_of(camera_node);
+  g_walk.camera = cam;
+  camera_update(camera_node);
+  horizon_follow();
+  camera_zones(cam, camera_world(camera_node));
+  zmth::pop();
 }
 
 // Mech3.exe 1.2 @ 0x004f7030 (ECX camera node, EDX: after the flush, 0x005a67c0).
 // The Direct3D frame's 3D part: LoD scale, lights, camera, horizon,
 // viewport, zones, then the scene walk between BeginScene and EndScene.
 int render_world(Node* camera_node, int32_t after) {
+  if (skip_camera_with_empty_window(camera_node)) return 0;
+  // Ours (#781): a frozen photo frame does not add to the rendered-camera list.
+  if (!interp::photo_drawing() &&
+      std::find(g_rendered_cameras.begin(), g_rendered_cameras.end(), camera_node) == g_rendered_cameras.end())
+    g_rendered_cameras.push_back(camera_node);
   zvid::ProducerWorldScope producer_view;
   zmth::check_stack_at_frame();  // FIX (bug), ours (W59): one imbalance cannot carry
   zmth::Mat34 local;
@@ -1594,7 +1803,8 @@ int render_world(Node* camera_node, int32_t after) {
   Node* world = camera_world(camera_node);
   auto* window = static_cast<Window*>(cam->nodes[1]->data);
   VisualRenderScope visual_scope(cam, cam->nodes[1]);
-  if (g_walk.lod_dynamic) {
+  // Ours (#781): a frozen photo frame leaves the dynamic detail factor alone.
+  if (g_walk.lod_dynamic && !interp::photo_drawing()) {
     if (ztimer::state().dt > g_walk.lod_target)
       g_walk.lod_factor = g_walk.lod_factor - g_walk.lod_step;
     else
@@ -1610,36 +1820,24 @@ int render_world(Node* camera_node, int32_t after) {
   zmod::set_camera(g_walk.camera);
   producer_view.begin_emission();
   zmod::world_update_lights(world);
-  if (g_hooks.world_sounds) g_hooks.world_sounds(g_hooks.ctx, world);
+  if (g_hooks.world_sounds && !interp::photo_drawing()) g_hooks.world_sounds(g_hooks.ctx, world);
   if (zmod::shadows_on()) {
     zmod::CullHooks& h = zmod::cull_hooks();
     if (h.collect_casters) h.collect_casters(h.ctx);
     if (h.caster_directions) h.caster_directions(h.ctx);
   }
-  const int32_t mode = zmod::zones().mode;
   g_walk.lod_level = 0;
-  if (mode) {
-    uint8_t* zl = cam->raw + 0x1e4;
-    if (cam->get<int32_t>(0x1e0) != 0 && mode == 1) {
-      std::memcpy(zmod::zones().list, zl, 4);
-    } else {
-      uint32_t zone = 0;
-      zmod::zones().mode = 0;
-      const int32_t hit = g_hooks.zone_probe ? g_hooks.zone_probe(g_hooks.ctx, world, cam->floats(0x2c), &zone) : 0;
-      zmod::zones().mode = mode;
-      if (!hit) {
-        zmod::zone_reset(zl);
-        std::memcpy(zmod::zones().list, zl, 4);
-      } else if (static_cast<uint8_t>(zone) != 0) {
-        std::memcpy(zl, &zone, 4);
-        std::memcpy(zmod::zones().list, &zone, 4);
-      }
-    }
-    g_walk.zone = cam->get<uint32_t>(0x1e4);
-  }
+  camera_zones(cam, world);
+  const int32_t first_flare = zrndr::flare_count();
   if (g_hooks.begin_scene) g_hooks.begin_scene(g_hooks.ctx);
-  render_scene(world, camera_node, g_walk.camera);
+  const auto flare_view = zrndr::flare_hooks().world
+      ? zvid::capture_producer_view() : platform::ProducerView{};
+  {
+    const WalkSkyScope sky_scope(g_walk.camera);
+    render_scene(world, camera_node, g_walk.camera);
+  }
   if (g_hooks.puffers) g_hooks.puffers(g_hooks.ctx);
+  const int32_t end_flare = zrndr::flare_count();
   producer_view.end_emission();
   zmth::pop();
   if (g_hooks.flush_transparent) g_hooks.flush_transparent(g_hooks.ctx);
@@ -1648,6 +1846,7 @@ int render_world(Node* camera_node, int32_t after) {
   if (g_hooks.flush_overlay) g_hooks.flush_overlay(g_hooks.ctx);
   if (g_hooks.draw_quad) g_hooks.draw_quad(g_hooks.ctx);
   if (g_hooks.end_scene) g_hooks.end_scene(g_hooks.ctx);
+  if (zrndr::flare_hooks().world) zrndr::flare_hooks().world(flare_view, first_flare, end_flare);
   // With more than one camera, the window's polygon list (+0x40, 0x34
   // each, +0xe0 count with bit 31 on) gives the rects to repaint.
   if (list_count(kCameras) <= 1) return 0;

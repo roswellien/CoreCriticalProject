@@ -1,5 +1,4 @@
 using System.IO;
-using System.IO.Compression;
 using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -12,11 +11,8 @@ namespace MW3RemasterLauncher.Core;
 /// <summary>Pre-launch profile state so current-session native logs can be separated from stale prior runs.</summary>
 public sealed record NativeSessionDiagnosticsBaseline(
     string WriteDirectory,
-    string LogPath,
-    bool LogExisted,
-    DateTime LogCreationTimeUtc,
-    DateTime LogLastWriteTimeUtc,
-    long LogLength,
+    FileStamp RunLog,
+    FileStamp ProblemsLog,
     string CrashPath,
     long CrashOffset,
     DateTime StartedUtc);
@@ -28,8 +24,16 @@ public static class PlaytestDiagnostics
     public const int MaxAggregateLogBytes = 160 * 1024;
     public const int MaxRequestBytes = 256 * 1024;
     public const string GenericFailureSummary = "No specific failure was recorded.";
+
+    // Windows ends a program with STATUS_APPLICATION_HANG (0xCFFFFFFF) when its window
+    // stops answering messages and the player chooses to close it, so the logs often
+    // hold no error line at all.
+    public const int ApplicationHangExitCode = unchecked((int)0xCFFFFFFF);
+    public const string ApplicationHangSummary = "The game stopped responding and Windows closed it.";
     public const string NativeCrashFileName = "crash.txt";
     public const string NativeRunFileName = "mw3.log";
+    public const string NativeOldRunFileName = "mw3.old.log";
+    public const string NativeProblemsFileName = "mw3-problems.log";
 
     // Keep only the fixed diagnostic suffix of the legacy host fault record (issue #150).
     private static readonly Regex WindowsPathWithNativeSuffix = new(
@@ -106,46 +110,34 @@ public static class PlaytestDiagnostics
     public static string FormatExitCode(int exitCode) =>
         $"{exitCode} (0x{unchecked((uint)exitCode):X8})";
 
-    public static string FormatRuntimeVersion(Mw3ReRuntimeContract contract)
+    public static string FormatRuntimeVersion(Mw3ReRuntimeContract contract) =>
+        FormatRuntimeVersion(contract.BuildId, contract.SourceCommit);
+
+    /// <summary>
+    /// The build id plus the first 12 characters of the source commit, at most 80 characters
+    /// (the crash-report service keeps no more). Shipped build ids are "mw3-re-" plus a
+    /// 64-character hash, too long to fit beside the commit, so the build id is cut rather
+    /// than the commit: the commit is what finds the source.
+    /// </summary>
+    public static string FormatRuntimeVersion(string? buildId, string? sourceCommit)
     {
-        var buildId = string.IsNullOrWhiteSpace(contract.BuildId) ? "mw3-re" : contract.BuildId.Trim();
-        var commit = contract.SourceCommit?.Trim() ?? "";
-        if (commit.Length >= 12)
-        {
-            var shortCommit = commit[..12];
-            var combined = $"{buildId} ({shortCommit})";
-            if (combined.Length <= 80) return combined;
-        }
-        if (commit.Length >= 7)
-        {
-            var shortCommit = commit[..7];
-            var combined = $"{buildId} ({shortCommit})";
-            if (combined.Length <= 80) return combined;
-        }
-        return buildId.Length <= 80 ? buildId : buildId[..80];
+        const int maxLength = 80;
+        var id = string.IsNullOrWhiteSpace(buildId) ? "mw3-re" : buildId.Trim();
+        var commit = sourceCommit?.Trim() ?? "";
+        if (commit.Length < 12) return id.Length <= maxLength ? id : id[..maxLength];
+
+        var commitPart = $" ({commit[..12]})";
+        var idRoom = maxLength - commitPart.Length;
+        var shownId = id.Length <= idRoom ? id : id[..idRoom];
+        return shownId + commitPart;
     }
 
     public static NativeSessionDiagnosticsBaseline CaptureNativeBaseline(string writeDirectory)
     {
         var fullWriteDir = Path.GetFullPath(writeDirectory);
-        var logPath = Path.Combine(fullWriteDir, NativeRunFileName);
         var crashPath = Path.Combine(fullWriteDir, NativeCrashFileName);
-        bool logExisted = false;
-        DateTime logCreated = DateTime.MinValue;
-        DateTime logWritten = DateTime.MinValue;
-        long logLength = 0;
-        try
-        {
-            if (File.Exists(logPath) && !HasLinkInChain(logPath))
-            {
-                var info = new FileInfo(logPath);
-                logExisted = true;
-                logCreated = info.CreationTimeUtc;
-                logWritten = info.LastWriteTimeUtc;
-                logLength = info.Length;
-            }
-        }
-        catch { }
+        var runLog = FileStamp.Capture(Path.Combine(fullWriteDir, NativeRunFileName));
+        var problemsLog = FileStamp.Capture(Path.Combine(fullWriteDir, NativeProblemsFileName));
 
         long crashOffset = 0;
         try
@@ -159,11 +151,8 @@ public static class PlaytestDiagnostics
 
         return new NativeSessionDiagnosticsBaseline(
             fullWriteDir,
-            logPath,
-            logExisted,
-            logCreated,
-            logWritten,
-            logLength,
+            runLog,
+            problemsLog,
             crashPath,
             crashOffset,
             DateTime.UtcNow);
@@ -200,32 +189,52 @@ public static class PlaytestDiagnostics
             }
             catch { }
 
-            // 2. Current-session mw3.log, guarded against stale pre-launch log files.
-            try
+            // 2. The whole current-session mw3.log, skipped when it is a stale pre-launch file.
+            // The game renames the previous log to mw3.old.log when it starts, so a fresh
+            // mw3.log means mw3.old.log is the previous session's and worth keeping too.
+            var runLogFresh = baseline.RunLog.ChangedSince();
+            if (runLogFresh)
             {
-                if (File.Exists(baseline.LogPath) && !HasLinkInChain(baseline.LogPath))
-                {
-                    var info = new FileInfo(baseline.LogPath);
-                    var fresh = !baseline.LogExisted ||
-                        info.LastWriteTimeUtc != baseline.LogLastWriteTimeUtc ||
-                        info.CreationTimeUtc != baseline.LogCreationTimeUtc ||
-                        info.Length != baseline.LogLength;
-                    if (fresh)
-                    {
-                        var text = ReadLogForSession(baseline.LogPath);
-                        if (!string.IsNullOrWhiteSpace(text))
-                        {
-                            File.WriteAllText(Path.Combine(nativeDir, NativeRunFileName), text, new UTF8Encoding(false));
-                        }
-                    }
-                }
+                CopyWholeLog(baseline.RunLog.Path, Path.Combine(nativeDir, NativeRunFileName));
+                CopyWholeLog(Path.Combine(baseline.WriteDirectory, NativeOldRunFileName),
+                    Path.Combine(nativeDir, NativeOldRunFileName));
             }
-            catch { }
+
+            // 3. The whole problems log, under the same freshness test as mw3.log.
+            if (baseline.ProblemsLog.ChangedSince())
+                CopyWholeLog(baseline.ProblemsLog.Path, Path.Combine(nativeDir, NativeProblemsFileName));
         }
         catch { }
     }
 
-    private static bool HasLinkInChain(string path)
+    private static void CopyWholeLog(string source, string destination)
+    {
+        // Copied as bytes: the copy is the game's file exactly, with nothing decoded.
+        try
+        {
+            if (!File.Exists(source) || HasLinkInChain(source)) return;
+            using var input = new FileStream(source, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            if (input.Length == 0) return;
+            using var output = new FileStream(destination, FileMode.Create, FileAccess.Write, FileShare.None);
+            input.CopyTo(output);
+        }
+        catch { }
+    }
+
+    /// <summary>
+    /// The whole file as text, or "" when it is missing. It shares the file with a game
+    /// still writing it, and refuses a path that runs through a link.
+    /// </summary>
+    internal static string ReadWholeLog(string path)
+    {
+        if (!File.Exists(path)) return "";
+        PackStorage.EnsureNoLinks(path);
+        using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+        using var reader = new StreamReader(stream, Encoding.UTF8);
+        return reader.ReadToEnd();
+    }
+
+    internal static bool HasLinkInChain(string path)
     {
         try
         {
@@ -276,24 +285,29 @@ public static class PlaytestDiagnostics
         return head + "...\n" + tail;
     }
 
+    /// <summary>The private folders every report redacts: the launcher, repository, game, user profile,
+    /// data and pack folder.</summary>
+    public static string[] ReportRoots(LauncherSettings settings, string applicationRoot)
+    {
+        // Redaction replaces each root wherever it appears. A damaged pack folder setting
+        // such as "." would replace every full stop in the report, so only a full path counts.
+        var packFolder = PackLibrary.Resolve(settings, LauncherPaths.DataRoot).Root;
+        if (!Path.IsPathFullyQualified(packFolder)) packFolder = "";
+        return new[] { applicationRoot, GameRunner.FindRepositoryRoot(applicationRoot) ?? "", settings.GamePath,
+            Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), LauncherPaths.DataRoot, packFolder };
+    }
+
     public static object CreateCrashReport(LauncherSettings settings, IEnumerable<PackManifest> packs,
         string? launchLog, string applicationRoot, string? runtimeVersion = null, int? exitCode = null,
-        HardwareInventoryData? hardwareInventory = null)
+        HardwareInventoryData? hardwareInventory = null, IReadOnlyDictionary<string, object>? header = null)
     {
-        var roots = new[] { applicationRoot, GameRunner.FindRepositoryRoot(applicationRoot) ?? "", settings.GamePath,
-            Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), LauncherPaths.DataRoot };
+        var roots = ReportRoots(settings, applicationRoot);
         var logs = ReadSessionLogs(launchLog, roots);
-        var failureSummary = Redact(FailureSummary(launchLog), roots);
+        var failureSummary = Redact(FailureSummary(launchLog, exitCode), roots);
         if (failureSummary.Length > 2000) failureSummary = failureSummary[..2000];
 
         var packArray = packs.Select(pack => new { pack.Id, pack.Version, pack.SchemaVersion, pack.IsEnabled, pack.Priority }).ToArray();
-        var settingsObject = settings.EngineMode == "d7vk"
-            ? (object)new { settings.D7VkResolution, settings.D7VkAntiAliasing,
-                settings.D7VkAnisotropicFiltering, settings.D7VkAiTextures }
-            : new { settings.Width, settings.Height, settings.WindowMode, settings.AntiAliasing,
-                settings.AnisotropicFiltering, settings.DrawDistance, settings.FogDistance,
-                settings.LocalCdAudio, settings.InstantReplay, settings.PerformanceMonitor,
-                settings.RenderThread };
+        var settingsObject = ReportSettings(settings);
         var hardware = hardwareInventory ?? HardwareInventory.Capture();
         var reportId = Guid.NewGuid().ToString("N");
         var createdUtc = DateTimeOffset.UtcNow;
@@ -303,58 +317,74 @@ public static class PlaytestDiagnostics
         var architecture = RuntimeInformation.ProcessArchitecture.ToString();
         var dotnetRuntime = RuntimeInformation.FrameworkDescription;
 
-        object BuildPayload(Dictionary<string, string> currentLogs) => new
+        object BuildPayload(Dictionary<string, string> currentLogs)
         {
-            format_version = 1,
-            report_id = reportId,
-            created_utc = createdUtc,
-            launcher_version = launcherVersion,
-            runtime_version = resolvedRuntimeVersion,
-            mode = settings.EngineMode,
-            exit_code = exitCode,
-            os,
-            architecture,
-            dotnet_runtime = dotnetRuntime,
-            hardware,
-            failure_summary = failureSummary,
-            settings = settingsObject,
-            packs = packArray,
-            logs = currentLogs
-        };
+            var payload = StartPayload(header);
+            payload["report_id"] = reportId;
+            payload["created_utc"] = createdUtc;
+            payload["launcher_version"] = launcherVersion;
+            payload["runtime_version"] = resolvedRuntimeVersion;
+            payload["mode"] = settings.EngineMode;
+            payload["exit_code"] = exitCode;
+            payload["os"] = os;
+            payload["architecture"] = architecture;
+            payload["dotnet_runtime"] = dotnetRuntime;
+            payload["hardware"] = hardware;
+            payload["failure_summary"] = failureSummary;
+            payload["settings"] = settingsObject;
+            payload["packs"] = packArray;
+            payload["logs"] = currentLogs;
+            return payload;
+        }
 
         TrimLogsToFitRequest(logs, BuildPayload);
         return BuildPayload(logs);
     }
 
-    private static readonly (string WireKey, string ZipName, string RelativePath)[] SessionLogMappings =
+    /// <summary>
+    /// Every session log a report carries, in upload priority order. An empty relative path
+    /// means the launcher's own session log. Rows with Upload false go only into Export
+    /// Report's zip, because the crash-report service accepts only its own log keys.
+    /// </summary>
+    internal static readonly (string WireKey, string ZipName, string RelativePath, bool Upload)[] SessionLogMappings =
     {
-        ("native_crash", "native-crash.txt", Path.Combine("native", NativeCrashFileName)),
-        ("native_run", "native-mw3.log", Path.Combine("native", NativeRunFileName)),
-        ("native_stderr", "native-stderr.txt", Path.Combine("native", "stderr.txt")),
-        ("launcher", "launcher.log", ""),
-        ("native_stdout", "native-stdout.txt", Path.Combine("native", "stdout.txt"))
+        ("native_problems", "native-mw3-problems.log", Path.Combine("native", NativeProblemsFileName), true),
+        ("native_crash", "native-crash.txt", Path.Combine("native", NativeCrashFileName), true),
+        ("native_run", "native-mw3.log", Path.Combine("native", NativeRunFileName), true),
+        ("native_old_run", "native-mw3.old.log", Path.Combine("native", NativeOldRunFileName), false),
+        ("native_stderr", "native-stderr.txt", Path.Combine("native", "stderr.txt"), true),
+        ("launcher", "launcher.log", "", true),
+        ("native_stdout", "native-stdout.txt", Path.Combine("native", "stdout.txt"), true)
     };
 
     private static Dictionary<string, string> ReadSessionLogs(string? launchLog, string[] roots)
     {
         var logs = new Dictionary<string, string>();
-        if (launchLog == null) return logs;
-        string? folder;
-        try { folder = Path.GetDirectoryName(launchLog); }
-        catch { return logs; }
-        if (string.IsNullOrEmpty(folder)) return logs;
+        var folder = SessionFolder(launchLog);
+        if (launchLog == null || folder == null) return logs;
 
         var remainingBudget = MaxAggregateLogBytes;
-        foreach (var (wireKey, _, relativePath) in SessionLogMappings)
+        foreach (var (wireKey, _, relativePath, upload) in SessionLogMappings)
         {
             if (remainingBudget <= 0) break;
-            var path = relativePath.Length == 0 ? launchLog : Path.Combine(folder, relativePath);
-            var text = TryReadRedactedTail(path, roots);
-            if (string.IsNullOrEmpty(text)) continue;
+            if (!upload) continue;
+            var path = SessionLogPath(launchLog, folder, relativePath);
             var cap = Math.Min(MaxLogBytes, remainingBudget);
-            if (text.Length > cap)
+            var isRunLog = wireKey == "native_run";
+            var text = isRunLog ? TryReadRedactedWhole(path, roots) : TryReadRedactedTail(path, roots);
+            if (string.IsNullOrEmpty(text)) continue;
+            // A problems log with only setup and event lines (level I) has no problem to show;
+            // mw3.log carries those lines anyway.
+            // Checked on the whole file (the game caps it at 1 MB), since the read above keeps
+            // only its start and end.
+            if (wireKey == "native_problems" && !WholeLogHasProblem(path)) continue;
+            if (isRunLog)
             {
-                text = wireKey == "native_crash" ? text[..cap] : SliceTailOnLineBoundary(text, cap);
+                text = UploadLogCuts.WithLastHealthLines(text, cap);
+            }
+            else if (text.Length > cap)
+            {
+                text = UploadLogCuts.CutLog(wireKey, text, cap);
             }
             if (text.Length == 0) continue;
             logs[wireKey] = text;
@@ -363,17 +393,24 @@ public static class PlaytestDiagnostics
         return logs;
     }
 
-    private static string SliceTailOnLineBoundary(string text, int maxChars)
+    /// <summary>
+    /// A report's first fields: the format version, then the setup header when it has a field,
+    /// so a reader of the upload meets the header (and then the problems log) first.
+    /// </summary>
+    internal static Dictionary<string, object?> StartPayload(IReadOnlyDictionary<string, object>? header)
     {
-        if (text.Length <= maxChars) return text;
-        var sliced = text[^maxChars..];
-        var newline = sliced.IndexOf('\n');
-        return newline >= 0 && newline + 1 < sliced.Length ? sliced[(newline + 1)..] : sliced;
+        var payload = new Dictionary<string, object?> { ["format_version"] = 1 };
+        if (header is { Count: > 0 }) payload["header"] = header;
+        return payload;
     }
+
+    internal static string SessionLogPath(string launchLog, string sessionFolder, string relativePath) =>
+        relativePath.Length == 0 ? launchLog : Path.Combine(sessionFolder, relativePath);
 
     private static void TrimLogsToFitRequest(Dictionary<string, string> logs, Func<Dictionary<string, string>, object> buildPayload)
     {
-        var trimOrder = new[] { "native_stdout", "launcher", "native_stderr", "native_run", "native_crash" };
+        // The problems log is cut last; the header is never cut, since ReportHeader's own limits bound its size.
+        var trimOrder = new[] { "native_stdout", "launcher", "native_stderr", "native_run", "native_crash", "native_problems" };
         var webOptions = new JsonSerializerOptions(JsonSerializerDefaults.Web);
         for (var attempt = 0; attempt < 16; attempt++)
         {
@@ -392,11 +429,29 @@ public static class PlaytestDiagnostics
             else
             {
                 var nextLen = Math.Max(0, current.Length - cut);
-                logs[targetKey] = targetKey == "native_crash"
-                    ? current[..nextLen]
-                    : SliceTailOnLineBoundary(current, nextLen);
+                logs[targetKey] = UploadLogCuts.CutLog(targetKey, current, nextLen);
                 if (logs[targetKey].Length == 0) logs.Remove(targetKey);
             }
+        }
+    }
+
+    private static string TryReadRedactedWhole(string path, string[] roots)
+    {
+        try { return Redact(ReadWholeLog(path), roots); }
+        catch { return ""; }
+    }
+
+    private static bool WholeLogHasProblem(string path)
+    {
+        try
+        {
+            using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            using var reader = new StreamReader(stream);
+            return GameProblemsLog.HasProblem(reader.ReadToEnd());
+        }
+        catch
+        {
+            return false;
         }
     }
 
@@ -405,9 +460,10 @@ public static class PlaytestDiagnostics
         try
         {
             if (!File.Exists(path)) return "";
-            var raw = Path.GetFileName(path).Equals(NativeRunFileName, StringComparison.OrdinalIgnoreCase)
-                ? ReadLogForSession(path)
-                : ReadTail(path);
+            var fileName = Path.GetFileName(path);
+            var keepsStartAndEnd = fileName.Equals(NativeRunFileName, StringComparison.OrdinalIgnoreCase) ||
+                fileName.Equals(NativeProblemsFileName, StringComparison.OrdinalIgnoreCase);
+            var raw = keepsStartAndEnd ? ReadLogForSession(path) : ReadTail(path);
             return string.IsNullOrEmpty(raw) ? "" : Redact(raw, roots);
         }
         catch
@@ -436,13 +492,39 @@ public static class PlaytestDiagnostics
         return text;
     }
 
-    public static string FailureSummary(string? launchLog)
+    /// <summary>
+    /// The most specific failure line in the session's logs. With none, a hang exit code
+    /// still gets a plain explanation; anything else gets the generic text.
+    /// </summary>
+    public static string FailureSummary(string? launchLog, int? exitCode = null)
     {
-        if (launchLog == null) return GenericFailureSummary;
-        string? directory;
-        try { directory = Path.GetDirectoryName(launchLog); }
-        catch { return GenericFailureSummary; }
-        if (string.IsNullOrEmpty(directory)) return GenericFailureSummary;
+        // After a clean exit, the problems log's first error (else warning) names the report.
+        if (exitCode == 0 && SessionFolder(launchLog) is { } sessionFolder &&
+            GameProblemsLog.FirstProblemSummary(sessionFolder) is { } problem)
+            return problem;
+        var specificFailure = FindSpecificFailure(launchLog);
+        if (specificFailure != null) return specificFailure;
+        var windowsClosedHungGame = exitCode == ApplicationHangExitCode;
+        return windowsClosedHungGame ? ApplicationHangSummary : GenericFailureSummary;
+    }
+
+    /// <summary>The session folder that holds a launcher session log, or null.</summary>
+    internal static string? SessionFolder(string? launchLog)
+    {
+        if (launchLog == null) return null;
+        try
+        {
+            var folder = Path.GetDirectoryName(launchLog);
+            return string.IsNullOrEmpty(folder) ? null : folder;
+        }
+        catch { return null; }
+    }
+
+    private static string? FindSpecificFailure(string? launchLog)
+    {
+        if (launchLog == null) return null;
+        var directory = SessionFolder(launchLog);
+        if (directory == null) return null;
 
         // 1. Check native/crash.txt first for direct crash_report.cpp fault lines.
         var crashFile = Path.Combine(directory, "native", NativeCrashFileName);
@@ -453,22 +535,61 @@ public static class PlaytestDiagnostics
             if (faultLine != null) return faultLine;
         }
 
-        // 2. Check native/stderr.txt, native/mw3.log, and the launcher log for specific errors.
+        // native/stderr.txt, native/mw3.log, then the launcher log, each read once.
         var runFile = Path.Combine(directory, "native", NativeRunFileName);
         var stderrFile = Path.Combine(directory, "native", "stderr.txt");
-        foreach (var file in new[] { stderrFile, runFile, launchLog })
-        {
-            var lines = SafeReadLines(file);
-            if (lines.Length == 0) continue;
+        var logs = new[] { stderrFile, runFile, launchLog }.Select(SafeReadLines).ToArray();
 
+        // 2. A native fault in any log beats every other line.
+        foreach (var lines in logs)
+        {
             var nativeFault = FindNativeCrashFaultLine(lines);
             if (nativeFault != null) return nativeFault;
+        }
 
+        // 3. The runtime's own exit-on-error line names what stopped the game, so it beats
+        // earlier generic errors that may have been harmless. The game loop line names the
+        // first failure; "rendering failed" repeats it on the way out, so it's the fallback.
+        foreach (var lines in logs)
+        {
+            var gameLoopFailure = lines.LastOrDefault(IsGameLoopFailureLine);
+            if (gameLoopFailure != null) return CleanSummaryLine(gameLoopFailure);
+        }
+        foreach (var lines in logs)
+        {
+            var renderingFailure = lines.LastOrDefault(IsRenderingFailedLine);
+            if (renderingFailure != null) return CleanSummaryLine(renderingFailure);
+        }
+
+        // 4. Otherwise the last generic error line.
+        foreach (var lines in logs)
+        {
             var error = lines.LastOrDefault(IsSpecificErrorLine);
             if (error != null) return CleanSummaryLine(error);
         }
-        return GenericFailureSummary;
+        return null;
     }
+
+    // These strings are printed by runtime/mw3-re/src/frontend/sdl/mw3_main.cpp when the game
+    // loop throws (log_loop_exception) and when an exception escapes it (main's catch).
+    private static bool IsGameLoopFailureLine(string line)
+    {
+        var trimmed = line.Trim();
+        return trimmed.StartsWith("mw3: game loop exception", StringComparison.Ordinal) ||
+            trimmed.StartsWith("mw3: game loop failed with", StringComparison.Ordinal);
+    }
+
+    private static bool IsRenderingFailedLine(string line) =>
+        line.Trim().StartsWith("mw3: rendering failed:", StringComparison.Ordinal);
+
+    /// <summary>The graphics settings that apply to the session's engine.</summary>
+    internal static object ReportSettings(LauncherSettings settings) => settings.EngineMode == "d7vk"
+        ? new { settings.D7VkResolution, settings.D7VkAntiAliasing,
+            settings.D7VkAnisotropicFiltering, settings.D7VkAiTextures }
+        : new { settings.Width, settings.Height, settings.WindowMode, settings.AntiAliasing,
+            settings.AnisotropicFiltering, settings.DrawDistance, settings.FogDistance,
+            settings.LocalCdAudio, settings.InstantReplay, settings.PerformanceMonitor,
+            settings.RenderThread };
 
     private static string[] SafeReadLines(string path)
     {
@@ -478,7 +599,10 @@ public static class PlaytestDiagnostics
             var text = Path.GetFileName(path).Equals(NativeRunFileName, StringComparison.OrdinalIgnoreCase)
                 ? ReadLogForSession(path)
                 : ReadTail(path);
-            return text.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+            // The game stamps each mw3.log line with its time and level; the summary rules match the text.
+            return text.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+                .Select(GameProblemsLog.WithoutStamp)
+                .ToArray();
         }
         catch
         {
@@ -553,67 +677,369 @@ public static class PlaytestDiagnostics
             return $"{prefix}{token}{suffix}";
         });
 
+        var orderedRoots = privateRoots
+            .Where(root => !string.IsNullOrWhiteSpace(root))
+            .OrderByDescending(root => root.Length)
+            .ToArray();
+
         // Replace complete path tokens before substituting known roots, or a
         // replaced root prefix could leave the remainder of a path visible.
+        // Scrub single-quoted paths first so trailing text (such as .NET
+        // Process.Start errors) is preserved.
+        text = ScrubSingleQuotedPaths(text, orderedRoots);
         text = Regex.Replace(text, @"(?<![A-Za-z0-9])[A-Za-z]:[\\/][^\r\n\t\""<>|]*", "<local-path>");
         text = Regex.Replace(text, @"\\\\[^\r\n\t""<>|]+", "<network-path>");
-        foreach (var root in privateRoots.Where(root => !string.IsNullOrWhiteSpace(root)).OrderByDescending(root => root.Length))
+        foreach (var root in orderedRoots)
         {
             text = text.Replace(root, "<local-path>", StringComparison.OrdinalIgnoreCase);
             text = text.Replace(root.Replace('\\', '/'), "<local-path>", StringComparison.OrdinalIgnoreCase);
         }
-        return text;
+        return RedactMultiplayer(text);
     }
 
-    public static void Export(string destination, LauncherSettings settings, IEnumerable<PackManifest> packs,
-        string? launchLog, string applicationRoot, HardwareInventoryData? hardwareInventory = null,
-        string? runtimeVersion = null, int? exitCode = null)
+    // Multiplayer lines the game logs (mw3_main.cpp's network messages): chat text, player names and
+    // the address joined belong to other people, so reports and exports keep only that they happened.
+    private static readonly Regex ChatLine = new(
+        @"(mw3: network: player ).*? says "".*$", RegexOptions.Multiline | RegexOptions.CultureInvariant);
+    private static readonly Regex PlayerEventLine = new(
+        @"(mw3: network: player ).*?( joined| left| is the host)\r?$",
+        RegexOptions.Multiline | RegexOptions.CultureInvariant);
+    private static readonly Regex SessionLine = new(
+        @"(mw3: network: (?:hosting|joined) ?)\S*( on port \d+ as player \d+ )\(.*\)(, the host \d+)",
+        RegexOptions.CultureInvariant);
+    private static readonly Regex JoinFailedLine = new(
+        @"(mw3: network: joining ).*( failed)", RegexOptions.CultureInvariant);
+
+    internal static string RedactMultiplayer(string text)
     {
-        // No profiles, settings files, saves, archives, media, dumps or recursive directory walks.
-        var roots = new[] { applicationRoot, GameRunner.FindRepositoryRoot(applicationRoot) ?? "", settings.GamePath,
-            Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), LauncherPaths.DataRoot };
-        var failureSummary = Redact(FailureSummary(launchLog), roots);
-        if (failureSummary.Length > 2000) failureSummary = failureSummary[..2000];
-        var report = new
-        {
-            format_version = 1,
-            created_utc = DateTimeOffset.UtcNow,
-            launcher_version = LauncherVersionString(),
-            runtime_version = runtimeVersion ?? "unknown",
-            mode = settings.EngineMode,
-            exit_code = exitCode,
-            os = OperatingSystemDescription(),
-            architecture = RuntimeInformation.ProcessArchitecture.ToString(),
-            dotnet_runtime = RuntimeInformation.FrameworkDescription,
-            hardware = hardwareInventory ?? HardwareInventory.Capture(),
-            failure_summary = failureSummary,
-            settings = new { settings.EngineMode, settings.Width, settings.Height, settings.WindowMode,
-                settings.AntiAliasing, settings.AnisotropicFiltering, settings.DrawDistance, settings.FogDistance,
-                settings.LocalCdAudio, settings.InstantReplay, settings.PerformanceMonitor,
-                settings.RenderThread },
-            packs = packs.Select(pack => new { pack.Id, pack.Version, pack.SchemaVersion, pack.IsEnabled, pack.Priority }).ToArray(),
-            note = "Review this local report before sharing. It includes selected settings, pack metadata, a limited hardware inventory and redacted log tails."
-        };
-        var sessionLogs = ReadSessionLogs(launchLog, roots);
-        var temporary = destination + "." + Guid.NewGuid().ToString("N") + ".tmp";
-        try
-        {
-            using (var zip = ZipFile.Open(temporary, ZipArchiveMode.Create))
-            {
-                void AddRaw(string name, string redactedContent)
-                {
-                    using var writer = new StreamWriter(zip.CreateEntry(name, CompressionLevel.Optimal).Open(), Encoding.UTF8);
-                    writer.Write(redactedContent);
-                }
-                AddRaw("report.json", Redact(JsonSerializer.Serialize(report, new JsonSerializerOptions { WriteIndented = true }), roots));
-                foreach (var (wireKey, zipName, _) in SessionLogMappings)
-                {
-                    if (sessionLogs.TryGetValue(wireKey, out var content) && !string.IsNullOrEmpty(content))
-                        AddRaw(zipName, content);
-                }
-            }
-            File.Move(temporary, destination, overwrite: true);
-        }
-        finally { if (File.Exists(temporary)) File.Delete(temporary); }
+        text = ChatLine.Replace(text, "${1}<player> says <chat removed>");
+        text = PlayerEventLine.Replace(text, "${1}<player>${2}");
+        text = SessionLine.Replace(text, m =>
+            m.Groups[1].Value.StartsWith("mw3: network: joined", StringComparison.Ordinal)
+                ? $"mw3: network: joined <address>{m.Groups[2].Value}(<player>){m.Groups[3].Value}"
+                : $"mw3: network: hosting{m.Groups[2].Value}(<player>){m.Groups[3].Value}");
+        return JoinFailedLine.Replace(text, "${1}<address>${2}");
     }
+
+    private static string ScrubSingleQuotedPaths(string text, string[] orderedRoots)
+    {
+        StringBuilder? rewritten = null;
+        var copyFrom = 0;
+        var index = 0;
+        while (index < text.Length)
+        {
+            if (text[index] != '\'' || !IsQuotedPathOpeningBoundary(text, index))
+            {
+                index++;
+                continue;
+            }
+
+            var pathStart = index + 1;
+            string? replacement = null;
+            var expectedSeparator = '\\';
+            if (IsDrivePathStart(text, pathStart))
+            {
+                replacement = "'<local-path>'";
+                expectedSeparator = text[pathStart + 2] == '/' ? '/' : '\\';
+            }
+            else if (IsUncPathStart(text, pathStart))
+            {
+                replacement = "'<network-path>'";
+            }
+
+            if (replacement == null)
+            {
+                index++;
+                continue;
+            }
+
+            var closeQuote = FindSingleQuotedPathClose(
+                text, pathStart, pathStart + 3, expectedSeparator, orderedRoots);
+            if (closeQuote < 0)
+            {
+                index++;
+                continue;
+            }
+
+            rewritten ??= new StringBuilder(text.Length);
+            rewritten.Append(text, copyFrom, index - copyFrom);
+            rewritten.Append(replacement);
+            copyFrom = closeQuote + 1;
+            index = copyFrom;
+        }
+
+        if (rewritten == null) return text;
+        rewritten.Append(text, copyFrom, text.Length - copyFrom);
+        return rewritten.ToString();
+    }
+
+    private static bool IsDrivePathStart(string text, int start) =>
+        start + 2 < text.Length &&
+        char.IsAsciiLetter(text[start]) &&
+        text[start + 1] == ':' &&
+        text[start + 2] is '\\' or '/';
+
+    private static bool IsUncPathStart(string text, int start) =>
+        start + 2 < text.Length &&
+        text[start] == '\\' &&
+        text[start + 1] == '\\' &&
+        !IsDisallowedPathChar(text[start + 2]) &&
+        text[start + 2] != '\'';
+
+    private static bool IsQuotedPathOpeningBoundary(string text, int quoteIndex) =>
+        quoteIndex == 0 ||
+        IsOpeningQuoteDelimiter(text[quoteIndex - 1]);
+
+    private static bool IsOpeningQuoteDelimiter(char c) =>
+        char.IsWhiteSpace(c) ||
+        c is '(' or '[' or '{' or '=' or ',' or ';' or ':' or '"' or '`' or '<';
+
+    private static bool IsQuotedPathClosingBoundary(string text, int quoteIndex) =>
+        quoteIndex + 1 >= text.Length ||
+        IsClosingQuoteDelimiter(text[quoteIndex + 1]);
+
+    private static bool IsClosingQuoteDelimiter(char c) =>
+        char.IsWhiteSpace(c) ||
+        c is '.' or ',' or ';' or ':' or '!' or '?' or ')' or ']' or '}' or '"' or '`' or '>';
+
+    private static bool IsDisallowedPathChar(char c) =>
+        c is '\r' or '\n' or '\t' or '"' or '<' or '>' or '|';
+
+    private static int FindSingleQuotedPathClose(
+        string text,
+        int pathStart,
+        int initialScanIndex,
+        char expectedSeparator,
+        string[] orderedRoots)
+    {
+        var index = Math.Max(initialScanIndex, AdvancePastKnownRoot(text, pathStart, orderedRoots));
+        while (index < text.Length)
+        {
+            var c = text[index];
+            if (IsDisallowedPathChar(c)) return -1;
+            if (c != '\'')
+            {
+                index++;
+                continue;
+            }
+
+            if (!IsQuotedPathClosingBoundary(text, index))
+            {
+                index++;
+                continue;
+            }
+
+            var continuedQuote = ContinuePastInternalApostrophe(text, index, expectedSeparator);
+            if (continuedQuote >= 0)
+            {
+                index = continuedQuote;
+                continue;
+            }
+
+            return index;
+        }
+
+        return -1;
+    }
+
+    private static int AdvancePastKnownRoot(
+        string text,
+        int pathStart,
+        string[] orderedRoots)
+    {
+        var bestAdvance = pathStart;
+        foreach (var root in orderedRoots)
+        {
+            var rootLength = GetMatchableRootLength(root);
+            var advance = pathStart + rootLength;
+            if (advance > bestAdvance && MatchesRootAt(text, pathStart, root, rootLength))
+                bestAdvance = advance;
+        }
+        return bestAdvance;
+    }
+
+    private static int GetMatchableRootLength(string root)
+    {
+        var minLength = IsDrivePathStart(root, 0) ? 3
+            : root.StartsWith(@"\\", StringComparison.Ordinal) ? 2
+            : 1;
+        var length = root.Length;
+        while (length > minLength && root[length - 1] is '\\' or '/')
+            length--;
+        return length;
+    }
+
+    private static bool MatchesRootAt(
+        string text,
+        int pathStart,
+        string root,
+        int rootLength)
+    {
+        if (rootLength == 0 || pathStart + rootLength > text.Length) return false;
+        for (var i = 0; i < rootLength; i++)
+        {
+            var actual = text[pathStart + i];
+            var expected = root[i];
+            if (actual == expected) continue;
+            if ((actual is '\\' or '/') && (expected is '\\' or '/')) continue;
+            if (char.ToUpperInvariant(actual) == char.ToUpperInvariant(expected)) continue;
+            return false;
+        }
+        if (root[rootLength - 1] is '\\' or '/') return true;
+        var after = pathStart + rootLength;
+        return after < text.Length && text[after] is '\\' or '/' or '\'';
+    }
+
+    // Keep scanning past apostrophes followed by whitespace or punctuation inside a path
+    // (such as "Players' Choice\mw3.exe" or "v1'.txt") without crossing into another quoted token.
+    private static int ContinuePastInternalApostrophe(
+        string text,
+        int quoteIndex,
+        char expectedSeparator)
+    {
+        if (quoteIndex + 1 >= text.Length) return -1;
+
+        var after = text[quoteIndex + 1];
+        if (after is ' ' or '\t' or '.' or ',' or ';' or '!' or '?' or ')' or ']')
+        {
+            var candidate = FindContinuationClosingQuote(
+                text,
+                quoteIndex + 1,
+                expectedSeparator,
+                requirePathSeparator: true,
+                allowWhitespace: true);
+            if (candidate >= 0) return candidate;
+        }
+
+        if (after is '.' or ',' &&
+            quoteIndex + 2 < text.Length &&
+            !char.IsWhiteSpace(text[quoteIndex + 2]) &&
+            text[quoteIndex + 2] is not (
+                '\'' or '=' or ':' or ')' or ']' or '}' or '"' or '`' or '>'))
+        {
+            var candidate = FindContinuationClosingQuote(
+                text,
+                quoteIndex + 2,
+                expectedSeparator,
+                requirePathSeparator: false,
+                allowWhitespace: false);
+            if (candidate >= 0) return candidate;
+        }
+
+        if (after == ' ')
+        {
+            var componentEnd = ScanSingleTrailingWordQuote(text, quoteIndex + 2);
+            if (componentEnd >= 0) return componentEnd;
+        }
+
+        return -1;
+    }
+
+    private static int FindContinuationClosingQuote(
+        string text,
+        int start,
+        char expectedSeparator,
+        bool requirePathSeparator,
+        bool allowWhitespace)
+    {
+        var sawSeparator = false;
+        var forwardSlashCount = 0;
+        var lastForwardSlash = -1;
+        for (var i = start; i < text.Length; i++)
+        {
+            var c = text[i];
+            if (IsDisallowedPathChar(c) || c == ':') return -1;
+            if (!allowWhitespace && char.IsWhiteSpace(c)) return -1;
+            if (c == expectedSeparator || c == '\\')
+            {
+                sawSeparator = true;
+            }
+            else if (c == '/')
+            {
+                forwardSlashCount++;
+                lastForwardSlash = i;
+            }
+            if (c != '\'') continue;
+
+            if (IsQuotedPathClosingBoundary(text, i))
+            {
+                if (!requirePathSeparator || sawSeparator)
+                    return i;
+                return IsMixedForwardSlashContinuation(
+                    text, lastForwardSlash, i, forwardSlashCount) ? i : -1;
+            }
+
+            // An opening quote after a delimiter starts a separate quoted token,
+            // not a continuation.
+            if (IsQuotedPathOpeningBoundary(text, i))
+                return -1;
+        }
+        return -1;
+    }
+
+    private static bool IsMixedForwardSlashContinuation(
+        string text,
+        int lastSlash,
+        int end,
+        int slashCount)
+    {
+        if (slashCount <= 0 || lastSlash + 1 >= end)
+            return false;
+        if (HasFileExtension(text, lastSlash + 1, end))
+            return true;
+        if (slashCount < 2)
+            return false;
+        for (var i = lastSlash + 1; i < end; i++)
+        {
+            if (char.IsWhiteSpace(text[i]))
+                return false;
+        }
+        return true;
+    }
+
+    private static bool HasFileExtension(string text, int segmentStart, int segmentEnd)
+    {
+        var lastDot = text.LastIndexOf('.', segmentEnd - 1, segmentEnd - segmentStart);
+        if (lastDot <= segmentStart || lastDot >= segmentEnd - 1)
+            return false;
+        var extLength = segmentEnd - lastDot - 1;
+        if (extLength > 8)
+            return false;
+        var hasLetter = false;
+        for (var i = lastDot + 1; i < segmentEnd; i++)
+        {
+            var c = text[i];
+            if (!char.IsAsciiLetterOrDigit(c))
+                return false;
+            if (char.IsAsciiLetter(c))
+                hasLetter = true;
+        }
+        return hasLetter;
+    }
+
+    private static int ScanSingleTrailingWordQuote(string text, int start)
+    {
+        if (start >= text.Length) return -1;
+        var length = 0;
+        for (var i = start; i < text.Length; i++)
+        {
+            var c = text[i];
+            if (IsDisallowedPathChar(c) || char.IsWhiteSpace(c)) return -1;
+            if (c is '/' or '\\' or ':' or '=' or '(' or '[' or '{' or
+                ',' or ';' or '!' or '?' or '"' or '`')
+                return -1;
+            if (c == '\'')
+            {
+                if (!IsQuotedPathClosingBoundary(text, i))
+                {
+                    length++;
+                    continue;
+                }
+                return length > 0 ? i : -1;
+            }
+            length++;
+        }
+        return -1;
+    }
+
 }

@@ -251,6 +251,19 @@ static class NativeRuntimeLayoutChecks
             if (Mw3ReRuntimeContract.ReadStructure(root).SupportsControllerProfiles)
                 throw new Exception("A runtime without controller capability was marked compatible.");
             File.WriteAllText(Path.Combine(root, "runtime.json"), GameRunner.SerializeLaunchProfile(descriptor));
+            CheckVsyncProjection(root, descriptor);
+            CheckMechNormalMapsProjection(root, descriptor);
+            foreach (var hdMovieVersions in new[] { null, new[] { 2 }, new[] { 1 } })
+            {
+                var candidate = descriptor.DeepClone().AsObject();
+                if (hdMovieVersions == null) candidate["capabilities"]!.AsObject().Remove("hd-movie");
+                else candidate["capabilities"]!["hd-movie"] = new JsonArray(hdMovieVersions.Select(v => (JsonNode)JsonValue.Create(v)).ToArray());
+                File.WriteAllText(Path.Combine(root, "runtime.json"), GameRunner.SerializeLaunchProfile(candidate));
+                var supported = hdMovieVersions is [1];
+                if (Mw3ReRuntimeContract.ReadStructure(root).SupportsHdMovies != supported)
+                    throw new Exception("HD movie capability version was not respected.");
+            }
+            File.WriteAllText(Path.Combine(root, "runtime.json"), GameRunner.SerializeLaunchProfile(descriptor));
             void RejectDescriptor(Action<JsonObject> change, string reason = "")
             {
                 var candidate = descriptor.DeepClone().AsObject();
@@ -542,8 +555,7 @@ static class NativeRuntimeLayoutChecks
                     "--cc-vulkan-wsi" }.Concat(window).Concat(new[] {
                     "--cc-aa", aa, "--cc-af", expected.AnisotropicFiltering.ToString(),
                     "--cc-render-thread", expected.RenderThread ? "1" : "0", "--cc-lighting",
-                    original["options"]!["lighting"]!.GetValue<string>(),
-                    "--cc-flare-style", "modern" }).ToArray();
+                    original["options"]!["lighting"]!.GetValue<string>() }).ToArray();
                 if (!planned["ok"]!.GetValue<bool>() ||
                     !planned["argv"]!.AsArray().Select(value => value!.GetValue<string>()).SequenceEqual(argv) ||
                     planned["working_directory"]!.GetValue<string>() != Path.GetDirectoryName(contract.Executable))
@@ -694,16 +706,15 @@ static class NativeRuntimeLayoutChecks
         }
         Reject(() => Mw3ReLaunchRequest.Create(contract, options, "D:/Original MW3", dataRoot, "../escape"));
         Reject(() => Mw3ReLaunchRequest.Create(contract, options with { Renderer = (Mw3ReRenderer)99 }, "D:/Original MW3", dataRoot, "pilot-a"));
-        Reject(() => Mw3ReLaunchRequest.Create(contract, options with { FlareStyle = (Mw3ReFlareStyle)99 },
-            "D:/Original MW3", dataRoot, "pilot-a"));
         var planned = RunMw3RePlanner(json);
         var expected = new[] { contract.Executable, "--install", "D:/Original MW3", "--write-dir", expectedWrite,
             "--cc-vulkan-wsi", "--window", "1280x720", "--windowed", "--cc-aa", "ssaa2", "--cc-af", "8",
-            "--cc-render-thread", "0", "--cc-lighting", "normal", "--cc-flare-style", "modern",
+            "--cc-render-thread", "0", "--cc-lighting", "normal",
             "--assets", "F:/Mods Pack/alpha", "--assets", "F:/Mods/é" };
         if (!planned["ok"]!.GetValue<bool>() ||
             !planned["argv"]!.AsArray().Select(value => value!.GetValue<string>()).SequenceEqual(expected) ||
-            planned["working_directory"]!.GetValue<string>() != Path.GetDirectoryName(contract.Executable))
+            planned["working_directory"]!.GetValue<string>() != Path.GetDirectoryName(contract.Executable) ||
+            planned["environment"]!["MW34_PHOTO_REPLAY_DIR"] != null)
             throw new Exception("Actual Python argv did not preserve the typed native request.");
         if (Directory.Exists(expectedWrite)) throw new Exception("Planning unexpectedly created a write directory.");
         Console.WriteLine("Typed native JSON -> isolated actual Python argv planner passed; no game process.");
@@ -782,8 +793,11 @@ static class NativeRuntimeLayoutChecks
                 Width = 1280, Height = 720, WindowMode = "windowed", RenderThread = true,
                 AntiAliasing = "fxaa", AnisotropicFiltering = 16, DrawDistance = 1200,
                 DynamicLighting = true, Shadows = true,
-                WaterDetail = false, CloudDetail = false, FlareStyle = "original"
+                WaterDetail = false, CloudDetail = false,
+                PomQuality = "high"
             };
+            if (new LauncherSettings().PomQuality != "off")
+                throw new Exception("Default LauncherSettings.PomQuality must be off.");
             var options = NativeGameRunner.PlanningOptionsForSettings(settings, contract,
                 NativeGameRunner.PreviewDrawDistance(settings.DrawDistance, out _),
                 new[] { mechs }, new[] { map, shared }, null, new[] { ui });
@@ -794,11 +808,12 @@ static class NativeRuntimeLayoutChecks
                 !wire["preview"]!["dynamic_lighting"]!.GetValue<bool>() ||
                 !wire["preview"]!["shadows"]!.GetValue<bool>() ||
                 wire["visuals"]!["pom"]!.GetValue<bool>() != true ||
+                wire["visuals"]!["pom_quality"]!.GetValue<string>() != "high" ||
                 wire["preview"]!["water_detail"]!.GetValue<bool>() ||
                 wire["preview"]!["cloud_detail"]!.GetValue<bool>())
                 throw new Exception("Native preview projection lost its schema, distance, dynamic lighting, shadows, POM or detail choices.");
-            if (wire["flare_style"]!.GetValue<string>() != "original")
-                throw new Exception("Saved lens flare style did not reach the native preview request.");
+            if (wire.AsObject().ContainsKey("lens_flare") || wire.AsObject().ContainsKey("flare_style"))
+                throw new Exception("Native preview request contains a retired flare setting.");
             if (wire["disk_cache"]!.GetValue<bool>() != (Environment.GetEnvironmentVariable("MW3_DISK_CACHE") != "0"))
                 throw new Exception("The load cache default did not reach the native request.");
             var planned = RunMw3RePlanner(json);
@@ -806,9 +821,9 @@ static class NativeRuntimeLayoutChecks
             var argv = planned["argv"]!.AsArray().Select(value => value!.GetValue<string>()).ToList();
             if (argv[argv.IndexOf("--cc-dynamic-lighting") + 1] != "1" ||
                 argv[argv.IndexOf("--cc-sun-shadows") + 1] != "1" ||
-                argv[argv.IndexOf("--cc-flare-style") + 1] != "original")
-                throw new Exception("Native launcher dynamic lighting and shadows choices did not reach the runtime argv.");
-            var expectedTail = new[] { "--cc-pom", "1", "--cc-environment-packs-explicit", "--cc-draw-distance", "1200", "--cc-hud", "core-critical",
+                argv.Contains("--cc-lens-flare") || argv.Contains("--cc-flare-style"))
+                throw new Exception("Native launcher must pass dynamic lighting and shadows without flare overrides.");
+            var expectedTail = new[] { "--cc-pom", "high", "--cc-environment-packs-explicit", "--cc-draw-distance", "1200", "--cc-hud", "core-critical",
                 "--cc-hud-text", "1", "--cc-menu-background", Path.Combine(ui, "ui", "background.mwhd"),
                 "--cc-hud-artwork", ui, "--cc-geometry", "partial",
                 "--cc-model", "owens", "0", Path.Combine(mechs, "payload", "mesh.bin"), Path.Combine(mechs, "payload", "tex.bin"),
@@ -1088,6 +1103,107 @@ static class NativeRuntimeLayoutChecks
         finally { File.WriteAllBytes(manifestPath, original); }
     }
 
+    private static void CheckVsyncProjection(string root, JsonObject descriptor)
+    {
+        var descriptorPath = Path.Combine(root, "runtime.json");
+        try
+        {
+            foreach (var version in new[] { 0, 2, 1 })
+            {
+                var candidate = descriptor.DeepClone().AsObject();
+                if (version == 0) candidate["capabilities"]!.AsObject().Remove("vsync");
+                else candidate["capabilities"]!["vsync"] = new JsonArray(version);
+                File.WriteAllText(descriptorPath, GameRunner.SerializeLaunchProfile(candidate));
+                var contract = Mw3ReRuntimeContract.ReadStructure(root);
+                var supported = version == 1;
+                if (contract.SupportsVsync != supported)
+                    throw new Exception("VSync capability version was not respected.");
+                foreach (var enabled in new[] { false, true })
+                {
+                    var settings = new LauncherSettings { Vsync = enabled };
+                    var options = NativeGameRunner.PlanningOptionsForSettings(settings, contract, 800,
+                        Array.Empty<string>(), Array.Empty<string>(), null);
+                    foreach (var preview in new[] { false, true })
+                    {
+                        var selection = preview ? options : options with { Preview = null, Pom = false };
+                        var json = Mw3ReLaunchRequest.Create(contract, selection, "D:/Original MW3",
+                            Path.GetFullPath(Path.Combine(root, "..", "vsync-data")), "vsync-test");
+                        var wire = JsonNode.Parse(json)!;
+                        if (wire["vsync"]!.GetValue<bool>() != enabled ||
+                            wire["supports_vsync"]!.GetValue<bool>() != supported)
+                            throw new Exception("Saved VSync choice or runtime support was lost in projection.");
+                        var planned = RunMw3RePlanner(json);
+                        var argv = planned["argv"]!.AsArray().Select(value => value!.GetValue<string>()).ToList();
+                        if (argv.Contains("--cc-vsync") != supported ||
+                            (supported && argv[argv.IndexOf("--cc-vsync") + 1] != (enabled ? "1" : "0")))
+                            throw new Exception("VSync argv did not respect the setting and installed runtime.");
+                        var skipped = planned["skipped_features"]!.AsArray()
+                            .Any(feature => feature!["feature"]!.GetValue<string>() == "vsync");
+                        // Only a request to turn vsync off goes unmet on an older runtime,
+                        // which always presents with vsync.
+                        var expectSkipped = !supported && !enabled;
+                        if (skipped != expectSkipped)
+                            throw new Exception("VSync off on an unsupported runtime was not reported as skipped.");
+                    }
+                }
+            }
+        }
+        finally { File.WriteAllText(descriptorPath, GameRunner.SerializeLaunchProfile(descriptor)); }
+    }
+
+    /// <summary>
+    /// #771: the saved mech normal map level reaches --cc-mech-normals only when the runtime
+    /// declares mech-normal-maps v1; an older runtime gets neither the wire field nor the flag.
+    /// </summary>
+    private static void CheckMechNormalMapsProjection(string root, JsonObject descriptor)
+    {
+        var descriptorPath = Path.Combine(root, "runtime.json");
+        try
+        {
+            if (new LauncherSettings().MechNormalMaps != "light")
+                throw new Exception("Default LauncherSettings.MechNormalMaps must be light.");
+            foreach (var version in new[] { 0, 2, 1 })
+            {
+                var candidate = descriptor.DeepClone().AsObject();
+                if (version == 0) candidate["capabilities"]!.AsObject().Remove("mech-normal-maps");
+                else candidate["capabilities"]!["mech-normal-maps"] = new JsonArray(version);
+                File.WriteAllText(descriptorPath, GameRunner.SerializeLaunchProfile(candidate));
+                var contract = Mw3ReRuntimeContract.ReadStructure(root);
+                var supported = version == 1;
+                if (contract.SupportsMechNormalMaps != supported)
+                    throw new Exception("Mech normal maps capability version was not respected.");
+                foreach (var level in new[] { "light", "off", "ultra" })
+                {
+                    var settings = new LauncherSettings { MechNormalMaps = level };
+                    var options = NativeGameRunner.PlanningOptionsForSettings(settings, contract, 800,
+                        Array.Empty<string>(), Array.Empty<string>(), null);
+                    var json = Mw3ReLaunchRequest.Create(contract, options, "D:/Original MW3",
+                        Path.GetFullPath(Path.Combine(root, "..", "mech-normals-data")), "mech-normals-test");
+                    var field = JsonNode.Parse(json)!["preview"]!["mech_normal_maps"];
+                    if ((field != null) != supported || (supported && field!.GetValue<string>() != level))
+                        throw new Exception("Mech normal map level reached an unsupported runtime or was lost.");
+                    var argv = RunMw3RePlanner(json)["argv"]!.AsArray()
+                        .Select(value => value!.GetValue<string>()).ToList();
+                    if (argv.Contains("--cc-mech-normals") != supported ||
+                        (supported && argv[argv.IndexOf("--cc-mech-normals") + 1] != level))
+                        throw new Exception("Mech normal map argv did not respect the setting and installed runtime.");
+                }
+                var rejected = false;
+                try
+                {
+                    NativeGameRunner.PlanningOptionsForSettings(new LauncherSettings { MechNormalMaps = "12x" },
+                        contract, 800, Array.Empty<string>(), Array.Empty<string>(), null);
+                }
+                catch (InvalidOperationException error) when (error.Message.Contains("Unknown mech normal map level"))
+                {
+                    rejected = true;
+                }
+                if (!rejected) throw new Exception("An unknown saved mech normal map level was planned.");
+            }
+        }
+        finally { File.WriteAllText(descriptorPath, GameRunner.SerializeLaunchProfile(descriptor)); }
+    }
+
     /// <summary>The saved Load Cache choice reaches the child environment and nothing else.</summary>
     private static void CheckLoadCacheSwitch(LauncherSettings settings, Mw3ReRuntimeContract contract,
         string dataRoot, string ui, string mechs, string map, string shared)
@@ -1099,7 +1215,7 @@ static class NativeRuntimeLayoutChecks
             AnisotropicFiltering = settings.AnisotropicFiltering, DrawDistance = settings.DrawDistance,
             DynamicLighting = settings.DynamicLighting, Shadows = settings.Shadows,
             WaterDetail = settings.WaterDetail, CloudDetail = settings.CloudDetail,
-            FlareStyle = settings.FlareStyle, LoadCache = false
+            LoadCache = false
         };
         if (!new LauncherSettings().LoadCache || GraphicsPreferences.From(off).LoadCache)
             throw new Exception("Load Cache must default on and round-trip through graphics preferences.");
@@ -1247,6 +1363,8 @@ static class NativeRuntimeLayoutChecks
             throw new Exception("An inactive extended layout required the extended capability.");
 
         var supported = ReadContract(2, 1);
+        if (supported.SupportsPhotoHotkeys)
+            throw new Exception("Input bindings v2 incorrectly admits photo hotkeys.");
         Select(ControlPresets.Mw5());
         headlights.Save(new HeadlightBinding { Key = 0, Mouse = 7 });
         var extendedResult = Prepare(supported, lighting: true, enabled: true);
@@ -1254,6 +1372,24 @@ static class NativeRuntimeLayoutChecks
             extendedResult.Headlight != headlightPath || !File.Exists(inputPath) ||
             File.ReadAllText(headlightPath) != "CC_MW3_HEADLIGHTS_V2\n0 -1 7\n")
             throw new Exception("An admitted runtime did not receive its extended input and headlight sidecars.");
+
+        // Ours (#781): native launch keeps its write profile and gates HOTKEY rows independently.
+        var photo = Mw3DefaultControls.Create();
+        photo.PhotoHotkeys = new PhotoHotkeys { Photo = 0x23b, Screenshot = 0x63c };
+        Select(photo);
+        var photoRuntime = ReadContract(1, 2, 3);
+        var photoResult = Prepare(photoRuntime, lighting: false, enabled: false);
+        if (!photoRuntime.SupportsPhotoHotkeys || photoResult.Input != inputPath ||
+            File.ReadAllText(inputPath) != "CC_MW3_INPUT_V1\nHOTKEY PHOTO 2 K:3B\nHOTKEY SCREENSHOT 6 K:3C\n")
+            throw new Exception("Native launch lost its capability-3 photo-only sidecar.");
+        foreach (var runtime in new[] { ReadContract(1), ReadContract(1, 2), ReadContract() })
+        {
+            var result = Prepare(runtime, lighting: false, enabled: false);
+            if (runtime.SupportsPhotoHotkeys || result.Input != null || File.Exists(inputPath) ||
+                layouts.LoadForLaunch().Profiles.Single().PhotoHotkeys!.Photo != 0x23b)
+                throw new Exception("Native launch downgrade kept photo rows or discarded saved keys.");
+        }
+        Console.WriteLine("Native launch photo capability and downgrade checks passed.");
     }
 
     private static JsonNode RunMw3RePlanner(string json)

@@ -108,6 +108,7 @@ Node* anim_find_in_tree(Node* node, const char* name);    // 0x005096d0
 int32_t anim_light_index(AnimDef* def, const char* name); // 0x005091e0
 int32_t anim_sound_index(AnimDef* def, const char* name); // 0x00509160
 Node* anim_find_node(AnimDef* def, const char* name);     // 0x00509640
+AnimDef* anim_find_stock(const char* name);
 AnimDef* anim_find(const char* name);                     // 0x0050b450
 AnimDef* anim_next_with_callbacks(AnimDef* after);        // 0x0050b570
 Node* anim_node(const AnimDef* d);                        // 0x0050b5e0

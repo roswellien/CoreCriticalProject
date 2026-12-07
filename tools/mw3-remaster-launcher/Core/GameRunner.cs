@@ -159,7 +159,7 @@ namespace MW3RemasterLauncher.Core
                 }
             }
             ApplyContentSelection(profile, activeModDirs, settings.LocalCdAudio, runDir, validation.GameDirectory);
-            // Photo mode writes screenshots, replays and videos beneath the player's selected game installation.
+            // Legacy-backend capture routing; MW3-RE uses its resolved --write-dir instead (#781).
             profile["native"]!["runtime_environment"]!["MW34_PHOTO_REPLAY_DIR"] =
                 Path.GetFullPath(validation.GameDirectory);
             profile["native"]!["launch_session_directory"] = Path.GetFullPath(runDir);

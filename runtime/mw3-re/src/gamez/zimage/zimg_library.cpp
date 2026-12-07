@@ -1,5 +1,6 @@
 #include "gamez/zimage/zimg_library.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -8,15 +9,65 @@
 #include <vector>
 
 #include "crt/msvc_string.h"
+#include "gamez/ztwod/twod_host.h"  // ours: the named-artwork name hook below
 #include "gamez/zutil/zfix.h"
 #include "gamez/zutil/zutl_path.h"
 #include "platform/file_position.h"
+#include "upgrades/mods/named_overlays.h"
+#include "upgrades/mods/mech_stock_shares.h"
+#include "mech3/mech_names.h"
+#include "upgrades/mods/content_io.h"
 
 namespace zimg {
 
 namespace {
 State g_state;
 std::vector<Library*> g_libraries[2];  // 0x006384f0 (head 0x006384f4, count 0x006384f8), 0x00638500
+std::vector<mech3::NamedResource> g_named_images;
+std::set<std::string> g_named_image_loads;
+
+Texture* load_named_image(const mech3::NamedResource& record) {
+  const auto bytes = mech3::read_named_resource(record, false);
+  const auto half = [&](size_t at) {
+    return uint16_t(static_cast<unsigned char>(bytes[at])) |
+           uint16_t(static_cast<unsigned char>(bytes[at + 1])) << 8;
+  };
+  auto* texture = static_cast<Texture*>(std::calloc(1, sizeof(Texture)));
+  if (!texture) return nullptr;
+  texture->width = static_cast<int16_t>(half(4));
+  texture->height = static_cast<int16_t>(half(6));
+  texture->width_again = texture->width;
+  texture->pixel_count = texture->width * texture->height;
+  texture->flags = static_cast<uint8_t>(bytes[0]);
+  texture->unk_08 = static_cast<uint8_t>(bytes[8]);
+  texture->palette_count = static_cast<int16_t>(half(12));
+  texture->stretch = static_cast<int16_t>(half(14));
+  size_t at = 16;
+  const size_t pixels = texture->pixel_count;
+  const size_t pixel_bytes = pixels * (texture->palette_count ? 1 : 2);
+  texture->pixels = std::malloc(pixel_bytes);
+  texture->flags |= kPixelsOwned;
+  if (texture->pixels) std::memcpy(texture->pixels, bytes.data() + at, pixel_bytes);
+  at += pixel_bytes;
+  if (texture->flags & kFullAlpha) {
+    texture->alpha = static_cast<uint8_t*>(std::malloc(pixels));
+    texture->flags |= kAlphaOwned;
+    if (texture->alpha) std::memcpy(texture->alpha, bytes.data() + at, pixels);
+    at += pixels;
+  }
+  if (texture->palette_count) {
+    const size_t palette_bytes = size_t(texture->palette_count) * 2;
+    texture->palette = static_cast<uint16_t*>(std::malloc(palette_bytes));
+    texture->flags |= kPaletteOwned;
+    if (texture->palette) std::memcpy(texture->palette, bytes.data() + at, palette_bytes);
+  }
+  if (!texture->pixels || ((texture->flags & kFullAlpha) && !texture->alpha) ||
+      (texture->palette_count && !texture->palette)) {
+    free_texture(texture);
+    return nullptr;
+  }
+  return texture;
+}
 
 bool exists(const char* name) {
   if (g_state.file_exists) return g_state.file_exists(name);
@@ -84,7 +135,12 @@ Library* new_image_library(const char* name, int32_t variant, bool r_prefix) {
 
 // Mech3.exe 1.2 @ 0x005184c0
 int32_t register_image_library(int32_t on) {
-  if (on) new_image_library("image", 0, true);
+  g_named_images.clear();
+  g_named_image_loads.clear();
+  if (on) {
+    new_image_library("image", 0, true);
+    g_named_images = mech3::load_named_overlays().images;
+  }
   return 1;
 }
 
@@ -105,10 +161,80 @@ void close(Library& lib) {
 }
 
 // Mech3.exe 1.2 @ 0x00518d60
-Texture* find_in_list(int list, const char* name) {
+static Texture* find_ordinary_image(int list, const char* name) {
+  if (list == 1 && g_state.enabled && name) {
+    for (const auto& record : g_named_images) {
+      if (crt::msvc_stricmp(record.name.c_str(), name) != 0) continue;
+      try {
+        // Like load(Library&, name), return a fresh caller-owned Texture. Sharing
+        // decoded buffers here would break free_texture; cache_fetch owns reuse
+        // and reference counting at the texture layer for both lookup paths.
+        Texture* texture = load_named_image(record);
+        if (texture && g_state.display_format == 5) {
+          if (texture->palette_count) to_555(texture->palette, texture->palette_count);
+          else to_555(static_cast<uint16_t*>(texture->pixels), texture->pixel_count);
+        }
+        if (texture && g_named_image_loads.insert(record.name).second)
+          std::printf("mw3: named image %s loaded\n", record.name.c_str());
+        return texture;
+      } catch (const std::exception& error) {
+        std::printf("mw3: named image %s refused (%s)\n", record.name.c_str(), error.what());
+        return nullptr;
+      }
+    }
+  }
   for (Library* lib : g_libraries[list])
     if (Texture* t = load(*lib, name)) return t;
   return nullptr;
+}
+
+Texture* load_stock_image(const char* name) {
+  mech3::StockReadScope scope;
+  const State saved = g_state;
+  g_state = {};
+  g_state.dir = "zbd/";
+  g_state.display_format = saved.display_format;
+  Library library{};
+  std::snprintf(library.name, sizeof library.name, "rimage.zbd");
+  Texture* texture = load(library, name);
+  // Header flags and the table's palette index can disagree. Refuse a missing
+  // global palette, and detach any bank palette before the temporary bank retires.
+  if (texture && (texture->flags & kGlobalPalette) && !texture->palette) {
+    free_texture(texture);
+    texture = nullptr;
+  }
+  const bool bank_palette = texture && texture->palette &&
+      std::find(g_state.palettes.begin(), g_state.palettes.end(), texture->palette) != g_state.palettes.end();
+  if (bank_palette) {
+    // Even a mismatched header must not make error cleanup free a borrowed palette.
+    texture->flags = (texture->flags | kGlobalPalette) & ~kPaletteOwned;
+    auto* palette = static_cast<uint16_t*>(std::malloc(512));
+    if (!palette) { free_texture(texture); texture = nullptr; }
+    else {
+      std::memcpy(palette, texture->palette, 512);
+      texture->palette = palette;
+      texture->flags = (texture->flags & ~kGlobalPalette) | kPaletteOwned;
+      texture->palette_count = 256;
+    }
+  }
+  close(library);
+  std::free(library.entries);
+  for (auto* palette : g_state.palettes) std::free(palette);
+  g_state = saved;
+  return texture;
+}
+
+Texture* find_in_list(int list, const char* name) {
+  if (list != 1 || !name || !g_state.enabled) return find_ordinary_image(list, name);
+  const std::string key = mech3::content_io::lower(name);
+  for (int roster = mech3::kBuiltinMechs; roster < mech3::mech_count(); ++roster)
+    for (const char* slot : {"red", "green", "yellow", "grey"}) {
+      const std::string own = "icon_" + mech3::content_io::lower(mech3::mech_name(roster)) + "_" + slot;
+      if (key != own) continue;
+      return mech3::resolve_mech_resource(roster, "icon", slot, own,
+          [](const char* resource) { return find_ordinary_image(1, resource); }, load_stock_image, nullptr);
+    }
+  return find_ordinary_image(list, name);
 }
 
 // Mech3.exe 1.2 @ 0x00518a30. Tries <name>.zbd for variant 0, else
@@ -287,7 +413,10 @@ Texture* load(Library& lib, const char* name) {
       return t;
     }
     // The original writes through t unchecked; a failed read would crash there.
+    // A mismatched table replaces an inline palette allocated by read_data.
+    if ((t->flags & kPaletteOwned) && !(t->flags & kGlobalPalette)) std::free(t->palette);
     t->palette = g_state.palettes[lib.palette_base + e.palette];
+    t->flags &= ~kPaletteOwned;
     return t;
   }
   return nullptr;
@@ -394,12 +523,21 @@ void release_buffers(Texture& t) {
 // the renderer's and is not ported.
 void free_texture(Texture* t) {
   if (!t) return;
+  // Ours (named HUD artwork seam): raw frees (cache_release, entry_free, the
+  // loader's error paths) bypass ztwod::Host::texture_free, so the host's
+  // image-name side tables are cleared in every live host, including inactive
+  // owners. Metadata only: this changes no native free semantics or texture field.
+  ztwod::Host::forget_image_name_in_all_hosts(t);
   release_buffers(*t);
   std::free(t);
 }
 
 // Mech3.exe 1.2 @ 0x005186b0 (ECX the list)
 void free_all(int list) {
+  if (list == 1) {
+    g_named_images.clear();
+    g_named_image_loads.clear();
+  }
   close_all(list);
   for (Library* lib : library_list(list)) {
     std::free(lib->entries);  // 0x00518760

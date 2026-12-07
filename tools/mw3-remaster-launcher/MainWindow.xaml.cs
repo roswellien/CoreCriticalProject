@@ -53,15 +53,18 @@ namespace MW3RemasterLauncher
         private void SetLaunchPreparing(bool preparing)
         {
             _launchPreparing = preparing;
+            if (preparing) _packMgr.SuspendContentReport("Close the game to refresh the report.");
             LaunchActivity.IsActive = preparing || _assetInstallActive;
         }
         private int _assetInstallSequence;
         private int _assetPackIndex;
         private int _assetPackCount;
         private readonly SettingsManager _settingsMgr;
-        private readonly PackManager _packMgr;
+        private PackManager _packMgr;
         private readonly string _dataRoot;
         private PackManager? _libraryPackMgr;
+        private readonly HashSet<string> _expandedPackRows = new(StringComparer.Ordinal);
+        private string? _packRowsGameId;
         private readonly NativeGameRunner _nativeGameRunner;
         private readonly D7VkRunner _d7vkRunner;
         private bool _isInitializing = true;
@@ -89,11 +92,14 @@ namespace MW3RemasterLauncher
 
             _basePath = AppDomain.CurrentDomain.BaseDirectory;
             _settingsMgr = new SettingsManager(_basePath, _dataRoot);
-            _packMgr = new PackManager(_dataRoot);
-            CmbPackGame.ItemsSource = GameCatalog.Games;
-            CmbPackGame.SelectedValue = GameCatalog.Mw3;
+            // The pack manager's content report reads the native runner, so the runner exists first.
             _nativeGameRunner = new NativeGameRunner(_basePath, _dataRoot);
             _d7vkRunner = new D7VkRunner(_basePath, _dataRoot);
+            InitializePackFolderPrompts();
+            BuildPackManagers();
+            CmbPackGame.ItemsSource = GameCatalog.Games;
+            CmbPackGame.SelectedValue = GameCatalog.Mw3;
+            Closed += (_, _) => _packMgr.SuspendContentReport("The launcher was closed.");
 
             Loaded += MainWindow_Loaded;
         }
@@ -105,15 +111,11 @@ namespace MW3RemasterLauncher
             if (_settingsMgr.LoadWarning != null)
                 MessageBox.Show(_settingsMgr.LoadWarning, "Settings recovered", MessageBoxButton.OK, MessageBoxImage.Warning);
             InitializeGamePath();
-            _packMgr.RefreshPacks(_settingsMgr.Current.PackSelectionInitialized || _settingsMgr.Current.ActivePacks.Count > 0
-                ? _settingsMgr.Current.ActivePacks : null);
-            _settingsMgr.Current.ActivePacks = _packMgr.GetActivePackIds();
-            _settingsMgr.Current.PackSelectionInitialized = true;
-            _settingsMgr.Current.EnvironmentPackSelectionInitialized |= _packMgr.Packs.Any(p => p.NativePayload?.Profile == "prepared-environment-v1");
-            _settingsMgr.Save();
+            ResolveMissingPackFolder();
+            ReadPacksAtStartup();
+            SavePackSelection();
             RefreshPackLibrary();
-            if (_packMgr.DiscoveryErrors.Count > 0)
-                MessageBox.Show(string.Join("\n", _packMgr.DiscoveryErrors), "Some installed packs could not be loaded", MessageBoxButton.OK, MessageBoxImage.Warning);
+            ReportUnloadedPacks();
 
             LoadSettingsIntoUi();
             UpdateSummaryDisplay();
@@ -122,6 +124,7 @@ namespace MW3RemasterLauncher
                 string.IsNullOrWhiteSpace(_settingsMgr.Current.GamePath) || !_settingsMgr.Current.InitialSetupCompleted)
                 ShowGameSetup();
             StartUpdateNotifications();
+            InitializeAssetPackUpdates();
         }
 
         private void InitializeGamePath()
@@ -222,21 +225,68 @@ namespace MW3RemasterLauncher
         private void RefreshPackLibrary()
         {
             var game = CmbPackGame.SelectedItem as GameDefinition ?? GameCatalog.Get(GameCatalog.Mw3);
-            _libraryPackMgr = game.Id == GameCatalog.Mw3 ? _packMgr : new PackManager(_dataRoot, game.Id);
+            _libraryPackMgr = game.Id == GameCatalog.Mw3 ? _packMgr : BuildOtherGamePackManager(game.Id);
             if (game.Id != GameCatalog.Mw3) _libraryPackMgr.RefreshPacks();
-            var view = System.Windows.Data.CollectionViewSource.GetDefaultView(_libraryPackMgr.Packs);
-            view.GroupDescriptions.Clear();
-            view.GroupDescriptions.Add(new System.Windows.Data.PropertyGroupDescription(nameof(PackManifest.Category)));
-            ListPacks.ItemsSource = view;
+            DisplayPackRows();
+            if (game.Id == GameCatalog.Mw3) _ = _packMgr.RefreshContentReportAsync();
             ListPacks.IsHitTestVisible = ListPacks.Focusable = game.Playable;
             BtnWatchCinematics.IsEnabled = game.Playable;
+            AssetPackUpdateControls.Visibility = game.Id == GameCatalog.Mw3 &&
+                AssetPackUpdateService.IsConfigured(_basePath) ? Visibility.Visible : Visibility.Collapsed;
             BtnInstallPack.IsEnabled = BtnInspectConflicts.IsEnabled = game.Playable && !_nativeSessionActive && !_assetInstallActive;
             TxtEnvironmentMigration.Visibility = Visibility.Collapsed;
-            TxtPackEmpty.Text = game.Playable ? "No packs installed for MechWarrior 3. Choose Install New Pack to add one."
-                : game.Name + " is coming later. Its packs will appear here when support is available.";
             TxtPackLibraryStatus.Text = game.Playable
-                ? $"{game.Name} packs, grouped by type. Install {game.PackExtension} files or drag them into this window."
+                ? $"{game.Name} packs, highest priority first. Install {game.PackExtension} " +
+                    "files or drag them into this window."
                 : $"{game.Name} support is planned. Its {game.PackExtension} content and {game.UpdateExtension} updates will have their own library. Installation is not available yet.";
+        }
+
+        private void DisplayPackRows()
+        {
+            var manager = _libraryPackMgr ?? _packMgr;
+            if (_packRowsGameId == manager.GameId)
+            {
+                foreach (PackContentRow row in ListPacks.Items)
+                {
+                    if (row.IsExpanded) _expandedPackRows.Add(row.RowId);
+                    else _expandedPackRows.Remove(row.RowId);
+                }
+            }
+            else
+            {
+                _expandedPackRows.Clear();
+                _packRowsGameId = manager.GameId;
+            }
+            manager.RefreshVisualsSelection();
+            var report = manager.ContentReportState.Report;
+            var game = GameCatalog.Get(manager.GameId);
+            if (!game.Playable)
+                TxtPackEmpty.Text = game.Name + " is coming later. Its packs will appear here when support is available.";
+            else if (report == null)
+                TxtPackEmpty.Text = manager.ContentReportState.Status;
+            else
+                TxtPackEmpty.Text = "No content reported or installed packs. Choose Install New Pack to add one.";
+            var rows = PackContentRow.Build(manager.Packs, report);
+            foreach (var row in rows)
+            {
+                if (row.CanManage) row.IsActive = manager.IsPackActive(row.Manifest!);
+                row.IsExpanded = _expandedPackRows.Contains(row.RowId);
+            }
+            var view = System.Windows.Data.CollectionViewSource.GetDefaultView(rows);
+            // Category grouping would pull a lower-priority visual ahead of another category.
+            if (!manager.Packs.Any(pack => pack.SchemaVersion == 3))
+                view.GroupDescriptions.Add(new System.Windows.Data.PropertyGroupDescription(
+                    nameof(PackContentRow.Category)));
+            ListPacks.ItemsSource = view;
+            TxtContentReportStatus.Text = manager.ContentReportState.Status;
+            if (report?.ProblemsText.Length > 0) TxtContentReportStatus.Text += "\n" + report.ProblemsText;
+            if (manager.VisualsStatus.Length > 0)
+                TxtContentReportStatus.Text += "\n" + manager.VisualsStatus;
+        }
+
+        private async void RefreshContentReport_Click(object sender, RoutedEventArgs e)
+        {
+            await (_libraryPackMgr ?? _packMgr).RefreshContentReportAsync();
         }
 
         private void LoadSettingsIntoUi()
@@ -342,7 +392,7 @@ namespace MW3RemasterLauncher
                 TxtSummaryAA.Text = $"{s.AntiAliasing.ToUpperInvariant()} AA, {s.AnisotropicFiltering}x AF";
                 TxtSummaryDrawDist.Text = $"{s.DrawDistance}m scenery distance";
 
-                var activeCount = _packMgr.Packs.Count(p => p.IsEnabled);
+                var activeCount = _packMgr.Packs.Count(_packMgr.IsPackActive);
                 TxtSummaryPacks.Text = $"{activeCount} of {_packMgr.Packs.Count} Packs Active";
                 UpdateInputSummary(s);
             }
@@ -415,6 +465,7 @@ namespace MW3RemasterLauncher
             ViewMods.Visibility = TabMods.IsChecked == true ? Visibility.Visible : Visibility.Collapsed;
             ViewPhotoReplay.Visibility = TabPhotoReplay.IsChecked == true ? Visibility.Visible : Visibility.Collapsed;
             ViewSettings.Visibility = TabSettings.IsChecked == true ? Visibility.Visible : Visibility.Collapsed;
+            if (TabMods.IsChecked == true && _packMgr != null) _ = _packMgr.RefreshContentReportAsync();
         }
 
         private void EngineRadio_Checked(object sender, RoutedEventArgs e)
@@ -466,7 +517,16 @@ namespace MW3RemasterLauncher
             if (_isInitializing) return;
 
             var s = _settingsMgr.Current;
-            DisplayGraphics.Read().ApplyTo(s);
+            GraphicsPreferences? graphics = null;
+            try { graphics = DisplayGraphics.Read(); }
+            catch (InvalidOperationException error)
+            {
+                // Keep the saved graphics choices as they are, so a bad saved value still
+                // stops the launch, and show why instead of letting the handler crash.
+                MessageBox.Show(this, error.Message, "Graphics settings not saved", MessageBoxButton.OK,
+                    MessageBoxImage.Warning);
+            }
+            graphics?.ApplyTo(s);
 
             s.LocalCdAudio = ChkCdAudio.IsChecked == true;
             s.InstantReplay = ChkInstantReplay.IsChecked == true;
@@ -520,29 +580,63 @@ namespace MW3RemasterLauncher
 
         private void PackCheckbox_Click(object sender, RoutedEventArgs e)
         {
-            _settingsMgr.Current.ActivePacks = _packMgr.GetActivePackIds();
-            _settingsMgr.Save();
+            SavePackSelection();
+            DisplayPackRows();
+            _ = _packMgr.RefreshContentReportAsync();
             UpdateSummaryDisplay();
         }
 
-        private void BtnMoveUp_Click(object sender, RoutedEventArgs e)
+        private void BtnPackEntries_Click(object sender, RoutedEventArgs e)
         {
-            if (sender is Button btn && btn.Tag is PackManifest pack)
+            if (sender is Button button && button.Tag is PackManifest pack)
             {
-                _packMgr.MovePriority(pack, -1);
-                _settingsMgr.Current.ActivePacks = _packMgr.GetActivePackIds();
-                _settingsMgr.Save();
+                new PackEntriesWindow(_libraryPackMgr ?? _packMgr, pack) { Owner = this }.ShowDialog();
+                DisplayPackRows();
+                UpdateSummaryDisplay();
             }
         }
 
-        private void BtnMoveDown_Click(object sender, RoutedEventArgs e)
+        private void PackVisualsCheckbox_Click(object sender, RoutedEventArgs e)
         {
-            if (sender is Button btn && btn.Tag is PackManifest pack)
+            if (sender is not CheckBox checkbox || checkbox.Tag is not PackManifest pack) return;
+            string? error = null;
+            try
             {
-                _packMgr.MovePriority(pack, 1);
-                _settingsMgr.Current.ActivePacks = _packMgr.GetActivePackIds();
-                _settingsMgr.Save();
+                (_libraryPackMgr ?? _packMgr).SetVisualsEnabled(pack, checkbox.IsChecked == true);
             }
+            catch (Exception failure) { error = failure.Message; }
+            DisplayPackRows();
+            UpdateSummaryDisplay();
+            if (error != null) TxtContentReportStatus.Text += "\n" + error;
+        }
+
+        private void ChangePackPriority(object sender, int direction)
+        {
+            if (sender is not Button button || button.Tag is not PackManifest pack) return;
+            string? error = null;
+            try { (_libraryPackMgr ?? _packMgr).MovePriority(pack, direction); }
+            catch (Exception failure) { error = failure.Message; }
+            DisplayPackRows();
+            if (error != null) TxtContentReportStatus.Text += "\n" + error;
+            SavePackSelection();
+        }
+
+        private void BtnMoveUp_Click(object sender, RoutedEventArgs e) =>
+            ChangePackPriority(sender, -1);
+
+        private void BtnMoveDown_Click(object sender, RoutedEventArgs e) =>
+            ChangePackPriority(sender, 1);
+
+        private void UninstallPackAndRefresh(PackManifest pack)
+        {
+            _packMgr.UninstallPack(pack);
+            DisplayPackRows();
+        }
+
+        private void RollbackPackAndRefresh(PackManifest pack)
+        {
+            _packMgr.RollbackPack(pack);
+            DisplayPackRows();
         }
 
         private void BtnUninstallPack_Click(object sender, RoutedEventArgs e)
@@ -557,11 +651,14 @@ namespace MW3RemasterLauncher
                     {
                         if (Process.GetProcessesByName("entry_commandline").Length > 0)
                             throw new InvalidOperationException("Close MW3-RE before removing content packs.");
-                        _packMgr.UninstallPack(pack);
+                        UninstallPackAndRefresh(pack);
+                        if (_packMgr.EntryWarnings.Count > 0)
+                            MessageBox.Show(this, "Pack uninstalled. Some tick files were left unchanged:\n\n" +
+                                string.Join("\n", _packMgr.EntryWarnings), "Gameplay ticks need attention",
+                                MessageBoxButton.OK, MessageBoxImage.Information);
                     }
                     catch (Exception ex) { MessageBox.Show(ex.Message, "Cannot uninstall pack", MessageBoxButton.OK, MessageBoxImage.Error); return; }
-                    _settingsMgr.Current.ActivePacks = _packMgr.GetActivePackIds();
-                    _settingsMgr.Save();
+                    SavePackSelection();
                     UpdateSummaryDisplay();
                 }
             }
@@ -583,12 +680,18 @@ namespace MW3RemasterLauncher
                 TxtAssetInstallProgress.Text = $"Pack {_assetPackIndex} of {_assetPackCount}: {Path.GetFileName(file)} — {value.Stage}{percent}";
             });
             var pack = await _packMgr.InstallPackAsync(file, progress);
-            // Retain successful imports even if a later pack fails.
-            _settingsMgr.Current.ActivePacks = _packMgr.GetActivePackIds();
-            _settingsMgr.Current.PackSelectionInitialized = true;
-            if (pack.NativePayload?.Profile == "prepared-environment-v1")
-                _settingsMgr.Current.EnvironmentPackSelectionInitialized = true;
-            _settingsMgr.Save();
+            if (pack.HasGameplay)
+            {
+                var message = "Other players need the same gameplay pack to join a multiplayer game.";
+                if (pack.DefaultTickWarnings.Count > 0)
+                    message += "\n\nGameplay entry notes:\n" +
+                        string.Join("\n", pack.DefaultTickWarnings);
+                MessageBox.Show(this, message,
+                    "Gameplay pack installed", MessageBoxButton.OK, MessageBoxImage.Information);
+            }
+            // Retain successful imports even if a later pack fails. The new pack is already in
+            // the manager's list, so an environment pack marks the environment selection made.
+            SavePackSelection();
             UpdateSummaryDisplay();
             return pack;
         }
@@ -596,6 +699,8 @@ namespace MW3RemasterLauncher
         private async System.Threading.Tasks.Task<int> InstallPacksAsync(string[] files)
         {
             if (files.Length == 0 || _assetInstallActive || _nativeSessionActive) return 0;
+            // Covers the install button, dropped archives and the setup wizard's packs.
+            if (RefuseWhilePacksUnavailable()) return 0;
             if ((CmbPackGame.SelectedItem as GameDefinition)?.Id != GameCatalog.Mw3 ||
                 Process.GetProcessesByName("entry_commandline").Length > 0)
             {
@@ -645,6 +750,8 @@ namespace MW3RemasterLauncher
 
         private async void BtnInstallPack_Click(object sender, RoutedEventArgs e)
         {
+            // Refuse before the file picker so the player does not choose files for nothing.
+            if (RefuseWhilePacksUnavailable()) return;
             var dialog = new OpenFileDialog
             {
                 Title = "Select Asset Packs",
@@ -662,7 +769,7 @@ namespace MW3RemasterLauncher
                 {
                     if (Process.GetProcessesByName("entry_commandline").Length > 0)
                         throw new InvalidOperationException("Close MW3-RE before changing installed versions.");
-                    _packMgr.RollbackPack(pack);
+                    RollbackPackAndRefresh(pack);
                     UpdateSummaryDisplay();
                 }
                 catch (Exception ex) { MessageBox.Show(ex.Message, "Cannot restore previous pack", MessageBoxButton.OK, MessageBoxImage.Information); }
@@ -671,6 +778,8 @@ namespace MW3RemasterLauncher
 
         private void BtnInspectConflicts_Click(object sender, RoutedEventArgs e)
         {
+            // Without packs there is nothing to compare; "no conflicts" would mislead.
+            if (RefuseWhilePacksUnavailable()) return;
             List<PackConflict> conflicts;
             try { conflicts = _packMgr.InspectConflicts(); }
             catch (Exception ex)
@@ -692,6 +801,8 @@ namespace MW3RemasterLauncher
 
         private void BtnOpenModsFolder_Click(object sender, RoutedEventArgs e)
         {
+            // An unavailable manager has no mods folder to create or open.
+            if (RefuseWhilePacksUnavailable()) return;
             var modsDir = (_libraryPackMgr ?? _packMgr).ModsRoot;
             if (!Directory.Exists(modsDir)) Directory.CreateDirectory(modsDir);
             Process.Start(new ProcessStartInfo("explorer.exe", modsDir));
@@ -758,8 +869,11 @@ namespace MW3RemasterLauncher
 
         private async void ShowGameSetup()
         {
-            if (_nativeSessionActive || _assetInstallActive) return;
-            var setup = new GameSetupWindow(_settingsMgr.Current.GamePath, _settingsMgr.Current, _dataRoot) { Owner = this };
+            // Setup can change the game folder and the pack folder, so it also waits for a
+            // launch that is still being prepared with the current ones.
+            if (_nativeSessionActive || _assetInstallActive || _launchPreparing) return;
+            var setup = new GameSetupWindow(_settingsMgr.Current.GamePath, _settingsMgr.Current, _dataRoot,
+                DefaultPackFolder()) { Owner = this };
             if (setup.ShowDialog() != true || setup.GameDirectory == null) return;
             _settingsMgr.Current.GamePath = setup.GameDirectory;
             setup.SelectedGraphics!.ApplyTo(_settingsMgr.Current);
@@ -773,6 +887,18 @@ namespace MW3RemasterLauncher
             TxtGamePath.Text = setup.GameDirectory;
             TxtMediaStatus.Text = "Original MW3 1.2 files verified.";
             ValidateGamePath();
+            // The folder is switched before the selected packs install, so they land in it.
+            // In a session without packs the folder may have come back and be the one the
+            // wizard offered; switching to it is what turns packs on again.
+            var packFolderChanged = setup.PackFolder != null &&
+                (_packsUnavailable || !PackLibrary.IsSameFolder(setup.PackFolder, _packLocation.Root));
+            if (packFolderChanged && !SwitchPackFolderAndRefresh(setup.PackFolder!))
+            {
+                // The reason was already shown; installing into the old folder would surprise the player.
+                TxtMediaStatus.Text = "Original files verified. The pack folder could not be changed, so no packs were installed.";
+                ApplyUpdateNotificationPreference();
+                return;
+            }
             if (setup.SelectedPacks.Length > 0)
             {
                 var installed = await InstallPacksAsync(setup.SelectedPacks);
@@ -810,9 +936,20 @@ namespace MW3RemasterLauncher
             LauncherSettings Settings,
             PackManifest[] Packs,
             string? LaunchLog,
-            string RuntimeVersion);
+            string RuntimeVersion,
+            int? ExitCode = null);
 
         private CrashReportSessionContext? _lastReportSession;
+
+        /// <summary>
+        /// Keeps the session's exit code for Export Report. Skipped when a newer launch has
+        /// already replaced the session, so its report isn't given an old exit code.
+        /// </summary>
+        private void RecordSessionExit(CrashReportSessionContext context, int exitCode)
+        {
+            if (ReferenceEquals(_lastReportSession, context))
+                _lastReportSession = context with { ExitCode = exitCode };
+        }
 
         private static string ResolveD7VkRuntimeVersion(LauncherSettings settings)
         {
@@ -889,6 +1026,8 @@ namespace MW3RemasterLauncher
                 return;
             }
 
+            // NativeGameRunner.Launch refuses a launch while a game on these profiles is still
+            // running (GameAlreadyRunningException, caught below), so PLAY needs no check of its own.
             try
             {
                 SettingControl_Changed(sender, e);
@@ -938,6 +1077,16 @@ namespace MW3RemasterLauncher
                 _lastReportSession = sessionContext;
                 _ = ObserveNativeGameCompletionAsync(process, _nativeGameRunner.LastSessionCompletion, sessionContext);
             }
+            catch (GameAlreadyRunningException error)
+            {
+                // Refused before the launch made anything: leave the texts as a ready
+                // launcher, not a failed one.
+                ResetNativeLaunchControls();
+                TxtStatusReady.Text = "GAME STATUS: READY";
+                TxtStartupProgress.Text = "";
+                MessageBox.Show(this, error.Message, "Game already running",
+                    MessageBoxButton.OK, MessageBoxImage.Information);
+            }
             catch (Exception error)
             {
                 ResetNativeLaunchControls();
@@ -955,10 +1104,22 @@ namespace MW3RemasterLauncher
                 var exit = sessionCompletion != null
                     ? await sessionCompletion
                     : await GameRunner.WaitForCompletionAsync(process);
+                RecordSessionExit(context, exit);
+                // Read before ResetNativeLaunchControls allows a new launch, which resets it.
+                var sessionFolder = PlaytestDiagnostics.SessionFolder(context.LaunchLog);
+                // With no verified replacement there is no final game exit to report. The
+                // restart itself must close quietly even if its old log contains warnings.
+                var playProblems = exit == 0 && !_nativeGameRunner.LastRestartReplacementMissing && sessionFolder != null
+                    ? GameProblemsLog.PlayProblems(sessionFolder, _nativeGameRunner.LastFirstFrameMilliseconds)
+                    : Array.Empty<string>();
                 ResetNativeLaunchControls();
                 TxtStatusReady.Text = exit == 0 ? "GAME STATUS: READY" : "\u26A0 MW3-RE ENDED WITH AN ERROR";
                 if (exit != 0)
-                    await HandleCrashReportAsync(exit, context);
+                    await HandleCrashReportAsync(exit, context,
+                        ReportPrompt.ForCrash(context.Settings, exit, context.LaunchLog));
+                else if (playProblems.Count > 0)
+                    await HandleCrashReportAsync(exit, context,
+                        ReportPrompt.ForProblems(playProblems));
             }
             catch (Exception error)
             {
@@ -984,10 +1145,13 @@ namespace MW3RemasterLauncher
             try
             {
                 var exit = await GameRunner.WaitForCompletionAsync(process);
+                RecordSessionExit(context, exit);
                 BtnLaunchGame.IsEnabled = true;
                 BtnLaunchGame.Content = "▶  LAUNCH ORIGINAL (D7VK)";
                 TxtStatusReady.Text = exit == 0 ? "GAME STATUS: READY" : "⚠ ORIGINAL GAME OR WRAPPER FAILED";
-                if (exit != 0) await HandleCrashReportAsync(exit, context);
+                if (exit != 0)
+                    await HandleCrashReportAsync(exit, context,
+                        ReportPrompt.ForCrash(context.Settings, exit, context.LaunchLog));
             }
             catch (Exception error)
             {
@@ -999,38 +1163,34 @@ namespace MW3RemasterLauncher
             finally { process.Dispose(); }
         }
 
-        private async Task HandleCrashReportAsync(int exitCode, CrashReportSessionContext context)
+        private async Task HandleCrashReportAsync(int exitCode, CrashReportSessionContext context, ReportPrompt prompt)
         {
             var settingsSnapshot = context.Settings;
             var packsSnapshot = context.Packs;
             var launchLog = context.LaunchLog;
             var runtimeVersion = context.RuntimeVersion;
-            var summary = PlaytestDiagnostics.FailureSummary(launchLog);
-            var engineTitle = settingsSnapshot.EngineMode == "d7vk" ? "Original Game (D7VK)" : "MW3-RE";
-            var exitStatus = PlaytestDiagnostics.FormatExitCode(exitCode);
-            var statusLabel = $"{engineTitle} stopped (exit {exitStatus})";
-            var dialogSummary = summary == PlaytestDiagnostics.GenericFailureSummary
-                ? $"{summary} Exit code: {exitStatus}."
-                : summary;
 
-            if (_settingsMgr.Current.AutomaticCrashReports)
+            if (!prompt.AlwaysAsk && _settingsMgr.Current.AutomaticCrashReports)
             {
-                MessageBox.Show(dialogSummary + "\n\nUse Open Logs or Export Report under Settings & Steam.",
-                    statusLabel, MessageBoxButton.OK, MessageBoxImage.Error);
+                MessageBox.Show(prompt.Summary + "\n\nUse Open Logs or Export Report under Settings & Steam.",
+                    prompt.Title, MessageBoxButton.OK, MessageBoxImage.Error);
             }
             else
             {
                 var choice = MessageBox.Show(this,
-                    dialogSummary + "\n\nSend the redacted recent launcher and native logs, hardware inventory (CPU, installed memory, graphics adapters and drivers), launcher/runtime details, selected graphics settings and pack metadata to Core Critical for review? The inventory does not request serial numbers or device identifiers. Reports are stored in private review systems, including an admin-only archive retained until the maintainer deletes them. Saves, original media or memory dumps are not included.\n\nChoose No to keep all diagnostics on this PC. You can still use Export Report to review a local copy.",
-                    statusLabel, MessageBoxButton.YesNo, MessageBoxImage.Warning, MessageBoxResult.No);
+                    prompt.Summary + "\n\nSend the redacted launcher and game logs (file paths, multiplayer chat and other players' names removed), hardware inventory (CPU, installed memory, graphics adapters and drivers), display mode and resolution, controller and input device names, launcher/runtime details, selected graphics settings, and pack names and texture sizes to Core Critical for review? The inventory does not request serial numbers or device identifiers. Reports are stored in private review systems, including an admin-only archive retained until the maintainer deletes them. Saves, original media or memory dumps are not included.\n\nChoose No to keep all diagnostics on this PC. You can still use Export Report to review a local copy.",
+                    prompt.Title, MessageBoxButton.YesNo, MessageBoxImage.Warning, MessageBoxResult.No);
                 if (choice != MessageBoxResult.Yes) return;
             }
 
             try
             {
                 var hardwareInventory = await Task.Run(HardwareInventory.Capture);
-                var report = PlaytestDiagnostics.CreateCrashReport(settingsSnapshot, packsSnapshot,
-                    launchLog, _basePath, runtimeVersion, exitCode, hardwareInventory);
+                var basePath = _basePath;
+                var header = await Task.Run(() => BuildReportHeader(settingsSnapshot, packsSnapshot, launchLog, basePath));
+                // Off the window's thread: it reads and redacts the whole game log.
+                var report = await Task.Run(() => PlaytestDiagnostics.CreateCrashReport(settingsSnapshot,
+                    packsSnapshot, launchLog, basePath, runtimeVersion, exitCode, hardwareInventory, header));
                 var result = await new CrashReportService().SubmitAsync(report);
                 var detail = result.ArchivedOnly
                     ? "The report was saved to the private admin archive. GitHub issue delivery was unavailable."
@@ -1038,14 +1198,14 @@ namespace MW3RemasterLauncher
                         ? "Report sent, thanks. The report was added to the daily overflow queue."
                         : "Report sent, thanks.";
                 MessageBox.Show(this, detail + "\nReport ID: " + result.ReportId,
-                    "Crash report sent", MessageBoxButton.OK, MessageBoxImage.Information);
+                    prompt.SentTitle, MessageBoxButton.OK, MessageBoxImage.Information);
             }
             catch (Exception error)
             {
                 MessageBox.Show(this,
-                    "The crash report could not be sent. Your logs remain on this PC. " + error.Message +
+                    prompt.NotSentMessage + " Your logs remain on this PC. " + error.Message +
                     "\n\nUse Export Report under Settings & Steam to save a local copy.",
-                    "Crash report not sent", MessageBoxButton.OK, MessageBoxImage.Warning);
+                    prompt.NotSentTitle, MessageBoxButton.OK, MessageBoxImage.Warning);
             }
         }
 
@@ -1093,6 +1253,22 @@ namespace MW3RemasterLauncher
             catch (Exception error) { MessageBox.Show(error.Message, "Save backups", MessageBoxButton.OK, MessageBoxImage.Information); }
         }
 
+        private void BtnAiArena_Click(object sender, RoutedEventArgs e)
+        {
+            try
+            {
+                if (_nativeSessionActive || _launchPreparing || _assetInstallActive)
+                    throw new InvalidOperationException("Close the current game session before opening the AI Arena.");
+                _packMgr.SuspendContentReport("Close the game to refresh the report.");
+                var activeDirectories = _packMgr.GetActivePackDirectories();
+                new ArenaWindow(_settingsMgr.Current, activeDirectories, _dataRoot, _nativeGameRunner) { Owner = this }.ShowDialog();
+            }
+            catch (Exception error)
+            {
+                MessageBox.Show(this, error.Message, "AI Arena", MessageBoxButton.OK, MessageBoxImage.Information);
+            }
+        }
+
         private async void BtnExportReport_Click(object sender, RoutedEventArgs e)
         {
             var launchLog = CurrentLaunchLog();
@@ -1109,10 +1285,19 @@ namespace MW3RemasterLauncher
             if (dialog.ShowDialog() != true) return;
             try
             {
-                var hardwareInventory = await System.Threading.Tasks.Task.Run(HardwareInventory.Capture);
-                PlaytestDiagnostics.Export(dialog.FileName, settingsSnapshot, packsSnapshot,
-                    launchLog, _basePath, hardwareInventory, runtimeVersion);
-                MessageBox.Show("Report saved. It contains build/system details, selected settings, pack metadata and redacted recent log tails. Review it before sharing.",
+                var destination = dialog.FileName;
+                var basePath = _basePath;
+                var exitCode = matchingSession?.ExitCode;
+                // Whole logs can run to many megabytes, so redacting and compressing them
+                // stays off the UI thread.
+                await System.Threading.Tasks.Task.Run(() =>
+                {
+                    var hardwareInventory = HardwareInventory.Capture();
+                    var header = BuildReportHeader(settingsSnapshot, packsSnapshot, launchLog, basePath);
+                    ReportExport.Export(destination, settingsSnapshot, packsSnapshot,
+                        launchLog, basePath, hardwareInventory, runtimeVersion, exitCode, header);
+                });
+                MessageBox.Show("Report saved. It contains build/system details, selected settings, pack metadata and redacted game and launcher logs. Review it before sharing.",
                     "Playtest report saved", MessageBoxButton.OK, MessageBoxImage.Information);
             }
             catch (Exception ex) { MessageBox.Show(ex.Message, "Cannot export report", MessageBoxButton.OK, MessageBoxImage.Error); }
@@ -1123,6 +1308,8 @@ namespace MW3RemasterLauncher
             return new LauncherSettings
             {
                 GamePath = settings.GamePath,
+                // Kept so the report removes a custom pack folder path; ReportSettings never lists it.
+                PackFolder = settings.PackFolder,
                 EngineMode = settings.EngineMode,
                 ModularContentProfile = settings.ModularContentProfile,
                 ModularRuntimeExecutable = settings.ModularRuntimeExecutable,
@@ -1132,12 +1319,13 @@ namespace MW3RemasterLauncher
                 AntiAliasing = settings.AntiAliasing,
                 AnisotropicFiltering = settings.AnisotropicFiltering,
                 DrawDistance = settings.DrawDistance,
-                FlareStyle = settings.FlareStyle,
                 FogDistance = settings.FogDistance,
                 LocalCdAudio = settings.LocalCdAudio,
                 InstantReplay = settings.InstantReplay,
                 PerformanceMonitor = settings.PerformanceMonitor,
                 RenderThread = settings.RenderThread,
+                Vsync = settings.Vsync,
+                UpscaledCutscenes = settings.UpscaledCutscenes,
                 D7VkResolution = settings.D7VkResolution,
                 D7VkAntiAliasing = settings.D7VkAntiAliasing,
                 D7VkAnisotropicFiltering = settings.D7VkAnisotropicFiltering,
@@ -1153,8 +1341,28 @@ namespace MW3RemasterLauncher
                 Version = pack.Version,
                 SchemaVersion = pack.SchemaVersion,
                 IsEnabled = pack.IsEnabled,
-                Priority = pack.Priority
+                Priority = pack.Priority,
+                // The report header sums texture sizes from the file list; it is only read.
+                Files = pack.Files
             }).ToArray();
+        }
+
+        /// <summary>
+        /// The report's setup header for a session. It lists attached input devices, so it runs
+        /// on a background task like the hardware inventory.
+        /// </summary>
+        private static Dictionary<string, object> BuildReportHeader(LauncherSettings settings,
+            IEnumerable<PackManifest> packs, string? launchLog, string basePath)
+        {
+            List<string> inputDevices;
+            try
+            {
+                inputDevices = DirectInputJoystickCatalog.EnumerateAttached()
+                    .Select(device => device.ProductName)
+                    .ToList();
+            }
+            catch { inputDevices = new List<string>(); }
+            return ReportHeader.ForSession(settings, packs, launchLog, basePath, inputDevices);
         }
 
         private void BtnOpenScreenshots_Click(object sender, RoutedEventArgs e)

@@ -20,6 +20,8 @@ struct PreparedBatchDraw {
     const ::platform::prepared::Image *texture{};
     std::shared_ptr<const ::platform::prepared::Textures> texture_owner;
     const ::platform::prepared::NormalImage *normal{};
+    // Skin albedo and normals share one decoded cache allocation.
+    std::shared_ptr<const ::platform::prepared::Textures> normal_owner;
     const ::mw34::materials::SurfaceMaterialRecord *surface_material{};
     std::shared_ptr<const ::mw34::materials::HeightBinding> height_binding;
     ::platform::prepared::Matrix camera{}, world{};
@@ -50,6 +52,10 @@ class PreparedModels {
     explicit PreparedModels(const sdlfe::CoreCriticalAssets &options,
                             const std::vector<PreparedMaterialBinding> &materials = {});
     bool empty() const { return models_.empty(); }
+    struct LoadedAssets {
+        std::size_t lods{}, normals{}, materials{}, skins{}, pack_lods{};
+    };
+    LoadedAssets loaded_assets() const;
     std::uint64_t surface_decoded_bytes() const { return surface_budget_->used(); }
     const std::shared_ptr<::mw34::materials::SurfaceDecodedBudget> &surface_budget() const {
         return surface_budget_;
@@ -58,7 +64,9 @@ class PreparedModels {
     const ::platform::prepared::Image *named_texture(const char *name) const;
     PreparedTextureResources
     resources_for_assets(const std::vector<std::string> &source_assets) const;
-    // Also used by a future mission preloader; draw uses the identical cache.
+    // Mission preload and draw share the decoded visual and its ownership.
+    std::shared_ptr<const PreparedSkinVisual>
+    resolve_skin_visual(const std::string &source_asset, int32_t index) const;
     std::shared_ptr<const ::platform::prepared::Textures>
     resolve_skin(const std::string &source_asset, int32_t index) const;
     void clear_skin_cache() const {
@@ -71,7 +79,7 @@ class PreparedModels {
     std::size_t skin_cache_evictions() const { return skin_cache_.evictions(); }
     std::size_t skin_texture_loads() const { return skin_cache_.loads(); }
     PreparedModelDraw draw(const ::platform::ModelDrawContext &context,
-                           bool rigid_only = false) const;
+                           bool rigid_only = false, bool lab_preview = false) const;
     std::optional<::platform::prepared::Matrix>
     donor_headlight_socket(const ::platform::ModelDrawContext &context,
                            const std::string &bone_name,
@@ -79,12 +87,16 @@ class PreparedModels {
 
   private:
     struct Model {
-        std::string source_asset;
+        std::string source_asset, pack;
         bool distance_lod{};
+        mutable bool disabled{};
         mutable bool warned_cross_lod_fallback{};
+        mutable bool logged_guard_clearance{};
         mutable bool warned_skin_fallback{};
         mutable std::set<int32_t> logged_skins;
         std::map<int32_t, std::string> skins;
+        std::map<int32_t, std::shared_ptr<const ::platform::prepared::PackFileSet>> skin_sources;
+        std::map<int32_t, std::string> skin_normals;
         mutable std::set<int32_t> failed_skins;
         ::platform::prepared::Mesh mesh;
         ::platform::prepared::Textures textures;
@@ -92,6 +104,11 @@ class PreparedModels {
         std::shared_ptr<::mw34::materials::SurfaceMaterialPack> surface_materials;
         std::vector<std::shared_ptr<const ::mw34::materials::HeightBinding>> height_bindings;
     };
+    void disable_pack_model(const Model &, const std::exception &) const;
+    PreparedModelDraw draw_impl(const ::platform::ModelDrawContext &, bool, bool) const;
+    std::optional<::platform::prepared::Matrix> donor_headlight_socket_impl(
+        const ::platform::ModelDrawContext &, const std::string &,
+        std::vector<std::uintptr_t> *) const;
     const Model *model_for_asset(const std::string &source_asset) const;
     ::platform::prepared::Textures named_;
     std::vector<Model> models_;

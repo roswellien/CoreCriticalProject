@@ -49,11 +49,31 @@ struct Bot {
   // The record's pilot name and radio voice (AiParams::pilot, sound_tag), kept
   // as text for the same reason; empty when the record has none.
   std::string pilot, voice;
+  // Optional: the spawn spot (remote_<spot>, 0..15) it starts at; -1 lets the
+  // seed choose (arena_spawn_spots). A setup gives every bot a spot or none.
+  int32_t spot = -1;
 };
 
 constexpr int kSides = 2;
 constexpr int kMaxBotsPerSide = 8;  // two lances
 constexpr int kSpawnSpots = 16;     // remote_0 .. remote_15, as net_respawn_point walks them
+
+// Ours (#507): the arena's times of day, each the campaign mission whose
+// lighting profile (sun, ambient, sky and haze, campaign_lighting.hpp) a
+// watched match borrows. Outdoor missions only. Visual only: the simulation
+// never reads it.
+struct TimeOfDay {
+  const char* name;
+  const char* lighting_mission;
+};
+inline constexpr TimeOfDay kTimesOfDay[] = {
+    {"dawn", "t1m1"},   // Training 1, dawn
+    {"day", "c3m1"},    // high noon
+    {"dusk", "t1m4"},   // Training 4, dusk
+    {"night", "c1m3"},  // dead of night
+};
+// The lighting mission for a name in kTimesOfDay; null for any other.
+const char* time_of_day_lighting(const std::string& name);
 
 struct Setup {
   std::string map;      // the lobby map id, e.g. "c1mp1"
@@ -61,6 +81,9 @@ struct Setup {
   int32_t number = 0;   // its multiplayer map number, 1
   int32_t minutes = 0;  // the time limit
   std::string out;      // the match log's folder
+  // Optional (#507): one of kTimesOfDay's names; empty for the map's own lighting.
+  std::string time_of_day;
+  bool record_every_update = false;  // benchmark recording; default stays at 100 ms
   std::vector<Bot> sides[kSides];
 };
 
@@ -105,6 +128,7 @@ struct Flags {
   bool host = false, join = false, net_upnp = false, original = false, mission = false;
   bool net_minutes = false, net_soak = false, net_drive = false, frames = false;
   bool seed = false, frame_ms = false;
+  bool record_every_update = false;  // --arena-record-every-update
   // Options that drive the player's mech or a menu screen; the arena has neither.
   bool fire = false, net_walk = false, net_ahead = false, briefing = false, lab_mech = false;
 };

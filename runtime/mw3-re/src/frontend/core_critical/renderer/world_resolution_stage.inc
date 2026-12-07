@@ -165,7 +165,8 @@ void render_opaque_world_batch(Scene &scene) {
   reconstruct_world_color();
   reconstruction_stage = ReconstructionStage::coverage;
   render_scene(scene, false, false);
-  quality_world_dirty = false;
+  if (gameplay_phase_ == GameplayPhase::implicit)
+    quality_world_dirty = false;
   ++coverage_scenes;
 }
 void reconstruct_world_color() {
@@ -201,7 +202,8 @@ void reconstruct_world_color() {
           VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT,
           VK_ACCESS_TRANSFER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
           VK_PIPELINE_STAGE_TRANSFER_BIT, VK_IMAGE_ASPECT_COLOR_BIT);
-  if (fxaa_enabled()) {
+  const bool filter_batch = fxaa_enabled() && gameplay_phase_ == GameplayPhase::implicit;
+  if (filter_batch) {
     std::swap(colorImage, reconstructedColor);
     std::swap(framebuffer, reconstructionFramebuffer);
     quality_world_dirty = true;
@@ -218,15 +220,16 @@ void reconstruct_world_color() {
     std::swap(framebuffer, reconstructionFramebuffer);
   }
   barrier(reconstructedColor.image,
-          fxaa_enabled() ? VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL
-                         : VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+          filter_batch ? VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL
+                       : VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
           VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-          fxaa_enabled() ? VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT
-                         : VK_ACCESS_TRANSFER_READ_BIT,
+          filter_batch ? VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT
+                       : VK_ACCESS_TRANSFER_READ_BIT,
           VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
           VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_IMAGE_ASPECT_COLOR_BIT);
   in_attachment_layout = false;
-  quality_world_dirty = false;
+  if (gameplay_phase_ == GameplayPhase::implicit)
+    quality_world_dirty = false;
   check(f.vkEndCommandBuffer(cmd), "end reconstruction");
   check(f.vkResetFences(device, 1, &fence), "reset reconstruction fence");
   VkSubmitInfo submit{};
@@ -261,6 +264,10 @@ static unsigned leading_full_clear(const Scene &scene) {
 }
 void destroy_world_target() {
   destroy_range_backdrops();
+  destroy_range_image(zoom_main_depth_.depth);
+  destroy_range_image(zoom_pass_depth_.depth);
+  reset_zoom_flare_depth();
+  destroy_flare_sky_targets();
   if (reconstructionFramebuffer)
     f.vkDestroyFramebuffer(device, reconstructionFramebuffer, nullptr);
   reconstructionFramebuffer = {};
@@ -319,7 +326,8 @@ void create_world_target() {
   image(worldDepth.image, worldDepth.memory, worldDepth.view, alternate_width,
         alternate_height, VK_FORMAT_D32_SFLOAT,
         VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
-            VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+            VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+            lens_flare_depth_usage(),
         VK_IMAGE_ASPECT_DEPTH_BIT);
   const VkImageView views[]{worldColor.view, worldDepth.view};
   VkFramebufferCreateInfo info{};
@@ -345,7 +353,7 @@ void create_world_target() {
   check(
       f.vkCreateFramebuffer(device, &info, nullptr, &reconstructionFramebuffer),
       "reconstruction framebuffer");
-  std::fprintf(stderr,
+  MW3_LOG(I,
                "World resolution: internal %ux%u, output %ux%u, guest %ux%u\n",
                alternate_width, alternate_height, rw, rh, width, height);
 }

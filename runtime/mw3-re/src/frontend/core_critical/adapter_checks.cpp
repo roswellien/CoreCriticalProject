@@ -1,8 +1,11 @@
 #include "frame_renderer.hpp"
 #include "prepared_models.hpp"
+#include "scenery_placeholder.hpp"
+#include "renderer/device_diagnostics.hpp"
 
 #include "frontend/sdl/sdl_child.h"
 #include "frontend/sdl/sdl_platform.h"
+#include "frontend/sdl/sun_test_option.h"
 #include "gamez/zclass/cls_data.h"
 #include "gamez/zclass/camera.h"
 #include "gamez/zclass/cls_world.h"
@@ -16,6 +19,7 @@
 #include "gamez/zmodel/gmod_draw.h"
 #include "gamez/zmodel/gmod_geometry.h"
 #include "gamez/zmodel/gmod_light.h"
+#include "gamez/zimage/zimg_library.h"
 #include "gamez/zimage/zimg_texture.h"
 #include "gamez/zmath/zmth_matrix.h"
 #include "gamez/zmodel/gmod_const.h"
@@ -26,6 +30,7 @@
 #include "renderer/campaign_environment_policy.hpp"
 #include "renderer/campaign_lighting.hpp"
 #include "renderer/campaign_sun_settings.hpp"
+#include "renderer/terrain_albedo.hpp"
 #include "renderer/effect_light_observations.hpp"
 #include "renderer/effect_lighting_stage.inc"
 #include "renderer/material_normals.hpp"
@@ -36,7 +41,8 @@
 #include "renderer/surface_detail_bindings.hpp"
 #include "renderer/surface_materials.hpp"
 #include "renderer/vk_scene.hpp"
-#include "renderer/flare_alpha.hpp"
+#include "renderer/lens_flare.hpp"
+#include "gamez/zrender/zrndr_flare.h"
 #include "platform/sha256.hpp"
 #include <sstream>
 #include <limits>
@@ -63,6 +69,7 @@ bool get_active_surface_key(SurfaceKey *out);
 #include <random>
 #include <stdexcept>
 #include <string_view>
+#include <utility>
 
 namespace cc_mw3_re::checks {
 void check_scene_binding_slots();
@@ -95,7 +102,80 @@ void require(bool condition, const char *message) {
   }
 }
 
+// #521: the device fault report's printing, against a fake driver entry point
+// (no GPU, no lost device), so every answer a driver can give is covered.
+#ifdef VK_EXT_DEVICE_FAULT_EXTENSION_NAME
+struct FakeFault {
+  VkResult first = VK_SUCCESS, second = VK_SUCCESS;
+  std::uint32_t addresses = 0, vendors = 0;
+};
+FakeFault fake_fault;
+VKAPI_ATTR VkResult VKAPI_CALL fake_fault_info(VkDevice, VkDeviceFaultCountsEXT *counts,
+                                                 VkDeviceFaultInfoEXT *info) {
+  if (!info) {
+    counts->addressInfoCount = fake_fault.addresses;
+    counts->vendorInfoCount = fake_fault.vendors;
+    return fake_fault.first;
+  }
+  std::snprintf(info->description, VK_MAX_DESCRIPTION_SIZE, "page fault");
+  for (std::uint32_t i = 0; i < counts->addressInfoCount; ++i)
+    info->pAddressInfos[i] = {VK_DEVICE_FAULT_ADDRESS_TYPE_READ_INVALID_EXT, 0x1000u * (i + 1), 16};
+  for (std::uint32_t i = 0; i < counts->vendorInfoCount; ++i) {
+    info->pVendorInfos[i] = {};
+    std::snprintf(info->pVendorInfos[i].description, VK_MAX_DESCRIPTION_SIZE, "vendor %u", i);
+  }
+  return fake_fault.second;
+}
+#endif
+
+std::vector<std::string> device_fault_lines(VkDevice device, mw34::vkscene::DeviceFaultInfoFn fn) {
+  std::FILE *out = std::tmpfile();
+  require(out != nullptr, "Device fault print check could not open a temporary file");
+  mw34::vkscene::print_device_fault(out, device, fn);
+  std::rewind(out);
+  std::vector<std::string> lines;
+  char line[512];
+  while (std::fgets(line, sizeof line, out)) {
+    std::string text(line);
+    if (!text.empty() && text.back() == '\n')
+      text.pop_back();
+    lines.push_back(text);
+  }
+  std::fclose(out);
+  return lines;
+}
+
+void check_device_fault_print() {
+  const auto unsupported = device_fault_lines(VK_NULL_HANDLE, {});
+  require(unsupported.size() == 1 && unsupported[0] == "mw3: device fault: not supported",
+          "A device without VK_EXT_device_fault did not print only 'not supported'");
+#ifdef VK_EXT_DEVICE_FAULT_EXTENSION_NAME
+  const auto device = reinterpret_cast<VkDevice>(std::uintptr_t{1});  // never dereferenced by the fake
+  fake_fault = {VK_SUCCESS, VK_SUCCESS, 1, 1};
+  const auto full = device_fault_lines(device, fake_fault_info);
+  require(full.size() == 3 && full[0] == "mw3: device fault: page fault; 1 addresses, 1 vendor faults" &&
+              full[1].find("address=0x0000000000001000") != std::string::npos &&
+              full[2].find("vendor 0") != std::string::npos,
+          "A device fault report did not print its description, address and vendor lines");
+  fake_fault = {VK_SUCCESS, VK_INCOMPLETE, 2, 0};
+  const auto incomplete = device_fault_lines(device, fake_fault_info);
+  require(!incomplete.empty() && incomplete[0].ends_with("(incomplete)"),
+          "An incomplete device fault report did not say so");
+  fake_fault = {VK_SUCCESS, VK_SUCCESS, 40, 40};
+  require(device_fault_lines(device, fake_fault_info).size() == 1 + 32,
+          "A device fault report printed more than 32 detail lines");
+  fake_fault = {VK_ERROR_UNKNOWN, VK_SUCCESS, 0, 0};
+  const auto failed = device_fault_lines(device, fake_fault_info);
+  require(failed.size() == 1 && failed[0] == "mw3: device fault: query failed (-13)",
+          "A failed device fault query did not print one 'query failed' line");
+#endif
+}
+
+}  // namespace
+#include "renderer/soft_sprite_edges.hpp"
+namespace {
 #include "local_light_checks.inc"
+#include "soft_edge_checks.inc"
 #include "native_fixture_checks.inc"
 #include "owned_rigid_capture_checks.inc"
 
@@ -429,6 +509,101 @@ void check_menu_background_gpu(SDL_Window *window, sdlfe::RendererBackend backen
     renderer->release_texture(hd_texture);
   }
   require(SDL_SetWindowSize(window, 32, 32) && SDL_SyncWindow(window), SDL_GetError());
+}
+
+void check_hemisphere_mid_scene_flush(SDL_Window *window, sdlfe::RendererBackend backend) {
+  struct RestoreView {
+    zmth::Projection projection = zmth::projection();
+    zmth::Mat34 camera = zmth::view().camera;
+    ~RestoreView() {
+      zmth::projection() = projection;
+      zmth::view().camera = camera;
+    }
+  } restore;
+  const float world[] = {1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0};
+  const float camera[] = {1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 3, 0};
+  zmth::view().camera = {{1, 0, 0, 0, 1, 0, 0, 0, 1, 0, -3, 0}};
+  auto &projection = zmth::projection();
+  projection = {};
+  projection.near_z = 1;
+  projection.far_z = 100;
+  projection.fx_near = projection.fy_near = projection.cx = projection.cy = 16;
+  // Two draws contribute 72 square units each. Only their combined area
+  // qualifies, so losing either packet prevents publication.
+  const float positions[] = {-6, 0, 10, 6, 0, 10, -6, 0, 22};
+  const std::uint32_t corners[] = {2, 1, 0};
+  const auto resource = cc::geometry::register_resource(
+      positions, 3, nullptr, 0, {{3, corners}});
+  // The blue packet has the same area, split between a two-sided fan and
+  // an even strip in the same draw range. Both windings must contribute.
+  const float merged_positions[] = {
+      -6, 0, 10, 0, 0, 10, -6, 0, 22,
+       0, 0, 10, 0, 0, 16,  6, 0, 10, 6, 0, 16,
+  };
+  const std::uint32_t strip_corners[] = {6, 5, 4, 3};
+  const auto merged = cc::geometry::register_resource(
+      merged_positions, 7, nullptr, 0,
+      {{3, corners, nullptr, nullptr, false, true, 0},
+       {4, strip_corners, nullptr, nullptr, true, true, 0}});
+  require(merged->ranges.size() == 1 && merged->ranges[0].count == 9,
+          "Hemisphere fixture must merge the fan and strip into one draw range");
+  platform::ModelDrawContext context{};
+  context.ordinary = true;
+  context.opacity = 1;
+  context.model_to_camera = camera;
+  context.model_to_world = world;
+  context.near_z = projection.near_z;
+  context.clip_near = projection.near_z;
+  context.far_z = projection.far_z;
+  context.fx_near = context.fy_near = context.cx = context.cy = 16;
+  for (const std::string_view mode : {"legacy", "partial", "gpu", "cpu-reference"}) {
+    sdlfe::CoreCriticalAssets assets;
+    assets.lighting = "flat";
+    assets.geometry = mode;
+    assets.dynamic_lighting_explicit = true;
+    assets.dynamic_lighting = false;
+    auto renderer = make_check_renderer(window, backend, {}, assets);
+    renderer->mission_scene_changed({1, 1}, true);
+    renderer->set_viewport(0, 0, 32, 32);
+    const std::uint8_t red[] = {255, 0, 0, 255};
+    const std::uint8_t blue[] = {0, 0, 255, 255};
+    mw34::materials::set_active_surface_key({1, 1, 1, 1001});
+    const int red_texture = renderer->create_named_texture("flush-red", 1, 1, red, 1);
+    mw34::materials::set_active_surface_key({1, 1, 1, 1002});
+    const int blue_texture = renderer->create_named_texture("flush-blue", 1, 1, blue, 1);
+    mw34::materials::clear_active_surface_key();
+    const auto draw = [&](int texture, const std::shared_ptr<const cc::geometry::Resource> &mesh) {
+      if (mode == "legacy") {
+        platform::TLVertex vertices[3]{};
+        for (int index = 0; index < 3; ++index) {
+          const auto *position = positions + 3 * index;
+          const float depth = 1.f / position[2];
+          vertices[index] = {16 + 16 * position[0] * depth, 16 + 16 * 3 * depth,
+                             depth, depth, 0xffffffff, 0, 0, 0};
+        }
+        platform::DrawState state{};
+        state.texture = texture;
+        renderer->draw(platform::Primitive::kFan, vertices, 3, state);
+      } else {
+        require(renderer->submit_model_geometry(mesh, context, {{texture}}, {}) ==
+                    cc::geometry::Submission::submitted,
+                "Hemisphere fixture must use the native geometry handoff");
+      }
+    };
+    renderer->begin_scene();
+    draw(red_texture, resource);
+    renderer->flush();
+    draw(blue_texture, merged);
+    require(!cc_mw3_re::testing::displayed_ground_albedo(*renderer),
+            "A split scene must keep its current lighting until it ends");
+    renderer->end_scene();
+    const auto measured = cc_mw3_re::testing::displayed_ground_albedo(*renderer);
+    require(measured && std::abs((*measured)[0] - .5f) < 1e-5 &&
+                (*measured)[1] == 0 && std::abs((*measured)[2] - .5f) < 1e-5,
+            "Both sides of a mid-scene flush must contribute the same world area in every mode");
+  }
+  std::fprintf(stderr, "check_hemisphere_mid_scene_flush: passed (4 geometry modes, render thread %s)\n",
+               threaded_checks ? "on" : "off");
 }
 
 void check_scene(SDL_Window *window, sdlfe::RendererBackend backend) {
@@ -996,19 +1171,22 @@ void check_terrain_surface_normals(SDL_Window *window,
   const auto tex =
       renderer->create_named_texture("ggter1", 128, 128, green_data.data(), 1);
   mw34::materials::clear_active_surface_key();
-  require(renderer->asset_statistics().world_normal_decoded_bytes == 4 &&
-              renderer->asset_statistics().world_normal_peak_decoded_bytes == 4 &&
-              renderer->asset_statistics().world_normal_loaded_pages == 1,
-          "Authenticated texture admission did not preload its matching world normal page");
+  // Issue 461: admission only marks the mission preload pending; reading pages
+  // in texture arrival order re-read pages once a mission outgrew the limit.
+  require(renderer->asset_statistics().world_normal_decoded_bytes == 0 &&
+              renderer->asset_statistics().world_normal_loaded_pages == 0 &&
+              renderer->asset_statistics().world_normal_page_loads == 0,
+          "Authenticated texture admission read its world normal page before the mission preload");
 
-  // Preload matching GPU normal textures at the post-load mission callback
-  // boundary (empty MissionIdentity covers Instant Action as well) before the
-  // first draw without altering decoded bytes, normal binding, or output pixels.
+  // The post-load mission callback (empty MissionIdentity covers Instant Action
+  // as well) reads the matching page once and uploads its GPU normal texture
+  // before the first draw.
   renderer->mission_changed(platform::MissionIdentity{});
   require(renderer->asset_statistics().world_normal_decoded_bytes == 4 &&
               renderer->asset_statistics().world_normal_peak_decoded_bytes == 4 &&
-              renderer->asset_statistics().world_normal_loaded_pages == 1,
-          "Mission normal GPU preload altered world normal cache accounting");
+              renderer->asset_statistics().world_normal_loaded_pages == 1 &&
+              renderer->asset_statistics().world_normal_page_loads == 1,
+          "Mission normal preload did not read the matching world normal page exactly once");
   renderer->clear(true, 0, 0, 0);
 
   platform::DrawState state{};
@@ -1027,6 +1205,10 @@ void check_terrain_surface_normals(SDL_Window *window,
               stats.world_normal_peak_decoded_bytes == 4 &&
               stats.world_normal_loaded_pages == 1,
           "World page decoded-byte/loaded-page accounting is incorrect");
+  // Issue 461: the first world scene and its draws reuse the normal uploaded by
+  // the mission preload instead of reading the page again.
+  require(stats.world_normal_page_loads == 1,
+          "First world scene or draw re-read an already-uploaded world normal page");
 
   // Test3: reject stale bindings on same-handle texture updates
   const auto base_draws = stats.normal_draws;
@@ -1944,6 +2126,464 @@ void check_sealed_environment(SDL_Window *window,
   }
 }
 
+// 16-bit TexFormat payloads reach the card widened by texture_staging's table
+// copy, the same way through a mission preload and through a played frame (#518).
+void check_16bit_texture_staging() {
+  using namespace mw34::vkscene;
+  const std::array<TexFormat, 3> formats{TexFormat::rgb565, TexFormat::argb1555,
+                                         TexFormat::argb4444};
+  // Values that set every channel to a different level, so a swapped channel
+  // or format shows up in the read-back pixels.
+  const std::vector<std::uint16_t> values{0x0000, 0xffff, 0x7bef, 0x8421};
+  for (unsigned staging_format = 0; staging_format < formats.size(); ++staging_format) {
+    std::vector<std::uint32_t> expected;
+    for (const auto value : values)
+      expected.push_back(mw34::texture_staging::expand(value, staging_format));
+    const TextureRef texture{200 + staging_format, 1, 2, 2, formats[staging_format], values,
+                             {}};
+
+    Renderer preloaded(Renderer::ColorTarget::rgba8, {}, {1, 1, 2, false}, true);
+    preloaded.begin_preload();
+    require(preloaded.preload_texture(texture), "A 16-bit preload texture was rejected");
+    preloaded.finalize_preload();
+    preloaded.end_preload();
+    require(preloaded.texture_pixels_for_test(texture.key) == expected,
+            "A preloaded 16-bit texture did not reach the card as the table copy widens it");
+
+    Renderer played(Renderer::ColorTarget::rgba8, {}, {1, 1, 2, false}, true);
+    Scene scene{};
+    scene.width = 4;
+    scene.height = 4;
+    scene.color.resize(16);
+    scene.depth.resize(16);
+    scene.textures.push_back(texture);
+    played.render(scene);
+    require(played.texture_pixels_for_test(texture.key) == expected,
+            "A played 16-bit texture did not reach the card as the table copy widens it");
+  }
+}
+
+// The frontend trusts the game's upload key for a texture's 16-bit format
+// (#518), so the game's own decode must produce exactly that format's widened
+// values: every 16-bit value through texture_rgba, in each mode the upload key
+// tells apart, keyed by zvid::upload_format as create_texture and
+// reload_texture key it (1 opaque RGB565, 2 ARGB1555 with or without an alpha
+// plane, 3 ARGB4444 from an alpha plane).
+void check_upload_format_matches_decode() {
+  namespace staging = mw34::texture_staging;
+  using staging::Pack16;
+  const auto widen = [](unsigned value, unsigned bits) {
+    unsigned widened = 0, filled = 0;
+    while (filled < 8) {
+      widened = widened << bits | value;
+      filled += bits;
+    }
+    return (widened >> (filled - 8)) & 0xff;
+  };
+  // The texel the card samples for a packed value, widened back by repetition.
+  const auto unpack = [&](std::uint16_t packed, Pack16 format) {
+    unsigned red = 0, green = 0, blue = 0, alpha = 255;
+    if (format == Pack16::r5g6b5) {
+      red = widen(packed >> 11, 5), green = widen((packed >> 5) & 63, 6);
+      blue = widen(packed & 31, 5);
+    } else if (format == Pack16::a1r5g5b5) {
+      red = widen((packed >> 10) & 31, 5), green = widen((packed >> 5) & 31, 5);
+      blue = widen(packed & 31, 5), alpha = (packed >> 15) ? 255 : 0;
+    } else {
+      blue = widen(packed >> 12, 4), green = widen((packed >> 8) & 15, 4);
+      red = widen((packed >> 4) & 15, 4), alpha = widen(packed & 15, 4);
+    }
+    return std::uint32_t(red | green << 8 | blue << 16 | alpha << 24);
+  };
+  std::vector<std::uint16_t> values(65536);
+  std::vector<std::uint8_t> plane(65536);
+  for (unsigned value = 0; value < 65536; ++value) {
+    values[value] = std::uint16_t(value);
+    plane[value] = std::uint8_t(value * 37 >> 8);
+  }
+  auto &display = zvid::display();
+  const auto saved_alpha_4444 = display.alpha_4444;
+  struct Restore {
+    zvid::Display &display;
+    std::int32_t alpha_4444;
+    ~Restore() { display.alpha_4444 = alpha_4444; }
+  } restore{display, saved_alpha_4444};
+  struct Mode {
+    std::int32_t alpha, alpha_4444;
+    bool with_plane;
+    const char *what;
+  };
+  for (const Mode mode : {Mode{0, 1, false, "opaque RGB565"},
+                          Mode{1, 1, false, "one-bit alpha without a plane"},
+                          Mode{1, 0, true, "an alpha plane without ARGB4444"},
+                          Mode{1, 1, true, "an alpha plane as ARGB4444"}}) {
+    display.alpha_4444 = mode.alpha_4444;
+    zimg::Texture image{};
+    image.width = image.height = 256;
+    image.pixel_count = 65536;
+    image.flags = mode.alpha ? 2 : 0;
+    image.pixels = values.data();
+    image.alpha = mode.with_plane ? plane.data() : nullptr;
+    std::vector<std::uint32_t> rgba(65536);
+    zvid::texture_rgba(image, mode.alpha, reinterpret_cast<std::uint8_t *>(rgba.data()));
+    // The format code create_texture and reload_texture key this upload with.
+    const Pack16 format =
+        staging::pack16_for_upload_format(zvid::upload_format(image, mode.alpha));
+    if (format == Pack16::none)
+      throw std::runtime_error(std::string("The game's upload of ") + mode.what +
+                               " names no 16-bit format");
+    for (const auto texel : rgba)
+      if (unpack(staging::pack16_texel(texel, format), format) != texel)
+        throw std::runtime_error(std::string("The game's decode of ") + mode.what +
+                                 " is not exact in the format its upload key names");
+  }
+}
+
+// A game texture uploaded under the game's upload key reaches the card in the
+// key's 16-bit format; one uploaded with no key stays RGBA8 (#518).
+void check_upload_key_formats(SDL_Window *window, sdlfe::RendererBackend backend) {
+  using cc_mw3_re::testing::is_texture_gpu_resident;
+  using cc_mw3_re::testing::texture_format;
+  using mw34::texture_staging::Pack16;
+  auto renderer = make_check_renderer(window, backend);
+  renderer->set_viewport(0, 0, 64, 64);
+  // Red, green, blue and white; the cutout's first texel is clear.
+  const std::uint8_t opaque[16] = {255, 0, 0, 255, 0, 255, 0, 255,
+                                   0, 0, 255, 255, 255, 255, 255, 255};
+  const std::uint8_t cutout[16] = {0, 0, 0, 0, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255};
+  const auto upload = [&](std::uint32_t key_format, const std::uint8_t *pixels) {
+    if (key_format)
+      mw34::materials::set_active_surface_key({2, 2, key_format, 0x51800000ULL + key_format});
+    const auto handle = renderer->create_texture(2, 2, pixels, 1);
+    mw34::materials::clear_active_surface_key();
+    return handle;
+  };
+  const auto draw = [&](std::int32_t handle) {
+    renderer->clear(true, 0, 0, 0);
+    platform::DrawState state{};
+    state.texture = handle;
+    quad(*renderer, 0, 64, .1f, 0xffffffff, state);
+    std::vector<std::uint32_t> pixels;
+    int width = 0, height = 0;
+    require(renderer->read_back(&pixels, &width, &height), "Upload key fixture did not draw");
+    return pixels;
+  };
+  // Within one step of 256 per channel, for the card's filtering precision.
+  const auto same_picture = [](const std::vector<std::uint32_t> &first,
+                               const std::vector<std::uint32_t> &second) {
+    if (first.size() != second.size())
+      return false;
+    for (std::size_t index = 0; index < first.size(); ++index)
+      for (const unsigned shift : {0u, 8u, 16u, 24u})
+        if (std::abs(int((first[index] >> shift) & 255) - int((second[index] >> shift) & 255)) >
+            1)
+          return false;
+    return true;
+  };
+  const auto format_of = [&](std::int32_t handle) {
+    for (const bool sharp : {false, true})
+      if (is_texture_gpu_resident(*renderer, handle, sharp))
+        return texture_format(*renderer, handle, sharp);
+    throw std::runtime_error("Upload key fixture texture never reached the card");
+  };
+  const auto opaque_handle = upload(1, opaque);
+  const auto cutout_handle = upload(2, cutout);
+  const auto unkeyed_handle = upload(0, opaque);
+  const auto unkeyed_cutout_handle = upload(0, cutout);
+  const auto opaque_picture = draw(opaque_handle);
+  const auto cutout_picture = draw(cutout_handle);
+  require(same_picture(opaque_picture, draw(unkeyed_handle)) &&
+              same_picture(cutout_picture, draw(unkeyed_cutout_handle)),
+          "A texture stored at 16 bits drew differently from its RGBA8 copy");
+  require(format_of(opaque_handle) == Pack16::r5g6b5 &&
+              format_of(cutout_handle) == Pack16::a1r5g5b5 &&
+              format_of(unkeyed_handle) == Pack16::none,
+          "A game texture did not reach the card in its upload key's 16-bit format");
+  // During play an image never changes 16-bit format: new content under
+  // another key makes it RGBA8, and it draws that content.
+  mw34::materials::set_active_surface_key({2, 2, 2, 0x51800012ULL});
+  renderer->update_texture(opaque_handle, 2, 2, cutout);
+  mw34::materials::clear_active_surface_key();
+  require(same_picture(draw(opaque_handle), cutout_picture) &&
+              format_of(opaque_handle) == Pack16::none,
+          "A game texture reloaded under another upload key did not become RGBA8");
+}
+
+// 16-bit storage on the device (#518): which textures are stored at 16 bits,
+// what reaches the card, how the format changes in each path, and what the
+// device mask and the mip chain do.
+void check_16bit_texture_storage() {
+  using namespace mw34::vkscene;
+  namespace staging = mw34::texture_staging;
+  using staging::Pack16;
+  // 2x2 contents: exact in each format, and one no format holds.
+  const std::vector<std::uint32_t> opaque{0xff000000, 0xffffffff, 0xff0000ff, 0xff00ff00};
+  const std::vector<std::uint32_t> cutout{0x00000000, 0xffffffff, 0xff0000ff, 0x00ff0000};
+  const std::vector<std::uint32_t> four_bit{0x11223344, 0x8899aabb, 0xffeeddcc, 0x00112233};
+  const std::vector<std::uint32_t> eight_bit{0xff010203, 0xff040506, 0xff070809, 0xff0a0b0c};
+  // Each content's 16-bit format, as the frontend would name it.
+  const auto content_of = [&](const std::vector<std::uint32_t> &pixels) {
+    if (pixels == opaque)
+      return Pack16::r5g6b5;
+    if (pixels == cutout)
+      return Pack16::a1r5g5b5;
+    if (pixels == four_bit)
+      return Pack16::b4g4r4a4;
+    return Pack16::none;
+  };
+  const auto reference = [&](std::uint64_t key, std::uint64_t hash,
+                             const std::vector<std::uint32_t> &pixels,
+                             TextureSource source = TextureSource::guest) {
+    TextureRef texture{key, hash, 2, 2, TexFormat::rgba8888, {}, pixels};
+    texture.source = source;
+    texture.pack16 = content_of(pixels);
+    return texture;
+  };
+  const auto packed = [](const std::vector<std::uint32_t> &pixels, Pack16 format) {
+    std::vector<std::uint32_t> values;
+    for (const auto texel : pixels)
+      values.push_back(staging::pack16_texel(texel, format));
+    return values;
+  };
+  // B4G4R4A4 is optional for the blits that build mip chains (an RTX 5070
+  // lacks them), so 4-bit content follows what the renderer's device allows.
+  const auto four_bit_format = [](const Renderer &renderer) {
+    return (renderer.pack16_allowed_for_test() & staging::pack16_bit(Pack16::b4g4r4a4))
+               ? Pack16::b4g4r4a4
+               : Pack16::none;
+  };
+  const auto four_bit_texels = [&](const Renderer &renderer) {
+    return four_bit_format(renderer) == Pack16::none ? four_bit
+                                                     : packed(four_bit, Pack16::b4g4r4a4);
+  };
+
+  // Mission preload, with anisotropy so each image has a mip chain. Cut-out
+  // content stays RGBA8 there: blitted A1R5G5B5 mips would round its alpha.
+  Renderer preloaded(Renderer::ColorTarget::rgba8, {}, {1, 1, 2, false}, true);
+  preloaded.begin_preload();
+  require(preloaded.preload_texture(reference(1, 1, opaque)) &&
+              preloaded.preload_texture(reference(2, 1, cutout)) &&
+              preloaded.preload_texture(reference(3, 1, four_bit)) &&
+              preloaded.preload_texture(reference(4, 1, eight_bit)) &&
+              preloaded.preload_texture(reference(5, 1, opaque, TextureSource::normal)) &&
+              preloaded.preload_texture(reference(6, 1, opaque, TextureSource::prepared_skin)),
+          "16-bit preload fixtures were rejected");
+  preloaded.finalize_preload();
+  preloaded.end_preload();
+  require(preloaded.texture_format_for_test(1) == Pack16::r5g6b5 &&
+              preloaded.texture_format_for_test(2) == Pack16::none &&
+              preloaded.texture_format_for_test(3) == four_bit_format(preloaded) &&
+              preloaded.texture_format_for_test(4) == Pack16::none &&
+              preloaded.texture_format_for_test(5) == Pack16::none &&
+              preloaded.texture_format_for_test(6) == Pack16::r5g6b5,
+          "Preload stored a texture in the wrong format for its content or source");
+  require(preloaded.texture_pixels_for_test(1) == packed(opaque, Pack16::r5g6b5) &&
+              preloaded.texture_pixels_for_test(2) == cutout &&
+              preloaded.texture_pixels_for_test(3) == four_bit_texels(preloaded) &&
+              preloaded.texture_pixels_for_test(4) == eight_bit,
+          "Preloaded textures did not reach the card as their texels");
+  require(preloaded.texture_levels_for_test(1) == 2 && preloaded.texture_levels_for_test(6) == 2,
+          "A 16-bit image has no mip chain under anisotropy");
+  // Tiny images can share one allocation size, so compare two 64x64 ones.
+  const auto large = [](std::uint64_t key, std::uint32_t texel, Pack16 content) {
+    TextureRef texture{key, 1, 64, 64, TexFormat::rgba8888, {},
+                       std::vector<std::uint32_t>(64 * 64, texel)};
+    texture.pack16 = content;
+    return texture;
+  };
+  preloaded.begin_preload();
+  require(preloaded.preload_texture(large(7, 0xff0000ff, Pack16::r5g6b5)) &&
+              preloaded.preload_texture(large(8, 0xff010203, Pack16::none)),
+          "64x64 preload fixtures were rejected");
+  preloaded.finalize_preload();
+  preloaded.end_preload();
+  require(preloaded.texture_format_for_test(7) == Pack16::r5g6b5 &&
+              preloaded.texture_memory_for_test(7)[1] < preloaded.texture_memory_for_test(8)[1],
+          "A 16-bit image takes no less memory than an RGBA8 one of the same size");
+
+  // A later preload of new content moves an image to the content's format
+  // where that strands no memory. Key 1 is 16-bit and must widen for 8-bit
+  // content. Key 4 is RGBA8 and shares its memory block with the others, so
+  // narrowing it would keep its old slice allocated beside the new copy: it
+  // stays RGBA8 in place, holding its 16-bit content exactly. Key 8 gets a new
+  // size, so it is remade anyway and narrows.
+  const auto key4_memory = preloaded.texture_memory_for_test(4);
+  TextureRef resized_opaque{8, 2, 32, 32, TexFormat::rgba8888, {},
+                            std::vector<std::uint32_t>(32 * 32, 0xff0000ff)};
+  resized_opaque.pack16 = Pack16::r5g6b5;
+  preloaded.begin_preload();
+  require(preloaded.preload_texture(reference(4, 2, opaque)) &&
+              preloaded.preload_texture(reference(1, 2, eight_bit)) &&
+              preloaded.preload_texture(resized_opaque),
+          "Format-changing preload was rejected");
+  preloaded.finalize_preload();
+  preloaded.end_preload();
+  require(preloaded.texture_format_for_test(1) == Pack16::none &&
+              preloaded.texture_pixels_for_test(1) == eight_bit,
+          "Preload did not widen a 16-bit image for 8-bit content");
+  require(preloaded.texture_format_for_test(4) == Pack16::none &&
+              preloaded.texture_pixels_for_test(4) == opaque &&
+              preloaded.texture_memory_for_test(4) == key4_memory,
+          "Preload remade an image in a shared memory block to narrow it");
+  require(preloaded.texture_format_for_test(8) == Pack16::r5g6b5 &&
+              preloaded.texture_pixels_for_test(8) ==
+                  packed(resized_opaque.pixels32, Pack16::r5g6b5),
+          "Preload did not narrow an image it remade for a new size");
+  require(preloaded.texture_resident(2) && preloaded.texture_resident(3) &&
+              preloaded.texture_pixels_for_test(2) == cutout &&
+              preloaded.texture_pixels_for_test(3) == four_bit_texels(preloaded),
+          "Remaking one preloaded image disturbed the others in its memory block");
+
+  // An image alone in its block gives the whole block back when remade, so a
+  // later preload narrows it, and one block remains.
+  Renderer alone(Renderer::ColorTarget::rgba8, {}, {1, 1, 1, false}, true);
+  alone.begin_preload();
+  require(alone.preload_texture(reference(1, 1, eight_bit)), "Lone preload fixture was rejected");
+  alone.finalize_preload();
+  alone.end_preload();
+  alone.begin_preload();
+  require(alone.preload_texture(reference(1, 2, opaque)),
+          "Lone format-changing preload was rejected");
+  alone.finalize_preload();
+  alone.end_preload();
+  require(alone.texture_format_for_test(1) == Pack16::r5g6b5 &&
+              alone.texture_pixels_for_test(1) == packed(opaque, Pack16::r5g6b5) &&
+              alone.preload_memory_block_count_for_test() == 1,
+          "Preload did not narrow an image alone in its memory block, or kept its old block");
+
+  // Without anisotropy there are no mip blits, so B4G4R4A4 needs only what
+  // Vulkan requires of every device, and cut-out content is stored as A1R5G5B5.
+  Renderer flat(Renderer::ColorTarget::rgba8, {}, {1, 1, 1, false}, true);
+  flat.begin_preload();
+  require(flat.preload_texture(reference(3, 1, four_bit)) &&
+              flat.preload_texture(reference(2, 1, cutout)),
+          "Preload without mip chains was rejected");
+  flat.finalize_preload();
+  flat.end_preload();
+  require(flat.texture_format_for_test(3) == four_bit_format(flat) &&
+              flat.texture_pixels_for_test(3) == four_bit_texels(flat),
+          "4-bit content was not stored as the device allows without mip chains");
+  require(flat.texture_format_for_test(2) == Pack16::a1r5g5b5 &&
+              flat.texture_pixels_for_test(2) == packed(cutout, Pack16::a1r5g5b5),
+          "Cut-out content was not stored as A1R5G5B5 without mip chains");
+
+  // The checks' mask: every format off, then only B4G4R4A4 off.
+  Renderer masked(Renderer::ColorTarget::rgba8, {}, {1, 1, 1, false}, true);
+  masked.set_pack16_disabled_for_test(staging::kAllPack16);
+  masked.begin_preload();
+  require(masked.preload_texture(reference(1, 1, opaque)), "Masked preload was rejected");
+  masked.finalize_preload();
+  masked.end_preload();
+  require(masked.texture_format_for_test(1) == Pack16::none,
+          "A texture was stored at 16 bits with every format switched off");
+  masked.set_pack16_disabled_for_test(staging::pack16_bit(Pack16::b4g4r4a4));
+  masked.begin_preload();
+  require(masked.preload_texture(reference(2, 1, four_bit)) &&
+              masked.preload_texture(reference(3, 1, opaque)),
+          "Masked preload was rejected");
+  masked.finalize_preload();
+  masked.end_preload();
+  require(masked.texture_format_for_test(2) == Pack16::none &&
+              masked.texture_format_for_test(3) == Pack16::r5g6b5,
+          "Switching B4G4R4A4 off did not keep only 4-bit content at RGBA8");
+
+  // Play path: new images follow their content; later content only keeps or widens.
+  Renderer played(Renderer::ColorTarget::rgba8, {}, {1, 1, 2, false}, true);
+  const auto render = [&played](std::vector<TextureRef> textures) {
+    Scene scene{};
+    scene.width = 4;
+    scene.height = 4;
+    scene.color.resize(16);
+    scene.depth.resize(16);
+    scene.textures = std::move(textures);
+    played.render(scene);
+  };
+  render({reference(11, 1, opaque), reference(12, 1, cutout), reference(13, 1, four_bit),
+          reference(14, 1, eight_bit), reference(15, 1, opaque, TextureSource::normal)});
+  require(played.texture_format_for_test(11) == Pack16::r5g6b5 &&
+              played.texture_format_for_test(12) == Pack16::none &&
+              played.texture_pixels_for_test(12) == cutout &&
+              played.texture_format_for_test(13) == four_bit_format(played) &&
+              played.texture_format_for_test(14) == Pack16::none &&
+              played.texture_format_for_test(15) == Pack16::none &&
+              played.texture_pixels_for_test(11) == packed(opaque, Pack16::r5g6b5) &&
+              played.texture_levels_for_test(11) == 2,
+          "Play stored a new texture in the wrong format for its content or source");
+  const auto memory_before = played.texture_memory_for_test(11);
+  // A cached key whose reference carries no pixels changes nothing.
+  render({TextureRef{11, 1, 2, 2, TexFormat::rgba8888, {}, {}}});
+  require(played.texture_format_for_test(11) == Pack16::r5g6b5 &&
+              played.texture_memory_for_test(11) == memory_before,
+          "A reference without pixels changed or remade a cached texture");
+  // New content exact only in another 16-bit format widens to RGBA8; 8-bit
+  // content too; an RGBA8 image given exact content stays RGBA8.
+  render({reference(11, 2, cutout), reference(13, 2, eight_bit), reference(14, 2, opaque)});
+  require(played.texture_format_for_test(11) == Pack16::none &&
+              played.texture_pixels_for_test(11) == cutout &&
+              played.texture_format_for_test(13) == Pack16::none &&
+              played.texture_pixels_for_test(13) == eight_bit &&
+              played.texture_format_for_test(14) == Pack16::none &&
+              played.texture_pixels_for_test(14) == opaque,
+          "Play narrowed an image or kept a 16-bit format its new content does not fit");
+  // A play-time image has its own allocation, so a later preload narrows it.
+  played.begin_preload();
+  require(played.preload_texture(reference(14, 3, opaque)),
+          "Preload over a play-time image was rejected");
+  played.finalize_preload();
+  played.end_preload();
+  require(played.texture_format_for_test(14) == Pack16::r5g6b5 &&
+              played.texture_pixels_for_test(14) == packed(opaque, Pack16::r5g6b5),
+          "Preload did not narrow a play-time image with its own memory");
+  // A size change and a format change in one upload: the new image is RGBA8.
+  // Key 14 is R5G6B5 after the preload above.
+  const TextureRef resized{14, 4, 4, 4, TexFormat::rgba8888, {},
+                           std::vector<std::uint32_t>(16, 0xff010203)};
+  render({resized});
+  require(played.texture_format_for_test(14) == Pack16::none &&
+              played.texture_pixels_for_test(14) == resized.pixels32,
+          "A resized texture with 8-bit content kept its 16-bit format");
+  // A canvas image stays RGBA8 even when given exact content.
+  played.prepare_canvas_textures({reference(16, 1, {}, TextureSource::canvas)});
+  render({reference(16, 1, opaque, TextureSource::canvas)});
+  require(played.texture_format_for_test(16) == Pack16::none,
+          "A canvas texture was stored at 16 bits");
+  // A key first drawn as a 16-bit guest texture is remade as RGBA8 when it
+  // becomes a canvas, at canvas setup rather than in a later frame.
+  render({reference(17, 1, opaque)});
+  require(played.texture_format_for_test(17) == Pack16::r5g6b5,
+          "Canvas fixture did not start as a 16-bit texture");
+  played.prepare_canvas_textures({reference(17, 2, {}, TextureSource::canvas)});
+  require(played.texture_format_for_test(17) == Pack16::none,
+          "Canvas setup kept a 16-bit image for a canvas");
+}
+
+// The texture memory line prints once per mission, after the first world
+// scene's preload; teardown before that scene, and later scenes, print none (#518).
+void check_texture_memory_line(SDL_Window *window, sdlfe::RendererBackend backend) {
+  using cc_mw3_re::testing::texture_memory_log_count;
+  auto renderer = make_check_renderer(window, backend, {}, {});
+  renderer->set_viewport(0, 0, 64, 64);
+  const auto scene = [&] {
+    renderer->begin_scene();
+    renderer->end_scene();
+  };
+  scene();
+  require(texture_memory_log_count(*renderer) == 0,
+          "A scene before any mission printed the texture memory line");
+  renderer->mission_changed({});
+  scene();
+  require(texture_memory_log_count(*renderer) == 1,
+          "A mission's first scene did not print one texture memory line");
+  scene();
+  require(texture_memory_log_count(*renderer) == 1,
+          "A mission's second scene printed the texture memory line again");
+  renderer->mission_changed({});
+  renderer->reset_scene_resources();
+  scene();
+  require(texture_memory_log_count(*renderer) == 1,
+          "A mission torn down before its first scene still printed the texture memory line");
+}
+
 void check_prepared(SDL_Window *window, sdlfe::RendererBackend backend,
                     const sdlfe::CoreCriticalQuality &quality,
                     bool materials = false) {
@@ -1958,6 +2598,7 @@ void check_prepared(SDL_Window *window, sdlfe::RendererBackend backend,
       std::error_code error;
       std::filesystem::remove(folder / "mesh.bin", error);
       std::filesystem::remove(folder / "textures.bin", error);
+      std::filesystem::remove(folder / "replacement_colors.bin", error);
       std::filesystem::remove(folder / "normals.bin", error);
       std::filesystem::remove(folder / "materials.bin", error);
       std::filesystem::remove(folder / "other_textures.bin", error);
@@ -2437,6 +3078,77 @@ void check_prepared(SDL_Window *window, sdlfe::RendererBackend backend,
                   pooled.live_allocation_count() + 1 == allocations_with_block,
               "Final pooled texture release did not free and untrack the complete block");
 
+      // #496: freeing old textures during play releases a shared block only
+      // whole; freeing part of one would return no memory.
+      Renderer shared_block;
+      shared_block.set_preload_batch_cap_for_test(256);
+      shared_block.begin_preload();
+      require(shared_block.preload_texture(texture(121)) &&
+                  shared_block.preload_texture(texture(122)),
+              "Could not queue the shared-block freeing fixture");
+      shared_block.finalize_preload();
+      shared_block.end_preload();
+      require(shared_block.texture_memory_shared_for_test(121, 122) &&
+                  shared_block.preload_memory_block_count() == 1,
+              "Shared-block freeing fixture did not share one block");
+      shared_block.advance_render_frames_for_test(301);
+      shared_block.mark_texture_used_for_test(122);
+      shared_block.free_unused_textures_for_test(300);
+      require(shared_block.texture_resident(121) && shared_block.texture_resident(122) &&
+                  shared_block.preload_memory_block_count() == 1 &&
+                  !shared_block.texture_awaiting_pixels(121),
+              "An old texture was freed from a block another texture still uses");
+      shared_block.advance_render_frames_for_test(301);
+      shared_block.free_unused_textures_for_test(300);
+      require(!shared_block.texture_resident(121) && !shared_block.texture_resident(122) &&
+                  shared_block.preload_memory_block_count() == 0 &&
+                  shared_block.texture_awaiting_pixels(121) &&
+                  shared_block.texture_awaiting_pixels(122),
+              "A shared block whose textures were all old was not freed whole");
+
+      // #496: a retained shadow caster keeps a pointer to its texture across
+      // frames; freeing the texture must drop the caster from both caster lists.
+      Renderer caster_texture;
+      caster_texture.begin_preload();
+      require(caster_texture.preload_texture(texture(131)),
+              "Could not queue the shadow caster fixture texture");
+      caster_texture.finalize_preload();
+      caster_texture.end_preload();
+      caster_texture.plant_fixture_caster_for_test(131);
+      require(caster_texture.fixture_casters_using_texture_for_test(131) == 2,
+              "Shadow caster fixture was not planted in both lists");
+      caster_texture.advance_render_frames_for_test(301);
+      caster_texture.free_unused_textures_for_test(300);
+      require(!caster_texture.texture_resident(131) &&
+                  caster_texture.fixture_casters_using_texture_for_test(131) == 0,
+              "A freed texture left a shadow caster pointing at it");
+
+      // #496: the same whole-block rule for preloaded models.
+      Renderer shared_models(Renderer::ColorTarget::rgba8, {}, {1, 1, 2, false}, true);
+      auto first_model = geometry, second_model = geometry;
+      first_model.key = 0x4960000000000001ULL;
+      second_model.key = 0x4960000000000002ULL;
+      shared_models.begin_preload();
+      require(shared_models.preload_model_geometry(first_model) &&
+                  shared_models.preload_model_geometry(second_model),
+              "Could not queue the shared-block model fixture");
+      shared_models.finalize_preload();
+      shared_models.end_preload();
+      require(shared_models.preload_memory_block_count() == 1,
+              "Shared-block model fixture did not share one block");
+      shared_models.advance_render_frames_for_test(301);
+      shared_models.mark_model_used_for_test(second_model.key);
+      shared_models.free_unused_model_buffers_for_test(300);
+      require(shared_models.model_uploaded(first_model.key) &&
+                  shared_models.model_uploaded(second_model.key),
+              "An old model was freed from a block another model still uses");
+      shared_models.advance_render_frames_for_test(301);
+      shared_models.free_unused_model_buffers_for_test(300);
+      require(!shared_models.model_uploaded(first_model.key) &&
+                  !shared_models.model_uploaded(second_model.key) &&
+                  shared_models.preload_memory_block_count() == 0,
+              "A shared block whose models were all old was not freed whole");
+
       // Size the test block from the actual driver requirements, rather than
       // assuming an image has a fixed allocation size or alignment on all GPUs.
       const auto stride = ((first_memory[1] + first_memory[2] - 1) / first_memory[2]) * first_memory[2];
@@ -2787,6 +3499,311 @@ void check_prepared(SDL_Window *window, sdlfe::RendererBackend backend,
             "Actual preload allocations crossed the synthetic budget cap");
     require(frame(capped.get(), true, true) == expected_recovered,
             "Budget-denied resources did not render through the ordinary lazy path");
+
+    // #496: a model buffer that doesn't fit during play must not end the game.
+    // Without a mission preload the prepared model uploads lazily in render().
+    constexpr std::uint64_t play_model_key = 0x4343000000000001ULL;
+    auto play_model_fault = [&](std::size_t failures) {
+      auto renderer_with_fault = make_check_renderer(window, backend, quality, recovery_options);
+      renderer_with_fault->set_viewport(0, 0, 64, 64);
+      mw34::vkscene::PreloadFaultInjection fault{};
+      fault.fail_next_play_model_allocations = failures;
+      fault.injected_result = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+      set_preload_fault_injection(*renderer_with_fault, fault);
+      return renderer_with_fault;
+    };
+    {
+      // (a) One failure: old buffers are freed, the retry succeeds, the model draws.
+      auto retried = play_model_fault(1);
+      require(frame(retried.get(), true, true) == expected_recovered &&
+                  is_model_geometry_gpu_uploaded(*retried, play_model_key) &&
+                  video_memory_full_log_count(*retried) == 1,
+              "A play-time model allocation failure was not retried");
+    }
+    {
+      // (b) Two failures: the model is left out of this frame (draw and shadow)
+      // without an exception, isn't tried again for 30 render frames, then draws.
+      auto skipped = play_model_fault(2);
+      const auto without_model = frame(skipped.get(), true, true);
+      const auto failed_at = scene_render_frame(*skipped);
+      require(without_model != expected_recovered &&
+                  !is_model_geometry_gpu_uploaded(*skipped, play_model_key) &&
+                  !has_partial_model_buffer_entry(*skipped, play_model_key) &&
+                  video_memory_full_log_count(*skipped) == 1,
+              "A model that still didn't fit was not skipped cleanly");
+      require(frame(skipped.get(), true, true) == without_model &&
+                  !is_model_geometry_gpu_uploaded(*skipped, play_model_key),
+              "A skipped model was tried again before its back-off ended");
+      while (scene_render_frame(*skipped) + 1 < failed_at + 30)
+        frame(skipped.get(), true, true);
+      require(frame(skipped.get(), true, true) == expected_recovered &&
+                  is_model_geometry_gpu_uploaded(*skipped, play_model_key) &&
+                  video_memory_full_log_count(*skipped) == 1,
+              "A skipped model did not draw once its back-off ended");
+    }
+    {
+      // (c) Only models unused for more than the age limit are freed, and a
+      // freed model uploads again from its geometry the next time it is drawn.
+      auto aging = play_model_fault(0);
+      require(frame(aging.get(), true, true) == expected_recovered,
+              "Aging fixture did not draw its model");
+      const auto drawn_at = scene_render_frame(*aging);
+      auto render_without_model = [&](std::uint64_t until_frame) {
+        while (scene_render_frame(*aging) < until_frame) {
+          aging->clear(true, 0, 0, 0);
+          quad(*aging, 0, 64, .1f, 0xffffffff);
+          std::vector<uint32_t> ignored;
+          int ignored_width = 0, ignored_height = 0;
+          require(aging->read_back(&ignored, &ignored_width, &ignored_height),
+                  "Aging fixture frame did not render");
+        }
+      };
+      render_without_model(drawn_at + 300);
+      free_unused_model_buffers(*aging, 300);
+      require(is_model_geometry_gpu_uploaded(*aging, play_model_key),
+              "A model used within the age limit was freed");
+      render_without_model(drawn_at + 301);
+      free_unused_model_buffers(*aging, 300);
+      require(!is_model_geometry_gpu_uploaded(*aging, play_model_key),
+              "A model unused past the age limit was not freed");
+      require(frame(aging.get(), true, true) == expected_recovered &&
+                  is_model_geometry_gpu_uploaded(*aging, play_model_key),
+              "A freed model did not upload again when drawn");
+    }
+
+    // #496: a texture that doesn't fit during play must not end the game either.
+    auto play_texture_fault = [&](std::size_t texture_failures, std::size_t model_failures) {
+      auto renderer_with_fault = make_check_renderer(window, backend, quality, recovery_options);
+      renderer_with_fault->set_viewport(0, 0, 64, 64);
+      mw34::vkscene::PreloadFaultInjection fault{};
+      fault.fail_next_play_texture_allocations = texture_failures;
+      fault.fail_next_play_model_allocations = model_failures;
+      fault.injected_result = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+      set_preload_fault_injection(*renderer_with_fault, fault);
+      return renderer_with_fault;
+    };
+    auto draw_texture = [&](cc_mw3_re::VulkanFrameRenderer &target, int32_t handle) {
+      target.clear(true, 0, 0, 0);
+      platform::DrawState state{};
+      state.texture = handle;
+      quad(target, 0, 64, .1f, 0xffffffff, state);
+      std::vector<uint32_t> pixels;
+      int pixels_width = 0, pixels_height = 0;
+      require(target.read_back(&pixels, &pixels_width, &pixels_height) && pixels_width == 64 &&
+                  pixels_height == 64,
+              "Texture fault fixture did not render at the fixture extent");
+      return pixels;
+    };
+    // Untextured frames, to age a texture without drawing it.
+    auto age_to = [&](cc_mw3_re::VulkanFrameRenderer &target, std::uint64_t until_frame) {
+      while (scene_render_frame(target) < until_frame)
+        draw_texture(target, -1);
+    };
+    auto texture_control = play_texture_fault(0, 0);
+    const auto plain_texture = texture_control->create_texture(2, 2, native_pixels, 1);
+    const auto expected_texture = draw_texture(*texture_control, plain_texture);
+    const auto expected_white = draw_texture(*texture_control, -1);
+    require(expected_texture != expected_white,
+            "Texture fault fixture can't tell its texture from white");
+    // A renderer whose mission preload uploaded the nearby native albedo, so the
+    // frontend holds a receipt for it and stops sending its pixels.
+    auto preloaded_texture_renderer = [&](std::size_t model_failures) {
+      auto preloaded = play_texture_fault(0, model_failures);
+      mw34::materials::set_active_surface_key({2, 2, 1, 0x11223344ULL});
+      far_surface.handle = preloaded->create_texture(2, 2, native_pixels, 1);
+      near_surface.handle = preloaded->create_texture(2, 2, native_pixels, 1);
+      mw34::materials::clear_active_surface_key();
+      preloaded->mission_changed({});
+      require(has_texture_receipt(*preloaded, near_surface.handle) &&
+                  is_texture_gpu_resident(*preloaded, near_surface.handle),
+              "Texture fault fixture's preload left no receipt for the nearby albedo");
+      return preloaded;
+    };
+    {
+      // (d) One failure: old resources are freed, the retry succeeds, it draws.
+      auto retried = play_texture_fault(1, 0);
+      const auto handle = retried->create_texture(2, 2, native_pixels, 1);
+      require(draw_texture(*retried, handle) == expected_texture &&
+                  is_texture_gpu_resident(*retried, handle) &&
+                  video_memory_full_log_count(*retried) == 1,
+              "A play-time texture allocation failure was not retried");
+    }
+    {
+      // (e) Two failures: white without an exception, not tried again for 30
+      // render frames, then its pixels (asked for again if needed).
+      auto stand_in = play_texture_fault(2, 0);
+      const auto handle = stand_in->create_texture(2, 2, native_pixels, 1);
+      require(draw_texture(*stand_in, handle) == expected_white &&
+                  !is_texture_gpu_resident(*stand_in, handle) &&
+                  !has_partial_texture_cache_entry(*stand_in, handle) &&
+                  texture_awaiting_pixels(*stand_in, handle) &&
+                  video_memory_full_log_count(*stand_in) == 1,
+              "A texture that still didn't fit did not draw white cleanly");
+      const auto failed_at = scene_render_frame(*stand_in);
+      require(draw_texture(*stand_in, handle) == expected_white &&
+                  !is_texture_gpu_resident(*stand_in, handle),
+              "A texture was tried again before its back-off ended");
+      while (scene_render_frame(*stand_in) < failed_at + 30)
+        draw_texture(*stand_in, handle);
+      // The frame that ends the back-off may lack the pixels; the next brings them.
+      draw_texture(*stand_in, handle);
+      require(draw_texture(*stand_in, handle) == expected_texture &&
+                  is_texture_gpu_resident(*stand_in, handle) &&
+                  !texture_awaiting_pixels(*stand_in, handle),
+              "A texture that didn't fit did not draw once its pixels came back");
+    }
+    {
+      // #521: two textures that don't fit (three failed allocations): the
+      // per-heap memory table prints once for the session, and every heap's
+      // reported use fits its size.
+      auto twice = play_texture_fault(3, 0);
+      const auto first = twice->create_texture(2, 2, native_pixels, 1);
+      const auto second = twice->create_texture(2, 2, native_pixels, 1);
+      draw_texture(*twice, first);
+      draw_texture(*twice, second);
+      std::size_t heaps = 0;
+      const auto within = memory_report_heaps_within_size(*twice, heaps);
+      require(memory_table_log_count(*twice) == 1 && heaps > 0 && within == heaps,
+              "Two play allocation failures did not print the memory table exactly once");
+    }
+    {
+      // #521: the device fault report follows the live renderer. Destroying an
+      // older one leaves the newer registered; destroying that clears it. The
+      // report never throws, with or without VK_EXT_device_fault (asked on a
+      // working device, the driver may answer with an error, printed as one line).
+      auto older = play_texture_fault(0, 0);
+      draw_texture(*older, -1);
+      auto newer = play_texture_fault(0, 0);
+      draw_texture(*newer, -1);
+      require(is_device_fault_owner(*newer), "The newest renderer is not the device fault owner");
+      std::printf("Device fault report: VK_EXT_device_fault %s\n",
+                  device_fault_enabled(*newer) ? "on" : "not supported");
+      older.reset();
+      require(is_device_fault_owner(*newer), "Destroying an older renderer cleared the newer one's registration");
+      newer.reset();
+      require(!any_device_fault_owner(), "Destroying the last renderer left a device fault owner");
+      check_device_fault_print();
+    }
+    {
+      // #521: a scene reset builds a new backend Renderer, which reports into
+      // the same session, so the setup header block printed once stays printed.
+      // Its one recovered allocation stays in the health line's session total.
+      auto resets = play_texture_fault(1, 0);
+      draw_texture(*resets, resets->create_texture(2, 2, native_pixels, 1));
+      const auto session = health_session_of(*resets);
+      require(renderer_header_printed(*resets), "The first renderer did not print the setup header");
+      resets->reset_scene_resources();
+      draw_texture(*resets, -1);
+      require(health_session_of(*resets) == session && renderer_header_printed(*resets),
+              "A scene reset's new renderer did not keep the session's header state");
+      sdlfe::HealthSnapshot totals;
+      require(resets->health(totals) && totals.mem_recoveries == 1,
+              "The health line's memory recoveries did not survive a scene reset");
+      auto fresh = play_texture_fault(0, 0);
+      draw_texture(*fresh, -1);
+      require(health_session_of(*fresh) != session && renderer_header_printed(*fresh),
+              "A second frame renderer did not get its own session");
+      std::puts("#521 health session, memory table and device fault checks passed");
+    }
+    {
+      // (f) Only textures unused past the age limit are freed, and a freed one
+      // draws its pixels again on its next use.
+      auto aging = play_texture_fault(0, 0);
+      const auto handle = aging->create_texture(2, 2, native_pixels, 1);
+      require(draw_texture(*aging, handle) == expected_texture, "Aging texture did not draw");
+      const auto drawn_at = scene_render_frame(*aging);
+      age_to(*aging, drawn_at + 300);
+      free_unused_textures(*aging, 300);
+      require(is_texture_gpu_resident(*aging, handle),
+              "A texture used within the age limit was freed");
+      age_to(*aging, drawn_at + 301);
+      free_unused_textures(*aging, 300);
+      require(!is_texture_gpu_resident(*aging, handle),
+              "A texture unused past the age limit was not freed");
+      require(draw_texture(*aging, handle) == expected_texture &&
+                  is_texture_gpu_resident(*aging, handle),
+              "A freed texture did not draw its pixels again");
+    }
+    {
+      // (g) A freed texture the frontend holds a receipt for gets its pixels
+      // sent again: white only for frames already queued, then its pixels.
+      auto preloaded = preloaded_texture_renderer(0);
+      require(draw_texture(*preloaded, near_surface.handle) == expected_texture,
+              "Preloaded texture did not draw");
+      age_to(*preloaded, scene_render_frame(*preloaded) + 301);
+      free_unused_textures(*preloaded, 300);
+      require(!is_texture_gpu_resident(*preloaded, near_surface.handle),
+              "Preloaded texture was not freed");
+      const auto first = draw_texture(*preloaded, near_surface.handle);
+      require(first == expected_texture || first == expected_white,
+              "A freed preloaded texture drew neither its pixels nor white");
+      require(draw_texture(*preloaded, near_surface.handle) == expected_texture &&
+                  is_texture_gpu_resident(*preloaded, near_surface.handle) &&
+                  !texture_awaiting_pixels(*preloaded, near_surface.handle),
+              "A freed preloaded texture did not draw its pixels again");
+      require(has_texture_receipt(*preloaded, near_surface.handle),
+              "A re-sent texture's receipt was not restored, so its pixels are copied every frame");
+    }
+    {
+      // #496: a wholly clipped draw can restore a receipt without sending pixels.
+      sdlfe::CoreCriticalAssets clipped_options;
+      clipped_options.models = options.models;
+      auto clipped = make_check_renderer(window, backend, quality, clipped_options);
+      clipped->set_viewport(0, 0, 64, 64);
+      frame(clipped.get());
+      const auto handles = preload_test_state(*clipped).completed_texture_handles;
+      require(handles.size() == 1, "Clipped draw fixture did not bind exactly one texture");
+      const auto handle = handles.front();
+      const auto expected_clipped_texture = draw_texture(*clipped, handle);
+      require(expected_clipped_texture != expected_white,
+              "Clipped draw fixture can't tell its texture from white");
+
+      age_to(*clipped, scene_render_frame(*clipped) + 301);
+      free_unused_textures(*clipped, 300);
+      require(!is_texture_gpu_resident(*clipped, handle) &&
+                  texture_awaiting_pixels(*clipped, handle),
+              "Clipped draw fixture's texture was not freed");
+      const auto before_clip = scene_render_frame(*clipped);
+      auto clipped_context = context;
+      clipped_context.clip_near = context.far_z / 2;
+      clipped->begin_model_draw(clipped_context);
+      clipped->end_model_draw();
+      clipped->flush();
+      require(scene_render_frame(*clipped) == before_clip &&
+                  has_texture_receipt(*clipped, handle) &&
+                  !is_texture_gpu_resident(*clipped, handle),
+              "Clipped draw did not leave a stale texture receipt");
+
+      bool recovered = false;
+      for (int attempt = 0; attempt < 3 && !recovered; ++attempt)
+        recovered = draw_texture(*clipped, handle) == expected_clipped_texture &&
+                    is_texture_gpu_resident(*clipped, handle);
+      require(recovered, "Texture stayed white after a clipped draw left a stale receipt");
+    }
+    {
+      // (h) A model failure never frees a texture the same frame draws, however
+      // old: this one has a receipt, so a freed copy couldn't come back in-frame.
+      auto preloaded = preloaded_texture_renderer(0);
+      require(draw_texture(*preloaded, near_surface.handle) == expected_texture,
+              "Preloaded texture did not draw");
+      age_to(*preloaded, scene_render_frame(*preloaded) + 301);
+      mw34::vkscene::PreloadFaultInjection model_fault{};
+      model_fault.fail_next_play_model_allocations = 1;
+      model_fault.injected_result = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+      free_unused_model_buffers(*preloaded, 0);
+      set_preload_fault_injection(*preloaded, model_fault);
+      frame(preloaded.get(), false, true);
+      platform::DrawState state{};
+      state.texture = near_surface.handle;
+      quad(*preloaded, 0, 64, .1f, 0xffffffff, state);
+      std::vector<uint32_t> ignored;
+      int ignored_width = 0, ignored_height = 0;
+      require(preloaded->read_back(&ignored, &ignored_width, &ignored_height) &&
+                  video_memory_full_log_count(*preloaded) == 1 &&
+                  is_texture_gpu_resident(*preloaded, near_surface.handle) &&
+                  !texture_awaiting_pixels(*preloaded, near_surface.handle),
+              "A model failure freed a texture drawn in the same frame");
+    }
   }
   require((first[20 * 64 + 23] & 0xff00) != 0 &&
               (first[20 * 64 + 23] & 255) == 0,
@@ -2913,69 +3930,64 @@ void check_prepared(SDL_Window *window, sdlfe::RendererBackend backend,
   require(renderer->asset_statistics().named_textures == 2,
           "Named texture replacement was not recorded");
 
-  constexpr unsigned flare_size = 64;
-  std::vector<uint8_t> flare_source(flare_size * flare_size * 4, 255);
-  for (unsigned y = 0; y < flare_size; ++y)
-    for (unsigned x = 0; x < flare_size; ++x)
-      flare_source[(std::size_t(y) * flare_size + x) * 4 + 3] =
-          uint8_t((x * 3 + y * 5) % 256);
-  const auto named_uploads_before_flare =
-      renderer->asset_statistics().named_textures;
-  const auto flare = renderer->create_named_texture(
-      "lflare2", flare_size, flare_size, flare_source.data(), 1);
-  auto flare_state = cc_mw3_re::testing::named_texture_state(*renderer, flare);
-  require(flare_state.generated_rgba && flare_state.width == flare_size &&
-              flare_state.height == flare_size &&
-              flare_state.source_width == flare_size &&
-              flare_state.source_height == flare_size,
-          "Generated flare did not retain its source dimensions");
-  const auto first_generation_pixels = flare_state.pixels;
-  renderer->update_texture(flare, flare_size, flare_size, flare_source.data());
-  flare_state = cc_mw3_re::testing::named_texture_state(*renderer, flare);
-  require(flare_state.generated_rgba && flare_state.width == flare_size &&
-              flare_state.height == flare_size &&
-              flare_state.source_width == flare_size &&
-              flare_state.source_height == flare_size &&
-              flare_state.pixels == first_generation_pixels,
-          "Generated flare reload changed dimensions or pixels");
-  bool rejected_changed_flare_source = false;
-  try {
-    renderer->update_texture(flare, flare_size + 1, flare_size,
-                             flare_source.data());
-  } catch (const std::runtime_error &error) {
-    rejected_changed_flare_source =
-        std::string_view(error.what()) ==
-        "Generated flare reload changed its source dimensions";
-  }
-  require(rejected_changed_flare_source,
-          "Generated flare reload did not reject changed source dimensions");
-  require(renderer->asset_statistics().named_textures ==
-              named_uploads_before_flare,
-          "Generated flare was counted as a prepared replacement upload");
-  renderer->release_texture(flare);
+  // The 16-bit format the frontend tags a named texture's texels with (#518),
+  // on creation and on reload, under each upload key the game sets: a pack
+  // replacement is RGB565 only where the game texture was opaque (key format 1).
+  const auto keyed_tags = [&](const char *name, unsigned size, const uint8_t *source) {
+    std::vector<mw34::texture_staging::Pack16> tags;
+    for (std::uint32_t key_format = 1; key_format <= 3; ++key_format) {
+      mw34::materials::ScopedUploadKey key(
+          mw34::materials::SurfaceKey{size, size, key_format, 0x51800020ULL + key_format});
+      const auto handle = renderer->create_named_texture(name, int(size), int(size), source, 1);
+      tags.push_back(cc_mw3_re::testing::named_texture_state(*renderer, handle).pack16);
+      renderer->update_texture(handle, int(size), int(size), source);
+      tags.push_back(cc_mw3_re::testing::named_texture_state(*renderer, handle).pack16);
+      renderer->release_texture(handle);
+    }
+    return tags;
+  };
+  {
+    using mw34::texture_staging::Pack16;
+    require(keyed_tags("authored", 1, original) ==
+                std::vector<Pack16>{Pack16::r5g6b5, Pack16::r5g6b5, Pack16::none, Pack16::none,
+                                    Pack16::none, Pack16::none},
+            "A pack replacement was tagged with a 16-bit format other than RGB565 under an "
+            "opaque game texture's key");
 
-  auto original_flare_assets = sdlfe::CoreCriticalAssets{};
-  original_flare_assets.flare_style = "original";
-  auto original_flare_renderer =
-      make_check_renderer(window, backend, {}, original_flare_assets);
-  const auto original_flare = original_flare_renderer->create_named_texture(
-      "lflare2", flare_size, flare_size, flare_source.data(), 1);
-  auto original_flare_state = cc_mw3_re::testing::named_texture_state(
-      *original_flare_renderer, original_flare);
-  std::vector<uint32_t> original_flare_pixels(flare_size * flare_size);
-  std::memcpy(original_flare_pixels.data(), flare_source.data(),
-              flare_source.size());
-  require(!original_flare_state.generated_rgba &&
-              original_flare_state.pixels == original_flare_pixels,
-          "Original flare style changed uploaded source bytes");
-  original_flare_renderer->update_texture(
-      original_flare, flare_size, flare_size, flare_source.data());
-  original_flare_state = cc_mw3_re::testing::named_texture_state(
-      *original_flare_renderer, original_flare);
-  require(!original_flare_state.generated_rgba &&
-              original_flare_state.pixels == original_flare_pixels,
-          "Original flare reload generated or changed source bytes");
-  original_flare_renderer->release_texture(original_flare);
+  }
+  // A pack replacement stored at 16 bits keeps exactly the pack's own RGB565
+  // colors: its RGBA8 copy, staged as the renderer stages it, gives back the
+  // pack's texels. The two colors are mid-range and differ in every channel,
+  // so a change to the replacement's widening that dropping the low bits no
+  // longer undoes (a color adjustment, swapped channels) fails here; the
+  // all-values round trip of the shared widening is in
+  // tests/test_texture_storage.cpp.
+  {
+    using mw34::texture_staging::Pack16;
+    constexpr std::uint16_t first_color = 0xa505;  // red 20, green 40, blue 5
+    constexpr std::uint16_t second_color = 0x1e5b; // red 3, green 50, blue 27
+    auto pack = prepared_fixture::textures();
+    pack.replace(pack.size() - 4, 4,
+                 std::string{char(first_color & 0xff), char(first_color >> 8),
+                             char(second_color & 0xff), char(second_color >> 8)});
+    std::ofstream(folder / "replacement_colors.bin", std::ios::binary) << pack;
+    auto colors_assets = sdlfe::CoreCriticalAssets{};
+    colors_assets.textures = (folder / "replacement_colors.bin").u8string();
+    auto colors_renderer = make_check_renderer(window, backend, {}, colors_assets);
+    const uint8_t opaque[] = {64, 64, 64, 255};
+    mw34::materials::ScopedUploadKey key(mw34::materials::SurfaceKey{1, 1, 1, 0x51800030ULL});
+    const auto handle = colors_renderer->create_named_texture("authored", 1, 1, opaque, 1);
+    const auto state = cc_mw3_re::testing::named_texture_state(*colors_renderer, handle);
+    colors_renderer->release_texture(handle);
+    require(state.pack16 == Pack16::r5g6b5 && state.pixels.size() == 2,
+            "A pack replacement under an opaque game texture's key was not tagged RGB565 at "
+            "its own size");
+    std::vector<std::uint16_t> stored(state.pixels.size());
+    mw34::texture_staging::stage_rgba8(reinterpret_cast<unsigned char *>(stored.data()),
+                                       state.pixels.data(), state.pixels.size(), state.pack16);
+    require(stored == std::vector<std::uint16_t>{first_color, second_color},
+            "A pack replacement stored at 16 bits did not keep the pack's own RGB565 colors");
+  }
 
   renderer->reset_scene_resources();
   matrix[2] = matrix[9] = matrix[11] = 0;
@@ -3238,11 +4250,386 @@ void check_prepared(SDL_Window *window, sdlfe::RendererBackend backend,
 #include "platform_checks.inc"
 #include "prepared_gpu_checks.inc"
 #include "ultrawide_checks.inc"
+#include "lens_flare_checks.inc"
+#include "fsr_probe_checks.inc"
+
+void check_hemisphere_colours() {
+  using namespace mw34::campaign;
+  // c1m1: w = (30 - 7) / 25 = .92, sky mix = .15 + .3 * .92 = .426.
+  // c1m2: w = (30 - 25) / 25 = .2, sky mix = .15 + .3 * .2 = .21.
+  // Neutral sun RGB is (1, .96, .86); expected values use double arithmetic
+  // from the authored mission inputs, independently of the tint helper.
+  const std::array<double, 3> dusk_tint{
+      .42 + (1.0 - .42) * .426,
+      .32 + (.45 / .96 - .32) * .426,
+      .55 + (.20 / .86 - .55) * .426};
+  const std::array<double, 3> night_tint{
+      .18 + (.46 - .18) * .21,
+      .22 + (.56 / .96 - .22) * .21,
+      .32 + (.74 / .86 - .32) * .21};
+  const double dusk_luminance = .2126 * .42 + .7152 * .32 + .0722 * .55;
+  const double night_luminance = .2126 * .18 + .7152 * .22 + .0722 * .32;
+  const double dusk_scale = dusk_luminance /
+      (.2126 * dusk_tint[0] + .7152 * dusk_tint[1] + .0722 * dusk_tint[2]);
+  const double night_scale = night_luminance /
+      (.2126 * night_tint[0] + .7152 * night_tint[1] + .0722 * night_tint[2]);
+  // sin(7 degrees) = .12186934340514748; sin(25 degrees) = .42261826174069944.
+  // Linear albedo (.25, .50, .75) reflects uncapped sun plus the computed sky.
+  // Test ambient and sky gain feed both fills; ground gain scales the reflection.
+  const struct {
+    const char *mission_id;
+    mw34::sun::TestOverride test_override;
+    float sky_gain, ground_gain;
+    std::array<double, 3> sky, ground;
+    double up_luminance;
+  } cases[] = {
+      {"c1m1", {true, 1.80f, .15f, 2.f}, 1.f, 1.f,
+       {1.0 * dusk_tint[0] * dusk_scale * .15,
+        1.0 * dusk_tint[1] * dusk_scale * .15,
+        1.0 * dusk_tint[2] * dusk_scale * .15},
+       {1.0 * .25 * (1.0 * 1.80 * .12186934340514748 +
+            1.0 * dusk_tint[0] * dusk_scale * .15),
+        1.0 * .50 * (.45 * 1.80 * .12186934340514748 +
+            1.0 * dusk_tint[1] * dusk_scale * .15),
+        1.0 * .75 * (.20 * 1.80 * .12186934340514748 +
+            1.0 * dusk_tint[2] * dusk_scale * .15)},
+       .15 * dusk_luminance},
+      {"c1m2", {true, .60f, .09f, 2.f}, 1.f, 1.f,
+       {1.0 * night_tint[0] * night_scale * .09,
+        1.0 * night_tint[1] * night_scale * .09,
+        1.0 * night_tint[2] * night_scale * .09},
+       {1.0 * .25 * (.46 * .60 * .42261826174069944 +
+            1.0 * night_tint[0] * night_scale * .09),
+        1.0 * .50 * (.56 * .60 * .42261826174069944 +
+            1.0 * night_tint[1] * night_scale * .09),
+        1.0 * .75 * (.74 * .60 * .42261826174069944 +
+            1.0 * night_tint[2] * night_scale * .09)},
+       .09 * night_luminance},
+      {"c1m1", {true, 1.80f, .15f, 2.f}, .5f, .25f,
+       {.5 * dusk_tint[0] * dusk_scale * .15,
+        .5 * dusk_tint[1] * dusk_scale * .15,
+        .5 * dusk_tint[2] * dusk_scale * .15},
+       {.25 * .25 * (1.0 * 1.80 * .12186934340514748 +
+            .5 * dusk_tint[0] * dusk_scale * .15),
+        .25 * .50 * (.45 * 1.80 * .12186934340514748 +
+            .5 * dusk_tint[1] * dusk_scale * .15),
+        .25 * .75 * (.20 * 1.80 * .12186934340514748 +
+            .5 * dusk_tint[2] * dusk_scale * .15)},
+       .5 * .15 * dusk_luminance}};
+  mw34::sun::Settings base{};
+  base.enabled = true;
+  const std::array<float, 12> identity_normal{
+      1.f, 0.f, 0.f, 0.f, 0.f, 1.f, 0.f, 0.f, 0.f, 0.f, 1.f, 0.f};
+  for (const auto &test : cases) {
+    auto settings = mission_sun_settings(base, resolve_mission_lighting(test.mission_id),
+                                         true, false, nullptr, test.mission_id);
+    require(mw34::sun::apply_test_override(settings, test.test_override,
+                                           test.mission_id, true),
+            "Hemisphere check must use the mission's test override");
+    settings.hemisphere = true;
+    settings.hemisphere_sky_gain = test.sky_gain;
+    settings.hemisphere_ground_gain = test.ground_gain;
+    settings.ground_albedo_known = true;
+    settings.ground_albedo = {.25f, .50f, .75f};
+    mw34::sun::hemisphere_colours(settings);
+    require(settings.hemisphere, "Outdoor known-albedo fill must remain enabled");
+    const auto uniform = mw34::sun::uniform(identity_normal, settings);
+    for (unsigned channel = 0; channel < 3; ++channel) {
+      require(std::abs(settings.hemisphere_sky[channel] - test.sky[channel]) < 1e-6 &&
+                  std::abs(settings.hemisphere_ground[channel] - test.ground[channel]) < 1e-6,
+              "Hemisphere colours differ from hand-computed c1m1/c1m2 values");
+      require(uniform.ambient[channel] == settings.hemisphere_sky[channel] &&
+                  uniform.hemisphere[channel] == settings.hemisphere_ground[channel],
+              "Hemisphere uniform must carry sky and ground without rescaling");
+    }
+    require(uniform.ambient[3] == 0.f && uniform.hemisphere[3] == 1.f,
+            "Hemisphere packing must preserve ambient debug state and enable the fill");
+    const double up_luminance = .2126 * uniform.ambient[0] +
+        .7152 * uniform.ambient[1] + .0722 * uniform.ambient[2];
+    require(std::abs(up_luminance - test.up_luminance) < 1e-6,
+            "Up-facing hemisphere luminance must follow test ambient and sky gain");
+  }
+  {
+    auto settings = mission_sun_settings(base, resolve_mission_lighting("c1m1"),
+                                         true, false, nullptr, "c1m1");
+    settings.hemisphere = true;
+    settings.ground_albedo_known = true;
+    settings.ground_albedo = {.25f, .50f, .75f};
+    require(mw34::sun::apply_test_override(settings, {true, 5.20f, .005f, 4.f},
+                                           "c1m1", true),
+            "Low-ambient hemisphere check must apply the sun test override");
+    mw34::sun::hemisphere_colours(settings);
+    auto unit_strength = settings;
+    unit_strength.strength = 1.f;
+    mw34::sun::hemisphere_colours(unit_strength);
+    require(settings.hemisphere_sky == unit_strength.hemisphere_sky,
+            "Sun strength must not change the hemisphere sky");
+    for (unsigned channel = 0; channel < 3; ++channel) {
+      const double expected_bounce_delta =
+          double(settings.hemisphere_ground_gain) * settings.ground_albedo[channel] *
+          settings.color[channel] * (5.20 - 1.0) * .12186934340514748;
+      require(std::abs(settings.hemisphere_ground[channel] -
+                       unit_strength.hemisphere_ground[channel] - expected_bounce_delta) < 1e-6,
+              "Ground bounce must scale with uncapped sun strength");
+    }
+    auto higher_ambient = settings;
+    higher_ambient.ambient = .25f;
+    mw34::sun::hemisphere_colours(higher_ambient);
+    for (unsigned channel = 0; channel < 3; ++channel) {
+      require(settings.hemisphere_sky[channel] < higher_ambient.hemisphere_sky[channel] &&
+                  settings.hemisphere_ground[channel] < higher_ambient.hemisphere_ground[channel],
+              "Low test ambient must lower both hemisphere sky and ground");
+    }
+  }
+  std::fprintf(stderr, "check_hemisphere_colours: passed\n");
+}
+
+void check_hemisphere_interior() {
+  using namespace mw34::campaign;
+  mw34::sun::Settings base{};
+  base.enabled = true;
+  for (const char *mission_id : {"c1m1", "c2m2", "c2m4", "c3m5"}) {
+    auto settings = mission_sun_settings(base, resolve_mission_lighting(mission_id),
+                                         true, false, nullptr, mission_id);
+    // An outdoor profile with an Interior source isolates the source gate
+    // from the sealed missions' zero directional strength.
+    if (std::string_view(mission_id) == "c1m1")
+      settings.sky_source = static_cast<float>(SkySource::Interior);
+    require(settings.sky_source == static_cast<float>(SkySource::Interior),
+            "Interior hemisphere check requires an Interior sky source");
+    settings.hemisphere = true;
+    settings.ground_albedo_known = true;
+    settings.ground_albedo = {.25f, .50f, .75f};
+    mw34::sun::hemisphere_colours(settings);
+    const auto uniform = mw34::sun::uniform({}, settings);
+    const std::array<float, 4> expected_ambient{
+        settings.ambient * settings.ambient_color[0],
+        settings.ambient * settings.ambient_color[1],
+        settings.ambient * settings.ambient_color[2], 0.f};
+    require(!settings.hemisphere && uniform.ambient == expected_ambient &&
+                uniform.hemisphere == std::array<float, 4>{},
+            "Interior and sealed missions must keep flat ambient with the request on");
+  }
+  std::fprintf(stderr, "check_hemisphere_interior: passed\n");
+}
+
+void check_hemisphere_sealed_missions() {
+  using namespace mw34::campaign;
+  mw34::sun::Settings base{};
+  base.enabled = true;
+  require(mw34::sun::hemisphere_mission_requested(true, true, "c1m1") &&
+              !mw34::sun::hemisphere_mission_requested(false, true, "c1m1") &&
+              !mw34::sun::hemisphere_mission_requested(true, false, "c1m1"),
+          "Hemisphere mission admission must require the flag and a campaign profile");
+  for (const char *mission_id : {"c2m2", "c2m4", "c3m5"}) {
+    require(sealed_mission(mission_id), "Sealed hemisphere fixture must use a sealed id");
+    auto settings = mission_sun_settings(base, resolve_mission_lighting(mission_id),
+                                         true, false, nullptr, mission_id);
+    // An outdoor sky and known albedo isolate identity protection from the
+    // Interior-source gate, including packs that try to reopen a sealed map.
+    settings.sky_source = static_cast<float>(SkySource::ClearDay);
+    settings.ground_albedo_known = true;
+    settings.ground_albedo = {.25f, .50f, .75f};
+    settings.hemisphere = mw34::sun::hemisphere_mission_requested(true, true, mission_id);
+    mw34::sun::hemisphere_colours(settings);
+    const auto uniform = mw34::sun::uniform({}, settings);
+    const std::array<float, 4> flat_ambient{
+        settings.ambient * settings.ambient_color[0],
+        settings.ambient * settings.ambient_color[1],
+        settings.ambient * settings.ambient_color[2], 0.f};
+    require(!settings.hemisphere && uniform.hemisphere == std::array<float, 4>{} &&
+                uniform.ambient == flat_ambient,
+            "All three sealed ids must retain flat ambient with the flag on");
+  }
+  std::fprintf(stderr, "check_hemisphere_sealed_missions: passed\n");
+}
+
+void check_hemisphere_albedo() {
+  mw34::sun::TerrainAlbedo measurement;
+  // RGBA8 red occupies the low byte. The black texel has zero alpha so the
+  // fixture also pins that albedo averaging does not use coverage weighting.
+  struct TestTexture {
+    std::uint64_t version;
+    std::vector<std::uint32_t> pixels;
+  };
+  const TestTexture first_texture{1, {0xffff0a80u, 0x00000000u}};
+  const TestTexture second_texture{1, {0xff0a80ffu}};
+  unsigned texture_reads = 0;
+  const auto pixels = [&](int handle) -> const TestTexture & {
+    ++texture_reads;
+    require(handle == 1 || handle == 2, "Down-facing texture must never contribute");
+    return handle == 1 ? first_texture : second_texture;
+  };
+  const std::array<float, 3> origin{};
+  for (int frame = 0; frame < 4; ++frame) {
+    measurement.add_triangle(1, 1, origin, {0.f, 0.f, 8.f}, {10.f, 0.f, 0.f});
+    require(measurement.area() == 40. && !measurement.freeze(pixels) &&
+                measurement.area() == 0. && !measurement.frozen() && texture_reads == 0,
+            "Repeated sub-threshold scenes must not accumulate area or read texels");
+  }
+  measurement.add_triangle(1, 1, origin, {0.f, 0.f, 8.f}, {10.f, 0.f, 0.f});
+  measurement.add_triangle(3, 1, origin, {100.f, 0.f, 0.f}, {0.f, 0.f, 100.f});
+  measurement.add_triangle(3, 1, origin, {0.f, 0.f, 8.f}, {10.f, 20.f, 0.f});
+  measurement.add_triangle(3, 1, origin, origin, origin);
+  require(measurement.area() == 40. && measurement.texture_count() == 1,
+          "Down-facing, steep and degenerate triangles must contribute no area");
+  // The slope has 120 square units of horizontal area and 144.22 of surface
+  // area: a 1:3 weight distinguishes projection from full triangle area.
+  measurement.add_triangle(2, 1, origin, {0.f, 0.f, 8.f}, {30.f, 20.f, 0.f});
+  require(measurement.area() == 160. && measurement.texture_count() == 2 &&
+              measurement.freeze(pixels) && measurement.frozen(),
+          "Sufficient up-facing projected area must freeze the two-texture average");
+  // Independent IEC sRGB values: 128/255 -> .21586050011389926 and
+  // 10/255 -> .003035269835488375 (the linear segment).
+  const std::array<double, 3> expected{
+      (.21586050011389926 * .5 + 3.) / 4.,
+      (.003035269835488375 * .5 + 3. * .21586050011389926) / 4.,
+      (.5 + 3. * .003035269835488375) / 4.};
+  for (unsigned channel = 0; channel < 3; ++channel)
+    require(std::abs(measurement.albedo()[channel] - expected[channel]) < 1e-6,
+            "Albedo must average linear texels, then weight each texture by projected area");
+  const auto frozen_albedo = measurement.albedo();
+  const unsigned reads_at_freeze = texture_reads;
+  measurement.add_triangle(2, 1, origin, {0.f, 0.f, 100.f}, {100.f, 0.f, 0.f});
+  require(!measurement.freeze(pixels) && measurement.area() == 160. &&
+              measurement.albedo() == frozen_albedo && texture_reads == reads_at_freeze,
+          "Frozen albedo must neither rescan texels nor accept later geometry");
+  mw34::sun::TerrainAlbedo boundary;
+  boundary.add_triangle(1, 1, origin, {0.f, 0.f, 10.f}, {20.f, 0.f, 0.f});
+  require(boundary.area() == mw34::sun::TerrainAlbedo::minimum_area &&
+              !boundary.freeze(pixels),
+          "Albedo freeze requires area strictly above the threshold");
+  boundary.add_triangle(1, 1, origin, {0.f, 0.f, 10.f}, {21.f, 0.f, 0.f});
+  require(boundary.freeze(pixels), "Albedo must freeze once the threshold is crossed");
+  // A released, reused or updated slot no longer owns the sampled upload.
+  const TestTexture current_upload{2, {0xff0a80ffu}};
+  const TestTexture reused_slot{3, {0xff000000u}};
+  const TestTexture released_slot{};
+  const auto current_pixels = [&](int handle) -> const TestTexture & {
+    if (handle == 2)
+      return current_upload;
+    return handle == 4 ? reused_slot : released_slot;
+  };
+  mw34::sun::TerrainAlbedo changed;
+  changed.add_triangle(2, 1, origin, {0.f, 0.f, 10.f}, {30.f, 0.f, 0.f});
+  changed.add_triangle(4, 1, origin, {0.f, 0.f, 10.f}, {30.f, 0.f, 0.f});
+  changed.add_triangle(5, 1, origin, {0.f, 0.f, 10.f}, {30.f, 0.f, 0.f});
+  require(!changed.freeze(current_pixels) && changed.area() == 0.,
+          "Stale texture uploads must not satisfy the area floor");
+  changed.add_triangle(2, 1, origin, {0.f, 0.f, 10.f}, {30.f, 0.f, 0.f});
+  changed.add_triangle(2, 2, origin, {0.f, 0.f, 10.f}, {30.f, 0.f, 0.f});
+  const std::array<double, 3> second_texture_linear{1., .21586050011389926,
+                                                    .003035269835488375};
+  require(changed.freeze(current_pixels) && changed.texture_count() == 1 &&
+              changed.area() == 150.,
+          "Only current texture uploads must count toward frozen area");
+  for (unsigned channel = 0; channel < 3; ++channel)
+    require(std::abs(changed.albedo()[channel] - second_texture_linear[channel]) < 1e-6,
+            "Stale upload area must not dilute the surviving texture average");
+
+  // Compare the original split triangle's winding against the unsplit order.
+  for (int count : {4, 5}) {
+    for (int third = count - 1; third >= 2; --third) {
+      const int odd = (count - third) & 1;
+      const std::array<int, 3> split{third - odd - 1, odd + third - 2, third};
+      require(mw34::sun::native_strip_triangle(third - 2, count) == split,
+              "Unsplit strip must preserve the native split triangle winding");
+    }
+  }
+  std::fprintf(stderr, "check_hemisphere_albedo: passed\n");
+}
+
+void check_hemisphere_display_ambient() {
+  using namespace mw34::campaign;
+  mw34::sun::Settings base{};
+  base.enabled = true;
+  const struct {
+    const char *mission_id;
+    float multiplier;
+    float shadow_lift;
+  } cases[] = {{"c1m1", 1.f, .78f}, {"c1m2", .8333333f, 0.f}, {"c1m3", .8333333f, 0.f}};
+  for (const auto &[mission_id, multiplier, shadow_lift] : cases) {
+    auto settings = mission_sun_settings(base, resolve_mission_lighting(mission_id),
+                                         true, false, nullptr, mission_id);
+    settings.hemisphere = true;
+    settings.ground_albedo_known = true;
+    settings.ground_albedo = {.25f, .50f, .75f};
+    mw34::sun::hemisphere_colours(settings);
+    const auto sdr = mw34::sun::display_ambient(settings, true, false);
+    const auto hdr = mw34::sun::display_ambient(settings, true, true);
+    const auto lighting_off = mw34::sun::display_ambient(settings, false, false);
+    auto direct_only = settings;
+    direct_only.ambient = 0.f;
+    mw34::sun::hemisphere_colours(direct_only);
+    const auto direct_sdr = mw34::sun::display_ambient(direct_only, true, false);
+    require(direct_only.hemisphere_ground == direct_sdr.hemisphere_ground,
+            "SDR must preserve direct sun bounce without sky fill");
+    for (unsigned channel = 0; channel < 3; ++channel) {
+      const float sky_bounce = sdr.hemisphere_sky[channel] * settings.ground_albedo[channel];
+      require(sdr.hemisphere_sky[channel] ==
+                  settings.hemisphere_sky[channel] * 1.2f * multiplier &&
+                  std::abs(sdr.hemisphere_ground[channel] -
+                           (direct_only.hemisphere_ground[channel] + sky_bounce)) < 1e-6f,
+              "SDR must scale sky fill and its bounce while preserving direct sun bounce");
+    }
+    require(sdr.ambient == settings.ambient * 1.2f * multiplier &&
+                sdr.sdr_shadow_lift == shadow_lift &&
+                sdr.sdr_extra_shadow_lift == settings.sdr_extra_shadow_lift,
+            "Hemisphere SDR must apply the calibrated flat ambient gain and shadow lift");
+    require(hdr.hemisphere_sky == settings.hemisphere_sky &&
+                hdr.hemisphere_ground == settings.hemisphere_ground &&
+                hdr.ambient == settings.ambient &&
+                lighting_off.hemisphere_sky == settings.hemisphere_sky &&
+                lighting_off.hemisphere_ground == settings.hemisphere_ground,
+            "HDR and lighting-off must retain both authored hemisphere colours");
+  }
+  std::fprintf(stderr, "check_hemisphere_display_ambient: passed\n");
+}
+
+void check_hemisphere_uniform_layout() {
+  require(sizeof(mw34::sun::Uniform) == 1072 &&
+              offsetof(mw34::sun::Uniform, hemisphere) == 1056,
+          "Hemisphere ground fill must append one std140 vec4 to the sun uniform");
+  std::fprintf(stderr, "check_hemisphere_uniform_layout: passed\n");
+}
 
 void check_campaign_lighting_and_policy() {
   using namespace mw34::campaign;
   mw34::sun::Settings base{};
   base.enabled = true;
+  // Owner-approved outdoor defaults, tuned with hemisphere gains 1/1 on 2026-12-04.
+  const struct {
+    const char *id;
+    float sun, fill;
+  } defaults[] = {
+      {"c1m1", 3.20f, .40f}, {"c1m2", .90f, .16f}, {"c1m3", .50f, .45f},
+      {"c1m4", 2.15f, .42f}, {"c2m1", 2.50f, .39f}, {"c2m3", 1.26f, .65f},
+      {"c3m1", 1.80f, .32f}, {"c3m2", 1.78f, .42f}, {"c3m3", 2.41f, .43f},
+      {"c3m4", .99f, .27f}, {"c3m6", .90f, .25f}, {"c4m1", .30f, .31f},
+      {"c4m2", .60f, .38f}, {"c4m3", .75f, .35f}, {"c4m4", 2.40f, .34f},
+      {"c4m5", 2.89f, .35f}, {"c4m6", 2.64f, .39f}, {"t1m1", 2.40f, .40f},
+      {"t1m2", 2.30f, .42f}, {"t1m3", .65f, .60f}, {"t1m4", 2.65f, .40f}};
+  for (const auto &expected : defaults) {
+    const auto resolved = resolve_mission_lighting(expected.id);
+    const auto settings = mission_sun_settings(base, resolved, true, false,
+                                              nullptr, expected.id);
+    require(resolved.environment &&
+                resolved.environment->sun_strength == expected.sun &&
+                resolved.environment->ambient_strength == expected.fill &&
+                resolved.environment->disc_width == 4.f &&
+                settings.strength == expected.sun && settings.ambient == expected.fill &&
+                settings.disc_width == 4.f,
+            "Outdoor profile and effective default sun, fill or disc mismatched");
+    platform::prepared::EnvironmentSelection pack{};
+    pack.mission_ambient.emplace(expected.id,
+        platform::prepared::MissionAmbientOverride{
+            resolved.environment->ambient_color, expected.fill});
+    const auto packed = mission_sun_settings(base, resolved, true, false,
+                                            &pack, expected.id);
+    require(packed.strength == settings.strength && packed.ambient == settings.ambient &&
+                packed.disc_width == settings.disc_width,
+            "Matching pack fill must retain the outdoor defaults");
+  }
   const auto sdr = mw34::sun::display_ambient(base, true, false);
   require(sdr.ambient == base.ambient * 1.2f && sdr.color == base.color &&
               sdr.strength == base.strength && sdr.sdr_shadow_lift == .78f,
@@ -3260,9 +4647,472 @@ void check_campaign_lighting_and_policy() {
               c1m1_lift.sdr_extra_shadow_lift == 0.f &&
               base.sdr_extra_shadow_lift == 0.f,
           "C1M2 SDR tuning leaked into other missions");
+  {
+    constexpr double pi = 3.14159265358979323846;
+    const std::array<float, 12> identity_normal{
+        1.f, 0.f, 0.f, 0.f, 0.f, 1.f, 0.f, 0.f, 0.f, 0.f, 1.f, 0.f};
+    auto same_other_settings = [](const mw34::sun::Settings &a,
+                                  const mw34::sun::Settings &b) {
+      return a.enabled == b.enabled && a.normals == b.normals &&
+             a.shadows == b.shadows && a.shadow_debug == b.shadow_debug &&
+             a.weather_enabled == b.weather_enabled && a.azimuth == b.azimuth &&
+             a.elevation == b.elevation &&
+             a.normal_strength == b.normal_strength &&
+             a.ground_normal_strength == b.ground_normal_strength &&
+             a.shadow_range == b.shadow_range &&
+             a.shadow_bias == b.shadow_bias &&
+             a.shadow_darkness == b.shadow_darkness &&
+             a.shadow_size == b.shadow_size && a.color == b.color &&
+             a.ambient_color == b.ambient_color && a.sky_tint == b.sky_tint &&
+             a.haze_scale == b.haze_scale && a.haze_color == b.haze_color &&
+             a.sky_active == b.sky_active && a.haze_active == b.haze_active &&
+             a.haze_manual == b.haze_manual && a.sky_manual == b.sky_manual &&
+             a.sky_shading == b.sky_shading &&
+             a.suppress_sky == b.suppress_sky &&
+             a.sky_source == b.sky_source &&
+             a.sky_brightness == b.sky_brightness &&
+             a.glow_strength == b.glow_strength &&
+             a.glow_focus == b.glow_focus &&
+             a.anti_brightness == b.anti_brightness &&
+             a.anti_saturation == b.anti_saturation &&
+             a.anti_haze == b.anti_haze && a.horizon_low == b.horizon_low &&
+             a.horizon == b.horizon && a.glow_color == b.glow_color &&
+             a.rain_wetness == b.rain_wetness &&
+             a.dust_intensity == b.dust_intensity &&
+             a.heat_shimmer == b.heat_shimmer && a.lava_glow == b.lava_glow &&
+             a.valley_fog_density == b.valley_fog_density &&
+             a.valley_fog_altitude == b.valley_fog_altitude &&
+             a.night_world_gain == b.night_world_gain &&
+             a.sdr_shadow_lift == b.sdr_shadow_lift &&
+             a.sdr_extra_shadow_lift == b.sdr_extra_shadow_lift &&
+             a.sdr_ambient_multiplier == b.sdr_ambient_multiplier &&
+             a.sdr_shadow_lift_enabled == b.sdr_shadow_lift_enabled &&
+             a.hemisphere == b.hemisphere &&
+             a.ground_albedo_known == b.ground_albedo_known &&
+             a.hemisphere_sky_gain == b.hemisphere_sky_gain &&
+             a.hemisphere_ground_gain == b.hemisphere_ground_gain &&
+             a.ground_albedo == b.ground_albedo &&
+             a.hemisphere_sky == b.hemisphere_sky &&
+             a.hemisphere_ground == b.hemisphere_ground;
+    };
+    auto same_all_settings = [&](const mw34::sun::Settings &a,
+                                 const mw34::sun::Settings &b) {
+      return same_other_settings(a, b) && a.strength == b.strength &&
+             a.ambient == b.ambient && a.disc_width == b.disc_width;
+    };
+    auto same_uniform_except_disc_radius = [](const mw34::sun::Uniform &a,
+                                              const mw34::sun::Uniform &b) {
+      return a.normal == b.normal && a.direction == b.direction &&
+             a.color[0] == b.color[0] && a.color[1] == b.color[1] &&
+             a.color[2] == b.color[2] && a.ambient == b.ambient &&
+             a.projection == b.projection && a.extra == b.extra &&
+             a.surface_parameters == b.surface_parameters &&
+             a.surface_eye == b.surface_eye && a.world == b.world &&
+             a.shadow == b.shadow && a.shadow_params == b.shadow_params &&
+             a.sky_eye == b.sky_eye && a.sky_tint == b.sky_tint &&
+             a.sky_glow == b.sky_glow && a.sky_grade == b.sky_grade &&
+             a.sky_blend == b.sky_blend && a.detail == b.detail &&
+             a.detail_motion == b.detail_motion && a.weather == b.weather &&
+             a.weather_fog == b.weather_fog &&
+             a.emission_params == b.emission_params &&
+             a.emission_regions == b.emission_regions &&
+             a.geometry_fog0 == b.geometry_fog0 &&
+             a.geometry_fog1 == b.geometry_fog1 &&
+             a.tiled_lights == b.tiled_lights &&
+             a.pom_params == b.pom_params && a.pom_uv == b.pom_uv &&
+             a.pom_atlas == b.pom_atlas && a.pom_policy == b.pom_policy &&
+             a.hemisphere == b.hemisphere;
+    };
+
+    require(base.hemisphere_sky_gain == 1.f && base.hemisphere_ground_gain == 1.f,
+            "Hemisphere gains must default to one");
+    auto changed_gain = base;
+    changed_gain.hemisphere_sky_gain = .5f;
+    require(!same_all_settings(base, changed_gain),
+            "Settings equality must detect a changed sky gain");
+    changed_gain = base;
+    changed_gain.hemisphere_ground_gain = .25f;
+    require(!same_all_settings(base, changed_gain),
+            "Settings equality must detect a changed ground gain");
+
+    const auto default_uniform = mw34::sun::uniform(identity_normal, base);
+    require(default_uniform.color[3] == 0.f,
+            "Default disc width must pack zero angular radius");
+    auto disc_two = base;
+    disc_two.disc_width = 2.f;
+    const auto uniform_two = mw34::sun::uniform(identity_normal, disc_two);
+    require(std::abs(uniform_two.color[3] - float(pi / 180.0)) < 1e-6f &&
+                same_uniform_except_disc_radius(default_uniform, uniform_two),
+            "2-degree disc width must pack pi/180 radius without altering "
+            "other uniform fields");
+    auto disc_ten = base;
+    disc_ten.disc_width = 10.f;
+    const auto uniform_ten = mw34::sun::uniform(identity_normal, disc_ten);
+    require(std::abs(uniform_ten.color[3] - float(pi / 36.0)) < 1e-6f &&
+                same_uniform_except_disc_radius(default_uniform, uniform_ten),
+            "10-degree disc width must pack pi/36 radius without altering "
+            "other uniform fields");
+
+    const mw34::sun::TestOverride test_override{true, 2.25f, 0.45f, 3.5f};
+    for (const auto &profile : builtin_mission_database()) {
+      const std::string_view accepted_id = profile.id;
+      const auto resolved = resolve_mission_lighting(accepted_id);
+      if (resolved.policy.inside || resolved.policy.suppress_sun) {
+        continue;
+      }
+      const auto before =
+          mission_sun_settings(base, resolved, true, false, nullptr,
+                               std::string(accepted_id));
+      auto after = before;
+      const bool applied = mw34::sun::apply_test_override(
+          after, test_override, accepted_id,
+          resolved.has_profile && resolved.environment != nullptr);
+      require(applied && after.strength == test_override.strength &&
+                  after.ambient == test_override.ambient &&
+                  after.disc_width == test_override.disc_width &&
+                  same_other_settings(before, after),
+              "Test override must replace only strength, ambient and "
+              "disc_width on every profiled outdoor mission");
+    }
+
+    const mw34::sun::TestOverride disabled_override{false, 2.25f, 0.45f, 3.5f};
+    {
+      auto unchanged = c1m1_lift;
+      require(!mw34::sun::apply_test_override(unchanged, disabled_override,
+                                              "c1m1", true) &&
+                  same_all_settings(unchanged, c1m1_lift),
+              "Disabled test override must not alter settings");
+      require(!mw34::sun::apply_test_override(unchanged, test_override, "c1m1",
+                                              false) &&
+                  same_all_settings(unchanged, c1m1_lift),
+              "Inactive profile must not accept test override");
+      auto lighting_off = c1m1_lift;
+      lighting_off.enabled = false;
+      const auto lighting_off_before = lighting_off;
+      require(!mw34::sun::apply_test_override(lighting_off, test_override,
+                                              "c1m1", true) &&
+                  same_all_settings(lighting_off, lighting_off_before),
+              "Disabled lighting must not accept test override");
+      for (const std::string_view rejected_id :
+           {"", "unknown", "c2m2", "c2m4", "c3m5"}) {
+        const auto resolved = resolve_mission_lighting(rejected_id);
+        const auto before =
+            mission_sun_settings(base, resolved, true, false, nullptr,
+                                 std::string(rejected_id));
+        auto candidate = before;
+        require(!mw34::sun::apply_test_override(
+                    candidate, test_override, rejected_id,
+                    resolved.has_profile && resolved.environment != nullptr) &&
+                    same_all_settings(candidate, before),
+                "Unsupported mission id must ignore test override");
+      }
+      auto interior_mission = resolve_mission_lighting("c1m1");
+      interior_mission.policy = resolve_environment_policy("c1m1", true);
+      const auto interior_before = mission_sun_settings(
+          base, interior_mission, true, false, nullptr, "c1m1");
+      auto interior = interior_before;
+      require(!mw34::sun::apply_test_override(interior, test_override, "c1m1",
+                                             true) &&
+                  same_all_settings(interior, interior_before),
+              "Interior policy on an outdoor id must ignore test override");
+    }
+
+    // Fresh mission resolution across transitions must never leak disc_width.
+    {
+      const auto r1 = resolve_mission_lighting("c1m1");
+      auto s1 = mission_sun_settings(base, r1, true, false, nullptr, "c1m1");
+      require(mw34::sun::apply_test_override(s1, test_override, "c1m1", true) &&
+                  s1.disc_width == test_override.disc_width,
+              "c1m1 should accept test override in transition sequence");
+      const auto r2 = resolve_mission_lighting("c1m2");
+      auto s2 = mission_sun_settings(base, r2, true, false, nullptr, "c1m2");
+      require(s2.disc_width == 4.f &&
+                  mw34::sun::apply_test_override(s2, test_override, "c1m2",
+                                                 true) &&
+                  s2.disc_width == test_override.disc_width,
+              "c1m2 should start fresh before accepting test override");
+      for (const std::string_view next_id : {"c2m2", "unknown"}) {
+        const auto rn = resolve_mission_lighting(next_id);
+        auto sn = mission_sun_settings(base, rn, true, false, nullptr,
+                                       std::string(next_id));
+        require(!mw34::sun::apply_test_override(
+                    sn, test_override, next_id,
+                    rn.has_profile && rn.environment != nullptr) &&
+                    sn.disc_width == 0.f,
+                "Sealed or unknown transition must not carry a disc forward");
+      }
+    }
+
+    // c1m2 override preserves colour, angles, night_world_gain, ambient_color,
+    // and SDR tuning multipliers.
+    {
+      const auto r_c1m2 = resolve_mission_lighting("c1m2");
+      const auto c1m2_before =
+          mission_sun_settings(base, r_c1m2, true, false, nullptr, "c1m2");
+      auto c1m2_overridden = c1m2_before;
+      require(mw34::sun::apply_test_override(c1m2_overridden, test_override,
+                                             "c1m2", true),
+              "c1m2 must accept test override");
+      require(c1m2_overridden.color == c1m2_before.color &&
+                  c1m2_overridden.azimuth == c1m2_before.azimuth &&
+                  c1m2_overridden.elevation == c1m2_before.elevation &&
+                  c1m2_overridden.night_world_gain ==
+                      c1m2_before.night_world_gain &&
+                  c1m2_overridden.ambient_color == c1m2_before.ambient_color &&
+                  c1m2_overridden.sdr_extra_shadow_lift == .9f &&
+                  c1m2_overridden.sdr_ambient_multiplier == .8333333f &&
+                  !c1m2_overridden.sdr_shadow_lift_enabled,
+              "c1m2 override altered preserved mission fields or SDR tuning");
+      const auto c1m2_sdr =
+          mw34::sun::display_ambient(c1m2_overridden, true, false);
+      const auto c1m2_hdr =
+          mw34::sun::display_ambient(c1m2_overridden, true, true);
+      require(std::abs(c1m2_sdr.ambient - test_override.ambient) < 1e-6f &&
+                  c1m2_hdr.ambient == test_override.ambient &&
+                  c1m2_sdr.sdr_shadow_lift == 0.f,
+              "c1m2 override SDR/HDR ambient scaling mismatched");
+    }
+
+    // Pin c1m1 no-override result and uniform against independent expectations.
+    {
+      const auto r_c1m1 = resolve_mission_lighting("c1m1");
+      auto c1m1_plain =
+          mission_sun_settings(base, r_c1m1, true, false, nullptr, "c1m1");
+      require(!mw34::sun::apply_test_override(c1m1_plain, disabled_override,
+                                              "c1m1", true),
+              "Disabled override should not modify c1m1");
+      require(c1m1_plain.enabled && !c1m1_plain.normals &&
+                  !c1m1_plain.shadows && !c1m1_plain.shadow_debug &&
+                  c1m1_plain.weather_enabled && c1m1_plain.azimuth == 245.f &&
+                  c1m1_plain.elevation == 7.f &&
+                  c1m1_plain.color == std::array<float, 3>{1.f, .45f, .20f} &&
+                  c1m1_plain.strength == 3.20f &&
+                  c1m1_plain.ambient_color ==
+                      std::array<float, 3>{.42f, .32f, .55f} &&
+                  c1m1_plain.ambient == .40f &&
+                  c1m1_plain.normal_strength == 1.f &&
+                  c1m1_plain.ground_normal_strength == 1.f &&
+                  c1m1_plain.shadow_range == 200.f &&
+                  c1m1_plain.shadow_bias == .05f &&
+                  c1m1_plain.shadow_darkness == 1.f &&
+                  c1m1_plain.shadow_size == 4096u &&
+                  c1m1_plain.sky_source == 3.f &&
+                  c1m1_plain.sky_tint ==
+                      std::array<float, 3>{.65f, .38f, .60f} &&
+                  c1m1_plain.sky_brightness == .75f &&
+                  c1m1_plain.glow_color ==
+                      std::array<float, 3>{1.f, .50f, .20f} &&
+                  c1m1_plain.glow_strength == .90f &&
+                  c1m1_plain.glow_focus == 2.5f &&
+                  c1m1_plain.anti_brightness == .55f &&
+                  c1m1_plain.anti_saturation == .45f &&
+                  c1m1_plain.anti_haze == .65f &&
+                  c1m1_plain.horizon_low == .02f &&
+                  c1m1_plain.horizon == .25f &&
+                  c1m1_plain.haze_color ==
+                      std::array<float, 3>{.28f, .18f, .25f} &&
+                  c1m1_plain.haze_scale == std::array<float, 3>{1.f, 1.f, 1.f} &&
+                  c1m1_plain.sky_active && c1m1_plain.haze_active &&
+                  c1m1_plain.haze_manual && !c1m1_plain.sky_manual &&
+                  c1m1_plain.sky_shading && !c1m1_plain.suppress_sky &&
+                  c1m1_plain.rain_wetness == 0.f &&
+                  c1m1_plain.dust_intensity == 0.f &&
+                  c1m1_plain.heat_shimmer == 0.f &&
+                  c1m1_plain.lava_glow == 0.f &&
+                  c1m1_plain.valley_fog_density == 0.f &&
+                  c1m1_plain.valley_fog_altitude == 0.f &&
+                  c1m1_plain.night_world_gain == 1.f &&
+                  c1m1_plain.sdr_shadow_lift == 0.f &&
+                  c1m1_plain.sdr_extra_shadow_lift == 0.f &&
+                  c1m1_plain.sdr_ambient_multiplier == 1.f &&
+                  c1m1_plain.disc_width == 4.f,
+              "c1m1 no-override settings drifted from expected baseline");
+      c1m1_plain.hemisphere = false;
+      mw34::sun::hemisphere_colours(c1m1_plain);
+      require(!c1m1_plain.hemisphere,
+              "Flag-off c1m1 must retain flat ambient after derivation");
+      const auto u = mw34::sun::uniform(identity_normal, c1m1_plain);
+      const double az_rad = 245.0 * pi / 180.0;
+      const double el_rad = 7.0 * pi / 180.0;
+      const std::array<float, 4> expected_direction{
+          float(std::cos(el_rad) * std::cos(az_rad)), float(std::sin(el_rad)),
+          float(std::cos(el_rad) * std::sin(az_rad)), 3.20f};
+      const std::array<float, 4> expected_ambient{
+          .40f * .42f, .40f * .32f, .40f * .55f, 0.f};
+      const std::array<float, 4> zero4{};
+      const std::array<float, 12> zero12{};
+      const std::array<std::uint32_t, 4> zero_u4{};
+      const std::array<std::array<float, 4>, 32> zero_regions{};
+      require(u.normal == identity_normal &&
+                  u.direction == expected_direction &&
+                  u.color == std::array<float, 4>{1.f, .45f, .20f,
+                                                   float(4.0 * pi / 180.0 * .5)} &&
+                  u.ambient == expected_ambient && u.projection == zero4 &&
+                  u.extra == std::array<float, 4>{0.f, 1.f, 0.f, 0.f} &&
+                  u.surface_parameters == zero4 && u.surface_eye == zero4 &&
+                  u.world == zero12 && u.shadow == zero12 &&
+                  u.shadow_params == zero4 && u.sky_eye == zero4 &&
+                  u.sky_tint == std::array<float, 4>{.65f, .38f, .60f, 3.f} &&
+                  u.sky_glow == std::array<float, 4>{1.f, .50f, .20f, .90f} &&
+                  u.sky_grade == std::array<float, 4>{.75f, .55f, .45f, 2.5f} &&
+                  u.sky_blend == std::array<float, 4>{.02f, .25f, .65f, 0.f} &&
+                  u.detail == zero4 && u.detail_motion == zero4 &&
+                  u.weather == zero4 && u.weather_fog == zero4 &&
+                  u.emission_params == zero4 &&
+                  u.emission_regions == zero_regions &&
+                  u.geometry_fog0 == zero4 && u.geometry_fog1 == zero4 &&
+                  u.tiled_lights == zero_u4 && u.pom_params == zero4 &&
+                  u.pom_uv == zero4 && u.pom_atlas == zero4 &&
+                  u.pom_policy == zero_u4 && u.hemisphere == zero4,
+              "c1m1 flag-off uniform drifted from expected baseline");
+    }
+
+    // CoreCriticalAssets emptiness and configure_bridge() --cc-sun-test validation.
+    {
+      const sdlfe::CoreCriticalAssets default_assets{};
+      require(default_assets.empty() && default_assets.hemisphere &&
+                  default_assets.hemisphere_sky_gain == 1.f &&
+                  default_assets.hemisphere_ground_gain == 1.f,
+              "Default CoreCriticalAssets must remain empty with unit hemisphere gains");
+      for (const auto mode : {sdlfe::DisplayMode::hdr, sdlfe::DisplayMode::sdr}) {
+        auto display_assets = default_assets;
+        display_assets.display_mode = mode;
+        require(!display_assets.empty(), "Forced display lighting requires Core Critical");
+      }
+      auto explicit_defaults = default_assets;
+      explicit_defaults.hemisphere_explicit = true;
+      require(!explicit_defaults.empty(), "Explicit hemisphere on requires Core Critical");
+      explicit_defaults = default_assets;
+      explicit_defaults.hemisphere_gains_explicit = true;
+      require(!explicit_defaults.empty(), "Explicit unit hemisphere gains require Core Critical");
+      auto off_assets = default_assets;
+      off_assets.hemisphere = false;
+      require(!off_assets.empty() &&
+                  !mw34::sun::hemisphere_mission_requested(
+                      off_assets.hemisphere, true, "c1m1"),
+              "Explicit hemisphere off must remain an effective override");
+      auto gain_assets = default_assets;
+      gain_assets.hemisphere_sky_gain = .5f;
+      require(!gain_assets.empty(), "A sky gain override must make assets non-empty");
+      gain_assets = default_assets;
+      gain_assets.hemisphere_ground_gain = .25f;
+      require(!gain_assets.empty(), "A ground gain override must make assets non-empty");
+      sdlfe::CoreCriticalAssets explicit_zero_assets{};
+      explicit_zero_assets.sun_test_explicit = true;
+      explicit_zero_assets.sun_test_strength = "0";
+      explicit_zero_assets.sun_test_ambient = "0";
+      explicit_zero_assets.sun_test_disc_degrees = "0";
+      require(!explicit_zero_assets.empty(),
+              "Explicit all-zero --cc-sun-test must make CoreCriticalAssets "
+              "non-empty");
+
+      const std::array<std::array<const char *, 3>, 5> valid_triples{{
+          {"0", "0", "0"},
+          {"4", "1", "10"},
+          {"1.5", "0.25", "2.5"},
+          {"+1.5", "2.5e-1", "0.01"},
+          {"-0", "-0", "-0"},
+      }};
+      for (const auto &triple : valid_triples) {
+        sdlfe::CoreCriticalAssets assets{};
+        assets.sun_test_explicit = true;
+        assets.sun_test_strength = triple[0];
+        assets.sun_test_ambient = triple[1];
+        assets.sun_test_disc_degrees = triple[2];
+        (void)cc_mw3_re::configure_bridge(
+            sdlfe::RendererBackend::core_critical_dxgi,
+            sdlfe::CoreCriticalQuality{}, assets);
+      }
+
+      const auto zero = sdlfe::parse_sun_test_values({"-0", "-0", "-0"});
+      require(zero && zero->strength == 0.f && zero->ambient == 0.f && zero->disc_degrees == 0.f &&
+                  !std::signbit(zero->strength) && !std::signbit(zero->ambient) &&
+                  !std::signbit(zero->disc_degrees),
+              "Sun test must normalize negative zero in every slot");
+      require(!sdlfe::parse_sun_test_values({}) && !sdlfe::parse_sun_test_values({"1"}) &&
+                  !sdlfe::parse_sun_test_values({"1", "0.5"}) &&
+                  !sdlfe::parse_sun_test_values({"1", "0.5", "1", "2"}),
+              "Sun test must require exactly three values");
+
+      const auto require_invalid = [](const std::array<const char *, 3> &triple) {
+        sdlfe::CoreCriticalAssets assets{};
+        assets.sun_test_explicit = true;
+        assets.sun_test_strength = triple[0];
+        assets.sun_test_ambient = triple[1];
+        assets.sun_test_disc_degrees = triple[2];
+        bool rejected_with_diagnostic = false;
+        try {
+          (void)cc_mw3_re::configure_bridge(
+              sdlfe::RendererBackend::core_critical_dxgi,
+              sdlfe::CoreCriticalQuality{}, assets);
+        } catch (const std::runtime_error &error) {
+          rejected_with_diagnostic =
+              std::string_view(error.what()).find("--cc-sun-test") !=
+              std::string_view::npos;
+        }
+        require(rejected_with_diagnostic,
+                "Invalid --cc-sun-test values must be rejected with a "
+                "--cc-sun-test diagnostic");
+      };
+      for (const char *bad : {"", "nan", "inf", "-inf", "1x", " 1", "1 ", "0x1p0", "1e-100",
+                              "1e-40", "1e100", "--mission", "-0.01", "+-0"}) {
+        for (std::size_t slot = 0; slot < 3; ++slot) {
+          std::array<const char *, 3> triple{"1", "0.5", "1"};
+          triple[slot] = bad;
+          require_invalid(triple);
+        }
+      }
+      require_invalid({"4.01", "0.5", "1"});
+      require_invalid({"1", "1.01", "1"});
+      require_invalid({"1", "0.5", "10.01"});
+      require_invalid({"1", "0.5", "0.009"});
+      require_invalid({"1", "0.5", "2e-36"});
+    }
+  }
+  check_hemisphere_colours();
+  check_hemisphere_interior();
+  check_hemisphere_sealed_missions();
+  check_hemisphere_albedo();
+  check_hemisphere_display_ambient();
+  check_hemisphere_uniform_layout();
+  const struct {
+    std::string_view id;
+    float multiplier;
+    float shadow_lift;
+  } sdr_missions[] = {
+      {"c1m2", .8333333f, 0.f}, {"c1m3", .8333333f, 0.f}, {"c2m2", 1.4f, .78f},
+      {"c2m4", 1.4f, .78f}, {"c3m5", .4636f, .78f}, {"c3m6", .8333333f, 0.f},
+      {"c4m1", .2717f, .78f}, {"c4m2", .1237f, .78f}};
+  for (const auto &[id, multiplier, shadow_lift] : sdr_missions) {
+      const auto mission = resolve_mission_lighting(id);
+      const auto authored = mission_sun_settings(base, mission, true, false);
+      const auto adjusted = mw34::sun::display_ambient(authored, true, false);
+      require(std::abs(adjusted.ambient - authored.ambient * 1.2f * multiplier) < 1e-6f &&
+                  adjusted.sdr_shadow_lift == shadow_lift &&
+                  adjusted.ambient_color == authored.ambient_color &&
+                  adjusted.strength == authored.strength,
+              "Night or interior mission did not receive its calibrated SDR ambient");
+      require(mw34::sun::display_ambient(authored, true, true).ambient == authored.ambient &&
+                  mw34::sun::display_ambient(authored, false, false).ambient == authored.ambient,
+              "Extra SDR ambient reached HDR or lighting-off mode");
+  }
+  const auto daytime = mission_sun_settings(base, resolve_mission_lighting("c3m1"), true, false);
+  require(mw34::sun::display_ambient(daytime, true, false).ambient == daytime.ambient * 1.2f,
+          "Extra SDR ambient reached a daytime mission");
+  platform::prepared::EnvironmentSelection low_light_pack{};
+  low_light_pack.mission_ambient.emplace(
+      "c3m5", platform::prepared::MissionAmbientOverride{{.2f, .3f, .4f}, .25f});
+  const auto packed_interior = mission_sun_settings(base, resolve_mission_lighting("c3m5"), true,
+                                                    false, &low_light_pack, "c3m5");
+  require(std::abs(mw34::sun::display_ambient(packed_interior, true, false).ambient -
+                   (.25f * 1.2f * .4636f)) < 1e-6f &&
+              packed_interior.strength == 0.f,
+          "Hangar SDR ambient did not scale the pack override or gained directional light");
+  const auto bridgehead = mission_sun_settings(base, resolve_mission_lighting("c1m3"), true, false);
+  require(bridgehead.strength == .50f, "Bridgehead moonlight intensity changed");
   const auto training = resolve_mission_lighting("t1m1");
   const auto lit = mission_sun_settings(base, training, true, false);
-  require(lit.azimuth == 95.f && lit.elevation == 6.f && lit.strength == 1.05f,
+  require(lit.azimuth == 95.f && lit.elevation == 6.f && lit.strength == 2.40f,
           "Training lighting was not applied");
   const auto manual = mission_sun_settings(base, training, true, true);
   require(manual.azimuth == 45.f && manual.elevation == 35.f,
@@ -3336,7 +5186,7 @@ void check_campaign_lighting_and_policy() {
                 c1m1_overridden.elevation == 7.0f &&
                 c1m1_overridden.color ==
                     std::array<float, 3>{1.0f, 0.45f, 0.2f} &&
-                c1m1_overridden.strength == 1.4f &&
+                c1m1_overridden.strength == 3.20f &&
                 c1m1_overridden.night_world_gain == 1.0f &&
                 !c1m1_overridden.suppress_sky,
             "c1m1 pack ambient override or untouched directional/policy fields "
@@ -3347,18 +5197,18 @@ void check_campaign_lighting_and_policy() {
                 c1m1_manual.elevation == base.elevation &&
                 c1m1_manual.ambient_color ==
                     std::array<float, 3>{0.18f, 0.22f, 0.32f} &&
-                c1m1_manual.ambient == 0.14f && c1m1_manual.strength == 1.4f,
+                c1m1_manual.ambient == 0.14f && c1m1_manual.strength == 3.20f,
             "Explicit sun angles with pack ambient override failed");
     const auto c1m2_builtin =
         resolve_sequence(platform::make_mission_identity(1, 0, 2, true), true);
     require(c1m2_builtin.ambient_color ==
                     std::array<float, 3>{0.18f, 0.22f, 0.32f} &&
-                c1m2_builtin.ambient == 0.14f &&
-                c1m2_builtin.azimuth == 210.0f &&
+                c1m2_builtin.ambient == 0.16f &&
+                c1m2_builtin.azimuth == 65.0f &&
                 c1m2_builtin.elevation == 25.0f &&
                 c1m2_builtin.color ==
-                    std::array<float, 3>{0.35f, 0.45f, 0.65f} &&
-                c1m2_builtin.strength == 0.28f &&
+                    std::array<float, 3>{0.46f, 0.56f, 0.74f} &&
+                c1m2_builtin.strength == 0.90f &&
                 c1m2_builtin.night_world_gain == 0.24f &&
                 !c1m2_builtin.suppress_sky,
             "Absent c1m2 pack entry did not restore c1m2 built-in ambient and "
@@ -3369,14 +5219,14 @@ void check_campaign_lighting_and_policy() {
     require(c1m1_distinct.ambient_color ==
                     std::array<float, 3>{0.85f, 0.65f, 0.35f} &&
                 c1m1_distinct.ambient == 0.45f &&
-                c1m1_distinct.strength == 1.4f,
+                c1m1_distinct.strength == 3.20f,
             "Adjusted c1m1 pack ambient override was not applied");
     const auto c1m2_after_distinct =
         resolve_sequence(platform::make_mission_identity(1, 0, 2, true), true);
     require(c1m2_after_distinct.ambient_color ==
                     std::array<float, 3>{0.18f, 0.22f, 0.32f} &&
-                c1m2_after_distinct.ambient == 0.14f &&
-                c1m2_after_distinct.strength == 0.28f,
+                c1m2_after_distinct.ambient == 0.16f &&
+                c1m2_after_distinct.strength == 0.90f,
             "Transition to absent c1m2 leaked previous c1m1 pack ambient");
     for (const auto invalid_identity :
          {platform::MissionIdentity{},
@@ -3563,7 +5413,7 @@ void check_campaign_lighting_and_policy() {
   const auto *t1m1 = find_builtin_environment("t1m1");
   require(t1m1 && t1m1->azimuth == 95.0f && t1m1->elevation == 6.0f,
           "t1m1 sun angle mismatch");
-  require(t1m1->sun_strength == 1.05f && t1m1->fog_distance == 1100.0f,
+  require(t1m1->sun_strength == 2.40f && t1m1->fog_distance == 1100.0f,
           "t1m1 metrics mismatch");
 
   const auto *t1m2 = find_builtin_environment("t1m2");
@@ -3577,12 +5427,14 @@ void check_campaign_lighting_and_policy() {
   const auto *c1m1 = find_builtin_environment("c1m1");
   require(c1m1 && c1m1->azimuth == 245.0f && c1m1->elevation == 7.0f,
           "c1m1 sun angle mismatch");
-  require(c1m1->sun_strength == 1.40f && c1m1->shadow_range == 300.0f,
+  require(c1m1->sun_strength == 3.20f && c1m1->shadow_range == 300.0f,
           "c1m1 metrics mismatch");
 
   const auto *c1m2 = find_builtin_environment("c1m2");
   require(c1m2 && c1m2->env_lights.size() == 4 && c1m2->rain_intensity == 0.35f,
           "c1m2 light emitters mismatch");
+  require(c1m2->azimuth == 65.0f && c1m2->elevation == 25.0f,
+          "c1m2 moonlight angle mismatch");
 
   const auto *c1m3 = find_builtin_environment("c1m3");
   require(c1m3 && c1m3->has_lightning && c1m3->rain_intensity == 0.95f,
@@ -3603,7 +5455,7 @@ void check_campaign_lighting_and_policy() {
 
   const auto *c4m6 = find_builtin_environment("c4m6");
   require(c4m6 && c4m6->azimuth == 110.0f && c4m6->elevation == 28.0f &&
-              c4m6->sun_strength == 1.45f,
+              c4m6->sun_strength == 2.64f,
           "c4m6 metrics mismatch");
 
   std::fprintf(stderr, "check_campaign_lighting_and_policy: passed (24 mission "
@@ -3759,7 +5611,7 @@ void check_renderer_bridge_config() {
   local_light_assets.headlight_bindings = "headlights.txt";
   auto local_light_config = cc_mw3_re::configure_bridge(
       sdlfe::RendererBackend::core_critical_wsi, {}, local_light_assets);
-  require(local_light_config.sun && local_light_config.effect_lights &&
+  require(local_light_config.lens_flare && local_light_config.sun && local_light_config.effect_lights &&
               local_light_config.fixture_lights &&
               local_light_config.mech_headlights &&
               local_light_config.effect_light_catalog == "effects.bin" &&
@@ -3816,6 +5668,8 @@ void check_renderer_bridge_config() {
   shadow_assets.geometry = "gpu";
   auto diagnostic_shadows = cc_mw3_re::configure_bridge(
       sdlfe::RendererBackend::core_critical_wsi, {}, shadow_assets);
+  require(diagnostic_shadows.lens_flare,
+          "Lens flare did not follow diagnostic dynamic lighting");
   require(diagnostic_shadows.sun_shadows,
           "MW34_SUN_SHADOWS diagnostic setting was not read");
   shadow_assets.sun_shadows_explicit = true;
@@ -3850,11 +5704,15 @@ void check_renderer_bridge_config() {
   shadow_assets = {};
   const auto shadows_without_sun = cc_mw3_re::configure_bridge(
       sdlfe::RendererBackend::core_critical_wsi, {}, shadow_assets);
+  require(!shadows_without_sun.lens_flare,
+          "Lens flare remained enabled after implicit local lights were disabled");
   require(!shadows_without_sun.sun && !shadows_without_sun.sun_shadows,
           "diagnostic sun shadows remained enabled without sun lighting");
   local_light_assets.dynamic_lighting = false;
   auto disabled_light_config = cc_mw3_re::configure_bridge(
       sdlfe::RendererBackend::core_critical_wsi, {}, local_light_assets);
+  require(!disabled_light_config.lens_flare,
+          "Explicit dynamic lighting off retained lens flare despite diagnostic lights");
   require(disabled_light_config.sun && !disabled_light_config.effect_lights &&
               !disabled_light_config.fixture_lights &&
               !disabled_light_config.mech_headlights &&
@@ -3884,6 +5742,23 @@ void check_renderer_bridge_config() {
       mw34::effects::settings(no_sun_light_config, false);
   require(!no_sun_effect_settings.enabled && !no_sun_effect_settings.fixtures,
           "local-light settings enabled effects without the sun pipeline");
+  for (const char *name : {"MW34_EFFECT_LIGHTS", "MW34_FIXTURE_LIGHTS", "MW34_MECH_HEADLIGHTS"})
+    local_light_test_env(name, "0");
+  const auto default_flare_config = cc_mw3_re::configure_bridge(
+      sdlfe::RendererBackend::core_critical_wsi, {}, {});
+  require(!default_flare_config.lens_flare,
+          "Default dynamic lighting off must leave lens flare off");
+  for (unsigned source = 0; source < 3; ++source) {
+    sdlfe::CoreCriticalAssets implicit_light_assets;
+    implicit_light_assets.lighting = "normal";
+    implicit_light_assets.effect_lights = source == 0;
+    implicit_light_assets.fixture_lights = source == 1;
+    implicit_light_assets.mech_headlights = source == 2;
+    const auto implicit_light_config = cc_mw3_re::configure_bridge(
+        sdlfe::RendererBackend::core_critical_wsi, {}, implicit_light_assets);
+    require(implicit_light_config.lens_flare,
+            "Lens flare did not follow an implicit dynamic light source");
+  }
   require(cfg_dxgi.shadow_batch == false, "shadow_batch propagation mismatch");
 
   auto cfg_wsi = cc_mw3_re::configure_bridge(
@@ -3893,6 +5768,19 @@ void check_renderer_bridge_config() {
           "normal_maps_enabled false mismatch");
   require(cfg_wsi.sun == false, "sun false mismatch");
   require(cfg_wsi.draw_distance == 800, "draw-distance default mismatch");
+  require(cfg_wsi.vsync == true, "vsync default mismatch");
+
+  sdlfe::CoreCriticalAssets vsync_on_assets{};
+  vsync_on_assets.vsync = true;
+  const auto vsync_on_config = cc_mw3_re::configure_bridge(
+      sdlfe::RendererBackend::core_critical_wsi, {}, vsync_on_assets);
+  require(vsync_on_config.vsync == true, "vsync on propagation mismatch");
+
+  sdlfe::CoreCriticalAssets vsync_off_assets{};
+  vsync_off_assets.vsync = false;
+  const auto vsync_off_config = cc_mw3_re::configure_bridge(
+      sdlfe::RendererBackend::core_critical_wsi, {}, vsync_off_assets);
+  require(vsync_off_config.vsync == false, "vsync off propagation mismatch");
 
   // POM is opt-in and must not disappear when it is the only explicit option.
   sdlfe::CoreCriticalAssets pom_assets{};
@@ -3938,6 +5826,8 @@ void check_renderer_bridge_config() {
       require(test.accepted, "Unsupported POM configuration was accepted");
       require(config.parallax_materials == test.pom,
               "Typed POM option did not reach the renderer bridge");
+      require(config.parallax_quality == (test.pom ? 2U : 0U),
+              "Default POM quality level mismatch");
       require(config.normal_maps_enabled == (pom_assets.lighting == "normal"),
               "POM changed normal-map permission");
     } catch (const std::runtime_error &error) {
@@ -3948,17 +5838,207 @@ void check_renderer_bridge_config() {
     require(rejected != test.accepted,
             "POM configuration acceptance mismatch");
   }
+  for (unsigned quality : {1U, 2U}) {
+    pom_assets = {};
+    pom_assets.lighting = "normal";
+    pom_assets.pom = true;
+    pom_assets.pom_quality = quality;
+    const auto config = cc_mw3_re::configure_bridge(
+        sdlfe::RendererBackend::core_critical_wsi, {}, pom_assets);
+    require(config.parallax_materials && config.parallax_quality == quality,
+            "Explicit POM quality level did not reach the renderer bridge");
+  }
 
   check_campaign_lighting_and_policy();
 
   std::fprintf(stderr, "check_renderer_bridge_config: passed\n");
 }
 
+// #788: which camera each EndScene batch's sun-shadow map follows. MW3 can
+// draw the terrain and the mechs (or the damage schematic) in separate
+// batches; an objects-only batch must not build a map from its own view, where
+// its mech is the only caster and shades itself.
+void check_shadow_anchor() {
+  using Anchor = mw34::sun::ShadowAnchor;
+  using Role = Anchor::DrawRole;
+  using Batch = Anchor::Batch;
+  using Action = Anchor::Action;
+  // degenerate: draws whose model transform gives no usable camera.
+  const auto choose_from = [](std::vector<Role> roles, std::vector<std::size_t> degenerate = {}) {
+    return Anchor::choose_view(
+        roles.size(), [&](std::size_t at) { return roles[at]; },
+        [&](std::size_t at) {
+          require(roles[at] == Role::gpu_world || roles[at] == Role::gpu_object,
+                  "Shadow view asked for the camera of a draw that is not a GPU model");
+          return std::find(degenerate.begin(), degenerate.end(), at) == degenerate.end();
+        });
+  };
+
+  // The renderer's per-draw classification: unlit and sky/haze draws (any sky
+  // role, including a TL view apply_atmosphere borrowed) say nothing.
+  require(Anchor::role_for(false, 0, true, false, false) == Role::none,
+          "An unlit TL draw counted for the shadow view");
+  require(Anchor::role_for(true, 3, true, false, false) == Role::none,
+          "A haze draw with a borrowed view counted as a world receiver");
+  require(Anchor::role_for(true, 1, true, false, false) == Role::none,
+          "A sky draw counted as a world receiver");
+  require(Anchor::role_for(true, 0, true, false, false) == Role::tl_receiver,
+          "A lit TL draw did not count as a world receiver");
+  require(Anchor::role_for(true, 0, false, true, true) == Role::gpu_world,
+          "A lit GPU world draw did not count as one");
+  require(Anchor::role_for(true, 0, false, true, false) == Role::gpu_object,
+          "A lit GPU object draw did not count as one");
+
+  // View choice: a TL receiver anywhere wins; otherwise a GPU world draw
+  // before an earlier GPU object draw; sky/haze draws (none) never count.
+  auto view = choose_from({Role::gpu_object, Role::gpu_world, Role::tl_receiver});
+  require(view.batch == Batch::world && view.draw == 2, "Shadow view did not prefer the TL receiver");
+  view = choose_from({Role::gpu_object, Role::none, Role::gpu_world, Role::gpu_world});
+  require(view.batch == Batch::world && view.draw == 2,
+          "Shadow view did not prefer the first GPU world draw over an object draw");
+  view = choose_from({Role::none, Role::gpu_object, Role::gpu_object});
+  require(view.batch == Batch::objects_only && view.draw == 1,
+          "Shadow view did not take the first GPU object draw");
+  view = choose_from({Role::none, Role::none});
+  require(view.batch == Batch::no_view && view.draw == Anchor::kNoDraw,
+          "A batch of sky/haze and unlit draws gave a shadow view");
+  // A model with a degenerate transform is skipped for the next eligible one.
+  view = choose_from({Role::gpu_object, Role::gpu_object}, {0});
+  require(view.batch == Batch::objects_only && view.draw == 1,
+          "A degenerate first object draw hid a valid second one");
+  view = choose_from({Role::gpu_world, Role::gpu_object, Role::gpu_world}, {0});
+  require(view.batch == Batch::world && view.draw == 2,
+          "A degenerate first world draw hid a valid later world draw");
+  view = choose_from({Role::gpu_world, Role::gpu_object}, {0});
+  require(view.batch == Batch::objects_only && view.draw == 1,
+          "A degenerate only world draw did not fall back to the object draw");
+  view = choose_from({Role::gpu_object, Role::gpu_world}, {0, 1});
+  require(view.batch == Batch::no_view && view.draw == Anchor::kNoDraw,
+          "A batch of degenerate models gave a shadow view");
+
+  // Helper: one batch, optionally with casters in the region (map built).
+  const auto batch = [](Anchor &anchor, Batch kind, bool has_casters) {
+    anchor.begin_scene();
+    const Action action = anchor.choose(kind);
+    if (action != Action::reuse && has_casters)
+      anchor.map_built(action);
+    return action;
+  };
+
+  {  // A GPU-only view with no world batch builds from its own camera.
+    Anchor anchor;
+    require(batch(anchor, Batch::objects_only, true) == Action::build_own_view,
+            "An objects-only view without a world batch did not build its own map");
+    require(batch(anchor, Batch::no_view, false) == Action::reuse,
+            "A batch without a view did not reuse the map");
+  }
+  {  // Terrain with casters, then the main mech and the schematic: both reuse.
+    Anchor anchor;
+    require(batch(anchor, Batch::world, true) == Action::build_own_view,
+            "The world batch did not build its own map");
+    require(batch(anchor, Batch::objects_only, true) == Action::reuse,
+            "An objects-only batch replaced the world batch's map");
+    require(batch(anchor, Batch::objects_only, true) == Action::reuse,
+            "A second objects-only batch replaced the world batch's map");
+  }
+  {  // Terrain without casters: the first objects-only batch with casters
+     // builds around the world camera; later ones keep that map.
+    Anchor anchor;
+    batch(anchor, Batch::world, false);
+    require(batch(anchor, Batch::objects_only, false) == Action::build_world_view,
+            "An objects-only batch after a caster-free world did not build at the world camera");
+    require(batch(anchor, Batch::objects_only, true) == Action::build_world_view,
+            "An objects-only batch did not retry after an earlier one had no casters");
+    require(batch(anchor, Batch::objects_only, true) == Action::reuse,
+            "A later objects-only batch replaced the map built at the world camera");
+    // The next frame's terrain batch has no casters and reuses (renderer
+    // side); a new world batch starts a new world view.
+    require(batch(anchor, Batch::world, false) == Action::build_own_view,
+            "The next world batch did not take its own view");
+    require(batch(anchor, Batch::objects_only, true) == Action::build_world_view,
+            "A new world view kept the previous view's map");
+  }
+  {  // The world camera expires after kRecentScenes batches.
+    Anchor anchor;
+    batch(anchor, Batch::world, true);
+    for (unsigned scene = 1; scene <= Anchor::kRecentScenes; ++scene)
+      require(batch(anchor, Batch::no_view, false) == Action::reuse,
+              "A batch without a view did not reuse the map");
+    require(batch(anchor, Batch::objects_only, true) == Action::build_own_view,
+            "An objects-only batch reused a world view older than the reuse window");
+  }
+  {  // Within the window on the last allowed batch.
+    Anchor anchor;
+    batch(anchor, Batch::world, true);
+    for (unsigned scene = 1; scene < Anchor::kRecentScenes; ++scene)
+      batch(anchor, Batch::no_view, false);
+    require(batch(anchor, Batch::objects_only, true) == Action::reuse,
+            "An objects-only batch on the last recent scene did not reuse the world map");
+  }
+}
+
+void check_display_lighting_mode(SDL_Window *window) {
+  const auto properties = SDL_GetWindowProperties(window);
+  const auto hdr_property = SDL_PROP_WINDOW_HDR_ENABLED_BOOLEAN;
+  const bool original_hdr = SDL_GetBooleanProperty(properties, hdr_property, false);
+  for (const bool window_hdr : {false, true}) {
+    require(SDL_SetBooleanProperty(properties, hdr_property, window_hdr),
+            "Cannot set the display lighting fixture window property");
+    require(sdlfe::lighting_uses_hdr(window, sdlfe::DisplayMode::automatic) == window_hdr &&
+                sdlfe::lighting_uses_hdr(window, sdlfe::DisplayMode::hdr) &&
+                !sdlfe::lighting_uses_hdr(window, sdlfe::DisplayMode::sdr),
+            "Display lighting mode did not honor the automatic or forced choice");
+  }
+  require(SDL_SetBooleanProperty(properties, hdr_property, original_hdr),
+          "Cannot restore the display lighting fixture window property");
+}
+
+// #771: the launcher's mech normal map levels map to fixed fractions of the
+// approved bake, and only mech draws take the mech strength. Legacy and
+// cpu-reference prepared draws have no model, so the prepared_model flag must
+// select it; world and plain TL draws keep the ground strength.
+void check_mech_normal_levels() {
+  const std::pair<const char *, float> levels[] = {
+      {"off", 0.f}, {"light", 1.f / 6.f}, {"normal", 1.f / 3.f},
+      {"strong", 2.f / 3.f}, {"ultra", 1.f}};
+  for (const auto &[level, strength] : levels)
+    require(mw34::sun::mech_normal_strength(level) == strength,
+            "Mech normal map level has the wrong strength");
+  bool rejected = false;
+  try {
+    mw34::sun::mech_normal_strength("12x");
+  } catch (const std::invalid_argument &) {
+    rejected = true;
+  }
+  require(rejected, "Unknown mech normal map level was accepted");
+
+  using mw34::vkscene::Draw;
+  using mw34::vkscene::ModelInstance;
+  using mw34::vkscene::uses_mech_normals;
+  Draw prepared_tl{};
+  prepared_tl.sun_tl = std::make_shared<mw34::sun::Tl>();
+  prepared_tl.prepared_model = true;
+  require(uses_mech_normals(prepared_tl), "Prepared TL mech draw used the ground strength");
+  Draw plain_tl{};
+  plain_tl.sun_tl = std::make_shared<mw34::sun::Tl>();
+  require(!uses_mech_normals(plain_tl), "Non-prepared TL draw used the mech strength");
+  Draw world_model{};
+  auto world_instance = std::make_shared<ModelInstance>();
+  world_instance->world = true;
+  world_model.model = world_instance;
+  require(!uses_mech_normals(world_model), "World model draw used the mech strength");
+  Draw mech_model{};
+  mech_model.model = std::make_shared<ModelInstance>();
+  require(uses_mech_normals(mech_model), "GPU mech model draw used the ground strength");
+}
+
 int main(int argc, char **argv) {
+  bool fsr_probe = false;
+  std::filesystem::path fsr_sdk_folder, fsr_pin_file;
   bool geometry_check = false, ultrawide_check = false;
   bool native_wsi = false, quality_check = false, prepared_check = false, material_check = false,
        scene_bindings_check = false, pom_check = false, producer_view_check = false,
-       menu_ripple_check = false;
+       menu_ripple_check = false, lens_flare_check = false;
   sdlfe::CoreCriticalQuality quality;
   for (int i = 1; i < argc; ++i) {
     const std::string_view option(argv[i]);
@@ -3966,6 +6046,8 @@ int main(int argc, char **argv) {
       threaded_checks = true;
     else if (option == "--menu-ripple")
         menu_ripple_check = true;
+    else if (option == "--lens-flare")
+      lens_flare_check = true;
     else if (option == "--wsi")
       native_wsi = true;
     else if (option == "--prepared")
@@ -3982,15 +6064,19 @@ int main(int argc, char **argv) {
       ultrawide_check = true;
     else if (option == "--materials")
       prepared_check = material_check = true;
-    else if (option == "--quality" && i + 1 < argc) {
+    else if (option == "--fsr-probe" && i + 2 < argc) {
+      fsr_probe = true;
+      fsr_sdk_folder = argv[++i];
+      fsr_pin_file = argv[++i];
+    } else if (option == "--quality" && i + 1 < argc) {
       quality.antialiasing = argv[++i];
       quality.anisotropy = "16";
       quality_check = true;
     } else {
         std::fprintf(
             stderr, "usage: mw3ccvulkan_checks [--wsi] "
-                    "[--menu-ripple|--prepared|--materials|--scene-bindings|--producer-view|--pom] "
-                    "[--quality MODE]\n");
+                    "[--menu-ripple|--lens-flare|--prepared|--materials|--scene-bindings|--producer-view|--pom] "
+                    "[--quality MODE] [--fsr-probe <sdk folder> <pin file>]\n");
         return 1;
     }
   }
@@ -3998,17 +6084,37 @@ int main(int argc, char **argv) {
     std::fprintf(stderr, "%s\n", SDL_GetError());
     return 1;
   }
+  if (fsr_probe) {
+    int result = 1;
+#if defined(_WIN32) && defined(MW3_FIDELITYFX_SDK)
+    try {
+      result = run_fsr_probe(fsr_sdk_folder, fsr_pin_file);
+    } catch (const std::exception &error) {
+      std::fprintf(stderr, "FAIL: %s\n", error.what());
+      std::puts("FAIL FSR probe: context creation only; no dispatch");
+    }
+#else
+    std::fprintf(stderr, "mw3ccvulkan_checks was built without the FidelityFX SDK; "
+                         "configure with -DMW3_FIDELITYFX_SDK_DIR=<Kits/FidelityFX>\n");
+#endif
+    SDL_Quit();
+    return result;
+  }
   auto *window = SDL_CreateWindow("Core Critical adapter checks", 32, 32,
                                   SDL_WINDOW_HIDDEN |
                                       (native_wsi ? SDL_WINDOW_VULKAN : 0));
   int result = 0;
   try {
     check_local_light_core();
+    check_soft_sprite_edges();
     check_native_fixture_core();
     check_native_fixture_sources_core();
     check_renderer_bridge_config();
+    check_mech_normal_levels();
+    check_shadow_anchor();
     cc_mw3_re::platform::run_platform_checks();
     require(window != nullptr, SDL_GetError());
+    check_display_lighting_mode(window);
     if (native_wsi) {
       auto *invalid =
           SDL_CreateWindow("Non-Vulkan window", 32, 32, SDL_WINDOW_HIDDEN);
@@ -4081,13 +6187,18 @@ int main(int argc, char **argv) {
     const auto backend = native_wsi
                              ? sdlfe::RendererBackend::core_critical_wsi
                              : sdlfe::RendererBackend::core_critical_dxgi;
-    if (menu_ripple_check)
+    if (lens_flare_check) {
+      check_lens_flare_policy();
+      check_lens_flare_depth();
+      check_lens_flare_host(window, backend);
+    } else if (menu_ripple_check)
         check_menu_ripple_gpu(window, backend);
     else if (producer_view_check)
         check_producer_views(window, backend);
-    else if (scene_bindings_check)
+    else if (scene_bindings_check) {
+      check_hemisphere_mid_scene_flush(window, backend);
       check_scene_bindings(window, backend);
-    else if (pom_check) {
+    } else if (pom_check) {
       check_owned_rigid_capture(window, backend);
       check_parallax(window, backend);
     }
@@ -4097,6 +6208,7 @@ int main(int argc, char **argv) {
       check_radial_world_visibility();
       check_radial_model_views(window, backend);
       check_campaign_fog_color();
+      check_model_sky_eye();
       check_distance_fog(window, backend);
       check_owned_rigid_capture(window, backend);
       check_strict_geometry(window, backend);
@@ -4122,10 +6234,16 @@ int main(int argc, char **argv) {
         check_sealed_environment(window, backend);
         check_lab_preview_lighting(window, backend);
       }
+      check_16bit_texture_staging();
+      check_upload_format_matches_decode();
+      check_upload_key_formats(window, backend);
+      check_16bit_texture_storage();
+      check_texture_memory_line(window, backend);
       check_prepared(window, backend, quality, material_check);
     } else if (quality_check)
       check_quality(window, backend, quality);
     else {
+      check_hemisphere_mid_scene_flush(window, backend);
       check_local_light_gpu(window, backend);
       check_native_fixture_gpu(window, backend);
       check_scene(window, backend);

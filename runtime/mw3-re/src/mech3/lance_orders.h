@@ -27,8 +27,8 @@ LanceCalls& lance_calls();
 // 0, 1, 7, 8, 9, 12 to the selected lancemate on his contact on the player
 // (0x00469400), 3, 4, 5, 6, 10, 11 on the player's target (0x00469650),
 // through the lancemate's brain (ai::Brain::lance_order). The controls the
-// order leaves (the same ones: the command mode, order 2, and the lance
-// selection it keeps, item L4c, are not ported).
+// order leaves: the same ones, or for order 2 the command mode
+// (PocketControls, mech_pocket.h), which keeps the lance selection (item L4c1).
 MechControls* lance_dispatch(MechControls* c, int32_t order);
 
 }  // namespace mech3

@@ -68,13 +68,45 @@ public static class NativeControls
     }
 
     public static string? PrepareLaunch(string dataRoot, string writeDirectory, string gameDirectory,
-        LauncherSettings settings, Action<string> log) =>
+        LauncherSettings settings, Action<string> log, Mw3ReRuntimeContract? runtime = null) =>
         PrepareLaunch(dataRoot, writeDirectory, gameDirectory, settings, LoadSelectedProfile(dataRoot),
-            new ControllerProfiles(dataRoot).Load(), log);
+            new ControllerProfiles(dataRoot).Load(), log, runtime);
 
+    /// <param name="runtime">The staged runtime's contract; without one (older callers, tests) the runtime is
+    /// taken to read input bindings v1 only, so no lancemate or photo rows are written.</param>
     internal static string? PrepareLaunch(string dataRoot, string writeDirectory, string gameDirectory,
-        LauncherSettings settings, ControlProfile? profile, ControllerProfile controllerProfile, Action<string> log)
+        LauncherSettings settings, ControlProfile? profile, ControllerProfile controllerProfile, Action<string> log,
+        Mw3ReRuntimeContract? runtime = null)
     {
+        if (runtime?.SupportsPhotoHotkeys != true && profile != null)
+        {
+            // Old readers reserve F9/F11 in physical rows as well as rejecting HOTKEY rows.
+            var reservedCombo = profile.Bindings.Values.Any(binding => (binding.Combos ?? []).Any(combo =>
+                combo.Inputs.Any(input => input.Kind == ControlComboInputKind.Key && input.Code is 0x43 or 0x57)));
+            var reservedLancemate = runtime?.SupportsInputKeyRows == true &&
+                profile.LancemateBindings?.Values.Any(binding =>
+                    (binding.Primary & 255) is 0x43 or 0x57 || (binding.Secondary & 255) is 0x43 or 0x57) == true;
+            if (reservedCombo || reservedLancemate)
+                throw new InvalidDataException("F9/F11 input rows need a newer MW3-RE runtime. Change them in Controls or update MW3-RE.");
+        }
+        // Ours (#781): imported game-map clashes keep runtime priority, but conflicting sidecar rows
+        // would fail the reader. Check those before changing the profile's settings files.
+        if (runtime?.SupportsPhotoHotkeys == true && profile != null)
+        {
+            var hotkeys = profile.PhotoHotkeys ?? new();
+            foreach (var action in PhotoHotkeys.Actions)
+            {
+                var key = hotkeys.Get(action.Name);
+                var comboClash = profile.Bindings.Values.Any(binding =>
+                    (binding.Combos ?? []).Any(combo => PhotoHotkeys.ComboUses(combo, key)));
+                var lancemateClash = profile.LancemateBindings?.Values.Any(binding =>
+                    binding.Primary == key || binding.Secondary == key) == true;
+                if (comboClash || lancemateClash)
+                    throw new InvalidDataException("Photo keys conflict with input rows. Change them in Controls before launching.");
+            }
+            if (ControlProfiles.PhotoConflicts(profile).Count > 0)
+                log("Photo keys overlap game controls; photo keys take priority in missions. Change them in Controls.");
+        }
         var settingsPath = Path.Combine(writeDirectory, "settings.reg");
         var restorePath = Path.Combine(writeDirectory, RestoreFile);
         var settingsText = File.Exists(settingsPath) ? ReadSettings(settingsPath) : "";
@@ -93,6 +125,9 @@ public static class NativeControls
                 log("MW3-RE controls changed since the launcher applied its layout; preserved the latest in-game controls for restore.");
         }
 
+        // The layout the input bindings file is written from: with a controller profile on, its copy
+        // with every joystick button cleared, lancemates' included, so one button never does two things.
+        var inputProfile = profile;
         if (profile == null && !controllerProfile.Enabled)
         {
             if (restore != null)
@@ -125,6 +160,7 @@ public static class NativeControls
                 activePreset = ReadDefaultPreset(writeDirectory, gameDirectory);
             if (activePreset == null || !ReadAxisRows(activePreset).Any()) activePreset = DefaultAxesPreset();
             var controllerPreset = ControllerPreset(selected, controllerProfile);
+            if (controllerProfile.Enabled && profile != null) inputProfile = selected;
             if (controllerProfile.Enabled)
             {
                 _ = ExportControllerProfile(dataRoot, writeDirectory, controllerProfile);
@@ -164,18 +200,28 @@ public static class NativeControls
             log("Applied launcher key and mouse bindings to MW3-RE's per-profile controls files.");
         }
 
-        var inputPath = ExportInputBindings(writeDirectory, profile, out var bindingCount);
+        if (inputProfile?.PhotoHotkeys is { IsDefault: false } && runtime?.SupportsPhotoHotkeys != true)
+            log("Saved photo keys need a newer MW3-RE runtime; this launch keeps the runtime defaults.");
+        var inputPath = ExportInputBindings(writeDirectory, inputProfile, runtime, out var bindingCount);
         var jumpJetsState = jumpJets.HasValue ? (jumpJets.Value ? "enabled" : "disabled") : "use game setting";
         log($"Applied {bindingCount} extended MW3-RE input binding(s). MW2JJets: {jumpJetsState}.");
         PrepareJoystickSelection(writeDirectory, settings, log);
         return inputPath;
     }
 
-    private static string? ExportInputBindings(string writeDirectory, ControlProfile? profile, out int count)
+    private static string? ExportInputBindings(string writeDirectory, ControlProfile? profile,
+        Mw3ReRuntimeContract? runtime, out int count)
     {
         var path = Path.GetFullPath(Path.Combine(writeDirectory, "mw3-input.txt"));
         count = 0;
-        if (profile == null || !ControlProfiles.UsesExtendedInputBindings(profile))
+        // The lancemate select commands' rows (#693) go only to a runtime that reads them (input bindings v2),
+        // and only when they differ from the runtime's own defaults. An older runtime keeps its throttle-preset
+        // picks; the controls screen says so.
+        var lancemateRows = profile != null && runtime?.SupportsInputKeyRows == true &&
+            ControlProfiles.HasCustomLancemateKeys(profile);
+        // Ours (#781): older readers reject HOTKEY rows. Rebuild or remove the session file on every launch.
+        var photoRows = profile?.PhotoHotkeys is { IsDefault: false } && runtime?.SupportsPhotoHotkeys == true;
+        if (profile == null || !(ControlProfiles.UsesExtendedInputBindings(profile) || lancemateRows || photoRows))
         {
             PackStorage.EnsureNoLinks(path);
             PackStorage.EnsureNoLinks(path + ".previous");
@@ -206,8 +252,54 @@ public static class NativeControls
                 count++;
             }
         }
+        if (lancemateRows) count += AppendLancemateRows(text, profile.LancemateBindings!);
+        if (photoRows)
+            foreach (var action in PhotoHotkeys.Actions)
+            {
+                var key = profile.PhotoHotkeys!.Get(action.Name);
+                text.Append(CultureInfo.InvariantCulture, $"HOTKEY {action.Name} {(key >> 8) & 7} K:{key & 255:X2}\n");
+                count++;
+            }
         ControlProfiles.AtomicWrite(path, text.ToString());
         return path;
+    }
+
+    // KEY <cmd> <mods> K:<scan> for a lancemate whose keys aren't its default (KEY <cmd> NONE when it has
+    // none), JOY <cmd> <button> and MOUSE <cmd> <4-7>. A launcher key is the scan code in bits 0-7 and the
+    // modifiers in bits 8-10 (Alt, Ctrl, Shift), as the runtime's KEY row takes them.
+    private static int AppendLancemateRows(StringBuilder text, IReadOnlyDictionary<string, ControlBinding> lancemates)
+    {
+        var rows = 0;
+        foreach (var (action, index) in ControlProfiles.LancemateActions.Select((action, index) => (action, index)))
+        {
+            var binding = lancemates[action.Name];
+            var keys = new[] { binding.Primary, binding.Secondary }.Where(key => key != 0).ToArray();
+            var defaultKeys = ControlProfiles.HasOnlyDefaultLancemateKey(binding, index);
+            if (keys.Length == 0)
+            {
+                text.Append(CultureInfo.InvariantCulture, $"KEY {action.Command} NONE\n");
+                rows++;
+            }
+            else if (!defaultKeys)
+            {
+                foreach (var key in keys)
+                {
+                    text.Append(CultureInfo.InvariantCulture, $"KEY {action.Command} {(key >> 8) & 7} K:{key & 255:X2}\n");
+                    rows++;
+                }
+            }
+            if (binding.Joystick > 0)
+            {
+                text.Append(CultureInfo.InvariantCulture, $"JOY {action.Command} {binding.Joystick}\n");
+                rows++;
+            }
+            if (binding.Mouse > 3)
+            {
+                text.Append(CultureInfo.InvariantCulture, $"MOUSE {action.Command} {binding.Mouse}\n");
+                rows++;
+            }
+        }
+        return rows;
     }
 
     private static void PrepareJoystickSelection(string writeDirectory, LauncherSettings settings, Action<string> log)
@@ -239,6 +331,7 @@ public static class NativeControls
     {
         if (!controller.Enabled) return null;
         foreach (var action in ControlProfiles.Actions) selected.Bindings[action.Name].Joystick = 0;
+        foreach (var binding in selected.LancemateBindings?.Values ?? Enumerable.Empty<ControlBinding>()) binding.Joystick = 0;
 
         var axisByControl = new[] { 0, 2, 3, 1 }; // throttle, twist, pitch, turn
         var names = new[] { "Throttle", "Twist", "Pitch", "LR" };

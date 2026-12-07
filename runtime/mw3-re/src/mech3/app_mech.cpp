@@ -206,7 +206,8 @@ class WiredShade : public ShadeHooks {
     const uint32_t v = n->get<uint32_t>(0x2c) & ~0x60u;
     n->put<uint32_t>(0x2c, v | (on & 1 ? 0x60u : 0u));
   }
-  int32_t frame() override { return static_cast<int32_t>(zcls::frames().frame); }
+  // The shades take turns once a simulation step (ours, #485: the step count).
+  int32_t frame() override { return static_cast<int32_t>(zcls::frames().step); }
   void walk_callbacks(bool on) override {
     zcls::scene_walk().pre = on ? +[](zcls::Node* n) { shade_before(id(n)); } : nullptr;
     zcls::scene_walk().post = on ? +[](zcls::Node* n) { shade_after(id(n)); } : nullptr;
@@ -371,6 +372,10 @@ class WiredLaunch : public LaunchHooks {
   }
   Config* config_of(uint32_t handle) override { return static_cast<Config*>(g_w.object_of(g_w.engine, handle)); }
   Handle game_slot(Handle game) override { return h(g_w.vcall(g_w.engine, low(game), 0x34, {0})); }
+  Skin* slot_skin(Handle slot, const SkinSet& skins) override {
+    if (Skin* skin = program_selected_launch_skin(skins)) return skin;
+    return LaunchHooks::slot_skin(slot, skins);
+  }
   int32_t game_type(Handle game) override { return static_cast<int32_t>(g_w.vcall(g_w.engine, low(game), 0x2c, {})); }
   int32_t use_joystick() override { return 0; }   // keyboard and mouse
   int32_t camera_mode() override { return program_camera_option(); }  // 0x0040ce70
@@ -444,7 +449,8 @@ class WiredLaunch : public LaunchHooks {
     Mech* m = launched_mech();
     if (m && g_launch_game && g_launch_game(&g)) {
       if (!g.loadout) g.loadout = m->config;  // a debug start's game has no slot loadout: the mech's own
-      if (g.loadout) net_launch_player(*m, g.loadout->packed(), g.skin, g.unlimited_ammo, g.outside_view);
+      net_game().skin_selection = g.skin_selection;
+      if (g.loadout) net_launch_player(*m, g.loadout->packed(), g.skin, g.unlimited_ammo, g.outside_view, g.skin_choice);
     }
   }
   // The Instant Action (and multiplayer) launch's pilot save: the file opened
@@ -2885,7 +2891,11 @@ bool mech_ceiling_hit(void* mech, void* node, float out[7]) {
   if (!m || !m->head || !m->torso || !m->hip) return false;
   CollisionHit h{};
   h.hit.node = static_cast<zcls::Node*>(node);
+  // on_present runs after Mech::update clears frame_dt. Stand in for one 30 fps contact.
+  const float saved_dt = m->frame_dt;
+  m->frame_dt = 1.0f / 30.0f;
   m->ceiling_response(h);
+  m->frame_dt = saved_dt;
   out[0] = m->head->get_internal(0);
   for (int s = 0; s < 3; ++s) out[1 + s] = m->torso->get_internal(s);
   out[4] = m->hip->offset.y;  // the duck (0x004622a0)

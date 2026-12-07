@@ -1,0 +1,245 @@
+{
+  "version": 1,
+  "shares": [
+    {
+      "mech": "bastion",
+      "kind": "motion",
+      "slot": "fallf",
+      "stock": "thor_fallf"
+    },
+    {
+      "mech": "bastion",
+      "kind": "motion",
+      "slot": "fallb",
+      "stock": "thor_fallb"
+    },
+    {
+      "mech": "bastion",
+      "kind": "motion",
+      "slot": "landf",
+      "stock": "thor_landf"
+    },
+    {
+      "mech": "bastion",
+      "kind": "motion",
+      "slot": "landb",
+      "stock": "thor_landb"
+    },
+    {
+      "mech": "bastion",
+      "kind": "motion",
+      "slot": "getupf",
+      "stock": "thor_getupf"
+    },
+    {
+      "mech": "bastion",
+      "kind": "motion",
+      "slot": "getupb",
+      "stock": "thor_getupb"
+    },
+    {
+      "mech": "bastion",
+      "kind": "motion",
+      "slot": "collapser",
+      "stock": "thor_collapser"
+    },
+    {
+      "mech": "bastion",
+      "kind": "effect",
+      "slot": "disable",
+      "stock": "thor_disable"
+    },
+    {
+      "mech": "bastion",
+      "kind": "effect",
+      "slot": "destroy",
+      "stock": "thor_destroy"
+    },
+    {
+      "mech": "bastion",
+      "kind": "effect",
+      "slot": "fwd_disable",
+      "stock": "thor_fwd_disable"
+    },
+    {
+      "mech": "bastion",
+      "kind": "effect",
+      "slot": "back_disable",
+      "stock": "thor_back_disable"
+    },
+    {
+      "mech": "bastion",
+      "kind": "effect",
+      "slot": "mdisable",
+      "stock": "thor_mdisable"
+    },
+    {
+      "mech": "bastion",
+      "kind": "effect",
+      "slot": "mdestroy",
+      "stock": "thor_mdestroy"
+    },
+    {
+      "mech": "bastion",
+      "kind": "effect",
+      "slot": "fwd_mdisable",
+      "stock": "thor_fwd_mdisable"
+    },
+    {
+      "mech": "bastion",
+      "kind": "effect",
+      "slot": "back_mdisable",
+      "stock": "thor_back_mdisable"
+    },
+    {
+      "mech": "bastion",
+      "kind": "effect",
+      "slot": "landing_effects",
+      "stock": "thor_landing_effects"
+    },
+    {
+      "mech": "bastion",
+      "kind": "effect",
+      "slot": "lthigh_destroy",
+      "stock": "thor_lthigh_destroy"
+    },
+    {
+      "mech": "bastion",
+      "kind": "effect",
+      "slot": "lthigh_detach",
+      "stock": "thor_lthigh_detach"
+    },
+    {
+      "mech": "bastion",
+      "kind": "effect",
+      "slot": "lthigh_stub",
+      "stock": "thor_lthigh_stub"
+    },
+    {
+      "mech": "bastion",
+      "kind": "effect",
+      "slot": "lthigh_mdestroy",
+      "stock": "thor_lthigh_mdestroy"
+    },
+    {
+      "mech": "bastion",
+      "kind": "effect",
+      "slot": "lthigh_mdetach",
+      "stock": "thor_lthigh_mdetach"
+    },
+    {
+      "mech": "bastion",
+      "kind": "effect",
+      "slot": "lthigh_mstub",
+      "stock": "thor_lthigh_mstub"
+    },
+    {
+      "mech": "bastion",
+      "kind": "effect",
+      "slot": "rthigh_destroy",
+      "stock": "thor_rthigh_destroy"
+    },
+    {
+      "mech": "bastion",
+      "kind": "effect",
+      "slot": "rthigh_detach",
+      "stock": "thor_rthigh_detach"
+    },
+    {
+      "mech": "bastion",
+      "kind": "effect",
+      "slot": "rthigh_stub",
+      "stock": "thor_rthigh_stub"
+    },
+    {
+      "mech": "bastion",
+      "kind": "effect",
+      "slot": "rthigh_mdestroy",
+      "stock": "thor_rthigh_mdestroy"
+    },
+    {
+      "mech": "bastion",
+      "kind": "effect",
+      "slot": "rthigh_mdetach",
+      "stock": "thor_rthigh_mdetach"
+    },
+    {
+      "mech": "bastion",
+      "kind": "effect",
+      "slot": "rthigh_mstub",
+      "stock": "thor_rthigh_mstub"
+    },
+    {
+      "mech": "bastion",
+      "kind": "effect",
+      "slot": "larm_destroy",
+      "stock": "thor_larm_destroy"
+    },
+    {
+      "mech": "bastion",
+      "kind": "effect",
+      "slot": "larm_detach",
+      "stock": "thor_larm_detach"
+    },
+    {
+      "mech": "bastion",
+      "kind": "effect",
+      "slot": "larm_stub",
+      "stock": "thor_larm_stub"
+    },
+    {
+      "mech": "bastion",
+      "kind": "effect",
+      "slot": "larm_mdestroy",
+      "stock": "thor_larm_mdestroy"
+    },
+    {
+      "mech": "bastion",
+      "kind": "effect",
+      "slot": "larm_mdetach",
+      "stock": "thor_larm_mdetach"
+    },
+    {
+      "mech": "bastion",
+      "kind": "effect",
+      "slot": "larm_mstub",
+      "stock": "thor_larm_mstub"
+    },
+    {
+      "mech": "bastion",
+      "kind": "effect",
+      "slot": "rarm_destroy",
+      "stock": "thor_rarm_destroy"
+    },
+    {
+      "mech": "bastion",
+      "kind": "effect",
+      "slot": "rarm_detach",
+      "stock": "thor_rarm_detach"
+    },
+    {
+      "mech": "bastion",
+      "kind": "effect",
+      "slot": "rarm_stub",
+      "stock": "thor_rarm_stub"
+    },
+    {
+      "mech": "bastion",
+      "kind": "effect",
+      "slot": "rarm_mdestroy",
+      "stock": "thor_rarm_mdestroy"
+    },
+    {
+      "mech": "bastion",
+      "kind": "effect",
+      "slot": "rarm_mdetach",
+      "stock": "thor_rarm_mdetach"
+    },
+    {
+      "mech": "bastion",
+      "kind": "effect",
+      "slot": "rarm_mstub",
+      "stock": "thor_rarm_mstub"
+    }
+  ]
+}

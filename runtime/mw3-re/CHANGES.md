@@ -30,6 +30,7 @@ it is clear what the designers meant.
 - **All of mission 1's ocean scrolls.** One water surface was left still by a misspelt word in the world's script. Always on.
 - **The Small Pulse Laser has its muzzle flash.** Its weapon data named a flash no mission has, so it fired with none; it now shows the Small Laser's blue flash, as every other laser uses its size's colour.
 - **Typing in the cheat box or the chat no longer moves your view.** A key you type into a box still counted for the game when you let it go after pressing Enter, as you do when typing fast; L is the hold-to-look key, so "operation cwal" left the mouse turning the torso instead of moving the reticle. Keys typed into a box are the box's now.
+- **Lancemates have their own select keys.** In the lance command panel (F11) the original picked lancemates with the throttle preset keys, so moving the throttle presets to other keys silently stopped 1 to 4 from picking anyone. The launcher's controls now list "Select lancemate 1" to "4", on 1 to 4 by default; they pick in the panel whatever the throttle keys are, and the throttle presets and weapon group keys do nothing there. They are set in the launcher, not on the game's own controls screen. Always on.
 - **Artemis works in a side torso.** The rebuild looked for Artemis on the torso as one piece, so a launcher and its Artemis in the same side torso (some stock mechs have them there) never got it. Now, as in the original, a locked shot from that launcher tracks at double rate and hugs the ground.
 
 - **Difficulty sets the damage your side takes again.** The rebuild read the setting but never passed that part on, so every level played like High: you took full damage even on Medium. Now, as in the original, you and your allies take 40% on Low, 70% on Medium and 100% on High (not in multiplayer). This is not behind the bug-fix switch, because it restores the original. On Low the screen's heat haze is back to the original's rule too, from the same setting.
@@ -194,6 +195,8 @@ unusual happens.
 - The rain's and snow's very first frame no longer draws its streaks from unset sizes (it used the screen's size from the second frame on anyway).
 - A picture the menus or the HUD let go of twice is no longer freed twice (which could crash); the rebuild reports it instead.
 - Keypad 0 (the zoom lock) no longer crashes when the mech you are looking at has no HUD; it does nothing then.
+- Opening or closing the zoom view at the edge of the screen no longer ends the game on the Core Critical renderer with dynamic lighting on; for that one frame the zoom view simply draws nothing.
+- A model or texture that doesn't fit in video memory during a mission no longer ends the game on the Core Critical renderer: textures and models not used for a few seconds are freed, and anything that still doesn't fit shows plain or missing for a moment until there's room. The game's log records the video memory figures when it happens.
 - A script that cycles the textures of a model with no material, or turns a scroll off, no longer crashes (neither happens with the shipped scripts).
 - A mission script command that changes an object's model (its colour, priority, facade, back faces, morph or world textures) after the object was not found now does nothing. The original went on with the last object's model, which after a second mission could be one already freed.
 - An edited debriefing dialog missing its buttons' help, its title's, its lance cards' or its rank's lines no longer crashes.
@@ -401,6 +404,7 @@ These change how the game talks to the computer, not how it plays.
 
 - On Windows the game can be installed, and keep its data, in a folder whose name has any letters, and it works for a Windows user name with accents (Windows 10 version 1903 or later; before that, it says so and asks for plain English letters). A pilot or file name with accents from an earlier version of the rebuild is put right at the next start.
 - The graphics options no longer offer the software renderer, which the rebuild does not have: the video device list shows your graphics card only, and a setting saved by the original or an older rebuild that chose software starts on the card.
+- On the Core Critical renderer, textures that hold the original's 16-bit colors are kept at 16 bits on the graphics card, as the 1999 game kept them, instead of being padded to 32 bits, so the high-resolution texture packs take much less video memory. The picture looks the same: each color is within one step of 256 of before. The game's log says how much video memory each kind of texture takes after each mission loads.
 - **Gamepads work as they did on Windows.** A modern pad's sticks, triggers
   and buttons arrive in the order the game knew from Windows: the left stick
   steers and walks, the triggers are the throttle, the right stick looks.

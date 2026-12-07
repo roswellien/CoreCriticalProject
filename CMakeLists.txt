@@ -132,6 +132,10 @@ if(BUILD_TESTING)
     endif()
 
     find_package(Python3 3.11 REQUIRED COMPONENTS Interpreter)
+    add_test(NAME firepoint_studio
+        COMMAND "${Python3_EXECUTABLE}" -B -m unittest discover
+            -s games/mw3/mod-tools/muzzle-marker-studio/tests -p test_firepoint_pack.py -v)
+    set_tests_properties(firepoint_studio PROPERTIES WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}")
     add_test(NAME installed_runtime_preparation
         COMMAND "${Python3_EXECUTABLE}" -B
             "${PROJECT_SOURCE_DIR}/tools/remaster-launcher/test_installed_runtime.py")
@@ -144,9 +148,18 @@ if(BUILD_TESTING)
     add_test(NAME surface_materials_python
         COMMAND "${Python3_EXECUTABLE}" -B -m unittest discover -s tools/remaster-launcher -p test_surface_materials.py -v)
     set_tests_properties(surface_materials_python PROPERTIES WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}")
+    add_test(NAME generate_surface_heights_python
+        COMMAND "${Python3_EXECUTABLE}" -B -m unittest discover -s tools/remaster-launcher -p test_generate_surface_heights.py -v)
+    set_tests_properties(generate_surface_heights_python PROPERTIES WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}")
     add_test(NAME mw3_re_launch_plan_python
         COMMAND "${Python3_EXECUTABLE}" -B -m unittest discover -s tools/remaster-launcher -p test_mw3_re_launch.py -v)
     set_tests_properties(mw3_re_launch_plan_python PROPERTIES WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}")
+    add_test(NAME arena_benchmark_launcher_python
+        COMMAND "${Python3_EXECUTABLE}" -B -m unittest discover -s tools/benchmark -p test_run.py)
+    set_tests_properties(arena_benchmark_launcher_python PROPERTIES WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}")
+    add_test(NAME arena_benchmark_tools_python
+        COMMAND "${Python3_EXECUTABLE}" -B -m unittest discover -s tools/benchmark/tests -v)
+    set_tests_properties(arena_benchmark_tools_python PROPERTIES WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}")
     add_test(NAME owned_visuals_python
         COMMAND "${Python3_EXECUTABLE}" -B -m unittest discover -s tools/remaster-launcher -p "test_owned*.py" -v)
     set_tests_properties(owned_visuals_python PROPERTIES WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}")
@@ -156,6 +169,21 @@ if(BUILD_TESTING)
     add_test(NAME release_and_mod_tools
         COMMAND "${Python3_EXECUTABLE}" -B -m unittest discover -s tests -p test_release_tools.py -v)
     set_tests_properties(release_and_mod_tools PROPERTIES WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}")
+    # Always exercise dedicated-builder refusal without original assets. The
+    # positive native matrix additionally runs when its explicit stock/runtime
+    # environment inputs are supplied by a qualified local test run.
+    add_test(NAME complete_mech_source_builder
+        COMMAND "${Python3_EXECUTABLE}" -B -m unittest discover
+            -s games/mw3/mod-tools/tests -p test_complete_mech_builder.py -v)
+    set_tests_properties(complete_mech_source_builder PROPERTIES WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}")
+    add_test(NAME mech_model_tools
+        COMMAND "${Python3_EXECUTABLE}" -B -m unittest discover
+            -s games/mw3/mod-tools/tests -p "test_mech_*.py" -v)
+    set_tests_properties(mech_model_tools PROPERTIES WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}")
+    add_test(NAME skin_builder
+        COMMAND "${Python3_EXECUTABLE}" -B -m unittest discover
+            -s games/mw3/mod-tools/tests -p test_skin_builder.py -v)
+    set_tests_properties(skin_builder PROPERTIES WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}")
     add_test(NAME pirates_moon_target_isolation
         COMMAND "${Python3_EXECUTABLE}" -B -m unittest discover -s tests -p test_pirates_moon.py -v)
     set_tests_properties(pirates_moon_target_isolation PROPERTIES WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}")

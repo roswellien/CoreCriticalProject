@@ -27,6 +27,11 @@ struct Range {
     std::uint32_t material_slot{};
 };
 
+struct PolygonSpan {
+    std::uint32_t end_index{};
+    bool even_strip{};
+};
+
 struct Resource {
     std::uint64_t identity{};
     std::uint32_t source_vertices{};
@@ -41,6 +46,8 @@ struct Resource {
     std::vector<Vertex> vertices;
     std::vector<std::uint32_t> indices;
     std::vector<Range> ranges;
+    // Draw ranges can merge adjacent polygons. Keep their boundaries in source order.
+    std::vector<PolygonSpan> polygon_spans;
 };
 
 // Borrowed registration inputs are consumed synchronously, once per resource

@@ -1,0 +1,275 @@
+{
+  "version": 1,
+  "shares": [
+    {
+      "mech": "hatamoto",
+      "kind": "motion",
+      "slot": "fallf",
+      "stock": "orion_fallf"
+    },
+    {
+      "mech": "hatamoto",
+      "kind": "motion",
+      "slot": "fallb",
+      "stock": "orion_fallb"
+    },
+    {
+      "mech": "hatamoto",
+      "kind": "motion",
+      "slot": "landf",
+      "stock": "orion_landf"
+    },
+    {
+      "mech": "hatamoto",
+      "kind": "motion",
+      "slot": "landb",
+      "stock": "orion_landb"
+    },
+    {
+      "mech": "hatamoto",
+      "kind": "motion",
+      "slot": "getupf",
+      "stock": "orion_getupf"
+    },
+    {
+      "mech": "hatamoto",
+      "kind": "motion",
+      "slot": "getupb",
+      "stock": "orion_getupb"
+    },
+    {
+      "mech": "hatamoto",
+      "kind": "motion",
+      "slot": "collapser",
+      "stock": "orion_collapser"
+    },
+    {
+      "mech": "hatamoto",
+      "kind": "effect",
+      "slot": "disable",
+      "stock": "orion_disable"
+    },
+    {
+      "mech": "hatamoto",
+      "kind": "effect",
+      "slot": "destroy",
+      "stock": "orion_destroy"
+    },
+    {
+      "mech": "hatamoto",
+      "kind": "effect",
+      "slot": "fwd_disable",
+      "stock": "orion_fwd_disable"
+    },
+    {
+      "mech": "hatamoto",
+      "kind": "effect",
+      "slot": "back_disable",
+      "stock": "orion_back_disable"
+    },
+    {
+      "mech": "hatamoto",
+      "kind": "effect",
+      "slot": "mdisable",
+      "stock": "orion_mdisable"
+    },
+    {
+      "mech": "hatamoto",
+      "kind": "effect",
+      "slot": "mdestroy",
+      "stock": "orion_mdestroy"
+    },
+    {
+      "mech": "hatamoto",
+      "kind": "effect",
+      "slot": "fwd_mdisable",
+      "stock": "orion_fwd_mdisable"
+    },
+    {
+      "mech": "hatamoto",
+      "kind": "effect",
+      "slot": "back_mdisable",
+      "stock": "orion_back_mdisable"
+    },
+    {
+      "mech": "hatamoto",
+      "kind": "effect",
+      "slot": "landing_effects",
+      "stock": "orion_landing_effects"
+    },
+    {
+      "mech": "hatamoto",
+      "kind": "effect",
+      "slot": "lthigh_destroy",
+      "stock": "orion_lthigh_destroy"
+    },
+    {
+      "mech": "hatamoto",
+      "kind": "effect",
+      "slot": "lthigh_detach",
+      "stock": "orion_lthigh_detach"
+    },
+    {
+      "mech": "hatamoto",
+      "kind": "effect",
+      "slot": "lthigh_stub",
+      "stock": "orion_lthigh_stub"
+    },
+    {
+      "mech": "hatamoto",
+      "kind": "effect",
+      "slot": "lthigh_mdestroy",
+      "stock": "orion_lthigh_mdestroy"
+    },
+    {
+      "mech": "hatamoto",
+      "kind": "effect",
+      "slot": "lthigh_mdetach",
+      "stock": "orion_lthigh_mdetach"
+    },
+    {
+      "mech": "hatamoto",
+      "kind": "effect",
+      "slot": "lthigh_mstub",
+      "stock": "orion_lthigh_mstub"
+    },
+    {
+      "mech": "hatamoto",
+      "kind": "effect",
+      "slot": "rthigh_destroy",
+      "stock": "orion_rthigh_destroy"
+    },
+    {
+      "mech": "hatamoto",
+      "kind": "effect",
+      "slot": "rthigh_detach",
+      "stock": "orion_rthigh_detach"
+    },
+    {
+      "mech": "hatamoto",
+      "kind": "effect",
+      "slot": "rthigh_stub",
+      "stock": "orion_rthigh_stub"
+    },
+    {
+      "mech": "hatamoto",
+      "kind": "effect",
+      "slot": "rthigh_mdestroy",
+      "stock": "orion_rthigh_mdestroy"
+    },
+    {
+      "mech": "hatamoto",
+      "kind": "effect",
+      "slot": "rthigh_mdetach",
+      "stock": "orion_rthigh_mdetach"
+    },
+    {
+      "mech": "hatamoto",
+      "kind": "effect",
+      "slot": "rthigh_mstub",
+      "stock": "orion_rthigh_mstub"
+    },
+    {
+      "mech": "hatamoto",
+      "kind": "effect",
+      "slot": "larm_destroy",
+      "stock": "orion_larm_destroy"
+    },
+    {
+      "mech": "hatamoto",
+      "kind": "effect",
+      "slot": "larm_detach",
+      "stock": "orion_larm_detach"
+    },
+    {
+      "mech": "hatamoto",
+      "kind": "effect",
+      "slot": "larm_stub",
+      "stock": "orion_larm_stub"
+    },
+    {
+      "mech": "hatamoto",
+      "kind": "effect",
+      "slot": "larm_mdestroy",
+      "stock": "orion_larm_mdestroy"
+    },
+    {
+      "mech": "hatamoto",
+      "kind": "effect",
+      "slot": "larm_mdetach",
+      "stock": "orion_larm_mdetach"
+    },
+    {
+      "mech": "hatamoto",
+      "kind": "effect",
+      "slot": "larm_mstub",
+      "stock": "orion_larm_mstub"
+    },
+    {
+      "mech": "hatamoto",
+      "kind": "effect",
+      "slot": "rarm_destroy",
+      "stock": "orion_rarm_destroy"
+    },
+    {
+      "mech": "hatamoto",
+      "kind": "effect",
+      "slot": "rarm_detach",
+      "stock": "orion_rarm_detach"
+    },
+    {
+      "mech": "hatamoto",
+      "kind": "effect",
+      "slot": "rarm_stub",
+      "stock": "orion_rarm_stub"
+    },
+    {
+      "mech": "hatamoto",
+      "kind": "effect",
+      "slot": "rarm_mdestroy",
+      "stock": "orion_rarm_mdestroy"
+    },
+    {
+      "mech": "hatamoto",
+      "kind": "effect",
+      "slot": "rarm_mdetach",
+      "stock": "orion_rarm_mdetach"
+    },
+    {
+      "mech": "hatamoto",
+      "kind": "effect",
+      "slot": "rarm_mstub",
+      "stock": "orion_rarm_mstub"
+    },
+    {
+      "mech": "hatamoto",
+      "kind": "voice",
+      "slot": "model",
+      "stock": "mech_orion"
+    },
+    {
+      "mech": "hatamoto",
+      "kind": "icon",
+      "slot": "red",
+      "stock": "icon_orion_red"
+    },
+    {
+      "mech": "hatamoto",
+      "kind": "icon",
+      "slot": "green",
+      "stock": "icon_orion_green"
+    },
+    {
+      "mech": "hatamoto",
+      "kind": "icon",
+      "slot": "yellow",
+      "stock": "icon_orion_yellow"
+    },
+    {
+      "mech": "hatamoto",
+      "kind": "icon",
+      "slot": "grey",
+      "stock": "icon_orion_grey"
+    }
+  ]
+}

@@ -1,7 +1,11 @@
+import { validateHeader } from "../_lib/crash-report-header.js";
+import { LOG_LABELS, LOG_ORDER } from "../_lib/crash-report-logs.js";
+
 const MAX_REQUEST_BYTES = 256 * 1024;
 const MAX_ISSUE_BODY_CHARS = 48_000;
 const MAX_ISSUE_REPORT_CHARS = 20_000;
 const MAX_FULL_LOG_REPEATS = 3;
+const MAX_QUOTED_PATH_CHARS = 4096;
 const DEFAULT_DAILY_ISSUE_LIMIT = 20;
 const ARCHIVE_SAVE_FAILED_LOG =
     "Crash report archive save to table crash_report_archive failed; check that website/migrations/0002_crash_report_archive.sql is applied:";
@@ -15,23 +19,338 @@ const GENERIC_FAILURES = [
 
 const MIN_INT32 = -2_147_483_648;
 const MAX_INT32 = 2_147_483_647;
-const LOG_ORDER = ["native_crash", "native_run", "native_stderr", "launcher", "native_stdout"];
 
 // Only the legacy host fault record may retain a module basename and numeric suffix.
 const NATIVE_MODULE_SUFFIX_LINE =
     /^(HOST EXCEPTION (?:0x)?[0-9a-f]{1,8} at )((?:[A-Z]:[\\/]|\\\\)[^\r\n\t"<>|:]{1,1024}?)(\.(?:exe|dll)[ \t]*\+0x[0-9a-f]{1,16}(?: \(access [0-9]+ address (?:0x)?[0-9a-f]{1,16}\))?)(?=\r?$)/gim;
 
-function redactPaths(value) {
-    return value
-        .replace(NATIVE_MODULE_SUFFIX_LINE, (_full, prefix, pathPart, suffix) => {
-            const token = pathPart.startsWith("\\\\") ? "<network-path>" : "<local-path>";
-            const lastSep = Math.max(pathPart.lastIndexOf("\\"), pathPart.lastIndexOf("/"));
-            const stem = lastSep >= 0 ? pathPart.slice(lastSep + 1) : pathPart;
-            if (/^[A-Za-z0-9._-]{1,64}$/.test(stem)) {
-                return `${prefix}${token}/${stem}${suffix}`;
+const OPENING_QUOTE_DELIMITERS = new Set(["(", "[", "{", "=", ",", ";", ":", '"', "`", "<"]);
+const CLOSING_QUOTE_DELIMITERS = new Set([
+    ".",
+    ",",
+    ";",
+    ":",
+    "!",
+    "?",
+    ")",
+    "]",
+    "}",
+    '"',
+    "`",
+    ">",
+]);
+const DISALLOWED_PATH_CHARS = new Set(["\r", "\n", "\t", '"', "<", ">", "|"]);
+const TRAILING_WORD_STOP_CHARS = new Set([
+    "/",
+    "\\",
+    ":",
+    "=",
+    "(",
+    "[",
+    "{",
+    ",",
+    ";",
+    "!",
+    "?",
+    '"',
+    "`",
+]);
+const CONTINUATION_AFTER_CHARS = new Set([" ", ".", ",", ";", "!", "?", ")", "]"]);
+const EXT_DISALLOWED_FOLLOWERS = new Set(["'", "=", ":", ")", "]", "}", '"', "`", ">"]);
+
+function isWhiteSpace(c) {
+    return /\s/.test(c);
+}
+
+function isAsciiLetter(c) {
+    const code = c.charCodeAt(0);
+    return (code >= 65 && code <= 90) || (code >= 97 && code <= 122);
+}
+
+function isAsciiLetterOrDigit(c) {
+    const code = c.charCodeAt(0);
+    return (code >= 65 && code <= 90) || (code >= 97 && code <= 122) || (code >= 48 && code <= 57);
+}
+
+function isDrivePathStart(text, start) {
+    return (
+        start + 2 < text.length &&
+        isAsciiLetter(text[start]) &&
+        text[start + 1] === ":" &&
+        (text[start + 2] === "\\" || text[start + 2] === "/")
+    );
+}
+
+function isUncPathStart(text, start) {
+    return (
+        start + 2 < text.length &&
+        text[start] === "\\" &&
+        text[start + 1] === "\\" &&
+        !DISALLOWED_PATH_CHARS.has(text[start + 2]) &&
+        text[start + 2] !== "'"
+    );
+}
+
+function isQuotedPathOpeningBoundary(text, quoteIndex) {
+    if (quoteIndex === 0) return true;
+    const prev = text[quoteIndex - 1];
+    return isWhiteSpace(prev) || OPENING_QUOTE_DELIMITERS.has(prev);
+}
+
+function isQuotedPathClosingBoundary(text, quoteIndex) {
+    if (quoteIndex + 1 >= text.length) return true;
+    const next = text[quoteIndex + 1];
+    return isWhiteSpace(next) || CLOSING_QUOTE_DELIMITERS.has(next);
+}
+
+function hasFileExtension(text, segmentStart, segmentEnd) {
+    let lastDot = -1;
+    for (let i = segmentEnd - 1; i >= segmentStart; i--) {
+        if (text[i] === ".") {
+            lastDot = i;
+            break;
+        }
+    }
+    if (lastDot <= segmentStart || lastDot >= segmentEnd - 1) return false;
+    const extLength = segmentEnd - lastDot - 1;
+    if (extLength > 8) return false;
+    let hasLetter = false;
+    for (let i = lastDot + 1; i < segmentEnd; i++) {
+        const c = text[i];
+        if (!isAsciiLetterOrDigit(c)) return false;
+        if (isAsciiLetter(c)) hasLetter = true;
+    }
+    return hasLetter;
+}
+
+function isMixedForwardSlashContinuation(text, lastSlash, end, slashCount) {
+    if (slashCount <= 0 || lastSlash + 1 >= end) return false;
+    if (hasFileExtension(text, lastSlash + 1, end)) return true;
+    if (slashCount < 2) return false;
+    for (let i = lastSlash + 1; i < end; i++) {
+        if (isWhiteSpace(text[i])) return false;
+    }
+    return true;
+}
+
+function findContinuationClosingQuote(
+    text,
+    start,
+    expectedSeparator,
+    requirePathSeparator,
+    allowWhitespace,
+    scanLimit,
+) {
+    let sawSeparator = false;
+    let forwardSlashCount = 0;
+    let lastForwardSlash = -1;
+    for (let i = start; i < scanLimit; i++) {
+        const c = text[i];
+        if (DISALLOWED_PATH_CHARS.has(c) || c === ":") return -1;
+        if (!allowWhitespace && isWhiteSpace(c)) return -1;
+        if (c === expectedSeparator || c === "\\") {
+            sawSeparator = true;
+        } else if (c === "/") {
+            forwardSlashCount++;
+            lastForwardSlash = i;
+        }
+        if (c !== "'") continue;
+
+        if (isQuotedPathClosingBoundary(text, i)) {
+            if (!requirePathSeparator || sawSeparator) return i;
+            return isMixedForwardSlashContinuation(text, lastForwardSlash, i, forwardSlashCount)
+                ? i
+                : -1;
+        }
+
+        // An opening quote after a delimiter starts a separate quoted token,
+        // not a continuation.
+        if (isQuotedPathOpeningBoundary(text, i)) return -1;
+    }
+    return -1;
+}
+
+function scanSingleTrailingWordQuote(text, start, scanLimit) {
+    if (start >= scanLimit) return -1;
+    let length = 0;
+    for (let i = start; i < scanLimit; i++) {
+        const c = text[i];
+        if (DISALLOWED_PATH_CHARS.has(c) || isWhiteSpace(c)) return -1;
+        if (TRAILING_WORD_STOP_CHARS.has(c)) return -1;
+        if (c === "'") {
+            if (!isQuotedPathClosingBoundary(text, i)) {
+                length++;
+                continue;
             }
-            return `${prefix}${token}${suffix}`;
-        })
+            return length > 0 ? i : -1;
+        }
+        length++;
+    }
+    return -1;
+}
+
+// Keep scanning past apostrophes followed by whitespace or punctuation inside a path
+// (such as "Players' Choice\mw3.exe" or "v1'.txt") without crossing into another quoted token.
+function continuePastInternalApostrophe(text, quoteIndex, expectedSeparator, scanLimit) {
+    if (quoteIndex + 1 >= scanLimit) return -1;
+
+    const after = text[quoteIndex + 1];
+    if (CONTINUATION_AFTER_CHARS.has(after)) {
+        const candidate = findContinuationClosingQuote(
+            text,
+            quoteIndex + 1,
+            expectedSeparator,
+            true,
+            true,
+            scanLimit,
+        );
+        if (candidate >= 0) return candidate;
+    }
+
+    if (
+        (after === "." || after === ",") &&
+        quoteIndex + 2 < scanLimit &&
+        !isWhiteSpace(text[quoteIndex + 2]) &&
+        !EXT_DISALLOWED_FOLLOWERS.has(text[quoteIndex + 2])
+    ) {
+        const candidate = findContinuationClosingQuote(
+            text,
+            quoteIndex + 2,
+            expectedSeparator,
+            false,
+            false,
+            scanLimit,
+        );
+        if (candidate >= 0) return candidate;
+    }
+
+    if (after === " ") {
+        const componentEnd = scanSingleTrailingWordQuote(text, quoteIndex + 2, scanLimit);
+        if (componentEnd >= 0) return componentEnd;
+    }
+
+    return -1;
+}
+
+function findSingleQuotedPathClose(
+    text,
+    pathStart,
+    initialScanIndex,
+    expectedSeparator,
+    scannedNoCloseUntil,
+) {
+    const scanLimit = Math.min(text.length, pathStart + MAX_QUOTED_PATH_CHARS);
+    let index = Math.max(initialScanIndex, scannedNoCloseUntil);
+    while (index < scanLimit) {
+        const c = text[index];
+        if (DISALLOWED_PATH_CHARS.has(c)) {
+            return { closeQuote: -1, noCloseBefore: index, scannedNoCloseUntil: index };
+        }
+        if (c !== "'") {
+            index++;
+            continue;
+        }
+
+        if (!isQuotedPathClosingBoundary(text, index)) {
+            index++;
+            continue;
+        }
+
+        // Extend continuation lookahead past scanLimit so an apostrophe near the
+        // 4096-char boundary cannot truncate a following valid quoted path mid-segment.
+        let closeQuote = index;
+        while (true) {
+            const continuationLimit = Math.min(text.length, closeQuote + MAX_QUOTED_PATH_CHARS);
+            const continuedQuote = continuePastInternalApostrophe(
+                text,
+                closeQuote,
+                expectedSeparator,
+                continuationLimit,
+            );
+            if (continuedQuote < 0) {
+                return { closeQuote, noCloseBefore: -1, scannedNoCloseUntil: -1 };
+            }
+            closeQuote = continuedQuote;
+        }
+    }
+
+    return {
+        closeQuote: -1,
+        noCloseBefore: scanLimit === text.length ? text.length : -1,
+        scannedNoCloseUntil: scanLimit,
+    };
+}
+
+function scrubSingleQuotedPaths(text) {
+    const parts = [];
+    let copyFrom = 0;
+    let index = 0;
+    let noCloseBefore = -1;
+    let scannedNoCloseUntil = -1;
+    while (index < text.length) {
+        if (text[index] !== "'" || !isQuotedPathOpeningBoundary(text, index)) {
+            index++;
+            continue;
+        }
+
+        const pathStart = index + 1;
+        let replacement = null;
+        let expectedSeparator = "\\";
+        if (isDrivePathStart(text, pathStart)) {
+            replacement = "'<local-path>'";
+            expectedSeparator = text[pathStart + 2] === "/" ? "/" : "\\";
+        } else if (isUncPathStart(text, pathStart)) {
+            replacement = "'<network-path>'";
+        }
+
+        if (replacement === null) {
+            index++;
+            continue;
+        }
+
+        if (pathStart < noCloseBefore) {
+            index++;
+            continue;
+        }
+
+        const result = findSingleQuotedPathClose(
+            text,
+            pathStart,
+            pathStart + 3,
+            expectedSeparator,
+            scannedNoCloseUntil,
+        );
+        if (result.closeQuote < 0) {
+            if (result.noCloseBefore > noCloseBefore) noCloseBefore = result.noCloseBefore;
+            if (result.scannedNoCloseUntil > scannedNoCloseUntil) {
+                scannedNoCloseUntil = result.scannedNoCloseUntil;
+            }
+            index++;
+            continue;
+        }
+
+        parts.push(text.slice(copyFrom, index), replacement);
+        copyFrom = result.closeQuote + 1;
+        index = copyFrom;
+    }
+
+    if (parts.length === 0) return text;
+    parts.push(text.slice(copyFrom));
+    return parts.join("");
+}
+
+function redactPaths(value) {
+    let text = value.replace(NATIVE_MODULE_SUFFIX_LINE, (_full, prefix, pathPart, suffix) => {
+        const token = pathPart.startsWith("\\\\") ? "<network-path>" : "<local-path>";
+        const lastSep = Math.max(pathPart.lastIndexOf("\\"), pathPart.lastIndexOf("/"));
+        const stem = lastSep >= 0 ? pathPart.slice(lastSep + 1) : pathPart;
+        if (/^[A-Za-z0-9._-]{1,64}$/.test(stem)) {
+            return `${prefix}${token}/${stem}${suffix}`;
+        }
+        return `${prefix}${token}${suffix}`;
+    });
+    text = scrubSingleQuotedPaths(text);
+    return text
         .replace(/(?<![A-Za-z0-9])[A-Za-z]:[\\/][^\r\n\t"<>|]*/g, "<local-path>")
         .replace(/\\\\[^\r\n\t"<>|]+/g, "<network-path>");
 }
@@ -171,7 +490,6 @@ function validateReport(report) {
         report.mode.trim().length === 0 ||
         report.mode.length > 80 ||
         !Number.isInteger(report.exit_code) ||
-        report.exit_code === 0 ||
         report.exit_code < MIN_INT32 ||
         report.exit_code > MAX_INT32 ||
         !report.logs ||
@@ -213,8 +531,20 @@ function validateReport(report) {
         const value = report.logs[name];
         if (value !== undefined && typeof value !== "string")
             throw new Error("The crash report logs are invalid.");
-        if (value) logs[name] = redactPaths(value.slice(-64 * 1024));
+        if (value)
+            logs[name] = redactPaths(cutLog(name, value, 64 * 1024, "fit the report size limit"));
     }
+    // A clean exit is only worth a report when the game logged problems during play;
+    // without them it would be noise in the crash-report repository. The problems log
+    // also holds the setup header (level I), so it must carry at least one warning or
+    // error line in the game's stamped form, "[<seconds>] W|E <text>". Checked on the log
+    // as sent, since the 64 KB cut above may drop the middle where that line is.
+    const sentProblems = report.logs.native_problems;
+    const hasProblems =
+        typeof sentProblems === "string" &&
+        /^\[[0-9]{1,9}(?:\.[0-9]{1,6})?\] [WE](?: |$)/m.test(sentProblems);
+    if (report.exit_code === 0 && !hasProblems)
+        throw new Error("The crash report format is invalid.");
     const packs = Array.isArray(report.packs)
         ? report.packs.slice(0, 64).map((pack) => {
               const rawId = field(pack, "Id");
@@ -241,6 +571,8 @@ function validateReport(report) {
         typeof rawSourceCommit === "string" && rawSourceCommit.trim().length > 0
             ? redactPaths(rawSourceCommit.trim().slice(0, 40))
             : undefined;
+    const header = validateHeader(report.header, redactPaths);
+    const hasHeader = Object.keys(header).length > 0;
     const validated = {
         format_version: 1,
         report_id: reportId,
@@ -266,6 +598,8 @@ function validateReport(report) {
                 ? redactPaths(report.dotnet_runtime.slice(0, 120))
                 : "",
         hardware: validateHardware(report.hardware),
+        // Left out when empty so reports from older launchers are stored exactly as before.
+        ...(hasHeader ? { header } : {}),
         failure_summary: redactPaths(report.failure_summary.slice(0, 2000)),
         settings,
         packs,
@@ -373,13 +707,6 @@ function issueBody(
             `${header}\n\nLog excerpts were omitted for overflow or repeat-report limits.`,
         );
 
-    const logNames = {
-        native_crash: "Native crash details (crash.txt)",
-        native_run: "Native run log (mw3.log)",
-        native_stderr: "Native standard error",
-        launcher: "Launcher log",
-        native_stdout: "Native standard output",
-    };
     const orderedKeys = [
         ...LOG_ORDER.filter((key) => key in reportLogs),
         ...Object.keys(reportLogs).filter((key) => !LOG_ORDER.includes(key)),
@@ -395,7 +722,7 @@ function issueBody(
     for (let index = 0; index < entries.length; index++) {
         const [name, content] = entries[index];
         const remainingEntries = entries.length - index;
-        const heading = `#### ${logNames[name] ?? name}\n\n`;
+        const heading = `#### ${LOG_LABELS[name] ?? name}\n\n`;
         const maxFenceRun = Math.max(
             0,
             ...Array.from(content.matchAll(/`+/g), (match) => match[0].length),
@@ -418,20 +745,43 @@ function issueBody(
             break;
         }
 
-        const truncationNote =
-            content.length > perLogBudget
-                ? "[Earlier log lines omitted to fit GitHub's issue size limit.]\n"
-                : "";
-        const available = Math.max(0, perLogBudget - truncationNote.length);
-        let excerpt = content;
-        if (excerpt.length > available) {
-            excerpt = excerpt.slice(-available);
-            const firstNewline = excerpt.indexOf("\n");
-            if (firstNewline >= 0) excerpt = excerpt.slice(firstNewline + 1);
-        }
-        body += `${heading}${fence}text\n${truncationNote}${excerpt.trimEnd()}\n${fence}\n\n`;
+        const excerpt = cutLog(name, content, perLogBudget, "fit GitHub's issue size limit");
+        body += `${heading}${fence}text\n${excerpt.trimEnd()}\n${fence}\n\n`;
     }
     return boundIssueBody(body);
+}
+
+// Cuts a log to at most `max` characters at whole lines. The game log and problems log
+// put their most useful lines first (health lines, the first error), so they keep their
+// start and end; other logs keep their end.
+function cutLog(name, content, max, reason) {
+    if (content.length <= max) return content;
+    const keepsStart = name === "native_run" || name === "native_problems";
+    const note = `[${keepsStart ? "Middle" : "Earlier"} log lines omitted to ${reason}.]\n`;
+    const available = Math.max(0, max - note.length);
+    if (!keepsStart) return `${note}${tailLines(content, available)}`;
+    const head = headLines(content, Math.floor(available / 2));
+    return `${head}${note}${tailLines(content, available - head.length)}`;
+}
+
+// Up to `max` characters from the start, ending at a whole line.
+function headLines(text, max) {
+    if (text.length <= max) return text;
+    const head = text.slice(0, max);
+    const lastNewline = head.lastIndexOf("\n");
+    // A single line longer than `max` is cut, and still ends its line, so the
+    // omission note that follows starts on its own line, within `max` with its line end.
+    if (lastNewline >= 0) return head.slice(0, lastNewline + 1);
+    return max > 0 ? `${head.slice(0, max - 1)}\n` : "";
+}
+
+// Up to `max` characters from the end, starting at a whole line.
+function tailLines(text, max) {
+    if (max <= 0) return "";
+    if (text.length <= max) return text;
+    const tail = text.slice(-max);
+    const firstNewline = tail.indexOf("\n");
+    return firstNewline >= 0 ? tail.slice(firstNewline + 1) : tail;
 }
 
 function boundIssueBody(body) {
@@ -640,7 +990,8 @@ export async function onRequestPost({ request, env }) {
         const suffix = crashFingerprint
             ? ` [${crashFingerprint.slice(0, 12)}]`
             : ` [${report.report_id.slice(0, 8)}]`;
-        const title = `Crash (${report.mode}, exit ${report.exit_code}): ${titleReason}${suffix}`;
+        const kind = report.exit_code === 0 ? "Problems" : "Crash";
+        const title = `${kind} (${report.mode}, exit ${report.exit_code}): ${titleReason}${suffix}`;
         await github(
             config.token,
             `mutation($repository:ID!, $title:String!, $body:String!) {

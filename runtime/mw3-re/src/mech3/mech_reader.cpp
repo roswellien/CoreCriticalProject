@@ -1,9 +1,12 @@
 #include "mech3/mech_reader.h"
 #include "platform/prepared_skins.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <map>
+#include <string>
 #include <vector>
 
 #include "crt/msvc_math.h"
@@ -333,21 +336,49 @@ bool read_dfn(MechDfn& dfn) {
   HeadValues head;
   if (!read_head(dfn, &head)) return false;
   dfn.skins = read_skins(dfn.reader);
-  // Catalog skins are appended after the retail list; the prepared renderer numbers
-  // them from base_skin_count(), so only append when the retail count matches it.
-  const bool retail_count_matches =
-      dfn.skins && dfn.skins->skins.size() == platform::prepared::base_skin_count(mech_name(dfn.index));
-  if (retail_count_matches) {
-    for (const auto& skin : *platform::prepared::configured_skin_catalog()) {
-      if (skin.chassis != mech_name(dfn.index)) continue;
-      const Skin* primary = dfn.skins->skins.front();
-      auto* added = new Skin(skin.name.c_str(), static_cast<uint32_t>(primary->entries.size()));
-      // The native material slots retain their original resources. The prepared
-      // renderer consumes the appended index instead of inventing bank names.
-      for (SkinEntry* entry : primary->entries) added->push(entry, false);
-      dfn.skins->add(added);
+  // Host-only stable identity for each native skin: scoped to this stock definition,
+  // its exact name and its duplicate occurrence (the name last), whatever the packs.
+  if (dfn.skins) {
+    const char* mech = mech_name(dfn.index);
+    std::map<std::string, int32_t> seen;
+    for (Skin* native : dfn.skins->skins) {
+      if (!native) continue;
+      const std::string label = native->name ? native->name : "";
+      native->selection_id = std::string("native:") + (mech ? mech : "") + ":" +
+                             std::to_string(seen[label]++) + ":" + label;
     }
   }
+  // A mod row can borrow another mech's model while keeping its own skin list.
+  platform::prepared::for_each_model_skin(
+      *platform::prepared::configured_skin_catalog(), mech_model_name(dfn.index),
+      [&](const auto& skin, int32_t prepared_index) {
+        if (!dfn.skins || dfn.skins->skins.empty()) {
+          std::fprintf(stderr,
+                       "Prepared skin unavailable: mech %s model %s skin %s has no base skin\n",
+                       mech_name(dfn.index), mech_model_name(dfn.index), skin.id.c_str());
+          return;
+        }
+        const std::string selection_id = prepared_skin_selection_id(skin.chassis, skin.name);
+        const auto& rows = dfn.skins->skins;
+        // The first prepared record for a model and authored name wins.
+        if (std::any_of(rows.begin(), rows.end(), [&](const Skin* existing) {
+              return existing && existing->selection_id == selection_id;
+            })) return;
+        const Skin* primary = dfn.skins->skins.front();
+        auto* added = new Skin(skin.name.c_str(), static_cast<uint32_t>(primary->entries.size()));
+        // The native material slots retain their original resources. The prepared
+        // renderer consumes the shared identity instead of inventing bank names.
+        for (SkinEntry* entry : primary->entries) added->push(entry, false);
+        added->prepared_skin_index = prepared_index;
+        added->selection_id = selection_id;
+        // Catalogue display names are literal; "damage" is only special in the
+        // original definition and must not replace its damage mask here.
+        const auto row = dfn.skins->skins.size();
+        dfn.skins->skins.push_back(added);
+        std::fprintf(stderr, "Prepared skin registered: mech=%s model=%s row=%zu index=%d id=%s\n",
+                     mech_name(dfn.index), mech_model_name(dfn.index), row, prepared_index,
+                     skin.id.c_str());
+      });
   read_firepoints(dfn);
   read_part_slots(dfn);
   if (read_configurations(dfn, head) && g_load_saved) g_load_saved(dfn.configs);

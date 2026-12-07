@@ -4,12 +4,15 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <vector>
 
 #include "frontend/sdl/sdl_render3d.h"
 #include "renderer/original_rigid_capture.hpp"
 #include "renderer/preload_budget.hpp"
 #include "renderer/renderer_bridge_config.hpp"
+#include "renderer/texture_source.hpp"
+#include "renderer/texture_staging.hpp"
 #include "producer_view_test_hook.hpp"
 
 namespace mw34::vkscene {
@@ -24,8 +27,7 @@ struct QualityStatistics {
 };
 struct AssetStatistics {
   std::uint64_t prepared_batches{}, gpu_model_draws{}, cpu_clipped_triangles{};
-  // Prepared replacement upload events only; plain and generated named
-  // textures are excluded.
+  // Prepared replacement upload events only.
   std::uint64_t named_textures{};
   std::uint64_t geometry_uploads{};
   std::uint64_t lit_draws{}, normal_draws{};
@@ -33,8 +35,10 @@ struct AssetStatistics {
   std::uint64_t gpu_prepared_vertices{}, early_prepared_models{},
       prepared_cpu_fallback_batches{};
   // Decoded world-page pixels only; excludes authored catalogs and GPU copies.
+  // loaded_pages is how many pages are resident now; page_loads is how many
+  // page reads from disk happened, so repeated reads of one page show up.
   std::uint64_t world_normal_decoded_bytes{}, world_normal_peak_decoded_bytes{},
-      world_normal_loaded_pages{};
+      world_normal_loaded_pages{}, world_normal_page_loads{};
   std::uint64_t binding_rejected_mismatch{}, native_fingerprint_evaluations{};
   // Draw-time deferred receipt checks, independent of whether sun lighting runs.
   std::uint64_t deferred_material_admissions{};
@@ -74,8 +78,9 @@ std::unique_ptr<VulkanFrameRenderer> make_renderer(
 namespace testing {
 struct NamedTextureTestState {
   unsigned width{}, height{}, source_width{}, source_height{};
-  bool generated_rgba{};
   std::vector<std::uint32_t> pixels;
+  // The 16-bit format the frontend tagged the texels with (#518).
+  mw34::texture_staging::Pack16 pack16{};
 };
 NamedTextureTestState named_texture_state(VulkanFrameRenderer &renderer,
                                           int32_t handle);
@@ -93,6 +98,7 @@ StagingTestState staging_state(VulkanFrameRenderer &renderer);
 // True when the lighting the renderer submits equals its configured stock lighting
 // (no mission campaign profile applied).
 bool display_lighting_is_stock(VulkanFrameRenderer &renderer);
+std::optional<std::array<float, 3>> displayed_ground_albedo(VulkanFrameRenderer &renderer);
 // Checks only: the prepared skin cache's decoded-byte budget.
 void set_skin_cache_budget(VulkanFrameRenderer &renderer, std::size_t bytes);
 // Skin texture slots not yet released (queued stale slots and slots without an owner).
@@ -145,12 +151,40 @@ bool has_texture_receipt(VulkanFrameRenderer &renderer, int32_t handle,
                          bool sharp = false);
 bool is_texture_gpu_resident(VulkanFrameRenderer &renderer, int32_t handle,
                              bool sharp = false);
+// Texture memory lines printed after mission preloads so far (#518).
+std::size_t texture_memory_log_count(VulkanFrameRenderer &renderer);
+// The source the renderer recorded for a texture's GPU copy (#518).
+mw34::vkscene::TextureSource texture_source(VulkanFrameRenderer &renderer, int32_t handle,
+                                            bool sharp = false);
+// The storage format of a texture's GPU copy (#518).
+mw34::texture_staging::Pack16 texture_format(VulkanFrameRenderer &renderer, int32_t handle,
+                                             bool sharp = false);
 bool has_partial_texture_cache_entry(VulkanFrameRenderer &renderer,
                                      int32_t handle, bool sharp = false);
 bool is_model_geometry_gpu_uploaded(VulkanFrameRenderer &renderer,
                                     std::uint64_t geometry_key);
 bool has_partial_model_buffer_entry(VulkanFrameRenderer &renderer,
                                     std::uint64_t geometry_key);
+// #496: "video memory full" lines logged so far, and render() calls so far.
+std::size_t video_memory_full_log_count(VulkanFrameRenderer &renderer);
+// #521: memory tables printed this session, and heaps whose reported use fits
+// their size (of how many heaps).
+std::size_t memory_table_log_count(VulkanFrameRenderer &renderer);
+std::size_t memory_report_heaps_within_size(VulkanFrameRenderer &renderer, std::size_t &heaps);
+// #521: the session object the current backend reports into, and whether it
+// has printed the renderer header block.
+const void *health_session_of(VulkanFrameRenderer &renderer);
+bool renderer_header_printed(VulkanFrameRenderer &renderer);
+// #521 device fault report: whether this renderer's device is the one a lost
+// device reports from, and whether VK_EXT_device_fault is on for it.
+bool is_device_fault_owner(VulkanFrameRenderer &renderer);
+bool device_fault_enabled(VulkanFrameRenderer &renderer);
+bool any_device_fault_owner();
+std::uint64_t scene_render_frame(VulkanFrameRenderer &renderer);
+void free_unused_model_buffers(VulkanFrameRenderer &renderer, std::uint64_t min_age_frames);
+void free_unused_textures(VulkanFrameRenderer &renderer, std::uint64_t min_age_frames);
+// True while a texture the renderer freed waits for a frame to bring its pixels.
+bool texture_awaiting_pixels(VulkanFrameRenderer &renderer, int32_t handle, bool sharp = false);
 std::uint64_t shared_texture_staging_size(VulkanFrameRenderer &renderer);
 bool shared_texture_staging_mapped(VulkanFrameRenderer &renderer);
 } // namespace testing

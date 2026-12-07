@@ -22,6 +22,8 @@ execute_process(COMMAND git describe --tags --match "v[0-9]*" --always --dirty W
                 OUTPUT_VARIABLE MW3_VERSION OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
 execute_process(COMMAND git rev-list --count HEAD WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
                 OUTPUT_VARIABLE MW3_BUILD_NUMBER OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
+execute_process(COMMAND git rev-parse HEAD WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+                OUTPUT_VARIABLE MW3_SOURCE_SHA OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
 if(NOT MW3_VERSION)
   set(MW3_VERSION "unknown")
 endif()
@@ -45,6 +47,7 @@ if(MSVC)
 endif()
 add_library(mw3core STATIC
   src/mech3/world_mesh.cpp  # ours: mw3view's world loader, shared with the replay viewer (#289)
+  src/frontend/sdl/arena_benchmark.cpp
   src/mech3/replay_log.cpp  # ours (#289): an arena match log read for replay
   src/mech3/replay_terrain.cpp  # ours (#289): an arena map seen from above
   src/mech3/replay_puppet.cpp  # ours (#289): a logged mech posed by the game's own animation
@@ -97,6 +100,9 @@ add_library(mw3core STATIC
   src/gamez/zutil/zutl_zar.cpp
   src/gamez/zutil/zutl_zip.cpp
   src/gamez/zutil/zutl_json.cpp
+  src/upgrades/mods/named_overlays.cpp
+  src/upgrades/mods/mech_stock_shares.cpp
+  src/upgrades/mods/mech_source.cpp
   src/gamez/zsave/zsave.cpp
   src/gamez/zclass/camera.cpp
   src/gamez/zclass/class.cpp
@@ -104,6 +110,7 @@ add_library(mw3core STATIC
   src/gamez/zclass/cls_mechlib.cpp
   src/gamez/zclass/cls_mechlib_json.cpp
   src/gamez/zclass/cls_node.cpp
+  src/gamez/zclass/interp.cpp  # ours (#485): drawing between fixed simulation steps
   src/gamez/zclass/cls_util.cpp
   src/gamez/zclass/cls_world.cpp
   src/gamez/zclass/cls_zbd.cpp
@@ -235,6 +242,8 @@ add_library(mw3core STATIC
   src/mech3/mech_waynet.cpp
   src/mech3/veh_controls.cpp
   src/mech3/veh_move.cpp
+  src/mech3/step_log.cpp  # ours (#485): --step-log, one record per simulation step
+  src/mech3/fixed_step.cpp  # ours (#485): the mission simulation's fixed 1/30 s step
   src/mech3/veh_stealth.cpp
   src/mech3/game_editor.cpp
   src/mech3/game_editor_net.cpp
@@ -302,6 +311,10 @@ add_library(mw3core STATIC
   src/mech3/arena_setup.cpp
   src/mech3/arena_catalog.cpp
   src/mech3/arena.cpp
+  src/mech3/arena_camera.cpp  # ours (#529): spectator camera motion
+  src/mech3/photo_camera.cpp  # Ours (#781): pure detached photo-camera math
+  src/mech3/photo_mode.cpp  # Ours (#781): mission-owned clock and sound lifecycle
+  src/mech3/app_photo.cpp  # Ours (#781): frozen photo-frame rendering and camera borrowing
   src/mech3/arena_log.cpp
   src/mech3/zai_repair.cpp
   src/mech3/zai_node.cpp
@@ -327,6 +340,7 @@ add_library(mw3core STATIC
   src/mech3/force_feedback.cpp
   src/mech3/app_fmv.cpp
   src/mech3/app_movie.cpp
+  src/mech3/hd_movie.cpp
   src/mech3/load_watch.cpp
   src/mech3/movie_shape.cpp
   src/mech3/movie_shape_table.cpp
@@ -369,6 +383,12 @@ add_library(mw3core STATIC
   src/upgrades/mods/mod_test.cpp
   src/upgrades/mods/mod_needs.cpp
   src/upgrades/mods/campaign_entries.cpp
+  src/upgrades/mods/content_report.cpp
+  src/upgrades/hud/hud_records.cpp
+  src/upgrades/hud/hud_resolver.cpp
+  src/upgrades/mods/pack_manifest.cpp
+  src/upgrades/mods/pack_visuals_selection.cpp
+  src/platform/prepared_pack_visuals.cpp
   src/upgrades/mods/entry_pilot_copy.cpp
   src/upgrades/mods/entry_run.cpp
   src/upgrades/mods/mods_delete.cpp
@@ -397,6 +417,14 @@ add_library(mw3core STATIC
 )
 target_include_directories(mw3core PUBLIC src)
 target_link_libraries(mw3core PUBLIC cc_geometry_resources)
+if(WIN32)
+  target_link_libraries(mw3core PRIVATE ole32 windowscodecs)
+  # The HD movies' decoder (#559, docs/fmv.md section 9): Windows' own Media
+  # Foundation, nothing bundled; elsewhere hd_movie.cpp reports none.
+  target_sources(mw3core PRIVATE src/mech3/hd_movie_mf.cpp)
+  target_compile_definitions(mw3core PRIVATE MW3_HD_MOVIE_MF=1)
+  target_link_libraries(mw3core PRIVATE mfplat mfreadwrite mfuuid)
+endif()
 if(MSVC)
   target_compile_options(mw3core PRIVATE /EHsc)
 endif()
@@ -643,6 +671,41 @@ if(MSVC)
 endif()
 add_test(NAME mw3render_worker_checks COMMAND mw3render_worker_checks)
 set_tests_properties(mw3render_worker_checks PROPERTIES TIMEOUT 15)
+add_executable(mw3game_health_checks tests/test_game_health.cpp)
+target_include_directories(mw3game_health_checks PRIVATE src)
+# The header lines' shared format sample, read by the launcher's checks too (#521).
+target_compile_definitions(mw3game_health_checks PRIVATE
+  "MW3_HEADER_SAMPLE=\"${CMAKE_CURRENT_SOURCE_DIR}/../../tests/fixtures/game_header_lines.txt\"")
+if(MSVC)
+  target_compile_options(mw3game_health_checks PRIVATE /EHsc)
+endif()
+add_test(NAME mw3game_health_checks COMMAND mw3game_health_checks)
+set_tests_properties(mw3game_health_checks PROPERTIES TIMEOUT 15)
+# Log line stamping, the problems log and MW3_LOG repeat counts (#521).
+add_executable(mw3log_lines_checks tests/test_log_lines.cpp)
+target_include_directories(mw3log_lines_checks PRIVATE src)
+if(MSVC)
+  target_compile_options(mw3log_lines_checks PRIVATE /EHsc)
+endif()
+add_test(NAME mw3log_lines_checks COMMAND mw3log_lines_checks)
+set_tests_properties(mw3log_lines_checks PROPERTIES TIMEOUT 15)
+# RunLog with real pipes: the drain before a fast exit (#521).
+add_executable(mw3run_log_checks tests/test_run_log.cpp src/frontend/sdl/run_log.cpp
+                                 src/frontend/sdl/log_start.cpp src/frontend/sdl/restart_parent.cpp)
+target_include_directories(mw3run_log_checks PRIVATE src)
+target_link_libraries(mw3run_log_checks PRIVATE Threads::Threads)
+target_compile_definitions(mw3run_log_checks PRIVATE MW3_TEST_TMP="${CMAKE_CURRENT_BINARY_DIR}/test-tmp")
+if(MSVC)
+  target_compile_options(mw3run_log_checks PRIVATE /EHsc)
+endif()
+add_test(NAME mw3run_log_checks COMMAND mw3run_log_checks)
+set_tests_properties(mw3run_log_checks PROPERTIES TIMEOUT 15)
+# A restarted start closes the process it comes from when that one is stuck in its exit (restart_parent.h).
+add_executable(mw3restart_parent_checks tests/test_restart_parent.cpp src/frontend/sdl/restart_parent.cpp)
+target_include_directories(mw3restart_parent_checks PRIVATE src)
+target_compile_definitions(mw3restart_parent_checks PRIVATE MW3_TEST_TMP="${CMAKE_CURRENT_BINARY_DIR}/test-tmp")
+add_test(NAME mw3restart_parent_checks COMMAND mw3restart_parent_checks)
+set_tests_properties(mw3restart_parent_checks PROPERTIES TIMEOUT 60)
 add_executable(mw3derived_cache_checks tests/test_derived_cache.cpp)
 target_include_directories(mw3derived_cache_checks PRIVATE src)
 target_link_libraries(mw3derived_cache_checks PRIVATE Threads::Threads)
@@ -658,6 +721,14 @@ if(MSVC)
   target_compile_options(mw3prepared_checks PRIVATE /EHsc)
 endif()
 add_test(NAME mw3prepared_checks COMMAND mw3prepared_checks)
+# How the renderer reports and stores textures (#518); pure code, no GPU needed.
+add_executable(mw3texture_checks tests/test_texture_storage.cpp)
+target_include_directories(mw3texture_checks PRIVATE src)
+if(MSVC)
+  target_compile_options(mw3texture_checks PRIVATE /EHsc)
+endif()
+add_test(NAME mw3texture_checks COMMAND mw3texture_checks)
+set_tests_properties(mw3texture_checks PROPERTIES TIMEOUT 30)
 add_executable(mw3menu_background_checks tests/test_prepared_menu_background.cpp)
 target_link_libraries(mw3menu_background_checks PRIVATE mw3core)
 if(MSVC)
@@ -680,6 +751,8 @@ add_executable(mw3tests
   tests/test_mech_reader.cpp
   tests/test_msvc_rand.cpp
   tests/test_ztimer.cpp
+  tests/test_fixed_step.cpp
+  tests/test_interp.cpp
   tests/test_zgameapp.cpp
   tests/test_app.cpp
   tests/test_mainmenu.cpp
@@ -693,6 +766,10 @@ add_executable(mw3tests
   tests/test_nav.cpp
   tests/test_hunt.cpp
   tests/test_arena.cpp
+  tests/test_arena_camera.cpp
+  tests/test_photo_camera.cpp
+  tests/test_photo_mode.cpp  # Ours (#781): freeze, resume and retirement lifecycle
+  tests/test_arena_benchmark.cpp
   tests/test_replay.cpp
   tests/test_replay_game.cpp
   tests/test_arena_game.cpp
@@ -710,7 +787,13 @@ add_executable(mw3tests
   tests/test_load_watch.cpp
   tests/test_movie_shape.cpp
   tests/test_fmv_stream.cpp
+  tests/test_hd_movie.cpp
   tests/test_mods.cpp
+  tests/test_mech_stock_shares.cpp
+  tests/test_complete_mech.cpp
+  src/upgrades/mods/tests/test_pack_library.cpp
+  src/upgrades/mods/tests/test_content_report.cpp
+  src/upgrades/hud/test_hud_records.cpp
   tests/test_mod_install.cpp
   tests/test_import_folder.cpp
   tests/test_found_worlds.cpp
@@ -740,8 +823,8 @@ add_executable(mw3tests
 if(WIN32)
   target_sources(mw3tests PRIVATE tools/windows/utf8.manifest)
 endif()
-target_link_libraries(mw3tests PRIVATE mw3core mw3ground_export)
-target_include_directories(mw3tests PRIVATE third_party)  # nlohmann-json, among others the arena log's records (#287)
+target_link_libraries(mw3tests PRIVATE mw3core mw3ground_export Threads::Threads)
+target_include_directories(mw3tests PRIVATE third_party tests)  # nlohmann-json and the shared test runner
 # Tests that read the player's install skip themselves when it is not there.
 target_compile_definitions(mw3tests PRIVATE MW3_GAME_DIR="${MW3_GAME_DIR}"
                                           MW3_TEST_TMP_ROOT="${CMAKE_BINARY_DIR}"
@@ -753,6 +836,17 @@ if(MSVC)
   target_compile_options(mw3geometry_checks PRIVATE /EHsc)
 endif()
 add_test(NAME mw3geometry_checks COMMAND mw3geometry_checks)
+# The HD movie decoder on a clip it makes itself (#559); 77, CTest's skip,
+# when this Windows can't encode H.264/AAC.
+if(WIN32)
+  add_executable(mw3hd_movie_checks tests/test_hd_movie_mf.cpp)
+  target_link_libraries(mw3hd_movie_checks PRIVATE mw3core ole32 mfplat mfreadwrite mfuuid)
+  if(MSVC)
+    target_compile_options(mw3hd_movie_checks PRIVATE /EHsc)
+  endif()
+  add_test(NAME mw3hd_movie_checks COMMAND mw3hd_movie_checks)
+  set_tests_properties(mw3hd_movie_checks PROPERTIES SKIP_RETURN_CODE 77)
+endif()
 
 # The SDL3 front end and the programs on it.
 option(MW3_CORE_CRITICAL_VULKAN "Build the experimental Core Critical Vulkan/DXGI renderer" OFF)
@@ -784,6 +878,7 @@ if(SDL3_FOUND)
     src/frontend/sdl/editor_context.cpp
     src/frontend/sdl/editor_forms_imgui.cpp
     src/frontend/sdl/sdl_render3d.cpp
+    src/frontend/sdl/screenshot.cpp  # Ours (#781): owned PNG publication
     src/frontend/sdl/sdl_sound.cpp
     src/frontend/sdl/sdl_vfw.cpp
     src/frontend/sdl/net_enet.cpp
@@ -895,6 +990,7 @@ if(SDL3_FOUND)
       src/frontend/sdl/sdl_restart.cpp
       src/frontend/sdl/win_cmdline.cpp
       src/frontend/sdl/run_log.cpp
+      src/frontend/sdl/restart_parent.cpp
       src/frontend/sdl/crash_report.cpp
       src/frontend/sdl/launcher.cpp
       src/frontend/sdl/sdl_update.cpp
@@ -905,9 +1001,17 @@ if(SDL3_FOUND)
       src/frontend/sdl/replay_view.cpp
       src/frontend/sdl/replay_ui.cpp
       src/frontend/sdl/replay3d_view.cpp
+      src/frontend/sdl/photo_mode_view.cpp  # Ours (#781): mission photo controls
+      src/frontend/sdl/arena_camera_view.cpp  # ours (#529): the watched arena's spectator camera
       src/frontend/sdl/watch_launch.cpp
     )
     target_link_libraries(mw3 PRIVATE mw3text mw3sdl mw3core SDL3::SDL3)
+    add_test(NAME mw3_lens_flare_cli
+             COMMAND "${CMAKE_COMMAND}" "-DMW3=$<TARGET_FILE:mw3>"
+                     -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_lens_flare_cli.cmake")
+    add_test(NAME mw3_sun_test_cli
+             COMMAND "${CMAKE_COMMAND}" "-DMW3=$<TARGET_FILE:mw3>"
+                     -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_sun_test_cli.cmake")
     if(MSVC)
       target_compile_options(mw3text PRIVATE /EHsc)
       target_compile_options(mw3 PRIVATE /EHsc)
@@ -931,7 +1035,7 @@ if(SDL3_FOUND)
     if(MW3_CORE_CRITICAL_VULKAN)
       target_compile_definitions(mw3 PRIVATE CC_MW3_RE_ADAPTER=1)
     endif()
-    target_compile_definitions(mw3 PRIVATE MW3_VERSION="${MW3_VERSION}")
+    target_compile_definitions(mw3 PRIVATE MW3_SOURCE_SHA="${MW3_SOURCE_SHA}" MW3_VERSION="${MW3_VERSION}")
     # The launcher's art (assets/launcher) in a development build; a package
     # carries it beside the exe (tools/windows/package.cmd) or in the app's
     # Resources (tools/macos/make_app.sh), and keeps no path of this machine.
@@ -971,6 +1075,7 @@ if(SDL3_FOUND)
       src/frontend/sdl/launcher.cpp
       src/frontend/sdl/sdl_update.cpp
       src/frontend/sdl/run_log.cpp
+      src/frontend/sdl/restart_parent.cpp
       src/frontend/sdl/crash_report.cpp
     )
     target_link_libraries(mw3launcher PRIVATE mw3text mw3sdl mw3core SDL3::SDL3)
@@ -1008,13 +1113,19 @@ if(SDL3_FOUND)
       tests/main.cpp
       tests/test_sdl_frontend.cpp
       tests/test_input_bindings.cpp
+      tests/test_photo_mode_view.cpp  # Ours (#781): actual pump/controller regression
+      src/frontend/sdl/photo_mode_view.cpp
+      src/frontend/sdl/replay_ui.cpp
       tests/test_loading.cpp
       tests/test_sdl_new_world.cpp
       tests/test_win_cmdline.cpp
       tests/test_log_start.cpp
+      tests/test_screenshot.cpp  # Ours (#781): authored pixels and real writer failures
       src/frontend/sdl/sdl_update.cpp
       src/frontend/sdl/sdl_restart.cpp
       src/frontend/sdl/crash_report.cpp
+      src/frontend/sdl/run_log.cpp
+      src/frontend/sdl/restart_parent.cpp
       src/frontend/sdl/win_cmdline.cpp
       tests/test_net_enet.cpp
       tests/test_net_upnp.cpp

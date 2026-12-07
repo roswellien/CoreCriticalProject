@@ -1,5 +1,6 @@
 #include "mech3/hud.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdarg>
 #include <cstdlib>
@@ -1409,13 +1410,11 @@ void HudZoomWindow::place_camera() {
   HudHooks& h = *g_hooks;
   Hud* hd = static_cast<Hud*>(source);  // +0x168
   const zwep::HitRecord& hit = hd->reticle.hit;  // 0x00444330
-  float place[3], angles[3];
-  h.player_camera_place(place);
-  h.camera_set_position(view.camera, place);
-  const float to[3] = {hit.point.x, hit.point.y, hit.point.z};
-  zmth::direction_angles(place, to, angles);
-  h.camera_set_angles(view.camera, angles);
-  h.camera_set_zone(view.camera, h.player_camera_zone());
+  // Ours (#715): in a frame drawn between fixed steps (draw_begin), the steps
+  // place this camera (interp::set_step_camera) and interp::apply has already
+  // drawn it at the blend of its last two step poses. Placing it here again
+  // would put the step's pose back and draw the zoom window at 30 Hz.
+  if (!drawing_blended) place_camera_pose();
   text.show_for(-1.0f);
   float distance = hd->reticle.aim_distance;  // 0x00444690
   const char* name = nullptr;
@@ -1437,6 +1436,20 @@ void HudZoomWindow::place_camera() {
   else text.set_text_id(0x22e, d);
 }
 
+bool HudZoomWindow::place_camera_pose() {
+  if ((flags & ztwod::kHidden) && zoom == 0.0f) return false;
+  HudHooks& h = *g_hooks;
+  const zwep::HitRecord& hit = static_cast<Hud*>(source)->reticle.hit;  // 0x00444330
+  float place[3], angles[3];
+  h.player_camera_place(place);
+  h.camera_set_position(view.camera, place);
+  const float to[3] = {hit.point.x, hit.point.y, hit.point.z};
+  zmth::direction_angles(place, to, angles);
+  h.camera_set_angles(view.camera, angles);
+  h.camera_set_zone(view.camera, h.player_camera_zone());
+  return true;
+}
+
 // Mech3.exe 1.2 @ 0x00442f50. The zoom camera placed and the player's own
 // mech off while it draws: a box is its rect's depth cleared, then the view;
 // a circle masks its four corners first, with quarter fans of the clear
@@ -1452,6 +1465,7 @@ void HudZoomWindow::draw3d(float dt) {
   h.camera_window_rect(view.camera, &x, &y, &w, &ht);
   const ztwod::Rect r{x, y, x + w - 1, y + ht - 1};
   if (ztwod::host().video_mode() != 0) {  // without a device, the software path (not ported)
+    h.capture_zoom_flare_depth(true, x, y, w, ht);
     if (round) {
       const float hw = static_cast<float>(w) * 0.5f, hh = static_cast<float>(ht) * 0.5f;  // 0x005c00f4
       const float cx = static_cast<float>(x) + hw, cy = static_cast<float>(y) + hh;
@@ -1479,6 +1493,7 @@ void HudZoomWindow::draw3d(float dt) {
       h.dirty_rect(&r);
       render_view(dt);
     }
+    h.capture_zoom_flare_depth(false, x, y, w, ht);
   }
   h.node_set_active(me, true);
 }
@@ -1506,6 +1521,10 @@ void HudZoomWindow::toggle_lock() {
 
 // Mech3.exe 1.2 @ 0x004438f0
 void HudZoomWindow::set_rect(int32_t px, int32_t py, int32_t w, int32_t h) {
+  if (!drawing_blended) {  // ours (#715): the step's call, which draw_end repeats
+    rect_args[0] = px, rect_args[1] = py, rect_args[2] = w, rect_args[3] = h;
+    rect_zoom_used = zoom;
+  }
   int32_t sw = crt::msvc_ftol(static_cast<float>(w) * zoom);
   int32_t sh = crt::msvc_ftol(static_cast<float>(h) * zoom);
   if (sw < 2) sw = 2;
@@ -1537,8 +1556,26 @@ void HudZoomWindow::set_rect(int32_t px, int32_t py, int32_t w, int32_t h) {
   box.color = zvid::pack_bytes(1, 0xa2, 0x1f);
 }
 
+// FIX (bug), ours (issue 467): the exe's clamp below moves one edge only. A
+// window held at its 2-pixel minimum (the zoom opening or closing) that sits on
+// the inset border ends 0 wide or 0 high, and the Core Critical renderer then
+// crashed drawing it. Only when the clamp leaves an axis empty, the whole
+// window is moved inside the border at its own size instead; a window wider
+// than the border's span is cut to that span, so it never overhangs. Windows
+// the clamp leaves non-empty clamp as the exe did.
+static void keep_axis_size(int32_t* start, int32_t* end, int32_t size, int32_t lowest,
+                           int32_t highest) {
+  const bool axis_left_empty = *end - *start < 1;
+  // A window wider than the border's span is cut to the span, so it never overhangs.
+  const int32_t fitted = std::min(size, highest - lowest);
+  if (!axis_left_empty || fitted < 1) return;
+  *start = std::max(lowest, std::min(*start, highest - fitted));
+  *end = *start + fitted;
+}
+
 // Mech3.exe 1.2 @ 0x0043fa40: an edge past the display's inner border moved
 // back (one per axis), the window's area set.
+
 void HudZoomWindow::set_view_rect(int32_t* px, int32_t* py, int32_t* w, int32_t* h) {
   rect = {*px, *py, *px + *w, *py + *h};
   const ztwod::Rect d = g_hooks->display_rect();
@@ -1549,6 +1586,7 @@ void HudZoomWindow::set_view_rect(int32_t* px, int32_t* py, int32_t* w, int32_t*
   else if (right < rect.right) rect.right = right;
   else if (rect.right < left) rect.right = left;
   else moved = false;
+  if (moved && zfix::options().fixed) keep_axis_size(&rect.left, &rect.right, *w, left, right);
   if (moved) {
     *px = rect.left;
     *w = rect.right - rect.left;
@@ -1559,6 +1597,7 @@ void HudZoomWindow::set_view_rect(int32_t* px, int32_t* py, int32_t* w, int32_t*
   else if (bottom < rect.bottom) rect.bottom = bottom;
   else if (rect.bottom < top) rect.bottom = top;
   else moved = false;
+  if (moved && zfix::options().fixed) keep_axis_size(&rect.top, &rect.bottom, *h, top, bottom);
   if (moved) {
     *py = rect.top;
     *h = rect.bottom - rect.top;
@@ -1693,7 +1732,13 @@ void HudReticle::set_miss(const float* p, float far_z) {
 
 // Mech3.exe 1.2 @ 0x00443660
 void HudZoomWindow::follow(int32_t px, int32_t py) {
-  if (!(flags & ztwod::kHidden) || zoom != 0.0f) set_rect(px - base_w / 2, py - base_h / 2, base_w, base_h);
+  const bool shown_or_scaled = !(flags & ztwod::kHidden) || zoom != 0.0f;
+  if (shown_or_scaled) set_rect(px - base_w / 2, py - base_h / 2, base_w, base_h);
+  // Ours (#715): in a step, a shut window counts as size 0 for drawing between
+  // steps (step_done). Outside the steps (fixed step off) nothing is blended,
+  // and the next step's blend starts again from that step's own size.
+  if (!hud_in_steps()) left_steps = true;
+  else if (!shown_or_scaled) shut_this_step = true;
 }
 
 // Mech3.exe 1.2 @ 0x00443d00
@@ -2921,18 +2966,147 @@ void HudTarget::update(float dt) {
 // Mech3.exe 1.2 @ 0x00442e30: hidden, the scale shrinks at 7 a second;
 // shown, it grows at 4.8. Full size, the light shows the reticle's state.
 void HudZoomWindow::update(float dt) {
-  const bool hidden = (flags & ztwod::kHidden) != 0;
-  zoom -= dt * (hidden ? 7.0f : -4.8f);
-  if (zoom > 1.0f) zoom = 1.0f;
-  else if (zoom < 0.0f) zoom = 0.0f;
-  if (hidden && zoom == 0.0f) return;
+  if (!hud_in_steps()) grow(dt);  // ours (#485): else once a step, Hud::lock_step
+  if ((flags & ztwod::kHidden) && zoom == 0.0f) return;
   if (zoom == 1.0f) {
-    light.select(static_cast<Hud*>(source)->reticle.state);
+    const HudReticle& r = static_cast<Hud*>(source)->reticle;
+    light.select(hud_in_steps() ? r.state_seen : r.state);  // ours (#485): the last step's
     light.update(dt);
     text.update(dt);
   }
   if (round) frame.update(dt);
   else box.update(dt);
+}
+
+void HudZoomWindow::grow(float dt) {
+  // Ours (#715): the drawn scale's other end. Kept in both modes, so it is the
+  // scale before the latest grow whether that ran in a step or a frame.
+  zoom_before_step = zoom;
+  const bool hidden = (flags & ztwod::kHidden) != 0;
+  zoom -= dt * (hidden ? 7.0f : -4.8f);
+  if (zoom > 1.0f) zoom = 1.0f;
+  else if (zoom < 0.0f) zoom = 0.0f;
+}
+
+namespace {
+// Ours (#860): a screen place `alpha` of the way from one step's to the
+// next's, to the nearest pixel.
+int32_t blend_place(int32_t from, int32_t to, float alpha) {
+  const float blended = static_cast<float>(from) + static_cast<float>(to - from) * alpha;
+  return static_cast<int32_t>(std::lround(blended));
+}
+}  // namespace
+
+void HudZoomWindow::step_done(uint32_t step_number) {
+  // A step whose follow found the window shut (hidden at scale 0) counts as
+  // size 0, so reopening blends up from nothing, not from the size it had when
+  // it last closed. A step that skipped follow for another reason (the mech
+  // dead, no look position) keeps the last size, as the original leaves it.
+  const float this_step = shut_this_step ? 0.0f : rect_zoom_used;
+  // The step before was this window's own only when it was stepped then and
+  // nothing ran outside the steps in between (the view on another mech, the
+  // fixed step off). Otherwise its last value is out of date: a cut.
+  const bool stepped_just_before = step_number == last_step_number + 1 && !left_steps;
+  // The place blends only from a step whose follow placed the window: while it
+  // was shut, follow left rect_args where the window last closed, and reopening
+  // must not slide it in from there (ours, #860). The reopening step itself
+  // places the window (at scale 0, before grow), so the blend starts there.
+  const bool place_continues = stepped_just_before && shown_last_step;
+  for (int i = 0; i < 2; ++i) {
+    rect_xy_previous[i] = place_continues ? rect_xy_current[i] : rect_args[i];
+    rect_xy_current[i] = rect_args[i];
+  }
+  shown_last_step = !shut_this_step;
+  rect_zoom_previous = stepped_just_before ? rect_zoom_current : this_step;
+  rect_zoom_current = this_step;
+  last_step_number = step_number;
+  shut_this_step = false;
+  left_steps = false;
+}
+
+void HudZoomWindow::draw_begin(float alpha) {
+  draw_end();  // a blend left open (its draw_end missed) never becomes the step's state
+  // Not stepped on the latest step (the view just came back to this mech, or
+  // the fixed step just came back on): its two ends are out of date until its
+  // next step, so it is drawn at its own size, unblended.
+  const bool current_with_the_steps = last_step_number == hud_step_number() && !left_steps;
+  // The step that found the window shut, right after one that still sized it:
+  // the rect lags the scale by a step (follow runs before grow), so its last
+  // size (0.07 of full) has not been shrunk to nothing yet. Drawn shrinking
+  // from that size to 0 over this interval, so the window doesn't vanish
+  // from a few pixels. This draws one interval past the step where the
+  // original stops drawing it; the steps' own state is untouched.
+  const bool closing_tail = current_with_the_steps && rect_zoom_current == 0.0f && rect_zoom_previous > 0.0f;
+  // Shut at both ends of the blend: nothing is drawn (draw3d returns while
+  // hidden at scale 0), so there is nothing to size.
+  const bool shut_at_both_ends = (flags & ztwod::kHidden) && zoom == 0.0f && zoom_before_step == 0.0f;
+  if (shut_at_both_ends && !closing_tail) return;
+  zoom_exact = zoom;
+  drawing_blended = true;
+  if (!current_with_the_steps) alpha = 1.0f;  // the reader blend below: the exact scale
+  const float drawn_rect_zoom = current_with_the_steps
+                                    ? rect_zoom_previous + (rect_zoom_current - rect_zoom_previous) * alpha
+                                    : rect_zoom_used;  // the size the window has now
+  zoom = drawn_rect_zoom;
+  // Ours (#860): at the blend of its last two step places too, so the window
+  // follows a mouse-driven reticle at the frame rate.
+  int32_t drawn_x = rect_args[0], drawn_y = rect_args[1];
+  if (current_with_the_steps) {
+    drawn_x = blend_place(rect_xy_previous[0], rect_xy_current[0], alpha);
+    drawn_y = blend_place(rect_xy_previous[1], rect_xy_current[1], alpha);
+  }
+  set_rect(drawn_x, drawn_y, rect_args[2], rect_args[3]);
+  // The draw's other readers of the scale (the light at full size, the early
+  // returns while shut) see the blend of grow's two step values.
+  zoom = zoom_before_step + (zoom_exact - zoom_before_step) * alpha;
+  // In the closing tail both of grow's ends are 0, which would skip the draw;
+  // the draw follows the shrinking rect instead, reaching 0 at the next step.
+  if (shut_at_both_ends) zoom = drawn_rect_zoom;
+}
+
+void HudZoomWindow::draw_end() {
+  if (!drawing_blended) return;
+  zoom = rect_zoom_used;  // the scale the last step's set_rect call used: the rect as the step left it
+  set_rect(rect_args[0], rect_args[1], rect_args[2], rect_args[3]);
+  zoom = zoom_exact;
+  drawing_blended = false;
+}
+
+void HudReticle::step_done(uint32_t step_number) {
+  // As the zoom window's: a step after one outside the steps (follow set
+  // left_steps) or after a gap is a cut, drawn where it is. So is the first
+  // step: the count starts at 0 like last_step_number, and the reticle must
+  // not slide in from the screen's corner.
+  const bool stepped_just_before =
+      has_stepped && step_number == last_step_number + 1 && !zoom.left_steps;
+  for (int i = 0; i < 2; ++i) {
+    const int32_t now = i == 0 ? x : y;
+    step_xy_previous[i] = stepped_just_before ? step_xy_current[i] : now;
+    step_xy_current[i] = now;
+  }
+  last_step_number = step_number;
+  has_stepped = true;
+}
+
+void HudReticle::draw_begin(float alpha) {
+  draw_end();  // a blend left open never becomes the step's state
+  const bool out_of_date =
+      !has_stepped || last_step_number != hud_step_number() || zoom.left_steps;
+  if (out_of_date) return;  // drawn where it is
+  xy_exact[0] = x, xy_exact[1] = y;
+  drawing_blended = true;
+  // The raw corner, not set_pos: set_pos centres on the image, which the
+  // step's place already did.
+  x = blend_place(step_xy_previous[0], step_xy_current[0], alpha);
+  y = blend_place(step_xy_previous[1], step_xy_current[1], alpha);
+  dirty();
+}
+
+void HudReticle::draw_end() {
+  if (!drawing_blended) return;
+  x = xy_exact[0], y = xy_exact[1];
+  dirty();
+  drawing_blended = false;
 }
 
 // Mech3.exe 1.2 @ 0x004441a0: the reticle itself only while the zoom window
@@ -2942,6 +3116,12 @@ void HudReticle::update(float dt) {
   Hud* h = static_cast<Hud*>(source);
   if (h && h->mech && hud_hooks().mech_dead(h->mech) && h->active == 0) return;
   if (zoom.flags & ztwod::kHidden) Image::update(dt);
+  if (!hud_in_steps()) lock_tick(dt);  // ours (#485): else once a step, Hud::lock_step
+}
+
+void HudReticle::lock_tick(float dt) {
+  Hud* h = static_cast<Hud*>(source);
+  if (h && h->mech && hud_hooks().mech_dead(h->mech) && h->active == 0) return;
   lock_timer -= dt;
   if (lock_timer < 0.0f) lock_timer = 0.0f;  // [0x005c007c]
   locked_for = lock == 3 ? locked_for + dt : 0.0f;  // ours (the shots' log)
@@ -3171,6 +3351,13 @@ void HudTarget::triangle(int32_t team, float dt, bool zoomed) {
   const float p1[2] = {a[0] - B, A + a[1]};
   const float p2[2] = {B + a[0], A + a[1]};
   const float* ends[3][2] = {{p0, p1}, {p1, p2}, {p2, p0}};
+  // Ours (#715): kept, so a frame drawn between steps can cut the same
+  // corners to the zoom window at its drawn size (cut_to_drawn_window).
+  triangle_in_zoom = zoomed;
+  triangle_round = round;
+  const float* corners[3] = {p0, p1, p2};
+  for (int i = 0; i < 3; ++i) triangle_corners[i][0] = corners[i][0], triangle_corners[i][1] = corners[i][1];
+  triangle_step_rect = g_triangle_rect;
   if (round) {
     for (int i = 0; i < 3; ++i) {
       float o0[2], o1[2];
@@ -3192,6 +3379,46 @@ void HudTarget::triangle(int32_t team, float dt, bool zoomed) {
   for (ztwod::Line2D& l : lines) l.show_for(-1.0f);
 }
 
+// Ours (#715): the triangle's cut follows the zoom window as drawn. A box
+// window's lines are cut at draw time through g_triangle_rect, so only the rect
+// changes; a circle's are cut here, in the step, so they are cut again from the
+// kept corners. Not while another cut is open (cut_back first).
+void HudTarget::cut_to_drawn_window(const HudZoomWindow& z) {
+  cut_back();
+  if (!triangle_in_zoom) return;
+  for (int i = 0; i < 3; ++i) {
+    ztwod::Line2D& l = lines[i];  // get_x and get_y aren't const
+    triangle_step_lines[i] = {l.get_x(), l.get_y(), l.end_x, l.end_y, (l.flags & ztwod::kHidden) != 0};
+  }
+  triangle_recut = true;
+  g_triangle_rect = z.rect;
+  if (!triangle_round) return;
+  for (int i = 0; i < 3; ++i) {
+    const float* from = triangle_corners[i];
+    const float* to = triangle_corners[(i + 1) % 3];
+    float o0[2], o1[2];
+    if (clip_round_f(g_triangle_rect, from, to, o0, o1)) {
+      lines[i].set(ftol(o0[0]), ftol(o0[1]), ftol(o1[0]), ftol(o1[1]));
+      lines[i].show_for(-1.0f);
+    } else {
+      lines[i].hide();
+    }
+  }
+}
+
+void HudTarget::cut_back() {
+  if (!triangle_recut) return;
+  triangle_recut = false;
+  g_triangle_rect = triangle_step_rect;
+  if (!triangle_round) return;
+  for (int i = 0; i < 3; ++i) {
+    const LineState& s = triangle_step_lines[i];
+    lines[i].set(s.x0, s.y0, s.x1, s.y1);
+    if (s.hidden) lines[i].hide();
+    else lines[i].show_for(-1.0f);
+  }
+}
+
 // Mech3.exe 1.2 @ 0x00440b00: TARGET's camera behind the target and turned
 // toward it; the target projected (through the zoom window first when it
 // shows); on screen, the targeting computer's lead circle (with ECM it
@@ -3199,6 +3426,7 @@ void HudTarget::triangle(int32_t team, float dt, bool zoomed) {
 // in the team's colour. Then the MFD modes' tails for the target.
 void HudTarget::track(float dt) {
   since_set += dt;  // ours (the shots' log)
+  triangle_in_zoom = false;  // ours (#715): until this step's triangle says otherwise
   if (flags & ztwod::kHidden) return;
   HudHooks& h = *g_hooks;
   if (!h.target_valid(target)) return;
@@ -3218,7 +3446,9 @@ void HudTarget::track(float dt) {
   h.camera_set_position(view->view.camera, cam);
   h.camera_set_angles(view->view.camera, angles);
   HudZoomWindow& z = hd->reticle.zoom;
-  bool zoomed = !(z.flags & ztwod::kHidden);
+  // FIX (bug), ours (issue 467): an empty zoom window can't be projected
+  // through (its camera is never set), so the marker takes the main-view path.
+  bool zoomed = !(z.flags & ztwod::kHidden) && z.has_view_area();
   bool on_main = false;  // projected through the player's view
   float sp[3], zp[3];
   int32_t code;
@@ -3452,9 +3682,24 @@ void Hud::data_update(float dt) {
   h.network_data(active, dt);
 }
 
+namespace {
+bool g_in_steps = false;
+}  // namespace
+
+void set_hud_in_steps(bool in_steps) { g_in_steps = in_steps; }
+bool hud_in_steps() { return g_in_steps; }
+
+namespace {
+uint32_t g_hud_step_number = 0;
+}  // namespace
+
+void count_hud_step() { ++g_hud_step_number; }
+uint32_t hud_step_number() { return g_hud_step_number; }
+
 // Mech3.exe 1.2 @ 0x0043c820: the debug overlays (hooked), the layer's own
 // objects, the timer, the objectives and the radar; the reticle's aim state
-// while it is 5 (none set this frame), then the reticle.
+// while it is 5 (none set this frame), then the reticle. With the fixed step
+// the lock part runs in lock_step instead.
 void Hud::update(float dt) {
   if (!mech) return;
   HudHooks& h = hud_hooks();
@@ -3463,10 +3708,583 @@ void Hud::update(float dt) {
   timer.update(dt);
   objectives.update(dt);
   radar.update(dt);
-  if (reticle.state == 5) h.reticle_aim_state(&reticle, h.reticle_over_target(&target, reticle.get_x(), reticle.get_y()));
+  if (!g_in_steps && reticle.state == 5)
+    h.reticle_aim_state(&reticle, h.reticle_over_target(&target, reticle.get_x(), reticle.get_y()));
   reticle.update(dt);
-  reticle.state = 5;
+  if (!g_in_steps) reticle.state = 5;
   h.network_hud();
+}
+
+// Ours (#485, docs/fixed-step.md): the missile lock is simulation (the
+// weapons fire locked or not, set_lock_shown), timed by the frame's dt, so it
+// runs once a 1/30 s step, as in the exe's 30 fps frame: the aim state while
+// none was set in the step (the ammo gauge's, 0x004b0d80, sets one when the
+// player fires), then the timers. Over the target is TARGET's bracket and lead
+// circle as the step's own data update placed them (track, from world_tick's
+// camera update, as in the exe's frame just before its aim state): from the
+// exact view, and through the zoom window's camera, which the steps place.
+void Hud::lock_step(float dt) {
+  if (!mech) return;
+  HudHooks& h = hud_hooks();
+  if (reticle.state == 5)
+    h.reticle_aim_state(&reticle, h.reticle_over_target(&target, reticle.get_x(), reticle.get_y()));
+  reticle.state_seen = reticle.state;  // the light's (HudZoomWindow::update), as after the exe's aim state
+  // The zoom window's scale, which the next step's reticle sizes the window
+  // from (follow) and TARGET projects through: grown or shrunk here, where
+  // the exe's reticle update did it, between the aim state and the lock timer.
+  reticle.zoom.grow(dt);
+  reticle.step_done(hud_step_number());  // ours (#860): this step's place, before the window clears left_steps
+  reticle.zoom.step_done(hud_step_number());  // ours (#715): this step's size, for drawing between steps
+  reticle.lock_tick(dt);
+  reticle.state = 5;
+}
+
+void Hud::draw_begin(float alpha) {
+  reticle.draw_begin(alpha);
+  reticle.zoom.draw_begin(alpha);
+  target.cut_to_drawn_window(reticle.zoom);
+}
+
+void Hud::draw_end() {
+  target.cut_back();
+  reticle.zoom.draw_end();
+  reticle.draw_end();
+}
+
+// Ours (#781): draw frozen HUD primitives without Object2D::update(), timed
+// state decay, dirty-flag clearing, weapon/radar stepping, lock or aim changes.
+void draw_frozen_hud_primitive(ztwod::Object2D &object) {
+    // Ours (#781): aligned text temporarily shifts its position during a host blit.
+    struct PositionScope {
+        ztwod::Object2D &object;
+        int32_t x, y;
+        ~PositionScope() {
+            object.x = x;
+            object.y = y;
+        }
+    } position{object, object.x, object.y};
+    if (object.flags & ztwod::kHidden)
+        return;
+    // Ours (#781): update() normally chooses blink visibility before drawing.
+    // Keep the entry phase without advancing either blink timer or swapping images.
+    if (const auto *flashing_image = dynamic_cast<const ztwod::FlashImage *>(&object);
+        flashing_image && flashing_image->on && flashing_image->mode == 1 &&
+        flashing_image->phase != 1)
+        return;
+    if (const auto *flashing_text = dynamic_cast<const ztwod::Text *>(&object);
+        flashing_text && flashing_text->flash_on && flashing_text->flash_mode == 1 &&
+        flashing_text->phase != 1)
+        return;
+    if (auto *font_text = dynamic_cast<ztwod::FontText *>(&object)) {
+        if (font_text->needs_render != 0) {
+            // Ours (#781): the copy constructor acquires its own font and clears image.
+            // Normal destruction releases both rendered image and font without touching
+            // the live HUD. Per-draw ownership avoids caching borrowed mission objects.
+            ztwod::FontText frozen_copy(*font_text);
+            frozen_copy.draw();
+            return;
+        }
+        font_text->draw();
+        return;
+    }
+    auto *image = dynamic_cast<ztwod::Image *>(&object);
+    const int32_t saved_queued = image ? image->queued : 0;
+    ztwod::QueuedDraw saved_queue[4]{};
+    if (image && saved_queued)
+        std::memcpy(saved_queue, image->queue, sizeof saved_queue);
+    struct ImageQueueGuard {
+        ztwod::Image *image;
+        int32_t saved_queued;
+        const ztwod::QueuedDraw (&saved_queue)[4];
+        ~ImageQueueGuard() {
+            if (image && saved_queued) {
+                image->queued = saved_queued;
+                std::memcpy(image->queue, saved_queue, sizeof saved_queue);
+            }
+        }
+    } guard{image, saved_queued, saved_queue};
+    object.draw();
+}
+
+namespace {
+void draw_primitive_frozen(ztwod::Object2D &object) { draw_frozen_hud_primitive(object); }
+
+void draw_panel_frozen(HudPanel &panel) {
+    if (ztwod::host().video_mode() == 0 || panel.alpha == 0xff)
+        draw_primitive_frozen(panel);
+}
+
+void draw_damage_view_frozen(HudDamageView &damage_view) {
+    draw_primitive_frozen(damage_view.bg);
+    for (HudDamagePart &part : damage_view.parts)
+        draw_primitive_frozen(part);
+}
+
+void draw_mfd_mode_frozen(HudMfd &mfd) {
+    switch (mfd.shown_mode()) {
+    case 1:
+        if (mfd.view && !(mfd.view->flags & ztwod::kHidden))
+            draw_primitive_frozen(mfd.view->box);
+        break;
+    case 2:
+        draw_damage_view_frozen(mfd.damage);
+        break;
+    case 3:
+        hud_hooks().nav_list_draw_photo(mfd.nav);
+        break;
+    default:
+        break;
+    }
+}
+
+void draw_text_box_frozen(ztwod::TextBox &box) {
+    if (box.flags & ztwod::kHidden)
+        return;
+    for (ztwod::Text &line : box.lines)
+        draw_primitive_frozen(line);
+}
+} // namespace
+
+void HudZoomWindow::draw3d_photo() {
+    if ((flags & ztwod::kHidden) && zoom == 0.0f)
+        return;
+    HudHooks &hooks = *g_hooks;
+    auto *parent_hud = static_cast<Hud *>(source);
+    if (!parent_hud || !parent_hud->mech)
+        return;
+    // Keep the frozen zoom camera pose and text untouched (do not call place_camera).
+    const uint32_t player_node = hooks.object_node(parent_hud->mech);
+    struct ScopedNodeHidden {
+        HudHooks &hooks;
+        uint32_t node;
+        ScopedNodeHidden(HudHooks &target_hooks, uint32_t target_node)
+            : hooks(target_hooks), node(target_node) {
+            hooks.node_set_active(node, false);
+        }
+        ~ScopedNodeHidden() { hooks.node_set_active(node, true); }
+    } hidden_scope(hooks, player_node);
+    int32_t x = 0, y = 0, width = 0, height = 0;
+    hooks.camera_window_rect(view.camera, &x, &y, &width, &height);
+    const ztwod::Rect area{x, y, x + width - 1, y + height - 1};
+    if (ztwod::host().video_mode() != 0) {
+        hooks.capture_zoom_flare_depth(true, x, y, width, height);
+        if (round) {
+            const float half_width = static_cast<float>(width) * 0.5f;
+            const float half_height = static_cast<float>(height) * 0.5f;
+            const float center_x = static_cast<float>(x) + half_width;
+            const float center_y = static_cast<float>(y) + half_height;
+            hooks.dirty_rect(&area);
+            hooks.scene_begin();
+            for (int32_t quadrant = 0; quadrant < 4; ++quadrant) {
+                const float sign_x = (quadrant & 1) ? -1.0f : 1.0f;
+                const float sign_y = (quadrant & 2) ? -1.0f : 1.0f;
+                float points[21];
+                float angle = 0.0f;
+                for (int i = 0; i < 6; ++i) {
+                    const float cosine = static_cast<float>(std::cos(static_cast<double>(angle)));
+                    const float sine = static_cast<float>(std::sin(static_cast<double>(angle)));
+                    points[3 * i] = cosine * sign_x * half_width + center_x;
+                    points[3 * i + 1] = sine * sign_y * half_height + center_y;
+                    points[3 * i + 2] = 0.99f;
+                    angle = angle - -0.31415927f;
+                }
+                points[18] = sign_x * half_width + center_x;
+                points[19] = sign_y * half_height + center_y;
+                points[20] = 0.99f;
+                hooks.mask_fan(points, 7);
+            }
+            hooks.scene_end();
+            render_view(0.0f);
+            hooks.dirty_rect(&area);
+        } else {
+            hooks.dirty_rect(&area);
+            render_view(0.0f);
+        }
+        hooks.capture_zoom_flare_depth(false, x, y, width, height);
+    }
+}
+
+void Hud::draw_zoom_photo() {
+    if (!mech)
+        return;
+    reticle.zoom.draw3d_photo();
+}
+
+void Hud::draw3d_photo() {
+    if (!mech)
+        return;
+    const bool hud_active = active != 0;
+    if (ztwod::host().video_mode() != 0) {
+        HudHooks &hooks = hud_hooks();
+        const bool mfd_mode1 = mfd.shown_mode() == 1;
+        const bool target_mode1 = target.shown_mode() == 1;
+        if (hud_active && target_mode1) {
+            const ztwod::Rect area = frame_rect(*target.shown_rect());
+            hooks.dirty_rect(&area);
+        }
+        if (hud_active && mfd_mode1) {
+            const ztwod::Rect area = frame_rect(mfd.view->rect);
+            hooks.dirty_rect(&area);
+        }
+        hooks.scene_begin();
+        if (hud_active) {
+            if (target_mode1)
+                target.view->panel.draw_quad();
+            if (mfd_mode1)
+                mfd.view->panel.draw_quad();
+            if (!(weapons.flags & ztwod::kHidden))
+                weapons.panel.draw_quad();
+            if (!(weapons.flags & ztwod::kHidden) && !(equipment.flags & ztwod::kHidden)) {
+                equipment.panel.draw_quad();
+            }
+        }
+        message_panel_draw();
+        if (!(objectives.flags & ztwod::kHidden))
+            objectives.panel.draw_quad();
+        hooks.flush_transparent();
+        hooks.scene_end();
+    }
+    if (hud_active) {
+        target.draw3d(0.0f);
+        mfd.draw3d(0.0f);
+    }
+}
+
+void HudRadar::draw_contacts_photo(float static_pixels) {
+    HudHooks &hooks = *g_hooks;
+    auto *parent_hud = static_cast<Hud *>(source);
+    if (!parent_hud || !parent_hud->mech)
+        return;
+    Mech *player_mech = parent_hud->mech;
+    const float sensor_range = hooks.mech_sensor_range(player_mech);
+    if (!(sensor_range > 0.0f))
+        return;
+    const float scale = static_cast<float>(radius) / sensor_range;
+    float matrix[9] = {};
+    if (!active) {
+        float orientation[4], conjugate[4];
+        hooks.mech_orientation(player_mech, orientation);
+        zmth::quat_conjugate(*reinterpret_cast<const zmth::Quat *>(orientation),
+                             *reinterpret_cast<zmth::Quat *>(conjugate));
+        zmth::quat_matrix(conjugate, matrix);
+    }
+    auto offset = [&](const float position[3], float radial_scale, float out_vec[3]) {
+        float mech_position[3];
+        hooks.mech_position(player_mech, mech_position);
+        float delta[3] = {position[0] - mech_position[0], position[1] - mech_position[1],
+                          position[2] - mech_position[2]};
+        const float length = hooks.normalize(delta);
+        const float scaled[3] = {radial_scale * delta[0], radial_scale * delta[1],
+                                 radial_scale * delta[2]};
+        radar_turn(scaled, matrix, out_vec);
+        return length;
+    };
+    const bool show_all = hooks.radar_all(player_mech);
+    for (int32_t i = 0; i < hooks.mech_contact_count(player_mech); ++i) {
+        void *contact = hooks.mech_contact(player_mech, i);
+        void *vehicle = hooks.contact_vehicle(contact);
+        bool selected = false;
+        if (parent_hud->target.target) {
+            void *target_contact = hooks.slot_contact(parent_hud->target.target);
+            selected = target_contact == contact ||
+                       (target_contact && contact && hooks.contact_same(target_contact, contact));
+        }
+        if (!selected && !show_all && !hooks.contact_on_radar(contact))
+            continue;
+        float position[3];
+        hooks.object_position(vehicle, position);
+        if (zfix::options().fixed)
+            hooks.object_radar_place(vehicle, position);
+        radar_jitter(position, static_pixels);
+        float local_offset[3] = {};
+        if (!active) {
+            float scaled_distance = hooks.contact_distance(contact) * scale;
+            if (scaled_distance > static_cast<float>(radius))
+                scaled_distance = static_cast<float>(radius);
+            offset(position, scaled_distance, local_offset);
+        }
+        void *blip = nullptr;
+        uint16_t colour = 0;
+        if (hooks.object_team(vehicle) & hooks.mech_allies(player_mech)) {
+            blip = hooks.object_blip(vehicle, 0);
+            colour = zvid::pack_bytes(0, 0, 0xff);
+        } else if (hooks.object_team(vehicle) & hooks.mech_enemies(player_mech)) {
+            blip = hooks.object_blip(vehicle, 1);
+            colour = zvid::pack_bytes(0xff, 0, 0);
+        } else {
+            blip = hooks.object_blip(vehicle, 2);
+            colour = zvid::pack_bytes(1, 0xa2, 0x1f);
+        }
+        int32_t point[2];
+        if (active) {
+            hooks.map_point(hooks.radar_map(), position, point);
+        } else {
+            point[1] = radar_px(get_y(), local_offset[2]);
+            point[0] = radar_px(get_x(), local_offset[0]);
+        }
+        if (!selected) {
+            if (!blip)
+                continue;
+            hooks.blip_draw_photo(blip, point[0], point[1]);
+            continue;
+        }
+        ztwod::Shape triangle;
+        ztwod::Rect screen_clip = ztwod::host().screen_rect();
+        triangle.clip = &screen_clip;
+        triangle.set_pos(point[0], point[1]);
+        triangle.color = colour;
+        triangle.set_scale(5.773503f);
+        // Ours (#781): this local marker needs vertices, not a timed HUD update.
+        triangle.transform();
+        triangle.draw();
+    }
+    if (show_all) {
+        for (void *object : hooks.radar_unsensed(player_mech)) {
+            float position[3], mech_position[3];
+            hooks.object_position(object, position);
+            radar_jitter(position, static_pixels);
+            float local_offset[3] = {};
+            if (!active) {
+                hooks.mech_position(player_mech, mech_position);
+                const float delta[3] = {position[0] - mech_position[0],
+                                        position[1] - mech_position[1],
+                                        position[2] - mech_position[2]};
+                float scaled_distance =
+                    std::sqrt(delta[0] * delta[0] + delta[1] * delta[1] + delta[2] * delta[2]) *
+                    scale;
+                if (scaled_distance > static_cast<float>(radius))
+                    scaled_distance = static_cast<float>(radius);
+                offset(position, scaled_distance, local_offset);
+            }
+            const uint32_t team = hooks.object_team(object);
+            void *blip = hooks.object_blip(object, (team & hooks.mech_allies(player_mech))    ? 0
+                                                   : (team & hooks.mech_enemies(player_mech)) ? 1
+                                                                                              : 2);
+            if (!blip)
+                continue;
+            int32_t point[2];
+            if (active) {
+                hooks.map_point(hooks.radar_map(), position, point);
+            } else {
+                point[1] = radar_px(get_y(), local_offset[2]);
+                point[0] = radar_px(get_x(), local_offset[0]);
+            }
+            hooks.blip_draw_photo(blip, point[0], point[1]);
+        }
+    }
+    if (void *marker = hooks.network_marker()) {
+        void *icon = hooks.marker_image(marker);
+        float position[3];
+        hooks.marker_position(marker, position);
+        radar_jitter(position, static_pixels);
+        float mech_position[3];
+        hooks.mech_position(player_mech, mech_position);
+        float delta[3] = {position[0] - mech_position[0], position[1] - mech_position[1],
+                          position[2] - mech_position[2]};
+        const float length = hooks.normalize(delta);
+        if (active) {
+            if (icon) {
+                int32_t point[2];
+                hooks.map_point(hooks.radar_map(), position, point);
+                hooks.blip_draw_photo(icon, point[0], point[1]);
+            }
+        } else if (icon) {
+            float scaled_distance = length * scale;
+            if (scaled_distance > static_cast<float>(radius))
+                scaled_distance = static_cast<float>(radius);
+            else if (scaled_distance < 0.0f)
+                scaled_distance = 0.0f;
+            const float scaled[3] = {scaled_distance * delta[0], scaled_distance * delta[1],
+                                     scaled_distance * delta[2]};
+            float local_offset[3];
+            radar_turn(scaled, matrix, local_offset);
+            hooks.blip_draw_photo(icon, radar_px(get_x(), local_offset[0]),
+                                  radar_px(get_y(), local_offset[2]));
+        }
+        draw_primitive_frozen(text2);
+    }
+    float projectile_position[3];
+    bool hostile = false;
+    for (int32_t i = 0; hooks.radar_shot(i, projectile_position, &hostile); ++i) {
+        ztwod::Pixel2D pixel(0, 0, 0);
+        radar_jitter(projectile_position, static_pixels);
+        if (active) {
+            int32_t point[2];
+            if (!hooks.map_point(hooks.radar_map(), projectile_position, point))
+                continue;
+            pixel.x = point[0], pixel.y = point[1];
+        } else {
+            float mech_position[3];
+            hooks.mech_position(player_mech, mech_position);
+            const float delta[3] = {(projectile_position[0] - mech_position[0]) * scale,
+                                    (projectile_position[1] - mech_position[1]) * scale,
+                                    (projectile_position[2] - mech_position[2]) * scale};
+            const float distance_squared =
+                delta[0] * delta[0] + delta[1] * delta[1] + delta[2] * delta[2];
+            if (static_cast<float>(radius * radius) < distance_squared)
+                continue;
+            float local_offset[3];
+            radar_turn(delta, matrix, local_offset);
+            pixel.x = radar_px(get_x(), local_offset[0]);
+            pixel.y = radar_px(get_y(), local_offset[2]);
+        }
+        pixel.color = hostile ? zvid::pack_bytes(0xff, 0, 0) : zvid::pack_bytes(1, 0xa2, 0x1f);
+        pixel.draw();
+    }
+    for (int32_t i = 0, count = hooks.mine_count(); i < count; ++i) {
+        if (!hooks.mine(i, projectile_position))
+            continue;
+        radar_jitter(projectile_position, static_pixels);
+        float mech_position[3];
+        hooks.mech_position(player_mech, mech_position);
+        float delta[3] = {projectile_position[0] - mech_position[0],
+                          projectile_position[1] - mech_position[1],
+                          projectile_position[2] - mech_position[2]};
+        if (delta[0] * delta[0] + delta[1] * delta[1] + delta[2] * delta[2] > 10000.0f)
+            continue;
+        delta[0] *= scale, delta[1] *= scale, delta[2] *= scale;
+        if (static_cast<float>(radius * radius) <
+            delta[0] * delta[0] + delta[1] * delta[1] + delta[2] * delta[2]) {
+            continue;
+        }
+        int32_t point[2];
+        if (active) {
+            if (!hooks.map_point(hooks.radar_map(), projectile_position, point))
+                continue;
+        } else {
+            float local_offset[3];
+            radar_turn(delta, matrix, local_offset);
+            point[0] = radar_px(get_x(), local_offset[0]);
+            point[1] = radar_px(get_y(), local_offset[2]);
+        }
+        ztwod::Line2D cross_a(point[0] - 1, point[1] - 1, point[0] + 1, point[1] + 1,
+                              zvid::pack_bytes(0xff, 0, 0));
+        ztwod::Line2D cross_b(point[0] + 1, point[1] - 1, point[0] - 1, point[1] + 1,
+                              zvid::pack_bytes(0xff, 0, 0));
+        cross_a.draw();
+        cross_b.draw();
+    }
+}
+
+void HudRadar::draw_photo() {
+    auto *parent_hud = static_cast<Hud *>(source);
+    if (!parent_hud || !parent_hud->active || (flags & ztwod::kHidden))
+        return;
+    HudHooks &hooks = *g_hooks;
+    void *map = active ? hooks.radar_map() : nullptr;
+    if (active && map) {
+        hooks.map_draw_photo(map);
+    } else {
+        draw_primitive_frozen(text1);
+    }
+    bool light_visible = true;
+    if (active && map) {
+        const ztwod::Rect *map_bounds = hooks.map_rect(map);
+        const zimg::Texture *light_image = light.image;
+        light_visible =
+            map_bounds && light.get_x() > map_bounds->left &&
+            light.get_x() + (light_image ? light_image->width : 0) < map_bounds->right &&
+            light.get_y() > map_bounds->top &&
+            light.get_y() + (light_image ? light_image->height : 0) < map_bounds->bottom;
+    }
+    if (light_visible)
+        draw_primitive_frozen(light);
+    if ((xbd4 > 3 || xbd8 > 3) && radius > 0 && !active) {
+        draw_primitive_frozen(polys[0]);
+        draw_primitive_frozen(polys[1]);
+    }
+    draw_primitive_frozen(*this);
+    draw_primitive_frozen(lines[0]);
+    draw_primitive_frozen(lines[1]);
+    if (active)
+        draw_primitive_frozen(lines[2]);
+    if (radius > 0)
+        draw_contacts_photo(noise * 100.0f);
+}
+
+void Hud::draw_photo() {
+    if (!mech)
+        return;
+    HudHooks &hooks = hud_hooks();
+    if (active != 0) {
+        if (!(compass.flags & ztwod::kHidden)) {
+            draw_primitive_frozen(compass.frame);
+            draw_primitive_frozen(compass.tape);
+        }
+        if (!(gauges.flags & ztwod::kHidden)) {
+            ztwod::Object2D *const gauge_items[] = {
+                &gauges.speed_text, &gauges.coolant_text, &gauges.heat_text,
+                &gauges.speed_bar,  &gauges.speed_frame,  &gauges.fuel_bar,
+                &gauges.fuel_frame, &gauges.coolant_bar,  &gauges.coolant_frame,
+                &gauges.heat_bar,   &gauges.heat_meter,   &gauges.toggler};
+            for (ztwod::Object2D *item : gauge_items) {
+                draw_primitive_frozen(*item);
+            }
+        }
+        if (!(target.flags & ztwod::kHidden)) {
+            for (ztwod::Line2D &line : target.lines)
+                draw_primitive_frozen(line);
+            draw_mfd_mode_frozen(target);
+            draw_primitive_frozen(target.texts[0]);
+            draw_primitive_frozen(target.texts[1]);
+            draw_primitive_frozen(target.texts[2]);
+            draw_primitive_frozen(target.marker);
+            draw_primitive_frozen(target.frame);
+        }
+        draw_mfd_mode_frozen(mfd);
+        if (hooks.multiplayer_game() == 0 ? hooks.title_flag() : !hooks.title_mp_off()) {
+            draw_primitive_frozen(mfd.title);
+        }
+        if (!(weapons.flags & ztwod::kHidden) && weapons.weapons != nullptr) {
+            draw_panel_frozen(weapons.panel);
+            for (HudWeaponLine &line : weapons.lines) {
+                if (line.flags & ztwod::kHidden)
+                    continue;
+                draw_primitive_frozen(line);
+                if (line.count != -1)
+                    draw_primitive_frozen(line.count_text);
+                draw_primitive_frozen(line.light);
+                draw_primitive_frozen(line.mark);
+            }
+            draw_primitive_frozen(weapons.poly);
+            draw_primitive_frozen(weapons);
+        }
+        if (!(equipment.flags & ztwod::kHidden)) {
+            draw_panel_frozen(equipment.panel);
+            for (HudEquipLine &line : equipment.lines) {
+                if (line.flags & ztwod::kHidden)
+                    break;
+                draw_primitive_frozen(line);
+                draw_primitive_frozen(line.light);
+                draw_primitive_frozen(line.value);
+            }
+            draw_primitive_frozen(equipment);
+        }
+    }
+    draw_primitive_frozen(timer);
+    if (!(objectives.flags & ztwod::kHidden)) {
+        draw_panel_frozen(objectives.panel);
+        draw_text_box_frozen(objectives);
+        draw_text_box_frozen(objectives.scores);
+    }
+    if (MessagePanel *messages = message_panel(); messages && !(messages->flags & ztwod::kHidden)) {
+        draw_panel_frozen(messages->panel);
+        draw_text_box_frozen(*messages);
+    }
+    radar.draw_photo();
+    if (!((reticle.zoom.flags & ztwod::kHidden) && reticle.zoom.zoom == 0.0f)) {
+        if (reticle.zoom.zoom == 1.0f) {
+            draw_primitive_frozen(reticle.zoom.light);
+            draw_primitive_frozen(reticle.zoom.text);
+        }
+        if (reticle.zoom.round)
+            draw_primitive_frozen(reticle.zoom.frame);
+        else
+            draw_primitive_frozen(reticle.zoom.box);
+    }
+    if (!(hooks.mech_dead(mech) && active == 0) && (reticle.zoom.flags & ztwod::kHidden)) {
+        draw_primitive_frozen(reticle);
+    }
 }
 
 }  // namespace mech3

@@ -7,8 +7,10 @@
 #include <string>
 #include <vector>
 
+#include "frontend/sdl/game_health.h"
 #include "frontend/sdl/sdl_fit.h"
 #include "platform/render3d.h"
+#include "frontend/sdl/screenshot.h"  // Ours (#781): owned PNG request/results
 
 // platform::Render3D on SDL3's GPU API (docs/render.md section 4): the
 // original's D3DTLVERTEX draws collected over a scene, fans and strips turned
@@ -19,6 +21,7 @@
 // SPIR-V and DXIL come with the Windows build.
 namespace platform::prepared {
 struct EnvironmentSelection;
+struct PackModelSource;
 }
 
 namespace sdlfe {
@@ -31,6 +34,9 @@ struct MenuRipplePass {
 };
 
 class EditorUiSource;
+namespace benchmark {
+class Run;
+}
 
 enum class RendererBackend { sdl, core_critical_dxgi, core_critical_wsi };
 
@@ -38,10 +44,13 @@ struct CoreCriticalQuality {
   std::string antialiasing = "off";
   std::string anisotropy = "1";
   unsigned draw_distance = 800;
+  unsigned fog_distance = 0;
 };
 
 struct PreparedModelBinding {
   std::string chassis, lod, mesh, textures;
+  // Ours (#682): origin belongs to this binding, never inferred from its paths.
+  std::shared_ptr<const platform::prepared::PackModelSource> pack_source;
 };
 struct PreparedNormalBinding {
   std::string chassis, lod, path;
@@ -53,13 +62,29 @@ struct PreparedSkinBinding {
   std::string chassis, lod, path;
   int32_t index{};
 };
+enum class DisplayMode { automatic, hdr, sdr };
+
+// The renderer uses the window's HDR state for lighting compensation. Capture
+// runs can override that decision without changing the presentation format.
+inline bool lighting_uses_hdr(SDL_Window* window, DisplayMode mode) {
+  if (mode != DisplayMode::automatic) return mode == DisplayMode::hdr;
+  return SDL_GetBooleanProperty(SDL_GetWindowProperties(window),
+                                SDL_PROP_WINDOW_HDR_ENABLED_BOOLEAN, false);
+}
+
 struct CoreCriticalAssets {
   std::vector<std::string> environment_packs;
   bool environment_packs_explicit = false;
   std::shared_ptr<const platform::prepared::EnvironmentSelection> environment;
   bool render_thread = false;
-  std::string flare_style = "modern";
+  benchmark::Run* benchmark_run = nullptr;
+  bool lens_flare_explicit = false, lens_flare = false;
+  // #771: mech normal map level (off, light, normal, strong or ultra). Light is
+  // the default for both the launcher and direct runs; ultra is the full
+  // approved 12x-equivalent bake.
+  std::string mech_normals = "light";
   bool pom = false;
+  unsigned pom_quality = 0; // 0 = off, 1 = low, 2 = high
   std::string geometry = "legacy";
   bool geometry_debug_normals = false;
   std::string textures;
@@ -69,32 +94,56 @@ struct CoreCriticalAssets {
   std::vector<PreparedSkinBinding> skins;
   std::string skin_catalog;
   bool sun_explicit = false;
+  DisplayMode display_mode = DisplayMode::automatic;
   std::string lighting = "off", sun_azimuth = "45", sun_elevation = "35";
+  bool hemisphere_explicit = false, hemisphere = true;
+  bool hemisphere_gains_explicit = false;
+  float hemisphere_sky_gain = 1.f, hemisphere_ground_gain = 1.f;
+  bool sun_test_explicit = false;
+  std::string sun_test_strength = "0", sun_test_ambient = "0",
+              sun_test_disc_degrees = "0";
   bool sun_shadows_explicit = false, sun_shadows = false;
   bool dynamic_lighting_explicit = false, dynamic_lighting = false;
   bool water_detail_explicit = false, water_detail = false;
   bool cloud_detail_explicit = false, cloud_detail = false;
   bool effect_lights = false, fixture_lights = false, mech_headlights = false;
   std::string effect_light_catalog, stock_headlights, headlight_bindings;
+  bool vsync_explicit = false, vsync = true;
+  // vsync and vsync_explicit are intentionally excluded from empty() because plain SDL
+  // supports vertical synchronization without requiring a Core Critical Vulkan backend.
   bool empty() const {
     return environment_packs.empty() && !environment_packs_explicit &&
-           !environment && !sun_explicit &&
+           !environment && !sun_explicit && !sun_test_explicit &&
+           display_mode == DisplayMode::automatic &&
+           !hemisphere_explicit && hemisphere && !hemisphere_gains_explicit &&
+           hemisphere_sky_gain == 1.f && hemisphere_ground_gain == 1.f &&
            !sun_shadows_explicit && !dynamic_lighting_explicit && !water_detail_explicit &&
            !cloud_detail_explicit && !effect_lights && !fixture_lights &&
            !mech_headlights && effect_light_catalog.empty() &&
            stock_headlights.empty() && headlight_bindings.empty() &&
-           !render_thread && !pom && geometry == "legacy" && !geometry_debug_normals &&
-           flare_style == "modern" &&
+           !render_thread && !pom && pom_quality == 0 && geometry == "legacy" && !geometry_debug_normals &&
+           !lens_flare_explicit && mech_normals == "light" &&
            textures.empty() && models.empty() && normals.empty() &&
            materials.empty() && skins.empty() && skin_catalog.empty() &&
            lighting == "off" && sun_azimuth == "45" &&
-           sun_elevation == "35";
+           sun_elevation == "35" && sun_test_strength == "0" &&
+           sun_test_ambient == "0" && sun_test_disc_degrees == "0";
   }
 };
 
 class FrameRenderer : public platform::Render3D {
  public:
   virtual bool ok() const = 0;
+  // #521: the renderer's figures for the minute health line, read on the
+  // producer thread without waiting for the GPU. False when the backend has none.
+  virtual bool health(sdlfe::HealthSnapshot&) { return false; }
+  virtual void benchmark_load() {}
+  virtual bool benchmark_ready() { return false; }
+  virtual bool wait_benchmark_present(double) { return false; }
+  virtual bool wait_benchmark_idle() { return true; }
+  virtual void set_benchmark_time(double) {}
+  virtual void set_benchmark_effects(unsigned, unsigned) {}
+  virtual void benchmark_finish() {}
   // Unsupported recorders reject attachment explicitly. Null detach is safe.
   virtual void attach_editor(EditorUiSource* source) {
     if (source) throw std::invalid_argument("renderer: editor attachment unsupported");
@@ -104,6 +153,14 @@ class FrameRenderer : public platform::Render3D {
   // Backends without world-light snapshots retain their existing scene behavior.
   virtual void begin_canvas_scene() { begin_scene(); }
   virtual void capture_next(const char* bmp_path) = 0;
+  // Ours (#781): query before submitting photo legend/status; only the capture frame
+  // omits them. A finished result must be consumed before another request is admitted.
+  ScreenshotStatus request_png_capture(ScreenshotRequest request) {
+    return png_capture_.request(std::move(request));
+  }
+  bool png_capture_pending() const { return png_capture_.needs_pixels(); }
+  std::optional<ScreenshotResult> take_png_capture_result() { return png_capture_.take_result(); }
+  virtual void set_photo_time_hold(bool) {}
   virtual void flush() = 0;
   // Optional canvases must discover deferred texture allocation failures before
   // submitting draws, so their CPU fallback can still use the render worker.
@@ -113,6 +170,17 @@ class FrameRenderer : public platform::Render3D {
   virtual void prepare_canvas_textures(const std::vector<int32_t> &) {}
   virtual void viewport(int* x, int* y, int* w, int* h) const = 0;
   virtual void set_shape(const FrameShape* shape) = 0;
+
+ protected:
+  // Ours (#781): readback stays on the producer; encoding receives owned pixels only.
+  void capture_png_frame();
+  void fail_png_capture(std::string error) { png_capture_.fail(std::move(error)); }
+  virtual bool read_png_pixels(std::vector<uint32_t>* pixels, int* width, int* height) {
+    return read_back(pixels, width, height);
+  }
+
+ private:
+  ScreenshotCapture png_capture_;
 };
 
 class SdlRender3D : public FrameRenderer {
@@ -157,6 +225,8 @@ class SdlRender3D : public FrameRenderer {
   std::function<void(SDL_GPUCommandBuffer*, SDL_GPUTexture*, Uint32, Uint32)> overlay;
 
  private:
+  // Ours (#781): PNG download checks GPU failures without altering legacy BMP readback.
+  bool read_png_pixels(std::vector<uint32_t>* pixels, int* width, int* height) override;
   // False when the staging buffer could not be created or mapped; nothing was uploaded then.
   bool upload(SDL_GPUTexture* t, int width, int height, const uint8_t* rgba);
   struct Run {

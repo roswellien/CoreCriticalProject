@@ -1,0 +1,158 @@
+# Complete added mech source v1
+
+Use `games/mw3/mod-tools/complete_mech_builder.py` to build a complete added mech.
+Prepare its HD LOD pairs with the [mech model converter](mech-model-converter.md)
+from rigid Blender or GLB art and a versioned conversion project.
+The existing generic `pack_builder.py` retains its variant, visual-only and
+historical input contracts. Generic archive acceptance does not establish mech
+resource closure.
+
+```powershell
+python games/mw3/mod-tools/complete_mech_builder.py <source> <output> --native-runtime <mw3.exe> --stock-root <read-only-stock>
+```
+
+The source holds a build-only `mech-source.json` and `payload/pack.json`. The
+payload is an ordinary schema 3 pack; only its contents enter the archive.
+Recipes contain no game paths, donor directories, search rules or executable
+steps. The builder validates a private snapshot on the output volume, checks
+its hashes for changes, then packages that snapshot through the generic builder.
+Links, reparse points, case collisions, output inside the source, unsafe paths,
+unknown recipe versions/fields and existing output names refuse the build.
+Refusal leaves no archive. Exact source bytes and declarations determine the
+archive; no stock input is copied into staging or into the archive.
+
+The [recipe schema](schemas/mech-source-v1.schema.json) is closed. Required fields:
+
+| Field | Meaning |
+| --- | --- |
+| `version` | Integer `1`. |
+| `roster` | One new `mech=` roster in the payload's own `mod.txt`. |
+| `model` | That row's new model identity, independently named from the roster. |
+| `stock_services` | Exact existing common native `sound`, `effect`, `node` and `weapon` dependencies, each with `name` and `source`. |
+| `soils` | All eleven slots, independently for `sound` and footprint `effect`, each with `source: own`, `stock` or `absent`. |
+
+`stock_services` describes existing common engine/world lookups; it creates no
+aliases and cannot route a model-derived slot to a donor. Every declared service
+must be traversed, and every required common dependency must be declared. Only
+an optional native sound can declare `source: absent`, and its admitted stock
+definition/WAV must actually be unavailable. There is no blanket missing-resource
+switch. Soil `stock` and `absent` refer exclusively to the native
+`soil<CapitalizedSlot>` fallback. The native checker verifies the exact outcome,
+including the stock sound groups and existing 1.0/1.2 footfall compatibility rule.
+Footprint names use the native case-sensitive effect comparison; sound lookups
+canonicalize owned overlay names to lowercase while preserving the native
+case-sensitive stock sound comparison.
+
+All model-derived stock reuse uses the existing
+[mech-stock-shares v1 registry](contracts.md#explicit-mech-stock-sharing) inside
+the payload gameplay root. The complete checker first calls the shipped native
+stock-share checker. It additionally refuses own/shared ambiguity, missing slots,
+incompatible motion channels and missing stock world nodes. This stricter builder
+rule does not change v1 runtime own-resource precedence for generic packs.
+
+Full closure constrains identifiers by their **expanded** native names. The
+33-effect set limits a model to 15 ASCII bytes; the four icon names limit a
+roster to 19. No reader truncates a name to make it fit. Native row, format and
+path rules still apply.
+
+## Native admission
+
+`mw3.exe --check-mech-source <source> --install <stock>` runs before SDL/profile
+startup. It reads only the supplied source and admitted stock, emits an inventory
+and returns `mech-source-v1: valid` only on success. Older runtimes cannot approve
+a build. JSON is bounded, duplicate keys are refused, and the existing native
+readers interpret the resources; Python does not approximate their contents.
+
+Admission checks:
+
+- The actual definition and native mech row, native loadout mass/armor/equipment
+  validation, weapon definitions, ammunition and weapon/firepoint assignments.
+  Native weapon/effect readers supply their dependency names.
+- Both `mod/zbd/mechlib/mech_<model>.flt.json` and `_1.flt.json`, their own
+  `materials.json`, and `_hud.flt.json`. Conventional Muzzle Marker Studio paths
+  remain directly editable. Definition text is `zbd/dfn_<roster>.zrd`; typed
+  reader JSON is `zbd/reader/dfn_<roster>.zrd.json`. Supplying both is ambiguous.
+- Native FLT topology, indices, finite transforms, Object3d classes, unique
+  controls and real leg lengths. Each native model has at most 1,024 vertices
+  and 1,024 normals, including unused entries, matching the draw and projected
+  shadow workspaces. HD replacement does not bypass native shadow casting.
+  Split dense base geometry into bounded drawable children under its existing
+  controls; this requires no animation change. The constructor clones the library root's first
+  child as the instance, and its first child as the distance render root; required
+  controls must survive those actual subtrees. Parts follow the native hip,
+  torso and arm/hand hierarchy. Thighs are children of `hip`, calves of their
+  corresponding thighs, and both foot controls are direct children of `hip`,
+  as in every stock controller (including Orion). The native solver reads and
+  writes hip-frame foot targets; calf-parented feet cannot be driven correctly
+  and are refused. Leg lengths are checked in the solver's rest frames.
+  Both LODs must carry every definition/configuration firepoint beneath its owning part.
+- Exactly two gameplay-dependent model bindings, LOD 0 and 1, using BWMESH4 and
+  BWTEX1. Actual native payload readers validate indices/bindings; the shared
+  prepared-mech solver validator checks required joints/references. Reference
+  rest matrices must agree with the authored native controls at each LOD.
+  Optional normals use the native normal reader.
+- Six own gaits, including explicit definition `anim` overrides, native channel
+  binding, quaternion/translation keys, moving root strides, transitions and
+  native footfalls. Seven action slots must be own or explicitly stock-shared;
+  both LODs must support their channels. Native collapse-left mirroring remains.
+- All 33 name-derived effects, local compiled effect nodes, authored sound and
+  animation references, eject/NARC canned effects (and jumpjets when equipped),
+  voice, four decoded icons,
+  every soil outcome, the 24 common mech sounds and common world/stub/weapon
+  dependencies. Stock effect nodes are checked against each admitted stock world.
+- All payload files must have been traversed by admission. Opaque ZBD/ZIP banks,
+  executable recipes and untraversed data refuse the build. License text is
+  required. Authored overlays/effects cannot replace another mech's global names.
+
+Motion JSON keeps the historical Mech3AX field order: named rotation fields
+`x, y, z, w` are written in file order and read by the native sampler as
+`w, x, y, z`. To serialize native WXYZ samples, assign them to JSON XYZW fields
+in that order; identity is `{"x": 1, "y": 0, "z": 0, "w": 0}`. These field names
+are a file-format contract, not conventional quaternion component names.
+
+Owned names use `<model>_...`, with only the exact synthesized exceptions:
+`mech_<model>` for voice, `icon_<roster>_red/green/yellow/grey` for icons, and
+the eleven `<model><Soil>` names for step sounds and footprint effects. Overlay
+sound names use their registry's lowercase spelling; effect soil suffixes keep
+the native capitalization. Bare model prefixes do not establish ownership.
+The stock `soil` and `icon` model namespaces are reserved. Only the four own-roster
+icons may use `icon_` image names. Authored images, sounds, effects and motions
+cannot collide with admitted stock names, including unused stock entries; image
+collisions follow the native case-insensitive lookup. Gait `anim` overrides and
+authored effect-node filenames (`zbd/anim/<model>_<name>.flt.json`) must also start
+with `<model>_`.
+
+Owned voice and step sounds must use the `mech` set. Authored effect sounds may
+use `mech` or `common`, provided the set exists in stock `sounds.zrd`; these sets
+load in every mission. Every named-overlay entry must be referenced by a checked
+consumer. Merely listing a WAV or image does not make its media traversed, even
+when another referenced entry uses the same file.
+
+Complete v1 authors self-contained loose effect nodes and sequences. It visibly
+refuses authored puffer lists, dynamic sound-node lists, procedural effect lists,
+object connectors and procedural weapon effects that this complete checker cannot
+qualify. Use supported self-contained effects or explicit v1 stock effect shares;
+generic pack support for other formats remains unchanged. An intentionally empty
+replacement effect is not a successful required-resource outcome.
+
+## Authored fixture and acceptance boundary
+
+[Bastion](../../tests/fixtures/complete-mech/README.md) is an MIT source fixture.
+Its generator reads no game data. It authors the definition, configuration, native
+LOD pair/cockpit, six gaits, footprint/eject/NARC effects, voice and default-step tones, four icons and
+both prepared visuals. Seven Thor one-shots and 33 Thor death/limb/landing effects
+are explicit stock shares. It packages no Thor geometry, definition, motion,
+effect, sound or image bytes.
+
+Builder/checker admission is separate from live acceptance. Hidden native runs
+must establish IA and Mech Lab selection, HD off/on, actual LOD draw emission,
+position and pose advancement, firing from the authored markers, a stock control
+and multiplayer identity refusal with missing/different gameplay. Native hash and
+lobby-unit checks are in-process evidence, not a two-machine network session.
+The issue 808 Pass 2 implementation report retains the commands, hashes, mutations
+and scratch installation evidence under ignored `local/`.
+
+The archive/runtime contracts remain schema 3, BWMESH4/BWTEX1, named overlays v1
+and stock sharing v1. The recipe is build-only. Assign the first supporting
+release's `min_engine_version` before shipping; this development fixture is not a
+release or merge approval.
