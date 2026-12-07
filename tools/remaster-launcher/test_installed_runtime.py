@@ -42,35 +42,49 @@ class InstalledPreparationTests(unittest.TestCase):
         import stage_mw3_re_runtime as producer
 
         native = Path(__file__).resolve().parents[2] / "runtime/mw3-re"
-        components = producer._vendored_components(native)
-        names = [name for name, _, _ in components]
-        # Everything mw3.exe compiles in from the tree, the setup kit and its libraries included (#766).
-        self.assertEqual(names, ["pl_mpeg", "enet", "miniupnpc", "imgui", "rmlui", "re-setup-kit", "miniz",
-                                 "monocypher", "stb", "saira-condensed"])
-        for name, _, files in components:
-            for path in files.values():
-                with self.subTest(component=name, notice=path.name):
-                    self.assertTrue(path.is_file())
-        # miniz moved into the setup kit with the merge; the old copy must not be what gets staged.
-        miniz = dict((name, files) for name, _, files in components)["miniz"]
-        self.assertIn("extern/re-setup-kit", miniz["LICENSE"].as_posix())
-
         with tempfile.TemporaryDirectory() as temporary:
             copy = Path(temporary) / "mw3-re"
-            for _, _, files in components:
-                for path in files.values():
-                    destination = copy / path.relative_to(native)
-                    destination.parent.mkdir(parents=True, exist_ok=True)
-                    shutil.copyfile(path, destination)
-            for relative in ("third_party/enet/include/enet/enet.h", "third_party/miniupnpc/VERSION",
-                             "third_party/imgui/VERSION.txt", "third_party/rmlui/VERSION.txt",
-                             "extern/re-setup-kit/third_party/miniz/README.md",
-                             "extern/re-setup-kit/THIRD-PARTY.md",
-                             "extern/re-setup-kit/third_party/stb/stb_truetype.h",
-                             "extern/re-setup-kit/third_party/stb/stb_image.h"):
+            # The libraries kept in this repo are copied from the real tree, so their pinned versions are
+            # checked against what is committed.
+            for relative in ("third_party/pl_mpeg/README.md", "third_party/enet/LICENSE",
+                             "third_party/enet/include/enet/enet.h", "third_party/miniupnpc/LICENSE",
+                             "third_party/miniupnpc/VERSION", "third_party/imgui/LICENSE.txt",
+                             "third_party/imgui/VERSION.txt", "third_party/rmlui/LICENSE.txt",
+                             "third_party/rmlui/Include/RmlUi/Core/Containers/LICENSE.txt",
+                             "third_party/rmlui/VERSION.txt"):
                 (copy / relative).parent.mkdir(parents=True, exist_ok=True)
                 shutil.copyfile(native / relative, copy / relative)
-            self.assertEqual(len(producer._vendored_components(copy)), len(components))
+            # The setup kit is a submodule that CI does not check out, so its files are written here with the
+            # version lines the staging script pins; a release run checks the real kit.
+            kit_files = {
+                "LICENSE": "MIT License\n",
+                "THIRD-PARTY.md": "| Monocypher 4.0.2 | BSD-2-Clause or CC0 |\n",
+                "assets/OFL.txt": "SIL Open Font License\n",
+                "third_party/miniz/LICENSE": "MIT License\n",
+                "third_party/miniz/README.md": "Copied from miniz tag 3.0.2.\n",
+                "third_party/monocypher/LICENCE.md": "BSD-2-Clause or CC0\n",
+                "third_party/stb/LICENSE": "MIT or public domain\n",
+                "third_party/stb/stb_truetype.h": "// stb_truetype.h - v1.28 - public domain\n",
+                "third_party/stb/stb_image.h": "/* stb_image - v2.34 - public domain\n",
+            }
+            for relative, text in kit_files.items():
+                path = copy / "extern/re-setup-kit" / relative
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(text, encoding="utf-8")
+
+            components = producer._vendored_components(copy)
+            names = [name for name, _, _ in components]
+            # Everything mw3.exe compiles in from the tree, the setup kit and its libraries included (#766).
+            self.assertEqual(names, ["pl_mpeg", "enet", "miniupnpc", "imgui", "rmlui", "re-setup-kit", "miniz",
+                                     "monocypher", "stb", "saira-condensed"])
+            for name, _, files in components:
+                for path in files.values():
+                    with self.subTest(component=name, notice=path.name):
+                        self.assertTrue(path.is_file())
+            # miniz moved into the setup kit with the merge; the old copy must not be what gets staged.
+            miniz = dict((name, files) for name, _, files in components)["miniz"]
+            self.assertIn("extern/re-setup-kit", miniz["LICENSE"].as_posix())
+
             # A different stb_truetype than the pinned one is refused.
             header = copy / "extern/re-setup-kit/third_party/stb/stb_truetype.h"
             header.write_text("// stb_truetype.h - v1.29 - public domain\n", encoding="utf-8")
