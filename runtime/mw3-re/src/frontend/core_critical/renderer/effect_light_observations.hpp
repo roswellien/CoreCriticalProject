@@ -23,6 +23,42 @@ class ObservedLights {
   };
   static constexpr size_t max_entries = 256;
   static constexpr double dedup2 = 0.75 * 0.75;
+  // Emitter kind 6 is a fire or explosion sprite (fire_f*, nuke* in the
+  // catalog). The catalog gives fire a strength of 2.5 and explosions 4, and
+  // that light is added on top of full sunlight (about 0.85 to 1.35), so a
+  // fire lit the ground brighter than the sun (#882). The owner compared
+  // in-game captures on 2026-12-06 and chose 0.03: a steady fire at 0.075 and
+  // an explosion flash at 0.12, a small warm glow at the fire. 0.3 and 0.1 were
+  // tried first and were still too bright, together with the game's own
+  // explosion lights (kNativeLightGain in effect_lighting_stage.inc). The gain
+  // is applied here so installed catalogs keep working without being rebuilt.
+  static constexpr unsigned fire_kind = 6;
+  static constexpr double fire_gain = 0.03;
+  // A burning fire (a wreck's flames, fire_f*) is lit separately from an
+  // explosion flash (nuke*): at 0.03 the owner found a burning wreck gave
+  // almost no light, even at night (2026-12-06). The catalog tells them apart
+  // only by reach: prepare_effect_lights.py gives fire 28 and explosions 45.
+  static constexpr float burning_fire_max_radius = 36.0f;
+  // Brings a burning fire's light to 0.5: a clear warm pool at night, still
+  // well below sunlight by day.
+  static constexpr double burning_fire_gain = 0.2;
+  // Emitter kind 5 is a weapon impact flash (impact*, laser_impact_*,
+  // starbursts). Its catalog strength reaches 2.6 and lit a bright orange pool
+  // around a hit mech; the same comparison chose 0.3, bringing it to about 0.8
+  // at most. Laser, PPC and Gauss muzzle and trail lights are unchanged.
+  static constexpr unsigned impact_kind = 5;
+  static constexpr double impact_gain = 0.3;
+  // One fire is drawn as several sprites a few world units apart. Sprites
+  // closer together than this fraction of their light radius count as the same
+  // fire, and so does a chain of such sprites, so a fire spread over a wide
+  // area still shares one light and the strengths no longer add up.
+  static constexpr double fire_merge_radius_fraction = 0.5;
+
+  // A fire sprite still lit this frame, waiting to be grouped into a fire.
+  struct FireSprite {
+    const Entry *entry;
+    double power; // after the fire gain and fade
+  };
 
 private:
   std::vector<Entry> entries_;
@@ -67,6 +103,7 @@ public:
   std::vector<Candidate> candidates(double time) {
     expire(time);
     std::vector<Candidate> out;
+    std::vector<FireSprite> fire_sprites;
     for (const Entry &e : entries_) {
       const double fade =
           std::clamp(1.0 - (time - e.observed) / e.emitter.lifetime, 0.0, 1.0);
@@ -75,12 +112,23 @@ public:
       const bool ppc =
           e.emitter.kind == 3 ||
           (e.emitter.kind == 2 && e.emitter.color == Point{.15f, .4f, 1.f});
-      const double power =
-          e.emitter.intensity * (ppc ? 1.25 : 1.0) * fade * fade;
+      const bool fire = e.emitter.kind == fire_kind;
+      double kind_gain = 1.0;
+      if (ppc)
+        kind_gain = 1.25;
+      else if (fire)
+        kind_gain = e.emitter.radius <= burning_fire_max_radius ? burning_fire_gain : fire_gain;
+      else if (e.emitter.kind == impact_kind)
+        kind_gain = impact_gain;
+      const double power = e.emitter.intensity * kind_gain * fade * fade;
       if (!std::isfinite(power))
         throw std::runtime_error("ObservedLights: non-finite power");
       if (power <= 0.0001)
         continue;
+      if (fire) {
+        fire_sprites.push_back(FireSprite{&e, power});
+        continue;
+      }
       Candidate c;
       c.weapon = true;
       c.source = e.source;
@@ -90,9 +138,79 @@ public:
                        e.emitter.color[2], static_cast<float>(power)};
       out.push_back(std::move(c));
     }
+    append_fire_lights(fire_sprites, out);
     return out;
   }
 
+private:
+  // Groups fire sprites into fires and adds one light per fire to `out`. Two
+  // sprites belong to the same fire when they come from the same catalog entry
+  // look (radius and colour, which are catalog constants, so they compare
+  // exactly) and are closer than the merge distance; a chain of such sprites is
+  // one fire. The grouping does not depend on the order the sprites were seen.
+  static void append_fire_lights(const std::vector<FireSprite> &sprites,
+                                 std::vector<Candidate> &out) {
+    // group[i] points towards the first sprite of sprite i's fire.
+    std::vector<size_t> group(sprites.size());
+    for (size_t i = 0; i < sprites.size(); ++i)
+      group[i] = i;
+    const auto find_first = [&group](size_t i) {
+      while (group[i] != i)
+        i = group[i] = group[group[i]];
+      return i;
+    };
+    for (size_t i = 0; i < sprites.size(); ++i) {
+      const Emitter &first = sprites[i].entry->emitter;
+      const double merge_distance = static_cast<double>(first.radius) * fire_merge_radius_fraction;
+      for (size_t j = i + 1; j < sprites.size(); ++j) {
+        const Emitter &second = sprites[j].entry->emitter;
+        const bool same_look = first.radius == second.radius && first.color == second.color;
+        if (!same_look ||
+            squared(sprites[i].entry->a, sprites[j].entry->a) >= merge_distance * merge_distance)
+          continue;
+        const size_t a = find_first(i), b = find_first(j);
+        group[std::max(a, b)] = std::min(a, b);
+      }
+    }
+    // One light per fire: at the strength-weighted middle of its sprites, so
+    // it drifts smoothly as sprites fade in and out instead of jumping, with
+    // the brightest sprite's strength, because adding them is what made one
+    // fire brighter than the sun.
+    for (size_t first = 0; first < sprites.size(); ++first) {
+      if (find_first(first) != first)
+        continue;
+      std::array<double, 3> weighted_position_sum{};
+      double weight_sum = 0, brightest = 0;
+      std::uint64_t source = sprites[first].entry->source;
+      for (size_t i = first; i < sprites.size(); ++i) {
+        if (find_first(i) != first)
+          continue;
+        const FireSprite &sprite = sprites[i];
+        for (size_t axis = 0; axis < 3; ++axis)
+          weighted_position_sum[axis] += sprite.entry->a[axis] * sprite.power;
+        weight_sum += sprite.power;
+        brightest = std::max(brightest, sprite.power);
+        // The lowest source id keeps the light one identity between frames.
+        source = std::min(source, sprite.entry->source);
+      }
+      const Emitter &look = sprites[first].entry->emitter;
+      Candidate c;
+      c.weapon = true;
+      c.source = source;
+      for (size_t axis = 0; axis < 3; ++axis) {
+        const float middle = static_cast<float>(weighted_position_sum[axis] / weight_sum);
+        c.light.start[axis] = middle;
+        c.light.end[axis] = middle; // a point light must have end equal to start
+      }
+      c.light.start[3] = look.radius;
+      c.light.end[3] = 0.f;
+      c.light.color = {look.color[0], look.color[1], look.color[2],
+                       static_cast<float>(brightest)};
+      out.push_back(std::move(c));
+    }
+  }
+
+public:
   void observe(const Emitter &e, const std::vector<Point> &points,
                double time) {
     const float radius = e.radius, intensity = e.intensity,
