@@ -44,7 +44,10 @@ installed packs; captures with `--seed 1 --frame-ms 33`):
   world target at each change between menu and mission size.
 - Per presented mission frame in `c2m1`: 2 scenes rendered at reduced resolution,
   2 promotions to output size and 1 coverage replay. In `t1` there are 2
-  promotions per frame and no coverage replay. The exit log prints these counts
+  promotions per frame and no coverage replay. Those `c2m1` figures are with
+  dynamic lighting on; with it off the capture runs logged twice the reduced
+  scenes (1,360 against 682) for the same 679 promotions and 339 replays, which
+  was not looked into. The exit log prints these counts
   as "World resolution: reduced frames ..."; the frame count is of presented
   frames, so a hidden `--shot` capture run reports 0 frames.
 - Frame time on the RX 9070 (`c2m1`, 300 timed frames, two runs per setting):
