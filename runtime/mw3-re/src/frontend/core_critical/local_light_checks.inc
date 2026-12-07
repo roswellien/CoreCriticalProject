@@ -386,8 +386,10 @@ void check_local_light_core() {
     obs.observe(fire, {{4.0f, 0.0f, 0.0f}}, 0.0);
     const auto first = obs.fire_glows(0.0);
     require(first.size() == 1, "one glow per fire");
-    require(fabs(first[0].power - 0.5f) < 1e-5 && first[0].light_radius == 28.0f,
-            "glow carries the fire light's strength and reach");
+    // A burning fire's ground light is 0.5, but its glow keeps the 0.03 gain:
+    // 2.5 x 0.03 = 0.075.
+    require(fabs(first[0].power - 0.075f) < 1e-5 && first[0].light_radius == 28.0f,
+            "glow carries the fire's glow strength and reach");
     // The first sprite expires; a new one appears a little to the side.
     obs.observe(fire, {{4.0f, 0.0f, 0.0f}}, 0.15);
     obs.observe(fire, {{6.0f, 1.0f, 0.0f}}, 0.15);
@@ -404,6 +406,31 @@ void check_local_light_core() {
                                    lights[0].source == two[1].source),
             "fire light and glow share an id");
     rank_frame_lights(lights, Point{0.0f, 0.0f, 0.0f}, 64, 16);
+    // An explosion flash glows at its light strength: 4 x 0.03 = 0.12, brighter
+    // than a burning fire's glow.
+    ObservedLights blast_lights;
+    Emitter blast = fire;
+    blast.radius = 45.0f;
+    blast.intensity = 4.0f;
+    blast_lights.observe(blast, {{0.0f, 0.0f, 0.0f}}, 0.0);
+    const auto blast_glows = blast_lights.fire_glows(0.0);
+    require(blast_glows.size() == 1 && fabs(blast_glows[0].power - 0.12f) < 1e-5,
+            "an explosion flash glows at its light strength");
+    // A wide fire chained from five sprites keeps its id while one end keeps
+    // burning and the rest fade, although its middle moves further (from 20
+    // towards 40) than the 14-unit merge distance.
+    ObservedLights chain;
+    for (float x : {0.0f, 10.0f, 20.0f, 30.0f, 40.0f})
+      chain.observe(fire, {{x, 0.0f, 0.0f}}, 0.0);
+    const auto wide = chain.fire_glows(0.0);
+    require(wide.size() == 1 && fabs(wide[0].position[0] - 20.0f) < 1e-3,
+            "a chained fire has one glow at its middle");
+    chain.observe(fire, {{40.0f, 0.0f, 0.0f}}, 0.15);
+    const auto turned = chain.fire_glows(0.15);
+    require(turned.size() == 1 && turned[0].position[0] - 20.0f > 14.0f,
+            "the chained fire's middle moved past the merge distance");
+    require(turned[0].source == wide[0].source,
+            "a chained fire keeps its id while one of its sprites still burns");
     // Weapon flashes never become glows.
     ObservedLights weapon;
     Emitter flash = fire;

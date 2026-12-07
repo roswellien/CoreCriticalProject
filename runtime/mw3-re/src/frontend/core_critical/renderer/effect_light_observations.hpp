@@ -72,6 +72,10 @@ private:
     Point position;
     float radius;
     std::uint64_t source;
+    // The observations (Entry::source) of the fire's sprites, sorted. A sprite
+    // that is seen again keeps its observation, so a fire that still has one
+    // of these sprites is the same fire even when its middle has moved far.
+    std::vector<std::uint64_t> sprites;
   };
   std::vector<FireIdentity> fire_identities_;
 
@@ -117,7 +121,11 @@ public:
     Point position;
     std::array<float, 3> color;
     float light_radius;   // world units
-    float power;          // light strength after the fire gain and fade
+    // The light strength at the explosion-flash gain (fire_gain) for every
+    // fire, after the fade. A burning fire's ground light is raised by
+    // burning_fire_gain so wrecks light the ground at night; the glow is not,
+    // so that split does not change how a fire glows compared with a blast.
+    float power;
     std::uint64_t source; // stays the same while the fire burns
   };
 
@@ -132,10 +140,13 @@ public:
     std::vector<FireGlow> glows;
     for (size_t index = first_fire; index < lights.size(); ++index) {
       const Light &light = lights[index].light;
+      const bool burning_fire = light.start[3] <= burning_fire_max_radius;
+      const double glow_power =
+          burning_fire ? light.color[3] * (fire_gain / burning_fire_gain) : light.color[3];
       glows.push_back(FireGlow{{light.start[0], light.start[1], light.start[2]},
                                {light.color[0], light.color[1], light.color[2]},
                                light.start[3],
-                               light.color[3],
+                               static_cast<float>(glow_power),
                                lights[index].source});
     }
     return glows;
@@ -182,26 +193,62 @@ private:
       out.push_back(std::move(c));
     }
     first_fire = out.size();
-    append_fire_lights(fire_sprites, out);
-    assign_fire_identities(first_fire, out);
+    std::vector<std::vector<std::uint64_t>> sprites_of_fire;
+    append_fire_lights(fire_sprites, out, sprites_of_fire);
+    assign_fire_identities(first_fire, out, sprites_of_fire);
     return out;
   }
 
-  // Gives each fire light the id of the fire that was at the same place last
-  // time, or a new id for a new fire, then remembers this list for next time.
-  void assign_fire_identities(size_t first_fire, std::vector<Candidate> &out) {
+  // How many sprite observations two sorted lists have in common.
+  static size_t shared_sprites(const std::vector<std::uint64_t> &a,
+                               const std::vector<std::uint64_t> &b) {
+    size_t shared = 0;
+    for (size_t i = 0, j = 0; i < a.size() && j < b.size();) {
+      if (a[i] == b[j]) {
+        ++shared;
+        ++i;
+        ++j;
+      } else if (a[i] < b[j]) {
+        ++i;
+      } else {
+        ++j;
+      }
+    }
+    return shared;
+  }
+
+  // Gives each fire light the id of the same fire last time, or a new id for a
+  // new fire, then remembers this list for next time. The same fire is the
+  // earlier fire that shares the most sprites with it; a fire whose sprites
+  // were all replaced is matched by place instead, to the nearest earlier fire
+  // of the same size. Matching by sprites keeps a wide, chained fire's id when
+  // its middle moves further than the merge distance (#885 review).
+  void assign_fire_identities(size_t first_fire, std::vector<Candidate> &out,
+                              std::vector<std::vector<std::uint64_t>> &sprites_of_fire) {
     std::vector<FireIdentity> current;
     std::vector<bool> taken(fire_identities_.size(), false);
     for (size_t index = first_fire; index < out.size(); ++index) {
       Candidate &fire = out[index];
+      std::vector<std::uint64_t> &sprites = sprites_of_fire[index - first_fire];
       const Point position{fire.light.start[0], fire.light.start[1], fire.light.start[2]};
       const float radius = fire.light.start[3];
       const double same_fire_distance =
           static_cast<double>(radius) * fire_merge_radius_fraction;
-      // The nearest earlier fire of the same size that no other light has claimed.
+      // Only earlier fires of the same size that no other light has claimed.
       size_t best = fire_identities_.size();
-      double best_distance2 = same_fire_distance * same_fire_distance;
+      size_t best_shared = 0;
       for (size_t i = 0; i < fire_identities_.size(); ++i) {
+        const FireIdentity &earlier = fire_identities_[i];
+        if (taken[i] || earlier.radius != radius)
+          continue;
+        const size_t shared = shared_sprites(earlier.sprites, sprites);
+        if (shared > best_shared) {
+          best = i;
+          best_shared = shared;
+        }
+      }
+      double best_distance2 = same_fire_distance * same_fire_distance;
+      for (size_t i = 0; best_shared == 0 && i < fire_identities_.size(); ++i) {
         const FireIdentity &earlier = fire_identities_[i];
         const double distance2 = squared(earlier.position, position);
         if (!taken[i] && earlier.radius == radius && distance2 < best_distance2) {
@@ -217,7 +264,7 @@ private:
           throw std::runtime_error("ObservedLights: source id exhausted");
         fire.source = next_id_++;
       }
-      current.push_back(FireIdentity{position, radius, fire.source});
+      current.push_back(FireIdentity{position, radius, fire.source, std::move(sprites)});
     }
     fire_identities_ = std::move(current);
   }
@@ -227,8 +274,10 @@ private:
   // look (radius and colour, which are catalog constants, so they compare
   // exactly) and are closer than the merge distance; a chain of such sprites is
   // one fire. The grouping does not depend on the order the sprites were seen.
+  // `sprites_of_fire` gets each added fire's sprite observations, sorted.
   static void append_fire_lights(const std::vector<FireSprite> &sprites,
-                                 std::vector<Candidate> &out) {
+                                 std::vector<Candidate> &out,
+                                 std::vector<std::vector<std::uint64_t>> &sprites_of_fire) {
     // group[i] points towards the first sprite of sprite i's fire.
     std::vector<size_t> group(sprites.size());
     for (size_t i = 0; i < sprites.size(); ++i)
@@ -260,10 +309,12 @@ private:
         continue;
       std::array<double, 3> weighted_position_sum{};
       double weight_sum = 0, brightest = 0;
+      std::vector<std::uint64_t> observations;
       for (size_t i = first; i < sprites.size(); ++i) {
         if (find_first(i) != first)
           continue;
         const FireSprite &sprite = sprites[i];
+        observations.push_back(sprite.entry->source);
         for (size_t axis = 0; axis < 3; ++axis)
           weighted_position_sum[axis] += sprite.entry->a[axis] * sprite.power;
         weight_sum += sprite.power;
@@ -283,6 +334,8 @@ private:
       c.light.color = {look.color[0], look.color[1], look.color[2],
                        static_cast<float>(brightest)};
       out.push_back(std::move(c));
+      std::sort(observations.begin(), observations.end());
+      sprites_of_fire.push_back(std::move(observations));
     }
   }
 

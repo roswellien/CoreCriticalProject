@@ -128,26 +128,30 @@ struct WorldGlow {
   std::array<float, 3> position; // world units
   std::array<float, 3> color;
   float light_radius; // how far its light reaches, world units
-  float power;        // its light strength; a steady fire is 0.5, a blast 0.12
+  float power;        // its glow strength; a steady fire is 0.075, a blast 0.12
 };
 
 // The glow is this fraction of the light's reach: a fire lighting 28 units
 // around it shows a glow about 7 units across its radius, a little larger
 // than the flames themselves.
 inline constexpr float kGlowRadiusPerLightRadius = .25f;
-// Glow brightness per unit of light strength. The glow is added on top of the
+// Glow brightness per unit of glow strength. The glow is added on top of the
 // picture, so it stays well under 1 to tint the flames' surroundings without
-// washing them out. The owner asked for a faint glow; it was set at 0.35 when a
-// steady fire's light was 0.075. #882 then raised that light to 0.5 so wrecks
-// light the ground at night, and this was cut to match, so the steady fire's
-// glow (0.5 x 0.0525) stays as faint as before.
-inline constexpr float kGlowGainPerPower = .0525f;
+// washing them out. The owner asked for a faint glow: a steady fire glows at
+// 0.075 x 0.35 and a blast at 0.12 x 0.35. #882 later raised a burning fire's
+// ground light to 0.5; FireGlow::power leaves that out (see
+// ObservedLights::FireGlow), so neither glow changed.
+inline constexpr float kGlowGainPerPower = .35f;
 // A fire right in front of the camera must not cover the whole screen.
 inline constexpr float kGlowMaxRadius = .30f;
 inline constexpr float kGlowMinRadius = .002f;
-// The fire's own sprites sit around the light's centre and would hide it from
-// the depth test, so the test point is moved this fraction of the light's
-// reach towards the camera. It matches how far apart sprites of one fire may be.
+// The fire's own sprites and the wreck under it sit around the light's centre
+// and would hide it from the depth test, so the test point is moved this
+// fraction of the light's reach towards the camera. It matches how far apart
+// sprites of one fire may be. The point never comes nearer than halfway between
+// the near plane and the fire: otherwise a fire within that lead of the camera
+// would be tested at the near plane, where nothing can hide it, and would glow
+// through the cockpit and through cover right in front of the player.
 inline constexpr float kGlowDepthLeadPerLightRadius = .5f;
 
 // Where a fire's glow lands on screen, or nothing when it is behind the camera
@@ -189,7 +193,8 @@ inline std::optional<Source> project_glow(const WorldGlow &glow,
 
   // Scene depth is near/distance, so larger values are nearer the camera.
   const float depth_lead = glow.light_radius * kGlowDepthLeadPerLightRadius;
-  const float test_distance = std::max(distance - depth_lead, p.near_z);
+  const float halfway_to_fire = (distance + p.near_z) * .5f;
+  const float test_distance = std::max(distance - depth_lead, halfway_to_fire);
   const float depth = p.near_z / test_distance;
   return Source{uv, glow.color, depth, gain, 0, true, glow_radius};
 }

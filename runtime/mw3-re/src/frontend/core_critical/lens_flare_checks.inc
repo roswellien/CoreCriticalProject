@@ -108,6 +108,13 @@ void check_lens_flare_policy() {
     const auto close = flare::project_glow({{10005, 0, 0}, fire.color, 28, .75f}, view);
     require(close && close->glow_radius == flare::kGlowMaxRadius,
             "A fire at the camera covered the screen");
+    // A fire nearer than its depth lead is tested halfway between the near
+    // plane (4) and the fire, not at the near plane where nothing hides it.
+    require(std::abs(close->depth - 4.f / 4.5f) < 1e-6f,
+            "A close fire glow is depth tested at the near plane");
+    const auto fifteen = flare::project_glow({{10015, 0, 0}, fire.color, 28, .75f}, view);
+    require(fifteen && std::abs(fifteen->depth - 4.f / 9.5f) < 1e-6f,
+            "A fire within its depth lead is not tested halfway to the camera");
     std::vector<flare::Sprite> sprites;
     auto source = *glow;
     source.slot = 1;
