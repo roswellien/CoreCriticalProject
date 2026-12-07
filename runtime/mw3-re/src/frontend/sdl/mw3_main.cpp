@@ -56,6 +56,7 @@
 //   --cc-vulkan-wsi      experimental Vulkan swapchain on an SDL surface
 //   --cc-aa MODE         off, fxaa, ssaa2 or ssaa4 on the Core Critical backend
 //   --cc-af LEVEL        1, 2, 4, 8 or 16 on the Core Critical backend
+//   --cc-world-scale N   development diagnostic: world resolution per dimension, 50..100 percent
 //   --pick PATH          the MODS screen's IMPORT picker answered with PATH, no dialog (ours)
 //   --save-pick PATH     the MODS screen's EXPORT save box answered with PATH, no dialog (ours)
 //   --reference FILE     the modding reference (docs/modding-reference.md) written to FILE (ours)
@@ -382,6 +383,7 @@ void usage() {
       "    [--cc-hemisphere on|off] [--cc-hemisphere-gains SKY GROUND (each 0..8)]\n"
 #ifdef MW3_GAME_DIR
       "    [--cc-display-mode hdr|sdr|auto (lighting capture diagnostic)]\n"
+      "    [--cc-world-scale N (development diagnostic; integer 50..100, default 100)]\n"
 #endif
       "    [--cc-dynamic-lighting 0|1] [--cc-sun-shadows 0|1]\n"
       "    [--cc-water-detail 0|1] [--cc-cloud-detail 0|1]\n"
@@ -735,6 +737,22 @@ bool parse(int argc, char** argv, Args& a) {
       }
 #else
       std::fprintf(stderr, "--cc-display-mode requires a development build\n");
+      return false;
+#endif
+    } else if (s == "--cc-world-scale") {
+#ifdef MW3_GAME_DIR
+      const std::string_view value = next(1) ? argv[++i] : "";
+      unsigned world_scale_percent = 100;
+      const auto parsed = std::from_chars(value.data(), value.data() + value.size(),
+                                          world_scale_percent);
+      if (parsed.ec != std::errc{} || parsed.ptr != value.data() + value.size() ||
+          world_scale_percent < 50 || world_scale_percent > 100) {
+        std::fprintf(stderr, "--cc-world-scale supports an integer from 50 to 100\n");
+        return false;
+      }
+      a.cc_assets.world_scale_percent = world_scale_percent;
+#else
+      std::fprintf(stderr, "--cc-world-scale requires a development build\n");
       return false;
 #endif
     } else if (s == "--cc-hemisphere") {

@@ -4046,9 +4046,9 @@ RendererBridgeConfig configure_bridge(sdlfe::RendererBackend backend,
   }
   config.dxgi_present = (backend != sdlfe::RendererBackend::core_critical_wsi);
   config.window_mode = "windowed";
-  // Tinted world draws reuse mode.z for tint weight; keeping world scale at
-  // 100% prevents them from entering coverage replay, where mode.z is alpha op.
-  config.world_scale_percent = 100;
+  // The development option is the only source; 100 keeps the original allocation
+  // and rendering path.
+  config.world_scale_percent = assets.world_scale_percent;
   config.remaster_width = 0;
   config.remaster_height = 0;
   config.vsync = assets.vsync;
@@ -4062,6 +4062,8 @@ RendererBridgeConfig configure_bridge(sdlfe::RendererBackend backend,
                               config.vk_validation || config.detail_fixed_time ||
                               config.buffer_growth_trace || config.trace_native_bindings))
     throw std::runtime_error("Benchmark does not allow active renderer diagnostics");
+  if (assets.benchmark_run && config.world_scale_percent != 100)
+    throw std::runtime_error("Benchmark requires --cc-world-scale 100");
   config.temporal_inputs = false;
   config.gpu_models = (assets.geometry != "legacy");
   config.geometry = assets.geometry;
@@ -4090,6 +4092,10 @@ RendererBridgeConfig configure_bridge(sdlfe::RendererBackend backend,
   } else if (quality.antialiasing != "off") {
     throw std::runtime_error("--cc-aa supports off, fxaa, ssaa2 or ssaa4");
   }
+  if (config.world_scale_percent < 100 &&
+      (config.samples_x != 1 || config.samples_y != 1))
+    throw std::runtime_error(
+        "--cc-world-scale below 100 requires AA off or FXAA, not SSAA");
   if (quality.anisotropy != "1" && quality.anisotropy != "2" &&
       quality.anisotropy != "4" && quality.anisotropy != "8" &&
       quality.anisotropy != "16") {
