@@ -64,6 +64,20 @@ private:
   std::vector<Entry> entries_;
   double previous_time_{};
   std::uint64_t next_id_ = 1;
+  // Where each fire's light was the last time lights were listed, and the id
+  // it had. A fire keeps its id while it burns even though its sprites come
+  // and go, so whatever follows the light between frames (the glow's fade
+  // history, #885) does not restart every time a sprite disappears.
+  struct FireIdentity {
+    Point position;
+    float radius;
+    std::uint64_t source;
+    // The observations (Entry::source) of the fire's sprites, sorted. A sprite
+    // that is seen again keeps its observation, so a fire that still has one
+    // of these sprites is the same fire even when its middle has moved far.
+    std::vector<std::uint64_t> sprites;
+  };
+  std::vector<FireIdentity> fire_identities_;
 
   static double squared(const Point &a, const Point &b) {
     double s = 0;
@@ -77,6 +91,7 @@ private:
 public:
   void clear() {
     entries_.clear();
+    fire_identities_.clear();
     previous_time_ = 0;
     next_id_ = 1;
   }
@@ -100,7 +115,46 @@ private:
 public:
   size_t size() const { return entries_.size(); }
 
+  // A fire's or explosion's single merged light, for drawing something at the
+  // fire itself (the soft glow, #885).
+  struct FireGlow {
+    Point position;
+    std::array<float, 3> color;
+    float light_radius;   // world units
+    // The light strength at the explosion-flash gain (fire_gain) for every
+    // fire, after the fade. A burning fire's ground light is raised by
+    // burning_fire_gain so wrecks light the ground at night; the glow is not,
+    // so that split does not change how a fire glows compared with a blast.
+    float power;
+    std::uint64_t source; // stays the same while the fire burns
+  };
+
   std::vector<Candidate> candidates(double time) {
+    size_t first_fire = 0;
+    return merged_candidates(time, first_fire);
+  }
+
+  std::vector<FireGlow> fire_glows(double time) {
+    size_t first_fire = 0;
+    const std::vector<Candidate> lights = merged_candidates(time, first_fire);
+    std::vector<FireGlow> glows;
+    for (size_t index = first_fire; index < lights.size(); ++index) {
+      const Light &light = lights[index].light;
+      const bool burning_fire = light.start[3] <= burning_fire_max_radius;
+      const double glow_power =
+          burning_fire ? light.color[3] * (fire_gain / burning_fire_gain) : light.color[3];
+      glows.push_back(FireGlow{{light.start[0], light.start[1], light.start[2]},
+                               {light.color[0], light.color[1], light.color[2]},
+                               light.start[3],
+                               static_cast<float>(glow_power),
+                               lights[index].source});
+    }
+    return glows;
+  }
+
+private:
+  // All lights, with the fires' lights last, from `first_fire` on.
+  std::vector<Candidate> merged_candidates(double time, size_t &first_fire) {
     expire(time);
     std::vector<Candidate> out;
     std::vector<FireSprite> fire_sprites;
@@ -138,18 +192,118 @@ public:
                        e.emitter.color[2], static_cast<float>(power)};
       out.push_back(std::move(c));
     }
-    append_fire_lights(fire_sprites, out);
+    first_fire = out.size();
+    std::vector<std::vector<std::uint64_t>> sprites_of_fire;
+    append_fire_lights(fire_sprites, out, sprites_of_fire);
+    assign_fire_identities(first_fire, out, sprites_of_fire);
     return out;
   }
 
-private:
+  // How many sprite observations two sorted lists have in common.
+  static size_t shared_sprites(const std::vector<std::uint64_t> &a,
+                               const std::vector<std::uint64_t> &b) {
+    size_t shared = 0;
+    for (size_t i = 0, j = 0; i < a.size() && j < b.size();) {
+      if (a[i] == b[j]) {
+        ++shared;
+        ++i;
+        ++j;
+      } else if (a[i] < b[j]) {
+        ++i;
+      } else {
+        ++j;
+      }
+    }
+    return shared;
+  }
+
+  // Gives each fire light the id of the same fire last time, or a new id for a
+  // new fire, then remembers this list for next time. The same fire is the
+  // earlier fire that shares the most sprites with it. Those claims are settled
+  // across all fires at once, largest overlap first, so when a fire splits, the
+  // part that keeps most of its sprites keeps its id, not a faint piece that
+  // happens to come first. A fire left without a match is matched by place
+  // instead, to the nearest unclaimed earlier fire of the same size. Matching by
+  // sprites keeps a wide, chained fire's id when its middle moves further than
+  // the merge distance (#885 review).
+  void assign_fire_identities(size_t first_fire, std::vector<Candidate> &out,
+                              std::vector<std::vector<std::uint64_t>> &sprites_of_fire) {
+    const size_t fire_count = out.size() - first_fire;
+    const size_t no_match = fire_identities_.size();
+    std::vector<size_t> match(fire_count, no_match);
+    std::vector<bool> taken(fire_identities_.size(), false);
+
+    struct Overlap {
+      size_t shared, fire, earlier;
+    };
+    std::vector<Overlap> overlaps;
+    for (size_t fire = 0; fire < fire_count; ++fire) {
+      const float radius = out[first_fire + fire].light.start[3];
+      for (size_t earlier = 0; earlier < fire_identities_.size(); ++earlier) {
+        if (fire_identities_[earlier].radius != radius)
+          continue;
+        const size_t shared =
+            shared_sprites(fire_identities_[earlier].sprites, sprites_of_fire[fire]);
+        if (shared > 0)
+          overlaps.push_back(Overlap{shared, fire, earlier});
+      }
+    }
+    std::sort(overlaps.begin(), overlaps.end(), [](const Overlap &a, const Overlap &b) {
+      if (a.shared != b.shared)
+        return a.shared > b.shared;
+      if (a.earlier != b.earlier)
+        return a.earlier < b.earlier;
+      return a.fire < b.fire;
+    });
+    for (const Overlap &overlap : overlaps) {
+      if (match[overlap.fire] != no_match || taken[overlap.earlier])
+        continue;
+      match[overlap.fire] = overlap.earlier;
+      taken[overlap.earlier] = true;
+    }
+
+    std::vector<FireIdentity> current;
+    for (size_t fire = 0; fire < fire_count; ++fire) {
+      Candidate &light = out[first_fire + fire];
+      const Point position{light.light.start[0], light.light.start[1], light.light.start[2]};
+      const float radius = light.light.start[3];
+      if (match[fire] == no_match) {
+        const double same_fire_distance =
+            static_cast<double>(radius) * fire_merge_radius_fraction;
+        double best_distance2 = same_fire_distance * same_fire_distance;
+        for (size_t earlier = 0; earlier < fire_identities_.size(); ++earlier) {
+          const FireIdentity &candidate = fire_identities_[earlier];
+          const double distance2 = squared(candidate.position, position);
+          if (!taken[earlier] && candidate.radius == radius && distance2 < best_distance2) {
+            match[fire] = earlier;
+            best_distance2 = distance2;
+          }
+        }
+        if (match[fire] != no_match)
+          taken[match[fire]] = true;
+      }
+      if (match[fire] != no_match) {
+        light.source = fire_identities_[match[fire]].source;
+      } else {
+        if (next_id_ == std::numeric_limits<std::uint64_t>::max())
+          throw std::runtime_error("ObservedLights: source id exhausted");
+        light.source = next_id_++;
+      }
+      current.push_back(
+          FireIdentity{position, radius, light.source, std::move(sprites_of_fire[fire])});
+    }
+    fire_identities_ = std::move(current);
+  }
+
   // Groups fire sprites into fires and adds one light per fire to `out`. Two
   // sprites belong to the same fire when they come from the same catalog entry
   // look (radius and colour, which are catalog constants, so they compare
   // exactly) and are closer than the merge distance; a chain of such sprites is
   // one fire. The grouping does not depend on the order the sprites were seen.
+  // `sprites_of_fire` gets each added fire's sprite observations, sorted.
   static void append_fire_lights(const std::vector<FireSprite> &sprites,
-                                 std::vector<Candidate> &out) {
+                                 std::vector<Candidate> &out,
+                                 std::vector<std::vector<std::uint64_t>> &sprites_of_fire) {
     // group[i] points towards the first sprite of sprite i's fire.
     std::vector<size_t> group(sprites.size());
     for (size_t i = 0; i < sprites.size(); ++i)
@@ -181,22 +335,21 @@ private:
         continue;
       std::array<double, 3> weighted_position_sum{};
       double weight_sum = 0, brightest = 0;
-      std::uint64_t source = sprites[first].entry->source;
+      std::vector<std::uint64_t> observations;
       for (size_t i = first; i < sprites.size(); ++i) {
         if (find_first(i) != first)
           continue;
         const FireSprite &sprite = sprites[i];
+        observations.push_back(sprite.entry->source);
         for (size_t axis = 0; axis < 3; ++axis)
           weighted_position_sum[axis] += sprite.entry->a[axis] * sprite.power;
         weight_sum += sprite.power;
         brightest = std::max(brightest, sprite.power);
-        // The lowest source id keeps the light one identity between frames.
-        source = std::min(source, sprite.entry->source);
       }
       const Emitter &look = sprites[first].entry->emitter;
       Candidate c;
       c.weapon = true;
-      c.source = source;
+      c.source = 0; // set by assign_fire_identities
       for (size_t axis = 0; axis < 3; ++axis) {
         const float middle = static_cast<float>(weighted_position_sum[axis] / weight_sum);
         c.light.start[axis] = middle;
@@ -207,6 +360,8 @@ private:
       c.light.color = {look.color[0], look.color[1], look.color[2],
                        static_cast<float>(brightest)};
       out.push_back(std::move(c));
+      std::sort(observations.begin(), observations.end());
+      sprites_of_fire.push_back(std::move(observations));
     }
   }
 

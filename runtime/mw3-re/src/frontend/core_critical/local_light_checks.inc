@@ -432,6 +432,94 @@ void check_local_light_core() {
             "impact flashes are dimmed but not merged");
   }
 
+  // --- Part 2c: a fire keeps one id while its sprites come and go (#885) ---
+  {
+    ObservedLights obs;
+    Emitter fire{};
+    fire.kind = 6;
+    fire.radius = 28.0f;
+    fire.intensity = 2.5f;
+    fire.lifetime = 0.18f;
+    fire.color = {1.0f, 0.42f, 0.08f};
+    obs.observe(fire, {{0.0f, 0.0f, 0.0f}}, 0.0);
+    obs.observe(fire, {{4.0f, 0.0f, 0.0f}}, 0.0);
+    const auto first = obs.fire_glows(0.0);
+    require(first.size() == 1, "one glow per fire");
+    // A burning fire's ground light is 0.5, but its glow keeps the 0.03 gain:
+    // 2.5 x 0.03 = 0.075.
+    require(fabs(first[0].power - 0.075f) < 1e-5 && first[0].light_radius == 28.0f,
+            "glow carries the fire's glow strength and reach");
+    // The first sprite expires; a new one appears a little to the side.
+    obs.observe(fire, {{4.0f, 0.0f, 0.0f}}, 0.15);
+    obs.observe(fire, {{6.0f, 1.0f, 0.0f}}, 0.15);
+    const auto later = obs.fire_glows(0.2);
+    require(later.size() == 1 && later[0].source == first[0].source,
+            "a burning fire keeps its id when its sprites change");
+    // A fire elsewhere is a different fire.
+    obs.observe(fire, {{200.0f, 0.0f, 0.0f}}, 0.2);
+    const auto two = obs.fire_glows(0.2);
+    require(two.size() == 2 && two[0].source != two[1].source, "separate fires, separate ids");
+    // Lights and glows agree on the id, so the ranker still sees unique sources.
+    const auto lights = obs.candidates(0.2);
+    require(lights.size() == 2 && (lights[0].source == two[0].source ||
+                                   lights[0].source == two[1].source),
+            "fire light and glow share an id");
+    rank_frame_lights(lights, Point{0.0f, 0.0f, 0.0f}, 64, 16);
+    // An explosion flash glows at its light strength: 4 x 0.03 = 0.12, brighter
+    // than a burning fire's glow.
+    ObservedLights blast_lights;
+    Emitter blast = fire;
+    blast.radius = 45.0f;
+    blast.intensity = 4.0f;
+    blast_lights.observe(blast, {{0.0f, 0.0f, 0.0f}}, 0.0);
+    const auto blast_glows = blast_lights.fire_glows(0.0);
+    require(blast_glows.size() == 1 && fabs(blast_glows[0].power - 0.12f) < 1e-5,
+            "an explosion flash glows at its light strength");
+    // A wide fire chained from five sprites keeps its id while one end keeps
+    // burning and the rest fade, although its middle moves further (from 20
+    // towards 40) than the 14-unit merge distance.
+    ObservedLights chain;
+    for (float x : {0.0f, 10.0f, 20.0f, 30.0f, 40.0f})
+      chain.observe(fire, {{x, 0.0f, 0.0f}}, 0.0);
+    const auto wide = chain.fire_glows(0.0);
+    require(wide.size() == 1 && fabs(wide[0].position[0] - 20.0f) < 1e-3,
+            "a chained fire has one glow at its middle");
+    chain.observe(fire, {{40.0f, 0.0f, 0.0f}}, 0.15);
+    const auto turned = chain.fire_glows(0.15);
+    require(turned.size() == 1 && turned[0].position[0] - 20.0f > 14.0f,
+            "the chained fire's middle moved past the merge distance");
+    require(turned[0].source == wide[0].source,
+            "a chained fire keeps its id while one of its sprites still burns");
+    // When a fire splits, the part that keeps most of its sprites keeps the id,
+    // whichever part is listed first (#885 review). The bridge sprite at 10
+    // fades out, leaving a faint piece at 0 and a strong part at 20 to 40.
+    for (const bool reversed : {false, true}) {
+      ObservedLights split;
+      std::vector<float> places{0.0f, 10.0f, 20.0f, 30.0f, 40.0f};
+      if (reversed)
+        std::reverse(places.begin(), places.end());
+      for (float x : places)
+        split.observe(fire, {{x, 0.0f, 0.0f}}, 0.0);
+      split.observe(fire, {{0.0f, 0.0f, 0.0f}}, 0.03);
+      for (float x : {20.0f, 30.0f, 40.0f})
+        split.observe(fire, {{x, 0.0f, 0.0f}}, 0.15);
+      const auto whole = split.fire_glows(0.15);
+      require(whole.size() == 1, "the fire is still one piece before it splits");
+      const auto parts = split.fire_glows(0.19);
+      require(parts.size() == 2, "the fire split in two");
+      const auto &strong = parts[0].position[0] > 10.0f ? parts[0] : parts[1];
+      const auto &faint = parts[0].position[0] > 10.0f ? parts[1] : parts[0];
+      require(strong.source == whole[0].source && faint.source != whole[0].source,
+              "the larger part of a split fire keeps its id");
+    }
+    // Weapon flashes never become glows.
+    ObservedLights weapon;
+    Emitter flash = fire;
+    flash.kind = 5;
+    weapon.observe(flash, {{0.0f, 0.0f, 0.0f}}, 0.0);
+    require(weapon.fire_glows(0.0).empty(), "impact flashes do not glow");
+  }
+
   // --- Part 3: Beam kind 1 ---
   {
     ObservedLights obs;
