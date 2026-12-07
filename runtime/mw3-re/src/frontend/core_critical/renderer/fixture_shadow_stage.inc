@@ -216,7 +216,7 @@ void init_fixture_shadow() {
   MW3_LOG(I,
                "Fixture shadows: %u lights, six %ux%u views each, %ux%u atlas; "
                "original world and model casters, alpha-tested cutouts\n",
-               mw34::effects::capacity, fixtureTile, fixtureTile,
+               mw34::fixture_shadow::kShadowSlots, fixtureTile, fixtureTile,
                fixtureAtlasWidth, fixtureAtlasHeight);
 }
 
@@ -244,6 +244,9 @@ prepare_fixture_shadows(const Scene &scene, const std::vector<Tex *> &bound,
                  weapons = std::min(unsigned(lights.params[1]), count);
   if (count == weapons)
     return lights;
+  // Only lights that get an atlas slot cast shadows, so only they need casters.
+  const unsigned shadowed_end =
+      std::min(count, weapons + mw34::fixture_shadow::kShadowSlots);
   mw34::fixture_shadow::Point eye{};
   bool camera = false;
   for (const auto &draw : scene.draws) {
@@ -371,7 +374,7 @@ prepare_fixture_shadows(const Scene &scene, const std::vector<Tex *> &bound,
     } else
       continue;
     bool relevant = false;
-    for (unsigned i = weapons; i < count; ++i)
+    for (unsigned i = weapons; i < shadowed_end; ++i)
       relevant |= caster.bounds.overlaps({lights.lights[i].start[0],
                                           lights.lights[i].start[1],
                                           lights.lights[i].start[2]},
@@ -389,7 +392,7 @@ prepare_fixture_shadows(const Scene &scene, const std::vector<Tex *> &bound,
   std::vector<ModelVertex> tl;
   for (auto &[key, caster] : fixtureCasters) {
     bool relevant = false;
-    for (unsigned i = weapons; i < count; ++i)
+    for (unsigned i = weapons; i < shadowed_end; ++i)
       relevant |= caster.bounds.overlaps({lights.lights[i].start[0],
                                           lights.lights[i].start[1],
                                           lights.lights[i].start[2]},
@@ -419,8 +422,7 @@ prepare_fixture_shadows(const Scene &scene, const std::vector<Tex *> &bound,
         caster->buffer = fixtureTlBuffer.buffer;
   }
   if (!fixtureFrameCasters.empty())
-    for (unsigned i = weapons; i < count; ++i)
-      lights.shadow[i] = {1, .10f, lights.lights[i].start[3], .025f};
+    mw34::fixture_shadow::assign_shadow_slots(lights);
   return lights;
 }
 
@@ -478,7 +480,7 @@ void record_fixture_shadows(const mw34::effects::Uniform &lights) {
       continue;
     const auto &light = lights.lights[i];
     for (unsigned side = 0; side < 6; ++side) {
-      const unsigned tile = i * 6 + side,
+      const unsigned tile = mw34::fixture_shadow::atlas_tile(lights.shadow[i][0], side),
                      x = tile % mw34::fixture_shadow::columns * fixtureTile,
                      y = tile / mw34::fixture_shadow::columns * fixtureTile;
       VkViewport viewport{float(x),           float(y), float(fixtureTile),
