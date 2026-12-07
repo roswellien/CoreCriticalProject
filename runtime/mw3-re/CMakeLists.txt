@@ -386,6 +386,7 @@ add_library(mw3core STATIC
   src/upgrades/mods/content_report.cpp
   src/upgrades/hud/hud_records.cpp
   src/upgrades/hud/hud_resolver.cpp
+  src/upgrades/hud/hud_startup.cpp
   src/upgrades/mods/pack_manifest.cpp
   src/upgrades/mods/pack_visuals_selection.cpp
   src/platform/prepared_pack_visuals.cpp
@@ -794,6 +795,7 @@ add_executable(mw3tests
   src/upgrades/mods/tests/test_pack_library.cpp
   src/upgrades/mods/tests/test_content_report.cpp
   src/upgrades/hud/test_hud_records.cpp
+  src/upgrades/hud/test_hud_startup.cpp
   tests/test_mod_install.cpp
   tests/test_import_folder.cpp
   tests/test_found_worlds.cpp
@@ -874,6 +876,7 @@ if(SDL3_FOUND)
     src/frontend/sdl/sdl_loading.cpp
     src/frontend/sdl/gpu_hud.cpp
     src/frontend/sdl/gpu_hud_menu_sprites.cpp
+    src/frontend/sdl/hud_selection_adapter.cpp
     src/frontend/sdl/sdl_mods.cpp
     src/frontend/sdl/editor_context.cpp
     src/frontend/sdl/editor_forms_imgui.cpp

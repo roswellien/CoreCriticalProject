@@ -1,6 +1,7 @@
 #include "platform/prepared_pack_visuals.h"
 
 #include "platform/sha256.hpp"
+#include "upgrades/hud/hud_records.h"
 #include "upgrades/mods/content_io.h"
 #include "frontend/sdl/log.h"
 
@@ -409,6 +410,10 @@ select_pack_visuals(const std::string &library, const std::vector<std::string> &
                             });
             std::set<std::string> unsupported;
             for (auto visual : pack.visuals) {
+                // Typed HUD bindings are read by the HUD startup path (upgrades/hud/hud_startup),
+                // which logs its own problems; saying "not handled" here would be wrong.
+                if (mech3::is_named_hud_binding(visual))
+                    continue;
                 if (visual.kind != "model" && visual.kind != "skin") {
                     if (unsupported.insert(visual.kind).second)
                         log.push_back("Pack visuals " + id + ": " + visual.kind +

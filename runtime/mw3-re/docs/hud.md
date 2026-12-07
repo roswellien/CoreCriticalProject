@@ -44,6 +44,11 @@ porting order is section 7. Status: mapped, nothing ported yet.
   ZAPS_HUD), the reset 0x0043d920 (from the mission's 0x00491696), the weapon
   HUD update 0x00446520 (from the weapons: 0x00415a48, 0x00460e83.., and the
   list itself), the ammo gauge 0x00443d20.
+- **Startup HUD artwork selection (Core Critical):** `mw3_main.cpp` evaluates selected
+  schema 3 HUD packs from `visuals.txt` via `prepare_hud_startup`, converts them with
+  `build_hud_artwork_selection`, and passes the `HudArtworkSelection` through `SdlScreen2D`
+  to `GpuHud` in `core-critical` mode (original mode passes an empty selection and never
+  decodes pack HUD images).
 - **The free** (0x0043b860, mission-plan item 9): the mech type's free
   (0x00430580, when its last mech goes or the types are cleared) deletes
   the HUD; its destructor runs each piece's, the members' reverse order.
