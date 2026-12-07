@@ -69,10 +69,16 @@ inline std::array<float, 3> trail_corner_colour(float lit, float life_fraction, 
   return out;
 }
 
-// The packed vertex colour for that multiplier, keeping the original alpha.
+// The packed vertex colour: the puff's own colour times that multiplier,
+// keeping its alpha (the fade). Shipped trails draw white, but a modded
+// puffer with colour keys keeps its colour, only shaded.
 inline std::uint32_t pack_corner(const std::array<float, 3> &colour, std::uint32_t original) {
-  auto byte = [](float v) { return std::uint32_t(std::lround(std::clamp(v, 0.0f, 1.0f) * 255.0f)); };
-  return (original & 0xff000000U) | byte(colour[0]) << 16 | byte(colour[1]) << 8 | byte(colour[2]);
+  auto channel = [&](int c, int shift) {
+    const float own = float((original >> shift) & 0xffU) / 255.0f;
+    const float shaded = std::clamp(colour[c], 0.0f, 1.0f) * own;
+    return std::uint32_t(std::lround(shaded * 255.0f)) << shift;
+  };
+  return (original & 0xff000000U) | channel(0, 16) | channel(1, 8) | channel(2, 0);
 }
 
 // A nozzle light's source ids: weapon lights, apart from the observed effect

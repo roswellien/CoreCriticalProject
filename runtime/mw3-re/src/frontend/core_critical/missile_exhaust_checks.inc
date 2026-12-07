@@ -66,8 +66,13 @@ void check_missile_exhaust() {
   // Packing keeps the original alpha (the puff's fade).
   require(pack_corner({1.0f, 0.5f, 0.0f}, 0x80ffffffU) == 0x80ff8000U,
           "A shaded trail corner lost its alpha or colour");
-  require(pack_corner({2.0f, -1.0f, 0.25f}, 0x40000000U) == 0x40ff0040U,
+  require(pack_corner({2.0f, -1.0f, 0.25f}, 0x40ffffffU) == 0x40ff0040U,
           "A trail corner colour was not clamped when packed");
+  // A coloured puff keeps its colour: the shading multiplies it.
+  require(pack_corner({1.0f, 1.0f, 1.0f}, 0x80204060U) == 0x80204060U,
+          "Full light changed a coloured trail puff");
+  require(pack_corner({0.5f, 0.5f, 0.5f}, 0xff808080U) == 0xff404040U,
+          "Half light did not halve a grey trail puff");
   // The nearest kMaxLights nozzles become weapon point lights with distinct ids.
   std::vector<Nozzle> nozzles;
   for (std::uint64_t id = 1; id <= 12; ++id)
