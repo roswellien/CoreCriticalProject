@@ -219,52 +219,78 @@ private:
 
   // Gives each fire light the id of the same fire last time, or a new id for a
   // new fire, then remembers this list for next time. The same fire is the
-  // earlier fire that shares the most sprites with it; a fire whose sprites
-  // were all replaced is matched by place instead, to the nearest earlier fire
-  // of the same size. Matching by sprites keeps a wide, chained fire's id when
-  // its middle moves further than the merge distance (#885 review).
+  // earlier fire that shares the most sprites with it. Those claims are settled
+  // across all fires at once, largest overlap first, so when a fire splits, the
+  // part that keeps most of its sprites keeps its id, not a faint piece that
+  // happens to come first. A fire left without a match is matched by place
+  // instead, to the nearest unclaimed earlier fire of the same size. Matching by
+  // sprites keeps a wide, chained fire's id when its middle moves further than
+  // the merge distance (#885 review).
   void assign_fire_identities(size_t first_fire, std::vector<Candidate> &out,
                               std::vector<std::vector<std::uint64_t>> &sprites_of_fire) {
-    std::vector<FireIdentity> current;
+    const size_t fire_count = out.size() - first_fire;
+    const size_t no_match = fire_identities_.size();
+    std::vector<size_t> match(fire_count, no_match);
     std::vector<bool> taken(fire_identities_.size(), false);
-    for (size_t index = first_fire; index < out.size(); ++index) {
-      Candidate &fire = out[index];
-      std::vector<std::uint64_t> &sprites = sprites_of_fire[index - first_fire];
-      const Point position{fire.light.start[0], fire.light.start[1], fire.light.start[2]};
-      const float radius = fire.light.start[3];
-      const double same_fire_distance =
-          static_cast<double>(radius) * fire_merge_radius_fraction;
-      // Only earlier fires of the same size that no other light has claimed.
-      size_t best = fire_identities_.size();
-      size_t best_shared = 0;
-      for (size_t i = 0; i < fire_identities_.size(); ++i) {
-        const FireIdentity &earlier = fire_identities_[i];
-        if (taken[i] || earlier.radius != radius)
+
+    struct Overlap {
+      size_t shared, fire, earlier;
+    };
+    std::vector<Overlap> overlaps;
+    for (size_t fire = 0; fire < fire_count; ++fire) {
+      const float radius = out[first_fire + fire].light.start[3];
+      for (size_t earlier = 0; earlier < fire_identities_.size(); ++earlier) {
+        if (fire_identities_[earlier].radius != radius)
           continue;
-        const size_t shared = shared_sprites(earlier.sprites, sprites);
-        if (shared > best_shared) {
-          best = i;
-          best_shared = shared;
-        }
+        const size_t shared =
+            shared_sprites(fire_identities_[earlier].sprites, sprites_of_fire[fire]);
+        if (shared > 0)
+          overlaps.push_back(Overlap{shared, fire, earlier});
       }
-      double best_distance2 = same_fire_distance * same_fire_distance;
-      for (size_t i = 0; best_shared == 0 && i < fire_identities_.size(); ++i) {
-        const FireIdentity &earlier = fire_identities_[i];
-        const double distance2 = squared(earlier.position, position);
-        if (!taken[i] && earlier.radius == radius && distance2 < best_distance2) {
-          best = i;
-          best_distance2 = distance2;
+    }
+    std::sort(overlaps.begin(), overlaps.end(), [](const Overlap &a, const Overlap &b) {
+      if (a.shared != b.shared)
+        return a.shared > b.shared;
+      if (a.earlier != b.earlier)
+        return a.earlier < b.earlier;
+      return a.fire < b.fire;
+    });
+    for (const Overlap &overlap : overlaps) {
+      if (match[overlap.fire] != no_match || taken[overlap.earlier])
+        continue;
+      match[overlap.fire] = overlap.earlier;
+      taken[overlap.earlier] = true;
+    }
+
+    std::vector<FireIdentity> current;
+    for (size_t fire = 0; fire < fire_count; ++fire) {
+      Candidate &light = out[first_fire + fire];
+      const Point position{light.light.start[0], light.light.start[1], light.light.start[2]};
+      const float radius = light.light.start[3];
+      if (match[fire] == no_match) {
+        const double same_fire_distance =
+            static_cast<double>(radius) * fire_merge_radius_fraction;
+        double best_distance2 = same_fire_distance * same_fire_distance;
+        for (size_t earlier = 0; earlier < fire_identities_.size(); ++earlier) {
+          const FireIdentity &candidate = fire_identities_[earlier];
+          const double distance2 = squared(candidate.position, position);
+          if (!taken[earlier] && candidate.radius == radius && distance2 < best_distance2) {
+            match[fire] = earlier;
+            best_distance2 = distance2;
+          }
         }
+        if (match[fire] != no_match)
+          taken[match[fire]] = true;
       }
-      if (best < fire_identities_.size()) {
-        taken[best] = true;
-        fire.source = fire_identities_[best].source;
+      if (match[fire] != no_match) {
+        light.source = fire_identities_[match[fire]].source;
       } else {
         if (next_id_ == std::numeric_limits<std::uint64_t>::max())
           throw std::runtime_error("ObservedLights: source id exhausted");
-        fire.source = next_id_++;
+        light.source = next_id_++;
       }
-      current.push_back(FireIdentity{position, radius, fire.source, std::move(sprites)});
+      current.push_back(
+          FireIdentity{position, radius, light.source, std::move(sprites_of_fire[fire])});
     }
     fire_identities_ = std::move(current);
   }

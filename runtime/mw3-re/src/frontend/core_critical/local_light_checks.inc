@@ -431,6 +431,28 @@ void check_local_light_core() {
             "the chained fire's middle moved past the merge distance");
     require(turned[0].source == wide[0].source,
             "a chained fire keeps its id while one of its sprites still burns");
+    // When a fire splits, the part that keeps most of its sprites keeps the id,
+    // whichever part is listed first (#885 review). The bridge sprite at 10
+    // fades out, leaving a faint piece at 0 and a strong part at 20 to 40.
+    for (const bool reversed : {false, true}) {
+      ObservedLights split;
+      std::vector<float> places{0.0f, 10.0f, 20.0f, 30.0f, 40.0f};
+      if (reversed)
+        std::reverse(places.begin(), places.end());
+      for (float x : places)
+        split.observe(fire, {{x, 0.0f, 0.0f}}, 0.0);
+      split.observe(fire, {{0.0f, 0.0f, 0.0f}}, 0.03);
+      for (float x : {20.0f, 30.0f, 40.0f})
+        split.observe(fire, {{x, 0.0f, 0.0f}}, 0.15);
+      const auto whole = split.fire_glows(0.15);
+      require(whole.size() == 1, "the fire is still one piece before it splits");
+      const auto parts = split.fire_glows(0.19);
+      require(parts.size() == 2, "the fire split in two");
+      const auto &strong = parts[0].position[0] > 10.0f ? parts[0] : parts[1];
+      const auto &faint = parts[0].position[0] > 10.0f ? parts[1] : parts[0];
+      require(strong.source == whole[0].source && faint.source != whole[0].source,
+              "the larger part of a split fire keeps its id");
+    }
     // Weapon flashes never become glows.
     ObservedLights weapon;
     Emitter flash = fire;
