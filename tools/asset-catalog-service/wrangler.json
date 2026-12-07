@@ -1,0 +1,18 @@
+{
+  "name": "core-critical-asset-catalog",
+  "main": "worker.mjs",
+  "compatibility_date": "2026-11-26",
+  "workers_dev": true,
+  "preview_urls": false,
+  "assets": {
+    "directory": "./assets",
+    "binding": "ASSETS",
+    "run_worker_first": ["/packs", "/packs/*"]
+  },
+  "r2_buckets": [
+    {
+      "binding": "PACKS",
+      "bucket_name": "core-critical-playtests"
+    }
+  ]
+}

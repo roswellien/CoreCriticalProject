@@ -793,7 +793,7 @@ add_test(NAME mw3log_lines_checks COMMAND mw3log_lines_checks)
 set_tests_properties(mw3log_lines_checks PROPERTIES TIMEOUT 15)
 # RunLog with real pipes: the drain before a fast exit (#521).
 add_executable(mw3run_log_checks tests/test_run_log.cpp src/frontend/sdl/run_log.cpp
-                                 src/frontend/sdl/log_start.cpp)
+                                 src/frontend/sdl/log_start.cpp src/frontend/sdl/restart_parent.cpp)
 target_include_directories(mw3run_log_checks PRIVATE src)
 target_link_libraries(mw3run_log_checks PRIVATE Threads::Threads)
 target_compile_definitions(mw3run_log_checks PRIVATE MW3_TEST_TMP="${CMAKE_CURRENT_BINARY_DIR}/test-tmp")
@@ -802,6 +802,12 @@ if(MSVC)
 endif()
 add_test(NAME mw3run_log_checks COMMAND mw3run_log_checks)
 set_tests_properties(mw3run_log_checks PROPERTIES TIMEOUT 15)
+# A restarted start closes the process it comes from when that one is stuck in its exit (restart_parent.h).
+add_executable(mw3restart_parent_checks tests/test_restart_parent.cpp src/frontend/sdl/restart_parent.cpp)
+target_include_directories(mw3restart_parent_checks PRIVATE src)
+target_compile_definitions(mw3restart_parent_checks PRIVATE MW3_TEST_TMP="${CMAKE_CURRENT_BINARY_DIR}/test-tmp")
+add_test(NAME mw3restart_parent_checks COMMAND mw3restart_parent_checks)
+set_tests_properties(mw3restart_parent_checks PROPERTIES TIMEOUT 60)
 add_executable(mw3derived_cache_checks tests/test_derived_cache.cpp)
 target_include_directories(mw3derived_cache_checks PRIVATE src)
 target_link_libraries(mw3derived_cache_checks PRIVATE Threads::Threads)
@@ -1173,6 +1179,7 @@ if(SDL3_FOUND)
       src/frontend/sdl/sdl_restart.cpp
       src/frontend/sdl/win_cmdline.cpp
       src/frontend/sdl/run_log.cpp
+      src/frontend/sdl/restart_parent.cpp
       src/frontend/sdl/crash_report.cpp
       src/frontend/sdl/launcher.cpp
       src/frontend/sdl/launcher_ui.cpp
@@ -1284,6 +1291,7 @@ if(SDL3_FOUND)
       src/frontend/sdl/sdl_games.cpp
       src/frontend/sdl/sdl_catalog.cpp
       src/frontend/sdl/run_log.cpp
+      src/frontend/sdl/restart_parent.cpp
       src/frontend/sdl/crash_report.cpp
       # No game code, built in the game's libraries too (mw3sdl, mw3text): the launcher's own copies of them.
       src/frontend/sdl/log_start.cpp
@@ -1351,6 +1359,7 @@ if(SDL3_FOUND)
       src/frontend/sdl/sdl_restart.cpp
       src/frontend/sdl/crash_report.cpp
       src/frontend/sdl/run_log.cpp
+      src/frontend/sdl/restart_parent.cpp
       src/frontend/sdl/win_cmdline.cpp
       tests/test_net_enet.cpp
       tests/test_net_upnp.cpp

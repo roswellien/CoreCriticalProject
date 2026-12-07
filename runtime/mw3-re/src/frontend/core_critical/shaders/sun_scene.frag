@@ -4,6 +4,7 @@
 // flat or Gouraud colour, perspective or affine texture coordinates, specular add, vertex fog (specular
 // alpha) and alpha test. Unmodelled states are refused on the host before a draw reaches this shader.
 #include "radial_visibility.glsl"
+#include "soft_sprite_edges.glsl"
 layout(location=11) in vec4 radialEye;
 layout(location=0) in vec2 uvPerspective;
 layout(location=1) noperspective in vec2 uvAffine;
@@ -127,6 +128,8 @@ vec3 effectIllumination(vec3 p,vec3 n){
 
 layout(set=0,binding=0) uniform sampler2D image;
 layout(set=1,binding=1) uniform sampler2DShadow shadowMap;
+// The scene depth copied before effect sprites (#892), at the render size.
+layout(set=1,binding=5) uniform sampler2D softEdgeDepth;
 layout(set=2,binding=0) uniform sampler2D normalMap;
 layout(set=2,binding=1) uniform sampler2D heightMap;
 layout(location=0) out vec4 result;
@@ -135,7 +138,13 @@ layout(location=0) out vec4 result;
 // Normally mode.y/z hold colour/alpha operations. With tint, mode.y packs RGB8
 // and mode.z stores the float weight; bit 512 retains textured alpha selection.
 // mode.w alpha function | reference << 8.
-layout(push_constant) uniform Push { vec4 target; vec4 fogColor; vec4 factor; uvec4 mode; } draw;
+// TL draws push radialProjection and softEdge after mode (vk_scene TlPush);
+// model draws push other data there and never set the soft-edge flags.
+// softEdge: x the camera's near plane, y the fade distance, z the fireball
+// brightness (#892, soft_sprite_edges.hpp).
+layout(push_constant) uniform Push {
+    vec4 target; vec4 fogColor; vec4 factor; uvec4 mode; vec4 radialProjection; vec4 softEdge;
+} draw;
 vec4 diffuse, specular, texel;
 #include "parallax_material.glsl"
 vec4 argument(uint a) {
@@ -597,6 +606,9 @@ void shadeScene() {
                     (f == 5u && alpha > r) || (f == 6u && alpha != r) || (f == 7u && alpha >= r);
         if (!pass) discard;
     }
+    // Effect sprites routed here by campaign haze (#892): the same fade and
+    // fireball brightness as d3d_scene.frag's MW34_SOFT_EDGES variant.
+    applySoftSpriteEdge(flags, draw.softEdge, softEdgeDepth, rgb, alpha);
     result = vec4(rgb, alpha);
 }
 

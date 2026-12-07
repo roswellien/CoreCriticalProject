@@ -101,7 +101,7 @@ def mesh_uv_identity_file(path: Path) -> int:
         return _mesh_uv_identity(stream)
 
 
-def _mesh_uv_identity(stream) -> int:
+def _mesh_uv_identity(stream, uv_batches=None) -> int:
 
     def take(size: int) -> bytes:
         chunk = stream.read(size)
@@ -140,6 +140,7 @@ def _mesh_uv_identity(stream) -> int:
     for byte in struct.pack("<I", count):
         hash_value = ((hash_value ^ byte) * 0x100000001B3) & 0xFFFFFFFFFFFFFFFF
 
+    total_corners = 0
     for _ in range(count):
         take(32)  # owner name
         if visibility:
@@ -158,7 +159,15 @@ def _mesh_uv_identity(stream) -> int:
         vertex_count, _color = struct.unpack("<II", take(8))
         if not 1 <= vertex_count <= 65535 or vertex_count % 3 != 0:
             raise ValueError("Invalid mesh vertex count for UV identity")
+        total_corners += vertex_count
+        if uv_batches is not None and total_corners > 1_000_000:
+            raise ValueError("Template UV corner budget exceeded")
         vertices = take(vertex_count * 32)
+        if uv_batches is not None:
+            coordinates = [row[6:] for row in struct.iter_unpack("<8f", vertices)]
+            if not all(math.isfinite(value) for uv in coordinates for value in uv):
+                raise ValueError("Nonfinite mesh UV coordinate")
+            uv_batches.append(coordinates)
         if donor and donor_bone == 0xFFFFFFFF:
             take(vertex_count * 4)
         for byte in struct.pack("<I", vertex_count):
@@ -169,6 +178,17 @@ def _mesh_uv_identity(stream) -> int:
     if stream.read(1):
         raise ValueError("Trailing mesh payload data")
     return hash_value
+
+
+def mesh_uv_batches(mesh_bytes: bytes) -> list[list[tuple[float, float]]]:
+    """Read triangle-corner UVs through the same bounded prepared-mesh reader.
+
+    This also admits the stock prepared mesh versions, not just owned BWMESH4.
+    UVs use native bottom-left origin; PNG authoring must invert V.
+    """
+    batches = []
+    _mesh_uv_identity(io.BytesIO(mesh_bytes), batches)
+    return batches
 
 
 def texture_batch_materials(texture_bytes: bytes) -> list[str]:
@@ -184,7 +204,7 @@ def texture_batch_materials_file(path: Path) -> list[str]:
         return _texture_batch_materials(stream)
 
 
-def _texture_batch_materials(stream) -> list[str]:
+def _texture_batch_materials(stream, records=None, indices=None) -> list[str]:
 
     def take(size: int) -> bytes:
         chunk = stream.read(size)
@@ -198,9 +218,12 @@ def _texture_batch_materials(stream) -> list[str]:
     if not 1 <= batches <= MAX_BATCHES or not 1 <= count <= 64:
         raise ValueError("Invalid BWTEX1 batch/material counts")
     bindings = list(struct.unpack("<" + "I" * batches, take(batches * 4)))
+    if indices is not None:
+        indices.extend(bindings)
     if any(index >= count for index in bindings):
         raise ValueError("Invalid BWTEX1 material binding index")
     names = []
+    decoded_bytes = 0
     for _ in range(count):
         raw_name = take(32)
         if not raw_name[0] or raw_name[31]:
@@ -208,17 +231,40 @@ def _texture_batch_materials(stream) -> list[str]:
         name = raw_name.split(b"\0", 1)[0].decode("ascii")
         if ".." in name or not SAFE_MATERIAL_NAME.fullmatch(name):
             raise ValueError("Unsafe BWTEX1 material name")
-        width, height, _hash = struct.unpack("<IIQ", take(16))
+        header = take(16)
+        width, height, _hash = struct.unpack("<IIQ", header)
         if not 1 <= width <= MAX_DIMENSION or not 1 <= height <= MAX_DIMENSION:
             raise ValueError("Invalid BWTEX1 dimensions")
+        decoded_bytes += width * height * 4
+        if records is not None and decoded_bytes > 128 * 1024 * 1024:
+            raise ValueError("Template decoded image budget exceeded")
         remaining = width * height * 2
+        pixels = bytearray() if records is not None else None
         while remaining:
             chunk = take(min(remaining, 1024 * 1024))
             remaining -= len(chunk)
+            if pixels is not None:
+                pixels.extend(chunk)
+        if records is not None:
+            records.append({
+                "name": name,
+                "size": (width, height),
+                "record": raw_name + header + pixels,
+                "pixels": bytes(pixels),
+            })
         names.append(name)
     if stream.read(1):
         raise ValueError("Trailing BWTEX1 data")
     return [names[index] for index in bindings]
+
+
+def texture_records(texture_bytes: bytes) -> tuple[list[int], list[dict]]:
+    """Read ordered BWTEX1 images and preserve opaque legacy cache tags losslessly."""
+    records, indices = [], []
+    _texture_batch_materials(io.BytesIO(texture_bytes), records, indices)
+    if len({record["name"] for record in records}) != len(records):
+        raise ValueError("Duplicate BWTEX1 material name")
+    return indices, records
 
 
 def normalize_record(record: dict, image_roles: dict[str, int]) -> dict:

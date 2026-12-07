@@ -92,3 +92,6 @@ compile_commands.json
 !/tests/fixtures/complete-mech/payload/mod/zbd/dfn_bastion.zrd
 !/tests/fixtures/complete-mech/payload/mod/audio/voice.wav
 !/tests/fixtures/complete-mech/payload/mod/audio/step.wav
+
+# Exact authored Hatamoto gameplay recipe; no donor/media data.
+!/games/mw3/mod-tools/templates/hatamoto-26t/source/payload/mod/zbd/dfn_hatamoto.zrd

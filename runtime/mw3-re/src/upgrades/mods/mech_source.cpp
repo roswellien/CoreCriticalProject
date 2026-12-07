@@ -23,6 +23,7 @@
 #include "gamez/zeffect/zeff_anim_json.h"
 #include "gamez/zimage/zimg_library.h"
 #include "gamez/zmodel/gmod_const.h"
+#include "gamez/zmodel/gmod_draw.h"
 #include "gamez/zreader/zreader.h"
 #include "gamez/zsiscript/si_script_json.h"
 #include "gamez/zsound/zsnd.h"
@@ -105,6 +106,22 @@ struct Tree {
             zcls::tree_destroy(root);
     }
 };
+void draw_workspace(zcls::Node *node) {
+    require(node != nullptr, "missing native model root");
+    // HD replacement does not bypass native projected shadows. Both paths
+    // transform the complete model into DrawBuffers' fixed-size workspaces.
+    if (node->model)
+        require(node->model->count(0x14) <= zmod::kModelVerts &&
+                    node->model->count(0x18) <= zmod::kModelVerts &&
+                    node->model->count(0x1c) <= node->model->count(0x14),
+                std::string(node->name()) +
+                    ": native model exceeds the vertex/normal/morph draw workspace");
+    // cls_mechlib_json currently writes morph factor 0 at 0x24, disabling
+    // morphing. Bound morphs against vertices anyway, including effect trees,
+    // so enabling morphing later cannot overrun cam[] or read past vertices.
+    for (int i = 0; i < node->child_count(); ++i)
+        draw_workspace(node->children[i]);
+}
 void inventory(Tree &tree, zcls::Node *node) {
     require(node && node->cls() == 5 && node->data, "rig requires Object3d transforms");
     require(tree.nodes.emplace(node->name(), node).second,
@@ -149,6 +166,7 @@ std::unique_ptr<Tree> model(const fs::path &root, const std::string &path,
     zcls::TreeReader reader;
     require(file.file != nullptr, path + ": cannot create native reader stream");
     result->root = zcls::read_tree(reader, file.file, nullptr);
+    draw_workspace(result->root);
     inventory(*result, result->root);
     return result;
 }

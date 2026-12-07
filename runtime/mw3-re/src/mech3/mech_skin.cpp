@@ -348,7 +348,10 @@ int32_t Skin::index_of(const SkinEntry* e) const {
 
 // Mech3.exe 1.2 @ 0x00475870
 Skin* Skin::clone(const Skin* d) const {
-  if (entries.empty()) return nullptr;
+  // Added mechs can have a flat-colour base with no legacy texture entries.
+  // Its registered identity still needs an instance so Lab/mission choices
+  // can swap prepared skins. Preserve refusal for an unregistered empty skin.
+  if (entries.empty() && selection_id.empty()) return nullptr;
   auto* out = new Skin(name, static_cast<uint32_t>(entries.size()));
   out->prepared_skin_index = prepared_skin_index;
   out->selection_id = selection_id;

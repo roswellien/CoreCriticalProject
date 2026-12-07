@@ -139,6 +139,32 @@ void check_tiled_view_render() {
   renderer.render(degenerate);
   require(degenerate.color[first] != off.color[first],
           "Degenerate tiled view did not preserve the draw through all-light fallback");
+
+  config.fixture_shadows = true;
+  config.fixture_lights = true;
+  vkscene::Renderer shadow_renderer(vkscene::Renderer::ColorTarget::rgba8, {},
+                                   vkscene::Renderer::Quality{1, 1, 1, false}, true,
+                                   settings, false, config);
+  auto shadow_scene = make_tiled_view_scene(true);
+  shadow_scene.draws.resize(1);
+  shadow_scene.order.resize(1);
+  shadow_scene.vertices.resize(6 * sizeof(platform::TLVertex));
+  auto invalid_shadow = shadow_scene;
+  // A bad last vertex must discard the entire caster, including earlier valid vertices.
+  const auto last_vertex_offset = 5 * sizeof(platform::TLVertex);
+  platform::TLVertex invalid_vertex;
+  std::memcpy(&invalid_vertex, invalid_shadow.vertices.data() + last_vertex_offset,
+              sizeof(invalid_vertex));
+  invalid_vertex.sz = 0;
+  std::memcpy(invalid_shadow.vertices.data() + last_vertex_offset, &invalid_vertex,
+              sizeof(invalid_vertex));
+  shadow_renderer.render(invalid_shadow);
+  require(shadow_renderer.fixture_casters_using_texture_for_test(1) == 0,
+          "Unplaceable TL draw added a fixture shadow caster");
+  // This positive control proves the fixture light and shadow gate are active.
+  shadow_renderer.render(shadow_scene);
+  require(shadow_renderer.fixture_casters_using_texture_for_test(1) > 0,
+          "Valid TL draw did not add a fixture shadow caster");
 }
 
 void check_tiled_view_budget() {

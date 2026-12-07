@@ -809,7 +809,15 @@ A name is lowercase letters, digits, `_` and `-`, at most 32 characters.
   one of each.
 - A `skin` has a `name`, shown once per target and name in the Mech Lab when either
   LOD is bound. Its optional `lod` is 0 (close) or 1 (distant). Without `lod`, its
-  `textures` file serves both LODs, preserving existing packs.
+  `textures` and optional `normals` files serve both LODs, preserving existing packs.
+  Each winning LOD keeps its own companion normals. A missing LOD inherits both
+  files from the other LOD after selection; a winning binding without `normals`
+  uses that LOD model's normals, never the other winning skin binding's normals.
+  Skin normals use the model normal reader (BWNRM1/2/3), including its material,
+  binding, hash and decoded-size checks. Each bound normal image must also match
+  its skin albedo dimensions. A refused skin payload reports its decode error
+  and uses the primary model appearance. Albedo and normal planes share the skin
+  cache budget and stay alive together while a draw owns them.
   Before 1.4, `lod` on a skin had no defined meaning and no pack we know of set it;
   under 1.4 it selects that LOD.
 - `registry` is the existing registry file for that kind of payload. Those four kinds
@@ -886,9 +894,10 @@ registries need no migration. This new duplicate rule does not reject an old pac
   `visual-duplicate-binding`, regardless of their file paths or array order.
   It holds at most one binding with `hud_profile: modular-hud-v1`, as stated above.
 - **A named skin with only one winning LOD stays listed.** After all eligible packs
-  are resolved, the unbound LOD draws the bound LOD's file, as the existing one-file
-  behavior does. Emit `visual-skin-lod-fallback` once per target and name in the start
-  log and on the owning source in the selected content report. Its message names
+  are resolved, the unbound LOD draws the bound LOD's textures and optional normals,
+  as the existing one-file behavior does. Emit `visual-skin-lod-fallback` once per
+  target and name in the start log and on the owning source in the selected content
+  report. Its message names
   the model by its plain name (for example, `thor`, without the `mech-model:` prefix
   or any colon), the missing and source LOD numbers, and the source pack id. It must
   not quote the skin name. The problem's `file` is the pack-relative path of the

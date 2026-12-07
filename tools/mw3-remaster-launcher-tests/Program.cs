@@ -11,6 +11,7 @@ if (args.Length is 5 or 7 or 9 && args[0] == "--native-session-fixture")
 if (args.Length is 1 or 2 && args[0] == "--native-session-only")
 {
     await NativeSessionChecks.Run(args.Length == 2 ? args[1] : null);
+    await NativeSessionChecks.RunRunningGames();
     return;
 }
 
@@ -519,6 +520,7 @@ GraphicsPreferencesChecks.Run();
 ArtworkCinematicChecks.Run();
 PlaytestSupportChecks.Run();
 await NativeSessionChecks.Run();
+await NativeSessionChecks.RunRunningGames();
 GameInstallationChecks.Run();
 GameValidatorChecks.Run();
 OriginalSupportChecks.Run();

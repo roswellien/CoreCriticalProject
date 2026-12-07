@@ -408,8 +408,8 @@ def run_content_report(
 ) -> str:
     """Run the runtime's content report command and return its standard output.
 
-    This is the one function that starts the game executable, so the tests replace
-    it and no test runs a real mw3. The command is contract 3's:
+    Tests replace this content-report call; contract validation may separately
+    invoke the native stock-share checker. The command is contract 3's:
     `mw3 --content-report --install <game folder> --write-dir <folder> --pack-library <folder>`.
 
     The runtime's standard output and standard error each go to their own file in
@@ -626,7 +626,14 @@ def format_report(report: dict[str, Any], source: dict[str, Any]) -> tuple[list[
 def check_pack_folder(pack: Path, runtime: str | None, install: str | None) -> int:
     """Run the whole check on a pack folder and return the exit code."""
     _reject_unsafe_entries(pack)
-    problems = check_pack.check_pack(pack)
+    if install is not None and not Path(install).is_dir():
+        print(f"no game folder at {Path(install)}")
+        return 2
+    problems = check_pack.check_pack(
+        pack,
+        native_runtime=Path(runtime) if runtime is not None else None,
+        stock_root=Path(install) if install is not None else None,
+    )
     for problem in problems:
         print(problem.line())
     if problems:
@@ -641,9 +648,6 @@ def check_pack_folder(pack: Path, runtime: str | None, install: str | None) -> i
         print("--runtime needs --install <game folder>")
         return 2
     install_dir = Path(install)
-    if not install_dir.is_dir():
-        print(f"no game folder at {install_dir}")
-        return 2
     # The check passed, so pack.json is valid and has an id; the pack's folder in
     # the temporary library is named by it (contract 2).
     manifest = json.loads((pack / MANIFEST_NAME).read_text(encoding="utf-8"))
@@ -660,6 +664,14 @@ def check_pack_folder(pack: Path, runtime: str | None, install: str | None) -> i
         _copy_pack(pack, pack_library / pack_id)
         write_dir = temporary_root / "write-dir"
         write_dir.mkdir()
+        if "gameplay" in manifest:
+            # A new model target is provided only by enabled gameplay. Check
+            # the same IA selection a fresh launcher install creates, rather
+            # than reporting the pack's own model as an unknown target.
+            ticks = write_dir / "campaigns/ia/mods.txt"
+            ticks.parent.mkdir(parents=True)
+            ticks.write_text(f"mod={pack_id}\n", encoding="utf-8", newline="\n")
+            print("checking gameplay enabled for Instant Action in a temporary profile")
         try:
             output_text = run_content_report(Path(runtime), install_dir, write_dir, pack_library)
         except subprocess.TimeoutExpired:
