@@ -59,7 +59,7 @@ namespace MW3RemasterLauncher.Core
         private static readonly Dictionary<string, VisualKindRule> VisualKinds = new(StringComparer.Ordinal)
         {
             ["model"] = new(new[] { "mech-model" }, new[] { "mesh", "textures" },
-                new[] { "normals", "materials" }, new[] { "lod" }),
+                new[] { "normals", "materials", "emission" }, new[] { "lod" }),
             ["skin"] = new(new[] { "mech-model" }, new[] { "textures" },
                 new[] { "normals" }, new[] { "name" }),
             ["environment"] = new(new[] { "world", "mission" }, new[] { "registry" },

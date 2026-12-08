@@ -2,7 +2,7 @@
 
 #include "frontend/sdl/cpu_interval.h"
 #include "frontend/sdl/sdl_render3d.h"
-#include "platform/prepared_visuals.h"
+#include "platform/prepared_model_emission.h"
 #include "renderer/surface_materials.hpp"
 #include "prepared_skin_cache.hpp"
 
@@ -23,6 +23,7 @@ struct PreparedBatchDraw {
     // Skin albedo and normals share one decoded cache allocation.
     std::shared_ptr<const ::platform::prepared::Textures> normal_owner;
     const ::mw34::materials::SurfaceMaterialRecord *surface_material{};
+    const ::mw34::emission::Record *emission{};
     std::shared_ptr<const ::mw34::materials::HeightBinding> height_binding;
     ::platform::prepared::Matrix camera{}, world{};
     // Mixed-bone seams follow the existing CPU visual deformation contract.
@@ -101,6 +102,7 @@ class PreparedModels {
         ::platform::prepared::Mesh mesh;
         ::platform::prepared::Textures textures;
         ::platform::prepared::Normals normals;
+        std::map<size_t, ::mw34::emission::Record> emissions;
         std::shared_ptr<::mw34::materials::SurfaceMaterialPack> surface_materials;
         std::vector<std::shared_ptr<const ::mw34::materials::HeightBinding>> height_bindings;
     };

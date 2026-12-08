@@ -78,7 +78,7 @@ VISUAL_KINDS: dict[str, VisualKind] = {
     "model": VisualKind(
         allowed_target_kinds=frozenset({"mech-model"}),
         required_roles=frozenset({"mesh", "textures"}),
-        optional_roles=frozenset({"normals", "materials"}),
+        optional_roles=frozenset({"normals", "materials", "emission"}),
         required_fields=frozenset({"lod"}),
     ),
     "skin": VisualKind(

@@ -709,6 +709,46 @@ capture_fixture_prepared(const PreparedBatchDraw &source, int texture) {
       (source.batch->color >> 24) != 255)
     return {};
   const auto key = fixture_visual_key(texture);
+  if (const auto *material = source.emission) {
+    if (material->strength <= 0.f) return {};
+    auto observation = std::make_shared<mw34::native_fixtures::Observation>();
+    observation->key = key;
+    observation->intensity = material->strength;
+    observation->regions = material->regions;
+
+    // Batch-local anchors use the same pose as the rendered triangles.
+    for (std::size_t index = 0; index < material->anchors.size(); ++index) {
+      const auto &anchor = material->anchors[index];
+      if (anchor.radius <= 0.f || anchor.intensity <= 0.f) continue;
+
+      const auto world_position = [&] {
+        std::array<double, 3> position{};
+        for (unsigned row = 0; row < position.size(); ++row) {
+          const auto column = row * 4;
+          position[row] = source.world[column] * anchor.position[0] +
+                          source.world[column + 1] * anchor.position[1] +
+                          source.world[column + 2] * anchor.position[2] +
+                          source.world[column + 3];
+        }
+        return position;
+      }();
+      if (!std::all_of(world_position.begin(), world_position.end(), [](double coordinate) {
+            return std::isfinite(coordinate) && std::abs(coordinate) <= 1e6;
+          }))
+        continue;
+      const auto x = float(world_position[0]);
+      const auto y = float(world_position[1]);
+      const auto z = float(world_position[2]);
+      mw34::effects::Light light;
+      light.start = {x, y, z, anchor.radius};
+      light.end = {x, y, z, 0.f};
+      light.color = {anchor.color[0], anchor.color[1], anchor.color[2], anchor.intensity};
+
+      observation->physical_lights.push_back({index, light});
+    }
+
+    return observation;
+  }
   if (!mw34::native_fixtures::match(key))
     return {};
   const auto &vertices = source.deformed.empty() ? source.batch->vertices : source.deformed;
