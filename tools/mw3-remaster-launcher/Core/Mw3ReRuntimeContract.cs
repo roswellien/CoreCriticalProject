@@ -44,6 +44,9 @@ public sealed class Mw3ReRuntimeContract
     /// <summary>The runtime takes <c>--cc-mech-normals LEVEL</c> (#771).</summary>
     public bool SupportsMechNormalMaps => Capabilities.TryGetValue("mech-normal-maps", out var versions) &&
         versions.Contains(1);
+    /// <summary>The runtime takes <c>--cc-missile-exhaust 0|1</c> (#895).</summary>
+    public bool SupportsMissileExhaust => Capabilities.TryGetValue("missile-exhaust", out var versions) &&
+        versions.Contains(1);
 
     private Mw3ReRuntimeContract(string root, Dictionary<string, string> roles,
         List<string> dependencies, Dictionary<string, IReadOnlyList<int>> capabilities,

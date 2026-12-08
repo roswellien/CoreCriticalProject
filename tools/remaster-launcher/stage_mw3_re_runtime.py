@@ -642,6 +642,12 @@ def _source_capabilities(source):
             and _file_contains_bytes(main_source, b"a.cc_assets.mech_normals =")
             and _file_contains_bytes(scene_source, b"bool prepared_model{}")):
         caps.append(("mech-normal-maps", (1,)))
+    # The launcher's Missile exhaust setting passes --cc-missile-exhaust only when the runtime
+    # parses it and hands the choice to the renderer (#895). Older runtimes reject the flag.
+    if (_file_contains_bytes(main_source, b"--cc-missile-exhaust")
+            and _file_contains_bytes(main_source, b"a.cc_assets.missile_exhaust =")
+            and _file_contains_bytes(renderer_source, b"config.missile_exhaust = ")):
+        caps.append(("missile-exhaust", (1,)))
     return tuple(caps)
 
 

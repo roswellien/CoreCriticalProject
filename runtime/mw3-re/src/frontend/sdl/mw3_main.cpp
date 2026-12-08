@@ -386,7 +386,7 @@ void usage() {
       "    [--cc-world-scale N (development diagnostic; integer 50..100, default 100)]\n"
 #endif
       "    [--cc-dynamic-lighting 0|1] [--cc-sun-shadows 0|1]\n"
-      "    [--cc-water-detail 0|1] [--cc-cloud-detail 0|1]\n"
+      "    [--cc-water-detail 0|1] [--cc-cloud-detail 0|1] [--cc-missile-exhaust 0|1]\n"
       "    [--cc-effect-lights CATALOG] [--cc-fixture-lights 0|1]\n"
       "    [--cc-mech-headlights STOCK-CATALOG BINDINGS]\n"
       "    [--cc-hud original|core-critical] [--cc-hud-artwork PACK-ROOT]... [--cc-hud-text 0|1]\n"
@@ -819,6 +819,14 @@ bool parse(int argc, char** argv, Args& a) {
       }
       a.cc_assets.water_detail_explicit = true;
       a.cc_assets.water_detail = value == "1";
+    } else if (s == "--cc-missile-exhaust" && next(1)) {
+      const std::string value = argv[++i];
+      if (value != "0" && value != "1") {
+        std::fprintf(stderr, "--cc-missile-exhaust supports 0 or 1\n");
+        return false;
+      }
+      a.cc_assets.missile_exhaust_explicit = true;
+      a.cc_assets.missile_exhaust = value == "1";
     } else if (s == "--cc-cloud-detail" && next(1)) {
       const std::string value = argv[++i];
       if (value != "0" && value != "1") {

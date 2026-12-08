@@ -768,6 +768,11 @@ mw34::effects::ObservedLights local_observed_;
 std::vector<mw34::effects::Candidate> local_native_;
 std::vector<mw34::headlights::StockProfile> headlight_catalog_;
 std::vector<mw34::effects::Candidate> headlight_candidates_;
+// Ours (#895): the main world view's rocket nozzles, the frame they were
+// seen, and the ids that keep each body's light steady while it flies.
+std::vector<mw34::missile_exhaust::Nozzle> missile_nozzles_;
+std::uint64_t missile_nozzles_frame_{};
+mw34::missile_exhaust::StableIds missile_light_ids_;
 mw34::headlights::PlayerState headlight_player_;
 unsigned headlight_key_{};
 unsigned headlight_mouse_{};
@@ -1086,6 +1091,14 @@ void local_lights_attach(vk::Scene &target) {
   std::vector<mw34::effects::Candidate> sources = local_native_;
   auto candidates = local_observed_.candidates(local_time_);
   sources.insert(sources.end(), headlight_candidates_.begin(), headlight_candidates_.end());
+  // Ours (#895): the nearest rocket nozzles, while the world view still
+  // reports them (this frame or the last; a menu or a mission change ends it).
+  if (bridge_config_.missile_exhaust && !missile_nozzles_.empty() &&
+      presented_frames_.load() - missile_nozzles_frame_ <= 1) {
+    const mw34::effects::Point nozzle_eye = {local_camera_[3], local_camera_[7], local_camera_[11]};
+    const auto rockets = mw34::missile_exhaust::nozzle_lights(missile_nozzles_, nozzle_eye);
+    sources.insert(sources.end(), rockets.begin(), rockets.end());
+  }
   // Keep within the ranker's 384-source cap without unsigned wraparound.
   const std::size_t room = sources.size() < 384 ? 384 - sources.size() : 0;
   const auto observed_count = std::min(candidates.size(), room);

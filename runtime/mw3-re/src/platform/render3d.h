@@ -40,6 +40,19 @@ struct FlareSpriteDiagnostic {
   float half_size_pixels = 0;  // before clipping, in the producer's screen pixels
 };
 
+// Ours (#895): what an effect sprite is, for the Core Critical renderer's
+// missile exhaust. None for every other draw.
+enum class EffectSpriteKind : uint8_t { None, MissileExhaust, MissileTrail };
+struct EffectSprite {
+  EffectSpriteKind kind = EffectSpriteKind::None;
+  float life_fraction = 0;  // a trail puff's age / lifetime, 0..1
+};
+// The host-only labels a queued polygon keeps until its queue is flushed.
+struct SpriteLabels {
+  FlareSpriteDiagnostic flare{};
+  EffectSprite effect{};
+};
+
 // The render and texture-stage states the draw functions set (section 4).
 struct DrawState {
   bool native_sky{};
@@ -69,6 +82,7 @@ struct DrawState {
   // kDefault preserves every existing world/HUD sampling policy.
   TextureFilter filter = TextureFilter::kDefault;
   FlareSpriteDiagnostic flare_diagnostic{};
+  EffectSprite effect_sprite{};  // ours (#895)
   DrawQueue queue = DrawQueue::Immediate;
 };
 
@@ -111,6 +125,17 @@ struct PlayerHeadlightTick {
   float dt = 0;
   bool shutdown = true;
   uint64_t generation = 0;
+};
+
+// Ours (#895): one rocket body in flight, for the Core Critical missile
+// exhaust. World units; `axis` is a unit vector from the nozzle backwards
+// (the way the flame points). `id` stays the same while that body flies.
+struct MissileExhaust {
+  uint64_t id = 0;
+  float nozzle[3] = {};
+  float axis[3] = {};
+  float length = 0;  // the body's length along its axis
+  float radius = 0;  // the body's largest distance from its axis
 };
 
 struct HeadlightBinding {
@@ -214,6 +239,13 @@ class Render3D {
   // replay has no player mech, so player_headlight_tick never runs.
   virtual void replay_headlights(const void* const* /*nodes*/, std::size_t /*count*/) {}
   virtual void retire_headlight_node(std::uintptr_t /*node*/) {}
+  // Ours (#895): whether the game should draw missile exhaust flames and
+  // hand over the rocket bodies in flight. Off by default: other renderers
+  // see the original missiles.
+  virtual bool wants_missile_exhaust() const { return false; }
+  // The rocket bodies flying in the view being drawn, replacing the last
+  // call's for that view (one call per world render, so the zoom view too).
+  virtual void missile_exhausts(const MissileExhaust* /*bodies*/, std::size_t /*count*/) {}
   virtual bool wants_material_context() const { return false; }
   virtual std::shared_ptr<const DeferredMaterialBinding>
   capture_deferred_material_binding(int32_t) {

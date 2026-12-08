@@ -32,6 +32,7 @@
 #include "renderer/terrain_albedo.hpp"
 #include "renderer/effect_light_observations.hpp"
 #include "renderer/lens_flare.hpp"
+#include "renderer/missile_exhaust.hpp"
 #include "renderer/soft_sprite_edges.hpp"
 #include "renderer/effect_lighting_stage.inc"
 #include "renderer/geometry/reference.hpp"
@@ -1169,6 +1170,33 @@ public:
     native_context_.material = {};
     native_context_.material_active = false;
   }
+  bool wants_missile_exhaust() const override { return bridge_config_.missile_exhaust; }
+  // Ours (#895): the rocket bodies of the view being drawn. Only the main
+  // world view feeds the nozzle lights; the zoom view draws the same rockets
+  // again and must not light them twice.
+  void missile_exhausts(const ::platform::MissileExhaust *bodies, std::size_t count) override {
+    // Called from the guest's world render: its arithmetic must not leave
+    // floating-point flags behind.
+    VisualFloatScope float_scope;
+    if (producer_view_.present && producer_view_.purpose == ::platform::ProducerPurpose::WorldZoom)
+      return;
+    std::vector<std::uint64_t> keys;
+    keys.reserve(count);
+    for (std::size_t i = 0; i < count; ++i)
+      keys.push_back(bodies[i].id);
+    const auto ids = missile_light_ids_.assign(keys);
+    missile_nozzles_.clear();
+    for (std::size_t i = 0; i < count; ++i) {
+      const auto &body = bodies[i];
+      mw34::missile_exhaust::Nozzle nozzle;
+      nozzle.id = ids[i];
+      const float behind = body.length * mw34::missile_exhaust::kLightBehindNozzle;
+      for (int c = 0; c < 3; ++c)
+        nozzle.position[c] = body.nozzle[c] + body.axis[c] * behind;
+      missile_nozzles_.push_back(nozzle);
+    }
+    missile_nozzles_frame_ = presented_frames_.load();
+  }
   bool replaces_model_geometry() const override {
     return suppress_model_draws_;
   }
@@ -1337,6 +1365,8 @@ public:
   }
   void mission_changed(const ::platform::MissionIdentity &identity) override {
     VisualFloatScope fp_guard;
+    missile_nozzles_.clear();  // ours (#895): no rocket outlives its mission
+    missile_light_ids_.clear();
     // The same mission identity can be loaded with fresh scene resources.
     hemisphere_log_no_terrain();
     terrain_albedo_ = {};
@@ -2027,8 +2057,31 @@ public:
         validated_deferred_binding(textures_[state.texture].surface_key,
                                    state.texture))
       ++deferred_material_admissions_;
-    local_lights_observe(vertices, count, state);
-    append_draw(primitive, vertices, count, state,
+    // Ours (#895): missile exhaust flames are drawn by the shader from their
+    // UVs, adding light over the scene without writing depth.
+    if (state.effect_sprite.kind == ::platform::EffectSpriteKind::MissileExhaust) {
+      DrawState flame = state;
+      flame.blend = flame.additive = true;
+      flame.multiply = flame.brighten = flame.subtract = flame.unsupported_blend = false;
+      flame.depth_write = flame.depth_always = false;
+      flame.fog = flame.flat = false;
+      flame.texture = -1;
+      append_draw(primitive, vertices, count, flame, false);
+      return;
+    }
+    // Ours (#895): a missile trail puff is shaded by the sun and its age when
+    // the world is sun lit; every other sprite keeps its colours.
+    TLVertex shaded[4];
+    const TLVertex *submitted = vertices;
+    if (state.effect_sprite.kind == ::platform::EffectSpriteKind::MissileTrail &&
+        lighting_.enabled && count == 4) {
+      // append_draw's own scope starts after this, so shading keeps one too.
+      VisualFloatScope float_scope;
+      shade_trail_puff(vertices, shaded, state.effect_sprite.life_fraction);
+      submitted = shaded;
+    }
+    local_lights_observe(submitted, count, state);
+    append_draw(primitive, submitted, count, state,
                 state.sharp || (state.depth_always &&
                                 !authenticated_deferred_world_draw()));
   }
@@ -2051,6 +2104,61 @@ public:
   }
 
 private:
+  // Ours (#895): the sun and fill a trail puff is shaded with.
+  mw34::missile_exhaust::TrailLight trail_light() const {
+    // The lit path's own sun direction, colour and fill (the hemisphere sky
+    // when that is on), as uploaded to the GPU (display_lighting: the SDR
+    // ambient gain and the Lab preview's lighting), so a trail puff is lit
+    // like the world around it.
+    const auto sun = mw34::sun::uniform({}, display_lighting());
+    mw34::missile_exhaust::TrailLight light;
+    for (int c = 0; c < 3; ++c) {
+      light.sun_direction[c] = sun.direction[c];
+      light.sun_color[c] = sun.color[c] * sun.direction[3];  // direction.w is the strength
+      light.ambient[c] = sun.ambient[c];
+    }
+    light.warm = bridge_config_.effect_lights;
+    return light;
+  }
+
+  // Ours (#895): each corner of a trail puff gets the colour of the puff's
+  // side facing that way. A corner's screen offset from the puff centre is a
+  // direction across the camera; the producer camera turns it into the world
+  // (columns as in append_draw's capture_tl_view).
+  void shade_trail_puff(const TLVertex *in, TLVertex *out, float life_fraction) const {
+    zmth::Projection projection{};
+    const float *camera = nullptr;
+    if (producer_view_.present) {
+      std::memcpy(&projection, &producer_view_.projection, sizeof projection);
+      camera = producer_view_.camera;
+    } else {
+      projection = zmth::projection();
+      camera = zmth::view().camera.m;
+    }
+    const auto light = trail_light();
+    float centre_x = 0, centre_y = 0;
+    for (int i = 0; i < 4; ++i)
+      centre_x += in[i].sx * 0.25f, centre_y += in[i].sy * 0.25f;
+    for (int i = 0; i < 4; ++i) {
+      out[i] = in[i];
+      if (!(projection.fx_near > 0) || !(projection.fy_near > 0))
+        continue;
+      const float across = (in[i].sx - centre_x) / projection.fx_near;
+      const float down = (in[i].sy - centre_y) / projection.fy_near;
+      float direction[3];
+      for (int axis = 0; axis < 3; ++axis)
+        direction[axis] = camera[axis] * across + camera[3 + axis] * down;
+      const float length = std::sqrt(direction[0] * direction[0] + direction[1] * direction[1] +
+                                     direction[2] * direction[2]);
+      const float lit = length > 0 ? (direction[0] * light.sun_direction[0] +
+                                      direction[1] * light.sun_direction[1] +
+                                      direction[2] * light.sun_direction[2]) / length
+                                   : 0.0f;
+      out[i].diffuse = mw34::missile_exhaust::pack_corner(
+          mw34::missile_exhaust::trail_corner_colour(lit, life_fraction, light), in[i].diffuse);
+    }
+  }
+
   template <typename Step>
   void submit_renderer_step(Step step) {
     if (worker_)
@@ -2605,6 +2713,8 @@ private:
           slot.name,   catalog_kind};
       draw.push.mode[0] |= mw34::soft_edges::flags_for(sprite);
     }
+    if (state.effect_sprite.kind == ::platform::EffectSpriteKind::MissileExhaust)
+      draw.push.mode[0] |= mw34::missile_exhaust::kExhaustFlag;
     constexpr unsigned texture = 2U << 8;
     constexpr unsigned diffuse = 0;
     draw.push.mode[1] = draw.texture < 0     ? 2 | diffuse
@@ -4035,6 +4145,8 @@ RendererBridgeConfig configure_bridge(sdlfe::RendererBackend backend,
   // are not inferred from development environment variables.
   config.water_detail = assets.water_detail_explicit && assets.water_detail;
   config.cloud_detail = assets.cloud_detail_explicit && assets.cloud_detail;
+  // An older launcher passes no flag: the exhaust stays on, as its setting's default.
+  config.missile_exhaust = !assets.missile_exhaust_explicit || assets.missile_exhaust;
   if (assets.environment) {
     MW3_LOG(I,
                  "Environment renderer catalogs: %zu authored, %zu world\n",

@@ -31,6 +31,18 @@ class FlareDiagnosticScope {
   platform::FlareSpriteDiagnostic previous_;
 };
 
+// Ours (#895): labels the draws inside it (immediate, queued or overlay) as a
+// missile exhaust or trail sprite for the Core Critical renderer.
+class EffectSpriteScope {
+ public:
+  explicit EffectSpriteScope(const platform::EffectSprite& effect);
+  ~EffectSpriteScope();
+  EffectSpriteScope(const EffectSpriteScope&) = delete;
+  EffectSpriteScope& operator=(const EffectSpriteScope&) = delete;
+ private:
+  platform::EffectSprite previous_;
+};
+
 // A caller labels one world invocation. An untyped nested walk cannot inherit it.
 class ProducerPurposeScope {
  public:

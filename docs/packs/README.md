@@ -123,8 +123,9 @@ route is not extended.
 
 ## Can an HD model attach to a mech a mod added?
 
-Yes in principle, with three gaps. This comes from reading the code on `develop`
-(commit `74cc4f76`). It was not run in the game.
+The original assessment below came from reading `develop` at `74cc4f76`, before
+live acceptance. Gap 2 has since been closed; its current code and validation
+are recorded below. The other gap descriptions retain that assessment's scope.
 
 **How attachment works.** The renderer matches an HD model to whatever the game is drawing
 by the name of the original model file: `mech_<model>.flt`, or `mech_<model>_1.flt` for
@@ -143,12 +144,20 @@ replaces the whole archive, so the first enabled mod hides every other mod's mod
 already merges reader archives entry by entry
 (`runtime/mw3-re/src/upgrades/mods/entry_archives.cpp`); the model library needs the same.
 
-**Gap 2: skins are matched by two different names.** The Mech Lab appends pack skins to a
-mech by the mech's own name (`read_dfn` in `runtime/mw3-re/src/mech3/mech_reader.cpp`),
-while the renderer looks them up by the model's name. For a variant `thor_b` that uses
-`model=thor` the two disagree, so the pack's skins would not be listed. The Lab also
-appends pack skins only when the mech has exactly eight original skins
-(`base_skin_count` in `runtime/mw3-re/src/platform/prepared_skins.h`).
+**Gap 2: closed in code (issue 645, commit `70b1785b0`).** `read_dfn` in
+`runtime/mw3-re/src/mech3/mech_reader.cpp` appends skins using `mech_model_name`,
+so a variant `thor_b` with `model=thor` receives Thor's skins. Both it and the
+renderer in `runtime/mw3-re/src/frontend/core_critical/prepared_models.cpp` use
+`for_each_model_skin` from `runtime/mw3-re/src/platform/prepared_skins.h`.
+That helper assigns shared negative catalog identities independently of the
+native skin row count; the old `base_skin_count == 8` restriction is gone.
+A definition still needs at least one base skin to supply native material slots;
+an empty skin list reports the skin as unavailable.
+`mw3prepared_staging_checks` exercises actual definition loading, skin application
+and both renderer LODs for all stock models and two variants sharing Thor's model,
+including definitions with 1, 3 and 9 original skins.
+The [2026-12-07 Hatamoto-Chi acceptance](acceptance-2026-12-07-skins.md) also
+lists and draws a catalog skin on a live pack-added mech with one original skin.
 
 **Gap 3: special cases tied to stock names.** The launcher accepts only a fixed list of
 chassis templates (`ChassisPack.cs`), and the Orion's guard fit is tied to the name
@@ -171,6 +180,11 @@ It is done when all of these hold, on a normal install with HD visuals on:
    HD visuals are off.
 4. A second pack that adds a different mech can be on at the same time (gap 1).
 5. A skin from the pack is listed for the mech and is drawn (gap 2).
+   **Passed on Hatamoto-Chi, 2026-12-07:** the dependent Desert Panels skin pack
+   is listed and selected in the Mech Lab and drawn at both LODs with its own
+   normals. See the [acceptance record](acceptance-2026-12-07-skins.md) for the
+   sandbox, observed native runs and limits. This does not complete the other
+   milestone checks.
 6. The game's own campaign started from the main menu is unchanged.
 7. Changing the pack's gameplay ticks in the launcher shows on the in-game MODS
    screen, and the other way round. Which packs' visuals are on is set in the launcher
