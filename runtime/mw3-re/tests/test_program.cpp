@@ -13948,6 +13948,42 @@ TEST(missile_exhaust_rocket_keys) {
   EXPECT(!mech3::is_rocket_key(nullptr));
 }
 
+// Ours (#948): a replay source bypasses the live pool even while empty.
+TEST(missile_exhaust_replay_source) {
+  float vertices[] = {-0.1f, 0.0f, -1.0f, 0.1f, 0.0f, 1.0f};
+  const uint32_t count = 2;
+  zmod::Model model{};
+  model.vertices = vertices;
+  std::memcpy(model.header + 0x14, &count, sizeof count);
+  zcls::Node nodes[2]{};
+  for (auto& node : nodes) {
+    node.put<int32_t>(0x34, 2);
+    node.set_flags(4);
+    node.model = &model;
+  }
+  const std::vector<mech3::ReplayRocket> rockets{{10, &nodes[0]}, {11, &nodes[1]}};
+  const std::vector<mech3::ReplayRocket> empty;
+  std::vector<platform::MissileExhaust> bodies;
+  mech3::collect_missile_exhausts(bodies);
+  const auto live_count = bodies.size();
+
+  mech3::set_replay_rockets(&rockets);
+  mech3::clear_replay_rockets(empty);
+  mech3::collect_missile_exhausts(bodies);
+  EXPECT(bodies.size() == 2);
+  if (bodies.size() == 2) {
+    EXPECT(bodies[0].id == (10U << 8));
+    EXPECT(bodies[1].id == (11U << 8));
+  }
+
+  mech3::set_replay_rockets(&empty);
+  mech3::collect_missile_exhausts(bodies);
+  EXPECT(bodies.empty());
+  mech3::clear_replay_rockets(empty);
+  mech3::collect_missile_exhausts(bodies);
+  EXPECT(bodies.size() == live_count);
+}
+
 // Ours (#895): while the LRMs fly, each flying body has a record whose flame
 // axis points back along its flight and whose nozzle is at the shot (the body
 // as drawn, in world space), and none is left once they have all hit.

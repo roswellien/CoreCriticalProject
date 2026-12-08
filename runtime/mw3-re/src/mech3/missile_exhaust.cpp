@@ -233,6 +233,16 @@ bool normalize(float v[3]) {
   return true;
 }
 
+thread_local const std::vector<ReplayRocket>* g_replay_rockets = nullptr;
+
+bool animation_owns_puffer(const zeff::AnimDef* anim, const zmod::Puffer* puffer) {
+  if (!anim || !anim->puffers) return false;
+  // Ref 0 is the list's unused first entry (zeff_anim_puffer.cpp).
+  for (int i = 1; i < anim->count(0x10c); ++i)
+    if (anim->puffers[i].made == puffer) return true;
+  return false;
+}
+
 }  // namespace
 
 std::vector<FlameFan> flame_fans(const platform::MissileExhaust& body, const FlameView& view, float time) {
@@ -292,8 +302,21 @@ bool is_rocket_key(const char* key) {
   return false;
 }
 
+void set_replay_rockets(const std::vector<ReplayRocket>* rockets) {
+  g_replay_rockets = rockets;
+}
+
+void clear_replay_rockets(const std::vector<ReplayRocket>& owner) {
+  if (g_replay_rockets == &owner) g_replay_rockets = nullptr;
+}
+
 void collect_missile_exhausts(std::vector<platform::MissileExhaust>& out) {
   out.clear();
+  if (g_replay_rockets) {
+    for (const ReplayRocket& rocket : *g_replay_rockets)
+      collect_shot(rocket.node, rocket.shot_id, out);
+    return;
+  }
   zwep::State& weapons = zwep::state();
   if (weapons.pool.empty()) return;
   for (zwep::WeaponDef& def : weapons.defs) {
@@ -310,16 +333,20 @@ void collect_missile_exhausts(std::vector<platform::MissileExhaust>& out) {
 uint8_t classify_puffer(const zmod::Puffer* puffer) {
   const platform::Render3D* renderer = zvid::render3d();
   if (!puffer || !renderer || !renderer->wants_missile_exhaust()) return zmod::kPuffTagNone;
+  if (g_replay_rockets) {
+    for (const ReplayRocket& rocket : *g_replay_rockets) {
+      for (const zeff::AnimDef* anim : {rocket.flyout_anim, rocket.attached_anim, rocket.model_anim})
+        if (animation_owns_puffer(anim, puffer)) return zmod::kPuffTagMissileTrail;
+    }
+    return zmod::kPuffTagNone;
+  }
   for (zwep::WeaponDef& def : zwep::state().defs) {
     if (!is_rocket_key(def.key)) continue;
     for (zwep::Projectile* shot = def.active; shot; shot = shot->next) {
       if (shot->state != 1) continue;
       for (zwep::Handle handle : {shot->flyout_anim, shot->flyout_attached, shot->model_anim}) {
-        const auto* anim = static_cast<const zeff::AnimDef*>(handle);
-        if (!anim || !anim->puffers) continue;
-        // Ref 0 is the list's unused first entry (zeff_anim_puffer.cpp).
-        for (int i = 1; i < anim->count(0x10c); ++i)
-          if (anim->puffers[i].made == puffer) return zmod::kPuffTagMissileTrail;
+        if (animation_owns_puffer(static_cast<const zeff::AnimDef*>(handle), puffer))
+          return zmod::kPuffTagMissileTrail;
       }
     }
   }
