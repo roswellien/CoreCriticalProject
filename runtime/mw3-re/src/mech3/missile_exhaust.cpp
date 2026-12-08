@@ -92,17 +92,28 @@ bool body_exhaust(const BodyBounds& b, uint64_t id, platform::MissileExhaust& ou
 // The world render skips a node without this flag, and everything under it
 // (render_object3d in camera.cpp).
 constexpr uint32_t kNodeActive = 4;
+// A node with one parent chain, whose world matrix may be cached (camera.cpp).
+constexpr uint32_t kNodeTreeValid = 0x80000;
 
-// Puts a child node's own transform on top of its parent's world matrix, as
-// the world render does for a node that is not tree-valid (render_object3d in
-// camera.cpp): an Object3d's local matrix at +0x30, unless its data flag 8
-// says it has none, and an animate node's matrix at +8 when its data +4 bit 2
-// is set (render_animate). Other node classes add no transform. It reads the
-// node only: no flags or cached world matrix change.
-void apply_local_transform(zcls::Node* node) {
+// Gives a child node its world matrix on top of the stack, the way the world
+// render does (render_object3d and render_animate in camera.cpp), reading the
+// node only: no flags or cached matrix change. An Object3d (unless its data
+// flag 8 says it has no transform) uses its cached world matrix at +0x60 when
+// it is tree-valid and the cache is clean (data flag 0x20 clear); zcls::interp
+// blends that cache for the drawn frame separately from the local matrix, so
+// it is the pose on screen. Otherwise, as for a FLYOUT model shared under
+// several shots, its local matrix at +0x30 goes on top of the parent's. An
+// animate node adds its matrix at +8 when its data +4 bit 2 is set. Other node
+// classes add no transform.
+void apply_node_transform(zcls::Node* node) {
   if (node->cls() == 5) {
     auto* d = static_cast<zcls::Object3d*>(node->data);
-    if (!(d->get<uint32_t>(0) & 8))
+    const uint32_t data_flags = d->get<uint32_t>(0);
+    if (data_flags & 8) return;
+    const bool cached_world_clean = (node->flags() & kNodeTreeValid) && !(data_flags & 0x20);
+    if (cached_world_clean)
+      zmth::load(*reinterpret_cast<const zmth::Mat34*>(d->floats(0x60)));
+    else
       zmth::multiply(*reinterpret_cast<const zmth::Mat34*>(d->floats(0x30)), 3);
   } else if (node->cls() == 8) {
     auto* d = static_cast<const uint8_t*>(node->data);
@@ -131,7 +142,7 @@ void collect_bodies(zcls::Node* node, int depth, uint64_t shot_id, std::size_t& 
     if (!child) continue;
     zmth::Mat34 child_world;
     zmth::push_copy(&child_world);
-    apply_local_transform(child);
+    apply_node_transform(child);
     collect_bodies(child, depth + 1, shot_id, bodies, out);
     zmth::pop();
   }
