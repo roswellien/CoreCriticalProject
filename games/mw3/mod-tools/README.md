@@ -157,6 +157,21 @@ omit the source and supply `--mesh0`, `--textures0`, `--mesh1`, `--textures1`.
 The existing prepared reader supports BWMESH1 through BWMESH7, including BWMESH4.
 The target is the base **model** name, which variants can share.
 
+For packs that share stock files through `mod/zbd/mech-stock-shares.json`, supply
+both `--native-runtime <native executable>` and `--stock-root <stock game folder>`.
+These options are available on `export-template` (pack or library source), `list`,
+`build` (with or without `--pack-source`) and `update`, including its optional
+`--pack-source` provider. They reach the existing pack checker and builder so native
+stock-share verification also runs on rebuilt packs. The stock installation is
+read-only. Omitting either option refuses a stock-sharing archive or installed pack
+and names both required options; packs without stock shares need neither. An
+authoring folder without the builder-owned file table is not checked when it is
+read, but `build` and `update` verify the pack they write.
+
+```powershell
+python games/mw3/mod-tools/skin_builder.py export-template corecritical-hatamoto-chi-0.1.6.mw3pack --target mech-model:hatamoto --native-runtime local/native-build/mw3-production.exe --stock-root "G:/Games/MW3/MechWarrior 3" --output local/hatamoto-paint
+```
+
 Paint `lod0-00.png`, etc., retaining their names. Each LOD exports every material,
 its transparent `*-uv.png` overlay (primary UV tile), and a pinned source texture
 in `skin-project.json`. Keep the source files: unchanged pixels preserve legacy
@@ -209,6 +224,10 @@ Run the small authored-fixture suite (no game installation):
 ```powershell
 python -m unittest discover -s games/mw3/mod-tools/tests -p test_skin_builder.py -v
 ```
+
+The native stock-share integration test is skipped unless `MW3_STOCK_SHARE_RUNTIME`
+names a built native executable. It uses authored stock fixtures, not an original
+game installation. The CLI threading and missing-option checks run without it.
 
 ## Ground rules for every mod tool
 
