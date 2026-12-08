@@ -206,6 +206,9 @@ void check_radial_world_visibility() {
         config.world_scale_percent = scale;
         vk::Renderer renderer(vk::Renderer::ColorTarget::rgba8, {}, {1,1,1,false},
                               false, {}, false, config);
+        // These configurations cover coverage replay, which the game itself will no longer use.
+        if (scale < 100)
+            renderer.set_legacy_world_reconstruction_for_test(true);
         auto sample = [&](float radius, float angle, Sample sample = Sample::world) {
             vk::Scene scene{};
             scene.width = width;

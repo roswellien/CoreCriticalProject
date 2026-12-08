@@ -1905,6 +1905,7 @@ public:
 
 private:
   bool frame_has_reduced_world{};
+  bool legacy_world_reconstruction_for_test_ = false;
   void count_reduced_world_frame() {
     if (frame_has_reduced_world) {
       ++reduced_world_frames;
@@ -4975,6 +4976,12 @@ public:
     preload_allocation_attempts_ = preload_allocation_successes_ = 0;
     preload_batch_submissions_ = preload_peak_pending_ = 0;
     preload_peak_bytes_ = 0;
+  }
+  // The next change makes the reduced world target follow the gameplay boundary
+  // and stops the game from reaching coverage replay. Checks covering the old
+  // reconstruction path set this until that path is removed (follow-up to issue #925).
+  void set_legacy_world_reconstruction_for_test(bool enabled) {
+    legacy_world_reconstruction_for_test_ = enabled;
   }
   void set_preload_batch_cap_for_test(VkDeviceSize bytes) {
     if (preload_active_ || preload_pending_count() || bytes < 4 || bytes > kPreloadBatchCap)
