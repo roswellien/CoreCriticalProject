@@ -3,7 +3,6 @@
 import hashlib
 import importlib.util
 import json
-import math
 import os
 import shutil
 import struct
@@ -46,26 +45,24 @@ class CompleteMechBuilderTests(unittest.TestCase):
             )
 
     def test_bastion_motion_rotations_use_native_field_order(self):
-        # The native motion reader takes the named rotation fields in file order
-        # and stores them as w, x, y, z, so identity on disk is x=1, w=0; see the
-        # quaternion paragraph in docs/packs/complete-mech-source.md.
+        # motion_from_json (si_script_json.cpp) looks up the JSON keys "x", "y", "z"
+        # and "w" by name and writes them, in that order, into the native motion
+        # slots that the sampler reads as w, x, y, z. So identity on disk is x=1, w=0;
+        # see the quaternion paragraph in docs/packs/complete-mech-source.md.
         fixture = TOOLS.parents[2] / "tests/fixtures/complete-mech"
         motion = fixture / "payload/mod/zbd/motion"
-        paths = sorted(motion.glob("bastion_*.json"))
-        self.assertGreaterEqual(len(paths), 6)
-        for path in paths:
+        gaits = ("stand", "step", "walk", "trot", "run", "limp")
+        for gait in gaits:
+            path = motion / f"bastion_{gait}.json"
             data = json.loads(path.read_text(encoding="utf-8"))
             for part in data["parts"]:
                 for index, frame in enumerate(part["frames"]):
                     with self.subTest(file=path.name, part=part["name"], frame=index):
-                        # File-order field values decode to native w, x, y, z.
-                        w, x, y, z = frame["rotation"].values()
-                        length = math.sqrt(w * w + x * x + y * y + z * z)
-                        self.assertAlmostEqual(length, 1.0)
-            if path.name == "bastion_stand.json":
-                hip = next(part for part in data["parts"] if part["name"] == "hip")
-                w, x, y, z = hip["frames"][0]["rotation"].values()
-                self.assertEqual((w, x, y, z), (1, 0, 0, 0))
+                        rotation = frame["rotation"]
+                        self.assertEqual(set(rotation), {"x", "y", "z", "w"})
+                        native = tuple(rotation[key] for key in ("x", "y", "z", "w"))
+                        # The generator authors every Bastion pose without rotation.
+                        self.assertEqual(native, (1, 0, 0, 0))
 
     @unittest.skipUnless(
         os.environ.get("MW3_COMPLETE_RUNTIME") and os.environ.get("MW3_COMPLETE_STOCK"),

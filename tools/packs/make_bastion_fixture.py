@@ -36,10 +36,10 @@ def rgb(r=255, g=255, b=255):
 
 
 def native_rotation(w=1, x=0, y=0, z=0):
-    # Motion JSON rotation fields are a file-order contract, not component names:
-    # the native sampler reads the named x, y, z, w fields in file order and stores
-    # them as w, x, y, z, so a native WXYZ quaternion is assigned to the file's
-    # x, y, z, w fields in that order and identity is x=1, w=0.
+    # Motion JSON rotation keys are a format contract, not component names: the
+    # native reader looks up "x", "y", "z", "w" by name and stores them, in that
+    # order, in the slots the sampler reads as w, x, y, z. So a native WXYZ
+    # quaternion goes into the keys x, y, z, w in that order; identity is x=1, w=0.
     return {"x": w, "y": x, "z": y, "w": z}
 
 
