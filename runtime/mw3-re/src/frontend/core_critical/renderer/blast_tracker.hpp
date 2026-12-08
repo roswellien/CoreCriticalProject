@@ -94,6 +94,7 @@ public:
       blast.position[c] = sprite.centre[c];
     blast.radius = sprite.radius;
     pending_.push_back(blast);
+    ++found_;
     if (pending_.size() > kMaxPending)
       pending_.erase(pending_.begin());
   }
@@ -113,6 +114,8 @@ public:
   }
 
   std::size_t pending() const { return pending_.size(); }
+  // How many blasts were found over the run; clear() keeps the count.
+  std::uint64_t found() const { return found_; }
 
 private:
   struct Tracked {
@@ -126,6 +129,7 @@ private:
   // Ids are never reused within a run, so the game side's random looks per
   // blast do not repeat after a mission change.
   std::uint64_t next_id_ = 1;
+  std::uint64_t found_ = 0;
 };
 
 } // namespace mw34::blasts
