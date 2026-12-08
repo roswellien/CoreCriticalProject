@@ -102,6 +102,161 @@ class SkinBuilderTests(unittest.TestCase):
             **options,
         )
 
+    def stock_share_pack(self):
+        source = self.root / "shares"
+        shutil.copytree(self.source, source)
+        (source / "mod/zbd").mkdir(parents=True)
+        (source / "mod/mod.txt").write_text(
+            "name=Walker\nmech=walker tech=clan mass=70 class=heavy model=walker\n"
+        )
+        skins.write_json(
+            source / "mod/zbd/mech-stock-shares.json",
+            {
+                "version": 1,
+                "shares": [
+                    {"mech": "walker", "kind": "voice", "slot": "model", "stock": "mech_thor"}
+                ],
+            },
+        )
+        manifest = copy.deepcopy(self.manifest)
+        manifest["gameplay"] = {"root": "mod"}
+        manifest["files"] = pack_builder.fill_file_table.build_file_table(source, {})
+        skins.write_json(source / "pack.json", manifest)
+        archive = self.root / "shares.mw3pack"
+        with zipfile.ZipFile(archive, "w") as packed:
+            for path in source.rglob("*"):
+                if path.is_file():
+                    packed.write(path, path.relative_to(source).as_posix())
+        # Authored stock voice inputs, matching the pack builder's native fixture.
+        stock = self.root / "stock"
+        (stock / "zbd").mkdir(parents=True)
+        (stock / "zbd/sounds.zrd").write_text(
+            '"SYNTAX" (2) "SETS" ("mech" (("mech_thor" "voice.wav")))'
+        )
+        wave = (
+            struct.pack(
+                "<4sI4s4sIHHIIHH4sI",
+                b"RIFF", 38, b"WAVE", b"fmt ", 16, 1, 1, 8000, 8000, 1, 8, b"data", 2,
+            )
+            + bytes([31, 31])
+        )
+        (stock / "zbd/voice.wav").write_bytes(wave)
+        return source, archive, stock
+
+    def test_stock_shares_require_both_verification_options(self):
+        source, archive, stock = self.stock_share_pack()
+        for pack in (source, archive):
+            commands = [
+                ["list", str(pack)],
+                ["export-template", str(pack)],
+                ["build", str(self.project), "--pack-source", str(pack), "--name", "Paint"],
+                ["update", str(self.project), "--pack", str(pack), "--name", "Paint"],
+            ]
+            for arguments in commands:
+                output = self.root / "refused"
+                if arguments[0] != "list":
+                    arguments += ["--target", "mech-model:walker", "--output", str(output)]
+                for options in ([], ["--stock-root", str(stock)], ["--native-runtime", "mw3"]):
+                    with self.subTest(command=arguments, options=options):
+                        stderr = io.StringIO()
+                        with redirect_stderr(stderr):
+                            self.assertEqual(skins.main(arguments + options), 1)
+                        self.assertIn("--native-runtime", stderr.getvalue())
+                        self.assertIn("--stock-root", stderr.getvalue())
+                        self.assertFalse(output.exists())
+
+    def test_cli_threads_verification_options_to_every_pack_check(self):
+        first = self.build(pack_source=self.archive)
+        separate = self.build("separate")
+        library = self.root / "library"
+        with zipfile.ZipFile(self.archive) as packed:
+            packed.extractall(library / "walker-model")
+        runtime, stock = self.root / "native-runtime", self.root / "stock"
+        commands = [
+            ["export-template", str(self.archive)],
+            ["export-template", str(library)],
+            ["list", first["archive"]],
+            ["build", str(self.project), "--name", "New Paint", "--pack-source", str(self.archive)],
+            ["update", str(self.project), "--name", "Blue Steel", "--pack", first["archive"]],
+            [
+                "update", str(self.project), "--name", "Blue Steel",
+                "--pack", separate["archive"], "--pack-source", str(self.archive),
+            ],
+        ]
+        checker = pack_builder.check_pack.check_pack
+        for index, arguments in enumerate(commands):
+            with self.subTest(command=arguments):
+                if arguments[0] != "list":
+                    arguments += [
+                        "--target", "mech-model:walker",
+                        "--output", str(self.root / f"threaded-{index}"),
+                    ]
+                arguments += ["--native-runtime", str(runtime), "--stock-root", str(stock)]
+                with patch.object(pack_builder.check_pack, "check_pack", wraps=checker) as check:
+                    with redirect_stdout(io.StringIO()):
+                        self.assertEqual(skins.main(arguments), 0)
+                self.assertTrue(check.call_args_list)
+                for call in check.call_args_list:
+                    self.assertEqual(call.kwargs, {"native_runtime": runtime, "stock_root": stock})
+
+    @unittest.skipUnless(os.environ.get("MW3_STOCK_SHARE_RUNTIME"), "requires built native runtime")
+    def test_stock_shares_read_build_and_update_with_native_verification(self):
+        source, archive, stock = self.stock_share_pack()
+        runtime = Path(os.environ["MW3_STOCK_SHARE_RUNTIME"])
+        options = ["--native-runtime", str(runtime), "--stock-root", str(stock)]
+        checker = pack_builder.check_pack.check_pack
+        self.assertEqual(checker(source, native_runtime=runtime, stock_root=stock), [])
+        before = {p.relative_to(source): p.read_bytes() for p in source.rglob("*") if p.is_file()}
+        stock_before = {p.relative_to(stock): p.read_bytes() for p in stock.rglob("*") if p.is_file()}
+        own = self.root / "shares-built"
+        separate = self.build("separate")
+        commands = [
+            ["export-template", str(archive), "--output", str(self.root / "shares-template")],
+            ["list", str(archive)],
+            [
+                "build", str(self.project), "--name", "Blue Steel",
+                "--pack-source", str(archive), "--output", str(own),
+            ],
+            [
+                "update", str(self.project), "--name", "Blue Steel",
+                "--pack", str(own / "packs/walker-model-1.0.1.mw3pack"),
+                "--output", str(self.root / "shares-updated"),
+            ],
+            [
+                "update", str(self.project), "--name", "Blue Steel",
+                "--pack", separate["archive"], "--pack-source", str(archive),
+                "--output", str(self.root / "separate-updated"),
+            ],
+        ]
+        for arguments in commands:
+            with self.subTest(command=arguments), redirect_stdout(io.StringIO()):
+                if arguments[0] != "list":
+                    arguments += ["--target", "mech-model:walker"]
+                self.assertEqual(skins.main(arguments + options), 0)
+        for name in ("shares-built", "shares-updated", "separate-updated"):
+            packed = next((self.root / name / "packs").glob("*.mw3pack"))
+            with skins.pack_checker.pack_folder_argument(str(packed)) as folder:
+                self.assertEqual(checker(folder, native_runtime=runtime, stock_root=stock), [])
+        self.assertEqual(
+            before, {p.relative_to(source): p.read_bytes() for p in source.rglob("*") if p.is_file()}
+        )
+        self.assertEqual(
+            stock_before, {p.relative_to(stock): p.read_bytes() for p in stock.rglob("*") if p.is_file()}
+        )
+        # Supplied options must still refuse unresolved shares, with no output published.
+        bad_output = self.root / "unresolved-template"
+        with redirect_stderr(io.StringIO()) as stderr:
+            self.assertEqual(
+                skins.main([
+                    "export-template", str(archive), "--target", "mech-model:walker",
+                    "--output", str(bad_output), "--native-runtime", str(runtime),
+                    "--stock-root", str(self.root / "missing-stock"),
+                ]),
+                1,
+            )
+        self.assertIn("stock-share-invalid", stderr.getvalue())
+        self.assertFalse(bad_output.exists())
+
     def test_unchanged_roundtrip_preserves_bytes_and_uv_overlay(self):
         report = self.import_images()
         for lod in (0, 1):

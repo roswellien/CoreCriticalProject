@@ -126,7 +126,7 @@ def fresh_output(output, inputs=()):
 
 
 @contextmanager
-def input_pack(source):
+def input_pack(source, *, native_runtime=None, stock_root=None):
     with pack_checker.pack_folder_argument(str(source)) as folder:
         pack_checker._reject_unsafe_entries(folder)
         manifest = read_json(folder / "pack.json")
@@ -147,7 +147,9 @@ def input_pack(source):
         # Authoring folders can omit the builder-owned file table. Installed
         # packs and archives must match theirs before any texture is exported.
         if "files" in manifest:
-            problems = pack_builder.check_pack.check_pack(folder)
+            problems = pack_builder.check_pack.check_pack(
+                folder, native_runtime=native_runtime, stock_root=stock_root
+            )
             require(not problems, "pack", "; ".join(p.line() for p in problems))
         yield folder
 
@@ -175,7 +177,9 @@ def check_mesh_pins(folder, project):
         require(digest(mesh) == config["mesh_sha256"], "mesh", f"LOD {model['lod']} hash mismatch")
 
 
-def export_template(source, target, output, *, prepared=None, skin=None):
+def export_template(
+    source, target, output, *, prepared=None, skin=None, native_runtime=None, stock_root=None
+):
     """Export a pack/library target, or explicit stock prepared mesh/texture pairs.
 
     Library lookup refuses multiple model providers rather than guessing pack
@@ -225,7 +229,7 @@ def export_template(source, target, output, *, prepared=None, skin=None):
                         candidates.append(child)
             require(len(candidates) == 1, "target", "library must have one matching model provider")
             source = candidates[0]
-        with input_pack(source) as folder:
+        with input_pack(source, native_runtime=native_runtime, stock_root=stock_root) as folder:
             manifest, models = model_provider(folder, target)
             provider = manifest["id"]
             pairs = []
@@ -501,8 +505,8 @@ def import_skin(project_path, target, output):
     return report
 
 
-def list_skins(pack):
-    with input_pack(pack) as folder:
+def list_skins(pack, *, native_runtime=None, stock_root=None):
+    with input_pack(pack, native_runtime=native_runtime, stock_root=stock_root) as folder:
         manifest = read_json(folder / "pack.json")
         result = {}
         for visual in manifest.get("visuals", []):
@@ -549,14 +553,13 @@ def skin_bindings(imported, target, name, prefix, binding, lods):
     return result
 
 
-def finish_pack(source, staging, report):
-    archive = pack_builder.build_pack(source, staging / "packs")
-    with input_pack(archive) as folder:
-        require(
-            pack_checker.check_pack_folder(folder, None, None) == 0,
-            "pack",
-            "checker refused built archive",
-        )
+def finish_pack(source, staging, report, *, native_runtime=None, stock_root=None):
+    archive = pack_builder.build_pack(
+        source, staging / "packs", native_runtime=native_runtime, stock_root=stock_root
+    )
+    # input_pack runs the same contract checker on the archived bytes. Passing
+    # these options to check_pack_folder would also request a content report.
+    with input_pack(archive, native_runtime=native_runtime, stock_root=stock_root) as folder:
         # Retained own-pack sources may have carried a file table. Publish the
         # builder's refreshed manifest so another edit/export can verify them.
         shutil.copyfile(folder / "pack.json", source / "pack.json")
@@ -577,6 +580,8 @@ def build_skin(
     pack_source=None,
     binding="per-lod",
     lods=(0, 1),
+    native_runtime=None,
+    stock_root=None,
 ):
     skin_name(name)
     project, _ = load_project(project_path, target)
@@ -585,7 +590,9 @@ def build_skin(
         imported_report = import_skin(project_path, target, imported)
         source = staging / "source"
         if pack_source is not None:
-            with input_pack(pack_source) as folder:
+            with input_pack(
+                pack_source, native_runtime=native_runtime, stock_root=stock_root
+            ) as folder:
                 manifest = read_json(folder / "pack.json")
                 require(
                     manifest["id"] == project["provider"],
@@ -646,7 +653,7 @@ def build_skin(
             report["warnings"].append(
                 "visual-skin-lod-fallback: one LOD supplied; runtime uses it for the other LOD."
             )
-        finish_pack(source, staging, report)
+        finish_pack(source, staging, report, native_runtime=native_runtime, stock_root=stock_root)
     return {
         **report,
         "archive": str(Path(output) / report["archive"]),
@@ -672,19 +679,37 @@ def bumped_version(old, requested):
     return new
 
 
-def update_skin(pack, project_path, target, name, output, *, version=None, pack_source=None):
+def update_skin(
+    pack,
+    project_path,
+    target,
+    name,
+    output,
+    *,
+    version=None,
+    pack_source=None,
+    native_runtime=None,
+    stock_root=None,
+):
     skin_name(name)
     project, _ = load_project(project_path, target)
     inputs = [pack, Path(project_path).parent, pack_source]
-    with fresh_output(output, inputs) as staging, input_pack(pack) as folder:
+    with (
+        fresh_output(output, inputs) as staging,
+        input_pack(pack, native_runtime=native_runtime, stock_root=stock_root) as folder,
+    ):
         manifest = read_json(folder / "pack.json")
         if project["provider"] == manifest["id"]:
             check_mesh_pins(folder, project)
         elif project["provider"] is not None:
             require(pack_source is not None, "mesh", "update requires --pack-source model provider")
-            with input_pack(pack_source) as provider:
+            with input_pack(
+                pack_source, native_runtime=native_runtime, stock_root=stock_root
+            ) as provider:
                 check_mesh_pins(provider, project)
-        problems = pack_builder.check_pack.check_pack(folder)
+        problems = pack_builder.check_pack.check_pack(
+            folder, native_runtime=native_runtime, stock_root=stock_root
+        )
         require(not problems, "pack", "; ".join(p.line() for p in problems))
         selected = [
             v
@@ -767,7 +792,7 @@ def update_skin(pack, project_path, target, name, output, *, version=None, pack_
             "changes": changes,
             "warnings": imported_report["warnings"],
         }
-        finish_pack(source, staging, report)
+        finish_pack(source, staging, report, native_runtime=native_runtime, stock_root=stock_root)
     return {
         **report,
         "archive": str(Path(output) / report["archive"]),
@@ -789,6 +814,13 @@ def main(arguments=None):
     update = commands.add_parser("update")
     listing = commands.add_parser("list")
     listing.add_argument("pack", type=Path)
+    for command in (export, listing, build, update):
+        command.add_argument(
+            "--native-runtime", type=Path, help="native executable for stock-share verification"
+        )
+        command.add_argument(
+            "--stock-root", type=Path, help="read-only stock game folder for stock-share verification"
+        )
     for command in (export, imported, build, update):
         command.add_argument("--target", required=True)
         command.add_argument("--output", required=True, type=Path)
@@ -806,7 +838,9 @@ def main(arguments=None):
     args = parser.parse_args(arguments)
     try:
         if args.command == "list":
-            report = list_skins(args.pack)
+            report = list_skins(
+                args.pack, native_runtime=args.native_runtime, stock_root=args.stock_root
+            )
         elif args.command == "export-template":
             pairs = [(args.mesh0, args.textures0), (args.mesh1, args.textures1)]
             any_prepared = any(value is not None for pair in pairs for value in pair)
@@ -821,6 +855,8 @@ def main(arguments=None):
                 args.output,
                 prepared=pairs if any_prepared else None,
                 skin=args.skin,
+                native_runtime=args.native_runtime,
+                stock_root=args.stock_root,
             )
         elif args.command == "import":
             report = import_skin(args.project, args.target, args.output)
@@ -835,6 +871,8 @@ def main(arguments=None):
                 pack_source=args.pack_source,
                 binding=args.binding,
                 lods=(0, 1) if args.lod == "all" else (int(args.lod),),
+                native_runtime=args.native_runtime,
+                stock_root=args.stock_root,
             )
         else:
             report = update_skin(
@@ -845,6 +883,8 @@ def main(arguments=None):
                 args.output,
                 version=args.version,
                 pack_source=args.pack_source,
+                native_runtime=args.native_runtime,
+                stock_root=args.stock_root,
             )
     except (
         OSError,
