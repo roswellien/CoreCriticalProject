@@ -11,6 +11,7 @@
 #include <set>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 
 #if defined(_WIN32)
 #include <io.h>
@@ -206,7 +207,32 @@ class GeometryObserver : public zrndr::DrawObserver {
         return accept;
     }
 };
+// The geometry checks point the process-wide render target, coverage plane and draw observer at
+// local buffers and change the FP rounding mode. A failing require() throws, so restore all of it
+// on unwind too; otherwise later checks would run against freed buffers and fail for the wrong
+// reason.
+class RenderStateGuard {
+  public:
+    RenderStateGuard()
+        : target_(zrndr::target2d()), cover_(zrndr::layer_cover()),
+          observer_(zrndr::draw_observer()), rounding_(std::fegetround()) {}
+    ~RenderStateGuard() {
+        zrndr::set_draw_observer(observer_);
+        zrndr::target2d() = target_;
+        zrndr::layer_cover() = cover_;
+        std::fesetround(rounding_);
+    }
+    RenderStateGuard(const RenderStateGuard &) = delete;
+    RenderStateGuard &operator=(const RenderStateGuard &) = delete;
+
+  private:
+    zrndr::Target2D target_;
+    std::remove_reference_t<decltype(zrndr::layer_cover())> cover_;
+    zrndr::DrawObserver *observer_;
+    int rounding_;
+};
 void geometry_canvas_checks() {
+    const RenderStateGuard render_state;
     crt::PhotoFrameRandom random_scope;
     constexpr int width = 640, height = 480, pitch_pixels = 648;
     const size_t count = pitch_pixels * height;
@@ -316,6 +342,7 @@ void geometry_canvas_checks() {
     zrndr::layer_cover() = saved_cover;
 }
 void geometry_drawing_checks() {
+    const RenderStateGuard render_state;
     constexpr int width = 120, height = 100;
     std::vector<uint16_t> canvas(width * height, 0xf81f);
     const auto saved_target = zrndr::target2d();
