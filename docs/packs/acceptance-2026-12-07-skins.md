@@ -11,9 +11,8 @@ already fixed and required no production code change.
 
 ## Source, packs and isolation
 
-The runtime and launcher installer were built from `749a0b345` in
-`F:\Worktrees\CoreCriticalProject\928-skin-acceptance`, branch
-`roswellien/feature/928-skin-acceptance`. The committed changes for this task
+The runtime and launcher installer were built from `749a0b345` in an isolated
+worktree on branch `roswellien/feature/928-skin-acceptance`. The committed changes for this task
 are documentation. All inputs, painted textures, archives, binaries, logs,
 observation patches and screenshots remain under ignored `local/`.
 
@@ -169,7 +168,8 @@ Commit `70b1785b0` (issue 645) replaced the mismatch and eight-skin assumption:
   helper and model key. Its draw path chooses the selected skin's normals when
   present and otherwise the model's normals; primary index 0 resolves directly
   to the model appearance.
-- The existing `checks()` fixture in `prepared_staging_checks.cpp` loads real
+- The existing `check_prepared_models_surface_materials()` fixture in
+  `runtime/mw3-re/src/frontend/core_critical/prepared_staging_checks.cpp` loads real
   definitions through `read_dfn`, applies their skins, and checks both drawn
   LOD payloads. It covers every stock model with 8 original skins and `thor_b`
   and `thor_c`, both `model=thor`, with 1, 3 and 9 original skins. A skin aimed
@@ -212,4 +212,4 @@ the reference for that separate acceptance case. Current `mech_rebuild` already
 prefers `selection_id` and `resolve_selection`, retaining name lookup only for
 legacy skins without an identity; this run does not establish its live behavior.
 No stock-mech skin bonus, save/reload, multiplayer, release packaging, update,
-signing or distribution validation is claimed. No push or PR was authorized.
+signing or distribution validation is claimed.
