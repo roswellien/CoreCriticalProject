@@ -61,6 +61,7 @@
 #include "gamez/zweapon/zweapon.h"
 #include "gamez/zentity/zent_init.h"
 #include "mech3/replay_hooks.h"
+#include "mech3/missile_exhaust.h"
 #include "mech3/cheats.h"
 #include "mech3/cockpit_sound.h"
 #include "mech3/landmines.h"
@@ -151,6 +152,7 @@ void wire_puff_node() {
     return zcls::node_set_action(n, tick ? +[](zcls::Node*) { zmod::puff_tick(); } : nullptr);
   };
   h.destroy_node = [](void*, zcls::Node* n) { zcls::node_delete(n); };
+  h.classify = [](void*, const zmod::Puffer* p) { return mech3::classify_puffer(p); };  // ours (#895)
 }
 
 namespace {
@@ -2065,7 +2067,10 @@ struct WiredMissionHooks : MissionHooks {
     h.flush_transparent = [](void*) { zvid::flush_transparent(); };
     h.flush_overlay = [](void*) { zvid::flush_overlay(); };
     h.draw_quad = [](void*) { zvid::draw_tint_quad(); };
-    h.puffers = [](void*) { zmod::puff_draw(); };
+    h.puffers = [](void*) {
+      zmod::puff_draw();
+      mech3::draw_missile_exhausts();  // ours (#895)
+    };
     h.world_sounds = [](void*, zcls::Node* world) { zcls::world_sounds(world); };  // 0x004f3170
     // 0x004eda10 at the camera: the ground below kept to one hit, its polygon's zone word.
     h.zone_probe = [](void*, zcls::Node* world, const float pos[3], uint32_t* zone) -> int32_t {

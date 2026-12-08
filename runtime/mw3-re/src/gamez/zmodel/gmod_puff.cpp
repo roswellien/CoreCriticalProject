@@ -16,6 +16,7 @@
 #include "gamez/zrender/zrndr_draw.h"
 #include "gamez/zutil/zfix.h"
 #include "gamez/zutil/ztimer.h"
+#include "gamez/zvideo/zvid_ddd3d.h"
 
 // The original rounds every step to float (the x87 at 24 bits in play).
 #pragma STDC FP_CONTRACT OFF
@@ -259,10 +260,16 @@ void puffer_update(Puffer& p, float dt) {
         q.colors = p.colors;
         q.growth = p.growth;
         q.texture_at = q.color_at = q.growth_at = 0;
+        q.presentation_tag = p.presentation_tag;
         g_state.particles.push_back(std::move(q));
       }
     }
     p.accum = p.accum - static_cast<float>(n) * p.interval;
+  }
+  if (!p.has_prev) {
+    // Ours (#895): switched on since the last update; tag it for the renderer.
+    const PuffHooks& h = puff_hooks();
+    p.presentation_tag = h.classify ? h.classify(h.ctx, &p) : kPuffTagNone;
   }
   p.has_prev = true;
   copy3(p.prev, cur);
@@ -398,6 +405,15 @@ void particle_draw(Particle& p, const float m[12], float near_z, float fx_near) 
     alpha = c[3] * fade;
   }
   advance(p.textures, p.texture_at, t2);
+  // Ours (#895): a missile trail puff is labelled for the Core Critical
+  // renderer's shading; every other puff draws exactly as before.
+  std::optional<zvid::EffectSpriteScope> effect_scope;
+  if (p.presentation_tag == kPuffTagMissileTrail) {
+    platform::EffectSprite effect;
+    effect.kind = platform::EffectSpriteKind::MissileTrail;
+    effect.life_fraction = t2;
+    effect_scope.emplace(effect);
+  }
   zrndr::draw_sprite(screen, p.textures[p.texture_at].texture, size * growth, alpha, !p.colors.empty());
 }
 

@@ -44,6 +44,26 @@ class CompleteMechBuilderTests(unittest.TestCase):
                 {"large.bin": hashlib.sha256(data).hexdigest()},
             )
 
+    def test_bastion_motion_rotations_use_native_field_order(self):
+        # motion_from_json (si_script_json.cpp) looks up the JSON keys "x", "y", "z"
+        # and "w" by name and writes them, in that order, into the native motion
+        # slots that the sampler reads as w, x, y, z. So identity on disk is x=1, w=0;
+        # see the quaternion paragraph in docs/packs/complete-mech-source.md.
+        fixture = TOOLS.parents[2] / "tests/fixtures/complete-mech"
+        motion = fixture / "payload/mod/zbd/motion"
+        gaits = ("stand", "step", "walk", "trot", "run", "limp")
+        for gait in gaits:
+            path = motion / f"bastion_{gait}.json"
+            data = json.loads(path.read_text(encoding="utf-8"))
+            for part in data["parts"]:
+                for index, frame in enumerate(part["frames"]):
+                    with self.subTest(file=path.name, part=part["name"], frame=index):
+                        rotation = frame["rotation"]
+                        self.assertEqual(set(rotation), {"x", "y", "z", "w"})
+                        native = tuple(rotation[key] for key in ("x", "y", "z", "w"))
+                        # The generator authors every Bastion pose without rotation.
+                        self.assertEqual(native, (1, 0, 0, 0))
+
     @unittest.skipUnless(
         os.environ.get("MW3_COMPLETE_RUNTIME") and os.environ.get("MW3_COMPLETE_STOCK"),
         "requires the built native checker and admitted stock",
