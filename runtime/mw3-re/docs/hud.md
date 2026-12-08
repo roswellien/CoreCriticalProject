@@ -1643,13 +1643,64 @@ mid-mission cheat not seen, tech 0, the powered-down HUD on.
 
 ## 28. Smooth GPU HUD strokes (issue #926)
 
-In Core Critical HUD mode, solid lines (including clipped and list segments) and
-circles offer geometry recipes to the draw observer. The GPU HUD draws a
+In Core Critical HUD mode, solid lines (including clipped lines and polylines)
+and circles offer geometry recipes to the draw observer. The GPU HUD draws a
 one-logical-pixel opaque stroke through native pixel centres, with an alpha
-feather one output pixel wide. Circles use an arc-length tessellation limit;
-triangles are clipped to the inclusive native clip and the target bounds.
-Untextured triangle strips use interpolated ARGB diffuse alpha and the existing
-source-alpha canvas blend, so no alpha texture is needed.
+feather one output pixel wide (clamped to `<= 1` logical pixel via `1 / density_`
+so tiny or minimized outputs never inflate feathers).
+
+- **Native clipping placement**: `line16_clipped` runs its original outcode
+  rejection, float endpoint moves (`crt::msvc_ftol`) and `dx`/`dy`
+  recomputation before offering geometry. Rejected lines (`c0 & c1` or
+  post-X-clip vertical rejects) never reach the hook; lines whose double-edge
+  truncation escaped `clip` or collapsed to a single pixel decline geometry and
+  fall back to native pixel notifications without altering native writes or
+  return flow. `GpuHud::line` checks its `±32768` bound on the final offered
+  endpoints, so long inputs that clip into valid bounds remain eligible.
+- **Native bbox and empty-core guards**: before tessellating, `GpuHud::line`
+  and `GpuHud::circle` (using `int64_t` circle bounds) reject shapes whose
+  inclusive native pixel bounding box misses the inclusive intersection of
+  `clip` and the target. Core and feather meshes are buffered before commit; if
+  the clipped opaque core is empty (for example, a diagonal or arc passing
+  outside a clip corner), no feathers, meshes or counters are committed and the
+  native no-op pixel path runs without border ghosting.
+- **Joined polylines (`line16_list`)**: `line16_list` offers a whole-list
+  `line_list` hook (defaulting to decline for other observers) wrapped in an
+  outer `GeometryScope`, while `observe_line`, `observe_line_list` and
+  `observe_circle` guard against `g_geometry_active` so nested calls never
+  duplicate meshes. `GpuHud::line_list` preflights all vertices (inside both
+  the native clip and target, non-zero segment lengths, non-acute miters with
+  `dot >= -1e-4`, positive forward extent on both core and outer feather sides,
+  and frame budget). Open polylines emit one shared-edge mitered core strip
+  plus one perimeter feather strip capped only at the list ends (2 commands
+  when unclipped). Closed polylines (`first == last`) miter the closure joint
+  using the incoming last segment and outgoing first segment, reuse identical
+  seam vertices at closure with no end caps, and emit one closed core strip
+  plus separate closed positive-side and negative-side feather strips (3
+  commands when unclipped). Accepted polylines count their constituent
+  segments in `lines` / `frame_stats_.lines`. If any segment would clip, has
+  an acute turn (`dot < -1e-4`), or folds over on a short segment, the whole
+  polyline declines atomically and the original per-segment `line16_clipped`
+  hooks run unchanged.
+- **Clipping layout and circle sampling**: unclipped strips take a contiguous
+  `kStrip` fast path. When a strip crosses the clip rectangle,
+  `clip_stroke_strip` clips each triangle using per-triangle outcode trivial
+  reject/accept and two fixed 8-vertex stack buffers (a triangle clipped by 4
+  half-planes has at most 7 vertices), filters zero-area polygons while
+  preserving winding, and emits each surviving convex polygon as a separate
+  `kFan` command (`3..7` vertices). Because both the SDL GPU and Vulkan backends
+  expand `kStrip` and `kFan` into triangle lists and coalesce adjacent commands
+  sharing the same `DrawState`, per-polygon `kFan` avoids the 6x degenerate-join
+  vertex blowup of stitched clipped strips without requiring a new primitive
+  type. Circles round their segment count up to a multiple of 4 (after the
+  16-segment minimum, staying `<= 16384`) so cardinal extrema are sampled
+  exactly without worsening chord error, and compute their `(cos, sin)` sample
+  table once per call for reuse across all three rings.
+- **Per-frame stroke budget**: `GpuHud` enforces `kMaxFrameStrokeVertices`
+  (65,536 renderer-expanded triangle-list vertices, `(count - 2) * 3` per draw)
+  and `kMaxFrameStrokeCommands` (16,384 commands), reset in `begin_frame` and
+  `cancel`. Over-budget strokes return `false` atomically before committing any
+  vertices, commands or counters, and fall back to native pixels.
 
 The original pixel loops still write the CPU canvas and clear coverage alpha.
 An accepted recipe suppresses only their duplicate observer pixel notifications;
@@ -1662,5 +1713,8 @@ Original HUD mode, observation-only recording, menus, native-shadow fallback,
 RGB555 targets and layer-erase colour retain their existing pixel paths. The
 frame statistics expose accepted lines and circles beside points and spans in
 the lifetime HUD summary. The authored `mw3hud_geometry_checks` CTest invocation
-checks mesh clipping/alpha, rejection modes, and CPU canvas/coverage identity;
-live rendering and output-resolution captures need separate validation.
+checks mesh clipping/alpha, circle geometry and RGB channels, native clipped
+line fidelity, off-clip/empty-core rejection, joined polylines and per-segment
+fallback, stroke/pixel mixing, frame budget decline/reset, FP state
+preservation, and CPU canvas/coverage identity; live rendering and
+output-resolution captures need separate validation.

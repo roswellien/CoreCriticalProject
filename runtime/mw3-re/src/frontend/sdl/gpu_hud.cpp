@@ -30,101 +30,6 @@ class FloatScope {
  private:
   std::fenv_t saved_{};
 };
-struct StrokeVertex {
-    float x, y, alpha;
-};
-struct StrokeClip {
-    float left, top, right, bottom;
-};
-std::vector<platform::TLVertex> clip_stroke_strip(const std::vector<StrokeVertex> &strip,
-                                                  const StrokeClip &clip, uint32_t argb) {
-    std::vector<platform::TLVertex> result;
-    const auto vertex = [&](const StrokeVertex &value) {
-        const uint32_t alpha = uint32_t(std::lround(std::clamp(value.alpha, 0.f, 255.f)));
-        return platform::TLVertex{std::clamp(value.x, clip.left, clip.right),
-                                  std::clamp(value.y, clip.top, clip.bottom),
-                                  0,
-                                  1,
-                                  (argb & 0xffffffu) | (alpha << 24),
-                                  0,
-                                  0,
-                                  0};
-    };
-    // Most HUD strokes fit wholly inside their clip; retain their original strip and avoid
-    // polygon allocations for each triangle in that common case.
-    if (std::all_of(strip.begin(), strip.end(), [&](const auto &value) {
-            return value.x >= clip.left && value.x <= clip.right && value.y >= clip.top &&
-                   value.y <= clip.bottom;
-        })) {
-        result.reserve(strip.size());
-        for (const auto &value : strip)
-            result.push_back(vertex(value));
-        return result;
-    }
-    result.reserve(strip.size() * 4);
-    const float bounds[]{clip.left, clip.top, clip.right, clip.bottom};
-    // DrawState has no scissor; clip each triangle before submitting the untextured mesh.
-    for (size_t triangle = 2; triangle < strip.size(); ++triangle) {
-        std::vector<StrokeVertex> polygon{strip[triangle - 2], strip[triangle - 1],
-                                          strip[triangle]};
-        if (triangle & 1)
-            std::swap(polygon[0], polygon[1]);
-        for (int plane = 0; plane < 4 && !polygon.empty(); ++plane) {
-            const bool horizontal = plane == 0 || plane == 2;
-            const float bound = bounds[plane];
-            const auto distance = [&](const StrokeVertex &vertex) {
-                const float coordinate = horizontal ? vertex.x : vertex.y;
-                return plane < 2 ? coordinate - bound : bound - coordinate;
-            };
-            std::vector<StrokeVertex> clipped;
-            clipped.reserve(polygon.size() + 1);
-            auto previous = polygon.back();
-            float previous_distance = distance(previous);
-            for (const auto &current : polygon) {
-                const float current_distance = distance(current);
-                if ((previous_distance >= 0) != (current_distance >= 0)) {
-                    const float fraction =
-                        previous_distance / (previous_distance - current_distance);
-                    StrokeVertex intersection{previous.x + (current.x - previous.x) * fraction,
-                                              previous.y + (current.y - previous.y) * fraction,
-                                              previous.alpha +
-                                                  (current.alpha - previous.alpha) * fraction};
-                    if (horizontal)
-                        intersection.x = bound;
-                    else
-                        intersection.y = bound;
-                    clipped.push_back(intersection);
-                }
-                if (current_distance >= 0)
-                    clipped.push_back(current);
-                previous = current;
-                previous_distance = current_distance;
-            }
-            polygon = std::move(clipped);
-        }
-        for (size_t corner = 2; corner < polygon.size(); ++corner) {
-            const auto first = vertex(polygon[0]);
-            const auto second = vertex(polygon[corner - 1]);
-            const auto third = vertex(polygon[corner]);
-            if ((second.sx - first.sx) * (third.sy - first.sy) ==
-                (second.sy - first.sy) * (third.sx - first.sx))
-                continue;
-            if (!result.empty()) {
-                // Degenerate joins keep independent clipped triangles in one draw without
-                // connecting them.
-                const auto last = result.back();
-                if (result.size() & 1)
-                    result.push_back(last);
-                result.push_back(last);
-                result.push_back(first);
-            }
-            result.push_back(first);
-            result.push_back(second);
-            result.push_back(third);
-        }
-    }
-    return result;
-}
 void fold(uint64_t& hash, uint32_t value) {
   for (int i = 0; i < 4; ++i) {
     hash ^= uint8_t(value >> (8 * i));
@@ -464,9 +369,11 @@ void GpuHud::begin_frame(const uint16_t* target, int width, int height, int pitc
   observed_draws_ = 0;
   frame_resolved_bytes_ = 0;
   frame_resolved_regions_ = 0;
+  frame_stroke_vertices_ = 0;
+  frame_stroke_commands_ = 0;
   frame_stats_ = {};
   density_ = std::max(1.f, float(output_height) / height);
-  output_pixel_width_ = output_height > 0 ? float(height) / float(output_height) : 1.f;
+  output_pixel_width_ = 1.f / density_;
   vertices_.clear();
   commands_.clear();
   menu_ripples_.clear();
@@ -494,6 +401,8 @@ void GpuHud::cancel() {
   menu_background_skipped_ = 0;
   frame_resolved_bytes_ = 0;
   frame_resolved_regions_ = 0;
+  frame_stroke_vertices_ = 0;
+  frame_stroke_commands_ = 0;
   frame_stats_ = {};
 }
 bool GpuHud::seal_menu() {
@@ -958,7 +867,188 @@ bool GpuHud::position(const uint16_t* pointer, int& x, int& y) const {
   x = int((offset % pitch_) / 2);
   return x < width_;
 }
-bool GpuHud::geometry_bounds(uint16_t colour, const int32_t *clip, float bounds[4]) const {
+bool GpuHud::clip_stroke_strip(const std::vector<StrokeVertex> &strip, const StrokeClip &clip,
+                               uint32_t argb, StrokeBatch &batch) {
+    if (strip.size() < 3)
+        return true;
+    const auto to_vertex = [&](const StrokeVertex &value) {
+        const uint32_t alpha = uint32_t(std::lround(std::clamp(value.alpha, 0.f, 255.f)));
+        return platform::TLVertex{std::clamp(value.x, clip.left, clip.right),
+                                  std::clamp(value.y, clip.top, clip.bottom),
+                                  0,
+                                  1,
+                                  (argb & 0xffffffu) | (alpha << 24),
+                                  0,
+                                  0,
+                                  0};
+    };
+    // Most HUD strokes fit wholly inside their clip; retain their original strip and avoid
+    // per-triangle clipping and fan splitting in that common case.
+    if (std::all_of(strip.begin(), strip.end(), [&](const auto &value) {
+            return value.x >= clip.left && value.x <= clip.right && value.y >= clip.top &&
+                   value.y <= clip.bottom;
+        })) {
+        const uint64_t expanded = uint64_t(strip.size() - 2) * 3;
+        if (batch.commands.size() >= batch.command_budget ||
+            expanded > batch.vertex_budget - batch.expanded_vertices) {
+            return false;
+        }
+        const unsigned first = static_cast<unsigned>(batch.vertices.size());
+        batch.vertices.reserve(batch.vertices.size() + strip.size());
+        for (const auto &value : strip)
+            batch.vertices.push_back(to_vertex(value));
+        batch.commands.push_back(
+            {platform::Primitive::kStrip, first, static_cast<unsigned>(strip.size())});
+        batch.expanded_vertices += expanded;
+        return true;
+    }
+
+    const auto outcode = [&](const StrokeVertex &value) -> unsigned {
+        unsigned code = 0;
+        if (value.x < clip.left)
+            code |= 1u;
+        if (value.x > clip.right)
+            code |= 2u;
+        if (value.y < clip.top)
+            code |= 4u;
+        if (value.y > clip.bottom)
+            code |= 8u;
+        return code;
+    };
+    const float bounds[]{clip.left, clip.right, clip.top, clip.bottom};
+
+    // DrawState has no scissor; clip each triangle on fixed stack buffers (a triangle clipped
+    // against 4 half-planes produces at most 7 vertices) and emit surviving convex polygons as
+    // separate kFan commands to avoid 6x degenerate-join vertex blowup.
+    for (size_t triangle = 2; triangle < strip.size(); ++triangle) {
+        StrokeVertex buffer_a[8];
+        StrokeVertex buffer_b[8];
+        buffer_a[0] = strip[triangle - 2];
+        buffer_a[1] = strip[triangle - 1];
+        buffer_a[2] = strip[triangle];
+        if (triangle & 1)
+            std::swap(buffer_a[0], buffer_a[1]);
+
+        const unsigned c0 = outcode(buffer_a[0]);
+        const unsigned c1 = outcode(buffer_a[1]);
+        const unsigned c2 = outcode(buffer_a[2]);
+        if (c0 & c1 & c2)
+            continue;  // Trivial reject: all three vertices outside one clip edge.
+
+        StrokeVertex *in = buffer_a;
+        StrokeVertex *out = buffer_b;
+        size_t count = 3;
+        const unsigned any_outside = c0 | c1 | c2;
+        if (any_outside != 0) {
+            for (int plane = 0; plane < 4 && count >= 3; ++plane) {
+                if ((any_outside & (1u << plane)) == 0)
+                    continue;
+                const bool horizontal = plane < 2;
+                const bool min_edge = (plane & 1) == 0;
+                const float bound = bounds[plane];
+                const auto distance = [&](const StrokeVertex &v) {
+                    const float coordinate = horizontal ? v.x : v.y;
+                    return min_edge ? coordinate - bound : bound - coordinate;
+                };
+                size_t out_count = 0;
+                StrokeVertex previous = in[count - 1];
+                float previous_distance = distance(previous);
+                for (size_t i = 0; i < count; ++i) {
+                    const StrokeVertex &current = in[i];
+                    const float current_distance = distance(current);
+                    if ((previous_distance >= 0.f) != (current_distance >= 0.f)) {
+                        const float denom = previous_distance - current_distance;
+                        const float fraction = denom != 0.f ? previous_distance / denom : 0.f;
+                        StrokeVertex intersection{
+                            previous.x + (current.x - previous.x) * fraction,
+                            previous.y + (current.y - previous.y) * fraction,
+                            previous.alpha + (current.alpha - previous.alpha) * fraction};
+                        if (horizontal)
+                            intersection.x = bound;
+                        else
+                            intersection.y = bound;
+                        if (out_count < 8)
+                            out[out_count++] = intersection;
+                    }
+                    if (current_distance >= 0.f && out_count < 8)
+                        out[out_count++] = current;
+                    previous = current;
+                    previous_distance = current_distance;
+                }
+                std::swap(in, out);
+                count = out_count;
+            }
+            if (count < 3)
+                continue;
+        }
+
+        platform::TLVertex polygon[8];
+        size_t poly_count = 0;
+        for (size_t i = 0; i < count; ++i) {
+            const platform::TLVertex v = to_vertex(in[i]);
+            if (poly_count > 0 && polygon[poly_count - 1].sx == v.sx &&
+                polygon[poly_count - 1].sy == v.sy &&
+                polygon[poly_count - 1].diffuse == v.diffuse) {
+                continue;
+            }
+            polygon[poly_count++] = v;
+        }
+        if (poly_count > 1 && polygon[poly_count - 1].sx == polygon[0].sx &&
+            polygon[poly_count - 1].sy == polygon[0].sy &&
+            polygon[poly_count - 1].diffuse == polygon[0].diffuse) {
+            --poly_count;
+        }
+        if (poly_count < 3)
+            continue;
+
+        double double_area = 0.0;
+        for (size_t i = 1; i + 1 < poly_count; ++i) {
+            const double ax = double(polygon[i].sx) - double(polygon[0].sx);
+            const double ay = double(polygon[i].sy) - double(polygon[0].sy);
+            const double bx = double(polygon[i + 1].sx) - double(polygon[0].sx);
+            const double by = double(polygon[i + 1].sy) - double(polygon[0].sy);
+            double_area += std::abs(ax * by - ay * bx);
+        }
+        if (!(double_area > 0.0))
+            continue;
+
+        const uint64_t expanded = uint64_t(poly_count - 2) * 3;
+        if (batch.commands.size() >= batch.command_budget ||
+            expanded > batch.vertex_budget - batch.expanded_vertices) {
+            return false;
+        }
+        const unsigned first = static_cast<unsigned>(batch.vertices.size());
+        for (size_t i = 0; i < poly_count; ++i)
+            batch.vertices.push_back(polygon[i]);
+        batch.commands.push_back(
+            {platform::Primitive::kFan, first, static_cast<unsigned>(poly_count)});
+        batch.expanded_vertices += expanded;
+    }
+    return true;
+}
+GpuHud::StrokeBatch GpuHud::make_stroke_batch() const {
+    StrokeBatch batch;
+    batch.vertex_budget = frame_stroke_vertices_ < kMaxFrameStrokeVertices
+                              ? kMaxFrameStrokeVertices - frame_stroke_vertices_
+                              : 0;
+    batch.command_budget = frame_stroke_commands_ < kMaxFrameStrokeCommands
+                               ? kMaxFrameStrokeCommands - frame_stroke_commands_
+                               : 0;
+    return batch;
+}
+void GpuHud::commit_stroke_batch(const StrokeBatch &batch) {
+    if (batch.commands.empty())
+        return;
+    const unsigned base = static_cast<unsigned>(vertices_.size());
+    vertices_.insert(vertices_.end(), batch.vertices.begin(), batch.vertices.end());
+    for (const auto &cmd : batch.commands) {
+        commands_.push_back({-1, base + cmd.first, cmd.count, cmd.primitive, false});
+    }
+    frame_stroke_vertices_ += batch.expanded_vertices;
+    frame_stroke_commands_ += batch.commands.size();
+}
+bool GpuHud::geometry_bounds(uint16_t colour, const int32_t *clip, int64_t pixel_bounds[4],
+                             float bounds[4]) const {
     const auto &target = zrndr::target2d();
     if (!target_ || shadow_layer_ || observation_only_ || menu_mode_ ||
         target.base != reinterpret_cast<const uint8_t *>(target_) || target.format != 6 ||
@@ -975,18 +1065,15 @@ bool GpuHud::geometry_bounds(uint16_t colour, const int32_t *clip, float bounds[
     }
     if (left >= right || top >= bottom)
         return false;
+    pixel_bounds[0] = left;
+    pixel_bounds[1] = top;
+    pixel_bounds[2] = right - 1;
+    pixel_bounds[3] = bottom - 1;
     bounds[0] = float(left);
     bounds[1] = float(top);
     bounds[2] = float(right);
     bounds[3] = float(bottom);
     return true;
-}
-void GpuHud::stroke_mesh(const std::vector<platform::TLVertex> &vertices) {
-    if (vertices.empty())
-        return;
-    append(vertices.front(), -1, platform::Primitive::kStrip, false);
-    vertices_.insert(vertices_.end(), vertices.begin() + 1, vertices.end());
-    commands_.back().count = static_cast<unsigned>(vertices.size());
 }
 bool GpuHud::line(int32_t x0, int32_t y0, int32_t x1, int32_t y1, uint16_t colour,
                   const int32_t *clip, int32_t dash) {
@@ -998,8 +1085,21 @@ bool GpuHud::line(int32_t x0, int32_t y0, int32_t x1, int32_t y1, uint16_t colou
     if (x0 < -32768 || x0 > 32768 || y0 < -32768 || y0 > 32768 || x1 < -32768 || x1 > 32768 ||
         y1 < -32768 || y1 > 32768)
         return false;
+    int64_t pixel_bounds[4];
     float bounds[4];
-    if (!geometry_bounds(colour, clip, bounds))
+    if (!geometry_bounds(colour, clip, pixel_bounds, bounds))
+        return false;
+    // Reject lines whose inclusive native pixel bbox misses the inclusive clip/target intersection
+    // so outer feathers cannot leak into the border on native no-op draws.
+    const int64_t min_x = std::min<int64_t>(x0, x1);
+    const int64_t max_x = std::max<int64_t>(x0, x1);
+    const int64_t min_y = std::min<int64_t>(y0, y1);
+    const int64_t max_y = std::max<int64_t>(y0, y1);
+    if (max_x < pixel_bounds[0] || min_x > pixel_bounds[2] || max_y < pixel_bounds[1] ||
+        min_y > pixel_bounds[3])
+        return false;
+    if (frame_stroke_vertices_ >= kMaxFrameStrokeVertices ||
+        frame_stroke_commands_ >= kMaxFrameStrokeCommands)
         return false;
     FloatScope scope;
     const float delta_x = float(x1) - float(x0), delta_y = float(y1) - float(y0);
@@ -1021,60 +1121,296 @@ bool GpuHud::line(int32_t x0, int32_t y0, int32_t x1, int32_t y1, uint16_t colou
     const StrokeClip stroke_clip{bounds[0], bounds[1], bounds[2], bounds[3]};
     const uint32_t packed = rgb565::to_rgba8(colour);
     const uint32_t argb = (packed & 0xff00ff00) | (packed & 255) << 16 | (packed >> 16 & 255);
-    stroke_mesh(clip_stroke_strip({core[0], core[3], core[1], core[2]}, stroke_clip, argb));
+    StrokeBatch batch = make_stroke_batch();
+    if (!clip_stroke_strip({core[0], core[3], core[1], core[2]}, stroke_clip, argb, batch) ||
+        batch.commands.empty())
+        return false;
     std::vector<StrokeVertex> edge;
     edge.reserve(10);
     for (int i = 0; i <= 4; ++i) {
         edge.push_back(core[i % 4]);
         edge.push_back(outer[i % 4]);
     }
-    stroke_mesh(clip_stroke_strip(edge, stroke_clip, argb));
+    if (!clip_stroke_strip(edge, stroke_clip, argb, batch))
+        return false;
+    commit_stroke_batch(batch);
     ++lines_;
     ++frame_stats_.lines;
     ++observed_draws_;
     return true;
 }
+bool GpuHud::line_list(const int32_t *points, int32_t count, const int32_t *clip, uint16_t colour) {
+    if (!points || count <= 1 || !clip)
+        return false;
+    int64_t pixel_bounds[4];
+    float bounds[4];
+    if (!geometry_bounds(colour, clip, pixel_bounds, bounds))
+        return false;
+    if (frame_stroke_vertices_ >= kMaxFrameStrokeVertices ||
+        frame_stroke_commands_ >= kMaxFrameStrokeCommands)
+        return false;
+    const uint64_t min_core_expanded = uint64_t(count) * 6;
+    if (min_core_expanded > kMaxFrameStrokeVertices - frame_stroke_vertices_)
+        return false;
+    // Preflight every point and segment: any point outside the native clip or target, or any
+    // zero-length segment, declines the whole polyline so per-segment line16_clipped hooks run
+    // unchanged. Both open and closed (first == last) polylines are supported when all miters
+    // remain non-acute and non-folding.
+    for (int32_t i = 0; i <= count; ++i) {
+        const int32_t px = points[2 * i];
+        const int32_t py = points[2 * i + 1];
+        if (px < -32768 || px > 32768 || py < -32768 || py > 32768)
+            return false;
+        if (px < pixel_bounds[0] || px > pixel_bounds[2] || py < pixel_bounds[1] ||
+            py > pixel_bounds[3])
+            return false;
+    }
+    const bool closed = points[0] == points[2 * count] && points[1] == points[2 * count + 1];
+    for (int32_t i = 0; i < count; ++i) {
+        if (points[2 * i] == points[2 * (i + 1)] && points[2 * i + 1] == points[2 * (i + 1) + 1])
+            return false;
+    }
+
+    FloatScope scope;
+    const size_t segment_count = static_cast<size_t>(count);
+    const size_t vertex_count = segment_count + 1;
+    std::vector<float> dir_x(segment_count), dir_y(segment_count);
+    for (size_t i = 0; i < segment_count; ++i) {
+        const float dx = float(points[2 * (i + 1)]) - float(points[2 * i]);
+        const float dy = float(points[2 * (i + 1) + 1]) - float(points[2 * i + 1]);
+        const float length = std::sqrt(dx * dx + dy * dy);
+        dir_x[i] = dx / length;
+        dir_y[i] = dy / length;
+    }
+
+    const float feather = output_pixel_width_;
+    const float half_core = 0.5f;
+    const float half_outer = 0.5f + feather;
+    std::vector<StrokeVertex> core_pos(vertex_count), core_neg(vertex_count);
+    std::vector<StrokeVertex> outer_pos(vertex_count), outer_neg(vertex_count);
+
+    const auto compute_miter = [&](size_t prev_seg, size_t next_seg, size_t pt_idx) -> bool {
+        const float dot = dir_x[prev_seg] * dir_x[next_seg] + dir_y[prev_seg] * dir_y[next_seg];
+        // Decline turns sharper than 90 degrees so miters stay bounded and non-spiky.
+        if (dot < -1e-4f)
+            return false;
+        const float inv_denom = 1.f / (1.f + dot);
+        const float miter_x = (-dir_y[prev_seg] - dir_y[next_seg]) * inv_denom;
+        const float miter_y = (dir_x[prev_seg] + dir_x[next_seg]) * inv_denom;
+        const float cx = float(points[2 * pt_idx]) + 0.5f;
+        const float cy = float(points[2 * pt_idx + 1]) + 0.5f;
+        core_pos[pt_idx] = {cx + miter_x * half_core, cy + miter_y * half_core, 255};
+        core_neg[pt_idx] = {cx - miter_x * half_core, cy - miter_y * half_core, 255};
+        outer_pos[pt_idx] = {cx + miter_x * half_outer, cy + miter_y * half_outer, 0};
+        outer_neg[pt_idx] = {cx - miter_x * half_outer, cy - miter_y * half_outer, 0};
+        return true;
+    };
+
+    // For open polylines, cap only the first and last endpoints; for closed polylines, join the
+    // incoming last segment and outgoing first segment with a miter and reuse the exact seam
+    // vertices at closure with no end caps.
+    if (closed) {
+        if (!compute_miter(segment_count - 1, 0, 0))
+            return false;
+    } else {
+        const float cx = float(points[0]) + 0.5f;
+        const float cy = float(points[1]) + 0.5f;
+        const float dx = dir_x[0], dy = dir_y[0];
+        const float nx = -dy, ny = dx;
+        core_pos[0] = {cx - dx * half_core + nx * half_core, cy - dy * half_core + ny * half_core,
+                       255};
+        core_neg[0] = {cx - dx * half_core - nx * half_core, cy - dy * half_core - ny * half_core,
+                       255};
+        outer_pos[0] = {cx - dx * half_outer + nx * half_outer,
+                        cy - dy * half_outer + ny * half_outer, 0};
+        outer_neg[0] = {cx - dx * half_outer - nx * half_outer,
+                        cy - dy * half_outer - ny * half_outer, 0};
+    }
+    for (size_t j = 1; j < segment_count; ++j) {
+        if (!compute_miter(j - 1, j, j))
+            return false;
+    }
+    if (closed) {
+        const size_t last = segment_count;
+        core_pos[last] = core_pos[0];
+        core_neg[last] = core_neg[0];
+        outer_pos[last] = outer_pos[0];
+        outer_neg[last] = outer_neg[0];
+    } else {
+        const size_t last = segment_count;
+        const float cx = float(points[2 * last]) + 0.5f;
+        const float cy = float(points[2 * last + 1]) + 0.5f;
+        const float dx = dir_x[last - 1], dy = dir_y[last - 1];
+        const float nx = -dy, ny = dx;
+        core_pos[last] = {cx + dx * half_core + nx * half_core,
+                          cy + dy * half_core + ny * half_core, 255};
+        core_neg[last] = {cx + dx * half_core - nx * half_core,
+                          cy + dy * half_core - ny * half_core, 255};
+        outer_pos[last] = {cx + dx * half_outer + nx * half_outer,
+                           cy + dy * half_outer + ny * half_outer, 0};
+        outer_neg[last] = {cx + dx * half_outer - nx * half_outer,
+                           cy + dy * half_outer - ny * half_outer, 0};
+    }
+
+    // Verify every segment retains strictly positive forward extent on both sides (core and
+    // outer feather) so short segments between turns never fold over themselves.
+    for (size_t i = 0; i < segment_count; ++i) {
+        const float dx = dir_x[i], dy = dir_y[i];
+        const float core_pos_span = (core_pos[i + 1].x - core_pos[i].x) * dx +
+                                    (core_pos[i + 1].y - core_pos[i].y) * dy;
+        const float core_neg_span = (core_neg[i + 1].x - core_neg[i].x) * dx +
+                                    (core_neg[i + 1].y - core_neg[i].y) * dy;
+        const float outer_pos_span = (outer_pos[i + 1].x - outer_pos[i].x) * dx +
+                                     (outer_pos[i + 1].y - outer_pos[i].y) * dy;
+        const float outer_neg_span = (outer_neg[i + 1].x - outer_neg[i].x) * dx +
+                                     (outer_neg[i + 1].y - outer_neg[i].y) * dy;
+        if (core_pos_span <= 1e-4f || core_neg_span <= 1e-4f || outer_pos_span <= 1e-4f ||
+            outer_neg_span <= 1e-4f)
+            return false;
+    }
+
+    std::vector<StrokeVertex> core_strip;
+    core_strip.reserve(vertex_count * 2);
+    for (size_t j = 0; j < vertex_count; ++j) {
+        core_strip.push_back(core_pos[j]);
+        core_strip.push_back(core_neg[j]);
+    }
+
+    const StrokeClip stroke_clip{bounds[0], bounds[1], bounds[2], bounds[3]};
+    const uint32_t packed = rgb565::to_rgba8(colour);
+    const uint32_t argb = (packed & 0xff00ff00) | (packed & 255) << 16 | (packed >> 16 & 255);
+    StrokeBatch batch = make_stroke_batch();
+    if (!clip_stroke_strip(core_strip, stroke_clip, argb, batch) || batch.commands.empty())
+        return false;
+    if (closed) {
+        // Closed polylines have no end caps: emit separate closed positive-side and negative-side
+        // feather strips, each closing with its exact first vertex pair reused at segment_count.
+        std::vector<StrokeVertex> pos_feather;
+        pos_feather.reserve(vertex_count * 2);
+        for (size_t j = 0; j < vertex_count; ++j) {
+            pos_feather.push_back(core_pos[j]);
+            pos_feather.push_back(outer_pos[j]);
+        }
+        if (!clip_stroke_strip(pos_feather, stroke_clip, argb, batch))
+            return false;
+        std::vector<StrokeVertex> neg_feather;
+        neg_feather.reserve(vertex_count * 2);
+        for (size_t j = 0; j < vertex_count; ++j) {
+            neg_feather.push_back(core_neg[j]);
+            neg_feather.push_back(outer_neg[j]);
+        }
+        if (!clip_stroke_strip(neg_feather, stroke_clip, argb, batch))
+            return false;
+    } else {
+        std::vector<StrokeVertex> edge;
+        edge.reserve((vertex_count * 2 + 1) * 2);
+        for (size_t j = 0; j < vertex_count; ++j) {
+            edge.push_back(core_pos[j]);
+            edge.push_back(outer_pos[j]);
+        }
+        for (size_t j = vertex_count; j-- > 0;) {
+            edge.push_back(core_neg[j]);
+            edge.push_back(outer_neg[j]);
+        }
+        edge.push_back(core_pos[0]);
+        edge.push_back(outer_pos[0]);
+        if (!clip_stroke_strip(edge, stroke_clip, argb, batch))
+            return false;
+    }
+    commit_stroke_batch(batch);
+    lines_ += uint64_t(count);
+    frame_stats_.lines += uint64_t(count);
+    observed_draws_ += uint64_t(count);
+    return true;
+}
 bool GpuHud::circle(int32_t cx, int32_t cy, int32_t radius, uint16_t colour, const int32_t *clip) {
     if (radius <= 0 || radius > 8192 || cx < -32768 || cx > 32768 || cy < -32768 || cy > 32768)
         return false;
+    int64_t pixel_bounds[4];
     float bounds[4];
-    if (!geometry_bounds(colour, clip, bounds))
+    if (!geometry_bounds(colour, clip, pixel_bounds, bounds))
+        return false;
+    // Reject circles whose inclusive native pixel bbox misses the inclusive clip/target
+    // intersection so outer feathers cannot leak into the border on native no-op draws.
+    const int64_t min_x = int64_t(cx) - int64_t(radius);
+    const int64_t max_x = int64_t(cx) + int64_t(radius);
+    const int64_t min_y = int64_t(cy) - int64_t(radius);
+    const int64_t max_y = int64_t(cy) + int64_t(radius);
+    if (max_x < pixel_bounds[0] || min_x > pixel_bounds[2] || max_y < pixel_bounds[1] ||
+        min_y > pixel_bounds[3])
+        return false;
+    if (frame_stroke_vertices_ >= kMaxFrameStrokeVertices ||
+        frame_stroke_commands_ >= kMaxFrameStrokeCommands)
         return false;
     FloatScope scope;
     constexpr double circumference_per_radius = 6.2831853071795864769;
+    constexpr int kMinCircleSegments = 16;
+    constexpr int kMaxCircleSegments = 16384;
+    constexpr int kCircleSegmentMultiple = 4;
     const float feather = output_pixel_width_, inner = float(radius) - .5f;
     const float outer = float(radius) + .5f, feather_outer = outer + feather;
     // An arc step sqrt(.4 * radius * physical_pixel) bounds chord error to about .05 output pixels.
     const double arc_step = std::sqrt(.4 * double(feather_outer) * double(feather));
     const double needed = std::ceil(circumference_per_radius * double(feather_outer) / arc_step);
-    if (!std::isfinite(needed) || needed > 16384)
+    if (!std::isfinite(needed) || needed > kMaxCircleSegments)
         return false;
-    const int segments = std::max(16, int(needed));
+    const int raw_segments = std::max(kMinCircleSegments, int(needed));
+    // Round up to a multiple of 4 so cardinal angles (0, pi/2, pi, 3*pi/2) are sampled exactly,
+    // preserving symmetric horizontal and vertical extrema without increasing chord error.
+    const int segments =
+        ((raw_segments + kCircleSegmentMultiple - 1) / kCircleSegmentMultiple) *
+        kCircleSegmentMultiple;
     const StrokeClip stroke_clip{bounds[0], bounds[1], bounds[2], bounds[3]};
+    const float center_x = float(cx) + .5f, center_y = float(cy) + .5f;
+    const bool wholly_inside = center_x - feather_outer >= stroke_clip.left &&
+                               center_x + feather_outer <= stroke_clip.right &&
+                               center_y - feather_outer >= stroke_clip.top &&
+                               center_y + feather_outer <= stroke_clip.bottom;
+    if (wholly_inside) {
+        const uint64_t total_expanded = uint64_t(segments) * 18;
+        if (total_expanded > kMaxFrameStrokeVertices - frame_stroke_vertices_ ||
+            3 > kMaxFrameStrokeCommands - frame_stroke_commands_) {
+            return false;
+        }
+    }
+    struct CircleSample {
+        float cos_a;
+        float sin_a;
+    };
+    std::vector<CircleSample> samples(static_cast<size_t>(segments));
+    for (int i = 0; i < segments; ++i) {
+        const double angle = circumference_per_radius * double(i) / double(segments);
+        samples[static_cast<size_t>(i)] = {float(std::cos(angle)), float(std::sin(angle))};
+    }
     const uint32_t packed = rgb565::to_rgba8(colour);
     const uint32_t argb = (packed & 0xff00ff00) | (packed & 255) << 16 | (packed >> 16 & 255);
+    std::vector<StrokeVertex> strip;
+    strip.reserve(size_t(segments + 1) * 2);
+    StrokeBatch batch = make_stroke_batch();
     const auto ring = [&](float inner_radius, float outer_radius, float inner_alpha,
                           float outer_alpha) {
-        std::vector<StrokeVertex> strip;
-        strip.reserve(size_t(segments + 1) * 2);
+        strip.clear();
         for (int i = 0; i < segments; ++i) {
-            const double angle = circumference_per_radius * double(i) / double(segments);
-            const float direction_x = float(std::cos(angle)), direction_y = float(std::sin(angle));
-            strip.push_back({float(cx) + .5f + direction_x * inner_radius,
-                             float(cy) + .5f + direction_y * inner_radius, inner_alpha});
-            strip.push_back({float(cx) + .5f + direction_x * outer_radius,
-                             float(cy) + .5f + direction_y * outer_radius, outer_alpha});
+            const auto &sample = samples[static_cast<size_t>(i)];
+            strip.push_back({center_x + sample.cos_a * inner_radius,
+                             center_y + sample.sin_a * inner_radius, inner_alpha});
+            strip.push_back({center_x + sample.cos_a * outer_radius,
+                             center_y + sample.sin_a * outer_radius, outer_alpha});
         }
         // Reuse the first pair exactly to close the seam; all three rings share the same arc
         // samples.
         const auto first_inner = strip[0], first_outer = strip[1];
         strip.push_back(first_inner);
         strip.push_back(first_outer);
-        stroke_mesh(clip_stroke_strip(strip, stroke_clip, argb));
+        return clip_stroke_strip(strip, stroke_clip, argb, batch);
     };
-    ring(inner, outer, 255, 255);
-    ring(std::max(0.f, inner - feather), inner, 0, 255);
-    ring(outer, feather_outer, 255, 0);
+    if (!ring(inner, outer, 255, 255) || batch.commands.empty())
+        return false;
+    if (!ring(std::max(0.f, inner - feather), inner, 0, 255))
+        return false;
+    if (!ring(outer, feather_outer, 255, 0))
+        return false;
+    commit_stroke_batch(batch);
     ++circles_;
     ++frame_stats_.circles;
     ++observed_draws_;

@@ -69,7 +69,6 @@ void line16_dashed(int32_t x0, int32_t y0, int32_t x1, int32_t y1, uint16_t pixe
 // Mech3.exe 1.2 @ 0x00563db0: outcodes 1 left, 2 right, 4 above, 8 below;
 // x first by dy/dx, then y by dx/dy, each move truncated.
 void line16_clipped(const int32_t c[4], int32_t x0, int32_t y0, int32_t x1, int32_t y1, uint16_t pixel) {
-  GeometryScope geometry(observe_line(x0, y0, x1, y1, pixel, c, 0));
   auto code = [&](int32_t x, int32_t y) {
     int32_t o = x < c[0] ? 1 : x > c[2] ? 2 : 0;
     return o | (y < c[1] ? 4 : y > c[3] ? 8 : 0);
@@ -95,6 +94,10 @@ void line16_clipped(const int32_t c[4], int32_t x0, int32_t y0, int32_t x1, int3
     else if (y1 > c[3]) x1 += crt::msvc_ftol(static_cast<float>(c[3] - y1) * n), y1 = c[3];
     dx = x1 - x0, dy = y1 - y0;
   }
+  // Offer only the post-clip native endpoints; if double-edge truncation escaped the clip or
+  // collapsed to one pixel, decline geometry and let the native pixel loop report directly.
+  GeometryScope geometry(inside(c, x0, y0) && inside(c, x1, y1) && (x0 != x1 || y0 != y1) &&
+                         observe_line(x0, y0, x1, y1, pixel, c, 0));
   int32_t sy = 1, sx = 1;
   if (dy < 0) dy = -dy, sy = -1;
   if (dx < 0) dx = -dx, sx = -1;
@@ -120,6 +123,8 @@ void line16_clipped(const int32_t c[4], int32_t x0, int32_t y0, int32_t x1, int3
 
 // Mech3.exe 1.2 @ 0x00562cb0
 void line16_list(const int32_t* p, int32_t count, const int32_t clip[4], uint16_t pixel) {
+  GeometryScope geometry(count > 1 && p != nullptr && clip != nullptr &&
+                         observe_line_list(p, count, clip, pixel));
   for (int32_t i = 0; i < count; ++i, p += 2) line16_clipped(clip, p[0], p[1], p[2], p[3], pixel);
 }
 

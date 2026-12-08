@@ -46,6 +46,11 @@ class DrawObserver {
       (void)x0, (void)y0, (void)x1, (void)y1, (void)colour, (void)clip, (void)dash;
       return false;
   }
+  virtual bool line_list(const int32_t *points, int32_t count, const int32_t *clip,
+                         uint16_t colour) {
+      (void)points, (void)count, (void)clip, (void)colour;
+      return false;
+  }
   virtual bool circle(int32_t cx, int32_t cy, int32_t radius, uint16_t colour,
                       const int32_t *clip) {
       (void)cx, (void)cy, (void)radius, (void)colour, (void)clip;
@@ -74,6 +79,7 @@ bool observe_ripple(const void *target, int32_t x, int32_t y, int32_t inner, int
 DrawObserver* draw_observer();
 bool observe_line(int32_t x0, int32_t y0, int32_t x1, int32_t y1, uint16_t colour,
                   const int32_t *clip, int32_t dash);
+bool observe_line_list(const int32_t *points, int32_t count, const int32_t *clip, uint16_t colour);
 bool observe_circle(int32_t cx, int32_t cy, int32_t radius, uint16_t colour, const int32_t *clip);
 // An accepted recipe replaces only GPU pixel notifications; native writes and coverage still run.
 class GeometryScope {

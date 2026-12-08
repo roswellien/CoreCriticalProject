@@ -97,10 +97,16 @@ const std::vector<MenuBackgroundBlit>& menu_background_blits() {
 DrawObserver* draw_observer() { return g_observer; }
 bool observe_line(int32_t x0, int32_t y0, int32_t x1, int32_t y1, uint16_t colour,
                   const int32_t *clip, int32_t dash) {
-    return g_observer && g_observer->line(x0, y0, x1, y1, colour, clip, dash);
+    return g_observer && !g_geometry_active &&
+           g_observer->line(x0, y0, x1, y1, colour, clip, dash);
+}
+bool observe_line_list(const int32_t *points, int32_t count, const int32_t *clip, uint16_t colour) {
+    return g_observer && !g_geometry_active &&
+           g_observer->line_list(points, count, clip, colour);
 }
 bool observe_circle(int32_t cx, int32_t cy, int32_t radius, uint16_t colour, const int32_t *clip) {
-    return g_observer && g_observer->circle(cx, cy, radius, colour, clip);
+    return g_observer && !g_geometry_active &&
+           g_observer->circle(cx, cy, radius, colour, clip);
 }
 GeometryScope::GeometryScope(bool accepted) : saved_(g_geometry_active) {
     g_geometry_active = saved_ || accepted;
