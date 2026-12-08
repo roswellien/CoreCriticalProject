@@ -62,6 +62,7 @@
 #include "gamez/zentity/zent_init.h"
 #include "mech3/replay_hooks.h"
 #include "mech3/missile_exhaust.h"
+#include "mech3/blast.h"
 #include "mech3/cheats.h"
 #include "mech3/cockpit_sound.h"
 #include "mech3/landmines.h"
@@ -2070,6 +2071,7 @@ struct WiredMissionHooks : MissionHooks {
     h.puffers = [](void*) {
       zmod::puff_draw();
       mech3::draw_missile_exhausts();  // ours (#895)
+      mech3::draw_blasts();            // ours (#939)
     };
     h.world_sounds = [](void*, zcls::Node* world) { zcls::world_sounds(world); };  // 0x004f3170
     // 0x004eda10 at the camera: the ground below kept to one hit, its polygon's zone word.

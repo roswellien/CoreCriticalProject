@@ -639,6 +639,58 @@ void check_local_light_core() {
     require(weapon.fire_glows(0.0).empty(), "impact flashes do not glow");
   }
 
+  // --- Part 2e: big blasts are found from their sprites (#939) ---
+  {
+    using namespace mw34::blasts;
+    Emitter nuke{};
+    nuke.kind = 6;
+    nuke.radius = 45.0f;
+    Emitter burning = nuke;
+    burning.radius = 28.0f;
+    Emitter impact = nuke;
+    impact.kind = 5;
+    require(is_blast(nuke) && !is_blast(burning) && !is_blast(impact),
+            "only explosion frames are big blasts");
+
+    // A square sprite 6 wide, centred at (10, 2, 0).
+    const vector<Point> corners = {
+        {7.0f, -1.0f, 0.0f}, {13.0f, -1.0f, 0.0f}, {13.0f, 5.0f, 0.0f}, {7.0f, 5.0f, 0.0f}};
+    const SpriteSize size = sprite_size(corners);
+    require(fabs(size.centre[0] - 10.0f) < 1e-5f && fabs(size.centre[1] - 2.0f) < 1e-5f &&
+                fabs(size.radius - 3.0f) < 1e-4f,
+            "a sprite's middle and half width");
+
+    BlastTracker tracker;
+    tracker.observe(size, 1.0);
+    // The next frames of the same blast are not new blasts.
+    tracker.observe(size, 1.05);
+    SpriteSize nearby = size;
+    nearby.centre[0] += 4.0f;  // within 1.5 radii and the 6-unit minimum
+    tracker.observe(nearby, 1.1);
+    require(tracker.pending() == 1, "one blast for its frames and nearby sprites");
+    platform::Blast taken[4];
+    require(tracker.take(taken, 4) == 1 && taken[0].id == 1 && taken[0].radius == size.radius &&
+                taken[0].position[0] == size.centre[0],
+            "a new blast is handed over with its place and size");
+    require(tracker.take(taken, 4) == 0, "a blast is handed over once");
+    // Another blast far away is new.
+    SpriteSize far = size;
+    far.centre[0] += 100.0f;
+    tracker.observe(far, 1.2);
+    // The first place again after the blast was forgotten: new.
+    tracker.observe(size, 1.1 + kForgetSeconds + 0.5);
+    require(tracker.pending() == 2, "a far blast and a later blast in the same place are new");
+    require(tracker.take(taken, 1) == 1 && taken[0].id == 2 && tracker.pending() == 1,
+            "take hands over at most the capacity, oldest first");
+    // The clock running backwards (a new mission) forgets everything.
+    tracker.observe(far, 0.5);
+    require(tracker.pending() == 1 && tracker.take(taken, 4) == 1 && taken[0].id == 4,
+            "a restarted clock starts tracking afresh");
+    // A degenerate sprite is ignored.
+    tracker.observe(SpriteSize{}, 0.6);
+    require(tracker.pending() == 0, "a sprite with no size is not a blast");
+  }
+
   // --- Part 3: Beam kind 1 ---
   {
     ObservedLights obs;

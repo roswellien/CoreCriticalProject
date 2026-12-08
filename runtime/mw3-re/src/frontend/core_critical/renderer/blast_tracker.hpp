@@ -1,0 +1,131 @@
+#pragma once
+// The modern big blast's renderer side (#939; the particles are drawn by
+// mech3/blast.cpp). The game shows a big blast as a flipbook sprite of the
+// nuke* frames. The renderer recognises those frames by their pixels through
+// the effect-light catalog, notes where each new blast starts and how big its
+// sprite is, hands that to the game side and stops drawing the sprite.
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdint>
+#include <vector>
+
+#include "effect_light_catalog.hpp"
+#include "platform/render3d.h"
+
+namespace mw34::blasts {
+
+// A big blast's frames in the catalog: the fire-and-explosion kind with the
+// explosion's reach. prepare_effect_lights.py gives burning fire (fire_f*) a
+// reach of 28 and explosions (nuke*) 45; effect_light_observations.hpp tells
+// them apart at 36 too.
+inline constexpr unsigned kCatalogFireKind = 6;
+inline constexpr float kMinBlastReach = 36.0f;
+inline bool is_blast(const effects::Emitter &emitter) {
+  return emitter.kind == kCatalogFireKind && emitter.radius > kMinBlastReach;
+}
+
+// A sprite drawn this close to a blast that is still showing belongs to it:
+// this many times the larger sprite's radius, and never less than kMinSame.
+// One blast plays several frames in one place, sometimes as a few sprites.
+inline constexpr float kSameBlastPerRadius = 1.5f;
+inline constexpr float kMinSameBlastDistance = 6.0f;
+// A blast not drawn for this long is over; a sprite there later is a new one.
+inline constexpr double kForgetSeconds = 1.0;
+// New blasts wait here until the game side takes them; past this many (the
+// game side not drawing, say) the oldest are dropped.
+inline constexpr std::size_t kMaxPending = 64;
+
+// The middle of a sprite's corners and its half width: corners sit
+// half width * sqrt(2) from the middle of a square sprite.
+struct SpriteSize {
+  std::array<float, 3> centre{};
+  float radius = 0;
+};
+inline SpriteSize sprite_size(const std::vector<effects::Point> &corners) {
+  SpriteSize size;
+  if (corners.empty())
+    return size;
+  for (const auto &corner : corners)
+    for (int c = 0; c < 3; ++c)
+      size.centre[c] += corner[c] / static_cast<float>(corners.size());
+  float farthest = 0;
+  for (const auto &corner : corners) {
+    float distance2 = 0;
+    for (int c = 0; c < 3; ++c) {
+      const float d = corner[c] - size.centre[c];
+      distance2 += d * d;
+    }
+    farthest = std::max(farthest, std::sqrt(distance2));
+  }
+  size.radius = farthest / std::sqrt(2.0f);
+  return size;
+}
+
+class BlastTracker {
+public:
+  // A blast sprite drawn at `time` (seconds on the renderer's clock).
+  void observe(const SpriteSize &sprite, double time) {
+    if (!(sprite.radius > 0) || !std::isfinite(sprite.radius))
+      return;
+    if (time < last_time_)
+      clear(); // the clock restarted with a new mission
+    last_time_ = time;
+    tracked_.erase(std::remove_if(tracked_.begin(), tracked_.end(),
+                                  [&](const Tracked &t) { return time - t.last_seen > kForgetSeconds; }),
+                   tracked_.end());
+    for (Tracked &t : tracked_) {
+      const float same = std::max(kMinSameBlastDistance,
+                                  kSameBlastPerRadius * std::max(t.radius, sprite.radius));
+      float distance2 = 0;
+      for (int c = 0; c < 3; ++c) {
+        const float d = t.centre[c] - sprite.centre[c];
+        distance2 += d * d;
+      }
+      if (distance2 < same * same) {
+        t.last_seen = time;
+        return;
+      }
+    }
+    tracked_.push_back(Tracked{sprite.centre, sprite.radius, time});
+    platform::Blast blast;
+    blast.id = next_id_++;
+    for (int c = 0; c < 3; ++c)
+      blast.position[c] = sprite.centre[c];
+    blast.radius = sprite.radius;
+    pending_.push_back(blast);
+    if (pending_.size() > kMaxPending)
+      pending_.erase(pending_.begin());
+  }
+
+  // Hands over up to `capacity` new blasts, oldest first.
+  std::size_t take(platform::Blast *out, std::size_t capacity) {
+    const std::size_t count = std::min(capacity, pending_.size());
+    std::copy(pending_.begin(), pending_.begin() + static_cast<std::ptrdiff_t>(count), out);
+    pending_.erase(pending_.begin(), pending_.begin() + static_cast<std::ptrdiff_t>(count));
+    return count;
+  }
+
+  void clear() {
+    tracked_.clear();
+    pending_.clear();
+    last_time_ = 0;
+  }
+
+  std::size_t pending() const { return pending_.size(); }
+
+private:
+  struct Tracked {
+    std::array<float, 3> centre;
+    float radius;
+    double last_seen;
+  };
+  std::vector<Tracked> tracked_;
+  std::vector<platform::Blast> pending_;
+  double last_time_ = 0;
+  // Ids are never reused within a run, so the game side's random looks per
+  // blast do not repeat after a mission change.
+  std::uint64_t next_id_ = 1;
+};
+
+} // namespace mw34::blasts

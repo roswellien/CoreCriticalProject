@@ -78,6 +78,7 @@
 #include "gamez/zweapon/zweapon.h"
 #include "gamez/zweapon/zwep_init.h"
 #include "mech3/missile_exhaust.h"
+#include "mech3/blast.h"
 #include "gamez/zeffect/zeff_anim_run.h"
 #include "mech3/app.h"
 #include "mech3/fixed_step.h"
@@ -13936,6 +13937,90 @@ TEST(missile_exhaust_flame_geometry) {
   body.nozzle[2] = 10.0f;
   body.axis[2] = 0.0f, body.axis[1] = -1.0f;
   EXPECT(mech3::flame_fans(body, view, 0.0f).size() == 3);
+}
+
+// Ours (#939): the modern big blast's particles over its lifetime, seen
+// from a camera at the origin looking down +z with world +Y down the screen.
+TEST(modern_blast_particles) {
+  mech3::FlameView view;
+  view.m[0] = 100.0f, view.m[4] = 100.0f, view.m[8] = 1.0f;
+  view.cx = 320.0f, view.cy = 240.0f, view.fx_near = 100.0f, view.fy_near = 100.0f;
+  view.near_plane = 1.0f, view.z_scale = 1.0f;
+  mech3::ActiveBlast blast;
+  blast.blast.id = 11;
+  blast.blast.position[2] = 60.0f;
+  blast.blast.radius = 5.0f;
+  blast.start = 10.0f;
+
+  struct Counts {
+    int fire = 0, smoke = 0, spark = 0, flash_or_fireball = 0;
+    float smoke_screen_y = 0;  // the smoke's average height on screen
+  };
+  auto count = [&](float now) {
+    Counts c;
+    for (const auto& particle : mech3::blast_particles(blast, view, now)) {
+      EXPECT(particle.fan.count >= 3 && particle.fan.count <= 5);
+      const float u = particle.fan.v[0].tu;
+      const bool smoke = particle.kind == platform::EffectSpriteKind::BlastSmoke;
+      EXPECT(smoke || particle.kind == platform::EffectSpriteKind::BlastFire);
+      // Every particle is in front of the camera and fogless (specular alpha 0xff).
+      for (int i = 0; i < particle.fan.count; ++i)
+        EXPECT(particle.fan.v[i].sz > 0.0f && (particle.fan.v[i].specular >> 24) == 0xffu);
+      if (smoke) {
+        EXPECT(u >= mech3::kBlastSmokeU && u <= mech3::kBlastSmokeU + 1.0f);
+        ++c.smoke;
+        float y = 0;
+        for (int i = 0; i < particle.fan.count; ++i) y += particle.fan.v[i].sy / particle.fan.count;
+        c.smoke_screen_y += y;
+      } else if (u >= mech3::kBlastSparkU) {
+        ++c.spark;
+      } else {
+        EXPECT(u >= mech3::kBlastFireU && u <= mech3::kBlastFireU + 1.0f);
+        ++c.flash_or_fireball;
+      }
+      c.fire += !smoke;
+    }
+    if (c.smoke) c.smoke_screen_y /= static_cast<float>(c.smoke);
+    return c;
+  };
+
+  // Nothing before it starts or after its lifetime.
+  EXPECT(mech3::blast_particles(blast, view, 9.9f).empty());
+  EXPECT(mech3::blast_particles(blast, view, 10.0f + mech3::kBlastLifetime).empty());
+  // The first instant: the flash and fireball, sparks, and the dust ring
+  // (blended), but no smoke above yet.
+  const Counts start = count(10.05f);
+  EXPECT(start.flash_or_fireball > 0 && start.spark > 0 && start.smoke > 0);
+  // After two seconds: the fire and sparks are out, smoke remains.
+  const Counts later = count(12.0f);
+  EXPECT(later.fire == 0 && later.smoke > 0);
+  // The smoke rises: world up is down the screen in this view.
+  const Counts risen = count(14.0f);
+  EXPECT(risen.smoke > 0 && risen.smoke_screen_y > later.smoke_screen_y);
+  // The flash is the brightest light, still well under full brightness.
+  const auto first = mech3::blast_particles(blast, view, 10.0f);
+  std::uint32_t brightest_red = 0;
+  for (const auto& particle : first)
+    if (particle.kind == platform::EffectSpriteKind::BlastFire)
+      brightest_red = std::max(brightest_red, (particle.fan.v[0].diffuse >> 16) & 255u);
+  EXPECT(brightest_red > 100u && brightest_red < 200u);
+  // The same blast looks the same every time; another blast differs.
+  const auto again = mech3::blast_particles(blast, view, 10.5f);
+  const auto repeat = mech3::blast_particles(blast, view, 10.5f);
+  EXPECT(again.size() == repeat.size());
+  for (std::size_t i = 0; i < again.size() && i < repeat.size(); ++i)
+    EXPECT(std::memcmp(&again[i].fan, &repeat[i].fan, sizeof again[i].fan) == 0);
+  mech3::ActiveBlast other = blast;
+  other.blast.id = 12;
+  const auto different = mech3::blast_particles(other, view, 10.5f);
+  bool differs = different.size() != again.size();
+  for (std::size_t i = 0; !differs && i < again.size(); ++i)
+    differs = std::memcmp(&again[i].fan, &different[i].fan, sizeof again[i].fan) != 0;
+  EXPECT(differs);
+  // Behind the camera: nothing to draw.
+  mech3::ActiveBlast behind = blast;
+  behind.blast.position[2] = -60.0f;
+  EXPECT(mech3::blast_particles(behind, view, 10.5f).empty());
 }
 
 // Ours (#895): the thirteen rocket keys get an exhaust, nothing else does.

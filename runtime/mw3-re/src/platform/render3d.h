@@ -41,8 +41,9 @@ struct FlareSpriteDiagnostic {
 };
 
 // Ours (#895): what an effect sprite is, for the Core Critical renderer's
-// missile exhaust. None for every other draw.
-enum class EffectSpriteKind : uint8_t { None, MissileExhaust, MissileTrail };
+// missile exhaust. None for every other draw. BlastFire and BlastSmoke (#939)
+// are the modern big blast's particles: fire adds light, smoke is blended.
+enum class EffectSpriteKind : uint8_t { None, MissileExhaust, MissileTrail, BlastFire, BlastSmoke };
 struct EffectSprite {
   EffectSpriteKind kind = EffectSpriteKind::None;
   float life_fraction = 0;  // a trail puff's age / lifetime, 0..1
@@ -136,6 +137,15 @@ struct MissileExhaust {
   float axis[3] = {};
   float length = 0;  // the body's length along its axis
   float radius = 0;  // the body's largest distance from its axis
+};
+
+// Ours (#939): a big blast the renderer saw start, for the game side's modern
+// explosion. The position is in world units (+Y up), the radius is the
+// original blast sprite's half width there.
+struct Blast {
+  uint64_t id = 0;
+  float position[3] = {};
+  float radius = 0;
 };
 
 struct HeadlightBinding {
@@ -246,6 +256,12 @@ class Render3D {
   // The rocket bodies flying in the view being drawn, replacing the last
   // call's for that view (one call per world render, so the zoom view too).
   virtual void missile_exhausts(const MissileExhaust* /*bodies*/, std::size_t /*count*/) {}
+  // Ours (#939): whether the game should draw modern big blasts in place of the
+  // original blast sprite. Off by default: other renderers keep the sprite.
+  virtual bool wants_modern_blasts() const { return false; }
+  // The big blasts that started since the last call, up to `capacity`; the
+  // rest wait for the next call. Returns how many were written.
+  virtual std::size_t take_blasts(Blast* /*out*/, std::size_t /*capacity*/) { return 0; }
   virtual bool wants_material_context() const { return false; }
   virtual std::shared_ptr<const DeferredMaterialBinding>
   capture_deferred_material_binding(int32_t) {

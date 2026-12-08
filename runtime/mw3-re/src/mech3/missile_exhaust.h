@@ -35,6 +35,9 @@ struct FlameView {
   float cx = 0, cy = 0;
   float fx_near = 0, fy_near = 0;
   float near_plane = 1;
+  // The factor folded into depth (inv_near), so a caller can get back true
+  // view-space distances: x / fx_near, y / fy_near, z / z_scale (#939).
+  float z_scale = 1;
 };
 
 // One flame polygon as screen vertices for a triangle fan: a quad cut by the
@@ -46,6 +49,20 @@ struct FlameFan {
   platform::TLVertex v[5] = {};
   int count = 0;
 };
+
+// The camera being drawn through now, as puff_draw sets it up. Valid only
+// inside the world render (the puffer step).
+FlameView current_flame_view();
+
+// A point in FlameView space with its UVs, and a quad of them cut at the near
+// plane and projected to screen vertices (white, no fog). False when nothing
+// is in front. Shared with the modern blast (blast.cpp, #939).
+struct ViewVertex {
+  float p[3];  // in FlameView space
+  float u, v;
+};
+ViewVertex to_view(const FlameView& view, const float world[3], float u, float v);
+bool clip_and_project(const ViewVertex (&quad)[4], const FlameView& view, FlameFan& out);
 
 // A body's flame: two crossed ribbons along its axis and a glow facing the
 // camera at the nozzle, each cut at the near plane; none behind the camera.

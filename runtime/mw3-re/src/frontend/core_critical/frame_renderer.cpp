@@ -33,6 +33,7 @@
 #include "renderer/effect_light_observations.hpp"
 #include "renderer/lens_flare.hpp"
 #include "renderer/missile_exhaust.hpp"
+#include "renderer/blast_tracker.hpp"
 #include "renderer/soft_sprite_edges.hpp"
 #include "renderer/effect_lighting_stage.inc"
 #include "renderer/geometry/reference.hpp"
@@ -1197,6 +1198,15 @@ public:
     }
     missile_nozzles_frame_ = presented_frames_.load();
   }
+  // Ours (#939): modern big blasts. The blast frames are recognised through
+  // the effect-light catalog, which comes with dynamic lighting; without it
+  // the game keeps its original blast sprite.
+  bool wants_modern_blasts() const override {
+    return bridge_config_.effect_lights && !local_catalog_.empty();
+  }
+  std::size_t take_blasts(::platform::Blast *out, std::size_t capacity) override {
+    return blast_tracker_.take(out, capacity);
+  }
   bool replaces_model_geometry() const override {
     return suppress_model_draws_;
   }
@@ -2057,6 +2067,28 @@ public:
         validated_deferred_binding(textures_[state.texture].surface_key,
                                    state.texture))
       ++deferred_material_admissions_;
+    // Ours (#939): the modern blast's particles are drawn by the shader from
+    // their UVs and colours (mech3/blast.cpp). Fire and sparks add light;
+    // smoke and dust are blended. Neither writes depth.
+    const bool blast_fire = state.effect_sprite.kind == ::platform::EffectSpriteKind::BlastFire;
+    const bool blast_smoke = state.effect_sprite.kind == ::platform::EffectSpriteKind::BlastSmoke;
+    if (blast_fire || blast_smoke) {
+      DrawState particle = state;
+      particle.blend = true;
+      particle.additive = blast_fire;
+      particle.multiply = particle.brighten = particle.subtract = particle.unsupported_blend = false;
+      particle.depth_write = particle.depth_always = false;
+      particle.fog = particle.flat = false;
+      particle.texture = -1;
+      append_draw(primitive, vertices, count, particle, false);
+      return;
+    }
+    // Ours (#939): with modern blasts the original blast sprite is not drawn.
+    // It is still observed, so the new blast is found and its light remains.
+    if (wants_modern_blasts() && is_blast_sprite(state)) {
+      local_lights_observe(vertices, count, state);
+      return;
+    }
     // Ours (#895): missile exhaust flames are drawn by the shader from their
     // UVs, adding light over the scene without writing depth.
     if (state.effect_sprite.kind == ::platform::EffectSpriteKind::MissileExhaust) {
@@ -2713,8 +2745,18 @@ private:
           slot.name,   catalog_kind};
       draw.push.mode[0] |= mw34::soft_edges::flags_for(sprite);
     }
-    if (state.effect_sprite.kind == ::platform::EffectSpriteKind::MissileExhaust)
+    // The modern blast's particles (#939) share the exhaust's procedural
+    // branch (their u is 4 and above) and fade where they meet a surface.
+    const auto effect_kind = state.effect_sprite.kind;
+    const bool blast_particle = effect_kind == ::platform::EffectSpriteKind::BlastFire ||
+                                effect_kind == ::platform::EffectSpriteKind::BlastSmoke;
+    if (effect_kind == ::platform::EffectSpriteKind::MissileExhaust || blast_particle)
       draw.push.mode[0] |= mw34::missile_exhaust::kExhaustFlag;
+    if (blast_particle) {
+      draw.push.mode[0] |= mw34::soft_edges::kSoftEdgeFlag;
+      if (effect_kind == ::platform::EffectSpriteKind::BlastFire)
+        draw.push.mode[0] |= mw34::soft_edges::kSoftEdgeAdditiveFlag;
+    }
     constexpr unsigned texture = 2U << 8;
     constexpr unsigned diffuse = 0;
     draw.push.mode[1] = draw.texture < 0     ? 2 | diffuse

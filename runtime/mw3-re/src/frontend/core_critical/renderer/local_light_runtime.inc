@@ -765,6 +765,8 @@ std::shared_ptr<const mw34::native_fixtures::Observation> deferred_fixture_obser
 // Producer-owned local light state; packets receive only the fixed Uniform.
 mw34::effects::Catalog local_catalog_;
 mw34::effects::ObservedLights local_observed_;
+// Big blasts seen starting, waiting for the game side (#939).
+mw34::blasts::BlastTracker blast_tracker_;
 std::vector<mw34::effects::Candidate> local_native_;
 std::vector<mw34::headlights::StockProfile> headlight_catalog_;
 std::vector<mw34::effects::Candidate> headlight_candidates_;
@@ -985,6 +987,7 @@ void local_lights_clear() {
   headlight_mouse_suppressed_latch_ = false;
   headlight_candidates_.clear();
   local_observed_.clear();
+  blast_tracker_.clear();
   local_native_.clear();
   local_active_ = false;
   local_camera_ = {};
@@ -1079,6 +1082,18 @@ void local_lights_observe(const TLVertex *vertices, int count,
   }
   local_observed_.observe(it->second, points, local_time_);
   ++local_observations_;
+  // A big blast's frame: note where it is, so a new blast is handed to the
+  // game side's modern explosion (#939).
+  if (mw34::blasts::is_blast(it->second))
+    blast_tracker_.observe(mw34::blasts::sprite_size(points), local_time_);
+}
+
+// Whether a draw is a frame of the game's big blast sprite (#939).
+bool is_blast_sprite(const DrawState &state) const {
+  if (state.sharp || state.texture < 0 || state.texture >= static_cast<int>(textures_.size()))
+    return false;
+  const auto it = local_catalog_.find(textures_[state.texture].surface_key);
+  return it != local_catalog_.end() && mw34::blasts::is_blast(it->second);
 }
 
 void local_lights_attach(vk::Scene &target) {

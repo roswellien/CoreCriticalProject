@@ -357,6 +357,7 @@ add_library(mw3core STATIC
   src/mech3/app_pocket.cpp
   src/mech3/app_weapons.cpp
   src/mech3/missile_exhaust.cpp
+  src/mech3/blast.cpp
   src/mech3/app_sensors.cpp
   src/mech3/app_menus.cpp
   src/mech3/mainmenu.cpp
