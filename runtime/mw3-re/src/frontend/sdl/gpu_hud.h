@@ -74,12 +74,18 @@ class GpuHud final : public zrndr::DrawObserver {
  public:
   static constexpr uint64_t kMaxFrameResolvedBytes = 32ULL * 1024 * 1024;
   static constexpr uint64_t kMaxFrameResolvedRegions = 4096;
+  static constexpr uint64_t kMaxFrameStrokeVertices = 65536;
+  static constexpr uint64_t kMaxFrameStrokeCommands = 16384;
   static constexpr size_t kDefaultMaxCachedResources = kMaxFrameResolvedRegions + 512;
   static constexpr uint64_t kDefaultMaxCachedResourceBytes = 256ULL * 1024 * 1024;
   static constexpr size_t kMaxReasonKeys = 32;
 
   struct FrameStats {
     uint64_t images{};
+    uint64_t points{};
+    uint64_t spans{};
+    uint64_t lines{};
+    uint64_t circles{};
     uint64_t text_hits{};
     uint64_t resolved_regions{};
     // HD menu stage D: images drawn from a registered high-resolution artwork pack.
@@ -122,6 +128,12 @@ class GpuHud final : public zrndr::DrawObserver {
   void image(const zimg::Texture*, int32_t x, int32_t y, uint16_t key,
              const zrndr::BlitRect*) override;
   void pixel(const uint16_t* destination, uint16_t colour) override;
+  bool line(int32_t x0, int32_t y0, int32_t x1, int32_t y1, uint16_t colour, const int32_t *clip,
+            int32_t dash) override;
+  bool line_list(const int32_t *points, int32_t count, const int32_t *clip,
+                 uint16_t colour) override;
+  bool circle(int32_t cx, int32_t cy, int32_t radius, uint16_t colour,
+              const int32_t *clip) override;
   void span(const uint16_t* destination, uint32_t count, uint16_t colour) override;
   void resolved_region(const uint16_t* destination, uint32_t width, uint32_t height,
                        uint32_t pitch_bytes, const char* operation) override;
@@ -255,7 +267,31 @@ class GpuHud final : public zrndr::DrawObserver {
                         size_t legacy_binding);
   void evict_old_resources();
   void remove_resolved_cache_entry(const platform::HudImage* image);
+  struct StrokeVertex {
+    float x, y, alpha;
+  };
+  struct StrokeClip {
+    float left, top, right, bottom;
+  };
+  struct StrokeCommand {
+    platform::Primitive primitive;
+    unsigned first;
+    unsigned count;
+  };
+  struct StrokeBatch {
+    std::vector<platform::TLVertex> vertices;
+    std::vector<StrokeCommand> commands;
+    uint64_t expanded_vertices{};
+    uint64_t vertex_budget{};
+    uint64_t command_budget{};
+  };
+  static bool clip_stroke_strip(const std::vector<StrokeVertex> &strip, const StrokeClip &clip,
+                                uint32_t argb, StrokeBatch &batch);
+  StrokeBatch make_stroke_batch() const;
+  void commit_stroke_batch(const StrokeBatch &batch);
   bool position(const uint16_t* pointer, int& x, int& y) const;
+  bool geometry_bounds(uint16_t colour, const int32_t *clip, int64_t pixel_bounds[4],
+                       float bounds[4]) const;
   int texture(const std::shared_ptr<const platform::HudImage>& image);
   void rectangle(float x0, float y0, float x1, float y1, uint32_t colour, int texture = -1,
                  float u0 = 0, float v0 = 0, float u1 = 1, float v1 = 1,
@@ -276,6 +312,8 @@ class GpuHud final : public zrndr::DrawObserver {
   const uint16_t* target_{};
   int width_{}, height_{}, pitch_{};
   float density_{1};
+  float output_pixel_width_{1};
+  uint64_t lines_{}, circles_{};
   uint64_t frame_{}, layers_{}, images_{}, hits_{}, text_hits_{}, points_{}, spans_{},
       resolved_regions_{};
   size_t max_cached_resources_{kDefaultMaxCachedResources};
@@ -283,6 +321,8 @@ class GpuHud final : public zrndr::DrawObserver {
   uint64_t resource_bytes_{};
   uint64_t frame_resolved_bytes_{};
   uint64_t frame_resolved_regions_{};
+  uint64_t frame_stroke_vertices_{};
+  uint64_t frame_stroke_commands_{};
   bool shadow_layer_{};
   bool observation_only_{};
   bool menu_mode_{};

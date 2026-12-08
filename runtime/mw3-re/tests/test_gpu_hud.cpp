@@ -11,6 +11,7 @@
 #include <set>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 
 #if defined(_WIN32)
 #include <io.h>
@@ -18,14 +19,16 @@
 #include <unistd.h>
 #endif
 
+#include "crt/msvc_rand.h"
 #include "frontend/sdl/gpu_hud.h"
 #include "frontend/sdl/hud_selection_adapter.h"
 #include "frontend/sdl/sdl_input.h"
-#include "frontend/sdl/sdl_render3d.h"
 #include "frontend/sdl/sdl_platform.h"
+#include "frontend/sdl/sdl_render3d.h"
 #include "frontend/sdl/sdl_twod_host.h"
 #include "gamez/zimage/zimg_library.h"
 #include "gamez/zrender/zrndr_blur.h"
+#include "gamez/zrender/zrndr_prim2d.h"
 #include "gamez/zrender/zrndr_ripple.h"
 #include "gamez/zrender/zrndr_span.h"
 #include "gamez/zrender/zrndr_tint.h"
@@ -183,6 +186,782 @@ class Recorder : public sdlfe::FrameRenderer {
   void set_fog_color(uint8_t, uint8_t, uint8_t) override {}
   void present() override {}
 };
+class GeometryObserver : public zrndr::DrawObserver {
+  public:
+    bool accept = true;
+    unsigned pixels = 0, lines = 0, circles = 0;
+    bool saw_dash = false;
+    void image(const zimg::Texture *, int32_t, int32_t, uint16_t,
+               const zrndr::BlitRect *) override {}
+    void pixel(const uint16_t *, uint16_t) override { ++pixels; }
+    void span(const uint16_t *, uint32_t, uint16_t) override {}
+    void framebuffer_write(const void *, const char *) override {}
+    bool line(int32_t, int32_t, int32_t, int32_t, uint16_t, const int32_t *,
+              int32_t dash) override {
+        ++lines;
+        saw_dash = saw_dash || dash == 37;
+        return accept;
+    }
+    bool circle(int32_t, int32_t, int32_t, uint16_t, const int32_t *) override {
+        ++circles;
+        return accept;
+    }
+};
+// The geometry checks point the process-wide render target, coverage plane and draw observer at
+// local buffers and change the FP rounding mode. A failing require() throws, so restore all of it
+// on unwind too; otherwise later checks would run against freed buffers and fail for the wrong
+// reason.
+class RenderStateGuard {
+  public:
+    RenderStateGuard()
+        : target_(zrndr::target2d()), cover_(zrndr::layer_cover()),
+          observer_(zrndr::draw_observer()), rounding_(std::fegetround()) {}
+    ~RenderStateGuard() {
+        zrndr::set_draw_observer(observer_);
+        zrndr::target2d() = target_;
+        zrndr::layer_cover() = cover_;
+        std::fesetround(rounding_);
+    }
+    RenderStateGuard(const RenderStateGuard &) = delete;
+    RenderStateGuard &operator=(const RenderStateGuard &) = delete;
+
+  private:
+    zrndr::Target2D target_;
+    std::remove_reference_t<decltype(zrndr::layer_cover())> cover_;
+    zrndr::DrawObserver *observer_;
+    int rounding_;
+};
+void geometry_canvas_checks() {
+    const RenderStateGuard render_state;
+    crt::PhotoFrameRandom random_scope;
+    constexpr int width = 640, height = 480, pitch_pixels = 648;
+    const size_t count = pitch_pixels * height;
+    const auto saved_target = zrndr::target2d();
+    const auto saved_cover = zrndr::layer_cover();
+    const int32_t clip[4]{30, 25, 400, 350};
+    const int32_t points[]{10, 20, 200, 130, 500, 410, 60, 70};
+    auto paint = [&] {
+        zrndr::line16(10, 15, 180, 42, 0xffff);
+        zrndr::line16(600, 400, -20, 7, 0x07e0);
+        zrndr::line16(91, 91, 91, 91, 0xf800);
+        zrndr::line16_dashed(10, 100, 550, 250, 0x001f, 37);
+        zrndr::line16_dashed(510, 470, 400, 3, 0xffe0, 7);
+        zrndr::line16_clipped(clip, -40, 10, 500, 250, 0xffff);
+        zrndr::line16_clipped(clip, -20, 10, -10, 300, 0x07e0);
+        zrndr::line16_list(points, 3, clip, 0x7bef);
+        zrndr::circle16(320, 240, 98, 0x07ff, nullptr);
+        zrndr::circle16(29, 30, 43, 0xf81f, clip);
+        zrndr::circle16(10, 10, 0, 0xffff, nullptr);
+    };
+    for (bool coverage : {false, true}) {
+        std::vector<uint16_t> initial(count), initial_colours(count);
+        std::vector<uint8_t> initial_alpha(count);
+        for (size_t i = 0; i < count; ++i) {
+            initial[i] = uint16_t(i * 17 + 0x1234);
+            initial_colours[i] = uint16_t(i * 31);
+            initial_alpha[i] = uint8_t(i % 254 + 1);
+        }
+        auto baseline = initial, baseline_colours = initial_colours;
+        auto baseline_alpha = initial_alpha;
+        auto target = [&](auto &pixels, auto &alpha, auto &colours) {
+            zrndr::target2d() = {reinterpret_cast<uint8_t *>(pixels.data()), width, height,
+                                 pitch_pixels * 2, 6};
+            zrndr::layer_cover() = {coverage ? alpha.data() : nullptr, colours.data(), 0xf81f};
+        };
+        target(baseline, baseline_alpha, baseline_colours);
+        paint();
+        for (bool accept : {false, true}) {
+            auto observed = initial, observed_colours = initial_colours;
+            auto observed_alpha = initial_alpha;
+            target(observed, observed_alpha, observed_colours);
+            GeometryObserver observer;
+            observer.accept = accept;
+            zrndr::set_draw_observer(&observer);
+            paint();
+            zrndr::set_draw_observer(nullptr);
+            require(std::memcmp(baseline.data(), observed.data(), count * sizeof(uint16_t)) == 0 &&
+                        baseline_alpha == observed_alpha && baseline_colours == observed_colours,
+                    "Geometry observation changed CPU canvas, pitch padding or layer coverage");
+            require(observer.lines > 0 && observer.circles == 2 && observer.saw_dash &&
+                        (accept ? observer.pixels == 0 : observer.pixels > 0),
+                    "Geometry hooks lost primitives, dash parameter or pixel suppression");
+            zrndr::set_draw_observer(&observer);
+            const auto pixels_before = observer.pixels;
+            zrndr::pixel16(2, 2, 0xffff);
+            zrndr::set_draw_observer(nullptr);
+            require(observer.pixels == pixels_before + 1,
+                    "Geometry scope leaked pixel suppression");
+        }
+        // Final escaped/collapsed native line16_clipped endpoints must decline geometry without
+        // suppressing native pixel notifications, and c0 & c1 rejects must never reach the hook.
+        const int32_t edge_clip[4]{20, 20, 80, 70};
+        auto edge_paint = [&] {
+            zrndr::line16_clipped(edge_clip, 19, 25, 19, 65, 0xffff);
+            zrndr::line16_clipped(edge_clip, 0, 19, 400, 24, 0x07e0);
+            zrndr::line16_clipped(edge_clip, 15, 25, 25, 15, 0xf800);
+        };
+        auto edge_baseline = initial, edge_baseline_colours = initial_colours;
+        auto edge_baseline_alpha = initial_alpha;
+        target(edge_baseline, edge_baseline_alpha, edge_baseline_colours);
+        edge_paint();
+        auto edge_observed = initial, edge_observed_colours = initial_colours;
+        auto edge_observed_alpha = initial_alpha;
+        target(edge_observed, edge_observed_alpha, edge_observed_colours);
+        GeometryObserver edge_observer;
+        edge_observer.accept = true;
+        zrndr::set_draw_observer(&edge_observer);
+        edge_paint();
+        zrndr::set_draw_observer(nullptr);
+        require(std::memcmp(edge_baseline.data(), edge_observed.data(), count * sizeof(uint16_t)) ==
+                        0 &&
+                    edge_baseline_alpha == edge_observed_alpha &&
+                    edge_baseline_colours == edge_observed_colours,
+                "Escaped/collapsed line16_clipped changed CPU canvas or layer coverage");
+        require(edge_observer.lines == 0 && edge_observer.pixels == 22,
+                "Rejected, escaped or collapsed line16_clipped reached hook or suppressed pixels");
+    }
+    // Noisy interference must retain both its pixel notifications and its RNG consumption.
+    std::vector<uint16_t> baseline(count), observed(count);
+    auto noisy = [&](auto &pixels, zrndr::DrawObserver *observer) {
+        zrndr::target2d() = {reinterpret_cast<uint8_t *>(pixels.data()), width, height,
+                             pitch_pixels * 2, 6};
+        zrndr::layer_cover() = {};
+        zrndr::set_draw_observer(observer);
+        crt::msvc_srand(0x926);
+        zrndr::line16_noisy(10, 30, 200, 150, 0xffff, .3f, clip);
+        zrndr::circle16_noisy(320, 240, 35, 0x07e0, .3f, nullptr);
+        zrndr::set_draw_observer(nullptr);
+        return crt::msvc_rand_state();
+    };
+    GeometryObserver observer;
+    const auto expected_random = noisy(baseline, nullptr);
+    require(noisy(observed, &observer) == expected_random && baseline == observed &&
+                observer.pixels > 0 && observer.lines == 0 && observer.circles == 0,
+            "Noisy primitives entered geometry hooks or changed native pixels/RNG");
+    zrndr::target2d() = saved_target;
+    zrndr::layer_cover() = saved_cover;
+}
+void geometry_drawing_checks() {
+    const RenderStateGuard render_state;
+    constexpr int width = 120, height = 100;
+    std::vector<uint16_t> canvas(width * height, 0xf81f);
+    const auto saved_target = zrndr::target2d();
+    Recorder recorder;
+    sdlfe::HudOptions options;
+    options.mode = "core-critical";
+    options.text = false;
+    sdlfe::GpuHud hud(recorder, options);
+    auto begin = [&] {
+        zrndr::target2d() = {reinterpret_cast<uint8_t *>(canvas.data()), width, height, width * 2,
+                             6};
+        hud.begin(canvas.data(), width, height, width * 2, 300);
+    };
+    const int32_t clip[4]{20, 20, 80, 70};
+    begin();
+    zrndr::line16_clipped(clip, 10, 35, 75, 60, 0xffff);
+    zrndr::circle16(75, 50, 20, 0x07e0, clip);
+    require(hud.frame_stats().lines == 1 && hud.frame_stats().circles == 1 &&
+                hud.frame_stats().points == 0 && hud.finish(),
+            "Line/circle hooks did not replace point quads");
+    bool transparent = false, opaque = false, fractional = false, saw_fan = false;
+    for (const auto &draw : recorder.draws) {
+        require((draw.primitive == platform::Primitive::kStrip ||
+                 draw.primitive == platform::Primitive::kFan) &&
+                    draw.state.texture == -1 && draw.state.blend,
+                "Geometry did not use blended untextured strips or fans");
+        saw_fan = saw_fan || draw.primitive == platform::Primitive::kFan;
+        require(draw.vertices.size() >= 3, "Geometry emitted a degenerate draw");
+        for (const auto &vertex : draw.vertices) {
+            require(vertex.sx >= 20 && vertex.sx <= 81 && vertex.sy >= 20 && vertex.sy <= 71,
+                    "Geometry escaped the inclusive clip");
+            const auto alpha = vertex.diffuse >> 24;
+            transparent = transparent || alpha == 0;
+            opaque = opaque || alpha == 255;
+            fractional = fractional || (alpha > 0 && alpha < 255);
+        }
+    }
+    require(transparent && opaque && fractional && saw_fan,
+            "Core/feather alpha, clipping interpolation or fan emission lost");
+
+    // Standalone unclipped circle: exact 3 rings, 64 segments (130 vertices per ring),
+    // radial distances, alpha and exact cardinal bbox.
+    recorder.draws.clear();
+    begin();
+    zrndr::circle16(50, 50, 12, 0x07e0, nullptr);
+    require(hud.frame_stats().circles == 1 && hud.frame_stats().lines == 0 &&
+                hud.frame_stats().points == 0 && hud.finish() && recorder.draws.size() == 3,
+            "Standalone unclipped circle did not emit three rings");
+    {
+        constexpr int expected_segments = 64;
+        constexpr size_t expected_vertices = size_t(expected_segments + 1) * 2;
+        const float feather = 1.f / 3.f;
+        const float inner = 11.5f, outer = 12.5f, feather_outer = outer + feather;
+        const float expected_inner[3]{inner, inner - feather, outer};
+        const float expected_outer[3]{outer, inner, feather_outer};
+        const uint32_t expected_alpha_in[3]{255u, 0u, 255u};
+        const uint32_t expected_alpha_out[3]{255u, 255u, 0u};
+        float min_x = 120.f, max_x = 0.f, min_y = 100.f, max_y = 0.f;
+        for (size_t ring = 0; ring < 3; ++ring) {
+            const auto &draw = recorder.draws[ring];
+            require(draw.primitive == platform::Primitive::kStrip &&
+                        draw.vertices.size() == expected_vertices,
+                    "Unclipped circle ring primitive or vertex count changed");
+            for (size_t i = 0; i < draw.vertices.size(); ++i) {
+                const auto &v = draw.vertices[i];
+                const float dist = std::hypot(v.sx - 50.5f, v.sy - 50.5f);
+                const float target_r = (i & 1) ? expected_outer[ring] : expected_inner[ring];
+                const uint32_t target_a = (i & 1) ? expected_alpha_out[ring] : expected_alpha_in[ring];
+                require(std::abs(dist - target_r) < .001f && (v.diffuse >> 24) == target_a &&
+                            (v.diffuse & 0xffffffu) == 0x0000ff00u,
+                        "Unclipped circle ring radius, alpha or green channel changed");
+                min_x = std::min(min_x, v.sx);
+                max_x = std::max(max_x, v.sx);
+                min_y = std::min(min_y, v.sy);
+                max_y = std::max(max_y, v.sy);
+            }
+        }
+        require(std::abs(min_x - (50.5f - feather_outer)) < .001f &&
+                    std::abs(max_x - (50.5f + feather_outer)) < .001f &&
+                    std::abs(min_y - (50.5f - feather_outer)) < .001f &&
+                    std::abs(max_y - (50.5f + feather_outer)) < .001f,
+                "Unclipped circle exact cardinal bounding box changed");
+    }
+    // Radius-1 circle at 1x density exercises the inner feather clamp at 0 and exact 16-segment
+    // (34 vertices/ring) cardinal bbox 48..53 around 50.5 +/- 2.5.
+    recorder.draws.clear();
+    zrndr::target2d() = {reinterpret_cast<uint8_t *>(canvas.data()), width, height, width * 2, 6};
+    hud.begin(canvas.data(), width, height, width * 2, height);
+    zrndr::circle16(50, 50, 1, 0x07e0, nullptr);
+    require(hud.frame_stats().circles == 1 && hud.frame_stats().points == 0 && hud.finish() &&
+                recorder.draws.size() == 3,
+            "Radius-1 circle did not emit three rings");
+    {
+        constexpr size_t r1_expected_vertices = size_t(16 + 1) * 2;
+        float r1_min_x = 120.f, r1_max_x = 0.f, r1_min_y = 100.f, r1_max_y = 0.f;
+        for (size_t ring = 0; ring < 3; ++ring) {
+            const auto &draw = recorder.draws[ring];
+            require(draw.primitive == platform::Primitive::kStrip &&
+                        draw.vertices.size() == r1_expected_vertices,
+                    "Radius-1 circle ring primitive or vertex count changed");
+            for (const auto &v : draw.vertices) {
+                r1_min_x = std::min(r1_min_x, v.sx);
+                r1_max_x = std::max(r1_max_x, v.sx);
+                r1_min_y = std::min(r1_min_y, v.sy);
+                r1_max_y = std::max(r1_max_y, v.sy);
+            }
+        }
+        require(std::abs(r1_min_x - 48.f) < .001f && std::abs(r1_max_x - 53.f) < .001f &&
+                    std::abs(r1_min_y - 48.f) < .001f && std::abs(r1_max_y - 53.f) < .001f,
+                "Radius-1 circle exact cardinal bounding box changed");
+        for (size_t i = 0; i < recorder.draws[1].vertices.size(); i += 2) {
+            const auto &v = recorder.draws[1].vertices[i];
+            require(std::abs(v.sx - 50.5f) < .001f && std::abs(v.sy - 50.5f) < .001f &&
+                        (v.diffuse >> 24) == 0u,
+                    "Radius-1 inner feather did not clamp cleanly to center");
+        }
+    }
+
+    // Red (0xf800) and blue (0x001f) diffuse RGB channel checks.
+    recorder.draws.clear();
+    begin();
+    zrndr::line16(10, 20, 40, 20, 0xf800);
+    require(hud.finish() && recorder.draws.size() == 2, "Red line did not submit");
+    for (const auto &draw : recorder.draws)
+        for (const auto &v : draw.vertices)
+            require((v.diffuse & 0xffffffu) == 0x00ff0000u, "Red line RGB channels swapped");
+    recorder.draws.clear();
+    begin();
+    zrndr::circle16(50, 50, 8, 0x001f, nullptr);
+    require(hud.finish() && recorder.draws.size() == 3, "Blue circle did not submit");
+    for (const auto &draw : recorder.draws)
+        for (const auto &v : draw.vertices)
+            require((v.diffuse & 0xffffffu) == 0x000000ffu, "Blue circle RGB channels swapped");
+
+    begin();
+    require(hud.line(10, 10, 30, 10, 0xffff, nullptr, 0), "Horizontal line was rejected");
+    require(hud.finish(), "Horizontal line did not submit");
+    float top = 100, bottom = 0, left = 120, right = 0;
+    // Only this frame's last two commands: opaque core then its perimeter feather.
+    for (size_t i = recorder.draws.size() - 2; i < recorder.draws.size(); ++i)
+        for (const auto &vertex : recorder.draws[i].vertices) {
+            top = std::min(top, vertex.sy);
+            bottom = std::max(bottom, vertex.sy);
+            left = std::min(left, vertex.sx);
+            right = std::max(right, vertex.sx);
+        }
+    require(std::abs(top - (10.f - 1.f / 3)) < .0001f &&
+                std::abs(bottom - (11.f + 1.f / 3)) < .0001f &&
+                std::abs(left - (10.f - 1.f / 3)) < .0001f &&
+                std::abs(right - (31.f + 1.f / 3)) < .0001f,
+            "Line width, pixel-centre endpoints or physical feather width changed");
+
+    // Tiny/minimized output heights must clamp output_pixel_width_ to <= 1 logical pixel.
+    for (int small_output : {50, 1}) {
+        recorder.draws.clear();
+        zrndr::target2d() = {reinterpret_cast<uint8_t *>(canvas.data()), width, height, width * 2,
+                             6};
+        hud.begin(canvas.data(), width, height, width * 2, small_output);
+        require(hud.line(10, 10, 30, 10, 0xffff, nullptr, 0) && hud.finish(),
+                "Small-output line failed");
+        float s_top = 100, s_bottom = 0, s_left = 120, s_right = 0;
+        for (const auto &draw : recorder.draws)
+            for (const auto &v : draw.vertices) {
+                s_top = std::min(s_top, v.sy);
+                s_bottom = std::max(s_bottom, v.sy);
+                s_left = std::min(s_left, v.sx);
+                s_right = std::max(s_right, v.sx);
+            }
+        require(std::abs(s_top - 9.f) < .0001f && std::abs(s_bottom - 12.f) < .0001f &&
+                    std::abs(s_left - 9.f) < .0001f && std::abs(s_right - 32.f) < .0001f,
+                "Small output_height inflated stroke feather past 1 logical pixel");
+    }
+
+    // End-to-end fallback checks through zrndr::line16/circle16 + hud.finish().
+    recorder.draws.clear();
+    begin();
+    zrndr::line16(10, 10, 30, 10, 0xf81f);
+    require(!hud.finish() && hud.frame_stats().fallback && hud.frame_stats().lines == 0 &&
+                recorder.draws.empty(),
+            "Layer-erase line16 did not trigger native fallback");
+    recorder.draws.clear();
+    begin();
+    zrndr::circle16(50, 50, 8, 0xf81f, nullptr);
+    require(!hud.finish() && hud.frame_stats().fallback && hud.frame_stats().circles == 0 &&
+                recorder.draws.empty(),
+            "Layer-erase circle16 did not trigger native fallback");
+    recorder.draws.clear();
+    begin();
+    zrndr::target2d().format = 5;
+    zrndr::line16(10, 10, 30, 10, 0xffff);
+    require(!hud.finish() && hud.frame_stats().fallback && hud.frame_stats().lines == 0 &&
+                recorder.draws.empty(),
+            "RGB555 line16 did not trigger native fallback");
+    recorder.draws.clear();
+    begin();
+    zrndr::target2d().format = 5;
+    zrndr::circle16(50, 50, 8, 0x07e0, nullptr);
+    require(!hud.finish() && hud.frame_stats().fallback && hud.frame_stats().circles == 0 &&
+                recorder.draws.empty(),
+            "RGB555 circle16 did not trigger native fallback");
+    recorder.draws.clear();
+    begin();
+    zrndr::line16(30, 30, 30, 30, 0xffff);
+    require(hud.frame_stats().lines == 0 && hud.frame_stats().points == 1 && hud.finish() &&
+                recorder.draws.size() == 1 && recorder.draws[0].vertices.size() == 4,
+            "Zero-length line16 did not emit a single point quad");
+    // Accepted strokes followed by a later framebuffer_write discard GPU draws while keeping CPU
+    // canvas and layer coverage byte-identical to no observer.
+    {
+        const auto saved_cover = zrndr::layer_cover();
+        std::vector<uint16_t> init_px(width * height, 0x1234), init_col(width * height, 0x5678);
+        std::vector<uint8_t> init_alpha(width * height, 0x40);
+        auto base_px = init_px, base_col = init_col;
+        auto base_alpha = init_alpha;
+        zrndr::target2d() = {reinterpret_cast<uint8_t *>(base_px.data()), width, height, width * 2,
+                             6};
+        zrndr::layer_cover() = {base_alpha.data(), base_col.data(), 0xf81f};
+        zrndr::line16(10, 10, 60, 40, 0xffff);
+        zrndr::circle16(50, 50, 12, 0x07e0, nullptr);
+        auto obs_px = init_px, obs_col = init_col;
+        auto obs_alpha = init_alpha;
+        zrndr::target2d() = {reinterpret_cast<uint8_t *>(obs_px.data()), width, height, width * 2,
+                             6};
+        zrndr::layer_cover() = {obs_alpha.data(), obs_col.data(), 0xf81f};
+        recorder.draws.clear();
+        hud.begin(obs_px.data(), width, height, width * 2, 300);
+        zrndr::line16(10, 10, 60, 40, 0xffff);
+        zrndr::circle16(50, 50, 12, 0x07e0, nullptr);
+        zrndr::observe_framebuffer_write(obs_px.data(), "late write after stroke");
+        require(!hud.finish() && hud.frame_stats().fallback && recorder.draws.empty() &&
+                    obs_px == base_px && obs_alpha == base_alpha && obs_col == base_col,
+                "Late framebuffer_write after accepted stroke did not discard draws cleanly");
+        zrndr::layer_cover() = saved_cover;
+    }
+
+    // FP state preservation around circle16 and clipped line16_clipped (exact arithmetic clip).
+    {
+        const int saved_round = std::fegetround();
+        auto run_fp_fixture = [&](bool observe) {
+            std::feclearexcept(FE_ALL_EXCEPT);
+            std::fesetround(FE_DOWNWARD);
+            std::feraiseexcept(FE_INVALID);
+            if (observe)
+                begin();
+            else
+                zrndr::target2d() = {reinterpret_cast<uint8_t *>(canvas.data()), width, height,
+                                     width * 2, 6};
+            zrndr::line16_clipped(clip, 10, 40, 90, 40, 0xffff);
+            zrndr::circle16(75, 50, 20, 0x07e0, clip);
+            zrndr::circle16(50, 50, 10, 0x07e0, nullptr);
+            if (observe)
+                require(hud.finish(), "FP fixture did not submit");
+            const std::array<int, 2> state{std::fegetround(), std::fetestexcept(FE_ALL_EXCEPT)};
+            std::feclearexcept(FE_ALL_EXCEPT);
+            std::fesetround(saved_round);
+            return state;
+        };
+        const auto native_fp = run_fp_fixture(false);
+        const auto gpu_fp = run_fp_fixture(true);
+        require(native_fp[0] == FE_DOWNWARD && (native_fp[1] & FE_INVALID) != 0 &&
+                    gpu_fp == native_fp,
+                "circle16 or clipped line16_clipped polluted native FP state");
+    }
+
+    // line16_clipped native fidelity: double-clip, escape, collapse, full reject, large coords.
+    recorder.draws.clear();
+    begin();
+    zrndr::line16_clipped(clip, 1, 18, 101, 23, 0xffff);
+    require(hud.frame_stats().lines == 1 && hud.frame_stats().points == 0 && hud.finish() &&
+                !recorder.draws.empty(),
+            "Double-clipped line16_clipped was not accepted");
+    {
+        float core_min_x = 120.f, core_max_x = 0.f;
+        for (const auto &draw : recorder.draws)
+            for (const auto &v : draw.vertices)
+                if ((v.diffuse >> 24) == 255u) {
+                    core_min_x = std::min(core_min_x, v.sx);
+                    core_max_x = std::max(core_max_x, v.sx);
+                }
+        require(core_min_x >= 59.5f && core_min_x <= 60.5f && core_max_x >= 80.5f &&
+                    core_max_x <= 81.f,
+                "Double-clipped line16_clipped diverged from native (60,20)->(80,22)");
+    }
+    recorder.draws.clear();
+    begin();
+    zrndr::line16_clipped(clip, 0, 19, 400, 24, 0xffff);
+    require(hud.frame_stats().lines == 0 && hud.frame_stats().points == 21 && hud.finish(),
+            "Escaped line16_clipped (100,20)->(80,20) did not decline to native pixels");
+    recorder.draws.clear();
+    begin();
+    zrndr::line16_clipped(clip, 15, 25, 25, 15, 0xffff);
+    require(hud.frame_stats().lines == 0 && hud.frame_stats().points == 1 && hud.finish(),
+            "Collapsed line16_clipped (20,20) did not decline to a native pixel quad");
+    recorder.draws.clear();
+    begin();
+    zrndr::line16_clipped(clip, 19, 25, 19, 65, 0xffff);
+    require(hud.frame_stats().lines == 0 && hud.frame_stats().points == 0 && !hud.finish() &&
+                recorder.draws.empty(),
+            "Rejected c0 & c1 line16_clipped emitted geometry or counters");
+    recorder.draws.clear();
+    begin();
+    zrndr::line16_clipped(clip, -100000, 40, 100000, 40, 0xffff);
+    require(hud.frame_stats().lines == 1 && hud.frame_stats().points == 0 && hud.finish(),
+            "Very large line16_clipped endpoints did not clip into valid geometry");
+
+    // Off-clip, off-target and core-empty corner misses must emit no meshes/feathers/counters.
+    // line16(-3, 1, 1, -3) has centreline x + y = -1 after +0.5 offsets; its 0.5-width core
+    // reaches x + y = -1 + 0.5*sqrt(2) < 0 (missing the target) while its 1/3 feather reaches > 0.
+    recorder.draws.clear();
+    begin();
+    zrndr::line16(-1, 10, -1, 100, 0xffff);
+    zrndr::circle16(100, 50, 19, 0x07e0, clip);
+    zrndr::line16(-3, 1, 1, -3, 0xffff);
+    zrndr::circle16(12, 12, 10, 0x07e0, clip);
+    require(hud.frame_stats().lines == 0 && hud.frame_stats().circles == 0 &&
+                hud.frame_stats().points == 0 && !hud.finish() && recorder.draws.empty(),
+            "Off-clip or core-empty corner-miss shapes emitted ghost feathers or counters");
+
+    // Rejection matrix including width, height and pitch target mismatches.
+    const int32_t valid_list[]{10, 10, 30, 10, 30, 30};
+    for (int rejection = 0; rejection < 12; ++rejection) {
+        begin();
+        uint16_t colour = 0xffff;
+        if (rejection == 0)
+            colour = 0xf81f;
+        if (rejection == 1)
+            zrndr::observe_framebuffer_write(canvas.data(), "geometry fixture");
+        if (rejection == 2)
+            zrndr::target2d().format = 5;
+        if (rejection == 3)
+            zrndr::target2d().base += 2;
+        if (rejection == 4) {
+            hud.cancel();
+            require(hud.begin_observation(canvas.data(), width, height, width * 2, 300),
+                    "Geometry observation fixture failed");
+        }
+        if (rejection == 5) {
+            hud.cancel();
+            require(hud.begin_menu(canvas.data(), width, height, width * 2, 300),
+                    "Geometry menu fixture failed");
+        }
+        int end = 30, radius = 10;
+        if (rejection == 6) {
+            end = 10;
+            radius = 0;
+        }
+        if (rejection == 7) {
+            end = INT32_MAX;
+            radius = INT32_MAX;
+        }
+        const int32_t empty_clip[4]{50, 50, 49, 49};
+        const int32_t full_clip[4]{0, 0, width - 1, height - 1};
+        const auto *bounds = rejection == 8 ? empty_clip : nullptr;
+        if (rejection == 9)
+            zrndr::target2d().width -= 1;
+        if (rejection == 10)
+            zrndr::target2d().height -= 1;
+        if (rejection == 11)
+            zrndr::target2d().pitch += 2;
+        require(!hud.line(10, 10, end, rejection == 6 ? 10 : 30, colour, bounds, 0) &&
+                    !hud.circle(20, 20, radius, colour, bounds),
+                "Geometry accepted a fallback mode, other target or invalid input");
+        if (rejection != 6 && rejection != 7) {
+            require(!hud.line_list(valid_list, 2, rejection == 8 ? empty_clip : full_clip, colour),
+                    "Polyline accepted a fallback mode, mismatched target or invalid clip");
+        }
+        hud.cancel();
+    }
+    begin();
+    zrndr::line16_dashed(10, 10, 80, 30, 0xffff, 7);
+    require(hud.frame_stats().lines == 0 && hud.frame_stats().points > 0 && hud.finish(),
+            "Dashed-line fallback did not retain its pixel path");
+
+    // Mixing accepted strokes (both strip and clipped fan) with pixel16 and line16_dashed in one
+    // frame must preserve draw ordering, valid ranges and CPU shadow identity.
+    for (bool clipped_stroke : {false, true}) {
+        std::vector<uint16_t> base_px(width * height, 0xf81f), obs_px(width * height, 0xf81f);
+        auto mix_paint = [&] {
+            if (clipped_stroke)
+                zrndr::circle16(75, 50, 20, 0x07e0, clip);
+            else
+                zrndr::line16(10, 10, 40, 10, 0xffff);
+            zrndr::pixel16(5, 5, 0xf800);
+            zrndr::line16_dashed(10, 80, 50, 80, 0x001f, 5);
+        };
+        zrndr::target2d() = {reinterpret_cast<uint8_t *>(base_px.data()), width, height, width * 2,
+                             6};
+        mix_paint();
+        recorder.draws.clear();
+        zrndr::target2d() = {reinterpret_cast<uint8_t *>(obs_px.data()), width, height, width * 2,
+                             6};
+        hud.begin(obs_px.data(), width, height, width * 2, 300);
+        mix_paint();
+        require((clipped_stroke ? hud.frame_stats().circles == 1 : hud.frame_stats().lines == 1) &&
+                    hud.frame_stats().points > 1 && hud.finish() && obs_px == base_px,
+                "Mixed stroke + pixel/dashed frame lost stats or changed CPU canvas");
+        require(!recorder.draws.empty() &&
+                    recorder.draws.back().primitive == platform::Primitive::kStrip,
+                "Trailing pixel/dashed draws lost ordering after stroke");
+        if (clipped_stroke) {
+            require(recorder.draws.front().primitive == platform::Primitive::kFan,
+                    "Clipped circle did not precede trailing pixel strip");
+        }
+        for (const auto &draw : recorder.draws)
+            require(draw.vertices.size() >= 3, "Mixed frame emitted empty/degenerate vertex range");
+    }
+
+    // line16_list through GpuHud: joined polyline with shared miter vertices, plus atomic
+    // per-segment fallback when any segment clips or has an acute turn.
+    {
+        const int32_t bracket[]{30, 30, 50, 30, 50, 50, 30, 50};
+        std::vector<uint16_t> base_px(width * height, 0xf81f), obs_px(width * height, 0xf81f);
+        zrndr::target2d() = {reinterpret_cast<uint8_t *>(base_px.data()), width, height, width * 2,
+                             6};
+        zrndr::line16_list(bracket, 3, clip, 0xffff);
+        recorder.draws.clear();
+        zrndr::target2d() = {reinterpret_cast<uint8_t *>(obs_px.data()), width, height, width * 2,
+                             6};
+        hud.begin(obs_px.data(), width, height, width * 2, 300);
+        zrndr::line16_list(bracket, 3, clip, 0xffff);
+        require(hud.frame_stats().lines == 3 && hud.frame_stats().points == 0 && hud.finish() &&
+                    obs_px == base_px && recorder.draws.size() == 2,
+                "Unclipped line16_list did not emit a single joined polyline");
+        const auto &core = recorder.draws[0];
+        const auto &feather = recorder.draws[1];
+        require(core.primitive == platform::Primitive::kStrip && core.vertices.size() == 8 &&
+                    feather.primitive == platform::Primitive::kStrip &&
+                    feather.vertices.size() == 18,
+                "Polyline core/feather vertex counts changed");
+        // Verify exact miter join at (50, 30) and (50, 50) (shared edge, no cap overlap).
+        require(std::abs(core.vertices[2].sx - 50.f) < .001f &&
+                    std::abs(core.vertices[2].sy - 31.f) < .001f &&
+                    std::abs(core.vertices[3].sx - 51.f) < .001f &&
+                    std::abs(core.vertices[3].sy - 30.f) < .001f &&
+                    std::abs(core.vertices[4].sx - 50.f) < .001f &&
+                    std::abs(core.vertices[4].sy - 50.f) < .001f &&
+                    std::abs(core.vertices[5].sx - 51.f) < .001f &&
+                    std::abs(core.vertices[5].sy - 51.f) < .001f,
+                "Polyline joint vertices did not share mitered corners");
+
+        // Straight collinear open polyline keeps 2 commands and shares the middle joint.
+        const int32_t collinear[]{30, 40, 45, 40, 60, 40};
+        base_px.assign(width * height, 0xf81f);
+        obs_px.assign(width * height, 0xf81f);
+        zrndr::target2d() = {reinterpret_cast<uint8_t *>(base_px.data()), width, height, width * 2,
+                             6};
+        zrndr::line16_list(collinear, 2, clip, 0xffff);
+        recorder.draws.clear();
+        zrndr::target2d() = {reinterpret_cast<uint8_t *>(obs_px.data()), width, height, width * 2,
+                             6};
+        hud.begin(obs_px.data(), width, height, width * 2, 300);
+        zrndr::line16_list(collinear, 2, clip, 0xffff);
+        require(hud.frame_stats().lines == 2 && hud.frame_stats().points == 0 && hud.finish() &&
+                    obs_px == base_px && recorder.draws.size() == 2 &&
+                    recorder.draws[0].primitive == platform::Primitive::kStrip &&
+                    recorder.draws[0].vertices.size() == 6 &&
+                    recorder.draws[1].primitive == platform::Primitive::kStrip &&
+                    recorder.draws[1].vertices.size() == 14 &&
+                    std::abs(recorder.draws[0].vertices[2].sx - 45.5f) < .001f &&
+                    std::abs(recorder.draws[0].vertices[2].sy - 41.f) < .001f &&
+                    std::abs(recorder.draws[0].vertices[3].sx - 45.5f) < .001f &&
+                    std::abs(recorder.draws[0].vertices[3].sy - 40.f) < .001f,
+                "Collinear open line16_list did not emit a 2-command joined strip");
+
+        // Closed square polyline: 3 commands (closed core + pos/neg closed feather strips, 10
+        // vertices each), shared seam vertices, no end-cap overlaps, CPU/coverage byte identity.
+        {
+            const auto saved_cover = zrndr::layer_cover();
+            const int32_t square[]{30, 30, 50, 30, 50, 50, 30, 50, 30, 30};
+            std::vector<uint16_t> sq_base_px(width * height, 0x1234),
+                sq_obs_px(width * height, 0x1234);
+            std::vector<uint16_t> sq_base_col(width * height, 0x5678),
+                sq_obs_col(width * height, 0x5678);
+            std::vector<uint8_t> sq_base_alpha(width * height, 0x40),
+                sq_obs_alpha(width * height, 0x40);
+            zrndr::target2d() = {reinterpret_cast<uint8_t *>(sq_base_px.data()), width, height,
+                                 width * 2, 6};
+            zrndr::layer_cover() = {sq_base_alpha.data(), sq_base_col.data(), 0xf81f};
+            zrndr::line16_list(square, 4, clip, 0xffff);
+            recorder.draws.clear();
+            zrndr::target2d() = {reinterpret_cast<uint8_t *>(sq_obs_px.data()), width, height,
+                                 width * 2, 6};
+            zrndr::layer_cover() = {sq_obs_alpha.data(), sq_obs_col.data(), 0xf81f};
+            hud.begin(sq_obs_px.data(), width, height, width * 2, 300);
+            zrndr::line16_list(square, 4, clip, 0xffff);
+            const bool submitted = hud.finish();
+            zrndr::layer_cover() = saved_cover;
+            require(submitted && hud.frame_stats().lines == 4 && hud.frame_stats().points == 0 &&
+                        sq_obs_px == sq_base_px && sq_obs_alpha == sq_base_alpha &&
+                        sq_obs_col == sq_base_col && recorder.draws.size() == 3,
+                    "Closed square line16_list did not emit 3 commands or changed CPU/coverage");
+            for (size_t d = 0; d < 3; ++d) {
+                const auto &draw = recorder.draws[d];
+                require(draw.primitive == platform::Primitive::kStrip &&
+                            draw.vertices.size() == 10,
+                        "Closed square strip primitive or vertex count changed");
+                // Exact seam closure: final vertex pair reuses first vertex pair identically.
+                require(draw.vertices[0].sx == draw.vertices[8].sx &&
+                            draw.vertices[0].sy == draw.vertices[8].sy &&
+                            draw.vertices[0].diffuse == draw.vertices[8].diffuse &&
+                            draw.vertices[1].sx == draw.vertices[9].sx &&
+                            draw.vertices[1].sy == draw.vertices[9].sy &&
+                            draw.vertices[1].diffuse == draw.vertices[9].diffuse,
+                        "Closed square strip did not reuse identical seam vertices at closure");
+            }
+            const auto &sq_core = recorder.draws[0];
+            const auto &sq_pos_feather = recorder.draws[1];
+            const auto &sq_neg_feather = recorder.draws[2];
+            // Mitered corners at all 4 joints (no end-cap extension past [30, 51]).
+            require(std::abs(sq_core.vertices[0].sx - 31.f) < .001f &&
+                        std::abs(sq_core.vertices[0].sy - 31.f) < .001f &&
+                        std::abs(sq_core.vertices[1].sx - 30.f) < .001f &&
+                        std::abs(sq_core.vertices[1].sy - 30.f) < .001f &&
+                        std::abs(sq_core.vertices[2].sx - 50.f) < .001f &&
+                        std::abs(sq_core.vertices[2].sy - 31.f) < .001f &&
+                        std::abs(sq_core.vertices[3].sx - 51.f) < .001f &&
+                        std::abs(sq_core.vertices[3].sy - 30.f) < .001f &&
+                        std::abs(sq_core.vertices[4].sx - 50.f) < .001f &&
+                        std::abs(sq_core.vertices[4].sy - 50.f) < .001f &&
+                        std::abs(sq_core.vertices[5].sx - 51.f) < .001f &&
+                        std::abs(sq_core.vertices[5].sy - 51.f) < .001f &&
+                        std::abs(sq_core.vertices[6].sx - 31.f) < .001f &&
+                        std::abs(sq_core.vertices[6].sy - 50.f) < .001f &&
+                        std::abs(sq_core.vertices[7].sx - 30.f) < .001f &&
+                        std::abs(sq_core.vertices[7].sy - 51.f) < .001f,
+                    "Closed square core corners were not cleanly mitered");
+            // Positive-side feather stays inside [31, 50]; negative-side feather stays on the
+            // exterior with alternating opaque/transparent alpha and no cap overlaps.
+            for (size_t i = 0; i < 10; ++i) {
+                const uint32_t expected_alpha = (i & 1) ? 0u : 255u;
+                require((sq_core.vertices[i].diffuse >> 24) == 255u &&
+                            (sq_pos_feather.vertices[i].diffuse >> 24) == expected_alpha &&
+                            (sq_neg_feather.vertices[i].diffuse >> 24) == expected_alpha,
+                        "Closed square core/feather alpha layout changed");
+                require(sq_pos_feather.vertices[i].sx >= 31.f - .001f &&
+                            sq_pos_feather.vertices[i].sx <= 50.f + .001f &&
+                            sq_pos_feather.vertices[i].sy >= 31.f - .001f &&
+                            sq_pos_feather.vertices[i].sy <= 50.f + .001f,
+                        "Closed square inner feather escaped interior ring");
+                require(sq_neg_feather.vertices[i].sx >= 30.f - 1.f / 3.f - .001f &&
+                            sq_neg_feather.vertices[i].sx <= 51.f + 1.f / 3.f + .001f &&
+                            sq_neg_feather.vertices[i].sy >= 30.f - 1.f / 3.f - .001f &&
+                            sq_neg_feather.vertices[i].sy <= 51.f + 1.f / 3.f + .001f,
+                        "Closed square outer feather escaped exterior ring");
+            }
+        }
+
+        // Clipped segment in list declines whole polyline atomically and falls back per-segment.
+        const int32_t clipped_list[]{30, 30, 50, 30, 95, 30, 95, 50};
+        base_px.assign(width * height, 0xf81f);
+        obs_px.assign(width * height, 0xf81f);
+        zrndr::target2d() = {reinterpret_cast<uint8_t *>(base_px.data()), width, height, width * 2,
+                             6};
+        zrndr::line16_list(clipped_list, 3, clip, 0xffff);
+        recorder.draws.clear();
+        zrndr::target2d() = {reinterpret_cast<uint8_t *>(obs_px.data()), width, height, width * 2,
+                             6};
+        hud.begin(obs_px.data(), width, height, width * 2, 300);
+        zrndr::line16_list(clipped_list, 3, clip, 0xffff);
+        require(hud.frame_stats().lines == 2 && hud.frame_stats().points == 0 && hud.finish() &&
+                    obs_px == base_px && recorder.draws.size() >= 4,
+                "Clipped line16_list did not fall back atomically to per-segment hooks");
+
+        // Acute hairpin turn declines whole polyline atomically and falls back per-segment.
+        const int32_t hairpin[]{30, 30, 60, 30, 35, 35};
+        base_px.assign(width * height, 0xf81f);
+        obs_px.assign(width * height, 0xf81f);
+        zrndr::target2d() = {reinterpret_cast<uint8_t *>(base_px.data()), width, height, width * 2,
+                             6};
+        zrndr::line16_list(hairpin, 2, clip, 0xffff);
+        recorder.draws.clear();
+        zrndr::target2d() = {reinterpret_cast<uint8_t *>(obs_px.data()), width, height, width * 2,
+                             6};
+        hud.begin(obs_px.data(), width, height, width * 2, 300);
+        zrndr::line16_list(hairpin, 2, clip, 0xffff);
+        require(hud.frame_stats().lines == 2 && hud.frame_stats().points == 0 && hud.finish() &&
+                    obs_px == base_px && recorder.draws.size() == 4,
+                "Acute hairpin line16_list did not fall back atomically to per-segment hooks");
+    }
+
+    // Frame stroke vertex budget decline and reset across begin/cancel.
+    {
+        recorder.draws.clear();
+        begin();
+        uint64_t accepted = 0;
+        for (int i = 0; i < 200; ++i) {
+            zrndr::circle16(50, 50, 40, 0x07e0, nullptr);
+            if (hud.frame_stats().points > 0)
+                break;
+            ++accepted;
+            require(hud.frame_stats().circles == accepted,
+                    "Accepted circle count drifted before budget exhaustion");
+        }
+        require(accepted > 0 && accepted < 200 && hud.frame_stats().circles == accepted &&
+                    hud.frame_stats().points > 0 && hud.finish(),
+                "Frame stroke vertex budget did not decline atomically to native pixels");
+        // Next frame resets budget.
+        recorder.draws.clear();
+        begin();
+        zrndr::circle16(50, 50, 40, 0x07e0, nullptr);
+        require(hud.frame_stats().circles == 1 && hud.frame_stats().points == 0 && hud.finish(),
+                "Frame stroke budget did not reset on begin");
+        // Cancel also resets budget.
+        begin();
+        for (int i = 0; i < int(accepted) + 1; ++i)
+            zrndr::circle16(50, 50, 40, 0x07e0, nullptr);
+        require(hud.frame_stats().points > 0, "Cancel budget fixture did not exhaust budget");
+        hud.cancel();
+        recorder.draws.clear();
+        begin();
+        zrndr::circle16(50, 50, 40, 0x07e0, nullptr);
+        require(hud.frame_stats().circles == 1 && hud.frame_stats().points == 0 && hud.finish(),
+                "Frame stroke budget did not reset on cancel");
+    }
+
+    hud.cancel();
+    zrndr::target2d() = saved_target;
+}
+
 void menu_ripple_checks() {
     constexpr int width = 120, height = 100, pitch_pixels = 128;
     sdlfe::HudOptions options;
@@ -455,9 +1234,10 @@ void drawing_checks() {
     std::feclearexcept(FE_ALL_EXCEPT);
     std::fesetround(previous);
     require(shadow == baseline, "Observing draws changed the native CPU shadow");
-    require(recorder.draws.size() == 3 && recorder.draws[0].state.sharp &&
+    require(recorder.draws.size() == 4 && recorder.draws[0].state.sharp &&
                 recorder.draws[1].primitive == platform::Primitive::kStrip &&
-                recorder.draws[1].vertices.size() == 22,
+                recorder.draws[1].vertices.size() == 4 && hud.frame_stats().lines == 1 &&
+                hud.frame_stats().points == 0,
             "GPU HUD lost draw ordering or logical pixel coverage");
     const auto& vertices = recorder.draws[0].vertices;
     require(vertices[0].sx == 0 && vertices[0].sy == 2 && vertices[0].tu == .5f &&
@@ -4257,36 +5037,45 @@ void named_artwork_checks(const std::filesystem::path& directory) {
   zrndr::target2d() = {};
 }
 }  // namespace
-int main(int argc, char** argv) {
-  const auto directory =
-      std::filesystem::temp_directory_path() /
-      std::filesystem::path("mw3-hud-check-" + std::to_string(SDL_GetPerformanceCounter()));
-  try {
-    startup_selection_checks(directory / "startup-selection");
-    const bool named_only = argc == 2 && std::string(argv[1]) == "--named-only";
-    if (named_only) {
-      named_artwork_checks(directory);
-    } else {
-      named_artwork_checks(directory);
-      artwork_checks(directory);
-      drawing_checks();
-      menu_ripple_checks();
-      menu_background_checks(directory);
-      observation_checks();
-      stage_b_primitive_checks(directory);
-      part1_live_menu_checks(directory);
-      if (argc == 3 && std::string(argv[1]) == "--fonts")
-        text_checks(argv[2]);
-      else
-        require(argc == 1, "usage: mw3hud_checks [--named-only] [--fonts DIR]");
+int main(int argc, char **argv) {
+    const auto directory =
+        std::filesystem::temp_directory_path() /
+        std::filesystem::path("mw3-hud-check-" + std::to_string(SDL_GetPerformanceCounter()));
+    try {
+        const bool geometry_only = argc == 2 && std::string(argv[1]) == "--geometry-only";
+        if (geometry_only) {
+            geometry_canvas_checks();
+            geometry_drawing_checks();
+        } else {
+            startup_selection_checks(directory / "startup-selection");
+            const bool named_only = argc == 2 && std::string(argv[1]) == "--named-only";
+            if (named_only) {
+                named_artwork_checks(directory);
+            } else {
+                named_artwork_checks(directory);
+                artwork_checks(directory);
+                drawing_checks();
+                geometry_canvas_checks();
+                geometry_drawing_checks();
+                menu_ripple_checks();
+                menu_background_checks(directory);
+                observation_checks();
+                stage_b_primitive_checks(directory);
+                part1_live_menu_checks(directory);
+                if (argc == 3 && std::string(argv[1]) == "--fonts")
+                    text_checks(argv[2]);
+                else
+                    require(argc == 1,
+                            "usage: mw3hud_checks [--geometry-only] [--named-only] [--fonts DIR]");
+            }
+        }
+        std::filesystem::remove_all(directory);
+        std::puts("HUD payload, identity, ordering, ownership, clipping, native shadow and FP "
+                  "checks passed");
+        return 0;
+    } catch (const std::exception &error) {
+        std::filesystem::remove_all(directory);
+        std::fprintf(stderr, "HUD check failed: %s\n", error.what());
+        return 1;
     }
-    std::filesystem::remove_all(directory);
-    std::puts(
-        "HUD payload, identity, ordering, ownership, clipping, native shadow and FP checks passed");
-    return 0;
-  } catch (const std::exception& error) {
-    std::filesystem::remove_all(directory);
-    std::fprintf(stderr, "HUD check failed: %s\n", error.what());
-    return 1;
-  }
 }

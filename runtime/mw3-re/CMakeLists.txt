@@ -1155,6 +1155,7 @@ if(SDL3_FOUND)
       target_compile_options(mw3hud_checks PRIVATE /EHsc)
     endif()
     add_test(NAME mw3hud_checks COMMAND mw3hud_checks)
+    add_test(NAME mw3hud_geometry_checks COMMAND mw3hud_checks --geometry-only)
     if(WIN32 AND NOT CMAKE_VERSION VERSION_LESS 3.21)
       add_custom_command(TARGET mw3hud_checks POST_BUILD
         COMMAND ${CMAKE_COMMAND} -E copy_if_different $<TARGET_RUNTIME_DLLS:mw3hud_checks> $<TARGET_FILE_DIR:mw3hud_checks>
