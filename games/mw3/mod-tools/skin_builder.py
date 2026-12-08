@@ -145,8 +145,10 @@ def input_pack(source, *, native_runtime=None, stock_root=None):
             "invalid visual bindings",
         )
         # Authoring folders can omit the builder-owned file table. Installed
-        # packs and archives must match theirs before any texture is exported.
-        if "files" in manifest:
+        # packs and archives must match theirs before any texture is exported;
+        # an archive without one is refused by the checker rather than skipped.
+        source_is_archive = Path(source).is_file()
+        if "files" in manifest or source_is_archive:
             problems = pack_builder.check_pack.check_pack(
                 folder, native_runtime=native_runtime, stock_root=stock_root
             )
@@ -819,7 +821,9 @@ def main(arguments=None):
             "--native-runtime", type=Path, help="native executable for stock-share verification"
         )
         command.add_argument(
-            "--stock-root", type=Path, help="read-only stock game folder for stock-share verification"
+            "--stock-root",
+            type=Path,
+            help="read-only stock game folder for stock-share verification",
         )
     for command in (export, imported, build, update):
         command.add_argument("--target", required=True)

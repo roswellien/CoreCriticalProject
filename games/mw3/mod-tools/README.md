@@ -160,11 +160,13 @@ The target is the base **model** name, which variants can share.
 For packs that share stock files through `mod/zbd/mech-stock-shares.json`, supply
 both `--native-runtime <native executable>` and `--stock-root <stock game folder>`.
 These options are available on `export-template` (pack or library source), `list`,
-`build --pack-source`, and `update`, including its optional `--pack-source` provider.
-They reach the existing pack checker and builder so native stock-share verification
-also runs on rebuilt packs. The stock installation is read-only. Omitting either
-option refuses a stock-sharing pack and names both required options; packs without
-stock shares need neither.
+`build` (with or without `--pack-source`) and `update`, including its optional
+`--pack-source` provider. They reach the existing pack checker and builder so native
+stock-share verification also runs on rebuilt packs. The stock installation is
+read-only. Omitting either option refuses a stock-sharing archive or installed pack
+and names both required options; packs without stock shares need neither. An
+authoring folder without the builder-owned file table is not checked when it is
+read, but `build` and `update` verify the pack they write.
 
 ```powershell
 python games/mw3/mod-tools/skin_builder.py export-template corecritical-hatamoto-chi-0.1.6.mw3pack --target mech-model:hatamoto --native-runtime local/native-build/mw3-production.exe --stock-root "G:/Games/MW3/MechWarrior 3" --output local/hatamoto-paint

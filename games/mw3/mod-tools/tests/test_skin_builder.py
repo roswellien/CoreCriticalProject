@@ -41,6 +41,11 @@ def normal_records(raw):
     return images
 
 
+
+def file_snapshot(root):
+    """Map every file under root to its bytes, to prove a command left it untouched."""
+    return {p.relative_to(root): p.read_bytes() for p in root.rglob("*") if p.is_file()}
+
 class SkinBuilderTests(unittest.TestCase):
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory()
@@ -206,8 +211,8 @@ class SkinBuilderTests(unittest.TestCase):
         options = ["--native-runtime", str(runtime), "--stock-root", str(stock)]
         checker = pack_builder.check_pack.check_pack
         self.assertEqual(checker(source, native_runtime=runtime, stock_root=stock), [])
-        before = {p.relative_to(source): p.read_bytes() for p in source.rglob("*") if p.is_file()}
-        stock_before = {p.relative_to(stock): p.read_bytes() for p in stock.rglob("*") if p.is_file()}
+        before = file_snapshot(source)
+        stock_before = file_snapshot(stock)
         own = self.root / "shares-built"
         separate = self.build("separate")
         commands = [
@@ -237,12 +242,8 @@ class SkinBuilderTests(unittest.TestCase):
             packed = next((self.root / name / "packs").glob("*.mw3pack"))
             with skins.pack_checker.pack_folder_argument(str(packed)) as folder:
                 self.assertEqual(checker(folder, native_runtime=runtime, stock_root=stock), [])
-        self.assertEqual(
-            before, {p.relative_to(source): p.read_bytes() for p in source.rglob("*") if p.is_file()}
-        )
-        self.assertEqual(
-            stock_before, {p.relative_to(stock): p.read_bytes() for p in stock.rglob("*") if p.is_file()}
-        )
+        self.assertEqual(before, file_snapshot(source))
+        self.assertEqual(stock_before, file_snapshot(stock))
         # Supplied options must still refuse unresolved shares, with no output published.
         bad_output = self.root / "unresolved-template"
         with redirect_stderr(io.StringIO()) as stderr:
