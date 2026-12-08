@@ -11,6 +11,7 @@ namespace zrndr {
 namespace {
 Target2D g_target;
 DrawObserver* g_observer = nullptr;
+bool g_geometry_active = false;
 const zimg::Texture* g_menu_background = nullptr;
 std::vector<MenuBackgroundBlit> g_menu_background_blits;
 std::vector<MenuBackgroundBlit> g_recent_menu_background_blits;
@@ -71,7 +72,7 @@ uint16_t cover_blend(uint16_t* dst, uint16_t s, uint32_t al, bool rgb565) {
 // same colour (the damage diagram's blue outlines over its blue fill, hud.md
 // section 16) was drawn see-through.
 void cover_opaque(uint16_t* dst) {
-  if (g_observer) g_observer->pixel(dst, *dst);
+  if (g_observer && !g_geometry_active) g_observer->pixel(dst, *dst);
   if (g_cover.alpha) g_cover.alpha[dst - reinterpret_cast<uint16_t*>(g_target.base)] = 0;
 }
 
@@ -94,6 +95,17 @@ const std::vector<MenuBackgroundBlit>& menu_background_blits() {
   return g_menu_background_age <= 2 ? g_recent_menu_background_blits : empty;
 }
 DrawObserver* draw_observer() { return g_observer; }
+bool observe_line(int32_t x0, int32_t y0, int32_t x1, int32_t y1, uint16_t colour,
+                  const int32_t *clip, int32_t dash) {
+    return g_observer && g_observer->line(x0, y0, x1, y1, colour, clip, dash);
+}
+bool observe_circle(int32_t cx, int32_t cy, int32_t radius, uint16_t colour, const int32_t *clip) {
+    return g_observer && g_observer->circle(cx, cy, radius, colour, clip);
+}
+GeometryScope::GeometryScope(bool accepted) : saved_(g_geometry_active) {
+    g_geometry_active = saved_ || accepted;
+}
+GeometryScope::~GeometryScope() { g_geometry_active = saved_; }
 void set_draw_observer(DrawObserver* value) { g_observer = value; }
 void observe_framebuffer_write(const void* target, const char* operation) {
   if (g_observer) g_observer->framebuffer_write(target, operation);
@@ -331,6 +343,7 @@ void blit16(const zimg::Texture* img, int32_t x, int32_t y, uint16_t key, const 
 // writes every pixel unclipped, past the buffer for a point off screen; here a
 // pixel off the target is skipped (docs/fixes.md).
 void line16(int32_t x0, int32_t y0, int32_t x1, int32_t y1, uint16_t pixel) {
+  GeometryScope geometry(observe_line(x0, y0, x1, y1, pixel, nullptr, 0));
   const Target2D& t = g_target;
   int32_t dy = y1 - y0, sy = 1;
   if (dy < 0) dy = -dy, sy = -1;

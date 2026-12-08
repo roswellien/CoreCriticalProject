@@ -1639,3 +1639,28 @@ numbers (0x0043c820's, developer only, in the census's known table).
 Test `mission_c1m1_hud_reads_the_ported_globals_headless`. With the fixes
 out, every check fails: the tape and the cone unchanged, both modes 0, the
 mid-mission cheat not seen, tech 0, the powered-down HUD on.
+
+
+## 28. Smooth GPU HUD strokes (issue #926)
+
+In Core Critical HUD mode, solid lines (including clipped and list segments) and
+circles offer geometry recipes to the draw observer. The GPU HUD draws a
+one-logical-pixel opaque stroke through native pixel centres, with an alpha
+feather one output pixel wide. Circles use an arc-length tessellation limit;
+triangles are clipped to the inclusive native clip and the target bounds.
+Untextured triangle strips use interpolated ARGB diffuse alpha and the existing
+source-alpha canvas blend, so no alpha texture is needed.
+
+The original pixel loops still write the CPU canvas and clear coverage alpha.
+An accepted recipe suppresses only their duplicate observer pixel notifications;
+native reads and grabs retain the same bytes. Dashed lines currently decline the
+recipe and keep their original longer-axis on/off pattern through the pixel path.
+Noisy lines and circles never offer geometry recipes: their interference jitter
+and RNG consumption are part of the original appearance.
+
+Original HUD mode, observation-only recording, menus, native-shadow fallback,
+RGB555 targets and layer-erase colour retain their existing pixel paths. The
+frame statistics expose accepted lines and circles beside points and spans in
+the lifetime HUD summary. The authored `mw3hud_geometry_checks` CTest invocation
+checks mesh clipping/alpha, rejection modes, and CPU canvas/coverage identity;
+live rendering and output-resolution captures need separate validation.

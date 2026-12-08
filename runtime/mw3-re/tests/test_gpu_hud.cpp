@@ -18,14 +18,16 @@
 #include <unistd.h>
 #endif
 
+#include "crt/msvc_rand.h"
 #include "frontend/sdl/gpu_hud.h"
 #include "frontend/sdl/hud_selection_adapter.h"
 #include "frontend/sdl/sdl_input.h"
-#include "frontend/sdl/sdl_render3d.h"
 #include "frontend/sdl/sdl_platform.h"
+#include "frontend/sdl/sdl_render3d.h"
 #include "frontend/sdl/sdl_twod_host.h"
 #include "gamez/zimage/zimg_library.h"
 #include "gamez/zrender/zrndr_blur.h"
+#include "gamez/zrender/zrndr_prim2d.h"
 #include "gamez/zrender/zrndr_ripple.h"
 #include "gamez/zrender/zrndr_span.h"
 #include "gamez/zrender/zrndr_tint.h"
@@ -183,6 +185,208 @@ class Recorder : public sdlfe::FrameRenderer {
   void set_fog_color(uint8_t, uint8_t, uint8_t) override {}
   void present() override {}
 };
+class GeometryObserver : public zrndr::DrawObserver {
+  public:
+    bool accept = true;
+    unsigned pixels = 0, lines = 0, circles = 0;
+    bool saw_dash = false;
+    void image(const zimg::Texture *, int32_t, int32_t, uint16_t,
+               const zrndr::BlitRect *) override {}
+    void pixel(const uint16_t *, uint16_t) override { ++pixels; }
+    void span(const uint16_t *, uint32_t, uint16_t) override {}
+    void framebuffer_write(const void *, const char *) override {}
+    bool line(int32_t, int32_t, int32_t, int32_t, uint16_t, const int32_t *,
+              int32_t dash) override {
+        ++lines;
+        saw_dash = saw_dash || dash == 37;
+        return accept;
+    }
+    bool circle(int32_t, int32_t, int32_t, uint16_t, const int32_t *) override {
+        ++circles;
+        return accept;
+    }
+};
+void geometry_canvas_checks() {
+    crt::PhotoFrameRandom random_scope;
+    constexpr int width = 640, height = 480, pitch_pixels = 648;
+    const size_t count = pitch_pixels * height;
+    const auto saved_target = zrndr::target2d();
+    const auto saved_cover = zrndr::layer_cover();
+    const int32_t clip[4]{30, 25, 400, 350};
+    const int32_t points[]{10, 20, 200, 130, 500, 410, 60, 70};
+    auto paint = [&] {
+        zrndr::line16(10, 15, 180, 42, 0xffff);
+        zrndr::line16(600, 400, -20, 7, 0x07e0);
+        zrndr::line16(91, 91, 91, 91, 0xf800);
+        zrndr::line16_dashed(10, 100, 550, 250, 0x001f, 37);
+        zrndr::line16_dashed(510, 470, 400, 3, 0xffe0, 7);
+        zrndr::line16_clipped(clip, -40, 10, 500, 250, 0xffff);
+        zrndr::line16_clipped(clip, -20, 10, -10, 300, 0x07e0);
+        zrndr::line16_list(points, 3, clip, 0x7bef);
+        zrndr::circle16(320, 240, 98, 0x07ff, nullptr);
+        zrndr::circle16(29, 30, 43, 0xf81f, clip);
+        zrndr::circle16(10, 10, 0, 0xffff, nullptr);
+    };
+    for (bool coverage : {false, true}) {
+        std::vector<uint16_t> initial(count), initial_colours(count);
+        std::vector<uint8_t> initial_alpha(count);
+        for (size_t i = 0; i < count; ++i) {
+            initial[i] = uint16_t(i * 17 + 0x1234);
+            initial_colours[i] = uint16_t(i * 31);
+            initial_alpha[i] = uint8_t(i % 254 + 1);
+        }
+        auto baseline = initial, baseline_colours = initial_colours;
+        auto baseline_alpha = initial_alpha;
+        auto target = [&](auto &pixels, auto &alpha, auto &colours) {
+            zrndr::target2d() = {reinterpret_cast<uint8_t *>(pixels.data()), width, height,
+                                 pitch_pixels * 2, 6};
+            zrndr::layer_cover() = {coverage ? alpha.data() : nullptr, colours.data(), 0xf81f};
+        };
+        target(baseline, baseline_alpha, baseline_colours);
+        paint();
+        for (bool accept : {false, true}) {
+            auto observed = initial, observed_colours = initial_colours;
+            auto observed_alpha = initial_alpha;
+            target(observed, observed_alpha, observed_colours);
+            GeometryObserver observer;
+            observer.accept = accept;
+            zrndr::set_draw_observer(&observer);
+            paint();
+            zrndr::set_draw_observer(nullptr);
+            require(std::memcmp(baseline.data(), observed.data(), count * sizeof(uint16_t)) == 0 &&
+                        baseline_alpha == observed_alpha && baseline_colours == observed_colours,
+                    "Geometry observation changed CPU canvas, pitch padding or layer coverage");
+            require(observer.lines > 0 && observer.circles == 2 && observer.saw_dash &&
+                        (accept ? observer.pixels == 0 : observer.pixels > 0),
+                    "Geometry hooks lost primitives, dash parameter or pixel suppression");
+            zrndr::set_draw_observer(&observer);
+            const auto pixels_before = observer.pixels;
+            zrndr::pixel16(2, 2, 0xffff);
+            zrndr::set_draw_observer(nullptr);
+            require(observer.pixels == pixels_before + 1,
+                    "Geometry scope leaked pixel suppression");
+        }
+    }
+    // Noisy interference must retain both its pixel notifications and its RNG consumption.
+    std::vector<uint16_t> baseline(count), observed(count);
+    auto noisy = [&](auto &pixels, zrndr::DrawObserver *observer) {
+        zrndr::target2d() = {reinterpret_cast<uint8_t *>(pixels.data()), width, height,
+                             pitch_pixels * 2, 6};
+        zrndr::layer_cover() = {};
+        zrndr::set_draw_observer(observer);
+        crt::msvc_srand(0x926);
+        zrndr::line16_noisy(10, 30, 200, 150, 0xffff, .3f, clip);
+        zrndr::circle16_noisy(320, 240, 35, 0x07e0, .3f, nullptr);
+        zrndr::set_draw_observer(nullptr);
+        return crt::msvc_rand_state();
+    };
+    GeometryObserver observer;
+    const auto expected_random = noisy(baseline, nullptr);
+    require(noisy(observed, &observer) == expected_random && baseline == observed &&
+                observer.pixels > 0 && observer.lines == 0 && observer.circles == 0,
+            "Noisy primitives entered geometry hooks or changed native pixels/RNG");
+    zrndr::target2d() = saved_target;
+    zrndr::layer_cover() = saved_cover;
+}
+void geometry_drawing_checks() {
+    constexpr int width = 120, height = 100;
+    std::vector<uint16_t> canvas(width * height, 0xf81f);
+    const auto saved_target = zrndr::target2d();
+    Recorder recorder;
+    sdlfe::HudOptions options;
+    options.mode = "core-critical";
+    options.text = false;
+    sdlfe::GpuHud hud(recorder, options);
+    auto begin = [&] {
+        zrndr::target2d() = {reinterpret_cast<uint8_t *>(canvas.data()), width, height, width * 2,
+                             6};
+        hud.begin(canvas.data(), width, height, width * 2, 300);
+    };
+    const int32_t clip[4]{20, 20, 80, 70};
+    begin();
+    zrndr::line16_clipped(clip, 10, 35, 75, 60, 0xffff);
+    zrndr::circle16(75, 50, 20, 0x07e0, clip);
+    require(hud.frame_stats().lines == 1 && hud.frame_stats().circles == 1 &&
+                hud.frame_stats().points == 0 && hud.finish(),
+            "Line/circle hooks did not replace point quads");
+    bool transparent = false, opaque = false, fractional = false;
+    for (const auto &draw : recorder.draws) {
+        require(draw.primitive == platform::Primitive::kStrip && draw.state.texture == -1 &&
+                    draw.state.blend,
+                "Geometry did not use blended untextured strips");
+        for (const auto &vertex : draw.vertices) {
+            require(vertex.sx >= 20 && vertex.sx <= 81 && vertex.sy >= 20 && vertex.sy <= 71,
+                    "Geometry escaped the inclusive clip");
+            const auto alpha = vertex.diffuse >> 24;
+            transparent = transparent || alpha == 0;
+            opaque = opaque || alpha == 255;
+            fractional = fractional || (alpha > 0 && alpha < 255);
+        }
+    }
+    require(transparent && opaque && fractional,
+            "Core/feather alpha or clipping interpolation lost");
+    begin();
+    require(hud.line(10, 10, 30, 10, 0xffff, nullptr, 0), "Horizontal line was rejected");
+    require(hud.finish(), "Horizontal line did not submit");
+    float top = 100, bottom = 0, left = 120, right = 0;
+    // Only this frame's last two commands: opaque core then its perimeter feather.
+    for (size_t i = recorder.draws.size() - 2; i < recorder.draws.size(); ++i)
+        for (const auto &vertex : recorder.draws[i].vertices) {
+            top = std::min(top, vertex.sy);
+            bottom = std::max(bottom, vertex.sy);
+            left = std::min(left, vertex.sx);
+            right = std::max(right, vertex.sx);
+        }
+    require(std::abs(top - (10.f - 1.f / 3)) < .0001f &&
+                std::abs(bottom - (11.f + 1.f / 3)) < .0001f &&
+                std::abs(left - (10.f - 1.f / 3)) < .0001f &&
+                std::abs(right - (31.f + 1.f / 3)) < .0001f,
+            "Line width, pixel-centre endpoints or physical feather width changed");
+    for (int rejection = 0; rejection < 9; ++rejection) {
+        begin();
+        uint16_t colour = 0xffff;
+        if (rejection == 0)
+            colour = 0xf81f;
+        if (rejection == 1)
+            zrndr::observe_framebuffer_write(canvas.data(), "geometry fixture");
+        if (rejection == 2)
+            zrndr::target2d().format = 5;
+        if (rejection == 3)
+            zrndr::target2d().base += 2;
+        if (rejection == 4) {
+            hud.cancel();
+            require(hud.begin_observation(canvas.data(), width, height, width * 2, 300),
+                    "Geometry observation fixture failed");
+        }
+        if (rejection == 5) {
+            hud.cancel();
+            require(hud.begin_menu(canvas.data(), width, height, width * 2, 300),
+                    "Geometry menu fixture failed");
+        }
+        int end = 30, radius = 10;
+        if (rejection == 6) {
+            end = 10;
+            radius = 0;
+        }
+        if (rejection == 7) {
+            end = INT32_MAX;
+            radius = INT32_MAX;
+        }
+        const int32_t empty_clip[4]{50, 50, 49, 49};
+        const auto *bounds = rejection == 8 ? empty_clip : nullptr;
+        require(!hud.line(10, 10, end, rejection == 6 ? 10 : 30, colour, bounds, 0) &&
+                    !hud.circle(20, 20, radius, colour, bounds),
+                "Geometry accepted a fallback mode, other target or invalid input");
+        hud.cancel();
+    }
+    begin();
+    zrndr::line16_dashed(10, 10, 80, 30, 0xffff, 7);
+    require(hud.frame_stats().lines == 0 && hud.frame_stats().points > 0 && hud.finish(),
+            "Dashed-line fallback did not retain its pixel path");
+    hud.cancel();
+    zrndr::target2d() = saved_target;
+}
+
 void menu_ripple_checks() {
     constexpr int width = 120, height = 100, pitch_pixels = 128;
     sdlfe::HudOptions options;
@@ -455,9 +659,10 @@ void drawing_checks() {
     std::feclearexcept(FE_ALL_EXCEPT);
     std::fesetround(previous);
     require(shadow == baseline, "Observing draws changed the native CPU shadow");
-    require(recorder.draws.size() == 3 && recorder.draws[0].state.sharp &&
+    require(recorder.draws.size() == 4 && recorder.draws[0].state.sharp &&
                 recorder.draws[1].primitive == platform::Primitive::kStrip &&
-                recorder.draws[1].vertices.size() == 22,
+                recorder.draws[1].vertices.size() == 4 && hud.frame_stats().lines == 1 &&
+                hud.frame_stats().points == 0,
             "GPU HUD lost draw ordering or logical pixel coverage");
     const auto& vertices = recorder.draws[0].vertices;
     require(vertices[0].sx == 0 && vertices[0].sy == 2 && vertices[0].tu == .5f &&
@@ -4257,36 +4462,45 @@ void named_artwork_checks(const std::filesystem::path& directory) {
   zrndr::target2d() = {};
 }
 }  // namespace
-int main(int argc, char** argv) {
-  const auto directory =
-      std::filesystem::temp_directory_path() /
-      std::filesystem::path("mw3-hud-check-" + std::to_string(SDL_GetPerformanceCounter()));
-  try {
-    startup_selection_checks(directory / "startup-selection");
-    const bool named_only = argc == 2 && std::string(argv[1]) == "--named-only";
-    if (named_only) {
-      named_artwork_checks(directory);
-    } else {
-      named_artwork_checks(directory);
-      artwork_checks(directory);
-      drawing_checks();
-      menu_ripple_checks();
-      menu_background_checks(directory);
-      observation_checks();
-      stage_b_primitive_checks(directory);
-      part1_live_menu_checks(directory);
-      if (argc == 3 && std::string(argv[1]) == "--fonts")
-        text_checks(argv[2]);
-      else
-        require(argc == 1, "usage: mw3hud_checks [--named-only] [--fonts DIR]");
+int main(int argc, char **argv) {
+    const auto directory =
+        std::filesystem::temp_directory_path() /
+        std::filesystem::path("mw3-hud-check-" + std::to_string(SDL_GetPerformanceCounter()));
+    try {
+        const bool geometry_only = argc == 2 && std::string(argv[1]) == "--geometry-only";
+        if (geometry_only) {
+            geometry_canvas_checks();
+            geometry_drawing_checks();
+        } else {
+            startup_selection_checks(directory / "startup-selection");
+            const bool named_only = argc == 2 && std::string(argv[1]) == "--named-only";
+            if (named_only) {
+                named_artwork_checks(directory);
+            } else {
+                named_artwork_checks(directory);
+                artwork_checks(directory);
+                drawing_checks();
+                geometry_canvas_checks();
+                geometry_drawing_checks();
+                menu_ripple_checks();
+                menu_background_checks(directory);
+                observation_checks();
+                stage_b_primitive_checks(directory);
+                part1_live_menu_checks(directory);
+                if (argc == 3 && std::string(argv[1]) == "--fonts")
+                    text_checks(argv[2]);
+                else
+                    require(argc == 1,
+                            "usage: mw3hud_checks [--geometry-only] [--named-only] [--fonts DIR]");
+            }
+        }
+        std::filesystem::remove_all(directory);
+        std::puts("HUD payload, identity, ordering, ownership, clipping, native shadow and FP "
+                  "checks passed");
+        return 0;
+    } catch (const std::exception &error) {
+        std::filesystem::remove_all(directory);
+        std::fprintf(stderr, "HUD check failed: %s\n", error.what());
+        return 1;
     }
-    std::filesystem::remove_all(directory);
-    std::puts(
-        "HUD payload, identity, ordering, ownership, clipping, native shadow and FP checks passed");
-    return 0;
-  } catch (const std::exception& error) {
-    std::filesystem::remove_all(directory);
-    std::fprintf(stderr, "HUD check failed: %s\n", error.what());
-    return 1;
-  }
 }

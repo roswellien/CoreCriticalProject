@@ -36,6 +36,7 @@ int32_t jitter(int32_t p, float amp) {
 
 // Mech3.exe 1.2 @ 0x00563c50 (behind 0x00562c80)
 void line16_dashed(int32_t x0, int32_t y0, int32_t x1, int32_t y1, uint16_t pixel, int32_t dash) {
+  GeometryScope geometry(observe_line(x0, y0, x1, y1, pixel, nullptr, dash));
   int32_t dy = y1 - y0, sy = 1;
   if (dy < 0) dy = -dy, sy = -1;
   int32_t dx = x1 - x0, sx = 1;
@@ -68,6 +69,7 @@ void line16_dashed(int32_t x0, int32_t y0, int32_t x1, int32_t y1, uint16_t pixe
 // Mech3.exe 1.2 @ 0x00563db0: outcodes 1 left, 2 right, 4 above, 8 below;
 // x first by dy/dx, then y by dx/dy, each move truncated.
 void line16_clipped(const int32_t c[4], int32_t x0, int32_t y0, int32_t x1, int32_t y1, uint16_t pixel) {
+  GeometryScope geometry(observe_line(x0, y0, x1, y1, pixel, c, 0));
   auto code = [&](int32_t x, int32_t y) {
     int32_t o = x < c[0] ? 1 : x > c[2] ? 2 : 0;
     return o | (y < c[1] ? 4 : y > c[3] ? 8 : 0);
@@ -127,6 +129,7 @@ void pixel16(int32_t x, int32_t y, uint16_t pixel) { put(x, y, pixel); }
 // Mech3.exe 1.2 @ 0x005630c0
 void circle16(int32_t cx, int32_t cy, int32_t r, uint16_t pixel, const int32_t* clip) {
   if (r <= 0) return;
+  GeometryScope geometry(observe_circle(cx, cy, r, pixel, clip));
   int32_t d = 1 - r, x = r;
   for (int32_t y = 0; y <= x; ++y) {
     put_in(clip, cx + x, cy + y, pixel);
