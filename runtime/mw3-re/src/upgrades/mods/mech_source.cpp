@@ -773,7 +773,20 @@ std::string check_mech_source(const fs::path &source, const std::vector<std::str
         c.notes = notes;
         c.stocks = stocks;
         c.recipe = document(read(source, "mech-source.json", 128 * 1024));
-        shape(c.recipe, {"version", "roster", "model", "stock_services", "soils"});
+        std::set<std::string> omissions;
+        if (c.recipe.contains("omissions")) {
+            const auto &entries = c.recipe.at("omissions");
+            require(entries.is_array() && entries.size() <= 2, "omissions must be an array with size <= 2");
+            for (const auto &entry : entries) {
+                require(entry.is_string(), "each omission entry must be a string");
+                const std::string name = identifier(entry);
+                require(name == "narc_visual" || name == "chassis_voice", "omission must be either 'narc_visual' or 'chassis_voice'");
+                require(omissions.insert(name).second, "omissions must be unique");
+            }
+            shape(c.recipe, {"version", "roster", "model", "stock_services", "soils", "omissions"});
+        } else {
+            shape(c.recipe, {"version", "roster", "model", "stock_services", "soils"});
+        }
         require(c.recipe["version"].is_number_integer() && c.recipe["version"] == 1,
                 "unsupported mech source version");
         c.roster = identifier(c.recipe["roster"], 40);
@@ -1180,6 +1193,11 @@ std::string check_mech_source(const fs::path &source, const std::vector<std::str
             bool required = std::string(slot) == "eject" || std::string(slot) == "narc";
             for (const auto *config : dfn.configs->configs)
                 required |= std::string(slot) == "jumpjets" && config->jump_jets() > 0;
+            if (std::string_view(slot) == "narc" && omissions.count("narc_visual")) {
+                require(!body, "NARC visual omission conflicts with canned effect");
+                c.note("canned", slot, "explicitly omitted");
+                continue;
+            }
             require(body || !required, std::string("missing required canned effect ") + slot);
             if (!body)
                 continue;
@@ -1210,7 +1228,15 @@ std::string check_mech_source(const fs::path &source, const std::vector<std::str
                 const auto slot = std::string(part) + "_" + use;
                 c.resource("effect", slot, c.model_name + "_" + slot, close->nodes);
             }
-        c.resource("voice", "model", "mech_" + c.model_name, close->nodes);
+        const auto voice = "mech_" + c.model_name;
+        if (omissions.count("chassis_voice")) {
+            require(!c.own_sound(voice, true), "own voice overlay conflicts with chassis_voice omission");
+            require(!c.shares.count("voice/model"), "shared voice overlay conflicts with chassis_voice omission");
+            require(!c.stock_sounds.count(voice), "stock voice sound conflicts with chassis_voice omission");
+            c.note("voice.model", voice, "explicitly omitted");
+        } else {
+            c.resource("voice", "model", voice, close->nodes);
+        }
         for (const char *colour : {"red", "green", "yellow", "grey"})
             c.resource("icon", colour, "icon_" + c.roster + "_" + colour, close->nodes);
         for (const char *sound :
