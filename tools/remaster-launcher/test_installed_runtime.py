@@ -114,17 +114,43 @@ class InstalledPreparationTests(unittest.TestCase):
             renderer.write_text(renderer.read_text(encoding="utf-8")
                                 + "config.missile_exhaust = true;\n", encoding="utf-8")
             self.assertIn(("missile-exhaust", (1,)), producer._source_capabilities(capable_source))
-            # HUD artwork packs need the option, its parse into the HUD options and the GPU HUD's
-            # load of those roots (#936); the option text alone is not enough.
-            main_source.write_text(main_source.read_text(encoding="utf-8")
-                                   + 'else if (s == "--cc-hud-artwork")\n', encoding="utf-8")
-            self.assertNotIn(("ui-artwork", (1,)), producer._source_capabilities(capable_source))
-            main_source.write_text(main_source.read_text(encoding="utf-8")
-                                   + "a.hud.artwork.emplace_back(argv[++i]);\n", encoding="utf-8")
-            self.assertNotIn(("ui-artwork", (1,)), producer._source_capabilities(capable_source))
-            (sdl / "gpu_hud.cpp").write_text("for (const auto& directory : options.artwork) {\n",
-                                             encoding="utf-8")
-            self.assertIn(("ui-artwork", (1,)), producer._source_capabilities(capable_source))
+
+    def test_ui_artwork_capability_requires_every_hud_and_menu_link(self):
+        import stage_mw3_re_runtime as producer
+
+        # Ours (#936): "ui-artwork" v1 covers HUD sprite packs and menu background packs, so each
+        # parse and load link of both must be present; removing any single one drops it.
+        files = {
+            "frontend/sdl/mw3_main.cpp": 'else if (s == "--cc-hud-artwork")\n'
+                                         "a.hud.artwork.emplace_back(argv[++i]);\n"
+                                         'else if (s == "--cc-menu-background")\n'
+                                         "a.hud.menu_background = argv[++i];\n",
+            "frontend/sdl/gpu_hud.cpp": "for (const auto& directory : options.artwork) {\n",
+            "frontend/sdl/sdl_platform.cpp":
+                "platform::load_menu_background(options.menu_background));\n",
+        }
+        markers = {
+            "frontend/sdl/mw3_main.cpp": ['"--cc-hud-artwork"', "a.hud.artwork.emplace_back(",
+                                          '"--cc-menu-background"', "a.hud.menu_background ="],
+            "frontend/sdl/gpu_hud.cpp": ["for (const auto& directory : options.artwork)"],
+            "frontend/sdl/sdl_platform.cpp":
+                ["platform::load_menu_background(options.menu_background)"],
+        }
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            runtime = root / "runtime/mw3-re/src"
+            for name, text in files.items():
+                path = runtime / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(text, encoding="utf-8")
+            self.assertIn(("ui-artwork", (1,)), producer._source_capabilities(root))
+            for name, names_markers in markers.items():
+                path = runtime / name
+                for marker in names_markers:
+                    with self.subTest(file=name, missing=marker):
+                        path.write_text(files[name].replace(marker, ""), encoding="utf-8")
+                        self.assertNotIn(("ui-artwork", (1,)), producer._source_capabilities(root))
+                        path.write_text(files[name], encoding="utf-8")
 
     def test_photo_capability_requires_parser_and_live_controller_wiring(self):
         import stage_mw3_re_runtime as producer
