@@ -13836,22 +13836,32 @@ TEST(mission_c1m1_lrm_trail_puffers_tagged) {
         if (trail.count(&puffer) && !tagged) ++r.untagged_trail_puffers;
         if (!trail.count(&puffer) && tagged) ++r.wrongly_tagged;
       }
-      double sum = 0;
+      // Exact bit patterns, so a changed sign of zero, a NaN or opposite
+      // changes in two components are all seen.
+      const auto bits = [](float value) {
+        std::uint32_t pattern = 0;
+        std::memcpy(&pattern, &value, sizeof pattern);
+        return double(pattern);
+      };
+      r.smoke.push_back(double(zmod::puff_state().particles.size()));
       for (const zmod::Particle& q : zmod::puff_state().particles) {
         r.tagged_particles += q.presentation_tag == zmod::kPuffTagMissileTrail;
-        sum += double(q.pos[0]) + double(q.pos[1]) + double(q.pos[2]);
+        for (const float* field : {q.pos, q.vel, q.accel})
+          for (int axis = 0; axis < 3; ++axis)
+            r.smoke.push_back(bits(field[axis]));
+        for (float value : {q.size, q.age, q.life})
+          r.smoke.push_back(bits(value));
       }
-      r.smoke.push_back(double(zmod::puff_state().particles.size()));
-      r.smoke.push_back(sum);
       // Every shot of every weapon, so the exhaust's reads are seen to leave
       // the weapons alone too.
       for (const zwep::WeaponDef& def : zwep::state().defs) {
         for (const zwep::Projectile* shot = def.active; shot; shot = shot->next) {
           r.weapons.push_back(double(shot->state));
-          r.weapons.push_back(double(shot->age));
-          r.weapons.push_back(double(shot->health));
+          r.weapons.push_back(bits(shot->age));
+          r.weapons.push_back(bits(shot->health));
           for (const zwep::Vec3f3* v : {&shot->position, &shot->velocity, &shot->direction})
-            r.weapons.push_back(double(v->x) + double(v->y) + double(v->z));
+            for (float value : {v->x, v->y, v->z})
+              r.weapons.push_back(bits(value));
         }
       }
     }, &gpu);
