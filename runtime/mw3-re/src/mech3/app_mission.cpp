@@ -194,7 +194,8 @@ ProgramWeather* program_weather(std::unique_ptr<ztwod::Weather> obj) {
 // world.zrd's block through the ported reader 0x00491de0, with the hooks it
 // needs: the wind and the clouds to zModel, the sun to the world's light, the
 // rain and snow to the weather manager [0x00736328].
-void read_world_params(const char* file, const char* block, zcls::Node* camera, int32_t type, int32_t number) {
+void read_world_params(const char* file, const char* block, zcls::Node* camera, int32_t type, int32_t number,
+                       bool request_rain = false) {
   static int32_t s_type, s_number;
   s_type = type, s_number = number;
   WorldHooks& h = world_hooks();
@@ -256,7 +257,7 @@ void read_world_params(const char* file, const char* block, zcls::Node* camera, 
   MissionWorld& m = missions().world;  // the missions object's first 0x4c bytes
   m = MissionWorld{};
   world_init(m);
-  if (!world_read_params(m, file, block)) std::fprintf(stderr, "mw3: no block %s in %s\n", block, file);
+  if (!world_read_params(m, file, block, request_rain)) std::fprintf(stderr, "mw3: no block %s in %s\n", block, file);
 }
 
 // The AI mechs made this mission (app_mech.h), with their records' names.
@@ -2229,7 +2230,11 @@ struct WiredMissionHooks : MissionHooks {
     zeff::effects_init(file);
   }
   void world_params(const char* file, const char* block) override {
-    read_world_params(file, block, mission_node(*e, e->mission_camera()), e->launch().type, e->launch().number);
+    const auto& l = e->launch();
+    const char* dir = mission_dir(l.index);
+    const bool request_rain =
+        l.type == 1 && l.index == 2 && l.number == 6 && dir && std::strcmp(dir, "c3") == 0;
+    read_world_params(file, block, mission_node(*e, e->mission_camera()), l.type, l.number, request_rain);
   }
   void reader_open(const char* path, int32_t current) override { zrdr::open_archive(path, current != 0); }
   // 0x00583880: weapons.zrd into zWeapon's definitions (each def's game half

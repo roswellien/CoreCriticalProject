@@ -102,6 +102,7 @@ void world_update(const MissionWorld& m);
 void world_set_enabled(MissionWorld& m, bool on);          // 0x00492660
 // Reads `key` of `file` (world.zrd and the mission's name); multiplayer maps
 // past 2 read mpinfo.zrd's world_params instead. Always true.
-bool world_read_params(MissionWorld& m, const char* file, const char* key);  // 0x00491de0
+bool world_read_params(MissionWorld& m, const char* file, const char* key,
+                       bool request_rain = false);  // 0x00491de0
 
 }  // namespace mech3
