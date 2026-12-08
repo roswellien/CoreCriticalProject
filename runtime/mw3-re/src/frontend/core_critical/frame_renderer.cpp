@@ -1175,6 +1175,9 @@ public:
   // world view feeds the nozzle lights; the zoom view draws the same rockets
   // again and must not light them twice.
   void missile_exhausts(const ::platform::MissileExhaust *bodies, std::size_t count) override {
+    // Called from the guest's world render: its arithmetic must not leave
+    // floating-point flags behind.
+    VisualFloatScope float_scope;
     if (producer_view_.present && producer_view_.purpose == ::platform::ProducerPurpose::WorldZoom)
       return;
     std::vector<std::uint64_t> keys;
@@ -2072,6 +2075,8 @@ public:
     const TLVertex *submitted = vertices;
     if (state.effect_sprite.kind == ::platform::EffectSpriteKind::MissileTrail &&
         lighting_.enabled && count == 4) {
+      // append_draw's own scope starts after this, so shading keeps one too.
+      VisualFloatScope float_scope;
       shade_trail_puff(vertices, shaded, state.effect_sprite.life_fraction);
       submitted = shaded;
     }
@@ -2102,8 +2107,10 @@ private:
   // Ours (#895): the sun and fill a trail puff is shaded with.
   mw34::missile_exhaust::TrailLight trail_light() const {
     // The lit path's own sun direction, colour and fill (the hemisphere sky
-    // when that is on), so a trail puff is lit like the world around it.
-    const auto sun = mw34::sun::uniform({}, lighting_);
+    // when that is on), as uploaded to the GPU (display_lighting: the SDR
+    // ambient gain and the Lab preview's lighting), so a trail puff is lit
+    // like the world around it.
+    const auto sun = mw34::sun::uniform({}, display_lighting());
     mw34::missile_exhaust::TrailLight light;
     for (int c = 0; c < 3; ++c) {
       light.sun_direction[c] = sun.direction[c];

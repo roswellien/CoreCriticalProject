@@ -1,8 +1,10 @@
 #include "mech3/missile_exhaust.h"
 
 #include <algorithm>
+#include <cfenv>
 #include <cmath>
 #include <cstring>
+#include <stdexcept>
 
 #include "gamez/zclass/class.h"
 #include "gamez/zmath/zmth_matrix.h"
@@ -65,17 +67,17 @@ bool body_bounds(const zmod::Model& model, BodyBounds& out) {
 }
 
 // One record for a body: its nozzle (rear centre) and a point one body length
-// behind it, both taken to world space by zcls::node_world_point, so rotation
-// and scale follow the body. node_world_point chains the nodes' local
-// matrices (node_to_world); those are the drawn pose only because this runs
+// behind it, taken to world space by the matrix on top of the stack, the
+// body's world matrix (see collect_shot), so rotation and scale follow the
+// body. The nodes' local matrices are the drawn pose only because this runs
 // inside the world render, where zcls::interp has blended them for the frame
 // (docs/fixed-step.md). Called outside a render, it gives the last step's pose.
-bool body_exhaust(zcls::Node* node, const BodyBounds& b, uint64_t id, platform::MissileExhaust& out) {
+bool body_exhaust(const BodyBounds& b, uint64_t id, platform::MissileExhaust& out) {
   const float length = b.max_z - b.min_z;
   float nozzle[3] = {b.center_x, b.center_y, b.max_z};
   float behind[3] = {b.center_x, b.center_y, b.max_z + length};
-  // node_world_point gives the node's own position for a zero point.
-  if (zcls::node_world_point(node, nozzle) != 0 || zcls::node_world_point(node, behind) != 0) return false;
+  zmth::transform_points(reinterpret_cast<zmth::Vec3*>(nozzle), 1);
+  zmth::transform_points(reinterpret_cast<zmth::Vec3*>(behind), 1);
   const float axis[3] = {behind[0] - nozzle[0], behind[1] - nozzle[1], behind[2] - nozzle[2]};
   const float world_length = std::sqrt(axis[0] * axis[0] + axis[1] * axis[1] + axis[2] * axis[2]);
   if (!(world_length > 1e-4f) || !std::isfinite(world_length)) return false;
@@ -87,19 +89,66 @@ bool body_exhaust(zcls::Node* node, const BodyBounds& b, uint64_t id, platform::
   return true;
 }
 
+// The world render skips a node without this flag, and everything under it
+// (render_object3d in camera.cpp).
+constexpr uint32_t kNodeActive = 4;
+
+// Puts a child node's own transform on top of its parent's world matrix, as
+// the world render does for a node that is not tree-valid (render_object3d in
+// camera.cpp): an Object3d's local matrix at +0x30, unless its data flag 8
+// says it has none, and an animate node's matrix at +8 when its data +4 bit 2
+// is set (render_animate). Other node classes add no transform. It reads the
+// node only: no flags or cached world matrix change.
+void apply_local_transform(zcls::Node* node) {
+  if (node->cls() == 5) {
+    auto* d = static_cast<zcls::Object3d*>(node->data);
+    if (!(d->get<uint32_t>(0) & 8))
+      zmth::multiply(*reinterpret_cast<const zmth::Mat34*>(d->floats(0x30)), 3);
+  } else if (node->cls() == 8) {
+    auto* d = static_cast<const uint8_t*>(node->data);
+    if (d[4] & 4) zmth::multiply(*reinterpret_cast<const zmth::Mat34*>(d + 8), 3);
+  }
+}
+
+// Walks a shot's tree with that shot's own matrices on the stack. A FLYOUT
+// model without MODEL_ANIMATION is one node shared under every shot's node
+// (zwep::pool_take), so it has several parents and node_to_world refuses it;
+// carrying the matrix down from each shot places that model under each shot.
 void collect_bodies(zcls::Node* node, int depth, uint64_t shot_id, std::size_t& bodies,
                     std::vector<platform::MissileExhaust>& out) {
   if (!node || depth > kMaxTreeDepth || bodies >= kMaxBodiesPerShot) return;
+  if (!(node->flags() & kNodeActive)) return;
   BodyBounds bounds;
   if (node->model && body_bounds(*node->model, bounds)) {
     platform::MissileExhaust body;
-    if (body_exhaust(node, bounds, (shot_id << 8) | bodies, body)) {
+    if (body_exhaust(bounds, (shot_id << 8) | bodies, body)) {
       out.push_back(body);
       ++bodies;
     }
   }
-  for (int32_t i = 0; i < node->child_count() && node->children; ++i)
-    collect_bodies(node->children[i], depth + 1, shot_id, bodies, out);
+  for (int32_t i = 0; i < node->child_count() && node->children; ++i) {
+    zcls::Node* child = node->children[i];
+    if (!child) continue;
+    zmth::Mat34 child_world;
+    zmth::push_copy(&child_world);
+    apply_local_transform(child);
+    collect_bodies(child, depth + 1, shot_id, bodies, out);
+    zmth::pop();
+  }
+}
+
+// One shot: its node's world matrix (the shot node has the one parent the
+// projectile system gives it), then its tree below.
+void collect_shot(zcls::Node* shot_node, uint64_t shot_id, std::vector<platform::MissileExhaust>& out) {
+  if (!shot_node) return;
+  zmth::Mat34 shot_world;
+  zmth::push(&shot_world);
+  zmth::load_identity();
+  if (zcls::node_to_world(shot_node, 1) == 0) {
+    std::size_t bodies = 0;
+    collect_bodies(shot_node, 0, shot_id, bodies, out);
+  }
+  zmth::pop();
 }
 
 // Flame size against the body (the October exhaust's proportions, tuned with
@@ -242,8 +291,7 @@ void collect_missile_exhausts(std::vector<platform::MissileExhaust>& out) {
       if (shot->state != 1) continue;  // 0: being removed, 2: a dormant mine
       // The pool slot names the shot; the renderer keeps ids stable over frames.
       const uint64_t shot_id = static_cast<uint64_t>(shot - weapons.pool.data()) + 1;
-      std::size_t bodies = 0;
-      collect_bodies(static_cast<zcls::Node*>(shot->node), 0, shot_id, bodies, out);
+      collect_shot(static_cast<zcls::Node*>(shot->node), shot_id, out);
     }
   }
 }
@@ -267,9 +315,28 @@ uint8_t classify_puffer(const zmod::Puffer* puffer) {
   return zmod::kPuffTagNone;
 }
 
+namespace {
+// The exhaust is ours, not the original game's: whatever floating-point flags
+// its arithmetic raises are put back before the game's render carries on
+// (the same guard as gmod_geometry.cpp's PreserveFloat).
+class PreserveFloat {
+ public:
+  PreserveFloat() {
+    if (std::fegetenv(&saved_) != 0) throw std::runtime_error("Cannot preserve missile exhaust FP state");
+  }
+  ~PreserveFloat() { std::fesetenv(&saved_); }
+  PreserveFloat(const PreserveFloat&) = delete;
+  PreserveFloat& operator=(const PreserveFloat&) = delete;
+
+ private:
+  std::fenv_t saved_;
+};
+}  // namespace
+
 void draw_missile_exhausts() {
   platform::Render3D* renderer = zvid::render3d();
   if (!renderer || !renderer->wants_missile_exhaust()) return;
+  const PreserveFloat preserve_float;
   static std::vector<platform::MissileExhaust> bodies;
   collect_missile_exhausts(bodies);
   if (!bodies.empty()) {
@@ -300,6 +367,9 @@ void draw_missile_exhausts() {
       }
     }
   }
+  // Bind the view being drawn, so the renderer can tell the zoom view's list
+  // from the main view's (only the main view feeds the nozzle lights).
+  const zvid::ProducerBindingScope producer_view(renderer);
   renderer->missile_exhausts(bodies.data(), bodies.size());
 }
 

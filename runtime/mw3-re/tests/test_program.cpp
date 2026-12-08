@@ -13939,12 +13939,12 @@ TEST(missile_exhaust_rocket_keys) {
 }
 
 // Ours (#895): while the LRMs fly, each flying body has a record whose flame
-// axis points back along its flight (the body as drawn), and none is left
-// once they have all hit.
+// axis points back along its flight and whose nozzle is at the shot (the body
+// as drawn, in world space), and none is left once they have all hit.
 TEST(mission_c1m1_lrm_bodies_listed_while_flying) {
   if (!have_game()) return;
   int frames_listed = 0, last_listed = -1, last_frame = 0;
-  float worst_alignment = 1.0f;
+  float worst_alignment = 1.0f, worst_offset = 0.0f;
   std::vector<platform::MissileExhaust> bodies;
   lrm_after_lock(true, [&](int frame) {
     last_frame = frame;
@@ -13962,17 +13962,33 @@ TEST(mission_c1m1_lrm_bodies_listed_while_flying) {
           const float alignment = -(body.axis[0] * shot->direction.x + body.axis[1] * shot->direction.y +
                                     body.axis[2] * shot->direction.z);
           worst_alignment = std::min(worst_alignment, alignment);
+          // The nozzle is near the shot's simulated position, this step's
+          // start or end (the drawn pose is blended between them), not at the
+          // model's own origin.
+          const float ends[2][3] = {{shot->position.x, shot->position.y, shot->position.z},
+                                    {shot->next_position.x, shot->next_position.y,
+                                     shot->next_position.z}};
+          float offset = 1e30f;
+          for (const auto& end : ends) {
+            float squared = 0.0f;
+            for (int axis = 0; axis < 3; ++axis)
+              squared += (body.nozzle[axis] - end[axis]) * (body.nozzle[axis] - end[axis]);
+            offset = std::min(offset, std::sqrt(squared));
+          }
+          worst_offset = std::max(worst_offset, offset);
           // Only the missile itself, not the round mesh beside it in the model.
           EXPECT(body.length >= 4.0f * body.radius && body.radius < 0.2f);
         }
       }
     }
   });
-  std::printf("  lrm bodies: listed on %d frames, last on %d of %d; worst axis alignment %.4f\n",
-              frames_listed, last_listed, last_frame, worst_alignment);
+  std::printf("  lrm bodies: listed on %d frames, last on %d of %d; worst axis alignment %.4f; "
+              "worst nozzle offset %.3f\n",
+              frames_listed, last_listed, last_frame, worst_alignment, worst_offset);
   EXPECT(frames_listed > 10);
   EXPECT(last_listed > 0 && last_listed < last_frame - 30);  // all gone well before the run ends
   EXPECT(worst_alignment > 0.9f);
+  EXPECT(worst_offset < 12.0f);
 }
 
 // Ours (#485): a mission polls input once per 1/30 s step, so a drawn frame
