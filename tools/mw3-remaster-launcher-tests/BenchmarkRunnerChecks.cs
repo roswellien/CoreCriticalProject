@@ -49,7 +49,8 @@ internal static class BenchmarkRunnerChecks
             ["dependencies"] = new JsonArray(), ["files"] = pins,
             ["provenance"] = new JsonObject { ["source_commit"] = new string('a', 40),
                 ["build_id"] = "authored-build", ["builder"] = "fixture" },
-            ["capabilities"] = new JsonObject { ["mech-normal-maps"] = new JsonArray(1) }
+            ["capabilities"] = new JsonObject { ["mech-normal-maps"] = new JsonArray(1),
+                ["missile-exhaust"] = new JsonArray(1) }
         };
         File.WriteAllText(Path.Combine(runtime, "runtime.json"), descriptor.ToJsonString());
         var contract = Mw3ReRuntimeContract.ReadStructure(runtime);
@@ -80,6 +81,7 @@ internal static class BenchmarkRunnerChecks
             Check(!preview.ContainsKey("fog_distance"), "legacy fog setting reached Current mode");
             Check(packs.Length == 0 ? preview["hud_text"] == null : preview["hud_text"]!.GetValue<bool>(),
                 "UI packs must preserve Play HUD text");
+            Check(preview["missile_exhaust"]!.GetValue<bool>(), "Current mode lost Play's missile exhaust choice");
         }
     }
 

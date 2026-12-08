@@ -73,8 +73,8 @@ which must match the requested resolution.
 
 Other per-run overrides are --aa, --af, --draw-distance, --fog-distance,
 --active-packs (comma-separated IDs in priority order), and
---dynamic-lighting, --shadows, --headlights, --water-detail and --cloud-detail
-(each on or off). Sun glare and lamp glows follow Dynamic Lighting. The render
+--dynamic-lighting, --shadows, --headlights, --water-detail, --cloud-detail and
+--missile-exhaust (each on or off). Sun glare and lamp glows follow Dynamic Lighting. The render
 worker, Vulkan WSI, IMMEDIATE presentation, v-sync off and disk cache off are
 benchmark requirements. Updated MW3 Mechs
 takes priority over MW5 on shared chassis. The planner reports pack

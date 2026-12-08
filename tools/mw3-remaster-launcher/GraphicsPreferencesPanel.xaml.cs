@@ -27,6 +27,8 @@ public partial class GraphicsPreferencesPanel : UserControl
             ChkDynamicLighting.IsChecked = settings.DynamicLighting;
             ChkHeadlights.IsChecked = settings.Headlights;
             ChkHeadlights.IsEnabled = settings.DynamicLighting;
+            // Stays enabled without Dynamic Lighting: only the exhaust's ground glow needs it.
+            ChkMissileExhaust.IsChecked = settings.MissileExhaust;
             ChkShadows.IsChecked = settings.Shadows;
             ChkShadows.IsEnabled = settings.DynamicLighting;
             ChkWaterDetail.IsChecked = settings.WaterDetail;
@@ -56,7 +58,7 @@ public partial class GraphicsPreferencesPanel : UserControl
             ChkHeadlights.IsChecked == true, ChkWaterDetail.IsChecked == true,
             ChkCloudDetail.IsChecked == true, ChkLoadCache.IsChecked == true,
             ChkVsync.IsChecked == true, Value(ComboPomQuality), ChkUpscaledCutscenes.IsChecked == true,
-            Value(ComboMechNormalMaps));
+            Value(ComboMechNormalMaps), ChkMissileExhaust.IsChecked == true);
         result.Validate();
         return result;
     }

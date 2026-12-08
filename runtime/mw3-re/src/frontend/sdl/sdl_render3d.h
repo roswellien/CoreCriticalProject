@@ -109,6 +109,9 @@ struct CoreCriticalAssets {
   bool dynamic_lighting_explicit = false, dynamic_lighting = false;
   bool water_detail_explicit = false, water_detail = false;
   bool cloud_detail_explicit = false, cloud_detail = false;
+  // Ours (#895): rocket flames, nozzle lights and shaded trails; on unless a
+  // launcher passes --cc-missile-exhaust 0.
+  bool missile_exhaust_explicit = false, missile_exhaust = true;
   bool effect_lights = false, fixture_lights = false, mech_headlights = false;
   std::string effect_light_catalog, stock_headlights, headlight_bindings;
   bool vsync_explicit = false, vsync = true;
@@ -122,7 +125,7 @@ struct CoreCriticalAssets {
            !hemisphere_explicit && hemisphere && !hemisphere_gains_explicit &&
            hemisphere_sky_gain == 1.f && hemisphere_ground_gain == 1.f &&
            !sun_shadows_explicit && !dynamic_lighting_explicit && !water_detail_explicit &&
-           !cloud_detail_explicit && !effect_lights && !fixture_lights &&
+           !cloud_detail_explicit && !missile_exhaust_explicit && !effect_lights && !fixture_lights &&
            !mech_headlights && effect_light_catalog.empty() &&
            stock_headlights.empty() && headlight_bindings.empty() &&
            !render_thread && !pom && pom_quality == 0 && geometry == "legacy" && !geometry_debug_normals &&

@@ -50,7 +50,7 @@ class InstalledPreparationTests(unittest.TestCase):
             ("prepared-mechs", (1,)), ("mesh-payload", (1, 2, 3, 4, 5, 6, 7)),
             ("normal-map", (1, 2, 3)), ("surface-materials", (1,)),
             ("environment-resources", (1,)), ("c1-height-stream", (1,)), ("hd-movie", (1,)),
-            ("mech-normal-maps", (1,)),
+            ("mech-normal-maps", (1,)), ("missile-exhaust", (1,)),
         ))
         with tempfile.TemporaryDirectory() as temporary:
             old_source = Path(temporary)
@@ -106,6 +106,14 @@ class InstalledPreparationTests(unittest.TestCase):
             (core_critical / "renderer").mkdir()
             (core_critical / "renderer/vk_scene.hpp").write_text("bool prepared_model{};\n", encoding="utf-8")
             self.assertIn(("mech-normal-maps", (1,)), producer._source_capabilities(capable_source))
+            # Missile exhaust needs the option, its parser assignment and the renderer config copy (#895).
+            main_source.write_text(main_source.read_text(encoding="utf-8")
+                                   + "--cc-missile-exhaust\na.cc_assets.missile_exhaust =\n", encoding="utf-8")
+            self.assertNotIn(("missile-exhaust", (1,)), producer._source_capabilities(capable_source))
+            renderer = core_critical / "frame_renderer.cpp"
+            renderer.write_text(renderer.read_text(encoding="utf-8")
+                                + "config.missile_exhaust = true;\n", encoding="utf-8")
+            self.assertIn(("missile-exhaust", (1,)), producer._source_capabilities(capable_source))
 
     def test_photo_capability_requires_parser_and_live_controller_wiring(self):
         import stage_mw3_re_runtime as producer
