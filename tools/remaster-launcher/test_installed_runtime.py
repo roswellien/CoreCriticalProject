@@ -50,7 +50,7 @@ class InstalledPreparationTests(unittest.TestCase):
             ("prepared-mechs", (1,)), ("mesh-payload", (1, 2, 3, 4, 5, 6, 7)),
             ("normal-map", (1, 2, 3)), ("surface-materials", (1,)),
             ("environment-resources", (1,)), ("c1-height-stream", (1,)), ("hd-movie", (1,)),
-            ("mech-normal-maps", (1,)), ("missile-exhaust", (1,)),
+            ("mech-normal-maps", (1,)), ("missile-exhaust", (1,)), ("ui-artwork", (1,)),
         ))
         with tempfile.TemporaryDirectory() as temporary:
             old_source = Path(temporary)
@@ -114,6 +114,17 @@ class InstalledPreparationTests(unittest.TestCase):
             renderer.write_text(renderer.read_text(encoding="utf-8")
                                 + "config.missile_exhaust = true;\n", encoding="utf-8")
             self.assertIn(("missile-exhaust", (1,)), producer._source_capabilities(capable_source))
+            # HUD artwork packs need the option, its parse into the HUD options and the GPU HUD's
+            # load of those roots (#936); the option text alone is not enough.
+            main_source.write_text(main_source.read_text(encoding="utf-8")
+                                   + 'else if (s == "--cc-hud-artwork")\n', encoding="utf-8")
+            self.assertNotIn(("ui-artwork", (1,)), producer._source_capabilities(capable_source))
+            main_source.write_text(main_source.read_text(encoding="utf-8")
+                                   + "a.hud.artwork.emplace_back(argv[++i]);\n", encoding="utf-8")
+            self.assertNotIn(("ui-artwork", (1,)), producer._source_capabilities(capable_source))
+            (sdl / "gpu_hud.cpp").write_text("for (const auto& directory : options.artwork) {\n",
+                                             encoding="utf-8")
+            self.assertIn(("ui-artwork", (1,)), producer._source_capabilities(capable_source))
 
     def test_photo_capability_requires_parser_and_live_controller_wiring(self):
         import stage_mw3_re_runtime as producer

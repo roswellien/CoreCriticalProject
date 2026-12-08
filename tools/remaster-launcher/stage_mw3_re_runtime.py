@@ -648,6 +648,14 @@ def _source_capabilities(source):
             and _file_contains_bytes(main_source, b"a.cc_assets.missile_exhaust =")
             and _file_contains_bytes(renderer_source, b"config.missile_exhaust = ")):
         caps.append(("missile-exhaust", (1,)))
+    # HUD artwork packs (prepared-ui-v1, which the launcher maps to "ui-artwork") reach the runtime
+    # as --cc-hud-artwork roots. Declare it only when main parses them into the HUD options and the
+    # GPU HUD loads those roots (#936); without it the launcher never offers HUD pack updates.
+    hud_source = source / "runtime/mw3-re/src/frontend/sdl/gpu_hud.cpp"
+    if (_file_contains_bytes(main_source, b'"--cc-hud-artwork"')
+            and _file_contains_bytes(main_source, b"a.hud.artwork.emplace_back(")
+            and _file_contains_bytes(hud_source, b"for (const auto& directory : options.artwork)")):
+        caps.append(("ui-artwork", (1,)))
     return tuple(caps)
 
 
