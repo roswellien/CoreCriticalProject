@@ -1307,7 +1307,10 @@ public:
   mw34::display::Samples sample_grid() const {
     return {quality_settings.samples_x, quality_settings.samples_y};
   }
+  enum class WorldPromotionReason { world_phase, other };
   void begin_gameplay_world() {
+    if (world_scale_percent() < 100)
+      reduced_world_phase_ = ReducedWorldPhase::world;
     if (!bridge_config.lens_flare)
       return;
     gameplay_phase_ = GameplayPhase::world;
@@ -1315,19 +1318,26 @@ public:
     reset_zoom_flare_depth();
   }
   void end_gameplay_world() {
+    if (reduced_world_phase_ == ReducedWorldPhase::world) {
+      // Flare-on FXAA stays with the gameplay phase transition below.
+      if (reduced_world_active && !legacy_world_reconstruction_for_test_)
+        finish_world(WorldPromotionReason::world_phase);
+      reduced_world_phase_ = ReducedWorldPhase::after;
+    }
     if (gameplay_phase_ != GameplayPhase::world)
       return;
     gameplay_phase_ = GameplayPhase::hud;
     finish_world();
   }
   void reset_gameplay_world() noexcept {
+    reduced_world_phase_ = ReducedWorldPhase::outside;
     gameplay_phase_ = GameplayPhase::implicit;
     reset_zoom_flare_depth();
   }
   // Called before the performance overlay/presentation if no HUD followed the
   // world.
-  void finish_world() {
-    select_world_target(false, false);
+  void finish_world(WorldPromotionReason promotion_reason = WorldPromotionReason::other) {
+    select_world_target(false, false, promotion_reason);
     if (gameplay_phase_ == GameplayPhase::world ||
         !fxaa_enabled() || !quality_world_dirty || !colorImage.image)
       return;
@@ -1490,8 +1500,8 @@ public:
   // Successful DXGI/WSI presents (including WSI suboptimal) with pending reduced world work.
   // Failed DXGI/WSI presents and world-target destruction discard that pending work.
   std::uint64_t reduced_world_frames{};
-  std::uint64_t reduced_world_scenes{}, world_promotions{}, coverage_scenes{},
-      coverage_draws{};
+  std::uint64_t reduced_world_scenes{}, world_promotions{}, world_phase_promotions{},
+      other_promotions{}, coverage_scenes{}, coverage_draws{};
   unsigned raster_width() const { return rw; }
   unsigned raster_height() const { return rh; }
   // A scene without copy-back is not waited for; the next scene or copy-back
@@ -1891,7 +1901,7 @@ public:
       }
     }
     apply_atmosphere(s, lighting_settings);
-    capture_range_backdrops(s, upload_in);
+    capture_range_backdrops(s, upload_in, readback_out);
     if (can_reconstruct_world(s, upload_in, readback_out))
       render_reconstructed_world(s);
     else
@@ -1919,8 +1929,9 @@ private:
     if (s.width != width || s.height != height || scale_req != scale ||
         s.frontend_canvas != target_frontend)
       target(s.width, s.height, s.frontend_canvas);
-    if (!recording_backdrop && worldColor.image &&
-        reconstruction_stage == ReconstructionStage::normal) {
+    const bool select_scene_target = !recording_backdrop && worldColor.image &&
+        reconstruction_stage == ReconstructionStage::normal;
+    if (select_scene_target && legacy_world_reconstruction_for_test_) {
       // A depth-only frame may retain full-resolution HUD color. Reduce
       // only when a full color clear replaces every retained pixel.
       const auto cleared = leading_full_clear(s);
@@ -1942,9 +1953,21 @@ private:
       // submission proves a complete color replacement with a clear.
       if (s.hud || s.guest_surface_write || readback_out || s.frontend_canvas ||
           (upload_in && !restart))
-        select_world_target(false, false);
+        select_world_target(false, false, WorldPromotionReason::other);
       else if (restart)
-        select_world_target(true, upload_in);
+        select_world_target(true, upload_in, WorldPromotionReason::other);
+      settle();
+    } else if (select_scene_target) {
+      const bool inside_gameplay_world = reduced_world_phase_ == ReducedWorldPhase::world;
+      const bool must_use_output_target =
+          !inside_gameplay_world || s.guest_surface_write || readback_out || s.frontend_canvas;
+      const bool starts_reduced_world = !must_use_output_target && (leading_full_clear(s) & 1);
+      if (must_use_output_target) {
+        select_world_target(false, false, WorldPromotionReason::other);
+      } else if (starts_reduced_world) {
+        quality_world_dirty = false;
+        select_world_target(true, upload_in, WorldPromotionReason::other);
+      }
       settle();
     }
     if (upload_in)
@@ -2698,7 +2721,10 @@ private:
     }
     in_attachment_layout = true;
     // Apply world AA before the first HUD pass so text and overlays stay sharp.
-    if (gameplay_phase_ == GameplayPhase::implicit &&
+    const bool defer_reduced_world_fxaa =
+        !legacy_world_reconstruction_for_test_ && worldColor.image &&
+        reduced_world_phase_ == ReducedWorldPhase::world;
+    if (gameplay_phase_ == GameplayPhase::implicit && !defer_reduced_world_fxaa &&
         (s.hud || (s.guest_surface_write && worldColor.image)) &&
         quality_world_dirty && fxaa_enabled())
       record_fxaa();
@@ -4110,6 +4136,10 @@ private:
   bool quality_world_dirty{};
   enum class GameplayPhase { implicit, world, hud };
   GameplayPhase gameplay_phase_{GameplayPhase::implicit};
+  // Keep reduced targets separate: gameplay_phase_ is gated on the lens flare
+  // and also controls FXAA at 100% world scale.
+  enum class ReducedWorldPhase { outside, world, after };
+  ReducedWorldPhase reduced_world_phase_{ReducedWorldPhase::outside};
   // Render scale (lazy residency on the presenter device): the target images
   // are rw x rh = round(width/height * scale); guest-resolution staging images
   // (colorLo/depthLo) carry uploads and copy-backs through blits. scale_req is
@@ -7137,10 +7167,13 @@ private:
         world_promotions || coverage_scenes) {
       MW3_LOG(I,
                    "World resolution: reduced frames %llu, reduced scenes %llu, "
-                   "promotions %llu, coverage replays %llu\n",
+                   "promotions %llu, world-phase promotions %llu, other promotions %llu, "
+                   "coverage replays %llu\n",
                    (unsigned long long)reduced_world_frames,
                    (unsigned long long)reduced_world_scenes,
                    (unsigned long long)world_promotions,
+                   (unsigned long long)world_phase_promotions,
+                   (unsigned long long)other_promotions,
                    (unsigned long long)coverage_scenes);
     }
     destroy_world_target();

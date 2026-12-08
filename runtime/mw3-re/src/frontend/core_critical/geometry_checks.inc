@@ -178,6 +178,128 @@ void check_model_sky_eye() {
             "A degenerate model transform produced a haze eye");
 }
 
+std::pair<mw34::vkscene::Scene, mw34::vkscene::Draw> make_world_visibility_fixture() {
+    namespace vk = mw34::vkscene;
+    constexpr unsigned width = 640, height = 480;
+    vk::Scene scene{};
+    scene.width = width;
+    scene.height = height;
+    scene.has_depth = true;
+    scene.color.assign(width * height, 0x001f);
+    scene.depth.resize(width * height);
+    vk::Draw draw{};
+    draw.count = 6;
+    draw.texture = -1;
+    draw.key = {0, 5, 6, 1, 7, 1, 1, 0};
+    draw.push.target[0] = width;
+    draw.push.target[1] = height;
+    draw.push.target[2] = .5f;
+    draw.push.mode[0] = 2;
+    draw.push.mode[1] = draw.push.mode[2] = 2;
+    draw.scissor = {{0,0}, {width,height}};
+    auto& view = draw.producer_view;
+    view.present = true;
+    view.purpose = ::platform::ProducerPurpose::MainWorld;
+    view.canvas_available = true;
+    view.canvas = {0, 0, width, height};
+    return {std::move(scene), std::move(draw)};
+}
+
+void check_gameplay_world_promotion() {
+    namespace vk = mw34::vkscene;
+    using Purpose = ::platform::ProducerPurpose;
+    constexpr unsigned width = 640, height = 480;
+    const auto make_scene = [&](Purpose purpose, bool full_clear) {
+        auto [scene, draw] = make_world_visibility_fixture();
+        if (full_clear) {
+            scene.clears.push_back({3, {0, 0, 0, 1}, 0, {{{0, 0}, {width, height}}}});
+            scene.order.push_back({true, 0});
+        }
+        auto& view = draw.producer_view;
+        view.purpose = purpose;
+        view.projection.near_z = 8;
+        view.projection.fx_near = view.projection.fy_near = 100000.f;
+        view.projection.cx = width * .5f;
+        view.projection.cy = height * .5f;
+        if (purpose == Purpose::WorldZoom) {
+            view.camera_rect_available = true;
+            view.camera_rect = {int(width/4), int(height/4), int(width/2), int(height/2)};
+            draw.scissor = {{int(width/4), int(height/4)}, {width/2, height/2}};
+        }
+        const auto vertex = [](float x, float y, float rhw) {
+            return ::platform::TLVertex{x, y, 8.f / 1150.f, rhw, 0xffff0000, 0, 0, 0};
+        };
+        const ::platform::TLVertex vertices[]{vertex(-1,-1,.4f), vertex(width,-1,.8f),
+                vertex(width,height,.25f), vertex(-1,-1,.4f), vertex(width,height,.25f),
+                vertex(-1,height,.5f)};
+        const auto *bytes = reinterpret_cast<const unsigned char *>(vertices);
+        scene.vertices.assign(bytes, bytes + sizeof(vertices));
+        scene.draws.push_back(draw);
+        scene.order.push_back({false, 0});
+        return scene;
+    };
+    const auto counters = [](const vk::Renderer &renderer) {
+        return std::array<std::uint64_t, 5>{renderer.reduced_world_scenes, renderer.world_promotions,
+            renderer.world_phase_promotions, renderer.other_promotions, renderer.coverage_scenes};
+    };
+    for (bool lens_flare : {false, true}) {
+        const std::string suffix = lens_flare ? " (lens flare on)" : " (lens flare off)";
+        const auto require_case = [&](bool passed, const char *message) {
+            require(passed, (std::string(message) + suffix).c_str());
+        };
+        cc_mw3_re::RendererBridgeConfig config;
+        config.draw_distance = 1600;
+        config.remaster_width = width;
+        config.remaster_height = height;
+        config.world_scale_percent = 75;
+        // The bridge flag also requests sampled depth, as in the flare fixture.
+        config.lens_flare = lens_flare;
+        vk::Renderer renderer(vk::Renderer::ColorTarget::rgba8, {}, {1,1,1,true},
+                              false, {}, false, config);
+        auto [backdrop, backdrop_draw] = make_world_visibility_fixture();
+        renderer.render(backdrop, true, false);
+        const auto before = counters(renderer);
+        const auto fxaa_before = renderer.fxaa_passes;
+        renderer.begin_gameplay_world();
+        auto main_world = make_scene(Purpose::MainWorld, true);
+        renderer.render(main_world, false, false);
+        auto zoom = make_scene(Purpose::WorldZoom, false);
+        renderer.render(zoom, false, false);
+        renderer.end_gameplay_world();
+        const auto after_end = counters(renderer);
+        const auto fxaa_after_end = renderer.fxaa_passes;
+        auto hud = make_scene(Purpose::Original, false);
+        hud.hud = true;
+        renderer.render(hud, false, false);
+        renderer.end_gameplay_world();
+        require_case(counters(renderer) == after_end && renderer.fxaa_passes == fxaa_after_end,
+                     "Gameplay world was not promoted exactly once");
+        renderer.reset_gameplay_world();
+        require_case(renderer.reduced_world_scenes == before[0] + 2 &&
+                     renderer.world_promotions == before[1] + 1 &&
+                     renderer.world_phase_promotions == before[2] + 1 &&
+                     renderer.other_promotions == before[3] &&
+                     renderer.coverage_scenes == before[4] &&
+                     renderer.fxaa_passes == fxaa_before + 1,
+                     "Gameplay world was not promoted exactly once");
+
+        const auto after_world = counters(renderer);
+        auto panel = make_scene(Purpose::WorldZoom, false);
+        renderer.render(panel, false, false);
+        require_case(counters(renderer) == after_world,
+                     "A view after the gameplay world used the reduced target");
+
+        vk::Renderer outside(vk::Renderer::ColorTarget::rgba8, {}, {1,1,1,true},
+                             false, {}, false, config);
+        outside.render(backdrop, true, false);
+        const auto before_outside = counters(outside);
+        auto unbounded_world = make_scene(Purpose::MainWorld, true);
+        outside.render(unbounded_world, false, false);
+        require_case(counters(outside) == before_outside,
+                     "World drawn outside the gameplay boundary used the reduced target");
+    }
+}
+
 // Each scene samples a small patch around the given sightline. Reversed
 // depth represents forward depth; deliberately unrelated texture RHWs prove
 // the range test uses the position, including on legacy clip-fallback TL.
@@ -210,27 +332,13 @@ void check_radial_world_visibility() {
         if (scale < 100)
             renderer.set_legacy_world_reconstruction_for_test(true);
         auto sample = [&](float radius, float angle, Sample sample = Sample::world) {
-            vk::Scene scene{};
-            scene.width = width;
-            scene.height = height;
-            scene.has_depth = true;
-            scene.color.assign(width * height, 0x001f);
-            scene.depth.resize(width * height);
+            auto [scene, draw] = make_world_visibility_fixture();
             if (sample == Sample::zoom)
                 for (std::size_t i = 0; i < scene.color.size(); ++i)
                     scene.color[i] = i % width < width/2 ? 0x07e0 : 0x001f;
             // Start with a resident backdrop. A subsequent opaque batch
             // exercises the actual high-resolution coverage replay at 75%.
             renderer.render(scene, true, false);
-            vk::Draw draw{};
-            draw.count = 6;
-            draw.texture = -1;
-            draw.key = {0, 5, 6, 1, 7, 1, 1, 0};
-            draw.push.target[0] = width;
-            draw.push.target[1] = height;
-            draw.push.target[2] = .5f;
-            draw.push.mode[0] = 2;
-            draw.push.mode[1] = draw.push.mode[2] = 2;
             if (sample == Sample::tinted || sample == Sample::tinted_textured_diffuse_alpha ||
                 sample == Sample::tinted_textured) {
                 draw.push.mode[0] |= 128U | 32U;
@@ -251,14 +359,9 @@ void check_radial_world_visibility() {
                 scene.textures.push_back(vk::TextureRef{1, 1, 2, 2, vk::TexFormat::rgba8888, {},
                     {0xffffffffU, 0x00ffffffU, 0xffffffffU, 0x00ffffffU}});
             }
-            draw.scissor = {{0,0}, {width,height}};
             draw.native_sky = sample == Sample::sky;
             draw.sky = sample == Sample::haze ? 3 : 0;
             auto& view = draw.producer_view;
-            view.present = true;
-            view.purpose = ::platform::ProducerPurpose::MainWorld;
-            view.canvas_available = true;
-            view.canvas = {0, 0, width, height};
             if (sample == Sample::zoom) {
                 view.purpose = ::platform::ProducerPurpose::WorldZoom;
                 view.camera_rect_available = true;
@@ -414,6 +517,7 @@ void check_radial_world_visibility() {
         renderer.render(resized);
         sample(1000, 0, Sample::layered);  // Recreate both the guest and private targets.
     }
+    check_gameplay_world_promotion();
 }
 
 // Exercise the actual model submission boundary, including the reference TL

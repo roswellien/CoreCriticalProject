@@ -119,11 +119,19 @@ bool copy_zoom_backdrop(const Scene &scene, bool upload) {
     }
     if (!opaque)
         return false;
-    select_world_target(false, false);
+    // The zoom window belongs to the same internal-resolution world image.
+    // Promoting here would end the reduced phase before its scene is drawn.
+    const bool copy_reduced_world = !legacy_world_reconstruction_for_test_ &&
+        reduced_world_phase_ == ReducedWorldPhase::world && reduced_world_active;
+    if (!copy_reduced_world)
+        select_world_target(false, false);
     settle();
+    const auto rect = scaled(r);
+    // A nonempty guest scissor can collapse when both edges round to one pixel.
+    if (copy_reduced_world && (!rect.extent.width || !rect.extent.height))
+        return false;
     ensure_range_backdrop(1, false);
     auto &sky = range_backdrops[1];
-    const auto rect = scaled(r);
     check(f.vkResetCommandPool(device, commandPool, 0), "reset zoom backdrop pool");
     VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
@@ -213,12 +221,22 @@ void replay_backdrop(Scene &original, RangeBackdrop &destination,
     render_scene(capture, false, false);
 }
 
-void capture_range_backdrops(Scene &original, bool upload) {
+void capture_range_backdrops(Scene &original, bool upload, bool readback) {
     for (auto &sky : range_backdrops)
         sky.view = {};
     if (!rgba || original.hud || original.frontend_canvas || original.guest_surface_write ||
         original.pom_diagnostic_mode)
         return;
+    // Capture the main sky at the size render_scene will use. Otherwise each
+    // frame's output-sized main capture and reduced zoom copy destroy each
+    // other's backdrops through ensure_range_backdrop's shared size check.
+    if (!legacy_world_reconstruction_for_test_ && worldColor.image &&
+        reduced_world_phase_ == ReducedWorldPhase::world && !readback &&
+        (leading_full_clear(original) & 1)) {
+        quality_world_dirty = false;
+        select_world_target(true, upload);
+        settle();
+    }
     if (copy_zoom_backdrop(original, upload))
         return;
     // Range color needs an unambiguous background for the packet.

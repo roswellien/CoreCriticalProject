@@ -1963,8 +1963,9 @@ public:
   }
 
   void begin_gameplay_world() override {
-    // Only flare composition needs to defer implicit FXAA past the tint.
-    if (!bridge_config_.lens_flare)
+    // Reduced world rendering needs the boundary in every lighting mode.
+    // At 100% only flare composition defers implicit FXAA past the tint.
+    if (!bridge_config_.lens_flare && bridge_config_.world_scale_percent >= 100)
       return;
     require_producer_live();
     // A scene reset retires the backend at the next extent check.
@@ -1979,14 +1980,15 @@ public:
     if (!gameplay_frame_ || producer_failed_)
       return;
     // Spectator frames may skip camera_draw_flares entirely.
-    draw_pending_lens_flares();
+    if (bridge_config_.lens_flare)
+      draw_pending_lens_flares();
     flush();
     complete_local_light_packets();
     submit_renderer_step([this] { renderer_->end_gameplay_world(); });
   }
 
   void capture_zoom_flare_depth(bool before_zoom, const ::platform::ProducerRect &rect) override {
-    if (!gameplay_frame_ || !pending_flare_view_ || producer_failed_ ||
+    if (!bridge_config_.lens_flare || !gameplay_frame_ || !pending_flare_view_ || producer_failed_ ||
         rect.width <= 0 || rect.height <= 0)
       return;
     const auto &canvas = pending_flare_view_->view.canvas;

@@ -31,7 +31,8 @@ static bool uses_world_range(const Scene &scene, const Draw &draw) {
 // path.
 bool can_reconstruct_world(const Scene &scene, bool upload,
                            bool readback) const {
-  return worldColor.image && !scene.hud && !scene.guest_surface_write &&
+  return legacy_world_reconstruction_for_test_ &&
+         worldColor.image && !scene.hud && !scene.guest_surface_write &&
          !scene.frontend_canvas && !upload && !readback &&
          !scene.draws.empty() && !(leading_full_clear(scene) & 1) &&
          std::any_of(scene.order.begin(), scene.order.end(),
@@ -159,7 +160,7 @@ void render_opaque_world_batch(Scene &scene) {
     }
   } reset{*this};
   reconstruction_stage = ReconstructionStage::shading;
-  select_world_target(true, false);
+  select_world_target(true, false, WorldPromotionReason::other);
   render_scene(scene, false, false);
   settle();
   reconstruct_world_color();
@@ -191,7 +192,7 @@ void reconstruct_world_color() {
   const auto shaded_width = rw, shaded_height = rh;
   // No promotion copy: keep the old output color and precise output depth.
   // The original geometry/depth operations will update those during replay.
-  select_world_target(false, true);
+  select_world_target(false, true, WorldPromotionReason::other);
   barrier(reconstructedColor.image, VK_IMAGE_LAYOUT_UNDEFINED,
           VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0, VK_ACCESS_TRANSFER_WRITE_BIT,
           VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
@@ -355,7 +356,8 @@ void create_world_target() {
                "World resolution: internal %ux%u, output %ux%u, guest %ux%u\n",
                alternate_width, alternate_height, rw, rh, width, height);
 }
-void select_world_target(bool reduced, bool discard) {
+void select_world_target(bool reduced, bool discard,
+                         WorldPromotionReason promotion_reason = WorldPromotionReason::other) {
   if (!worldColor.image || reduced == reduced_world_active)
     return;
   settle();
@@ -424,6 +426,11 @@ void select_world_target(bool reduced, bool discard) {
   scale_x = float(rw) / float(width);
   in_attachment_layout = false;
   reduced_world_active = reduced;
-  if (!reduced)
+  if (!reduced) {
     ++world_promotions;
+    if (promotion_reason == WorldPromotionReason::world_phase)
+      ++world_phase_promotions;
+    else
+      ++other_promotions;
+  }
 }
