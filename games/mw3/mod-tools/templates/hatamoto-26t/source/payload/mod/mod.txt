@@ -1,0 +1,3 @@
+name=Hatamoto-Chi HTM-26T
+for=mw3 1.2
+mech=hatamoto tech=sphere mass=80 class=assault model=hatamoto title=Hatamoto-Chi HTM-26T

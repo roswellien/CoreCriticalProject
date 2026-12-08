@@ -20,6 +20,8 @@ struct PreparedBatchDraw {
     const ::platform::prepared::Image *texture{};
     std::shared_ptr<const ::platform::prepared::Textures> texture_owner;
     const ::platform::prepared::NormalImage *normal{};
+    // Skin albedo and normals share one decoded cache allocation.
+    std::shared_ptr<const ::platform::prepared::Textures> normal_owner;
     const ::mw34::materials::SurfaceMaterialRecord *surface_material{};
     std::shared_ptr<const ::mw34::materials::HeightBinding> height_binding;
     ::platform::prepared::Matrix camera{}, world{};
@@ -62,7 +64,9 @@ class PreparedModels {
     const ::platform::prepared::Image *named_texture(const char *name) const;
     PreparedTextureResources
     resources_for_assets(const std::vector<std::string> &source_assets) const;
-    // Also used by a future mission preloader; draw uses the identical cache.
+    // Mission preload and draw share the decoded visual and its ownership.
+    std::shared_ptr<const PreparedSkinVisual>
+    resolve_skin_visual(const std::string &source_asset, int32_t index) const;
     std::shared_ptr<const ::platform::prepared::Textures>
     resolve_skin(const std::string &source_asset, int32_t index) const;
     void clear_skin_cache() const {
@@ -92,6 +96,7 @@ class PreparedModels {
         mutable std::set<int32_t> logged_skins;
         std::map<int32_t, std::string> skins;
         std::map<int32_t, std::shared_ptr<const ::platform::prepared::PackFileSet>> skin_sources;
+        std::map<int32_t, std::string> skin_normals;
         mutable std::set<int32_t> failed_skins;
         ::platform::prepared::Mesh mesh;
         ::platform::prepared::Textures textures;

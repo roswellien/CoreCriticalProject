@@ -211,6 +211,31 @@ const auto contract_regression = [&] {
         messages.front().find("(visuals.txt:1)") != std::string::npos;
     require(one_problem && unknown, "Contract 2: broken pack must log its own problem once; absent "
                                     "pack must use pack-visuals-unknown once");
+    // A valid manifest whose gameplay mod.txt would not load: the content report clears the
+    // source's `used` and the HUD selection leaves it out, so model/skin registration must
+    // also skip it, name it once and let the next listed pack win.
+    {
+        auto document = write_pack("gameplay-broken", Json::array({model}));
+        const std::string broken_text = "version=1.0\n";
+        std::ofstream(directory / "gameplay-broken/gameplay/mod.txt", std::ios::binary)
+            << broken_text;
+        platform::integrity::Sha256 sha;
+        sha.update(broken_text.data(), broken_text.size());
+        document["files"]["gameplay/mod.txt"] = {{"sha256", sha.hex()},
+                                                 {"bytes", broken_text.size()}};
+        std::ofstream(directory / "gameplay-broken/pack.json") << document.dump();
+    }
+    messages.clear();
+    sdlfe::CoreCriticalAssets gameplay_fallback;
+    register_selected_pack_visuals(directory.string(), {"gameplay-broken", "order-second"}, {},
+                                   gameplay_fallback, messages);
+    require(gameplay_fallback.models.size() == 1 &&
+                gameplay_fallback.models.front().mesh ==
+                    (directory / "order-second/model.mesh").generic_string() &&
+                messages.size() == 1 &&
+                log_count(messages, "mod-invalid: Pack visuals gameplay-broken: skipped; its "
+                                    "gameplay payload would not load") == 1,
+            "A pack whose gameplay mod.txt would not load was registered or not named");
     for (const int schema : {0, 1, 2, 3, 4}) {
         const std::string id = "classification-" + std::to_string(schema);
         auto document = write_pack(id, Json::array({model}));

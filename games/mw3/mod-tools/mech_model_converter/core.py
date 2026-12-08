@@ -378,6 +378,32 @@ def _owner(index, bones):
     raise ConversionError(f"bone {label} has no owning control")
 
 
+def write_textures(materials, used, base, bindings, *, glb=None, budget=None, originals=None):
+    """Encode BWTEX1 with explicit batch order, sharing the converter's RGB565 writer.
+
+    Legacy cache tags are opaque. Preserve their entire original image record
+    only when name, dimensions and packed pixels are unchanged.
+    """
+    require(0 < len(bindings) <= 256, "textures", "invalid batch count")
+    require(
+        all(type(i) is int and 0 <= i < len(used) for i in bindings),
+        "textures",
+        "invalid material binding",
+    )
+    images = _textures(materials, used, Path(base), glb, budget)
+    if originals is not None:
+        require(len(originals) == len(images), "textures", "original material count mismatch")
+        for index, (image, original) in enumerate(zip(images, originals)):
+            if image[:40] == original[:40] and image[48:] == original[48:]:
+                images[index] = original
+    return (
+        b"BWTEX1\0\0"
+        + struct.pack("<II", len(bindings), len(images))
+        + struct.pack(f"<{len(bindings)}I", *bindings)
+        + b"".join(images)
+    )
+
+
 def _lod(project, lod, scene, base, glb, budget=None):
     context = f"LOD {lod}"
     fields(scene, ["version", "objects"], [], context)
@@ -494,7 +520,14 @@ def _lod(project, lod, scene, base, glb, budget=None):
             visibility = part["visibility"][control]
             if determinant < 0:
                 corners[1], corners[2] = corners[2], corners[1]
-            grouped[control, visibility, material].extend(corners)
+            # A uniform triangle needs only one donor transform. Keep exact bone
+            # identity (not just its native owner) so articulated child parts
+            # retain their motion. Only genuine cross-bone seams need the CPU
+            # deformation stream; marking every batch mixed disables GPU geometry.
+            triangle_bone = corners[0][0]
+            if any(index != triangle_bone for index, _ in corners):
+                triangle_bone = 0xFFFFFFFF
+            grouped[control, visibility, material, triangle_bone].extend(corners)
             require(
                 sum((len(v) + MAX_CORNERS - 1) // MAX_CORNERS for v in grouped.values())
                 <= MAX_BATCHES,
@@ -544,19 +577,24 @@ def _lod(project, lod, scene, base, glb, budget=None):
         )
     for reference in references:
         mesh.extend(_field(reference["name"]) + struct.pack("<16d", *reference["rest"]))
-    for (owner, visibility, material), corners in batches:
+    for (owner, visibility, material, donor_bone), corners in batches:
         mesh.extend(
             _field(owner)
             + _field(visibility)
-            + struct.pack("<III", 0xFFFFFFFF, len(corners), 0xFFFFFFFF)
+            + struct.pack("<III", donor_bone, len(corners), 0xFFFFFFFF)
         )
         mesh.extend(b"".join(packed for _, packed in corners))
-        mesh.extend(struct.pack(f"<{len(corners)}I", *(index for index, _ in corners)))
+        if donor_bone == 0xFFFFFFFF:
+            mesh.extend(struct.pack(f"<{len(corners)}I", *(index for index, _ in corners)))
     used = sorted({key[2] for key, _ in batches})
-    images = _textures(project["materials"], used, base, glb, budget)
-    textures = bytearray(b"BWTEX1\0\0" + struct.pack("<II", len(batches), len(images)))
-    textures.extend(struct.pack(f"<{len(batches)}I", *(used.index(key[2]) for key, _ in batches)))
-    textures.extend(b"".join(images))
+    textures = write_textures(
+        project["materials"],
+        used,
+        base,
+        [used.index(key[2]) for key, _ in batches],
+        glb=glb,
+        budget=budget,
+    )
     require(
         len(mesh) <= 512 * 1024 * 1024 and len(textures) <= 512 * 1024 * 1024,
         context,

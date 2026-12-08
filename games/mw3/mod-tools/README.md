@@ -9,6 +9,7 @@ Home for MechWarrior 3 modding tools built on the native recompilation (`MW34Rec
 | [Map and mission editor plan](map-mission-editor-plan.md) | Architectural roadmap, 2026-10-17 | Long-term staged plan from viewer to full mission scripting and terrain sculpting |
 | [Pack builder](pack_builder.py) | **Working**, 2026-11-27 | Turns a folder of authored content into a schema 3 `.mw3pack`; see [Build a pack](#build-a-pack) |
 | [Pack checker](pack_checker.py) | **Working**, 2026-11-28 | Runs the contract 1 check, then shows the runtime's content report on the pack; see [Check a pack](#check-a-pack) |
+| [Skin builder](skin_builder.py) | **CLI core** | Paint templates, validated PNG import, schema 3 skin builds and versioned updates; see [Paint a mech skin](#paint-a-mech-skin) |
 
 ## Quick Start: Launching the Editor
 
@@ -100,6 +101,21 @@ line), 1 the pack has errors, 2 the check itself could not run. With no `--runti
 only the contract 1 check runs and the output says plainly that the game was not
 asked.
 
+For packs with explicit stock sharing, supply both runtime and installation:
+these inputs also reach the native stock-share validation stage. The temporary
+profile enables the pack's gameplay for Instant Action, matching fresh launcher
+installation, so a new mech's own HD target can resolve. No player tick files
+are edited. Runtime validation remains required for these packs.
+
+For the complete Hatamoto authoring process and metadata-only template, see the
+[draft new-mech chapter](../../../docs/packs/guide-new-mech-hatamoto.md).
+`build_mech_base.py` exports the matching prepared LOD into an existing native
+controller with full-RGB face paint and a stock-sized per-LOD triangle budget. It splits geometry
+to respect the native shadow renderer's 1,024-vertex workspace. It does not
+change controls or animation. `prepare_mech_normals.py` creates BWNRM2 from an
+explicit material-to-map recipe, with separate per-map slope strength and
+disabled-material bindings. Both require native admission and live validation.
+
 The checker treats the pack as untrusted and the runtime you name as trusted: it is
 your own `mw3` executable. A runtime that misbehaves — keeps writing until the time
 limit, or leaves a child process running — is not something the checker defends
@@ -118,6 +134,80 @@ runs a real mw3 executable:
 
 ```powershell
 python -m unittest discover -s games/mw3/mod-tools/tests -p "test_pack_checker.py"
+```
+
+## Paint a mech skin
+
+The Python CLI is independent of Mech Studio's future UI. It uses the converter's
+existing Pillow dependency and BWTEX1 writer. Inputs are read-only; each command
+requires a fresh output directory and publishes it only after success.
+
+```powershell
+python games/mw3/mod-tools/skin_builder.py export-template my-mech.mw3pack --target mech-model:walker --output local/walker-paint
+python games/mw3/mod-tools/skin_builder.py import local/walker-paint/skin-project.json --target mech-model:walker --output local/walker-import
+python games/mw3/mod-tools/skin_builder.py build local/walker-paint/skin-project.json --target mech-model:walker --name "Blue Steel" --pack-id walker-blue --output local/walker-blue
+python games/mw3/mod-tools/skin_builder.py list local/walker-blue/packs/walker-blue-1.0.0.mw3pack
+python games/mw3/mod-tools/skin_builder.py update local/walker-paint/skin-project.json --pack local/walker-blue/packs/walker-blue-1.0.0.mw3pack --pack-source my-mech.mw3pack --target mech-model:walker --name "Blue Steel" --output local/walker-blue-v2
+```
+
+`export-template` accepts an archive, pack folder, or library folder containing
+one model provider for the target. Ambiguous providers are refused. `--skin NAME`
+exports an existing skin from that provider. For stock prepared HD resources,
+omit the source and supply `--mesh0`, `--textures0`, `--mesh1`, `--textures1`.
+The existing prepared reader supports BWMESH1 through BWMESH7, including BWMESH4.
+The target is the base **model** name, which variants can share.
+
+Paint `lod0-00.png`, etc., retaining their names. Each LOD exports every material,
+its transparent `*-uv.png` overlay (primary UV tile), and a pinned source texture
+in `skin-project.json`. Keep the source files: unchanged pixels preserve legacy
+cache tags, giving byte-identical BWTEX1 on re-import. Paint images must be PNG,
+RGB or fully opaque RGBA, at their original size; palette, grayscale and transparent
+images are refused. LOD 0 must be complete. A missing LOD 1 image, or an untouched
+exported LOD 1 when LOD 0 changed, is generated from the matching LOD 0 material
+using LANCZOS on sRGB channel values at LOD 1's original dimensions. An explicitly
+painted LOD 1 wins. Slot names that differ across LODs require their own images.
+
+`import` writes both BWTEX1 files and a JSON report; `build` runs the same import
+directly from the project. A build writes `source/pack.json`, the skin payload,
+`packs/<id>-<version>.mw3pack`, and reports. The pack builder and checker both run.
+A separate skin pack declares its model provider as a dependency (pack rule 9).
+To add to the model's own pack, use `--pack-source <provider pack/folder>` instead
+of `--pack-id`; the complete source copy preserves other content and bumps the
+patch version. `--version` chooses a higher numeric version explicitly.
+
+The default `--binding per-lod` writes LOD 0 and LOD 1 bindings. `--lod 0` or
+`--lod 1` writes only that LOD and reports `visual-skin-lod-fallback`. `--binding both`
+writes one binding without `lod`, and requires identical encoded textures and
+normals for both LODs; otherwise use per-LOD bindings. Names are exact, case-sensitive,
+1–64 printable ASCII characters without path separators, colons or surrounding
+spaces. Duplicate names on the same target require `update`, which keeps the name,
+bindings and file paths and reports before/after hashes and byte sizes. Existing
+archives are preserved. Numeric major.minor.patch versions increase automatically;
+`--version` can request a larger version. Shared payload paths are refused when
+replacing them could change another binding.
+
+Own-pack builds and updates verify both current model meshes against the project's
+SHA-256 pins. A separate skin pack does not contain its provider's meshes: its
+update requires `--pack-source <current provider pack/folder>` for the same check.
+If either mesh changed, export a new template before building or updating.
+Explicit stock projects have no pack provider to check.
+
+Optional `lod0-00.normal.png` images use the same slot sizes and RGB/RGBA modes.
+Their alpha is preserved, as in the existing normal writer. They carry linear
+OpenGL Y+ normal channels; no colour conversion or Y
+inversion occurs. Missing LOD 1 normals follow LOD 0 with nearest-neighbour
+resampling. Missing maps leave that material unperturbed. Existing BWNRM writers
+produce BWNRM2, or BWSNR2 when that is the provider model's format. Stock explicit
+resources use BWNRM2. Reports mark all per-skin normals as needing issue 809 runtime
+support; this tool does not prove they draw. An update preserves existing normal
+bindings when no normal images are supplied and refuses adding a new normal role.
+Surface-keyed BWSNR2 maps require normal PNGs when their albedo changes, so an
+update cannot silently leave normal bindings keyed to the old paint.
+
+Run the small authored-fixture suite (no game installation):
+
+```powershell
+python -m unittest discover -s games/mw3/mod-tools/tests -p test_skin_builder.py -v
 ```
 
 ## Ground rules for every mod tool

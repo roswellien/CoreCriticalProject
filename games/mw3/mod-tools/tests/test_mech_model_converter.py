@@ -206,10 +206,57 @@ class ConverterTests(unittest.TestCase):
             + len(self.project["rig"]["bones"]) * 196
             + len(self.project["rig"]["references"]) * 160
         )
-        self.assertEqual(struct.unpack_from("<III", raw, start + 64), (0xFFFFFFFF, 3, 0xFFFFFFFF))
+        self.assertEqual(struct.unpack_from("<III", raw, start + 64), (0, 3, 0xFFFFFFFF))
         vertex = struct.unpack_from("<8f", raw, start + 76)
         self.assertAlmostEqual(vertex[2], -1.2, places=6)
-        self.assertEqual(struct.unpack_from("<3I", raw, start + 76 + 96), (0, 0, 0))
+        self.assertEqual(len(raw), start + 76 + 96)
+
+    def test_rigid_triangles_split_by_bone_and_keep_mixed_seams(self):
+        # Two bones can share a native owner but have distinct animated transforms.
+        bone = copy.deepcopy(self.project["rig"]["bones"][0])
+        bone.update(name="armor_child", control="", parent=0)
+        self.project["rig"]["bones"].append(bone)
+        part = self.project["lods"][0]["parts"]["armor"]
+        part["groups"]["artist_child"] = "armor_child"
+        self.project["lods"][1] = copy.deepcopy(self.project["lods"][0])
+        second = copy.deepcopy(self.scene["objects"][0]["vertices"])
+        for vertex in second:
+            vertex["weights"] = [["artist_child", 1]]
+        mixed = copy.deepcopy(second)
+        mixed[0]["weights"] = [["artist_hip", 1]]
+        self.scene["objects"][0]["vertices"] += second + mixed
+        report = self.run_conversion()
+        raw = (self.root / "output/walker-lod0.bwmesh").read_bytes()
+        offset = 64 + len(self.project["rig"]["bones"]) * 196
+        offset += len(self.project["rig"]["references"]) * 160
+        child = len(self.project["rig"]["bones"]) - 1
+        for expected in (0, child, 0xFFFFFFFF):
+            self.assertEqual(raw[offset : offset + 4], b"hip\0")
+            self.assertEqual(raw[offset + 32 : offset + 36], b"hip\0")
+            self.assertEqual(
+                struct.unpack_from("<III", raw, offset + 64), (expected, 3, 0xFFFFFFFF)
+            )
+            offset += 76 + 96
+            if expected == 0xFFFFFFFF:
+                self.assertEqual(struct.unpack_from("<3I", raw, offset), (0, child, child))
+                offset += 12
+        self.assertEqual(offset, len(raw))
+        self.assertEqual([b["corners"] for b in report["lods"][0]["bindings"]], [3, 3, 3])
+        textures = (self.root / "output/walker-lod0.bwtex").read_bytes()
+        self.assertEqual(struct.unpack_from("<5I", textures, 8), (3, 1, 0, 0, 0))
+        if os.environ.get("MW3_CONVERTER_READER"):
+            result = subprocess.run(
+                [
+                    os.environ["MW3_CONVERTER_READER"],
+                    "--check",
+                    str(self.root / "output/walker-lod0.bwmesh"),
+                    str(self.root / "output/walker-lod0.bwtex"),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def test_lods_determinism_and_atomic_failure(self):
         first = self.run_conversion("first")
@@ -1016,6 +1063,23 @@ class ConverterTests(unittest.TestCase):
         raw = (self.root / "reflected/walker-lod0.bwmesh").read_bytes()
         start = 64 + 12 * 196 + 12 * 160 + 76
         self.assertEqual(struct.unpack_from("<2f", raw, start + 32)[0:2], (0, 1.25))
+
+        # Equal rest transforms isolate winding from the mixed seam's bone identities.
+        bone = copy.deepcopy(self.project["rig"]["bones"][0])
+        bone.update(name="armor_child", control="", parent=0)
+        self.project["rig"]["bones"].append(bone)
+        child = len(self.project["rig"]["bones"]) - 1
+        for lod in self.project["lods"]:
+            lod["parts"]["armor"]["groups"]["artist_child"] = "armor_child"
+        self.scene["objects"][0]["vertices"][2]["weights"] = [["artist_child", 1]]
+        self.run_conversion("reflected-mixed")
+        mixed = (self.root / "reflected-mixed/walker-lod0.bwmesh").read_bytes()
+        batch = 64 + len(self.project["rig"]["bones"]) * 196
+        batch += len(self.project["rig"]["references"]) * 160
+        self.assertEqual(struct.unpack_from("<III", mixed, batch + 64), (0xFFFFFFFF, 3, 0xFFFFFFFF))
+        self.assertEqual(mixed[batch + 76 : batch + 76 + 96], raw[start : start + 96])
+        self.assertEqual(struct.unpack_from("<3I", mixed, batch + 76 + 96), (0, child, 0))
+        self.assertEqual(len(mixed), batch + 76 + 96 + 12)
 
     def test_duplicate_keys_and_existing_output(self):
         self.run_conversion()

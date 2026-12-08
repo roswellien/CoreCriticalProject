@@ -82,8 +82,15 @@ mapping/visibility, absent LOD, duplicate names/JSON keys, unsafe native names,
 nonfinite/singular transforms, degenerate normals and wrong height/axes.
 
 Limits match the readers: 256 bones, 128 references, 256 batches/images,
-4096-square opaque textures and 512 MiB per prepared payload. Large groups split
-at 60,000 corners (triangle aligned, below 65,535). Excess batches refuse.
+4096-square opaque textures and 512 MiB per prepared payload. Triangles sharing
+owner, visibility and material are further grouped by their exact donor bone.
+Uniform triangles use BWMESH4's single-bone batch field, enabling the existing
+per-batch GPU geometry path without changing their bone-local vertices. Only triangles
+whose corners span bones retain per-corner indices and CPU deformation. Bones
+with the same native owner remain distinct; merging them would lose child motion.
+Whole-model early GPU admission still declines while any mixed seam batch remains.
+Large groups split at 60,000 corners (triangle aligned, below 65,535). Excess
+batches refuse; splitting does not duplicate textures or normal images.
 Per LOD, work is also capped at 1,000,000 corners in each source/prepared
 representation, a conservative 512 MiB cumulative expansion/allocation allowance
 and 128 MiB decoded RGBA image

@@ -146,6 +146,16 @@ excludes fixture lights. Multiplayer scenes admit local lights without
 borrowing a campaign lighting profile. Impacts use default soil and an
 upward normal when the log has no material or normal information.
 
+The frame's effect light budget is 192 lights (#913), the most a std140
+uniform holds inside the 16,384 bytes every Vulkan device guarantees.
+Headlights are admitted first, then weapon lights (impacts, fires, muzzle
+flashes, rocket nozzles, the game's own effect lights), then map lamps.
+Headlights and lamps together take at most 144 slots, so 48 always stay
+for weapon lights. The list itself starts with the weapon lights. The first
+64 lights after them (headlights, then lamps) get a fixture shadow slot;
+the shadow atlas holds 64 lights. Tile culling runs 64 lanes, each testing
+three lights, and each 16x16 tile lists up to 192 indices.
+
 Warm-up and measurement are half-open windows in elapsed seconds. Each
 successful worker return from vkQueuePresentKHR inside the measured window
 counts toward average FPS. Both consecutive completions must be in the

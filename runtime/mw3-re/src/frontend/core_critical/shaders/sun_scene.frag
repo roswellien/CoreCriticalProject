@@ -4,6 +4,7 @@
 // flat or Gouraud colour, perspective or affine texture coordinates, specular add, vertex fog (specular
 // alpha) and alpha test. Unmodelled states are refused on the host before a draw reaches this shader.
 #include "radial_visibility.glsl"
+#include "soft_sprite_edges.glsl"
 layout(location=11) in vec4 radialEye;
 layout(location=0) in vec2 uvPerspective;
 layout(location=1) noperspective in vec2 uvAffine;
@@ -37,9 +38,10 @@ layout(set=1,binding=0,std140) uniform SunLighting {
 struct EffectLight {vec4 start;vec4 end;vec4 color;};
 layout(set=1,binding=2,std140) uniform EffectLighting {
  vec4 params;
- EffectLight lights[64];
- vec4 shadowMeta[64];
- vec4 cones[64];
+ // 192: mw34::effects::capacity (effect_lighting.hpp, #913).
+ EffectLight lights[192];
+ vec4 shadowMeta[192];
+ vec4 cones[192];
 } effects;
 layout(set = 1, binding = 4, std430) readonly buffer TileLists { uint words[]; }
 tiles;
@@ -61,7 +63,8 @@ float fixtureVisibility(int index,vec3 p,vec3 n){
  float nearPlane=meta.y,farPlane=meta.z;
  if(facePosition.z<=nearPlane||facePosition.z>=farPlane)return 1.0;
  float reference=farPlane/(farPlane-nearPlane)-farPlane*nearPlane/((farPlane-nearPlane)*facePosition.z)-0.00005;
- int tile=index*6+face;ivec2 atlas=textureSize(fixtureShadowAtlas,0);
+ // shadowMeta.x is the light's atlas slot + 1 (fixture_shadow.hpp, #913).
+ int tile=(int(meta.x+0.5)-1)*6+face;ivec2 atlas=textureSize(fixtureShadowAtlas,0);
  vec2 size=vec2(atlas)/vec2(16,24),origin=vec2(tile%16,tile/16)*size;
  vec2 local=(facePosition.xy/facePosition.z*.5+.5)*size;
  float visibility=0.0;
@@ -78,13 +81,13 @@ vec3 effectIllumination(vec3 p,vec3 n){
    return illumination;
  bool allLights = sun.tiledLights.w == 2u;
  uint base = 0u;
- uint count = uint(clamp(effects.params.x, 0.0, 64.0));
+ uint count = uint(clamp(effects.params.x, 0.0, 192.0));
  if (!allLights) {
    uvec2 tile = uvec2(gl_FragCoord.xy) / 16u;
    if (any(greaterThanEqual(tile, sun.tiledLights.xy)))
      return illumination;
-   base = sun.tiledLights.z + (tile.y * sun.tiledLights.x + tile.x) * 65u;
-   count = min(tiles.words[base], 64u);
+   base = sun.tiledLights.z + (tile.y * sun.tiledLights.x + tile.x) * 193u;  // capacity + 1
+   count = min(tiles.words[base], 192u);
  }
  for (uint at = 0u; at < count; ++at) {
    int i;
@@ -92,7 +95,7 @@ vec3 effectIllumination(vec3 p,vec3 n){
      i = int(at);
    else
      i = int(tiles.words[base + 1u + at]);
-   if (i < 0 || i >= min(int(effects.params.x), 64))
+   if (i < 0 || i >= min(int(effects.params.x), 192))
      continue;
    EffectLight l = effects.lights[i];
    vec3 delta;
@@ -607,18 +610,7 @@ void shadeScene() {
     }
     // Effect sprites routed here by campaign haze (#892): the same fade and
     // fireball brightness as d3d_scene.frag's MW34_SOFT_EDGES variant.
-    if ((flags & 1024u) != 0u && draw.softEdge.x > 0.0 && draw.softEdge.y > 0.0 &&
-        gl_FragCoord.z > 0.0) {
-        float sceneDepth = texelFetch(softEdgeDepth, ivec2(gl_FragCoord.xy), 0).r;
-        if (sceneDepth > 0.0) {
-            float spriteDistance = draw.softEdge.x / gl_FragCoord.z;
-            float sceneDistance = draw.softEdge.x / sceneDepth;
-            float remaining = clamp((sceneDistance - spriteDistance) / draw.softEdge.y, 0.0, 1.0);
-            if ((flags & 2048u) != 0u) rgb *= remaining;
-            else alpha *= remaining;
-        }
-    }
-    if ((flags & 4096u) != 0u) rgb *= draw.softEdge.z;
+    applySoftSpriteEdge(flags, draw.softEdge, softEdgeDepth, rgb, alpha);
     result = vec4(rgb, alpha);
 }
 

@@ -1110,7 +1110,8 @@ void local_lights_attach(vk::Scene &target) {
   // enter the combined result. A full weapon frame leaves no fixture slots.
   if (candidates.size() < mw34::effects::capacity) {
     const auto fixtures = mw34::effects::rank_frame_lights(
-        local_fixture_sources_.candidates(), eye, 64, 16);
+        local_fixture_sources_.candidates(), eye, mw34::effects::capacity,
+        mw34::effects::kWeaponReserve);
     const auto fixture_room = sources.size() < 384 ? 384 - sources.size() : 0;
     const auto count = std::min(std::size_t(fixtures.params[0]), fixture_room);
     for (std::size_t index = 0; index < count; ++index) {
@@ -1121,7 +1122,8 @@ void local_lights_attach(vk::Scene &target) {
       sources.push_back(fixture);
     }
   }
-  target.effect_lights = mw34::effects::rank_frame_lights(sources, eye, 64, 16);
+  target.effect_lights = mw34::effects::rank_frame_lights(
+      sources, eye, mw34::effects::capacity, mw34::effects::kWeaponReserve);
   if (benchmark_run_ && benchmark_run_->armed()) {
     // Use the weapon prefix, so steady fixture lights cannot mask a missing effect.
     benchmark_effects_.lights = std::max(benchmark_effects_.lights,

@@ -91,16 +91,20 @@ key. Its signed payload includes `schema_version: 1`, `channel`, `sequence`,
 - `installed_manifest_sha256s` with the exact `pack.json` digests of eligible
   published predecessor archives
 
-Publish metadata reachable by the opted-in launcher, and keep the archives on
-the protected playtest origin. An archive URL's origin must be approved in the
-asset configuration. Increment the catalog sequence for every new publication.
-Keep the stable manifest ID across releases and use a newer numeric version.
-The pack download opens in the player's browser so playtest sign-in remains in
-the browser. The launcher then checks the explicitly selected archive against
-the signed hash and rechecks the predecessor, version and runtime before
-activation. Only eligible installed packs are offered. An update preserves
-enablement and priority, retains one rollback version and refuses activation
-while a game holds its launch lease.
+Publish the catalog and the archives on the asset catalog Worker
+(`tools/asset-catalog-service/`): the catalog is a static asset and archives are
+served from R2 at `/packs/<release>/<file>.mw3pack`. An archive URL's origin must
+be approved in the asset configuration. Increment the catalog sequence for every
+new publication. Keep the stable manifest ID across releases and use a newer
+numeric version. The launcher downloads the archive itself, with resume and
+retry, and checks its size and SHA-256 against the signed entry before
+installing. It then rechecks the predecessor, version and runtime under the game
+lease. The cached archive is deleted after a successful install. An archive URL
+that still needs a browser sign-in (an old catalog on the protected playtest
+origin) falls back to opening the download page and installing from a file.
+Only eligible installed packs are offered. An update preserves enablement and
+priority, retains one rollback version and refuses activation while a game holds
+its launch lease.
 
 The option is off by default and appears in the MechWarrior 3 pack library
 when the asset configuration is installed. The launcher uses the managed runtime

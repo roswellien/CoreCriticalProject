@@ -4,6 +4,7 @@
 // flat or Gouraud colour, perspective or affine texture coordinates, specular add, vertex fog (specular
 // alpha) and alpha test. Unmodelled states are refused on the host before a draw reaches this shader.
 #include "radial_visibility.glsl"
+#include "soft_sprite_edges.glsl"
 layout(location=11) in vec4 radialEye;
 layout(location=0) in vec2 uvPerspective;
 layout(location=1) noperspective in vec2 uvAffine;
@@ -105,24 +106,7 @@ void shadeScene() {
         if (!pass) discard;
     }
 #ifdef MW34_SOFT_EDGES
-    // Soft sprite edges (#892, soft_sprite_edges.hpp): an effect sprite fades
-    // over the last few metres before the surface behind it instead of
-    // cutting off. Depth is near / distance (reversed). Scene depth 0 behind
-    // the sprite is the cleared sky: nothing to meet.
-    if ((flags & 1024u) != 0u && draw.softEdge.x > 0.0 && draw.softEdge.y > 0.0 &&
-        gl_FragCoord.z > 0.0) {
-        float sceneDepth = texelFetch(softEdgeDepth, ivec2(gl_FragCoord.xy), 0).r;
-        if (sceneDepth > 0.0) {
-            float spriteDistance = draw.softEdge.x / gl_FragCoord.z;
-            float sceneDistance = draw.softEdge.x / sceneDepth;
-            float remaining = clamp((sceneDistance - spriteDistance) / draw.softEdge.y, 0.0, 1.0);
-            // Added light fades through its colour; blended sprites through alpha.
-            if ((flags & 2048u) != 0u) rgb *= remaining;
-            else alpha *= remaining;
-        }
-    }
-    // Fire and explosion artwork at reduced brightness (kFireballBrightness).
-    if ((flags & 4096u) != 0u) rgb *= draw.softEdge.z;
+    applySoftSpriteEdge(flags, draw.softEdge, softEdgeDepth, rgb, alpha);
 #endif
     // Missile exhaust (#895, renderer/missile_exhaust.hpp kExhaustFlag): an
     // untextured flame polygon whose UVs say where it is. v runs 0 at the

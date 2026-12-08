@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <set>
 #include <stdexcept>
 #include <utility>
@@ -137,46 +138,65 @@ GpuHud::GpuHud(FrameRenderer& renderer, const HudOptions& options,
         if (charge_image_path(pack.source, path->second, image))
           legacy.artwork.emplace(identity, image);
       }
+      auto legacy_files = binding.files;
+      std::stable_sort(legacy_files.begin(), legacy_files.end(),
+                       [](const auto& left, const auto& right) {
+                         return left.identity < right.identity;
+                       });
+      for (const auto& file : legacy_files) {
+        if (legacy.artwork.count(file.identity)) continue;
+        if (auto image = decode_pack_image(pack.source, file.image_path, file.path))
+          legacy.artwork.emplace(file.identity, std::move(image));
+      }
       has_pack_legacy_ = has_pack_legacy_ || !legacy.artwork.empty();
       ready.legacy.push_back(std::move(legacy));
     }
     packs_ready_.push_back(std::move(ready));
   }
 }
-std::shared_ptr<const platform::HudImage> GpuHud::decode_named(
-    const std::string& source, const HudNamedCandidate& candidate) {
+std::shared_ptr<const platform::HudImage> GpuHud::decode_pack_image(
+    const std::string& source, const std::string& image_path, const std::string& path) {
   // Filesystem locations can differ for entries sharing a manifest pack id.
   // Charge identity is the pack id and its relative image path, but the decode
   // cache also needs the file actually opened: two installed folders can hold
   // different files under the same relative path.
-  const ImageKey id{source, candidate.image_path};
-  const NamedCacheKey cache_key{id, candidate.path};
+  const ImageKey id{source, image_path};
+  const NamedCacheKey cache_key{id, path};
   const auto found = named_cache_.find(cache_key);
   if (found != named_cache_.end()) return found->second;
   std::shared_ptr<const platform::HudImage> image;
   try {
-    if (candidate.image_path.empty())
-      throw std::runtime_error("Missing pack-relative image path");
-    const bool charged = charged_paths_.count(id) != 0;
+    if (image_path.empty()) throw std::runtime_error("Missing pack-relative image path");
+    const auto earlier_charge = charged_paths_.find(id);
+    const bool charged = earlier_charge != charged_paths_.end();
     const uint64_t remaining = decoded_bytes_ < decode_limit_ ? decode_limit_ - decoded_bytes_ : 0;
     // Earlier legacy entries reserve this resource too. It still needs decoding,
     // but its successful decode must not consume the same charge a second time.
     // A file opened from another installed folder may be larger than the one
-    // charged, so it is still capped by the selection's limit.
-    image = platform::load_hud_image(candidate.path, charged ? decode_limit_ : remaining);
+    // charged, so it may use only that charge plus what is left, never the whole limit.
+    const uint64_t allowed = charged ? std::min(decode_limit_, earlier_charge->second + remaining)
+                                     : remaining;
+    // The path is UTF-8 (content_io::utf8); a plain std::string would be read in
+    // the Windows code page and miss non-ASCII folders.
+    image = platform::load_hud_image(std::filesystem::u8path(path), allowed);
     if (!charged) {
-      charged_paths_.insert(id);
-      decoded_bytes_ += uint64_t(image->width) * image->height * 4;
+      const uint64_t bytes = uint64_t(image->width) * image->height * 4;
+      charged_paths_[id] = bytes;
+      decoded_bytes_ += bytes;
     }
   } catch (const std::exception&) {
     image.reset();
     std::fprintf(stderr,
                  "GPU HUD: image %s from %s is undecodable or exceeds the combined decoded "
                  "byte limit; excluded\n",
-                 candidate.image_path.c_str(), source.c_str());
+                 image_path.c_str(), source.c_str());
   }
   named_cache_.emplace(cache_key, image);  // failures are cached too, without a charge
   return image;
+}
+std::shared_ptr<const platform::HudImage> GpuHud::decode_named(
+    const std::string& source, const HudNamedCandidate& candidate) {
+  return decode_pack_image(source, candidate.image_path, candidate.path);
 }
 bool GpuHud::charge_image_path(const std::string& source, const std::string& path,
                                const std::shared_ptr<const platform::HudImage>& image) {
@@ -203,7 +223,7 @@ bool GpuHud::charge_image_path(const std::string& source, const std::string& pat
     return false;
   }
   decoded_bytes_ += bytes;
-  charged_paths_.insert(id);
+  charged_paths_[id] = bytes;
   return true;
 }
 void GpuHud::record_redundant(const std::string& key, const std::string& source, size_t binding,
