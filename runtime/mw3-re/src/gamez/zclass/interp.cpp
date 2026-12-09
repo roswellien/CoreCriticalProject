@@ -284,6 +284,21 @@ Transforms read_transforms(Node* node) {
   return t;
 }
 
+// The nodes under a node shown again were not drawn while it was hidden
+// either, though their own active flag never changed. What a beam draws is
+// its FLYOUT model under the segment node; a child in the world tree is drawn
+// from its cached world matrix, which would still blend from the last shot.
+// So their records, all taken this pass, start at this step too.
+void start_subtree_at_current(const Node* node) {
+  for (int32_t i = 0; i < node->child_count(); ++i) {
+    const Node* child = node->children[i];
+    if (!child) continue;
+    auto found = g_records.find(child);
+    if (found != g_records.end()) found->second.previous = found->second.current;
+    start_subtree_at_current(child);
+  }
+}
+
 bool same_matrix(const float a[12], const float b[12]) { return std::memcmp(a, b, kMatrixBytes) == 0; }
 
 float distance(const float a[12], const float b[12]) {
@@ -381,6 +396,7 @@ void record() {
   ++g_pass;
   std::vector<std::pair<const Node*, Record*>> order;
   order.reserve(g_order.size());
+  std::vector<const Node*> shown_again_nodes;
   for (ListItem* item = list_head(kAllNodes); item; item = item->next) {
     Node* node = item->node;
     if (is_live_camera(node)) {
@@ -408,7 +424,10 @@ void record() {
     r.current = now;
     r.has_previous = true;
     r.blended = false;
+    if (shown_again) shown_again_nodes.push_back(node);
   }
+  // After the walk: list 6 need not list a child after its parent.
+  for (const Node* node : shown_again_nodes) start_subtree_at_current(node);
   if (g_records.size() != order.size())
     for (auto it = g_records.begin(); it != g_records.end();) {
       if (it->second.pass != g_pass) it = g_records.erase(it);
