@@ -1307,7 +1307,7 @@ public:
   mw34::display::Samples sample_grid() const {
     return {quality_settings.samples_x, quality_settings.samples_y};
   }
-  enum class WorldPromotionReason { world_phase, other, discarded_frame };
+  enum class WorldPromotionReason { world_phase, other };
   void begin_gameplay_world() {
     if (world_scale_percent() < 100)
       reduced_world_phase_ = ReducedWorldPhase::world;
@@ -1331,19 +1331,22 @@ public:
     finish_world();
   }
   void reset_gameplay_world() noexcept {
-    // Discarded frames may never reach end_gameplay_world. Return ownership
-    // without presenting their reduced contents or filtering them later.
+    // A discarded 100% frame leaves its partly drawn output in place. Use the
+    // ordinary promotion to do the same at reduced scale, with no separate
+    // layout handling to get wrong when end_gameplay_world was never reached.
     if (worldColor.image &&
         (reduced_world_active || reduced_world_phase_ == ReducedWorldPhase::world)) {
       try {
-        select_world_target(false, true, WorldPromotionReason::discarded_frame);
+        select_world_target(false, false, WorldPromotionReason::other);
       } catch (const std::exception &error) {
         MW3_LOG(E, "Could not reset discarded gameplay world: %s\n", error.what());
       } catch (...) {
         MW3_LOG(E, "Could not reset discarded gameplay world\n");
       }
-      quality_world_dirty = false;
-      // Completed frames retain this marker until presentation counts them.
+      // At 100%, reset leaves quality_world_dirty unchanged without applying
+      // FXAA. Preserve that pending state at reduced scale as well.
+      // This frame was not presented: do not let a later presentation count its
+      // reduced work. Completed frames retain the marker until presentation.
       frame_has_reduced_world = false;
     }
     reduced_world_phase_ = ReducedWorldPhase::outside;

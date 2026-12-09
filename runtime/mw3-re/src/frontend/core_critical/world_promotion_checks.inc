@@ -182,24 +182,21 @@ void check_gameplay_world_promotion() {
         require_case(renderer.fxaa_passes == fxaa_after_end,
                      "Reduced world was not filtered exactly once");
 
-        std::vector<std::uint16_t> reference_color;
-        {
-            auto reference_config = config;
-            reference_config.world_scale_percent = 100;
-            vk::Renderer reference(vk::Renderer::ColorTarget::rgba8, {}, {1,1,1,true},
-                                   false, {}, false, reference_config);
-            auto reference_image = make_world_visibility_fixture().first;
-            reference.render(reference_image, true, false);
-            reference.begin_gameplay_world();
-            render_world(reference);
-            reference.end_gameplay_world();
-            reference.fetch_resident(reference_image);
-            reference.reset_gameplay_world();
-            reference_color = std::move(reference_image.color);
-        }
-        const auto require_reference = [&](const std::vector<std::uint16_t> &image) {
-            bool world_covered = true, zoom_covered = true, hud_covered = true;
-            bool matches_reference = image.size() == reference_color.size();
+        auto reference_config = config;
+        reference_config.world_scale_percent = 100;
+        vk::Renderer reference(vk::Renderer::ColorTarget::rgba8, {}, {1,1,1,true},
+                               false, {}, false, reference_config);
+        auto reference_image = make_world_visibility_fixture().first;
+        reference.render(reference_image, true, false);
+        reference.begin_gameplay_world();
+        render_world(reference);
+        reference.end_gameplay_world();
+        reference.fetch_resident(reference_image);
+        const auto reference_color = reference_image.color;
+        const auto require_image_match = [&](const std::vector<std::uint16_t> &image,
+                                             const std::vector<std::uint16_t> &expected_color,
+                                             const char *message) {
+            bool matches_reference = image.size() == expected_color.size();
             require_case(matches_reference, "Promoted image size differs from the reference");
             for (unsigned y = 0; y < height; ++y) {
                 for (unsigned x = 0; x < width; ++x) {
@@ -227,13 +224,24 @@ void check_gameplay_world_promotion() {
                         if (!lens_flare && hud_corner)
                             limits = {139, 0, 140};
                         const auto actual = color_channels(color);
-                        const auto expected = color_channels(reference_color[index]);
+                        const auto expected = color_channels(expected_color[index]);
                         for (unsigned channel = 0; channel < actual.size(); ++channel)
                             matches_reference &= std::abs(actual[channel] - expected[channel]) <=
                                                  limits[channel];
                     } else {
-                        matches_reference &= color == reference_color[index];
+                        matches_reference &= color == expected_color[index];
                     }
+                }
+            }
+            require_case(matches_reference, message);
+        };
+        const auto require_reference = [&](const std::vector<std::uint16_t> &image) {
+            require_image_match(image, reference_color,
+                                "Promoted image differs from the 100% reference");
+            bool world_covered = true, zoom_covered = true, hud_covered = true;
+            for (unsigned y = 0; y < height; ++y) {
+                for (unsigned x = 0; x < width; ++x) {
+                    const auto color = image[size_t(y) * width + x];
                     if (inside_rect(zoom_rect, x, y, 2))
                         // Yellow backdrop plus fading green: full green, about 32% red.
                         zoom_covered &= (color >> 11) >= 9 && (color >> 11) <= 11 &&
@@ -245,7 +253,6 @@ void check_gameplay_world_promotion() {
                         world_covered &= color == 0xf800;
                 }
             }
-            require_case(matches_reference, "Promoted image differs from the 100% reference");
             require_case(world_covered, "Promoted world is missing from the output image");
             require_case(zoom_covered, "Zoom window was not promoted in place");
             require_case(hud_covered, "HUD draw inside the gameplay world is missing");
@@ -267,6 +274,12 @@ void check_gameplay_world_promotion() {
         require_case(counters(renderer) == after_end,
                      "A view after the gameplay world used the reduced target");
         renderer.reset_gameplay_world();
+        auto reference_hud = make_hud();
+        reference.render(reference_hud, false, false);
+        reference.end_gameplay_world();
+        auto reference_panel = make_scene(Purpose::WorldZoom, false);
+        reference.render(reference_panel, false, false);
+        reference.reset_gameplay_world();
         // The sky backdrop replay is another reduced submission beside world, zoom and HUD.
         require_case(renderer.reduced_world_scenes == before.reduced_world_scenes + 4 &&
                      renderer.world_promotions == before.world_promotions + 1 &&
@@ -294,15 +307,23 @@ void check_gameplay_world_promotion() {
         require_case(renderer.range_backdrop_releases == backdrop_releases,
                      "Range backdrop images were recreated between frames");
 
+        reference.begin_gameplay_world();
+        render_world(reference);
+        reference.end_gameplay_world();
+        auto second_reference_panel = make_scene(Purpose::WorldZoom, false);
+        reference.render(second_reference_panel, false, false);
+        reference.reset_gameplay_world();
+
         renderer.fetch_resident(backdrop);
-        auto last_completed_color = backdrop.color;
         for (bool upload_discarded : {false, true}) {
-            // A no-draw LOAD pass preserves the snapshot but leaves the output pair in
-            // attachment layouts. Entry without upload transitions it to transfer sources;
-            // entry with upload leaves those attachments untouched while the reduced pair runs.
+            // Exercise entry with and without an upload after an output LOAD pass.
+            // A discard must expose the partly drawn world at both scales.
             auto retained_output = make_world_visibility_fixture().first;
             retained_output.hud = true;
             renderer.render(retained_output, false, false);
+            auto reference_retained_output = make_world_visibility_fixture().first;
+            reference_retained_output.hud = true;
+            reference.render(reference_retained_output, false, false);
             const auto before_discard = counters(renderer);
             const auto fxaa_before_discard = renderer.fxaa_passes;
             renderer.begin_gameplay_world();
@@ -311,31 +332,98 @@ void check_gameplay_world_promotion() {
             require_case(renderer.reduced_world_active_for_test(),
                          "Reduced work did not start before the discard");
             renderer.reset_gameplay_world();
-            // Read immediately: another draw could conceal corruption of the retained output.
-            renderer.fetch_resident(backdrop);
-            require_case(backdrop.color == last_completed_color,
-                         "A discarded gameplay frame damaged the last completed image");
+            reference.begin_gameplay_world();
+            auto reference_discarded_world = make_scene(Purpose::MainWorld, true);
+            reference.render(reference_discarded_world, upload_discarded, false);
+            reference.reset_gameplay_world();
             require_case(!renderer.reduced_world_active_for_test() &&
-                         renderer.world_promotions == before_discard.world_promotions &&
+                         renderer.world_promotions == before_discard.world_promotions + 1 &&
                          renderer.world_phase_promotions == before_discard.world_phase_promotions &&
-                         renderer.other_promotions == before_discard.other_promotions,
+                         renderer.other_promotions == before_discard.other_promotions + 1,
                          "A discarded gameplay frame left the reduced target selected");
             require_case(renderer.fxaa_passes == fxaa_before_discard,
                          "Reduced world was not filtered exactly once");
+            // Read immediately: another draw could conceal a missing promotion copy.
+            renderer.fetch_resident(backdrop);
+            reference.fetch_resident(reference_image);
+            require_image_match(backdrop.color, reference_image.color,
+                                "A discarded gameplay frame did not match 100% behaviour");
+            const auto fxaa_after_discard = renderer.fxaa_passes;
             renderer.begin_gameplay_world();
             render_world(renderer);
             renderer.end_gameplay_world();
             require_case(!renderer.reduced_world_active_for_test() &&
-                         renderer.world_promotions == before_discard.world_promotions + 1 &&
+                         renderer.world_promotions == before_discard.world_promotions + 2 &&
                          renderer.world_phase_promotions == before_discard.world_phase_promotions + 1 &&
-                         renderer.other_promotions == before_discard.other_promotions,
+                         renderer.other_promotions == before_discard.other_promotions + 1,
                          "Gameplay world was not promoted exactly once");
+            reference.begin_gameplay_world();
+            render_world(reference);
+            reference.end_gameplay_world();
             renderer.fetch_resident(backdrop);
+            reference.fetch_resident(reference_image);
             require_reference(backdrop.color);
-            require_case(renderer.fxaa_passes == fxaa_before_discard + 1,
+            require_image_match(backdrop.color, reference_image.color,
+                                "Promoted image differs from the 100% reference");
+            require_case(renderer.fxaa_passes == fxaa_after_discard + 1,
                          "Reduced world was not filtered exactly once");
-            last_completed_color = backdrop.color;
             renderer.reset_gameplay_world();
+            reference.reset_gameplay_world();
+        }
+
+        {
+            // The first upload initializes only the reduced pair. The output pair
+            // is still UNDEFINED when reset must promote the discarded frame.
+            vk::Renderer fresh(vk::Renderer::ColorTarget::rgba8, {}, {1,1,1,true},
+                               false, {}, false, config);
+            vk::Renderer fresh_reference(vk::Renderer::ColorTarget::rgba8, {}, {1,1,1,true},
+                                         false, {}, false, reference_config);
+            const auto before_discard = counters(fresh);
+            const auto fxaa_before_discard = fresh.fxaa_passes;
+            fresh.begin_gameplay_world();
+            auto discarded_world = make_scene(Purpose::MainWorld, true);
+            fresh.render(discarded_world, true, false);
+            require_case(fresh.reduced_world_active_for_test(),
+                         "Reduced work did not start before the discard");
+            fresh.reset_gameplay_world();
+            fresh_reference.begin_gameplay_world();
+            auto reference_discarded_world = make_scene(Purpose::MainWorld, true);
+            fresh_reference.render(reference_discarded_world, true, false);
+            fresh_reference.reset_gameplay_world();
+            require_case(!fresh.reduced_world_active_for_test() &&
+                         fresh.world_promotions == before_discard.world_promotions + 1 &&
+                         fresh.world_phase_promotions == before_discard.world_phase_promotions &&
+                         fresh.other_promotions == before_discard.other_promotions + 1,
+                         "A discarded gameplay frame left the reduced target selected");
+            require_case(fresh.fxaa_passes == fxaa_before_discard,
+                         "Reduced world was not filtered exactly once");
+            auto fresh_image = make_world_visibility_fixture().first;
+            auto fresh_reference_image = make_world_visibility_fixture().first;
+            fresh.fetch_resident(fresh_image);
+            fresh_reference.fetch_resident(fresh_reference_image);
+            require_image_match(fresh_image.color, fresh_reference_image.color,
+                                "A discarded gameplay frame did not match 100% behaviour");
+            const auto fxaa_after_discard = fresh.fxaa_passes;
+            fresh.begin_gameplay_world();
+            render_world(fresh);
+            fresh.end_gameplay_world();
+            fresh_reference.begin_gameplay_world();
+            render_world(fresh_reference);
+            fresh_reference.end_gameplay_world();
+            require_case(!fresh.reduced_world_active_for_test() &&
+                         fresh.world_promotions == before_discard.world_promotions + 2 &&
+                         fresh.world_phase_promotions == before_discard.world_phase_promotions + 1 &&
+                         fresh.other_promotions == before_discard.other_promotions + 1,
+                         "Gameplay world was not promoted exactly once");
+            fresh.fetch_resident(fresh_image);
+            fresh_reference.fetch_resident(fresh_reference_image);
+            require_reference(fresh_image.color);
+            require_image_match(fresh_image.color, fresh_reference_image.color,
+                                "Promoted image differs from the 100% reference");
+            require_case(fresh.fxaa_passes == fxaa_after_discard + 1,
+                         "Reduced world was not filtered exactly once");
+            fresh.reset_gameplay_world();
+            fresh_reference.reset_gameplay_world();
         }
 
         if (!lens_flare) {
