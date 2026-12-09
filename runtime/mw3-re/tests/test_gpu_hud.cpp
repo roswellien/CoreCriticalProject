@@ -21,6 +21,7 @@
 
 #include "crt/msvc_rand.h"
 #include "frontend/sdl/gpu_hud.h"
+#include "platform/rgb565.hpp"
 #include "frontend/sdl/hud_selection_adapter.h"
 #include "frontend/sdl/sdl_input.h"
 #include "frontend/sdl/sdl_platform.h"
@@ -1291,9 +1292,79 @@ void drawing_checks() {
     zrndr::set_finish_target(shadow.data(), 8, 6, 16);
     random_calls = 0;
     zrndr::static_fill(nullptr, 1, 0x001f, 0x07e0, 0xf800, fixed_random);
-    require(
-        !hud.finish() && shadow == baseline && random_calls == baseline_calls,
-        "Damage static changed native pixels/random calls or discarded compatibility composition");
+    // #957: supported static is drawn as an overlay, so the frame keeps its GPU list (the line
+    // above stays HD) instead of falling back; native pixels and random calls are unchanged.
+    require(hud.frame_stats().static_overlays == 1 && hud.finish() &&
+                !hud.frame_stats().fallback && shadow == baseline &&
+                random_calls == baseline_calls,
+            "Damage static changed native pixels/random calls or was not drawn as an overlay");
+    {
+      // A sparse mask: pixels the static did not paint are transparent in the overlay, and
+      // painted ones carry the target's own colour.
+      auto& table = zrndr::noise_table();
+      for (size_t i = 0; i < table.size(); ++i) table[i] = (i % 2) ? 0 : 255;
+      target(shadow);
+      const auto before_static = shadow;
+      const size_t images_before = recorder.images.size();
+      hud.begin(shadow.data(), 8, 6, 16, 18);
+      zrndr::set_finish_target(shadow.data(), 8, 6, 16);
+      zrndr::static_fill(nullptr, 0.5, 0x001f, 0x07e0, 0xf800, fixed_random);
+      require(hud.finish() && !hud.frame_stats().fallback &&
+                  recorder.images.size() == images_before + 1,
+              "Sparse damage static was not uploaded as one overlay image");
+      const auto& overlay = recorder.images.back();
+      size_t transparent = 0, opaque = 0;
+      bool colours_match = true;
+      // static_fill(nullptr) covers [0, width-1) x [0, height-1): a 7 x 5 overlay.
+      for (int row = 0; row < 5; ++row)
+        for (int col = 0; col < 7; ++col) {
+          const uint32_t pixel = overlay[size_t(row) * 7 + col];
+          const uint16_t now = shadow[size_t(row) * 8 + col];
+          if (pixel == 0) {
+            ++transparent;
+            colours_match = colours_match && now == before_static[size_t(row) * 8 + col];
+          } else {
+            ++opaque;
+            colours_match = colours_match && pixel == platform::rgb565::to_rgba8(now);
+          }
+        }
+      require(transparent > 0 && opaque > 0 && colours_match,
+              "Static overlay mask or colours did not match what static_fill painted");
+      table.assign(0x6401, 32);
+    }
+    {
+      // Missions draw the HUD with a coverage plane. The overlay accepts it and gives each
+      // painted pixel the canvas composition's alpha: here every pixel's recorded blend colour
+      // equals the noise colour written (lo, 0x001f, as the table byte 32 < 0x55), so the
+      // recorded alpha 128 applies.
+      std::vector<uint8_t> alpha(8 * 6, 128);
+      std::vector<uint16_t> colours(8 * 6, 0x001f);
+      const auto saved_cover = zrndr::layer_cover();
+      const size_t images_before = recorder.images.size();
+      target(shadow);
+      hud.begin(shadow.data(), 8, 6, 16, 18);
+      zrndr::layer_cover() = {alpha.data(), colours.data(), 0xf81f};
+      zrndr::set_finish_target(shadow.data(), 8, 6, 16);
+      zrndr::static_fill(nullptr, 1, 0x001f, 0x07e0, 0xf800, fixed_random);
+      zrndr::layer_cover() = saved_cover;
+      require(hud.finish() && !hud.frame_stats().fallback &&
+                  recorder.images.size() == images_before + 1 &&
+                  recorder.images.back()[0] == platform::rgb565::to_premultiplied_rgba8(0x001f, 128),
+              "Static overlay ignored the coverage plane's recorded alpha");
+    }
+    {
+      // An RGB555 target is one the overlay cannot reproduce: it declines and the frame falls
+      // back exactly as before, with the old reason.
+      target(shadow);
+      hud.begin(shadow.data(), 8, 6, 16, 18);
+      zrndr::target2d().format = 5;
+      zrndr::set_finish_target(shadow.data(), 8, 6, 16);
+      zrndr::static_fill(nullptr, 1, 0x001f, 0x07e0, 0xf800, fixed_random);
+      zrndr::target2d().format = 6;
+      require(!hud.finish() && hud.frame_stats().fallback &&
+                  hud.frame_stats().shadow_reasons.count("damage static") == 1,
+              "Declined static overlay did not fall back with its reason");
+    }
     hud.begin(shadow.data(), 8, 6, 16, 18);
     source_pixels[0] = 0xf81f;
     source.flags = zimg::kTwoBytes;

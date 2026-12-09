@@ -278,11 +278,13 @@ GpuHud::~GpuHud() {
   for (const auto& item : resources_) renderer_.release_texture(item.second.texture);
   std::fprintf(stderr,
                "GPU HUD: %llu layers, %llu images, %llu artwork hits, %llu text hits, %llu points, "
-               "%llu spans, %llu lines, %llu circles; native CPU shadow retained\n",
+               "%llu spans, %llu lines, %llu circles, %llu static overlays; native CPU shadow "
+               "retained\n",
                static_cast<unsigned long long>(layers_), static_cast<unsigned long long>(images_),
                static_cast<unsigned long long>(hits_), static_cast<unsigned long long>(text_hits_),
                static_cast<unsigned long long>(points_), static_cast<unsigned long long>(spans_),
-               static_cast<unsigned long long>(lines_), static_cast<unsigned long long>(circles_));
+               static_cast<unsigned long long>(lines_), static_cast<unsigned long long>(circles_),
+               static_cast<unsigned long long>(static_overlays_));
   std::fprintf(stderr, "GPU HUD compatibility composition: %llu layers\n",
                static_cast<unsigned long long>(shadow_layers_));
   for (const auto& [reason, count] : shadow_reasons_)
@@ -820,6 +822,81 @@ void GpuHud::resolved_region(const uint16_t* destination, uint32_t width, uint32
   } catch (...) {
     record_shadow_reason("texture allocation failed");
   }
+}
+bool GpuHud::static_overlay(const uint16_t* origin, uint32_t width, uint32_t height,
+                            uint32_t pitch_bytes, const uint8_t* painted) {
+  // Decline where the overlay could not reproduce the canvas: another target, RGB555, bad
+  // geometry, an exhausted budget, a frame already on the CPU canvas, or menu frames. Unlike
+  // resolved_region it accepts the mission's coverage plane, because it applies that plane's
+  // rule to each painted pixel itself (below).
+  if ((shadow_layer_ && !observation_only_) || !target_ || menu_mode_ || !painted) return false;
+  FloatScope scope;
+  int x = 0, y = 0;
+  if (!origin || !position(origin, x, y) ||
+      zrndr::target2d().base != reinterpret_cast<const uint8_t*>(target_) ||
+      zrndr::target2d().format != 6)
+    return false;
+  const bool start_inside_surface = x >= 0 && y >= 0 && x < width_ && y < height_;
+  if (!start_inside_surface || width == 0 || height == 0 ||
+      pitch_bytes != static_cast<uint32_t>(pitch_) ||
+      width > static_cast<uint32_t>(width_ - x) || height > static_cast<uint32_t>(height_ - y))
+    return false;
+  const uint64_t bytes = uint64_t(width) * uint64_t(height) * sizeof(uint32_t);
+  if (frame_resolved_regions_ >= kMaxFrameResolvedRegions || bytes > kMaxFrameResolvedBytes ||
+      frame_resolved_bytes_ > kMaxFrameResolvedBytes - bytes)
+    return false;
+  ++frame_resolved_regions_;
+  frame_resolved_bytes_ += bytes;
+  ++observed_draws_;
+  ++frame_stats_.resolved_regions;
+  ++frame_stats_.static_overlays;
+  if (observation_only_) return true;
+  try {
+    // Static changes every frame, so this image is not cached by content: it lives as a
+    // resource for the frames that use it and is evicted by age like any other. Pixels the
+    // static did not paint are fully transparent (premultiplied zero), so the HD panel shows
+    // through. A painted pixel gets the alpha the canvas composition would give it, by the
+    // coverage plane's rule (zrndr_blit.cpp cover_blend): its recorded alpha only while it still
+    // holds the colour that blend wrote, else transparent if it is the layer key, else opaque.
+    // static_fill never updates the plane, so in practice its new colours come out opaque.
+    const zrndr::LayerCover& cover = zrndr::layer_cover();
+    const auto* target_pixels = reinterpret_cast<const uint16_t*>(target_);
+    auto image = std::make_shared<platform::HudImage>();
+    image->width = width;
+    image->height = height;
+    image->pixels.resize(size_t(width) * height);
+    const auto* base_bytes = reinterpret_cast<const uint8_t*>(origin);
+    for (uint32_t row = 0; row < height; ++row) {
+      const auto* src_row =
+          reinterpret_cast<const uint16_t*>(base_bytes + size_t(row) * pitch_bytes);
+      const uint8_t* mask_row = painted + size_t(row) * width;
+      uint32_t* dst_row = image->pixels.data() + size_t(row) * width;
+      for (uint32_t col = 0; col < width; ++col) {
+        if (!mask_row[col]) {
+          dst_row[col] = 0u;
+          continue;
+        }
+        const uint16_t pixel = src_row[col];
+        unsigned alpha = 255;
+        if (cover.alpha) {
+          const size_t index = size_t(&src_row[col] - target_pixels);
+          const bool recorded_blend =
+              cover.alpha[index] != 0 && cover.colour && cover.colour[index] == pixel;
+          alpha = recorded_blend ? cover.alpha[index] : (pixel == cover.key ? 0u : 255u);
+        }
+        dst_row[col] = rgb565::to_premultiplied_rgba8(pixel, alpha);
+      }
+    }
+    const int handle = texture(image);
+    rectangle(float(x), float(y), float(x + int(width)), float(y + int(height)), 0xffffffffu,
+              handle, 0.f, 0.f, 1.f, 1.f, platform::TextureFilter::kNearest);
+    ++resolved_regions_;
+    ++static_overlays_;
+  } catch (...) {
+    // The frame's GPU list can no longer show this static faithfully: fall back as before.
+    record_shadow_reason("static overlay texture allocation failed");
+  }
+  return true;
 }
 int GpuHud::texture(const std::shared_ptr<const platform::HudImage>& image) {
   auto found = resources_.find(image.get());

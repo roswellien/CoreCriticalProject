@@ -1718,3 +1718,29 @@ line fidelity, off-clip/empty-core rejection, joined polylines and per-segment
 fallback, stroke/pixel mixing, frame budget decline/reset, FP state
 preservation, and CPU canvas/coverage identity; live rendering and
 output-resolution captures need separate validation.
+
+## 29. Panel static as a GPU overlay (issue #957)
+
+Damage and heat raise the HUD's panel static: heat from 0.8 through
+`heat_haze` -> `Hud::raise_static` (between the 0.7 warning beep and the 0.95
+voiced shutdown warning), and low torso or head internal structure through
+`Hud::static_tick`. `zrndr::static_fill` paints the noise into the target,
+MFD, weapons and equipment panel rectangles. It used to report each painted
+pixel as an unknown CPU write, so the GPU HUD dropped the frame's drawing and
+showed the whole 640x480 canvas: all HD text, strokes, artwork and the reticle
+went blocky while the static showed.
+
+`static_fill` now records which pixels it painted, in a mask for a rectangle
+wholly inside the target, and offers it once through
+`DrawObserver::static_overlay`. Its loops, random calls, table reads and writes
+are unchanged. `GpuHud` draws the painted pixels as one nearest-sampled
+overlay at the rectangle, transparent elsewhere, so the HD panel shows through
+untouched pixels. Each painted pixel's alpha follows the coverage plane's rule
+(`cover_blend`): its recorded alpha while it still holds that blend's colour,
+otherwise transparent for the layer key and opaque for any other colour. The
+overlay declines, and the old single `damage static` write and fallback apply,
+for another target, an RGB555 target, bad geometry, an exhausted
+resolved-region budget, a frame already on the CPU canvas, or menu frames. A
+rectangle not wholly inside the target keeps the per-pixel notification. The
+radar's noisy rings and lines (`circle16_noisy`, `line16_noisy`) keep their
+pixel path, because the scatter is the effect.

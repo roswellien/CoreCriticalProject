@@ -245,16 +245,32 @@ void static_fill(const int32_t* rect, double level, uint16_t lo, uint16_t mid, u
   const std::vector<uint8_t>& t = noise_table();
   if (t.empty() || !f.base) return;  // not in the exe: no set-up, no target
   const int32_t size = 0x6400;       // [0x0072c1d8]
+  // Ours (#957): the GPU HUD draws the noise as an overlay instead of treating it as an
+  // unknown CPU write, which threw away the frame's HD drawing whenever damage or heat raised
+  // static. Only a rectangle wholly inside the target gets a mask; any other keeps the per-pixel
+  // notification, so a pixel the loop writes can never be missing from an accepted overlay.
+  // The loops themselves (rand calls, table reads, writes and their order) are unchanged.
+  const bool inside_target = left >= 0 && top >= 0 && w > 0 && bottom > top &&
+                             left + w <= f.width && bottom <= f.height;
+  thread_local std::vector<uint8_t> painted;
+  if (inside_target) painted.assign(static_cast<size_t>(w) * static_cast<size_t>(bottom - top), 0);
+  bool painted_any = false;
   for (int32_t y = top; y < bottom; ++y) {
     const int32_t r = rand ? rand() : crt::msvc_rand();
     const uint8_t* n = t.data() + r * (size - w) / 0x7fff;
     uint16_t* p = f.base + (y * f.pitch_px + left);
     for (int32_t i = 0; i < w; ++i, ++p, ++n) {
       if (n[1] >= under) continue;
-      observe_framebuffer_write(f.base, "damage static");
+      if (inside_target) painted[static_cast<size_t>(y - top) * w + i] = 1, painted_any = true;
+      else observe_framebuffer_write(f.base, "damage static");
       *p = n[0] < 0x55 ? lo : n[0] < 0xab ? mid : hi;
     }
   }
+  if (painted_any &&
+      !observe_static_overlay(f.base + (top * f.pitch_px + left), static_cast<uint32_t>(w),
+                              static_cast<uint32_t>(bottom - top),
+                              static_cast<uint32_t>(f.pitch), painted.data()))
+    observe_framebuffer_write(f.base, "damage static");
 }
 
 // Mech3.exe 1.2 @ 0x0055a740 (ECX a rect or null: the finish target's
