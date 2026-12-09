@@ -1502,6 +1502,9 @@ public:
   std::uint64_t reduced_world_frames{};
   std::uint64_t reduced_world_scenes{}, world_promotions{}, world_phase_promotions{},
       other_promotions{}, coverage_scenes{}, coverage_draws{};
+  // Times a set of range backdrop images was destroyed, by a target resize or teardown.
+  // It must not grow from frame to frame while the target sizes stay the same.
+  std::uint64_t range_backdrop_releases{};
   unsigned raster_width() const { return rw; }
   unsigned raster_height() const { return rh; }
   // A scene without copy-back is not waited for; the next scene or copy-back
@@ -2423,7 +2426,7 @@ private:
             " textures=" + std::to_string(bound.size()));
       Tex *t = d.texture >= 0 ? bound[size_t(d.texture)] : &white;
       const unsigned backdrop = range_backdrop(s, d);
-      if (backdrop) visibility_flags[i] = (1U << 15) | (range_backdrops[backdrop-1].resident ? (1U << 14) : 0U);
+      if (backdrop) visibility_flags[i] = (1U << 15) | (range_backdrops()[backdrop-1].resident ? (1U << 14) : 0U);
       auto &sets = material_sets[backdrop];
       auto it = sets.find({t, d.sampler});
       if (it == sets.end()) {
@@ -2444,7 +2447,7 @@ private:
         w.pImageInfo = &info;
         f.vkUpdateDescriptorSets(device, 1, &w, 0, nullptr);
         VkDescriptorImageInfo sky{sampler(3U | (3U << 4) | (3U << 8)),
-            backdrop ? range_backdrops[backdrop - 1].color.view : white.view,
+            backdrop ? range_backdrops()[backdrop - 1].color.view : white.view,
             VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
         w.dstBinding = 2;
         w.pImageInfo = &sky;
@@ -2655,7 +2658,7 @@ private:
               VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
               VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
               VK_IMAGE_ASPECT_COLOR_BIT);
-      barrier(range_backdrop_depth.image, VK_IMAGE_LAYOUT_UNDEFINED,
+      barrier(range_backdrop_sets[range_backdrop_set].depth.image, VK_IMAGE_LAYOUT_UNDEFINED,
               VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
               0,
               VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
