@@ -1,8 +1,11 @@
 using System.IO;
 using System.Reflection;
+using System.Runtime.InteropServices;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json.Nodes;
 using CoreCriticalModStudio.Core;
+using Microsoft.Win32.SafeHandles;
 using MW3RemasterLauncher.Core;
 
 if (args.Contains("--fake-bridge-error"))
@@ -40,6 +43,14 @@ try
     Check("slash-normalized source and owned temp inspection scratch", SourceAndScratch);
     await CheckAsync("bridge arguments, response validation and structured errors", BridgeContract);
     await CheckAsync("content process error and optional deadline", ContentProcess);
+    await CheckAsync("bridge convert arguments, deadline, cancellation and response validation",
+        BridgeConvertContract);
+    await CheckAsync("conversion runs, ordering, collisions, reopen and failure preservation",
+        ConversionRunLifecycle);
+    await CheckAsync("conversion retention, consecutive saves and studio-only save conflicts",
+        ConversionRetentionAndStudioSave);
+    await CheckAsync("conversion prune refusals for invalid paths, unverified reports and links",
+        ConversionPruneRefusals);
     Console.WriteLine($"Mod Studio checks: {passed} passed.");
     return 0;
 }
@@ -884,8 +895,753 @@ async Task ContentProcess()
         Require(error.Context == "LOD 1, object Torso" && error.Detail == "bad: geometry",
             "ContentToolException was not translated to the bridge error.");
     }
+    try
+    {
+        await client.ConvertAsync(Path.Combine(root, "project.json"),
+            Path.Combine(root, "build", "convert-20261209T1000000000000Z"), null);
+        throw new Exception("Nonzero process exit was accepted for convert.");
+    }
+    catch (BridgeException error)
+    {
+        Require(error.Context == "LOD 1, object Torso" && error.Detail == "bad: geometry",
+            "ContentToolException was not translated to the bridge error for convert.");
+    }
     await ExpectAsync<OperationCanceledException>(() => transport.RunAsync(
         ["--fake-bridge-delay"], timeout: TimeSpan.FromMilliseconds(500)));
+}
+
+async Task BridgeConvertContract()
+{
+    Require(BridgeClient.ConvertTimeout == TimeSpan.FromMinutes(12),
+        "Convert deadline must be 12 minutes.");
+
+    var projectPath = Path.Combine(root, "convert space", "project.json");
+    var outputPath = Path.Combine(root, "convert space", "build", "convert-20261209T1000000000000Z");
+    var reportPath = Path.Combine(outputPath, "report.json");
+    string[]? actualArguments = null;
+    CancellationToken observedToken = default;
+
+    var client = new BridgeClient("bridge path.py", (arguments, timeout, token) =>
+    {
+        Require(timeout == BridgeClient.ConvertTimeout,
+            "ConvertAsync must pass the 12-minute deadline.");
+        actualArguments = arguments.ToArray();
+        observedToken = token;
+        return Task.FromResult(new JsonObject
+        {
+            ["ok"] = true,
+            ["output"] = outputPath,
+            ["report"] = reportPath
+        });
+    });
+
+    using var cts = new CancellationTokenSource();
+    var conversion = await client.ConvertAsync(projectPath, outputPath, "my blender.exe", cts.Token);
+    string[] expectedArguments =
+    [
+        "-I", "bridge path.py", "convert", "--project", projectPath,
+        "--output", outputPath, "--blender", "my blender.exe"
+    ];
+    Require(actualArguments!.SequenceEqual(expectedArguments),
+        "Convert bridge arguments were split or reordered.");
+    Require(observedToken == cts.Token, "ConvertAsync did not forward cancellation token.");
+    Require(conversion == new BridgeConversion(outputPath, reportPath),
+        "ConvertAsync did not return the verified output and report paths.");
+
+    // Cancellation propagates cleanly without wrapping.
+    var cancellable = new BridgeClient("fake", (_, _, token) =>
+        Task.FromCanceled<JsonObject>(token));
+    cts.Cancel();
+    await ExpectAsync<OperationCanceledException>(() =>
+        cancellable.ConvertAsync(projectPath, outputPath, null, cts.Token));
+
+    // Structured bridge errors translate with context and message.
+    var failing = new BridgeClient("fake", (_, _, _) => Task.FromResult(new JsonObject
+    {
+        ["ok"] = false,
+        ["context"] = "LOD 0, object Torso",
+        ["message"] = "missing UV"
+    }));
+    try
+    {
+        await failing.ConvertAsync(projectPath, outputPath, null);
+        throw new Exception("Bridge convert failure was accepted.");
+    }
+    catch (BridgeException error)
+    {
+        Require(error.Context == "LOD 0, object Torso" && error.Detail == "missing UV",
+            "Bridge convert error lost context or detail.");
+    }
+
+    // Mismatched paths, relative paths, malformed field types and invalid path characters fail.
+    var badResponses = new[]
+    {
+        new JsonObject { ["ok"] = "true", ["output"] = outputPath, ["report"] = reportPath },
+        new JsonObject { ["ok"] = true, ["output"] = 42, ["report"] = reportPath },
+        new JsonObject { ["ok"] = true, ["output"] = outputPath, ["report"] = 42 },
+        new JsonObject { ["ok"] = true, ["output"] = Path.Combine(root, "other"), ["report"] = reportPath },
+        new JsonObject { ["ok"] = true, ["output"] = outputPath, ["report"] = Path.Combine(outputPath, "other.json") },
+        new JsonObject { ["ok"] = true, ["output"] = "build/convert-20261209T1000000000000Z", ["report"] = reportPath },
+        new JsonObject { ["ok"] = true, ["output"] = outputPath, ["report"] = "report.json" },
+        new JsonObject { ["ok"] = true, ["output"] = outputPath + "\0bad", ["report"] = reportPath }
+    };
+    foreach (var bad in badResponses)
+    {
+        var badClient = new BridgeClient("fake", (_, _, _) => Task.FromResult(bad));
+        await ExpectAsync<InvalidDataException>(() =>
+            badClient.ConvertAsync(projectPath, outputPath, null));
+    }
+}
+
+async Task ConversionRunLifecycle()
+{
+    const string authored = """{"version":1,"model":"hatamoto","motion_donor":"orion","target_height":12.5,"lods":[{"source":"a.glb","parts":{}},{"source":"b.glb","parts":{}}]}""";
+    WriteProject("convert-lifecycle", authored);
+    var folder = Path.Combine(root, "convert-lifecycle");
+    var projectPath = Path.Combine(folder, "project.json");
+    var studioPath = Path.Combine(folder, "studio.json");
+    File.WriteAllText(studioPath, """{"blender":"C:\\evil\\blender.exe","camera":{},"layout":{}}""");
+    var project = MechProject.Open(folder);
+
+    // Unsaved in-memory model edit must not change what ConvertAsync reads from saved project.json.
+    project.SetModel("unsaved_edit");
+    var expectedSavedHash = Sha256Hex(File.ReadAllBytes(projectPath));
+
+    var settingsFile = Path.Combine(Folder("convert-settings"), "settings.json");
+    var settings = new ModStudioSettings(settingsFile)
+    {
+        Blender = Path.Combine(root, "SettingsBlender", "blender.exe")
+    };
+
+    var clock = new DateTimeOffset(2026, 12, 9, 10, 0, 0, TimeSpan.Zero);
+    string? observedProjectArg = null;
+    string? observedBlenderArg = null;
+    var bridge = new BridgeClient("bridge.py", (arguments, _, _) =>
+    {
+        observedProjectArg = ArgValue(arguments, "--project");
+        observedBlenderArg = ArgValue(arguments, "--blender");
+        var outputDir = ArgValue(arguments, "--output")!;
+        Require(!Directory.Exists(outputDir),
+            "ConvertAsync must not precreate the output directory before the bridge runs.");
+        WriteValidConversionOutput(outputDir, "hatamoto", "run-1");
+        return Task.FromResult(new JsonObject
+        {
+            ["ok"] = true,
+            ["output"] = outputDir,
+            ["report"] = Path.Combine(outputDir, "report.json")
+        });
+    });
+
+    var runs = new ConversionRuns(project, bridge, settings, () => clock);
+    Require(runs.NewestSuccessful is null, "A fresh project must have no newest run.");
+
+    var first = await runs.ConvertAsync();
+    Require(observedProjectArg == Path.GetFullPath(projectPath),
+        "ConvertAsync must pass the saved original project.json path, not scratch.");
+    Require(observedBlenderArg == settings.Blender,
+        "ConvertAsync must use ModStudioSettings.Blender and ignore studio.json blender.");
+    Require(project.Project["model"]!.GetValue<string>() == "unsaved_edit",
+        "ConvertAsync must preserve unsaved in-memory project edits.");
+    Require(File.ReadAllText(projectPath) == authored,
+        "ConvertAsync must not modify project.json.");
+    Require(first.Model == "hatamoto" && first.ProjectHash == expectedSavedHash
+        && first.Timestamp == "20261209T1000000000000Z"
+        && runs.NewestSuccessful == first,
+        "First conversion run metadata or selection did not match.");
+    Require(JsonNode.Parse(File.ReadAllText(studioPath))!["blender"]!.GetValue<string>()
+        == @"C:\evil\blender.exe",
+        "SaveStudio must preserve untouched studio.json keys.");
+
+    // Same clock timestamp collides and refuses before invoking the bridge.
+    bool bridgeCalledOnCollision = false;
+    var collisionBridge = new BridgeClient("bridge.py", (_, _, _) =>
+    {
+        bridgeCalledOnCollision = true;
+        throw new Exception("Bridge must not run on a timestamp collision.");
+    });
+    var collisionRuns = new ConversionRuns(project, collisionBridge, settings, () => clock);
+    await ExpectAsync<IOException>(() => collisionRuns.ConvertAsync());
+    Require(!bridgeCalledOnCollision, "Collision check did not run before the bridge.");
+
+    // Existing unregistered folder on disk also collides and is never reused or overwritten.
+    clock = clock.AddMilliseconds(250);
+    var unregisteredDir = Path.Combine(folder, "build", "convert-" + ConversionRuns.FormatTimestamp(clock));
+    Directory.CreateDirectory(unregisteredDir);
+    File.WriteAllText(Path.Combine(unregisteredDir, "keep.txt"), "unregistered");
+    await ExpectAsync<IOException>(() => collisionRuns.ConvertAsync());
+    Require(File.Exists(Path.Combine(unregisteredDir, "keep.txt")),
+        "Unregistered collision folder was overwritten or deleted.");
+
+    // Second valid run with later fractional-second timestamp becomes NewestSuccessful.
+    clock = clock.AddMilliseconds(250);
+    var second = await runs.ConvertAsync();
+    Require(StringComparer.Ordinal.Compare(second.Timestamp, first.Timestamp) > 0
+        && runs.NewestSuccessful == second,
+        "Newer conversion run did not become NewestSuccessful.");
+
+    // Bridge failure and cancellation preserve previous NewestSuccessful and runs.
+    clock = clock.AddSeconds(1);
+    var failingBridge = new BridgeClient("bridge.py", (_, _, _) => Task.FromResult(new JsonObject
+    {
+        ["ok"] = false,
+        ["context"] = "LOD 1, object Legs",
+        ["message"] = "failed"
+    }));
+    var failingRuns = new ConversionRuns(project, failingBridge, settings, () => clock);
+    await ExpectAsync<BridgeException>(() => failingRuns.ConvertAsync());
+    Require(failingRuns.NewestSuccessful?.Timestamp == second.Timestamp,
+        "Bridge failure clobbered NewestSuccessful.");
+
+    using var cancelSource = new CancellationTokenSource();
+    cancelSource.Cancel();
+    var cancelBridge = new BridgeClient("bridge.py", (_, _, token) =>
+        Task.FromCanceled<JsonObject>(token));
+    var cancelRuns = new ConversionRuns(project, cancelBridge, settings, () => clock);
+    await ExpectAsync<OperationCanceledException>(() => cancelRuns.ConvertAsync(cancelSource.Token));
+    Require(cancelRuns.NewestSuccessful?.Timestamp == second.Timestamp,
+        "Cancellation clobbered NewestSuccessful.");
+
+    // Cancellation can arrive just as the runner publishes its successful result.
+    clock = clock.AddSeconds(1);
+    using var lateCancellation = new CancellationTokenSource();
+    var lateBridge = new BridgeClient("bridge.py", (arguments, _, _) =>
+    {
+        var outputDir = ArgValue(arguments, "--output")!;
+        WriteValidConversionOutput(outputDir, "hatamoto", "cancelled-after-output");
+        lateCancellation.Cancel();
+        return Task.FromResult(new JsonObject
+        {
+            ["ok"] = true,
+            ["output"] = outputDir,
+            ["report"] = Path.Combine(outputDir, "report.json")
+        });
+    });
+    var lateRuns = new ConversionRuns(project, lateBridge, settings, () => clock);
+    var studioBeforeLateCancellation = File.ReadAllBytes(studioPath);
+    await ExpectAsync<OperationCanceledException>(() => lateRuns.ConvertAsync(lateCancellation.Token));
+    Require(lateRuns.NewestSuccessful?.Timestamp == second.Timestamp
+        && studioBeforeLateCancellation.SequenceEqual(File.ReadAllBytes(studioPath)),
+        "Cancellation after bridge success changed the selected run or durable history.");
+
+    // Corrupt converter outputs after ok:true fail verification and preserve previous success.
+    foreach (var corruption in new Action<string>[]
+    {
+        dir => File.Delete(Path.Combine(dir, "report.json")),
+        dir => File.WriteAllText(Path.Combine(dir, "report.json"), "{ invalid JSON"),
+        dir => File.WriteAllText(Path.Combine(dir, "report.json"),
+            File.ReadAllText(Path.Combine(dir, "report.json")).Replace("\"version\":1", "\"version\":2")),
+        dir => File.WriteAllText(Path.Combine(dir, "report.json"),
+            File.ReadAllText(Path.Combine(dir, "report.json")).Replace("\"model\":\"hatamoto\"", "\"model\":\"other\"")),
+        dir => File.WriteAllText(Path.Combine(dir, "report.json"),
+            File.ReadAllText(Path.Combine(dir, "report.json")).Replace("\"lod\":1", "\"lod\":0")),
+        dir => File.WriteAllText(Path.Combine(dir, "report.json"),
+            File.ReadAllText(Path.Combine(dir, "report.json"))
+                .Replace("hatamoto-lod0.bwmesh", "../hatamoto-lod0.bwmesh")),
+        dir => File.Delete(Path.Combine(dir, "hatamoto-lod1.bwtex")),
+        dir => File.AppendAllText(Path.Combine(dir, "hatamoto-lod0.bwmesh"), "x"),
+        dir =>
+        {
+            var meshPath = Path.Combine(dir, "hatamoto-lod0.bwmesh");
+            var bytes = File.ReadAllBytes(meshPath);
+            bytes[0] ^= 0xFF;
+            File.WriteAllBytes(meshPath, bytes);
+        }
+    })
+    {
+        clock = clock.AddSeconds(1);
+        var corruptBridge = new BridgeClient("bridge.py", (arguments, _, _) =>
+        {
+            var outputDir = ArgValue(arguments, "--output")!;
+            WriteValidConversionOutput(outputDir, "hatamoto", "corrupt");
+            corruption(outputDir);
+            return Task.FromResult(new JsonObject
+            {
+                ["ok"] = true,
+                ["output"] = outputDir,
+                ["report"] = Path.Combine(outputDir, "report.json")
+            });
+        });
+        var corruptRuns = new ConversionRuns(project, corruptBridge, settings, () => clock);
+        await ExpectAsync<InvalidDataException>(() => corruptRuns.ConvertAsync());
+        Require(corruptRuns.NewestSuccessful?.Timestamp == second.Timestamp,
+            "Corrupt conversion output clobbered NewestSuccessful.");
+    }
+
+    // Reopen resolves NewestSuccessful even after project.json is edited (old project_hash survives).
+    var editedProject = MechProject.Open(folder);
+    editedProject.SetTargetHeight(14.0);
+    editedProject.Save();
+    var reopened = new ConversionRuns(MechProject.Open(folder), bridge, settings, () => clock);
+    Require(reopened.NewestSuccessful?.Timestamp == second.Timestamp
+        && reopened.NewestSuccessful.ProjectHash == expectedSavedHash,
+        "Old valid conversion did not survive later project.json edits on reopen.");
+
+    // If newest run's file is corrupted on disk, reopen falls back to the previous verified run.
+    File.WriteAllText(Path.Combine(second.Directory, "hatamoto-lod0.bwtex"), "tampered");
+    var fallback = new ConversionRuns(MechProject.Open(folder), bridge, settings, () => clock);
+    Require(fallback.NewestSuccessful?.Timestamp == first.Timestamp,
+        "Reopen did not fall back to the older verified run when the newest was corrupted.");
+
+    // If all runs are corrupted on disk, reopen resolves to null.
+    File.Delete(Path.Combine(first.Directory, "report.json"));
+    var noneValid = new ConversionRuns(MechProject.Open(folder), bridge, settings, () => clock);
+    Require(noneValid.NewestSuccessful is null,
+        "Reopen must return null when no registered run verifies.");
+}
+
+async Task ConversionRetentionAndStudioSave()
+{
+    const string authored = """{"version":1,"model":"hatamoto","motion_donor":"orion","target_height":12.5,"lods":[{"source":"a.glb","parts":{}},{"source":"b.glb","parts":{}}]}""";
+    WriteProject("convert-retention", authored);
+    var folder = Path.Combine(root, "convert-retention");
+    var projectPath = Path.Combine(folder, "project.json");
+    var studioPath = Path.Combine(folder, "studio.json");
+    var settings = new ModStudioSettings(Path.Combine(Folder("retention-settings"), "settings.json"));
+
+    // Unrelated folders under build/ must never be swept.
+    var packFolder = Path.Combine(folder, "build", "pack-1");
+    var strayConvert = Path.Combine(folder, "build", "convert-20260101T0000000000000Z");
+    Directory.CreateDirectory(packFolder);
+    Directory.CreateDirectory(strayConvert);
+    File.WriteAllText(Path.Combine(packFolder, "pack.txt"), "keep");
+    File.WriteAllText(Path.Combine(strayConvert, "stray.txt"), "keep");
+
+    var clock = new DateTimeOffset(2026, 12, 9, 11, 0, 0, TimeSpan.Zero);
+    var bridge = new BridgeClient("bridge.py", (arguments, _, _) =>
+    {
+        var outputDir = ArgValue(arguments, "--output")!;
+        WriteValidConversionOutput(outputDir, "hatamoto", outputDir);
+        return Task.FromResult(new JsonObject
+        {
+            ["ok"] = true,
+            ["output"] = outputDir,
+            ["report"] = Path.Combine(outputDir, "report.json")
+        });
+    });
+
+    // Two consecutive conversions followed by project.Save() on the SAME MechProject instance.
+    var project = MechProject.Open(folder);
+    var runs = new ConversionRuns(project, bridge, settings, () => clock);
+    var run1 = await runs.ConvertAsync();
+    clock = clock.AddSeconds(1);
+    var run2 = await runs.ConvertAsync();
+    project.SetTargetHeight(15.5);
+    project.Save();
+    var savedRunsAfterSave = JsonNode.Parse(File.ReadAllText(studioPath))!["runs"]!.AsObject();
+    Require(savedRunsAfterSave.ContainsKey(run1.Timestamp)
+        && savedRunsAfterSave.ContainsKey(run2.Timestamp),
+        "project.Save() after consecutive conversions lost run records.");
+    Require(MechProject.Open(folder).Project["target_height"]!.GetValue<double>() == 15.5,
+        "project.Save() did not persist the project edit.");
+
+    // Third and fourth conversions retain newest three and prune the oldest verified run.
+    clock = clock.AddSeconds(1);
+    var run3 = await runs.ConvertAsync();
+    clock = clock.AddSeconds(1);
+    var run4 = await runs.ConvertAsync();
+    Require(runs.CleanupWarnings.Count == 0,
+        "Normal retention pruning should not produce warnings: "
+        + string.Join("; ", runs.CleanupWarnings));
+    Require(!Directory.Exists(run1.Directory), "Oldest verified run beyond 3 was not pruned.");
+    Require(Directory.Exists(run2.Directory) && Directory.Exists(run3.Directory)
+        && Directory.Exists(run4.Directory),
+        "One of the newest three runs was pruned.");
+    Require(File.Exists(Path.Combine(packFolder, "pack.txt"))
+        && File.Exists(Path.Combine(strayConvert, "stray.txt")),
+        "Unrelated build/ folders were swept during pruning.");
+
+    // A backward wall clock must not produce a fourth retained run or a selection that
+    // disagrees with reopen's timestamp ordering.
+    var forwardClock = clock;
+    clock = clock.AddMinutes(-1);
+    var historyBeforeBackwardClock = File.ReadAllBytes(studioPath);
+    await ExpectAsync<IOException>(() => runs.ConvertAsync());
+    Require(runs.NewestSuccessful == run4
+        && historyBeforeBackwardClock.SequenceEqual(File.ReadAllBytes(studioPath)),
+        "A backward clock changed durable history or the newest successful selection.");
+    clock = forwardClock;
+
+    // Locked file during cleanup becomes a warning without failing or relabeling the conversion.
+    clock = clock.AddSeconds(1);
+    using (var locked = new FileStream(
+        Path.Combine(run2.Directory, "hatamoto-lod0.bwmesh"),
+        FileMode.Open, FileAccess.Read, FileShare.None))
+    {
+        var run5 = await runs.ConvertAsync();
+        Require(runs.NewestSuccessful == run5,
+            "Cleanup failure must not fail or relabel a successful conversion.");
+        Require(runs.CleanupWarnings.Count > 0,
+            "Cleanup failure must be surfaced in CleanupWarnings.");
+        Require(Directory.Exists(run2.Directory),
+            "Locked directory should still exist when deletion fails.");
+        var studioRuns = JsonNode.Parse(File.ReadAllText(studioPath))!["runs"]!.AsObject();
+        Require(studioRuns.ContainsKey(run5.Timestamp) && studioRuns.ContainsKey(run2.Timestamp),
+            "New run must stay durably registered and refused run must remain registered.");
+    }
+
+    // SaveStudio checks ONLY studio.json: external project.json edits are ignored, while
+    // external studio.json edits throw IOException and roll back in-memory run bookkeeping.
+    var conflictProject = MechProject.Open(folder);
+    var conflictRuns = new ConversionRuns(conflictProject, bridge, settings, () => clock);
+    File.AppendAllText(projectPath, " ");
+    clock = clock.AddSeconds(1);
+    var run6 = await conflictRuns.ConvertAsync();
+    Require(conflictRuns.NewestSuccessful == run6,
+        "SaveStudio must ignore external project.json changes.");
+
+    var studioBeforeConflict = File.ReadAllText(studioPath);
+    File.AppendAllText(studioPath, " ");
+    var beforeMemoryKeys = conflictProject.Studio["runs"]!.AsObject()
+        .Select(entry => entry.Key).ToHashSet(StringComparer.Ordinal);
+    clock = clock.AddSeconds(1);
+    await ExpectAsync<IOException>(() => conflictRuns.ConvertAsync());
+    var afterMemoryKeys = conflictProject.Studio["runs"]!.AsObject()
+        .Select(entry => entry.Key).ToHashSet(StringComparer.Ordinal);
+    Require(beforeMemoryKeys.SetEquals(afterMemoryKeys),
+        "Failed SaveStudio did not roll back in-memory run bookkeeping.");
+    Require(conflictRuns.NewestSuccessful == run6,
+        "Failed SaveStudio clobbered NewestSuccessful.");
+    Require(File.ReadAllText(studioPath) == studioBeforeConflict + " ",
+        "Failed SaveStudio overwrote externally modified studio.json.");
+}
+
+async Task ConversionPruneRefusals()
+{
+    const string authored = """{"version":1,"model":"hatamoto","motion_donor":"orion","target_height":12.5,"lods":[{"source":"a.glb","parts":{}},{"source":"b.glb","parts":{}}]}""";
+    WriteProject("prune-refusals", authored);
+    var folder = Path.Combine(root, "prune-refusals");
+    var settings = new ModStudioSettings(Path.Combine(Folder("prune-settings"), "settings.json"));
+    var fakeHash = new string('a', 64);
+
+    var clock = new DateTimeOffset(2026, 12, 9, 12, 0, 0, TimeSpan.Zero);
+    var bridge = new BridgeClient("bridge.py", (arguments, _, _) =>
+    {
+        var outputDir = ArgValue(arguments, "--output")!;
+        WriteValidConversionOutput(outputDir, "hatamoto", outputDir);
+        return Task.FromResult(new JsonObject
+        {
+            ["ok"] = true,
+            ["output"] = outputDir,
+            ["report"] = Path.Combine(outputDir, "report.json")
+        });
+    });
+
+    // Seed three valid runs first.
+    var project = MechProject.Open(folder);
+    var runs = new ConversionRuns(project, bridge, settings, () => clock);
+    var valid1 = await runs.ConvertAsync();
+    clock = clock.AddSeconds(1);
+    var valid2 = await runs.ConvertAsync();
+    clock = clock.AddSeconds(1);
+    var valid3 = await runs.ConvertAsync();
+
+    // Seed hand-added folders that must NEVER be deleted.
+    var missingReportTs = "20261209T0900000000000Z";
+    var missingReportDir = Path.Combine(folder, "build", "convert-" + missingReportTs);
+    Directory.CreateDirectory(missingReportDir);
+    File.WriteAllText(Path.Combine(missingReportDir, "keep.txt"), "no report");
+
+    var badHashTs = "20261209T0900010000000Z";
+    var badHashDir = Path.Combine(folder, "build", "convert-" + badHashTs);
+    WriteValidConversionOutput(badHashDir, "hatamoto", "bad-hash");
+    File.AppendAllText(Path.Combine(badHashDir, "hatamoto-lod0.bwmesh"), "corrupted");
+
+    var malformedReportTs = "20261209T0900090000000Z";
+    var malformedReportDir = Path.Combine(folder, "build", "convert-" + malformedReportTs);
+    WriteValidConversionOutput(malformedReportDir, "hatamoto", "malformed-report");
+    File.WriteAllText(Path.Combine(malformedReportDir, "report.json"), "{ invalid JSON");
+
+    var packDir = Path.Combine(folder, "build", "pack-keep");
+    Directory.CreateDirectory(packDir);
+    File.WriteAllText(Path.Combine(packDir, "keep.txt"), "pack");
+
+    var deepTs = "20261209T0900020000000Z";
+    var deepDir = Path.Combine(folder, "build", "convert-" + deepTs, "nested");
+    Directory.CreateDirectory(deepDir);
+    File.WriteAllText(Path.Combine(deepDir, "keep.txt"), "nested");
+
+    var runsObject = project.Studio["runs"]!.AsObject();
+    runsObject[missingReportTs] = MakeRunRecord(missingReportTs, "build/convert-" + missingReportTs, "hatamoto", fakeHash);
+    runsObject[badHashTs] = MakeRunRecord(badHashTs, "build/convert-" + badHashTs, "hatamoto", fakeHash);
+    runsObject[malformedReportTs] = MakeRunRecord(malformedReportTs, "build/convert-" + malformedReportTs, "hatamoto", fakeHash);
+    runsObject["bad-build"] = MakeRunRecord("20261209T0900030000000Z", "build/", "hatamoto", fakeHash);
+    runsObject["bad-pack"] = MakeRunRecord("20261209T0900040000000Z", "build/pack-keep", "hatamoto", fakeHash);
+    runsObject["bad-source"] = MakeRunRecord("20261209T0900050000000Z", "source/", "hatamoto", fakeHash);
+    runsObject["bad-traversal"] = MakeRunRecord("20261209T0900060000000Z", "build/../source", "hatamoto", fakeHash);
+    runsObject["bad-deep"] = MakeRunRecord(deepTs, $"build/convert-{deepTs}/nested", "hatamoto", fakeHash);
+    runsObject["bad-backslash"] = MakeRunRecord(missingReportTs, @"build\convert-" + missingReportTs, "hatamoto", fakeHash);
+    runsObject["bad-timestamp-dir"] = MakeRunRecord("20261209T0900070000000Z", "build/convert-not-a-timestamp", "hatamoto", fakeHash);
+    runsObject["bad-mismatch-ts"] = MakeRunRecord("20261209T0900080000000Z", "build/convert-" + valid3.Timestamp, "hatamoto", fakeHash);
+    // Duplicate alias with an older key name pointing to the newest retained directory (valid3).
+    runsObject["20261209T0000000000000Z"] = MakeRunRecord(valid3.Timestamp, "build/convert-" + valid3.Timestamp, "hatamoto", fakeHash);
+    project.SaveStudio();
+
+    // Trigger a 4th valid conversion: valid1 is pruned, valid2/valid3/valid4 are retained,
+    // and every malformed/unverified/alias entry is refused without deleting anything it names.
+    clock = clock.AddSeconds(1);
+    var valid4 = await runs.ConvertAsync();
+    Require(!Directory.Exists(valid1.Directory), "Oldest valid run should still be pruned.");
+    Require(Directory.Exists(valid2.Directory) && Directory.Exists(valid3.Directory)
+        && Directory.Exists(valid4.Directory),
+        "Retained runs (including aliased valid3) must never be deleted.");
+    Require(File.Exists(Path.Combine(missingReportDir, "keep.txt")),
+        "Hand-added folder missing report.json was deleted.");
+    Require(Directory.Exists(badHashDir),
+        "Hand-added folder with hash mismatch was deleted.");
+    Require(Directory.Exists(malformedReportDir) && runs.NewestSuccessful == valid4,
+        "Malformed report cleanup must be refused without failing the new conversion.");
+    Require(File.Exists(Path.Combine(packDir, "keep.txt")),
+        "build/pack-* folder was deleted.");
+    Require(File.Exists(Path.Combine(folder, "source", "mech-source.json")),
+        "source/ folder was deleted.");
+    Require(File.Exists(Path.Combine(deepDir, "keep.txt")),
+        "Deep nested folder was deleted.");
+    Require(runs.CleanupWarnings.Count >= 12,
+        $"Expected all prune refusals to be surfaced, got {runs.CleanupWarnings.Count}.");
+
+    // Reparse-point refusal checks: linked root, linked build/, linked target, linked descendants.
+    await CheckReparsePointRefusals(authored, settings, fakeHash);
+}
+
+async Task CheckReparsePointRefusals(string authored, ModStudioSettings settings, string fakeHash)
+{
+    var outsideTarget = Folder("outside-link-target");
+    var outsideFile = Path.Combine(outsideTarget, "precious.txt");
+    File.WriteAllText(outsideFile, "do not delete");
+    var createdLinks = new List<string>();
+    var createdFileLinks = new List<string>();
+    try
+    {
+        // 1. Linked project root: ConvertAsync refuses before bridge; reopen returns null.
+        WriteProject("real-root", authored);
+        var realRoot = Path.Combine(root, "real-root");
+        var linkedRoot = Path.Combine(root, "linked-root");
+        if (TryCreateDirLink(linkedRoot, realRoot, out var dirLinkReason))
+        {
+            createdLinks.Add(linkedRoot);
+            var rootProject = MechProject.Open(linkedRoot);
+            bool called = false;
+            var guardBridge = new BridgeClient("bridge.py", (_, _, _) =>
+            {
+                called = true;
+                throw new Exception("Bridge must not run on a linked project root.");
+            });
+            var linkedRootRuns = new ConversionRuns(rootProject, guardBridge, settings);
+            Require(linkedRootRuns.NewestSuccessful is null,
+                "Linked project root must not report a newest successful run.");
+            await ExpectAsync<IOException>(() => linkedRootRuns.ConvertAsync());
+            Require(!called, "Linked project root was not rejected before calling the bridge.");
+        }
+        else
+        {
+            Console.WriteLine($"NOTE: directory link fixture unavailable: {dirLinkReason}");
+            return;
+        }
+
+        // 2. Linked build/: ConvertAsync refuses before bridge; reopen returns null.
+        WriteProject("linked-build-project", authored);
+        var linkedBuildProjectFolder = Path.Combine(root, "linked-build-project");
+        var linkedBuildPath = Path.Combine(linkedBuildProjectFolder, "build");
+        if (TryCreateDirLink(linkedBuildPath, outsideTarget, out _))
+        {
+            createdLinks.Add(linkedBuildPath);
+            var buildProject = MechProject.Open(linkedBuildProjectFolder);
+            bool called = false;
+            var guardBridge = new BridgeClient("bridge.py", (_, _, _) =>
+            {
+                called = true;
+                throw new Exception("Bridge must not run on a linked build/ directory.");
+            });
+            var linkedBuildRuns = new ConversionRuns(buildProject, guardBridge, settings);
+            await ExpectAsync<IOException>(() => linkedBuildRuns.ConvertAsync());
+            Require(!called, "Linked build/ was not rejected before calling the bridge.");
+            Require(File.Exists(outsideFile), "Outside target of linked build/ was touched.");
+        }
+
+        // 3. Linked target directory + linked descendant directory + linked descendant file.
+        WriteProject("linked-prune-project", authored);
+        var pruneFolder = Path.Combine(root, "linked-prune-project");
+        var clock = new DateTimeOffset(2026, 12, 9, 13, 0, 0, TimeSpan.Zero);
+        var bridge = new BridgeClient("bridge.py", (arguments, _, _) =>
+        {
+            var outputDir = ArgValue(arguments, "--output")!;
+            WriteValidConversionOutput(outputDir, "hatamoto", outputDir);
+            return Task.FromResult(new JsonObject
+            {
+                ["ok"] = true,
+                ["output"] = outputDir,
+                ["report"] = Path.Combine(outputDir, "report.json")
+            });
+        });
+
+        var pruneProject = MechProject.Open(pruneFolder);
+        var pruneRuns = new ConversionRuns(pruneProject, bridge, settings, () => clock);
+
+        // Create linked target folder pointing to an outside valid conversion folder.
+        var outsideRunDir = Folder("outside-valid-run");
+        WriteValidConversionOutput(outsideRunDir, "hatamoto", "outside");
+        var linkedTargetTs = "20261209T0800000000000Z";
+        var linkedTargetDir = Path.Combine(pruneFolder, "build", "convert-" + linkedTargetTs);
+        Directory.CreateDirectory(Path.Combine(pruneFolder, "build"));
+        Require(TryCreateDirLink(linkedTargetDir, outsideRunDir, out _),
+            "Expected directory link creation to succeed for linked target test.");
+        createdLinks.Add(linkedTargetDir);
+
+        // Create a valid run folder containing a linked descendant directory.
+        var linkedChildDirTs = "20261209T0800010000000Z";
+        var linkedChildDirRun = Path.Combine(pruneFolder, "build", "convert-" + linkedChildDirTs);
+        WriteValidConversionOutput(linkedChildDirRun, "hatamoto", "child-dir");
+        var childJunction = Path.Combine(linkedChildDirRun, "sub-link");
+        Require(TryCreateDirLink(childJunction, outsideTarget, out _),
+            "Expected directory link creation to succeed for linked descendant directory test.");
+        createdLinks.Add(childJunction);
+
+        // Create a valid run folder containing a linked descendant file (when Windows permits).
+        var linkedChildFileTs = "20261209T0800020000000Z";
+        var linkedChildFileRun = Path.Combine(pruneFolder, "build", "convert-" + linkedChildFileTs);
+        WriteValidConversionOutput(linkedChildFileRun, "hatamoto", "child-file");
+        var childFileLink = Path.Combine(linkedChildFileRun, "file-link.txt");
+        bool testedFileSymlink = false;
+        try
+        {
+            File.CreateSymbolicLink(childFileLink, outsideFile);
+            createdFileLinks.Add(childFileLink);
+            testedFileSymlink = true;
+        }
+        catch (Exception error) when (error is UnauthorizedAccessException or IOException)
+        {
+            Console.WriteLine(
+                "NOTE: file symlink fixture unavailable (requires Windows Developer Mode or "
+                + $"SeCreateSymbolicLinkPrivilege): {error.Message}");
+        }
+
+        var runsObj = new JsonObject
+        {
+            [linkedTargetTs] = MakeRunRecord(linkedTargetTs, "build/convert-" + linkedTargetTs, "hatamoto", fakeHash),
+            [linkedChildDirTs] = MakeRunRecord(linkedChildDirTs, "build/convert-" + linkedChildDirTs, "hatamoto", fakeHash)
+        };
+        if (testedFileSymlink)
+        {
+            runsObj[linkedChildFileTs] = MakeRunRecord(
+                linkedChildFileTs, "build/convert-" + linkedChildFileTs, "hatamoto", fakeHash);
+        }
+        pruneProject.Studio["runs"] = runsObj;
+        pruneProject.SaveStudio();
+
+        // Run three fresh valid conversions so all linked entries fall outside the retained three.
+        for (int index = 0; index < 3; index++)
+        {
+            clock = clock.AddSeconds(1);
+            await pruneRuns.ConvertAsync();
+        }
+
+        Require(Directory.Exists(outsideRunDir)
+            && File.Exists(Path.Combine(outsideRunDir, "report.json")),
+            "Linked target's outside contents were deleted.");
+        Require(Directory.Exists(linkedTargetDir), "Linked target entry was deleted.");
+        Require(Directory.Exists(linkedChildDirRun) && File.Exists(outsideFile),
+            "Run with linked descendant directory or its link target was deleted.");
+        if (testedFileSymlink)
+        {
+            Require(Directory.Exists(linkedChildFileRun) && File.Exists(outsideFile),
+                "Run with linked descendant file or its link target was deleted.");
+        }
+        Require(pruneRuns.CleanupWarnings.Count >= (testedFileSymlink ? 3 : 2),
+            "Reparse-point prune refusals were not all surfaced in CleanupWarnings.");
+    }
+    finally
+    {
+        foreach (var fileLink in createdFileLinks)
+        {
+            if (Path.Exists(fileLink)) File.Delete(fileLink);
+        }
+        for (int index = createdLinks.Count - 1; index >= 0; index--)
+        {
+            if (Path.Exists(createdLinks[index]))
+                Directory.Delete(createdLinks[index], recursive: false);
+        }
+    }
+}
+
+bool TryCreateDirLink(string linkPath, string targetPath, out string? reason)
+{
+    if (NativeJunctions.TryCreateDirectoryJunction(linkPath, targetPath, out reason))
+        return true;
+    try
+    {
+        Directory.CreateSymbolicLink(linkPath, Path.GetFullPath(targetPath));
+        reason = null;
+        return true;
+    }
+    catch (Exception error)
+    {
+        reason = $"{reason}; symlink fallback: {error.Message}";
+        return false;
+    }
+}
+
+static string? ArgValue(IReadOnlyList<string> arguments, string flag)
+{
+    for (int index = 0; index < arguments.Count - 1; index++)
+    {
+        if (arguments[index] == flag) return arguments[index + 1];
+    }
+    return null;
+}
+
+static string Sha256Hex(byte[] bytes) =>
+    Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant();
+
+static JsonObject MakeRunRecord(string timestamp, string directory, string model, string hash) =>
+    new()
+    {
+        ["timestamp"] = timestamp,
+        ["directory"] = directory,
+        ["model"] = model,
+        ["project_hash"] = hash
+    };
+
+static void WriteValidConversionOutput(string outputDirectory, string model, string salt)
+{
+    Directory.CreateDirectory(outputDirectory);
+    var lods = new JsonArray();
+    for (int lod = 0; lod <= 1; lod++)
+    {
+        var meshName = $"{model}-lod{lod}.bwmesh";
+        var texName = $"{model}-lod{lod}.bwtex";
+        var meshBytes = Encoding.UTF8.GetBytes($"mesh:{model}:{lod}:{salt}");
+        var texBytes = Encoding.UTF8.GetBytes($"tex:{model}:{lod}:{salt}");
+        File.WriteAllBytes(Path.Combine(outputDirectory, meshName), meshBytes);
+        File.WriteAllBytes(Path.Combine(outputDirectory, texName), texBytes);
+        lods.Add(new JsonObject
+        {
+            ["lod"] = lod,
+            ["bwmesh"] = new JsonObject
+            {
+                ["path"] = meshName,
+                ["sha256"] = Sha256Hex(meshBytes),
+                ["bytes"] = meshBytes.LongLength
+            },
+            ["bwtex"] = new JsonObject
+            {
+                ["path"] = texName,
+                ["sha256"] = Sha256Hex(texBytes),
+                ["bytes"] = texBytes.LongLength
+            },
+            ["warnings"] = new JsonArray()
+        });
+    }
+
+    var report = new JsonObject
+    {
+        ["version"] = 1,
+        ["model"] = model,
+        ["motion_donor"] = "orion",
+        ["target_height"] = 12.5,
+        ["lods"] = lods,
+        ["warnings"] = new JsonArray()
+    };
+    File.WriteAllText(Path.Combine(outputDirectory, "report.json"), report.ToJsonString());
 }
 
 static void Require(bool condition, string message)
@@ -905,4 +1661,118 @@ static async Task ExpectAsync<T>(Func<Task> action) where T : Exception
     try { await action(); }
     catch (T) { return; }
     throw new Exception($"Expected {typeof(T).Name}.");
+}
+
+internal static class NativeJunctions
+{
+    private const uint GenericWrite = 0x40000000;
+    private const uint FileShareAll = 0x00000007;
+    private const uint OpenExisting = 3;
+    private const uint FileFlagBackupSemantics = 0x02000000;
+    private const uint FileFlagOpenReparsePoint = 0x00200000;
+    private const uint FsctlSetReparsePoint = 0x000900A4;
+    private const uint IoReparseTagMountPoint = 0xA0000003;
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern SafeFileHandle CreateFileW(
+        string fileName,
+        uint desiredAccess,
+        uint shareMode,
+        IntPtr securityAttributes,
+        uint creationDisposition,
+        uint flagsAndAttributes,
+        IntPtr templateFile);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool DeviceIoControl(
+        SafeFileHandle device,
+        uint ioControlCode,
+        byte[] inBuffer,
+        int inBufferSize,
+        IntPtr outBuffer,
+        int outBufferSize,
+        out int bytesReturned,
+        IntPtr overlapped);
+
+    public static bool TryCreateDirectoryJunction(
+        string junctionPath, string targetPath, out string? unavailableReason)
+    {
+        unavailableReason = null;
+        if (!OperatingSystem.IsWindows())
+        {
+            try
+            {
+                Directory.CreateSymbolicLink(junctionPath, Path.GetFullPath(targetPath));
+                return true;
+            }
+            catch (Exception error)
+            {
+                unavailableReason = error.Message;
+                return false;
+            }
+        }
+
+        Directory.CreateDirectory(junctionPath);
+        try
+        {
+            using var handle = CreateFileW(
+                junctionPath,
+                GenericWrite,
+                FileShareAll,
+                IntPtr.Zero,
+                OpenExisting,
+                FileFlagBackupSemantics | FileFlagOpenReparsePoint,
+                IntPtr.Zero);
+            if (handle.IsInvalid)
+            {
+                int win32Error = Marshal.GetLastWin32Error();
+                Directory.Delete(junctionPath, recursive: false);
+                unavailableReason = $"CreateFileW failed with Win32 error {win32Error}.";
+                return false;
+            }
+
+            var fullTarget = Path.GetFullPath(targetPath);
+            var substituteName = @"\??\" + fullTarget;
+            var subBytes = Encoding.Unicode.GetBytes(substituteName);
+            var printBytes = Encoding.Unicode.GetBytes(fullTarget);
+            int reparseDataLength = 8 + subBytes.Length + 2 + printBytes.Length + 2;
+            var buffer = new byte[8 + reparseDataLength];
+
+            BitConverter.GetBytes(IoReparseTagMountPoint).CopyTo(buffer, 0);
+            BitConverter.GetBytes((ushort)reparseDataLength).CopyTo(buffer, 4);
+            BitConverter.GetBytes((ushort)0).CopyTo(buffer, 6);
+            BitConverter.GetBytes((ushort)0).CopyTo(buffer, 8);
+            BitConverter.GetBytes((ushort)subBytes.Length).CopyTo(buffer, 10);
+            BitConverter.GetBytes((ushort)(subBytes.Length + 2)).CopyTo(buffer, 12);
+            BitConverter.GetBytes((ushort)printBytes.Length).CopyTo(buffer, 14);
+            Buffer.BlockCopy(subBytes, 0, buffer, 16, subBytes.Length);
+            Buffer.BlockCopy(printBytes, 0, buffer, 16 + subBytes.Length + 2, printBytes.Length);
+
+            if (!DeviceIoControl(
+                    handle,
+                    FsctlSetReparsePoint,
+                    buffer,
+                    buffer.Length,
+                    IntPtr.Zero,
+                    0,
+                    out _,
+                    IntPtr.Zero))
+            {
+                int win32Error = Marshal.GetLastWin32Error();
+                handle.Dispose();
+                Directory.Delete(junctionPath, recursive: false);
+                unavailableReason = $"DeviceIoControl failed with Win32 error {win32Error}.";
+                return false;
+            }
+
+            return true;
+        }
+        catch (Exception error)
+        {
+            if (Directory.Exists(junctionPath))
+                Directory.Delete(junctionPath, recursive: false);
+            unavailableReason = error.Message;
+            return false;
+        }
+    }
 }

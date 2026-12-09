@@ -8,6 +8,7 @@ namespace CoreCriticalModStudio.Core;
 public sealed class MechProject
 {
     private readonly List<ProjectDocument> documents;
+    private readonly ProjectDocument studioDocument;
 
     public string Folder { get; }
     public JsonObject Project { get; }
@@ -35,12 +36,14 @@ public sealed class MechProject
             ["camera"] = new JsonObject(),
             ["layout"] = new JsonObject()
         };
-        if (!documents.Any(document => document.Path == Path.Combine(Folder, "studio.json")))
-            documents.Add(new ProjectDocument(
-                Path.Combine(Folder, "studio.json"),
-                "studio.json",
-                Studio,
-                snapshot: null));
+        var studioPath = Path.Combine(Folder, "studio.json");
+        var existingStudio = documents.FirstOrDefault(document => document.Path == studioPath);
+        if (existingStudio is null)
+        {
+            existingStudio = new ProjectDocument(studioPath, "studio.json", Studio, snapshot: null);
+            documents.Add(existingStudio);
+        }
+        studioDocument = existingStudio;
     }
 
     public static MechProject Open(string folder) => new(folder);
@@ -276,6 +279,18 @@ public sealed class MechProject
 
         foreach (var (document, candidate) in prepared)
             document.WritePrepared(candidate);
+    }
+
+    /// <summary>
+    /// Saves only studio.json using the same external-edit check and atomic replace as
+    /// <see cref="Save"/>, refreshing its snapshot without checking or touching project.json.
+    /// </summary>
+    public void SaveStudio()
+    {
+        studioDocument.CheckUnchangedOnDisk();
+        var candidate = studioDocument.PrepareSave();
+        if (candidate is not null)
+            studioDocument.WritePrepared(candidate);
     }
 
     private JsonObject? Load(string relative, bool required = false)
