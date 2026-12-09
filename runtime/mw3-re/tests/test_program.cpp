@@ -14059,10 +14059,56 @@ TEST(modern_blast_types) {
   later.radius = 4.0f;
   later.position[0] = 8.0f;  // within 1.5 x 6
   EXPECT(mech3::same_blast(earlier, later, 10.2f));
-  later.position[0] = 10.0f;  // too far
+  later.position[0] = 18.0f;  // past 1.5 x 6, within the 20-unit minimum (a mech's width)
+  EXPECT(mech3::same_blast(earlier, later, 10.2f));
+  later.position[0] = 25.0f;  // too far
   EXPECT(!mech3::same_blast(earlier, later, 10.2f));
   later.position[0] = 8.0f;
   EXPECT(!mech3::same_blast(earlier, later, 10.0f + mech3::kSameBlastSeconds));  // too late
+}
+
+// Ours (#939): each type of blast has its own look, and a reactor going
+// critical makes a mushroom cloud whose fire is gone after the first seconds.
+TEST(modern_blast_styles) {
+  mech3::FlameView view;
+  view.m[0] = 100.0f, view.m[4] = 100.0f, view.m[8] = 1.0f;
+  view.cx = 320.0f, view.cy = 240.0f, view.fx_near = 100.0f, view.fy_near = 100.0f;
+  view.near_plane = 1.0f, view.z_scale = 1.0f;
+  auto counts = [&](mech3::BlastType type, float t, int& fire, int& smoke, int& sparks) {
+    mech3::ActiveBlast blast;
+    blast.blast.id = 21;
+    blast.blast.position[2] = 150.0f;
+    blast.blast.radius = mech3::blast_radius_for(type);
+    blast.type = type;
+    fire = smoke = sparks = 0;
+    for (const auto& particle : mech3::blast_particles(blast, view, blast.start + t)) {
+      if (particle.kind == platform::EffectSpriteKind::BlastSmoke) ++smoke;
+      else if (particle.fan.v[0].tu >= mech3::kBlastSparkU) ++sparks;
+      else ++fire;
+    }
+  };
+  int component_fire, component_smoke, component_sparks;
+  int vehicle_fire, vehicle_smoke, vehicle_sparks;
+  counts(mech3::BlastType::Component, 0.05f, component_fire, component_smoke, component_sparks);
+  counts(mech3::BlastType::Vehicle, 0.05f, vehicle_fire, vehicle_smoke, vehicle_sparks);
+  EXPECT(vehicle_sparks > component_sparks && vehicle_fire > component_fire);
+  EXPECT(component_smoke == 0);  // no dust ring for a lost arm; its smoke comes later
+  // The reactor: cap and stem fire first, a smoke cloud later, no fire then.
+  int fire, smoke, sparks;
+  counts(mech3::BlastType::MechBlast, 0.5f, fire, smoke, sparks);
+  EXPECT(fire > 40);
+  counts(mech3::BlastType::MechBlast, 4.0f, fire, smoke, sparks);
+  EXPECT(fire == 0 && smoke > 40);
+  // It lasts longer than the other blasts' smoke, and is over at the lifetime.
+  counts(mech3::BlastType::MechBlast, 10.0f, fire, smoke, sparks);
+  EXPECT(smoke > 0);
+  counts(mech3::BlastType::MechBlast, mech3::kBlastLifetime, fire, smoke, sparks);
+  EXPECT(fire + smoke + sparks == 0);
+  // A falling mech has secondary blasts going off after the first.
+  counts(mech3::BlastType::MechFall, 1.9f, fire, smoke, sparks);
+  int general_fire;
+  counts(mech3::BlastType::Sprite, 1.9f, general_fire, smoke, sparks);
+  EXPECT(fire > general_fire);
 }
 
 // Ours (#895): the thirteen rocket keys get an exhaust, nothing else does.

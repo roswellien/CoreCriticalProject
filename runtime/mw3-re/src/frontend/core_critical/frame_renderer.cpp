@@ -1208,6 +1208,12 @@ public:
   std::size_t take_blasts(::platform::Blast *out, std::size_t capacity) override {
     return blast_tracker_.take(out, capacity);
   }
+  void note_blast(const char *line) override {
+    if (line && blast_lines_logged_ < 400) {
+      ++blast_lines_logged_;
+      MW3_LOG(I, "[BLAST] %s\n", line);
+    }
+  }
   void note_effect_script(const char *name) override {
     if (name && effect_scripts_.size() < 512)
       ++effect_scripts_[name];
@@ -2092,7 +2098,13 @@ public:
       DrawState particle = state;
       particle.blend = true;
       particle.additive = blast_fire;
-      particle.multiply = particle.brighten = particle.subtract = particle.unsupported_blend = false;
+      // Smoke darkens what is behind it (ZERO, SRCCOLOR). Multiplying gives
+      // the same result in any order, which matters because the game's
+      // transparent queue re-sorts every polygon by depth each frame with an
+      // unstable sort: blended puffs at nearly equal depths swapped places
+      // and flickered (owner, 2026-12-09).
+      particle.multiply = blast_smoke;
+      particle.brighten = particle.subtract = particle.unsupported_blend = false;
       particle.depth_write = particle.depth_always = false;
       particle.fog = particle.flat = false;
       particle.texture = -1;

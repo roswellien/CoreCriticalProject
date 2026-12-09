@@ -4,6 +4,7 @@
 #include <cfenv>
 #include <cmath>
 #include <cctype>
+#include <cstdio>
 #include <cstring>
 #include <stdexcept>
 
@@ -34,16 +35,10 @@ constexpr float kUp[3] = {0.0f, 1.0f, 0.0f};
 // Gravity on sparks, in world units (metres) per second squared.
 constexpr float kGravity = 12.0f;
 
-// Particle counts per layer.
-constexpr int kFireballPuffs = 26;
-constexpr int kSparks = 36;
-constexpr int kSmokePuffs = 20;
-constexpr int kDustPuffs = 14;
-
 // Each layer's particles draw their random numbers from their own range of
 // indices, so changing one layer's count leaves the others' looks alone.
 constexpr std::uint64_t kFlashSalt = 1, kFireballSalt = 2, kSparkSalt = 3, kSmokeSalt = 4,
-                        kDustSalt = 5;
+                        kDustSalt = 5, kSecondarySalt = 6, kMushroomSalt = 40;
 
 // A repeatable random number in [0, 1) for one blast, layer, particle and
 // purpose (splitmix64's finaliser). The same blast always looks the same.
@@ -165,6 +160,11 @@ void fire_colour(float age_fraction, float out[3]) {
   }
 }
 
+float smoothstep(float edge0, float edge1, float x) {
+  const float t = std::clamp((x - edge0) / (edge1 - edge0), 0.0f, 1.0f);
+  return t * t * (3.0f - 2.0f * t);
+}
+
 class Collector {
  public:
   Collector(const FlameView& view, std::vector<BlastParticle>& out) : view_(view), out_(out) {}
@@ -177,6 +177,24 @@ class Collector {
     colour_fan(particle.fan, diffuse, pack_age(age_fraction));
     particle.kind = kind;
     out_.push_back(particle);
+  }
+
+  // A puff of fire: added light of this colour and brightness.
+  void fire(const float centre[3], float half_size, float angle, int seed, const float colour[3],
+            float brightness, float age_fraction) {
+    if (!(brightness > 0.002f)) return;
+    square(centre, half_size, angle, platform::EffectSpriteKind::BlastFire, kBlastFireU, seed,
+           pack_colour(colour[0] * brightness, colour[1] * brightness, colour[2] * brightness, 1.0f),
+           age_fraction);
+  }
+
+  // A puff of smoke or dust: darkens what is behind it towards its colour by
+  // its opacity.
+  void smoke(const float centre[3], float half_size, float angle, int seed, const float colour[3],
+             float opacity, float age_fraction) {
+    if (!(opacity > 0.004f)) return;
+    square(centre, half_size, angle, platform::EffectSpriteKind::BlastSmoke, kBlastSmokeU, seed,
+           pack_colour(colour[0], colour[1], colour[2], opacity), age_fraction);
   }
 
   void streak(const float head[3], const float tail[3], float half_width, int seed,
@@ -193,65 +211,155 @@ class Collector {
   std::vector<BlastParticle>& out_;
 };
 
-// The first instant: one large white-yellow puff that swells and is gone in a
-// third of a second.
-void add_flash(const platform::Blast& b, float radius, float t, Collector& out) {
-  constexpr float kLife = 0.3f;
-  if (t >= kLife) return;
-  const float age = t / kLife;
-  const float fade = (1.0f - age) * (1.0f - age);
-  const float brightness = kFireBrightness * 1.4f * fade;
-  const float half_size = radius * lerp(1.4f, 2.0f, age);
-  out.square(b.position, half_size, random01(b.id, kFlashSalt, 0, 0) * 6.28f,
-             platform::EffectSpriteKind::BlastFire, kBlastFireU, 0,
-             pack_colour(1.0f * brightness, 0.92f * brightness, 0.70f * brightness, 1.0f), age);
+// How one type of blast looks. Sizes are in units of the blast's radius R and
+// speeds in R per second; times are in seconds.
+struct Style {
+  // The first instant's flash.
+  float flash_size, flash_life;
+  float flash_colour[3];
+  // The fireball's puffs.
+  int fireball_puffs;
+  float fireball_speed_min, fireball_speed_max, fireball_life_min, fireball_life_max;
+  // Smaller explosions going off around it after the first.
+  int secondary_blasts;
+  // Sparks thrown out.
+  int sparks;
+  float spark_speed_min, spark_speed_max;
+  // Smoke rising after the fire.
+  int smoke_puffs;
+  float smoke_life_min, smoke_life_max, smoke_grey_min, smoke_grey_max, smoke_opacity, smoke_rise;
+  // The ring of dust kicked up along the ground.
+  int dust_puffs;
+  float dust_reach, dust_opacity;
+  float dust_colour[3];
+  // A mushroom cloud over everything else: the reactor going critical.
+  bool mushroom;
+};
+
+const Style& style_for(BlastType type) {
+  // The first blast's look, for a blast sprite with nothing to say what it is.
+  static const Style kGeneral = {1.4f, 0.3f, {1.0f, 0.92f, 0.70f},
+                                 26, 2.0f, 4.0f, 1.0f, 1.7f, 0,
+                                 36, 5.0f, 11.0f,
+                                 20, 5.0f, 8.0f, 0.10f, 0.18f, 0.6f, 1.0f,
+                                 14, 3.0f, 0.45f, {0.42f, 0.36f, 0.28f}, false};
+  // An arm or leg blown off: small, short, no dust ring.
+  static const Style kComponent = {1.0f, 0.25f, {1.0f, 0.92f, 0.70f},
+                                   12, 1.5f, 3.0f, 0.8f, 1.3f, 0,
+                                   20, 4.0f, 9.0f,
+                                   8, 3.5f, 5.5f, 0.10f, 0.16f, 0.5f, 0.9f,
+                                   0, 0.0f, 0.0f, {0.42f, 0.36f, 0.28f}, false};
+  // A vehicle: a fast, sharp fireball with a burst of debris-like sparks, a
+  // fuel tank's second bang, and black oily smoke.
+  static const Style kVehicle = {1.5f, 0.25f, {1.0f, 0.90f, 0.65f},
+                                 20, 3.0f, 5.5f, 0.7f, 1.2f, 1,
+                                 55, 7.0f, 15.0f,
+                                 16, 6.0f, 9.0f, 0.04f, 0.09f, 0.7f, 1.2f,
+                                 10, 2.5f, 0.4f, {0.40f, 0.35f, 0.28f}, false};
+  // A building, turret or target: a slower fireball, a wide ring of dust and
+  // light grey smoke, like concrete dust.
+  static const Style kStructure = {1.3f, 0.3f, {1.0f, 0.92f, 0.70f},
+                                   20, 2.0f, 3.5f, 1.0f, 1.6f, 0,
+                                   24, 4.0f, 9.0f,
+                                   18, 6.0f, 9.0f, 0.28f, 0.38f, 0.55f, 0.7f,
+                                   24, 4.5f, 0.55f, {0.50f, 0.47f, 0.42f}, false};
+  // A mech falling dead: the first blast, then smaller ones going off as it
+  // goes down, and more smoke.
+  static const Style kMechFall = {1.4f, 0.3f, {1.0f, 0.92f, 0.70f},
+                                  26, 2.0f, 4.0f, 1.0f, 1.7f, 3,
+                                  40, 5.0f, 11.0f,
+                                  22, 6.0f, 9.0f, 0.08f, 0.15f, 0.65f, 1.0f,
+                                  14, 3.0f, 0.45f, {0.42f, 0.36f, 0.28f}, false};
+  // A mech whose reactor goes critical: a blinding blue-white flash, a ground
+  // shock ring and a mushroom cloud (add_mushroom) instead of a plain fireball.
+  static const Style kReactor = {3.0f, 0.5f, {0.85f, 0.92f, 1.0f},
+                                 0, 0.0f, 0.0f, 0.0f, 0.0f, 0,
+                                 60, 8.0f, 16.0f,
+                                 0, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f,
+                                 28, 6.0f, 0.55f, {0.45f, 0.40f, 0.34f}, true};
+  switch (type) {
+    case BlastType::Component: return kComponent;
+    case BlastType::Vehicle: return kVehicle;
+    case BlastType::Structure: return kStructure;
+    case BlastType::MechFall: return kMechFall;
+    case BlastType::MechBlast: return kReactor;
+    case BlastType::Sprite:
+    case BlastType::None: break;
+  }
+  return kGeneral;
 }
 
-// The fireball: puffs thrown outward and a little upward, slowing against the
-// air and rising as they burn, growing and cooling from white to deep red.
-void add_fireball(const platform::Blast& b, float radius, float t, Collector& out) {
-  for (int i = 0; i < kFireballPuffs; ++i) {
-    const float delay = random01(b.id, kFireballSalt, i, 0) * 0.1f;
-    const float life = lerp(1.0f, 1.7f, random01(b.id, kFireballSalt, i, 1));
+// The first instant: one large puff that swells and is gone.
+void add_flash(const platform::Blast& b, float radius, float t, const Style& style, Collector& out) {
+  if (t >= style.flash_life) return;
+  const float age = t / style.flash_life;
+  const float fade = (1.0f - age) * (1.0f - age);
+  const float half_size = radius * style.flash_size * lerp(1.0f, 1.45f, age);
+  out.fire(b.position, half_size, random01(b.id, kFlashSalt, 0, 0) * 6.28f, 0, style.flash_colour,
+           kFireBrightness * 1.4f * fade, age);
+}
+
+// The fireball: `puffs` puffs thrown outward and a little upward from
+// `centre`, slowing against the air and rising as they burn, growing and
+// cooling from white to deep red. `salt` keeps a secondary blast's random
+// numbers apart from the first's.
+void add_fireball(const platform::Blast& b, const float centre[3], float radius, float t, const Style& style,
+                  int puffs, std::uint64_t salt, Collector& out) {
+  for (int i = 0; i < puffs; ++i) {
+    const float delay = random01(b.id, salt, i, 0) * 0.1f;
+    const float life = lerp(style.fireball_life_min, style.fireball_life_max, random01(b.id, salt, i, 1));
     const float age_time = t - delay;
     if (age_time < 0.0f || age_time >= life) continue;
     const float age = age_time / life;
     float direction[3];
-    random_direction(b.id, kFireballSalt, i, direction);
+    random_direction(b.id, salt, i, direction);
     // Mostly sideways and up: a blast on the ground does not dig downward.
     direction[1] = std::fabs(direction[1]) * 0.8f + 0.1f;
-    const float speed = radius * lerp(2.0f, 4.0f, random01(b.id, kFireballSalt, i, 2));
+    const float speed =
+        radius * lerp(style.fireball_speed_min, style.fireball_speed_max, random01(b.id, salt, i, 2));
     const float travelled = speed * dragged_distance(age_time, 3.5f);
     const float rise = radius * 0.35f * age_time;
-    float centre[3];
-    for (int c = 0; c < 3; ++c) centre[c] = b.position[c] + direction[c] * travelled + kUp[c] * rise;
+    float at[3];
+    for (int c = 0; c < 3; ++c) at[c] = centre[c] + direction[c] * travelled + kUp[c] * rise;
     const float growth = 0.6f + 1.6f * (1.0f - std::exp(-2.5f * age_time));
-    const float half_size = radius * lerp(0.35f, 0.55f, random01(b.id, kFireballSalt, i, 3)) * growth;
+    const float half_size = radius * lerp(0.35f, 0.55f, random01(b.id, salt, i, 3)) * growth;
     float colour[3];
     fire_colour(age, colour);
-    const float brightness = kFireBrightness * std::pow(1.0f - age, 1.6f);
-    const float spin = (random01(b.id, kFireballSalt, i, 4) - 0.5f) * 1.5f;
-    const float angle = random01(b.id, kFireballSalt, i, 5) * 6.28f + spin * age_time;
-    out.square(centre, half_size, angle, platform::EffectSpriteKind::BlastFire, kBlastFireU,
-               i + 1,
-               pack_colour(colour[0] * brightness, colour[1] * brightness, colour[2] * brightness, 1.0f),
-               age);
+    const float spin = (random01(b.id, salt, i, 4) - 0.5f) * 1.5f;
+    const float angle = random01(b.id, salt, i, 5) * 6.28f + spin * age_time;
+    out.fire(at, half_size, angle, i + 1, colour, kFireBrightness * std::pow(1.0f - age, 1.6f), age);
+  }
+}
+
+// Smaller explosions going off around the first: a mech's ammunition and
+// systems cooking off as it falls, a vehicle's fuel tank.
+void add_secondary_blasts(const platform::Blast& b, float radius, float t, const Style& style, Collector& out) {
+  for (int k = 0; k < style.secondary_blasts; ++k) {
+    const float delay = 0.35f + 0.4f * static_cast<float>(k) + 0.15f * random01(b.id, kSecondarySalt, k, 0);
+    if (t < delay) continue;
+    float offset[3];
+    random_direction(b.id, kSecondarySalt, k, offset);
+    offset[1] = std::fabs(offset[1]) * 0.5f;
+    float centre[3];
+    for (int c = 0; c < 3; ++c) centre[c] = b.position[c] + offset[c] * radius * 0.8f;
+    const float small_radius = radius * lerp(0.4f, 0.6f, random01(b.id, kSecondarySalt, k, 1));
+    add_fireball(b, centre, small_radius, t - delay, style, 10, kSecondarySalt + 16 + k, out);
   }
 }
 
 // Sparks and embers: thrown fast in every direction (more upward), slowed by
 // the air and pulled down by gravity, drawn as short streaks along their path.
-void add_sparks(const platform::Blast& b, float radius, float t, Collector& out) {
+void add_sparks(const platform::Blast& b, float radius, float t, const Style& style, Collector& out) {
   constexpr float kDrag = 1.2f;
   constexpr float kStreakSeconds = 0.05f;  // how far back along its path a streak reaches
-  for (int i = 0; i < kSparks; ++i) {
+  for (int i = 0; i < style.sparks; ++i) {
     const float life = lerp(0.5f, 1.2f, random01(b.id, kSparkSalt, i, 0));
     if (t >= life) continue;
     const float age = t / life;
     float direction[3];
     random_direction(b.id, kSparkSalt, i, direction);
     direction[1] = direction[1] * 0.6f + 0.4f;
-    const float speed = radius * lerp(5.0f, 11.0f, random01(b.id, kSparkSalt, i, 1));
+    const float speed = radius * lerp(style.spark_speed_min, style.spark_speed_max, random01(b.id, kSparkSalt, i, 1));
     const float slowed = std::exp(-kDrag * t);
     // With linear drag k, a fall from rest covers g (t / k - (1 - e^-kt) / k^2).
     const float fall = kGravity * (t / kDrag - (1.0f - slowed) / (kDrag * kDrag));
@@ -269,14 +377,30 @@ void add_sparks(const platform::Blast& b, float radius, float t, Collector& out)
   }
 }
 
+// How solid a smoke puff is over its life: it thickens in a third of a
+// second, holds while it rises, then thins slowly away over its last 70%
+// instead of fading from the start (owner, 2026-12-09: it should float up
+// and thin out).
+float smoke_opacity(float age_time, float age) {
+  return std::min(1.0f, age_time / 0.3f) * (1.0f - smoothstep(0.3f, 1.0f, age));
+}
+
+// The fire's glow on smoke from below: a faint warm light-adding puff over the
+// smoke puff while the fire burns (adding light, so its drawing order does not
+// matter, like the smoke's).
+void add_underglow(const float centre[3], float half_size, float angle, int seed, float glow, float age,
+                   Collector& out) {
+  const float warm[3] = {1.0f, 0.42f, 0.12f};
+  out.fire(centre, half_size * 0.8f, angle, seed, warm, kFireBrightness * 0.35f * glow, age);
+}
+
 // Smoke: dark puffs that appear as the fireball fades. Warm air carries them
 // up faster and faster while they spread and thin out, so the cloud lifts off
-// and breaks into wisps (the shader erodes each puff more as it ages) instead
-// of hanging as a ball. Lit orange from below while the fire still burns.
-void add_smoke(const platform::Blast& b, float radius, float t, Collector& out) {
-  for (int i = 0; i < kSmokePuffs; ++i) {
+// and breaks into wisps (the shader erodes each puff more as it ages).
+void add_smoke(const platform::Blast& b, float radius, float t, const Style& style, Collector& out) {
+  for (int i = 0; i < style.smoke_puffs; ++i) {
     const float delay = lerp(0.12f, 0.5f, random01(b.id, kSmokeSalt, i, 0));
-    const float life = lerp(4.0f, 6.5f, random01(b.id, kSmokeSalt, i, 1));
+    const float life = lerp(style.smoke_life_min, style.smoke_life_max, random01(b.id, kSmokeSalt, i, 1));
     const float age_time = t - delay;
     if (age_time < 0.0f || age_time >= life) continue;
     const float age = age_time / life;
@@ -288,8 +412,8 @@ void add_smoke(const platform::Blast& b, float radius, float t, Collector& out) 
     drift[1] = 0.0f;
     // Rising: a starting speed and a steady upward push (buoyancy), so the
     // smoke speeds up as it climbs; spreading sideways slows against the air.
-    const float rise_speed = radius * lerp(0.7f, 1.2f, random01(b.id, kSmokeSalt, i, 3));
-    const float buoyancy = radius * lerp(0.25f, 0.45f, random01(b.id, kSmokeSalt, i, 7));
+    const float rise_speed = radius * style.smoke_rise * lerp(0.7f, 1.2f, random01(b.id, kSmokeSalt, i, 3));
+    const float buoyancy = radius * style.smoke_rise * lerp(0.25f, 0.45f, random01(b.id, kSmokeSalt, i, 7));
     const float rise = rise_speed * age_time + 0.5f * buoyancy * age_time * age_time;
     const float spread = radius * 0.6f * dragged_distance(age_time, 0.5f);
     float centre[3];
@@ -297,40 +421,95 @@ void add_smoke(const platform::Blast& b, float radius, float t, Collector& out) 
       centre[c] = b.position[c] + offset[c] * start_distance + kUp[c] * rise + drift[c] * spread;
     const float growth = 1.0f + 3.0f * (1.0f - std::exp(-0.5f * age_time));
     const float half_size = radius * lerp(0.5f, 0.8f, random01(b.id, kSmokeSalt, i, 4)) * growth;
-    const float grey = lerp(0.10f, 0.18f, random01(b.id, kSmokeSalt, i, 5));
-    // The fire's glow on the smoke's underside fades out over its first 1.2 s.
-    const float glow = std::max(0.0f, 1.0f - age_time / 1.2f) * 0.7f;
-    const float red = lerp(grey, 0.90f, glow), green = lerp(grey, 0.35f, glow),
-                blue = lerp(grey, 0.08f, glow);
-    // Thick at first, thinning steadily as the puff spreads out.
-    const float fade_in = std::min(1.0f, age_time / 0.3f);
-    const float thinning = std::pow(1.0f - age, 1.5f);
-    const float opacity = 0.6f * fade_in * thinning;
+    const float grey = lerp(style.smoke_grey_min, style.smoke_grey_max, random01(b.id, kSmokeSalt, i, 5));
+    const float colour[3] = {grey, grey * 0.97f, grey * 0.94f};
     const float angle = random01(b.id, kSmokeSalt, i, 6) * 6.28f + 0.2f * age_time;
-    out.square(centre, half_size, angle, platform::EffectSpriteKind::BlastSmoke, kBlastSmokeU,
-               i + 128, pack_colour(red, green, blue, opacity), age);
+    out.smoke(centre, half_size, angle, i + 128, colour, style.smoke_opacity * smoke_opacity(age_time, age), age);
+    // The fire's glow on the smoke's underside fades out over its first 1.2 s.
+    const float glow = std::max(0.0f, 1.0f - age_time / 1.2f);
+    if (glow > 0.0f) add_underglow(centre, half_size, angle, i + 160, glow, age, out);
   }
 }
 
-// The shockwave's dust: a ring of brown puffs racing out along the ground
-// below the blast and settling.
-void add_dust(const platform::Blast& b, float radius, float t, Collector& out) {
-  for (int i = 0; i < kDustPuffs; ++i) {
-    const float life = lerp(1.5f, 2.2f, random01(b.id, kDustSalt, i, 0));
+// The shockwave's dust: a ring of puffs racing out along the ground below the
+// blast and settling.
+void add_dust(const platform::Blast& b, float radius, float t, const Style& style, Collector& out) {
+  for (int i = 0; i < style.dust_puffs; ++i) {
+    const float life = lerp(1.8f, 2.6f, random01(b.id, kDustSalt, i, 0));
     if (t >= life) continue;
     const float age = t / life;
     const float angle = (static_cast<float>(i) + random01(b.id, kDustSalt, i, 1) * 0.6f) /
-                        static_cast<float>(kDustPuffs) * 6.2831853f;
-    const float distance = radius * (0.3f + 3.0f * (1.0f - std::exp(-3.0f * t)));
+                        static_cast<float>(style.dust_puffs) * 6.2831853f;
+    const float distance = radius * (0.3f + style.dust_reach * (1.0f - std::exp(-3.0f * t)));
     // The sprite floats about half its size above whatever exploded.
     const float centre[3] = {b.position[0] + std::cos(angle) * distance,
                              b.position[1] - radius * 0.6f,
                              b.position[2] + std::sin(angle) * distance};
     const float half_size = radius * 0.4f * (1.0f + 1.5f * (1.0f - std::exp(-2.0f * t)));
-    const float opacity = 0.45f * std::min(1.0f, t / 0.08f) * (1.0f - age);
-    out.square(centre, half_size, random01(b.id, kDustSalt, i, 2) * 6.28f,
-               platform::EffectSpriteKind::BlastSmoke, kBlastSmokeU, i + 192,
-               pack_colour(0.42f, 0.36f, 0.28f, opacity), age);
+    const float opacity = style.dust_opacity * std::min(1.0f, t / 0.08f) * (1.0f - smoothstep(0.4f, 1.0f, age));
+    out.smoke(centre, half_size, random01(b.id, kDustSalt, i, 2) * 6.28f, i + 192, style.dust_colour, opacity, age);
+  }
+}
+
+// The reactor going critical: a mushroom cloud, after the explosion tutorial
+// the owner shared on 2026-12-09 (two emitters, a rising cap and a smoky base;
+// the fire's heat short so smoke soon carries the shape; colour from heat).
+// A ring-shaped cap of puffs rises and widens, rolling outward over its top;
+// a column of puffs carries smoke up into it; fire shows in the first second
+// and a half and then the cloud is smoke.
+void add_mushroom(const platform::Blast& b, float radius, float t, Collector& out) {
+  constexpr int kCapPuffs = 40, kStemPuffs = 16, kSkirtPuffs = 12;
+  constexpr float kFireSeconds = 1.6f;  // the tutorial's short heat
+  const float height = radius * 4.5f * (1.0f - std::exp(-0.6f * t));
+  const float ring = radius * (0.6f + 1.4f * (1.0f - std::exp(-0.8f * t)));
+  const float tube = ring * 0.45f;
+  const float heat = std::clamp(t / kFireSeconds, 0.0f, 1.0f);
+  float fire_tint[3];
+  fire_colour(heat, fire_tint);
+  const float fire_brightness = kFireBrightness * 1.2f * (1.0f - smoothstep(0.0f, kFireSeconds, t));
+  const float cloud = smoothstep(0.6f, 2.0f, t) * (1.0f - smoothstep(6.0f, 11.0f, t));
+  const float age = t / kBlastLifetime;
+  // The cap: puffs around a ring, each rolling round the ring's tube, up the
+  // inside and out over the top, as hot air does.
+  for (int i = 0; i < kCapPuffs; ++i) {
+    const float around = (static_cast<float>(i) + random01(b.id, kMushroomSalt, i, 0) * 0.7f) /
+                         static_cast<float>(kCapPuffs) * 6.2831853f;
+    const float roll = random01(b.id, kMushroomSalt, i, 1) * 6.2831853f + 0.9f * t;
+    const float reach = ring + tube * std::cos(roll);
+    const float centre[3] = {b.position[0] + std::cos(around) * reach,
+                             b.position[1] + height + tube * std::sin(roll),
+                             b.position[2] + std::sin(around) * reach};
+    const float half_size = ring * 0.38f * lerp(0.8f, 1.2f, random01(b.id, kMushroomSalt, i, 2));
+    const float angle = random01(b.id, kMushroomSalt, i, 3) * 6.28f + 0.15f * t;
+    out.fire(centre, half_size, angle, i + 1, fire_tint, fire_brightness, heat);
+    const float grey = lerp(0.10f, 0.20f, random01(b.id, kMushroomSalt, i, 4));
+    const float colour[3] = {grey, grey * 0.96f, grey * 0.92f};
+    out.smoke(centre, half_size * 1.1f, angle, i + 128, colour, 0.7f * cloud, age);
+  }
+  // The stem: puffs climbing from the ground into the cap, fading in at the
+  // bottom and into the cap at the top, so the column looks continuous.
+  for (int i = 0; i < kStemPuffs; ++i) {
+    const float along = std::fmod(static_cast<float>(i) / kStemPuffs + 0.25f * t, 1.0f);
+    const float wobble = random01(b.id, kMushroomSalt + 1, i, 0) * 6.2831853f;
+    const float centre[3] = {b.position[0] + std::cos(wobble) * radius * 0.25f,
+                             b.position[1] - radius * 0.6f + (height + radius * 0.6f) * along,
+                             b.position[2] + std::sin(wobble) * radius * 0.25f};
+    const float half_size = radius * lerp(0.45f, 0.6f, random01(b.id, kMushroomSalt + 1, i, 1)) * (0.7f + 0.6f * along);
+    const float ends = std::sin(along * 3.14159265f);
+    const float angle = wobble + 0.2f * t;
+    out.fire(centre, half_size, angle, i + 64, fire_tint, fire_brightness * ends * (1.0f - along), heat);
+    const float colour[3] = {0.14f, 0.13f, 0.12f};
+    out.smoke(centre, half_size, angle, i + 192, colour, 0.55f * cloud * ends, age);
+  }
+  // The skirt: low smoke spreading along the ground around the base.
+  for (int i = 0; i < kSkirtPuffs; ++i) {
+    const float around = static_cast<float>(i) / kSkirtPuffs * 6.2831853f;
+    const float distance = radius * (0.5f + 2.5f * (1.0f - std::exp(-0.5f * t)));
+    const float centre[3] = {b.position[0] + std::cos(around) * distance, b.position[1] - radius * 0.5f,
+                             b.position[2] + std::sin(around) * distance};
+    const float half_size = radius * 0.8f * (1.0f + 0.8f * (1.0f - std::exp(-0.4f * t)));
+    const float colour[3] = {0.30f, 0.27f, 0.23f};
+    out.smoke(centre, half_size, around + 0.1f * t, i + 224, colour, 0.5f * cloud, age);
   }
 }
 
@@ -416,7 +595,7 @@ float blast_radius_for(BlastType type) {
     case BlastType::Vehicle: return 6.0f;
     case BlastType::Structure: return 8.0f;
     case BlastType::MechFall: return 9.0f;
-    case BlastType::MechBlast: return 12.0f;
+    case BlastType::MechBlast: return 14.0f;
     case BlastType::Sprite:
     case BlastType::None: break;
   }
@@ -425,7 +604,8 @@ float blast_radius_for(BlastType type) {
 
 bool same_blast(const ActiveBlast& earlier, const platform::Blast& later, float now) {
   if (now - earlier.start >= kSameBlastSeconds) return false;
-  const float same = kSameBlastPerRadius * std::max(earlier.blast.radius, later.radius);
+  const float same =
+      std::max(kMinSameBlastDistance, kSameBlastPerRadius * std::max(earlier.blast.radius, later.radius));
   float distance2 = 0;
   for (int c = 0; c < 3; ++c) {
     const float d = earlier.blast.position[c] - later.position[c];
@@ -459,12 +639,15 @@ std::vector<BlastParticle> blast_particles(const ActiveBlast& blast, const Flame
   const float t = now - blast.start;
   if (!(t >= 0.0f) || t >= kBlastLifetime) return particles;
   const float radius = std::clamp(blast.blast.radius, kMinRadius, kMaxRadius);
+  const Style& style = style_for(blast.type);
   Collector out(view, particles);
-  add_smoke(blast.blast, radius, t, out);
-  add_dust(blast.blast, radius, t, out);
-  add_fireball(blast.blast, radius, t, out);
-  add_flash(blast.blast, radius, t, out);
-  add_sparks(blast.blast, radius, t, out);
+  add_smoke(blast.blast, radius, t, style, out);
+  add_dust(blast.blast, radius, t, style, out);
+  if (style.mushroom) add_mushroom(blast.blast, radius, t, out);
+  add_fireball(blast.blast, blast.blast.position, radius, t, style, style.fireball_puffs, kFireballSalt, out);
+  add_secondary_blasts(blast.blast, radius, t, style, out);
+  add_flash(blast.blast, radius, t, style, out);
+  add_sparks(blast.blast, radius, t, style, out);
   return particles;
 }
 
@@ -484,10 +667,27 @@ void draw_blasts() {
   if (now < last_now) active.clear();  // a new mission restarts the clock
   last_now = now;
 
-  auto add = [&](const platform::Blast& blast, BlastType type) {
-    for (const ActiveBlast& earlier : active)
-      if (same_blast(earlier, blast, now)) return;
+  // One line per report for the run log: started, or merged into a blast
+  // already showing (and which).
+  auto note = [&](const char* what, const char* source, const platform::Blast& blast, BlastType type,
+                  std::uint64_t into) {
+    char line[200];
+    std::snprintf(line, sizeof line, "%s from=%s type=%d at=(%.1f, %.1f, %.1f) radius=%.1f id=%llu into=%llu",
+                  what, source, static_cast<int>(type), blast.position[0], blast.position[1], blast.position[2],
+                  blast.radius, static_cast<unsigned long long>(blast.id), static_cast<unsigned long long>(into));
+    renderer->note_blast(line);
+  };
+  auto add = [&](const platform::Blast& blast, BlastType type, const char* source) {
+    for (ActiveBlast& earlier : active) {
+      if (!same_blast(earlier, blast, now)) continue;
+      // A later report that knows more about what exploded (a death after
+      // the sprite drew, say) gives the blast its type.
+      if (earlier.type == BlastType::Sprite && type != BlastType::Sprite) earlier.type = type;
+      note("merged", source, blast, type, earlier.blast.id);
+      return;
+    }
     active.push_back(ActiveBlast{blast, now, type});
+    note("started", source, blast, type, 0);
   };
   // Reported deaths first, then scripts: they know what exploded, so the
   // sprite the same blast draws a frame later is recognised as theirs and
@@ -497,7 +697,7 @@ void draw_blasts() {
     for (int c = 0; c < 3; ++c) blast.position[c] = died.position[c];
     blast.radius = blast_radius_for(died.type);
     blast.id = next_script_id++;
-    add(blast, died.type);
+    add(blast, died.type, "death");
   }
   died_objects().clear();
   for (const StartedScript& script : started_scripts()) {
@@ -507,12 +707,12 @@ void draw_blasts() {
     zcls::node_world_position(node, blast.position);
     blast.radius = blast_radius_for(script.type);
     blast.id = next_script_id++;
-    add(blast, script.type);
+    add(blast, script.type, script.def->name());
   }
   started_scripts().clear();
   platform::Blast incoming[16];
   for (std::size_t count; (count = renderer->take_blasts(incoming, 16)) > 0;) {
-    for (std::size_t i = 0; i < count; ++i) add(incoming[i], BlastType::Sprite);
+    for (std::size_t i = 0; i < count; ++i) add(incoming[i], BlastType::Sprite, "sprite");
     if (count < 16) break;
   }
   active.erase(std::remove_if(active.begin(), active.end(),
@@ -528,10 +728,8 @@ void draw_blasts() {
     for (BlastParticle& particle : blast_particles(blast, view, now))
       (particle.kind == platform::EffectSpriteKind::BlastSmoke ? smoke : fire).push_back(particle);
   }
-  // Blended smoke goes far to near so nearer puffs cover farther ones; the
-  // fire adds light, so its order does not matter, and it goes on top.
-  std::stable_sort(smoke.begin(), smoke.end(),
-                   [](const BlastParticle& a, const BlastParticle& b) { return a.depth > b.depth; });
+  // Smoke multiplies and fire adds, so neither depends on drawing order: the
+  // game's transparent queue re-sorts everything by depth anyway.
   for (const std::vector<BlastParticle>* layer : {&smoke, &fire}) {
     for (const BlastParticle& particle : *layer) {
       platform::EffectSprite effect;

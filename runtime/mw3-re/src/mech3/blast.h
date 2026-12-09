@@ -21,9 +21,9 @@ namespace zeff { struct AnimDef; }
 
 namespace mech3 {
 
-// What exploded, from the game's effect script that started (or a blast
-// sprite the renderer saw, which says nothing more: Sprite). Each type has
-// its own size; a type of its own look is the next step (#939).
+// What exploded: reported by the game's death code, read from the effect
+// script that started, or a blast sprite the renderer saw, which says nothing
+// more (Sprite). Each type has its own size and look (style_for in blast.cpp).
 enum class BlastType : uint8_t {
   None,       // not a death or explosion script
   Sprite,     // a blast sprite the renderer saw, with no script to tell more
@@ -64,15 +64,19 @@ struct ActiveBlast {
   BlastType type = BlastType::Sprite;
 };
 
-// Two reports of one blast: a script and the sprite it draws, or two sprites.
-// A new blast this close to one that started less than kSameBlastSeconds ago
-// (this many times the larger radius) is the same blast and is dropped.
+// Two reports of one blast: a death, its script and the sprite it draws. A
+// new blast closer than this to one that started less than kSameBlastSeconds
+// ago is the same blast and is dropped: kSameBlastPerRadius times the larger
+// radius, and never less than kMinSameBlastDistance. A mech's lost arm was
+// reported at the arm and again about a mech's width away (owner, 2026-12-09:
+// two blasts for one arm), so the minimum covers a mech.
 constexpr float kSameBlastPerRadius = 1.5f;
+constexpr float kMinSameBlastDistance = 20.0f;
 constexpr float kSameBlastSeconds = 1.5f;
 bool same_blast(const ActiveBlast& earlier, const platform::Blast& later, float now);
 
 // How long a blast lasts, its last smoke included. After this it is dropped.
-constexpr float kBlastLifetime = 8.0f;
+constexpr float kBlastLifetime = 12.0f;
 
 // The particle kinds, by the UV range the shader reads them from (u = base +
 // corner). The missile exhaust uses u 0..1 and 2..3 (kFlameGlowU).

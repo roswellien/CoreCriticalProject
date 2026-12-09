@@ -265,6 +265,9 @@ class Render3D {
   // An effect script the game started (its name), counted for the exit log so
   // the scripts behind each death can be matched to a blast type (#939).
   virtual void note_effect_script(const char* /*name*/) {}
+  // One line about a modern blast starting or being merged into another, for
+  // the run log (#939): what reported it, its type, place and size.
+  virtual void note_blast(const char* /*line*/) {}
   virtual bool wants_material_context() const { return false; }
   virtual std::shared_ptr<const DeferredMaterialBinding>
   capture_deferred_material_binding(int32_t) {

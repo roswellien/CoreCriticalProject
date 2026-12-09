@@ -769,6 +769,8 @@ mw34::effects::ObservedLights local_observed_;
 mw34::blasts::BlastTracker blast_tracker_;
 // Effect scripts the game started over the run, by name (#939's exit log).
 std::map<std::string, std::uint64_t> effect_scripts_;
+// [BLAST] lines written so far; the log stops at 400 so a long fight cannot flood it.
+unsigned blast_lines_logged_ = 0;
 std::vector<mw34::effects::Candidate> local_native_;
 std::vector<mw34::headlights::StockProfile> headlight_catalog_;
 std::vector<mw34::effects::Candidate> headlight_candidates_;
