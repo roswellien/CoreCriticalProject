@@ -315,65 +315,113 @@ void check_gameplay_world_promotion() {
         reference.reset_gameplay_world();
 
         renderer.fetch_resident(backdrop);
-        for (bool upload_discarded : {false, true}) {
+        for (auto [upload_discarded, readback_discarded] :
+             {std::pair{false, true}, std::pair{true, true},
+              std::pair{false, false}, std::pair{true, false}}) {
+            vk::Renderer discard_renderer(vk::Renderer::ColorTarget::rgba8, {}, {1,1,1,true},
+                                          false, {}, false, config);
+            vk::Renderer discard_reference(vk::Renderer::ColorTarget::rgba8, {}, {1,1,1,true},
+                                           false, {}, false, reference_config);
+            auto initial_output = make_world_visibility_fixture().first;
+            auto initial_reference_output = initial_output;
+            discard_renderer.render(initial_output, true, false);
+            discard_reference.render(initial_reference_output, true, false);
             // Exercise entry with and without an upload after an output LOAD pass.
             // A discard must expose the partly drawn world at both scales.
             auto retained_output = make_world_visibility_fixture().first;
             retained_output.hud = true;
-            renderer.render(retained_output, false, false);
+            discard_renderer.render(retained_output, false, false);
             auto reference_retained_output = make_world_visibility_fixture().first;
             reference_retained_output.hud = true;
-            reference.render(reference_retained_output, false, false);
-            const auto before_discard = counters(renderer);
-            const auto fxaa_before_discard = renderer.fxaa_passes;
-            renderer.begin_gameplay_world();
+            discard_reference.render(reference_retained_output, false, false);
+            const auto before_discard = counters(discard_renderer);
+            const auto fxaa_before_discard = discard_renderer.fxaa_passes;
+            discard_renderer.begin_gameplay_world();
             auto discarded_world = make_scene(Purpose::MainWorld, true);
-            renderer.render(discarded_world, upload_discarded, false);
-            require_case(renderer.reduced_world_active_for_test(),
+            discard_renderer.render(discarded_world, upload_discarded, false);
+            require_case(discard_renderer.reduced_world_active_for_test(),
                          "Reduced work did not start before the discard");
-            renderer.reset_gameplay_world();
-            reference.begin_gameplay_world();
+            discard_renderer.reset_gameplay_world();
+            discard_reference.begin_gameplay_world();
             auto reference_discarded_world = make_scene(Purpose::MainWorld, true);
-            reference.render(reference_discarded_world, upload_discarded, false);
-            reference.reset_gameplay_world();
-            require_case(!renderer.reduced_world_active_for_test() &&
-                         renderer.world_promotions == before_discard.world_promotions + 1 &&
-                         renderer.world_phase_promotions == before_discard.world_phase_promotions &&
-                         renderer.other_promotions == before_discard.other_promotions + 1,
+            discard_reference.render(reference_discarded_world, upload_discarded, false);
+            discard_reference.reset_gameplay_world();
+            require_case(!discard_renderer.reduced_world_active_for_test() &&
+                         discard_renderer.world_promotions == before_discard.world_promotions + 1 &&
+                         discard_renderer.world_phase_promotions ==
+                             before_discard.world_phase_promotions &&
+                         discard_renderer.other_promotions == before_discard.other_promotions + 1,
                          "A discarded gameplay frame left the reduced target selected");
-            require_case(renderer.fxaa_passes == fxaa_before_discard,
-                         "Reduced world was not filtered exactly once");
-            // Read immediately: another draw could conceal a missing promotion copy.
-            renderer.fetch_resident(backdrop);
-            reference.fetch_resident(reference_image);
-            require_image_match(backdrop.color, reference_image.color,
-                                "A discarded gameplay frame did not match 100% behaviour");
-            const auto fxaa_after_discard = renderer.fxaa_passes;
-            renderer.begin_gameplay_world();
-            render_world(renderer);
-            renderer.end_gameplay_world();
-            require_case(!renderer.reduced_world_active_for_test() &&
-                         renderer.world_promotions == before_discard.world_promotions + 2 &&
-                         renderer.world_phase_promotions == before_discard.world_phase_promotions + 1 &&
-                         renderer.other_promotions == before_discard.other_promotions + 1,
+            require_case(discard_renderer.fxaa_passes == fxaa_before_discard &&
+                         discard_renderer.fxaa_passes == discard_reference.fxaa_passes,
+                         "Discard reset FXAA count differs from the 100% reference");
+            const auto after_discard = counters(discard_renderer);
+            const auto reference_after_discard = counters(discard_reference);
+            if (readback_discarded) {
+                // Read immediately: another draw could conceal a missing promotion copy.
+                discard_renderer.fetch_resident(backdrop);
+                discard_reference.fetch_resident(reference_image);
+                require_case(discard_renderer.fxaa_passes == fxaa_before_discard + 1 &&
+                             discard_renderer.fxaa_passes == discard_reference.fxaa_passes,
+                             "Discard readback FXAA count differs from the 100% reference");
+                require_image_match(backdrop.color, reference_image.color,
+                                    "A discarded gameplay frame did not match 100% behaviour");
+            } else {
+                // The game can clear its DirectDraw surface before beginning the next
+                // world. No readback may settle the discarded picture's pending AA first.
+                auto surface_clear = make_world_visibility_fixture().first;
+                surface_clear.guest_surface_write = true;
+                surface_clear.clears.push_back({3, {0, 0, 0, 1}, 0,
+                                               {{{0, 0}, {width, height}}}});
+                surface_clear.order.push_back({true, 0});
+                auto reference_surface_clear = surface_clear;
+                discard_renderer.render(surface_clear, false, false);
+                discard_reference.render(reference_surface_clear, false, false);
+                require_case(discard_renderer.fxaa_passes == fxaa_before_discard &&
+                             discard_renderer.fxaa_passes == discard_reference.fxaa_passes,
+                             "Post-discard guest clear filtered the abandoned world");
+            }
+            require_case(counters(discard_renderer) == after_discard &&
+                         counters(discard_reference) == reference_after_discard,
+                         "Post-discard readback or guest clear added a promotion");
+            discard_renderer.begin_gameplay_world();
+            render_world(discard_renderer);
+            discard_renderer.end_gameplay_world();
+            require_case(!discard_renderer.reduced_world_active_for_test() &&
+                         discard_renderer.world_promotions == before_discard.world_promotions + 2 &&
+                         discard_renderer.world_phase_promotions ==
+                             before_discard.world_phase_promotions + 1 &&
+                         discard_renderer.other_promotions == before_discard.other_promotions + 1,
                          "Gameplay world was not promoted exactly once");
-            reference.begin_gameplay_world();
-            render_world(reference);
-            reference.end_gameplay_world();
-            renderer.fetch_resident(backdrop);
-            reference.fetch_resident(reference_image);
+            discard_reference.begin_gameplay_world();
+            render_world(discard_reference);
+            discard_reference.end_gameplay_world();
+            const auto expected_fxaa = fxaa_before_discard + (readback_discarded ? 2 : 1);
+            require_case(discard_renderer.fxaa_passes == expected_fxaa &&
+                         discard_renderer.fxaa_passes == discard_reference.fxaa_passes,
+                         "Complete-frame FXAA count differs from the 100% reference");
+            require_case(discard_reference.world_promotions ==
+                             reference_after_discard.world_promotions &&
+                         discard_reference.world_phase_promotions ==
+                             reference_after_discard.world_phase_promotions &&
+                         discard_reference.other_promotions == reference_after_discard.other_promotions,
+                         "The 100% reference unexpectedly promoted a world target");
+            discard_renderer.fetch_resident(backdrop);
+            discard_reference.fetch_resident(reference_image);
             require_reference(backdrop.color);
             require_image_match(backdrop.color, reference_image.color,
                                 "Promoted image differs from the 100% reference");
-            require_case(renderer.fxaa_passes == fxaa_after_discard + 1,
-                         "Reduced world was not filtered exactly once");
-            renderer.reset_gameplay_world();
-            reference.reset_gameplay_world();
+            require_case(discard_renderer.fxaa_passes == expected_fxaa &&
+                         discard_renderer.fxaa_passes == discard_reference.fxaa_passes,
+                         "Complete-frame readback FXAA count differs from the 100% reference");
+            discard_renderer.reset_gameplay_world();
+            discard_reference.reset_gameplay_world();
         }
 
-        {
-            // The first upload initializes only the reduced pair. The output pair
-            // is still UNDEFINED when reset must promote the discarded frame.
+        for (bool upload_discarded : {true, false}) {
+            // With upload, only the reduced pair is initialized before reset promotes.
+            // Without upload, reduced entry must transition the fresh UNDEFINED output
+            // pair on this renderer's very first scene, before the full clear replaces it.
             vk::Renderer fresh(vk::Renderer::ColorTarget::rgba8, {}, {1,1,1,true},
                                false, {}, false, config);
             vk::Renderer fresh_reference(vk::Renderer::ColorTarget::rgba8, {}, {1,1,1,true},
@@ -382,34 +430,40 @@ void check_gameplay_world_promotion() {
             const auto fxaa_before_discard = fresh.fxaa_passes;
             fresh.begin_gameplay_world();
             auto discarded_world = make_scene(Purpose::MainWorld, true);
-            fresh.render(discarded_world, true, false);
+            fresh.render(discarded_world, upload_discarded, false);
             require_case(fresh.reduced_world_active_for_test(),
                          "Reduced work did not start before the discard");
             fresh.reset_gameplay_world();
             fresh_reference.begin_gameplay_world();
             auto reference_discarded_world = make_scene(Purpose::MainWorld, true);
-            fresh_reference.render(reference_discarded_world, true, false);
+            fresh_reference.render(reference_discarded_world, upload_discarded, false);
             fresh_reference.reset_gameplay_world();
             require_case(!fresh.reduced_world_active_for_test() &&
                          fresh.world_promotions == before_discard.world_promotions + 1 &&
                          fresh.world_phase_promotions == before_discard.world_phase_promotions &&
                          fresh.other_promotions == before_discard.other_promotions + 1,
                          "A discarded gameplay frame left the reduced target selected");
-            require_case(fresh.fxaa_passes == fxaa_before_discard,
-                         "Reduced world was not filtered exactly once");
+            require_case(fresh.fxaa_passes == fxaa_before_discard &&
+                         fresh.fxaa_passes == fresh_reference.fxaa_passes,
+                         "Fresh discard reset FXAA count differs from the 100% reference");
             auto fresh_image = make_world_visibility_fixture().first;
             auto fresh_reference_image = make_world_visibility_fixture().first;
             fresh.fetch_resident(fresh_image);
             fresh_reference.fetch_resident(fresh_reference_image);
+            require_case(fresh.fxaa_passes == fxaa_before_discard + 1 &&
+                         fresh.fxaa_passes == fresh_reference.fxaa_passes,
+                         "Fresh discard readback FXAA count differs from the 100% reference");
             require_image_match(fresh_image.color, fresh_reference_image.color,
                                 "A discarded gameplay frame did not match 100% behaviour");
-            const auto fxaa_after_discard = fresh.fxaa_passes;
             fresh.begin_gameplay_world();
             render_world(fresh);
             fresh.end_gameplay_world();
             fresh_reference.begin_gameplay_world();
             render_world(fresh_reference);
             fresh_reference.end_gameplay_world();
+            require_case(fresh.fxaa_passes == fxaa_before_discard + 2 &&
+                         fresh.fxaa_passes == fresh_reference.fxaa_passes,
+                         "Fresh complete-frame FXAA count differs from the 100% reference");
             require_case(!fresh.reduced_world_active_for_test() &&
                          fresh.world_promotions == before_discard.world_promotions + 2 &&
                          fresh.world_phase_promotions == before_discard.world_phase_promotions + 1 &&
@@ -420,8 +474,9 @@ void check_gameplay_world_promotion() {
             require_reference(fresh_image.color);
             require_image_match(fresh_image.color, fresh_reference_image.color,
                                 "Promoted image differs from the 100% reference");
-            require_case(fresh.fxaa_passes == fxaa_after_discard + 1,
-                         "Reduced world was not filtered exactly once");
+            require_case(fresh.fxaa_passes == fxaa_before_discard + 2 &&
+                         fresh.fxaa_passes == fresh_reference.fxaa_passes,
+                         "Fresh complete-frame readback FXAA count differs from the 100% reference");
             fresh.reset_gameplay_world();
             fresh_reference.reset_gameplay_world();
         }

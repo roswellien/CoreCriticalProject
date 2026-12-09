@@ -5,6 +5,8 @@ Image worldColor, worldDepth;
 VkFramebuffer worldFramebuffer{};
 unsigned alternate_width{}, alternate_height{};
 bool reduced_world_active{};
+bool discarded_reduced_world{};
+bool output_images_undefined{};
 bool retained_color_warning{};
 enum class ReconstructionStage { normal, shading, coverage };
 ReconstructionStage reconstruction_stage{ReconstructionStage::normal};
@@ -293,6 +295,7 @@ void destroy_world_target() {
     *image = {};
   }
   reduced_world_active = false;
+  discarded_reduced_world = false;
 }
 void create_world_target() {
   const auto percent = world_scale_percent();
@@ -368,22 +371,34 @@ void select_world_target(bool reduced, bool discard,
     begin.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
     begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     check(f.vkBeginCommandBuffer(cmd, &begin), "begin world transfer");
-    const auto source_color_layout =
+    auto source_color_layout =
         in_attachment_layout ? VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL
                              : VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
-    const auto source_depth_layout =
+    auto source_depth_layout =
         in_attachment_layout ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL
                              : VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+    VkAccessFlags source_color_access = in_attachment_layout ? VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT
+                                                            : VK_ACCESS_TRANSFER_READ_BIT;
+    VkAccessFlags source_depth_access =
+        in_attachment_layout ? VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT
+                             : VK_ACCESS_TRANSFER_READ_BIT;
+    // target() creates the output pair in UNDEFINED, independently of the
+    // previous target's attachment flag. Only reduced entry consumes this state.
+    const bool fresh_output = reduced && output_images_undefined;
+    if (fresh_output) {
+      source_color_layout = VK_IMAGE_LAYOUT_UNDEFINED;
+      source_depth_layout = VK_IMAGE_LAYOUT_UNDEFINED;
+      source_color_access = 0;
+      source_depth_access = 0;
+    }
     barrier(colorImage.image, source_color_layout,
             VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-            in_attachment_layout ? VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT
-                                 : VK_ACCESS_TRANSFER_READ_BIT,
+            source_color_access,
             VK_ACCESS_TRANSFER_READ_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
             VK_PIPELINE_STAGE_TRANSFER_BIT, VK_IMAGE_ASPECT_COLOR_BIT);
     barrier(depthImage.image, source_depth_layout,
             VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-            in_attachment_layout ? VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT
-                                 : VK_ACCESS_TRANSFER_READ_BIT,
+            source_depth_access,
             VK_ACCESS_TRANSFER_READ_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
             VK_PIPELINE_STAGE_TRANSFER_BIT, VK_IMAGE_ASPECT_DEPTH_BIT);
     for (auto [target, aspect] :
@@ -417,6 +432,7 @@ void select_world_target(bool reduced, bool discard,
     submit.pCommandBuffers = &cmd;
     check(f.vkQueueSubmit(queue, 1, &submit, fence), "submit world transfer");
     scene_pending = true;
+    output_images_undefined = false;
   }
   std::swap(colorImage, worldColor);
   std::swap(depthImage, worldDepth);
@@ -426,6 +442,8 @@ void select_world_target(bool reduced, bool discard,
   scale_x = float(rw) / float(width);
   in_attachment_layout = false;
   reduced_world_active = reduced;
+  if (reduced)
+    discarded_reduced_world = false;
   if (!reduced) {
     ++world_promotions;
     if (promotion_reason == WorldPromotionReason::world_phase)

@@ -1348,6 +1348,7 @@ public:
       // This frame was not presented: do not let a later presentation count its
       // reduced work. Completed frames retain the marker until presentation.
       frame_has_reduced_world = false;
+      discarded_reduced_world = true;
     }
     reduced_world_phase_ = ReducedWorldPhase::outside;
     gameplay_phase_ = GameplayPhase::implicit;
@@ -2743,12 +2744,18 @@ private:
               VK_IMAGE_ASPECT_DEPTH_BIT);
     }
     in_attachment_layout = true;
+    if (!recording_backdrop && worldColor.image && !reduced_world_active)
+      output_images_undefined = false;
     // Apply world AA before the first HUD pass so text and overlays stay sharp.
     const bool defer_reduced_world_fxaa =
         !legacy_world_reconstruction_for_test_ && worldColor.image &&
         reduced_world_phase_ == ReducedWorldPhase::world;
+    // Guest writes need AA before adding full-resolution UI to a promoted
+    // reduced world (a5cdd3428). After a discard, leave AA pending just as at
+    // 100%: a guest write must not filter the abandoned picture. Selecting a
+    // new reduced world restores the guest-write boundary for live work.
     if (gameplay_phase_ == GameplayPhase::implicit && !defer_reduced_world_fxaa &&
-        (s.hud || (s.guest_surface_write && worldColor.image)) &&
+        (s.hud || (s.guest_surface_write && worldColor.image && !discarded_reduced_world)) &&
         quality_world_dirty && fxaa_enabled())
       record_fxaa();
     if (!recording_backdrop && (!world_scene_prepared || !world_shadow_recorded)) {
@@ -6475,6 +6482,8 @@ private:
     width = w;
     height = h;
     create_world_target();
+    if (worldColor.image)
+      output_images_undefined = true;
   }
   void pool(unsigned n) {
     const auto counts = material_descriptor_counts(n);
