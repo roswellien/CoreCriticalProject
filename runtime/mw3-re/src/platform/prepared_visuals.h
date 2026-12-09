@@ -15,6 +15,10 @@
 #include <string>
 #include <vector>
 
+namespace mw34::donor {
+struct Rig;
+}
+
 // Project-authored prepared visual payloads. These readers contain no assets
 // and operate independently of SDL, Vulkan, game memory and the original file
 // formats.
@@ -34,6 +38,8 @@ struct Reference {
 };
 struct Rig {
     bool ground_reference = false;
+    bool hinge_axes = false;
+    bool shoulder_limits = false;
     double hip_drop = 0;
     std::array<double, 2> walk_x{}, walk_z{};
     std::vector<Bone> bones;
@@ -83,6 +89,7 @@ Normals read_normals(std::istream &input, const Textures &textures);
 void validate_bindings(const Mesh &mesh, const Textures &textures);
 // BWMESH4's native mech solver contract, shared by load and authoring admission.
 void validate_mech_rig(const Mesh &mesh);
+mw34::donor::Rig rig_for(const Rig &source);
 mw34::materials::SurfaceMaterialPack
 validate_surface_materials(std::istream &input, const std::string &expected_asset_id,
                            uint64_t expected_mesh_uv_hash,
