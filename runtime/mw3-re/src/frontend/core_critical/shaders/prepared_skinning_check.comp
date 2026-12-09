@@ -1,0 +1,19 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "prepared_skinning.glsl"
+layout(local_size_x=1) in;
+layout(set=0,binding=0,std430) readonly buffer Geometry { uint words[]; };
+layout(set=0,binding=1,std430) readonly buffer Palette { SkinBone bones[]; };
+layout(set=0,binding=2,std430) writeonly buffer Output { float result[]; };
+layout(push_constant) uniform Count { uint count; } draw;
+void main() {
+    uint vertex = gl_GlobalInvocationID.x;
+    uint at = vertex * 8u;
+    vec3 p = vec3(uintBitsToFloat(words[at]), uintBitsToFloat(words[at+1]), uintBitsToFloat(words[at+2]));
+    vec3 n = vec3(uintBitsToFloat(words[at+3]), uintBitsToFloat(words[at+4]), uintBitsToFloat(words[at+5]));
+    skinVertex(bones[words[draw.count * 8u + vertex]], p, n);
+    for (uint axis=0; axis<3; ++axis) {
+        result[vertex*6u + axis] = p[axis];
+        result[vertex*6u + axis+3u] = n[axis];
+    }
+}

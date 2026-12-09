@@ -16,7 +16,7 @@ submit_prepared_geometry(const ::platform::ModelDrawContext &context,
   }
   if (!prepared_.has_binding(context))
     return cc::geometry::Submission::unsupported;
-  const auto selected = prepared_.draw(context, true, lab_preview_lighting_);
+  const auto selected = prepared_.draw(context, geometry_mode_ != cc::geometry::Mode::cpu_reference, lab_preview_lighting_);
   if (!selected.replace)
     return cc::geometry::Submission::unsupported;
   ensure_geometry_scene();
@@ -57,7 +57,7 @@ void emit_gpu_prepared(const PreparedBatchDraw &source,
                        const ::platform::ModelDrawContext &context,
                        const cc::geometry::Fog &fog) {
   validate_damage_tint(context);
-  if (!source.deformed.empty())
+  if (!source.deformed.empty() && source.donor_bones.empty())
     throw std::runtime_error(
         "GPU prepared geometry does not admit CPU-deformed vertices");
   if (!(context.near_z > 0) ||
@@ -79,6 +79,10 @@ void emit_gpu_prepared(const PreparedBatchDraw &source,
     // policy and hardware clipping inputs, independently of the GPU stream.
     cc::geometry::Resource reference;
     reference.vertices = geometry->vertices;
+    for (std::size_t index = 0; index < source.deformed.size(); ++index) {
+      const auto &v = source.deformed[index];
+      reference.vertices[index] = {v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7]};
+    }
     reference.indices.reserve(reference.vertices.size());
     for (std::uint32_t index = 0; index < reference.vertices.size(); ++index)
       reference.indices.push_back(index);
@@ -115,6 +119,16 @@ void emit_gpu_prepared(const PreparedBatchDraw &source,
   } else {
     auto instance = std::make_shared<vk::ModelInstance>();
     instance->geometry = geometry;
+    if (!source.donor_bones.empty()) {
+      if (geometry->bone_indices.size() != geometry->vertices.size())
+        throw std::runtime_error("Prepared bone index count mismatch");
+      for (const auto index : geometry->bone_indices)
+        if (index >= source.donor_bones.size())
+          throw std::runtime_error("Prepared bone index outside palette");
+      instance->skin = prepared_bone_history_.retain(
+          reinterpret_cast<std::uintptr_t>(context.node),
+          reinterpret_cast<std::uintptr_t>(source.batch), source.donor_bones);
+    }
     instance->gpu_vertices = instance->sun_eligible = true;
     instance->camera = matrix_rows(source.camera);
     instance->sun_world = matrix_rows(source.world);
@@ -175,6 +189,7 @@ void emit_gpu_prepared(const PreparedBatchDraw &source,
     apply_fixture_observation(draw, capture_fixture_prepared(source, texture));
     scene_.order.push_back({false, unsigned(scene_.draws.size())});
     scene_.draws.push_back(std::move(draw));
+    observe_producer_draw(scene_.draws.back());
     gpu_prepared_vertices_ += geometry->vertices.size();
   }
   ++prepared_batches_;

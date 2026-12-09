@@ -1316,7 +1316,7 @@ public:
       suppress_model_draws_ = true;
       return;
     }
-    const auto draws = prepared_.draw(context, false, lab_preview_lighting_);
+    const auto draws = prepared_.draw(context, geometry_mode_ != cc::geometry::Mode::legacy && geometry_mode_ != cc::geometry::Mode::cpu_reference, lab_preview_lighting_);
     if (!draws.replace)
       return;
     if (benchmark_run_ && benchmark_run_->armed())
@@ -1567,6 +1567,7 @@ public:
     prepared_.clear_skin_cache();
     retire_skin_textures();
     ++group_load_epoch_;
+    prepared_bone_history_.clear();
     for (const auto &[index, handle] : surface_normal_textures_)
       textures_.at(handle) = {};
     surface_normal_textures_.clear();
@@ -3043,12 +3044,17 @@ private:
       geometry->vertices.push_back({vertex[0], vertex[1], vertex[2], vertex[3],
                                     vertex[4], vertex[5], vertex[6],
                                     vertex[7]});
+    geometry->bone_indices = batch.donor_indices;
     geometry->hash = 0xcbf29ce484222325ULL;
     const auto *bytes =
         reinterpret_cast<const uint8_t *>(geometry->vertices.data());
     for (size_t i = 0; i < geometry->vertices.size() * sizeof(vk::ModelVertex);
          ++i) {
       geometry->hash ^= bytes[i];
+      geometry->hash *= 0x100000001b3ULL;
+    }
+    for (const auto index : geometry->bone_indices) {
+      geometry->hash ^= index;
       geometry->hash *= 0x100000001b3ULL;
     }
     prepared_geometry_.emplace(&batch, geometry);
@@ -3060,7 +3066,7 @@ private:
     VisualFloatScope guard;
     CpuInterval interval(cpu_profile_ ? &prepared_emit_ticks_ : nullptr);
     if (geometry_mode_ != cc::geometry::Mode::legacy &&
-        source.deformed.empty()) {
+        (source.deformed.empty() || !source.donor_bones.empty())) {
       emit_gpu_prepared(source, context, prepared_fog());
       return;
     }
@@ -4029,6 +4035,7 @@ private:
   std::map<const ::platform::prepared::Batch *,
            std::shared_ptr<const vk::ModelGeometry>>
       prepared_geometry_;
+  mw34::skinning::History prepared_bone_history_;
   std::uint64_t group_load_epoch_{1};
   std::map<int, int32_t> surface_normal_textures_;
   testing::PreloadTestState preload_test_state_;
