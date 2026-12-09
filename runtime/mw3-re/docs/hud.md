@@ -1730,10 +1730,18 @@ resolutions. Against the thinner HD strokes it read as a dark ghost copy
 rather than an outline.
 
 `hud_text_image` now pairs each shadow line with its text line and draws the
-shadow one output pixel from it, in the original direction. A shadow line is
-an earlier recorded line with the same string and font, another colour, and an
-offset of at most one native pixel each way. Its partner is the nearest later
-such line, because multi-line text draws all its shadow lines first. The
-shadow's clip moves with it. The 640x480 canvas, the Original HUD and unpaired
-text are unchanged. `mw3hud_checks --fonts DIR` checks that the shadow reaches
-exactly one output pixel past the text at density 3.
+shadow with the text line's geometry (position, opaque background cells and
+clip) moved one output pixel in the original direction. A shadow line is an
+earlier recorded line with the same string, font and background mode, another
+colour, an offset of at most one native pixel each way, and a clip that moved
+by the same offset (`render` shifts the whole rect). Its partner is the nearest
+later such line, because multi-line text draws all its shadow lines first. A
+line takes part in at most one pair, so a label repainted without clearing
+(shadow, text, shadow, text) never treats a text line as a shadow. A row tint
+is looked up on the native row the shadow was really drawn on. The 640x480
+canvas, the Original HUD and unpaired text are unchanged.
+
+`mw3hud_checks --fonts DIR` checks, at density 3: down-right and up-left
+shadows exactly one output pixel from the text, the text where it would be
+drawn alone, a clip tight against the glyphs, two-line text, and a repaint
+without clearing.

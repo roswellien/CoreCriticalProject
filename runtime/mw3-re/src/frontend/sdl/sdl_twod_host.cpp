@@ -906,11 +906,58 @@ std::shared_ptr<const platform::HudImage> SdlTwodHost::hud_text_image(const zimg
       result->pixels[size_t(y) * result->width + x] =
           (source->flags & zimg::kAlpha) && pixel == key ? 0 : SdlScreen2D::rgba(pixel, true);
     }
+  // A shadowed font (fonts.zrd "shadow", the gauge labels) draws its text twice: the shadow one
+  // native pixel off (FontText::render, twod_wintext.cpp), then the text. Scaled with the text,
+  // that offset puts the shadow two or more output pixels away, where against the thinner HD
+  // strokes it reads as a ghost copy (issue #962). Here a shadow line is drawn with its text
+  // line's geometry (position, background cells, clip) moved one output pixel in the original
+  // direction. The native canvas is unchanged.
+  //
+  // A shadow line is an earlier line with the same string, font and background mode, another
+  // colour, an offset of at most one native pixel each way, and a clip that moved with it (render
+  // shifts the whole rect). Its partner is the nearest later such line, because multi-line text
+  // draws all its shadow lines first. A line takes part in at most one pair, so a label repainted
+  // without clearing (shadow, text, shadow, text) never treats a text line as a shadow.
+  struct Placement {
+    size_t geometry;      // the line whose recorded position this line is drawn at
+    int offset_x = 0;     // then moved this many output pixels (the native offset's sign)
+    int offset_y = 0;
+  };
+  std::vector<Placement> placement(record.lines.size());
+  std::vector<bool> paired(record.lines.size(), false);
+  for (size_t index = 0; index < record.lines.size(); ++index) placement[index].geometry = index;
+  for (size_t shadow = 0; shadow < record.lines.size(); ++shadow) {
+    if (paired[shadow]) continue;
+    const auto& s = record.lines[shadow];
+    for (size_t main = shadow + 1; main < record.lines.size(); ++main) {
+      if (paired[main]) continue;
+      const auto& m = record.lines[main];
+      const int offset_x = s.x - m.x, offset_y = s.baseline - m.baseline;
+      const bool same_text = s.text == m.text && s.face == m.face && s.em == m.em &&
+                             s.weight == m.weight && s.italic == m.italic &&
+                             s.background_mode == m.background_mode;
+      const bool one_pixel_off = std::abs(offset_x) <= 1 && std::abs(offset_y) <= 1 &&
+                                 (offset_x != 0 || offset_y != 0);
+      const bool clip_moved_with_it =
+          s.clip.left == m.clip.left + offset_x && s.clip.right == m.clip.right + offset_x &&
+          s.clip.top == m.clip.top + offset_y && s.clip.bottom == m.clip.bottom + offset_y;
+      if (!same_text || !one_pixel_off || !clip_moved_with_it || s.colour == m.colour) continue;
+      placement[shadow] = {main, offset_x, offset_y};
+      paired[shadow] = paired[main] = true;
+      break;
+    }
+  }
+  // Output-pixel clip of a placed line: its geometry line's native clip, scaled, then moved.
+  struct OutputClip {
+    int left, top, right, bottom;
+  };
   // The colour a line's COLORREF ends up as on output row y: its native
-  // packed colour, substituted as FontText's row tint substituted it.
-  auto row_colour = [&](uint32_t colour, int y) {
+  // packed colour, substituted as FontText's row tint substituted it. A placed
+  // shadow looks the substitution up on the native row it was really drawn on.
+  auto row_colour = [&](uint32_t colour, int y, const Placement& place) {
     if (!recolour || y < 0) return colour;
-    const int native_row = std::min(source->height - 1, int(y / k));
+    const int geometry_row = int((y - place.offset_y) / k);
+    const int native_row = std::clamp(geometry_row + place.offset_y, 0, source->height - 1);
     const uint16_t packed = zvid::pack_bytes(static_cast<uint8_t>(colour),
                                              static_cast<uint8_t>(colour >> 8),
                                              static_cast<uint8_t>(colour >> 16));
@@ -918,16 +965,12 @@ std::shared_ptr<const platform::HudImage> SdlTwodHost::hud_text_image(const zimg
       if (pair.first == packed) return SdlScreen2D::rgba(pair.second, true) & 0xffffffu;
     return colour;
   };
-  // clip_dx/clip_dy move the clip with a line drawn away from its recorded place (a thinned
-  // shadow, below), so the line keeps the clip it had relative to its own glyphs.
-  auto composite = [&](int x, int y, uint32_t colour, unsigned alpha, const ztwod::Rect& clip,
-                       int clip_dx = 0, int clip_dy = 0) {
-    colour = row_colour(colour, y);
-    const int clip_x = x - clip_dx, clip_y = y - clip_dy;
+  auto composite = [&](int x, int y, uint32_t colour, unsigned alpha, const OutputClip& clip,
+                       const Placement& place) {
     if (x < 0 || y < 0 || x >= int(result->width) || y >= int(result->height) ||
-        clip_x < int(std::floor(clip.left * k)) || clip_y < int(std::floor(clip.top * k)) ||
-        clip_x >= int(std::ceil(clip.right * k)) || clip_y >= int(std::ceil(clip.bottom * k)))
+        x < clip.left || y < clip.top || x >= clip.right || y >= clip.bottom)
       return;
+    colour = row_colour(colour, y, place);
     auto& destination = result->pixels[size_t(y) * result->width + x];
     uint32_t mixed = (alpha + (destination >> 24) * (255 - alpha) / 255) << 24;
     for (unsigned shift : {0U, 8U, 16U}) {
@@ -938,35 +981,10 @@ std::shared_ptr<const platform::HudImage> SdlTwodHost::hud_text_image(const zimg
     }
     destination = mixed;
   };
-  // A shadowed font (fonts.zrd "shadow", the gauge labels) draws its text twice: the shadow one
-  // native pixel off (FontText::render, twod_wintext.cpp), then the text. Scaled with the text,
-  // that offset puts the shadow two or more output pixels away, where against the thinner HD
-  // strokes it reads as a ghost copy (issue #962). Here each shadow line is drawn one output
-  // pixel from its text instead, in the same direction. A shadow line is an earlier line with
-  // the same string and font, another colour, and an offset of at most one native pixel each
-  // way; the nearest later text line is its partner (multi-line text draws all shadow lines
-  // first). The native canvas is unchanged.
-  std::vector<std::pair<int, int>> line_shift(record.lines.size(), {0, 0});
-  for (size_t shadow = 0; shadow < record.lines.size(); ++shadow) {
-    const auto& s = record.lines[shadow];
-    for (size_t main = shadow + 1; main < record.lines.size(); ++main) {
-      const auto& m = record.lines[main];
-      const int offset_x = s.x - m.x, offset_y = s.baseline - m.baseline;
-      const bool same_text = s.text == m.text && s.face == m.face && s.em == m.em &&
-                             s.weight == m.weight && s.italic == m.italic;
-      const bool one_pixel_off = std::abs(offset_x) <= 1 && std::abs(offset_y) <= 1 &&
-                                 (offset_x != 0 || offset_y != 0);
-      if (!same_text || !one_pixel_off || s.colour == m.colour) continue;
-      const int text_left = int(std::lround(m.x * k));
-      const int text_baseline = int(std::lround(m.baseline * k));
-      line_shift[shadow] = {text_left + offset_x - int(std::lround(s.x * k)),
-                            text_baseline + offset_y - int(std::lround(s.baseline * k))};
-      break;
-    }
-  }
   for (size_t line_index = 0; line_index < record.lines.size(); ++line_index) {
     const auto& line = record.lines[line_index];
-    const auto [shift_x, shift_y] = line_shift[line_index];
+    const Placement& place = placement[line_index];
+    const auto& geometry = record.lines[place.geometry];
     const std::string font_key = line.face + '\n' + std::to_string(line.em) + '/' +
                                  std::to_string(line.weight) + '/' + std::to_string(line.italic) +
                                  '/' + std::to_string(scale);
@@ -985,27 +1003,32 @@ std::shared_ptr<const platform::HudImage> SdlTwodHost::hud_text_image(const zimg
           opened, (line.weight >= 600 ? TTF_STYLE_BOLD : 0) | (line.italic ? TTF_STYLE_ITALIC : 0));
       font = hud_fonts_.emplace(font_key, opened).first;
     }
-    const int left = int(std::lround(line.x * k)) + shift_x,
-              top = int(std::lround(line.y * k)) + shift_y;
-    const int width = std::max(1, int(std::lround(line.width * k)));
+    const OutputClip clip{int(std::floor(geometry.clip.left * k)) + place.offset_x,
+                          int(std::floor(geometry.clip.top * k)) + place.offset_y,
+                          int(std::ceil(geometry.clip.right * k)) + place.offset_x,
+                          int(std::ceil(geometry.clip.bottom * k)) + place.offset_y};
+    const int left = int(std::lround(geometry.x * k)) + place.offset_x;
+    const int top = int(std::lround(geometry.y * k)) + place.offset_y;
+    const int bottom = int(std::lround((geometry.y + geometry.height) * k)) + place.offset_y;
+    const int width = std::max(1, int(std::lround(geometry.width * k)));
     if (line.background_mode == 2)
-      for (int y = top; y < int(std::lround((line.y + line.height) * k)) + shift_y; ++y)
+      for (int y = top; y < bottom; ++y)
         for (int x = left; x < left + width; ++x)
-          composite(x, y, line.background, 255, line.clip, shift_x, shift_y);
+          composite(x, y, line.background, 255, clip, place);
     SDL_Surface* rendered = TTF_RenderText_Blended(font->second, line.text.c_str(),
                                                    line.text.size(), SDL_Color{255, 255, 255, 255});
     if (!rendered) throw std::runtime_error("Cannot rasterize enhanced HUD text");
     SDL_Surface* converted = SDL_ConvertSurface(rendered, SDL_PIXELFORMAT_RGBA32);
     SDL_DestroySurface(rendered);
     if (!converted) throw std::runtime_error("Cannot convert enhanced HUD text");
-    const int glyph_top =
-        int(std::lround(line.baseline * k)) + shift_y - TTF_GetFontAscent(font->second);
+    const int glyph_top = int(std::lround(geometry.baseline * k)) + place.offset_y -
+                          TTF_GetFontAscent(font->second);
     const auto* pixels = static_cast<const uint8_t*>(converted->pixels);
     for (int y = 0; y < converted->h; ++y)
       for (int x = 0; x < width; ++x) {
         const int sx = std::min(converted->w - 1, int(int64_t(x) * converted->w / width));
         composite(left + x, glyph_top + y, line.colour, pixels[y * converted->pitch + sx * 4 + 3],
-                  line.clip, shift_x, shift_y);
+                  clip, place);
       }
     SDL_DestroySurface(converted);
   }

@@ -2635,44 +2635,103 @@ void text_checks(const char* fonts) {
   require(!host.hud_text_image(image, 3, 0xf81f),
           "Stale text replaced externally changed native pixels");
   {
-    // #962: a shadowed font draws its shadow one native pixel down and right (here red), then the
-    // text (green). At density 3 the HD shadow must sit one output pixel from the text, not three.
-    auto* shadowed = host.image_new(64, 32);
-    shadowed->flags |= zimg::kAlpha;
-    std::fill_n(static_cast<uint16_t*>(shadowed->pixels), 64 * 32, uint16_t(0xf81f));
-    const auto shadowed_dc = host.image_dc(shadowed);
-    host.SelectObject(shadowed_dc, font);
-    host.SetBkMode(shadowed_dc, 1);
-    ztwod::Rect shadow_rect{5, 5, 41, 25}, text_rect{4, 4, 40, 24};
-    host.SetTextColor(shadowed_dc, 0x0000ff);
-    host.DrawTextA(shadowed_dc, "MW3", -1, &shadow_rect, 0);
-    host.SetTextColor(shadowed_dc, 0x00ff00);
-    host.DrawTextA(shadowed_dc, "MW3", -1, &text_rect, 0);
-    const auto hd = host.hud_text_image(shadowed, 3, 0xf81f);
-    require(hd && hd->width == 192 && hd->height == 96, "Shadowed HUD text was not rasterized");
-    // The furthest right and down each colour reaches where it is the stronger one.
-    int text_right = -1, text_bottom = -1, shadow_right = -1, shadow_bottom = -1;
-    for (int y = 0; y < 96; ++y)
-      for (int x = 0; x < 192; ++x) {
-        const uint32_t pixel = hd->pixels[size_t(y) * 192 + x];
-        const unsigned red = pixel & 255, green = (pixel >> 8) & 255, alpha = pixel >> 24;
-        if (alpha < 128) continue;
-        if (green > red) {
-          text_right = std::max(text_right, x);
-          text_bottom = std::max(text_bottom, y);
-        }
-        if (red > green) {
-          shadow_right = std::max(shadow_right, x);
-          shadow_bottom = std::max(shadow_bottom, y);
-        }
+    // #962: a shadowed font draws its shadow one native pixel off (here red), then the text
+    // (green). At density 3 the HD shadow must sit one output pixel from the text, not three, and
+    // the text itself must not move.
+    struct Extent {
+      int left = 1 << 20, top = 1 << 20, right = -1, bottom = -1;
+    };
+    struct Call {
+      ztwod::Rect rect;
+      uint32_t colour;
+      const char* text;
+    };
+    // Draws the calls into a fresh image and measures where each colour is the stronger one.
+    auto draw = [&](std::initializer_list<Call> calls, int height, Extent& red, Extent& green) {
+      auto* image = host.image_new(64, height);
+      image->flags |= zimg::kAlpha;
+      std::fill_n(static_cast<uint16_t*>(image->pixels), 64 * height, uint16_t(0xf81f));
+      const auto image_dc = host.image_dc(image);
+      host.SelectObject(image_dc, font);
+      host.SetBkMode(image_dc, 1);
+      for (Call call : calls) {
+        host.SetTextColor(image_dc, call.colour);
+        host.DrawTextA(image_dc, call.text, -1, &call.rect, 0);
       }
-    if (shadow_right - text_right != 1 || shadow_bottom - text_bottom != 1)
-      std::fprintf(stderr, "HD shadow reaches %d,%d; text reaches %d,%d\n", shadow_right,
-                   shadow_bottom, text_right, text_bottom);
-    require(text_right >= 0 && shadow_right - text_right == 1 && shadow_bottom - text_bottom == 1,
-            "HD text shadow was not drawn one output pixel from its text");
-    host.DeleteDC(shadowed_dc);
-    host.texture_free(shadowed);
+      const auto hd = host.hud_text_image(image, 3, 0xf81f);
+      require(hd && hd->width == 192 && int(hd->height) == height * 3,
+              "Shadowed HUD text was not rasterized");
+      for (int y = 0; y < height * 3; ++y)
+        for (int x = 0; x < 192; ++x) {
+          const uint32_t pixel = hd->pixels[size_t(y) * 192 + x];
+          const unsigned r = pixel & 255, g = (pixel >> 8) & 255, alpha = pixel >> 24;
+          if (alpha < 128 || r == g) continue;
+          Extent& extent = r > g ? red : green;
+          extent.left = std::min(extent.left, x);
+          extent.top = std::min(extent.top, y);
+          extent.right = std::max(extent.right, x);
+          extent.bottom = std::max(extent.bottom, y);
+        }
+      host.DeleteDC(image_dc);
+      host.texture_free(image);
+    };
+    auto report = [](const char* name, const Extent& red, const Extent& green) {
+      std::fprintf(stderr, "%s: shadow %d,%d-%d,%d text %d,%d-%d,%d\n", name, red.left, red.top,
+                   red.right, red.bottom, green.left, green.top, green.right, green.bottom);
+    };
+    const uint32_t shadow_red = 0x0000ff, text_green = 0x00ff00;
+    Extent alone_red, alone;
+    draw({{{4, 4, 40, 24}, text_green, "MW3"}}, 32, alone_red, alone);
+    // Down and right (gauge_shadow): the text stays where it was drawn alone.
+    Extent red, green;
+    draw({{{5, 5, 41, 25}, shadow_red, "MW3"},
+          {{4, 4, 40, 24}, text_green, "MW3"}},
+         32, red, green);
+    bool ok = red.right - green.right == 1 && red.bottom - green.bottom == 1 &&
+              green.right == alone.right && green.bottom == alone.bottom &&
+              green.left == alone.left && green.top == alone.top;
+    if (!ok) report("down-right", red, green);
+    require(ok, "HD text shadow was not drawn one output pixel from its text");
+    // Up and left (FontText's default -1, -1 moves the text rect instead).
+    red = green = {};
+    draw({{{4, 4, 40, 24}, shadow_red, "MW3"},
+          {{5, 5, 41, 25}, text_green, "MW3"}},
+         32, red, green);
+    ok = green.left - red.left == 1 && green.top - red.top == 1;
+    if (!ok) report("up-left", red, green);
+    require(ok, "Up-left HD text shadow was not drawn one output pixel from its text");
+    // A clip tight against the glyphs: the shadow's clip moves with it, so it still shows one
+    // output pixel past the clipped text.
+    red = green = {};
+    draw({{{5, 5, 23, 25}, shadow_red, "MW3"},
+          {{4, 4, 22, 24}, text_green, "MW3"}},
+         32, red, green);
+    ok = green.right == 22 * 3 - 1 && red.right == 22 * 3;
+    if (!ok) report("tight clip", red, green);
+    require(ok, "Clipped HD text shadow did not keep its clip one output pixel from the text");
+    // Two lines: all shadow lines are drawn first, then the text lines.
+    red = green = {};
+    draw({{{5, 5, 61, 45}, shadow_red, "MW3\nMW3"}, {{4, 4, 60, 44}, text_green, "MW3\nMW3"}}, 48,
+         red, green);
+    ok = red.right - green.right == 1 && red.bottom - green.bottom == 1 &&
+         green.top - red.top == -1;
+    if (!ok) report("two lines", red, green);
+    require(ok, "Multi-line HD text shadow was not paired line by line");
+    // Repainted without clearing (shadow, text, shadow, text): a text line is never taken for
+    // the shadow of the next shadow line, so no text shows past the shadow.
+    red = green = {};
+    draw({{{5, 5, 41, 25}, shadow_red, "MW3"},
+          {{4, 4, 40, 24}, text_green, "MW3"},
+          {{5, 5, 41, 25}, shadow_red, "MW3"},
+          {{4, 4, 40, 24}, text_green, "MW3"}},
+         32, red, green);
+    // Drawing each glyph twice strengthens its faint anti-aliased edge pixels, so the extents can
+    // grow by a pixel; the defect this guards against drew a text line two output pixels past
+    // where it was drawn alone. The text must never reach past that, and the shadow still shows.
+    ok = green.right <= alone.right && green.bottom <= alone.bottom &&
+         red.right > alone.right && red.bottom > alone.bottom;
+    if (!ok) report("repaint", red, green);
+    require(ok, "Repainted HD text shadow paired a text line as a shadow");
   }
   host.DeleteDC(dc);
   host.DeleteObject(font);
