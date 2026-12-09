@@ -85,6 +85,13 @@ flash's length (#950). With the fixed step the tint is held
 tint, and each step's start hides it (`weather_tint_step_begin`) before the
 animations run, so a flash lasts as many steps as at the original's 30 fps.
 The tint's alpha moves once a step, as it did at 30 fps; it is not blended.
+Every full-screen flash in a mission goes through this one tint: the missile
+racks' and missile hits', the PPC hit's white to blue and NARC's orange pulses.
+Event 37, the screen wave, is the 2D layer's too but is not ported yet; when it
+is, it needs the same hold. Beams, muzzle and impact flashes are nodes switched
+on in a step and drawn until a step switches them off, and HUD static and
+blinking HUD parts are timed by each frame's dt, so none of them depend on how
+many frames fall between two steps.
 
 Not in the mission frame and unchanged: menus, briefing, mech lab, editors,
 debug views and the stand-alone replay viewer.
