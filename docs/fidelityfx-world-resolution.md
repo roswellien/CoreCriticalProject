@@ -167,10 +167,11 @@ other switch from the reduced to the output target is counted separately.
   At 100% that already happens whenever the lens flare is on; with the flare off
   FXAA runs before them. In the check fixture the difference is four pixels at
   the corners of such a draw.
-- A gameplay frame discarded before it ends returns to the output target with the
-  last completed image intact. The check proves the image is intact; it cannot
-  prove the Vulkan image layouts are right, because a wrong layout gave correct
-  pixels on this driver. The validation layer has not been run on this path.
+- A gameplay frame discarded before it ends (a mission change, a reset, a
+  rejected benchmark frame) is promoted through the ordinary path, so the output
+  image holds the partly drawn frame, as it does at 100%. That promotion is
+  counted under "other promotions". A check compares it with a 100% render of the
+  same sequence, including a discard on a new renderer's first frame.
 
 ## Contract
 
