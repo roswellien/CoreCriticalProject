@@ -162,6 +162,15 @@ other switch from the reduced to the output target is counted separately.
   memory during the timing runs. No speed claim is made.
 - Photo and spectator modes, which end the gameplay world from other call sites,
   were not run.
+- At reduced scale FXAA runs after the promotion, so HUD-flagged draws made inside
+  the gameplay world (the tint and weather draws) are filtered with the world.
+  At 100% that already happens whenever the lens flare is on; with the flare off
+  FXAA runs before them. In the check fixture the difference is four pixels at
+  the corners of such a draw.
+- A gameplay frame discarded before it ends returns to the output target with the
+  last completed image intact. The check proves the image is intact; it cannot
+  prove the Vulkan image layouts are right, because a wrong layout gave correct
+  pixels on this driver. The validation layer has not been run on this path.
 
 ## Contract
 
