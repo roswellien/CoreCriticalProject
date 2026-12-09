@@ -205,11 +205,17 @@ void check_gpu_donor_toes(SDL_Window *window, sdlfe::RendererBackend backend) {
                     skipped->asset_statistics().geometry_uploads == 0 &&
                     video_memory_full_log_count(*skipped) == 1,
                 "Skinned model was not omitted after both allocations failed");
+        // Only the identity bone: the omitted model's palette is not uploaded. This scene
+        // holds exactly one skinned model, so the frame total stands for that model.
+        require(frame_skin_palette_bones(*skipped) == 1,
+                "Skipped skinned model still uploaded its palette");
         require(frame() == omitted && skipped->asset_statistics().geometry_uploads == 0,
                 "Skipped skinned model ignored its retry back-off");
         while (scene_render_frame(*skipped) + 1 < failed_at + 30)
             frame();
         same_pixels(frame(), mixed_reference[0]);
+        require(frame_skin_palette_bones(*skipped) > 1,
+                "Re-admitted skinned model drew without uploading its palette");
         require(skipped->asset_statistics().geometry_uploads == 1 &&
                     skipped->asset_statistics().prepared_cpu_fallback_batches == 0 &&
                     video_memory_full_log_count(*skipped) == 1,

@@ -1810,6 +1810,8 @@ public:
     settle();
     retire_height_images();
     ++render_frame_;
+    // Reset first so a frame that returns before the palette upload reports none.
+    frame_skin_bones_ = 0;
     // Stamp before any part of this frame can free (range backdrop captures
     // render first); its captures and batches reuse this scene's resources.
     mark_used_this_frame(s);
@@ -2182,7 +2184,9 @@ private:
     std::vector<std::uint32_t> skin_offsets(s.draws.size());
     for (std::size_t at = 0; at < s.draws.size(); ++at) {
       const auto &draw = s.draws[at];
-      if (!draw.model || !draw.model->skin)
+      // A model left out under video memory pressure is not drawn this frame,
+      // so its palette would be uploaded and never read.
+      if (!draw.model || !draw.model->skin || model_skipped_this_frame(draw))
         continue;
       const auto &bones = draw.model->skin->current;
       if (bones.empty() || bones.size() > 256 || skin_bones.size() > UINT32_MAX - bones.size())
@@ -2201,6 +2205,7 @@ private:
     ensure(skinBuffer, skin_bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, false);
     std::memcpy(skinBuffer.mapped, skin_bones.data(),
                 skin_bones.size() * sizeof(mw34::skinning::Bone));
+    frame_skin_bones_ = skin_bones.size();
     bool sunScene = false;
     if (lighting_settings.enabled) {
       if (s.draws.size() > 0xffffffffULL / sunStride)
@@ -2408,7 +2413,7 @@ private:
             u.tiled_lights = {tiledFrameViews[id].extent[2], tiledFrameViews[id].extent[3],
                               tiledOffsets[id], 1};
           }
-          if (draw.model && draw.model->skin)
+          if (draw.model && draw.model->skin && !model_skipped_this_frame(draw))
             u.skin = {skin_offsets[at],
                       std::uint32_t(draw.model->geometry->vertices.size() * 8), 1, 0};
           sunUniformIds[at] = uniformRuns.identify(u);
@@ -4100,6 +4105,9 @@ private:
   // Play-time video memory figures (#496), logged once and then at most once a minute.
   std::chrono::steady_clock::time_point video_memory_full_logged_at_{};
   std::size_t video_memory_full_log_count_{};
+  // Palette bones uploaded by the last scene render, including the identity bone at index 0.
+  // A reconstructed world renders in batches; this holds the last batch's count.
+  std::size_t frame_skin_bones_{};
 #include "fixture_shadow_stage.inc"
   Image colorImage, depthImage;
   // A copy of the scene depth that effect sprites read to fade where they
@@ -5190,6 +5198,7 @@ public:
     return found != textures.end() && !found->second.valid;
   }
   std::size_t video_memory_full_log_count() const { return video_memory_full_log_count_; }
+  std::size_t frame_skin_bones() const { return frame_skin_bones_; }
   // #521: the session this Renderer reports into; set before init().
   void set_health_session(sdlfe::HealthSession &session) { health_session_ = &session; }
   // For checks: the device fault report's registration.
