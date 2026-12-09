@@ -11,6 +11,7 @@
 #include "gamez/zmodel/gmod_draw.h"
 #include "prepared_draw_cache.hpp"
 #include "prepared_models.hpp"
+#include "frame_renderer.hpp"
 #include "platform/prepared_skins.h"
 #include "gamez/zreader/zreader.h"
 #include "mech3/mech_names.h"
@@ -1312,6 +1313,122 @@ void check_prepared_models_donor_toe_admission() {
         assets.models.push_back({chassis, lod, mesh_path.string(), texture_path.string()});
         return assets;
     };
+    // Mixed corners retain their indices through reflection and winding repair.
+    // Read back real GPU float output, independently compared with CPU deformation.
+    {
+        mw34::vkscene::Renderer gpu;
+        float maximum_error = 0.f;
+        for (bool mirrored : {false, true}) {
+            auto bytes = prepared_fixture::build_valid_v4_mesh(
+                "rtoe02", "control", "panel", .6, .2, -.1, "", true);
+            const auto vertex_offset = bytes.size() - 3 * (sizeof(platform::prepared::Vertex) + 4);
+            std::array<platform::prepared::Vertex, 3> vertices;
+            std::array<std::uint32_t, 3> indices;
+            std::memcpy(vertices.data(), bytes.data() + vertex_offset, sizeof vertices);
+            std::memcpy(indices.data(), bytes.data() + vertex_offset + sizeof vertices,
+                        sizeof indices);
+            for (unsigned i = 0; i < 3; ++i) {
+                vertices[i][0] = float(i) * .07f;
+                vertices[i][3] = .36f;
+                vertices[i][4] = .48f;
+                vertices[i][5] = .8f;
+                if (mirrored) {
+                    vertices[i][0] = -vertices[i][0];
+                    vertices[i][3] = -vertices[i][3];
+                }
+            }
+            if (mirrored) {
+                std::swap(vertices[1], vertices[2]);
+                std::swap(indices[1], indices[2]);
+            }
+            std::memcpy(bytes.data() + vertex_offset, vertices.data(), sizeof vertices);
+            std::memcpy(bytes.data() + vertex_offset + sizeof vertices, indices.data(),
+                        sizeof indices);
+            write(mesh_path, bytes);
+            cc_mw3_re::PreparedModels models(options());
+            prepared_fixture::DonorTree tree("rtoe02", false);
+            mw34::skinning::History history;
+            std::shared_ptr<const mw34::skinning::Palette> last;
+            for (unsigned pose = 0; pose < 2; ++pose) {
+                if (pose) tree.pose_foot();
+                const auto cpu = models.draw(tree.context());
+                const auto selected = models.draw(tree.context(), true);
+                require(selected.replace && selected.batches.size() == 1,
+                        "Mixed-bone GPU early admission declined");
+                const auto &source = selected.batches[0];
+                require(source.deformed.empty() && !source.donor_bones.empty() &&
+                            cpu.batches[0].deformed.size() == 3,
+                        "GPU selection assembled CPU vertices or lost the CPU fallback");
+                mw34::vkscene::ModelGeometry geometry;
+                for (const auto &v : source.batch->vertices)
+                    geometry.vertices.push_back({v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7]});
+                geometry.bone_indices = source.batch->donor_indices;
+                const auto actual = gpu.probe_prepared_skinning(geometry, source.donor_bones);
+                for (std::size_t i = 0; i < actual.size(); ++i)
+                    for (unsigned axis = 0; axis < 6; ++axis) {
+                        const float error =
+                            std::abs(actual[i][axis] - cpu.batches[0].deformed[i][axis]);
+                        maximum_error = std::max(maximum_error, error);
+                        require(std::isfinite(actual[i][axis]) && error < 2e-5f,
+                                "GPU mixed-bone position/normal differs from CPU deformation");
+                    }
+                // CPU consumers must also accept a GPU-selected lazy palette.
+                auto lazy = source;
+                cc_mw3_re::PreparedDrawCache cache;
+                const auto shared_geometry =
+                    std::make_shared<mw34::vkscene::ModelGeometry>(geometry);
+                const std::array<int, 4> viewport{0, 0, 64, 64};
+                const auto context = tree.context();
+                const auto cached = cache.get(lazy, context, viewport, 64, 64,
+                                              shared_geometry, true);
+                require(cache.statistics().bypasses == 1 && cache.statistics().entries == 0,
+                        "Lazy skinned draw entered the immutable CPU cache");
+                same(*cached, cc_mw3_re::prepare_draw(cpu.batches[0], context, viewport,
+                                                     64, 64, shared_geometry, true));
+                auto uncached = source;
+                same(cc_mw3_re::prepare_draw(uncached, context, viewport, 64, 64,
+                                            shared_geometry, true), *cached);
+                require(source.cpu_vertices() == cpu.batches[0].deformed,
+                        "Lazy CPU consumer changed double-precision deformation");
+                auto skin = std::make_shared<mw34::skinning::Palette>();
+                skin->current = skin->previous = source.donor_bones;
+                auto instance = std::make_shared<mw34::vkscene::ModelInstance>();
+                instance->geometry = std::make_shared<mw34::vkscene::ModelGeometry>(geometry);
+                instance->skin = skin;
+                mw34::vkscene::Scene packet;
+                packet.draws.resize(1);
+                packet.draws[0].model = instance;
+                const auto single = cc_mw3_re::testing::packet_byte_breakdown(packet);
+                packet.draws.resize(8, packet.draws[0]);
+                const auto shared = cc_mw3_re::testing::packet_byte_breakdown(packet);
+                const auto expected_bytes =
+                    instance->geometry->vertices.capacity() * sizeof(mw34::vkscene::ModelVertex) +
+                    instance->geometry->bone_indices.capacity() * sizeof(std::uint32_t) +
+                    sizeof(*skin) + (skin->current.capacity() + skin->previous.capacity()) *
+                                        sizeof(mw34::skinning::Bone);
+                require(single.geometry == expected_bytes && shared.geometry == single.geometry,
+                        "Skin palette/index packet accounting omitted or duplicated allocations");
+                const auto palette = history.retain(1, 2, source.donor_bones);
+                const auto &previous = pose ? last->current : palette->current;
+                for (std::size_t i = 0; i < previous.size(); ++i)
+                    require(palette->previous[i].world == previous[i].world &&
+                                palette->previous[i].normal == previous[i].normal,
+                            "Previous bone palette did not survive the frame boundary");
+                const auto second_view = history.retain(1, 2, source.donor_bones);
+                require(second_view->previous[0].world == palette->previous[0].world,
+                        "A repeated view advanced bone history");
+                last = palette;
+                history.next_frame();
+            }
+            history.next_frame();
+            const auto &bones = last->current;
+            const auto reset = history.retain(1, 2, bones);
+            require(reset->previous[0].world == bones[0].world,
+                    "Absent mixed draw retained stale motion history");
+        }
+        std::printf("GPU mixed-bone float readback: 4 cases, max error %.9g, tolerance 2e-5\n",
+                    double(maximum_error));
+    }
     unsigned cases = 0;
 
     // A detached donor limb has no torso placement frame. It must retain its

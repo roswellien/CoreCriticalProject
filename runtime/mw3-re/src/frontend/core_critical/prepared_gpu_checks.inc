@@ -144,6 +144,79 @@ void check_gpu_donor_toes(SDL_Window *window, sdlfe::RendererBackend backend) {
                                    (folder / "textures.bin").u8string()});
     mixed_assets.normals.push_back({"authored", "1", (folder / "normals.bin").u8string()});
     mixed_assets.materials.push_back({"authored", "1", (folder / "materials.bin").u8string()});
+    // Compare the production VS path with the existing independent CPU emitter,
+    // including strict early admission and a moving mixed-bone seam.
+    std::array<std::vector<std::uint32_t>, 2> mixed_reference;
+    for (const char *mode : {"cpu-reference", "partial", "gpu"}) {
+        mixed_assets.geometry = mode;
+        auto renderer = make_check_renderer(window, backend, {}, mixed_assets);
+        renderer->set_viewport(0, 0, 64, 64);
+        prepared_fixture::DonorTree tree("rtoe02", false);
+        for (unsigned pose = 0; pose < 2; ++pose) {
+            if (pose) tree.pose_foot();
+            renderer->clear(true, 0, 0, 0);
+            const auto context = tree.context();
+            require(renderer->submit_prepared_geometry(context, {}) ==
+                        cc::geometry::Submission::submitted,
+                    "Mixed-bone strict/partial early submission declined");
+            std::vector<std::uint32_t> pixels;
+            int width{}, height{};
+            require(renderer->read_back(&pixels, &width, &height) &&
+                        width == 64 && height == 64,
+                    "Mixed-bone production readback failed");
+            require(std::any_of(pixels.begin(), pixels.end(),
+                               [](auto pixel) { return (pixel & 0xffffff) != 0; }),
+                    "Mixed-bone production draw rendered no pixels");
+            if (std::string_view(mode) == "cpu-reference")
+                mixed_reference[pose] = pixels;
+            else
+                same_pixels(pixels, mixed_reference[pose]);
+            require(renderer->asset_statistics().prepared_cpu_fallback_batches == 0,
+                    "Mixed-bone strict/partial draw used CPU fallback");
+        }
+    }
+    // Extend play-time VRAM fault coverage to GPU-skinned prepared geometry.
+    // Both allocation attempts fail: descriptor setup must omit this draw too.
+    {
+        using namespace cc_mw3_re::testing;
+        mixed_assets.geometry = "partial";
+        auto skipped = make_check_renderer(window, backend, {}, mixed_assets);
+        skipped->set_viewport(0, 0, 64, 64);
+        mw34::vkscene::PreloadFaultInjection fault{};
+        fault.fail_next_play_model_allocations = 2;
+        fault.injected_result = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+        set_preload_fault_injection(*skipped, fault);
+        prepared_fixture::DonorTree tree("rtoe02", false);
+        const auto frame = [&] {
+            skipped->clear(true, 0, 0, 0);
+            require(skipped->submit_prepared_geometry(tree.context(), {}) ==
+                        cc::geometry::Submission::submitted,
+                    "VRAM-pressure fixture did not submit its skinned draw");
+            std::vector<std::uint32_t> pixels;
+            int width{}, height{};
+            require(skipped->read_back(&pixels, &width, &height) &&
+                        width == 64 && height == 64,
+                    "Skipped skinned model lost its readback extent");
+            return pixels;
+        };
+        const auto omitted = frame();
+        const auto failed_at = scene_render_frame(*skipped);
+        require(omitted != mixed_reference[0] &&
+                    skipped->asset_statistics().geometry_uploads == 0 &&
+                    video_memory_full_log_count(*skipped) == 1,
+                "Skinned model was not omitted after both allocations failed");
+        require(frame() == omitted && skipped->asset_statistics().geometry_uploads == 0,
+                "Skipped skinned model ignored its retry back-off");
+        while (scene_render_frame(*skipped) + 1 < failed_at + 30)
+            frame();
+        same_pixels(frame(), mixed_reference[0]);
+        require(skipped->asset_statistics().geometry_uploads == 1 &&
+                    skipped->asset_statistics().prepared_cpu_fallback_batches == 0 &&
+                    video_memory_full_log_count(*skipped) == 1,
+                "Skipped skinned model did not recover without CPU fallback");
+        std::printf("Skinned VRAM omission/back-off/recovery pass\n");
+    }
+    mixed_assets.geometry = "partial";
     auto mixed_renderer = make_check_renderer(window, backend, {}, mixed_assets);
     mixed_renderer->set_viewport(0, 0, 64, 64);
     prepared_fixture::DonorTree mixed_distance("rtoe02", false);
@@ -226,9 +299,9 @@ void check_gpu_donor_toes(SDL_Window *window, sdlfe::RendererBackend backend) {
         mixed_renderer->end_model_draw();
         emission.end_emission();
     }
-    require(mixed_renderer->asset_statistics().prepared_cpu_fallback_batches >
+    require(mixed_renderer->asset_statistics().prepared_cpu_fallback_batches ==
                 unbound_fallback_before,
-            "Unbound control did not reach the deformed prepared fallback");
+            "Unbound mixed-bone draw used a CPU fallback");
     std::vector<std::uint32_t> unbound_pixels;
     int unbound_width{}, unbound_height{};
     require(mixed_renderer->read_back(&unbound_pixels, &unbound_width,
@@ -376,9 +449,9 @@ void check_gpu_donor_toes(SDL_Window *window, sdlfe::RendererBackend backend) {
                   "Deformed prepared WorldZoom draw missed its appended camera scissor",
                   production_draws, {4, 4}, {16, 24}).c_str());
     const auto mixed_statistics = mixed_renderer->asset_statistics();
-    require(mixed_statistics.prepared_cpu_fallback_batches > production_fallback_before &&
-                production_fallback_before > fallback_before,
-            "Deformed prepared batch did not use the partial CPU fallback");
+    require(mixed_statistics.prepared_cpu_fallback_batches == production_fallback_before &&
+                production_fallback_before == fallback_before,
+            "Mixed-bone prepared batch used a CPU fallback");
     std::vector<std::uint32_t> mixed_pixels;
     int mixed_width{}, mixed_height{};
     require(mixed_renderer->read_back(&mixed_pixels, &mixed_width, &mixed_height) &&

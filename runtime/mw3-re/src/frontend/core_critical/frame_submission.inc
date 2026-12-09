@@ -309,13 +309,20 @@ static PacketByteTerms packet_byte_terms(const vk::Scene &scene) {
                             texture.pixels32.capacity() * sizeof(uint32_t);
   // A model drawn thousands of times shares one geometry (and one lit-normal array): charge each
   // distinct allocation once per packet, not once per draw.
-  std::unordered_set<const void *> counted_geometry, counted_lit_normals, counted_raw_fog;
+  std::unordered_set<const void *> counted_geometry, counted_lit_normals, counted_raw_fog,
+      counted_palettes;
   for (const auto &draw : scene.draws) {
     if (draw.model && draw.model->geometry) {
       const auto &geometry = *draw.model->geometry;
       if (counted_geometry.insert(&geometry).second)
         terms.geometry += geometry.vertices.capacity() * sizeof(vk::ModelVertex) +
-                          geometry.indices.capacity() * sizeof(uint32_t);
+                          (geometry.indices.capacity() + geometry.bone_indices.capacity()) *
+                              sizeof(uint32_t);
+    }
+    if (draw.model && draw.model->skin && counted_palettes.insert(draw.model->skin.get()).second) {
+      const auto &palette = *draw.model->skin;
+      terms.geometry += sizeof(palette) +
+          (palette.current.capacity() + palette.previous.capacity()) * sizeof(mw34::skinning::Bone);
     }
     if (draw.lit_normals && counted_lit_normals.insert(draw.lit_normals.get()).second)
       terms.lit_normals += draw.lit_normals->capacity() * sizeof(std::array<float, 3>);

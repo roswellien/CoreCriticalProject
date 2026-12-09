@@ -46,6 +46,7 @@
 #include "launcher_display.hpp"
 #include "light_cull_tiled_comp.h"
 #include "test_gpu_hang_comp.h"
+#include "prepared_skinning_check_comp.h"
 #include "menu_ripple_frag.h"
 #include "model_scene_vert.h"
 #include "native_geometry_vert.h"
@@ -55,6 +56,7 @@
 #include "platform/wsi_surface.hpp"
 #include "platform/wsi_win32_dxgi.hpp"
 #include "preload_budget.hpp"
+#include "prepared_skinning.hpp"
 #include "soft_sprite_edges.hpp"
 #include "renderer_bridge_config.hpp"
 #include "resource_timing.hpp"
@@ -179,10 +181,12 @@ static_assert(sizeof(ModelVertex) == 32);
 struct ModelGeometry {
   std::uint64_t key{}, hash{};
   std::vector<ModelVertex> vertices;
+  std::vector<std::uint32_t> bone_indices;
   std::vector<std::uint32_t> indices;
   std::weak_ptr<const cc::geometry::Resource> source;
 };
 struct ModelInstance {
+  std::shared_ptr<const mw34::skinning::Palette> skin;
   std::shared_ptr<const ModelGeometry> geometry;
   std::array<float, 12> camera{};
   std::array<float, 12> world_to_camera{};
@@ -1556,7 +1560,8 @@ public:
             return true;
         }
         const VkDeviceSize bytes = geometry.vertices.size() * sizeof(ModelVertex) +
-                                   geometry.indices.size() * sizeof(std::uint32_t);
+                                   (geometry.indices.size() + geometry.bone_indices.size()) *
+                                       sizeof(std::uint32_t);
         if (!admit_preload_bytes(bytes))
             return false;
         try {
@@ -1566,7 +1571,11 @@ public:
             auto &buffer = model_buffer(geometry, true);
             ensure(texUpload, preload_batch_cap_, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, false);
             auto *destination = static_cast<unsigned char *>(texUpload.mapped) + preload_texture_bytes_;
-            std::memcpy(destination, geometry.vertices.data(), size_t(buffer.local.size));
+            const auto vertex_bytes = geometry.vertices.size() * sizeof(ModelVertex);
+            std::memcpy(destination, geometry.vertices.data(), vertex_bytes);
+            if (!geometry.bone_indices.empty())
+                std::memcpy(destination + vertex_bytes, geometry.bone_indices.data(),
+                            geometry.bone_indices.size() * sizeof(std::uint32_t));
             if (buffer.indices.buffer)
                 std::memcpy(destination + buffer.local.size, geometry.indices.data(),
                             size_t(buffer.indices.size));
@@ -1585,9 +1594,11 @@ public:
             memory_barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
             memory_barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
             memory_barrier.dstAccessMask =
-                VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_INDEX_READ_BIT;
+                VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_INDEX_READ_BIT |
+                VK_ACCESS_SHADER_READ_BIT;
             f.vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                                  VK_PIPELINE_STAGE_VERTEX_INPUT_BIT, 0, 1,
+                                  VK_PIPELINE_STAGE_VERTEX_INPUT_BIT |
+                                      VK_PIPELINE_STAGE_VERTEX_SHADER_BIT, 0, 1,
                                   &memory_barrier, 0, nullptr, 0, nullptr);
             preload_texture_bytes_ += bytes;
             account_preload_bytes(bytes);
@@ -2165,6 +2176,31 @@ private:
     std::vector<mw34::tiled::View> tiledFrameViews;
     constexpr unsigned allEffectLights = ~0u - 1;
     std::vector<unsigned> tiledDrawViews(s.draws.size(), ~0u);
+    // Palettes are fenced with this scene's other host-coherent uniforms.
+    // Per-corner indices live after the immutable geometry vertices.
+    std::vector<mw34::skinning::Bone> skin_bones(1);
+    std::vector<std::uint32_t> skin_offsets(s.draws.size());
+    for (std::size_t at = 0; at < s.draws.size(); ++at) {
+      const auto &draw = s.draws[at];
+      if (!draw.model || !draw.model->skin)
+        continue;
+      const auto &bones = draw.model->skin->current;
+      if (bones.empty() || bones.size() > 256 || skin_bones.size() > UINT32_MAX - bones.size())
+        throw std::runtime_error("Prepared palette size mismatch");
+      if (draw.model->geometry->bone_indices.size() != draw.model->geometry->vertices.size())
+        throw std::runtime_error("Prepared palette index count mismatch");
+      for (const auto index : draw.model->geometry->bone_indices)
+        if (index >= bones.size())
+          throw std::runtime_error("Prepared palette index out of range");
+      skin_offsets[at] = std::uint32_t(skin_bones.size());
+      skin_bones.insert(skin_bones.end(), bones.begin(), bones.end());
+    }
+    const auto skin_bytes = skin_bones.size() * sizeof(mw34::skinning::Bone);
+    if (skinRange && skin_bytes > skinRange)
+      throw std::runtime_error("Prepared palettes exceed the GPU storage range");
+    ensure(skinBuffer, skin_bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, false);
+    std::memcpy(skinBuffer.mapped, skin_bones.data(),
+                skin_bones.size() * sizeof(mw34::skinning::Bone));
     bool sunScene = false;
     if (lighting_settings.enabled) {
       if (s.draws.size() > 0xffffffffULL / sunStride)
@@ -2372,6 +2408,9 @@ private:
             u.tiled_lights = {tiledFrameViews[id].extent[2], tiledFrameViews[id].extent[3],
                               tiledOffsets[id], 1};
           }
+          if (draw.model && draw.model->skin)
+            u.skin = {skin_offsets[at],
+                      std::uint32_t(draw.model->geometry->vertices.size() * 8), 1, 0};
           sunUniformIds[at] = uniformRuns.identify(u);
           std::memcpy(static_cast<unsigned char *>(sunBuffer.mapped) +
                           at * sunStride,
@@ -2515,6 +2554,7 @@ private:
       }
     }
     VkDescriptorSet sunSet{};
+    std::vector<VkDescriptorSet> skin_sets(s.draws.size());
     if (sunScene) {
       VkDescriptorSetAllocateInfo ai{};
       ai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
@@ -2529,7 +2569,7 @@ private:
           shadowSampler, shadowView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
       VkDescriptorBufferInfo effectInfo{effectBuffer.buffer, 0,
                                         sizeof(mw34::effects::Uniform)};
-      std::array<VkWriteDescriptorSet, 6> w{};
+      std::array<VkWriteDescriptorSet, 8> w{};
       for (auto &x : w) {
         x.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
         x.dstSet = sunSet;
@@ -2560,7 +2600,27 @@ private:
       w[5].dstBinding = 5;
       w[5].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
       w[5].pImageInfo = &softDepthInfo;
-      f.vkUpdateDescriptorSets(device, 6, w.data(), 0, nullptr);
+      VkDescriptorBufferInfo skinInfo{skinBuffer.buffer, 0, skinBuffer.size};
+      // Non-skinned draws also need a fully bound default set.
+      w[6].dstBinding = 6;
+      w[6].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+      w[6].pBufferInfo = &skinInfo;
+      w[7].dstBinding = 7;
+      w[7].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+      w[7].pBufferInfo = &skinInfo;
+      f.vkUpdateDescriptorSets(device, unsigned(w.size()), w.data(), 0, nullptr);
+      for (std::size_t at = 0; at < s.draws.size(); ++at) {
+        const auto &draw = s.draws[at];
+        if (!draw.model || !draw.model->skin || model_skipped_this_frame(draw))
+          continue;
+        check(f.vkAllocateDescriptorSets(device, &ai, &skin_sets[at]), "skin descriptor set");
+        for (auto &write : w)
+          write.dstSet = skin_sets[at];
+        const auto &buffer = model_buffers.at(draw.model->geometry->key).local;
+        VkDescriptorBufferInfo geometryInfo{buffer.buffer, 0, buffer.size};
+        w[6].pBufferInfo = &geometryInfo;
+        f.vkUpdateDescriptorSets(device, unsigned(w.size()), w.data(), 0, nullptr);
+      }
     }
     check(f.vkResetCommandPool(device, commandPool, 0), "reset command pool");
     VkCommandBufferBeginInfo bi{};
@@ -2593,10 +2653,12 @@ private:
       mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
       mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
       mb.dstAccessMask =
-          VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_INDEX_READ_BIT;
+          VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_INDEX_READ_BIT |
+          VK_ACCESS_SHADER_READ_BIT;
       f.vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                             VK_PIPELINE_STAGE_VERTEX_INPUT_BIT, 0, 1, &mb, 0,
-                             nullptr, 0, nullptr);
+                             VK_PIPELINE_STAGE_VERTEX_INPUT_BIT |
+                                 VK_PIPELINE_STAGE_VERTEX_SHADER_BIT,
+                             0, 1, &mb, 0, nullptr, 0, nullptr);
     }
     {
       mw34::timing::ScopedDuration texture_record_timer(
@@ -2905,9 +2967,10 @@ private:
       if (lit) {
         if (d.normal_texture >= 0)
           ++normal_draws;
+        const auto drawSunSet = skin_sets[o.index] ? skin_sets[o.index] : sunSet;
         const std::uint32_t offset = std::uint32_t(o.index * sunStride);
         f.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout,
-                                  1, 1, &sunSet, 1, &offset);
+                                  1, 1, &drawSunSet, 1, &offset);
         f.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout,
                                   2, 1, &drawNormalSets[o.index], 0, nullptr);
         if (!d.model)
@@ -3125,6 +3188,7 @@ public:
     return {properties.limits.maxStorageBufferRange,
             properties.limits.minStorageBufferOffsetAlignment};
   }
+#include "prepared_skinning_probe.inc"
   [[nodiscard]] bool tiled_lists_device_local() const { return tiledLists.device_local; }
   // The frontend drains its render worker before updating this CPU snapshot.
   // Diagnostic readback uses the same producer and synchronization as rendering.
@@ -3435,9 +3499,9 @@ private:
   std::vector<std::string> enabled_device_extensions_;
   unsigned family{}, width{}, height{}, descriptorCapacity{};
   bool rgba{};
-  Buffer upload, readback, vertexBuffer, normalBuffer, fogBuffer, texUpload, sunBuffer,
+  Buffer upload, readback, vertexBuffer, normalBuffer, fogBuffer, texUpload, sunBuffer, skinBuffer,
       effectBuffer;
-  VkDeviceSize sunStride{};
+  VkDeviceSize sunStride{}, skinRange{};
   VkDescriptorSetLayout sunSetLayout{}, normalSetLayout{};
   VkShaderModule sunWorldVert{}, sunModelVert{}, sunTlVert{}, sunFrag{},
       nativeGeometryVert{};
@@ -3704,8 +3768,10 @@ private:
     std::set<std::pair<VkBuffer, std::array<float, 12>>> seen;
     const double margin = 1 + 64.0 / sun.shadow_range;
     unsigned ahead = 0, outside = 0;
+    // Mixed seams previously used TL draws and did not cast sun shadows.
+    // Keep that policy until the shadow pipeline consumes bone palettes too.
     for (const auto &d : s.draws) {
-      if (!d.model || d.model->world || !d.count || !sun_lit(d))
+      if (!d.model || d.model->world || d.model->skin || !d.count || !sun_lit(d))
         continue;
       if (model_skipped_this_frame(d))
         continue;
@@ -3733,7 +3799,7 @@ private:
                    "Sun shadow audit scene %llu camera %.2f %.2f %.2f\n",
                    (unsigned long long)sun_shadow_scenes, m[3], m[7], m[11]);
       for (const auto &d : s.draws) {
-        if (!d.model || d.model->world || !d.count || !sun_lit(d))
+        if (!d.model || d.model->world || d.model->skin || !d.count || !sun_lit(d))
           continue;
         const auto &w = d.model->sun_world;
         std::array<double, 3> lo{1e30, 1e30, 1e30}, hi{-1e30, -1e30, -1e30};
@@ -4509,8 +4575,10 @@ private:
     } catch (const PreloadAllocationFailure &) {
       // Only render() gets here, and it refuses to run during a preload.
     }
-    const VkDeviceSize model_bytes = VkDeviceSize(g.vertices.size()) * sizeof(ModelVertex) +
-                                     VkDeviceSize(g.indices.size()) * sizeof(std::uint32_t);
+    const VkDeviceSize model_bytes =
+        VkDeviceSize(g.vertices.size()) * sizeof(ModelVertex) +
+        VkDeviceSize(g.indices.size()) * sizeof(std::uint32_t) +
+        VkDeviceSize(g.bone_indices.size()) * sizeof(std::uint32_t);
     note_allocation_failure("model", model_bytes);
     free_unused_resources();
     try {
@@ -5747,6 +5815,10 @@ private:
     if (gpu_models()) {
       VkPhysicalDeviceProperties p{};
       f.vkGetPhysicalDeviceProperties(gpu, &p);
+      skinRange = p.limits.maxStorageBufferRange;
+      if (p.limits.maxPerStageDescriptorStorageBuffers < 2 ||
+          p.limits.maxDescriptorSetStorageBuffers < 3)
+        throw std::runtime_error("GPU cannot provide the prepared skinning storage contract");
       if (p.limits.maxPushConstantsSize < sizeof(ModelPush) ||
           p.limits.maxVertexInputAttributes < 3 ||
           p.limits.maxVertexInputBindingStride < sizeof(ModelVertex))
@@ -5767,7 +5839,7 @@ private:
             std::max(sizeof(mw34::sun::Uniform),
                      sizeof(mw34::effects::Uniform)))
           throw std::runtime_error("Sun uniform range unavailable");
-        const std::array<VkDescriptorSetLayoutBinding, 6> sb{
+        const std::array<VkDescriptorSetLayoutBinding, 8> sb{
             {{0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 1,
               VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
              {1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT,
@@ -5779,10 +5851,12 @@ private:
              // Soft sprite edges (#892): campaign haze sends blended sprites
              // down the lit path, so the lit shader reads the depth copy too.
              {5, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT,
-              nullptr}}};
+              nullptr},
+             {6, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_VERTEX_BIT, nullptr},
+             {7, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_VERTEX_BIT, nullptr}}};
         VkDescriptorSetLayoutCreateInfo si{};
         si.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
-        si.bindingCount = 6;
+        si.bindingCount = unsigned(sb.size());
         si.pBindings = sb.data();
         check(
             f.vkCreateDescriptorSetLayout(device, &si, nullptr, &sunSetLayout),
@@ -6140,17 +6214,23 @@ private:
       return b;
     }
     try {
-      const VkDeviceSize bytes =
-          VkDeviceSize(g.vertices.size()) * sizeof(ModelVertex);
+      if (!g.bone_indices.empty() && g.bone_indices.size() != g.vertices.size())
+        throw std::runtime_error("Prepared geometry bone count mismatch");
+      const VkDeviceSize vertex_bytes = VkDeviceSize(g.vertices.size()) * sizeof(ModelVertex);
+      const VkDeviceSize bytes = vertex_bytes + g.bone_indices.size() * sizeof(std::uint32_t);
       if (!shared_staging) {
         ensure(b.staging, bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
-        std::memcpy(b.staging.mapped, g.vertices.data(), size_t(bytes));
+        std::memcpy(b.staging.mapped, g.vertices.data(), size_t(vertex_bytes));
+        if (!g.bone_indices.empty())
+          std::memcpy(static_cast<unsigned char *>(b.staging.mapped) + vertex_bytes,
+                      g.bone_indices.data(), g.bone_indices.size() * sizeof(std::uint32_t));
       }
       VkBufferCreateInfo ci{};
       ci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
       ci.size = bytes;
       ci.usage =
-          VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT;
+          VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT |
+          (g.bone_indices.empty() ? 0U : VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
       check_allocation(f.vkCreateBuffer(device, &ci, nullptr, &b.local.buffer),
             "model vertex buffer");
       VkMemoryRequirements r{};
@@ -6417,18 +6497,20 @@ private:
     create_world_target();
   }
   void pool(unsigned n) {
+    if (n > (UINT32_MAX - 3U) / 9U)
+      throw std::runtime_error("Skinned descriptor pool arithmetic overflow");
     const auto counts = material_descriptor_counts(n);
     if (descriptorPool)
       f.vkDestroyDescriptorPool(device, descriptorPool, nullptr);
     const std::array<VkDescriptorPoolSize, 4> ps{
         // One more sampler for the sun set's soft-edge depth copy (#892).
-        {{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, counts[0] + 1},
-         {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 1},
-         {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1},
-         {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1}}};
+        {{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, counts[0] + 4 * n + 1},
+         {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, n + 1},
+         {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, n + 1},
+         {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 3 * (n + 1)}}};
     VkDescriptorPoolCreateInfo pi{};
     pi.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
-    pi.maxSets = counts[1];
+    pi.maxSets = counts[1] + n;
     pi.poolSizeCount = lighting_settings.enabled ? 4 : 1;
     pi.pPoolSizes = ps.data();
     check(f.vkCreateDescriptorPool(device, &pi, nullptr, &descriptorPool),
@@ -7121,7 +7203,8 @@ private:
     if (presentPool)
       f.vkDestroyCommandPool(device, presentPool, nullptr);
     for (Buffer *b : {&upload, &readback, &vertexBuffer, &normalBuffer, &fogBuffer,
-                      &texUpload, &presentUpload, &sunBuffer, &effectBuffer, &height_upload})
+                      &texUpload, &presentUpload, &sunBuffer, &skinBuffer,
+                      &effectBuffer, &height_upload})
       if (b->buffer) {
         f.vkDestroyBuffer(device, b->buffer, nullptr);
         release_memory(device, b->memory, nullptr);
