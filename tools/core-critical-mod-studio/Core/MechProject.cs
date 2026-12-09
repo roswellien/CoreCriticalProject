@@ -16,11 +16,6 @@ public sealed class MechProject
     public JsonObject? MechSource { get; }
     public JsonObject? Pack { get; }
     public JsonObject Studio { get; }
-    public string? Blender
-    {
-        get => Studio["blender"]?.GetValue<string>();
-        set => Studio["blender"] = value;
-    }
 
     private MechProject(string folder)
     {
@@ -33,9 +28,12 @@ public sealed class MechProject
                 "project.json must be a version 1 project with two LODs.");
         MechSource = Load(Path.Combine("source", "mech-source.json"));
         Pack = Load(Path.Combine("source", "payload", "pack.json"));
+        // A "blender" key in an existing studio.json is deliberately ignored and left
+        // byte-for-byte untouched: the Blender path is a per-machine setting
+        // (ModStudioSettings), never project data, so a shared project cannot name an
+        // executable for import to run.
         Studio = Load("studio.json") ?? new JsonObject
         {
-            ["blender"] = null,
             ["camera"] = new JsonObject(),
             ["layout"] = new JsonObject()
         };

@@ -248,7 +248,8 @@ A mech project is a plain folder that also works with the command-line tools:
   files into an empty folder (`project.example.json` becomes `project.json`).
 - `source/mech-source.json` and `source/payload/` — complete mech source layout
   ([`complete-mech-source.md`](../../../docs/packs/complete-mech-source.md)).
-- `studio.json` — app-only settings (`blender`, `camera`, `layout`), written on first save.
+- `studio.json` — app-only view settings (`camera`, `layout`), written on first save; it never
+  holds the Blender path.
 - `build/` — app-written conversion and pack build outputs (used in later PRs).
 
 Saving a project without edits leaves `project.json`, `source/mech-source.json` and
@@ -264,7 +265,9 @@ dotnet run --project tools/core-critical-mod-studio/CoreCriticalModStudio.csproj
 
 In source mode, Mod Studio walks up from its executable directory to locate
 `games/mw3/mod-tools/studio_bridge.py` and runs Python with `-I`. For `.blend` import, choose a
-local Blender 4.2–5.x executable with **Set Blender** (saved in `studio.json`).
+local Blender 4.2–5.x executable with **Set Blender…**: the path is stored per computer in
+`%LOCALAPPDATA%\MW3Remaster\ModStudio\settings.json`, never in the project's `studio.json`
+(a shared project could otherwise name any executable for import to run).
 
 ## Ground rules for every mod tool
 

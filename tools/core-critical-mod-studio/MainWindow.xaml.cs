@@ -21,6 +21,8 @@ public partial class MainWindow : Window
 {
     private ModStudioLayout? layout;
     private MechProject? project;
+    // Per-machine settings (the Blender path), stored outside any project folder.
+    private readonly ModStudioSettings studioSettings = new();
     private Viewport3DX? viewport;
     private DefaultEffectsManager? effects;
     private readonly GroupModel3D meshes = new();
@@ -209,16 +211,21 @@ public partial class MainWindow : Window
 
     private void SetBlender(object sender, RoutedEventArgs e)
     {
-        if (project is null) { Status.Text = "Open a project before setting Blender."; return; }
+        // The Blender path is a per-machine setting, so this works without an open
+        // project and is saved immediately, never into the project's studio.json.
         var picker = new OpenFileDialog
         {
             Title = "Select Blender 4.2–5.x",
             Filter = "Blender|*.exe"
         };
         if (picker.ShowDialog(this) != true) return;
-        project.Blender = picker.FileName;
-        edited = true;
-        Status.Text = "Blender selected. Save the project to keep this setting.";
+        try
+        {
+            studioSettings.Blender = picker.FileName;
+            studioSettings.Save();
+            Status.Text = "Blender saved for this computer.";
+        }
+        catch (Exception error) { ShowError(error); }
     }
 
     private async void ImportSource(object sender, RoutedEventArgs e)
@@ -239,7 +246,7 @@ public partial class MainWindow : Window
         var current = project;
         // Check Blender before calling the bridge so the message names Set Blender…
         // instead of the bridge's CLI wording; the bridge keeps its own message.
-        if (BlendImport.RequiresBlender(source, current.Blender))
+        if (BlendImport.RequiresBlender(source, studioSettings.Blender))
         {
             Status.Text = BlendImport.SetBlenderMessage;
             return;
@@ -264,7 +271,7 @@ public partial class MainWindow : Window
                 var snapshotPath = Path.Combine(temporary, "project.json");
                 var geometryPath = Path.Combine(temporary, "scene.json");
                 File.WriteAllText(snapshotPath, snapshot.ToJsonString());
-                await client.InspectAsync(snapshotPath, lod, geometryPath, current.Blender,
+                await client.InspectAsync(snapshotPath, lod, geometryPath, studioSettings.Blender,
                     lifetime.Token);
                 var scene = SceneFile.Read(geometryPath);
                 return scene.Objects.GroupBy(item => item.Name).Select(group => new ObjectRow(

@@ -1,4 +1,5 @@
 using System.IO;
+using System.Reflection;
 using System.Text;
 using System.Text.Json.Nodes;
 using CoreCriticalModStudio.Core;
@@ -26,6 +27,8 @@ try
     Check("GLB import drops Blender-only LOD selectors", BlenderSelectors);
     Check("error context object name extraction", ErrorContextNames);
     Check("malformed studio.json falls back to the default view", StudioViewFallback);
+    Check("per-machine settings round trip and validation", PerMachineSettings);
+    Check("legacy blender key in studio.json stays untouched", LegacyBlenderKey);
     Check("blend import preflight before the bridge", BlendPreflight);
     Check("cancellation versus bridge deadline status", CancellationStatus);
     Check("installed and source tool layouts", LayoutModes);
@@ -96,12 +99,10 @@ void ProjectRoundTrip()
     var expected = project.Project.DeepClone();
     expected["lods"]![0]!["source"] = "second.glb";
     project.Lod(0)["source"] = "second.glb";
-    project.Blender = "C:/authored path/blender.exe";
     project.Save();
     var reopened = MechProject.Open(folder);
     Require(JsonNode.DeepEquals(expected, reopened.Project),
         "Save changed an unedited project field.");
-    Require(reopened.Blender == project.Blender, "Blender setting did not round-trip.");
     for (int index = 1; index < paths.Length; index++)
         Require(bytes[index].SequenceEqual(File.ReadAllBytes(Path.Combine(folder, paths[index]))),
             $"Editing project.json changed {paths[index]}.");
@@ -212,6 +213,85 @@ void StudioViewFallback()
         && settings.Camera.Position[0] == 20 && settings.Camera.Look[2] == -20
         && settings.Camera.Up[1] == 1,
         "Valid view preferences were not parsed.");
+}
+
+void PerMachineSettings()
+{
+    var file = Path.Combine(Folder("settings"), "nested", "settings.json");
+    var settings = new ModStudioSettings(file);
+    Require(settings.Blender is null && settings.LoadProblem is null,
+        "A missing settings file must mean no Blender without a reported problem.");
+    Require(settings.FilePath == Path.GetFullPath(file), "The settings file path was not kept.");
+
+    var blender = Path.Combine(root, "Blender 5", "blender.exe");
+    settings.Blender = blender;
+    settings.Save();
+    Require(File.Exists(file), "Save did not create the settings folder and file.");
+    var reloaded = new ModStudioSettings(file);
+    Require(reloaded.Blender == blender && reloaded.LoadProblem is null,
+        "The Blender path did not round-trip through settings.json.");
+    reloaded.Blender = null;
+    reloaded.Save();
+    Require(new ModStudioSettings(file).Blender is null, "Clearing Blender did not round-trip.");
+
+    Expect<ArgumentException>(() => settings.Blender = "blender.exe");
+    Expect<ArgumentException>(() => settings.Blender = Path.Combine("relative", "blender.exe"));
+    Require(settings.Blender == blender, "A rejected relative path changed the setting.");
+
+    File.WriteAllText(file, "{ not json");
+    var broken = new ModStudioSettings(file);
+    Require(broken.Blender is null && broken.LoadProblem is not null,
+        "A malformed settings file must mean no Blender and report the problem.");
+    File.WriteAllText(file, """{"blender": "relative/blender.exe"}""");
+    broken = new ModStudioSettings(file);
+    Require(broken.Blender is null && broken.LoadProblem is not null,
+        "A relative Blender path in the file must not be accepted.");
+    File.WriteAllText(file, """{"blender": 42}""");
+    Require(new ModStudioSettings(file).Blender is null,
+        "A non-string Blender value must mean no Blender.");
+
+    Require(new ModStudioSettings().FilePath
+        == Path.Combine(LauncherPaths.DataRoot, "ModStudio", "settings.json"),
+        "The default settings path must live under the launcher data root.");
+}
+
+void LegacyBlenderKey()
+{
+    // A shared project must never carry an executable path: an old studio.json with a
+    // "blender" key is ignored, and saving must leave the file byte-for-byte untouched.
+    var folder = Folder("legacy-blender");
+    Directory.CreateDirectory(Path.Combine(folder, "source", "payload"));
+    File.WriteAllText(Path.Combine(folder, "project.json"),
+        """{"version":1,"lods":[{"source":"a.glb","parts":{}},{}]}""");
+    File.WriteAllText(Path.Combine(folder, "source", "mech-source.json"), "{}");
+    File.WriteAllText(Path.Combine(folder, "source", "payload", "pack.json"), "{}");
+    var studioPath = Path.Combine(folder, "studio.json");
+    const string studioText = """
+        {
+          "blender": "payload/evil.exe",
+          "camera": {},
+          "layout": {}
+        }
+        """;
+    File.WriteAllText(studioPath, studioText);
+    var studioBytes = File.ReadAllBytes(studioPath);
+
+    var project = MechProject.Open(folder);
+    project.Save();
+    Require(studioBytes.SequenceEqual(File.ReadAllBytes(studioPath)),
+        "Saving an unedited project rewrote studio.json.");
+    project.Lod(0)["source"] = "b.glb";
+    project.Save();
+    Require(studioBytes.SequenceEqual(File.ReadAllBytes(studioPath)),
+        "Editing another file rewrote studio.json with its legacy blender key.");
+    Require(JsonNode.Parse(File.ReadAllText(studioPath))!["blender"]!.GetValue<string>()
+        == "payload/evil.exe", "The legacy blender value changed.");
+    var exposed = typeof(MechProject)
+        .GetMembers(BindingFlags.Public | BindingFlags.Instance)
+        .Where(member => member.Name.Contains("blender", StringComparison.OrdinalIgnoreCase))
+        .Select(member => member.Name).ToList();
+    Require(exposed.Count == 0,
+        "MechProject still exposes a blender member: " + string.Join(", ", exposed));
 }
 
 void BlendPreflight()
