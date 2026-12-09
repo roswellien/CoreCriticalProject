@@ -23,8 +23,7 @@ function validAxes(axis) {
 }
 
 function normalizeDirection(value) {
-    if (!Array.isArray(value) || value.length !== 3 || !value.every(Number.isFinite))
-        return null;
+    if (!Array.isArray(value) || value.length !== 3 || !value.every(Number.isFinite)) return null;
     const length = Math.hypot(...value);
     return Number.isFinite(length) && length > 0
         ? value.map((component) => component / length)
@@ -87,12 +86,14 @@ function validateDraft(data, model) {
 }
 
 function headlightExport(draft) {
-    const mounts = draft.markers.filter((marker) => marker.direction).map((marker) => ({
-        id: marker.id,
-        label: marker.label,
-        xyz: marker.xyz,
-        direction: marker.direction,
-        node: marker.node,
-    }));
+    const mounts = draft.markers
+        .filter((marker) => marker.direction)
+        .map((marker) => ({
+            id: marker.id,
+            label: marker.label,
+            xyz: marker.xyz,
+            direction: marker.direction,
+            node: marker.node,
+        }));
     return { schema: "mw3-headlight-placement-v1", model: draft.model, axis: draft.axis, mounts };
 }

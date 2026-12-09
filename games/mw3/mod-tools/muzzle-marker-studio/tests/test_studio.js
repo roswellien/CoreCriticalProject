@@ -197,10 +197,19 @@ test("model size limit includes the boundary", async () => {
 });
 
 const headlightDraftContext = vm.createContext({});
-vm.runInContext(fs.readFileSync(path.join(__dirname, "../draft.js"), "utf8"), headlightDraftContext);
+vm.runInContext(
+    fs.readFileSync(path.join(__dirname, "../draft.js"), "utf8"),
+    headlightDraftContext,
+);
 const sourceModel = { name: "chassis.bwmesh", sha256: "fixture" };
 const sourceAxis = { up: "-Z", forward: "+X", units: 1 };
-const firepoint = { id: "muzzle", label: "Laser", node: "head", xyz: [1, 2, 3], firepoint: "firepoint05" };
+const firepoint = {
+    id: "muzzle",
+    label: "Laser",
+    node: "head",
+    xyz: [1, 2, 3],
+    firepoint: "firepoint05",
+};
 const headlight = { id: "lamp", label: "Lamp", node: "head", xyz: [4, 5, 6], direction: [0, 3, 4] };
 
 function validateMarkers(markers) {

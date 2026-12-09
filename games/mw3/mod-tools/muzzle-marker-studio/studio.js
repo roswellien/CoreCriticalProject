@@ -20,7 +20,12 @@ const headings = {
 const ambient = new THREE.HemisphereLight(0xffffff, 0x928fb0, 1.6);
 const key = new THREE.DirectionalLight(0xffffff, 2);
 key.position.set(3, 6, 4);
-const aimArrow = new THREE.ArrowHelper(new THREE.Vector3(1, 0, 0), new THREE.Vector3(), 1, 0xffcf59);
+const aimArrow = new THREE.ArrowHelper(
+    new THREE.Vector3(1, 0, 0),
+    new THREE.Vector3(),
+    1,
+    0xffcf59,
+);
 aimArrow.visible = false;
 scene.add(ambient, key, aimArrow);
 
@@ -362,7 +367,9 @@ function place(event) {
     const xyz = hit.point.toArray();
     const node = meshPath(hit.object);
     if (mode === "aim") {
-        const direction = normalizeDirection(xyz.map((value, index) => value - selected.xyz[index]));
+        const direction = normalizeDirection(
+            xyz.map((value, index) => value - selected.xyz[index]),
+        );
         if (!direction) {
             status("Choose an aim point away from the headlight.");
             return;
