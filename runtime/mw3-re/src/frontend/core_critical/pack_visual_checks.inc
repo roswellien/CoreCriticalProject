@@ -761,14 +761,21 @@ static void check_pack_visuals(const std::string &rework_case = "") {
         reset_catalog();
         if (!rework_case.empty()) return;
     }
-    const auto check_skin_lod = [&](const std::string &test_case) {
+    const auto check_skin_lod = [&](const std::string &test_case,
+                                     const std::string &chassis = "authored",
+                                     bool fresh_catalog = true) {
         auto close = skin, distant_skin = skin, legacy = skin;
+        const auto target = "mech-model:" + chassis;
+        close["target"] = target;
+        distant_skin["target"] = target;
+        legacy["target"] = target;
         close["lod"] = 0;
         distant_skin["lod"] = 1;
         close["files"] = {{"textures", "close.bwtex"}};
         distant_skin["files"] = {{"textures", "far.bwtex"}};
         legacy["files"] = distant_skin["files"];
         auto close_model = model, far_model = model;
+        close_model["target"] = target;
         close_model["files"].erase("normals");
         close_model["files"].erase("materials");
         far_model = close_model;
@@ -777,7 +784,7 @@ static void check_pack_visuals(const std::string &rework_case = "") {
         const auto run = [&](const std::vector<std::string> &ids, const std::string &close_pack,
                              const std::string &close_file, const std::string &far_pack,
                              const std::string &far_file, int missing = -1) {
-            reset_catalog();
+            if (fresh_catalog) reset_catalog();
             std::vector<std::string> messages;
             sdlfe::CoreCriticalAssets options;
             auto selected = ids;
@@ -786,6 +793,16 @@ static void check_pack_visuals(const std::string &rework_case = "") {
             const auto catalog = platform::prepared::configured_skin_catalog();
             require(catalog->size() == 1, "Per-LOD skin must have one Lab identity");
             const auto &record = catalog->front();
+            require(record.chassis == chassis && record.name == "Paint",
+                    "Consecutive registration retained another mech's skin identity");
+            size_t lab_rows = 0;
+            platform::prepared::for_each_model_skin(
+                *catalog, chassis, [&](const auto &entry, int32_t index) {
+                    require(&entry == &record && index == -2,
+                            "Lab identity and renderer selection disagree");
+                    ++lab_rows;
+                });
+            require(lab_rows == 1, "Skin must appear exactly once in this mech's Lab rows");
             const auto path = [&](const std::string &pack, const std::string &file) {
                 return (directory / pack / file).generic_string();
             };
@@ -801,7 +818,7 @@ static void check_pack_visuals(const std::string &rework_case = "") {
                     "Skin fallback warning must occur once only for an incomplete pair");
             if (missing != -1) {
                 const auto owner = missing == 0 ? far_pack : close_pack;
-                const auto expected = "Model authored uses LOD " + std::to_string(1 - missing) +
+                const auto expected = "Model " + chassis + " uses LOD " + std::to_string(1 - missing) +
                     " from pack " + owner + " for missing LOD " + std::to_string(missing) + ".";
                 require(log_count(messages, expected) == 1,
                         "Fallback warning lost model, LODs or owner");
@@ -820,7 +837,7 @@ static void check_pack_visuals(const std::string &rework_case = "") {
                 const auto file = lod ? far_file : close_file;
                 const auto expected_map = file == "far.bwtex" ? 1u : 0u;
                 const uint16_t expected_color = expected_map ? 0x07e0 : 0xf800;
-                const auto asset = lod ? "mech_authored_1.flt" : "mech_authored.flt";
+                const auto asset = "mech_" + chassis + (lod ? "_1.flt" : ".flt");
                 const auto texture = loaded.resolve_skin(asset, -2);
                 require(texture && texture->bindings == std::vector<uint32_t>{expected_map},
                         "Skin decoder did not retain the selected LOD batch map");
@@ -858,6 +875,22 @@ static void check_pack_visuals(const std::string &rework_case = "") {
         } else
             require(false, "Unknown skin LOD case");
     };
+    if (rework_case.empty() || rework_case == "skin_lod_registrations") {
+        reset_catalog();
+        // Unlike the isolated cases below, registration itself must retire the
+        // previous pack skins. Reuse the Lab name across mechs, then reload the
+        // same mech with different LOD winners and fallback directions.
+        for (const auto &[test_case, chassis] :
+             std::vector<std::pair<std::string, std::string>>{
+                 {"legacy", "authored"}, {"pair", "alternate"}, {"pair", "alternate"},
+                 {"fallback", "authored"}, {"priority", "authored"},
+                 {"legacy", "authored"}}) {
+            check_skin_lod(test_case, chassis, false);
+        }
+        reset_catalog();
+        std::puts("ok pack_visuals_skin_lod_registrations");
+        if (!rework_case.empty()) return;
+    }
     if (rework_case.empty() || rework_case.rfind("skin_lod_", 0) == 0) {
         for (const auto *test_case : {"pair", "legacy", "fallback", "priority"}) {
             if (!rework_case.empty() && rework_case != std::string("skin_lod_") + test_case)
