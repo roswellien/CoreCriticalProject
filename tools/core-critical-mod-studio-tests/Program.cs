@@ -23,6 +23,7 @@ try
 {
     Check("project byte preservation, field edit and external-edit protection", ProjectRoundTrip);
     Check("new project template and non-empty folder refusal", NewProject);
+    Check("GLB import drops Blender-only LOD selectors", BlenderSelectors);
     Check("installed and source tool layouts", LayoutModes);
     Check("normalized scene and version, size and vertex limits", SceneLimits);
     await CheckAsync("bridge arguments, response validation and structured errors", BridgeContract);
@@ -106,6 +107,28 @@ void ProjectRoundTrip()
     Expect<IOException>(reopened.Save);
     Require(JsonNode.DeepEquals(expected, MechProject.Open(folder).Project),
         "A conflict must be detected before writing any document.");
+}
+
+void BlenderSelectors()
+{
+    // The HTM-26T template sets "collection" on both LODs; the bridge and converter refuse
+    // that selector on a GLB, so replacing the .blend with a GLB must drop it.
+    JsonObject TemplateLod() => new()
+    {
+        ["source"] = "own-model.blend",
+        ["collection"] = "Close",
+        ["armature"] = "Rig",
+        ["armature_world"] = new JsonArray(),
+        ["parts"] = new JsonObject()
+    };
+    var glb = TemplateLod();
+    MechProject.RemoveBlenderSelectorsUnlessBlend(glb, @"C:\models\mech.GLB");
+    Require(glb["collection"] is null && glb["armature"] is null
+        && glb["armature_world"] is null && glb["parts"] is JsonObject,
+        "A GLB source kept Blender-only selectors or lost other LOD fields.");
+    var blend = TemplateLod();
+    MechProject.RemoveBlenderSelectorsUnlessBlend(blend, @"C:\models\other.Blend");
+    Require(JsonNode.DeepEquals(blend, TemplateLod()), "A .blend source lost its selectors.");
 }
 
 void NewProject()

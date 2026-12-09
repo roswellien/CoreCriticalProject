@@ -265,7 +265,9 @@ public partial class MainWindow : Window
             layout ??= ModStudioLayout.Discover(AppContext.BaseDirectory);
             var client = new BridgeClient(layout);
             var snapshot = (JsonObject)current.Project.DeepClone();
-            snapshot["lods"]![lod]!["source"] = Path.GetFullPath(source);
+            var snapshotLod = (JsonObject)snapshot["lods"]![lod]!;
+            snapshotLod["source"] = Path.GetFullPath(source);
+            if (changeSource) MechProject.RemoveBlenderSelectorsUnlessBlend(snapshotLod, source);
             // A snapshot allows a failed Blender/version check to leave the project untouched.
             temporary = Path.Combine(current.Folder, "build",
                 "inspect-" + Guid.NewGuid().ToString("N"));
@@ -287,6 +289,7 @@ public partial class MainWindow : Window
             if (changeSource)
             {
                 current.Lod(lod)["source"] = Path.GetRelativePath(current.Folder, source);
+                MechProject.RemoveBlenderSelectorsUnlessBlend(current.Lod(lod), source);
                 edited = true;
             }
             RefreshLod();

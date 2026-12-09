@@ -102,6 +102,19 @@ public sealed class MechProject
         return (JsonObject)Project["lods"]![index]!;
     }
 
+    // The converter and bridge refuse collection/armature selectors on a non-Blender source,
+    // and the HTM-26T template sets a collection on both LODs. Importing a GLB in place of a
+    // .blend therefore drops them, or every GLB import into a new project would fail.
+    public static void RemoveBlenderSelectorsUnlessBlend(JsonObject lodConfig, string source)
+    {
+        bool isBlend = Path.GetExtension(source).Equals(".blend",
+            StringComparison.OrdinalIgnoreCase);
+        if (isBlend) return;
+        lodConfig.Remove("collection");
+        lodConfig.Remove("armature");
+        lodConfig.Remove("armature_world");
+    }
+
     public void Save()
     {
         // Check every document first; an external edit must not be silently overwritten.
