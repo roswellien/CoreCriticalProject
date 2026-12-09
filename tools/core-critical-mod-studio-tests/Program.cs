@@ -33,6 +33,11 @@ try
     Check("cancellation versus bridge deadline status", CancellationStatus);
     Check("installed and source tool layouts", LayoutModes);
     Check("normalized scene and version, size and vertex limits", SceneLimits);
+    Check("top-level field edits follow converter constraints", FieldEdits);
+    Check("byte-exact LOD isolation for bone assignment", LodIsolation);
+    Check("bone choices come from the project rig only", BoneChoices);
+    Check("group replacement, visibility preservation and bone-only parts", PartMapping);
+    Check("slash-normalized source and owned temp inspection scratch", SourceAndScratch);
     await CheckAsync("bridge arguments, response validation and structured errors", BridgeContract);
     await CheckAsync("content process error and optional deadline", ContentProcess);
     Console.WriteLine($"Mod Studio checks: {passed} passed.");
@@ -67,6 +72,15 @@ string Folder(string name)
     var path = Path.Combine(root, name);
     Directory.CreateDirectory(path);
     return path;
+}
+
+void WriteProject(string name, string projectJson)
+{
+    var path = Folder(name);
+    Directory.CreateDirectory(Path.Combine(path, "source", "payload"));
+    File.WriteAllText(Path.Combine(path, "project.json"), projectJson);
+    File.WriteAllText(Path.Combine(path, "source", "mech-source.json"), "{}");
+    File.WriteAllText(Path.Combine(path, "source", "payload", "pack.json"), "{}");
 }
 
 void ProjectRoundTrip()
@@ -559,6 +573,232 @@ void SceneLimits()
     }
     using (var large = File.Create(scenePath)) large.SetLength(SceneFile.MaximumBytes + 1);
     Expect<InvalidDataException>(() => SceneFile.Read(scenePath));
+}
+
+void FieldEdits()
+{
+    const string authored = """{"version":1,"model":"hatamoto","motion_donor":"orion","target_height":12.5,"donor_height":12.4,"lods":[{"source":"a.glb","parts":{}},{}], "materials":{}}""";
+    WriteProject("fields", authored);
+    var projectPath = Path.Combine(root, "fields", "project.json");
+    var project = MechProject.Open(Path.Combine(root, "fields"));
+    Require(MechProject.EditableFields.SequenceEqual(
+        new[] { "model", "motion_donor", "target_height", "donor_height" }),
+        "The editable top-level fields must be exactly the four converter fields.");
+    project.SetModel("ha_tom2");
+    project.SetMotionDonor("orion_x");
+    project.SetTargetHeight(13.25);
+    project.SetDonorHeight(12.75);
+    project.Save();
+    var expected = authored
+        .Replace("\"model\":\"hatamoto\"", "\"model\":\"ha_tom2\"")
+        .Replace("\"motion_donor\":\"orion\"", "\"motion_donor\":\"orion_x\"")
+        .Replace("\"target_height\":12.5", "\"target_height\":13.25")
+        .Replace("\"donor_height\":12.4", "\"donor_height\":12.75");
+    Require(File.ReadAllText(projectPath) == expected,
+        "Field edits did not produce the expected exact bytes.");
+
+    // Converter constraints: identifiers and positive finite heights; rejects change nothing.
+    var modelBefore = project.Project["model"]!.GetValue<string>();
+    var heightBefore = project.Project["target_height"]!.GetValue<double>();
+    foreach (var bad in new[] { "", "Hatamoto", "1abc", "has-dash", "has space", "way_too_long_name" })
+        Expect<ArgumentException>(() => project.SetModel(bad));
+    Expect<ArgumentException>(() => project.SetMotionDonor("ORION"));
+    foreach (var bad in new[] { 0.0, -1.5, double.NaN, double.PositiveInfinity, double.NegativeInfinity })
+        Expect<ArgumentOutOfRangeException>(() => project.SetTargetHeight(bad));
+    Expect<ArgumentOutOfRangeException>(() => project.SetDonorHeight(0));
+    Require(project.Project["model"]!.GetValue<string>() == modelBefore
+        && project.Project["target_height"]!.GetValue<double>() == heightBefore,
+        "A rejected field value changed the project model.");
+    project.Save();
+    Require(File.ReadAllText(projectPath) == expected,
+        "Rejected field values changed the saved bytes.");
+}
+
+void LodIsolation()
+{
+    const string authored = """{"version":1,"model":"m","rig":{"bones":[{"name":"Pelvis"},{"name":"Torso_Twist"},{"name":"Authored_Extra"}]},"lods":[{"source":"a.glb","parts":{"Torso":{"bone":"Pelvis","visibility":{"Wpn":"Muzzle"}}}}, {"source":"b.glb","parts":{"Torso":{"bone":"Torso_Twist","visibility":{"Wpn":"Muzzle2"}},"Legs":{"groups":{"Wpn":"Thigh_Left"},"visibility":{"Wpn":"Muzzle2"}}}}]}""";
+    WriteProject("lod-isolation", authored);
+    var projectPath = Path.Combine(root, "lod-isolation", "project.json");
+    var project = MechProject.Open(Path.Combine(root, "lod-isolation"));
+    // An authored bone beyond the converter's required list is a valid choice.
+    var assignment = project.AssignBone(0, "Legs", "Authored_Extra");
+    Require(assignment.CreatedPart && assignment.NeedsVisibility,
+        "A new part must be reported as needing hand-authored visibility.");
+    project.Save();
+    var expected = authored.Replace(
+        "\"parts\":{\"Torso\":{\"bone\":\"Pelvis\",\"visibility\":{\"Wpn\":\"Muzzle\"}}}",
+        "\"parts\":{\"Torso\":{\"bone\":\"Pelvis\",\"visibility\":{\"Wpn\":\"Muzzle\"}},\"Legs\":{\"bone\":\"Authored_Extra\"}}");
+    Require(expected != authored, "The isolation fixture must actually edit LOD 0.");
+    var actual = File.ReadAllText(projectPath);
+    Require(actual == expected,
+        "Assigning a bone on LOD 0 changed bytes outside LOD 0's parts.");
+    const string lod1 = "\"source\":\"b.glb\",\"parts\":{\"Torso\":{\"bone\":\"Torso_Twist\",\"visibility\":{\"Wpn\":\"Muzzle2\"}},\"Legs\":{\"groups\":{\"Wpn\":\"Thigh_Left\"},\"visibility\":{\"Wpn\":\"Muzzle2\"}}}}";
+    Require(actual.Contains(lod1) && authored.Contains(lod1),
+        "LOD 1 was not left byte-identical.");
+
+    // Replacing an existing LOD 0 bone is equally byte-isolated.
+    var reopened = MechProject.Open(Path.Combine(root, "lod-isolation"));
+    reopened.AssignBone(0, "Torso", "Torso_Twist");
+    reopened.Save();
+    var expected2 = expected.Replace(
+        "\"parts\":{\"Torso\":{\"bone\":\"Pelvis\",\"visibility\":{\"Wpn\":\"Muzzle\"}},\"Legs\":{\"bone\":\"Authored_Extra\"}}",
+        "\"parts\":{\"Torso\":{\"bone\":\"Torso_Twist\",\"visibility\":{\"Wpn\":\"Muzzle\"}},\"Legs\":{\"bone\":\"Authored_Extra\"}}");
+    Require(File.ReadAllText(projectPath) == expected2,
+        "Replacing a LOD 0 bone changed bytes outside that bone value.");
+}
+
+void BoneChoices()
+{
+    const string authored = """{"version":1,"lods":[{"source":"a.glb","parts":{}},{}], "rig":{"bones":[{"name":"Pelvis"},{"name":"Torso_Twist"},{"name":"MyAuthoredBone"}]}}""";
+    WriteProject("bones", authored);
+    var project = MechProject.Open(Path.Combine(root, "bones"));
+    Require(project.BoneNames().SequenceEqual(new[] { "Pelvis", "Torso_Twist", "MyAuthoredBone" }),
+        "Bone choices must be exactly this project's rig.bones[].name entries, in order.");
+    var before = (JsonObject)project.Project.DeepClone();
+    // A converter-required bone this project's rig does not author is not a choice.
+    Expect<ArgumentException>(() => project.AssignBone(0, "Torso", "Upperarm_Left"));
+    Require(JsonNode.DeepEquals(before, project.Project),
+        "A rejected bone changed the project model.");
+
+    // Missing rig data fails visibly instead of offering invented bones.
+    WriteProject("no-rig", """{"version":1,"lods":[{"source":"a.glb","parts":{}},{}]}""");
+    var broken = MechProject.Open(Path.Combine(root, "no-rig"));
+    Expect<InvalidDataException>(() => broken.BoneNames());
+    Expect<InvalidDataException>(() => broken.AssignBone(0, "Torso", "Pelvis"));
+
+    WriteProject("empty-rig",
+        """{"version":1,"lods":[{"source":"a.glb","parts":{}},{}], "rig":{"bones":[]}}""");
+    var empty = MechProject.Open(Path.Combine(root, "empty-rig"));
+    Require(empty.BoneNames().Count == 0, "An empty rig must offer no bone choices.");
+    Expect<ArgumentException>(() => empty.AssignBone(0, "Torso", "Pelvis"));
+}
+
+void PartMapping()
+{
+    const string authored = """{"version":1,"lods":[{"source":"a.glb","controls":[],"emitters":[],"parts":{"Torso":{"groups":{"Wpn":"Pelvis"},"visibility":{"Wpn":"Muzzle"}},"Head":{"bone":"Torso_Twist","visibility":{"Wpn":"Muzzle"}}}},{}], "rig":{"bones":[{"name":"Pelvis"},{"name":"Torso_Twist"}]}}""";
+    WriteProject("parts", authored);
+    var projectPath = Path.Combine(root, "parts", "project.json");
+    var project = MechProject.Open(Path.Combine(root, "parts"));
+    var before = (JsonObject)project.Project.DeepClone();
+
+    // A plain bone assignment must not silently drop an existing groups mapping.
+    Expect<InvalidOperationException>(() => project.AssignBone(0, "Torso", "Pelvis"));
+    Require(JsonNode.DeepEquals(before, project.Project),
+        "A refused group replacement changed the project model.");
+
+    // The explicit operation removes groups and writes bone together, keeping visibility.
+    var replaced = project.ReplaceGroupsWithBone(0, "Torso", "Pelvis");
+    Require(!replaced.CreatedPart && !replaced.NeedsVisibility,
+        "Replacing groups on an existing part must keep its visibility.");
+    project.Save();
+    var expected = authored.Replace(
+        "\"Torso\":{\"groups\":{\"Wpn\":\"Pelvis\"},\"visibility\":{\"Wpn\":\"Muzzle\"}}",
+        "\"Torso\":{\"visibility\":{\"Wpn\":\"Muzzle\"},\"bone\":\"Pelvis\"}");
+    Require(File.ReadAllText(projectPath) == expected,
+        "Group replacement did not produce the expected exact bytes.");
+
+    // Reassigning an existing rigid part changes only the bone value.
+    var reassigned = project.AssignBone(0, "Head", "Pelvis");
+    Require(!reassigned.CreatedPart && !reassigned.NeedsVisibility,
+        "Reassigning an existing part must keep its visibility.");
+    project.Save();
+    expected = expected.Replace(
+        "\"Head\":{\"bone\":\"Torso_Twist\",\"visibility\":{\"Wpn\":\"Muzzle\"}}",
+        "\"Head\":{\"bone\":\"Pelvis\",\"visibility\":{\"Wpn\":\"Muzzle\"}}");
+    Require(File.ReadAllText(projectPath) == expected,
+        "Bone reassignment did not produce the expected exact bytes.");
+
+    // A previously unmapped object gets a bone-only part and a visible explanation.
+    var added = project.AssignBone(0, "NewGun", "Torso_Twist");
+    Require(added.CreatedPart && added.NeedsVisibility,
+        "A new part must be reported as needing hand-authored visibility.");
+    Require(added.Note.Contains("visibility", StringComparison.OrdinalIgnoreCase),
+        "The new-part note must visibly say visibility is still required.");
+    var newPart = project.Lod(0)["parts"]!["NewGun"]!.AsObject();
+    Require(newPart.Count == 1 && newPart["bone"]!.GetValue<string>() == "Torso_Twist",
+        "A new part must be bone-only; visibility, controls or emitters must not be inferred.");
+    project.Save();
+    expected = expected.Replace(
+        "\"Head\":{\"bone\":\"Pelvis\",\"visibility\":{\"Wpn\":\"Muzzle\"}}}",
+        "\"Head\":{\"bone\":\"Pelvis\",\"visibility\":{\"Wpn\":\"Muzzle\"}},\"NewGun\":{\"bone\":\"Torso_Twist\"}}");
+    Require(File.ReadAllText(projectPath) == expected,
+        "The bone-only addition did not produce the expected exact bytes.");
+    Require(project.Lod(0)["controls"] is JsonArray { Count: 0 },
+        "Bone assignment must not infer controls or emitters.");
+}
+
+void SourceAndScratch()
+{
+    const string authored = """{"version":1,"lods":[{"source":"own-model.blend","collection":"Close","parts":{}},{"source":"own-model.blend","parts":{}}]}""";
+    WriteProject("source-scratch", authored);
+    var folder = Path.Combine(root, "source-scratch");
+    var projectPath = Path.Combine(folder, "project.json");
+    var glb = Path.Combine(folder, "source", "mech.glb");
+    File.WriteAllText(glb, "fake glb");
+
+    Require(MechProject.NormalizeSourceSeparators(@"source\mech.glb") == "source/mech.glb",
+        "Persisted source paths must use '/' separators.");
+    Require(MechProject.SourcePathForProject(folder, glb) == "source/mech.glb",
+        "The project-relative source path was not slash-normalized.");
+
+    var project = MechProject.Open(folder);
+    var modelBefore = (JsonObject)project.Project.DeepClone();
+
+    // The temporary snapshot keeps the selected source absolute and never touches the model.
+    var snapshot = project.CreateInspectionSnapshot(0, glb, true);
+    var snapshotLod = (JsonObject)snapshot["lods"]![0]!;
+    Require(snapshotLod["source"]!.GetValue<string>() == Path.GetFullPath(glb),
+        "The inspection snapshot must keep the selected source absolute.");
+    Require(snapshotLod["collection"] is null,
+        "A GLB import snapshot must drop the Blender-only collection selector.");
+    Require(JsonNode.DeepEquals(modelBefore, project.Project),
+        "Building an inspection snapshot changed the project model.");
+
+    // A failed inspection (no persisted import) leaves project.json byte-identical.
+    project.Save();
+    Require(File.ReadAllText(projectPath) == authored,
+        "A failed inspection changed project.json.");
+
+    // A successful import persists the '/'-separated relative path and drops selectors.
+    project.SetSource(0, glb);
+    project.Save();
+    var expected = authored.Replace(
+        "\"source\":\"own-model.blend\",\"collection\":\"Close\",\"parts\":{}",
+        "\"source\":\"source/mech.glb\",\"parts\":{}");
+    var saved = File.ReadAllText(projectPath);
+    Require(saved == expected, "The persisted import did not produce the expected exact bytes.");
+    Require(!saved.Contains('\\'), "The persisted source still contains a backslash.");
+
+    // Inspection scratch is a unique owned directory below the temp folder, never project build/.
+    var first = InspectionScratch.Create();
+    var second = InspectionScratch.Create();
+    try
+    {
+        Require(first.Folder != second.Folder, "Scratch directories must be unique.");
+        Require(first.Folder.StartsWith(Path.GetTempPath(), StringComparison.OrdinalIgnoreCase),
+            "Scratch must live below the system temp folder.");
+        Require(Directory.Exists(first.Folder), "The scratch directory was not created.");
+        first.WriteSnapshot(snapshot);
+        Require(File.Exists(first.ProjectPath), "The snapshot was not written into the scratch.");
+        var written = JsonNode.Parse(File.ReadAllText(first.ProjectPath))!.AsObject();
+        Require(written["lods"]![0]!["source"]!.GetValue<string>() == Path.GetFullPath(glb),
+            "The written snapshot must keep the selected source absolute.");
+        Require(first.GeometryPath.StartsWith(first.Folder, StringComparison.OrdinalIgnoreCase),
+            "Geometry must stay inside the owned scratch directory.");
+        Require(!Directory.Exists(Path.Combine(folder, "build")),
+            "Inspection scratch must not create a project build/ folder.");
+    }
+    finally
+    {
+        first.Dispose();
+        second.Dispose();
+    }
+    Require(first.CleanupSucceeded && !Directory.Exists(first.Folder),
+        "Dispose did not remove the owned scratch directory.");
+    Require(second.CleanupSucceeded && !Directory.Exists(second.Folder),
+        "Dispose did not remove the second scratch directory.");
+    first.Dispose();
+    Require(first.CleanupSucceeded, "Disposing twice must stay safe.");
 }
 
 async Task BridgeContract()

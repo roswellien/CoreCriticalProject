@@ -1,5 +1,6 @@
 using System.IO;
 using System.Text.Json.Nodes;
+using System.Text.RegularExpressions;
 
 namespace CoreCriticalModStudio.Core;
 
@@ -112,6 +113,150 @@ public sealed class MechProject
         lodConfig.Remove("collection");
         lodConfig.Remove("armature");
         lodConfig.Remove("armature_world");
+    }
+
+    /// <summary>The four top-level converter fields Mod Studio edits.</summary>
+    public static readonly IReadOnlyList<string> EditableFields =
+        ["model", "motion_donor", "target_height", "donor_height"];
+
+    // Schema identifier (mech-model-project-v1.schema.json): a lowercase letter followed by
+    // up to 14 lowercase letters, digits or underscores.
+    private static readonly Regex IdentifierPattern =
+        new("^[a-z][a-z0-9_]{0,14}$", RegexOptions.Compiled);
+
+    public void SetModel(string model) => SetIdentifierField("model", model);
+
+    public void SetMotionDonor(string motionDonor) =>
+        SetIdentifierField("motion_donor", motionDonor);
+
+    public void SetTargetHeight(double height) => SetPositiveNumberField("target_height", height);
+
+    public void SetDonorHeight(double height) => SetPositiveNumberField("donor_height", height);
+
+    private void SetIdentifierField(string field, string value)
+    {
+        if (!IdentifierPattern.IsMatch(value))
+            throw new ArgumentException(
+                $"{field} must match ^[a-z][a-z0-9_]{{0,14}}$ (schema identifier).", nameof(value));
+        Project[field] = value;
+    }
+
+    private void SetPositiveNumberField(string field, double value)
+    {
+        if (!double.IsFinite(value) || value <= 0)
+            throw new ArgumentOutOfRangeException(nameof(value),
+                $"{field} must be a positive finite number (schema exclusiveMinimum 0).");
+        Project[field] = value;
+    }
+
+    /// <summary>
+    /// The bone names a picker may offer: exactly this project's own rig.bones[].name
+    /// entries, so an authored extra bone is a valid choice. The converter's
+    /// mandatory-bone list stays in the converter; C# must not duplicate it.
+    /// </summary>
+    public IReadOnlyList<string> BoneNames()
+    {
+        if (Project["rig"] is not JsonObject rig || rig["bones"] is not JsonArray bones)
+            throw new InvalidDataException(
+                "project.json has no rig.bones array; fit the rig before assigning bones.");
+        var names = new List<string>(bones.Count);
+        foreach (var bone in bones)
+        {
+            if (bone?["name"] is JsonValue value
+                && value.TryGetValue<string>(out var name)
+                && name is { Length: > 0 })
+                names.Add(name);
+        }
+        return names;
+    }
+
+    /// <summary>
+    /// Assigns a rigid bone to one object of one LOD. The bone must be one of this
+    /// project's rig.bones[].name entries. An existing part keeps its visibility and its
+    /// groups mapping; replacing groups needs <see cref="ReplaceGroupsWithBone"/>.
+    /// </summary>
+    public BoneAssignment AssignBone(int lod, string objectName, string boneName) =>
+        AssignBoneCore(lod, objectName, boneName, replaceGroups: false);
+
+    /// <summary>
+    /// Replaces an object's vertex-group mapping with a rigid bone: removes groups and
+    /// writes bone together in one edit, keeping any existing visibility.
+    /// </summary>
+    public BoneAssignment ReplaceGroupsWithBone(int lod, string objectName, string boneName) =>
+        AssignBoneCore(lod, objectName, boneName, replaceGroups: true);
+
+    private BoneAssignment AssignBoneCore(
+        int lod, string objectName, string boneName, bool replaceGroups)
+    {
+        if (string.IsNullOrWhiteSpace(objectName))
+            throw new ArgumentException("The object name must not be empty.", nameof(objectName));
+        var bones = BoneNames();
+        if (!bones.Contains(boneName))
+            throw new ArgumentException(
+                $"'{boneName}' is not one of this project's rig bones: {string.Join(", ", bones)}.",
+                nameof(boneName));
+        var lodConfig = Lod(lod);
+        if (lodConfig["parts"] is not JsonObject parts)
+            throw new InvalidDataException($"lods[{lod}] has no parts object to assign into.");
+        var part = parts[objectName] as JsonObject;
+        if (part is not null && part["groups"] is not null && !replaceGroups)
+            throw new InvalidOperationException(
+                $"{objectName} on LOD {lod} is mapped with groups; replace that mapping explicitly "
+                + "with ReplaceGroupsWithBone.");
+        bool created = part is null;
+        part ??= new JsonObject();
+        if (replaceGroups) part.Remove("groups");
+        // Visibility is preserved untouched when present. A new part stays bone-only on
+        // purpose: only the modder can author which controls/emitters own its visibility,
+        // so the app never infers visibility, controls, emitters or rig data.
+        part["bone"] = boneName;
+        if (created) parts[objectName] = part;
+        return new BoneAssignment(lod, objectName, boneName, created, part["visibility"] is null);
+    }
+
+    /// <summary>Outcome of a bone assignment, including the note for incomplete parts.</summary>
+    public sealed record BoneAssignment(
+        int Lod, string ObjectName, string BoneName, bool CreatedPart, bool NeedsVisibility)
+    {
+        /// <summary>
+        /// User-facing note; a part without visibility must visibly say it is still required.
+        /// </summary>
+        public string Note => NeedsVisibility
+            ? $"{ObjectName} on LOD {Lod} maps to {BoneName}; hand-author its \"visibility\" in "
+                + "project.json — the converter requires it."
+            : $"{ObjectName} on LOD {Lod} now maps to {BoneName}.";
+    }
+
+    /// <summary>Rewrites platform separators as '/', the separator the project uses.</summary>
+    public static string NormalizeSourceSeparators(string path) => path.Replace('\\', '/');
+
+    /// <summary>The project-relative, '/'-separated form of an imported source path.</summary>
+    public static string SourcePathForProject(string projectFolder, string absoluteSource) =>
+        NormalizeSourceSeparators(Path.GetRelativePath(
+            Path.GetFullPath(projectFolder), Path.GetFullPath(absoluteSource)));
+
+    /// <summary>
+    /// Persists a successful import: the LOD source becomes the project-relative
+    /// '/'-separated path, and Blender-only selectors drop for a non-.blend source.
+    /// </summary>
+    public void SetSource(int lod, string absoluteSource)
+    {
+        Lod(lod)["source"] = SourcePathForProject(Folder, absoluteSource);
+        RemoveBlenderSelectorsUnlessBlend(Lod(lod), absoluteSource);
+    }
+
+    /// <summary>
+    /// Builds the temporary project the bridge inspects: a copy whose LOD source is the
+    /// absolute selected path. The editable model is never modified here, so a failed
+    /// inspection leaves the project unchanged.
+    /// </summary>
+    public JsonObject CreateInspectionSnapshot(int lod, string absoluteSource, bool newImport)
+    {
+        var snapshot = (JsonObject)Project.DeepClone();
+        var snapshotLod = (JsonObject)snapshot["lods"]![lod]!;
+        snapshotLod["source"] = Path.GetFullPath(absoluteSource);
+        if (newImport) RemoveBlenderSelectorsUnlessBlend(snapshotLod, absoluteSource);
+        return snapshot;
     }
 
     public void Save()

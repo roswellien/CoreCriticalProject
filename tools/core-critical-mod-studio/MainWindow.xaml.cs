@@ -251,29 +251,24 @@ public partial class MainWindow : Window
             Status.Text = BlendImport.SetBlenderMessage;
             return;
         }
-        string? temporary = null;
         SetBusy(true);
         Status.Text = $"Inspecting LOD {lod}…";
+        // All inspection scratch lives in one owned directory below the system temp folder:
+        // the project never gains a build/ folder, and a failed inspection leaves the
+        // project model untouched because only the snapshot carries the absolute source.
+        InspectionScratch? scratch = null;
         try
         {
+            var workspace = InspectionScratch.Create();
+            scratch = workspace;
             layout ??= ModStudioLayout.Discover(AppContext.BaseDirectory);
             var client = new BridgeClient(layout);
-            var snapshot = (JsonObject)current.Project.DeepClone();
-            var snapshotLod = (JsonObject)snapshot["lods"]![lod]!;
-            snapshotLod["source"] = Path.GetFullPath(source);
-            if (changeSource) MechProject.RemoveBlenderSelectorsUnlessBlend(snapshotLod, source);
-            // A snapshot allows a failed Blender/version check to leave the project untouched.
-            temporary = Path.Combine(current.Folder, "build",
-                "inspect-" + Guid.NewGuid().ToString("N"));
+            workspace.WriteSnapshot(current.CreateInspectionSnapshot(lod, source, changeSource));
             var results = await Task.Run(async () =>
             {
-                Directory.CreateDirectory(temporary);
-                var snapshotPath = Path.Combine(temporary, "project.json");
-                var geometryPath = Path.Combine(temporary, "scene.json");
-                File.WriteAllText(snapshotPath, snapshot.ToJsonString());
-                await client.InspectAsync(snapshotPath, lod, geometryPath, studioSettings.Blender,
-                    lifetime.Token);
-                var scene = SceneFile.Read(geometryPath);
+                await client.InspectAsync(workspace.ProjectPath, lod, workspace.GeometryPath,
+                    studioSettings.Blender, lifetime.Token);
+                var scene = SceneFile.Read(workspace.GeometryPath);
                 return scene.Objects.GroupBy(item => item.Name).Select(group => new ObjectRow(
                     group.Key, group.Sum(item => item.Vertices.Count / 3),
                     string.Join(", ", group.Select(item => item.Material).Distinct()),
@@ -282,8 +277,8 @@ public partial class MainWindow : Window
             objects[lod] = results;
             if (changeSource)
             {
-                current.Lod(lod)["source"] = Path.GetRelativePath(current.Folder, source);
-                MechProject.RemoveBlenderSelectorsUnlessBlend(current.Lod(lod), source);
+                // Persist the import as a project-relative path with '/' separators.
+                current.SetSource(lod, source);
                 edited = true;
             }
             RefreshLod();
@@ -308,18 +303,9 @@ public partial class MainWindow : Window
         }
         finally
         {
-            if (temporary is not null && Directory.Exists(temporary))
-            {
-                try { Directory.Delete(temporary, recursive: true); }
-                catch (IOException)
-                {
-                    Status.Text += " Temporary import files could not be removed.";
-                }
-                catch (UnauthorizedAccessException)
-                {
-                    Status.Text += " Temporary import files could not be removed.";
-                }
-            }
+            scratch?.Dispose();
+            if (scratch is not null && !scratch.CleanupSucceeded)
+                Status.Text += " Temporary import files could not be removed.";
             SetBusy(false);
         }
     }
