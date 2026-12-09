@@ -161,7 +161,7 @@ class StudioBridgeTests(unittest.TestCase):
             ],
         )
         self.assertTrue(Path(payload["geometry"]).is_absolute())
-        self.assertEqual(Path(payload["geometry"]), geometry_lod0.resolve())
+        self.assertEqual(Path(payload["geometry"]), geometry_lod0.absolute())
 
         scene = json.loads(geometry_lod0.read_text(encoding="utf-8"))
         self.assertEqual(scene["version"], 1)

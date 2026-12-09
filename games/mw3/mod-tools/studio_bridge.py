@@ -388,11 +388,13 @@ def inspect_source(
         raise ConversionError(f"{context} ({source_path.name}): {error}") from error
 
     _write_scene_atomic(geometry_path, scene)
+    # Report the path as the caller gave it. resolve() expands junctions, subst drives and
+    # 8.3 names, so returning it would not match the path Mod Studio asked for and checks.
     return {
         "ok": True,
         "lod": lod,
         "objects": summaries,
-        "geometry": str(geometry_path),
+        "geometry": str(Path(geometry_out).absolute()),
     }
 
 
