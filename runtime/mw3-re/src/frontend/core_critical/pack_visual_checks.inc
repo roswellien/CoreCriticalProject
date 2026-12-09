@@ -762,8 +762,8 @@ static void check_pack_visuals(const std::string &rework_case = "") {
         if (!rework_case.empty()) return;
     }
     const auto check_skin_lod = [&](const std::string &test_case,
-                                     const std::string &chassis = "authored",
-                                     bool fresh_catalog = true) {
+                                    const std::string &chassis = "authored",
+                                    bool fresh_catalog = true) {
         auto close = skin, distant_skin = skin, legacy = skin;
         const auto target = "mech-model:" + chassis;
         close["target"] = target;
@@ -819,7 +819,8 @@ static void check_pack_visuals(const std::string &rework_case = "") {
             if (missing != -1) {
                 const auto owner = missing == 0 ? far_pack : close_pack;
                 const auto expected = "Model " + chassis + " uses LOD " +
-                    std::to_string(1 - missing) + " from pack " + owner + " for missing LOD " + std::to_string(missing) + ".";
+                    std::to_string(1 - missing) + " from pack " + owner + " for missing LOD " +
+                    std::to_string(missing) + ".";
                 require(log_count(messages, expected) == 1,
                         "Fallback warning lost model, LODs or owner");
                 const auto warning = capture_visual_warning([&] {
