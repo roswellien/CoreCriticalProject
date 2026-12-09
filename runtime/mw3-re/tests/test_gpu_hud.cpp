@@ -1333,12 +1333,19 @@ void drawing_checks() {
       table.assign(0x6401, 32);
     }
     {
-      // Missions draw the HUD with a coverage plane. The overlay accepts it and gives each
-      // painted pixel the canvas composition's alpha: here every pixel's recorded blend colour
-      // equals the noise colour written (lo, 0x001f, as the table byte 32 < 0x55), so the
-      // recorded alpha 128 applies.
-      std::vector<uint8_t> alpha(8 * 6, 128);
-      std::vector<uint16_t> colours(8 * 6, 0x001f);
+      // Missions draw the HUD with a coverage plane, and the overlay applies its rule per painted
+      // pixel. Table byte 32 < 0x55, so every painted pixel is lo (0x001f).
+      // - column 0 still holds the colour a blend recorded there: the GPU list already shows that
+      //   blend, so the overlay leaves it transparent rather than blending it twice;
+      // - column 1 has a recorded alpha but another colour: the new colour is opaque;
+      // - columns without a recorded alpha are opaque.
+      std::vector<uint8_t> alpha(8 * 6, 0);
+      std::vector<uint16_t> colours(8 * 6, 0);
+      for (int row = 0; row < 6; ++row) {
+        alpha[size_t(row) * 8] = alpha[size_t(row) * 8 + 1] = 128;
+        colours[size_t(row) * 8] = 0x001f;
+        colours[size_t(row) * 8 + 1] = 0x07e0;
+      }
       const auto saved_cover = zrndr::layer_cover();
       const size_t images_before = recorder.images.size();
       target(shadow);
@@ -1347,10 +1354,107 @@ void drawing_checks() {
       zrndr::set_finish_target(shadow.data(), 8, 6, 16);
       zrndr::static_fill(nullptr, 1, 0x001f, 0x07e0, 0xf800, fixed_random);
       zrndr::layer_cover() = saved_cover;
+      const uint32_t lo_opaque = platform::rgb565::to_rgba8(0x001f);
       require(hud.finish() && !hud.frame_stats().fallback &&
-                  recorder.images.size() == images_before + 1 &&
-                  recorder.images.back()[0] == platform::rgb565::to_premultiplied_rgba8(0x001f, 128),
-              "Static overlay ignored the coverage plane's recorded alpha");
+                  recorder.images.size() == images_before + 1 && recorder.images.back()[0] == 0 &&
+                  recorder.images.back()[1] == lo_opaque && recorder.images.back()[2] == lo_opaque,
+              "Static overlay did not apply the coverage plane's rule");
+    }
+    {
+      // A painted pixel that is the layer key would be erased to the world by the canvas, which
+      // an overlay drawn on top cannot do: the static declines and falls back, with or without a
+      // coverage plane.
+      std::vector<uint8_t> alpha(8 * 6, 0);
+      std::vector<uint16_t> colours(8 * 6, 0);
+      const auto saved_cover = zrndr::layer_cover();
+      for (const bool with_plane : {false, true}) {
+        target(shadow);
+        hud.begin(shadow.data(), 8, 6, 16, 18);
+        if (with_plane) zrndr::layer_cover() = {alpha.data(), colours.data(), 0xf81f};
+        zrndr::set_finish_target(shadow.data(), 8, 6, 16);
+        zrndr::static_fill(nullptr, 1, 0xf81f, 0xf81f, 0xf81f, fixed_random);
+        zrndr::layer_cover() = saved_cover;
+        require(!hud.finish() && hud.frame_stats().static_overlays == 0 &&
+                    hud.frame_stats().shadow_reasons.count("damage static") == 1,
+                "Static painting the layer key did not fall back");
+      }
+    }
+    {
+      // A panel rectangle away from the origin on a padded target (pitch 24 bytes for 8 pixels):
+      // the overlay is the rectangle's size, carries the pixels at that offset and is drawn there,
+      // nearest-sampled, after the frame's earlier draws.
+      std::vector<uint16_t> padded(12 * 6, 0x1234);
+      const int32_t panel[4] = {2, 1, 6, 4};
+      const size_t images_before = recorder.images.size();
+      const auto saved_target = zrndr::target2d();
+      zrndr::target2d() = {reinterpret_cast<uint8_t*>(padded.data()), 8, 6, 24, 6};
+      hud.begin(padded.data(), 8, 6, 24, 18);
+      zrndr::set_finish_target(padded.data(), 8, 6, 24);
+      zrndr::line16(0, 5, 7, 5, 0xffff);
+      zrndr::static_fill(panel, 1, 0x001f, 0x07e0, 0xf800, fixed_random);
+      recorder.draws.clear();
+      const bool finished = hud.finish();
+      zrndr::target2d() = saved_target;
+      bool pixels_match = recorder.images.size() == images_before + 1 &&
+                          recorder.image_records.back().width == 4 &&
+                          recorder.image_records.back().height == 3;
+      for (int row = 0; pixels_match && row < 3; ++row)
+        for (int col = 0; col < 4; ++col)
+          pixels_match = pixels_match &&
+                         recorder.images.back()[size_t(row) * 4 + col] ==
+                             platform::rgb565::to_rgba8(padded[size_t(row + 1) * 12 + col + 2]);
+      const Recorder::Draw* overlay_draw = nullptr;
+      size_t overlay_index = 0;
+      for (size_t i = 0; i < recorder.draws.size(); ++i)
+        if (recorder.draws[i].state.texture >= 0 &&
+            recorder.draws[i].state.filter == platform::TextureFilter::kNearest)
+          overlay_draw = &recorder.draws[i], overlay_index = i;
+      float min_x = 1e9f, min_y = 1e9f, max_x = -1e9f, max_y = -1e9f;
+      if (overlay_draw)
+        for (const auto& vertex : overlay_draw->vertices) {
+          min_x = std::min(min_x, vertex.sx), max_x = std::max(max_x, vertex.sx);
+          min_y = std::min(min_y, vertex.sy), max_y = std::max(max_y, vertex.sy);
+        }
+      // The recorder sees native 640x480-style coordinates: the panel rectangle itself.
+      const bool placed = overlay_draw && overlay_index > 0 && std::abs(min_x - 2) < .01f &&
+                          std::abs(min_y - 1) < .01f && std::abs(max_x - 6) < .01f &&
+                          std::abs(max_y - 4) < .01f;
+      if (!placed && overlay_draw)
+        std::fprintf(stderr, "static overlay drawn at %g,%g - %g,%g (draw %zu)\n", min_x, min_y,
+                     max_x, max_y, overlay_index);
+      require(finished && !hud.frame_stats().fallback && pixels_match && placed,
+              "Offset static overlay had the wrong size, pixels, placement or order");
+    }
+    {
+      // A rectangle not wholly inside the target keeps the per-pixel notification, so the frame
+      // falls back exactly as before and the native pixels match an unobserved run.
+      const int32_t outside[4] = {-1, 0, 4, 3};
+      auto unobserved = shadow;
+      target(unobserved);
+      zrndr::set_finish_target(unobserved.data(), 8, 6, 16);
+      zrndr::static_fill(outside, 1, 0x001f, 0x07e0, 0xf800, fixed_random);
+      target(shadow);
+      hud.begin(shadow.data(), 8, 6, 16, 18);
+      zrndr::set_finish_target(shadow.data(), 8, 6, 16);
+      zrndr::static_fill(outside, 1, 0x001f, 0x07e0, 0xf800, fixed_random);
+      require(!hud.finish() && hud.frame_stats().static_overlays == 0 &&
+                  hud.frame_stats().shadow_reasons.count("damage static") == 1 &&
+                  shadow == unobserved,
+              "Static outside the target did not keep the per-pixel fallback");
+    }
+    {
+      // Each static texture is used for one frame: it is released when the next frame begins,
+      // instead of staying in the long-lived artwork cache.
+      target(shadow);
+      hud.begin(shadow.data(), 8, 6, 16, 18);
+      zrndr::set_finish_target(shadow.data(), 8, 6, 16);
+      zrndr::static_fill(nullptr, 1, 0x001f, 0x07e0, 0xf800, fixed_random);
+      require(hud.finish(), "Static overlay frame fell back");
+      const size_t released_before = recorder.released.size();
+      hud.begin(shadow.data(), 8, 6, 16, 18);
+      require(recorder.released.size() == released_before + 1,
+              "Last frame's static overlay texture was not released");
+      hud.cancel();
     }
     {
       // An RGB555 target is one the overlay cannot reproduce: it declines and the frame falls

@@ -249,11 +249,15 @@ void static_fill(const int32_t* rect, double level, uint16_t lo, uint16_t mid, u
   // unknown CPU write, which threw away the frame's HD drawing whenever damage or heat raised
   // static. Only a rectangle wholly inside the target gets a mask; any other keeps the per-pixel
   // notification, so a pixel the loop writes can never be missing from an accepted overlay.
+  // Without an observer (Original HUD, headless runs) nothing is recorded at all. The mask is a
+  // local, not a thread_local, so a reentrant observer can never see it change underneath it.
   // The loops themselves (rand calls, table reads, writes and their order) are unchanged.
+  const bool observed = draw_observer() != nullptr;
   const bool inside_target = left >= 0 && top >= 0 && w > 0 && bottom > top &&
                              left + w <= f.width && bottom <= f.height;
-  thread_local std::vector<uint8_t> painted;
-  if (inside_target) painted.assign(static_cast<size_t>(w) * static_cast<size_t>(bottom - top), 0);
+  const bool use_mask = observed && inside_target;
+  std::vector<uint8_t> painted;
+  if (use_mask) painted.assign(static_cast<size_t>(w) * static_cast<size_t>(bottom - top), 0);
   bool painted_any = false;
   for (int32_t y = top; y < bottom; ++y) {
     const int32_t r = rand ? rand() : crt::msvc_rand();
@@ -261,8 +265,12 @@ void static_fill(const int32_t* rect, double level, uint16_t lo, uint16_t mid, u
     uint16_t* p = f.base + (y * f.pitch_px + left);
     for (int32_t i = 0; i < w; ++i, ++p, ++n) {
       if (n[1] >= under) continue;
-      if (inside_target) painted[static_cast<size_t>(y - top) * w + i] = 1, painted_any = true;
-      else observe_framebuffer_write(f.base, "damage static");
+      if (use_mask) {
+        painted[static_cast<size_t>(y - top) * w + i] = 1;
+        painted_any = true;
+      } else if (observed) {
+        observe_framebuffer_write(f.base, "damage static");
+      }
       *p = n[0] < 0x55 ? lo : n[0] < 0xab ? mid : hi;
     }
   }

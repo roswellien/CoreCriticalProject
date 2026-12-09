@@ -272,6 +272,7 @@ class GpuHud final : public zrndr::DrawObserver {
   void record_redundant(const std::string& key, const std::string& source, size_t binding,
                         size_t legacy_binding);
   void evict_old_resources();
+  void release_transient_resources();
   void remove_resolved_cache_entry(const platform::HudImage* image);
   struct StrokeVertex {
     float x, y, alpha;
@@ -311,6 +312,8 @@ class GpuHud final : public zrndr::DrawObserver {
   std::map<uint64_t, std::string> artwork_roots_;
   std::map<const platform::HudImage*, Resource> resources_;
   std::map<uint64_t, std::vector<std::shared_ptr<const platform::HudImage>>> resolved_cache_;
+  // Per-frame static overlay images; their textures are released when the next frame begins.
+  std::vector<const platform::HudImage*> transient_resources_;
   std::map<const zimg::Texture*, Source> sources_;
   std::vector<platform::TLVertex> vertices_;
   std::vector<Command> commands_;

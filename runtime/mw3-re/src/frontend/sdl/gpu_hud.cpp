@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <optional>
 #include <set>
 #include <stdexcept>
 #include <utility>
@@ -379,6 +380,7 @@ void GpuHud::begin_frame(const uint16_t* target, int width, int height, int pitc
   vertices_.clear();
   commands_.clear();
   menu_ripples_.clear();
+  release_transient_resources();  // last frame's static overlays
   ++frame_;
   if (!observation_only_) {
     evict_old_resources();
@@ -826,10 +828,11 @@ void GpuHud::resolved_region(const uint16_t* destination, uint32_t width, uint32
 bool GpuHud::static_overlay(const uint16_t* origin, uint32_t width, uint32_t height,
                             uint32_t pitch_bytes, const uint8_t* painted) {
   // Decline where the overlay could not reproduce the canvas: another target, RGB555, bad
-  // geometry, an exhausted budget, a frame already on the CPU canvas, or menu frames. Unlike
-  // resolved_region it accepts the mission's coverage plane, because it applies that plane's
-  // rule to each painted pixel itself (below).
-  if ((shadow_layer_ && !observation_only_) || !target_ || menu_mode_ || !painted) return false;
+  // geometry, an exhausted budget, a frame already on the CPU canvas, menu frames, or the menu
+  // coverage observation (which counts the static as a fallback, as geometry_bounds does).
+  // Unlike resolved_region it accepts the mission's coverage plane, because it applies that
+  // plane's rule to each painted pixel itself (below).
+  if (shadow_layer_ || !target_ || observation_only_ || menu_mode_ || !painted) return false;
   FloatScope scope;
   int x = 0, y = 0;
   if (!origin || !position(origin, x, y) ||
@@ -845,49 +848,65 @@ bool GpuHud::static_overlay(const uint16_t* origin, uint32_t width, uint32_t hei
   if (frame_resolved_regions_ >= kMaxFrameResolvedRegions || bytes > kMaxFrameResolvedBytes ||
       frame_resolved_bytes_ > kMaxFrameResolvedBytes - bytes)
     return false;
+
+  // What the canvas composition would show for each painted pixel, by the coverage plane's rule
+  // (zrndr_blit.cpp cover_blend; the canvas upload keys the same way):
+  // - it still holds the colour an earlier blend recorded there: the canvas shows that one blend,
+  //   which this frame's GPU list has already drawn, so the overlay leaves the pixel alone
+  //   (blending it again would double the blend);
+  // - it is the layer key (0xf81f without a plane): the canvas erases it to the world, which an
+  //   overlay drawn on top cannot do, so the whole static declines to the old fallback;
+  // - anything else: opaque.
+  // Every accepted texel is therefore fully opaque or fully transparent, where straight and
+  // premultiplied alpha agree. static_fill never updates the plane, and its noise colours are not
+  // the key, so in practice the painted pixels come out opaque.
+  enum class Painted { kLeave, kOpaque };
+  const zrndr::LayerCover& cover = zrndr::layer_cover();
+  const auto* target_pixels = reinterpret_cast<const uint16_t*>(target_);
+  const auto* base_bytes = reinterpret_cast<const uint8_t*>(origin);
+  auto source_row = [&](uint32_t row) {
+    return reinterpret_cast<const uint16_t*>(base_bytes + size_t(row) * pitch_bytes);
+  };
+  auto classify = [&](const uint16_t* source) {
+    const uint16_t pixel = *source;
+    if (!cover.alpha) return pixel == 0xf81f ? std::optional<Painted>{} : Painted::kOpaque;
+    const size_t index = size_t(source - target_pixels);
+    const bool recorded_blend =
+        cover.alpha[index] != 0 && cover.colour && cover.colour[index] == pixel;
+    if (recorded_blend) return std::optional<Painted>{Painted::kLeave};
+    return pixel == cover.key ? std::optional<Painted>{} : Painted::kOpaque;
+  };
+  for (uint32_t row = 0; row < height; ++row) {
+    const uint16_t* src_row = source_row(row);
+    const uint8_t* mask_row = painted + size_t(row) * width;
+    for (uint32_t col = 0; col < width; ++col)
+      if (mask_row[col] && !classify(&src_row[col])) return false;
+  }
+
   ++frame_resolved_regions_;
   frame_resolved_bytes_ += bytes;
   ++observed_draws_;
   ++frame_stats_.resolved_regions;
   ++frame_stats_.static_overlays;
-  if (observation_only_) return true;
   try {
-    // Static changes every frame, so this image is not cached by content: it lives as a
-    // resource for the frames that use it and is evicted by age like any other. Pixels the
-    // static did not paint are fully transparent (premultiplied zero), so the HD panel shows
-    // through. A painted pixel gets the alpha the canvas composition would give it, by the
-    // coverage plane's rule (zrndr_blit.cpp cover_blend): its recorded alpha only while it still
-    // holds the colour that blend wrote, else transparent if it is the layer key, else opaque.
-    // static_fill never updates the plane, so in practice its new colours come out opaque.
-    const zrndr::LayerCover& cover = zrndr::layer_cover();
-    const auto* target_pixels = reinterpret_cast<const uint16_t*>(target_);
+    // Pixels the static did not paint are fully transparent, so the HD panel shows through.
     auto image = std::make_shared<platform::HudImage>();
     image->width = width;
     image->height = height;
     image->pixels.resize(size_t(width) * height);
-    const auto* base_bytes = reinterpret_cast<const uint8_t*>(origin);
     for (uint32_t row = 0; row < height; ++row) {
-      const auto* src_row =
-          reinterpret_cast<const uint16_t*>(base_bytes + size_t(row) * pitch_bytes);
+      const uint16_t* src_row = source_row(row);
       const uint8_t* mask_row = painted + size_t(row) * width;
       uint32_t* dst_row = image->pixels.data() + size_t(row) * width;
       for (uint32_t col = 0; col < width; ++col) {
-        if (!mask_row[col]) {
-          dst_row[col] = 0u;
-          continue;
-        }
-        const uint16_t pixel = src_row[col];
-        unsigned alpha = 255;
-        if (cover.alpha) {
-          const size_t index = size_t(&src_row[col] - target_pixels);
-          const bool recorded_blend =
-              cover.alpha[index] != 0 && cover.colour && cover.colour[index] == pixel;
-          alpha = recorded_blend ? cover.alpha[index] : (pixel == cover.key ? 0u : 255u);
-        }
-        dst_row[col] = rgb565::to_premultiplied_rgba8(pixel, alpha);
+        const bool opaque = mask_row[col] && *classify(&src_row[col]) == Painted::kOpaque;
+        dst_row[col] = opaque ? rgb565::to_premultiplied_rgba8(src_row[col], 255) : 0u;
       }
     }
+    // Static changes every frame, so its texture is never reused: it is released when the next
+    // frame begins instead of filling the long-lived cache and pushing HD artwork out of it.
     const int handle = texture(image);
+    transient_resources_.push_back(image.get());
     rectangle(float(x), float(y), float(x + int(width)), float(y + int(height)), 0xffffffffu,
               handle, 0.f, 0.f, 1.f, 1.f, platform::TextureFilter::kNearest);
     ++resolved_regions_;
@@ -897,6 +916,16 @@ bool GpuHud::static_overlay(const uint16_t* origin, uint32_t width, uint32_t hei
     record_shadow_reason("static overlay texture allocation failed");
   }
   return true;
+}
+void GpuHud::release_transient_resources() {
+  for (const platform::HudImage* image : transient_resources_) {
+    auto found = resources_.find(image);
+    if (found == resources_.end()) continue;  // already evicted
+    renderer_.release_texture(found->second.texture);
+    resource_bytes_ -= found->second.image->pixels.size() * sizeof(uint32_t);
+    resources_.erase(found);
+  }
+  transient_resources_.clear();
 }
 int GpuHud::texture(const std::shared_ptr<const platform::HudImage>& image) {
   auto found = resources_.find(image.get());
