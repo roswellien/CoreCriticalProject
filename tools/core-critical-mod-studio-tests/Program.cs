@@ -28,7 +28,8 @@ try
     Check("project byte preservation, field edit and external-edit protection", ProjectRoundTrip);
     Check("new project template and non-empty folder refusal", NewProject);
     Check("GLB import drops Blender-only LOD selectors", BlenderSelectors);
-    Check("error context object name extraction", ErrorContextNames);
+    await CheckAsync("conversion errors route from bridge failures to fields and LOD rows", ConversionErrorRouting);
+    Check("WPF pending edits, contextual feedback and conversion guards", WindowEditorFeedback);
     Check("malformed studio.json falls back to the default view", StudioViewFallback);
     Check("per-machine settings round trip and validation", PerMachineSettings);
     Check("legacy blender key in studio.json stays untouched", LegacyBlenderKey);
@@ -361,18 +362,188 @@ void NewProject()
     Require(Directory.GetFiles(occupied).Length == 1, "Refused creation changed the target.");
 }
 
-void ErrorContextNames()
+async Task ConversionErrorRouting()
 {
-    // The converter reports per-object errors in three context forms; only the object
-    // name may remain so the matching list row is selected.
-    Require(ErrorContext.ObjectName("LOD 1, object Torso, material Paint") == "Torso",
-        "The trailing ', material ...' part was not stripped.");
-    Require(ErrorContext.ObjectName("LOD 0, object Gun") == "Gun",
-        "The 'LOD n, object X' form was not extracted.");
-    Require(ErrorContext.ObjectName("Torso") == "Torso",
-        "A bare object name was changed.");
-    Require(ErrorContext.ObjectName("LOD 0") == "LOD 0",
-        "A context without an object must stay unchanged.");
+    string[] lod0 = ["Torso", "Torso Extra", "Gun", "Gun, material Paint", "Only LOD0"];
+    string[] lod1 = ["Torso", "Leg", "morph weights unsupported"];
+    var cases = new (string Context, string? Field, string Rows, bool Ambiguous)[]
+    {
+        ("model", "model", "", false),
+        ("motion_donor", "motion_donor", "", false),
+        ("target_height", "target_height", "", false),
+        ("donor_height", "donor_height", "", false),
+        ("LOD 1, object Torso", null, "1:Torso", false),
+        ("LOD 0, Torso Extra", null, "0:Torso Extra", false),
+        ("LOD 1, object Torso, material Paint", null, "1:Torso", false),
+        ("LOD 0, object Torso Extra, corner 3", null, "0:Torso Extra", false),
+        ("LOD 1, object Leg, primitive 2", null, "1:Leg", false),
+        ("LOD 1, Leg, primitive 0, corner 2", null, "1:Leg", false),
+        ("LOD 1, morph weights unsupported", null, "1:morph weights unsupported", false),
+        ("LOD 0, object Gun, material Paint", null, "0:Gun, material Paint", false),
+        ("Torso", null, "0:Torso|1:Torso", true),
+        ("Only LOD0", null, "0:Only LOD0", false),
+        ("LOD 0, object Torso Extra unknown", null, "", false),
+        ("LOD 1, object Only LOD0", null, "", false),
+        ("LOD 2, object Torso", null, "", false),
+        ("LOD 0", null, "", false),
+        ("rig.bones", null, "", false),
+        ("unknown object", null, "", false)
+    };
+    foreach (var item in cases)
+    {
+        // Both the returned JSON and the real process-client exception path must retain
+        // the converter's context unchanged before the shared UI resolver consumes it.
+        foreach (bool processException in new[] { false, true })
+        {
+            var bridge = new BridgeClient("bridge.py", (_, _, _) =>
+            {
+                var response = new JsonObject
+                {
+                    ["ok"] = false, ["context"] = item.Context, ["message"] = "bad: geometry"
+                };
+                if (processException) throw new ContentToolException(response, "fixture stderr");
+                return Task.FromResult(response);
+            });
+            try
+            {
+                await bridge.ConvertAsync(Path.Combine(root, "project.json"),
+                    Path.Combine(root, "output"), null);
+                throw new Exception($"Conversion unexpectedly accepted {item.Context}.");
+            }
+            catch (BridgeException error)
+            {
+                Require(error.Context == item.Context && error.Detail == "bad: geometry",
+                    $"Bridge error lost context/message: {item.Context}.");
+                var target = ConversionErrorTarget.Resolve(error.Context, lod0, lod1);
+                var rows = string.Join("|", target.Objects.Select(row => $"{row.Lod}:{row.Name}"));
+                Require(target.Field == item.Field && rows == item.Rows
+                    && target.IsAmbiguous == item.Ambiguous,
+                    $"Wrong target for '{item.Context}': {target.Field}, {rows}, {target.IsAmbiguous}.");
+                Require(target.IsKnown == (item.Field is not null || item.Rows.Length > 0),
+                    $"Unknown context was guessed: {item.Context}.");
+            }
+        }
+    }
+}
+
+void WindowEditorFeedback()
+{
+    WriteProject("window-editors", """
+        {"version":1,"model":"hatamoto","motion_donor":"orion","target_height":12.5,
+        "donor_height":12.4,"rig":{"bones":[{"name":"Pelvis"}]},
+        "lods":[{"parts":{}},{"parts":{}}]}
+        """);
+    var folder = Path.Combine(root, "window-editors");
+    var project = MechProject.Open(folder);
+    var originalBytes = File.ReadAllBytes(Path.Combine(folder, "project.json"));
+    Exception? failure = null;
+    var thread = new Thread(() =>
+    {
+        // Initialize the real WPF controls without Show/Loaded: no render device,
+        // tool discovery, source inspection, picker or message box is involved.
+        var window = new CoreCriticalModStudio.MainWindow();
+        const BindingFlags privateInstance = BindingFlags.Instance | BindingFlags.NonPublic;
+        var windowType = window.GetType();
+        object? Invoke(string name, params object[] arguments) =>
+            windowType.GetMethod(name, privateInstance)!.Invoke(window, arguments);
+        bool IsEdited() => (bool)windowType.GetField("edited", privateInstance)!.GetValue(window)!;
+        T Control<T>(string name) where T : System.Windows.UIElement =>
+            (T)window.FindName(name);
+        try
+        {
+            windowType.GetField("project", privateInstance)!.SetValue(window, project);
+            Invoke("LoadEditors");
+            Invoke("SetBusy", false);
+            var model = Control<System.Windows.Controls.TextBox>("ModelEditor");
+            var lods = Control<System.Windows.Controls.TabControl>("LodTabs");
+            var status = Control<System.Windows.Controls.TextBlock>("Status");
+            var details = Control<System.Windows.Controls.TextBox>("Details");
+            Require(model.Text == "hatamoto" && !IsEdited(),
+                "Loading field editors marked the project dirty.");
+            lods.SelectedIndex = 1;
+            lods.SelectedIndex = 0;
+            Require(!IsEdited(), "Switching LODs marked the project dirty.");
+
+            Invoke("ShowError", new BridgeException("model", "stale field failure"));
+            var inline = Control<System.Windows.Controls.TextBlock>("ModelError");
+            Require(inline.Text == "stale field failure"
+                && status.Text.Contains("stale field failure"),
+                "Field context did not display inline and status feedback.");
+            model.Text = "hatamoto_x";
+            Require(IsEdited() && inline.Text == "" && details.Text == ""
+                && !status.Text.Contains("stale field failure"),
+                "A relevant pending edit did not clear stale inline/details/status feedback.");
+            Require(project.Project["model"]!.GetValue<string>() == "hatamoto",
+                "A pending edit was committed before Save/Convert.");
+
+            // Populate the existing row collection through its private fixture seam;
+            // empty geometry exercises selection and row indicators without GPU work.
+            var rowType = windowType.GetNestedType("ObjectRow", BindingFlags.NonPublic)!;
+            var constructor = rowType.GetConstructors().Single();
+            var geometryType = constructor.GetParameters()[3].ParameterType;
+            object Row() => constructor.Invoke(["Torso", 0, "fixture",
+                Activator.CreateInstance(geometryType)!]);
+            var rows = (Array)windowType.GetField("objects", privateInstance)!.GetValue(window)!;
+            var row0 = Row();
+            var row1 = Row();
+            ((System.Collections.IList)rows.GetValue(0)!).Add(row0);
+            ((System.Collections.IList)rows.GetValue(1)!).Add(row1);
+            Invoke("RefreshLod");
+            Invoke("ShowError", new BridgeException("LOD 1, object Torso", "bad geometry"));
+            var list = Control<System.Windows.Controls.ListBox>("ObjectList");
+            Require(lods.SelectedIndex == 1 && ReferenceEquals(list.SelectedItem, row1)
+                && details.Text.Contains("LOD 1, object Torso: bad geometry"),
+                "An inactive LOD error did not switch/select while preserving its full context.");
+            Invoke("ShowError", new BridgeException("Torso", "ambiguous geometry"));
+            var rowError = rowType.GetProperty("Error")!;
+            Require((string)rowError.GetValue(row0)! == "ambiguous geometry"
+                && (string)rowError.GetValue(row1)! == "ambiguous geometry"
+                && status.Text.Contains("Ambiguous"),
+                "A bare duplicate name did not mark both LOD rows and disclose ambiguity.");
+
+            Invoke("SetBusy", true);
+            foreach (var name in new[] { "ProjectMenu", "ProjectFields", "BoneEditor", "ImportButton",
+                "ConvertButton", "LodTabs", "ObjectList" })
+                Require(!Control<System.Windows.UIElement>(name).IsEnabled,
+                    $"Conflicting control {name} stayed enabled while running.");
+            Require(!Control<System.Windows.UIElement>("ViewportHost").IsHitTestVisible,
+                "Viewport selection remained active while running.");
+            Invoke("SetBusy", false);
+
+            model.Text = "INVALID";
+            Require(Invoke("SaveCurrentProject") is false,
+                "Invalid pending editor values did not stop Save.");
+            Invoke("ConvertProject", window, new System.Windows.RoutedEventArgs());
+            Require(originalBytes.SequenceEqual(File.ReadAllBytes(Path.Combine(folder, "project.json")))
+                && !File.Exists(Path.Combine(folder, "studio.json"))
+                && !Directory.Exists(Path.Combine(folder, "build"))
+                && project.Project["model"]!.GetValue<string>() == "hatamoto",
+                "Failed validation wrote a project or started conversion.");
+
+            model.Text = "hatamoto_x";
+            var projectPath = Path.Combine(folder, "project.json");
+            File.AppendAllText(projectPath, "\n ");
+            var externallyChangedBytes = File.ReadAllBytes(projectPath);
+            Invoke("ConvertProject", window, new System.Windows.RoutedEventArgs());
+            Require(externallyChangedBytes.SequenceEqual(File.ReadAllBytes(projectPath))
+                && !File.Exists(Path.Combine(folder, "studio.json"))
+                && !Directory.Exists(Path.Combine(folder, "build"))
+                && status.Text.Contains("changed on disk", StringComparison.OrdinalIgnoreCase),
+                "A save conflict did not stop conversion before output or bookkeeping writes.");
+        }
+        catch (Exception error) { failure = error; }
+        finally
+        {
+            // Prevent a discard prompt when disposing this unshown fixture window.
+            windowType.GetField("edited", privateInstance)!.SetValue(window, false);
+            window.Close();
+            System.Windows.Threading.Dispatcher.CurrentDispatcher.InvokeShutdown();
+        }
+    }) { IsBackground = true };
+    thread.SetApartmentState(ApartmentState.STA);
+    thread.Start();
+    Require(thread.Join(TimeSpan.FromSeconds(20)), "WPF editor fixture did not complete promptly.");
+    if (failure is not null) throw new Exception("WPF editor fixture failed.", failure);
 }
 
 void StudioViewFallback()
@@ -623,6 +794,49 @@ void FieldEdits()
     project.Save();
     Require(File.ReadAllText(projectPath) == expected,
         "Rejected field values changed the saved bytes.");
+
+    foreach (var valid in new[] { ("5", "10"), ("20", "10"), ("1.25e1", "12.5") })
+    {
+        var values = ConversionEditorValues.Parse("hatamoto", "orion", valid.Item1, valid.Item2);
+        Require(values.Model == "hatamoto" && values.MotionDonor == "orion",
+            "Editor validation changed an identifier.");
+    }
+    var rejectedEditors = new (string Model, string Donor, string TargetHeight, string DonorHeight,
+        string Field)[]
+    {
+        ("Hatamoto", "orion", "12", "12", "model"),
+        ("hatamoto\n", "orion", "12", "12", "model"),
+        ("hatamoto", "orion ", "12", "12", "motion_donor"),
+        ("hatamoto", "orion", "NaN", "12", "target_height"),
+        ("hatamoto", "orion", "Infinity", "12", "target_height"),
+        ("hatamoto", "orion", "12,5", "12", "target_height"),
+        ("hatamoto", "orion", " 12", "12", "target_height"),
+        ("hatamoto", "orion", "12", "0", "donor_height"),
+        ("hatamoto", "orion", "12", "-1", "donor_height"),
+        ("hatamoto", "orion", "12", "1e999", "donor_height"),
+        ("hatamoto", "orion", "4.99", "10", "target_height"),
+        ("hatamoto", "orion", "20.01", "10", "target_height")
+    };
+    var beforeValidation = project.Project.ToJsonString();
+    foreach (var item in rejectedEditors)
+    {
+        try
+        {
+            ConversionEditorValues.Parse(item.Model, item.Donor, item.TargetHeight,
+                item.DonorHeight).Apply(project);
+            throw new Exception($"Invalid editor value was accepted for {item.Field}.");
+        }
+        catch (BridgeException error)
+        {
+            Require(error.Context == item.Field, $"Editor error targeted {error.Context}, not {item.Field}.");
+        }
+        Require(project.Project.ToJsonString() == beforeValidation,
+            "Rejected pending values partially changed the project.");
+    }
+    ConversionEditorValues.Parse("hatamoto", "orion", "15", "12.5").Apply(project);
+    Require(project.Project["target_height"]!.GetValue<double>() == 15
+        && project.Project["donor_height"]!.GetValue<double>() == 12.5,
+        "Validated pending editor values were not applied.");
 }
 
 void LodIsolation()

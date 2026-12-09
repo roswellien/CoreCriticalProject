@@ -20,11 +20,40 @@
         <Grid Margin="12">
             <Grid.RowDefinitions>
                 <RowDefinition Height="Auto" />
+                <RowDefinition Height="Auto" />
                 <RowDefinition Height="*" />
                 <RowDefinition Height="6" />
                 <RowDefinition Height="140" />
             </Grid.RowDefinitions>
-            <DockPanel Grid.Row="0" Margin="0,0,0,10">
+            <Grid x:Name="ProjectFields" Grid.Row="0" Margin="0,0,0,10" IsEnabled="False">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*" /><ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="*" /><ColumnDefinition Width="*" />
+                </Grid.ColumnDefinitions>
+                <StackPanel Margin="0,0,8,0">
+                    <Label Content="Model" Target="{Binding ElementName=ModelEditor}" />
+                    <TextBox x:Name="ModelEditor" Tag="model" TextChanged="FieldEdited" />
+                    <TextBlock x:Name="ModelError" Foreground="Firebrick" TextWrapping="Wrap" />
+                </StackPanel>
+                <StackPanel Grid.Column="1" Margin="0,0,8,0">
+                    <Label Content="Motion donor" Target="{Binding ElementName=MotionDonorEditor}" />
+                    <TextBox x:Name="MotionDonorEditor" Tag="motion_donor" TextChanged="FieldEdited" />
+                    <TextBlock x:Name="MotionDonorError" Foreground="Firebrick" TextWrapping="Wrap" />
+                </StackPanel>
+                <StackPanel Grid.Column="2" Margin="0,0,8,0">
+                    <Label Content="Target height" Target="{Binding ElementName=TargetHeightEditor}" />
+                    <TextBox x:Name="TargetHeightEditor" Tag="target_height" TextChanged="FieldEdited" />
+                    <TextBlock x:Name="TargetHeightError" Foreground="Firebrick" TextWrapping="Wrap" />
+                </StackPanel>
+                <StackPanel Grid.Column="3">
+                    <Label Content="Donor height" Target="{Binding ElementName=DonorHeightEditor}" />
+                    <TextBox x:Name="DonorHeightEditor" Tag="donor_height" TextChanged="FieldEdited" />
+                    <TextBlock x:Name="DonorHeightError" Foreground="Firebrick" TextWrapping="Wrap" />
+                </StackPanel>
+            </Grid>
+            <DockPanel Grid.Row="1" Margin="0,0,0,10">
+                <Button x:Name="ConvertButton" DockPanel.Dock="Right" Content="Convert"
+                        Click="ConvertProject" Padding="12,5" Margin="8,0,0,0" IsEnabled="False" />
                 <Button x:Name="ImportButton" DockPanel.Dock="Right" Content="Import source…"
                         Click="ImportSource" Padding="12,5" IsEnabled="False" />
                 <TabControl x:Name="LodTabs" SelectionChanged="LodChanged" Width="200"
@@ -35,7 +64,7 @@
                 <TextBlock x:Name="SourceLabel" Margin="12,5" VerticalAlignment="Center"
                            TextTrimming="CharacterEllipsis" />
             </DockPanel>
-            <Grid Grid.Row="1">
+            <Grid Grid.Row="2">
                 <Grid.ColumnDefinitions>
                     <ColumnDefinition x:Name="ObjectsColumn" Width="280" MinWidth="160" />
                     <ColumnDefinition Width="6" />
@@ -44,6 +73,13 @@
                 <DockPanel>
                     <TextBlock DockPanel.Dock="Top" Text="Mesh objects" FontWeight="SemiBold"
                                Margin="0,0,0,8" />
+                    <StackPanel x:Name="BoneEditor" DockPanel.Dock="Bottom" Margin="0,8,0,0" IsEnabled="False">
+                        <Label Content="Rigid bone for selected object" Target="{Binding ElementName=BonePicker}" />
+                        <ComboBox x:Name="BonePicker" SelectionChanged="BoneChoiceChanged" />
+                        <Button x:Name="AssignBoneButton" Content="Assign bone" Click="AssignSelectedBone"
+                                Padding="8,4" Margin="0,6,0,0" IsEnabled="False" />
+                        <TextBlock x:Name="BoneNote" TextWrapping="Wrap" Margin="0,6,0,0" />
+                    </StackPanel>
                     <ListBox x:Name="ObjectList" SelectionChanged="ObjectSelected"
                              AutomationProperties.Name="Mesh objects">
                         <ListBox.ItemTemplate>
@@ -51,6 +87,8 @@
                                 <StackPanel Margin="4">
                                     <TextBlock Text="{Binding Name}" FontWeight="SemiBold" />
                                     <TextBlock Text="{Binding Description}" Foreground="DimGray" />
+                                    <TextBlock Text="{Binding Mapping}" TextWrapping="Wrap" />
+                                    <TextBlock Text="{Binding Error}" Foreground="Firebrick" TextWrapping="Wrap" />
                                 </StackPanel>
                             </DataTemplate>
                         </ListBox.ItemTemplate>
@@ -62,8 +100,8 @@
                                VerticalAlignment="Center" HorizontalAlignment="Center" />
                 </Border>
             </Grid>
-            <GridSplitter Grid.Row="2" Height="6" HorizontalAlignment="Stretch" />
-            <TextBox x:Name="Details" Grid.Row="3" IsReadOnly="True" TextWrapping="Wrap"
+            <GridSplitter Grid.Row="3" Height="6" HorizontalAlignment="Stretch" />
+            <TextBox x:Name="Details" Grid.Row="4" IsReadOnly="True" TextWrapping="Wrap"
                      VerticalScrollBarVisibility="Auto" Padding="8"
                      AutomationProperties.Name="Selection and error details" />
         </Grid>
