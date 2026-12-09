@@ -1084,8 +1084,10 @@ void local_lights_observe(const TLVertex *vertices, int count,
   ++local_observations_;
   // A big blast's frame: note where it is, so a new blast is handed to the
   // game side's modern explosion (#939).
+  const auto sprite = mw34::blasts::sprite_size(points);
+  blast_tracker_.count_look(it->second, sprite);
   if (mw34::blasts::is_blast(it->second))
-    blast_tracker_.observe(mw34::blasts::sprite_size(points), local_time_);
+    blast_tracker_.observe(sprite, local_time_);
 }
 
 // Whether a draw is a frame of the game's big blast sprite (#939).

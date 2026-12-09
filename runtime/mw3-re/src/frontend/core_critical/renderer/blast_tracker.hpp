@@ -8,6 +8,8 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <map>
+#include <utility>
 #include <vector>
 
 #include "effect_light_catalog.hpp"
@@ -15,14 +17,17 @@
 
 namespace mw34::blasts {
 
-// A big blast's frames in the catalog: the fire-and-explosion kind with the
-// explosion's reach. prepare_effect_lights.py gives burning fire (fire_f*) a
-// reach of 28 and explosions (nuke*) 45; effect_light_observations.hpp tells
-// them apart at 36 too.
+// A big blast's frames in the catalog: the fire-and-explosion kind, apart
+// from burning fire. prepare_effect_lights.py gives burning fire (fire_f*) a
+// reach of 28 and the nuke* blast 45. The installed packs (2026-12) also list
+// fire-and-explosion frames with the default reach of 14 and per-frame
+// strengths; in c1m2 a mech's death drew the old flat explosion while no nuke*
+// frame was seen (owner, 2026-12-09), so those count as blasts too. Which
+// textures they are is logged at exit ([BLAST_LOOKS]) to confirm it.
 inline constexpr unsigned kCatalogFireKind = 6;
-inline constexpr float kMinBlastReach = 36.0f;
+inline constexpr float kBurningFireReach = 28.0f;
 inline bool is_blast(const effects::Emitter &emitter) {
-  return emitter.kind == kCatalogFireKind && emitter.radius > kMinBlastReach;
+  return emitter.kind == kCatalogFireKind && emitter.radius != kBurningFireReach;
 }
 
 // A sprite drawn this close to a blast that is still showing belongs to it:
@@ -114,6 +119,21 @@ public:
   }
 
   std::size_t pending() const { return pending_.size(); }
+
+  // Every fire-and-explosion look drawn over the run (reach and strength),
+  // with how many sprites and the largest sprite radius, for the exit log.
+  struct LookStats {
+    std::uint64_t sprites = 0;
+    float largest_radius = 0;
+  };
+  void count_look(const effects::Emitter &emitter, const SpriteSize &sprite) {
+    if (emitter.kind != kCatalogFireKind)
+      return;
+    auto &stats = looks_[{emitter.radius, emitter.intensity}];
+    ++stats.sprites;
+    stats.largest_radius = std::max(stats.largest_radius, sprite.radius);
+  }
+  const std::map<std::pair<float, float>, LookStats> &looks() const { return looks_; }
   // How many blasts were found over the run; clear() keeps the count.
   std::uint64_t found() const { return found_; }
 
@@ -130,6 +150,7 @@ private:
   // blast do not repeat after a mission change.
   std::uint64_t next_id_ = 1;
   std::uint64_t found_ = 0;
+  std::map<std::pair<float, float>, LookStats> looks_;
 };
 
 } // namespace mw34::blasts

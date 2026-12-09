@@ -649,8 +649,10 @@ void check_local_light_core() {
     burning.radius = 28.0f;
     Emitter impact = nuke;
     impact.kind = 5;
-    require(is_blast(nuke) && !is_blast(burning) && !is_blast(impact),
-            "only explosion frames are big blasts");
+    Emitter puff = nuke;  // the packs' short-reach explosion frames
+    puff.radius = 14.0f;
+    require(is_blast(nuke) && is_blast(puff) && !is_blast(burning) && !is_blast(impact),
+            "explosion frames are big blasts; burning fire and impacts are not");
 
     // A square sprite 6 wide, centred at (10, 2, 0).
     const vector<Point> corners = {

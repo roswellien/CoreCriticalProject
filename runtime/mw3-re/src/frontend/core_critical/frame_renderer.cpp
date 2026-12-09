@@ -1704,6 +1704,10 @@ public:
                                             renderer_->soft_depth_copy_count));
     // Modern big blasts (#939): how many the renderer found over the run.
     MW3_LOG(I, "[BLASTS] found=%llu\n", static_cast<unsigned long long>(blast_tracker_.found()));
+    for (const auto &[look, stats] : blast_tracker_.looks())
+      MW3_LOG(I, "[BLAST_LOOKS] reach=%.1f strength=%.3f sprites=%llu largest_radius=%.2f\n",
+              look.first, look.second, static_cast<unsigned long long>(stats.sprites),
+              stats.largest_radius);
     const auto assets = asset_statistics();
     if (lighting_.normals)
       MW3_LOG(
