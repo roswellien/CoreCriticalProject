@@ -219,6 +219,7 @@ class Render3D {
   virtual void begin_gameplay_world() {}
   virtual void end_gameplay_world() {}
   virtual void capture_zoom_flare_depth(bool /*before_zoom*/, const ProducerRect&) {}
+  virtual bool enhanced_campaign_lighting() const noexcept { return false; }
   // Typed mission-change callback from the native missions object. The
   // default is a no-op so renderers that do not care are unaffected.
   virtual void mission_changed(const MissionIdentity &) {}

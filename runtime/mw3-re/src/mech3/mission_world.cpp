@@ -219,8 +219,12 @@ bool world_read_params(MissionWorld& m, const char* file, const char* key, bool 
     // campaign request without weather of its own, with the values c3mp2's stock
     // RAIN uses (100 particles, colour 128 128 172, wind 0.2, gravity 3, alpha
     // gradient 0.5 to 0).
-    if (!m.weather && (request_rain || platform::arena_weather() == "rain")) {
-      m.weather = h.create_rain(100);
+    if (!m.weather) {
+      if (request_rain) {
+        if (h.create_campaign_rain) m.weather = h.create_campaign_rain(100);
+      } else if (platform::arena_weather() == "rain") {
+        if (h.create_rain) m.weather = h.create_rain(100);
+      }
       if (m.weather) {
         Weather& w = *m.weather;
         w.put<uint16_t>(0x44, zvid::pack_bytes(128, 128, 172));

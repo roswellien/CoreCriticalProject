@@ -222,6 +222,9 @@ void read_world_params(const char* file, const char* block, zcls::Node* camera, 
   h.create_rain = [](int32_t particles) -> Weather* {  // new(0x98) + 0x005a60a0
     return program_weather(std::make_unique<ztwod::Rain>(particles));
   };
+  h.create_campaign_rain = [](int32_t particles) -> Weather* {
+    return program_weather(std::make_unique<ztwod::Rain>(particles, 947u));
+  };
   h.weather_add = [](Weather* w) {  // 0x0059fbe0 on [0x00736328]
     auto* p = static_cast<ProgramWeather*>(w);
     weather_sync(*p);
@@ -2232,7 +2235,9 @@ struct WiredMissionHooks : MissionHooks {
   void world_params(const char* file, const char* block) override {
     const auto& l = e->launch();
     const char* dir = mission_dir(l.index);
+    const auto* render = e->platform_parts().render;
     const bool request_rain =
+        render && render->enhanced_campaign_lighting() &&
         l.type == 1 && l.index == 2 && l.number == 6 && dir && std::strcmp(dir, "c3") == 0;
     read_world_params(file, block, mission_node(*e, e->mission_camera()), l.type, l.number, request_rain);
   }

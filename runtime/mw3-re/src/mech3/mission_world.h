@@ -76,6 +76,7 @@ struct WorldHooks {
   void (*light_set_diffuse)(Node* light, float v);         // 0x004fa9b0
   Weather* (*create_snow)(int32_t particles);              // new(0x98) + 0x005a5ad0, null if out of memory
   Weather* (*create_rain)(int32_t particles);              // new(0x98) + 0x005a60a0
+  Weather* (*create_campaign_rain)(int32_t particles) = nullptr;
   void (*weather_add)(Weather* w);                         // 0x0059fbe0 on the manager 0x00736328
   void (*weather_remove)(Weather* w);                      // 0x0059fc80 on the manager
   void (*weather_destroy)(Weather* w);                     // vtable +0x00 (1)
