@@ -24,6 +24,8 @@ namespace {
 WeatherLayer g_layer;
 WeatherHooks g_hooks;
 WeatherState g_state;
+// Ours (#950): whether the tint stays shown until the next fixed step.
+bool g_hold_tint_until_step = false;
 // [0x0072f348]: a Direct3D device (the draw functions' own test).
 bool hardware() { return zrndr::device_fog().active != 0; }
 int32_t rnd() { return g_hooks.rand ? g_hooks.rand() : crt::msvc_rand(); }
@@ -323,7 +325,26 @@ WeatherLayer::WeatherLayer() {
 void weather_tint(uint16_t colour, double alpha) {
   g_layer.tint.colour = colour;
   g_layer.tint.alpha = alpha;
-  g_layer.tint.show_for(0.0f);
+  if (!g_hold_tint_until_step) {
+    g_layer.tint.show_for(0.0f);
+    return;
+  }
+  // Held (#950): shown with no timer, so each drawn frame's update draws it
+  // without hiding it; the next step's start hides it. show_for(-1) leaves an
+  // earlier timer flag alone, so it is cleared here.
+  g_layer.tint.show_for(-1.0f);
+  g_layer.tint.flags &= ~kTimed;
+}
+
+void weather_hold_tint_until_step(bool hold) {
+  // Leaving held mode (a replay, --variable-step) must not leave an untimed
+  // tint on the screen for good.
+  if (g_hold_tint_until_step && !hold) g_layer.tint.hide();
+  g_hold_tint_until_step = hold;
+}
+
+void weather_tint_step_begin() {
+  if (g_hold_tint_until_step) g_layer.tint.hide();
 }
 
 // Mech3.exe 1.2 @ 0x005a6790 -> 0x005a66b0

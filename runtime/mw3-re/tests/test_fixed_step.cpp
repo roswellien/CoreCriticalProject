@@ -1,5 +1,8 @@
 #include "check.h"
 #include "gamez/zinput/zinput.h"
+#include "gamez/zrender/zrndr_fog.h"
+#include "gamez/zrender/zrndr_tint.h"
+#include "gamez/ztwod/twod_weather.h"
 #include "mech3/fixed_step.h"
 
 // #485 (docs/fixed-step.md): the mission simulation runs whole 1/30 s steps,
@@ -94,4 +97,64 @@ TEST(fixed_step_drawn_frame_input_is_one_poll_a_frame) {
     EXPECT(zin::key_state(kKey) == 0);
   }
   zin::reset_state();
+}
+
+namespace {
+int g_tint_quads = 0;
+void count_tint_quad(uint16_t, const int32_t*, double) { ++g_tint_quads; }
+
+// How many of `frames` drawn frames draw the screen tint, the weather layer
+// updated once a frame as in the mission's drawing paths.
+int tint_frames_drawn(int frames) {
+  g_tint_quads = 0;
+  for (int i = 0; i < frames; ++i) ztwod::weather_tick(1.0f / 144.0f);
+  return g_tint_quads;
+}
+}  // namespace
+
+// #950: the animations' screen tint (event 36: a missile rack firing near the
+// player, a missile hit) is set once a step, and the original hides it after
+// one update of the weather layer. With five frames drawn per step at 144 Hz
+// only the first showed it, a 30 Hz full-screen strobe. Held until the next
+// step, every frame between two steps draws it; not held, it is the original's
+// one update.
+TEST(fixed_step_screen_tint_shows_on_every_frame_until_the_next_step) {
+  int& device = zrndr::device_fog().active;
+  const int saved_device = device;
+  auto& quad = zrndr::tint_hooks().quad;
+  const auto saved_quad = quad;
+  device = 1;  // the Direct3D path: the tint goes to the quad hook
+  quad = count_tint_quad;
+  ztwod::Rect screen{};
+  screen.right = 640, screen.bottom = 480;
+  ztwod::weather_rect(0, &screen);
+  ztwod::weather_rect(1, nullptr);
+
+  ztwod::weather_hold_tint_until_step(true);
+  ztwod::weather_tint_step_begin();
+  ztwod::weather_tint(0x7fff, 0.85);
+  EXPECT(tint_frames_drawn(5) == 5);
+  // The next step's start hides it; a step whose animation still flashes
+  // shows it again.
+  ztwod::weather_tint_step_begin();
+  EXPECT(tint_frames_drawn(5) == 0);
+  ztwod::weather_tint(0x7fff, 0.5);
+  EXPECT(tint_frames_drawn(5) == 5);
+  // Leaving held mode hides a held tint rather than leaving it on for good.
+  ztwod::weather_hold_tint_until_step(false);
+  EXPECT(tint_frames_drawn(1) == 0);
+
+  // Not held: one update draws it, then it hides, as in the original.
+  ztwod::weather_tint(0x7fff, 0.85);
+  EXPECT(tint_frames_drawn(5) == 1);
+  // A tint first shown not held keeps no timer once shown held.
+  ztwod::weather_tint(0x7fff, 0.85);
+  ztwod::weather_hold_tint_until_step(true);
+  ztwod::weather_tint(0x7fff, 0.85);
+  EXPECT(tint_frames_drawn(3) == 3);
+
+  ztwod::weather_hold_tint_until_step(false);
+  ztwod::weather_rect(0, nullptr);
+  quad = saved_quad;
+  device = saved_device;
 }
