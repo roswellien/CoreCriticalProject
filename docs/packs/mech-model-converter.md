@@ -104,6 +104,20 @@ names refuse even with explicit project colors.
 Images become vertically flipped RGB565 with the existing SHA-256-derived
 64-bit pixel identity. No normal, alpha, emission or PBR sidecar is generated.
 
+## Prepared measured rigs
+
+The native BWMESH4 reader accepts 8 (measured hinges) and 24 (measured hinges
+with torso-relative shoulder limits). Add 1 to enable the ground reference.
+The flags select the visual solver. The controller still owns physics, damage
+and firing. The existing converter project continues to emit its legacy modes.
+
+A measured rig requires axis markers for both calves, forearms and feet,
+and at least three sole points per side under its foot or toe bones. The
+shoulder mode also requires torso-parented axis, minimum and maximum markers
+at each shoulder socket. Legacy Axman exports with flags 6/7 require a fresh
+export using the modular flags. UV identity does not depend on these flags.
+Check or rebuild sidecars that bind the full mesh identity.
+
 ## Native admission and evidence
 
 Place the pair in the complete source's `payload/` and reference it with two

@@ -128,7 +128,9 @@ def _mesh_uv_identity(stream, uv_batches=None) -> int:
         take(24 + 104 * sample_count)
     if donor:
         bones, refs, flags = struct.unpack("<III", take(12))
-        if not 1 <= bones <= 256 or not 1 <= refs <= 128 or flags > 3:
+        # This reader identifies UVs only. Atlas reserves modes 2/3; the
+        # modular measured solver uses disjoint values even when grounded.
+        if not (1 <= bones <= 256 and 1 <= refs <= 128 and flags in (0, 1, 2, 3, 8, 9, 24, 25)):
             raise ValueError("Invalid donor rig header in mesh payload")
         take(40)  # 5 float64 gait parameters
         for _ in range(bones):
