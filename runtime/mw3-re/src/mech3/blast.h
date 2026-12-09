@@ -30,8 +30,10 @@ enum class BlastType : uint8_t {
   Component,  // a mech's arm or leg blown off: *_rarm_destroy, *_lthigh_mdestroy
   Vehicle,    // a vehicle's death: *_explode (truck_explode)
   Structure,  // a building, turret or target: destroy_* (destroy_comm_radar)
-  MechFall,   // a mech falling dead: mech_deathfall, mech_mdeathfall
-  MechBlast,  // a mech exploding where it stands: madcat_destroy, mech_destroy01
+  MechFall,   // a mech dying and falling: <mech>_disable, mech_disable01, mech_deathfall
+  MechBlast,  // a mech exploding where it stands (its reactor going critical:
+              // the centre torso destroyed outright, Mech::killed_by_nuke):
+              // madcat_destroy, mech_destroy01
 };
 
 // The type of blast an effect script's name means, from the names in the
@@ -41,6 +43,13 @@ BlastType blast_type_for(const char* script_name);
 // The radius, in world units, a blast of this type is drawn at, when no
 // sprite says how big it is.
 float blast_radius_for(BlastType type);
+
+// A death the game reported directly: a vehicle or field base dying, a turret
+// destroyed, a mech dying or losing an arm or leg. `world_node` (a
+// zcls::Node*) is where it happened. These calls cover deaths whose scripts
+// have names no pattern can tell (a vehicle's death script is named in its
+// own record: truck_explode, apc) or that draw no blast sprite.
+void blast_object_died(BlastType type, void* world_node);
 
 // The effect system's hook (zeff::AnimRunHooks::started): remember a death or
 // explosion script that began, for the next draw_blasts to place, and tell the

@@ -363,6 +363,16 @@ std::vector<StartedScript>& started_scripts() {
   return started;
 }
 
+// Deaths the game reported directly since the last draw, already placed.
+struct DiedObject {
+  float position[3];
+  BlastType type;
+};
+std::vector<DiedObject>& died_objects() {
+  static std::vector<DiedObject> died;
+  return died;
+}
+
 // Blasts from scripts get ids from here, apart from the renderer's (which
 // count up from 1), so two blasts never share a look.
 constexpr std::uint64_t kScriptBlastIdBase = 1ULL << 40;
@@ -383,7 +393,10 @@ BlastType blast_type_for(const char* script_name) {
   for (; script_name[length] && length + 1 < sizeof name; ++length)
     name[length] = static_cast<char>(std::tolower(static_cast<unsigned char>(script_name[length])));
   name[length] = 0;
-  if (contains(name, "deathfall")) return BlastType::MechFall;
+  // A mech's death plays "<mech>_disable" and "mech_disable01" (c1m1 Owens,
+  // mission_c1m1_death_scripts_for_blasts_headless); older data names
+  // "mech_deathfall".
+  if (contains(name, "deathfall") || contains(name, "_disable")) return BlastType::MechFall;
   const bool destroy = contains(name, "destroy");
   if (destroy && (contains(name, "arm_") || contains(name, "thigh_") || contains(name, "leg_")))
     return BlastType::Component;
@@ -421,6 +434,16 @@ bool same_blast(const ActiveBlast& earlier, const platform::Blast& later, float 
   return distance2 < same * same;
 }
 
+void blast_object_died(BlastType type, void* world_node) {
+  if (!world_node || type == BlastType::None) return;
+  platform::Render3D* renderer = zvid::render3d();
+  if (!renderer || !renderer->wants_modern_blasts() || died_objects().size() >= 64) return;
+  DiedObject died{};
+  died.type = type;
+  zcls::node_world_position(static_cast<zcls::Node*>(world_node), died.position);
+  died_objects().push_back(died);
+}
+
 void blast_script_started(zeff::AnimDef* def) {
   if (!def) return;
   platform::Render3D* renderer = zvid::render3d();
@@ -453,6 +476,7 @@ void draw_blasts() {
   if (!renderer || !renderer->wants_modern_blasts()) {
     active.clear();
     started_scripts().clear();
+    died_objects().clear();
     return;
   }
   const PreserveFloat preserve_float;
@@ -465,8 +489,17 @@ void draw_blasts() {
       if (same_blast(earlier, blast, now)) return;
     active.push_back(ActiveBlast{blast, now, type});
   };
-  // Scripts first: they know what exploded, so the sprite the same blast
-  // draws a frame later is recognised as theirs and dropped.
+  // Reported deaths first, then scripts: they know what exploded, so the
+  // sprite the same blast draws a frame later is recognised as theirs and
+  // dropped. A death and its own script are one blast too.
+  for (const DiedObject& died : died_objects()) {
+    platform::Blast blast;
+    for (int c = 0; c < 3; ++c) blast.position[c] = died.position[c];
+    blast.radius = blast_radius_for(died.type);
+    blast.id = next_script_id++;
+    add(blast, died.type);
+  }
+  died_objects().clear();
   for (const StartedScript& script : started_scripts()) {
     zcls::Node* node = script.def->node;
     if (!node) continue;

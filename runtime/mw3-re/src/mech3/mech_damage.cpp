@@ -9,6 +9,7 @@
 #include "mech3/mech3_interp.h"
 #include "mech3/weapon.h"
 #include "mech3/mech.h"
+#include "mech3/blast.h"
 #include "mech3/mech_data.h"
 #include "mech3/mech_names.h"
 #include "gamez/zclass/class.h"
@@ -196,6 +197,10 @@ void Mech::death_prep() {
 // Mech3.exe 1.2 @ 0x0041b0d0 (Mech vtable +0x70)
 void Mech::die() {
   if (anim_state == kDead) return;
+  // Ours (#939): the modern blast. A centre torso destroyed outright (or a
+  // nuke) sets killed_by_nuke and the mech explodes where it stands, which the
+  // blast shows as its reactor going critical; otherwise it falls.
+  blast_object_died(killed_by_nuke ? BlastType::MechBlast : BlastType::MechFall, node);
   DamageCalls& c = calls();
   World& w = world();
   if (attacker && c.killer_notify) c.killer_notify(attacker, *this);

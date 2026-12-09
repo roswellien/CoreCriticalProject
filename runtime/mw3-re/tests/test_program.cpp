@@ -14029,6 +14029,10 @@ TEST(modern_blast_types) {
   using mech3::BlastType;
   EXPECT(mech3::blast_type_for("mech_deathfall") == BlastType::MechFall);
   EXPECT(mech3::blast_type_for("mech_mdeathfall") == BlastType::MechFall);
+  EXPECT(mech3::blast_type_for("owens_disable") == BlastType::MechFall);
+  EXPECT(mech3::blast_type_for("mech_disable01") == BlastType::MechFall);
+  EXPECT(mech3::blast_type_for("dust_explode_small") == BlastType::None);
+  EXPECT(mech3::blast_type_for("owens_larm_stub") == BlastType::None);
   EXPECT(mech3::blast_type_for("madcat_destroy") == BlastType::MechBlast);
   EXPECT(mech3::blast_type_for("madcat_mdestroy") == BlastType::MechBlast);
   EXPECT(mech3::blast_type_for("mech_destroy01") == BlastType::MechBlast);
@@ -21083,6 +21087,97 @@ TEST(mission_c1m1_owens_dies_headless) {
   zrdr::close_archives(true);
   mech3::reset_states();
   reset_process_state();  // as a new process: zSound not yet initialised
+  mech3::options() = mech3::Options{};
+}
+
+// Ours (#939): which effect scripts a mech's lost arm and its death start,
+// for the modern blast's types. The scripts are recorded through the effect
+// system's started hook, as the blast module receives them in play.
+TEST(mission_c1m1_death_scripts_for_blasts_headless) {
+  if (!have_game()) return;
+  SavedMounts keep;
+  zutl::mounts() = zutl::Mounts{};
+  zutl::mount(MW3_GAME_DIR);
+  zutl::set_write_dir(temp_dir("mission_death_scripts_write"));
+  mech3::reset_states();
+  reset_process_state();
+  mech3::missions() = mech3::Missions{};
+  mech3::mech_types_forget();
+  mech3::player_controls_instance() = nullptr;
+  mech3::options() = mech3::Options{};
+  FakeWindow window;
+  FakeAlert alert;
+  FakeClock clock;
+  FakeScreen screen;
+  platform::SilentSoundOutput sound;
+  mech3::MountFiles files;
+  mech3::Platform p;
+  p.window = &window, p.alert = &alert, p.clock = &clock, p.movie_clock = &fast_movie_clock(), p.screen = &screen, p.sound = &sound, p.files = &files;
+  static std::vector<std::string> started;
+  started.clear();
+  static std::vector<std::string>* phase = nullptr;
+  static std::vector<std::string> arm_scripts, death_scripts;
+  arm_scripts.clear(), death_scripts.clear();
+  {
+    mech3::GameEngine engine(p, "mech3.exe -nofmv");
+    engine.quiet = true;
+    mech3::Mech3App app(&engine);
+    mech3::set_app(&app);
+    EXPECT(app.init_instance());
+    mech3::GameEngine::Launch l;
+    engine.set_launch(l);
+    app.post_intro_ = &mech3::states().load;
+    int frames = 0;
+    void* owens = nullptr;
+    engine.on_present = [&](int) {
+      if (app.current() != &mech3::states().core) return;
+      ++frames;
+      if (frames == 3) {
+        int32_t made = 0;
+        const mech3::AiMechMade* ai = mech3::mission_ai_mechs(&made);
+        owens = made == 1 ? ai[0].mech : nullptr;
+        if (mech3::ai::Valve* b = mech3::ai::valve_find("bramp")) b->set(1);
+        zeff::anim_run_hooks().started = [](void*, zeff::AnimDef* def) {
+          if (phase && def) phase->push_back(def->name());
+        };
+      } else if (frames == 40 && owens) {
+        phase = &arm_scripts;
+        mech3::mech_destroy_part(owens, 2);
+        phase = nullptr;
+      } else if (frames == 60 && owens) {
+        phase = &death_scripts;
+        mech3::mech_kill(owens, engine.object_of(engine.field32(engine.pilot(), 0x14)));
+      } else if (frames == 62) {
+        phase = nullptr;
+      }
+    };
+    CountingPump pump;
+    pump.limit = 200;
+    app.run(pump);
+    phase = nullptr;
+    std::printf("  lost arm started:");
+    for (const auto& n : arm_scripts) std::printf(" %s (%d)", n.c_str(), static_cast<int>(mech3::blast_type_for(n.c_str())));
+    std::printf("\n  death started:");
+    for (const auto& n : death_scripts) std::printf(" %s (%d)", n.c_str(), static_cast<int>(mech3::blast_type_for(n.c_str())));
+    std::printf("\n");
+    EXPECT(frames >= 62);
+    auto has_type = [](const std::vector<std::string>& names, mech3::BlastType type) {
+      for (const auto& n : names)
+        if (mech3::blast_type_for(n.c_str()) == type) return true;
+      return false;
+    };
+    // The lost arm's script is a component blast; the death's scripts include
+    // the mech's fall (owens_disable, mech_disable01).
+    EXPECT(has_type(arm_scripts, mech3::BlastType::Component));
+    EXPECT(has_type(death_scripts, mech3::BlastType::MechFall));
+    mech3::missions().cleanup(false);
+    app.stop_game();
+    app.exit_instance();
+    mech3::set_app(nullptr);
+  }
+  zrdr::close_archives(true);
+  mech3::reset_states();
+  reset_process_state();
   mech3::options() = mech3::Options{};
 }
 

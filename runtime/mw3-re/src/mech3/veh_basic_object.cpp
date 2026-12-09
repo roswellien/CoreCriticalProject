@@ -1,4 +1,5 @@
 #include "mech3/veh_basic_object.h"
+#include "mech3/blast.h"
 
 #include <algorithm>
 #include <cmath>
@@ -103,6 +104,7 @@ bool VehBasicHooks::reader_string_value(zrdr::Node* node, const char* key, const
 
 // vt+0x70 and vt+0x160 by the class.
 void VehBasicHooks::die(BasicVehicle& v) {
+  blast_object_died(v.field_base ? BlastType::Structure : BlastType::Vehicle, v.node);  // ours (#939)
   if (v.field_base) return field_base_die(static_cast<FieldBase&>(v));
   vehicle_die(v);
 }

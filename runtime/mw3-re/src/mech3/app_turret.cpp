@@ -33,6 +33,7 @@
 #include "mech3/weapon.h"
 #include "mech3/zai_brain.h"
 #include "mech3/zai_target.h"
+#include "mech3/blast.h"
 
 // The turrets in the program (docs/vehicles.md, The turrets in the
 // program): turret.cpp's calls out wired to the ports. Ours, not the exe's.
@@ -146,7 +147,11 @@ struct WiredTurrets : tur::TurretHooks {
   void anim_reset(Handle a, Handle n) override {
     if (auto* d = static_cast<zeff::AnimDef*>(ob(a))) zeff::anim_restart(d, zn(n));
   }
+  // Turret code runs only its destroy animation through here (a destroyed
+  // turret, or a mine going off), so it is also where the turret's modern
+  // blast starts (#939).
   void anim_run(Handle a, Handle n) override {
+    mech3::blast_object_died(mech3::BlastType::Structure, zn(n));
     if (auto* d = static_cast<zeff::AnimDef*>(ob(a))) zeff::anim_start(d, zn(n), 0, 0, 0);
   }
   Handle sound_find(const char* name) override { return name ? hd(zsnd::find(name)) : 0; }
