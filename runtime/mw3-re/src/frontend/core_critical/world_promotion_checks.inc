@@ -65,6 +65,9 @@ void check_gameplay_world_promotion() {
             view.camera_rect = {zoom_rect.offset.x, zoom_rect.offset.y,
                                 int(zoom_rect.extent.width), int(zoom_rect.extent.height)};
             draw.scissor = zoom_rect;
+            // The zoom has its own depth, but retains the main view's color backdrop.
+            scene.clears.push_back({2, {}, 0, {zoom_rect}});
+            scene.order.push_back({true, unsigned(scene.clears.size() - 1)});
         }
         constexpr float depth = 8.f / 1150.f;
         if (purpose == Purpose::MainWorld && full_clear) {
@@ -72,7 +75,18 @@ void check_gameplay_world_promotion() {
             sky.native_sky = true;
             append_draw(scene, sky, 0xff00ffff, depth * .25f);
         }
-        append_draw(scene, draw, purpose == Purpose::WorldZoom ? 0xff00ff00 : 0xffff0000, depth);
+        if (purpose == Purpose::WorldZoom) {
+            // At 1400 m the range fade retains about 68% green and 32% backdrop.
+            // Green still dominates at the edge, so an output-pixel shift is observable.
+            append_draw(scene, draw, 0xff00ff00, 8.f / 1400.f);
+        } else {
+            append_draw(scene, draw, 0xffff0000, depth);
+            // A copy from outside the zoom rectangle gets red instead of yellow.
+            // The yellow's green channel also distinguishes a missing backdrop from a copy.
+            auto zoom_backdrop = draw;
+            zoom_backdrop.scissor = zoom_rect;
+            append_draw(scene, zoom_backdrop, 0xffffff00, depth);
+        }
         return scene;
     };
     const auto make_hud = [&] {
@@ -108,6 +122,32 @@ void check_gameplay_world_promotion() {
                int(x) < rect.offset.x + int(rect.extent.width) - inset &&
                int(y) < rect.offset.y + int(rect.extent.height) - inset;
     };
+    const auto color_channels = [](std::uint16_t color) {
+        return std::array<int, 3>{int(color >> 11) * 255 / 31,
+                                 int((color >> 5) & 63) * 255 / 63,
+                                 int(color & 31) * 255 / 31};
+    };
+    const auto dominant_channel = [&](std::uint16_t color) {
+        const auto channels = color_channels(color);
+        return unsigned(std::max_element(channels.begin(), channels.end()) - channels.begin());
+    };
+    const auto edges_in_place = [&](const std::vector<std::uint16_t> &image,
+                                    const VkRect2D &rect, unsigned inside_channel) {
+        const unsigned left = unsigned(rect.offset.x), top = unsigned(rect.offset.y);
+        const unsigned right = left + rect.extent.width, bottom = top + rect.extent.height;
+        const unsigned middle_x = (left + right) / 2, middle_y = (top + bottom) / 2;
+        const auto crosses_edge = [&](unsigned outside_x, unsigned outside_y,
+                                      unsigned inside_x, unsigned inside_y) {
+            // Midpoints avoid corner filtering. Blended edge pixels must still change
+            // dominance at the exact edge: red outside, green (zoom) or blue (HUD) inside.
+            return dominant_channel(image[size_t(outside_y) * width + outside_x]) == 0 &&
+                   dominant_channel(image[size_t(inside_y) * width + inside_x]) == inside_channel;
+        };
+        return crosses_edge(left - 1, middle_y, left, middle_y) &&
+               crosses_edge(right, middle_y, right - 1, middle_y) &&
+               crosses_edge(middle_x, top - 1, middle_x, top) &&
+               crosses_edge(middle_x, bottom, middle_x, bottom - 1);
+    };
     for (bool lens_flare : {false, true}) {
         const std::string suffix = lens_flare ? " (lens flare on)" : " (lens flare off)";
         const auto require_case = [&](bool passed, const char *message) {
@@ -129,15 +169,18 @@ void check_gameplay_world_promotion() {
         renderer.begin_gameplay_world();
         render_world(renderer);
         require_case(renderer.reduced_world_active_for_test() &&
-                     renderer.world_promotions == before.world_promotions &&
-                     renderer.fxaa_passes == fxaa_before,
-                     "HUD inside the gameplay world promoted or filtered the reduced target");
+                     renderer.world_promotions == before.world_promotions,
+                     "HUD inside the gameplay world promoted the reduced target");
+        require_case(renderer.fxaa_passes == fxaa_before,
+                     "Reduced world was not filtered exactly once");
         renderer.end_gameplay_world();
         const auto after_end = counters(renderer);
         const auto fxaa_after_end = renderer.fxaa_passes;
         renderer.fetch_resident(backdrop);
-        require_case(counters(renderer) == after_end && renderer.fxaa_passes == fxaa_after_end,
+        require_case(counters(renderer) == after_end,
                      "Gameplay world was not promoted exactly once");
+        require_case(renderer.fxaa_passes == fxaa_after_end,
+                     "Reduced world was not filtered exactly once");
 
         std::vector<std::uint16_t> reference_color;
         {
@@ -154,31 +197,70 @@ void check_gameplay_world_promotion() {
             reference.reset_gameplay_world();
             reference_color = std::move(reference_image.color);
         }
-        bool world_covered = true, zoom_covered = true, hud_covered = true;
-        for (unsigned y = 0; y < height; ++y) {
-            for (unsigned x = 0; x < width; ++x) {
-                const auto index = size_t(y) * width + x;
-                const auto color = backdrop.color[index];
-                const bool matches_reference = color == reference_color[index];
-                // Only the two-pixel edge bands may differ after upscaling and FXAA.
-                if (inside_rect(zoom_rect, x, y, 2))
-                    zoom_covered &= color == 0x07e0 && matches_reference;
-                else if (inside_rect(hud_rect, x, y, 2))
-                    hud_covered &= color == 0x001f && matches_reference;
-                else if (!inside_rect(zoom_rect, x, y, -2) &&
-                         !inside_rect(hud_rect, x, y, -2))
-                    world_covered &= color == 0xf800 && matches_reference;
+        const auto require_reference = [&](const std::vector<std::uint16_t> &image) {
+            bool world_covered = true, zoom_covered = true, hud_covered = true;
+            bool matches_reference = image.size() == reference_color.size();
+            require_case(matches_reference, "Promoted image size differs from the reference");
+            for (unsigned y = 0; y < height; ++y) {
+                for (unsigned x = 0; x < width; ++x) {
+                    const auto index = size_t(y) * width + x;
+                    const auto color = image[index];
+                    const auto edge_band = [&](const VkRect2D &rect) {
+                        return inside_rect(rect, x, y, -1) && !inside_rect(rect, x, y, 1);
+                    };
+                    if (edge_band(zoom_rect) || edge_band(hud_rect)) {
+                        // Measured at 640x480, 75% scale on RX 9070, flare off/on:
+                        // all interiors and pixels beyond these one-pixel rings are exact.
+                        // Linear upscale then output FXAA changes zoom RGB by at most
+                        // (25,33,0)/255 and HUD RGB by (33,0,33)/255 after RGB565 readback.
+                        // Only the four inside HUD corners with flare OFF need (139,0,140):
+                        // 0x880e vs 0x001f. The 100% implicit phase filters before this HUD,
+                        // while the reduced phase defers FXAA until after promotion.
+                        // Flare ON filters after this HUD at both scales (corner 0x880e
+                        // vs 0x7011). No fade/interior or other channel tolerance is needed.
+                        std::array<int, 3> limits = edge_band(zoom_rect)
+                            ? std::array<int, 3>{25, 33, 0} : std::array<int, 3>{33, 0, 33};
+                        const int right = hud_rect.offset.x + int(hud_rect.extent.width) - 1;
+                        const int bottom = hud_rect.offset.y + int(hud_rect.extent.height) - 1;
+                        const bool hud_corner = (int(x) == hud_rect.offset.x || int(x) == right) &&
+                                                (int(y) == hud_rect.offset.y || int(y) == bottom);
+                        if (!lens_flare && hud_corner)
+                            limits = {139, 0, 140};
+                        const auto actual = color_channels(color);
+                        const auto expected = color_channels(reference_color[index]);
+                        for (unsigned channel = 0; channel < actual.size(); ++channel)
+                            matches_reference &= std::abs(actual[channel] - expected[channel]) <=
+                                                 limits[channel];
+                    } else {
+                        matches_reference &= color == reference_color[index];
+                    }
+                    if (inside_rect(zoom_rect, x, y, 2))
+                        // Yellow backdrop plus fading green: full green, about 32% red.
+                        zoom_covered &= (color >> 11) >= 9 && (color >> 11) <= 11 &&
+                                        (color & 0x07ff) == 0x07e0;
+                    else if (inside_rect(hud_rect, x, y, 2))
+                        hud_covered &= color == 0x001f;
+                    else if (!inside_rect(zoom_rect, x, y, -2) &&
+                             !inside_rect(hud_rect, x, y, -2))
+                        world_covered &= color == 0xf800;
+                }
             }
-        }
-        require_case(world_covered, "Promoted world is missing from the output image");
-        require_case(zoom_covered, "Zoom window was not promoted in place");
-        require_case(hud_covered, "HUD draw inside the gameplay world is missing");
+            require_case(matches_reference, "Promoted image differs from the 100% reference");
+            require_case(world_covered, "Promoted world is missing from the output image");
+            require_case(zoom_covered, "Zoom window was not promoted in place");
+            require_case(hud_covered, "HUD draw inside the gameplay world is missing");
+            require_case(edges_in_place(image, zoom_rect, 1), "Zoom window edge moved");
+            require_case(edges_in_place(image, hud_rect, 2), "HUD edge moved");
+        };
+        require_reference(backdrop.color);
 
         auto hud = make_hud();
         renderer.render(hud, false, false);
         renderer.end_gameplay_world();
-        require_case(counters(renderer) == after_end && renderer.fxaa_passes == fxaa_after_end,
+        require_case(counters(renderer) == after_end,
                      "Gameplay world was not promoted exactly once");
+        require_case(renderer.fxaa_passes == fxaa_after_end,
+                     "Reduced world was not filtered exactly once");
         // The mech status panel is a zoom view the game draws with the HUD, after the world.
         auto panel = make_scene(Purpose::WorldZoom, false);
         renderer.render(panel, false, false);
@@ -212,31 +294,49 @@ void check_gameplay_world_promotion() {
         require_case(renderer.range_backdrop_releases == backdrop_releases,
                      "Range backdrop images were recreated between frames");
 
-        const auto before_discard = counters(renderer);
-        const auto fxaa_before_discard = renderer.fxaa_passes;
-        renderer.begin_gameplay_world();
-        auto discarded_world = make_scene(Purpose::MainWorld, true);
-        renderer.render(discarded_world, false, false);
-        require_case(renderer.reduced_world_active_for_test(),
-                     "A discarded gameplay frame left the reduced target selected");
-        renderer.reset_gameplay_world();
-        require_case(!renderer.reduced_world_active_for_test() &&
-                     renderer.world_promotions == before_discard.world_promotions &&
-                     renderer.world_phase_promotions == before_discard.world_phase_promotions &&
-                     renderer.other_promotions == before_discard.other_promotions &&
-                     renderer.fxaa_passes == fxaa_before_discard,
-                     "A discarded gameplay frame left the reduced target selected");
-        renderer.begin_gameplay_world();
-        render_world(renderer);
-        renderer.end_gameplay_world();
-        require_case(!renderer.reduced_world_active_for_test() &&
-                     renderer.world_promotions == before_discard.world_promotions + 1 &&
-                     renderer.world_phase_promotions == before_discard.world_phase_promotions + 1 &&
-                     renderer.other_promotions == before_discard.other_promotions,
-                     "Gameplay world was not promoted exactly once");
-        require_case(renderer.fxaa_passes == fxaa_before_discard + 1,
-                     "Reduced world was not filtered exactly once");
-        renderer.reset_gameplay_world();
+        renderer.fetch_resident(backdrop);
+        auto last_completed_color = backdrop.color;
+        for (bool upload_discarded : {false, true}) {
+            // A no-draw LOAD pass preserves the snapshot but leaves the output pair in
+            // attachment layouts. Entry without upload transitions it to transfer sources;
+            // entry with upload leaves those attachments untouched while the reduced pair runs.
+            auto retained_output = make_world_visibility_fixture().first;
+            retained_output.hud = true;
+            renderer.render(retained_output, false, false);
+            const auto before_discard = counters(renderer);
+            const auto fxaa_before_discard = renderer.fxaa_passes;
+            renderer.begin_gameplay_world();
+            auto discarded_world = make_scene(Purpose::MainWorld, true);
+            renderer.render(discarded_world, upload_discarded, false);
+            require_case(renderer.reduced_world_active_for_test(),
+                         "Reduced work did not start before the discard");
+            renderer.reset_gameplay_world();
+            // Read immediately: another draw could conceal corruption of the retained output.
+            renderer.fetch_resident(backdrop);
+            require_case(backdrop.color == last_completed_color,
+                         "A discarded gameplay frame damaged the last completed image");
+            require_case(!renderer.reduced_world_active_for_test() &&
+                         renderer.world_promotions == before_discard.world_promotions &&
+                         renderer.world_phase_promotions == before_discard.world_phase_promotions &&
+                         renderer.other_promotions == before_discard.other_promotions,
+                         "A discarded gameplay frame left the reduced target selected");
+            require_case(renderer.fxaa_passes == fxaa_before_discard,
+                         "Reduced world was not filtered exactly once");
+            renderer.begin_gameplay_world();
+            render_world(renderer);
+            renderer.end_gameplay_world();
+            require_case(!renderer.reduced_world_active_for_test() &&
+                         renderer.world_promotions == before_discard.world_promotions + 1 &&
+                         renderer.world_phase_promotions == before_discard.world_phase_promotions + 1 &&
+                         renderer.other_promotions == before_discard.other_promotions,
+                         "Gameplay world was not promoted exactly once");
+            renderer.fetch_resident(backdrop);
+            require_reference(backdrop.color);
+            require_case(renderer.fxaa_passes == fxaa_before_discard + 1,
+                         "Reduced world was not filtered exactly once");
+            last_completed_color = backdrop.color;
+            renderer.reset_gameplay_world();
+        }
 
         if (!lens_flare) {
             const auto before_early = counters(renderer);
@@ -251,18 +351,22 @@ void check_gameplay_world_promotion() {
             require_case(!renderer.reduced_world_active_for_test() &&
                          renderer.world_promotions == before_early.world_promotions + 1 &&
                          renderer.other_promotions == before_early.other_promotions + 1 &&
-                         renderer.world_phase_promotions == before_early.world_phase_promotions &&
-                         renderer.fxaa_passes == fxaa_before_early,
+                         renderer.world_phase_promotions == before_early.world_phase_promotions,
+                         "Gameplay world was not promoted exactly once");
+            require_case(renderer.fxaa_passes == fxaa_before_early,
                          "FXAA stayed pending after the gameplay world");
             const auto after_early = counters(renderer);
             renderer.end_gameplay_world();
-            require_case(counters(renderer) == after_early &&
-                         renderer.fxaa_passes == fxaa_before_early + 1,
+            require_case(counters(renderer) == after_early,
+                         "Gameplay world was not promoted exactly once");
+            require_case(renderer.fxaa_passes == fxaa_before_early + 1,
                          "FXAA stayed pending after the gameplay world");
             // With no draw, this non-HUD packet can flush pending FXAA but cannot dirty color.
             renderer.render(surface_write, false, false);
             require_case(renderer.fxaa_passes == fxaa_before_early + 1,
                          "FXAA stayed pending after the gameplay world");
+            // This sequence draws only MainWorld, without the zoom or HUD, so its image
+            // cannot be compared with the complete-frame reference above.
             renderer.reset_gameplay_world();
         }
 

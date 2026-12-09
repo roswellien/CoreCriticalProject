@@ -5,6 +5,9 @@ Image worldColor, worldDepth;
 VkFramebuffer worldFramebuffer{};
 unsigned alternate_width{}, alternate_height{};
 bool reduced_world_active{};
+// Preserve the inactive output pair's layout while the reduced pair is active.
+// Entry with discard leaves it untouched; entry with a copy leaves transfer sources.
+bool output_pair_in_attachment_layout_{};
 bool retained_color_warning{};
 enum class ReconstructionStage { normal, shading, coverage };
 ReconstructionStage reconstruction_stage{ReconstructionStage::normal};
@@ -362,7 +365,7 @@ void select_world_target(bool reduced, bool discard,
     return;
   settle();
   const bool discarded_frame = promotion_reason == WorldPromotionReason::discarded_frame;
-  if (!discard || discarded_frame) {
+  if (!discard || (discarded_frame && output_pair_in_attachment_layout_)) {
     check(f.vkResetCommandPool(device, commandPool, 0),
           "reset world transfer pool");
     VkCommandBufferBeginInfo begin{};
@@ -402,20 +405,32 @@ void select_world_target(bool reduced, bool discard,
       blit_img(depthImage.image, rw, rh, worldDepth.image, alternate_width,
                alternate_height, VK_IMAGE_ASPECT_DEPTH_BIT, VK_FILTER_NEAREST);
     }
-    // The ordinary discard path only swaps ownership. A discarded frame
-    // also needs known output layouts, since no upload or replay follows.
-    for (auto [target, aspect] :
-         {std::pair{worldColor.image,
-                    VkImageAspectFlags(VK_IMAGE_ASPECT_COLOR_BIT)},
-          std::pair{worldDepth.image,
-                    VkImageAspectFlags(VK_IMAGE_ASPECT_DEPTH_BIT)}})
-      barrier(target, discard ? VK_IMAGE_LAYOUT_UNDEFINED
-                              : VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+    // A dropped frame must retain the last completed output, including depth.
+    // Unlike a promotion copy, its output images must never be discarded.
+    if (discarded_frame) {
+      barrier(worldColor.image, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
               VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-              discard ? 0 : VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
-              discard ? VK_PIPELINE_STAGE_ALL_COMMANDS_BIT : VK_PIPELINE_STAGE_TRANSFER_BIT,
-              VK_PIPELINE_STAGE_TRANSFER_BIT,
-              aspect);
+              VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
+              VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+              VK_PIPELINE_STAGE_TRANSFER_BIT, VK_IMAGE_ASPECT_COLOR_BIT);
+      barrier(worldDepth.image, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+              VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+              VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
+              VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
+                  VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
+              VK_PIPELINE_STAGE_TRANSFER_BIT, VK_IMAGE_ASPECT_DEPTH_BIT);
+    } else {
+      for (auto [target, aspect] :
+           {std::pair{worldColor.image,
+                      VkImageAspectFlags(VK_IMAGE_ASPECT_COLOR_BIT)},
+            std::pair{worldDepth.image,
+                      VkImageAspectFlags(VK_IMAGE_ASPECT_DEPTH_BIT)}})
+        barrier(target, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
+                VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                aspect);
+    }
     check(f.vkEndCommandBuffer(cmd), "end world transfer");
     check(f.vkResetFences(device, 1, &fence), "reset world transfer fence");
     VkSubmitInfo submit{};
@@ -425,6 +440,8 @@ void select_world_target(bool reduced, bool discard,
     check(f.vkQueueSubmit(queue, 1, &submit, fence), "submit world transfer");
     scene_pending = true;
   }
+  if (reduced)
+    output_pair_in_attachment_layout_ = discard && in_attachment_layout;
   std::swap(colorImage, worldColor);
   std::swap(depthImage, worldDepth);
   std::swap(framebuffer, worldFramebuffer);
