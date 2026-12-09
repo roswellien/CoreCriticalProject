@@ -1560,7 +1560,8 @@ public:
             return true;
         }
         const VkDeviceSize bytes = geometry.vertices.size() * sizeof(ModelVertex) +
-                                   (geometry.indices.size() + geometry.bone_indices.size()) * sizeof(std::uint32_t);
+                                   (geometry.indices.size() + geometry.bone_indices.size()) *
+                                       sizeof(std::uint32_t);
         if (!admit_preload_bytes(bytes))
             return false;
         try {
@@ -1593,9 +1594,11 @@ public:
             memory_barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
             memory_barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
             memory_barrier.dstAccessMask =
-                VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_INDEX_READ_BIT | VK_ACCESS_SHADER_READ_BIT;
+                VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_INDEX_READ_BIT |
+                VK_ACCESS_SHADER_READ_BIT;
             f.vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                                  VK_PIPELINE_STAGE_VERTEX_INPUT_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT, 0, 1,
+                                  VK_PIPELINE_STAGE_VERTEX_INPUT_BIT |
+                                      VK_PIPELINE_STAGE_VERTEX_SHADER_BIT, 0, 1,
                                   &memory_barrier, 0, nullptr, 0, nullptr);
             preload_texture_bytes_ += bytes;
             account_preload_bytes(bytes);
@@ -2196,7 +2199,8 @@ private:
     if (skinRange && skin_bytes > skinRange)
       throw std::runtime_error("Prepared palettes exceed the GPU storage range");
     ensure(skinBuffer, skin_bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, false);
-    std::memcpy(skinBuffer.mapped, skin_bones.data(), skin_bones.size() * sizeof(mw34::skinning::Bone));
+    std::memcpy(skinBuffer.mapped, skin_bones.data(),
+                skin_bones.size() * sizeof(mw34::skinning::Bone));
     bool sunScene = false;
     if (lighting_settings.enabled) {
       if (s.draws.size() > 0xffffffffULL / sunStride)
@@ -2405,7 +2409,8 @@ private:
                               tiledOffsets[id], 1};
           }
           if (draw.model && draw.model->skin)
-            u.skin = {skin_offsets[at], std::uint32_t(draw.model->geometry->vertices.size() * 8), 1, 0};
+            u.skin = {skin_offsets[at],
+                      std::uint32_t(draw.model->geometry->vertices.size() * 8), 1, 0};
           sunUniformIds[at] = uniformRuns.identify(u);
           std::memcpy(static_cast<unsigned char *>(sunBuffer.mapped) +
                           at * sunStride,
@@ -2606,7 +2611,7 @@ private:
       f.vkUpdateDescriptorSets(device, unsigned(w.size()), w.data(), 0, nullptr);
       for (std::size_t at = 0; at < s.draws.size(); ++at) {
         const auto &draw = s.draws[at];
-        if (!draw.model || !draw.model->skin)
+        if (!draw.model || !draw.model->skin || model_skipped_this_frame(draw))
           continue;
         check(f.vkAllocateDescriptorSets(device, &ai, &skin_sets[at]), "skin descriptor set");
         for (auto &write : w)
@@ -2648,10 +2653,12 @@ private:
       mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
       mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
       mb.dstAccessMask =
-          VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_INDEX_READ_BIT | VK_ACCESS_SHADER_READ_BIT;
+          VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_INDEX_READ_BIT |
+          VK_ACCESS_SHADER_READ_BIT;
       f.vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                             VK_PIPELINE_STAGE_VERTEX_INPUT_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT, 0, 1, &mb, 0,
-                             nullptr, 0, nullptr);
+                             VK_PIPELINE_STAGE_VERTEX_INPUT_BIT |
+                                 VK_PIPELINE_STAGE_VERTEX_SHADER_BIT,
+                             0, 1, &mb, 0, nullptr, 0, nullptr);
     }
     {
       mw34::timing::ScopedDuration texture_record_timer(
@@ -4568,8 +4575,10 @@ private:
     } catch (const PreloadAllocationFailure &) {
       // Only render() gets here, and it refuses to run during a preload.
     }
-    const VkDeviceSize model_bytes = VkDeviceSize(g.vertices.size()) * sizeof(ModelVertex) +
-                                     VkDeviceSize(g.indices.size()) * sizeof(std::uint32_t);
+    const VkDeviceSize model_bytes =
+        VkDeviceSize(g.vertices.size()) * sizeof(ModelVertex) +
+        VkDeviceSize(g.indices.size()) * sizeof(std::uint32_t) +
+        VkDeviceSize(g.bone_indices.size()) * sizeof(std::uint32_t);
     note_allocation_failure("model", model_bytes);
     free_unused_resources();
     try {
@@ -7194,7 +7203,8 @@ private:
     if (presentPool)
       f.vkDestroyCommandPool(device, presentPool, nullptr);
     for (Buffer *b : {&upload, &readback, &vertexBuffer, &normalBuffer, &fogBuffer,
-                      &texUpload, &presentUpload, &sunBuffer, &skinBuffer, &effectBuffer, &height_upload})
+                      &texUpload, &presentUpload, &sunBuffer, &skinBuffer,
+                      &effectBuffer, &height_upload})
       if (b->buffer) {
         f.vkDestroyBuffer(device, b->buffer, nullptr);
         release_memory(device, b->memory, nullptr);

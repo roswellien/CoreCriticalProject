@@ -175,6 +175,47 @@ void check_gpu_donor_toes(SDL_Window *window, sdlfe::RendererBackend backend) {
                     "Mixed-bone strict/partial draw used CPU fallback");
         }
     }
+    // Extend play-time VRAM fault coverage to GPU-skinned prepared geometry.
+    // Both allocation attempts fail: descriptor setup must omit this draw too.
+    {
+        using namespace cc_mw3_re::testing;
+        mixed_assets.geometry = "partial";
+        auto skipped = make_check_renderer(window, backend, {}, mixed_assets);
+        skipped->set_viewport(0, 0, 64, 64);
+        mw34::vkscene::PreloadFaultInjection fault{};
+        fault.fail_next_play_model_allocations = 2;
+        fault.injected_result = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+        set_preload_fault_injection(*skipped, fault);
+        prepared_fixture::DonorTree tree("rtoe02", false);
+        const auto frame = [&] {
+            skipped->clear(true, 0, 0, 0);
+            require(skipped->submit_prepared_geometry(tree.context(), {}) ==
+                        cc::geometry::Submission::submitted,
+                    "VRAM-pressure fixture did not submit its skinned draw");
+            std::vector<std::uint32_t> pixels;
+            int width{}, height{};
+            require(skipped->read_back(&pixels, &width, &height) &&
+                        width == 64 && height == 64,
+                    "Skipped skinned model lost its readback extent");
+            return pixels;
+        };
+        const auto omitted = frame();
+        const auto failed_at = scene_render_frame(*skipped);
+        require(omitted != mixed_reference[0] &&
+                    skipped->asset_statistics().geometry_uploads == 0 &&
+                    video_memory_full_log_count(*skipped) == 1,
+                "Skinned model was not omitted after both allocations failed");
+        require(frame() == omitted && skipped->asset_statistics().geometry_uploads == 0,
+                "Skipped skinned model ignored its retry back-off");
+        while (scene_render_frame(*skipped) + 1 < failed_at + 30)
+            frame();
+        same_pixels(frame(), mixed_reference[0]);
+        require(skipped->asset_statistics().geometry_uploads == 1 &&
+                    skipped->asset_statistics().prepared_cpu_fallback_batches == 0 &&
+                    video_memory_full_log_count(*skipped) == 1,
+                "Skipped skinned model did not recover without CPU fallback");
+        std::printf("Skinned VRAM omission/back-off/recovery pass\n");
+    }
     mixed_assets.geometry = "partial";
     auto mixed_renderer = make_check_renderer(window, backend, {}, mixed_assets);
     mixed_renderer->set_viewport(0, 0, 64, 64);

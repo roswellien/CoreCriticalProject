@@ -730,7 +730,8 @@ capture_fixture_prepared(const PreparedBatchDraw &source, int texture) {
   }
   // Prepared batches can carry donor-bone attachment transforms that the
   // native ancestry receipt does not describe. Observe per-view; do not retain.
-  auto receipt=source.batch->donor_indices.empty() ? fixture_source_receipt(texture, 0xffffffffU, false) : nullptr;
+  auto receipt = source.batch->donor_indices.empty()
+      ? fixture_source_receipt(texture, 0xffffffffU, false) : nullptr;
   return fixture_observation(key, triangles, true, std::move(receipt));
 }
 

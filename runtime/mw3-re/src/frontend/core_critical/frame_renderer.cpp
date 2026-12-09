@@ -1316,7 +1316,9 @@ public:
       suppress_model_draws_ = true;
       return;
     }
-    const auto draws = prepared_.draw(context, geometry_mode_ != cc::geometry::Mode::legacy && geometry_mode_ != cc::geometry::Mode::cpu_reference, lab_preview_lighting_);
+    const bool gpu_skinning = geometry_mode_ != cc::geometry::Mode::legacy &&
+                              geometry_mode_ != cc::geometry::Mode::cpu_reference;
+    const auto draws = prepared_.draw(context, gpu_skinning, lab_preview_lighting_);
     if (!draws.replace)
       return;
     if (benchmark_run_ && benchmark_run_->armed())

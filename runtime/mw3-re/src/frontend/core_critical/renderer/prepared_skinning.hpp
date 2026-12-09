@@ -36,6 +36,8 @@ class History {
     void clear() { draws_.clear(); }
     std::shared_ptr<const Palette> retain(std::uintptr_t node, std::uintptr_t batch,
                                           const std::vector<Bone> &bones) {
+        // Node and batch addresses identify history today. Use a stable key
+        // before motion vectors consume previous (addresses can be reused).
         auto &draw = draws_[{node, batch}];
         auto palette = std::make_shared<Palette>();
         palette->current = bones;

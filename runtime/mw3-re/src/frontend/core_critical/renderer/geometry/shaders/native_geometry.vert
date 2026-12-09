@@ -51,7 +51,8 @@ void main() {
     vec4 p = vec4(localPosition, 1.0);
     vec3 camera = vec3(dot(draw.camera0,p), dot(draw.camera1,p), dot(draw.camera2,p));
     worldPosition = vec3(dot(sun.world0,p), dot(sun.world1,p), dot(sun.world2,p));
-    worldNormal = vec3(dot(sun.normal0.xyz,localNormal), dot(sun.normal1.xyz,localNormal), dot(sun.normal2.xyz,localNormal));
+    worldNormal = vec3(dot(sun.normal0.xyz,localNormal), dot(sun.normal1.xyz,localNormal),
+                       dot(sun.normal2.xyz,localNormal));
     shadowPosition = worldPosition;
     // Homogeneous projection avoids division by camera.z, including crossings
     // of the eye plane. Fixed-function clipping owns the resulting triangles.

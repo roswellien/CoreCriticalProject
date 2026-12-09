@@ -16,7 +16,8 @@ submit_prepared_geometry(const ::platform::ModelDrawContext &context,
   }
   if (!prepared_.has_binding(context))
     return cc::geometry::Submission::unsupported;
-  const auto selected = prepared_.draw(context, geometry_mode_ != cc::geometry::Mode::cpu_reference, lab_preview_lighting_);
+  const auto selected = prepared_.draw(
+      context, geometry_mode_ != cc::geometry::Mode::cpu_reference, lab_preview_lighting_);
   if (!selected.replace)
     return cc::geometry::Submission::unsupported;
   ensure_geometry_scene();
@@ -78,11 +79,10 @@ void emit_gpu_prepared(const PreparedBatchDraw &source,
     // This deliberately slow oracle evaluates the same modern fog/material
     // policy and hardware clipping inputs, independently of the GPU stream.
     cc::geometry::Resource reference;
-    reference.vertices = geometry->vertices;
-    for (std::size_t index = 0; index < source.deformed.size(); ++index) {
-      const auto &v = source.deformed[index];
-      reference.vertices[index] = {v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7]};
-    }
+    const auto &vertices = source.cpu_vertices();
+    reference.vertices.reserve(vertices.size());
+    for (const auto &v : vertices)
+      reference.vertices.push_back({v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7]});
     reference.indices.reserve(reference.vertices.size());
     for (std::uint32_t index = 0; index < reference.vertices.size(); ++index)
       reference.indices.push_back(index);

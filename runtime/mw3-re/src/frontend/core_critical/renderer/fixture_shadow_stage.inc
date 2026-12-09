@@ -316,7 +316,8 @@ prepare_fixture_shadows(const Scene &scene, const std::vector<Tex *> &bound,
           for (unsigned row = 0; row < 3; ++row) {
             world[row] = instance.sun_world[row * 4] * local[0] +
                          instance.sun_world[row * 4 + 1] * local[1] +
-                         instance.sun_world[row * 4 + 2] * local[2] + instance.sun_world[row * 4 + 3];
+                         instance.sun_world[row * 4 + 2] * local[2] +
+                         instance.sun_world[row * 4 + 3];
             hash ^= std::bit_cast<std::uint32_t>(world[row]);
             hash *= 0x100000001b3ULL;
           }
@@ -327,24 +328,24 @@ prepare_fixture_shadows(const Scene &scene, const std::vector<Tex *> &bound,
         caster.world = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0};
         key = {0, hash};
       } else {
-      caster.geometry_key = instance.geometry->key;
-      caster.buffer = geometry->second.local.buffer;
-      caster.count = geometry->second.count;
-      caster.world = instance.sun_world;
-      for (const auto &v : instance.geometry->vertices) {
-        mw34::fixture_shadow::Point p{};
-        for (unsigned r = 0; r < 3; ++r)
-          p[r] = caster.world[r * 4] * v.x + caster.world[r * 4 + 1] * v.y +
-                 caster.world[r * 4 + 2] * v.z + caster.world[r * 4 + 3];
-        caster.bounds.add(p);
-      }
-      if (instance.world && draw.shadow_source && draw.shadow_valid) {
-        key = {draw.shadow_source, 0};
-        caster.valid = draw.shadow_valid;
-      } else
-        key = {instance.shadow_source ? instance.shadow_source
-                                      : instance.geometry->key,
-               instance.geometry->key};
+        caster.geometry_key = instance.geometry->key;
+        caster.buffer = geometry->second.local.buffer;
+        caster.count = geometry->second.count;
+        caster.world = instance.sun_world;
+        for (const auto &v : instance.geometry->vertices) {
+          mw34::fixture_shadow::Point p{};
+          for (unsigned r = 0; r < 3; ++r)
+            p[r] = caster.world[r * 4] * v.x + caster.world[r * 4 + 1] * v.y +
+                   caster.world[r * 4 + 2] * v.z + caster.world[r * 4 + 3];
+          caster.bounds.add(p);
+        }
+        if (instance.world && draw.shadow_source && draw.shadow_valid) {
+          key = {draw.shadow_source, 0};
+          caster.valid = draw.shadow_valid;
+        } else
+          key = {instance.shadow_source ? instance.shadow_source
+                                        : instance.geometry->key,
+                 instance.geometry->key};
       }
     } else if (draw.sun_tl) {
       std::uint64_t hash = 0xcbf29ce484222325ULL;

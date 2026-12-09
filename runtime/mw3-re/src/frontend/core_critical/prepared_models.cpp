@@ -652,8 +652,8 @@ PreparedModels::resources_for_assets(const std::vector<std::string> &source_asse
         if (!seen_models.insert(selected).second)
             continue;
 
-        // Mixed-bone models use a per-frame deformation path, so immutable
-        // buffer warmup must not select any batch from those models.
+        // Warmup currently selects only rigid models. Mixed-bone models
+        // upload immutable geometry on first draw and use per-draw palettes.
         const bool mixed_bone_model = selected->mesh.version == 4 &&
             std::any_of(selected->mesh.batches.begin(), selected->mesh.batches.end(),
                         [](const auto &batch) { return !batch.donor_indices.empty(); });

@@ -34,7 +34,8 @@ std::vector<std::array<float, 6>> probe_prepared_skinning(
     std::memcpy(input.mapped, geometry.vertices.data(), vertex_bytes);
     std::memcpy(static_cast<unsigned char *>(input.mapped) + vertex_bytes,
                 geometry.bone_indices.data(), count * sizeof(std::uint32_t));
-    ensure(palette, bones.size() * sizeof(mw34::skinning::Bone), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+    ensure(palette, bones.size() * sizeof(mw34::skinning::Bone),
+           VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
     std::memcpy(palette.mapped, bones.data(), bones.size() * sizeof(mw34::skinning::Bone));
     ensure(output, count * sizeof(std::array<float, 6>), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, false);
     std::array<VkDescriptorSetLayoutBinding, 3> bindings{};
@@ -43,7 +44,8 @@ std::vector<std::array<float, 6>> probe_prepared_skinning(
     VkDescriptorSetLayoutCreateInfo sl{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
     sl.bindingCount = unsigned(bindings.size());
     sl.pBindings = bindings.data();
-    check(f.vkCreateDescriptorSetLayout(device, &sl, nullptr, &set_layout), "skin probe set layout");
+    check(f.vkCreateDescriptorSetLayout(device, &sl, nullptr, &set_layout),
+          "skin probe set layout");
     const VkPushConstantRange push{VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof count};
     VkPipelineLayoutCreateInfo pl{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
     pl.setLayoutCount = 1;

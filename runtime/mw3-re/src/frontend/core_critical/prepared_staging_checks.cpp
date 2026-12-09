@@ -1325,7 +1325,8 @@ void check_prepared_models_donor_toe_admission() {
             std::array<platform::prepared::Vertex, 3> vertices;
             std::array<std::uint32_t, 3> indices;
             std::memcpy(vertices.data(), bytes.data() + vertex_offset, sizeof vertices);
-            std::memcpy(indices.data(), bytes.data() + vertex_offset + sizeof vertices, sizeof indices);
+            std::memcpy(indices.data(), bytes.data() + vertex_offset + sizeof vertices,
+                        sizeof indices);
             for (unsigned i = 0; i < 3; ++i) {
                 vertices[i][0] = float(i) * .07f;
                 vertices[i][3] = .36f;
@@ -1341,7 +1342,8 @@ void check_prepared_models_donor_toe_admission() {
                 std::swap(indices[1], indices[2]);
             }
             std::memcpy(bytes.data() + vertex_offset, vertices.data(), sizeof vertices);
-            std::memcpy(bytes.data() + vertex_offset + sizeof vertices, indices.data(), sizeof indices);
+            std::memcpy(bytes.data() + vertex_offset + sizeof vertices, indices.data(),
+                        sizeof indices);
             write(mesh_path, bytes);
             cc_mw3_re::PreparedModels models(options());
             prepared_fixture::DonorTree tree("rtoe02", false);
@@ -1364,11 +1366,28 @@ void check_prepared_models_donor_toe_admission() {
                 const auto actual = gpu.probe_prepared_skinning(geometry, source.donor_bones);
                 for (std::size_t i = 0; i < actual.size(); ++i)
                     for (unsigned axis = 0; axis < 6; ++axis) {
-                        const float error = std::abs(actual[i][axis] - cpu.batches[0].deformed[i][axis]);
+                        const float error =
+                            std::abs(actual[i][axis] - cpu.batches[0].deformed[i][axis]);
                         maximum_error = std::max(maximum_error, error);
                         require(std::isfinite(actual[i][axis]) && error < 2e-5f,
                                 "GPU mixed-bone position/normal differs from CPU deformation");
                     }
+                // CPU consumers must also accept a GPU-selected lazy palette.
+                auto lazy = source;
+                cc_mw3_re::PreparedDrawCache cache;
+                const auto shared_geometry =
+                    std::make_shared<mw34::vkscene::ModelGeometry>(geometry);
+                const std::array<int, 4> viewport{0, 0, 64, 64};
+                const auto context = tree.context();
+                const auto cached = cache.get(lazy, context, viewport, 64, 64,
+                                              shared_geometry, true);
+                require(cache.statistics().bypasses == 1 && cache.statistics().entries == 0,
+                        "Lazy skinned draw entered the immutable CPU cache");
+                same(*cached, cc_mw3_re::prepare_draw(cpu.batches[0], context, viewport,
+                                                     64, 64, shared_geometry, true));
+                auto uncached = source;
+                same(cc_mw3_re::prepare_draw(uncached, context, viewport, 64, 64,
+                                            shared_geometry, true), *cached);
                 require(source.cpu_vertices() == cpu.batches[0].deformed,
                         "Lazy CPU consumer changed double-precision deformation");
                 auto skin = std::make_shared<mw34::skinning::Palette>();
@@ -1384,8 +1403,9 @@ void check_prepared_models_donor_toe_admission() {
                 const auto shared = cc_mw3_re::testing::packet_byte_breakdown(packet);
                 const auto expected_bytes =
                     instance->geometry->vertices.capacity() * sizeof(mw34::vkscene::ModelVertex) +
-                    instance->geometry->bone_indices.capacity() * sizeof(std::uint32_t) + sizeof(*skin) +
-                    (skin->current.capacity() + skin->previous.capacity()) * sizeof(mw34::skinning::Bone);
+                    instance->geometry->bone_indices.capacity() * sizeof(std::uint32_t) +
+                    sizeof(*skin) + (skin->current.capacity() + skin->previous.capacity()) *
+                                        sizeof(mw34::skinning::Bone);
                 require(single.geometry == expected_bytes && shared.geometry == single.geometry,
                         "Skin palette/index packet accounting omitted or duplicated allocations");
                 const auto palette = history.retain(1, 2, source.donor_bones);

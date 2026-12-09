@@ -9,8 +9,10 @@ layout(push_constant) uniform Count { uint count; } draw;
 void main() {
     uint vertex = gl_GlobalInvocationID.x;
     uint at = vertex * 8u;
-    vec3 p = vec3(uintBitsToFloat(words[at]), uintBitsToFloat(words[at+1]), uintBitsToFloat(words[at+2]));
-    vec3 n = vec3(uintBitsToFloat(words[at+3]), uintBitsToFloat(words[at+4]), uintBitsToFloat(words[at+5]));
+    vec3 p = vec3(uintBitsToFloat(words[at]), uintBitsToFloat(words[at+1]),
+                  uintBitsToFloat(words[at+2]));
+    vec3 n = vec3(uintBitsToFloat(words[at+3]), uintBitsToFloat(words[at+4]),
+                  uintBitsToFloat(words[at+5]));
     skinVertex(bones[words[draw.count * 8u + vertex]], p, n);
     for (uint axis=0; axis<3; ++axis) {
         result[vertex*6u + axis] = p[axis];
