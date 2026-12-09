@@ -1,14 +1,11 @@
 using System.IO;
-using System.Text;
-using System.Text.Json;
 using System.Text.Json.Nodes;
 
 namespace CoreCriticalModStudio.Core;
 
-/// <summary>Owns editable JSON while retaining bytes of documents that were not edited.</summary>
+/// <summary>Owns editable JSON while preserving untouched bytes across saves.</summary>
 public sealed class MechProject
 {
-    private static readonly JsonSerializerOptions SaveOptions = new() { WriteIndented = true };
     private readonly List<ProjectDocument> documents;
 
     public string Folder { get; }
@@ -38,7 +35,11 @@ public sealed class MechProject
             ["layout"] = new JsonObject()
         };
         if (!documents.Any(document => document.Path == Path.Combine(Folder, "studio.json")))
-            documents.Add(new ProjectDocument(Path.Combine(Folder, "studio.json"), Studio, null));
+            documents.Add(new ProjectDocument(
+                Path.Combine(Folder, "studio.json"),
+                "studio.json",
+                Studio,
+                snapshot: null));
     }
 
     public static MechProject Open(string folder) => new(folder);
@@ -115,9 +116,21 @@ public sealed class MechProject
 
     public void Save()
     {
-        // Check every document first; an external edit must not be silently overwritten.
+        // Check every document on disk and prepare every candidate before writing any file,
+        // so an external edit or unsupported structural change in a later document cannot
+        // leave an earlier document partially written.
         foreach (var document in documents) document.CheckUnchangedOnDisk();
-        foreach (var document in documents) document.Save();
+
+        var prepared = new List<(ProjectDocument Document, JsonFieldWriter Candidate)>();
+        foreach (var document in documents)
+        {
+            var candidate = document.PrepareSave();
+            if (candidate is not null)
+                prepared.Add((document, candidate));
+        }
+
+        foreach (var (document, candidate) in prepared)
+            document.WritePrepared(candidate);
     }
 
     private JsonObject? Load(string relative, bool required = false)
@@ -130,40 +143,48 @@ public sealed class MechProject
             return null;
         }
         var bytes = File.ReadAllBytes(path);
-        var text = Encoding.UTF8.GetString(bytes).TrimStart('\uFEFF');
-        var model = JsonNode.Parse(text) as JsonObject
-            ?? throw new InvalidDataException($"{relative} must contain a JSON object.");
-        documents.Add(new ProjectDocument(path, model, bytes));
+        var snapshot = JsonFieldWriter.Parse(bytes, relative);
+        var model = snapshot.CreateEditableModel();
+        documents.Add(new ProjectDocument(path, relative, model, snapshot));
         return model;
     }
 
-    private sealed class ProjectDocument(string path, JsonObject model, byte[]? originalBytes)
+    private sealed class ProjectDocument(
+        string path,
+        string relativePath,
+        JsonObject model,
+        JsonFieldWriter? snapshot)
     {
         public string Path { get; } = path;
-        private JsonNode savedModel = model.DeepClone();
-        private byte[]? savedBytes = originalBytes;
+        // Holds the immutable on-disk bytes, spans and baseline model; null until a new
+        // studio.json is written for the first time.
+        private JsonFieldWriter? savedSnapshot = snapshot;
 
         public void CheckUnchangedOnDisk()
         {
-            bool unchanged = savedBytes is null
+            bool unchanged = savedSnapshot is null
                 ? !File.Exists(Path)
-                : File.Exists(Path) && File.ReadAllBytes(Path).AsSpan().SequenceEqual(savedBytes);
+                : File.Exists(Path) && savedSnapshot.Matches(File.ReadAllBytes(Path));
             if (!unchanged)
                 throw new IOException($"{Path} changed on disk. Reopen the project before saving.");
         }
 
-        public void Save()
+        public JsonFieldWriter? PrepareSave()
         {
-            if (savedBytes is not null && JsonNode.DeepEquals(model, savedModel)) return;
-            var bytes = Encoding.UTF8.GetBytes(model.ToJsonString(SaveOptions) + "\n");
+            if (savedSnapshot is null)
+                return JsonFieldWriter.CreateNew(model, relativePath);
+            return savedSnapshot.Prepare(model, relativePath);
+        }
+
+        public void WritePrepared(JsonFieldWriter candidate)
+        {
             var temporary = Path + "." + Guid.NewGuid().ToString("N") + ".tmp";
             try
             {
-                File.WriteAllBytes(temporary, bytes);
+                candidate.WriteTo(temporary);
                 if (File.Exists(Path)) File.Replace(temporary, Path, null);
                 else File.Move(temporary, Path);
-                savedBytes = bytes;
-                savedModel = model.DeepClone();
+                savedSnapshot = candidate;
             }
             finally
             {

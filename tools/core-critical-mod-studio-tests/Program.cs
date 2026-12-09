@@ -71,6 +71,180 @@ string Folder(string name)
 
 void ProjectRoundTrip()
 {
+    var failures = new List<string>();
+    var cases = new List<(string Name, string Before, string After, Action<MechProject> Edit)>();
+    const string authored = """{"version":1,"lods":[{"source":"first.glb","parts":{"Torso":{"bone":"Pelvis","visibility":[1, 2]}}},{}],"model":"authored","axis":"+X","escaped":"\u0041\/B","number":1e+02,"future":{"keep":42}}""";
+    cases.Add(("scalar", authored, authored.Replace("first.glb", "second.glb"),
+        project => project.Lod(0)["source"] = "second.glb"));
+    cases.Add(("bone", authored, authored.Replace("\"Pelvis\"", "\"Torso_Twist\""),
+        project => project.Lod(0)["parts"]!["Torso"]!["bone"] = "Torso_Twist"));
+    cases.Add(("bone-addition", authored.Replace("\"bone\":\"Pelvis\",", ""),
+        authored.Replace("\"bone\":\"Pelvis\",\"visibility\":[1, 2]",
+            "\"visibility\":[1, 2],\"bone\":\"Pelvis\""),
+        project => project.Lod(0)["parts"]!["Torso"]!["bone"] = "Pelvis"));
+    cases.Add(("nested-addition", authored,
+        authored.Replace("[1, 2]}}", "[1, 2]},\"Arm\":{\"bone\":\"Upperarm_Left\"}}"),
+        project => project.Lod(0)["parts"]!["Arm"] = new JsonObject
+        {
+            ["bone"] = "Upperarm_Left"
+        }));
+    cases.Add(("empty-object-addition", authored,
+        authored.Replace("},{}]", "},{\"parts\":{\"Arm\":{\"bone\":\"Upperarm_Left\"}}}]"),
+        project => project.Lod(1)["parts"] = new JsonObject
+        {
+            ["Arm"] = new JsonObject { ["bone"] = "Upperarm_Left" }
+        }));
+    cases.Add(("array-entry", authored, authored.Replace("[1, 2]", "[1, 3]"),
+        project => project.Lod(0)["parts"]!["Torso"]!["visibility"]![1] = 3));
+    cases.Add(("relaxed-string", authored, authored.Replace("\"authored\"", "\"+Y\""),
+        project => project.Project["model"] = "+Y"));
+    cases.Add(("escaped-name", authored,
+        authored.Replace("\"keep\":42", "\"keep\":42,\"a\\\"/骨\":\"+X\""),
+        project => project.Project["future"]!["a\"/骨"] = "+X"));
+    cases.Add(("multiple-edits", authored,
+        authored.Replace("\"Pelvis\"", "\"Torso_Twist\"")
+            .Replace("\"authored\"", "\"changed\"")
+            .Replace("\"keep\":42", "\"keep\":42,\"extra\":true"),
+        project =>
+        {
+            project.Lod(0)["parts"]!["Torso"]!["bone"] = "Torso_Twist";
+            project.Project["model"] = "changed";
+            project.Project["future"]!["extra"] = true;
+        }));
+    cases.Add(("edit-revert", authored, authored, project =>
+    {
+        project.Project["model"] = "temporary";
+        project.Project["model"] = "authored";
+    }));
+
+    // Removing first, middle, last, adjacent or all members exercises comma ownership.
+    foreach (var removal in new[]
+    {
+        (Names: new[] { "a" }, Expected: "{  \"b\":2, \"c\":3 }"),
+        (Names: new[] { "b" }, Expected: "{ \"a\":1,  \"c\":3 }"),
+        (Names: new[] { "c" }, Expected: "{ \"a\":1, \"b\":2  }"),
+        (Names: new[] { "a", "b" }, Expected: "{   \"c\":3 }"),
+        (Names: new[] { "b", "c" }, Expected: "{ \"a\":1   }"),
+        (Names: new[] { "a", "b", "c" }, Expected: "{    }")
+    })
+    {
+        string before = authored.Replace("{\"keep\":42}", "{ \"a\":1, \"b\":2, \"c\":3 }");
+        string after = authored.Replace("{\"keep\":42}", removal.Expected);
+        cases.Add(("remove-" + string.Join("-", removal.Names), before, after, project =>
+        {
+            foreach (var name in removal.Names) ((JsonObject)project.Project["future"]!).Remove(name);
+        }));
+    }
+    string selectors = authored.Replace("\"parts\":", "\"collection\":\"Close\",\"armature\":\"Rig\",\"armature_world\":[],\"parts\":");
+    cases.Add(("selectors", selectors, authored,
+        project => MechProject.RemoveBlenderSelectorsUnlessBlend(project.Lod(0), "first.glb")));
+    cases.Add(("remove-and-add", authored,
+        authored.Replace("\"keep\":42", "\"replacement\":\"+X\""), project =>
+        {
+            ((JsonObject)project.Project["future"]!).Remove("keep");
+            project.Project["future"]!["replacement"] = "+X";
+        }));
+
+    foreach (bool bom in new[] { false, true })
+    foreach (string newline in new[] { "\n", "\r\n" })
+    foreach (var scenario in cases)
+    {
+        RunScenario($"{scenario.Name}-{bom}-{newline.Length}", () =>
+        {
+            var caseFolder = Folder($"bytes-{scenario.Name}-{bom}-{newline.Length}");
+            string Decorate(string text) => text.Insert(1, newline) + newline + " \t";
+            byte[] Encode(string text) => (bom ? Encoding.UTF8.GetPreamble() : Array.Empty<byte>())
+                .Concat(Encoding.UTF8.GetBytes(Decorate(text))).ToArray();
+            var projectPath = Path.Combine(caseFolder, "project.json");
+            File.WriteAllBytes(projectPath, Encode(scenario.Before));
+            Directory.CreateDirectory(Path.Combine(caseFolder, "source", "payload"));
+            var manifests = new[] { "source/mech-source.json", "source/payload/pack.json" };
+            foreach (var manifest in manifests)
+                File.WriteAllBytes(Path.Combine(caseFolder, manifest), Encode("{\"unknown\":1e+02}"));
+            var edited = MechProject.Open(caseFolder);
+            scenario.Edit(edited);
+            edited.Save();
+            Require(Encode(scenario.After).SequenceEqual(File.ReadAllBytes(projectPath)),
+                $"{scenario.Name} did not preserve exact untouched bytes.");
+            edited.Save();
+            Require(Encode(scenario.After).SequenceEqual(File.ReadAllBytes(projectPath)),
+                "A repeated save changed bytes.");
+            var next = edited;
+            next.Project["model"] = "later";
+            next.Save();
+            Require(Encode(scenario.After.Replace("\"model\":\"authored\"", "\"model\":\"later\"")
+                    .Replace("\"model\":\"changed\"", "\"model\":\"later\"")
+                    .Replace("\"model\":\"+Y\"", "\"model\":\"later\""))
+                .SequenceEqual(File.ReadAllBytes(projectPath)), "Reopened spans were stale.");
+            var savedBytes = File.ReadAllBytes(projectPath);
+            MechProject.Open(caseFolder).Save();
+            Require(savedBytes.SequenceEqual(File.ReadAllBytes(projectPath)),
+                "Reopening and saving changed bytes.");
+            foreach (var manifest in manifests)
+                Require(Encode("{\"unknown\":1e+02}").SequenceEqual(
+                    File.ReadAllBytes(Path.Combine(caseFolder, manifest))),
+                    $"{scenario.Name} changed {manifest}.");
+        });
+    }
+
+    foreach (var rejection in new (string Name, Action<MechProject> Edit)[]
+    {
+        ("object-array", project => project.Project["future"] = new JsonArray()),
+        ("object-scalar", project => project.Project["future"] = 1),
+        ("array-object", project => project.Lod(0)["parts"]!["Torso"]!["visibility"] = new JsonObject()),
+        ("array-scalar", project => project.Lod(0)["parts"]!["Torso"]!["visibility"] = null),
+        ("scalar-object", project => project.Project["model"] = new JsonObject()),
+        ("scalar-array", project => project.Project["model"] = new JsonArray()),
+        ("array-growth", project => ((JsonArray)project.Lod(0)["parts"]!["Torso"]!["visibility"]!).Add(3)),
+        ("array-shrink", project => ((JsonArray)project.Lod(0)["parts"]!["Torso"]!["visibility"]!).RemoveAt(0)),
+        // A later invalid document must prevent an earlier valid edit being written.
+        ("later-document", project => project.Studio["camera"] = new JsonArray())
+    })
+    {
+        RunScenario(rejection.Name, () =>
+        {
+            var rejectedFolder = Folder("reject-" + rejection.Name);
+            var projectPath = Path.Combine(rejectedFolder, "project.json");
+            File.WriteAllText(projectPath, authored);
+            var edited = MechProject.Open(rejectedFolder);
+            edited.Save();
+            var studioPath = Path.Combine(rejectedFolder, "studio.json");
+            var studioBytes = File.ReadAllBytes(studioPath);
+            edited.Project["axis"] = "+Y";
+            rejection.Edit(edited);
+            Expect<InvalidDataException>(edited.Save);
+            Require(File.ReadAllText(projectPath) == authored
+                && studioBytes.SequenceEqual(File.ReadAllBytes(studioPath))
+                && !Directory.GetFiles(rejectedFolder, "*.tmp").Any(),
+                "A refused structural edit wrote a file.");
+        });
+    }
+    foreach (string duplicate in new[]
+    {
+        authored.Replace("\"version\":1", "\"version\":1,\"version\":1"),
+        authored.Replace("\"keep\":42", "\"keep\":42,\"k\\u0065ep\":43"),
+        authored.Replace("\"bone\":\"Pelvis\"", "\"bone\":\"Pelvis\",\"bone\":\"Torso\"")
+    })
+    {
+        RunScenario("duplicate-key", () =>
+        {
+            var duplicateFolder = Folder("duplicate-" + Guid.NewGuid().ToString("N"));
+            var projectPath = Path.Combine(duplicateFolder, "project.json");
+            File.WriteAllText(projectPath, duplicate);
+            Expect<InvalidDataException>(() => MechProject.Open(duplicateFolder));
+            Require(File.ReadAllText(projectPath) == duplicate
+                && Directory.GetFiles(duplicateFolder).Length == 1,
+                "Duplicate-key rejection wrote a file.");
+        });
+    }
+    if (failures.Count != 0) throw new InvalidOperationException(string.Join(Environment.NewLine, failures));
+
+    void RunScenario(string name, Action action)
+    {
+        try { action(); }
+        catch (Exception error) { failures.Add($"{name}: {error.Message}"); }
+    }
+
     var folder = Folder("round-trip");
     string[] paths = ["project.json", "source/mech-source.json", "source/payload/pack.json"];
     string[] texts =
