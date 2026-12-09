@@ -2634,6 +2634,46 @@ void text_checks(const char* fonts) {
   static_cast<uint16_t*>(image->pixels)[0] = 0;
   require(!host.hud_text_image(image, 3, 0xf81f),
           "Stale text replaced externally changed native pixels");
+  {
+    // #962: a shadowed font draws its shadow one native pixel down and right (here red), then the
+    // text (green). At density 3 the HD shadow must sit one output pixel from the text, not three.
+    auto* shadowed = host.image_new(64, 32);
+    shadowed->flags |= zimg::kAlpha;
+    std::fill_n(static_cast<uint16_t*>(shadowed->pixels), 64 * 32, uint16_t(0xf81f));
+    const auto shadowed_dc = host.image_dc(shadowed);
+    host.SelectObject(shadowed_dc, font);
+    host.SetBkMode(shadowed_dc, 1);
+    ztwod::Rect shadow_rect{5, 5, 41, 25}, text_rect{4, 4, 40, 24};
+    host.SetTextColor(shadowed_dc, 0x0000ff);
+    host.DrawTextA(shadowed_dc, "MW3", -1, &shadow_rect, 0);
+    host.SetTextColor(shadowed_dc, 0x00ff00);
+    host.DrawTextA(shadowed_dc, "MW3", -1, &text_rect, 0);
+    const auto hd = host.hud_text_image(shadowed, 3, 0xf81f);
+    require(hd && hd->width == 192 && hd->height == 96, "Shadowed HUD text was not rasterized");
+    // The furthest right and down each colour reaches where it is the stronger one.
+    int text_right = -1, text_bottom = -1, shadow_right = -1, shadow_bottom = -1;
+    for (int y = 0; y < 96; ++y)
+      for (int x = 0; x < 192; ++x) {
+        const uint32_t pixel = hd->pixels[size_t(y) * 192 + x];
+        const unsigned red = pixel & 255, green = (pixel >> 8) & 255, alpha = pixel >> 24;
+        if (alpha < 128) continue;
+        if (green > red) {
+          text_right = std::max(text_right, x);
+          text_bottom = std::max(text_bottom, y);
+        }
+        if (red > green) {
+          shadow_right = std::max(shadow_right, x);
+          shadow_bottom = std::max(shadow_bottom, y);
+        }
+      }
+    if (shadow_right - text_right != 1 || shadow_bottom - text_bottom != 1)
+      std::fprintf(stderr, "HD shadow reaches %d,%d; text reaches %d,%d\n", shadow_right,
+                   shadow_bottom, text_right, text_bottom);
+    require(text_right >= 0 && shadow_right - text_right == 1 && shadow_bottom - text_bottom == 1,
+            "HD text shadow was not drawn one output pixel from its text");
+    host.DeleteDC(shadowed_dc);
+    host.texture_free(shadowed);
+  }
   host.DeleteDC(dc);
   host.DeleteObject(font);
   host.texture_free(image);

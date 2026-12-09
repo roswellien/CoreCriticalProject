@@ -1718,3 +1718,22 @@ line fidelity, off-clip/empty-core rejection, joined polylines and per-segment
 fallback, stroke/pixel mixing, frame budget decline/reset, FP state
 preservation, and CPU canvas/coverage identity; live rendering and
 output-resolution captures need separate validation.
+
+## 30. HD text shadows one output pixel from the text (issue #962)
+
+A shadowed font (fonts.zrd `shadow`, the gauge labels' `gauge_shadow`) draws
+its text twice through `FontText::render`: first the shadow, one native pixel
+off (normally down and right), then the text itself. The HD text renderer
+(`SdlTwodHost::hud_text_image`) used to scale that offset along with the text,
+so at 1280x960 the shadow sat two output pixels away and more at higher
+resolutions. Against the thinner HD strokes it read as a dark ghost copy
+rather than an outline.
+
+`hud_text_image` now pairs each shadow line with its text line and draws the
+shadow one output pixel from it, in the original direction. A shadow line is
+an earlier recorded line with the same string and font, another colour, and an
+offset of at most one native pixel each way. Its partner is the nearest later
+such line, because multi-line text draws all its shadow lines first. The
+shadow's clip moves with it. The 640x480 canvas, the Original HUD and unpaired
+text are unchanged. `mw3hud_checks --fonts DIR` checks that the shadow reaches
+exactly one output pixel past the text at density 3.
