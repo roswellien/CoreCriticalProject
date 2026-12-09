@@ -181,6 +181,8 @@ bool is_device_fault_owner(VulkanFrameRenderer &renderer);
 bool device_fault_enabled(VulkanFrameRenderer &renderer);
 bool any_device_fault_owner();
 std::uint64_t scene_render_frame(VulkanFrameRenderer &renderer);
+// #881: skinning palette bones the last frame uploaded, counting the identity bone at index 0.
+std::size_t frame_skin_palette_bones(VulkanFrameRenderer &renderer);
 void free_unused_model_buffers(VulkanFrameRenderer &renderer, std::uint64_t min_age_frames);
 void free_unused_textures(VulkanFrameRenderer &renderer, std::uint64_t min_age_frames);
 // True while a texture the renderer freed waits for a frame to bring its pixels.

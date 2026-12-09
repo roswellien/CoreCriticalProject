@@ -4429,6 +4429,9 @@ bool any_device_fault_owner() { return vk::Renderer::device_fault_owner_for_test
 std::uint64_t scene_render_frame(VulkanFrameRenderer &renderer) {
   return preload_impl(renderer).backend_for_test().render_frame();
 }
+std::size_t frame_skin_palette_bones(VulkanFrameRenderer &renderer) {
+  return preload_impl(renderer).backend_for_test().frame_skin_bones();
+}
 void free_unused_model_buffers(VulkanFrameRenderer &renderer, std::uint64_t min_age_frames) {
   preload_impl(renderer).backend_for_test().free_unused_model_buffers_for_test(min_age_frames);
 }
