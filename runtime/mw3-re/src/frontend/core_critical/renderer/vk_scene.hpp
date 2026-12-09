@@ -1307,7 +1307,7 @@ public:
   mw34::display::Samples sample_grid() const {
     return {quality_settings.samples_x, quality_settings.samples_y};
   }
-  enum class WorldPromotionReason { world_phase, other };
+  enum class WorldPromotionReason { world_phase, other, discarded_frame };
   void begin_gameplay_world() {
     if (world_scale_percent() < 100)
       reduced_world_phase_ = ReducedWorldPhase::world;
@@ -1319,8 +1319,9 @@ public:
   }
   void end_gameplay_world() {
     if (reduced_world_phase_ == ReducedWorldPhase::world) {
+      // An early promotion can leave FXAA pending on the output pair.
       // Flare-on FXAA stays with the gameplay phase transition below.
-      if (reduced_world_active && !legacy_world_reconstruction_for_test_)
+      if (!legacy_world_reconstruction_for_test_)
         finish_world(WorldPromotionReason::world_phase);
       reduced_world_phase_ = ReducedWorldPhase::after;
     }
@@ -1330,10 +1331,26 @@ public:
     finish_world();
   }
   void reset_gameplay_world() noexcept {
+    // Discarded frames may never reach end_gameplay_world. Return ownership
+    // without presenting their reduced contents or filtering them later.
+    if (worldColor.image &&
+        (reduced_world_active || reduced_world_phase_ == ReducedWorldPhase::world)) {
+      try {
+        select_world_target(false, true, WorldPromotionReason::discarded_frame);
+      } catch (const std::exception &error) {
+        MW3_LOG(E, "Could not reset discarded gameplay world: %s\n", error.what());
+      } catch (...) {
+        MW3_LOG(E, "Could not reset discarded gameplay world\n");
+      }
+      quality_world_dirty = false;
+      // Completed frames retain this marker until presentation counts them.
+      frame_has_reduced_world = false;
+    }
     reduced_world_phase_ = ReducedWorldPhase::outside;
     gameplay_phase_ = GameplayPhase::implicit;
     reset_zoom_flare_depth();
   }
+  bool reduced_world_active_for_test() const noexcept { return reduced_world_active; }
   // Called before the performance overlay/presentation if no HUD followed the
   // world.
   void finish_world(WorldPromotionReason promotion_reason = WorldPromotionReason::other) {

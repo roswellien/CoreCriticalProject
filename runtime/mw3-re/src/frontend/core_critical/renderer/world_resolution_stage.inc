@@ -361,53 +361,60 @@ void select_world_target(bool reduced, bool discard,
   if (!worldColor.image || reduced == reduced_world_active)
     return;
   settle();
-  if (!discard) {
+  const bool discarded_frame = promotion_reason == WorldPromotionReason::discarded_frame;
+  if (!discard || discarded_frame) {
     check(f.vkResetCommandPool(device, commandPool, 0),
           "reset world transfer pool");
     VkCommandBufferBeginInfo begin{};
     begin.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
     begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     check(f.vkBeginCommandBuffer(cmd, &begin), "begin world transfer");
-    const auto source_color_layout =
-        in_attachment_layout ? VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL
-                             : VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
-    const auto source_depth_layout =
-        in_attachment_layout ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL
-                             : VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
-    barrier(colorImage.image, source_color_layout,
-            VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-            in_attachment_layout ? VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT
-                                 : VK_ACCESS_TRANSFER_READ_BIT,
-            VK_ACCESS_TRANSFER_READ_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
-            VK_PIPELINE_STAGE_TRANSFER_BIT, VK_IMAGE_ASPECT_COLOR_BIT);
-    barrier(depthImage.image, source_depth_layout,
-            VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-            in_attachment_layout ? VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT
-                                 : VK_ACCESS_TRANSFER_READ_BIT,
-            VK_ACCESS_TRANSFER_READ_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
-            VK_PIPELINE_STAGE_TRANSFER_BIT, VK_IMAGE_ASPECT_DEPTH_BIT);
-    for (auto [target, aspect] :
-         {std::pair{worldColor.image,
-                    VkImageAspectFlags(VK_IMAGE_ASPECT_COLOR_BIT)},
-          std::pair{worldDepth.image,
-                    VkImageAspectFlags(VK_IMAGE_ASPECT_DEPTH_BIT)}})
-      barrier(target, VK_IMAGE_LAYOUT_UNDEFINED,
-              VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0,
-              VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
-              VK_PIPELINE_STAGE_TRANSFER_BIT, aspect);
-    blit_img(colorImage.image, rw, rh, worldColor.image, alternate_width,
-             alternate_height, VK_IMAGE_ASPECT_COLOR_BIT, VK_FILTER_LINEAR);
-    blit_img(depthImage.image, rw, rh, worldDepth.image, alternate_width,
-             alternate_height, VK_IMAGE_ASPECT_DEPTH_BIT, VK_FILTER_NEAREST);
-    for (auto [target, aspect] :
-         {std::pair{worldColor.image,
-                    VkImageAspectFlags(VK_IMAGE_ASPECT_COLOR_BIT)},
-          std::pair{worldDepth.image,
-                    VkImageAspectFlags(VK_IMAGE_ASPECT_DEPTH_BIT)}})
-      barrier(target, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+    if (!discard) {
+      const auto source_color_layout =
+          in_attachment_layout ? VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL
+                               : VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+      const auto source_depth_layout =
+          in_attachment_layout ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL
+                               : VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+      barrier(colorImage.image, source_color_layout,
               VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-              VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
-              VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+              in_attachment_layout ? VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT
+                                   : VK_ACCESS_TRANSFER_READ_BIT,
+              VK_ACCESS_TRANSFER_READ_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+              VK_PIPELINE_STAGE_TRANSFER_BIT, VK_IMAGE_ASPECT_COLOR_BIT);
+      barrier(depthImage.image, source_depth_layout,
+              VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+              in_attachment_layout ? VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT
+                                   : VK_ACCESS_TRANSFER_READ_BIT,
+              VK_ACCESS_TRANSFER_READ_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+              VK_PIPELINE_STAGE_TRANSFER_BIT, VK_IMAGE_ASPECT_DEPTH_BIT);
+      for (auto [target, aspect] :
+           {std::pair{worldColor.image,
+                      VkImageAspectFlags(VK_IMAGE_ASPECT_COLOR_BIT)},
+            std::pair{worldDepth.image,
+                      VkImageAspectFlags(VK_IMAGE_ASPECT_DEPTH_BIT)}})
+        barrier(target, VK_IMAGE_LAYOUT_UNDEFINED,
+                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0,
+                VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                VK_PIPELINE_STAGE_TRANSFER_BIT, aspect);
+      blit_img(colorImage.image, rw, rh, worldColor.image, alternate_width,
+               alternate_height, VK_IMAGE_ASPECT_COLOR_BIT, VK_FILTER_LINEAR);
+      blit_img(depthImage.image, rw, rh, worldDepth.image, alternate_width,
+               alternate_height, VK_IMAGE_ASPECT_DEPTH_BIT, VK_FILTER_NEAREST);
+    }
+    // The ordinary discard path only swaps ownership. A discarded frame
+    // also needs known output layouts, since no upload or replay follows.
+    for (auto [target, aspect] :
+         {std::pair{worldColor.image,
+                    VkImageAspectFlags(VK_IMAGE_ASPECT_COLOR_BIT)},
+          std::pair{worldDepth.image,
+                    VkImageAspectFlags(VK_IMAGE_ASPECT_DEPTH_BIT)}})
+      barrier(target, discard ? VK_IMAGE_LAYOUT_UNDEFINED
+                              : VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+              VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+              discard ? 0 : VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
+              discard ? VK_PIPELINE_STAGE_ALL_COMMANDS_BIT : VK_PIPELINE_STAGE_TRANSFER_BIT,
+              VK_PIPELINE_STAGE_TRANSFER_BIT,
               aspect);
     check(f.vkEndCommandBuffer(cmd), "end world transfer");
     check(f.vkResetFences(device, 1, &fence), "reset world transfer fence");
@@ -426,7 +433,7 @@ void select_world_target(bool reduced, bool discard,
   scale_x = float(rw) / float(width);
   in_attachment_layout = false;
   reduced_world_active = reduced;
-  if (!reduced) {
+  if (!reduced && !discarded_frame) {
     ++world_promotions;
     if (promotion_reason == WorldPromotionReason::world_phase)
       ++world_phase_promotions;

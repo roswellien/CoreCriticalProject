@@ -156,8 +156,8 @@ bool copy_zoom_backdrop(const Scene &scene, bool upload) {
         select_world_target(false, false);
     settle();
     const auto rect = scaled(r);
-    // A nonempty guest scissor can collapse when both edges round to one pixel.
-    if (copy_reduced_world && (!rect.extent.width || !rect.extent.height))
+    // Any scaled scissor can collapse; Vulkan image copies require nonzero extents.
+    if (!rect.extent.width || !rect.extent.height)
         return false;
     ensure_range_backdrop(1, false);
     auto &sky = range_backdrops()[1];
