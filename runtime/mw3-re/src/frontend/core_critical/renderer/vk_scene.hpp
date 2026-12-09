@@ -1810,6 +1810,8 @@ public:
     settle();
     retire_height_images();
     ++render_frame_;
+    // Reset first so a frame that returns before the palette upload reports none.
+    frame_skin_bones_ = 0;
     // Stamp before any part of this frame can free (range backdrop captures
     // render first); its captures and batches reuse this scene's resources.
     mark_used_this_frame(s);
@@ -4103,7 +4105,8 @@ private:
   // Play-time video memory figures (#496), logged once and then at most once a minute.
   std::chrono::steady_clock::time_point video_memory_full_logged_at_{};
   std::size_t video_memory_full_log_count_{};
-  // Palette bones uploaded by the last render(), including the identity bone at index 0.
+  // Palette bones uploaded by the last scene render, including the identity bone at index 0.
+  // A reconstructed world renders in batches; this holds the last batch's count.
   std::size_t frame_skin_bones_{};
 #include "fixture_shadow_stage.inc"
   Image colorImage, depthImage;
