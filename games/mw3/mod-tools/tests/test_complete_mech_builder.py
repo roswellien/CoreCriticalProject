@@ -680,13 +680,12 @@ class CompleteMechBuilderTests(unittest.TestCase):
                     elif case == "rotated-lateral-calf":
                         # Half turn about Z on lthigh: r00 = r11 = -1, r22 = 1, the
                         # other rotation entries 0, the r3x entries the translation.
-                        matrix = dict(
-                            zip(
-                                ("r00", "r01", "r02", "r10", "r11", "r12",
-                                 "r20", "r21", "r22", "r30", "r31", "r32"),
-                                (-1, 0, 0, 0, -1, 0, 0, 0, 1, -1, -0.6, 0),
-                            )
-                        )
+                        matrix = {
+                            "r00": -1, "r01": 0, "r02": 0,
+                            "r10": 0, "r11": -1, "r12": 0,
+                            "r20": 0, "r21": 0, "r22": 1,
+                            "r30": -1, "r31": -0.6, "r32": 0,
+                        }  # fmt: skip
                         thigh = nodes[indices["lthigh"]]
                         thigh["data"]["Object3d"]["transform"] = {"Matrix": matrix}
                         transform = foot["data"]["Object3d"]["transform"]
