@@ -579,8 +579,8 @@ class StudioBridgeConvertTests(unittest.TestCase):
         self.assertEqual(exit_code, 0, payload)
         self.assertEqual(set(payload), {"ok", "output", "report"})
         self.assertTrue(payload["ok"])
-        self.assertEqual(payload["output"], str(output.resolve()))
-        self.assertEqual(payload["report"], str((output / "report.json").resolve()))
+        self.assertEqual(payload["output"], str(output.absolute()))
+        self.assertEqual(payload["report"], str((output / "report.json").absolute()))
         self.assertTrue((output / "report.json").is_file())
 
         published = sorted(path.name for path in output.iterdir())
@@ -780,7 +780,7 @@ class StudioBridgeConvertTests(unittest.TestCase):
                 self.assertEqual(bridge_ok, expected_ok)
                 if expected_ok:
                     self.assertEqual(set(payload), {"ok", "output", "report"})
-                    self.assertEqual(payload["output"], str(output.resolve()))
+                    self.assertEqual(payload["output"], str(output.absolute()))
                     self.assertTrue((output / "report.json").is_file())
                 else:
                     self.assertEqual(set(payload), {"ok", "context", "message"})
