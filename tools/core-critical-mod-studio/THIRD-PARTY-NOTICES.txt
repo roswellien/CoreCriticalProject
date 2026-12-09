@@ -34,6 +34,12 @@ Copyright (c) .NET Foundation and Contributors
 License: MIT
 Source: https://github.com/dotnet/runtime
 
+Microsoft.CodeAnalysis.Common and Microsoft.CodeAnalysis.CSharp 4.11.0
+(dependencies of HelixToolkit.SharpDX)
+Copyright (c) .NET Foundation and Contributors
+License: MIT
+Source: https://github.com/dotnet/roslyn
+
 Exact dependency versions and integrity hashes are in packages.lock.json.
 The MIT license below applies to each component listed above, with its
 respective copyright notice.
