@@ -43,22 +43,33 @@
                         <input id="units" type="number" min="0" step="any" value="1"
                     /></label>
                 </div>
-                <h2>Weapon markers</h2>
+                <h2>Firepoints and headlights</h2>
                 <div class="toolbar">
-                    <button id="add">Add marker</button><button id="move">Move on model</button>
+                    <button id="add">Add firepoint marker</button>
+                    <button id="add-headlight">Add headlight</button>
+                    <button id="move">Move on model</button>
                 </div>
                 <label class="marker-list"
                     >Select a marker
                     <select id="markers" size="5"></select
                 ></label>
                 <label>Name <input id="label" maxlength="120" /></label>
-                <label
+                <label id="firepoint-field"
                     >MW3 firepoint <input id="firepoint" maxlength="11" placeholder="firepoint01"
                 /></label>
                 <div class="fields">
                     <label>X <input id="x" type="number" step="any" /></label>
                     <label>Y <input id="y" type="number" step="any" /></label>
                     <label>Z <input id="z" type="number" step="any" /></label>
+                </div>
+                <div id="headlight-fields" hidden>
+                    <button id="aim-headlight">Aim on model</button>
+                    <div class="fields">
+                        <label>Aim X <input id="aim-x" type="number" step="any" /></label>
+                        <label>Aim Y <input id="aim-y" type="number" step="any" /></label>
+                        <label>Aim Z <input id="aim-z" type="number" step="any" /></label>
+                    </div>
+                    <button id="apply-aim">Apply aim</button>
                 </div>
                 <label>Mesh path <input id="node" readonly /></label>
                 <button id="remove">Delete marker</button>
@@ -68,6 +79,7 @@
                     /></label>
                     <button id="save">Save markers</button>
                     <button id="export-mw3">Export MW3 bindings</button>
+                    <button id="export-headlights">Export headlights</button>
                 </div>
             </aside>
         </main>

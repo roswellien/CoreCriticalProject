@@ -195,3 +195,40 @@ test("model size limit includes the boundary", async () => {
     assert.equal(read, true);
     assert.match(messages.at(-1), /test read reached/);
 });
+
+const headlightDraftContext = vm.createContext({});
+vm.runInContext(fs.readFileSync(path.join(__dirname, "../draft.js"), "utf8"), headlightDraftContext);
+const sourceModel = { name: "chassis.bwmesh", sha256: "fixture" };
+const sourceAxis = { up: "-Z", forward: "+X", units: 1 };
+const firepoint = { id: "muzzle", label: "Laser", node: "head", xyz: [1, 2, 3], firepoint: "firepoint05" };
+const headlight = { id: "lamp", label: "Lamp", node: "head", xyz: [4, 5, 6], direction: [0, 3, 4] };
+
+function validateMarkers(markers) {
+    return headlightDraftContext.validateDraft(
+        { schema: "mw3-muzzle-authoring-v1", model: sourceModel, axis: sourceAxis, markers },
+        sourceModel,
+    );
+}
+
+test("headlight export isolates placed lamps and preserves saved firepoint positions", () => {
+    const draft = validateMarkers([firepoint, headlight]);
+    assert.deepEqual(JSON.parse(JSON.stringify(draft.markers[0])), firepoint);
+    const exported = JSON.parse(JSON.stringify(headlightDraftContext.headlightExport(draft)));
+    assert.deepEqual(exported, {
+        schema: "mw3-headlight-placement-v1",
+        model: sourceModel,
+        axis: sourceAxis,
+        mounts: [{ ...headlight, direction: [0, 0.6, 0.8] }],
+    });
+    assert.deepEqual(headlight.direction, [0, 3, 4]);
+});
+
+test("headlight draft rejects invalid directions, firepoint bindings, and excess lamps", () => {
+    for (const direction of [null, [0, 0, 0], [1, 2], [Infinity, 0, 0], ["1", 0, 0]]) {
+        assert.equal(validateMarkers([{ ...headlight, direction }]), null);
+    }
+    assert.equal(validateMarkers([{ ...headlight, firepoint: "firepoint05" }]), null);
+    const lamps = Array.from({ length: 8 }, (_, index) => ({ ...headlight, id: String(index) }));
+    assert.equal(validateMarkers(lamps).markers.length, 8);
+    assert.equal(validateMarkers([...lamps, headlight]), null);
+});

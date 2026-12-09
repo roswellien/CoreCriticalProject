@@ -177,3 +177,12 @@ select:disabled,
         border-top: 1px solid #373341;
     }
 }
+
+.pin.headlight-pin {
+    border-color: #ffcf59;
+    color: #ffcf59;
+}
+
+#firepoint-field[hidden] {
+    display: none;
+}

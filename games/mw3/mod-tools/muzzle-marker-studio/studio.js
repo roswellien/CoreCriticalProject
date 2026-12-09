@@ -4,6 +4,7 @@ const get = (id) => document.getElementById(id);
 const viewport = get("viewport");
 const pinLayer = get("pins");
 const coordinates = ["x", "y", "z"].map(get);
+const aimCoordinates = ["aim-x", "aim-y", "aim-z"].map(get);
 const scene = new THREE.Scene();
 const camera = new THREE.PerspectiveCamera(43, 1, 0.01, 1000);
 const ray = new THREE.Raycaster();
@@ -19,7 +20,9 @@ const headings = {
 const ambient = new THREE.HemisphereLight(0xffffff, 0x928fb0, 1.6);
 const key = new THREE.DirectionalLight(0xffffff, 2);
 key.position.set(3, 6, 4);
-scene.add(ambient, key);
+const aimArrow = new THREE.ArrowHelper(new THREE.Vector3(1, 0, 0), new THREE.Vector3(), 1, 0xffcf59);
+aimArrow.visible = false;
+scene.add(ambient, key, aimArrow);
 
 let renderer;
 let controls;
@@ -85,7 +88,22 @@ function refresh() {
     for (const id of ["up", "forward", "units", "markers", "save", "draft-file"])
         get(id).disabled = !enabled;
     get("add").disabled = !enabled || markers.length >= markerLimit;
-    get("firepoint").disabled = !selected || modelFormat !== "bwmesh";
+    const headlight = Boolean(selected?.direction);
+    const lampCount = markers.filter((marker) => marker.direction).length;
+    get("add-headlight").disabled = get("add").disabled || lampCount >= headlightLimit;
+    get("export-headlights").disabled = !enabled || lampCount === 0;
+    get("headlight-fields").hidden = !headlight;
+    get("firepoint-field").hidden = headlight;
+    get("firepoint").disabled = !selected || headlight || modelFormat !== "bwmesh";
+    aimCoordinates.forEach((input, index) => {
+        input.value = selected?.direction?.[index] ?? "";
+    });
+    aimArrow.visible = headlight;
+    if (headlight) {
+        aimArrow.position.fromArray(selected.xyz);
+        aimArrow.setDirection(new THREE.Vector3().fromArray(selected.direction));
+        aimArrow.setLength(radius * 0.5);
+    }
     get("export-mw3").disabled =
         modelFormat !== "bwmesh" || !markers.some((marker) => marker.firepoint);
     for (const id of ["move", "remove", "label", "node", "x", "y", "z"])
@@ -107,6 +125,7 @@ function refresh() {
     pins = markers.map((marker, index) => {
         const pin = document.createElement("button");
         pin.className = "pin";
+        if (marker.direction) pin.classList.add("headlight-pin");
         pin.textContent = index + 1;
         pin.setAttribute("aria-label", marker.label || "Marker " + (index + 1));
         pin.setAttribute("aria-pressed", String(marker === selected));
@@ -342,13 +361,25 @@ function place(event) {
     }
     const xyz = hit.point.toArray();
     const node = meshPath(hit.object);
+    if (mode === "aim") {
+        const direction = normalizeDirection(xyz.map((value, index) => value - selected.xyz[index]));
+        if (!direction) {
+            status("Choose an aim point away from the headlight.");
+            return;
+        }
+        selected.direction = direction;
+        select(selected);
+        status("Headlight aim updated.");
+        return;
+    }
     if (mode === "move") {
         Object.assign(selected, { xyz, node });
         select(selected);
     } else {
         const marker = {
             id: crypto.randomUUID(),
-            label: "Weapon " + (markers.length + 1),
+            label: (mode === "add-headlight" ? "Headlight " : "Weapon ") + (markers.length + 1),
+            ...(mode === "add-headlight" ? { direction: [...headings[axis().forward]] } : {}),
             xyz,
             node,
         };
@@ -412,6 +443,16 @@ function exportBindings() {
     status("Saved MW3 bindings. Build the gameplay pack with the local export helper.");
 }
 
+function exportHeadlights() {
+    const draft = validateDraft({ schema, model, axis: axis(), markers }, model);
+    if (!draft) {
+        status("Fix the model axes or headlight aim before exporting.");
+        return;
+    }
+    downloadJson(headlightExport(draft), ".mw3-headlights.json");
+    status("Exported headlight positions and aim in model coordinates.");
+}
+
 function draw() {
     if (modelRoot) {
         camera.updateMatrixWorld();
@@ -464,6 +505,25 @@ get("add").addEventListener("click", () => {
     setMode("add");
     status("Click a surface to add a marker. Press Esc to cancel.");
 });
+get("add-headlight").addEventListener("click", () => {
+    setMode("add-headlight");
+    status("Click a surface to place the headlight. Press Esc to cancel.");
+});
+get("aim-headlight").addEventListener("click", () => {
+    setMode("aim");
+    status("Click a surface in the desired direction. Press Esc to cancel.");
+});
+get("apply-aim").addEventListener("click", () => {
+    if (!selected?.direction) return;
+    const direction = normalizeDirection(aimCoordinates.map((field) => field.valueAsNumber));
+    if (!direction) {
+        status("Enter three numbers and a nonzero aim vector.");
+        return;
+    }
+    selected.direction = direction;
+    select(selected);
+    status("Headlight aim updated.");
+});
 get("move").addEventListener("click", () => {
     setMode("move");
     status("Click the marker’s new surface position. Press Esc to cancel.");
@@ -500,6 +560,7 @@ get("remove").addEventListener("click", () => {
 });
 get("save").addEventListener("click", saveDraft);
 get("export-mw3").addEventListener("click", exportBindings);
+get("export-headlights").addEventListener("click", exportHeadlights);
 window.addEventListener("keydown", (event) => {
     if (event.key === "Escape" && mode) {
         setMode(null);
