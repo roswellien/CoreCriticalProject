@@ -56,8 +56,13 @@ Run the full verification suite covering format round-trips, mission discovery, 
 python games/mw3/mod-tools/pack_builder.py <source folder> [output folder]
 ```
 
-The source folder holds a `pack.json` without `files` or `provides` plus the payload
-files. The builder writes the `files` table (every file's size and SHA-256), writes
+The source folder holds a `pack.json` plus the payload files. Omit generated
+`provides`, sizes and hashes. `files` may also be omitted unless a payload needs a
+format declaration: keep entries such as
+`"files": {"ui/compass-frame.rgba": {"format": "MW3H-v1"}}` for HUD images.
+The builder preserves declared formats; it does not infer them from image bytes,
+filenames or HUD registries. Named HUD images without `format: MW3H-v1` are refused.
+The builder writes the `files` table (every file's size and SHA-256), writes
 `provides` from what the pack contains (mech and weapon names from `mod.txt` rows,
 campaign, map and mission names from their lines, skin names from `visuals`), runs the
 contract 1 check (`tools/packs/check_pack.py`), and only then writes
