@@ -130,12 +130,15 @@ def configure_command(clang_format: str | None) -> list[str]:
     """The cmake configure CI uses on this OS.
 
     MW34_CLANG_FORMAT is passed on every configure, because find_program in CMakeLists.txt
-    keeps whatever an earlier configure cached.
+    keeps whatever an earlier configure cached. Python3_EXECUTABLE likewise pins the
+    interpreter for CTest's Python suites (firepoint_studio imports NumPy), so they run
+    with the interpreter that has the pinned packages, not another Python CMake finds first.
     """
     command = ["cmake", "--preset", "default"]
     command += ["-A", "x64"] if is_windows() else ["-DCMAKE_CXX_COMPILER=clang++"]
     if clang_format:
         command.append(f"-DMW34_CLANG_FORMAT={clang_format}")
+    command.append(f"-DPython3_EXECUTABLE={sys.executable}")
     return command
 
 

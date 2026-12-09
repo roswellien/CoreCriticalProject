@@ -214,11 +214,13 @@ void rig(const Tree &tree, const std::string &label, bool distant) {
                                         (m[8] * z + m[7] * y) + m[6] * x};
         };
         const auto ankle = inverse_point(calf, inverse_point(thigh, {foot[9], foot[10], foot[11]}));
-        const auto thigh_length = std::hypot(calf[10], calf[11]);
-        const auto calf_length = std::hypot(ankle[1], ankle[2]);
-        require(std::isfinite(thigh_length) && std::isfinite(calf_length) && thigh_length > .001 &&
-                    calf_length > .001,
-                label + ": zero-length leg segments");
+        // Leg::setup sums in float as sqrt(y * y + z * z); hypot's extra range
+        // would admit lengths the solver itself computes differently.
+        const auto thigh_length = std::sqrt(calf[10] * calf[10] + calf[11] * calf[11]);
+        const auto calf_length = std::sqrt(ankle[1] * ankle[1] + ankle[2] * ankle[2]);
+        require(std::isfinite(thigh_length) && std::isfinite(calf_length),
+                label + ": non-finite leg segments");
+        require(thigh_length > .001 && calf_length > .001, label + ": zero-length leg segments");
     }
 }
 void motion(MechAnim &anim, const Nodes &nodes, const std::string &name) {
