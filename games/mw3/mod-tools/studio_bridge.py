@@ -2,7 +2,8 @@
 
 Run with isolated Python (`python -I studio_bridge.py <command> ...`). Every call
 prints exactly one JSON object on standard output and exits 0 only when `"ok": true`.
-Errors print `{"ok": false, "context": ..., "message": ...}` and exit non-zero.
+Errors print `{"ok": false, "context": ..., "message": ...}` and exit non-zero; any
+argparse exit (`-h`/`--help` included) prints the same shape with context `"arguments"`.
 
 Commands (PR 1):
 - `version`: report bridge, Python and Pillow versions.
@@ -60,9 +61,27 @@ def _configure_import_paths() -> None:
 
 _configure_import_paths()
 
-from mech_model_converter import ConversionError, core  # noqa: E402
-from mech_model_converter.data import Budget, fields, matrix, read_json, require  # noqa: E402
-from mech_model_converter.glb import Glb  # noqa: E402
+try:
+    from mech_model_converter import ConversionError, core  # noqa: E402
+    from mech_model_converter.data import (  # noqa: E402
+        Budget, fields, matrix, read_json, require)
+    from mech_model_converter.glb import Glb  # noqa: E402
+except Exception as error:
+    # Mod Studio parses stdout as exactly one JSON object, so a missing or broken
+    # converter must still emit {"ok": false, ...} and exit 1, never a traceback
+    # with empty stdout.
+    print(json.dumps(
+        {
+            "ok": False,
+            "context": "bridge",
+            "message": (
+                "mech_model_converter import failed: "
+                f"{type(error).__name__}: {error}"
+            ),
+        },
+        allow_nan=False,
+    ))
+    raise SystemExit(1) from None
 
 
 class _BridgeArgumentError(Exception):
@@ -70,10 +89,23 @@ class _BridgeArgumentError(Exception):
 
 
 class _BridgeParser(argparse.ArgumentParser):
-    """ArgumentParser that turns CLI usage mistakes into structured bridge errors."""
+    """ArgumentParser that turns CLI usage mistakes and -h/--help into bridge errors."""
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self.help_text = ""
 
     def error(self, message: str) -> None:
         raise _BridgeArgumentError(message)
+
+    def print_help(self, file: Any = None) -> None:
+        # Keep the usage text for the JSON error instead of writing plain text to stdout.
+        self.help_text = self.format_help()
+
+    def exit(self, status: int = 0, message: str | None = None) -> None:
+        # Mod Studio never passes -h, but any argparse exit (help included) must still
+        # produce one JSON object on stdout rather than plain text or a silent exit 0.
+        raise _BridgeArgumentError(message or self.help_text or self.format_help())
 
 
 def split_error_message(text: str, default_context: str = "bridge") -> tuple[str, str]:

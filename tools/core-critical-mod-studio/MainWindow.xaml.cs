@@ -187,44 +187,24 @@ public partial class MainWindow : Window
     private void RestoreView()
     {
         if (project is null) return;
-        // Bad app-only preferences must not prevent opening the portable converter project.
-        try
+        // Bad app-only preferences must not prevent opening the portable converter
+        // project: parsing validates before use and falls back to the default view.
+        var settings = StudioViewSettings.Parse(project.Studio);
+        if (settings.Width is double width) Width = Math.Clamp(width, 800, 4000);
+        if (settings.Height is double height) Height = Math.Clamp(height, 500, 2400);
+        if (settings.ObjectsWidth is double objectsWidth)
+            ObjectsColumn.Width = new GridLength(Math.Clamp(objectsWidth, 160, 800));
+        LodTabs.SelectedIndex = Math.Clamp(settings.Lod, 0, 1);
+        if (viewport?.Camera is PerspectiveCamera camera && settings.Camera is { } saved)
         {
-            if (project.Studio["layout"] is JsonObject savedLayout)
-            {
-                Width = Math.Clamp(savedLayout["width"]?.GetValue<double>() ?? Width, 800, 4000);
-                Height = Math.Clamp(savedLayout["height"]?.GetValue<double>() ?? Height, 500, 2400);
-                ObjectsColumn.Width = new GridLength(Math.Clamp(
-                    savedLayout["objects_width"]?.GetValue<double>() ?? 280, 160, 800));
-                LodTabs.SelectedIndex = Math.Clamp(savedLayout["lod"]?.GetValue<int>() ?? 0, 0, 1);
-            }
-            if (viewport?.Camera is PerspectiveCamera camera
-                && project.Studio["camera"] is JsonObject savedCamera
-                && savedCamera["position"] is JsonArray position
-                && savedCamera["look"] is JsonArray look && savedCamera["up"] is JsonArray up)
-            {
-                var p = ReadVector(position);
-                var l = ReadVector(look);
-                var u = ReadVector(up);
-                if (l.LengthSquared == 0 || u.LengthSquared == 0) return;
-                camera.Position = new Point3D(p.X, p.Y, p.Z);
-                camera.LookDirection = l;
-                camera.UpDirection = u;
-            }
+            var look = new Vector3D(saved.Look[0], saved.Look[1], saved.Look[2]);
+            var up = new Vector3D(saved.Up[0], saved.Up[1], saved.Up[2]);
+            if (look.LengthSquared == 0 || up.LengthSquared == 0) return;
+            camera.Position = new Point3D(
+                saved.Position[0], saved.Position[1], saved.Position[2]);
+            camera.LookDirection = look;
+            camera.UpDirection = up;
         }
-        catch (Exception error) when (error is InvalidOperationException or ArgumentException)
-        {
-            Status.Text = "Saved view preferences could not be restored.";
-        }
-    }
-
-    private static Vector3D ReadVector(JsonArray values)
-    {
-        if (values.Count != 3) throw new ArgumentException("Expected three camera coordinates.");
-        var coordinates = values.Select(value => value!.GetValue<double>()).ToArray();
-        if (!coordinates.All(double.IsFinite))
-            throw new ArgumentException("Invalid camera coordinates.");
-        return new Vector3D(coordinates[0], coordinates[1], coordinates[2]);
     }
 
     private void SetBlender(object sender, RoutedEventArgs e)
@@ -257,6 +237,13 @@ public partial class MainWindow : Window
     {
         if (project is null) return;
         var current = project;
+        // Check Blender before calling the bridge so the message names Set Blender…
+        // instead of the bridge's CLI wording; the bridge keeps its own message.
+        if (BlendImport.RequiresBlender(source, current.Blender))
+        {
+            Status.Text = BlendImport.SetBlenderMessage;
+            return;
+        }
         string? temporary = null;
         SetBusy(true);
         Status.Text = $"Inspecting LOD {lod}…";
@@ -297,7 +284,16 @@ public partial class MainWindow : Window
                 viewport.ZoomExtents();
             Status.Text = $"LOD {lod}: {results.Count} mesh objects loaded.";
         }
-        catch (OperationCanceledException) { Status.Text = "Import cancelled."; }
+        catch (OperationCanceledException) when (lifetime.IsCancellationRequested)
+        {
+            // Only the window's own token means the user cancelled the import.
+            Status.Text = ImportCancellation.Describe(true, BridgeClient.InspectTimeout);
+        }
+        catch (OperationCanceledException)
+        {
+            // The window token was not cancelled, so the bridge's own deadline expired.
+            Status.Text = ImportCancellation.Describe(false, BridgeClient.InspectTimeout);
+        }
         catch (Exception error)
         {
             if (error is BridgeException bridgeError) SelectErrorObject(bridgeError.Context, lod);
@@ -392,9 +388,9 @@ public partial class MainWindow : Window
 
     private void SelectErrorObject(string context, int lod)
     {
-        string prefix = $"LOD {lod}, object ";
-        string name = context.StartsWith(prefix, StringComparison.Ordinal)
-            ? context[prefix.Length..] : context;
+        // The bridge reports "LOD n, object X, material Y", "LOD n, object X" or a bare
+        // object name; ErrorContext keeps only the object name so the row is selected.
+        var name = ErrorContext.ObjectName(context);
         LodTabs.SelectedIndex = lod;
         ObjectList.SelectedItem = objects[lod].FirstOrDefault(row => row.Name == name);
     }

@@ -11,6 +11,10 @@ public sealed record SourceInspection(int Lod, IReadOnlyList<InspectedObject> Ob
 /// <summary>Runs one bridge command; the caller owns the geometry's temporary folder.</summary>
 public sealed class BridgeClient
 {
+    // Blender has a 300-second deadline inside the bridge; the extra minute covers Python
+    // startup and writing the normalized scene JSON.
+    public static readonly TimeSpan InspectTimeout = TimeSpan.FromMinutes(6);
+
     private readonly string bridgePath;
     private readonly Func<IReadOnlyList<string>, TimeSpan, CancellationToken, Task<JsonObject>> run;
 
@@ -44,8 +48,7 @@ public sealed class BridgeClient
         JsonObject result;
         try
         {
-            // Blender has a 300-second deadline; allow time for Python setup and JSON writing.
-            result = await run(arguments, TimeSpan.FromMinutes(6), cancellation);
+            result = await run(arguments, InspectTimeout, cancellation);
         }
         catch (ContentToolException error)
         {

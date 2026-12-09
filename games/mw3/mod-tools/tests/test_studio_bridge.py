@@ -450,6 +450,48 @@ class StudioBridgeTests(unittest.TestCase):
         self.assertIn("bake shape keys first", payload["message"])
         self.assertFalse(geometry_out.exists())
 
+    def test_help_and_missing_converter_emit_one_json_object(self) -> None:
+        # Mod Studio never passes -h, but any argparse exit must still print exactly
+        # one JSON object with context "arguments" and exit 1, never plain usage text.
+        for flag in ("-h", "--help"):
+            with self.subTest(flag=flag):
+                exit_code, payload = _run_bridge(flag)
+                self.assertEqual(exit_code, 1)
+                self.assertEqual(set(payload), {"ok", "context", "message"})
+                self.assertFalse(payload["ok"])
+                self.assertEqual(payload["context"], "arguments")
+                self.assertIn("usage", payload["message"].lower())
+
+        exit_code, payload = _run_bridge("bogus-command")
+        self.assertEqual(exit_code, 1)
+        self.assertEqual(set(payload), {"ok", "context", "message"})
+        self.assertFalse(payload["ok"])
+        self.assertEqual(payload["context"], "arguments")
+
+        # A copy of the bridge in an empty folder cannot import mech_model_converter;
+        # it must still print exactly one JSON failure object and exit 1.
+        empty = self.root / "empty"
+        empty.mkdir()
+        bridge_copy = empty / "studio_bridge.py"
+        bridge_copy.write_text(BRIDGE_SCRIPT.read_text(encoding="utf-8"), encoding="utf-8")
+        completed = subprocess.run(
+            [sys.executable, "-B", "-I", str(bridge_copy), "version"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=60,
+            check=False,
+        )
+        self.assertEqual(completed.returncode, 1)
+        self.assertNotIn("Traceback", completed.stderr)
+        output_lines = [line for line in completed.stdout.splitlines() if line.strip()]
+        self.assertEqual(len(output_lines), 1)
+        payload = json.loads(output_lines[0])
+        self.assertEqual(set(payload), {"ok", "context", "message"})
+        self.assertFalse(payload["ok"])
+        self.assertEqual(payload["context"], "bridge")
+        self.assertIn("mech_model_converter", payload["message"])
+
     def test_split_error_message(self) -> None:
         self.assertEqual(
             studio_bridge.split_error_message("LOD 0, object torso: unmapped part"),

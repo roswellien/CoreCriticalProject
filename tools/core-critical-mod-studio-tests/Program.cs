@@ -24,6 +24,10 @@ try
     Check("project byte preservation, field edit and external-edit protection", ProjectRoundTrip);
     Check("new project template and non-empty folder refusal", NewProject);
     Check("GLB import drops Blender-only LOD selectors", BlenderSelectors);
+    Check("error context object name extraction", ErrorContextNames);
+    Check("malformed studio.json falls back to the default view", StudioViewFallback);
+    Check("blend import preflight before the bridge", BlendPreflight);
+    Check("cancellation versus bridge deadline status", CancellationStatus);
     Check("installed and source tool layouts", LayoutModes);
     Check("normalized scene and version, size and vertex limits", SceneLimits);
     await CheckAsync("bridge arguments, response validation and structured errors", BridgeContract);
@@ -155,6 +159,93 @@ void NewProject()
     File.WriteAllText(Path.Combine(occupied, "owner.txt"), "keep");
     Expect<IOException>(() => MechProject.Create(occupied, template));
     Require(Directory.GetFiles(occupied).Length == 1, "Refused creation changed the target.");
+}
+
+void ErrorContextNames()
+{
+    // The converter reports per-object errors in three context forms; only the object
+    // name may remain so the matching list row is selected.
+    Require(ErrorContext.ObjectName("LOD 1, object Torso, material Paint") == "Torso",
+        "The trailing ', material ...' part was not stripped.");
+    Require(ErrorContext.ObjectName("LOD 0, object Gun") == "Gun",
+        "The 'LOD n, object X' form was not extracted.");
+    Require(ErrorContext.ObjectName("Torso") == "Torso",
+        "A bare object name was changed.");
+    Require(ErrorContext.ObjectName("LOD 0") == "LOD 0",
+        "A context without an object must stay unchanged.");
+}
+
+void StudioViewFallback()
+{
+    var settings = StudioViewSettings.Parse(new JsonObject());
+    Require(settings.Width is null && settings.Height is null && settings.ObjectsWidth is null
+        && settings.Lod == 0 && settings.Camera is null,
+        "An empty studio.json did not fall back to the default view.");
+
+    // Null array element, non-integer LOD and wrong types must not throw or escape.
+    var malformed = JsonNode.Parse("""
+        {
+            "layout": {"width": "wide", "height": 600, "objects_width": 1.5, "lod": 1.5},
+            "camera": {"position": [null, 1, 2], "look": [0, 0, -1], "up": [0, 1, 0]}
+        }
+        """)!.AsObject();
+    settings = StudioViewSettings.Parse(malformed);
+    Require(settings.Width is null && settings.Height == 600 && settings.ObjectsWidth == 1.5
+        && settings.Lod == 0 && settings.Camera is null,
+        "Malformed values did not fall back per field.");
+
+    var badArrays = JsonNode.Parse("""
+        {"camera": {"position": [1, 2], "look": ["x", 0, -1], "up": [0, 1, 0]}}
+        """)!.AsObject();
+    Require(StudioViewSettings.Parse(badArrays).Camera is null,
+        "Wrong-typed camera arrays were accepted.");
+
+    var valid = JsonNode.Parse("""
+        {
+            "layout": {"width": 1024, "height": 700, "objects_width": 300, "lod": 1},
+            "camera": {"position": [20, 12, 20], "look": [-20, -8, -20], "up": [0, 1, 0]}
+        }
+        """)!.AsObject();
+    settings = StudioViewSettings.Parse(valid);
+    Require(settings.Width == 1024 && settings.Height == 700 && settings.ObjectsWidth == 300
+        && settings.Lod == 1 && settings.Camera is not null
+        && settings.Camera.Position[0] == 20 && settings.Camera.Look[2] == -20
+        && settings.Camera.Up[1] == 1,
+        "Valid view preferences were not parsed.");
+}
+
+void BlendPreflight()
+{
+    var blend = Path.Combine(root, "mech.blend");
+    File.WriteAllText(blend, "fake blend");
+    var blender = Path.Combine(root, "blender.exe");
+    File.WriteAllText(blender, "fake executable");
+    Require(BlendImport.IsBlendSource(@"C:\models\mech.BLEND"),
+        "The .blend extension check is not case-insensitive.");
+    Require(BlendImport.RequiresBlender(blend, null),
+        "A missing Blender setting was not detected.");
+    Require(BlendImport.RequiresBlender(blend, "   "),
+        "A blank Blender setting was not detected.");
+    Require(BlendImport.RequiresBlender(blend, Path.Combine(root, "absent.exe")),
+        "A nonexistent Blender path was not detected.");
+    Require(!BlendImport.RequiresBlender(blend, blender),
+        "An existing Blender path was rejected.");
+    Require(!BlendImport.RequiresBlender(Path.Combine(root, "mech.glb"), null),
+        "A GLB source must not require Blender.");
+    var expectedMessage = "Set Blender… first: .blend import needs Blender 4.2–5.x.";
+    Require(BlendImport.SetBlenderMessage == expectedMessage,
+        "The preflight message must name Set Blender…, not the bridge CLI wording.");
+}
+
+void CancellationStatus()
+{
+    Require(BridgeClient.InspectTimeout == TimeSpan.FromMinutes(6),
+        "The inspect deadline must stay at 6 minutes.");
+    Require(ImportCancellation.Describe(true, BridgeClient.InspectTimeout) == "Import cancelled.",
+        "A user cancellation must report cancellation.");
+    var timedOut = ImportCancellation.Describe(false, BridgeClient.InspectTimeout);
+    Require(timedOut.Contains("timed out") && timedOut.Contains("6 minutes"),
+        "A bridge deadline must report the 6 minute timeout, got: " + timedOut);
 }
 
 void LayoutModes()

@@ -24,7 +24,10 @@ function Get-DirectoryFileHashes {
         [Parameter(Mandatory = $true)][string]$Root
     )
 
-    $hashes = @{}
+    # Ordinal, case-sensitive keys: a case-only rename of a launcher file must be
+    # detected as a removal plus an addition, not silently accepted.
+    $hashes = [System.Collections.Generic.Dictionary[string,string]]::new(
+        [System.StringComparer]::Ordinal)
     foreach ($entry in @(Get-UnlinkedFiles -Root $Root)) {
         $sha256 = (Get-FileHash -LiteralPath $entry.FullName -Algorithm SHA256).Hash
         $hashes[$entry.RelativePath] = $sha256.ToLowerInvariant()
@@ -34,7 +37,8 @@ function Get-DirectoryFileHashes {
 
 function Assert-LauncherPublishUnchanged {
     param(
-        [Parameter(Mandatory = $true)][hashtable]$BeforeHashes,
+        [Parameter(Mandatory = $true)]
+        [System.Collections.Generic.Dictionary[string,string]]$BeforeHashes,
         [Parameter(Mandatory = $true)][string]$PublishDirectory,
         [Parameter(Mandatory = $true)][string]$AllowedNewPrefix
     )
@@ -491,7 +495,10 @@ if ($MyInvocation.InvocationName -ne '.') {
             -o $modStudioPublish --artifacts-path $modStudioArtifacts -v quiet
         if ($LASTEXITCODE) { throw 'Core Critical Mod Studio publish failed' }
 
-        foreach ($name in @('Core Critical Mod Studio.exe', 'hostfxr.dll', 'THIRD-PARTY-NOTICES.txt')) {
+        # THIRD-PARTY-NOTICES.txt is the launcher reference's file; the csproj copies the
+        # Mod Studio app's own notices under the ModStudio- prefix.
+        foreach ($name in @('Core Critical Mod Studio.exe', 'hostfxr.dll',
+                'THIRD-PARTY-NOTICES.txt', 'ModStudio-THIRD-PARTY-NOTICES.txt')) {
             if (!(Test-Path -LiteralPath (Join-Path $modStudioPublish $name) -PathType Leaf)) {
                 throw "Incomplete Mod Studio publication: $name"
             }
