@@ -116,6 +116,13 @@ other switch from the reduced to the output target is counted separately.
 | Before, dynamic lighting off | 4 | 2 | 1 |
 | After, lighting on or off | 2 | 1 (all world-phase; 0 other) | 0 |
 
+- "Reduced scenes" counts every scene rendered on the reduced target, including
+  the replay that records a view's sky backdrop, so 2 per frame here is the world
+  and its backdrop, not two views. The number depends on the installed content:
+  on December 9 the same mission drew 5 reduced
+  scenes per frame on both builds; `develop` then made 5 promotions and 4 replays
+  per frame, this change 1 promotion and none. What changed on the machine
+  between the two days was not identified.
 - The doubled scene count with lighting off came from the lens-flare gate: with
   the flare off the gameplay boundary never reached the renderer, so the frame's
   scenes took the older implicit path. With the boundary signalled in every
@@ -129,19 +136,25 @@ other switch from the reduced to the output target is counted separately.
   present at that moment; its counts were the same.)
 - At 100%, captures from `develop` and from this change taken one after the
   other are byte-identical, with lighting on, with lighting off and with
-  `--cc-world-scale 100`. Captures taken an hour apart differed by 4,960 pixels
-  around the reticle on both builds, so comparisons are only made between
+  `--cc-world-scale 100`. A `develop` capture taken an hour before a capture of this
+  change differed from it by 4,960 pixels around the reticle, while captures of
+  the two builds taken together match, so comparisons are only made between
   captures taken together.
 - The mech status panel region of the `c2m1` capture is closer to the 100%
   capture than before: 64 to 65% of its pixels differ, by 1.9 to 2.6 levels on
   average, against 96 to 97% and 2.9 to 3.8 before. The panel is translucent over
   the softer world, so it cannot match exactly.
 
+- Range backdrop images are kept per target size. Before that fix, a frame that
+  captured backdrops at both internal and output size (the world, then the mech
+  status panel) freed and reallocated them at each switch; a check now requires
+  no release between frames.
+
 **Limits.**
 
 - The zoom window is part of the internal-resolution image and is soft at reduced
-  scale. A scripted run did not manage to open it, so it has only been judged by
-  eye.
+  scale. A scripted run did not manage to open it, so it has not been looked at
+  in a capture; only the automated check covers it.
 - If a mission draws part of the main view after `end_gameplay_world`, that part
   renders at output resolution over the promoted world. None was seen in the
   missions run.

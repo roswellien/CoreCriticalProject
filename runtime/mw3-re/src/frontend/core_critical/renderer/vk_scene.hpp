@@ -5010,9 +5010,9 @@ public:
     preload_batch_submissions_ = preload_peak_pending_ = 0;
     preload_peak_bytes_ = 0;
   }
-  // The next change makes the reduced world target follow the gameplay boundary
-  // and stops the game from reaching coverage replay. Checks covering the old
-  // reconstruction path set this until that path is removed (follow-up to issue #925).
+  // The reduced world target follows the gameplay boundary and the game cannot reach
+  // coverage replay (issue #925). Checks covering the old reconstruction path set this
+  // until that path is removed in a follow-up.
   void set_legacy_world_reconstruction_for_test(bool enabled) {
     legacy_world_reconstruction_for_test_ = enabled;
   }
