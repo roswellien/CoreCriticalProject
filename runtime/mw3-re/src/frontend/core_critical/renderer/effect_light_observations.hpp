@@ -32,22 +32,26 @@ class ObservedLights {
   // tried first and were still too bright, together with the game's own
   // explosion lights (kNativeLightGain in effect_lighting_stage.inc). The gain
   // is applied here so installed catalogs keep working without being rebuilt.
+  // After playing c1m2 with the modern blast on 2026-12-09 the owner found all
+  // fire and explosions dimmed a little too far: every gain here, the game
+  // lights' and the fireball's went up 1.5 times (0.03 to 0.045).
   static constexpr unsigned fire_kind = 6;
-  static constexpr double fire_gain = 0.03;
+  static constexpr double fire_gain = 0.045;
   // A burning fire (a wreck's flames, fire_f*) is lit separately from an
   // explosion flash (nuke*): at 0.03 the owner found a burning wreck gave
   // almost no light, even at night (2026-12-06). The catalog tells them apart
   // only by reach: prepare_effect_lights.py gives fire 28 and explosions 45.
   static constexpr float burning_fire_max_radius = 36.0f;
-  // Brings a burning fire's light to 0.5: a clear warm pool at night, still
-  // well below sunlight by day.
-  static constexpr double burning_fire_gain = 0.2;
+  // Brings a burning fire's light to 0.75 (0.5 before the 2026-12-09 raise):
+  // a clear warm pool at night, still below sunlight by day.
+  static constexpr double burning_fire_gain = 0.3;
   // Emitter kind 5 is a weapon impact flash (impact*, laser_impact_*,
   // starbursts). Its catalog strength reaches 2.6 and lit a bright orange pool
   // around a hit mech; the same comparison chose 0.3, bringing it to about 0.8
-  // at most. Laser, PPC and Gauss muzzle and trail lights are unchanged.
+  // at most, raised with the rest on 2026-12-09 to 0.45 (about 1.2). Laser,
+  // PPC and Gauss muzzle and trail lights are unchanged.
   static constexpr unsigned impact_kind = 5;
-  static constexpr double impact_gain = 0.3;
+  static constexpr double impact_gain = 0.45;
   // One fire is drawn as several sprites a few world units apart. Sprites
   // closer together than this fraction of their light radius count as the same
   // fire, and so does a chain of such sprites, so a fire spread over a wide

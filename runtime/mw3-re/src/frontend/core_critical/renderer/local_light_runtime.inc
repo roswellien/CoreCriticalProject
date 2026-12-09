@@ -767,6 +767,8 @@ mw34::effects::Catalog local_catalog_;
 mw34::effects::ObservedLights local_observed_;
 // Big blasts seen starting, waiting for the game side (#939).
 mw34::blasts::BlastTracker blast_tracker_;
+// Effect scripts the game started over the run, by name (#939's exit log).
+std::map<std::string, std::uint64_t> effect_scripts_;
 std::vector<mw34::effects::Candidate> local_native_;
 std::vector<mw34::headlights::StockProfile> headlight_catalog_;
 std::vector<mw34::effects::Candidate> headlight_candidates_;

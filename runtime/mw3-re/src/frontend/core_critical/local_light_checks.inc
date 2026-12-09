@@ -487,11 +487,11 @@ void check_local_light_core() {
     require(obs.size() == 4, "fire sprites observed separately");
     auto fires = obs.candidates(0.0);
     require(fires.size() == 2, "nearby fire sprites share one light");
-    // A burning fire (reach 28): 2.5 catalog strength * 0.2 = 0.5, below sunlight (0.85..1.35).
-    require(fabs(fires[0].light.color[3] - 0.5f) < 1e-5,
+    // A burning fire (reach 28): 2.5 catalog strength * 0.3 = 0.75, below sunlight (0.85..1.35).
+    require(fabs(fires[0].light.color[3] - 0.75f) < 1e-5,
             "merged fire strength is one sprite's, not the sum");
-    require(fabs(fires[1].light.color[3] - 0.5f) < 1e-5, "far fire strength");
-    // An explosion flash (reach 45, strength 4) stays at the 0.03 gain: 0.12.
+    require(fabs(fires[1].light.color[3] - 0.75f) < 1e-5, "far fire strength");
+    // An explosion flash (reach 45, strength 4) stays at the 0.045 gain: 0.18.
     {
       ObservedLights blast;
       Emitter nuke = fire;
@@ -499,7 +499,7 @@ void check_local_light_core() {
       nuke.intensity = 4.0f;
       blast.observe(nuke, {{0.0f, 0.0f, 0.0f}}, 0.0);
       const auto flash = blast.candidates(0.0);
-      require(flash.size() == 1 && fabs(flash[0].light.color[3] - 0.12f) < 1e-5,
+      require(flash.size() == 1 && fabs(flash[0].light.color[3] - 0.18f) < 1e-5,
               "an explosion flash is dimmed more than a burning fire");
     }
     require(fabs(fires[0].light.start[0] - 2.0f) < 1e-5 &&
@@ -523,7 +523,7 @@ void check_local_light_core() {
         chain.observe(fire, {sprite}, 0.0);
       const auto chained = chain.candidates(0.0);
       require(chained.size() == 1 && fabs(chained[0].light.start[0] - 20.0f) < 1e-4 &&
-                  fabs(chained[0].light.color[3] - 0.5f) < 1e-5,
+                  fabs(chained[0].light.color[3] - 0.75f) < 1e-5,
               "a chain of fire sprites is one fire whatever the order");
     }
     // The ranker rejects malformed lights, so this also proves the merged light is valid.
@@ -547,7 +547,7 @@ void check_local_light_core() {
     impacts.observe(impact, {{0.0f, 0.0f, 0.0f}}, 0.0);
     impacts.observe(impact, {{4.0f, 0.0f, 0.0f}}, 0.0);
     auto impact_lights = impacts.candidates(0.0);
-    require(impact_lights.size() == 2 && fabs(impact_lights[0].light.color[3] - 0.75f) < 1e-5,
+    require(impact_lights.size() == 2 && fabs(impact_lights[0].light.color[3] - 1.125f) < 1e-5,
             "impact flashes are dimmed but not merged");
   }
 
@@ -564,9 +564,9 @@ void check_local_light_core() {
     obs.observe(fire, {{4.0f, 0.0f, 0.0f}}, 0.0);
     const auto first = obs.fire_glows(0.0);
     require(first.size() == 1, "one glow per fire");
-    // A burning fire's ground light is 0.5, but its glow keeps the 0.03 gain:
-    // 2.5 x 0.03 = 0.075.
-    require(fabs(first[0].power - 0.075f) < 1e-5 && first[0].light_radius == 28.0f,
+    // A burning fire's ground light is 0.75, but its glow keeps the 0.045 gain:
+    // 2.5 x 0.045 = 0.1125.
+    require(fabs(first[0].power - 0.1125f) < 1e-5 && first[0].light_radius == 28.0f,
             "glow carries the fire's glow strength and reach");
     // The first sprite expires; a new one appears a little to the side.
     obs.observe(fire, {{4.0f, 0.0f, 0.0f}}, 0.15);
@@ -592,7 +592,7 @@ void check_local_light_core() {
     blast.intensity = 4.0f;
     blast_lights.observe(blast, {{0.0f, 0.0f, 0.0f}}, 0.0);
     const auto blast_glows = blast_lights.fire_glows(0.0);
-    require(blast_glows.size() == 1 && fabs(blast_glows[0].power - 0.12f) < 1e-5,
+    require(blast_glows.size() == 1 && fabs(blast_glows[0].power - 0.18f) < 1e-5,
             "an explosion flash glows at its light strength");
     // A wide fire chained from five sprites keeps its id while one end keeps
     // burning and the rest fade, although its middle moves further (from 20
@@ -747,8 +747,8 @@ void check_local_light_core() {
     list.list[0].data = &data;
     const auto before = data;
     const auto lights = collect_native_lights(list);
-    // Ambient 1 counts, at the game-light gain of 0.2 (#882).
-    require(lights.size() == 1 && std::fabs(lights[0].light.color[3] - 0.2f) < 1e-6f,
+    // Ambient 1 counts, at the game-light gain of 0.3 (#882, raised 2026-12-09).
+    require(lights.size() == 1 && std::fabs(lights[0].light.color[3] - 0.3f) < 1e-6f,
             "Ambient-only native light discarded or not dimmed");
     require(!std::memcmp(before.raw, data.raw, sizeof data.raw),
             "Ambient light collection mutated native data");

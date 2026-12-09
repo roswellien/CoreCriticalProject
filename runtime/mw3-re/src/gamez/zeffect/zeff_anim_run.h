@@ -52,6 +52,9 @@ struct AnimRunHooks {
   void (*screen_tint)(void* ctx, uint16_t colour, double alpha) = nullptr;  // event 36's 0x005a6730 (zTwoD's tint)
   int32_t (*fbfx_wave)(void* ctx, AnimDef* def, SeqDef* seq, uint8_t* ev) = nullptr;   // event 37, 0x005076c0
   void (*message)(void* ctx, uint8_t* ev) = nullptr;                       // event 38, 0x00507970
+  // Ours (#939): a def (or instance) has just started. The modern blast reads
+  // which death or explosion script began; nothing in the original calls it.
+  void (*started)(void* ctx, AnimDef* def) = nullptr;
 };
 AnimRunHooks& anim_run_hooks();
 

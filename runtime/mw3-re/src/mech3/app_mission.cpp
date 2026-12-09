@@ -2172,6 +2172,7 @@ struct WiredMissionHooks : MissionHooks {
         out->count = i + 1;
       }
     };
+    r.started = [](void*, zeff::AnimDef* def) { mech3::blast_script_started(def); };  // ours (#939)
     r.detonate = [](void*, uint8_t* name, const float p[3]) {  // 0x00581ed0, then 0x005822c0
       if (zwep::WeaponDef* d = zwep::find_def(reinterpret_cast<const char*>(name))) {
         const zwep::Vec3f3 at{p[0], p[1], p[2]};

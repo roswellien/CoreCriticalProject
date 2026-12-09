@@ -11,21 +11,59 @@
 // this draws a particle explosion in its place: a flash, a billowing fireball,
 // sparks thrown on arcs, a dust ring along the ground and rising smoke.
 //
-// It never reads or writes game state. The renderer reports where each blast
-// started and how big its sprite was (Render3D::take_blasts); everything after
-// that is a closed-form function of the time since the start, so pausing
-// freezes the blast and the main and zoom views draw the same particles.
+// It never writes game state. A blast starts in one of two ways: the game
+// starts a death or explosion effect script (its name says what exploded,
+// blast_type_for), or the renderer reports a blast sprite it hid
+// (Render3D::take_blasts). Everything after that is a closed-form function of
+// the time since the start, so pausing freezes the blast and the main and zoom
+// views draw the same particles.
+namespace zeff { struct AnimDef; }
+
 namespace mech3 {
+
+// What exploded, from the game's effect script that started (or a blast
+// sprite the renderer saw, which says nothing more: Sprite). Each type has
+// its own size; a type of its own look is the next step (#939).
+enum class BlastType : uint8_t {
+  None,       // not a death or explosion script
+  Sprite,     // a blast sprite the renderer saw, with no script to tell more
+  Component,  // a mech's arm or leg blown off: *_rarm_destroy, *_lthigh_mdestroy
+  Vehicle,    // a vehicle's death: *_explode (truck_explode)
+  Structure,  // a building, turret or target: destroy_* (destroy_comm_radar)
+  MechFall,   // a mech falling dead: mech_deathfall, mech_mdeathfall
+  MechBlast,  // a mech exploding where it stands: madcat_destroy, mech_destroy01
+};
+
+// The type of blast an effect script's name means, from the names in the
+// shipped anim data (local mod cache: anim.zrd, anim_<mech>.zrd, aiv.zrd).
+BlastType blast_type_for(const char* script_name);
+
+// The radius, in world units, a blast of this type is drawn at, when no
+// sprite says how big it is.
+float blast_radius_for(BlastType type);
+
+// The effect system's hook (zeff::AnimRunHooks::started): remember a death or
+// explosion script that began, for the next draw_blasts to place, and tell the
+// renderer its name for the exit log.
+void blast_script_started(zeff::AnimDef* def);
 
 // A blast being drawn: what the renderer reported and when it was taken, in
 // ztimer's scaled seconds.
 struct ActiveBlast {
   platform::Blast blast;
   float start = 0;
+  BlastType type = BlastType::Sprite;
 };
 
+// Two reports of one blast: a script and the sprite it draws, or two sprites.
+// A new blast this close to one that started less than kSameBlastSeconds ago
+// (this many times the larger radius) is the same blast and is dropped.
+constexpr float kSameBlastPerRadius = 1.5f;
+constexpr float kSameBlastSeconds = 1.5f;
+bool same_blast(const ActiveBlast& earlier, const platform::Blast& later, float now);
+
 // How long a blast lasts, its last smoke included. After this it is dropped.
-constexpr float kBlastLifetime = 7.0f;
+constexpr float kBlastLifetime = 8.0f;
 
 // The particle kinds, by the UV range the shader reads them from (u = base +
 // corner). The missile exhaust uses u 0..1 and 2..3 (kFlameGlowU).

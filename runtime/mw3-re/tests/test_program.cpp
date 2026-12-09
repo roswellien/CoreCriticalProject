@@ -13997,13 +13997,13 @@ TEST(modern_blast_particles) {
   // The smoke rises: world up is down the screen in this view.
   const Counts risen = count(14.0f);
   EXPECT(risen.smoke > 0 && risen.smoke_screen_y > later.smoke_screen_y);
-  // The flash is the brightest light, still well under full brightness.
+  // The sparks and flash are the brightest light, still under full brightness.
   const auto first = mech3::blast_particles(blast, view, 10.0f);
   std::uint32_t brightest_red = 0;
   for (const auto& particle : first)
     if (particle.kind == platform::EffectSpriteKind::BlastFire)
       brightest_red = std::max(brightest_red, (particle.fan.v[0].diffuse >> 16) & 255u);
-  EXPECT(brightest_red > 100u && brightest_red < 200u);
+  EXPECT(brightest_red > 150u && brightest_red < 250u);  // sparks 0.96, the flash 0.84
   // The same blast looks the same every time; another blast differs.
   const auto again = mech3::blast_particles(blast, view, 10.5f);
   const auto repeat = mech3::blast_particles(blast, view, 10.5f);
@@ -14021,6 +14021,44 @@ TEST(modern_blast_particles) {
   mech3::ActiveBlast behind = blast;
   behind.blast.position[2] = -60.0f;
   EXPECT(mech3::blast_particles(behind, view, 10.5f).empty());
+}
+
+// Ours (#939): the shipped death and explosion scripts map to blast types,
+// and a script and the sprite it draws count as one blast.
+TEST(modern_blast_types) {
+  using mech3::BlastType;
+  EXPECT(mech3::blast_type_for("mech_deathfall") == BlastType::MechFall);
+  EXPECT(mech3::blast_type_for("mech_mdeathfall") == BlastType::MechFall);
+  EXPECT(mech3::blast_type_for("madcat_destroy") == BlastType::MechBlast);
+  EXPECT(mech3::blast_type_for("madcat_mdestroy") == BlastType::MechBlast);
+  EXPECT(mech3::blast_type_for("mech_destroy01") == BlastType::MechBlast);
+  EXPECT(mech3::blast_type_for("madcat_rarm_destroy") == BlastType::Component);
+  EXPECT(mech3::blast_type_for("mech_lthigh_destroy01") == BlastType::Component);
+  EXPECT(mech3::blast_type_for("madcat_larm_mdestroy") == BlastType::Component);
+  EXPECT(mech3::blast_type_for("truck_explode") == BlastType::Vehicle);
+  EXPECT(mech3::blast_type_for("destroy_comm_radar") == BlastType::Structure);
+  EXPECT(mech3::blast_type_for("Destroy_Anim") == BlastType::Structure);
+  // A script that only calls another is not a blast of its own.
+  EXPECT(mech3::blast_type_for("call_destroy") == BlastType::None);
+  EXPECT(mech3::blast_type_for("call_destroy_rarm") == BlastType::None);
+  EXPECT(mech3::blast_type_for("fire_f") == BlastType::None);
+  EXPECT(mech3::blast_type_for("") == BlastType::None);
+  EXPECT(mech3::blast_type_for(nullptr) == BlastType::None);
+  // Bigger things make bigger blasts.
+  EXPECT(mech3::blast_radius_for(BlastType::Component) < mech3::blast_radius_for(BlastType::Vehicle));
+  EXPECT(mech3::blast_radius_for(BlastType::MechFall) < mech3::blast_radius_for(BlastType::MechBlast));
+
+  mech3::ActiveBlast earlier;
+  earlier.blast.radius = 6.0f;
+  earlier.start = 10.0f;
+  platform::Blast later;
+  later.radius = 4.0f;
+  later.position[0] = 8.0f;  // within 1.5 x 6
+  EXPECT(mech3::same_blast(earlier, later, 10.2f));
+  later.position[0] = 10.0f;  // too far
+  EXPECT(!mech3::same_blast(earlier, later, 10.2f));
+  later.position[0] = 8.0f;
+  EXPECT(!mech3::same_blast(earlier, later, 10.0f + mech3::kSameBlastSeconds));  // too late
 }
 
 // Ours (#895): the thirteen rocket keys get an exhaust, nothing else does.

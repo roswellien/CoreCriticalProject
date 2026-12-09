@@ -87,6 +87,7 @@ bool get_active_surface_key(SurfaceKey *out);
 #include <exception>
 #include <limits>
 #include <stdexcept>
+#include <map>
 #include <string>
 #include <utility>
 #include <vector>
@@ -1207,6 +1208,10 @@ public:
   std::size_t take_blasts(::platform::Blast *out, std::size_t capacity) override {
     return blast_tracker_.take(out, capacity);
   }
+  void note_effect_script(const char *name) override {
+    if (name && effect_scripts_.size() < 512)
+      ++effect_scripts_[name];
+  }
   bool replaces_model_geometry() const override {
     return suppress_model_draws_;
   }
@@ -1708,6 +1713,11 @@ public:
       MW3_LOG(I, "[BLAST_LOOKS] reach=%.1f strength=%.3f sprites=%llu largest_radius=%.2f\n",
               look.first, look.second, static_cast<unsigned long long>(stats.sprites),
               stats.largest_radius);
+    // Which effect scripts the game started, so each death can be matched to a
+    // blast type (mech3/blast.cpp, blast_type_for).
+    for (const auto &[name, count] : effect_scripts_)
+      MW3_LOG(I, "[EFFECT_SCRIPTS] %s started=%llu\n", name.c_str(),
+              static_cast<unsigned long long>(count));
     const auto assets = asset_statistics();
     if (lighting_.normals)
       MW3_LOG(

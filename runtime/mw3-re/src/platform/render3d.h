@@ -262,6 +262,9 @@ class Render3D {
   // The big blasts that started since the last call, up to `capacity`; the
   // rest wait for the next call. Returns how many were written.
   virtual std::size_t take_blasts(Blast* /*out*/, std::size_t /*capacity*/) { return 0; }
+  // An effect script the game started (its name), counted for the exit log so
+  // the scripts behind each death can be matched to a blast type (#939).
+  virtual void note_effect_script(const char* /*name*/) {}
   virtual bool wants_material_context() const { return false; }
   virtual std::shared_ptr<const DeferredMaterialBinding>
   capture_deferred_material_binding(int32_t) {

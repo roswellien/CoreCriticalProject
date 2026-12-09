@@ -626,6 +626,7 @@ AnimDef* anim_call(AnimDef* def, Node* node) {
   def->object->owner = def;
   zcls::node_set_action_back(def->object, anim_tick);
   status(def) = 2;
+  if (g_run_hooks.started) g_run_hooks.started(g_run_hooks.ctx, def);  // ours (#939)
   return def;
 }
 

@@ -148,11 +148,16 @@ void shadeScene() {
             rgb = diffuse.rgb * shape * (0.55 + 0.9 * n) * (0.7 + 0.6 * core);
             alpha = 1.0;
         } else if (base < 7.0) {
-            // Smoke and dust: a soft, lumpy puff, blended by its opacity.
-            float n = blastFbm(noiseAt * 0.8);
-            float shape = clamp((1.0 - r - (n - 0.5) * 1.1) * 2.0, 0.0, 1.0);
+            // Smoke and dust: a soft, lumpy puff, blended by its opacity. As
+            // it ages the noise eats into it, more and more, and is stretched
+            // upward, so an old puff is broken wisps rather than a ball.
+            vec2 wispAt = vec2(noiseAt.x * 0.8, noiseAt.y * mix(0.8, 0.45, age));
+            float n = blastFbm(wispAt);
+            float erosion = age * 0.75;
+            float shape = clamp((1.0 - r - (n - 0.5) * mix(1.1, 1.8, age) - erosion) * 2.0, 0.0, 1.0);
+            float wisps = mix(1.0, smoothstep(0.35, 0.75, n), age);
             rgb = diffuse.rgb * (0.75 + 0.5 * n);
-            alpha = diffuse.a * shape;
+            alpha = diffuse.a * shape * wisps;
         } else {
             // A spark: bright along its middle line, fading towards its tail.
             float across = abs(local.x * 2.0 - 1.0);

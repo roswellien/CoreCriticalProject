@@ -3,9 +3,12 @@
 #include <algorithm>
 #include <cfenv>
 #include <cmath>
+#include <cctype>
 #include <cstring>
 #include <stdexcept>
 
+#include "gamez/zclass/class.h"
+#include "gamez/zeffect/zeff_anim_init.h"
 #include "gamez/zutil/ztimer.h"
 #include "gamez/zvideo/zvid_ddd3d.h"
 
@@ -20,8 +23,10 @@ constexpr float kMaxRadius = 40.0f;
 
 // Everything that adds light is scaled by this. The owner found the original
 // fireball far too bright (#882, #892, which halved it); a fireball is many
-// overlapping puffs, so each stays well under full brightness.
-constexpr float kFireBrightness = 0.45f;
+// overlapping puffs, so each stays well under full brightness. 0.45 was first
+// tried; on 2026-12-09 the owner asked for all fire and explosions a little
+// brighter again, and this went up with them (about 1.35 times).
+constexpr float kFireBrightness = 0.6f;
 
 // The world's up direction (+Y; zeff_anim_events.cpp's ground checks).
 constexpr float kUp[3] = {0.0f, 1.0f, 0.0f};
@@ -264,12 +269,14 @@ void add_sparks(const platform::Blast& b, float radius, float t, Collector& out)
   }
 }
 
-// Smoke: dark puffs that appear as the fireball fades, rise and spread for
-// several seconds, lit orange from below while the fire still burns.
+// Smoke: dark puffs that appear as the fireball fades. Warm air carries them
+// up faster and faster while they spread and thin out, so the cloud lifts off
+// and breaks into wisps (the shader erodes each puff more as it ages) instead
+// of hanging as a ball. Lit orange from below while the fire still burns.
 void add_smoke(const platform::Blast& b, float radius, float t, Collector& out) {
   for (int i = 0; i < kSmokePuffs; ++i) {
     const float delay = lerp(0.12f, 0.5f, random01(b.id, kSmokeSalt, i, 0));
-    const float life = lerp(3.5f, 6.0f, random01(b.id, kSmokeSalt, i, 1));
+    const float life = lerp(4.0f, 6.5f, random01(b.id, kSmokeSalt, i, 1));
     const float age_time = t - delay;
     if (age_time < 0.0f || age_time >= life) continue;
     const float age = age_time / life;
@@ -279,22 +286,26 @@ void add_smoke(const platform::Blast& b, float radius, float t, Collector& out) 
     float drift[3];
     random_direction(b.id, kSmokeSalt, i + 1000, drift);
     drift[1] = 0.0f;
-    const float rise_speed = radius * lerp(0.5f, 1.0f, random01(b.id, kSmokeSalt, i, 3));
-    const float moved = dragged_distance(age_time, 0.6f);
+    // Rising: a starting speed and a steady upward push (buoyancy), so the
+    // smoke speeds up as it climbs; spreading sideways slows against the air.
+    const float rise_speed = radius * lerp(0.7f, 1.2f, random01(b.id, kSmokeSalt, i, 3));
+    const float buoyancy = radius * lerp(0.25f, 0.45f, random01(b.id, kSmokeSalt, i, 7));
+    const float rise = rise_speed * age_time + 0.5f * buoyancy * age_time * age_time;
+    const float spread = radius * 0.6f * dragged_distance(age_time, 0.5f);
     float centre[3];
     for (int c = 0; c < 3; ++c)
-      centre[c] = b.position[c] + offset[c] * start_distance +
-                  (kUp[c] * rise_speed + drift[c] * radius * 0.3f) * moved;
-    const float growth = 1.0f + 2.0f * (1.0f - std::exp(-0.7f * age_time));
+      centre[c] = b.position[c] + offset[c] * start_distance + kUp[c] * rise + drift[c] * spread;
+    const float growth = 1.0f + 3.0f * (1.0f - std::exp(-0.5f * age_time));
     const float half_size = radius * lerp(0.5f, 0.8f, random01(b.id, kSmokeSalt, i, 4)) * growth;
     const float grey = lerp(0.10f, 0.18f, random01(b.id, kSmokeSalt, i, 5));
     // The fire's glow on the smoke's underside fades out over its first 1.2 s.
     const float glow = std::max(0.0f, 1.0f - age_time / 1.2f) * 0.7f;
     const float red = lerp(grey, 0.90f, glow), green = lerp(grey, 0.35f, glow),
                 blue = lerp(grey, 0.08f, glow);
-    const float fade_in = std::min(1.0f, age_time / 0.35f);
-    const float fade_out = std::min(1.0f, (1.0f - age) / 0.4f);
-    const float opacity = 0.65f * fade_in * fade_out;
+    // Thick at first, thinning steadily as the puff spreads out.
+    const float fade_in = std::min(1.0f, age_time / 0.3f);
+    const float thinning = std::pow(1.0f - age, 1.5f);
+    const float opacity = 0.6f * fade_in * thinning;
     const float angle = random01(b.id, kSmokeSalt, i, 6) * 6.28f + 0.2f * age_time;
     out.square(centre, half_size, angle, platform::EffectSpriteKind::BlastSmoke, kBlastSmokeU,
                i + 128, pack_colour(red, green, blue, opacity), age);
@@ -341,7 +352,84 @@ class PreserveFloat {
 // At most this many blasts are drawn at once; the oldest goes first.
 constexpr std::size_t kMaxActiveBlasts = 24;
 
+// Death and explosion scripts that started since the last draw: placed then,
+// once the start calls have put their node where it belongs.
+struct StartedScript {
+  zeff::AnimDef* def;
+  BlastType type;
+};
+std::vector<StartedScript>& started_scripts() {
+  static std::vector<StartedScript> started;
+  return started;
+}
+
+// Blasts from scripts get ids from here, apart from the renderer's (which
+// count up from 1), so two blasts never share a look.
+constexpr std::uint64_t kScriptBlastIdBase = 1ULL << 40;
+
+bool contains(const char* text, const char* part) { return std::strstr(text, part) != nullptr; }
+
+bool ends_with(const char* text, const char* end) {
+  const std::size_t length = std::strlen(text), end_length = std::strlen(end);
+  return length >= end_length && std::strcmp(text + length - end_length, end) == 0;
+}
+
 }  // namespace
+
+BlastType blast_type_for(const char* script_name) {
+  if (!script_name || !*script_name) return BlastType::None;
+  char name[64];
+  std::size_t length = 0;
+  for (; script_name[length] && length + 1 < sizeof name; ++length)
+    name[length] = static_cast<char>(std::tolower(static_cast<unsigned char>(script_name[length])));
+  name[length] = 0;
+  if (contains(name, "deathfall")) return BlastType::MechFall;
+  const bool destroy = contains(name, "destroy");
+  if (destroy && (contains(name, "arm_") || contains(name, "thigh_") || contains(name, "leg_")))
+    return BlastType::Component;
+  if (std::strncmp(name, "destroy_", 8) == 0) return BlastType::Structure;
+  if (ends_with(name, "_explode")) return BlastType::Vehicle;
+  // A mech's own death script: "<mech>_destroy", "<mech>_mdestroy" or the
+  // shared "mech_destroy01" / "mech_mdestroy01". "call_destroy" only starts
+  // another script, which is matched itself.
+  const bool calls_another_script = std::strncmp(name, "call_", 5) == 0;
+  if (destroy && !calls_another_script) return BlastType::MechBlast;
+  return BlastType::None;
+}
+
+float blast_radius_for(BlastType type) {
+  switch (type) {
+    case BlastType::Component: return 4.0f;
+    case BlastType::Vehicle: return 6.0f;
+    case BlastType::Structure: return 8.0f;
+    case BlastType::MechFall: return 9.0f;
+    case BlastType::MechBlast: return 12.0f;
+    case BlastType::Sprite:
+    case BlastType::None: break;
+  }
+  return 8.0f;
+}
+
+bool same_blast(const ActiveBlast& earlier, const platform::Blast& later, float now) {
+  if (now - earlier.start >= kSameBlastSeconds) return false;
+  const float same = kSameBlastPerRadius * std::max(earlier.blast.radius, later.radius);
+  float distance2 = 0;
+  for (int c = 0; c < 3; ++c) {
+    const float d = earlier.blast.position[c] - later.position[c];
+    distance2 += d * d;
+  }
+  return distance2 < same * same;
+}
+
+void blast_script_started(zeff::AnimDef* def) {
+  if (!def) return;
+  platform::Render3D* renderer = zvid::render3d();
+  if (!renderer || !renderer->wants_modern_blasts()) return;
+  renderer->note_effect_script(def->name());
+  const BlastType type = blast_type_for(def->name());
+  if (type != BlastType::None && started_scripts().size() < 64)
+    started_scripts().push_back(StartedScript{def, type});
+}
 
 std::vector<BlastParticle> blast_particles(const ActiveBlast& blast, const FlameView& view, float now) {
   std::vector<BlastParticle> particles;
@@ -360,9 +448,11 @@ std::vector<BlastParticle> blast_particles(const ActiveBlast& blast, const Flame
 void draw_blasts() {
   static std::vector<ActiveBlast> active;
   static float last_now = 0.0f;
+  static std::uint64_t next_script_id = kScriptBlastIdBase;
   platform::Render3D* renderer = zvid::render3d();
   if (!renderer || !renderer->wants_modern_blasts()) {
     active.clear();
+    started_scripts().clear();
     return;
   }
   const PreserveFloat preserve_float;
@@ -370,9 +460,26 @@ void draw_blasts() {
   if (now < last_now) active.clear();  // a new mission restarts the clock
   last_now = now;
 
+  auto add = [&](const platform::Blast& blast, BlastType type) {
+    for (const ActiveBlast& earlier : active)
+      if (same_blast(earlier, blast, now)) return;
+    active.push_back(ActiveBlast{blast, now, type});
+  };
+  // Scripts first: they know what exploded, so the sprite the same blast
+  // draws a frame later is recognised as theirs and dropped.
+  for (const StartedScript& script : started_scripts()) {
+    zcls::Node* node = script.def->node;
+    if (!node) continue;
+    platform::Blast blast;
+    zcls::node_world_position(node, blast.position);
+    blast.radius = blast_radius_for(script.type);
+    blast.id = next_script_id++;
+    add(blast, script.type);
+  }
+  started_scripts().clear();
   platform::Blast incoming[16];
   for (std::size_t count; (count = renderer->take_blasts(incoming, 16)) > 0;) {
-    for (std::size_t i = 0; i < count; ++i) active.push_back(ActiveBlast{incoming[i], now});
+    for (std::size_t i = 0; i < count; ++i) add(incoming[i], BlastType::Sprite);
     if (count < 16) break;
   }
   active.erase(std::remove_if(active.begin(), active.end(),
