@@ -47,6 +47,8 @@ struct Transforms {
   float local[12];
   float world[12];
   bool world_valid;
+  // The node's active flag (node flags bit 4): false while it is hidden.
+  bool shown;
 };
 
 struct Record {
@@ -278,6 +280,7 @@ Transforms read_transforms(Node* node) {
   std::memcpy(t.local, data->floats(kLocalOffset), kMatrixBytes);
   std::memcpy(t.world, data->floats(kWorldOffset), kMatrixBytes);
   t.world_valid = (data->get<uint32_t>(kFlagsOffset) & kWorldStale) == 0;
+  t.shown = (node->flags() & kActive) != 0;
   return t;
 }
 
@@ -390,8 +393,14 @@ void record() {
     order.emplace_back(node, &r);
     r.pass = g_pass;
     const Transforms now = read_transforms(node);
-    if (r.blended || !r.has_previous) {
-      // A first record (or one left over from an unfinished draw): both ends are now.
+    // A hidden node keeps the transform it was hidden with, and the game may
+    // show it again somewhere else: a weapon's beam keeps its segment nodes
+    // between shots and only hides them (zwep_beam's beam_stop), so the next
+    // shot would be drawn sweeping in from where the last one ended (#954).
+    const bool shown_again = r.has_previous && !r.current.shown && now.shown;
+    if (r.blended || !r.has_previous || shown_again) {
+      // A first record (or one left over from an unfinished draw, or a node
+      // shown again since the last step): both ends are now.
       r.previous = now;
     } else {
       r.previous = r.current;
