@@ -818,8 +818,8 @@ static void check_pack_visuals(const std::string &rework_case = "") {
                     "Skin fallback warning must occur once only for an incomplete pair");
             if (missing != -1) {
                 const auto owner = missing == 0 ? far_pack : close_pack;
-                const auto expected = "Model " + chassis + " uses LOD " + std::to_string(1 - missing) +
-                    " from pack " + owner + " for missing LOD " + std::to_string(missing) + ".";
+                const auto expected = "Model " + chassis + " uses LOD " +
+                    std::to_string(1 - missing) + " from pack " + owner + " for missing LOD " + std::to_string(missing) + ".";
                 require(log_count(messages, expected) == 1,
                         "Fallback warning lost model, LODs or owner");
                 const auto warning = capture_visual_warning([&] {
