@@ -128,7 +128,6 @@ void shadeScene() {
     // untextured flame polygon whose UVs say where it is. v runs 0 at the
     // nozzle to 1 at the tail; u 0..1 across a ribbon, 2..3 across the glow.
     // It adds light (ONE, ONE), so its colour is its brightness.
-    bool blastSmoke = false;
     if ((flags & 8192u) != 0u && uv.x >= 4.0) {
         // The modern blast's particles (#939, mech3/blast.cpp): u = kind base
         // (4 fire, 6 smoke, 8 spark) + 0..1 across, v = seed * 2 + 0..1. The
@@ -149,17 +148,19 @@ void shadeScene() {
             rgb = diffuse.rgb * shape * (0.55 + 0.9 * n) * (0.7 + 0.6 * core);
             alpha = 1.0;
         } else if (base < 7.0) {
-            // Smoke and dust: a soft, lumpy puff, blended by its opacity. As
-            // it ages the noise eats into it, more and more, and is stretched
-            // upward, so an old puff is broken wisps rather than a ball.
-            vec2 wispAt = vec2(noiseAt.x * 0.8, noiseAt.y * mix(0.8, 0.45, age));
+            // Smoke and dust: a soft, lumpy puff with no solid core, blended
+            // by its opacity. As it ages the noise eats into it more and is
+            // stretched upward, so an old puff is broken wisps, not a ball.
+            // The colour stays the vertex colour, the same on every puff of a
+            // blast, so overlapping puffs blend alike in either order; only
+            // the opacity carries the noise.
+            vec2 wispAt = vec2(noiseAt.x * 1.3, noiseAt.y * mix(1.3, 0.7, age));
             float n = blastFbm(wispAt);
-            float erosion = age * 0.75;
-            float shape = clamp((1.0 - r - (n - 0.5) * mix(1.1, 1.8, age) - erosion) * 2.0, 0.0, 1.0);
+            float edge = 1.0 - r - (n - 0.5) * mix(1.3, 2.0, age) - age * 0.5;
+            float shape = smoothstep(0.05, 0.55, edge) * mix(0.2, 1.0, clamp(n * n * 1.8, 0.0, 1.0));
             float wisps = mix(1.0, smoothstep(0.35, 0.75, n), age);
-            rgb = diffuse.rgb * (0.75 + 0.5 * n);
+            rgb = diffuse.rgb;
             alpha = diffuse.a * shape * wisps;
-            blastSmoke = true;
         } else {
             // A spark: bright along its middle line, fading towards its tail.
             float across = abs(local.x * 2.0 - 1.0);
@@ -190,13 +191,6 @@ void shadeScene() {
     // After the procedural effects, so the blast's particles fade at surfaces too.
     applySoftSpriteEdge(flags, draw.softEdge, softEdgeDepth, rgb, alpha);
 #endif
-    // Blast smoke is drawn multiplying what is behind it (ZERO, SRCCOLOR), so
-    // its coverage becomes how far the colour pulls the scene towards it:
-    // 1 where there is no smoke, the smoke's colour where it is solid.
-    if (blastSmoke) {
-        rgb = mix(vec3(1.0), rgb, clamp(alpha, 0.0, 1.0));
-        alpha = 1.0;
-    }
     result = vec4(rgb, alpha);
 }
 

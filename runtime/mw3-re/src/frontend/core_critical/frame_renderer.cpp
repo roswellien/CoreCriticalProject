@@ -2098,17 +2098,30 @@ public:
       DrawState particle = state;
       particle.blend = true;
       particle.additive = blast_fire;
-      // Smoke darkens what is behind it (ZERO, SRCCOLOR). Multiplying gives
-      // the same result in any order, which matters because the game's
-      // transparent queue re-sorts every polygon by depth each frame with an
-      // unstable sort: blended puffs at nearly equal depths swapped places
-      // and flickered (owner, 2026-12-09).
-      particle.multiply = blast_smoke;
-      particle.brighten = particle.subtract = particle.unsupported_blend = false;
+      particle.multiply = particle.brighten = particle.subtract = particle.unsupported_blend = false;
       particle.depth_write = particle.depth_always = false;
       particle.fog = particle.flat = false;
       particle.texture = -1;
-      append_draw(primitive, vertices, count, particle, false);
+      // Smoke takes the scene's light: one level for every puff, from the sun
+      // and fill, so it is grey by day and dark at night. The same colour on
+      // every puff of a blast matters: the game's transparent queue sorts
+      // polygons by depth, overlapping puffs swap order as they pass, and
+      // blending gives the same result either way only when their colours
+      // match (puffs of different colours flickered; owner, 2026-12-09).
+      TLVertex lit[5];
+      const TLVertex *submitted = vertices;
+      if (blast_smoke && lighting_.enabled && count > 0 && count <= 5) {
+        VisualFloatScope float_scope;
+        const auto light = trail_light();
+        float level[3];
+        for (int c = 0; c < 3; ++c)
+          level[c] = std::clamp(light.ambient[c] + mw34::missile_exhaust::kSunWrap * light.sun_color[c], 0.0f, 1.0f);
+        for (int i = 0; i < count; ++i)
+          lit[i] = vertices[i], lit[i].diffuse = mw34::missile_exhaust::pack_corner(
+                                    {level[0], level[1], level[2]}, vertices[i].diffuse);
+        submitted = lit;
+      }
+      append_draw(primitive, submitted, count, particle, false);
       return;
     }
     // Ours (#939): with modern blasts the original blast sprite is not drawn.

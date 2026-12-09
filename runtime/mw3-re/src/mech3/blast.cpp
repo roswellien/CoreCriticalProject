@@ -241,34 +241,34 @@ const Style& style_for(BlastType type) {
   static const Style kGeneral = {1.4f, 0.3f, {1.0f, 0.92f, 0.70f},
                                  26, 2.0f, 4.0f, 1.0f, 1.7f, 0,
                                  36, 5.0f, 11.0f,
-                                 20, 5.0f, 8.0f, 0.10f, 0.18f, 0.6f, 1.0f,
+                                 20, 5.0f, 8.0f, 0.20f, 0.27f, 0.45f, 1.0f,
                                  14, 3.0f, 0.45f, {0.42f, 0.36f, 0.28f}, false};
   // An arm or leg blown off: small, short, no dust ring.
   static const Style kComponent = {1.0f, 0.25f, {1.0f, 0.92f, 0.70f},
                                    12, 1.5f, 3.0f, 0.8f, 1.3f, 0,
                                    20, 4.0f, 9.0f,
-                                   8, 3.5f, 5.5f, 0.10f, 0.16f, 0.5f, 0.9f,
+                                   8, 3.5f, 5.5f, 0.22f, 0.28f, 0.4f, 0.9f,
                                    0, 0.0f, 0.0f, {0.42f, 0.36f, 0.28f}, false};
   // A vehicle: a fast, sharp fireball with a burst of debris-like sparks, a
   // fuel tank's second bang, and black oily smoke.
   static const Style kVehicle = {1.5f, 0.25f, {1.0f, 0.90f, 0.65f},
                                  20, 3.0f, 5.5f, 0.7f, 1.2f, 1,
                                  55, 7.0f, 15.0f,
-                                 16, 6.0f, 9.0f, 0.04f, 0.09f, 0.7f, 1.2f,
+                                 16, 6.0f, 9.0f, 0.12f, 0.16f, 0.55f, 1.2f,
                                  10, 2.5f, 0.4f, {0.40f, 0.35f, 0.28f}, false};
   // A building, turret or target: a slower fireball, a wide ring of dust and
   // light grey smoke, like concrete dust.
   static const Style kStructure = {1.3f, 0.3f, {1.0f, 0.92f, 0.70f},
                                    20, 2.0f, 3.5f, 1.0f, 1.6f, 0,
                                    24, 4.0f, 9.0f,
-                                   18, 6.0f, 9.0f, 0.28f, 0.38f, 0.55f, 0.7f,
+                                   18, 6.0f, 9.0f, 0.42f, 0.50f, 0.45f, 0.7f,
                                    24, 4.5f, 0.55f, {0.50f, 0.47f, 0.42f}, false};
   // A mech falling dead: the first blast, then smaller ones going off as it
   // goes down, and more smoke.
   static const Style kMechFall = {1.4f, 0.3f, {1.0f, 0.92f, 0.70f},
                                   26, 2.0f, 4.0f, 1.0f, 1.7f, 3,
                                   40, 5.0f, 11.0f,
-                                  22, 6.0f, 9.0f, 0.08f, 0.15f, 0.65f, 1.0f,
+                                  22, 6.0f, 9.0f, 0.17f, 0.23f, 0.5f, 1.0f,
                                   14, 3.0f, 0.45f, {0.42f, 0.36f, 0.28f}, false};
   // A mech whose reactor goes critical: a blinding blue-white flash, a ground
   // shock ring and a mushroom cloud (add_mushroom) instead of a plain fireball.
@@ -398,7 +398,10 @@ void add_underglow(const float centre[3], float half_size, float angle, int seed
 // up faster and faster while they spread and thin out, so the cloud lifts off
 // and breaks into wisps (the shader erodes each puff more as it ages).
 void add_smoke(const platform::Blast& b, float radius, float t, const Style& style, Collector& out) {
-  for (int i = 0; i < style.smoke_puffs; ++i) {
+  // Half again as many puffs as the style's count, each smaller, for a
+  // cloud with a ragged outline.
+  const int puffs = style.smoke_puffs + style.smoke_puffs / 2;
+  for (int i = 0; i < puffs; ++i) {
     const float delay = lerp(0.12f, 0.5f, random01(b.id, kSmokeSalt, i, 0));
     const float life = lerp(style.smoke_life_min, style.smoke_life_max, random01(b.id, kSmokeSalt, i, 1));
     const float age_time = t - delay;
@@ -406,13 +409,15 @@ void add_smoke(const platform::Blast& b, float radius, float t, const Style& sty
     const float age = age_time / life;
     float offset[3];
     random_direction(b.id, kSmokeSalt, i, offset);
-    const float start_distance = radius * 0.5f * random01(b.id, kSmokeSalt, i, 2);
+    const float start_distance = radius * 0.35f * random01(b.id, kSmokeSalt, i, 2);
     float drift[3];
     random_direction(b.id, kSmokeSalt, i + 1000, drift);
     drift[1] = 0.0f;
     // Rising: a starting speed and a steady upward push (buoyancy), so the
     // smoke speeds up as it climbs; spreading sideways slows against the air.
-    const float rise_speed = radius * style.smoke_rise * lerp(0.7f, 1.2f, random01(b.id, kSmokeSalt, i, 3));
+    // Speeds differ a lot between puffs, so the cloud stretches into a rising
+    // column instead of staying a ball.
+    const float rise_speed = radius * style.smoke_rise * lerp(0.35f, 1.6f, random01(b.id, kSmokeSalt, i, 3));
     const float buoyancy = radius * style.smoke_rise * lerp(0.25f, 0.45f, random01(b.id, kSmokeSalt, i, 7));
     const float rise = rise_speed * age_time + 0.5f * buoyancy * age_time * age_time;
     const float spread = radius * 0.6f * dragged_distance(age_time, 0.5f);
@@ -420,8 +425,10 @@ void add_smoke(const platform::Blast& b, float radius, float t, const Style& sty
     for (int c = 0; c < 3; ++c)
       centre[c] = b.position[c] + offset[c] * start_distance + kUp[c] * rise + drift[c] * spread;
     const float growth = 1.0f + 3.0f * (1.0f - std::exp(-0.5f * age_time));
-    const float half_size = radius * lerp(0.5f, 0.8f, random01(b.id, kSmokeSalt, i, 4)) * growth;
-    const float grey = lerp(style.smoke_grey_min, style.smoke_grey_max, random01(b.id, kSmokeSalt, i, 5));
+    const float half_size = radius * lerp(0.35f, 0.6f, random01(b.id, kSmokeSalt, i, 4)) * growth;
+    // One grey for the whole blast: puffs of one colour blend alike whichever
+    // is drawn first (see frame_renderer's blast smoke).
+    const float grey = lerp(style.smoke_grey_min, style.smoke_grey_max, random01(b.id, kSmokeSalt, 0, 5));
     const float colour[3] = {grey, grey * 0.97f, grey * 0.94f};
     const float angle = random01(b.id, kSmokeSalt, i, 6) * 6.28f + 0.2f * age_time;
     out.smoke(centre, half_size, angle, i + 128, colour, style.smoke_opacity * smoke_opacity(age_time, age), age);
@@ -460,6 +467,8 @@ void add_dust(const platform::Blast& b, float radius, float t, const Style& styl
 void add_mushroom(const platform::Blast& b, float radius, float t, Collector& out) {
   constexpr int kCapPuffs = 40, kStemPuffs = 16, kSkirtPuffs = 12;
   constexpr float kFireSeconds = 1.6f;  // the tutorial's short heat
+  // One colour for all the cloud's smoke, so its puffs blend alike in any order.
+  static constexpr float kCloudColour[3] = {0.24f, 0.23f, 0.21f};
   const float height = radius * 4.5f * (1.0f - std::exp(-0.6f * t));
   const float ring = radius * (0.6f + 1.4f * (1.0f - std::exp(-0.8f * t)));
   const float tube = ring * 0.45f;
@@ -482,9 +491,7 @@ void add_mushroom(const platform::Blast& b, float radius, float t, Collector& ou
     const float half_size = ring * 0.38f * lerp(0.8f, 1.2f, random01(b.id, kMushroomSalt, i, 2));
     const float angle = random01(b.id, kMushroomSalt, i, 3) * 6.28f + 0.15f * t;
     out.fire(centre, half_size, angle, i + 1, fire_tint, fire_brightness, heat);
-    const float grey = lerp(0.10f, 0.20f, random01(b.id, kMushroomSalt, i, 4));
-    const float colour[3] = {grey, grey * 0.96f, grey * 0.92f};
-    out.smoke(centre, half_size * 1.1f, angle, i + 128, colour, 0.7f * cloud, age);
+    out.smoke(centre, half_size * 1.1f, angle, i + 128, kCloudColour, 0.55f * cloud, age);
   }
   // The stem: puffs climbing from the ground into the cap, fading in at the
   // bottom and into the cap at the top, so the column looks continuous.
@@ -498,8 +505,7 @@ void add_mushroom(const platform::Blast& b, float radius, float t, Collector& ou
     const float ends = std::sin(along * 3.14159265f);
     const float angle = wobble + 0.2f * t;
     out.fire(centre, half_size, angle, i + 64, fire_tint, fire_brightness * ends * (1.0f - along), heat);
-    const float colour[3] = {0.14f, 0.13f, 0.12f};
-    out.smoke(centre, half_size, angle, i + 192, colour, 0.55f * cloud * ends, age);
+    out.smoke(centre, half_size, angle, i + 192, kCloudColour, 0.45f * cloud * ends, age);
   }
   // The skirt: low smoke spreading along the ground around the base.
   for (int i = 0; i < kSkirtPuffs; ++i) {
@@ -508,8 +514,7 @@ void add_mushroom(const platform::Blast& b, float radius, float t, Collector& ou
     const float centre[3] = {b.position[0] + std::cos(around) * distance, b.position[1] - radius * 0.5f,
                              b.position[2] + std::sin(around) * distance};
     const float half_size = radius * 0.8f * (1.0f + 0.8f * (1.0f - std::exp(-0.4f * t)));
-    const float colour[3] = {0.30f, 0.27f, 0.23f};
-    out.smoke(centre, half_size, around + 0.1f * t, i + 224, colour, 0.5f * cloud, age);
+    out.smoke(centre, half_size, around + 0.1f * t, i + 224, kCloudColour, 0.4f * cloud, age);
   }
 }
 
@@ -721,14 +726,14 @@ void draw_blasts() {
   if (active.size() > kMaxActiveBlasts)
     active.erase(active.begin(), active.begin() + static_cast<std::ptrdiff_t>(active.size() - kMaxActiveBlasts));
   if (active.empty()) return;
-
   const FlameView view = current_flame_view();
   std::vector<BlastParticle> smoke, fire;
   for (const ActiveBlast& blast : active) {
     for (BlastParticle& particle : blast_particles(blast, view, now))
       (particle.kind == platform::EffectSpriteKind::BlastSmoke ? smoke : fire).push_back(particle);
   }
-  // Smoke multiplies and fire adds, so neither depends on drawing order: the
+  // Fire adds light, so its order does not matter. Smoke is blended, but each
+  // blast's puffs share one colour, which blends alike in either order: the
   // game's transparent queue re-sorts everything by depth anyway.
   for (const std::vector<BlastParticle>* layer : {&smoke, &fire}) {
     for (const BlastParticle& particle : *layer) {
