@@ -989,7 +989,13 @@ std::string check_mech_source(const fs::path &source, const std::vector<std::str
         require(cage && cockpit->nodes.count(cage),
                 "definition HUD cage is missing from own cockpit");
         for (const auto *fp : *dfn.firepoints) {
-            require(fp && fp->name && parents.count(part_name(fp->part)), "invalid firepoint part");
+            require(fp && fp->name, "invalid firepoint part");
+            const std::string_view logical_name = part_name(fp->part);
+            // Side-torso slots share the native torso object in part_by_id.
+            const std::string physical_name =
+                logical_name == "ltorso" || logical_name == "rtorso" ? "torso"
+                                                                  : std::string(logical_name);
+            require(parents.count(physical_name), "invalid firepoint part");
             require(std::isfinite(fp->radius) && fp->radius >= 0 && std::isfinite(fp->share) &&
                         fp->share >= 0,
                     std::string(fp->name) + ": invalid firepoint radius/share");
@@ -998,7 +1004,7 @@ std::string check_mech_source(const fs::path &source, const std::vector<std::str
                 require(found != tree->nodes.end(),
                         std::string("both LODs require firepoint ") + fp->name);
                 const auto *node = found->second;
-                const auto *part = tree->nodes.at(part_name(fp->part));
+                const auto *part = tree->nodes.at(physical_name);
                 while (node != part && node->parent_count() == 1)
                     node = node->parents[0];
                 require(node == part, std::string("firepoint has wrong parent part: ") + fp->name);
