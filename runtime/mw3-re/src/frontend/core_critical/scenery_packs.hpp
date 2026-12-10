@@ -30,8 +30,7 @@ class SceneryPacks {
   };
 
   struct Role {
-    std::uint32_t node, slot;
-    std::shared_ptr<const Resource> resource;
+    std::uint32_t node, slot, resource;
   };
 
   struct Placement {
@@ -43,9 +42,11 @@ class SceneryPacks {
   struct Pack {
     std::string id;
     std::vector<Placement> placements;
+    std::vector<std::shared_ptr<const Resource>> resources;
   };
 
   struct Admitted {
+    const Pack* pack;
     const Placement* placement;
     unsigned part;
   };
@@ -62,8 +63,9 @@ public:
     for (std::size_t index = 0; index < std::min(roots.size(), max_packs); ++index) {
       const auto& root = roots[index];
       try {
-        auto pack = read_pack(std::filesystem::u8path(root), payload_budget);
-        packs_.push_back(std::move(pack));
+        auto remaining_budget = payload_budget;
+        packs_.push_back(read_pack(std::filesystem::u8path(root), remaining_budget));
+        payload_budget = remaining_budget;
       } catch (const std::exception& problem) {
         MW3_LOG(W, "[SCENERY_PACK] skipped %s: %s\n", root.c_str(), problem.what());
       }
@@ -117,7 +119,7 @@ public:
           refuse(pack, tree, "conflicting placement roots");
           continue;
         }
-        if (const auto* reason = validate(tree)) {
+        if (const auto* reason = validate(pack, tree)) {
           refuse(pack, tree, reason);
           continue;
         }
@@ -134,7 +136,7 @@ public:
         continue;
       }
       for (unsigned i = 0; i < tree.roles.size(); ++i)
-        draws_.emplace(tree.roles[i].node, Admitted{&tree, i});
+        draws_.emplace(tree.roles[i].node, Admitted{pack, &tree, i});
       ++bound;
     }
     MW3_LOG(I, "[SCENERY_PACK] %u placements admitted\n", bound);
@@ -150,7 +152,7 @@ public:
     if (!binding)
       return {};
     const auto& role = binding->placement->roles[binding->part];
-    const auto& asset = *role.resource;
+    const auto& asset = *binding->pack->resources[role.resource];
     PreparedBatchDraw batch;
     batch.batch = &asset.mesh.batches.front();
     batch.texture = &asset.textures->images[asset.textures->bindings.front()];
@@ -250,32 +252,9 @@ private:
     const auto& placements = registry.at("placements");
     require(geometry.is_array() && geometry.size() <= 77 &&
             placements.is_array() && placements.size() <= 32, "scenery registry exceeds limits");
-    std::vector<std::shared_ptr<const Resource>> resources;
-    for (const auto& entry : geometry) {
-      try {
-        auto mesh_data = payload(root, files, entry.at("mesh").get<std::string>(),
-                                 std::min(max_payload, budget));
-        auto tex_data = payload(root, files, entry.at("textures").get<std::string>(),
-                                std::min(max_payload, budget - mesh_data.size()));
-        const auto payload_size = mesh_data.size() + tex_data.size();
-        std::istringstream mesh_stream(std::move(mesh_data)), tex_stream(std::move(tex_data));
-        auto mesh = ::platform::prepared::read_mesh(mesh_stream);
-        auto textures = ::platform::prepared::read_textures(tex_stream);
-        require(mesh.version == 2 && mesh.rig.bones.empty() && mesh.batches.size() == 1 &&
-                !mesh.batches[0].vertices.empty() && mesh.batches[0].color >> 24 == 255,
-            "scenery requires an opaque single-batch rigid mesh");
-        ::platform::prepared::validate_bindings(mesh, textures);
-        resources.push_back(std::make_shared<Resource>(Resource{std::move(mesh),
-            std::make_shared<Textures>(std::move(textures))}));
-        // Only retained resources count against the shared pack budget.
-        budget -= payload_size;
-      } catch (const std::exception& problem) {
-        MW3_LOG(W, "[SCENERY_PACK] resource %zu refused: %s\n", resources.size(), problem.what());
-        resources.push_back(nullptr);
-      }
-    }
-    Pack pack{manifest.at("id").get<std::string>(), {}};
+    Pack pack{manifest.at("id").get<std::string>(), {}, {}};
     require(!pack.id.empty() && pack.id.size() <= 128, "invalid scenery pack ID");
+    std::vector<bool> referenced(geometry.size());
     for (const auto& entry : placements) {
       Placement tree{};
       try {
@@ -291,14 +270,45 @@ private:
         for (unsigned i = 0; i < roles_per_tree; ++i) {
           const auto& role = roles[i];
           const auto resource = bounded(role.at("resource"), 76);
-          tree.roles[i] = {bounded(role.at("node"), 1048575), bounded(role.at("slot"), 65535),
-                           resource < resources.size() ? resources[resource] : nullptr};
+          require(resource < geometry.size(), "unknown scenery resource index");
+          tree.roles[i] = {bounded(role.at("node"), 1048575),
+                           bounded(role.at("slot"), 65535), resource};
         }
+        for (const auto& role : tree.roles)
+          if (role.resource < referenced.size())
+            referenced[role.resource] = true;
         tree.valid_roles = true;
       } catch (const std::exception&) {
         // Keep the root so duplicate claims are still refused together.
       }
       pack.placements.push_back(std::move(tree));
+    }
+    pack.resources.resize(geometry.size());
+    for (std::size_t index = 0; index < geometry.size(); ++index) {
+      if (!referenced[index])
+        continue;
+      const auto& entry = geometry[index];
+      try {
+        auto mesh_data = payload(root, files, entry.at("mesh").get<std::string>(),
+                                 std::min(max_payload, budget));
+        auto tex_data = payload(root, files, entry.at("textures").get<std::string>(),
+                                std::min(max_payload, budget - mesh_data.size()));
+        const auto payload_size = mesh_data.size() + tex_data.size();
+        std::istringstream mesh_stream(std::move(mesh_data)), tex_stream(std::move(tex_data));
+        auto mesh = ::platform::prepared::read_mesh(mesh_stream);
+        auto textures = ::platform::prepared::read_textures(tex_stream);
+        require(mesh.version == 2 && mesh.rig.bones.empty() && mesh.batches.size() == 1 &&
+                !mesh.batches[0].vertices.empty() && mesh.batches[0].color >> 24 == 255,
+            "scenery requires an opaque single-batch rigid mesh");
+        ::platform::prepared::validate_bindings(mesh, textures);
+        pack.resources[index] = std::make_shared<Resource>(Resource{std::move(mesh),
+            std::make_shared<Textures>(std::move(textures))});
+        // Only retained resources count against the shared pack budget.
+        budget -= payload_size;
+      } catch (const std::exception& problem) {
+        MW3_LOG(W, "[SCENERY_PACK] %s resource %zu refused: %s\n",
+                pack.id.c_str(), index, problem.what());
+      }
     }
     return pack;
   }
@@ -313,7 +323,7 @@ private:
     return node;
   }
 
-  const char* validate(const Placement& placement) const {
+  const char* validate(const Pack& pack, const Placement& placement) const {
     if (!placement.valid_roles)
       return "invalid scenery role record";
     const auto* root = proven(placement.root);
@@ -352,7 +362,7 @@ private:
           role.slot != placement.roles.front().slot + part ||
           scenery_placeholder::part_for(role.slot) != static_cast<int>(part))
         return "tree role does not match original node and slot";
-      if (!role.resource)
+      if (role.resource >= pack.resources.size() || !pack.resources[role.resource])
         return "missing or invalid replacement resource";
     }
     return nullptr;

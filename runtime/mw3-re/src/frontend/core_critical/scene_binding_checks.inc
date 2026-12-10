@@ -184,6 +184,7 @@ void check_scene_bindings(SDL_Window *window, sdlfe::RendererBackend backend) {
       std::filesystem::remove(folder / "pack.json", ignored);
       std::filesystem::remove(folder / "scenery" / "scenery.json", ignored);
       std::filesystem::remove(folder / "scenery" / "invalid.bin", ignored);
+      std::filesystem::remove(folder / "scenery" / "large.tex", ignored);
       std::filesystem::remove(folder / "scenery", ignored);
     }};
     const auto pin = [&](std::ostream &manifest, std::string_view path, const std::string &bytes) {
@@ -199,22 +200,45 @@ void check_scene_bindings(SDL_Window *window, sdlfe::RendererBackend backend) {
     const auto mesh = prepared_fixture::mesh(2);
     const auto textures = prepared_fixture::textures();
     enum class PackCase { good, wrong_slot, malformed_role, duplicate_root, invalid_texture,
-                          rejected_budget };
+                          rejected_budget, unused_budget };
     for (const auto test : {PackCase::good, PackCase::wrong_slot, PackCase::malformed_role,
                             PackCase::duplicate_root, PackCase::invalid_texture,
-                            PackCase::rejected_budget}) {
+                            PackCase::rejected_budget, PackCase::unused_budget}) {
       // Eight rejected pairs would consume 64 MiB if decoding failures were charged.
       const unsigned rejected_resources = test == PackCase::rejected_budget ? 8 : 0;
       const std::string rejected_payload(rejected_resources ? 4u * 1024u * 1024u : 0u, 'x');
       if (rejected_resources)
         std::ofstream(folder / "scenery" / "invalid.bin", std::ios::binary) << rejected_payload;
+      // Sixteen unused valid records can leave too little room for the one used by the trees.
+      const unsigned unused_resources = test == PackCase::unused_budget ? 16 : 0;
+      prepared_fixture::Bytes large_texture;
+      if (unused_resources) {
+        constexpr unsigned width = 2047;
+        constexpr unsigned height = 1024;
+        large_texture.value.assign("BWTEX1\0\0", 8);
+        large_texture.u32(1);
+        large_texture.u32(1);
+        large_texture.u32(0);
+        large_texture.name("authored");
+        large_texture.u32(width);
+        large_texture.u32(height);
+        large_texture.u64(0);
+        large_texture.value.append(width * height * 2, 'x');
+        std::ofstream(folder / "scenery" / "large.tex", std::ios::binary) << large_texture.value;
+      }
       std::ostringstream registry;
       registry << R"({"version":1,"archive":{"member":")" << scenery::member
                << R"(","sha256":")" << scenery::sha256 << "\",\"bytes\":" << scenery::bytes
                << R"(},"resources":[)";
       for (unsigned i = 0; i < rejected_resources; ++i)
         registry << R"({"mesh":"scenery/invalid.bin","textures":"scenery/invalid.bin"},)";
-      registry << R"({"mesh":"mesh.bin","textures":"textures.bin"}],"placements":[)";
+      const auto texture_member = unused_resources ? "scenery/large.tex" : "textures.bin";
+      for (unsigned i = 0; i <= unused_resources; ++i) {
+        if (i)
+          registry << ',';
+        registry << R"({"mesh":"mesh.bin","textures":")" << texture_member << R"("})";
+      }
+      registry << R"(],"placements":[)";
       const auto record_count = trees.size() + (test == PackCase::duplicate_root ? 1 : 0);
       for (unsigned t = 0; t < record_count; ++t) {
         if (t)
@@ -234,7 +258,11 @@ void check_scene_bindings(SDL_Window *window, sdlfe::RendererBackend backend) {
           registry << "{\"node\":" << zcls::node_index_of(part);
           if (test != PackCase::malformed_role || t != 0 || i != scenery::far_mesh)
             registry << ",\"slot\":" << claimed_slot;
-          registry << ",\"resource\":" << rejected_resources << '}';
+          const auto role_index = i - unsigned(i > scenery::shadow);
+          const unsigned resource = t == 0 && rejected_resources
+              ? std::min(role_index, rejected_resources - 1)
+              : rejected_resources + unused_resources;
+          registry << ",\"resource\":" << resource << '}';
         }
         registry << "]}";
       }
@@ -255,6 +283,10 @@ void check_scene_bindings(SDL_Window *window, sdlfe::RendererBackend backend) {
         if (rejected_resources) {
           manifest << ',';
           pin(manifest, "scenery/invalid.bin", rejected_payload);
+        }
+        if (unused_resources) {
+          manifest << ',';
+          pin(manifest, "scenery/large.tex", large_texture.value);
         }
         manifest << "}}";
       }
@@ -284,7 +316,7 @@ void check_scene_bindings(SDL_Window *window, sdlfe::RendererBackend backend) {
             }
           }
         };
-        const bool first_admitted = test == PackCase::good || test == PackCase::rejected_budget;
+        const bool first_admitted = test == PackCase::good || test == PackCase::unused_budget;
         const bool second_admitted = test != PackCase::invalid_texture;
         check_tree(trees[0], first_admitted);
         check_tree(trees[1], second_admitted);
