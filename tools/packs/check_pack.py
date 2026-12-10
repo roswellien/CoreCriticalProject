@@ -501,7 +501,12 @@ def _hud_registry_problems(
     # Keep their string types in the shape check, then use the original rules below.
     schema["$defs"]["artwork_name"] = {"type": "string"}
     schema["properties"]["artwork"]["items"]["properties"]["image"] = {"type": "string"}
-    violations = json_schema_subset.find_violations(registry, schema)
+    try:
+        violations = json_schema_subset.find_violations(registry, schema)
+    except RecursionError as error:
+        # A registry that parses can still be nested too deeply for the schema walk.
+        message = f"{where}: nest the registry less deeply ({error})"
+        return [Problem("hud-registry-invalid", message)]
     if violations:
         detail = "; ".join(f"{item.path or '/'}: {item.message}" for item in violations)
         return [Problem("hud-registry-invalid", f"{where}: fix the registry ({detail})")]
@@ -583,7 +588,11 @@ def _cockpit_marks_problems(
     except (OSError, ValueError, RecursionError) as error:
         return [Problem("cockpit-marks-invalid", f"{where}: supply valid marks JSON ({error})")]
     schema = json.loads(COCKPIT_MARKS_SCHEMA_PATH.read_text(encoding="utf-8"))
-    violations = json_schema_subset.find_violations(marks, schema)
+    try:
+        violations = json_schema_subset.find_violations(marks, schema)
+    except RecursionError as error:
+        # Marks that parse can still be nested too deeply for the schema walk.
+        return [Problem("cockpit-marks-invalid", f"{where}: nest the marks less deeply ({error})")]
     if violations:
         detail = "; ".join(f"{item.path or '/'}: {item.message}" for item in violations)
         return [Problem("cockpit-marks-invalid", f"{where}: fix the marks ({detail})")]

@@ -15,6 +15,7 @@ import time
 import unittest
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 import check_pack
 import fill_file_table
@@ -523,6 +524,44 @@ class VisualKindRules(unittest.TestCase):
                 manifest = self.cockpit_manifest([self.cockpit()])
                 codes = self.codes_for(manifest, self.cockpit_payloads(marks))
                 self.assertEqual(codes, ["cockpit-marks-invalid"])
+
+    def test_cockpit_marks_size_cap(self) -> None:
+        # Valid marks padded with trailing spaces: only the size can refuse them.
+        marks = json.dumps({"version": 1, "glass": ["a"]}).encode("utf-8")
+        cap = check_pack.MAX_COCKPIT_MARKS_BYTES
+        self.assertEqual(cap, 64 * 1024)
+        manifest = self.cockpit_manifest([self.cockpit()])
+        at_cap = marks + b" " * (cap - len(marks))
+        self.assertEqual(self.codes_for(manifest, self.cockpit_payloads(at_cap)), [])
+        over_cap = at_cap + b" "
+        codes = self.codes_for(manifest, self.cockpit_payloads(over_cap))
+        self.assertEqual(codes, ["cockpit-marks-invalid"])
+
+    def test_cockpit_marks_reached_through_a_link_is_refused(self) -> None:
+        manifest = self.cockpit_manifest([self.cockpit()])
+        folder = self.build_pack(manifest, self.cockpit_payloads(self.VALID_MARKS))
+        # Patched so the case also runs on Windows without symlink privileges,
+        # as the HUD registry link tests do; a linked folder is refused too.
+        for linked in (folder / "visuals/marks.json", folder / "visuals"):
+            with self.subTest(linked=linked.name):
+                with patch.object(Path, "is_symlink", lambda path: path == linked):
+                    codes = [problem.code for problem in check_pack.check_pack(folder)]
+                self.assertEqual(codes, ["cockpit-marks-invalid"])
+
+    def test_cockpit_marks_too_deep_for_the_schema_walk_is_reported_not_raised(self) -> None:
+        # Stands in for marks that parse but exhaust the stack in the schema walk.
+        manifest = self.cockpit_manifest([self.cockpit()])
+        payloads = self.cockpit_payloads(self.VALID_MARKS)
+        walk = json_schema_subset.find_violations
+
+        def deep_marks_walk(value: Any, schema: dict[str, Any]) -> list:
+            if schema.get("$id") == "cockpit-marks-v1.schema.json":
+                raise RecursionError("too deep")
+            return walk(value, schema)
+
+        with patch.object(json_schema_subset, "find_violations", deep_marks_walk):
+            codes = self.codes_for(manifest, payloads)
+        self.assertEqual(codes, ["cockpit-marks-invalid"])
 
     def test_schema_kind_enum_matches_the_checker_table(self) -> None:
         # VISUAL_KINDS and the schema's kind enum must name the same kinds, or a
