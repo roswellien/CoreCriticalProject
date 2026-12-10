@@ -2,6 +2,7 @@ using System.IO;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
+using MW3RemasterLauncher.Core;
 
 namespace CoreCriticalModStudio.Core;
 
@@ -47,10 +48,47 @@ public sealed class MechProject
         studioDocument = existingStudio;
     }
 
-    public static MechProject Open(string folder) => new(folder);
-
-    public static MechProject Create(string folder, string templateFolder)
+    public static MechProject Open(string folder, string? installRoot = null)
     {
+        RequireOutsideInstall(folder, installRoot);
+        return new(folder);
+    }
+
+    private static void RequireOutsideInstall(string folder, string? installRoot)
+    {
+        if (installRoot is null)
+        {
+            var application = new DirectoryInfo(AppContext.BaseDirectory);
+            if (application.Name.Equals("ModStudio", StringComparison.OrdinalIgnoreCase))
+                installRoot = application.Parent!.FullName;
+            else
+            {
+                // Source mode has no packaged tools/Python prerequisite for opening a project.
+                for (var ancestor = application; ancestor is not null; ancestor = ancestor.Parent)
+                    if (File.Exists(Path.Combine(ancestor.FullName, "games", "mw3", "mod-tools",
+                        "studio_bridge.py")))
+                    {
+                        installRoot = ancestor.FullName;
+                        break;
+                    }
+                installRoot ??= application.FullName;
+            }
+        }
+        var projectFolder = Path.TrimEndingDirectorySeparator(Path.GetFullPath(folder));
+        var applicationRoot = Path.TrimEndingDirectorySeparator(Path.GetFullPath(installRoot));
+        if (PackLibrary.IsAtOrInside(projectFolder, applicationRoot))
+            throw new IOException("Choose a project folder outside the launcher install.");
+        try { ExportSource.RequireUnlinkedPath(projectFolder, allowMissing: true); }
+        catch (IOException error)
+        {
+            throw new IOException(
+                "Choose a project folder outside the launcher install without linked folders.", error);
+        }
+    }
+
+    public static MechProject Create(string folder, string templateFolder, string? installRoot = null)
+    {
+        RequireOutsideInstall(folder, installRoot);
         folder = Path.GetFullPath(folder);
         templateFolder = Path.GetFullPath(templateFolder);
         if (!Directory.Exists(templateFolder))
@@ -76,7 +114,7 @@ public sealed class MechProject
             Directory.CreateDirectory(Path.GetDirectoryName(target)!);
             File.Copy(file, target, overwrite: false);
         }
-        return Open(folder);
+        return Open(folder, installRoot);
     }
 
     private static IEnumerable<string> TemplateFiles(string folder)

@@ -13,6 +13,16 @@
                 <MenuItem Header="Set _Blender…" Click="SetBlender" />
             </MenuItem>
         </Menu>
+        <StackPanel DockPanel.Dock="Bottom" Margin="12,0,12,8">
+            <DockPanel>
+                <Button x:Name="CancelButton" DockPanel.Dock="Right" Content="Cancel"
+                        Click="CancelOperation" Padding="12,4" IsEnabled="False" />
+                <ProgressBar x:Name="OperationProgress" Height="16" Margin="0,0,10,0"
+                             Minimum="0" Maximum="100" Visibility="Collapsed"
+                             AutomationProperties.Name="Operation progress" />
+            </DockPanel>
+            <TextBlock x:Name="CancellationNote" TextWrapping="Wrap" Margin="0,4,0,0" />
+        </StackPanel>
         <StatusBar DockPanel.Dock="Bottom">
             <TextBlock x:Name="Status" Text="Create or open a mech project to begin."
                        TextWrapping="Wrap" />
@@ -52,6 +62,10 @@
                 </StackPanel>
             </Grid>
             <DockPanel Grid.Row="1" Margin="0,0,0,10">
+                <Button x:Name="InstallButton" DockPanel.Dock="Right" Content="Install and test"
+                        Click="InstallProject" Padding="12,5" Margin="8,0,0,0" IsEnabled="False" />
+                <Button x:Name="ExportButton" DockPanel.Dock="Right" Content="Export"
+                        Click="ExportProject" Padding="12,5" Margin="8,0,0,0" IsEnabled="False" />
                 <Button x:Name="ConvertButton" DockPanel.Dock="Right" Content="Convert"
                         Click="ConvertProject" Padding="12,5" Margin="8,0,0,0" IsEnabled="False" />
                 <Button x:Name="ImportButton" DockPanel.Dock="Right" Content="Import source…"

@@ -13,6 +13,7 @@ using HelixToolkit.Maths;
 using HelixToolkit.SharpDX;
 using HelixToolkit.Wpf.SharpDX;
 using Microsoft.Win32;
+using MW3RemasterLauncher.Core;
 using MeshGeometry3D = HelixToolkit.SharpDX.MeshGeometry3D;
 using PerspectiveCamera = HelixToolkit.Wpf.SharpDX.PerspectiveCamera;
 
@@ -37,6 +38,16 @@ public partial class MainWindow : Window
     {
         DiffuseColor = new Color4(1, 0.65f, 0.15f, 1)
     };
+    private ConversionRuns? conversions;
+    private ExportRun? checkedExport;
+    private CancellationTokenSource? operationCancellation;
+    private bool installationInProgress;
+    private bool launchStarting;
+    private bool closed;
+    private Func<ModStudioLayout, BridgeClient> createBridge = tools => new BridgeClient(tools);
+    private Func<LauncherInputs>? resolveLauncherInputs = null;
+    private Func<ExportRun, IProgress<PackInstallProgress>, Action<string>, CancellationToken,
+        Task<InstallAndTestResult>>? installPack = null;
     private bool busy;
     private bool edited;
     private bool loadingEditors;
@@ -115,20 +126,20 @@ public partial class MainWindow : Window
 
     private async void NewProject(object sender, RoutedEventArgs e)
     {
-        if (!ConfirmDiscard()) return;
+        if (busy || !ConfirmDiscard()) return;
         var picker = new OpenFolderDialog { Title = "Choose an empty folder for the new project" };
         if (picker.ShowDialog(this) != true) return;
         try
         {
             layout ??= ModStudioLayout.Discover(AppContext.BaseDirectory);
-            await UseProject(MechProject.Create(picker.FolderName, layout.TemplatePath));
+            await UseProject(MechProject.Create(picker.FolderName, layout.TemplatePath, layout.InstallRoot));
         }
         catch (Exception error) { ShowError(error); }
     }
 
     private async void OpenProject(object sender, RoutedEventArgs e)
     {
-        if (!ConfirmDiscard()) return;
+        if (busy || !ConfirmDiscard()) return;
         var picker = new OpenFolderDialog { Title = "Open a mech project folder" };
         if (picker.ShowDialog(this) != true) return;
         try { await UseProject(MechProject.Open(picker.FolderName)); }
@@ -137,6 +148,8 @@ public partial class MainWindow : Window
 
     private async Task UseProject(MechProject opened)
     {
+        ClearCheckedExport();
+        conversions = null;
         project = opened;
         edited = false;
         ClearFeedback();
@@ -149,6 +162,7 @@ public partial class MainWindow : Window
         SetBusy(false);
         Status.Text = "Project opened. Import a GLB or Blender source for each LOD.";
         if (layout is null) return;
+        ResolveConversions();
         for (int lod = 0; lod < 2; lod++)
         {
             var source = opened.Lod(lod)["source"]?.GetValue<string>();
@@ -159,6 +173,19 @@ public partial class MainWindow : Window
     }
 
     private void SaveProject(object sender, RoutedEventArgs e) => SaveCurrentProject();
+
+    private void ResolveConversions()
+    {
+        if (project is null || layout is null) return;
+        conversions = new ConversionRuns(project, createBridge(layout), studioSettings);
+        SetBusy(busy);
+    }
+
+    private void ClearCheckedExport()
+    {
+        checkedExport = null;
+        if (InstallButton is not null) InstallButton.IsEnabled = false;
+    }
 
     private bool SaveCurrentProject()
     {
@@ -231,6 +258,7 @@ public partial class MainWindow : Window
 
     private void SetBlender(object sender, RoutedEventArgs e)
     {
+        if (busy) return;
         // The Blender path is a per-machine setting, so this works without an open
         // project and is saved immediately, never into the project's studio.json.
         var picker = new OpenFileDialog
@@ -262,7 +290,8 @@ public partial class MainWindow : Window
 
     private async Task InspectSource(string source, int lod, bool changeSource)
     {
-        if (project is null) return;
+        if (project is null || busy) return;
+        if (changeSource) ClearCheckedExport();
         var current = project;
         // Check Blender before calling the bridge so the message names Set Blender…
         // instead of the bridge's CLI wording; the bridge keeps its own message.
@@ -271,7 +300,7 @@ public partial class MainWindow : Window
             Status.Text = BlendImport.SetBlenderMessage;
             return;
         }
-        SetBusy(true);
+        using var cancellation = BeginOperation();
         Status.Text = $"Inspecting LOD {lod}…";
         // All inspection scratch lives in one owned directory below the system temp folder:
         // the project never gains a build/ folder, and a failed inspection leaves the
@@ -287,13 +316,13 @@ public partial class MainWindow : Window
             var results = await Task.Run(async () =>
             {
                 await client.InspectAsync(workspace.ProjectPath, lod, workspace.GeometryPath,
-                    studioSettings.Blender, lifetime.Token);
+                    studioSettings.Blender, cancellation.Token);
                 var scene = SceneFile.Read(workspace.GeometryPath);
                 return scene.Objects.GroupBy(item => item.Name).Select(group => new ObjectRow(
                     group.Key, group.Sum(item => item.Vertices.Count / 3),
                     string.Join(", ", group.Select(item => item.Material).Distinct()),
                     group.Select(BuildGeometry).ToList())).ToList();
-            }, lifetime.Token);
+            }, cancellation.Token);
             objects[lod] = results;
             if (changeSource)
             {
@@ -307,7 +336,7 @@ public partial class MainWindow : Window
                 viewport.ZoomExtents();
             Status.Text = $"LOD {lod}: {results.Count} mesh objects loaded.";
         }
-        catch (OperationCanceledException) when (lifetime.IsCancellationRequested)
+        catch (OperationCanceledException) when (cancellation.IsCancellationRequested)
         {
             // Only the window's own token means the user cancelled the import.
             Status.Text = ImportCancellation.Describe(true, BridgeClient.InspectTimeout);
@@ -319,14 +348,14 @@ public partial class MainWindow : Window
         }
         catch (Exception error)
         {
-            ShowError(error);
+            ShowConversionError(error);
         }
         finally
         {
             scratch?.Dispose();
             if (scratch is not null && !scratch.CleanupSucceeded)
                 Status.Text += " Temporary import files could not be removed.";
-            SetBusy(false);
+            EndOperation();
         }
     }
 
@@ -358,6 +387,10 @@ public partial class MainWindow : Window
         LodTabs.IsEnabled = !value;
         ProjectFields.IsEnabled = !value && project is not null;
         ConvertButton.IsEnabled = !value && project is not null;
+        ExportButton.IsEnabled = !value && project is not null && conversions?.NewestSuccessful is not null;
+        InstallButton.IsEnabled = !value && checkedExport is not null;
+        CancelButton.IsEnabled = value && operationCancellation is not null && !launchStarting
+            && !operationCancellation.IsCancellationRequested;
         BoneEditor.IsEnabled = !value && project is not null;
         ObjectList.IsEnabled = !value;
         ViewportHost.IsHitTestVisible = !value;
@@ -454,6 +487,7 @@ public partial class MainWindow : Window
     {
         if (loadingEditors || project is null || busy || sender is not TextBox editor) return;
         edited = true;
+        ClearCheckedExport();
         var field = editor.Tag as string;
         if (errorTarget?.Field == field
             || (field == "donor_height" && errorTarget?.Field == "target_height")) ClearFeedback();
@@ -497,6 +531,7 @@ public partial class MainWindow : Window
             var result = replaceGroups ? project.ReplaceGroupsWithBone(lod, row.Name, bone)
                 : project.AssignBone(lod, row.Name, bone);
             edited = true;
+            ClearCheckedExport();
             if (errorTarget?.Objects.Any(item => item.Lod == lod && item.Name == row.Name) == true)
                 ClearFeedback();
             row.Mapping = MappingFor(lod, row.Name);
@@ -509,20 +544,23 @@ public partial class MainWindow : Window
 
     private async void ConvertProject(object sender, RoutedEventArgs e)
     {
-        if (busy || project is null || !SaveCurrentProject()) return;
+        if (busy || project is null) return;
+        ClearCheckedExport();
+        if (!SaveCurrentProject()) return;
         var current = project;
-        SetBusy(true);
+        using var cancellation = BeginOperation();
         Status.Text = "Converting both LODs…";
         try
         {
             layout ??= ModStudioLayout.Discover(AppContext.BaseDirectory);
-            var client = new BridgeClient(layout);
+            var client = createBridge(layout);
             var result = await Task.Run(async () =>
             {
                 var runs = new ConversionRuns(current, client, studioSettings);
-                var run = await runs.ConvertAsync(lifetime.Token);
-                return (Run: run, Cleanup: runs.CleanupWarnings.ToArray());
-            }, lifetime.Token);
+                var run = await runs.ConvertAsync(cancellation.Token);
+                return (Runs: runs, Run: run, Cleanup: runs.CleanupWarnings.ToArray());
+            }, cancellation.Token);
+            conversions = result.Runs;
             ClearFeedback();
             Status.Text = $"Conversion succeeded: {result.Run.Directory}";
             var warnings = result.Run.Warnings.Concat(result.Cleanup).ToList();
@@ -531,13 +569,210 @@ public partial class MainWindow : Window
         }
         catch (OperationCanceledException)
         {
-            ShowError(new IOException(lifetime.IsCancellationRequested
+            ShowConversionError(new IOException(cancellation.IsCancellationRequested
                 ? "Conversion cancelled. The previous successful run remains selected."
                 : $"Conversion exceeded its {BridgeClient.ConvertTimeout.TotalMinutes:0}-minute deadline. "
                     + "The previous successful run remains selected."));
         }
+        catch (Exception error) { ShowConversionError(error); }
+        finally { EndOperation(); }
+    }
+
+    private CancellationTokenSource BeginOperation()
+    {
+        operationCancellation = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token);
+        installationInProgress = false;
+        launchStarting = false;
+        CancellationNote.Text = "";
+        OperationProgress.Visibility = Visibility.Visible;
+        OperationProgress.IsIndeterminate = true;
+        ClearFeedback();
+        SetBusy(true);
+        return operationCancellation;
+    }
+
+    private void EndOperation()
+    {
+        operationCancellation = null;
+        installationInProgress = false;
+        launchStarting = false;
+        OperationProgress.Visibility = Visibility.Collapsed;
+        CancellationNote.Text = "";
+        SetBusy(false);
+    }
+
+    private void CancelOperation(object sender, RoutedEventArgs e)
+    {
+        if (!busy || launchStarting || operationCancellation is null) return;
+        operationCancellation.Cancel();
+        CancelButton.IsEnabled = false;
+        CancellationNote.Text = installationInProgress
+            ? "Cancellation requested. Waiting for installation to finish; the game will not start."
+            : "Cancellation requested. Waiting for the current operation to stop.";
+    }
+
+    // The session observer outlives the window. Ignore its late logs and tolerate dispatcher
+    // shutdown without letting a UI callback break observation or dispose the process early.
+    private void OnUi(Action action)
+    {
+        if (closed || Dispatcher.HasShutdownStarted || Dispatcher.HasShutdownFinished) return;
+        try
+        {
+            Dispatcher.Invoke(() => { if (!closed) action(); });
+        }
+        catch (TaskCanceledException) { }
+        catch (InvalidOperationException) when (closed || Dispatcher.HasShutdownStarted) { }
+    }
+
+    private void ShowPhase(string phase) => OnUi(() =>
+    {
+        Status.Text = phase + "…";
+        OperationProgress.IsIndeterminate = true;
+        if (phase == "Installing")
+        {
+            installationInProgress = true;
+            CancellationNote.Text = "Installation finishes its transaction before cancellation takes effect.";
+        }
+        if (phase == "Starting")
+        {
+            launchStarting = true;
+            CancelButton.IsEnabled = false;
+            CancellationNote.Text = "Starting the game; cancellation is no longer available.";
+        }
+    });
+
+    private void ShowInstallProgress(PackInstallProgress progress) => OnUi(() =>
+    {
+        if (launchStarting) return;
+        Status.Text = "Installing: " + progress.Stage;
+        OperationProgress.IsIndeterminate = progress.TotalBytes <= 0;
+        OperationProgress.Value = progress.Percent;
+    });
+
+    private void RequireSavedExportInput()
+    {
+        if (project is null) throw new InvalidOperationException("Open a project first.");
+        const string message = "Save and convert again.";
+        if (edited) throw new InvalidOperationException(message);
+        var path = Path.Combine(project.Folder, "project.json");
+        ExportSource.RequireUnlinkedPath(path);
+        var saved = JsonFieldWriter.Parse(File.ReadAllBytes(path), "project.json").Model;
+        if (!JsonNode.DeepEquals(project.Project, saved))
+            throw new InvalidOperationException(message);
+        try
+        {
+            var pending = ConversionEditorValues.Parse(ModelEditor.Text, MotionDonorEditor.Text,
+                TargetHeightEditor.Text, DonorHeightEditor.Text);
+            if (pending.Model != saved["model"]?.GetValue<string>()
+                || pending.MotionDonor != saved["motion_donor"]?.GetValue<string>()
+                || pending.TargetHeight != saved["target_height"]?.GetValue<double>()
+                || pending.DonorHeight != saved["donor_height"]?.GetValue<double>())
+                throw new InvalidOperationException(message);
+        }
+        catch (Exception error) when (error is BridgeException or InvalidOperationException
+            or FormatException)
+        {
+            throw new InvalidOperationException(message, error);
+        }
+    }
+
+    private async void ExportProject(object sender, RoutedEventArgs e) => await ExportCurrentAsync();
+
+    private async Task ExportCurrentAsync()
+    {
+        if (busy || project is null) return;
+        ClearCheckedExport();
+        try { RequireSavedExportInput(); }
+        catch (Exception error) { ShowError(error); return; }
+        var current = project;
+        using var cancellation = BeginOperation();
+        ShowPhase("Preparing");
+        try
+        {
+            layout ??= ModStudioLayout.Discover(AppContext.BaseDirectory);
+            conversions ??= new ConversionRuns(current, createBridge(layout), studioSettings);
+            var exports = new PackExports(new ExportSource(current, conversions), createBridge(layout),
+                layout, LauncherPaths.DataRoot, resolveLauncherInputs);
+            checkedExport = await Task.Run(() => exports.ExportAsync(cancellation.Token, ShowPhase));
+            Status.Text = "Export checked: " + checkedExport.Archive;
+            Details.Text = "Checked archive: " + checkedExport.Archive + "\nSHA-256: "
+                + checkedExport.Sha256 + "\nPack runs, including failed or cancelled runs, are retained. "
+                + "Remove unneeded pack-run folders manually when no operation is running.";
+        }
+        catch (OperationCanceledException)
+        {
+            ShowError(new IOException("Export cancelled. No pack is ready to install."));
+        }
         catch (Exception error) { ShowError(error); }
-        finally { SetBusy(false); }
+        finally { EndOperation(); }
+    }
+
+    private async void InstallProject(object sender, RoutedEventArgs e) => await InstallCurrentAsync();
+
+    private async Task InstallCurrentAsync()
+    {
+        if (busy || checkedExport is null) return;
+        var export = checkedExport;
+        ClearCheckedExport();
+        using var cancellation = BeginOperation();
+        ShowPhase("Checking");
+        var progress = new InstallProgress(ShowInstallProgress);
+        void Log(string message) => OnUi(() => Details.AppendText(message + "\n"));
+        try
+        {
+            layout ??= ModStudioLayout.Discover(AppContext.BaseDirectory);
+            var service = new InstallAndTest(layout, LauncherPaths.DataRoot, createBridge(layout),
+                loadInputs: resolveLauncherInputs,
+                createInstaller: (data, library) => new WindowPackInstaller(
+                    new PackManager(data, packLibraryRoot: library), () => ShowPhase("Installing")),
+                launch: (settings, directories, log, arguments) =>
+                {
+                    // This callback is synchronous, before Launch, so Cancel cannot race a
+                    // queued progress notification and remain enabled after startup begins.
+                    ShowPhase("Starting");
+                    var runner = new NativeGameRunner(layout.InstallRoot, LauncherPaths.DataRoot);
+                    var process = runner.Launch(settings, directories, log, extraArguments: arguments);
+                    return new StudioLaunch(process, runner.LastSessionCompletion);
+                });
+            var result = await Task.Run(() => installPack is null
+                ? service.InstallAsync(export, progress, Log, cancellation.Token)
+                : installPack(export, progress, Log, cancellation.Token));
+            Status.Text = result.Message;
+            Details.AppendText(result.Message + "\n");
+            foreach (var warning in result.Warnings)
+                Details.AppendText(warning.EntryId + ": " + warning.Reason + "\n");
+            if (result.Launched)
+            {
+                Status.Text += " Game process started; Instant Action arrival is not yet confirmed.";
+                Details.AppendText("Game process started with --open-ia; arrival is not confirmed.\n");
+            }
+            // InstallAndTest owns SessionObservation and the Process. Busy ends when launch
+            // returns; closing Studio does not cancel that observer or dispose its process.
+        }
+        catch (OperationCanceledException)
+        {
+            ShowError(new IOException("Install cancelled before installation. No game was started."));
+        }
+        catch (Exception error) { ShowError(error); }
+        finally { EndOperation(); }
+    }
+
+    private sealed class InstallProgress(Action<PackInstallProgress> report)
+        : IProgress<PackInstallProgress>
+    {
+        public void Report(PackInstallProgress value) => report(value);
+    }
+
+    private sealed class WindowPackInstaller(PackManager manager, Action starting)
+        : IStudioPackInstaller
+    {
+        public void Refresh(List<string> activePacks) => manager.RefreshPacks(activePacks);
+        public IReadOnlyList<string> ActiveDirectories => manager.GetActivePackDirectories();
+        public Task<PackManifest> InstallAsync(string archive, IProgress<PackInstallProgress>? progress)
+        {
+            starting();
+            return manager.InstallPackAsync(archive, progress);
+        }
     }
 
     private void ClearFeedback()
@@ -552,11 +787,15 @@ public partial class MainWindow : Window
         Details.Text = "";
     }
 
-    private void ShowError(Exception error)
+    private void ShowError(Exception error) => DisplayError(error, conversion: false);
+
+    private void ShowConversionError(Exception error) => DisplayError(error, conversion: true);
+
+    private void DisplayError(Exception error, bool conversion)
     {
         ClearFeedback();
         errorDetails = error.ToString();
-        if (error is BridgeException bridgeError)
+        if (conversion && error is BridgeException bridgeError)
         {
             errorTarget = ConversionErrorTarget.Resolve(bridgeError.Context,
                 objects[0].Select(row => row.Name).ToArray(),
@@ -565,7 +804,7 @@ public partial class MainWindow : Window
             {
                 var (editor, message) = FieldControls(field);
                 message.Text = bridgeError.Detail;
-                Dispatcher.InvokeAsync(() => { editor.Focus(); editor.SelectAll(); });
+                OnUi(() => { editor.Focus(); editor.SelectAll(); });
             }
             foreach (var target in errorTarget.Objects)
                 foreach (var row in objects[target.Lod].Where(row => row.Name == target.Name))
@@ -614,6 +853,7 @@ public partial class MainWindow : Window
             return;
         }
         if (!ConfirmDiscard()) { e.Cancel = true; return; }
+        closed = true;
         lifetime.Cancel();
         viewport?.Dispose();
         effects?.Dispose();
