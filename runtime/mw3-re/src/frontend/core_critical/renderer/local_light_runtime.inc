@@ -1119,8 +1119,9 @@ void player_headlight_tick(const ::platform::PlayerHeadlightTick &tick) override
   context.node = node;
   context.model_to_world = world.m;
   context.ordinary = true;
-  const bool annihilator_lens_profile =
-      !profile->replacement && profile->stock_id == mw34::headlights::stock_annihilator_id &&
+  const bool stock_lens_profile =
+      headlight_lens_producer_enabled() && !profile->replacement &&
+      profile->lamps.size() <= mw34::headlights::max_lens_count &&
       headlight_player_.owner.generation != 0 && headlight_player_.owner.root != 0 && asset;
   for (std::size_t i = 0; i < profile->lamps.size(); ++i) {
     const auto &lamp = profile->lamps[i];
@@ -1146,7 +1147,7 @@ void player_headlight_tick(const ::platform::PlayerHeadlightTick &tick) override
     // Native fixture IDs occupy the low range, while weapons have a separate namespace.
     if (auto candidate = mw34::headlights::spotlight(lamp, *pose, intensity, stable_id)) {
       headlight_candidates_.push_back(*candidate);
-      if (annihilator_lens_profile && lamp.space == "guest_node" && mount_node != 0 &&
+      if (stock_lens_profile && lamp.space == "guest_node" && mount_node != 0 &&
           ancestry_rooted &&
           headlight_lens_receipt_.entries.size() < mw34::headlights::max_lens_count) {
         headlight_lens_receipt_.entries.push_back({lamp, mount_node, stable_id});

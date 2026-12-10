@@ -528,7 +528,7 @@ void shadeScene() {
         rgb += texel.rgb * (fixtureEmissive * bulb);
     }
     if(sun.emissionParams.x <= 0.5 && sun.emissionParams.z > 0.5 && sun.extra.w <= 3.5){
-        int lensCount = min(int(sun.emissionParams.z + 0.5), 5);
+        int lensCount = min(int(sun.emissionParams.z + 0.5), 8);
         for(int i = 0; i < lensCount; ++i){
             vec4 posRad = sun.emissionRegions[i * 3];
             vec4 dirTol = sun.emissionRegions[i * 3 + 1];
@@ -538,19 +538,17 @@ void shadeScene() {
             vec3 delta = shadowPosition - posRad.xyz;
             float axial = dot(delta, dirTol.xyz);
             float absAxial = abs(axial);
-            if(absAxial >= dirTol.w)
-                continue;
             vec3 radialVec = delta - dirTol.xyz * axial;
             float radialDist = length(radialVec);
-            if(radialDist >= posRad.w)
-                continue;
             float facing = dot(N, dirTol.xyz);
-            if(facing <= 0.2)
-                continue;
             float facingWeight = smoothstep(0.2, 0.65, facing);
             float radialFalloff = 1.0 - smoothstep(posRad.w * 0.45, posRad.w, radialDist);
             float axialFalloff = 1.0 - smoothstep(dirTol.w * 0.5, dirTol.w, absAxial);
-            rgb += colFade.rgb * (colFade.w * radialFalloff * axialFalloff * facingWeight);
+            float lensWeight = radialFalloff * axialFalloff;
+            float spillWeight = 1.0 - smoothstep(0.35, 1.35, length(delta));
+            float armorSpill = 0.43 * max(0.0, spillWeight - lensWeight);
+            vec3 surfaceEmission = vec3(lensWeight) + texel.rgb * armorSpill;
+            rgb += colFade.rgb * (colFade.w * facingWeight) * surfaceEmission;
         }
     }
 #else

@@ -1040,7 +1040,7 @@ void check_stock_annihilator_headlight_lens_gpu(SDL_Window *window,
     require(bool(stream), "Cannot write headlight-lens effect catalog");
   }
   const std::string stock_hash(64, 'a');
-  // Stock Annihilator (stock_id = 0, original) with torso_polys and rhand mounts.
+  // Synthetic eight-lamp stock Bushwacker profile with torso and arm receivers.
   {
     std::ofstream stream(stock_catalog_path, std::ios::binary);
     prepared_fixture::Bytes catalog;
@@ -1050,25 +1050,31 @@ void check_stock_annihilator_headlight_lens_gpu(SDL_Window *window,
     };
     catalog.value.assign("MWHDLT1\0", 8);
     catalog.u32(1); // 1 profile
-    catalog.u32(0); // stock_id = 0 (mech_annihilator.flt)
+    catalog.u32(3); // stock_id = 3 (mech_bushwacker.flt)
     catalog.u32(0); // kind = 0 (original)
     put_text(stock_hash);
     catalog.u32(0); // mesh 0 empty
     catalog.u32(0); // mesh 1 empty
     catalog.value.append(32, '\xaa');
-    catalog.u32(2); // 2 lamps
-    auto put_lamp = [&](const std::string &id, const std::string &attachment) {
+    catalog.u32(8); // 8 lamps
+    auto put_lamp = [&](const std::string &id, const std::string &attachment, float x) {
       put_text(id);
       put_text("guest_node");
       put_text(attachment);
-      // Position (0, 0, 2), direction (-0.6, 0, -0.8) so both front lens face
+      // Position (x, 0, 2), direction (-0.6, 0, -0.8) so both front lens face
       // (N = (0,0,-1), dot = 0.8) and side beam receiver (+X) are illuminated.
-      for (float v : {0.f, 0.f, 2.f, -0.6f, 0.f, -0.8f, 1.f, 0.95f, 0.85f,
+      for (float v : {x, 0.f, 2.f, -0.6f, 0.f, -0.8f, 1.f, 0.95f, 0.85f,
                       2.0f, 315.f, 15.f, 35.f})
         catalog.f32(v);
     };
-    put_lamp("torso_polys-01", "torso_polys");
-    put_lamp("rhand-04", "rhand");
+    put_lamp("torso_polys-01", "torso_polys", 0.f);
+    put_lamp("rhand-04", "rhand", 0.f);
+    put_lamp("torso_polys-02", "torso_polys", 4.f);
+    put_lamp("torso_polys-03", "torso_polys", 5.f);
+    put_lamp("torso_polys-04", "torso_polys", 6.f);
+    put_lamp("torso_polys-05", "torso_polys", 7.f);
+    put_lamp("torso_polys-06", "torso_polys", 8.f);
+    put_lamp("torso_polys-07", "torso_polys", 0.55f);
     stream << catalog.value;
     require(bool(stream), "Cannot write headlight-lens stock catalog");
   }
@@ -1095,10 +1101,10 @@ void check_stock_annihilator_headlight_lens_gpu(SDL_Window *window,
   std::memcpy(zmth::view().camera.m, identity.data(), sizeof identity);
 
   auto source_asset = std::make_shared<zcls::SourceAsset>();
-  source_asset->name = "mech_annihilator.flt";
+  source_asset->name = "mech_bushwacker.flt";
   source_asset->member_sha256 = stock_hash;
   source_asset->nodes = {
-      {"annihilator", 1}, {"torso_polys", 1}, {"rhand", 1}, {"rhand_mesh", 1}};
+      {"bushwacker", 1}, {"torso_polys", 1}, {"rhand", 1}, {"rhand_mesh", 1}};
 
   // Quad centered at (0, 0, 2) covering x,y in [-0.75, 0.75] (screen [10..22]).
   float positions[]{-0.75f, -0.75f, 2.f, -0.75f, 0.75f, 2.f,
@@ -1165,7 +1171,7 @@ void check_stock_annihilator_headlight_lens_gpu(SDL_Window *window,
     n->source_asset = source_asset;
   }
   player_root->source_asset_root = true;
-  player_root->source_asset_root_name = "annihilator";
+  player_root->source_asset_root_name = "bushwacker";
   zcls::node_set_name(torso_node, "torso_polys");
   zcls::node_set_model(torso_node, &model);
   zcls::node_link(player_root, torso_node);
@@ -1176,7 +1182,7 @@ void check_stock_annihilator_headlight_lens_gpu(SDL_Window *window,
   zcls::node_link(rhand_mount, rhand_mesh);
 
   other_root->source_asset_root = true;
-  other_root->source_asset_root_name = "annihilator";
+  other_root->source_asset_root_name = "bushwacker";
   zcls::node_set_name(other_torso, "torso_polys");
   zcls::node_set_model(other_torso, &model);
   zcls::node_link(other_root, other_torso);
@@ -1329,6 +1335,7 @@ void check_stock_annihilator_headlight_lens_gpu(SDL_Window *window,
 
   constexpr std::size_t lens_px = 16 * 32 + 16;
   constexpr std::size_t off_lens_px = 11 * 32 + 11;
+  constexpr std::size_t outer_mount_px = 16 * 32 + 20;
   constexpr std::size_t beam_px = 16 * 32 + 8;
   constexpr std::size_t after_px = 27 * 32 + 27;
 
@@ -1349,8 +1356,10 @@ void check_stock_annihilator_headlight_lens_gpu(SDL_Window *window,
           "Live lens path altered the headlight beam on the side receiver");
     check(channel_sum(live.at(lens_px)) > channel_sum(beam_only.at(lens_px)),
           "Stock Annihilator lens did not emit above the beam-only control");
-    check(live.at(off_lens_px) == beam_only.at(off_lens_px),
-          "Lens emission bled outside its conservative radius");
+    check(channel_sum(live.at(off_lens_px)) > channel_sum(beam_only.at(off_lens_px)),
+          "Armor spill did not reach beyond the lens");
+    check(channel_sum(live.at(outer_mount_px)) > channel_sum(beam_only.at(outer_mount_px)) + 120,
+          "Seventh torso lens did not emit beyond the centered lens spill");
     check(live.at(after_px) == beam_only.at(after_px),
           "Ordinary draw after a lens draw leaked lens emission");
     check(other.at(lens_px) == beam_only.at(lens_px),

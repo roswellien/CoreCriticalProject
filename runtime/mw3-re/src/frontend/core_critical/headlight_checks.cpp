@@ -348,8 +348,7 @@ void check_catalog() {
 }
 
 void check_headlight_lenses() {
-    require(stock_annihilator_id == 0, "stock annihilator wire id changed");
-    require(max_lens_count == 5, "stock annihilator lens limit changed");
+    require(max_lens_count == 8, "stock profile lens limit changed");
     require(lens_radius > 0.f && lens_depth_tolerance > 0.f,
             "lens bounds must be positive");
 
@@ -418,13 +417,14 @@ void check_headlight_lenses() {
                 empty->params[2] == 0.f && empty->params[3] == 0.f,
             "empty lens payload mismatch");
 
-    std::vector<LensEmitter> five(max_lens_count, *lens);
-    const auto packed = pack_lens_payload(five);
+    std::vector<LensEmitter> eight(max_lens_count, *lens);
+    eight.back().position[0] += 1.f;
+    const auto packed = pack_lens_payload(eight);
     require(packed.has_value() && packed->count == max_lens_count &&
-                packed->row_count() == max_lens_count * 3 &&
+                packed->row_count() == 24 &&
                 packed->params[0] == 0.f && packed->params[1] == 0.f &&
-                packed->params[2] == 5.f && packed->params[3] == 0.f,
-            "five-lens payload packing mismatch");
+                packed->params[2] == 8.f && packed->params[3] == 0.f,
+            "eight-lens payload packing mismatch");
     require(packed->rows[0][0] == lens->position[0] &&
                 packed->rows[0][3] == lens->radius &&
                 packed->rows[1][0] == lens->direction[0] &&
@@ -432,9 +432,11 @@ void check_headlight_lenses() {
                 packed->rows[2][0] == lens->color[0] &&
                 packed->rows[2][3] == lens->fade,
             "packed lens row layout mismatch");
+    require(packed->rows[21][0] == eight.back().position[0],
+            "eighth lens position was not packed");
 
-    std::vector<LensEmitter> six(max_lens_count + 1, *lens);
-    require(!pack_lens_payload(six).has_value(), "payload accepted >5 lenses");
+    std::vector<LensEmitter> nine(max_lens_count + 1, *lens);
+    require(!pack_lens_payload(nine).has_value(), "payload accepted >8 lenses");
     LensEmitter bad_lens = *lens;
     bad_lens.direction = {0.f, 0.f, 0.f};
     require(!pack_lens_payload({bad_lens}).has_value(), "zero direction packed");

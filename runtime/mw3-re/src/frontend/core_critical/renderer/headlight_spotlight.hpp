@@ -16,11 +16,8 @@
 
 namespace mw34::headlights {
 
-// Wire stock ID 0 is mech_annihilator.flt (headlight_original_binding.hpp).
-inline constexpr unsigned stock_annihilator_id = 0;
-inline constexpr std::size_t max_lens_count = 5;
-// Conservative world-unit bounds for the stock Annihilator's authored mounts
-// (torso_polys at x ~= +/-1.75, z ~= -3.02; lhand/rhand at z ~= -2.40).
+// Conservative world-unit bounds for the stock profile's authored mounts.
+inline constexpr std::size_t max_lens_count = 8;
 inline constexpr float lens_radius = 0.35f;
 inline constexpr float lens_depth_tolerance = 0.22f;
 
