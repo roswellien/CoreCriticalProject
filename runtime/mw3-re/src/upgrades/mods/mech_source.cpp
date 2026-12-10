@@ -225,9 +225,12 @@ void cockpit_eye(zrdr::Node *reader, const Tree &cockpit) {
     double lowest[3] = {kUnset, kUnset, kUnset}, highest[3] = {-kUnset, -kUnset, -kUnset};
     std::map<const zcls::Node *, math::Mat> poses;
     for (const auto &[name, node] : cockpit.nodes) {
-        if (!node->model)
+        // Skip a model with no vertices: model_box would leave the box unset,
+        // and a facade (type 1) then mirrors that unset box to an infinite one
+        // that would hold any eye. It would also write a non-finite centre
+        // into the model header.
+        if (!node->model || node->model->count(0x14) == 0)
             continue;
-        // model_box leaves the box untouched for a model with no vertices.
         float box[6] = {float(kUnset),  float(kUnset),  float(kUnset),
                         float(-kUnset), float(-kUnset), float(-kUnset)};
         zmod::model_box(node->model, box);

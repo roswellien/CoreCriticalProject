@@ -659,6 +659,73 @@ class CompleteMechBuilderTests(unittest.TestCase):
         os.environ.get("MW3_COMPLETE_RUNTIME") and os.environ.get("MW3_COMPLETE_STOCK"),
         "requires the built native checker and admitted stock",
     )
+    def test_own_cockpit_eye_is_finite_and_inside_by_margin(self):
+        runtime = Path(os.environ["MW3_COMPLETE_RUNTIME"])
+        stock = Path(os.environ["MW3_COMPLETE_STOCK"])
+        builder = self.builder()
+        source = self.root / "eye-source"
+        shutil.copytree(TOOLS.parents[2] / "tests/fixtures/complete-mech", source)
+        definition = source / "payload/mod/zbd/dfn_bastion.zrd"
+        original = definition.read_bytes()
+        fixture_eye = b"(0.0 0.02 0.0)"
+        self.assertIn(fixture_eye, original)
+
+        def check_eye(name, eye, message=None):
+            definition.write_bytes(original.replace(fixture_eye, eye))
+            output = self.root / name
+            with self.subTest(eye=eye, expected=message or "admitted"):
+                if message is None:
+                    archive = builder.build_complete_mech(
+                        source, output, native_runtime=runtime, stock_root=stock
+                    )
+                    self.assertTrue(archive.is_file())
+                    return
+                with self.assertRaises(pack_builder.PackBuildError) as refused:
+                    builder.build_complete_mech(
+                        source, output, native_runtime=runtime, stock_root=stock
+                    )
+                self.assertIn(message.lower(), str(refused.exception).lower())
+                self.assertEqual(list(output.glob("*.mw3pack")), [])
+
+        # 1e999 overflows the reader's float to infinity on either axis.
+        check_eye("plus-infinity", b"(1e999 0.02 0.0)", "cockpit eye is not finite")
+        check_eye("minus-infinity", b"(0.0 0.02 -1e999)", "cockpit eye is not finite")
+        # The fixture cockpit's box is x and z -0.075..0.075. The eye may sit up to
+        # 0.25 outside it, edge included: 0.325 is admitted and 0.326 is not.
+        check_eye("margin-edge", b"(0.325 0.02 0.0)")
+        check_eye("margin-edge-opposite", b"(-0.325 0.02 0.325)")
+        check_eye("past-margin", b"(0.326 0.02 0.0)", "cockpit eye is outside the cockpit")
+
+        # A rotated facade part with no vertices must not stretch the cockpit box:
+        # model_box would mirror its unset box into an infinite one.
+        cockpit_path = source / "payload/mod/zbd/mechlib/mech_bastion_hud.flt.json"
+        cockpit = json.loads(cockpit_path.read_text(encoding="utf-8"))
+        empty_model = dict(cockpit["models"][0])
+        empty_model.update(
+            model_type="Facade",
+            vertices=[],
+            polygons=[],
+            polygons_ptr=0,
+            vertices_ptr=0,
+            bbox_diag=0,
+        )
+        cockpit["models"].append(empty_model)
+        empty_node = json.loads(json.dumps(cockpit["nodes"][0]))
+        empty_node.update(
+            name="bastion_empty", model_index=1, parent_indices=[0], child_indices=[], index=2
+        )
+        transform = empty_node["data"]["Object3d"]["transform"]["RotateTranslateScale"]
+        transform["rotate"] = {"x": 0.3, "y": 0.4, "z": 0.5}
+        cockpit["nodes"][0]["child_indices"] = [1]
+        cockpit["nodes"].append(empty_node)
+        cockpit_path.write_text(json.dumps(cockpit), encoding="utf-8")
+        check_eye("empty-part-in-box", fixture_eye)
+        check_eye("empty-part-far", b"(0.0 5.0 0.0)", "cockpit eye is outside the cockpit")
+
+    @unittest.skipUnless(
+        os.environ.get("MW3_COMPLETE_RUNTIME") and os.environ.get("MW3_COMPLETE_STOCK"),
+        "requires the built native checker and admitted stock",
+    )
     def test_cockpit_is_own_or_borrowed_and_may_carry_an_hd_visual(self):
         runtime = Path(os.environ["MW3_COMPLETE_RUNTIME"])
         stock = Path(os.environ["MW3_COMPLETE_STOCK"])
@@ -689,9 +756,13 @@ class CompleteMechBuilderTests(unittest.TestCase):
         )
         shares_path.write_text(json.dumps(shares, indent=2) + "\n", encoding="utf-8")
         definition = mod / "dfn_bastion.zrd"
-        definition.write_bytes(
-            definition.read_bytes().replace(b'("bastion_cage")', b'("mech_orion_hud.flt")')
+        # Drop the eye too: a borrowed cockpit may omit it.
+        borrowed_definition = definition.read_bytes().replace(
+            b'("bastion_cage")', b'("mech_orion_hud.flt")'
         )
+        eye_line = b'"camera" ("attach" ("desired_pos" (0.0 0.02 0.0)))\n'
+        self.assertIn(eye_line, borrowed_definition)
+        definition.write_bytes(borrowed_definition.replace(eye_line, b""))
         own_cockpit.unlink()
         self.assertTrue(build(source, "borrowed").is_file())
         # Own and borrowed together is ambiguous.
