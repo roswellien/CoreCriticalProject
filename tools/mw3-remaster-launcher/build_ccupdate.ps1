@@ -27,8 +27,12 @@ $runtimeUpgrade = $receipt.native_preview_included -eq $true -and
 if ($runtimeUpgrade -and -not $PSBoundParameters.ContainsKey('IncludeModStudio')) { $IncludeModStudio = $false }
 if ($runtimeUpgrade -and $IncludeModStudio) { throw 'A runtime-only update cannot include Mod Studio' }
 Assert-InstallerStudioReceipt -Receipt $receipt -IncludeModStudio ([bool]$IncludeModStudio)
-if ($receipt.source_preparation_included -ne $false -or !($launcherOnly -or $runtimeUpgrade) -or
-    $receipt.windows_signed -ne $true -or $receipt.setup_sha256 -ne $installerHash -or
+if ($receipt.native_preview_included -isnot [bool] -or
+    $receipt.native_preview_upgrade_only -isnot [bool] -or
+    $receipt.source_preparation_included -isnot [bool] -or
+    $receipt.source_preparation_included -ne $false -or !($launcherOnly -or $runtimeUpgrade) -or
+    $receipt.windows_signed -isnot [bool] -or $receipt.windows_signed -ne $true -or
+    $receipt.setup_sha256 -ne $installerHash -or
     [version]::Parse(($receipt.version -split '-')[0]) -ne $parsedVersion) { throw 'A matching signed launcher-only or in-place MW3-RE installer receipt is required' }
 $signature=Get-AuthenticodeSignature -LiteralPath $Installer
 if ($signature.Status -ne 'Valid' -or !$signature.TimeStamperCertificate) { throw 'The launcher installer needs a valid timestamped Windows signature' }

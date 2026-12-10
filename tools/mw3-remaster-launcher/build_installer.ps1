@@ -217,6 +217,8 @@ function Expand-WheelArchive {
         [Parameter(Mandatory = $true)][string]$Destination,
         $Inventory
     )
+    Add-Type -AssemblyName System.IO.Compression
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
     if ($null -eq $Inventory) {
         $hash = (Get-FileHash -LiteralPath $WheelPath -Algorithm SHA256).Hash.ToLowerInvariant()
         $Inventory = Get-WheelInventory -WheelPath $WheelPath -ExpectedSha256 $hash

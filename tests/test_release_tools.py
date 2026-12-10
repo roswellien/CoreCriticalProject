@@ -263,15 +263,22 @@ foreach ($IncludeModStudio in @($true, $false)) {
 }
 # Run the actual update builder up to its signature gate with an unsigned fixture.
 # Reaching that gate proves receipt admission; no wrapping/signing can occur.
-foreach ($case in @('included', 'omitted', 'mismatch', 'missing', 'string', 'runtime', 'runtime-explicit')) {
+foreach ($case in @('included', 'omitted', 'mismatch', 'missing', 'string', 'runtime',
+    'runtime-explicit', 'runtime-native-string', 'runtime-upgrade-string', 'preparation-string',
+    'preparation-false-string', 'signed-string')) {
     $runtime = $case.StartsWith('runtime')
-    $included = $case -notin @('omitted', 'runtime', 'runtime-explicit')
+    $included = -not $runtime -and $case -ne 'omitted'
     $receipt = @{mod_studio_included=$included;mod_tools_included=$included;windows_signed=$true
         native_preview_included=$runtime;native_preview_upgrade_only=$runtime;source_preparation_included=$false
         native_preview_source_commit=('a' * 40);kind='mw3-re-in-place-update';version=$Version;setup_sha256=$hash}
     if ($case -eq 'mismatch') { $receipt.mod_tools_included = $false }
     if ($case -eq 'missing') { $receipt.Remove('mod_tools_included') }
     if ($case -eq 'string') { $receipt.mod_tools_included = 'true' }
+    if ($case -eq 'runtime-native-string') { $receipt.native_preview_included = 'true' }
+    if ($case -eq 'runtime-upgrade-string') { $receipt.native_preview_upgrade_only = 'true' }
+    if ($case -eq 'preparation-string') { $receipt.source_preparation_included = 'true' }
+    if ($case -eq 'preparation-false-string') { $receipt.source_preparation_included = 'false' }
+    if ($case -eq 'signed-string') { $receipt.windows_signed = 'true' }
     $receipt | ConvertTo-Json | Set-Content -LiteralPath $receiptPath
     $arguments = @{Installer=$setup;InstallerReceipt=$receiptPath;Version=$Version;Sequence=1;SigningKey='unused';KeyId='unused';OutputDirectory=(Join-Path $root ($case + '-out'))}
     if ($case -eq 'omitted') { $arguments.IncludeModStudio = $false }
@@ -281,6 +288,7 @@ foreach ($case in @('included', 'omitted', 'mismatch', 'missing', 'string', 'run
     catch { $message = $_.Exception.Message }
     $expected = if ($case -eq 'runtime-explicit') { 'runtime-only update cannot include' }
         elseif ($case -in @('mismatch', 'missing', 'string')) { 'does not match requested Studio state' }
+        elseif ($case.EndsWith('-string')) { 'matching signed launcher-only or in-place MW3-RE' }
         else { 'valid timestamped Windows signature' }
     if (-not $message.Contains($expected)) { throw "Wrong update receipt rejection for ${case}: $message" }
     if (Test-Path -LiteralPath $arguments.OutputDirectory) { throw 'Update wrote output before validation' }
