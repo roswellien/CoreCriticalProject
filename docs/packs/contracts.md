@@ -12,7 +12,7 @@ changes: [Changing a contract](workstreams.md#changing-a-contract).
 | [1. Pack manifest](#1-pack-manifest) | 1.3 | The fields of `pack.json` | Everyone |
 | [2. Installed layout](#2-installed-layout) | 1.1 | Where payloads sit on disk and how ticks are stored | Runtime, launcher |
 | [3. Runtime content report](#3-runtime-content-report) | 1.5 | What the runtime says it found | Launcher, Mod Studio |
-| [4. Visual binding rules](#4-visual-binding-rules) | 1.4 | How visuals find the thing they dress | Runtime, mod tools, pack authors |
+| [4. Visual binding rules](#4-visual-binding-rules) | 1.5 | How visuals find the thing they dress | Runtime, mod tools, pack authors |
 | [5. Feed format](#5-feed-format) | 0 (draft) | The catalogue a launcher downloads | Launcher, pack publishers |
 
 A version of 1.x means the contract is fixed enough to build against. It does not mean
@@ -67,7 +67,10 @@ launcher use the same codes, so a pack author sees the same word everywhere.
 | `visual-role-missing` | A role the kind requires is absent from the visual's `files` | error | Pack check |
 | `visual-role-unknown` | A role the kind's row in contract 4 does not list | error | Pack check |
 | `visual-field-missing` | A `model` without `lod`, or a `skin` without `name` | error | Pack check |
-| `visual-duplicate-binding` | Two bindings in one pack share a target, kind and `lod` (models), a target, `name` and overlapping LODs (skins; no `lod` covers both), or the typed HUD profile | error | Pack check |
+| `visual-duplicate-binding` | Two bindings in one pack share a target, kind and `lod` (models), a target, `name` and overlapping LODs (skins; no `lod` covers both), a target's cockpit, or the typed HUD profile | error | Pack check |
+| `visual-field-forbidden` | A visual has a field its kind does not allow: `lod` or `name` on a `cockpit` | error | Pack check |
+| `cockpit-marks-invalid` | A cockpit's `marks` file is bad JSON, fails its schema or repeats a screen slot | error | Pack check |
+| `cockpit-min-engine-missing` | A pack with a cockpit binding has no `min_engine_version` | error | Pack check |
 | `visual-target-unknown` | Nothing enabled provides the visual's target | error | Runtime |
 | `pack-id-clash` | A pack's `id` is also a folder in the player's `mods\` | error | Runtime |
 | `pack-dependency-missing` | A pack this one depends on is absent, off or too old | error | Runtime |
@@ -229,13 +232,14 @@ It adds no fields to `pack.json`, `mod.txt` or named overlays. Example:
 
 The owning root must declare that added roster in `mod.txt`. A stock roster or
 another root's mech cannot receive mappings. Roster and model remain separate:
-`voice.model`, motion and effect slots expand the row's model; icons expand its
-roster. Each `(mech, kind, slot)` occurs once. No paths, wildcards, chains, global
+`voice.model`, `cockpit.hud`, motion and effect slots expand the row's model;
+icons expand its roster. Each `(mech, kind, slot)` occurs once. No paths, wildcards, chains, global
 name replacements, automatic copies or intentional-missing declarations exist.
 
 - Slots: seven `motion` suffixes `fallf`, `fallb`, `landf`, `landb`, `getupf`,
-  `getupb`, `collapser`; `voice.model`; four `icon` colours `red`, `green`,
-  `yellow`, `grey`. `effect` slots are the eight death suffixes, `landing_effects`,
+  `getupb`, `collapser`; `voice.model`; `cockpit.hud`, the native cockpit model
+  `mech_<model>_hud` (for example `"stock":"mech_orion_hud"`); four `icon` colours
+  `red`, `green`, `yellow`, `grey`. `effect` slots are the eight death suffixes, `landing_effects`,
   and `<part>_<use>` for `lthigh`, `rthigh`, `larm`, `rarm` and `destroy`,
   `detach`, `stub`, `mdestroy`, `mdetach`, `mstub`.
 - Usable own resource wins, then the declared **stock-only** target, then the
@@ -859,6 +863,7 @@ A name is lowercase letters, digits, `_` and `-`, at most 32 characters.
 | --- | --- | --- |
 | `model` | `mech-model` | `mesh`, `textures`; optional `normals`, `materials`, `emission` |
 | `skin` | `mech-model` | `textures`; optional `normals` |
+| `cockpit` | `mech-model` | `mesh`, `textures`, `marks`; optional `normals`, `materials` |
 | `environment` | `world`, `mission` | `registry` |
 | `ui`, `music`, `cinematic` | `game` | `registry` |
 
@@ -882,6 +887,8 @@ A name is lowercase letters, digits, `_` and `-`, at most 32 characters.
   cache budget and stay alive together while a draw owns them.
   Before 1.4, `lod` on a skin had no defined meaning and no pack we know of set it;
   under 1.4 it selects that LOD.
+- A `cockpit` is the HD cockpit drawn over a mech's native cockpit; see
+  [Cockpits](#cockpits) below.
 - `registry` is the existing registry file for that kind of payload. Those four kinds
   keep their present inner format unless a binding selects the typed HUD profile below.
 
@@ -899,6 +906,43 @@ HUD registry. It may hold at most one binding with `hud_profile: modular-hud-v1`
 Repeating that profile is `visual-duplicate-binding`, regardless of the registry paths.
 Legacy untyped UI bindings retain their existing meaning and multiplicity. Their
 registries need no migration. This new duplicate rule does not reject an old pack.
+
+### Cockpits
+
+A mech's cockpit has two layers. The native cockpit is the gameplay root's
+`zbd/mechlib/mech_<model>_hud.flt.json` (or a borrowed stock cockpit, declared with the
+`cockpit` slot of [stock sharing](#explicit-mech-stock-sharing)). It holds the node the
+definition's `hud` `cage` names, and the definition sets its eye. An optional `cockpit` visual adds the HD
+cockpit, drawn in its place. Contract 4 version 1.5 adds this kind.
+
+- **Roles.** `mesh` and `textures` are a prepared model's files, as for a `model`;
+  `normals` and `materials` are optional. `marks` is a `cockpit-marks-v1` JSON file,
+  [schema](schemas/cockpit-marks-v1.schema.json): `version` 1, `glass`, the material
+  names that form the glass surface (at least one), and optional `screens`, each a
+  `slot` from 0 to 15 and a `material` name. A slot appears at most once.
+- **Space.** The HD mesh is authored in the torso node's space, the space the native
+  cockpit already uses, so the runtime applies no placement transform.
+- **One per target.** A pack holds at most one `cockpit` per target; a second is
+  `visual-duplicate-binding`. A cockpit has no `lod` and no `name`; either is
+  `visual-field-forbidden`.
+- **Marks.** The pack checks validate the marks file's shape and slots
+  (`cockpit-marks-invalid`). They do not match the names against the mesh, because
+  `mesh` and `materials` are binary prepared files. The runtime checks the names when
+  it loads the HD cockpit, and the mech exporter writes them from the scene.
+- **The runtime drops only the binding.** At runtime a cockpit binding with the wrong
+  target kind, a missing or unknown role, a forbidden field or a duplicate key is
+  dropped: the rest of the pack loads, the content report lists the binding as
+  `<target>/cockpit` with `used: false` and the problem's code, and the mech shows its
+  native cockpit. An unsafe or undeclared path is still a pack problem, as for every
+  kind. The pack checks refuse all of these, so an author finds them at build time.
+- **`min_engine_version`.** A pack with a cockpit binding must set
+  `min_engine_version` to the first release that supports this kind; a pack without
+  it is `cockpit-min-engine-missing`. Older runtimes and launchers reject the unknown
+  kind as `manifest-invalid`. The release number is assigned at release time, not here.
+- **Replacement packs** may bind a cockpit to a stock model. The stock native cockpit
+  and its eye do not change.
+
+Nothing draws the HD cockpit yet; the runtime accepts and reports the binding only.
 
 ### Rules
 

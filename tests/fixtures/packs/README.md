@@ -37,6 +37,9 @@ directly. The runtime can read and resolve named HUD records. Nothing loads them
 reports them or draws them yet.
 These unpublished fixtures omit `min_engine_version`. This contract assigns no supporting
 release number. Published named HUD packs must set it once that release is assigned.
+The cockpit examples are the exception: a pack with a cockpit binding must set
+`min_engine_version` (contract 4, Cockpits), so they carry a placeholder version, and
+`broken/cockpit-min-engine-missing` omits it on purpose.
 
 The new images are real MW3H-v1 files, each 2 by 2 pixels and 44 bytes. They are
 authored color tiles: magenta, black, cyan and white, or green, yellow, red and black.
