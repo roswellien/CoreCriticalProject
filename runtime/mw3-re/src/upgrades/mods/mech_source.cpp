@@ -281,9 +281,28 @@ void definition_shapes(zrdr::Node *tree) {
                     std::string("duplicate definition name: ") + key);
             auto *body = &node->list[i + 1];
             if (std::string(key) == "skins") {
-                for (int k = 1; k < body->list[0].i; ++k)
-                    require(body->list[k].type == zrdr::String,
-                            "complete v1 skin entries must be explicit own texture names");
+                const auto named_texture = [](const zrdr::Node &entry) {
+                    return entry.type == zrdr::String && entry.s && entry.s[0] != '\0';
+                };
+                const bool damage = std::string_view(node->list[i].s) == "damage";
+                const int primary_size = node->list[2].list[0].i;
+                if (damage)
+                    require(i != 1 && body->list[0].i == primary_size,
+                            "damage skin must match the primary skin slot count");
+                if (i != 1 && !damage) {
+                    require(primary_size > 1 && body->list[0].i == 2 &&
+                                named_texture(body->list[1]),
+                            "alternate skin requires one suffix and a nonempty primary skin");
+                    continue;
+                }
+                for (int k = 1; k < body->list[0].i; ++k) {
+                    const auto &entry = body->list[k];
+                    const bool alias = entry.type == zrdr::List && entry.list[0].i == 3 &&
+                                       named_texture(entry.list[1]) && named_texture(entry.list[2]);
+                    require(named_texture(entry) || alias ||
+                                (damage && entry.type == zrdr::Int && entry.i == 0),
+                            "invalid skin texture, alias, or damage slot");
+                }
             }
             if (std::string(key) != "configurations")
                 continue;
@@ -1024,11 +1043,19 @@ std::string check_mech_source(const fs::path &source, const std::vector<std::str
                     }
                 }
         }
-        if (dfn.skins)
+        if (dfn.skins) {
+            const auto check_skin_image = [&](const SkinEntry &entry) {
+                require(entry.name && entry.alt && c.own_image(entry.name) && c.own_image(entry.alt),
+                        "skin texture missing from payload");
+            };
             for (const auto *skin : dfn.skins->skins)
                 for (const auto *entry : skin->entries)
-                    require(c.own_image(entry->name) && c.own_image(entry->alt),
-                            "skin texture missing from payload");
+                    check_skin_image(*entry);
+            if (const auto *damage = dfn.skins->damage)
+                for (const auto *entry : damage->entries)
+                    if (entry->name || entry->alt)
+                        check_skin_image(*entry);
+        }
         const auto *animations = zrdr::find(reader, "animations");
         auto *motion_node = zrdr::find(const_cast<zrdr::Node *>(animations), "motion");
         // Match load_animations' native defaults and forced bounds before
