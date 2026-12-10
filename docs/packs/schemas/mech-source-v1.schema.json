@@ -23,6 +23,12 @@
         "allOf": [{"if": {"properties": {"source": {"const": "absent"}}}, "then": {"properties": {"kind": {"const": "sound"}}}}]
       }
     },
+    "omissions": {
+      "type": "array",
+      "maxItems": 2,
+      "uniqueItems": true,
+      "items": {"enum": ["narc_visual", "chassis_voice"]}
+    },
     "soils": {
       "type": "array",
       "minItems": 22,

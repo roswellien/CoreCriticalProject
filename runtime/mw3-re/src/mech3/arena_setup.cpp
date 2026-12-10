@@ -72,15 +72,17 @@ bool parse_preset(const Json& j, const std::string& field, Preset* out, std::str
   return true;
 }
 
-bool parse_bot(const Json& j, const std::string& field, Bot* out, std::string* error) {
+bool parse_bot(const Json& j, const std::string& field, Bot* out, std::string* error, bool defer_mech_resolution) {
   if (!j.is_object()) return fail(error, field + ": needs {\"mech\", \"preset\"}");
   const auto mech = j.find("mech");
   if (mech == j.end() || !mech->is_string()) return fail(error, field + ".mech: needs a mech name");
   out->mech_name = mech->get<std::string>();
-  out->mech = mech_index(out->mech_name.c_str());
-  // "notmech" (mech_name's answer for a bad index) is not in the roster, so
-  // mech_index refuses it too.
-  if (out->mech < 0) return fail(error, field + ".mech: unknown mech \"" + out->mech_name + "\"");
+  if (!defer_mech_resolution) {
+    out->mech = mech_index(out->mech_name.c_str());
+    // "notmech" (mech_name's answer for a bad index) is not in the roster, so
+    // mech_index refuses it too.
+    if (out->mech < 0) return fail(error, field + ".mech: unknown mech \"" + out->mech_name + "\"");
+  }
   const auto preset = j.find("preset");
   if (preset == j.end()) return fail(error, field + ".preset: needs a pilot preset");
   // Optional: which stock loadout (0 the first); the count is checked once the
@@ -172,7 +174,7 @@ const char* time_of_day_lighting(const std::string& name) {
 }
 
 // Ours (#287): the setup file's fields, each refused by name.
-bool parse_arena_setup(const std::string& json_text, Setup* out, std::string* error) {
+bool parse_arena_setup(const std::string& json_text, Setup* out, std::string* error, bool defer_mech_resolution) {
   *out = Setup{};
   const Json j = Json::parse(json_text, nullptr, false);
   if (j.is_discarded() || !j.is_object()) return fail(error, "setup: not a JSON object");
@@ -221,7 +223,7 @@ bool parse_arena_setup(const std::string& json_text, Setup* out, std::string* er
                              std::to_string(kMaxBotsPerSide));
     for (size_t i = 0; i < list.size(); ++i) {
       Bot bot;
-      if (!parse_bot(list[i], field + "[" + std::to_string(i) + "]", &bot, error)) return false;
+      if (!parse_bot(list[i], field + "[" + std::to_string(i) + "]", &bot, error, defer_mech_resolution)) return false;
       out->sides[side].push_back(bot);
     }
   }
@@ -241,12 +243,12 @@ bool parse_arena_setup(const std::string& json_text, Setup* out, std::string* er
 }
 
 // Ours (#287)
-bool read_arena_setup(const std::string& path, Setup* out, std::string* error) {
+bool read_arena_setup(const std::string& path, Setup* out, std::string* error, bool defer_mech_resolution) {
   std::ifstream f(path, std::ios::binary);
   if (!f) return fail(error, "setup: cannot read " + path);
   std::stringstream text;
   text << f.rdbuf();
-  return parse_arena_setup(text.str(), out, error);
+  return parse_arena_setup(text.str(), out, error, defer_mech_resolution);
 }
 
 // Ours (#287): the first refused option, in the order the usage lists them.
@@ -285,6 +287,8 @@ bool read_arena_game_files(Setup* setup, std::string* error) {
     for (size_t i = 0; i < setup->sides[side].size(); ++i) {
       Bot& bot = setup->sides[side][i];
       const std::string at = "sides[" + std::to_string(side) + "][" + std::to_string(i) + "]";
+      bot.mech = mech_index(bot.mech_name.c_str());
+      if (bot.mech < 0) return fail(error, at + ".mech: unknown mech \"" + bot.mech_name + "\"");
       // Loadout 0 is every chassis' first stock one, so only another needs
       // the definition read here; a setup without loadouts reads nothing new
       // before launch (the in-process repeat test, arena_log_detail_*, showed

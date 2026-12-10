@@ -38,7 +38,7 @@
 #include "mech3/mods.h"
 #include "mech3/patch12.h"
 #include "mech3/weapon.h"
-#include "platform/prepared_visuals.h"
+#include "platform/prepared_model_emission.h"
 #include "upgrades/mods/anim_defs.h"
 #include "upgrades/mods/content_io.h"
 #include "upgrades/mods/mech_stock_shares.h"
@@ -281,9 +281,28 @@ void definition_shapes(zrdr::Node *tree) {
                     std::string("duplicate definition name: ") + key);
             auto *body = &node->list[i + 1];
             if (std::string(key) == "skins") {
-                for (int k = 1; k < body->list[0].i; ++k)
-                    require(body->list[k].type == zrdr::String,
-                            "complete v1 skin entries must be explicit own texture names");
+                const auto named_texture = [](const zrdr::Node &entry) {
+                    return entry.type == zrdr::String && entry.s && entry.s[0] != '\0';
+                };
+                const bool damage = std::string_view(node->list[i].s) == "damage";
+                const int primary_size = node->list[2].list[0].i;
+                if (damage)
+                    require(i != 1 && body->list[0].i == primary_size,
+                            "damage skin must match the primary skin slot count");
+                if (i != 1 && !damage) {
+                    require(primary_size > 1 && body->list[0].i == 2 &&
+                                named_texture(body->list[1]),
+                            "alternate skin requires one suffix and a nonempty primary skin");
+                    continue;
+                }
+                for (int k = 1; k < body->list[0].i; ++k) {
+                    const auto &entry = body->list[k];
+                    const bool alias = entry.type == zrdr::List && entry.list[0].i == 3 &&
+                                       named_texture(entry.list[1]) && named_texture(entry.list[2]);
+                    require(named_texture(entry) || alias ||
+                                (damage && entry.type == zrdr::Int && entry.i == 0),
+                            "invalid skin texture, alias, or damage slot");
+                }
             }
             if (std::string(key) != "configurations")
                 continue;
@@ -714,6 +733,12 @@ void visuals(Context &c, const Json &manifest, const Tree &close, const Tree &di
         platform::prepared::validate_mech_rig(mesh);
         const auto textures = platform::prepared::read_textures(tex_stream);
         platform::prepared::validate_bindings(mesh, textures);
+        if (files.contains("emission")) {
+            const std::string path = files.at("emission");
+            std::istringstream emission_stream(read(c.payload, path, mw34::emission::maximum_bytes),
+                                               std::ios::binary);
+            platform::prepared::read_model_emission(emission_stream, mesh, textures);
+        }
         if (files.contains("normals")) {
             auto normal_stream = stream("normals");
             platform::prepared::read_normals(normal_stream, textures);
@@ -775,7 +800,20 @@ std::string check_mech_source(const fs::path &source, const std::vector<std::str
         c.notes = notes;
         c.stocks = stocks;
         c.recipe = document(read(source, "mech-source.json", 128 * 1024));
-        shape(c.recipe, {"version", "roster", "model", "stock_services", "soils"});
+        std::set<std::string> omissions;
+        if (c.recipe.contains("omissions")) {
+            const auto &entries = c.recipe.at("omissions");
+            require(entries.is_array() && entries.size() <= 2, "omissions must be an array with size <= 2");
+            for (const auto &entry : entries) {
+                require(entry.is_string(), "each omission entry must be a string");
+                const std::string name = identifier(entry);
+                require(name == "narc_visual" || name == "chassis_voice", "omission must be either 'narc_visual' or 'chassis_voice'");
+                require(omissions.insert(name).second, "omissions must be unique");
+            }
+            shape(c.recipe, {"version", "roster", "model", "stock_services", "soils", "omissions"});
+        } else {
+            shape(c.recipe, {"version", "roster", "model", "stock_services", "soils"});
+        }
         require(c.recipe["version"].is_number_integer() && c.recipe["version"] == 1,
                 "unsupported mech source version");
         c.roster = identifier(c.recipe["roster"], 40);
@@ -970,7 +1008,13 @@ std::string check_mech_source(const fs::path &source, const std::vector<std::str
         require(cage && cockpit->nodes.count(cage),
                 "definition HUD cage is missing from own cockpit");
         for (const auto *fp : *dfn.firepoints) {
-            require(fp && fp->name && parents.count(part_name(fp->part)), "invalid firepoint part");
+            require(fp && fp->name, "invalid firepoint part");
+            const std::string_view logical_name = part_name(fp->part);
+            // Side-torso slots share the native torso object in part_by_id.
+            const std::string physical_name =
+                logical_name == "ltorso" || logical_name == "rtorso" ? "torso"
+                                                                  : std::string(logical_name);
+            require(parents.count(physical_name), "invalid firepoint part");
             require(std::isfinite(fp->radius) && fp->radius >= 0 && std::isfinite(fp->share) &&
                         fp->share >= 0,
                     std::string(fp->name) + ": invalid firepoint radius/share");
@@ -979,7 +1023,7 @@ std::string check_mech_source(const fs::path &source, const std::vector<std::str
                 require(found != tree->nodes.end(),
                         std::string("both LODs require firepoint ") + fp->name);
                 const auto *node = found->second;
-                const auto *part = tree->nodes.at(part_name(fp->part));
+                const auto *part = tree->nodes.at(physical_name);
                 while (node != part && node->parent_count() == 1)
                     node = node->parents[0];
                 require(node == part, std::string("firepoint has wrong parent part: ") + fp->name);
@@ -1024,11 +1068,19 @@ std::string check_mech_source(const fs::path &source, const std::vector<std::str
                     }
                 }
         }
-        if (dfn.skins)
+        if (dfn.skins) {
+            const auto check_skin_image = [&](const SkinEntry &entry) {
+                require(entry.name && entry.alt && c.own_image(entry.name) && c.own_image(entry.alt),
+                        "skin texture missing from payload");
+            };
             for (const auto *skin : dfn.skins->skins)
                 for (const auto *entry : skin->entries)
-                    require(c.own_image(entry->name) && c.own_image(entry->alt),
-                            "skin texture missing from payload");
+                    check_skin_image(*entry);
+            if (const auto *damage = dfn.skins->damage)
+                for (const auto *entry : damage->entries)
+                    if (entry->name || entry->alt)
+                        check_skin_image(*entry);
+        }
         const auto *animations = zrdr::find(reader, "animations");
         auto *motion_node = zrdr::find(const_cast<zrdr::Node *>(animations), "motion");
         // Match load_animations' native defaults and forced bounds before
@@ -1182,6 +1234,11 @@ std::string check_mech_source(const fs::path &source, const std::vector<std::str
             bool required = std::string(slot) == "eject" || std::string(slot) == "narc";
             for (const auto *config : dfn.configs->configs)
                 required |= std::string(slot) == "jumpjets" && config->jump_jets() > 0;
+            if (std::string_view(slot) == "narc" && omissions.count("narc_visual")) {
+                require(!body, "NARC visual omission conflicts with canned effect");
+                c.note("canned", slot, "explicitly omitted");
+                continue;
+            }
             require(body || !required, std::string("missing required canned effect ") + slot);
             if (!body)
                 continue;
@@ -1212,7 +1269,15 @@ std::string check_mech_source(const fs::path &source, const std::vector<std::str
                 const auto slot = std::string(part) + "_" + use;
                 c.resource("effect", slot, c.model_name + "_" + slot, close->nodes);
             }
-        c.resource("voice", "model", "mech_" + c.model_name, close->nodes);
+        const auto voice = "mech_" + c.model_name;
+        if (omissions.count("chassis_voice")) {
+            require(!c.own_sound(voice, true), "own voice overlay conflicts with chassis_voice omission");
+            require(!c.shares.count("voice/model"), "shared voice overlay conflicts with chassis_voice omission");
+            require(!c.stock_sounds.count(voice), "stock voice sound conflicts with chassis_voice omission");
+            c.note("voice.model", voice, "explicitly omitted");
+        } else {
+            c.resource("voice", "model", voice, close->nodes);
+        }
         for (const char *colour : {"red", "green", "yellow", "grey"})
             c.resource("icon", colour, "icon_" + c.roster + "_" + colour, close->nodes);
         for (const char *sound :

@@ -89,6 +89,13 @@ Source: "{#PublishDirectory}\Tools\Unshield\unshield.exe"; DestDir: "{app}\Tools
 Source: "{#PublishDirectory}\Tools\Unshield\LICENSE-unshield.txt"; DestDir: "{app}\Tools\Unshield"; Flags: ignoreversion
 Source: "{#PublishDirectory}\Tools\Unshield\LICENSE-zlib.txt"; DestDir: "{app}\Tools\Unshield"; Flags: ignoreversion
 Source: "{#PublishDirectory}\Tools\Unshield\provenance.json"; DestDir: "{app}\Tools\Unshield"; Flags: ignoreversion
+#ifdef IncludeModStudio
+; The wildcard Excludes entry "hostfxr.dll" has no folder prefix, so Inno drops
+; ModStudio\hostfxr.dll too. Listing it and the Mod Studio executable explicitly
+; keeps them in the installer and turns a missing publish into a compile error.
+Source: "{#PublishDirectory}\ModStudio\hostfxr.dll"; DestDir: "{app}\ModStudio"; Flags: ignoreversion
+Source: "{#PublishDirectory}\ModStudio\Core Critical Mod Studio.exe"; DestDir: "{app}\ModStudio"; Flags: ignoreversion
+#endif
 #ifndef NativePreviewIncluded
 ; A launcher-only upgrade preserves the installed native-runtime delivery marker.
 Source: "launcher-installation.json"; DestDir: "{app}"; Flags: onlyifdoesntexist
@@ -118,6 +125,9 @@ Source: "{#PublishDirectory}\Planner\legacy_content_capabilities.json"; DestDir:
 #ifndef NativePreviewUpgradeOnly
 [Icons]
 Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"
+#ifdef IncludeModStudio
+Name: "{group}\Core Critical Mod Studio"; Filename: "{app}\ModStudio\Core Critical Mod Studio.exe"
+#endif
 Name: "{group}\{cm:UninstallProgram,{#MyAppName}}"; Filename: "{uninstallexe}"
 Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: desktopicon
 

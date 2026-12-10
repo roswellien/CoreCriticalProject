@@ -198,7 +198,7 @@ void read_visuals(PackManifest &pack, const Json &document) {
         std::set<std::string> required, allowed, targets;
         if (visual.kind == "model") {
             required = {"mesh", "textures"};
-            allowed = {"mesh", "textures", "normals", "materials"};
+            allowed = {"mesh", "textures", "normals", "materials", "emission"};
             targets = {"mech-model"};
             if (!value.contains("lod"))
                 problem(pack, "visual-field-missing", "A model visual needs a LOD.");

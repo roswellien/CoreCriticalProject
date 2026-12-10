@@ -31,6 +31,14 @@ The [recipe schema](schemas/mech-source-v1.schema.json) is closed. Required fiel
 | `stock_services` | Exact existing common native `sound`, `effect`, `node` and `weapon` dependencies, each with `name` and `source`. |
 | `soils` | All eleven slots, independently for `sound` and footprint `effect`, each with `source: own`, `stock` or `absent`. |
 
+The optional `omissions` array may name `narc_visual` and `chassis_voice`
+once each. Use it to preserve a mech's gameplay when its source has no
+chassis-specific visual for receiving a NARC beacon or spoken target name.
+The checker refuses an omission if the definition supplies the NARC visual or
+if the voice is authored, stock-shared, or registered under the model's stock
+sound name. The NARC beacon's targeting logic, shared weapon effects and
+other mech sounds retain their normal behavior.
+
 `stock_services` describes existing common engine/world lookups; it creates no
 aliases and cannot route a model-derived slot to a donor. Every declared service
 must be traversed, and every required common dependency must be declared. Only
@@ -97,7 +105,7 @@ Admission checks:
   both LODs must support their channels. Native collapse-left mirroring remains.
 - All 33 name-derived effects, local compiled effect nodes, authored sound and
   animation references, eject/NARC canned effects (and jumpjets when equipped),
-  voice, four decoded icons,
+  chassis voice, four decoded icons,
   every soil outcome, the 24 common mech sounds and common world/stub/weapon
   dependencies. Stock effect nodes are checked against each admitted stock world.
 - All payload files must have been traversed by admission. Opaque ZBD/ZIP banks,

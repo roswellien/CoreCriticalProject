@@ -73,6 +73,106 @@ installed packs; captures with `--seed 1 --frame-ms 33`):
   error while another game was running; it did not repeat, and the same setting
   ran cleanly on the RX 9070, but its cause is not known.
 
+### One promotion per frame (P1b, December 7, 2026)
+
+[Issue #925](https://github.com/roswellien/CoreCriticalProject/issues/925)
+changed how a mission frame uses the reduced target. The measurements in the
+part above describe the path before this change.
+
+**Frame shape at reduced scale.** The game brackets the gameplay world of each
+mission frame with `begin_gameplay_world` and `end_gameplay_world`
+(`mech3/app_states.cpp`): the world view, the zoom window pass, weather, the
+cockpit parts and the sun glare are drawn between them, and the HUD after. Below
+100% the renderer now:
+
+1. receives those two signals in every lighting mode (before, only with the lens
+   flare on);
+2. renders everything between them into the internal-resolution colour and depth
+   images, starting at the frame's full clear. That includes the zoom window,
+   which is therefore as soft as the world at reduced scale;
+3. promotes once, in `Renderer::end_gameplay_world`
+   (`renderer/vk_scene.hpp`), through `finish_world`. **This is the hook for
+   later phases:** the internal-resolution colour and depth are complete and
+   untouched at that point, so P2 samples depth there and P4 replaces the
+   promotion with the FSR dispatch;
+4. renders everything else at output resolution: the HUD, the mech status panel
+   and anything drawn when no gameplay world is open, such as menus.
+
+Coverage replay is no longer reachable from the game. Its code, shader and checks
+remain until a follow-up removes them; the checks reach it through a test-only
+switch.
+
+**The exit line** now reads "World resolution: reduced frames, reduced scenes,
+promotions, world-phase promotions, other promotions, coverage replays".
+World-phase promotions are the ones made at the end of the gameplay world; any
+other switch from the reduced to the output target is counted separately.
+
+**What was measured** (RX 9070, 2560x1440 mission size, the owner's packs,
+`--seed 1 --frame-ms 33`):
+
+| `c2m1` at 75%, presented run | Reduced scenes per frame | Promotions per frame | Coverage replays per frame |
+| --- | --- | --- | --- |
+| Before, dynamic lighting on | 2 | 2 | 1 |
+| Before, dynamic lighting off | 4 | 2 | 1 |
+| After, lighting on or off | 2 | 1 (all world-phase; 0 other) | 0 |
+
+- "Reduced scenes" counts every scene rendered on the reduced target, including
+  the replay that records a view's sky backdrop, so 2 per frame here is the world
+  and its backdrop, not two views. The number depends on the installed content:
+  on December 9 the same mission drew 5 reduced
+  scenes per frame on both builds; `develop` then made 5 promotions and 4 replays
+  per frame, this change 1 promotion and none. What changed on the machine
+  between the two days was not identified.
+- The doubled scene count with lighting off came from the lens-flare gate: with
+  the flare off the gameplay boundary never reached the renderer, so the frame's
+  scenes took the older implicit path. With the boundary signalled in every
+  mode, both lighting modes behave the same.
+- Every reduced run showed world-phase promotions equal to its frames (or, for
+  hidden capture runs that present nothing, equal to half its reduced scenes),
+  zero other promotions and zero coverage replays: `c2m1` and Training (`t1`) at
+  75 and 50 with FXAA and with AA off, lighting on and off; one Instant Action
+  scenario and a new campaign's first mission from the menus at 75 and 50. (The
+  50% campaign run landed on the integrated GPU because the RX 9070 could not
+  present at that moment; its counts were the same.)
+- At 100%, captures from `develop` and from this change taken one after the
+  other are byte-identical, with lighting on, with lighting off and with
+  `--cc-world-scale 100`. A `develop` capture taken an hour before a capture of this
+  change differed from it by 4,960 pixels around the reticle, while captures of
+  the two builds taken together match, so comparisons are only made between
+  captures taken together.
+- The mech status panel region of the `c2m1` capture is closer to the 100%
+  capture than before: 64 to 65% of its pixels differ, by 1.9 to 2.6 levels on
+  average, against 96 to 97% and 2.9 to 3.8 before. The panel is translucent over
+  the softer world, so it cannot match exactly.
+
+- Range backdrop images are kept per target size. Before that fix, a frame that
+  captured backdrops at both internal and output size (the world, then the mech
+  status panel) freed and reallocated them at each switch; a check now requires
+  no release between frames.
+
+**Limits.**
+
+- The zoom window is part of the internal-resolution image and is soft at reduced
+  scale. A scripted run did not manage to open it, so it has not been looked at
+  in a capture; only the automated check covers it.
+- If a mission draws part of the main view after `end_gameplay_world`, that part
+  renders at output resolution over the promoted world. None was seen in the
+  missions run.
+- Frame times were not measured for this change: the card was short of video
+  memory during the timing runs. No speed claim is made.
+- Photo and spectator modes, which end the gameplay world from other call sites,
+  were not run.
+- At reduced scale FXAA runs after the promotion, so HUD-flagged draws made inside
+  the gameplay world (the tint and weather draws) are filtered with the world.
+  At 100% that already happens whenever the lens flare is on; with the flare off
+  FXAA runs before them. In the check fixture the difference is four pixels at
+  the corners of such a draw.
+- A gameplay frame discarded before it ends (a mission change, a reset, a
+  rejected benchmark frame) is promoted through the ordinary path, so the output
+  image holds the partly drawn frame, as it does at 100%. That promotion is
+  counted under "other promotions". A check compares it with a 100% render of the
+  same sequence, including a discard on a new renderer's first frame.
+
 ## Contract
 
 Owner direction: the RX 9070 is the primary validation target. Integrated-GPU
