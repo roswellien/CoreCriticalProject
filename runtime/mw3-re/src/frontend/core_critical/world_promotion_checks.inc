@@ -148,6 +148,33 @@ void check_gameplay_world_promotion() {
                crosses_edge(middle_x, top - 1, middle_x, top) &&
                crosses_edge(middle_x, bottom, middle_x, bottom - 1);
     };
+    // The first resident scene has no upload or full clear. Only inspect pixels
+    // actually written; untouched fresh storage has no defined color or depth.
+    for (unsigned percent : {50U, 75U, 100U}) {
+        for (bool frontend : {false, true}) {
+            cc_mw3_re::RendererBridgeConfig config;
+            config.world_scale_percent = percent;
+            vk::Renderer fresh(vk::Renderer::ColorTarget::rgba8, {}, {1,1,1,false},
+                               false, {}, false, config);
+            auto hud = make_hud();
+            hud.has_depth = false;
+            hud.frontend_canvas = frontend;
+            fresh.render(hud, false, false);
+            // A second non-upload scene must retain the HUD written by the first.
+            auto partial = make_world_visibility_fixture().first;
+            partial.has_depth = false;
+            partial.frontend_canvas = frontend;
+            partial.guest_surface_write = true;
+            partial.clears.push_back({1, {1, 0, 0, 1}, 0, {{{128, 128}, {32, 32}}}});
+            partial.order.push_back({true, 0});
+            fresh.render(partial, false, false);
+            fresh.fetch_resident(partial);
+            require(partial.color[size_t(64) * width + 64] == 0x001f,
+                    "First HUD scene was discarded by a later partial write");
+            require(partial.color[size_t(144) * width + 144] == 0xf800,
+                    "Partial write after the first HUD scene is missing");
+        }
+    }
     for (bool lens_flare : {false, true}) {
         const std::string suffix = lens_flare ? " (lens flare on)" : " (lens flare off)";
         const auto require_case = [&](bool passed, const char *message) {

@@ -6,6 +6,7 @@ VkFramebuffer worldFramebuffer{};
 unsigned alternate_width{}, alternate_height{};
 bool reduced_world_active{};
 bool discarded_reduced_world{};
+// Tracks the output pair even while it is inactive in worldColor/worldDepth.
 bool output_images_undefined{};
 bool retained_color_warning{};
 enum class ReconstructionStage { normal, shading, coverage };
@@ -383,8 +384,9 @@ void select_world_target(bool reduced, bool discard,
         in_attachment_layout ? VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT
                              : VK_ACCESS_TRANSFER_READ_BIT;
     // target() creates the output pair in UNDEFINED, independently of the
-    // previous target's attachment flag. Only reduced entry consumes this state.
-    const bool fresh_output = reduced && output_images_undefined;
+    // previous target's attachment flag. Reduced entry reads that output pair;
+    // promotion instead overwrites it as the transfer destination.
+    const bool fresh_output = !reduced_world_active && output_images_undefined;
     if (fresh_output) {
       source_color_layout = VK_IMAGE_LAYOUT_UNDEFINED;
       source_depth_layout = VK_IMAGE_LAYOUT_UNDEFINED;

@@ -860,10 +860,13 @@ public:
       f.vkCmdPipelineBarrier(presentCmd, ss, ds, 0, 0, nullptr, 0, nullptr, 1,
                              &b);
     };
-    if (in_attachment_layout)
-      bar(colorImage.image, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+    if (in_attachment_layout || output_images_undefined)
+      bar(colorImage.image,
+          output_images_undefined ? VK_IMAGE_LAYOUT_UNDEFINED
+                                  : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
           VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-          VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
+          output_images_undefined ? 0 : VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+          VK_ACCESS_TRANSFER_READ_BIT,
           VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
           VK_PIPELINE_STAGE_TRANSFER_BIT);
     if (dxgi.active())
@@ -944,10 +947,12 @@ public:
             VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
         VK_PIPELINE_STAGE_TRANSFER_BIT,
         VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT);
-    if (!in_attachment_layout)
-      bar(depthImage.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+    if (!in_attachment_layout || output_images_undefined)
+      bar(depthImage.image,
+          output_images_undefined ? VK_IMAGE_LAYOUT_UNDEFINED
+                                  : VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
           VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
-          VK_ACCESS_TRANSFER_READ_BIT,
+          output_images_undefined ? 0 : VK_ACCESS_TRANSFER_READ_BIT,
           VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
               VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
           VK_PIPELINE_STAGE_TRANSFER_BIT,
@@ -976,6 +981,7 @@ public:
 #endif
     check(f.vkQueueSubmit(queue, 1, &si, presentFence),
           "submit resident present");
+    output_images_undefined = false;
     if (dxgi.active()) {
       presentInFlight = true;
       if (dxgi.present(bridge_config.vsync)) {
@@ -1078,16 +1084,20 @@ public:
     bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     check(f.vkBeginCommandBuffer(cmd, &bi), "begin dump");
-    if (in_attachment_layout) {
-      barrier(colorImage.image, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+    if (in_attachment_layout || output_images_undefined) {
+      barrier(colorImage.image,
+              output_images_undefined ? VK_IMAGE_LAYOUT_UNDEFINED
+                                      : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
               VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-              VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
+              output_images_undefined ? 0 : VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+              VK_ACCESS_TRANSFER_READ_BIT,
               VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
               VK_PIPELINE_STAGE_TRANSFER_BIT, VK_IMAGE_ASPECT_COLOR_BIT);
       barrier(depthImage.image,
-              VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+              output_images_undefined ? VK_IMAGE_LAYOUT_UNDEFINED
+                                      : VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
               VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-              VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+              output_images_undefined ? 0 : VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
               VK_ACCESS_TRANSFER_READ_BIT,
               VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
               VK_PIPELINE_STAGE_TRANSFER_BIT, VK_IMAGE_ASPECT_DEPTH_BIT);
@@ -1112,6 +1122,7 @@ public:
     si.commandBufferCount = 1;
     si.pCommandBuffers = &cmd;
     check(f.vkQueueSubmit(queue, 1, &si, fence), "submit dump");
+    output_images_undefined = false;
     check(f.vkWaitForFences(device, 1, &fence, VK_TRUE, 10000000000ULL),
           "wait dump");
     in_attachment_layout = false;
@@ -1164,16 +1175,20 @@ public:
     bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     check(f.vkBeginCommandBuffer(cmd, &bi), "begin capture");
-    if (in_attachment_layout) {
-      barrier(colorImage.image, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+    if (in_attachment_layout || output_images_undefined) {
+      barrier(colorImage.image,
+              output_images_undefined ? VK_IMAGE_LAYOUT_UNDEFINED
+                                      : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
               VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-              VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
+              output_images_undefined ? 0 : VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+              VK_ACCESS_TRANSFER_READ_BIT,
               VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
               VK_PIPELINE_STAGE_TRANSFER_BIT, VK_IMAGE_ASPECT_COLOR_BIT);
       barrier(depthImage.image,
-              VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+              output_images_undefined ? VK_IMAGE_LAYOUT_UNDEFINED
+                                      : VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
               VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-              VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+              output_images_undefined ? 0 : VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
               VK_ACCESS_TRANSFER_READ_BIT,
               VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
               VK_PIPELINE_STAGE_TRANSFER_BIT, VK_IMAGE_ASPECT_DEPTH_BIT);
@@ -1198,6 +1213,7 @@ public:
     si.commandBufferCount = 1;
     si.pCommandBuffers = &cmd;
     check(f.vkQueueSubmit(queue, 1, &si, fence), "submit capture");
+    output_images_undefined = false;
     check(f.vkWaitForFences(device, 1, &fence, VK_TRUE, 10000000000ULL),
           "wait capture");
     in_attachment_layout = false;
@@ -1242,16 +1258,20 @@ public:
     bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     check(f.vkBeginCommandBuffer(cmd, &bi), "begin capture");
-    if (in_attachment_layout) {
-      barrier(colorImage.image, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+    if (in_attachment_layout || output_images_undefined) {
+      barrier(colorImage.image,
+              output_images_undefined ? VK_IMAGE_LAYOUT_UNDEFINED
+                                      : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
               VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-              VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
+              output_images_undefined ? 0 : VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+              VK_ACCESS_TRANSFER_READ_BIT,
               VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
               VK_PIPELINE_STAGE_TRANSFER_BIT, VK_IMAGE_ASPECT_COLOR_BIT);
       barrier(depthImage.image,
-              VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+              output_images_undefined ? VK_IMAGE_LAYOUT_UNDEFINED
+                                      : VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
               VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-              VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+              output_images_undefined ? 0 : VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
               VK_ACCESS_TRANSFER_READ_BIT,
               VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
               VK_PIPELINE_STAGE_TRANSFER_BIT, VK_IMAGE_ASPECT_DEPTH_BIT);
@@ -1276,6 +1296,7 @@ public:
     si.commandBufferCount = 1;
     si.pCommandBuffers = &cmd;
     check(f.vkQueueSubmit(queue, 1, &si, fence), "submit capture");
+    output_images_undefined = false;
     check(f.vkWaitForFences(device, 1, &fence, VK_TRUE, 10000000000ULL),
           "wait capture");
     in_attachment_layout = false;
@@ -2698,9 +2719,10 @@ private:
                                       : VK_ACCESS_TRANSFER_READ_BIT;
       VkAccessFlags depth_access = att ? VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT
                                       : VK_ACCESS_TRANSFER_READ_BIT;
-      // A leading full color/depth clear replaces every pixel. Discard the old
-      // contents, including on the first resident scene's UNDEFINED images.
-      if (leading_full_clear(s) == 3) {
+      // Discard only fully replaced contents or the fresh output pair, which
+      // has no previous contents even without a leading full clear.
+      if ((leading_full_clear(s) & 3) == 3 ||
+          (output_images_undefined && !reduced_world_active)) {
         color_layout = depth_layout = VK_IMAGE_LAYOUT_UNDEFINED;
         color_access = depth_access = 0;
       }
@@ -3155,7 +3177,7 @@ private:
     si.commandBufferCount = 1;
     si.pCommandBuffers = &cmd;
     check(f.vkQueueSubmit(queue, 1, &si, fence), "submit");
-    if (!recording_backdrop && worldColor.image && !reduced_world_active)
+    if (!recording_backdrop && !reduced_world_active)
       output_images_undefined = false;
     // Keep retirement/reuse blocked even when a later readback wait fails.
     scene_pending = true;
@@ -3273,16 +3295,20 @@ public:
            mw34::depth::offset(size_t(colorBytes)) +
                VkDeviceSize(rw) * rh * sizeof(float),
            VK_BUFFER_USAGE_TRANSFER_DST_BIT);
-    if (in_attachment_layout) {
-      barrier(colorImage.image, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+    if (in_attachment_layout || output_images_undefined) {
+      barrier(colorImage.image,
+              output_images_undefined ? VK_IMAGE_LAYOUT_UNDEFINED
+                                      : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
               VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-              VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
+              output_images_undefined ? 0 : VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+              VK_ACCESS_TRANSFER_READ_BIT,
               VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
               VK_PIPELINE_STAGE_TRANSFER_BIT, VK_IMAGE_ASPECT_COLOR_BIT);
       barrier(depthImage.image,
-              VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+              output_images_undefined ? VK_IMAGE_LAYOUT_UNDEFINED
+                                      : VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
               VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-              VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+              output_images_undefined ? 0 : VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
               VK_ACCESS_TRANSFER_READ_BIT,
               VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
               VK_PIPELINE_STAGE_TRANSFER_BIT, VK_IMAGE_ASPECT_DEPTH_BIT);
@@ -3302,6 +3328,7 @@ public:
     si.commandBufferCount = 1;
     si.pCommandBuffers = &cmd;
     check(f.vkQueueSubmit(queue, 1, &si, fence), "submit readback");
+    output_images_undefined = false;
     check(f.vkWaitForFences(device, 1, &fence, VK_TRUE, 10000000000ULL),
           "wait readback");
     in_attachment_layout = false;
@@ -6456,6 +6483,7 @@ private:
               VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
               lens_flare_depth_usage(),
           VK_IMAGE_ASPECT_DEPTH_BIT);
+    output_images_undefined = true;
     softDepthLayout = VK_IMAGE_LAYOUT_UNDEFINED;
     image(softDepthImage.image, softDepthImage.memory, softDepthImage.view, rw, rh,
           VK_FORMAT_D32_SFLOAT, VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
@@ -6492,8 +6520,6 @@ private:
     width = w;
     height = h;
     create_world_target();
-    if (worldColor.image)
-      output_images_undefined = true;
   }
   void pool(unsigned n) {
     const auto counts = material_descriptor_counts(n);
