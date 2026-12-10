@@ -8,6 +8,7 @@
 #include <stdexcept>
 #include <tuple>
 
+#include "gamez/zclass/cls_mechlib.h"
 #include "gamez/zimage/zimg_library.h"
 #include "gamez/zsound/zsnd.h"
 #include "mech3/mech_anim.h"
@@ -39,6 +40,8 @@ void shape(const Json &object, std::initializer_list<const char *> fields) {
 bool slot_valid(const std::string &kind, const std::string &slot) {
     if (kind == "voice")
         return slot == "model";
+    if (kind == "cockpit")
+        return slot == "hud";
     if (kind == "icon")
         return slot == "red" || slot == "green" || slot == "yellow" || slot == "grey";
     if (kind == "motion")
@@ -137,9 +140,12 @@ std::vector<StockShare> read_stock_shares(const fs::path &root) {
             require(item.mech != mech_name(i), label + "stock roster cannot declare shares");
         require(slot_valid(item.kind, item.slot), label + "unknown kind or slot");
         const auto &row = rows.at(item.mech);
-        const auto own = item.kind == "icon"    ? "icon_" + row.name + "_" + item.slot
-                         : item.kind == "voice" ? "mech_" + row.model
-                                                : row.model + "_" + item.slot;
+        // The native names each kind would load without a share. The cockpit's
+        // is the mechlib tree mech_<model>_hud (hud_model adds ".flt").
+        const auto own = item.kind == "icon"      ? "icon_" + row.name + "_" + item.slot
+                         : item.kind == "voice"   ? "mech_" + row.model
+                         : item.kind == "cockpit" ? "mech_" + row.model + "_hud"
+                                                  : row.model + "_" + item.slot;
         require(own.size() <= (item.kind == "voice" ? 63 : 31),
                 label + "expanded own name exceeds native limit");
         require(seen.insert(item.mech + "/" + item.kind + "/" + item.slot).second,
@@ -233,6 +239,19 @@ std::string check_stock_shares(const fs::path &root, const std::vector<std::stri
                 zsnd::Wave wave;
                 if (found)
                     found = zsnd::read_stock_wave(sound, wave);
+            } else if (item.kind == "cockpit") {
+                // The stock mechlib must open as a model library and hold the tree.
+                // Reading the tree would add nodes and materials to the world, and
+                // this check also runs at mount, so only its entry is confirmed here.
+                // --check-mech-source loads the borrowed tree and checks its cage;
+                // hud_model loads it from the same stock library in the game.
+                zcls::MechLib library;
+                zutl_zar::init(library.archive);
+                const std::string tree = item.stock + ".flt";
+                found = zcls::mechlib_open(library, "zbd\\mechlib.zbd") &&
+                        zutl_zar::find(library.archive, tree.c_str()) >= 0;
+                zcls::mechlib_close(library);
+                zutl_zar::destroy(library.archive);
             } else {
                 // Selected-world binding is checked again by the live loader.
                 // Admission requires this exact definition in every stock world.

@@ -263,8 +263,8 @@ name replacements, automatic copies or intentional-missing declarations exist.
 - Maximum registry size 128 KiB, nesting depth 6, 1..1024 records; no links or
   reparse points at/below the gameplay root, duplicate JSON keys, unknown fields,
   kinds, slots or versions. Lowercase ASCII letters/digits/`_`/`-`: roster 1..40
-  bytes, exact stock target 1..31. Expanded own motion/effect/icon names must fit
-  31 bytes, voice 63. At mount, at most 64 declaring roots and 4096 total records. These limits are checked before native lookup, never truncated.
+  bytes, exact stock target 1..31. Expanded own motion/effect/icon/cockpit names must
+  fit 31 bytes, voice 63. At mount, at most 64 declaring roots and 4096 total records. These limits are checked before native lookup, never truncated.
 - Mount and `--check-mod` use the same native declaration validator. Bad registry
   data refuses all added rows in that declaring root with roster/slot/target where
   available. Other roots and stock rosters remain usable. Remount retires mappings;
@@ -278,7 +278,9 @@ name replacements, automatic copies or intentional-missing declarations exist.
   startup/profile writes and require its `stock-shares-v1: valid` result. An older
   runtime, missing input, malformed registry or unresolved target refuses packaging
   with `stock-share-invalid` and no archive. The native check reads actual motion,
-  image and sound formats and stock definitions in every admitted stock world;
+  image and sound formats, confirms a cockpit target is an entry of the admitted stock
+  `zbd/mechlib.zbd` (the game then loads that tree from the stock library only), and
+  checks stock definitions in every admitted stock world;
   selected-world scene binding is still a live-load check. It does not establish
   rig compatibility, effect execution or complete-mech closure.
 
