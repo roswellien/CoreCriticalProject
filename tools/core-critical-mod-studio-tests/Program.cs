@@ -428,8 +428,10 @@ void ProjectInstallLocation()
     MechProject.Create(beside, template, install);
     Require(MechProject.Open(beside, install).Project["model"]!.GetValue<string>() == "guard",
         "A folder beside the install root was refused.");
-    var repository = Directory.GetCurrentDirectory();
-    var absent = Path.Combine(repository, "ModStudio", "guard-never-create");
+    // The default install root is found from the running app's folder (the folder itself, the
+    // parent of a ModStudio folder, or a source checkout above it). CI builds into a temp folder
+    // outside the repository, so test a path under the app's own folder, which is always inside.
+    var absent = Path.Combine(AppContext.BaseDirectory, "guard-never-create");
     Expect<IOException>(() => MechProject.Open(absent));
     Expect<IOException>(() => MechProject.Create(absent, template));
     Require(!Directory.Exists(absent), "Default source-layout guard wrote inside its install root.");
@@ -2861,7 +2863,9 @@ ExportRun StudioCheckedArchive(string directory, string id = "studio-authored")
 {
     Directory.CreateDirectory(directory);
     var archive = Path.Combine(directory, id + ".mw3pack");
-    var layout = ModStudioLayout.Discover(AppContext.BaseDirectory, () => Environment.ProcessPath);
+    // CI builds into a temp folder outside the checkout, so the app folder may not sit under
+    // the repository. The checks run from the repository root, so find it from there.
+    var layout = ModStudioLayout.Discover(Directory.GetCurrentDirectory(), () => Environment.ProcessPath);
     var fixture = Path.Combine(layout.InstallRoot, "tests", "fixtures", "packs", "valid", "gameplay-and-visuals");
     ZipFile.CreateFromDirectory(fixture, archive);
     using (var zip = ZipFile.Open(archive, ZipArchiveMode.Update))
