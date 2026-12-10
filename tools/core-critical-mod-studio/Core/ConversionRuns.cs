@@ -198,8 +198,17 @@ public sealed class ConversionRuns
 
     private void RememberSelectedReport()
     {
-        selectedReportHash = NewestSuccessful is null ? null : ComputeSha256Hex(
-            File.ReadAllBytes(Path.Combine(NewestSuccessful.Directory, "report.json")));
+        try
+        {
+            selectedReportHash = NewestSuccessful is null ? null : ComputeSha256Hex(
+                File.ReadAllBytes(Path.Combine(NewestSuccessful.Directory, "report.json")));
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        {
+            // The report can disappear after resolution; that run is no longer selectable.
+            NewestSuccessful = null;
+            selectedReportHash = null;
+        }
     }
 
     private static void VerifySelectedRecord(JsonObject studio, ConversionRun selected)

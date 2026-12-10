@@ -105,6 +105,9 @@ public sealed class ExportSource
                 || !Hash(bytes).Equals(overlay.Artifact.Sha256, StringComparison.OrdinalIgnoreCase))
                 throw new InvalidDataException("The converted artifact changed before overlay.");
             RequireUnlinkedPath(destination, allowMissing: true, exactCaseRoot: payload);
+            if (File.Exists(destination))
+                File.SetAttributes(destination,
+                    File.GetAttributes(destination) & ~FileAttributes.ReadOnly);
             File.WriteAllBytes(destination, bytes);
             RequireUnlinkedPath(destination);
             if (HashFile(destination) != Hash(bytes))

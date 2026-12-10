@@ -1753,6 +1753,12 @@ async Task ConversionRunLifecycle()
 
     // If all runs are corrupted on disk, reopen resolves to null.
     File.Delete(Path.Combine(first.Directory, "report.json"));
+    typeof(ConversionRuns).GetMethod("RememberSelectedReport",
+        BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(fallback, null);
+    Require(fallback.NewestSuccessful is null
+        && typeof(ConversionRuns).GetField("selectedReportHash",
+            BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(fallback) is null,
+        "A report removed after selection left a newest successful run or report hash.");
     var noneValid = new ConversionRuns(MechProject.Open(folder), bridge, settings, () => clock);
     Require(noneValid.NewestSuccessful is null,
         "Reopen must return null when no registered run verifies.");
@@ -2256,6 +2262,27 @@ async Task ExportSourceMapping()
     Require(project.Project["model"]!.GetValue<string>() == "unsaved_edit", "Export saved unsaved project edits.");
     Expect<IOException>(() => new ExportSource(project, runs, ExportTime).Stage(stock));
     RequireExportPreserved(before, project.Folder);
+
+    var readOnly = await ExportFixture("export-read-only-overlay");
+    var placeholder = Path.Combine(readOnly.Project.Folder, "source", "payload", "visuals",
+        "lod0.bwmesh");
+    var originalAttributes = File.GetAttributes(placeholder);
+    var placeholderBytes = File.ReadAllBytes(placeholder);
+    File.SetAttributes(placeholder, originalAttributes | FileAttributes.ReadOnly);
+    try
+    {
+        var readOnlyStage = new ExportSource(readOnly.Project, readOnly.Runs, ExportTime)
+            .Stage(readOnly.Stock);
+        var destination = Path.Combine(readOnlyStage.Source, "payload", "visuals", "lod0.bwmesh");
+        Require(Sha256Hex(File.ReadAllBytes(destination))
+            == readOnly.Run.Report.Lods[0].BwMesh.Sha256
+            && (File.GetAttributes(destination) & FileAttributes.ReadOnly) == 0,
+            "The staged read-only placeholder was not replaced by writable converted bytes.");
+        Require(File.ReadAllBytes(placeholder).SequenceEqual(placeholderBytes)
+            && (File.GetAttributes(placeholder) & FileAttributes.ReadOnly) != 0,
+            "Staging changed the authored placeholder bytes or read-only attribute.");
+    }
+    finally { File.SetAttributes(placeholder, originalAttributes); }
 
     var missing = await ExportFixture("export-missing-normal");
     File.Delete(Path.Combine(missing.Project.Folder, "source", "payload", "visuals", "lod0.bwnrm"));
