@@ -90,6 +90,36 @@ pixel blended toward the fog colour. Ported: `gmod_draw` `model_light`,
 `zvid_ddd3d` `draw_point`, checked by `test_modeldraw.py` with the original
 0x541df0 running.
 
+### Core Critical missile exhaust (ours, #895)
+
+The original rockets fly as a small body with a white smoke trail. With the
+Core Critical renderer, `mech3/missile_exhaust.cpp` adds a flame without
+touching the game's state:
+
+- **Which shots:** the thirteen rocket keys (LRM5..20, SRM2..6, the Streak
+  SRMs, NARC, TAG_MISSILE, LRM_BG) in state 1 on their def's active list.
+- **Where:** one flame per body mesh under the shot's node. The rocket models'
+  rear is local +Z; the nozzle and flame axis come from the mesh's bounds
+  through the node's drawn matrix, so the flame stays on the body as drawn.
+- **Drawing:** after `puff_draw`, in the world render's puffer step, two
+  crossed ribbons and a camera-facing glow per body go into the transparent
+  queue (so they sort with the smoke), untextured and labelled with
+  `zvid::EffectSpriteScope`. The renderer draws them additively from their UVs
+  (`d3d_scene.frag`, `renderer/missile_exhaust.hpp`).
+- **Light:** the main world view hands the bodies to the renderer; the eight
+  nearest nozzles become orange point lights when dynamic lighting is on.
+- **Trail:** the puffers owned by a flying rocket's animations are tagged (the
+  LRMs' `trailpuffer2` belongs to their FLYOUT model animation `miss_lo.flt`;
+  they have no FLYOUT ANIMATION or ANIMATION_ATTACHED), and the renderer shades
+  their puffs by the sun and their age (puffers.md, "Presentation tags").
+- **Switch:** `--cc-missile-exhaust 0|1`, on without the flag; the launcher's
+  "Missile exhaust" setting passes it to runtimes that declare the
+  `missile-exhaust` capability.
+
+Checks: `mission_c1m1_lrm_*` and `missile_exhaust_*` in `tests/test_program.cpp`
+(the bodies, the tags, the queued flames, smoke identical with the exhaust on
+and off) and `check_missile_exhaust*` in `mw3ccvulkan_checks`.
+
 ## 4. The impact
 
 The impact (0x5826b0) by the surface's soil (material +0x20) takes the def's

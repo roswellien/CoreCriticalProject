@@ -3,8 +3,10 @@
 Usage, from the repository root:
     python games/mw3/mod-tools/pack_builder.py <source folder> [output folder] [--native-runtime MW3 --stock-root STOCK]
 
-The source folder holds a `pack.json` without `files` or `provides` — the builder
-writes both — plus the pack's payload files. The builder assembles a copy in a
+The source folder holds a `pack.json` plus the pack's payload files. Authors may
+omit `files` and `provides`, except that required per-file `format` declarations
+belong in `files`. The builder preserves those declarations while recomputing
+sizes, SHA-256 hashes and `provides`. It assembles a copy in a
 temporary folder, runs the contract 1 check from tools/packs/check_pack.py on it,
 including additive named sound/image registries under the gameplay root,
 including native stock-share resolution when --native-runtime and --stock-root are supplied,
@@ -426,6 +428,7 @@ def build_pack(source_folder: Path, output_dir: Path, *, native_runtime: Path | 
         # the copy, so the check sees exactly what the archive will hold.
         staging = Path(temporary) / "pack"
         shutil.copytree(source_folder, staging)
+        # Formats are author declarations; only sizes and hashes are generated.
         previous_files = manifest.get("files")
         assembled = dict(manifest)
         # Remove any written tables first, so the two keys added below always land
