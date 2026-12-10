@@ -15,6 +15,7 @@ BENCHMARK_ROOT = ROOT / "local" / "benchmark"
 FIXTURES = ROOT / "tools" / "benchmark" / "fixtures"
 SUITE_SCENES = ("c1mp1", "c2mp2", "c3mp1", "c4mp2")
 sys.path.insert(0, str(ROOT / "tools" / "remaster-launcher"))
+from content_capabilities import require
 from mw3_re_launch import plan_launch
 
 PACK_FIELDS = {
@@ -275,6 +276,26 @@ def build_launch(
         request.update(write_dir=str(profile), render_thread=True, vsync=False, disk_cache=False)
         if matches[0].get("headlights"):
             request["preview"].update(headlights=True, dynamic_lighting=True)
+    if request["preview"].get("scenery_packs"):
+        # The planner checks the staged runtime. Prove that its scenery capability
+        # applies to the executable that will actually run.
+        scenery_runtime = read_json(Path(request["runtime_root"]) / "runtime.json")
+        if not isinstance(scenery_runtime, dict):
+            raise ValueError("Invalid scenery benchmark runtime descriptor")
+        require(
+            {"content_capabilities": scenery_runtime.get("capabilities", {})},
+            {"profile": "prepared-scenery-v1"},
+            "Benchmark scenery",
+        )
+        try:
+            pinned_sha256 = scenery_runtime["files"][scenery_runtime["roles"]["executable"]]["sha256"]
+        except (KeyError, TypeError):
+            pinned_sha256 = None
+        if not isinstance(pinned_sha256, str) or sha256(executable) != pinned_sha256.lower():
+            raise ValueError(
+                "For scenery benchmarks, stage the exact executable under test "
+                "and use its --launcher-runtime descriptor."
+            )
     plan = plan_launch(request)
     if not plan["ok"]:
         raise ValueError("; ".join(plan["reasons"]))

@@ -257,19 +257,7 @@ public static class PackStorage
                 !HasDeclaredFile(resource, "mesh") || !HasDeclaredFile(resource, "textures"))
                 throw new InvalidDataException("Undeclared or invalid scenery resource.");
         }
-        foreach (var placement in placements.EnumerateArray())
-        {
-            if (!Bounded(placement, "root", 0, 1048575) ||
-                !placement.TryGetProperty("roles", out var roles) ||
-                roles.ValueKind != JsonValueKind.Array || roles.GetArrayLength() != 11)
-                throw new InvalidDataException("Invalid scenery placement.");
-            foreach (var role in roles.EnumerateArray())
-            {
-                if (!Bounded(role, "node", 0, 1048575) || !Bounded(role, "slot", 0, 65535) ||
-                    !Bounded(role, "resource", 0, 76))
-                    throw new InvalidDataException("Invalid scenery role record.");
-            }
-        }
+        // Native admission diagnoses malformed placements and keeps other trees eligible.
 
         static bool Bounded(JsonElement obj, string key, int min, int max) =>
             obj.ValueKind == JsonValueKind.Object && obj.TryGetProperty(key, out var value) &&

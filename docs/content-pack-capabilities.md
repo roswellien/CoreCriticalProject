@@ -83,9 +83,11 @@ and SHA-256. The version-1 registry has three sections besides its `version`:
 
 Version 1 supports the large dry trees in the Operation 1 MW3 1.2 archive.
 The runtime checks the complete placement before activating replacements.
-A bad role keeps that tree stock. A missing shared resource keeps each tree that
-needs it stock. The game's stock shadow, visibility, collision, and destruction
-behavior still apply. Disabling the pack restores stock geometry.
+A missing, malformed, or invalid role keeps that tree stock. A missing shared
+resource keeps each tree that needs it stock. Rejected resources leave the
+shared payload budget available to valid resources. The game's stock shadow,
+visibility, collision, and destruction behavior still apply. Disabling the pack
+restores stock geometry.
 
 ## Runtime migration and release
 

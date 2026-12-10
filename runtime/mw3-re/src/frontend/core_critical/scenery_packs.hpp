@@ -37,6 +37,7 @@ class SceneryPacks {
   struct Placement {
     std::uint32_t root;
     std::array<Role, roles_per_tree> roles{};
+    bool valid_roles = false;
   };
 
   struct Pack {
@@ -58,9 +59,8 @@ public:
 
   void load(const std::vector<std::string>& roots) {
     std::size_t payload_budget = max_total_payload;
-    for (const auto& root : roots) {
-      if (packs_.size() == max_packs)
-        break;
+    for (std::size_t index = 0; index < std::min(roots.size(), max_packs); ++index) {
+      const auto& root = roots[index];
       try {
         auto pack = read_pack(std::filesystem::u8path(root), payload_budget);
         packs_.push_back(std::move(pack));
@@ -88,6 +88,8 @@ public:
         : &*existing;
     for (const auto& pack : packs_)
       for (const auto& placement : pack.placements) {
+        if (!placement.valid_roles)
+          continue;
         source->observed_nodes.insert(placement.root);
         for (const auto& role : placement.roles)
           source->observed_nodes.insert(role.node);
@@ -253,10 +255,9 @@ private:
       try {
         auto mesh_data = payload(root, files, entry.at("mesh").get<std::string>(),
                                  std::min(max_payload, budget));
-        budget -= mesh_data.size();
         auto tex_data = payload(root, files, entry.at("textures").get<std::string>(),
-                                std::min(max_payload, budget));
-        budget -= tex_data.size();
+                                std::min(max_payload, budget - mesh_data.size()));
+        const auto payload_size = mesh_data.size() + tex_data.size();
         std::istringstream mesh_stream(std::move(mesh_data)), tex_stream(std::move(tex_data));
         auto mesh = ::platform::prepared::read_mesh(mesh_stream);
         auto textures = ::platform::prepared::read_textures(tex_stream);
@@ -266,6 +267,8 @@ private:
         ::platform::prepared::validate_bindings(mesh, textures);
         resources.push_back(std::make_shared<Resource>(Resource{std::move(mesh),
             std::make_shared<Textures>(std::move(textures))}));
+        // Only retained resources count against the shared pack budget.
+        budget -= payload_size;
       } catch (const std::exception& problem) {
         MW3_LOG(W, "[SCENERY_PACK] resource %zu refused: %s\n", resources.size(), problem.what());
         resources.push_back(nullptr);
@@ -274,14 +277,26 @@ private:
     Pack pack{manifest.at("id").get<std::string>(), {}};
     require(!pack.id.empty() && pack.id.size() <= 128, "invalid scenery pack ID");
     for (const auto& entry : placements) {
-      Placement tree{bounded(entry.at("root"), 1048575), {}};
-      const auto& roles = entry.at("roles");
-      require(roles.is_array() && roles.size() == roles_per_tree, "invalid scenery role count");
-      for (unsigned i = 0; i < roles_per_tree; ++i) {
-        const auto& role = roles[i];
-        const auto resource = bounded(role.at("resource"), 76);
-        tree.roles[i] = {bounded(role.at("node"), 1048575), bounded(role.at("slot"), 65535),
-                         resource < resources.size() ? resources[resource] : nullptr};
+      Placement tree{};
+      try {
+        tree.root = bounded(entry.at("root"), 1048575);
+      } catch (const std::exception& problem) {
+        MW3_LOG(W, "[SCENERY_PACK] %s placement has no valid root: %s\n",
+                pack.id.c_str(), problem.what());
+        continue;
+      }
+      try {
+        const auto& roles = entry.at("roles");
+        require(roles.is_array() && roles.size() == roles_per_tree, "invalid scenery role count");
+        for (unsigned i = 0; i < roles_per_tree; ++i) {
+          const auto& role = roles[i];
+          const auto resource = bounded(role.at("resource"), 76);
+          tree.roles[i] = {bounded(role.at("node"), 1048575), bounded(role.at("slot"), 65535),
+                           resource < resources.size() ? resources[resource] : nullptr};
+        }
+        tree.valid_roles = true;
+      } catch (const std::exception&) {
+        // Keep the root so duplicate claims are still refused together.
       }
       pack.placements.push_back(std::move(tree));
     }
@@ -299,6 +314,8 @@ private:
   }
 
   const char* validate(const Placement& placement) const {
+    if (!placement.valid_roles)
+      return "invalid scenery role record";
     const auto* root = proven(placement.root);
     if (!root || root->model)
       return "unverified tree root or archive";

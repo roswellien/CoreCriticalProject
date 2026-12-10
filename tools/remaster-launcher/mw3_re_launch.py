@@ -556,16 +556,7 @@ def _validate_scenery_registry(registry, files, ident):
     for resource in resources:
         if not isinstance(resource, dict) or not all(member(resource.get(key)) for key in ("mesh", "textures")):
             raise ValueError(f"Undeclared or invalid scenery resource: {ident}")
-    for placement in placements:
-        if not isinstance(placement, dict) or not integer(placement.get("root"), 1048575):
-            raise ValueError(f"Invalid scenery tree root: {ident}")
-        roles = placement.get("roles")
-        if not isinstance(roles, list) or len(roles) != 11:
-            raise ValueError(f"Invalid scenery role count: {ident}")
-        for role in roles:
-            if not isinstance(role, dict) or not all(integer(role.get(key), maximum)
-                    for key, maximum in (("node", 1048575), ("slot", 65535), ("resource", 76))):
-                raise ValueError(f"Invalid scenery role record: {ident}")
+    # Native admission diagnoses malformed placements and keeps other trees eligible.
 
 
 def _model_pack_arguments(root, taken=None):

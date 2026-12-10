@@ -564,12 +564,17 @@ class NativePreviewPlanTests(unittest.TestCase):
         registry = "scenery/scenery.json"
         roles = [{"node": 6048 + index, "slot": 605 + index, "resource": 0} for index in range(11)]
         roles[1]["slot"] = 680  # A well-formed wrong role claim must still reach native fallback.
+        malformed_roles = [dict(role) for role in roles]
+        del malformed_roles[0]["slot"]
         data = json.dumps({
             "version": 1,
             "archive": {"member": "zbd/c1/gamez.zbd", "bytes": 11412064,
                         "sha256": "552fd635bb6ee506c4d0aa85299bb672c3e4aa79e1cdb3f0b0a0d7f6f98fd64f"},
             "resources": [{"mesh": "scenery/tree.bin", "textures": "scenery/tree.bin"}],
-            "placements": [{"root": 6045, "roles": roles}],
+            "placements": [
+                {"root": 6045, "roles": roles},
+                {"root": 6079, "roles": malformed_roles},
+            ],
         }).encode("utf-8")
         self.write(f"trees/{registry}", data)
         manifest = {

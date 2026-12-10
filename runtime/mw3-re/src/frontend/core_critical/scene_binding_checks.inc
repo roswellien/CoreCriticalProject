@@ -183,6 +183,7 @@ void check_scene_bindings(SDL_Window *window, sdlfe::RendererBackend backend) {
       std::error_code ignored;
       std::filesystem::remove(folder / "pack.json", ignored);
       std::filesystem::remove(folder / "scenery" / "scenery.json", ignored);
+      std::filesystem::remove(folder / "scenery" / "invalid.bin", ignored);
       std::filesystem::remove(folder / "scenery", ignored);
     }};
     const auto pin = [&](std::ostream &manifest, std::string_view path, const std::string &bytes) {
@@ -197,13 +198,23 @@ void check_scene_bindings(SDL_Window *window, sdlfe::RendererBackend backend) {
     };
     const auto mesh = prepared_fixture::mesh(2);
     const auto textures = prepared_fixture::textures();
-    enum class PackCase { good, wrong_slot, duplicate_root, invalid_texture };
-    for (const auto test : {PackCase::good, PackCase::wrong_slot, PackCase::duplicate_root,
-                            PackCase::invalid_texture}) {
+    enum class PackCase { good, wrong_slot, malformed_role, duplicate_root, invalid_texture,
+                          rejected_budget };
+    for (const auto test : {PackCase::good, PackCase::wrong_slot, PackCase::malformed_role,
+                            PackCase::duplicate_root, PackCase::invalid_texture,
+                            PackCase::rejected_budget}) {
+      // Eight rejected pairs would consume 64 MiB if decoding failures were charged.
+      const unsigned rejected_resources = test == PackCase::rejected_budget ? 8 : 0;
+      const std::string rejected_payload(rejected_resources ? 4u * 1024u * 1024u : 0u, 'x');
+      if (rejected_resources)
+        std::ofstream(folder / "scenery" / "invalid.bin", std::ios::binary) << rejected_payload;
       std::ostringstream registry;
       registry << R"({"version":1,"archive":{"member":")" << scenery::member
                << R"(","sha256":")" << scenery::sha256 << "\",\"bytes\":" << scenery::bytes
-               << R"(},"resources":[{"mesh":"mesh.bin","textures":"textures.bin"}],"placements":[)";
+               << R"(},"resources":[)";
+      for (unsigned i = 0; i < rejected_resources; ++i)
+        registry << R"({"mesh":"scenery/invalid.bin","textures":"scenery/invalid.bin"},)";
+      registry << R"({"mesh":"mesh.bin","textures":"textures.bin"}],"placements":[)";
       const auto record_count = trees.size() + (test == PackCase::duplicate_root ? 1 : 0);
       for (unsigned t = 0; t < record_count; ++t) {
         if (t)
@@ -220,8 +231,10 @@ void check_scene_bindings(SDL_Window *window, sdlfe::RendererBackend backend) {
                                   (test == PackCase::duplicate_root && t == trees.size());
           const auto claimed_slot = wrong_slot && i == scenery::far_mesh
               ? scenery::slot_bases[1] + i : scenery::slot_bases.front() + i;
-          registry << "{\"node\":" << zcls::node_index_of(part)
-                   << ",\"slot\":" << claimed_slot << ",\"resource\":0}";
+          registry << "{\"node\":" << zcls::node_index_of(part);
+          if (test != PackCase::malformed_role || t != 0 || i != scenery::far_mesh)
+            registry << ",\"slot\":" << claimed_slot;
+          registry << ",\"resource\":" << rejected_resources << '}';
         }
         registry << "]}";
       }
@@ -239,6 +252,10 @@ void check_scene_bindings(SDL_Window *window, sdlfe::RendererBackend backend) {
         pin(manifest, "textures.bin", pinned_textures);
         manifest << ',';
         pin(manifest, "scenery/scenery.json", registry.str());
+        if (rejected_resources) {
+          manifest << ',';
+          pin(manifest, "scenery/invalid.bin", rejected_payload);
+        }
         manifest << "}}";
       }
       for (const char *mode : {"legacy", "cpu-reference"}) {
@@ -267,7 +284,7 @@ void check_scene_bindings(SDL_Window *window, sdlfe::RendererBackend backend) {
             }
           }
         };
-        const bool first_admitted = test == PackCase::good;
+        const bool first_admitted = test == PackCase::good || test == PackCase::rejected_budget;
         const bool second_admitted = test != PackCase::invalid_texture;
         check_tree(trees[0], first_admitted);
         check_tree(trees[1], second_admitted);

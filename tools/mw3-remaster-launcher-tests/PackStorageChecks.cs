@@ -35,8 +35,12 @@ static class PackStorageChecks
                             archive = new { member = "zbd/c1/gamez.zbd", bytes = 11412064,
                                 sha256 = "552fd635bb6ee506c4d0aa85299bb672c3e4aa79e1cdb3f0b0a0d7f6f98fd64f" },
                             resources = new[] { new { mesh = member, textures = member } },
-                            placements = new[] { new { root = 6045, roles = Enumerable.Range(0, 11)
-                                .Select(role => new { node = 6048 + role, slot = role == 1 ? 680 : 605 + role, resource = 0 }) } },
+                            placements = new[] {
+                                new { root = 6045, roles = Enumerable.Range(0, 11)
+                                    .Select(role => new { node = 6048 + role, slot = role == 1 ? 65536 : 605 + role, resource = 0 }) },
+                                new { root = 6079, roles = Enumerable.Range(0, 11)
+                                    .Select(role => new { node = 6082 + role, slot = 605 + role, resource = 0 }) },
+                            },
                         });
                 }
                 var files = new Dictionary<string, object>();
