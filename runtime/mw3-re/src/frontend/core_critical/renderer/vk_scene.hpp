@@ -2690,12 +2690,24 @@ private:
       // Keep the resident content: from the layout the previous scene left
       // (attachment, or transfer source after a copy-out).
       const bool att = in_attachment_layout;
+      auto color_layout = att ? VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL
+                              : VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+      auto depth_layout = att ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL
+                              : VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+      VkAccessFlags color_access = att ? VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT
+                                      : VK_ACCESS_TRANSFER_READ_BIT;
+      VkAccessFlags depth_access = att ? VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT
+                                      : VK_ACCESS_TRANSFER_READ_BIT;
+      // A leading full color/depth clear replaces every pixel. Discard the old
+      // contents, including on the first resident scene's UNDEFINED images.
+      if (leading_full_clear(s) == 3) {
+        color_layout = depth_layout = VK_IMAGE_LAYOUT_UNDEFINED;
+        color_access = depth_access = 0;
+      }
       barrier(colorImage.image,
-              att ? VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL
-                  : VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+              color_layout,
               VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-              att ? VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT
-                  : VK_ACCESS_TRANSFER_READ_BIT,
+              color_access,
               VK_ACCESS_COLOR_ATTACHMENT_READ_BIT |
                   VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
               att ? VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT
@@ -2703,11 +2715,9 @@ private:
               VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
               VK_IMAGE_ASPECT_COLOR_BIT);
       barrier(depthImage.image,
-              att ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL
-                  : VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+              depth_layout,
               VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
-              att ? VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT
-                  : VK_ACCESS_TRANSFER_READ_BIT,
+              depth_access,
               VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
                   VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
               att ? VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT
@@ -2744,8 +2754,6 @@ private:
               VK_IMAGE_ASPECT_DEPTH_BIT);
     }
     in_attachment_layout = true;
-    if (!recording_backdrop && worldColor.image && !reduced_world_active)
-      output_images_undefined = false;
     // Apply world AA before the first HUD pass so text and overlays stay sharp.
     const bool defer_reduced_world_fxaa =
         !legacy_world_reconstruction_for_test_ && worldColor.image &&
@@ -3147,6 +3155,8 @@ private:
     si.commandBufferCount = 1;
     si.pCommandBuffers = &cmd;
     check(f.vkQueueSubmit(queue, 1, &si, fence), "submit");
+    if (!recording_backdrop && worldColor.image && !reduced_world_active)
+      output_images_undefined = false;
     // Keep retirement/reuse blocked even when a later readback wait fails.
     scene_pending = true;
     for (const auto &upload : pending_heights) {

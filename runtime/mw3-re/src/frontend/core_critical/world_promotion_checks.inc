@@ -436,7 +436,9 @@ void check_gameplay_world_promotion() {
             fresh.reset_gameplay_world();
             fresh_reference.begin_gameplay_world();
             auto reference_discarded_world = make_scene(Purpose::MainWorld, true);
-            fresh_reference.render(reference_discarded_world, upload_discarded, false);
+            // The reference starts at 100% on fresh output images. Its leading
+            // full clear replaces the upload without changing the comparison.
+            fresh_reference.render(reference_discarded_world, true, false);
             fresh_reference.reset_gameplay_world();
             require_case(!fresh.reduced_world_active_for_test() &&
                          fresh.world_promotions == before_discard.world_promotions + 1 &&
