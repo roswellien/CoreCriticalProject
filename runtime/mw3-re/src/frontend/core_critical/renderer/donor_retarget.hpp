@@ -246,6 +246,25 @@ inline Mat shoulder_constrained(const Mat &rest, const Mat &desired, const Mat &
                 product(hinge_rotation(axis, std::clamp(requested, lower, higher)), rest)),
         origin);
 }
+struct HingeReach {
+    double radius, baseline, minimum, maximum, phase;
+};
+
+inline HingeReach hinge_reach(Vec upper, Vec lower, Vec chain, Vec axis) {
+    const double aa = dot(upper, lower) - dot(upper, axis) * dot(lower, axis);
+    const double bb = dot(upper, cross(axis, lower));
+    const double radius = std::hypot(aa, bb);
+    if (!std::isfinite(radius) || radius < 1e-12 || length(chain) < 1e-10)
+        throw std::runtime_error("Visual retarget: degenerate hinge chain");
+    const double baseline =
+        dot(upper, upper) + dot(lower, lower) + 2 * dot(upper, axis) * dot(lower, axis);
+    const double minimum = std::sqrt(std::max(0., baseline - 2 * radius)) + 1e-6;
+    const double maximum = std::sqrt(std::max(0., baseline + 2 * radius)) - 1e-6;
+    if (!std::isfinite(maximum) || minimum >= maximum)
+        throw std::runtime_error("Visual retarget: invalid hinge reach");
+    return {radius, baseline, minimum, maximum, std::atan2(bb, aa)};
+}
+
 // Metadata frames/points describe existing rigid surfaces; they draw no geometry.
 inline void validate_hinge_metadata(const Rig &r) {
     validate_shoulder_metadata(r);
@@ -253,22 +272,37 @@ inline void validate_hinge_metadata(const Rig &r) {
     for (const auto &bone : r.bones)
         bones.emplace(bone.name, &bone);
     for (const auto &side : std::array<std::string, 2>{"Left", "Right"}) {
-        for (const auto &joint : std::array<std::pair<std::string, std::string>, 3>{
-                 {{"Calf_", "Thigh_"}, {"Forearm_", "Upperarm_"}, {"Foot0_", "Calf_"}}}) {
-            const auto found = bones.find("HingeAxis_" + joint.first + side);
-            if (found == bones.end())
-                throw std::runtime_error("Visual retarget: missing measured hinge axis");
-            const auto &bone = *found->second;
+        const auto validate_axis = [&](const Bone &bone, const std::string &parent) {
             if (!bone.control.empty() || bone.parent < 0 || bone.parent >= int(r.bones.size()) ||
-                r.bones[static_cast<std::size_t>(bone.parent)].name != joint.second + side)
+                r.bones[static_cast<std::size_t>(bone.parent)].name != parent)
                 throw std::runtime_error("Visual retarget: invalid hinge frame parent");
             const auto axis = hinge_axis(bone.rest);
             const Vec guide{bone.rest[2], bone.rest[6], bone.rest[10]};
             if (length(cross(axis, guide)) < 1e-8)
                 throw std::runtime_error("Visual retarget: degenerate hinge guide");
+        };
+        for (const auto &joint : std::array<std::pair<std::string, std::string>, 3>{
+                 {{"Calf_", "Thigh_"}, {"Forearm_", "Upperarm_"}, {"Foot0_", "Calf_"}}}) {
+            const auto found = bones.find("HingeAxis_" + joint.first + side);
+            if (found == bones.end())
+                throw std::runtime_error("Visual retarget: missing measured hinge axis");
+            validate_axis(*found->second, joint.second + side);
         }
+
+        const auto hip = position(bones.at("Thigh_" + side)->rest);
+        const auto knee = position(bones.at("Calf_" + side)->rest);
+        const auto ankle = position(bones.at("Foot0_" + side)->rest);
+        const auto knee_axis = hinge_axis(bones.at("HingeAxis_Calf_" + side)->rest);
+        hinge_reach(sub(knee, hip), sub(ankle, knee), sub(ankle, hip), knee_axis);
+
         unsigned points = 0;
         const std::string prefix = side == "Left" ? "l" : "r";
+        for (const auto &bone : r.bones)
+            if (bone.control.rfind(prefix + "toe", 0) == 0) {
+                const auto marker = bones.find("HingeAxis_" + bone.name);
+                if (marker != bones.end())
+                    validate_axis(*marker->second, "Foot0_" + side);
+            }
         for (const auto &bone : r.bones)
             if (bone.name.rfind("Sole_" + side + "_", 0) == 0) {
                 if (!bone.control.empty() || bone.parent < 0 || bone.parent >= int(r.bones.size()))
@@ -409,24 +443,15 @@ inline Pose retarget_hinged(const Rig &r, std::map<std::string, Mat> current, do
         const double lift = std::max(low_lift, std::min(original_lift, needed_lift));
         const double plane = rest_lowest + lift;
         goal[2] += plane - lowest;
+        const auto axis = hinge_axis(rest("HingeAxis_" + calf));
+        const auto upper = sub(k0, h0), lower = sub(a0, k0), old_chain = sub(a0, h0);
+        const auto [radius, baseline, minimum, maximum, phase] =
+            hinge_reach(upper, lower, old_chain, axis);
         bool clamped = false;
         auto solve_leg = [&]() {
             clamped = false;
             auto ankle = point(inverse(body), goal);
             auto direction = sub(ankle, h0);
-            const auto axis = hinge_axis(rest("HingeAxis_" + calf));
-            const auto upper = sub(k0, h0), lower = sub(a0, k0), old_chain = sub(a0, h0);
-            const double aa = dot(upper, lower) - dot(upper, axis) * dot(lower, axis);
-            const double bb = dot(upper, cross(axis, lower));
-            const double radius = std::hypot(aa, bb);
-            if (radius < 1e-12)
-                throw std::runtime_error("Visual retarget: degenerate hinge chain");
-            const double baseline =
-                dot(upper, upper) + dot(lower, lower) + 2 * dot(upper, axis) * dot(lower, axis);
-            const double minimum = std::sqrt(std::max(0., baseline - 2 * radius)) + 1e-6;
-            const double maximum = std::sqrt(std::max(0., baseline + 2 * radius)) - 1e-6;
-            if (minimum >= maximum)
-                throw std::runtime_error("Visual retarget: invalid hinge reach");
             double distance = length(direction);
             if (distance < 1e-10) {
                 direction = scale(unit(old_chain), minimum);
@@ -438,7 +463,6 @@ inline Pose retarget_hinged(const Rig &r, std::map<std::string, Mat> current, do
                 distance = reachable;
                 clamped = true;
             }
-            const double phase = std::atan2(bb, aa);
             const double offset =
                 std::acos(std::clamp((distance * distance - baseline) / (2 * radius), -1., 1.));
             const double original_bend = dot(axis, cross(upper, lower));

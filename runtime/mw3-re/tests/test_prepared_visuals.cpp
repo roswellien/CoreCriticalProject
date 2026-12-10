@@ -1404,16 +1404,38 @@ void admission_checks() {
     for (const auto &[name, frame] : rig.reference)
         prepared.rig.references.push_back({name, frame});
     platform::prepared::validate_mech_rig(prepared);
-    for (auto &bone : prepared.rig.bones)
+    const auto reject_rig = [](const platform::prepared::Mesh &mesh, const char *reason) {
+        bool rejected = false;
+        try {
+            platform::prepared::validate_mech_rig(mesh);
+        } catch (const std::runtime_error &) {
+            rejected = true;
+        }
+        require(rejected, reason);
+    };
+    auto malformed = prepared;
+    for (auto &bone : malformed.rig.bones)
         if (bone.name == "HingeAxis_Calf_Left")
             bone.parent = -1;
-    bool rejected = false;
-    try {
-        platform::prepared::validate_mech_rig(prepared);
-    } catch (const std::runtime_error &) {
-        rejected = true;
-    }
-    require(rejected, "Malformed measured rig passed shared model admission");
+    reject_rig(malformed, "Malformed measured rig passed shared model admission");
+
+    malformed = prepared;
+    const auto &calf = rig.bones[7];
+    for (auto &bone : malformed.rig.bones)
+        if (bone.name == "Foot0_Left")
+            bone.rest = calf.rest;
+    reject_rig(malformed, "Degenerate knee chain passed shared model admission");
+
+    malformed = prepared;
+    const auto toe = translate(identity(), {0, 1, 0});
+    auto axis = toe;
+    axis[5] = 1e-11;
+    malformed.rig.bones.push_back({"ToeFront_Left", "ltoe02", 8, toe});
+    malformed.rig.references.push_back({"ltoe02", toe});
+    malformed.rig.bones.push_back({"HingeAxis_ToeFront_Left", "", 8, toe});
+    platform::prepared::validate_mech_rig(malformed);
+    malformed.rig.bones.back().rest = axis;
+    reject_rig(malformed, "Degenerate optional toe hinge passed shared model admission");
 }
 
 } // namespace measured_donor_checks
