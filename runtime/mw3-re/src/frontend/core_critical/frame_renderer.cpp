@@ -585,6 +585,7 @@ public:
     observation_session_ = zcls::observe_zbd_sources(std::move(requests));
     // The callback looks up the bound receiver at the call site. A renderer
     // being constructed or retired cannot intercept another receiver's frame.
+    start_blast_sheet_decode();
     zrndr::flare_hooks().world = [](const ::platform::ProducerView &view,
                                    int32_t first, int32_t end) {
       if (auto *renderer = dynamic_cast<FrameRenderer *>(zvid::render3d()))
@@ -1216,22 +1217,29 @@ public:
       MW3_LOG(I, "[BLAST] %s\n", line);
     }
   }
+  // Blasts draw from the sheets only once they are on the GPU. They get there
+  // during a mission load (prepare_blast_sheets and the mission preload), never
+  // mid-fight: creating and uploading seven large sheets at the first blast
+  // stalled the game for about 0.4 s.
   bool blast_sheets_ready() override {
-    using State = BlastSheetsState;
-    if (blast_sheets_state_ == State::ready) return true;
-    if (blast_sheets_state_ == State::failed || bridge_config_.blast_sheets.empty() ||
-        !wants_modern_blasts())
-      return false;
-    if (blast_sheets_state_ == State::not_started) {
-      const auto folder = std::filesystem::u8path(bridge_config_.blast_sheets);
-      blast_sheet_loading_ = std::async(std::launch::async, [folder] {
-        return mw34::blasts::load_blast_sheet_images(folder);
-      });
-      blast_sheets_state_ = State::loading;
-      return false;
-    }
-    if (blast_sheet_loading_.wait_for(std::chrono::seconds(0)) != std::future_status::ready)
-      return false;
+    return blast_sheets_state_ == BlastSheetsState::ready;
+  }
+  // Reading the sheet files starts with the renderer, so they are usually in
+  // memory before the first mission finishes loading.
+  void start_blast_sheet_decode() {
+    if (blast_sheets_state_ != BlastSheetsState::not_started || bridge_config_.blast_sheets.empty())
+      return;
+    const auto folder = std::filesystem::u8path(bridge_config_.blast_sheets);
+    blast_sheet_loading_ = std::async(std::launch::async, [folder] {
+      return mw34::blasts::load_blast_sheet_images(folder);
+    });
+    blast_sheets_state_ = BlastSheetsState::loading;
+  }
+  // Runs during a mission load, where waiting is fine: finishes the read and
+  // makes the sheet textures, which the mission preload then uploads.
+  void prepare_blast_sheets() {
+    if (blast_sheets_state_ != BlastSheetsState::loading || !wants_modern_blasts())
+      return;
     // The sheets are optional art: a bad folder is reported once and the
     // blasts keep their procedural look.
     try {
@@ -1243,17 +1251,15 @@ public:
             create_texture(int(image.width), int(image.height),
                            reinterpret_cast<const uint8_t *>(image.pixels.data()), 1);
       }
-      blast_sheets_state_ = State::ready;
+      blast_sheets_state_ = BlastSheetsState::ready;
       MW3_LOG(I, "[BLAST_SHEETS] loaded %zu sheets from %s\n", images.size(),
               bridge_config_.blast_sheets.c_str());
-      return true;
     } catch (const std::exception &error) {
       for (const auto handle : blast_sheet_textures_)
         if (handle >= 0) release_texture(handle);
       blast_sheet_textures_.fill(-1);
-      blast_sheets_state_ = State::failed;
+      blast_sheets_state_ = BlastSheetsState::failed;
       MW3_LOG(W, "[BLAST_SHEETS] not used: %s\n", error.what());
-      return false;
     }
   }
   void note_effect_script(const char *name) override {
@@ -1403,6 +1409,8 @@ public:
   // failed identities clear any prior state (no stale profile).
   void mission_scene_changed(const ::platform::MissionIdentity& identity, bool world_loaded) override {
     mission_world_loaded_ = world_loaded;
+    if (world_loaded)
+      prepare_blast_sheets();  // before mission_changed, whose preload uploads them
     mission_changed(identity);
     scenery_drawn_.clear();
     if (!scenery_placeholder_enabled_ || !world_loaded)
@@ -3653,7 +3661,7 @@ private:
     return handles;
   }
 
-  enum class PreloadTextureStage { prepared, world, native };
+  enum class PreloadTextureStage { prepared, world, native, effects };
   struct PendingTextureReceipt {
     std::uint64_t key{};
     std::array<std::uint64_t, 3> stamp{};
@@ -3954,6 +3962,14 @@ private:
           break;
         preload_texture_handle(handle, PreloadTextureStage::native, pending_receipts);
       }
+      // A renderer reset forgets every upload, so the sheets go up again with
+      // each mission's preload rather than at that mission's first blast.
+      if (blast_sheets_state_ == BlastSheetsState::ready)
+        for (const auto handle : blast_sheet_textures_) {
+          if (renderer_->preload_stopped())
+            break;
+          preload_texture_handle(handle, PreloadTextureStage::effects, pending_receipts);
+        }
     } catch (const std::bad_alloc &) {
       renderer_->stop_preload_host_allocation();
     }
@@ -3975,6 +3991,8 @@ private:
         case PreloadTextureStage::native:
           native_bytes += receipt.bytes;
           break;
+        case PreloadTextureStage::effects:
+          break;  // the blast sheets: a fixed size, not part of the mission's texture report
         }
       }
     } catch (const std::bad_alloc &) {
