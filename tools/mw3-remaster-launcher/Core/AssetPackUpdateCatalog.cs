@@ -21,6 +21,25 @@ public static class AssetPackUpdateCatalog
     public const int MaximumMetadataBytes = ReleaseCatalog.MaximumMetadataBytes;
     public const long MaximumArchiveBytes = PackStorage.MaxExpandedBytes;
 
+    public const string StoreContainerCapability = "pack-store-container";
+    public const int StoreContainerCapabilityVersion = 1;
+
+    // This capability describes what this launcher can install, not what the runtime can
+    // read: the runtime never opens pack archives, so only the launcher can say which
+    // container versions it installs. Plan's bundled path compares only capabilities, and
+    // launchers before this change pass only the runtime's capabilities, so a catalog entry
+    // that requires "pack-store-container" is never offered to them (issue 990).
+    public static IReadOnlyDictionary<string, IReadOnlyList<int>> WithLauncherCapabilities(
+        IReadOnlyDictionary<string, IReadOnlyList<int>> runtimeCapabilities)
+    {
+        var merged = new Dictionary<string, IReadOnlyList<int>>(StringComparer.Ordinal);
+        foreach (var (name, versions) in runtimeCapabilities)
+            merged[name] = versions;
+        // The launcher's own entry replaces any runtime entry of the same name.
+        merged[StoreContainerCapability] = new[] { StoreContainerCapabilityVersion };
+        return merged;
+    }
+
     public static VerifiedAssetPackCatalog Verify(byte[] envelope, RuntimeUpdateTrust trust,
         OnlineUpdateConfiguration config, DateTimeOffset now, long highestSequence = 0,
         string? previousHash = null)

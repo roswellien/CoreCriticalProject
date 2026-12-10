@@ -522,6 +522,11 @@ Both install the same folder tree; the container is only how the files travel.
   and SHA-256 in `pack.json`, as for the zip container.
 - A launcher that predates the store container refuses such an archive before installing
   anything.
+- A store-container pack published in the signed asset pack catalog must list
+  `"pack-store-container": 1` in `bundled_runtime_capabilities` and set
+  `minimum_runtime_version` to the first release whose launcher declares it. The launcher
+  adds this capability itself when it plans offers (issue 990), so launchers that cannot
+  install the container are never offered the pack.
 - Today `tools/remaster-launcher/build_environment_packs.py --container store` and
   `tools/remaster-launcher/pack_store.py convert` (which repacks an existing zip pack) write
   the store container, and the builder's default is still `zip`. The lighting repackager
