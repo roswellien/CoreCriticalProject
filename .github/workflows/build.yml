@@ -148,6 +148,17 @@ jobs:
           python -B tools/remaster-launcher/test_installed_runtime.py --native-stage-fixture-exe "$PWD/build/default/Release/mw34_native_stage_fixture.exe" --native-stage-fixture-dll "$PWD/build/default/Release/mw34_normal_hash.dll" --dumpbin $dumpbin --crt-root $crt[0].FullName --stage-plan-tool "$artifacts/bin/LauncherChecks/release/LauncherChecks.exe" --vs $vs --git $git --cmake $cmake --ninja $ninja --clang-cl $clang -v
           if ($LASTEXITCODE -ne 0) { throw 'Actual authored PE staging qualification failed.' }
 
+      - name: Mod Studio checks
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $artifacts = Join-Path $env:RUNNER_TEMP 'mw34-mod-studio-dotnet'
+          dotnet build tools/core-critical-mod-studio-tests -c Release --artifacts-path $artifacts
+          if ($LASTEXITCODE -ne 0) { throw 'Mod Studio fixture build failed.' }
+          dotnet run --no-build --no-restore --project tools/core-critical-mod-studio-tests -c Release --artifacts-path $artifacts
+          if ($LASTEXITCODE -ne 0) { throw 'Mod Studio checks failed.' }
+
   api-review-canary:
     if: ${{ github.event_name == 'workflow_dispatch' && github.actor == 'roswellien' && github.repository == 'roswellien/CoreCriticalProject' }}
     permissions:
