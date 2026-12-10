@@ -1376,6 +1376,10 @@ public:
     reset_zoom_flare_depth();
   }
   bool reduced_world_active_for_test() const noexcept { return reduced_world_active; }
+  bool zoom_backdrop_resident_for_test() const noexcept {
+    const auto &zoom = range_backdrops()[1];
+    return zoom.view.present && zoom.resident;
+  }
   // Called before the performance overlay/presentation if no HUD followed the
   // world.
   void finish_world(WorldPromotionReason promotion_reason = WorldPromotionReason::other) {
@@ -1417,11 +1421,13 @@ public:
     if (!depthImage.image || target_frontend)
       return;
     if (before_zoom) {
-      copy_zoom_flare_depth(zoom_main_depth_);
+      if (!copy_zoom_flare_depth(zoom_main_depth_))
+        return;
       flare_zoom_bounds_ = bounds;
       flare_zoom_started_ = true;
     } else if (flare_zoom_started_) {
-      copy_zoom_flare_depth(zoom_pass_depth_);
+      if (!copy_zoom_flare_depth(zoom_pass_depth_))
+        return;
       flare_zoom_ready_ = true;
       flare_zoom_started_ = false;
     }

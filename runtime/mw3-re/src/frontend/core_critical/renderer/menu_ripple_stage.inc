@@ -166,6 +166,9 @@ void apply_menu_ripple(const MenuRipplePass &pass) {
     if (!device)
         init();
     select_world_target(false, false);
+    // A ripple needs a resident picture; leave fresh output images untouched.
+    if (!reduced_world_active && output_images_undefined)
+        return;
     prepare_menu_ripple();
     if (!colorImage.image || !rw || !rh)
         return;

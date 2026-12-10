@@ -154,6 +154,9 @@ bool copy_zoom_backdrop(const Scene &scene, bool upload) {
         reduced_world_phase_ == ReducedWorldPhase::world && reduced_world_active;
     if (!copy_reduced_world)
         select_world_target(false, false);
+    // A fresh output pair has no resident picture for the zoom fade to sample.
+    if (!reduced_world_active && output_images_undefined)
+        return false;
     settle();
     const auto rect = scaled(r);
     // Any scaled scissor can collapse; Vulkan image copies require nonzero extents.

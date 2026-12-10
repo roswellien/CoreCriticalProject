@@ -148,6 +148,98 @@ void check_gameplay_world_promotion() {
                crosses_edge(middle_x, top - 1, middle_x, top) &&
                crosses_edge(middle_x, bottom, middle_x, bottom - 1);
     };
+    for (unsigned percent : {50U, 75U, 100U}) {
+        cc_mw3_re::RendererBridgeConfig config;
+        config.world_scale_percent = percent;
+        config.draw_distance = 1600;
+        config.remaster_width = width;
+        config.remaster_height = height;
+        config.lens_flare = true;
+        vk::MenuRipplePass ripple{};
+        ripple.center_u = ripple.center_v = .5f;
+        ripple.scale_u = ripple.scale_v = 1.f;
+        ripple.outer = .4f;
+        ripple.amplitude = .02f;
+        ripple.wavelength = .1f;
+        mw34::flare::Frame flare;
+        flare.sources.push_back({{.5f, .5f}, {1.f, .8f, .5f}, 0.f, 1.f, 0U, true});
+        const auto normal_frame = [&](vk::Renderer &renderer) {
+            renderer.begin_gameplay_world();
+            render_world(renderer);
+            renderer.draw_lens_flares(flare);
+            renderer.end_gameplay_world();
+            renderer.apply_menu_ripple(ripple);
+            std::vector<std::uint8_t> pixels;
+            unsigned output_width = 0, output_height = 0;
+            renderer.capture_fullres_bgra(pixels, output_width, output_height);
+            require(output_width == width && output_height == height,
+                    "Fresh-target recovery changed the output size");
+            return pixels;
+        };
+        vk::Renderer reference(vk::Renderer::ColorTarget::rgba8, {}, {1,1,1,true},
+                               false, {}, false, config);
+        const auto reference_pixels = normal_frame(reference);
+        {
+            vk::Renderer fresh(vk::Renderer::ColorTarget::rgba8, {}, {1,1,1,true},
+                               false, {}, false, config);
+            auto zoom = make_scene(Purpose::WorldZoom, false);
+            // Truly no-clear: always pass depth without depending on its fresh contents.
+            zoom.clears.clear();
+            zoom.order.erase(std::remove_if(zoom.order.begin(), zoom.order.end(),
+                                           [](const auto &command) { return command.clear; }),
+                             zoom.order.end());
+            for (auto &draw : zoom.draws)
+                draw.key.zfunc = 8;
+            fresh.render(zoom, false, false);
+            require(!fresh.zoom_backdrop_resident_for_test(),
+                    "First no-clear zoom copied an undefined resident backdrop");
+            require(normal_frame(fresh) == reference_pixels,
+                    "Normal frame after a first no-clear zoom differs from its reference");
+        }
+        enum class FreshEffect { ripple, flare, zoom_depth };
+        for (auto effect : {FreshEffect::ripple, FreshEffect::flare, FreshEffect::zoom_depth}) {
+            for (bool previous_attachment : {false, true}) {
+                vk::Renderer fresh(vk::Renderer::ColorTarget::rgba8, {}, {1,1,1,true},
+                                   false, {}, false, config);
+                if (previous_attachment) {
+                    auto previous = make_hud();
+                    previous.frontend_canvas = true;
+                    fresh.render(previous, true, false);
+                }
+                // The existing invalid-POM rejection happens just after target().
+                // It leaves undrawn images with either incoming attachment flag,
+                // reproducing an aborted render without a special allocation hook.
+                auto aborted = make_world_visibility_fixture().first;
+                aborted.pom_diagnostic_mode = 2;
+                bool rejected = false;
+                try {
+                    fresh.render(aborted, false, false);
+                } catch (const std::runtime_error &error) {
+                    rejected = std::string_view(error.what()).starts_with(
+                        "POM raw capture requires");
+                }
+                require(rejected, "Fresh-target fixture did not stop before submission");
+                switch (effect) {
+                case FreshEffect::ripple:
+                    fresh.apply_menu_ripple(ripple);
+                    require(fresh.menu_ripple_passes == 0,
+                            "Menu ripple processed an undrawn output image");
+                    break;
+                case FreshEffect::flare:
+                    fresh.draw_lens_flares(flare);
+                    break;
+                case FreshEffect::zoom_depth:
+                    fresh.begin_gameplay_world();
+                    fresh.capture_zoom_flare_depth(true, {.25f, .25f, .75f, .75f});
+                    fresh.capture_zoom_flare_depth(false, {.25f, .25f, .75f, .75f});
+                    fresh.reset_gameplay_world();
+                    break;
+                }
+                require(normal_frame(fresh) == reference_pixels,
+                        "Normal frame after a fresh-target effect differs from its reference");
+            }
+        }
+    }
     // The first resident scene has no upload or full clear. Only inspect pixels
     // actually written; untouched fresh storage has no defined color or depth.
     for (unsigned percent : {50U, 75U, 100U}) {
