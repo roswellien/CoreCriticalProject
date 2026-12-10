@@ -3,6 +3,7 @@
 #include <vector>
 
 #include "mech3/missile_exhaust.h"
+#include "platform/blast_sheets.h"
 #include "platform/render3d.h"
 
 // Ours (#939): the modern big blast's game side. The original game shows a
@@ -83,19 +84,35 @@ constexpr float kBlastLifetime = 12.0f;
 constexpr float kBlastFireU = 4.0f;   // a fire puff or the flash: adds light
 constexpr float kBlastSmokeU = 6.0f;  // a smoke or dust puff: blended
 constexpr float kBlastSparkU = 8.0f;  // a spark streak: adds light
+// A frame of an explosion flipbook sheet (platform/blast_sheets.h): u is
+// kBlastSheetU plus the frame's place across the sheet, 0..1.
+constexpr float kBlastSheetU = 16.0f;
 
 // One particle ready to queue: its screen polygon, whether it adds light
-// (BlastFire) or is blended (BlastSmoke), and its distance from the camera
-// for drawing the blended ones far to near.
+// (BlastFire), is blended (BlastSmoke) or is a sheet frame (BlastSheet, with
+// its sheet), and its distance from the camera.
 struct BlastParticle {
   FlameFan fan;
   platform::EffectSpriteKind kind = platform::EffectSpriteKind::None;
+  std::uint8_t sheet = 0;
   float depth = 0;
 };
 
 // Every visible particle of one blast `now` seconds into ztimer's clock,
 // seen through `view`. None before the blast starts or after kBlastLifetime.
-std::vector<BlastParticle> blast_particles(const ActiveBlast& blast, const FlameView& view, float now);
+// With `sheets` the fire, smoke and dust are frames of the explosion flipbook
+// sheets (the renderer has them loaded); without, procedural puffs.
+std::vector<BlastParticle> blast_particles(const ActiveBlast& blast, const FlameView& view, float now,
+                                           bool sheets = false);
+
+// Where a clip is `clip_seconds` after it started, played at its own speed:
+// the frame (0 .. frames - 1) and how far to blend towards the next, 0..1.
+// False before it starts and, unless it loops, after its last frame.
+struct SheetFrame {
+  int frame = 0;
+  float blend = 0;
+};
+bool sheet_frame_at(platform::BlastSheet sheet, float clip_seconds, SheetFrame& out);
 
 // The world render's puffer step, after the missile exhausts: when the
 // renderer wants modern blasts, take the new ones, drop the finished ones and

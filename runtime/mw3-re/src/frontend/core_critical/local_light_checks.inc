@@ -691,6 +691,20 @@ void check_local_light_core() {
     // A degenerate sprite is ignored.
     tracker.observe(SpriteSize{}, 0.6);
     require(tracker.pending() == 0, "a sprite with no size is not a blast");
+
+    // The flipbook sheets: 8 square frames across, the table's rows down.
+    require(blast_sheet_frame_size(2048, 2048, 8) == 256 && blast_sheet_frame_size(2048, 1024, 4) == 256 &&
+                blast_sheet_frame_size(2048, 2000, 8) == 0 && blast_sheet_frame_size(2047, 2047, 8) == 0 &&
+                blast_sheet_frame_size(0, 0, 8) == 0,
+            "a blast sheet's frame size, or 0 when it is the wrong shape");
+    // A folder without the sheets is refused, naming the first one missing.
+    bool refused = false;
+    try {
+      load_blast_sheet_images(std::filesystem::temp_directory_path() / "mw34-no-blast-sheets-here");
+    } catch (const std::runtime_error &error) {
+      refused = std::string(error.what()).find("fireball_radial.mw3h") != std::string::npos;
+    }
+    require(refused, "a missing blast sheet is reported by name");
   }
 
   // --- Part 3: Beam kind 1 ---

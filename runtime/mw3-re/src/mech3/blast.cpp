@@ -148,6 +148,56 @@ void colour_fan(FlameFan& fan, std::uint32_t diffuse, std::uint32_t specular) {
   }
 }
 
+// A flipbook frame on a square facing the camera, `half_size` world units from
+// its centre to an edge and kept upright: the top of the frame towards where
+// the world's up points on screen. `push` moves it that many metres further
+// from the camera, which settles the drawing order of a blast's overlapping
+// sheets (the transparent queue sorts by depth). `mirror` flips it left to
+// right, so two blasts of one sheet do not look the same.
+bool camera_sheet(const FlameView& view, const float centre[3], float half_size, float push,
+                  bool mirror, platform::BlastSheet sheet, const SheetFrame& frame, FlameFan& out,
+                  float& depth) {
+  ViewVertex middle = to_view(view, centre, 0, 0);
+  middle.p[2] += push * view.z_scale;
+  // Which way the world's up runs on screen here: the sign of the screen y
+  // step from the centre to a point above it.
+  const float above[3] = {centre[0] + kUp[0], centre[1] + kUp[1], centre[2] + kUp[2]};
+  const ViewVertex top = to_view(view, above, 0, 0);
+  if (!(middle.p[2] > 0.0f) || !(top.p[2] > 0.0f)) return false;
+  const float up_step = top.p[1] / top.p[2] - middle.p[1] / middle.p[2];
+  const float up_sign = up_step < 0.0f ? -1.0f : 1.0f;
+  const auto& info = platform::blast_sheet_info(sheet);
+  const int column = frame.frame % platform::kBlastSheetColumns;
+  const int row = frame.frame / platform::kBlastSheetColumns;
+  const float corner_x[4] = {-1, 1, 1, -1}, corner_y[4] = {-1, -1, 1, 1};
+  ViewVertex quad[4];
+  for (int i = 0; i < 4; ++i) {
+    quad[i] = middle;
+    quad[i].p[0] += corner_x[i] * half_size * view.fx_near;
+    quad[i].p[1] += corner_y[i] * half_size * view.fy_near;
+    // A corner on the screen's up side shows the frame's top edge (v 0).
+    const bool upper = corner_y[i] * view.fy_near * up_sign > 0.0f;
+    const bool left = (corner_x[i] < 0.0f) != mirror;
+    quad[i].u = kBlastSheetU + (static_cast<float>(column) + (left ? 0.0f : 1.0f)) /
+                                   static_cast<float>(platform::kBlastSheetColumns);
+    quad[i].v = (static_cast<float>(row) + (upper ? 0.0f : 1.0f)) / static_cast<float>(info.rows);
+  }
+  depth = middle.p[2];
+  return clip_and_project(quad, view, out);
+}
+
+// The specular colour that tells the shader how to blend a frame towards the
+// next: green the amount, blue where the next frame is (0 along the row, 0.5
+// the next row's first, 1 back to the first frame of a loop). Alpha 0xff
+// means no fog.
+std::uint32_t pack_frame_blend(platform::BlastSheet sheet, const SheetFrame& frame) {
+  const auto& info = platform::blast_sheet_info(sheet);
+  const bool last = frame.frame == info.frames - 1;
+  const bool row_end = frame.frame % platform::kBlastSheetColumns == platform::kBlastSheetColumns - 1;
+  const float where = last ? 1.0f : row_end ? 0.5f : 0.0f;
+  return 0xff000000u | pack_colour(0.0f, frame.blend, where, 0.0f);
+}
+
 // The fire's colour as it cools: white-yellow, then orange, then a deep red.
 void fire_colour(float age_fraction, float out[3]) {
   const float hot[3] = {1.0f, 0.93f, 0.72f}, warm[3] = {1.0f, 0.52f, 0.14f},
@@ -195,6 +245,20 @@ class Collector {
     if (!(opacity > 0.004f)) return;
     square(centre, half_size, angle, platform::EffectSpriteKind::BlastSmoke, kBlastSmokeU, seed,
            pack_colour(colour[0], colour[1], colour[2], opacity), age_fraction);
+  }
+
+  // A frame of a flipbook sheet: drawn in the sheet's own colours, faded by
+  // `opacity`.
+  void sheet(platform::BlastSheet sheet, const SheetFrame& frame, const float centre[3], float half_size,
+             float push, bool mirror, float opacity) {
+    if (!(opacity > 0.004f)) return;
+    BlastParticle particle;
+    if (!camera_sheet(view_, centre, half_size, push, mirror, sheet, frame, particle.fan, particle.depth))
+      return;
+    colour_fan(particle.fan, pack_colour(1.0f, 1.0f, 1.0f, opacity), pack_frame_blend(sheet, frame));
+    particle.kind = platform::EffectSpriteKind::BlastSheet;
+    particle.sheet = static_cast<std::uint8_t>(sheet);
+    out_.push_back(particle);
   }
 
   void streak(const float head[3], const float tail[3], float half_width, int seed,
@@ -518,6 +582,162 @@ void add_mushroom(const platform::Blast& b, float radius, float t, Collector& ou
   }
 }
 
+// --- Blasts drawn with the explosion flipbook sheets (platform/blast_sheets.h).
+// Each part of a blast is one sheet playing from a start time: a fireball, the
+// smoke after it, dust, flames left burning. Sizes are in units of the blast's
+// radius R, times in seconds after the blast started.
+
+// Which part of a blast a clip is: its random numbers and its drawing order.
+// A larger push draws it further back, so smoke and dust stay behind the fire.
+enum class SheetPart { Fireball, SecondFireball, Smoke, Wisp, Flames, Dust };
+float push_for(SheetPart part) {
+  switch (part) {
+    case SheetPart::SecondFireball: return -0.3f;
+    case SheetPart::Fireball: return 0.0f;
+    case SheetPart::Flames: return 0.4f;
+    case SheetPart::Wisp: return 1.0f;
+    case SheetPart::Smoke: return 1.3f;
+    case SheetPart::Dust: return 2.0f;
+  }
+  return 0.0f;
+}
+constexpr std::uint64_t kSheetSalt = 64;
+
+// The frame's centre for a clip standing on the ground, given the point on the
+// ground below it: its frames sit on the bottom edge, inside the 6% margin the
+// sheets keep empty.
+constexpr float kSheetGroundLift = 0.88f;
+
+// Where the ground is under a blast. The game places the blast where the
+// object was, about 0.6 R above the ground for the original blast sprite.
+float ground_under(const platform::Blast& b, float radius) { return b.position[1] - radius * 0.6f; }
+
+class SheetBlast {
+ public:
+  SheetBlast(const platform::Blast& b, float radius, float t, Collector& out)
+      : b_(b), radius_(radius), t_(t), out_(out) {}
+
+  // `sheet` playing from `start`, centred on `centre`, faded by `opacity`.
+  void play(platform::BlastSheet sheet, SheetPart part, float start, const float centre[3], float size,
+            float opacity = 1.0f) {
+    SheetFrame frame;
+    if (!sheet_frame_at(sheet, t_ - start, frame)) return;
+    const bool mirror = random01(b_.id, kSheetSalt, static_cast<int>(part), 0) < 0.5f;
+    out_.sheet(sheet, frame, centre, radius_ * size, push_for(part), mirror, opacity);
+  }
+
+  // The same, standing on the ground `along` R to one side of the blast.
+  void play_on_ground(platform::BlastSheet sheet, SheetPart part, float start, float size,
+                      float opacity = 1.0f, float side = 0.0f) {
+    float centre[3];
+    offset(part, side, centre);
+    centre[1] = ground_under(b_, radius_) + radius_ * size * kSheetGroundLift;
+    play(sheet, part, start, centre, size, opacity);
+  }
+
+  // A clip rising from the blast: centred `lift` R above it plus `rise` R per
+  // second since it started.
+  void play_rising(platform::BlastSheet sheet, SheetPart part, float start, float size, float lift,
+                   float rise, float side = 0.0f) {
+    float centre[3];
+    offset(part, side, centre);
+    centre[1] += radius_ * (lift + rise * std::max(0.0f, t_ - start));
+    play(sheet, part, start, centre, size);
+  }
+
+  // A fire left burning on the ground from `start` to `end`: it flares up
+  // over a third of a second and dies down over its last second and a half.
+  void burn(float start, float end, float size) {
+    if (t_ < start || t_ >= end) return;
+    const float fade_in = std::min(1.0f, (t_ - start) / 0.3f);
+    const float fade_out = std::min(1.0f, (end - t_) / 1.5f);
+    play_on_ground(platform::BlastSheet::FlamesBurning, SheetPart::Flames, start, size, fade_in * fade_out);
+  }
+
+
+ private:
+  // The blast's position moved `side` R sideways, in a direction that
+  // differs per blast and part.
+  void offset(SheetPart part, float side, float out[3]) const {
+    const float angle = random01(b_.id, kSheetSalt, static_cast<int>(part), 1) * 6.2831853f;
+    out[0] = b_.position[0] + std::cos(angle) * side * radius_;
+    out[1] = b_.position[1];
+    out[2] = b_.position[2] + std::sin(angle) * side * radius_;
+  }
+
+  const platform::Blast& b_;
+  float radius_, t_;
+  Collector& out_;
+};
+
+// Smaller fireballs going off around the first, `count` of them from 0.35 s
+// on: a fuel tank, a falling mech's ammunition cooking off.
+void sheet_secondaries(const platform::Blast& b, float radius, float t, int count, Collector& out) {
+  for (int k = 0; k < count; ++k) {
+    const float delay = 0.35f + 0.45f * static_cast<float>(k) + 0.1f * random01(b.id, kSheetSalt + 1, k, 0);
+    float direction[3];
+    random_direction(b.id, kSheetSalt + 1, k, direction);
+    direction[1] = std::fabs(direction[1]) * 0.5f;
+    float centre[3];
+    for (int c = 0; c < 3; ++c) centre[c] = b.position[c] + direction[c] * radius * 0.7f;
+    SheetFrame frame;
+    if (!sheet_frame_at(platform::BlastSheet::FireballRadial, t - delay, frame)) continue;
+    const bool mirror = random01(b.id, kSheetSalt + 1, k, 1) < 0.5f;
+    // Each a little nearer the camera than the last, so their order holds.
+    out.sheet(platform::BlastSheet::FireballRadial, frame, centre, radius * 0.75f,
+              push_for(SheetPart::SecondFireball) * static_cast<float>(k + 1), mirror, 1.0f);
+  }
+}
+
+void add_sheet_blast(const platform::Blast& b, BlastType type, float radius, float t, Collector& out) {
+  using platform::BlastSheet;
+  SheetBlast blast(b, radius, t, out);
+  switch (type) {
+    case BlastType::Component:
+      // An arm or leg blown off: a small fireball and a plume rising after it.
+      blast.play(BlastSheet::FireballRadial, SheetPart::Fireball, 0.0f, b.position, 1.3f);
+      blast.play_on_ground(BlastSheet::SmokeWisp, SheetPart::Wisp, 1.2f, 1.4f);
+      break;
+    case BlastType::Vehicle:
+      // A vehicle: a fireball, its fuel going up a moment later, the wreck
+      // left burning under oily smoke.
+      blast.play(BlastSheet::FireballRadial, SheetPart::Fireball, 0.0f, b.position, 1.5f);
+      sheet_secondaries(b, radius, t, 1, out);
+      blast.burn(0.8f, 9.0f, 0.75f);
+      blast.play_rising(BlastSheet::SmokeBillow, SheetPart::Smoke, 1.4f, 1.7f, 0.5f, 0.4f);
+      blast.play_on_ground(BlastSheet::SmokeWisp, SheetPart::Wisp, 4.0f, 1.6f);
+      break;
+    case BlastType::Structure:
+      // A building, turret or target: a fireball on the ground, a wide bank of
+      // dust and pale smoke rising after.
+      blast.play_on_ground(BlastSheet::FireballDome, SheetPart::Fireball, 0.0f, 1.5f);
+      blast.play_on_ground(BlastSheet::DustBurst, SheetPart::Dust, 0.05f, 2.4f);
+      blast.play_rising(BlastSheet::SmokeBillow, SheetPart::Smoke, 1.8f, 1.6f, 0.6f, 0.35f);
+      break;
+    case BlastType::MechFall:
+      // A mech falling dead: the first fireball, more going off as it goes
+      // down, dust where it lands, then smoke and a fire left burning.
+      blast.play(BlastSheet::FireballRadial, SheetPart::Fireball, 0.0f, b.position, 1.4f);
+      sheet_secondaries(b, radius, t, 3, out);
+      blast.play_on_ground(BlastSheet::DustBurst, SheetPart::Dust, 0.1f, 2.0f);
+      blast.burn(1.2f, 10.0f, 0.65f);
+      blast.play_rising(BlastSheet::SmokeBillow, SheetPart::Smoke, 1.5f, 1.8f, 0.5f, 0.4f);
+      blast.play_on_ground(BlastSheet::SmokeWisp, SheetPart::Wisp, 4.5f, 1.6f);
+      break;
+    case BlastType::MechBlast:
+      // The reactor going critical: the mushroom cloud over a ring of dust.
+      blast.play_on_ground(BlastSheet::ReactorMushroom, SheetPart::Fireball, 0.0f, 2.4f);
+      blast.play_on_ground(BlastSheet::DustBurst, SheetPart::Dust, 0.1f, 3.2f);
+      break;
+    case BlastType::Sprite:
+    case BlastType::None:
+      // A blast sprite with nothing to say what exploded.
+      blast.play(BlastSheet::FireballRadial, SheetPart::Fireball, 0.0f, b.position, 1.4f);
+      blast.play_rising(BlastSheet::SmokeBillow, SheetPart::Smoke, 1.6f, 1.6f, 0.4f, 0.5f);
+      break;
+  }
+}
+
 // The game's floating-point state is put back after the blast's arithmetic
 // (the same guard as the missile exhaust's).
 class PreserveFloat {
@@ -639,13 +859,39 @@ void blast_script_started(zeff::AnimDef* def) {
     started_scripts().push_back(StartedScript{def, type});
 }
 
-std::vector<BlastParticle> blast_particles(const ActiveBlast& blast, const FlameView& view, float now) {
+bool sheet_frame_at(platform::BlastSheet sheet, float clip_seconds, SheetFrame& out) {
+  const auto& info = platform::blast_sheet_info(sheet);
+  if (!(clip_seconds >= 0.0f)) return false;
+  float position = clip_seconds / info.seconds * static_cast<float>(info.frames);
+  if (info.loops) {
+    position = std::fmod(position, static_cast<float>(info.frames));
+  } else if (position >= static_cast<float>(info.frames - 1)) {
+    // The last frame of a clip that ends is empty, so it is shown only
+    // until the clip's time is up.
+    if (position >= static_cast<float>(info.frames)) return false;
+    out.frame = info.frames - 1;
+    out.blend = 0.0f;
+    return true;
+  }
+  out.frame = std::min(static_cast<int>(position), info.frames - 1);
+  out.blend = std::clamp(position - static_cast<float>(out.frame), 0.0f, 1.0f);
+  return true;
+}
+
+std::vector<BlastParticle> blast_particles(const ActiveBlast& blast, const FlameView& view, float now,
+                                           bool sheets) {
   std::vector<BlastParticle> particles;
   const float t = now - blast.start;
   if (!(t >= 0.0f) || t >= kBlastLifetime) return particles;
   const float radius = std::clamp(blast.blast.radius, kMinRadius, kMaxRadius);
   const Style& style = style_for(blast.type);
   Collector out(view, particles);
+  if (sheets) {
+    add_sheet_blast(blast.blast, blast.type, radius, t, out);
+    // Sparks stay drawn by the shader: a sheet cannot throw them about.
+    add_sparks(blast.blast, radius, t, style, out);
+    return particles;
+  }
   add_smoke(blast.blast, radius, t, style, out);
   add_dust(blast.blast, radius, t, style, out);
   if (style.mushroom) add_mushroom(blast.blast, radius, t, out);
@@ -668,6 +914,9 @@ void draw_blasts() {
     return;
   }
   const PreserveFloat preserve_float;
+  // Asked every frame, so the sheets start loading as soon as a mission
+  // draws rather than at its first blast.
+  const bool sheets = renderer->blast_sheets_ready();
   const float now = ztimer::state().total_scaled;
   if (now < last_now) active.clear();  // a new mission restarts the clock
   last_now = now;
@@ -729,8 +978,8 @@ void draw_blasts() {
   const FlameView view = current_flame_view();
   std::vector<BlastParticle> smoke, fire;
   for (const ActiveBlast& blast : active) {
-    for (BlastParticle& particle : blast_particles(blast, view, now))
-      (particle.kind == platform::EffectSpriteKind::BlastSmoke ? smoke : fire).push_back(particle);
+    for (BlastParticle& particle : blast_particles(blast, view, now, sheets))
+      (particle.kind == platform::EffectSpriteKind::BlastFire ? fire : smoke).push_back(particle);
   }
   // Fire adds light, so its order does not matter. Smoke is blended, but each
   // blast's puffs share one colour, which blends alike in either order: the
@@ -739,6 +988,7 @@ void draw_blasts() {
     for (const BlastParticle& particle : *layer) {
       platform::EffectSprite effect;
       effect.kind = particle.kind;
+      effect.sheet = particle.sheet;
       const zvid::EffectSpriteScope label(effect);
       constexpr int32_t kFan = 6;  // D3DPT_TRIANGLEFAN
       // Untextured: the shader draws the particle from its UVs and colours.

@@ -771,6 +771,13 @@ mw34::blasts::BlastTracker blast_tracker_;
 std::map<std::string, std::uint64_t> effect_scripts_;
 // [BLAST] lines written so far; the log stops at 400 so a long fight cannot flood it.
 unsigned blast_lines_logged_ = 0;
+// The explosion flipbook sheets (#939): read on a worker thread the first time
+// the game asks for them, then made into textures. Ready, failed (logged once
+// and never retried) or still loading.
+enum class BlastSheetsState : std::uint8_t { not_started, loading, ready, failed };
+BlastSheetsState blast_sheets_state_ = BlastSheetsState::not_started;
+std::future<mw34::blasts::BlastSheetImages> blast_sheet_loading_;
+std::array<int32_t, ::platform::kBlastSheetCount> blast_sheet_textures_{};
 std::vector<mw34::effects::Candidate> local_native_;
 std::vector<mw34::headlights::StockProfile> headlight_catalog_;
 std::vector<mw34::effects::Candidate> headlight_candidates_;

@@ -34,6 +34,7 @@
 #include "renderer/lens_flare.hpp"
 #include "renderer/missile_exhaust.hpp"
 #include "renderer/blast_tracker.hpp"
+#include "renderer/blast_sheet_images.hpp"
 #include "renderer/soft_sprite_edges.hpp"
 #include "renderer/effect_lighting_stage.inc"
 #include "renderer/geometry/reference.hpp"
@@ -85,6 +86,7 @@ bool get_active_surface_key(SurfaceKey *out);
 #include <cstdlib>
 #include <cstring>
 #include <exception>
+#include <future>
 #include <limits>
 #include <stdexcept>
 #include <map>
@@ -1214,6 +1216,46 @@ public:
       MW3_LOG(I, "[BLAST] %s\n", line);
     }
   }
+  bool blast_sheets_ready() override {
+    using State = BlastSheetsState;
+    if (blast_sheets_state_ == State::ready) return true;
+    if (blast_sheets_state_ == State::failed || bridge_config_.blast_sheets.empty() ||
+        !wants_modern_blasts())
+      return false;
+    if (blast_sheets_state_ == State::not_started) {
+      const auto folder = std::filesystem::u8path(bridge_config_.blast_sheets);
+      blast_sheet_loading_ = std::async(std::launch::async, [folder] {
+        return mw34::blasts::load_blast_sheet_images(folder);
+      });
+      blast_sheets_state_ = State::loading;
+      return false;
+    }
+    if (blast_sheet_loading_.wait_for(std::chrono::seconds(0)) != std::future_status::ready)
+      return false;
+    // The sheets are optional art: a bad folder is reported once and the
+    // blasts keep their procedural look.
+    try {
+      const auto images = blast_sheet_loading_.get();
+      blast_sheet_textures_.fill(-1);
+      for (std::size_t index = 0; index < images.size(); ++index) {
+        const auto &image = *images[index];
+        blast_sheet_textures_[index] =
+            create_texture(int(image.width), int(image.height),
+                           reinterpret_cast<const uint8_t *>(image.pixels.data()), 1);
+      }
+      blast_sheets_state_ = State::ready;
+      MW3_LOG(I, "[BLAST_SHEETS] loaded %zu sheets from %s\n", images.size(),
+              bridge_config_.blast_sheets.c_str());
+      return true;
+    } catch (const std::exception &error) {
+      for (const auto handle : blast_sheet_textures_)
+        if (handle >= 0) release_texture(handle);
+      blast_sheet_textures_.fill(-1);
+      blast_sheets_state_ = State::failed;
+      MW3_LOG(W, "[BLAST_SHEETS] not used: %s\n", error.what());
+      return false;
+    }
+  }
   void note_effect_script(const char *name) override {
     if (name && effect_scripts_.size() < 512)
       ++effect_scripts_[name];
@@ -2089,6 +2131,54 @@ public:
         validated_deferred_binding(textures_[state.texture].surface_key,
                                    state.texture))
       ++deferred_material_admissions_;
+    // Ours (#939): a frame of an explosion flipbook sheet, blended over the
+    // scene in the sheet's own colours. The UVs say which frame; the shader
+    // blends it towards the next frame (d3d_scene.frag), and the vertex
+    // colour's alpha fades the whole sprite.
+    if (state.effect_sprite.kind == ::platform::EffectSpriteKind::BlastSheet) {
+      const std::size_t sheet = state.effect_sprite.sheet;
+      if (blast_sheets_state_ != BlastSheetsState::ready || sheet >= blast_sheet_textures_.size())
+        return;
+      DrawState frame = state;
+      frame.blend = true;
+      frame.additive = frame.multiply = frame.brighten = frame.subtract = false;
+      frame.unsupported_blend = false;
+      frame.depth_write = frame.depth_always = false;
+      frame.fog = frame.flat = false;
+      frame.texture = blast_sheet_textures_[sheet];
+      // Wrapping, so the shader's offset UVs (mech3/blast.cpp, kBlastSheetU)
+      // still land on the sheet.
+      frame.address_u = frame.address_v = 1;
+      // The sheets were lit in daylight when they were rendered. Smoke and
+      // dust take the scene's light, so they darken at night like the blast's
+      // other smoke; fire sheets keep most of their own colour, since fire
+      // makes its own light. The light's colour is mostly taken out: a dusk
+      // sun with little blue in it turned the grey smoke olive (c1m1).
+      TLVertex lit[5];
+      const TLVertex *submitted = vertices;
+      if (lighting_.enabled && count > 0 && count <= 5) {
+        VisualFloatScope float_scope;
+        const auto light = trail_light();
+        const bool fire = ::platform::kBlastSheets[sheet].fire;
+        constexpr float kFireKeepsOwnColour = 0.65f;
+        constexpr float kLightColourKept = 0.3f;
+        float level[3];
+        for (int c = 0; c < 3; ++c)
+          level[c] = std::clamp(light.ambient[c] + mw34::missile_exhaust::kSunWrap * light.sun_color[c],
+                                0.0f, 1.0f);
+        const float brightness = 0.3f * level[0] + 0.59f * level[1] + 0.11f * level[2];
+        for (int c = 0; c < 3; ++c) {
+          level[c] = brightness + (level[c] - brightness) * kLightColourKept;
+          if (fire) level[c] += (1.0f - level[c]) * kFireKeepsOwnColour;
+        }
+        for (int i = 0; i < count; ++i)
+          lit[i] = vertices[i], lit[i].diffuse = mw34::missile_exhaust::pack_corner(
+                                    {level[0], level[1], level[2]}, vertices[i].diffuse);
+        submitted = lit;
+      }
+      append_draw(primitive, submitted, count, frame, false);
+      return;
+    }
     // Ours (#939): the modern blast's particles are drawn by the shader from
     // their UVs and colours (mech3/blast.cpp). Fire and sparks add light;
     // smoke and dust are blended. Neither writes depth.
@@ -2790,7 +2880,8 @@ private:
     // branch (their u is 4 and above) and fade where they meet a surface.
     const auto effect_kind = state.effect_sprite.kind;
     const bool blast_particle = effect_kind == ::platform::EffectSpriteKind::BlastFire ||
-                                effect_kind == ::platform::EffectSpriteKind::BlastSmoke;
+                                effect_kind == ::platform::EffectSpriteKind::BlastSmoke ||
+                                effect_kind == ::platform::EffectSpriteKind::BlastSheet;
     if (effect_kind == ::platform::EffectSpriteKind::MissileExhaust || blast_particle)
       draw.push.mode[0] |= mw34::missile_exhaust::kExhaustFlag;
     if (blast_particle) {
@@ -4230,6 +4321,7 @@ RendererBridgeConfig configure_bridge(sdlfe::RendererBackend backend,
   config.cloud_detail = assets.cloud_detail_explicit && assets.cloud_detail;
   // An older launcher passes no flag: the exhaust stays on, as its setting's default.
   config.missile_exhaust = !assets.missile_exhaust_explicit || assets.missile_exhaust;
+  config.blast_sheets = assets.blast_sheets;
   if (assets.environment) {
     MW3_LOG(I,
                  "Environment renderer catalogs: %zu authored, %zu world\n",

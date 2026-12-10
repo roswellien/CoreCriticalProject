@@ -14111,6 +14111,69 @@ TEST(modern_blast_styles) {
   EXPECT(fire > general_fire);
 }
 
+// Ours (#939): with the explosion flipbook sheets loaded, each type of blast
+// plays its own sheets, at the speed they were made for, upright on screen.
+TEST(modern_blast_sheets) {
+  using platform::BlastSheet;
+  mech3::SheetFrame frame;
+  EXPECT(mech3::sheet_frame_at(BlastSheet::FireballRadial, 0.0f, frame) && frame.frame == 0 &&
+         frame.blend == 0.0f);
+  EXPECT(mech3::sheet_frame_at(BlastSheet::FireballRadial, 1.2f + 0.0375f * 0.5f, frame) &&
+         frame.frame == 32 && frame.blend > 0.4f && frame.blend < 0.6f);
+  EXPECT(!mech3::sheet_frame_at(BlastSheet::FireballRadial, 2.4f, frame));  // over
+  EXPECT(!mech3::sheet_frame_at(BlastSheet::FireballRadial, -0.1f, frame));  // not yet
+  // Flames loop: 32 frames in 1.6 s, so 0.1 s past the end is frame 2.
+  EXPECT(mech3::sheet_frame_at(BlastSheet::FlamesBurning, 1.7f, frame) && frame.frame == 2);
+
+  mech3::FlameView view;
+  view.m[0] = 100.0f, view.m[4] = 100.0f, view.m[8] = 1.0f;
+  view.cx = 320.0f, view.cy = 240.0f, view.fx_near = 100.0f, view.fy_near = 100.0f;
+  view.near_plane = 1.0f, view.z_scale = 1.0f;
+  auto sheets_of = [&](mech3::BlastType type, float t) {
+    mech3::ActiveBlast blast;
+    blast.blast.id = 21;
+    blast.blast.position[2] = 150.0f;
+    blast.blast.radius = mech3::blast_radius_for(type);
+    blast.type = type;
+    std::vector<mech3::BlastParticle> sheets;
+    for (const auto& particle : mech3::blast_particles(blast, view, blast.start + t, true)) {
+      if (particle.kind == platform::EffectSpriteKind::BlastSheet) sheets.push_back(particle);
+      else EXPECT(particle.kind == platform::EffectSpriteKind::BlastFire);  // only sparks besides
+    }
+    return sheets;
+  };
+  auto has = [](const std::vector<mech3::BlastParticle>& sheets, BlastSheet sheet) {
+    for (const auto& particle : sheets)
+      if (particle.sheet == static_cast<std::uint8_t>(sheet)) return true;
+    return false;
+  };
+  const auto arm = sheets_of(mech3::BlastType::Component, 0.0f);
+  EXPECT(arm.size() == 1 && has(arm, BlastSheet::FireballRadial));
+  // Frame 0 sits in the sheet's first cell, its top edge (v 0) on the side of
+  // the screen where the world's up points (here, larger screen y).
+  float top_y = 0, bottom_y = 0;
+  int top = 0, bottom = 0;
+  for (int i = 0; i < arm[0].fan.count; ++i) {
+    const auto& vertex = arm[0].fan.v[i];
+    EXPECT(vertex.tu >= mech3::kBlastSheetU && vertex.tu <= mech3::kBlastSheetU + 0.125f);
+    EXPECT(vertex.tv >= 0.0f && vertex.tv <= 0.125f);
+    if (vertex.tv == 0.0f) top_y += vertex.sy, ++top;
+    else bottom_y += vertex.sy, ++bottom;
+  }
+  EXPECT(top == 2 && bottom == 2 && top_y / top > bottom_y / bottom);
+  EXPECT(has(sheets_of(mech3::BlastType::Structure, 0.1f), BlastSheet::FireballDome));
+  EXPECT(has(sheets_of(mech3::BlastType::Structure, 0.1f), BlastSheet::DustBurst));
+  EXPECT(has(sheets_of(mech3::BlastType::MechBlast, 0.1f), BlastSheet::ReactorMushroom));
+  const auto wreck = sheets_of(mech3::BlastType::Vehicle, 2.0f);
+  EXPECT(has(wreck, BlastSheet::FlamesBurning) && has(wreck, BlastSheet::SmokeBillow));
+  const auto fallen = sheets_of(mech3::BlastType::MechFall, 1.0f);
+  int fireballs = 0;
+  for (const auto& particle : fallen)
+    if (particle.sheet == static_cast<std::uint8_t>(BlastSheet::FireballRadial)) ++fireballs;
+  EXPECT(fireballs >= 3);  // the first and the secondaries going off
+  EXPECT(sheets_of(mech3::BlastType::MechFall, mech3::kBlastLifetime).empty());
+}
+
 // Ours (#895): the thirteen rocket keys get an exhaust, nothing else does.
 TEST(missile_exhaust_rocket_keys) {
   for (const char* key : {"LRM5", "LRM10", "LRM15", "LRM20", "SRM2", "SRM4", "SRM6", "StreakSRM2",

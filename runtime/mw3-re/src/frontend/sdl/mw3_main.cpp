@@ -387,6 +387,7 @@ void usage() {
 #endif
       "    [--cc-dynamic-lighting 0|1] [--cc-sun-shadows 0|1]\n"
       "    [--cc-water-detail 0|1] [--cc-cloud-detail 0|1] [--cc-missile-exhaust 0|1]\n"
+      "    [--cc-blast-sheets DIR]\n"
       "    [--cc-effect-lights CATALOG] [--cc-fixture-lights 0|1]\n"
       "    [--cc-mech-headlights STOCK-CATALOG BINDINGS]\n"
       "    [--cc-hud original|core-critical] [--cc-hud-artwork PACK-ROOT]... [--cc-hud-text 0|1]\n"
@@ -827,6 +828,8 @@ bool parse(int argc, char** argv, Args& a) {
       }
       a.cc_assets.missile_exhaust_explicit = true;
       a.cc_assets.missile_exhaust = value == "1";
+    } else if (s == "--cc-blast-sheets" && next(1)) {
+      a.cc_assets.blast_sheets = argv[++i];
     } else if (s == "--cc-cloud-detail" && next(1)) {
       const std::string value = argv[++i];
       if (value != "0" && value != "1") {

@@ -128,7 +128,25 @@ void shadeScene() {
     // untextured flame polygon whose UVs say where it is. v runs 0 at the
     // nozzle to 1 at the tail; u 0..1 across a ribbon, 2..3 across the glow.
     // It adds light (ONE, ONE), so its colour is its brightness.
-    if ((flags & 8192u) != 0u && uv.x >= 4.0) {
+    if ((flags & 8192u) != 0u && uv.x >= 16.0) {
+        // An explosion flipbook frame (#939, mech3/blast.cpp): uv is the
+        // frame's place on its sheet, plus 16 in u (the sampler wraps, so the
+        // texel above was read from the right place). Specular green is how
+        // far to blend towards the next frame and specular blue where that
+        // frame is: 0 the next one along the row, 0.5 the first of the next
+        // row, 1 the sheet's first frame (a looping clip). Frames are square
+        // and 8 to a row. The texels are premultiplied (prepared_hud.cpp), so
+        // they are mixed as they are and the colour divided out after.
+        vec2 sheetSize = vec2(textureSize(image, 0));
+        float rows = floor(sheetSize.y * 8.0 / sheetSize.x + 0.5);
+        vec2 nextStep = specular.b > 0.75 ? vec2(-7.0 / 8.0, -(rows - 1.0) / rows)
+                      : specular.b > 0.25 ? vec2(-7.0 / 8.0, 1.0 / rows)
+                                          : vec2(1.0 / 8.0, 0.0);
+        vec4 nextTexel = texture(image, uv + nextStep);
+        vec4 mixed = mix(texel, nextTexel, specular.g);
+        rgb = mixed.a > 0.0 ? mixed.rgb / mixed.a * diffuse.rgb : vec3(0.0);
+        alpha = mixed.a * diffuse.a;
+    } else if ((flags & 8192u) != 0u && uv.x >= 4.0) {
         // The modern blast's particles (#939, mech3/blast.cpp): u = kind base
         // (4 fire, 6 smoke, 8 spark) + 0..1 across, v = seed * 2 + 0..1. The
         // vertex colour is the particle's colour (alpha its opacity) and the

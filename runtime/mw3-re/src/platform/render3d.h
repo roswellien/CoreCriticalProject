@@ -43,10 +43,12 @@ struct FlareSpriteDiagnostic {
 // Ours (#895): what an effect sprite is, for the Core Critical renderer's
 // missile exhaust. None for every other draw. BlastFire and BlastSmoke (#939)
 // are the modern big blast's particles: fire adds light, smoke is blended.
-enum class EffectSpriteKind : uint8_t { None, MissileExhaust, MissileTrail, BlastFire, BlastSmoke };
+// BlastSheet (#939): a frame of an explosion flipbook sheet, blended over the scene.
+enum class EffectSpriteKind : uint8_t { None, MissileExhaust, MissileTrail, BlastFire, BlastSmoke, BlastSheet };
 struct EffectSprite {
   EffectSpriteKind kind = EffectSpriteKind::None;
   float life_fraction = 0;  // a trail puff's age / lifetime, 0..1
+  uint8_t sheet = 0;        // BlastSheet: which sheet (platform/blast_sheets.h)
 };
 // The host-only labels a queued polygon keeps until its queue is flushed.
 struct SpriteLabels {
@@ -268,6 +270,10 @@ class Render3D {
   // One line about a modern blast starting or being merged into another, for
   // the run log (#939): what reported it, its type, place and size.
   virtual void note_blast(const char* /*line*/) {}
+  // Whether every explosion flipbook sheet (platform/blast_sheets.h) is loaded
+  // and ready to draw as BlastSheet sprites (#939). Without them the modern
+  // blast draws its own procedural puffs.
+  virtual bool blast_sheets_ready() { return false; }
   virtual bool wants_material_context() const { return false; }
   virtual std::shared_ptr<const DeferredMaterialBinding>
   capture_deferred_material_binding(int32_t) {
