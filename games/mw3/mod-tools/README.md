@@ -10,6 +10,7 @@ Home for MechWarrior 3 modding tools built on the native recompilation (`MW34Rec
 | [Pack builder](pack_builder.py) | **Working**, 2026-11-27 | Turns a folder of authored content into a schema 3 `.mw3pack`; see [Build a pack](#build-a-pack) |
 | [Pack checker](pack_checker.py) | **Working**, 2026-11-28 | Runs the contract 1 check, then shows the runtime's content report on the pack; see [Check a pack](#check-a-pack) |
 | [Skin builder](skin_builder.py) | **CLI core** | Paint templates, validated PNG import, schema 3 skin builds and versioned updates; see [Paint a mech skin](#paint-a-mech-skin) |
+| [Core Critical Mod Studio](../../../tools/core-critical-mod-studio/CoreCriticalModStudio.csproj) | **Working shell (PR 1)** | WPF desktop app to create/open/save a mech project folder, import LOD 0/1 `.glb` or `.blend` models via [`studio_bridge.py`](studio_bridge.py), and inspect objects in 3D; see [Core Critical Mod Studio](#core-critical-mod-studio) |
 
 ## Quick Start: Launching the Editor
 
@@ -56,8 +57,13 @@ Run the full verification suite covering format round-trips, mission discovery, 
 python games/mw3/mod-tools/pack_builder.py <source folder> [output folder]
 ```
 
-The source folder holds a `pack.json` without `files` or `provides` plus the payload
-files. The builder writes the `files` table (every file's size and SHA-256), writes
+The source folder holds a `pack.json` plus the payload files. Omit generated
+`provides`, sizes and hashes. `files` may also be omitted unless a payload needs a
+format declaration: keep entries such as
+`"files": {"ui/compass-frame.rgba": {"format": "MW3H-v1"}}` for HUD images.
+The builder preserves declared formats; it does not infer them from image bytes,
+filenames or HUD registries. Named HUD images without `format: MW3H-v1` are refused.
+The builder writes the `files` table (every file's size and SHA-256), writes
 `provides` from what the pack contains (mech and weapon names from `mod.txt` rows,
 campaign, map and mission names from their lines, skin names from `visuals`), runs the
 contract 1 check (`tools/packs/check_pack.py`), and only then writes
@@ -157,6 +163,21 @@ omit the source and supply `--mesh0`, `--textures0`, `--mesh1`, `--textures1`.
 The existing prepared reader supports BWMESH1 through BWMESH7, including BWMESH4.
 The target is the base **model** name, which variants can share.
 
+For packs that share stock files through `mod/zbd/mech-stock-shares.json`, supply
+both `--native-runtime <native executable>` and `--stock-root <stock game folder>`.
+These options are available on `export-template` (pack or library source), `list`,
+`build` (with or without `--pack-source`) and `update`, including its optional
+`--pack-source` provider. They reach the existing pack checker and builder so native
+stock-share verification also runs on rebuilt packs. The stock installation is
+read-only. Omitting either option refuses a stock-sharing archive or installed pack
+and names both required options; packs without stock shares need neither. An
+authoring folder without the builder-owned file table is not checked when it is
+read, but `build` and `update` verify the pack they write.
+
+```powershell
+python games/mw3/mod-tools/skin_builder.py export-template corecritical-hatamoto-chi-0.1.6.mw3pack --target mech-model:hatamoto --native-runtime local/native-build/mw3-production.exe --stock-root "G:/Games/MW3/MechWarrior 3" --output local/hatamoto-paint
+```
+
 Paint `lod0-00.png`, etc., retaining their names. Each LOD exports every material,
 its transparent `*-uv.png` overlay (primary UV tile), and a pinned source texture
 in `skin-project.json`. Keep the source files: unchanged pixels preserve legacy
@@ -209,6 +230,49 @@ Run the small authored-fixture suite (no game installation):
 ```powershell
 python -m unittest discover -s games/mw3/mod-tools/tests -p test_skin_builder.py -v
 ```
+
+The native stock-share integration test is skipped unless `MW3_STOCK_SHARE_RUNTIME`
+names a built native executable. It uses authored stock fixtures, not an original
+game installation. The CLI threading and missing-option checks run without it.
+
+## Core Critical Mod Studio
+
+Core Critical Mod Studio (`tools/core-critical-mod-studio/CoreCriticalModStudio.csproj`, WPF on
+`net8.0-windows`) is the desktop front end for the mech mod tools. In PR 1 it opens, creates and
+saves a mech project folder, imports LOD 0 and LOD 1 `.glb` or `.blend` sources through
+[`studio_bridge.py`](studio_bridge.py), and shows each LOD's meshes in a HelixToolkit.Wpf.SharpDX
+3D view with two-way selection between the viewport and object list. Bone mapping, conversion, pack
+export, pack installation and game launch are not in PR 1 (follow-up PRs of #824). Rig fitting,
+vertex groups, controller decoding and native base building remain external steps.
+
+A mech project is a plain folder that also works with the command-line tools:
+
+- `project.json` — version 1 converter project with two LOD entries
+  ([`mech-model-project-v1.schema.json`](../../../docs/packs/schemas/mech-model-project-v1.schema.json)).
+  Creating a new project copies the bundled [`templates/hatamoto-26t/`](templates/hatamoto-26t/)
+  files into an empty folder (`project.example.json` becomes `project.json`).
+- `source/mech-source.json` and `source/payload/` — complete mech source layout
+  ([`complete-mech-source.md`](../../../docs/packs/complete-mech-source.md)).
+- `studio.json` — app-only view settings (`camera`, `layout`), written on first save; it never
+  holds the Blender path.
+- `build/` — app-written conversion and pack build outputs (used in later PRs).
+
+Saving a project without edits leaves `project.json`, `source/mech-source.json` and
+`source/payload/pack.json` byte-identical; saving after edits writes only the changed files and
+refuses to overwrite files modified externally on disk.
+
+Run from a repository checkout on Windows (source mode, requiring the .NET 8 SDK and Python 3.11+
+on `PATH`):
+
+```powershell
+dotnet run --project tools/core-critical-mod-studio/CoreCriticalModStudio.csproj -c Release
+```
+
+In source mode, Mod Studio walks up from its executable directory to locate
+`games/mw3/mod-tools/studio_bridge.py` and runs Python with `-I`. For `.blend` import, choose a
+local Blender 4.2–5.x executable with **Set Blender…**: the path is stored per computer in
+`%LOCALAPPDATA%\MW3Remaster\ModStudio\settings.json`, never in the project's `studio.json`
+(a shared project could otherwise name any executable for import to run).
 
 ## Ground rules for every mod tool
 

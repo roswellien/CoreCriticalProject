@@ -29,7 +29,10 @@ ZoomDepthSnapshot zoom_main_depth_, zoom_pass_depth_;
 std::array<float, 4> flare_zoom_bounds_{};
 bool flare_zoom_started_{}, flare_zoom_ready_{};
 
-void copy_zoom_flare_depth(ZoomDepthSnapshot &snapshot) {
+bool copy_zoom_flare_depth(ZoomDepthSnapshot &snapshot) {
+  // There is no depth to snapshot before the output pair's first submission.
+  if (!reduced_world_active && output_images_undefined)
+    return false;
   // Keep the active raster and depth values that gameplay would use with
   // flares disabled. Visibility can map the copy to a later output raster.
   settle();
@@ -75,6 +78,7 @@ void copy_zoom_flare_depth(ZoomDepthSnapshot &snapshot) {
   submit.pCommandBuffers = &cmd;
   check(f.vkQueueSubmit(queue, 1, &submit, fence), "submit zoom depth copy");
   scene_pending = true;
+  return true;
 }
 
 void reset_zoom_flare_depth() noexcept {
@@ -168,6 +172,8 @@ void record_flare_sky_depth(const Scene &scene, const std::vector<FlareSkyDraw> 
     f.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, sky_draw.pipeline);
     f.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout,
                               0, 1, &materials[sky_draw.index], 0, nullptr);
+    if (layout == pipelineLayout)
+      bind_soft_edge_set(); // the unlit shader reads set 1 (#892)
     if (sky_draw.lit) {
       const auto offset = std::uint32_t(sky_draw.index * sunStride);
       f.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout,
@@ -354,6 +360,9 @@ void bind_lens_flare_inputs(VkImageView sky_view, bool has_zoom) {
 
 void render_lens_flare(const mw34::flare::Frame &frame) {
   if (!bridge_config.lens_flare || frame.sources.empty() || !colorImage.image || target_frontend)
+    return;
+  // Visibility and blending need a resident scene, including its depth.
+  if (!reduced_world_active && output_images_undefined)
     return;
   using namespace mw34::flare;
   // Each history slot can be written by at most one compute invocation.

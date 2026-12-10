@@ -215,6 +215,9 @@ Matrix placed(const Matrix &root, const Poses &poses, const Batch &batch) {
 math::Rig rig_for(const platform::prepared::Rig &source) {
     math::Rig rig;
     rig.ground_reference = source.ground_reference;
+    rig.source_joint_pose = source.source_joint_pose;
+    rig.authored_arm_rest = source.authored_arm_rest;
+
     rig.hip_drop = source.hip_drop;
     rig.walk_x = source.walk_x;
     rig.walk_z = source.walk_z;
@@ -259,7 +262,8 @@ math::Pose donor_pose(const math::Rig &rig, const Poses &poses) {
                                                         math::inverse(rig.reference.at(ancestor))),
                                           reference));
         }
-    return math::retarget(rig, display, math::locomotion(rig, display));
+    const double gait = rig.source_joint_pose ? 0.0 : math::locomotion(rig, display);
+    return math::retarget(rig, display, gait);
 }
 
 } // namespace
@@ -416,6 +420,14 @@ PreparedModels::PreparedModels(const sdlfe::CoreCriticalAssets &options,
             throw std::runtime_error("Orion guard fit requires the stock Orion chassis");
         model.textures = platform::prepared::read_textures(*textures);
         platform::prepared::validate_bindings(model.mesh, model.textures);
+        if (source && source->emission) {
+            if (source->files->files.at(*source->emission) > mw34::emission::maximum_bytes)
+                throw std::runtime_error("Prepared model emission exceeds its byte limit");
+            auto emission = open_payload(*source->emission, true);
+            for (auto &record : platform::prepared::read_model_emission(*emission, model.mesh,
+                                                                        model.textures))
+                model.emissions.emplace(record.batch, std::move(record));
+        }
         const auto normal = normals.find({binding.chassis, binding.lod});
         if (normal != normals.end()) {
             auto input = open_payload(normal->second, source && source->normals && *source->normals == normal->second);
@@ -652,8 +664,8 @@ PreparedModels::resources_for_assets(const std::vector<std::string> &source_asse
         if (!seen_models.insert(selected).second)
             continue;
 
-        // Mixed-bone models use a per-frame deformation path, so immutable
-        // buffer warmup must not select any batch from those models.
+        // Warmup currently selects only rigid models. Mixed-bone models
+        // upload immutable geometry on first draw and use per-draw palettes.
         const bool mixed_bone_model = selected->mesh.version == 4 &&
             std::any_of(selected->mesh.batches.begin(), selected->mesh.batches.end(),
                         [](const auto &batch) { return !batch.donor_indices.empty(); });
@@ -691,11 +703,32 @@ void PreparedModels::disable_pack_model(const Model &model, const std::exception
                     model.pack.c_str(), model.source_asset.c_str(), error.what());
 }
 
+const std::vector<::platform::prepared::Vertex> &PreparedBatchDraw::cpu_vertices() const {
+    if (!deformed.empty() || donor_world.empty())
+        return deformed.empty() ? batch->vertices : deformed;
+    deformed = batch->vertices;
+    for (size_t vertex = 0; vertex < deformed.size(); ++vertex) {
+        auto &value = deformed[vertex];
+        const auto &bone = donor_world.at(batch->donor_indices.at(vertex));
+        const auto position = math::point(bone, {value[0], value[1], value[2]});
+        const auto inverse = math::inverse(bone);
+        const auto normal = math::unit(
+            {inverse[0] * value[3] + inverse[4] * value[4] + inverse[8] * value[5],
+             inverse[1] * value[3] + inverse[5] * value[4] + inverse[9] * value[5],
+             inverse[2] * value[3] + inverse[6] * value[4] + inverse[10] * value[5]});
+        for (unsigned axis = 0; axis < 3; ++axis) {
+            value[axis] = float(position[axis]);
+            value[axis + 3] = float(normal[axis]);
+        }
+    }
+    return deformed;
+}
+
 PreparedModelDraw PreparedModels::draw(const platform::ModelDrawContext &context,
-                                      bool rigid_only, bool lab_preview) const {
+                                      bool gpu_skinning, bool lab_preview) const {
     const auto *node = static_cast<const Node *>(context.node);
     const auto *model = node && node->source_asset ? model_for_asset(node->source_asset->name) : nullptr;
-    try { return draw_impl(context, rigid_only, lab_preview); }
+    try { return draw_impl(context, gpu_skinning, lab_preview); }
     catch (const std::exception &error) {
         if (!model || model->pack.empty()) throw;
         disable_pack_model(*model, error);
@@ -718,7 +751,7 @@ std::optional<Matrix> PreparedModels::donor_headlight_socket(
 }
 
 PreparedModelDraw PreparedModels::draw_impl(const platform::ModelDrawContext &context,
-                                       bool rigid_only, bool lab_preview) const {
+                                       bool gpu_skinning, bool lab_preview) const {
     sdlfe::CpuInterval interval(cpu_profile_ ? &cpu_statistics_.selection_ticks : nullptr);
     if (cpu_profile_)
         ++cpu_statistics_.calls;
@@ -732,12 +765,6 @@ PreparedModelDraw PreparedModels::draw_impl(const platform::ModelDrawContext &co
     const Model *selected = model_for_asset(node->source_asset->name);
     if (!selected)
         return output;
-    // Admission must not run mixed-bone vertex deformation merely to discover
-    // that this early GPU route cannot consume it.
-    if (rigid_only && selected->mesh.version == 4)
-        for (const auto &batch : selected->mesh.batches)
-            if (!batch.donor_indices.empty())
-                return output;
     const auto *root = source_root(node, true);
     if (!root)
         return output; // ambiguous ancestry keeps the ordinary native geometry
@@ -844,6 +871,25 @@ PreparedModelDraw PreparedModels::draw_impl(const platform::ModelDrawContext &co
     const auto &textures = skin ? skin->textures : selected->textures;
     const auto &normals =
         skin && !skin->normals.bindings.empty() ? skin->normals : selected->normals;
+    const std::set<size_t> *skin_emissions = nullptr;
+    if (skin && !selected->emissions.empty()) {
+        auto &entry = selected->skin_emissions[node->prepared_skin_index];
+        if (entry.skin.lock() != skin) {
+            // Compare actual color data once for each decoded skin. Texture
+            // header hashes are cache tags, and a skin can reorder its images.
+            std::set<size_t> matches;
+            for (const auto &emission : selected->emissions) {
+                const auto index = emission.first;
+                const auto &base = selected->textures.images.at(selected->textures.bindings.at(index));
+                const auto &paint = textures.images.at(textures.bindings.at(index));
+                if (base.name == paint.name && base.width == paint.width &&
+                    base.height == paint.height && base.pixels == paint.pixels)
+                    matches.insert(index);
+            }
+            entry = {skin, std::move(matches)};
+        }
+        skin_emissions = &entry.batches;
+    }
     for (size_t index = 0; index < selected->mesh.batches.size(); ++index) {
         const auto &batch = selected->mesh.batches[index];
         const auto &visibility = batch.visibility.empty() ? batch.owner : batch.visibility;
@@ -854,6 +900,11 @@ PreparedModelDraw PreparedModels::draw_impl(const platform::ModelDrawContext &co
         draw.batch = &batch;
         draw.texture_owner = skin_owner;
         draw.texture = &textures.images.at(textures.bindings[index]);
+        if (!skin_emissions || skin_emissions->count(index)) {
+            const auto emission = selected->emissions.find(index);
+            if (emission != selected->emissions.end())
+                draw.emission = &emission->second;
+        }
         if (!skin_owner && index < selected->height_bindings.size())
             draw.height_binding = selected->height_bindings[index];
         if (!normals.bindings.empty()) {
@@ -891,21 +942,25 @@ PreparedModelDraw PreparedModels::draw_impl(const platform::ModelDrawContext &co
                 sdlfe::CpuInterval deform(cpu_profile_ ? &cpu_statistics_.deform_ticks : nullptr);
                 draw.camera = camera;
                 draw.world = world;
-                draw.deformed = batch.vertices;
-                for (size_t vertex = 0; vertex < draw.deformed.size(); ++vertex) {
-                    auto &value = draw.deformed[vertex];
-                    const auto &bone = donor.world.at(batch.donor_indices[vertex]);
-                    const auto position = math::point(bone, {value[0], value[1], value[2]});
+                draw.donor_bones.reserve(donor.world.size());
+                for (const auto &bone : donor.world) {
+                    mw34::skinning::Bone rows;
                     const auto inverse = math::inverse(bone);
-                    const auto normal = math::unit(
-                        {inverse[0] * value[3] + inverse[4] * value[4] + inverse[8] * value[5],
-                         inverse[1] * value[3] + inverse[5] * value[4] + inverse[9] * value[5],
-                         inverse[2] * value[3] + inverse[6] * value[4] + inverse[10] * value[5]});
-                    for (unsigned axis = 0; axis < 3; ++axis) {
-                        value[axis] = float(position[axis]);
-                        value[axis + 3] = float(normal[axis]);
-                    }
+                    for (unsigned row = 0; row < 3; ++row)
+                        for (unsigned column = 0; column < 4; ++column) {
+                            rows.world[row * 4 + column] = float(bone[row * 4 + column]);
+                            rows.normal[row * 4 + column] = column < 3
+                                ? float(inverse[column * 4 + row]) : 0.f;
+                        }
+                    for (const auto &matrix : {rows.world, rows.normal})
+                        for (float value : matrix)
+                            if (!std::isfinite(value))
+                                throw std::runtime_error("Prepared bone exceeds float range");
+                    draw.donor_bones.push_back(rows);
                 }
+                draw.donor_world = donor.world;
+                if (!gpu_skinning)
+                    (void)draw.cpu_vertices();
             }
         }
         output.batches.push_back(std::move(draw));

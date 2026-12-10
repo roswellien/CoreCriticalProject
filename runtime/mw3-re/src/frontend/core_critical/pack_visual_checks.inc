@@ -591,7 +591,7 @@ static void check_pack_visuals(const std::string &rework_case = "") {
     const auto skin_normal_hash = mw34::materials::normal_hash(skin_normal_bytes.data() + 68, 8);
     for (unsigned byte = 0; byte != 8; ++byte)
         skin_normal_bytes[60 + byte] = char(skin_normal_hash >> (byte * 8));
-    const std::map<std::string, std::string> payloads{{"close.bwtex", lod_textures(false)},
+    std::map<std::string, std::string> payloads{{"close.bwtex", lod_textures(false)},
                                                       {"far.bwtex", lod_textures(true)},
                                                       {"model.mesh", mesh_bytes},
                                                       {"model.tex", prepared_fixture::textures()},
@@ -629,6 +629,88 @@ static void check_pack_visuals(const std::string &rework_case = "") {
     };
 #include "pack_visual_rework_checks.inc"
 #include "pack_visual_review_checks.inc"
+    if (rework_case.empty() || rework_case == "skin_lod_emission") {
+        reset_catalog();
+        auto close = model;
+        close["files"] = {{"mesh", "model.mesh"}, {"textures", "close.bwtex"}, {"emission", "eyes.emission"}};
+        auto far = close;
+        far["lod"] = 1;
+
+        // The same emissive image moves to slot 1 in the compatible skin.
+        // The incompatible skin retains its material name, size, and opaque
+        // tag but changes one pixel.
+        auto compatible = lod_textures(true);
+        auto image = compatible.begin() + 20; // The header and one batch index.
+        std::rotate(image, image + 50, compatible.end()); // 48-byte header and one RGB565 pixel.
+        auto changed = compatible;
+        changed.back() ^= 1;
+        payloads["keep.bwtex"] = compatible;
+        payloads["changed.bwtex"] = changed;
+
+        const std::array<char, 2> pixels{0, char(0xf8)};
+        prepared_fixture::Bytes emitter;
+        emitter.value.assign("BWMEM1\0\0", 8);
+        emitter.u32(1);
+        emitter.u64(mw34::materials::compute_mesh_uv_hash(mesh.batches, 0, mesh.batches.size()));
+        emitter.name("eyes");
+        emitter.u32(0);
+        emitter.name(mesh.batches.front().owner.c_str());
+        emitter.name("authored-red");
+        emitter.u32(1);
+        emitter.u32(1);
+        emitter.u64(mw34::materials::normal_hash(pixels.data(), pixels.size()));
+        emitter.f32(.35f);
+        emitter.u32(1);
+        emitter.u32(1);
+        for (auto value : {0.f, 0.f, 1.f, 1.f}) emitter.f32(value);
+        emitter.name("eye-light");
+        for (auto value : {0.f, 0.f, 2.f, 1.f, .01f, .01f, 1.f, .1f}) emitter.f32(value);
+        payloads["eyes.emission"] = emitter.value;
+
+        auto repaint = skin, keep = skin;
+        repaint["name"] = "Changed";
+        repaint["files"] = {{"textures", "changed.bwtex"}};
+        keep["name"] = "Preserved";
+        keep["files"] = {{"textures", "keep.bwtex"}};
+        write_pack("emission-skins", Json::array({close, far, repaint, keep}));
+        std::vector<std::string> messages;
+        sdlfe::CoreCriticalAssets options;
+        register_selected_pack_visuals(directory.string(), {"emission-skins"}, {}, options, messages);
+        const auto catalog = platform::prepared::configured_skin_catalog();
+        require(catalog->size() == 2 && catalog->front().name == "Changed" && catalog->back().name == "Preserved",
+                "Emission fixture lost its two named skins");
+        cc_mw3_re::PreparedModels loaded(options);
+        for (const auto *asset : {"mech_authored.flt", "mech_authored_1.flt"}) {
+            prepared_fixture::DonorTree tree("", false);
+            tree.asset->name = asset;
+            auto *panel = tree.controls.at("panel");
+            const auto check = [&](int index, bool skinned, bool emits) {
+                panel->prepared_skin_index = index;
+                const auto draw = loaded.draw(tree.context());
+                require(draw.replace && draw.batches.size() == 1 && draw.batches[0].texture &&
+                            bool(draw.batches[0].texture_owner) == skinned,
+                        "Emission test lost its expected prepared draw or skin");
+                const auto *emission = draw.batches[0].emission;
+                require(bool(emission) == emits, "Wrong emission policy for the selected skin");
+                if (emission)
+                    require(emission->regions.size() == 1 && emission->anchors.size() == 1,
+                            "Emission test lost the glow region or spill anchor");
+            };
+            check(0, false, true);
+            check(-3, true, true);
+            check(-2, true, false);
+            check(-3, true, true);
+            check(-99, false, true);
+            loaded.clear_skin_cache();
+            check(-3, true, true);
+        }
+        payloads.erase("keep.bwtex");
+        payloads.erase("changed.bwtex");
+        payloads.erase("eyes.emission");
+        reset_catalog();
+        std::puts("ok pack_visuals_skin_lod_emission");
+        if (!rework_case.empty()) return;
+    }
     // Exercise the real registered catalogue, lazy cache and draw for both LODs.
     if (rework_case.empty() || rework_case.rfind("skin_lod_normals_", 0) == 0) {
         for (const auto *name : {"pair", "legacy", "fallback", "fallback_far", "absent",
@@ -761,14 +843,21 @@ static void check_pack_visuals(const std::string &rework_case = "") {
         reset_catalog();
         if (!rework_case.empty()) return;
     }
-    const auto check_skin_lod = [&](const std::string &test_case) {
+    const auto check_skin_lod = [&](const std::string &test_case,
+                                    const std::string &chassis = "authored",
+                                    bool fresh_catalog = true) {
         auto close = skin, distant_skin = skin, legacy = skin;
+        const auto target = "mech-model:" + chassis;
+        close["target"] = target;
+        distant_skin["target"] = target;
+        legacy["target"] = target;
         close["lod"] = 0;
         distant_skin["lod"] = 1;
         close["files"] = {{"textures", "close.bwtex"}};
         distant_skin["files"] = {{"textures", "far.bwtex"}};
         legacy["files"] = distant_skin["files"];
         auto close_model = model, far_model = model;
+        close_model["target"] = target;
         close_model["files"].erase("normals");
         close_model["files"].erase("materials");
         far_model = close_model;
@@ -777,7 +866,7 @@ static void check_pack_visuals(const std::string &rework_case = "") {
         const auto run = [&](const std::vector<std::string> &ids, const std::string &close_pack,
                              const std::string &close_file, const std::string &far_pack,
                              const std::string &far_file, int missing = -1) {
-            reset_catalog();
+            if (fresh_catalog) reset_catalog();
             std::vector<std::string> messages;
             sdlfe::CoreCriticalAssets options;
             auto selected = ids;
@@ -786,6 +875,16 @@ static void check_pack_visuals(const std::string &rework_case = "") {
             const auto catalog = platform::prepared::configured_skin_catalog();
             require(catalog->size() == 1, "Per-LOD skin must have one Lab identity");
             const auto &record = catalog->front();
+            require(record.chassis == chassis && record.name == "Paint",
+                    "Consecutive registration retained another mech's skin identity");
+            size_t lab_rows = 0;
+            platform::prepared::for_each_model_skin(
+                *catalog, chassis, [&](const auto &entry, int32_t index) {
+                    require(&entry == &record && index == -2,
+                            "Lab identity and renderer selection disagree");
+                    ++lab_rows;
+                });
+            require(lab_rows == 1, "Skin must appear exactly once in this mech's Lab rows");
             const auto path = [&](const std::string &pack, const std::string &file) {
                 return (directory / pack / file).generic_string();
             };
@@ -801,8 +900,9 @@ static void check_pack_visuals(const std::string &rework_case = "") {
                     "Skin fallback warning must occur once only for an incomplete pair");
             if (missing != -1) {
                 const auto owner = missing == 0 ? far_pack : close_pack;
-                const auto expected = "Model authored uses LOD " + std::to_string(1 - missing) +
-                    " from pack " + owner + " for missing LOD " + std::to_string(missing) + ".";
+                const auto expected = "Model " + chassis + " uses LOD " +
+                    std::to_string(1 - missing) + " from pack " + owner + " for missing LOD " +
+                    std::to_string(missing) + ".";
                 require(log_count(messages, expected) == 1,
                         "Fallback warning lost model, LODs or owner");
                 const auto warning = capture_visual_warning([&] {
@@ -820,7 +920,7 @@ static void check_pack_visuals(const std::string &rework_case = "") {
                 const auto file = lod ? far_file : close_file;
                 const auto expected_map = file == "far.bwtex" ? 1u : 0u;
                 const uint16_t expected_color = expected_map ? 0x07e0 : 0xf800;
-                const auto asset = lod ? "mech_authored_1.flt" : "mech_authored.flt";
+                const auto asset = "mech_" + chassis + (lod ? "_1.flt" : ".flt");
                 const auto texture = loaded.resolve_skin(asset, -2);
                 require(texture && texture->bindings == std::vector<uint32_t>{expected_map},
                         "Skin decoder did not retain the selected LOD batch map");
@@ -837,6 +937,9 @@ static void check_pack_visuals(const std::string &rework_case = "") {
             write_pack("pair", Json::array({distant_skin, close})); // Array order cannot decide LOD.
             run({"pair"}, "pair", "close.bwtex", "pair", "far.bwtex");
         } else if (test_case == "legacy") {
+            // Not "legacy": the explicit-route rework fixture leaves that pack
+            // folder as a junction in this shared library, which registration
+            // must refuse. This case tests an LOD-less skin, not a linked pack.
             write_pack("lod-legacy", Json::array({legacy}));
             run({"lod-legacy"}, "lod-legacy", "far.bwtex", "lod-legacy", "far.bwtex");
         } else if (test_case == "fallback") {
@@ -855,6 +958,22 @@ static void check_pack_visuals(const std::string &rework_case = "") {
         } else
             require(false, "Unknown skin LOD case");
     };
+    if (rework_case.empty() || rework_case == "skin_lod_registrations") {
+        reset_catalog();
+        // Unlike the isolated cases below, registration itself must retire the
+        // previous pack skins. Reuse the Lab name across mechs, then reload the
+        // same mech with different LOD winners and fallback directions.
+        for (const auto &[test_case, chassis] :
+             std::vector<std::pair<std::string, std::string>>{
+                 {"legacy", "authored"}, {"pair", "alternate"}, {"pair", "alternate"},
+                 {"fallback", "authored"}, {"priority", "authored"},
+                 {"legacy", "authored"}}) {
+            check_skin_lod(test_case, chassis, false);
+        }
+        reset_catalog();
+        std::puts("ok pack_visuals_skin_lod_registrations");
+        if (!rework_case.empty()) return;
+    }
     if (rework_case.empty() || rework_case.rfind("skin_lod_", 0) == 0) {
         for (const auto *test_case : {"pair", "legacy", "fallback", "priority"}) {
             if (!rework_case.empty() && rework_case != std::string("skin_lod_") + test_case)

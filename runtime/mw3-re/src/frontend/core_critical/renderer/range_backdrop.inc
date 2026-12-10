@@ -8,11 +8,29 @@ struct RangeBackdrop {
     ::platform::ProducerView view{};
     bool resident{};
 };
-std::array<RangeBackdrop, 2> range_backdrops{};
-// Replays sample only color and can reuse the same depth attachment.
-Image range_backdrop_depth;
+// The backdrops of one target size. Below 100% world scale a mission frame captures at two
+// sizes: the gameplay world at internal resolution, then views drawn with the HUD (the mech
+// status panel) at output resolution. Each size keeps its own images; sharing one set would
+// destroy and reallocate them at every switch, twice per frame.
+struct RangeBackdropSet {
+    std::array<RangeBackdrop, 2> backdrops{};
+    // Replays sample only color and can reuse the same depth attachment.
+    Image depth;
+    unsigned width{}, height{};
+};
+// Index 0 is used while the output target is selected, index 1 while the reduced one is.
+std::array<RangeBackdropSet, 2> range_backdrop_sets{};
+// The set the current scene's backdrops were captured into. It stays selected until the next
+// capture, so a scene samples what was captured for it even if its target changes afterwards.
+unsigned range_backdrop_set{};
 RangeBackdrop *recording_backdrop{};
-unsigned range_backdrop_width{}, range_backdrop_height{};
+
+std::array<RangeBackdrop, 2> &range_backdrops() {
+    return range_backdrop_sets[range_backdrop_set].backdrops;
+}
+const std::array<RangeBackdrop, 2> &range_backdrops() const {
+    return range_backdrop_sets[range_backdrop_set].backdrops;
+}
 
 void destroy_backdrop(RangeBackdrop &sky) {
     if (sky.framebuffer)
@@ -21,11 +39,20 @@ void destroy_backdrop(RangeBackdrop &sky) {
     sky = {};
 }
 
-void destroy_range_backdrops() {
-    for (auto &sky : range_backdrops)
+void destroy_range_backdrop_set(RangeBackdropSet &set) {
+    const bool had_images = set.depth.image || set.backdrops[0].color.image ||
+                            set.backdrops[1].color.image;
+    if (had_images)
+        ++range_backdrop_releases;
+    for (auto &sky : set.backdrops)
         destroy_backdrop(sky);
-    destroy_range_image(range_backdrop_depth);
-    range_backdrop_width = range_backdrop_height = 0;
+    destroy_range_image(set.depth);
+    set.width = set.height = 0;
+}
+
+void destroy_range_backdrops() {
+    for (auto &set : range_backdrop_sets)
+        destroy_range_backdrop_set(set);
 }
 
 void destroy_range_image(Image &image) {
@@ -39,12 +66,14 @@ void destroy_range_image(Image &image) {
 }
 
 void ensure_range_backdrop(unsigned index, bool depth = true) {
-    if (range_backdrop_width != rw || range_backdrop_height != rh) {
-        destroy_range_backdrops();
-        range_backdrop_width = rw;
-        range_backdrop_height = rh;
+    range_backdrop_set = reduced_world_active ? 1 : 0;
+    auto &set = range_backdrop_sets[range_backdrop_set];
+    if (set.width != rw || set.height != rh) {
+        destroy_range_backdrop_set(set);
+        set.width = rw;
+        set.height = rh;
     }
-    ensure_backdrop(range_backdrops.at(index), depth ? &range_backdrop_depth : nullptr, 0);
+    ensure_backdrop(set.backdrops.at(index), depth ? &set.depth : nullptr, 0);
 }
 
 void ensure_backdrop(RangeBackdrop &sky, Image *depth, VkImageUsageFlags depth_usage) {
@@ -78,11 +107,11 @@ unsigned range_backdrop(const Scene &scene, const Draw &draw) const {
     // Only the two world view purposes (MainWorld = 1, WorldZoom = 2) own a backdrop, stored at
     // index purpose - 1. Original (0) or any other value must not index the array.
     const unsigned id = unsigned(draw.producer_view.purpose);
-    if (id < 1 || id > range_backdrops.size())
+    const auto &backdrops = range_backdrops();
+    if (id < 1 || id > backdrops.size())
         return 0;
-    return range_backdrops[id - 1].view.present &&
-                   ::platform::same_producer_view_bits(range_backdrops[id - 1].view,
-                                                       draw.producer_view)
+    return backdrops[id - 1].view.present &&
+                   ::platform::same_producer_view_bits(backdrops[id - 1].view, draw.producer_view)
                ? id
                : 0;
 }
@@ -119,11 +148,22 @@ bool copy_zoom_backdrop(const Scene &scene, bool upload) {
     }
     if (!opaque)
         return false;
-    select_world_target(false, false);
+    // The zoom window belongs to the same internal-resolution world image.
+    // Promoting here would end the reduced phase before its scene is drawn.
+    const bool copy_reduced_world = !legacy_world_reconstruction_for_test_ &&
+        reduced_world_phase_ == ReducedWorldPhase::world && reduced_world_active;
+    if (!copy_reduced_world)
+        select_world_target(false, false);
+    // A fresh output pair has no resident picture for the zoom fade to sample.
+    if (!reduced_world_active && output_images_undefined)
+        return false;
     settle();
-    ensure_range_backdrop(1, false);
-    auto &sky = range_backdrops[1];
     const auto rect = scaled(r);
+    // Any scaled scissor can collapse; Vulkan image copies require nonzero extents.
+    if (!rect.extent.width || !rect.extent.height)
+        return false;
+    ensure_range_backdrop(1, false);
+    auto &sky = range_backdrops()[1];
     check(f.vkResetCommandPool(device, commandPool, 0), "reset zoom backdrop pool");
     VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
@@ -213,12 +253,22 @@ void replay_backdrop(Scene &original, RangeBackdrop &destination,
     render_scene(capture, false, false);
 }
 
-void capture_range_backdrops(Scene &original, bool upload) {
-    for (auto &sky : range_backdrops)
-        sky.view = {};
+void capture_range_backdrops(Scene &original, bool upload, bool readback) {
+    for (auto &set : range_backdrop_sets)
+        for (auto &sky : set.backdrops)
+            sky.view = {};
     if (!rgba || original.hud || original.frontend_canvas || original.guest_surface_write ||
         original.pom_diagnostic_mode)
         return;
+    // Capture the main sky at the size render_scene will use, so the world
+    // and the zoom window that copies from it share one set of backdrops.
+    if (!legacy_world_reconstruction_for_test_ && worldColor.image &&
+        reduced_world_phase_ == ReducedWorldPhase::world && !readback &&
+        (leading_full_clear(original) & 1)) {
+        quality_world_dirty = false;
+        select_world_target(true, upload);
+        settle();
+    }
     if (copy_zoom_backdrop(original, upload))
         return;
     // Range color needs an unambiguous background for the packet.
@@ -267,7 +317,7 @@ void capture_range_backdrops(Scene &original, bool upload) {
         if (!for_range)
             continue;
         ensure_range_backdrop(id);
-        auto &destination = range_backdrops[id];
+        auto &destination = range_backdrops()[id];
         destination.resident = false;
         replay_backdrop(original, destination, clear_color, [&](const Draw &source) {
             return (source.native_sky || source.sky == 1 || source.sky == 2) &&

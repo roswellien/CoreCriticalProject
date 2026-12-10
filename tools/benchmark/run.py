@@ -85,7 +85,14 @@ WINDOW_MODES = {
     "fullscreen_windowed": "borderless",
     "borderless": "borderless",
 }
-TOGGLES = ("DynamicLighting", "Shadows", "Headlights", "WaterDetail", "CloudDetail")
+TOGGLES = (
+    "DynamicLighting",
+    "Shadows",
+    "Headlights",
+    "WaterDetail",
+    "CloudDetail",
+    "MissileExhaust",
+)
 OPTIONS = {
     "aa": "AntiAliasing",
     "af": "AnisotropicFiltering",
@@ -101,6 +108,7 @@ OPTIONS = {
     "shadows": "Shadows",
     "water-detail": "WaterDetail",
     "cloud-detail": "CloudDetail",
+    "missile-exhaust": "MissileExhaust",
     "active-packs": "ActivePacks",
     "game-dir": "GamePath",
 }
@@ -125,6 +133,8 @@ def effective_settings(saved, overrides):
     for field in ("Width", "Height", "AnisotropicFiltering", "DrawDistance", "FogDistance"):
         if type(settings.get(field)) is not int:
             raise ValueError(f"Expected integer launcher setting {field}")
+    # Play saves this choice since #895; older settings files load it as on, like the launcher.
+    settings.setdefault("MissileExhaust", True)
     for field in (*TOGGLES, "RenderThread"):
         if type(settings.get(field)) is not bool:
             raise ValueError(f"Expected Boolean launcher setting {field}")
@@ -221,6 +231,7 @@ def build_launch(
         water_detail=settings["WaterDetail"],
         cloud_detail=settings["CloudDetail"],
         mech_normal_maps=settings.get("MechNormalMaps", "light"),
+        missile_exhaust=settings.get("MissileExhaust", True),
         stock_headlight_catalog=str(launcher_runtime / "resources" / "stock-headlights.bin"),
         headlight_bindings=str(data_root / "mw3-re/profiles/native-preview/mw3-headlights.txt"),
     )
@@ -347,6 +358,7 @@ def run_scene(
         "--cc-fixture-lights",
         "--cc-water-detail",
         "--cc-cloud-detail",
+        "--cc-missile-exhaust",
         "--cc-pom",
     ):
         toggles[flag] = flag in argv and argv[argv.index(flag) + 1] == "1"
@@ -430,6 +442,7 @@ def main():
             "shadows",
             "water-detail",
             "cloud-detail",
+            "missile-exhaust",
         }:
             parser.add_argument(f"--{flag}", choices=("on", "off"), nargs="?", const="on")
         else:

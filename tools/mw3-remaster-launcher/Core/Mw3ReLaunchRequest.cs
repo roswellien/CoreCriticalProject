@@ -59,6 +59,11 @@ public sealed record Mw3RePreviewOptions
     /// field, so a runtime without the option keeps its own built-in strength.
     /// </summary>
     public string? MechNormalMaps { get; init; }
+    /// <summary>
+    /// Missile exhaust on or off (#895). Null sends no field, so a runtime without the option is
+    /// never handed a flag it would reject; the runtime's own default is on.
+    /// </summary>
+    public bool? MissileExhaust { get; init; }
 }
 
 /// <summary>Project an integrity snapshot into wire data; only Python translates it into argv.</summary>
@@ -171,6 +176,8 @@ public static class Mw3ReLaunchRequest
             ((JsonObject)request["preview"]!)["scenery_packs"] = Paths(preview.SceneryPacks);
         if (preview.MechNormalMaps is not null)
             ((JsonObject)request["preview"]!)["mech_normal_maps"] = preview.MechNormalMaps;
+        if (preview.MissileExhaust is bool missileExhaust)
+            ((JsonObject)request["preview"]!)["missile_exhaust"] = missileExhaust;
         var visuals = BuildVisuals(options);
         if (visuals != null) request["visuals"] = visuals;
         return GameRunner.SerializeLaunchProfile(request);

@@ -171,7 +171,13 @@ void check_device_fault_print() {
 #endif
 }
 
+}  // namespace
+#include "renderer/missile_exhaust.hpp"
+#include "renderer/soft_sprite_edges.hpp"
+namespace {
 #include "local_light_checks.inc"
+#include "soft_edge_checks.inc"
+#include "missile_exhaust_checks.inc"
 #include "native_fixture_checks.inc"
 #include "owned_rigid_capture_checks.inc"
 
@@ -4239,6 +4245,7 @@ void check_prepared(SDL_Window *window, sdlfe::RendererBackend backend,
 }
 } // namespace
 
+#include "world_promotion_checks.inc"
 #include "geometry_checks.inc"
 #include "scene_binding_checks.inc"
 #include "producer_view_checks.inc"
@@ -4583,7 +4590,8 @@ void check_hemisphere_display_ambient() {
 }
 
 void check_hemisphere_uniform_layout() {
-  require(sizeof(mw34::sun::Uniform) == 1072 &&
+  require(sizeof(mw34::sun::Uniform) == 1088 &&
+              offsetof(mw34::sun::Uniform, skin) == 1072 &&
               offsetof(mw34::sun::Uniform, hemisphere) == 1056,
           "Hemisphere ground fill must append one std140 vec4 to the sun uniform");
   std::fprintf(stderr, "check_hemisphere_uniform_layout: passed\n");
@@ -4975,6 +4983,9 @@ void check_campaign_lighting_and_policy() {
         display_assets.display_mode = mode;
         require(!display_assets.empty(), "Forced display lighting requires Core Critical");
       }
+      auto world_scale_assets = default_assets;
+      world_scale_assets.world_scale_percent = 75;
+      require(!world_scale_assets.empty(), "A reduced world scale requires Core Critical");
       auto explicit_defaults = default_assets;
       explicit_defaults.hemisphere_explicit = true;
       require(!explicit_defaults.empty(), "Explicit hemisphere on requires Core Critical");
@@ -5535,6 +5546,21 @@ void check_renderer_bridge_config() {
   c2.world_scale_percent = 90;
   require(c2.world_scale_percent == 90, "world_scale_percent 90 mismatch");
 
+#ifdef _WIN32
+  _putenv_s("MW34_WORLD_SCALE_PERCENT", "75");
+#else
+  setenv("MW34_WORLD_SCALE_PERCENT", "75", 1);
+#endif
+  const auto diagnostic_config =
+      cc_mw3_re::RendererBridgeConfig::from_diagnostic_env(false, false);
+#ifdef _WIN32
+  _putenv_s("MW34_WORLD_SCALE_PERCENT", "");
+#else
+  unsetenv("MW34_WORLD_SCALE_PERCENT");
+#endif
+  require(diagnostic_config.world_scale_percent == 100,
+          "Environment changed the default world scale");
+
   // 2. Config propagation via configure_bridge without env mutation
   sdlfe::CoreCriticalQuality quality{};
   quality.antialiasing = "fxaa";
@@ -5588,6 +5614,12 @@ void check_renderer_bridge_config() {
           "sun_elevation propagation mismatch");
   require(cfg_dxgi.world_scale_percent == 100,
           "world_scale_percent propagation mismatch");
+  auto reduced_world_assets = assets;
+  reduced_world_assets.world_scale_percent = 75;
+  const auto reduced_world_config = cc_mw3_re::configure_bridge(
+      sdlfe::RendererBackend::core_critical_dxgi, quality, reduced_world_assets);
+  require(reduced_world_config.world_scale_percent == 75,
+          "--cc-world-scale did not reach the renderer configuration");
   require(cfg_dxgi.temporal_inputs == false,
           "temporal_inputs propagation mismatch");
   require(cfg_dxgi.fixture_lights == false,
@@ -6102,6 +6134,9 @@ int main(int argc, char **argv) {
   int result = 0;
   try {
     check_local_light_core();
+    check_soft_sprite_edges();
+    check_missile_exhaust();
+    check_missile_exhaust_policy();
     check_native_fixture_core();
     check_native_fixture_sources_core();
     check_renderer_bridge_config();

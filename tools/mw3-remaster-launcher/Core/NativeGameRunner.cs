@@ -423,7 +423,9 @@ public sealed class NativeGameRunner
                 StockEffectCatalog = contract.FindDeclaredFile("resources/stock-effect-lights.bin"),
                 StockHeadlightCatalog = contract.FindDeclaredFile("resources/stock-headlights.bin"),
                 // An older runtime refuses the unknown flag, so send the level only when declared.
-                MechNormalMaps = contract.SupportsMechNormalMaps ? settings.MechNormalMaps : null
+                MechNormalMaps = contract.SupportsMechNormalMaps ? settings.MechNormalMaps : null,
+                // Same reason: an older runtime would refuse --cc-missile-exhaust.
+                MissileExhaust = contract.SupportsMissileExhaust ? settings.MissileExhaust : null
             }
         };
     }
@@ -593,6 +595,8 @@ public sealed class NativeGameRunner
             environments, headlightBindings, uiPacks, skinPacks, scenery);
         if (!contract.SupportsMechNormalMaps)
             log("Mech normal maps: this runtime has no strength setting; using its built-in strength.");
+        if (!contract.SupportsMissileExhaust)
+            log("Missile exhaust: this runtime has no exhaust setting; the option is not applied.");
         var indeoCodec = GameInstallation.FindVerifiedIndeoCodec(validation.GameDirectory, _dataRoot);
         var request = Mw3ReLaunchRequest.Create(contract, options, validation.GameDirectory, _dataRoot,
             ProfileId, indeoCodec);

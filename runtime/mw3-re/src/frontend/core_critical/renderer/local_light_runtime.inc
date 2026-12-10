@@ -309,7 +309,7 @@ void fixture_trace_prepared(const PreparedBatchDraw& source,int texture) {
   }
   FixtureTraceGeometry geometry;
   if(source.batch && source.texture) {
-    const auto& vertices=source.deformed.empty() ? source.batch->vertices:source.deformed;
+    const auto& vertices=source.cpu_vertices();
     if(vertices.size()>4096*3) geometry.status="prepared_vertex_limit";
     else {
       geometry.status="prepared_batch_original_polygon_unavailable";
@@ -709,9 +709,49 @@ capture_fixture_prepared(const PreparedBatchDraw &source, int texture) {
       (source.batch->color >> 24) != 255)
     return {};
   const auto key = fixture_visual_key(texture);
+  if (const auto *material = source.emission) {
+    if (material->strength <= 0.f) return {};
+    auto observation = std::make_shared<mw34::native_fixtures::Observation>();
+    observation->key = key;
+    observation->intensity = material->strength;
+    observation->regions = material->regions;
+
+    // Batch-local anchors use the same pose as the rendered triangles.
+    for (std::size_t index = 0; index < material->anchors.size(); ++index) {
+      const auto &anchor = material->anchors[index];
+      if (anchor.radius <= 0.f || anchor.intensity <= 0.f) continue;
+
+      const auto world_position = [&] {
+        std::array<double, 3> position{};
+        for (unsigned row = 0; row < position.size(); ++row) {
+          const auto column = row * 4;
+          position[row] = source.world[column] * anchor.position[0] +
+                          source.world[column + 1] * anchor.position[1] +
+                          source.world[column + 2] * anchor.position[2] +
+                          source.world[column + 3];
+        }
+        return position;
+      }();
+      if (!std::all_of(world_position.begin(), world_position.end(), [](double coordinate) {
+            return std::isfinite(coordinate) && std::abs(coordinate) <= 1e6;
+          }))
+        continue;
+      const auto x = float(world_position[0]);
+      const auto y = float(world_position[1]);
+      const auto z = float(world_position[2]);
+      mw34::effects::Light light;
+      light.start = {x, y, z, anchor.radius};
+      light.end = {x, y, z, 0.f};
+      light.color = {anchor.color[0], anchor.color[1], anchor.color[2], anchor.intensity};
+
+      observation->physical_lights.push_back({index, light});
+    }
+
+    return observation;
+  }
   if (!mw34::native_fixtures::match(key))
     return {};
-  const auto &vertices = source.deformed.empty() ? source.batch->vertices : source.deformed;
+  const auto &vertices = source.cpu_vertices();
   if (vertices.size() % 3 || vertices.size() > mw34::native_fixtures::maximum_triangles * 3) {
     fixture_reject("prepared fixture exceeds triangle-list contract");
     return {};
@@ -730,7 +770,8 @@ capture_fixture_prepared(const PreparedBatchDraw &source, int texture) {
   }
   // Prepared batches can carry donor-bone attachment transforms that the
   // native ancestry receipt does not describe. Observe per-view; do not retain.
-  auto receipt=source.deformed.empty() ? fixture_source_receipt(texture, 0xffffffffU, false) : nullptr;
+  auto receipt = source.batch->donor_indices.empty()
+      ? fixture_source_receipt(texture, 0xffffffffU, false) : nullptr;
   return fixture_observation(key, triangles, true, std::move(receipt));
 }
 
@@ -768,6 +809,11 @@ mw34::effects::ObservedLights local_observed_;
 std::vector<mw34::effects::Candidate> local_native_;
 std::vector<mw34::headlights::StockProfile> headlight_catalog_;
 std::vector<mw34::effects::Candidate> headlight_candidates_;
+// Ours (#895): the main world view's rocket nozzles, the frame they were
+// seen, and the ids that keep each body's light steady while it flies.
+std::vector<mw34::missile_exhaust::Nozzle> missile_nozzles_;
+std::uint64_t missile_nozzles_frame_{};
+mw34::missile_exhaust::StableIds missile_light_ids_;
 mw34::headlights::PlayerState headlight_player_;
 unsigned headlight_key_{};
 unsigned headlight_mouse_{};
@@ -1086,6 +1132,14 @@ void local_lights_attach(vk::Scene &target) {
   std::vector<mw34::effects::Candidate> sources = local_native_;
   auto candidates = local_observed_.candidates(local_time_);
   sources.insert(sources.end(), headlight_candidates_.begin(), headlight_candidates_.end());
+  // Ours (#895): the nearest rocket nozzles, while the world view still
+  // reports them (this frame or the last; a menu or a mission change ends it).
+  if (bridge_config_.missile_exhaust && !missile_nozzles_.empty() &&
+      presented_frames_.load() - missile_nozzles_frame_ <= 1) {
+    const mw34::effects::Point nozzle_eye = {local_camera_[3], local_camera_[7], local_camera_[11]};
+    const auto rockets = mw34::missile_exhaust::nozzle_lights(missile_nozzles_, nozzle_eye);
+    sources.insert(sources.end(), rockets.begin(), rockets.end());
+  }
   // Keep within the ranker's 384-source cap without unsigned wraparound.
   const std::size_t room = sources.size() < 384 ? 384 - sources.size() : 0;
   const auto observed_count = std::min(candidates.size(), room);
@@ -1097,7 +1151,8 @@ void local_lights_attach(vk::Scene &target) {
   // enter the combined result. A full weapon frame leaves no fixture slots.
   if (candidates.size() < mw34::effects::capacity) {
     const auto fixtures = mw34::effects::rank_frame_lights(
-        local_fixture_sources_.candidates(), eye, 64, 16);
+        local_fixture_sources_.candidates(), eye, mw34::effects::capacity,
+        mw34::effects::kWeaponReserve);
     const auto fixture_room = sources.size() < 384 ? 384 - sources.size() : 0;
     const auto count = std::min(std::size_t(fixtures.params[0]), fixture_room);
     for (std::size_t index = 0; index < count; ++index) {
@@ -1108,7 +1163,8 @@ void local_lights_attach(vk::Scene &target) {
       sources.push_back(fixture);
     }
   }
-  target.effect_lights = mw34::effects::rank_frame_lights(sources, eye, 64, 16);
+  target.effect_lights = mw34::effects::rank_frame_lights(
+      sources, eye, mw34::effects::capacity, mw34::effects::kWeaponReserve);
   if (benchmark_run_ && benchmark_run_->armed()) {
     // Use the weapon prefix, so steady fixture lights cannot mask a missing effect.
     benchmark_effects_.lights = std::max(benchmark_effects_.lights,

@@ -2,9 +2,11 @@
 
 #include "frontend/sdl/cpu_interval.h"
 #include "frontend/sdl/sdl_render3d.h"
-#include "platform/prepared_visuals.h"
+#include "platform/prepared_model_emission.h"
 #include "renderer/surface_materials.hpp"
 #include "prepared_skin_cache.hpp"
+
+#include "renderer/prepared_skinning.hpp"
 
 #include <optional>
 
@@ -23,12 +25,15 @@ struct PreparedBatchDraw {
     // Skin albedo and normals share one decoded cache allocation.
     std::shared_ptr<const ::platform::prepared::Textures> normal_owner;
     const ::mw34::materials::SurfaceMaterialRecord *surface_material{};
+    const ::mw34::emission::Record *emission{};
     std::shared_ptr<const ::mw34::materials::HeightBinding> height_binding;
     ::platform::prepared::Matrix camera{}, world{};
-    // Mixed-bone seams follow the existing CPU visual deformation contract.
-    // Their per-frame vertices are submitted as TL data, never cached as
-    // immutable geometry.
-    std::vector<::platform::prepared::Vertex> deformed;
+    // Legacy rendering and consumers such as emission retain CPU vertices.
+    // GPU callers request matrices without assembling per-frame vertices.
+    mutable std::vector<::platform::prepared::Vertex> deformed;
+    std::vector<::platform::prepared::Matrix> donor_world;
+    const std::vector<::platform::prepared::Vertex> &cpu_vertices() const;
+    std::vector<mw34::skinning::Bone> donor_bones;
 };
 struct PreparedModelDraw {
     bool replace{};
@@ -79,13 +84,17 @@ class PreparedModels {
     std::size_t skin_cache_evictions() const { return skin_cache_.evictions(); }
     std::size_t skin_texture_loads() const { return skin_cache_.loads(); }
     PreparedModelDraw draw(const ::platform::ModelDrawContext &context,
-                           bool rigid_only = false, bool lab_preview = false) const;
+                           bool gpu_skinning = false, bool lab_preview = false) const;
     std::optional<::platform::prepared::Matrix>
     donor_headlight_socket(const ::platform::ModelDrawContext &context,
                            const std::string &bone_name,
                            std::vector<std::uintptr_t> *ancestry = nullptr) const;
 
   private:
+    struct SkinEmission {
+        std::weak_ptr<const PreparedSkinVisual> skin;
+        std::set<size_t> batches;
+    };
     struct Model {
         std::string source_asset, pack;
         bool distance_lod{};
@@ -101,6 +110,8 @@ class PreparedModels {
         ::platform::prepared::Mesh mesh;
         ::platform::prepared::Textures textures;
         ::platform::prepared::Normals normals;
+        std::map<size_t, ::mw34::emission::Record> emissions;
+        mutable std::map<int32_t, SkinEmission> skin_emissions;
         std::shared_ptr<::mw34::materials::SurfaceMaterialPack> surface_materials;
         std::vector<std::shared_ptr<const ::mw34::materials::HeightBinding>> height_bindings;
     };

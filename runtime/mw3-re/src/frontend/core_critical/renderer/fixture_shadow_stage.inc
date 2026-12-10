@@ -216,7 +216,7 @@ void init_fixture_shadow() {
   MW3_LOG(I,
                "Fixture shadows: %u lights, six %ux%u views each, %ux%u atlas; "
                "original world and model casters, alpha-tested cutouts\n",
-               mw34::effects::capacity, fixtureTile, fixtureTile,
+               mw34::fixture_shadow::kShadowSlots, fixtureTile, fixtureTile,
                fixtureAtlasWidth, fixtureAtlasHeight);
 }
 
@@ -244,6 +244,9 @@ prepare_fixture_shadows(const Scene &scene, const std::vector<Tex *> &bound,
                  weapons = std::min(unsigned(lights.params[1]), count);
   if (count == weapons)
     return lights;
+  // Only lights that get an atlas slot cast shadows, so only they need casters.
+  const unsigned shadowed_end =
+      std::min(count, weapons + mw34::fixture_shadow::kShadowSlots);
   mw34::fixture_shadow::Point eye{};
   bool camera = false;
   for (const auto &draw : scene.draws) {
@@ -301,24 +304,49 @@ prepare_fixture_shadows(const Scene &scene, const std::vector<Tex *> &bound,
       auto geometry = model_buffers.find(instance.geometry->key);
       if (geometry == model_buffers.end())
         continue;
-      caster.geometry_key = instance.geometry->key;
-      caster.buffer = geometry->second.local.buffer;
-      caster.count = geometry->second.count;
-      caster.world = instance.sun_world;
-      for (const auto &v : instance.geometry->vertices) {
-        mw34::fixture_shadow::Point p{};
-        for (unsigned r = 0; r < 3; ++r)
-          p[r] = caster.world[r * 4] * v.x + caster.world[r * 4 + 1] * v.y +
-                 caster.world[r * 4 + 2] * v.z + caster.world[r * 4 + 3];
-        caster.bounds.add(p);
+      if (instance.skin) {
+        std::uint64_t hash = 0xcbf29ce484222325ULL;
+        for (std::size_t vertex = 0; vertex < instance.geometry->vertices.size(); ++vertex) {
+          const auto &v = instance.geometry->vertices[vertex];
+          const auto &bone = instance.skin->current.at(instance.geometry->bone_indices.at(vertex));
+          std::array<float, 3> local{}, world{};
+          for (unsigned row = 0; row < 3; ++row)
+            local[row] = bone.world[row * 4] * v.x + bone.world[row * 4 + 1] * v.y +
+                         bone.world[row * 4 + 2] * v.z + bone.world[row * 4 + 3];
+          for (unsigned row = 0; row < 3; ++row) {
+            world[row] = instance.sun_world[row * 4] * local[0] +
+                         instance.sun_world[row * 4 + 1] * local[1] +
+                         instance.sun_world[row * 4 + 2] * local[2] +
+                         instance.sun_world[row * 4 + 3];
+            hash ^= std::bit_cast<std::uint32_t>(world[row]);
+            hash *= 0x100000001b3ULL;
+          }
+          caster.bounds.add(world);
+          caster.tl.push_back({world[0], world[1], world[2], 0, 0, 0, v.u, v.v});
+        }
+        caster.count = unsigned(caster.tl.size());
+        caster.world = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0};
+        key = {0, hash};
+      } else {
+        caster.geometry_key = instance.geometry->key;
+        caster.buffer = geometry->second.local.buffer;
+        caster.count = geometry->second.count;
+        caster.world = instance.sun_world;
+        for (const auto &v : instance.geometry->vertices) {
+          mw34::fixture_shadow::Point p{};
+          for (unsigned r = 0; r < 3; ++r)
+            p[r] = caster.world[r * 4] * v.x + caster.world[r * 4 + 1] * v.y +
+                   caster.world[r * 4 + 2] * v.z + caster.world[r * 4 + 3];
+          caster.bounds.add(p);
+        }
+        if (instance.world && draw.shadow_source && draw.shadow_valid) {
+          key = {draw.shadow_source, 0};
+          caster.valid = draw.shadow_valid;
+        } else
+          key = {instance.shadow_source ? instance.shadow_source
+                                        : instance.geometry->key,
+                 instance.geometry->key};
       }
-      if (instance.world && draw.shadow_source && draw.shadow_valid) {
-        key = {draw.shadow_source, 0};
-        caster.valid = draw.shadow_valid;
-      } else
-        key = {instance.shadow_source ? instance.shadow_source
-                                      : instance.geometry->key,
-               instance.geometry->key};
     } else if (draw.sun_tl) {
       std::uint64_t hash = 0xcbf29ce484222325ULL;
       bool placed = true;
@@ -371,7 +399,7 @@ prepare_fixture_shadows(const Scene &scene, const std::vector<Tex *> &bound,
     } else
       continue;
     bool relevant = false;
-    for (unsigned i = weapons; i < count; ++i)
+    for (unsigned i = weapons; i < shadowed_end; ++i)
       relevant |= caster.bounds.overlaps({lights.lights[i].start[0],
                                           lights.lights[i].start[1],
                                           lights.lights[i].start[2]},
@@ -389,7 +417,7 @@ prepare_fixture_shadows(const Scene &scene, const std::vector<Tex *> &bound,
   std::vector<ModelVertex> tl;
   for (auto &[key, caster] : fixtureCasters) {
     bool relevant = false;
-    for (unsigned i = weapons; i < count; ++i)
+    for (unsigned i = weapons; i < shadowed_end; ++i)
       relevant |= caster.bounds.overlaps({lights.lights[i].start[0],
                                           lights.lights[i].start[1],
                                           lights.lights[i].start[2]},
@@ -419,8 +447,7 @@ prepare_fixture_shadows(const Scene &scene, const std::vector<Tex *> &bound,
         caster->buffer = fixtureTlBuffer.buffer;
   }
   if (!fixtureFrameCasters.empty())
-    for (unsigned i = weapons; i < count; ++i)
-      lights.shadow[i] = {1, .10f, lights.lights[i].start[3], .025f};
+    mw34::fixture_shadow::assign_shadow_slots(lights);
   return lights;
 }
 
@@ -478,7 +505,7 @@ void record_fixture_shadows(const mw34::effects::Uniform &lights) {
       continue;
     const auto &light = lights.lights[i];
     for (unsigned side = 0; side < 6; ++side) {
-      const unsigned tile = i * 6 + side,
+      const unsigned tile = mw34::fixture_shadow::atlas_tile(lights.shadow[i][0], side),
                      x = tile % mw34::fixture_shadow::columns * fixtureTile,
                      y = tile / mw34::fixture_shadow::columns * fixtureTile;
       VkViewport viewport{float(x),           float(y), float(fixtureTile),

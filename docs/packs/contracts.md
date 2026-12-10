@@ -19,10 +19,12 @@ A version of 1.x means the contract is fixed enough to build against. It does no
 everything is implemented. What is built today is the status in [README.md](README.md).
 
 The Python pack check and the launcher's install check enforce typed HUD bindings,
-registry checks, catalogue names, MW3H-v1 resources and byte limits. The runtime can read
-and resolve named HUD records, and the GPU HUD can look up and draw named artwork when
-given the resolved winners. Nothing selects packs or supplies those winners at start yet,
-so nothing is drawn from packs at startup, and the contextual report is pending.
+registry checks, catalogue names, MW3H-v1 resources and byte limits. The runtime reads
+`visuals.txt`, resolves selected named and legacy HUD records at startup, passes the
+ordered `HudArtworkSelection` through `SdlScreen2D` to `GpuHud` in `core-critical` mode,
+and emits the contextual `hud` section and UI binding fields in `--content-report`.
+A native c1m1 run drew two packs' `compass/frame` and `heat/meter` this way (issue 899).
+Layout and data-only elements are not built.
 The example tests also validate the binding and registry schemas directly. The runtime's
 content report emits version 1.4. Both report readers check only the first version number
 and validate against the shared report schema. Built with this schema, they accept report
@@ -95,10 +97,9 @@ explains. A new runtime rule gets its code here only. "Pack check" codes are all
 The runtime adds its existing mod warnings under codes starting `mod-`.
 
 The Python pack check and the launcher's install check enforce the typed HUD error
-rules. The runtime can read and resolve named HUD records, and the GPU HUD can look up
-and draw named artwork when given the resolved winners. Nothing selects packs or supplies
-those winners at start yet, so nothing is drawn from packs at startup, and the contextual
-report is pending. The four resolver/draw codes are warnings and
+rules. The runtime reads `visuals.txt`, resolves selected named and legacy HUD records at
+startup, supplies the ordered selection to `GpuHud` in `core-critical` mode, and reports
+contextual pre-draw `hud` resolution in `--content-report`. The four resolver/draw codes are warnings and
 leave the record available; they explain why it did not draw. The other HUD codes are
 errors. Every install-time error rejects the pack. At runtime, a manifest error, including
 an invalid or unsupported typed binding, excludes the whole pack. Repeating
@@ -170,10 +171,9 @@ bindings.
 
 The Python pack check and the launcher's install check enforce these typed-profile
 rules and contract 4's HUD rules. The base schema still accepts these bindings as legacy;
-the checks also apply the closed binding schema below. The runtime can read and resolve
-named HUD records, and the GPU HUD can look up and draw named artwork when given the
-resolved winners. Nothing selects packs or supplies those winners at start yet, so nothing
-is drawn from packs at startup, and the contextual report is pending.
+the checks also apply the closed binding schema below. The runtime resolves selected HUD
+packs from `visuals.txt` at startup, supplies the ordered selection to `GpuHud` in
+`core-critical` mode, and emits the contextual pre-draw `hud` section in `--content-report`.
 
 A named artwork binding has `kind: ui`, `target: game:mw3` and
 `files: {"registry": "ui/hud.json"}`. The path is an example, relative to the pack root.
@@ -491,6 +491,42 @@ runtime's existing ones: `mw3` (the game's campaign), `ia` (Instant Action), `mp
   from `visuals.txt`, when that file exists, leaving an empty file if no line remains.
   Saves are left alone; the runtime already names a missing mech or weapon.
 
+### Archive containers
+
+A `.mw3pack` archive is a zip with `pack.json` at its root, in one of two containers.
+Both install the same folder tree; the container is only how the files travel.
+
+- Zip container: every file in `pack.json` `files` is a zip member with the same path.
+- Store container, which stores each texture once to make downloads smaller:
+  - `pack.json` is byte-identical to the zip container's, so the installed manifest hash
+    is the same. A store container needs manifest schema 2.
+  - An index member `mw3pack-store.json`:
+    `{"schema_version": 1, "files": {"<path>": [{"blob": "<64 lowercase hex>", "bytes": <n>}]}}`.
+    Every path in `pack.json` `files` appears once; the installed file is its parts joined
+    in order; an empty file has an empty list.
+  - Blob members `blobs/<SHA-256 of the uncompressed part>.zst`: stored in the zip without
+    zip compression. The builder writes one zstd frame that records its content size; the
+    launcher accepts any zstd data that expands to exactly the part's declared bytes.
+  - A texture bank (`ZBD-texture-v1`) is split into its header and table as one part and
+    each entry as one part, so an entry used by several banks is stored once. Every other
+    file is one part.
+  - Nothing else may be in the archive.
+- The launcher treats an archive as a store container exactly when a root member named
+  `mw3pack-store.json` is present, so a schema 1 or 3 pack carrying that name is refused.
+  Limits it enforces: at most 65,535 members (10,000 for the zip container), an index of
+  at most 8 MiB, at most 262,144 parts, a zstd window of at most 128 MiB, and each part
+  must be at least 1 byte and expand to exactly its declared bytes. The 8 MiB index limit
+  is reached first, at about 97,000 parts. The blob sizes added up over every part that
+  names them (a blob named by two parts counts twice) may be at most 16 GiB, the same
+  ceiling as the installed size. Every installed file is then checked against the size
+  and SHA-256 in `pack.json`, as for the zip container.
+- A launcher that predates the store container refuses such an archive before installing
+  anything.
+- Today `tools/remaster-launcher/build_environment_packs.py --container store` and
+  `tools/remaster-launcher/pack_store.py convert` (which repacks an existing zip pack) write
+  the store container, and the builder's default is still `zip`. The lighting repackager
+  follows in [issue 836](https://github.com/roswellien/CoreCriticalProject/issues/836).
+
 ### Settled questions
 
 - Multiplayer takes a new gameplay pack by default, as the owner decided. The launcher
@@ -499,14 +535,24 @@ runtime's existing ones: `mw3` (the game's campaign), `ia` (Instant Action), `mp
 - A state file was chosen over command-line arguments by the owner on 2026-11-28, so
   that the list lives in one place beside the packs, reads the same however the game is
   started with that pack library, and can later be written from the in-game MODS screen.
+- The owner decided on 2026-12-04 that environment packs store each unique texture once
+  with zstd and rebuild the banks at install, gated by the minimum runtime version
+  (issue 829), and on 2026-12-05 that a store pack picked by hand in an older launcher is
+  refused with the existing error.
 
 ## 3. Runtime content report
 
 One command prints one JSON document and exits:
 
 ```text
-mw3 --content-report --install <game folder> --write-dir <folder> --pack-library <folder>
+mw3 --content-report --install <game folder> --write-dir <folder> --pack-library <folder> \
+    [--cc-hud original|core-critical] [--entry <id>] [--game-mode single|network] \
+    [--cc-hud-artwork <folder>]...
 ```
+
+Optional HUD context flags default to `--cc-hud original`, `--entry mw3`, `--game-mode single`,
+and no standalone `--cc-hud-artwork` inputs. Repeated `--cc-hud-artwork` arguments preserve
+order and duplicates up to 64 entries; more than 64 are rejected visibly with exit status 2.
 
 It mounts nothing and starts no game. The document's form is
 [schemas/content-report-v1.schema.json](schemas/content-report-v1.schema.json), and
@@ -521,8 +567,8 @@ Report 1.4 splits skin inventory items by authored LOD as described below.
 Report 1.3 adds the optional `hud` object and binding details below. Report 1.0 remains
 valid without them. The written contract's version 1.1 clarified campaign names and
 version 1.2 added the `visuals.txt` rules. Neither changed the document's fields, so
-there is no report 1.1 or 1.2 document form. Today's runtime emits report 1.4 with per-LOD
-skin inventory items, but not these HUD fields. Reader behavior and the remaining reader
+there is no report 1.1 or 1.2 document form. Today's runtime emits report 1.4 with per-LOD skin inventory items, UI binding fields,
+and the contextual pre-draw `hud` object. Reader behavior and the remaining reader
 work are stated in the status above.
 
 Contract 3 version 1.5 clarifies the legacy asset boundary without changing the report document
@@ -645,7 +691,18 @@ in the command's report. Only live status can call it `resolved` after draw look
 
 The selected pack order is [contract 2](#2-installed-layout)'s `visuals.txt`.
 `pack_order` holds the usable packs listed there, in file order. A pack that is not
-listed is not selected. When the file is there, a start reads the same file, so report
+listed is not selected. For HUD selection a pack is usable when its manifest is usable,
+its gameplay `mod.txt` (if it has a gameplay root) loads, and it passes the player-mod
+clash check and its required dependencies for the context's entry. Report and launch read
+that `mod.txt` with the same reader, so a pack whose gameplay payload would not load is
+left out of both and named: the report as a source problem, the launch as a log line.
+The selection does not stop the game; the next listed pack can win. Other faults that make
+a source's `used` false (an unreadable tick file, a content lookup, a campaign path) do
+not change HUD selection on either path; the source row still names them. Model and skin
+registration skips the same broken-`mod.txt` pack. A link or junction on any folder of the
+gameplay root counts as a `mod.txt` that would not load. `mod-report-limit` is a
+report-only bound: a source that exceeds the report's read budget is left out of the
+report's HUD context, while a start, which has no such budget, can still select it. When the file is there, a start reads the same file, so report
 and launch agree on the order. When it is absent there is no selected order: the
 report is the plain inventory described under [Rules](#rules-2), it omits `context`,
 and `resolution` is `unavailable`. Report and launch must also receive the same mode,
@@ -654,8 +711,8 @@ decided at start. A visual-only HUD pack requires the pack library too. How mode
 entry reach the report belongs to the later report/launch tasks.
 Optional `context.legacy_inputs` lists the effective standalone legacy inputs in order,
 each with `location`, at most 64. Omission means none. These are not pack-library
-sources. The runtime has no such cap on its inputs today; the report task must say what
-is reported when there are more.
+sources. `--content-report` rejects more than 64 `--cc-hud-artwork` inputs visibly with
+exit status 2 rather than silently truncating them.
 
 Inventory `artwork` lists the catalogue keys found in named records, sorted by key.
 Live status also adds a row for any catalogue key dressed solely by a legacy match,
@@ -800,13 +857,18 @@ A name is lowercase letters, digits, `_` and `-`, at most 32 characters.
 
 | `kind` | Allowed targets | `files` roles |
 | --- | --- | --- |
-| `model` | `mech-model` | `mesh`, `textures`; optional `normals`, `materials` |
+| `model` | `mech-model` | `mesh`, `textures`; optional `normals`, `materials`, `emission` |
 | `skin` | `mech-model` | `textures`; optional `normals` |
 | `environment` | `world`, `mission` | `registry` |
 | `ui`, `music`, `cinematic` | `game` | `registry` |
 
 - A `model` has a `lod`: 0 is the close version and 1 the distant one. A target may have
   one of each.
+- Model `emission` files use BWMEM1. Each file binds to that LOD's mesh, UVs
+  and full RGB565 albedo. It defines emissive UV regions and optional point
+  lights on rigid batches. The lighting, effect-light and fixture-light
+  switches control emission. Alternate prepared skin textures use their own
+  texture binding and do not inherit the model's emission.
 - A `skin` has a `name`, shown once per target and name in the Mech Lab when either
   LOD is bound. Its optional `lod` is 0 (close) or 1 (distant). Without `lod`, its
   `textures` and optional `normals` files serve both LODs, preserving existing packs.
@@ -991,10 +1053,9 @@ For each native draw, first try standalone legacy inputs in effective order. Rep
 `--cc-hud-artwork` inputs keep command-line occurrence order and first identity wins.
 When such arguments are present they replace saved `cc_hud_artwork` inputs; otherwise
 saved inputs keep configuration-file order. These legacy matches outrank all
-pack-library matches. Today only that standalone legacy path draws: the GPU HUD can
-look up pack-library named/legacy records when given resolved winners, but nothing
-supplies them at start, so no pack artwork is drawn yet. Do not reorder or deduplicate
-the standalone input list.
+pack-library matches. Startup resolves selected packs from `visuals.txt` and supplies the
+ordered named and legacy HUD candidates to `GpuHud` in `core-critical` mode. Do not
+reorder or deduplicate the standalone input list.
 
 After that prefix, walk selected eligible packs in order. Within each pack, try its
 valid named record first, then matching legacy `hud` bindings by ascending manifest

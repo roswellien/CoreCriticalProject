@@ -356,6 +356,7 @@ add_library(mw3core STATIC
   src/mech3/app_mech.cpp
   src/mech3/app_pocket.cpp
   src/mech3/app_weapons.cpp
+  src/mech3/missile_exhaust.cpp
   src/mech3/app_sensors.cpp
   src/mech3/app_menus.cpp
   src/mech3/mainmenu.cpp
@@ -384,8 +385,10 @@ add_library(mw3core STATIC
   src/upgrades/mods/mod_needs.cpp
   src/upgrades/mods/campaign_entries.cpp
   src/upgrades/mods/content_report.cpp
+  src/upgrades/mods/mod_declaration.cpp
   src/upgrades/hud/hud_records.cpp
   src/upgrades/hud/hud_resolver.cpp
+  src/upgrades/hud/hud_startup.cpp
   src/upgrades/mods/pack_manifest.cpp
   src/upgrades/mods/pack_visuals_selection.cpp
   src/platform/prepared_pack_visuals.cpp
@@ -794,6 +797,7 @@ add_executable(mw3tests
   src/upgrades/mods/tests/test_pack_library.cpp
   src/upgrades/mods/tests/test_content_report.cpp
   src/upgrades/hud/test_hud_records.cpp
+  src/upgrades/hud/test_hud_startup.cpp
   tests/test_mod_install.cpp
   tests/test_import_folder.cpp
   tests/test_found_worlds.cpp
@@ -874,6 +878,7 @@ if(SDL3_FOUND)
     src/frontend/sdl/sdl_loading.cpp
     src/frontend/sdl/gpu_hud.cpp
     src/frontend/sdl/gpu_hud_menu_sprites.cpp
+    src/frontend/sdl/hud_selection_adapter.cpp
     src/frontend/sdl/sdl_mods.cpp
     src/frontend/sdl/editor_context.cpp
     src/frontend/sdl/editor_forms_imgui.cpp
@@ -1150,6 +1155,7 @@ if(SDL3_FOUND)
       target_compile_options(mw3hud_checks PRIVATE /EHsc)
     endif()
     add_test(NAME mw3hud_checks COMMAND mw3hud_checks)
+    add_test(NAME mw3hud_geometry_checks COMMAND mw3hud_checks --geometry-only)
     if(WIN32 AND NOT CMAKE_VERSION VERSION_LESS 3.21)
       add_custom_command(TARGET mw3hud_checks POST_BUILD
         COMMAND ${CMAKE_COMMAND} -E copy_if_different $<TARGET_RUNTIME_DLLS:mw3hud_checks> $<TARGET_FILE_DIR:mw3hud_checks>
