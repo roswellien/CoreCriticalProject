@@ -356,6 +356,7 @@ add_library(mw3core STATIC
   src/mech3/app_mech.cpp
   src/mech3/app_pocket.cpp
   src/mech3/app_weapons.cpp
+  src/mech3/missile_exhaust.cpp
   src/mech3/app_sensors.cpp
   src/mech3/app_menus.cpp
   src/mech3/mainmenu.cpp
@@ -384,8 +385,10 @@ add_library(mw3core STATIC
   src/upgrades/mods/mod_needs.cpp
   src/upgrades/mods/campaign_entries.cpp
   src/upgrades/mods/content_report.cpp
+  src/upgrades/mods/mod_declaration.cpp
   src/upgrades/hud/hud_records.cpp
   src/upgrades/hud/hud_resolver.cpp
+  src/upgrades/hud/hud_startup.cpp
   src/upgrades/mods/pack_manifest.cpp
   src/upgrades/mods/pack_visuals_selection.cpp
   src/platform/prepared_pack_visuals.cpp
@@ -691,7 +694,7 @@ add_test(NAME mw3log_lines_checks COMMAND mw3log_lines_checks)
 set_tests_properties(mw3log_lines_checks PROPERTIES TIMEOUT 15)
 # RunLog with real pipes: the drain before a fast exit (#521).
 add_executable(mw3run_log_checks tests/test_run_log.cpp src/frontend/sdl/run_log.cpp
-                                 src/frontend/sdl/log_start.cpp)
+                                 src/frontend/sdl/log_start.cpp src/frontend/sdl/restart_parent.cpp)
 target_include_directories(mw3run_log_checks PRIVATE src)
 target_link_libraries(mw3run_log_checks PRIVATE Threads::Threads)
 target_compile_definitions(mw3run_log_checks PRIVATE MW3_TEST_TMP="${CMAKE_CURRENT_BINARY_DIR}/test-tmp")
@@ -700,6 +703,12 @@ if(MSVC)
 endif()
 add_test(NAME mw3run_log_checks COMMAND mw3run_log_checks)
 set_tests_properties(mw3run_log_checks PROPERTIES TIMEOUT 15)
+# A restarted start closes the process it comes from when that one is stuck in its exit (restart_parent.h).
+add_executable(mw3restart_parent_checks tests/test_restart_parent.cpp src/frontend/sdl/restart_parent.cpp)
+target_include_directories(mw3restart_parent_checks PRIVATE src)
+target_compile_definitions(mw3restart_parent_checks PRIVATE MW3_TEST_TMP="${CMAKE_CURRENT_BINARY_DIR}/test-tmp")
+add_test(NAME mw3restart_parent_checks COMMAND mw3restart_parent_checks)
+set_tests_properties(mw3restart_parent_checks PROPERTIES TIMEOUT 60)
 add_executable(mw3derived_cache_checks tests/test_derived_cache.cpp)
 target_include_directories(mw3derived_cache_checks PRIVATE src)
 target_link_libraries(mw3derived_cache_checks PRIVATE Threads::Threads)
@@ -788,6 +797,7 @@ add_executable(mw3tests
   src/upgrades/mods/tests/test_pack_library.cpp
   src/upgrades/mods/tests/test_content_report.cpp
   src/upgrades/hud/test_hud_records.cpp
+  src/upgrades/hud/test_hud_startup.cpp
   tests/test_mod_install.cpp
   tests/test_import_folder.cpp
   tests/test_found_worlds.cpp
@@ -868,6 +878,7 @@ if(SDL3_FOUND)
     src/frontend/sdl/sdl_loading.cpp
     src/frontend/sdl/gpu_hud.cpp
     src/frontend/sdl/gpu_hud_menu_sprites.cpp
+    src/frontend/sdl/hud_selection_adapter.cpp
     src/frontend/sdl/sdl_mods.cpp
     src/frontend/sdl/editor_context.cpp
     src/frontend/sdl/editor_forms_imgui.cpp
@@ -984,6 +995,7 @@ if(SDL3_FOUND)
       src/frontend/sdl/sdl_restart.cpp
       src/frontend/sdl/win_cmdline.cpp
       src/frontend/sdl/run_log.cpp
+      src/frontend/sdl/restart_parent.cpp
       src/frontend/sdl/crash_report.cpp
       src/frontend/sdl/launcher.cpp
       src/frontend/sdl/sdl_update.cpp
@@ -1002,6 +1014,9 @@ if(SDL3_FOUND)
     add_test(NAME mw3_lens_flare_cli
              COMMAND "${CMAKE_COMMAND}" "-DMW3=$<TARGET_FILE:mw3>"
                      -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_lens_flare_cli.cmake")
+    add_test(NAME mw3_sun_test_cli
+             COMMAND "${CMAKE_COMMAND}" "-DMW3=$<TARGET_FILE:mw3>"
+                     -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_sun_test_cli.cmake")
     if(MSVC)
       target_compile_options(mw3text PRIVATE /EHsc)
       target_compile_options(mw3 PRIVATE /EHsc)
@@ -1065,6 +1080,7 @@ if(SDL3_FOUND)
       src/frontend/sdl/launcher.cpp
       src/frontend/sdl/sdl_update.cpp
       src/frontend/sdl/run_log.cpp
+      src/frontend/sdl/restart_parent.cpp
       src/frontend/sdl/crash_report.cpp
     )
     target_link_libraries(mw3launcher PRIVATE mw3text mw3sdl mw3core SDL3::SDL3)
@@ -1114,6 +1130,7 @@ if(SDL3_FOUND)
       src/frontend/sdl/sdl_restart.cpp
       src/frontend/sdl/crash_report.cpp
       src/frontend/sdl/run_log.cpp
+      src/frontend/sdl/restart_parent.cpp
       src/frontend/sdl/win_cmdline.cpp
       tests/test_net_enet.cpp
       tests/test_net_upnp.cpp
@@ -1138,6 +1155,7 @@ if(SDL3_FOUND)
       target_compile_options(mw3hud_checks PRIVATE /EHsc)
     endif()
     add_test(NAME mw3hud_checks COMMAND mw3hud_checks)
+    add_test(NAME mw3hud_geometry_checks COMMAND mw3hud_checks --geometry-only)
     if(WIN32 AND NOT CMAKE_VERSION VERSION_LESS 3.21)
       add_custom_command(TARGET mw3hud_checks POST_BUILD
         COMMAND ${CMAKE_COMMAND} -E copy_if_different $<TARGET_RUNTIME_DLLS:mw3hud_checks> $<TARGET_FILE_DIR:mw3hud_checks>

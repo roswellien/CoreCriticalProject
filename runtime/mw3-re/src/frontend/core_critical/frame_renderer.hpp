@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <vector>
 
 #include "frontend/sdl/sdl_render3d.h"
@@ -97,6 +98,7 @@ StagingTestState staging_state(VulkanFrameRenderer &renderer);
 // True when the lighting the renderer submits equals its configured stock lighting
 // (no mission campaign profile applied).
 bool display_lighting_is_stock(VulkanFrameRenderer &renderer);
+std::optional<std::array<float, 3>> displayed_ground_albedo(VulkanFrameRenderer &renderer);
 // Checks only: the prepared skin cache's decoded-byte budget.
 void set_skin_cache_budget(VulkanFrameRenderer &renderer, std::size_t bytes);
 // Skin texture slots not yet released (queued stale slots and slots without an owner).
@@ -179,6 +181,9 @@ bool is_device_fault_owner(VulkanFrameRenderer &renderer);
 bool device_fault_enabled(VulkanFrameRenderer &renderer);
 bool any_device_fault_owner();
 std::uint64_t scene_render_frame(VulkanFrameRenderer &renderer);
+// #881: skinning palette bones the last scene render uploaded, counting the identity bone at
+// index 0 (the last batch's count when the world is reconstructed).
+std::size_t frame_skin_palette_bones(VulkanFrameRenderer &renderer);
 void free_unused_model_buffers(VulkanFrameRenderer &renderer, std::uint64_t min_age_frames);
 void free_unused_textures(VulkanFrameRenderer &renderer, std::uint64_t min_age_frames);
 // True while a texture the renderer freed waits for a frame to bring its pixels.

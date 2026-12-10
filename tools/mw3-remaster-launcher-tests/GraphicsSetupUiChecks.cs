@@ -16,11 +16,81 @@ static class GraphicsSetupUiChecks
 
     public static void RunControlsUi(string root) => RunWithWpfApp(app => ExecuteControlsUi(app, root));
 
-    public static void RunControlsAndHeadlights(string headlightsRoot, string controlsRoot) => RunWithWpfApp(app =>
+    // The default run's UI checks share one application: a process can create only one.
+    public static void RunControlsHeadlightsAndPackFolder(string headlightsRoot, string controlsRoot,
+        string packFolderRoot) => RunWithWpfApp(app =>
     {
         ExecuteHeadlights(app, headlightsRoot);
         ExecuteControlsUi(app, controlsRoot);
+        PackLibraryChecks.ExecuteFolderUi(packFolderRoot);
+        ExecuteModsLayout(Path.Combine(packFolderRoot, "layout"), null);
     });
+
+    public static void RunModsLayout(string capturePath) => RunWithWpfApp(app =>
+    {
+        var root = Directory.CreateTempSubdirectory("ModsLayout-");
+        try { ExecuteModsLayout(root.FullName, Path.GetFullPath(capturePath)); }
+        finally { root.Delete(recursive: true); }
+    });
+
+    private static void ExecuteModsLayout(string root, string capturePath)
+    {
+        var window = new MainWindow(root)
+        {
+            ShowActivated = false, ShowInTaskbar = false,
+            WindowStartupLocation = WindowStartupLocation.Manual, Left = -10000
+        };
+        // Exercise the real visual tree without startup discovery, networking or setup dialogs.
+        var startup = typeof(MainWindow).GetMethod("MainWindow_Loaded",
+            System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
+        window.Loaded -= (RoutedEventHandler)startup.CreateDelegate(typeof(RoutedEventHandler), window);
+        var view = (Grid)window.FindName("ViewMods");
+        foreach (UIElement sibling in ((Panel)view.Parent).Children)
+            sibling.Visibility = Visibility.Collapsed;
+        view.Visibility = Visibility.Visible;
+        var tab = (RadioButton)window.FindName("TabMods");
+        var tabChecked = typeof(MainWindow).GetMethod("Tab_Checked",
+            System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
+        tab.Checked -= (RoutedEventHandler)tabChecked.CreateDelegate(typeof(RoutedEventHandler), window);
+        tab.IsChecked = true;
+        ((TextBlock)window.FindName("TxtPackFolder")).Text =
+            @"C:\Content packs\" + new string('W', 220);
+        try
+        {
+            window.Show();
+            foreach (var size in new[] { new Size(1080, 720), new Size(window.MinWidth, window.MinHeight) })
+            {
+                window.Width = size.Width;
+                window.Height = size.Height;
+                window.UpdateLayout();
+                var viewBounds = view.TransformToAncestor(window).TransformBounds(new Rect(view.RenderSize));
+                Check(viewBounds.Left >= 0 && viewBounds.Top >= 0 &&
+                    viewBounds.Right <= window.ActualWidth && viewBounds.Bottom <= window.ActualHeight,
+                    $"Mods view overflows the window at {size}: {viewBounds}.");
+                var topBar = (FrameworkElement)view.Children[0];
+                // Keep at least a quarter of the view for packs, including the update controls.
+                Console.WriteLine($"Mods layout {size}: view={view.RenderSize}, top bar={topBar.ActualHeight}");
+                Check(topBar.ActualHeight > 0 && topBar.ActualHeight < view.ActualHeight * 0.75,
+                    $"Mods top bar consumes the pack list at {size}.");
+                foreach (var name in new[] { "ListPacks", "BtnInstallPack", "BtnChangePackFolder" })
+                {
+                    var control = (FrameworkElement)window.FindName(name);
+                    var bounds = control.TransformToAncestor(view).TransformBounds(new Rect(control.RenderSize));
+                    Check(control.IsVisible && bounds.Width > 0 && bounds.Height > 0 &&
+                        bounds.Left >= 0 && bounds.Top >= 0 &&
+                        bounds.Right <= view.ActualWidth + 1 && bounds.Bottom <= view.ActualHeight + 1,
+                        $"{name} is outside the visible Mods view at {size}: {bounds}.");
+                }
+                if (capturePath != null && size == new Size(1080, 720))
+                {
+                    Directory.CreateDirectory(Path.GetDirectoryName(capturePath)!);
+                    Capture(window, capturePath);
+                }
+            }
+        }
+        finally { window.Close(); }
+        Console.WriteLine("Mods WPF layout passed at default and minimum window sizes.");
+    }
 
     private static void RunWithWpfApp(Action<App> body)
     {
@@ -90,6 +160,20 @@ static class GraphicsSetupUiChecks
             Check(unknownRefused, "Unknown saved mech normal map level was saved after another change.");
             mechNormals.SelectedItem = mechNormals.Items.OfType<ComboBoxItem>().Single(item => (string)item.Tag == "normal");
             Check(panel.Read().MechNormalMaps == "normal", "Picking a level did not clear the unknown saved level.");
+            // #895: Missile exhaust defaults on, loads a saved choice and, unlike Headlights,
+            // stays usable without Dynamic Lighting because only its ground glow needs it.
+            var missileExhaust = (CheckBox)panel.FindName("ChkMissileExhaust");
+            panel.Load(new LauncherSettings { DynamicLighting = true, Headlights = true });
+            Check(missileExhaust.IsChecked == true && panel.Read().MissileExhaust, "Missile exhaust must default on.");
+            missileExhaust.IsChecked = false;
+            Check(!panel.Read().MissileExhaust, "Missile exhaust checkbox did not reach graphics preferences.");
+            panel.Load(new LauncherSettings { DynamicLighting = false, MissileExhaust = false });
+            Check(missileExhaust.IsEnabled && missileExhaust.IsChecked == false,
+                "Saved Missile exhaust choice did not load, or the box was disabled without Dynamic Lighting.");
+            missileExhaust.IsChecked = true;
+            Check(missileExhaust.IsEnabled && panel.Read().MissileExhaust,
+                "Missile exhaust could not be turned on without Dynamic Lighting.");
+            panel.Load(new LauncherSettings { DynamicLighting = true, Headlights = true, MechNormalMaps = "normal" });
             var master = (CheckBox)panel.FindName("ChkHeadlights");
             var dynamicLighting = (CheckBox)panel.FindName("ChkDynamicLighting");
             Check(master.IsEnabled && master.IsChecked == true && panel.Read().Headlights,
@@ -393,6 +477,9 @@ static class GraphicsSetupUiChecks
             var app=new App(false);app.InitializeComponent();
             var window=new MainWindow(root){ShowActivated=false,ShowInTaskbar=false,
                 WindowStartupLocation=WindowStartupLocation.Manual,Left=-10000,Top=100,Height=1050};
+            // The setup wizard offers this folder. The data folder itself means "no change";
+            // without it the check would create the real suggested Packs folder on this machine.
+            window.DefaultPackFolder=()=>root;
             var timer=new DispatcherTimer{Interval=TimeSpan.FromMilliseconds(100)};
             var ticks=0;var phase=0;
             timer.Tick+=(_,_)=>{
@@ -459,6 +546,7 @@ static class GraphicsSetupUiChecks
                         next.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
                         if(((Grid)finish.FindName("ReviewStep")).Visibility!=Visibility.Visible || finish.GameDirectory!=null ||
                            !((TextBlock)finish.FindName("ReviewGraphics")).Text.Contains("2560 × 1440") ||
+                           !((TextBlock)finish.FindName("ReviewGraphics")).Text.Contains("Missile exhaust: On") ||
                            ((TextBlock)finish.FindName("ReviewGraphics")).Text.Contains("Sun lens flare:") ||
                            ((TextBlock)finish.FindName("ReviewGraphics")).Text.Contains("Lens flare alpha:") ||
                            !((TextBlock)finish.FindName("ReviewPacks")).Text.Contains("stock content"))

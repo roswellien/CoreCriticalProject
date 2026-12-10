@@ -627,7 +627,23 @@ void check_environment_packs() {
               training_only.mission_sky_glow.empty() &&
               training_only.mission_horizon.empty() &&
               training_only.resources.at("training").count(EnvironmentRole::lighting) == 1,
-          "Training lighting admitted mission ambient overrides");
+          "Legacy Training map presets must still load without mission overrides");
+  {
+    EnvironmentFixture repackaged(folder / "repackaged-training");
+    repackaged.put(
+        "environment/lighting.json",
+        R"({"schema_version":1,"missions":{"t1m1":{"ambient_color":[1,1,1],"ambient_strength":0.4},"t1m2":{"ambient_color":[1,1,1],"ambient_strength":0.5},"t1m3":{"ambient_color":[1,1,1],"ambient_strength":0.6},"t1m4":{"ambient_color":[1,1,1],"ambient_strength":0.7}}})",
+        "MW34-lighting-v1");
+    repackaged.registry["lighting"] = "environment/lighting.json";
+    repackaged.save();
+    const auto selection = load_environment_packs({repackaged.path()});
+    require(selection.mission_ambient.size() == 4 &&
+                selection.mission_ambient.at("t1m1").strength == 0.4f &&
+                selection.mission_ambient.at("t1m2").strength == 0.5f &&
+                selection.mission_ambient.at("t1m3").strength == 0.6f &&
+                selection.mission_ambient.at("t1m4").strength == 0.7f,
+            "Training mission lighting overrides must load");
+  }
   const auto combined = load_environment_packs(
       {training.path(), shared.path(), operation.path()});
   require(combined.regions == std::vector<std::string>(
@@ -746,15 +762,18 @@ void check_environment_packs() {
       env_test_reject([&] { load_environment_packs({bad_lighting.path()}); },
                       "Malformed or out-of-region lighting ambient accepted");
     }
-    EnvironmentFixture bad_training_lighting(folder / "bad-training-lighting");
-    bad_training_lighting.put(
-        "environment/lighting.json",
-        R"({"schema_version":1,"missions":{"t1m1":{}}})", "MW34-lighting-v1");
-    bad_training_lighting.registry["lighting"] = "environment/lighting.json";
-    bad_training_lighting.save();
-    env_test_reject(
-        [&] { load_environment_packs({bad_training_lighting.path()}); },
-        "Training mission lighting override accepted");
+    for (const std::string key : {"t1m5", "t2m1", "c1m1"}) {
+      EnvironmentFixture bad_training_lighting(folder / ("bad-training-" + key));
+      bad_training_lighting.put(
+          "environment/lighting.json",
+          R"({"schema_version":1,"missions":{")" + key + R"(":{}}})",
+          "MW34-lighting-v1");
+      bad_training_lighting.registry["lighting"] = "environment/lighting.json";
+      bad_training_lighting.save();
+      env_test_reject(
+          [&] { load_environment_packs({bad_training_lighting.path()}); },
+          "Invalid Training mission key accepted");
+    }
     EnvironmentFixture bad_op1_lighting(folder / "bad-op1-lighting",
                                         "operation1");
     bad_op1_lighting.put(

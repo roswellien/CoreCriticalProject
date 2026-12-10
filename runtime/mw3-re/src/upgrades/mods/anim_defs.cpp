@@ -19,6 +19,7 @@
 #include "gamez/zclass/list.h"
 #include "gamez/zeffect/zeff_anim_json.h"
 #include "gamez/zmodel/gmod_const.h"
+#include "gamez/zmodel/gmod_draw.h"
 #include "gamez/zutil/zutl_zip.h"
 #include "gamez/zutil/zutl_json.h"
 #include "gamez/zutil/zutl_path.h"
@@ -397,13 +398,20 @@ zcls::Node* load_node_file(const std::string& path, std::string* why) {
   }
   // Every polygon's material within its own list (mechlib's own check).
   bool fit = root != nullptr;
+  bool workspace = true;
   std::vector<zcls::Node*> stack;
   if (root) stack.push_back(root);
   while (fit && !stack.empty()) {
     zcls::Node* n = stack.back();
     stack.pop_back();
-    if (zmod::Model* m = n->model)
+    if (zmod::Model* m = n->model) {
+      // Effect nodes also load directly at runtime, outside complete-mech
+      // inventory. Keep every caller within the native draw/shadow buffers.
+      workspace = m->count(0x14) <= zmod::kModelVerts &&
+                  m->count(0x18) <= zmod::kModelVerts && m->count(0x1c) <= m->count(0x14);
+      if (!workspace) { fit = false; break; }
       for (uint32_t i = 0; i < m->count(0x10) && fit; ++i) fit = m->polygons[i].material_index < lib.materials.size();
+    }
     for (int32_t i = 0; i < n->child_count(); ++i) stack.push_back(n->children[i]);
   }
   if (fit) zcls::mechlib_resolve(lib, root);
@@ -412,7 +420,8 @@ zcls::Node* load_node_file(const std::string& path, std::string* why) {
   if (!root) return *why = "its tree does not read", nullptr;
   if (!fit) {
     zcls::tree_destroy(root);  // its nodes and models freed, off every list
-    return *why = "a polygon names a material its list lacks", nullptr;
+    return *why = workspace ? "a polygon names a material its list lacks"
+                            : "native model exceeds the vertex/normal/morph draw workspace", nullptr;
   }
   return root;
 }

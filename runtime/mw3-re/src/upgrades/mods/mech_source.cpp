@@ -23,6 +23,7 @@
 #include "gamez/zeffect/zeff_anim_json.h"
 #include "gamez/zimage/zimg_library.h"
 #include "gamez/zmodel/gmod_const.h"
+#include "gamez/zmodel/gmod_draw.h"
 #include "gamez/zreader/zreader.h"
 #include "gamez/zsiscript/si_script_json.h"
 #include "gamez/zsound/zsnd.h"
@@ -105,6 +106,22 @@ struct Tree {
             zcls::tree_destroy(root);
     }
 };
+void draw_workspace(zcls::Node *node) {
+    require(node != nullptr, "missing native model root");
+    // HD replacement does not bypass native projected shadows. Both paths
+    // transform the complete model into DrawBuffers' fixed-size workspaces.
+    if (node->model)
+        require(node->model->count(0x14) <= zmod::kModelVerts &&
+                    node->model->count(0x18) <= zmod::kModelVerts &&
+                    node->model->count(0x1c) <= node->model->count(0x14),
+                std::string(node->name()) +
+                    ": native model exceeds the vertex/normal/morph draw workspace");
+    // cls_mechlib_json currently writes morph factor 0 at 0x24, disabling
+    // morphing. Bound morphs against vertices anyway, including effect trees,
+    // so enabling morphing later cannot overrun cam[] or read past vertices.
+    for (int i = 0; i < node->child_count(); ++i)
+        draw_workspace(node->children[i]);
+}
 void inventory(Tree &tree, zcls::Node *node) {
     require(node && node->cls() == 5 && node->data, "rig requires Object3d transforms");
     require(tree.nodes.emplace(node->name(), node).second,
@@ -149,6 +166,7 @@ std::unique_ptr<Tree> model(const fs::path &root, const std::string &path,
     zcls::TreeReader reader;
     require(file.file != nullptr, path + ": cannot create native reader stream");
     result->root = zcls::read_tree(reader, file.file, nullptr);
+    draw_workspace(result->root);
     inventory(*result, result->root);
     return result;
 }
@@ -196,11 +214,13 @@ void rig(const Tree &tree, const std::string &label, bool distant) {
                                         (m[8] * z + m[7] * y) + m[6] * x};
         };
         const auto ankle = inverse_point(calf, inverse_point(thigh, {foot[9], foot[10], foot[11]}));
-        const auto thigh_length = std::hypot(calf[10], calf[11]);
-        const auto calf_length = std::hypot(ankle[1], ankle[2]);
-        require(std::isfinite(thigh_length) && std::isfinite(calf_length) && thigh_length > .001 &&
-                    calf_length > .001,
-                label + ": zero-length leg segments");
+        // Leg::setup sums in float as sqrt(y * y + z * z); hypot's extra range
+        // would admit lengths the solver itself computes differently.
+        const auto thigh_length = std::sqrt(calf[10] * calf[10] + calf[11] * calf[11]);
+        const auto calf_length = std::sqrt(ankle[1] * ankle[1] + ankle[2] * ankle[2]);
+        require(std::isfinite(thigh_length) && std::isfinite(calf_length),
+                label + ": non-finite leg segments");
+        require(thigh_length > .001 && calf_length > .001, label + ": zero-length leg segments");
     }
 }
 void motion(MechAnim &anim, const Nodes &nodes, const std::string &name) {

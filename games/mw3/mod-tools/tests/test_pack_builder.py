@@ -63,15 +63,21 @@ def tree_digest(folder: Path) -> str:
 def copy_source(fixture: Path, parent: Path, strip_written_fields: bool) -> Path:
     """Copy an example pack into a source folder, optionally as an author writes it.
 
-    An author's source pack.json has no `files` or `provides`; the builder writes
-    both. Stripping them gives the copy that form.
+    An author's source pack.json can omit generated sizes, hashes and `provides`,
+    but must retain any per-file format declarations.
     """
     source = parent / fixture.name
     shutil.copytree(fixture, source)
     if strip_written_fields:
         manifest_path = source / "pack.json"
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-        manifest.pop("files", None)
+        formats = {
+            path: {"format": entry["format"]}
+            for path, entry in manifest.pop("files", {}).items()
+            if "format" in entry
+        }
+        if formats:
+            manifest["files"] = formats
         manifest.pop("provides", None)
         manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
     return source
@@ -267,14 +273,66 @@ class PackBuilderTests(unittest.TestCase):
                 # The source folder was never modified.
                 self.assertEqual(tree_digest(source), source_digest)
 
-    def test_author_source_without_files_or_provides_builds_the_same_archive(self) -> None:
+    def test_author_source_without_generated_fields_builds_the_same_archive(self) -> None:
         for fixture in sorted((EXAMPLES / "valid").iterdir()):
             with self.subTest(pack=fixture.name):
                 plain = copy_source(fixture, self.root / "plain", strip_written_fields=False)
                 stripped = copy_source(fixture, self.root / "stripped", strip_written_fields=True)
+                authored = json.loads((stripped / "pack.json").read_text(encoding="utf-8"))
+                self.assertNotIn("provides", authored)
+                for entry in authored.get("files", {}).values():
+                    self.assertEqual(set(entry), {"format"})
                 first = pack_builder.build_pack(plain, self.root / "out-plain")
                 second = pack_builder.build_pack(stripped, self.root / "out-stripped")
                 self.assertEqual(first.read_bytes(), second.read_bytes())
+                extracted = unpack(second, self.root / f"unpacked-{fixture.name}")
+                self.assertEqual(check_pack.check_pack(extracted), [])
+
+    def test_declared_hud_formats_survive_rebuilt_hashes_and_sizes(self) -> None:
+        for name in ("hud-legacy", "hud-named-artwork"):
+            with self.subTest(pack=name):
+                source = copy_source(EXAMPLES / "valid" / name, self.root,
+                                     strip_written_fields=False)
+                manifest_path = source / "pack.json"
+                expected = json.loads(manifest_path.read_text(encoding="utf-8"))
+                stale = json.loads(json.dumps(expected))
+                for entry in stale["files"].values():
+                    entry["sha256"] = "0" * 64
+                    entry["bytes"] = 0
+                manifest_path.write_text(json.dumps(stale), encoding="utf-8")
+                before = tree_digest(source)
+
+                archive = pack_builder.build_pack(source, self.output / name)
+
+                extracted = unpack(archive, self.root / f"unpacked-{name}")
+                actual = json.loads((extracted / "pack.json").read_text(encoding="utf-8"))
+                self.assertEqual(actual["files"], expected["files"])
+                self.assertEqual(check_pack.check_pack(extracted), [])
+                self.assertEqual(tree_digest(source), before)
+
+    def test_named_hud_images_require_explicit_format_declarations(self) -> None:
+        source = copy_source(EXAMPLES / "valid" / "hud-named-artwork", self.root,
+                             strip_written_fields=True)
+        manifest_path = source / "pack.json"
+        declared = json.loads(manifest_path.read_text(encoding="utf-8"))
+        for format_value in (None, "MW3H-v2"):
+            with self.subTest(format=format_value):
+                manifest = json.loads(json.dumps(declared))
+                if format_value is None:
+                    manifest.pop("files")
+                else:
+                    manifest["files"]["ui/compass-frame.rgba"]["format"] = format_value
+                manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+                before = tree_digest(source)
+
+                with self.assertRaises(pack_builder.PackBuildError) as raised:
+                    pack_builder.build_pack(source, self.output)
+
+                self.assertEqual({p.code for p in raised.exception.problems},
+                                 {"hud-resource-invalid"})
+                self.assertIn("declare format MW3H-v1", str(raised.exception))
+                self.assertEqual(written_archives(self.output), [])
+                self.assertEqual(tree_digest(source), before)
 
     def test_building_the_same_source_twice_gives_byte_identical_archives(self) -> None:
         source = copy_source(

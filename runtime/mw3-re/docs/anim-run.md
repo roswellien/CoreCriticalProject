@@ -182,7 +182,8 @@ update (the Direct3D frame's weather tick, after the anims have run) draws
 it once for each rect (0x5a5360, shared with the rain and snow) through
 0x5a53c0 -> 0x558540, the full-screen colour (render-tint.md), then hides
 it. In Direct3D that is the quad drawn in the next frame's scene, under the
-cockpit and the HUD.
+cockpit and the HUD. With the fixed simulation step the port keeps it shown
+until the next step begins instead (fixed-step.md, #950).
 
 Who uses it: the weapons' animations (weapon-effects.md).
 - `impact_missle_mech` / `_ams`: white to orange, alpha 0.85 to 0 in 0.35 s.

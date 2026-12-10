@@ -1,0 +1,286 @@
+[
+  {
+    "name": "v1-wrong-score",
+    "report": {
+      "version": 1,
+      "scenes": [
+        {
+          "id": "c1mp1",
+          "average_fps": 40,
+          "low_1_percent_fps": 30,
+          "p95_ms": 20,
+          "p99_ms": 25
+        },
+        {
+          "id": "c2mp2",
+          "average_fps": 40,
+          "low_1_percent_fps": 30,
+          "p95_ms": 20,
+          "p99_ms": 25
+        },
+        {
+          "id": "c3mp1",
+          "average_fps": 40,
+          "low_1_percent_fps": 30,
+          "p95_ms": 20,
+          "p99_ms": 25
+        },
+        {
+          "id": "c4mp2",
+          "average_fps": 40,
+          "low_1_percent_fps": 30,
+          "p95_ms": 20,
+          "p99_ms": 25
+        }
+      ],
+      "finished": "fixture",
+      "reference_key": "key",
+      "settings_sha256": "same-current-setup",
+      "overall": {},
+      "score": 4000
+    },
+    "expected": [
+      40,
+      30,
+      3500
+    ]
+  },
+  {
+    "name": "v1-wrong-averages",
+    "report": {
+      "version": 1,
+      "scenes": [
+        {
+          "id": "c1mp1",
+          "average_fps": 40,
+          "low_1_percent_fps": 30,
+          "p95_ms": 20,
+          "p99_ms": 25
+        },
+        {
+          "id": "c2mp2",
+          "average_fps": 40,
+          "low_1_percent_fps": 30,
+          "p95_ms": 20,
+          "p99_ms": 25
+        },
+        {
+          "id": "c3mp1",
+          "average_fps": 40,
+          "low_1_percent_fps": 30,
+          "p95_ms": 20,
+          "p99_ms": 25
+        },
+        {
+          "id": "c4mp2",
+          "average_fps": 40,
+          "low_1_percent_fps": 30,
+          "p95_ms": 20,
+          "p99_ms": 25
+        }
+      ],
+      "finished": "fixture",
+      "reference_key": "key",
+      "settings_sha256": "same-current-setup",
+      "overall": {},
+      "average_fps": 90,
+      "average_low_1_percent_fps": 80,
+      "score": 8500
+    },
+    "expected": [
+      40,
+      30,
+      3500
+    ]
+  },
+  {
+    "name": "v1-rounded",
+    "report": {
+      "version": 1,
+      "scenes": [
+        {
+          "id": "c1mp1",
+          "average_fps": 40.004,
+          "low_1_percent_fps": 30.004,
+          "p95_ms": 20,
+          "p99_ms": 25
+        },
+        {
+          "id": "c2mp2",
+          "average_fps": 40.004,
+          "low_1_percent_fps": 30.004,
+          "p95_ms": 20,
+          "p99_ms": 25
+        },
+        {
+          "id": "c3mp1",
+          "average_fps": 40.004,
+          "low_1_percent_fps": 30.004,
+          "p95_ms": 20,
+          "p99_ms": 25
+        },
+        {
+          "id": "c4mp2",
+          "average_fps": 40.004,
+          "low_1_percent_fps": 30.004,
+          "p95_ms": 20,
+          "p99_ms": 25
+        }
+      ],
+      "finished": "fixture",
+      "reference_key": "key",
+      "settings_sha256": "same-current-setup",
+      "overall": {},
+      "average_fps": 40.0,
+      "average_low_1_percent_fps": 30.0,
+      "score": 3500
+    },
+    "expected": [
+      40.004,
+      30.004,
+      3500
+    ]
+  },
+  {
+    "name": "v2-wrong-score",
+    "report": {
+      "version": 2,
+      "scenes": [
+        {
+          "id": "c1mp1",
+          "average_fps": 40,
+          "low_1_percent_fps": 30,
+          "p95_ms": 20,
+          "p99_ms": 25
+        },
+        {
+          "id": "c2mp2",
+          "average_fps": 40,
+          "low_1_percent_fps": 30,
+          "p95_ms": 20,
+          "p99_ms": 25
+        },
+        {
+          "id": "c3mp1",
+          "average_fps": 40,
+          "low_1_percent_fps": 30,
+          "p95_ms": 20,
+          "p99_ms": 25
+        },
+        {
+          "id": "c4mp2",
+          "average_fps": 40,
+          "low_1_percent_fps": 30,
+          "p95_ms": 20,
+          "p99_ms": 25
+        }
+      ],
+      "finished": "fixture",
+      "reference_key": "key",
+      "settings_sha256": "same-current-setup",
+      "overall": {},
+      "score": 4000
+    },
+    "expected": [
+      40,
+      30,
+      3500
+    ]
+  },
+  {
+    "name": "v2-wrong-averages",
+    "report": {
+      "version": 2,
+      "scenes": [
+        {
+          "id": "c1mp1",
+          "average_fps": 40,
+          "low_1_percent_fps": 30,
+          "p95_ms": 20,
+          "p99_ms": 25
+        },
+        {
+          "id": "c2mp2",
+          "average_fps": 40,
+          "low_1_percent_fps": 30,
+          "p95_ms": 20,
+          "p99_ms": 25
+        },
+        {
+          "id": "c3mp1",
+          "average_fps": 40,
+          "low_1_percent_fps": 30,
+          "p95_ms": 20,
+          "p99_ms": 25
+        },
+        {
+          "id": "c4mp2",
+          "average_fps": 40,
+          "low_1_percent_fps": 30,
+          "p95_ms": 20,
+          "p99_ms": 25
+        }
+      ],
+      "finished": "fixture",
+      "reference_key": "key",
+      "settings_sha256": "same-current-setup",
+      "overall": {},
+      "average_fps": 90,
+      "average_low_1_percent_fps": 80,
+      "score": 8500
+    },
+    "expected": [
+      40,
+      30,
+      3500
+    ]
+  },
+  {
+    "name": "v2-rounded",
+    "report": {
+      "version": 2,
+      "scenes": [
+        {
+          "id": "c1mp1",
+          "average_fps": 40.004,
+          "low_1_percent_fps": 30.004,
+          "p95_ms": 20,
+          "p99_ms": 25
+        },
+        {
+          "id": "c2mp2",
+          "average_fps": 40.004,
+          "low_1_percent_fps": 30.004,
+          "p95_ms": 20,
+          "p99_ms": 25
+        },
+        {
+          "id": "c3mp1",
+          "average_fps": 40.004,
+          "low_1_percent_fps": 30.004,
+          "p95_ms": 20,
+          "p99_ms": 25
+        },
+        {
+          "id": "c4mp2",
+          "average_fps": 40.004,
+          "low_1_percent_fps": 30.004,
+          "p95_ms": 20,
+          "p99_ms": 25
+        }
+      ],
+      "finished": "fixture",
+      "reference_key": "key",
+      "settings_sha256": "same-current-setup",
+      "overall": {},
+      "average_fps": 40.0,
+      "average_low_1_percent_fps": 30.0,
+      "score": 3500
+    },
+    "expected": [
+      40.004,
+      30.004,
+      3500
+    ]
+  }
+]

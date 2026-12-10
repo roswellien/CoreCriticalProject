@@ -35,6 +35,14 @@ def rgb(r=255, g=255, b=255):
     return {"r": r, "g": g, "b": b}
 
 
+def native_rotation(w=1, x=0, y=0, z=0):
+    # Motion JSON rotation keys are a format contract, not component names: the
+    # native reader looks up "x", "y", "z", "w" by name and stores them, in that
+    # order, in the slots the sampler reads as w, x, y, z. So a native WXYZ
+    # quaternion goes into the keys x, y, z, w in that order; identity is x=1, w=0.
+    return {"x": w, "y": x, "z": y, "w": z}
+
+
 # name, parent, translation, dimensions. Feet face -z, the native forward axis.
 PARTS = [
     ("hip", None, (0, 5, 0), (2.0, 1.0, 1.3)),
@@ -335,7 +343,7 @@ def main():
                 frames.append(
                     {
                         "translation": xyz(x, y + lift, z),
-                        "rotation": {"x": 0, "y": 0, "z": 0, "w": 1},
+                        "rotation": native_rotation(1, 0, 0, 0),
                     }
                 )
             parts.append({"name": part, "frames": frames})

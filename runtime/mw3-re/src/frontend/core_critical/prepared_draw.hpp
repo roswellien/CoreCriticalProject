@@ -150,8 +150,7 @@ prepare_draw(const PreparedBatchDraw &source,
   const auto camera = matrix_rows(source.camera);
   const auto normal_matrix =
       lighting ? mw34::sun::normal_matrix(source.camera) : camera;
-  const auto &vertices =
-      source.deformed.empty() ? source.batch->vertices : source.deformed;
+  const auto &vertices = source.cpu_vertices();
   const float near_clip = std::max(context.near_z, context.clip_near);
   const auto edge = zmod::render_fog_edge();
   const bool scoped_fog = edge.inverse_range > 0.f;
@@ -164,7 +163,7 @@ prepare_draw(const PreparedBatchDraw &source,
   fog.inverse_altitude = mission_fog.inv_alt;
   fog.edge_start = edge.start;
   fog.edge_inverse_range = edge.inverse_range;
-  bool gpu = source.deformed.empty();
+  bool gpu = source.deformed.empty() && source.donor_world.empty();
   std::vector<PreparedVertex> staged;
   staged.reserve(vertices.size());
   if (statistics)

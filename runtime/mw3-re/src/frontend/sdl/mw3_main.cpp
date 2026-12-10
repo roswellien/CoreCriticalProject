@@ -56,6 +56,7 @@
 //   --cc-vulkan-wsi      experimental Vulkan swapchain on an SDL surface
 //   --cc-aa MODE         off, fxaa, ssaa2 or ssaa4 on the Core Critical backend
 //   --cc-af LEVEL        1, 2, 4, 8 or 16 on the Core Critical backend
+//   --cc-world-scale N   development diagnostic: world resolution per dimension, 50..100 percent
 //   --pick PATH          the MODS screen's IMPORT picker answered with PATH, no dialog (ours)
 //   --save-pick PATH     the MODS screen's EXPORT save box answered with PATH, no dialog (ours)
 //   --reference FILE     the modding reference (docs/modding-reference.md) written to FILE (ours)
@@ -66,6 +67,8 @@
 #include "crt/msvc_rand.h"
 #include "upgrades/mods/content_report.h"
 #include "upgrades/mods/pack_visuals_selection.h"
+#include "upgrades/hud/hud_startup.h"
+#include "frontend/sdl/hud_selection_adapter.h"
 #include "light_invariance.h"
 #include "platform/prepared_visuals.h"
 #include "platform/prepared_skins.h"
@@ -135,6 +138,7 @@
 #include "frontend/sdl/sdl_music.h"
 #include "frontend/sdl/sdl_platform.h"
 #include "frontend/sdl/draw_distance_option.h"
+#include "frontend/sdl/sun_test_option.h"
 #include "frontend/sdl/sdl_sound.h"
 #include "frontend/sdl/sdl_twod_host.h"
 #include "frontend/sdl/sdl_vfw.h"
@@ -276,6 +280,7 @@ struct Args {
   // --original turns all five off for the run whatever it says.
   bool play_original = false;
   sdlfe::HudOptions hud;
+  sdlfe::HudArtworkSelection hud_selection;
   bool hud_mode_given = false, hud_artwork_given = false, hud_text_given = false;
   bool cfg_hud_mode = false;  // mw3.cfg named cc_hud=
   upgrades::Config cfg_upgrades;
@@ -374,8 +379,14 @@ void usage() {
       "    [--cc-environment-pack DIR]... [--cc-environment-packs-explicit]\n"
       "    [--cc-model-materials CHASSIS LOD BWSFM1]...\n"
       "    [--cc-model-normals CHASSIS LOD BWNRM2]... [--cc-lighting off|flat|normal] [--cc-sun AZIMUTH ELEVATION]\n"
+      "    [--cc-sun-test STRENGTH AMBIENT DISC_DEGREES (every outdoor mission; strength 0..4, ambient 0..1, disc 0 or 0.01..10)]\n"
+      "    [--cc-hemisphere on|off] [--cc-hemisphere-gains SKY GROUND (each 0..8)]\n"
+#ifdef MW3_GAME_DIR
+      "    [--cc-display-mode hdr|sdr|auto (lighting capture diagnostic)]\n"
+      "    [--cc-world-scale N (development diagnostic; integer 50..100, default 100)]\n"
+#endif
       "    [--cc-dynamic-lighting 0|1] [--cc-sun-shadows 0|1]\n"
-      "    [--cc-water-detail 0|1] [--cc-cloud-detail 0|1]\n"
+      "    [--cc-water-detail 0|1] [--cc-cloud-detail 0|1] [--cc-missile-exhaust 0|1]\n"
       "    [--cc-effect-lights CATALOG] [--cc-fixture-lights 0|1]\n"
       "    [--cc-mech-headlights STOCK-CATALOG BINDINGS]\n"
       "    [--cc-hud original|core-critical] [--cc-hud-artwork PACK-ROOT]... [--cc-hud-text 0|1]\n"
@@ -392,7 +403,7 @@ void usage() {
       "    [--cc-input FILE] (launcher-exported extended mouse and combo bindings)\n"
       "    [--pack-library DIR] (the library's visuals.txt selects the packs' visuals, first listed wins)\n"
       "    [--launcher-ticks] (load saved IA/MP gameplay ticks at the normal main menu)\n"
-      "    [--content-report --install DIR --write-dir DIR --pack-library DIR] (JSON inventory, then exit)\n"
+      "    [--content-report --install DIR --write-dir DIR --pack-library DIR [--cc-hud original|core-critical] [--entry ID] [--game-mode single|network] [--cc-hud-artwork DIR]...] (JSON inventory, then exit)\n"
       "    [--windowed] [--cc-vulkan | --cc-vulkan-wsi] [--cc-aa MODE] [--cc-af LEVEL] [--original] [--import | --no-import] [--no-launcher] [--debug-camera] [--wide-menus | --no-wide-menus] [--mod NAME]... [--no-mods] [--mods] [--entry ID [--entry-play | --entry-ia | --entry-mission WORLD N [--edit]]] [--entry-pilot NAME] [--open-mods [--mods-entry ID] | --open-ia] [--check-mod DIR] [--check-stock-shares DIR --install STOCK] [--check-mech-source SOURCE --install STOCK] [--mod-report DIR] [--build-anim DIR] [--make-starter mech|weapon|translation|mission|salvage] [--reference FILE] [--editor-guide FILE] [--pick PATH] [--save-pick PATH] [--patch ZIP|DIR] [--vfw-helper EXE | --no-vfw-helper] [--hd-movie NAME PATH]... [--briefing c1m2] [--click N[:M]] [--click-at X,Y@N]... [--mouse-at X,Y@N[c]]... [--then ...] [--click-players X,Y@N/P]... [--click-sessions X,Y@N/S]... [--click-return X,Y@N]... [--walk] [--tap DIK@N[:M]]... [--frames N] [--frame-ms N] [--variable-step] [--step-log FILE] [--frame-times N] [--seed N] [--window WxH] [--nosound] [--hidden] [--verbose]\n"
       "    [--benchmark DEF.json --benchmark-scene ID --benchmark-out DIR]\n"
       "    [--benchmark-strict [--benchmark-strict-capture TICK]]\n"
@@ -705,6 +716,77 @@ bool parse(int argc, char** argv, Args& a) {
     else if (s == "--cc-sun" && next(2)) {
       a.cc_assets.sun_explicit = true;
       a.cc_assets.sun_azimuth = argv[++i], a.cc_assets.sun_elevation = argv[++i];
+    } else if (s == "--cc-sun-test") {
+      if (!next(3) || !sdlfe::parse_sun_test_values({argv[i + 1], argv[i + 2], argv[i + 3]})) {
+        std::fprintf(stderr, "mw3: %s\n", sdlfe::sun_test_usage);
+        return false;
+      }
+      a.cc_assets.sun_test_explicit = true;
+      a.cc_assets.sun_test_strength = argv[++i];
+      a.cc_assets.sun_test_ambient = argv[++i];
+      a.cc_assets.sun_test_disc_degrees = argv[++i];
+    } else if (s == "--cc-display-mode") {
+#ifdef MW3_GAME_DIR
+      const std::string_view value = next(1) ? argv[++i] : "";
+      if (value == "hdr") a.cc_assets.display_mode = sdlfe::DisplayMode::hdr;
+      else if (value == "sdr") a.cc_assets.display_mode = sdlfe::DisplayMode::sdr;
+      else if (value == "auto") a.cc_assets.display_mode = sdlfe::DisplayMode::automatic;
+      else {
+        std::fprintf(stderr, "--cc-display-mode supports hdr, sdr or auto\n");
+        return false;
+      }
+#else
+      std::fprintf(stderr, "--cc-display-mode requires a development build\n");
+      return false;
+#endif
+    } else if (s == "--cc-world-scale") {
+#ifdef MW3_GAME_DIR
+      const std::string_view value = next(1) ? argv[++i] : "";
+      unsigned world_scale_percent = 100;
+      const auto parsed = std::from_chars(value.data(), value.data() + value.size(),
+                                          world_scale_percent);
+      if (parsed.ec != std::errc{} || parsed.ptr != value.data() + value.size() ||
+          world_scale_percent < 50 || world_scale_percent > 100) {
+        std::fprintf(stderr, "--cc-world-scale supports an integer from 50 to 100\n");
+        return false;
+      }
+      a.cc_assets.world_scale_percent = world_scale_percent;
+#else
+      std::fprintf(stderr, "--cc-world-scale requires a development build\n");
+      return false;
+#endif
+    } else if (s == "--cc-hemisphere") {
+      if (!next(1)) {
+        std::fprintf(stderr, "--cc-hemisphere supports on or off\n");
+        return false;
+      }
+      const std::string value = argv[++i];
+      if (value != "on" && value != "off") {
+        std::fprintf(stderr, "--cc-hemisphere supports on or off\n");
+        return false;
+      }
+      a.cc_assets.hemisphere_explicit = true;
+      a.cc_assets.hemisphere = value == "on";
+    } else if (s == "--cc-hemisphere-gains") {
+      if (!next(2)) {
+        std::fprintf(stderr, "--cc-hemisphere-gains takes two numbers from 0 to 8\n");
+        return false;
+      }
+      float gains[2]{};
+      for (float &gain : gains) {
+        const char *value = argv[++i];
+        char *end = nullptr;
+        const double parsed = std::strtod(value, &end);
+        if (end == value || *end != '\0' || !std::isfinite(parsed) ||
+            parsed < 0.0 || parsed > 8.0) {
+          std::fprintf(stderr, "--cc-hemisphere-gains takes two numbers from 0 to 8\n");
+          return false;
+        }
+        gain = static_cast<float>(parsed);
+      }
+      a.cc_assets.hemisphere_gains_explicit = true;
+      a.cc_assets.hemisphere_sky_gain = gains[0];
+      a.cc_assets.hemisphere_ground_gain = gains[1];
     } else if (s == "--cc-dynamic-lighting" && next(1)) {
       const std::string value = argv[++i];
       if (value != "0" && value != "1") {
@@ -737,6 +819,14 @@ bool parse(int argc, char** argv, Args& a) {
       }
       a.cc_assets.water_detail_explicit = true;
       a.cc_assets.water_detail = value == "1";
+    } else if (s == "--cc-missile-exhaust" && next(1)) {
+      const std::string value = argv[++i];
+      if (value != "0" && value != "1") {
+        std::fprintf(stderr, "--cc-missile-exhaust supports 0 or 1\n");
+        return false;
+      }
+      a.cc_assets.missile_exhaust_explicit = true;
+      a.cc_assets.missile_exhaust = value == "1";
     } else if (s == "--cc-cloud-detail" && next(1)) {
       const std::string value = argv[++i];
       if (value != "0" && value != "1") {
@@ -1408,7 +1498,7 @@ int program(int argc, char** argv) {
       return 2;
     }
   }
-  sdlfe::watch_default_hud(a.watch, a.hud_mode_given || a.cfg_hud_mode, &a.hud);  // --replay3d (ours, #289)
+  sdlfe::watch_default_hud(a.watch, a.hud_mode_given || a.cfg_hud_mode, a.pack_library, &a.hud);  // --replay3d (ours, #289)
   // Ours (docs/mods-campaigns-plan.md): a plain start mounts no mods, the main menu plays the original;
   // mw3.cfg's mod= lines are only moved to the campaign entries (entries_migrate), mods mount for --entry
   // (and --mod NAME, for checks and modders).
@@ -1627,6 +1717,21 @@ int program(int argc, char** argv) {
                                           zutl::mounts().mods, a.cc_assets, visual_log,
                                           a.backend != sdlfe::RendererBackend::sdl,
                                           selection.first_lines);
+  if (!a.pack_library.empty() && selection.present) {
+    mech3::HudStartupInput hud_input;
+    hud_input.pack_library = a.pack_library;
+    hud_input.write_dir = a.write_dir;
+    hud_input.selection = selection;
+    hud_input.mode =
+        a.hud.mode == "core-critical" ? mech3::HudMode::core_critical : mech3::HudMode::original;
+    hud_input.mounted_mod_roots = zutl::mounts().mods;
+    hud_input.entry = a.entry.empty() ? "mw3" : a.entry;
+    hud_input.game_mode = (a.net_host || !a.net_join.empty() || a.entry_mp) ? "network" : "single";
+    hud_input.standalone_legacy_inputs = a.hud.artwork;
+    const auto hud_startup = mech3::prepare_hud_startup(hud_input);
+    visual_log.insert(visual_log.end(), hud_startup.log_lines.begin(), hud_startup.log_lines.end());
+    a.hud_selection = sdlfe::build_hud_artwork_selection(hud_startup);
+  }
   platform::prepared::log_pack_visuals(visual_log);
   if (!a.entry.empty()) {  // a saved game records its entry, bases and ticks (upgrades/mods/save_mods.h)
     const std::vector<mech3::CampaignEntry> all = mech3::campaign_entries(a.write_dir);
@@ -2014,7 +2119,7 @@ int run(const Args& a, platform::VideoForWindows* vfw) {
   sound_clock.c = &movie_clock;
   const bool stepped = !a.movie.empty() && a.nosound;
   sdlfe::SdlAlert alert(window.sdl(), a.hidden);
-  sdlfe::SdlScreen2D screen(window.render(), a.hud, window.sdl(), &window.shape());
+  sdlfe::SdlScreen2D screen(window.render(), a.hud, window.sdl(), &window.shape(), a.hud_selection);
   std::unique_ptr<platform::SoundOutput> sound;
   if (a.nosound) {
     auto silent = std::make_unique<platform::SilentSoundOutput>();

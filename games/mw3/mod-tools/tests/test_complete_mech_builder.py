@@ -44,6 +44,85 @@ class CompleteMechBuilderTests(unittest.TestCase):
                 {"large.bin": hashlib.sha256(data).hexdigest()},
             )
 
+    def test_bastion_motion_rotations_use_native_field_order(self):
+        # motion_from_json (si_script_json.cpp) looks up the JSON keys "x", "y", "z"
+        # and "w" by name and writes them, in that order, into the native motion
+        # slots that the sampler reads as w, x, y, z. So identity on disk is x=1, w=0;
+        # see the quaternion paragraph in docs/packs/complete-mech-source.md.
+        fixture = TOOLS.parents[2] / "tests/fixtures/complete-mech"
+        motion = fixture / "payload/mod/zbd/motion"
+        gaits = ("stand", "step", "walk", "trot", "run", "limp")
+        for gait in gaits:
+            path = motion / f"bastion_{gait}.json"
+            data = json.loads(path.read_text(encoding="utf-8"))
+            for part in data["parts"]:
+                for index, frame in enumerate(part["frames"]):
+                    with self.subTest(file=path.name, part=part["name"], frame=index):
+                        rotation = frame["rotation"]
+                        self.assertEqual(set(rotation), {"x", "y", "z", "w"})
+                        native = tuple(rotation[key] for key in ("x", "y", "z", "w"))
+                        # The generator authors every Bastion pose without rotation.
+                        self.assertEqual(native, (1, 0, 0, 0))
+
+    @unittest.skipUnless(
+        os.environ.get("MW3_COMPLETE_RUNTIME") and os.environ.get("MW3_COMPLETE_STOCK"),
+        "requires the built native checker and admitted stock",
+    )
+    def test_native_model_draw_workspace(self):
+        source = self.root / "workspace-source"
+        shutil.copytree(TOOLS.parents[2] / "tests/fixtures/complete-mech", source)
+        runtime = Path(os.environ["MW3_COMPLETE_RUNTIME"])
+        stock = Path(os.environ["MW3_COMPLETE_STOCK"])
+        builder = self.builder()
+        paths = [f"mechlib/mech_bastion{suffix}.flt.json" for suffix in ("", "_1", "_hud")]
+        paths.append("anim/bastion_print.flt.json")
+        for case, relative in enumerate(paths):
+            suffix = str(case)
+            path = source / f"payload/mod/zbd/{relative}"
+            original = path.read_bytes()
+            for field in ("vertices", "normals", "morphs"):
+                with self.subTest(lod=suffix, field=field):
+                    value = json.loads(original)
+                    values = value["models"][0][field]
+                    sample = values[0] if values else {"x": 0, "y": 0, "z": 1}
+                    values.extend([sample] * (1024 - len(values)))
+                    if field == "morphs":
+                        value["models"][0]["vertices"] = [sample] * 1024
+                    path.write_text(json.dumps(value), encoding="utf-8")
+                    # Exact boundary is safe; unused entries still count toward
+                    # the native transform workspace, just as used ones do.
+                    builder.build_complete_mech(
+                        source,
+                        self.root / f"boundary{suffix}-{field}",
+                        native_runtime=runtime,
+                        stock_root=stock,
+                    )
+                    if field == "morphs":
+                        value["models"][0]["vertices"].pop()
+                        path.write_text(json.dumps(value), encoding="utf-8")
+                        with self.assertRaisesRegex(pack_builder.PackBuildError, "draw workspace"):
+                            builder.build_complete_mech(
+                                source,
+                                self.root / f"short{suffix}",
+                                native_runtime=runtime,
+                                stock_root=stock,
+                            )
+                        value["models"][0]["vertices"].append(sample)
+                    values.append(sample)
+                    path.write_text(json.dumps(value), encoding="utf-8")
+                    output = self.root / f"overflow{suffix}-{field}"
+                    try:
+                        with self.assertRaisesRegex(pack_builder.PackBuildError, "draw workspace"):
+                            builder.build_complete_mech(
+                                source,
+                                output,
+                                native_runtime=runtime,
+                                stock_root=stock,
+                            )
+                        self.assertEqual(list(output.glob("*.mw3pack")), [])
+                    finally:
+                        path.write_bytes(original)
+
     @unittest.skipUnless(
         os.environ.get("MW3_COMPLETE_RUNTIME") and os.environ.get("MW3_COMPLETE_STOCK"),
         "requires the built native checker and admitted stock",
@@ -568,6 +647,14 @@ class CompleteMechBuilderTests(unittest.TestCase):
                 ("zero-thigh", "zero-length leg segments"),
                 ("lateral-thigh", "zero-length leg segments"),
                 ("zero-calf", "zero-length leg segments"),
+                # "lateral-calf" leaves the ankle at (1, 0, 0) in the calf frame: an
+                # X-only segment the YZ length refuses. "rotated-lateral-calf" gives
+                # lthigh a Matrix transform holding a half turn about Z, so the ankle
+                # is (0.5, 0, 0) in the calf frame only when inverse_point's rotation
+                # terms are applied; ignoring them would give about (-0.5, 3.8, 0),
+                # which the YZ length would admit.
+                ("lateral-calf", "zero-length leg segments"),
+                ("rotated-lateral-calf", "zero-length leg segments"),
             ):
                 with self.subTest(lod=lod, case=case):
                     tree = json.loads(original)
@@ -590,12 +677,28 @@ class CompleteMechBuilderTests(unittest.TestCase):
                         nodes[indices[parent]]["child_indices"].append(index)
                     elif case == "cycle":
                         foot["child_indices"].append(indices["hip"])
+                    elif case == "rotated-lateral-calf":
+                        # Half turn about Z on lthigh: r00 = r11 = -1, r22 = 1, the
+                        # other rotation entries 0, the r3x entries the translation.
+                        matrix = {
+                            "r00": -1, "r01": 0, "r02": 0,
+                            "r10": 0, "r11": -1, "r12": 0,
+                            "r20": 0, "r21": 0, "r22": 1,
+                            "r30": -1, "r31": -0.6, "r32": 0,
+                        }  # fmt: skip
+                        thigh = nodes[indices["lthigh"]]
+                        thigh["data"]["Object3d"]["transform"] = {"Matrix": matrix}
+                        transform = foot["data"]["Object3d"]["transform"]
+                        transform["RotateTranslateScale"]["translate"] = dict(
+                            zip("xyz", (-1.5, 1.3, 0.2))
+                        )
                     else:
-                        child = foot if case == "zero-calf" else calf
+                        child = foot if case in ("zero-calf", "lateral-calf") else calf
                         position = {
                             "zero-thigh": (0, 0, 0),
                             "lateral-thigh": (1, 0, 0),
                             "zero-calf": (-1, -2.5, 0.2),
+                            "lateral-calf": (0, -2.5, 0.2),
                         }[case]
                         transform = child["data"]["Object3d"]["transform"]
                         transform["RotateTranslateScale"]["translate"] = dict(zip("xyz", position))

@@ -309,7 +309,7 @@ void fixture_trace_prepared(const PreparedBatchDraw& source,int texture) {
   }
   FixtureTraceGeometry geometry;
   if(source.batch && source.texture) {
-    const auto& vertices=source.deformed.empty() ? source.batch->vertices:source.deformed;
+    const auto& vertices=source.cpu_vertices();
     if(vertices.size()>4096*3) geometry.status="prepared_vertex_limit";
     else {
       geometry.status="prepared_batch_original_polygon_unavailable";
@@ -711,7 +711,7 @@ capture_fixture_prepared(const PreparedBatchDraw &source, int texture) {
   const auto key = fixture_visual_key(texture);
   if (!mw34::native_fixtures::match(key))
     return {};
-  const auto &vertices = source.deformed.empty() ? source.batch->vertices : source.deformed;
+  const auto &vertices = source.cpu_vertices();
   if (vertices.size() % 3 || vertices.size() > mw34::native_fixtures::maximum_triangles * 3) {
     fixture_reject("prepared fixture exceeds triangle-list contract");
     return {};
@@ -730,7 +730,8 @@ capture_fixture_prepared(const PreparedBatchDraw &source, int texture) {
   }
   // Prepared batches can carry donor-bone attachment transforms that the
   // native ancestry receipt does not describe. Observe per-view; do not retain.
-  auto receipt=source.deformed.empty() ? fixture_source_receipt(texture, 0xffffffffU, false) : nullptr;
+  auto receipt = source.batch->donor_indices.empty()
+      ? fixture_source_receipt(texture, 0xffffffffU, false) : nullptr;
   return fixture_observation(key, triangles, true, std::move(receipt));
 }
 
@@ -768,6 +769,11 @@ mw34::effects::ObservedLights local_observed_;
 std::vector<mw34::effects::Candidate> local_native_;
 std::vector<mw34::headlights::StockProfile> headlight_catalog_;
 std::vector<mw34::effects::Candidate> headlight_candidates_;
+// Ours (#895): the main world view's rocket nozzles, the frame they were
+// seen, and the ids that keep each body's light steady while it flies.
+std::vector<mw34::missile_exhaust::Nozzle> missile_nozzles_;
+std::uint64_t missile_nozzles_frame_{};
+mw34::missile_exhaust::StableIds missile_light_ids_;
 mw34::headlights::PlayerState headlight_player_;
 unsigned headlight_key_{};
 unsigned headlight_mouse_{};
@@ -780,6 +786,9 @@ std::array<float, 12> local_camera_{};
 bool local_active_{};
 double local_time_{};
 std::uint64_t local_observations_{}, local_native_peak_{}, local_packet_peak_{};
+// Weapon-glow draws left out because a vertex couldn't be placed (#859). Producer thread
+// only, like the counters above; never reset, so each texture warns once per run.
+mw34::effects::SkipReport local_skips_;
 
 void local_lights_load() {
   if (!bridge_config_.effect_lights) {
@@ -1047,9 +1056,27 @@ void local_lights_observe(const TLVertex *vertices, int count,
   std::vector<mw34::effects::Point> points;
   points.reserve(static_cast<size_t>(count));
   for (int i = 0; i < count; ++i) {
-    points.push_back(mw34::effects::reconstruct(
+    mw34::effects::Point point{};
+    const auto failure = mw34::effects::try_reconstruct(
         vertices[i].sx, vertices[i].sy, vertices[i].sz, local_projection_,
-        local_camera_));
+        local_camera_, point);
+    if (failure != mw34::effects::PlaceFailure::none) {
+      // One unplaceable vertex leaves this draw's glow out instead of ending the
+      // game (#859); the warning names the texture so the cause can be found.
+      // Unnamed textures fall back to their handle, so each still warns once.
+      const std::string &name = textures_[state.texture].name;
+      const std::string texture_name =
+          name.empty() ? "handle " + std::to_string(state.texture) : name;
+      // SkipReport already deduplicates; a call-site throttle would lose first warnings.
+      if (local_skips_.first(texture_name))
+        sdlfe::log::line(sdlfe::log::Level::warn, "%s",
+                        mw34::effects::skip_message("weapon-glow", texture_name, i, count,
+                                                   vertices[i].sx, vertices[i].sy,
+                                                   vertices[i].sz, failure)
+                            .c_str());
+      return;
+    }
+    points.push_back(point);
   }
   local_observed_.observe(it->second, points, local_time_);
   ++local_observations_;
@@ -1065,6 +1092,14 @@ void local_lights_attach(vk::Scene &target) {
   std::vector<mw34::effects::Candidate> sources = local_native_;
   auto candidates = local_observed_.candidates(local_time_);
   sources.insert(sources.end(), headlight_candidates_.begin(), headlight_candidates_.end());
+  // Ours (#895): the nearest rocket nozzles, while the world view still
+  // reports them (this frame or the last; a menu or a mission change ends it).
+  if (bridge_config_.missile_exhaust && !missile_nozzles_.empty() &&
+      presented_frames_.load() - missile_nozzles_frame_ <= 1) {
+    const mw34::effects::Point nozzle_eye = {local_camera_[3], local_camera_[7], local_camera_[11]};
+    const auto rockets = mw34::missile_exhaust::nozzle_lights(missile_nozzles_, nozzle_eye);
+    sources.insert(sources.end(), rockets.begin(), rockets.end());
+  }
   // Keep within the ranker's 384-source cap without unsigned wraparound.
   const std::size_t room = sources.size() < 384 ? 384 - sources.size() : 0;
   const auto observed_count = std::min(candidates.size(), room);
@@ -1076,7 +1111,8 @@ void local_lights_attach(vk::Scene &target) {
   // enter the combined result. A full weapon frame leaves no fixture slots.
   if (candidates.size() < mw34::effects::capacity) {
     const auto fixtures = mw34::effects::rank_frame_lights(
-        local_fixture_sources_.candidates(), eye, 64, 16);
+        local_fixture_sources_.candidates(), eye, mw34::effects::capacity,
+        mw34::effects::kWeaponReserve);
     const auto fixture_room = sources.size() < 384 ? 384 - sources.size() : 0;
     const auto count = std::min(std::size_t(fixtures.params[0]), fixture_room);
     for (std::size_t index = 0; index < count; ++index) {
@@ -1087,7 +1123,8 @@ void local_lights_attach(vk::Scene &target) {
       sources.push_back(fixture);
     }
   }
-  target.effect_lights = mw34::effects::rank_frame_lights(sources, eye, 64, 16);
+  target.effect_lights = mw34::effects::rank_frame_lights(
+      sources, eye, mw34::effects::capacity, mw34::effects::kWeaponReserve);
   if (benchmark_run_ && benchmark_run_->armed()) {
     // Use the weapon prefix, so steady fixture lights cannot mask a missing effect.
     benchmark_effects_.lights = std::max(benchmark_effects_.lights,
@@ -1104,10 +1141,12 @@ void local_lights_report() {
   }
   MW3_LOG(
       I,
-      "[LOCAL_LIGHTS] observations=%llu native_peak=%llu packet_peak=%llu\n",
+      "[LOCAL_LIGHTS] observations=%llu native_peak=%llu packet_peak=%llu "
+      "skipped=%llu\n",
       static_cast<unsigned long long>(local_observations_),
       static_cast<unsigned long long>(local_native_peak_),
-      static_cast<unsigned long long>(local_packet_peak_));
+      static_cast<unsigned long long>(local_packet_peak_),
+      static_cast<unsigned long long>(local_skips_.count()));
   MW3_LOG(I, "[NATIVE_FIXTURES] observations=%llu rejected=%llu vehicle_pending=%llu\n",
       (unsigned long long)fixture_observations_, (unsigned long long)fixture_rejections_,
       (unsigned long long)fixture_vehicle_pending_);

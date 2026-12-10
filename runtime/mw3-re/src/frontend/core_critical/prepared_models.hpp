@@ -6,6 +6,8 @@
 #include "renderer/surface_materials.hpp"
 #include "prepared_skin_cache.hpp"
 
+#include "renderer/prepared_skinning.hpp"
+
 #include <optional>
 
 namespace cc_mw3_re {
@@ -20,13 +22,17 @@ struct PreparedBatchDraw {
     const ::platform::prepared::Image *texture{};
     std::shared_ptr<const ::platform::prepared::Textures> texture_owner;
     const ::platform::prepared::NormalImage *normal{};
+    // Skin albedo and normals share one decoded cache allocation.
+    std::shared_ptr<const ::platform::prepared::Textures> normal_owner;
     const ::mw34::materials::SurfaceMaterialRecord *surface_material{};
     std::shared_ptr<const ::mw34::materials::HeightBinding> height_binding;
     ::platform::prepared::Matrix camera{}, world{};
-    // Mixed-bone seams follow the existing CPU visual deformation contract.
-    // Their per-frame vertices are submitted as TL data, never cached as
-    // immutable geometry.
-    std::vector<::platform::prepared::Vertex> deformed;
+    // Legacy rendering and consumers such as emission retain CPU vertices.
+    // GPU callers request matrices without assembling per-frame vertices.
+    mutable std::vector<::platform::prepared::Vertex> deformed;
+    std::vector<::platform::prepared::Matrix> donor_world;
+    const std::vector<::platform::prepared::Vertex> &cpu_vertices() const;
+    std::vector<mw34::skinning::Bone> donor_bones;
 };
 struct PreparedModelDraw {
     bool replace{};
@@ -62,7 +68,9 @@ class PreparedModels {
     const ::platform::prepared::Image *named_texture(const char *name) const;
     PreparedTextureResources
     resources_for_assets(const std::vector<std::string> &source_assets) const;
-    // Also used by a future mission preloader; draw uses the identical cache.
+    // Mission preload and draw share the decoded visual and its ownership.
+    std::shared_ptr<const PreparedSkinVisual>
+    resolve_skin_visual(const std::string &source_asset, int32_t index) const;
     std::shared_ptr<const ::platform::prepared::Textures>
     resolve_skin(const std::string &source_asset, int32_t index) const;
     void clear_skin_cache() const {
@@ -75,7 +83,7 @@ class PreparedModels {
     std::size_t skin_cache_evictions() const { return skin_cache_.evictions(); }
     std::size_t skin_texture_loads() const { return skin_cache_.loads(); }
     PreparedModelDraw draw(const ::platform::ModelDrawContext &context,
-                           bool rigid_only = false, bool lab_preview = false) const;
+                           bool gpu_skinning = false, bool lab_preview = false) const;
     std::optional<::platform::prepared::Matrix>
     donor_headlight_socket(const ::platform::ModelDrawContext &context,
                            const std::string &bone_name,
@@ -92,6 +100,7 @@ class PreparedModels {
         mutable std::set<int32_t> logged_skins;
         std::map<int32_t, std::string> skins;
         std::map<int32_t, std::shared_ptr<const ::platform::prepared::PackFileSet>> skin_sources;
+        std::map<int32_t, std::string> skin_normals;
         mutable std::set<int32_t> failed_skins;
         ::platform::prepared::Mesh mesh;
         ::platform::prepared::Textures textures;

@@ -62,6 +62,16 @@ struct PreparedSkinBinding {
   std::string chassis, lod, path;
   int32_t index{};
 };
+enum class DisplayMode { automatic, hdr, sdr };
+
+// The renderer uses the window's HDR state for lighting compensation. Capture
+// runs can override that decision without changing the presentation format.
+inline bool lighting_uses_hdr(SDL_Window* window, DisplayMode mode) {
+  if (mode != DisplayMode::automatic) return mode == DisplayMode::hdr;
+  return SDL_GetBooleanProperty(SDL_GetWindowProperties(window),
+                                SDL_PROP_WINDOW_HDR_ENABLED_BOOLEAN, false);
+}
+
 struct CoreCriticalAssets {
   std::vector<std::string> environment_packs;
   bool environment_packs_explicit = false;
@@ -84,11 +94,24 @@ struct CoreCriticalAssets {
   std::vector<PreparedSkinBinding> skins;
   std::string skin_catalog;
   bool sun_explicit = false;
+  DisplayMode display_mode = DisplayMode::automatic;
+  // Development builds only (--cc-world-scale): percent of each output dimension
+  // the world is shaded at; 100 keeps the original path.
+  unsigned world_scale_percent = 100;
   std::string lighting = "off", sun_azimuth = "45", sun_elevation = "35";
+  bool hemisphere_explicit = false, hemisphere = true;
+  bool hemisphere_gains_explicit = false;
+  float hemisphere_sky_gain = 1.f, hemisphere_ground_gain = 1.f;
+  bool sun_test_explicit = false;
+  std::string sun_test_strength = "0", sun_test_ambient = "0",
+              sun_test_disc_degrees = "0";
   bool sun_shadows_explicit = false, sun_shadows = false;
   bool dynamic_lighting_explicit = false, dynamic_lighting = false;
   bool water_detail_explicit = false, water_detail = false;
   bool cloud_detail_explicit = false, cloud_detail = false;
+  // Ours (#895): rocket flames, nozzle lights and shaded trails; on unless a
+  // launcher passes --cc-missile-exhaust 0.
+  bool missile_exhaust_explicit = false, missile_exhaust = true;
   bool effect_lights = false, fixture_lights = false, mech_headlights = false;
   std::string effect_light_catalog, stock_headlights, headlight_bindings;
   bool vsync_explicit = false, vsync = true;
@@ -96,9 +119,13 @@ struct CoreCriticalAssets {
   // supports vertical synchronization without requiring a Core Critical Vulkan backend.
   bool empty() const {
     return environment_packs.empty() && !environment_packs_explicit &&
-           !environment && !sun_explicit &&
+           !environment && !sun_explicit && !sun_test_explicit &&
+           display_mode == DisplayMode::automatic &&
+           world_scale_percent == 100 &&
+           !hemisphere_explicit && hemisphere && !hemisphere_gains_explicit &&
+           hemisphere_sky_gain == 1.f && hemisphere_ground_gain == 1.f &&
            !sun_shadows_explicit && !dynamic_lighting_explicit && !water_detail_explicit &&
-           !cloud_detail_explicit && !effect_lights && !fixture_lights &&
+           !cloud_detail_explicit && !missile_exhaust_explicit && !effect_lights && !fixture_lights &&
            !mech_headlights && effect_light_catalog.empty() &&
            stock_headlights.empty() && headlight_bindings.empty() &&
            !render_thread && !pom && pom_quality == 0 && geometry == "legacy" && !geometry_debug_normals &&
@@ -106,7 +133,8 @@ struct CoreCriticalAssets {
            textures.empty() && models.empty() && normals.empty() &&
            materials.empty() && skins.empty() && skin_catalog.empty() &&
            lighting == "off" && sun_azimuth == "45" &&
-           sun_elevation == "35";
+           sun_elevation == "35" && sun_test_strength == "0" &&
+           sun_test_ambient == "0" && sun_test_disc_degrees == "0";
   }
 };
 

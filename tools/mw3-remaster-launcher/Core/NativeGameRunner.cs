@@ -6,6 +6,16 @@ using System.Text.Json;
 namespace MW3RemasterLauncher.Core;
 
 /// <summary>
+/// A launch refused because a game on this launcher's profiles is still running. Thrown by
+/// <see cref="NativeGameRunner.Launch"/>; the message names the running process.
+/// </summary>
+public sealed class GameAlreadyRunningException : InvalidOperationException
+{
+    public GameAlreadyRunningException(IReadOnlyList<int> running)
+        : base(NativeGameRunner.GameAlreadyRunningMessage(running)) { }
+}
+
+/// <summary>
 /// Starts MW3-RE Native with the player's saved settings.
 /// </summary>
 /// <remarks>
@@ -45,8 +55,33 @@ public sealed class NativeGameRunner
     }
 
     public const string ProfileId = "native-preview";
+    /// <summary>
+    /// The MW3-RE games running on this launcher's profiles (NativeGameSession.RunningGames), or none when
+    /// the PC can't be asked: the check is a guard, and a PC where it cannot look still plays.
+    /// </summary>
+    public static IReadOnlyList<int> RunningGamesOrNone(string dataRoot, Action<string>? log)
+    {
+        try
+        {
+            return NativeGameSession.RunningGames(ProfilesRoot(dataRoot));
+        }
+        catch (Exception error) when (error is System.Management.ManagementException or
+            System.Runtime.InteropServices.COMException or UnauthorizedAccessException)
+        {
+            log?.Invoke("Running-game check skipped: " + error.Message);
+            return Array.Empty<int>();
+        }
+    }
+
+    public static string GameAlreadyRunningMessage(IReadOnlyList<int> running) =>
+        "MechWarrior 3 is still running (process " + string.Join(", ", running) + "). Switch to it with Alt+Tab, " +
+        "or close it, before starting another. If it has no window, end mw3.exe with that process number in " +
+        "Task Manager's Details tab.";
+
+    // Every game's save folder, the standard profile's and each modular content profile's (ModProfiles.Launch).
+    public static string ProfilesRoot(string dataRoot) => Path.GetFullPath(Path.Combine(dataRoot, "mw3-re", "profiles"));
     public static string StandardWriteDirectory(string dataRoot) =>
-        Path.GetFullPath(Path.Combine(dataRoot, "mw3-re", "profiles", ProfileId));
+        Path.GetFullPath(Path.Combine(ProfilesRoot(dataRoot), ProfileId));
 
     public ProcessStartInfo ContentReportCommand(string gameDirectory, string packLibrary)
     {
@@ -93,6 +128,13 @@ public sealed class NativeGameRunner
     public long? LastFirstFrameMilliseconds { get; private set; }
     public Task<int>? LastSessionCompletion { get; private set; }
     public bool LastRestartReplacementMissing { get; private set; }
+
+    /// <summary>
+    /// Set while the player chose "Start without packs" at startup. The saved pack folder may
+    /// come back later in that session (a drive is plugged in), but the game must still start
+    /// with stock content, as the launcher shows.
+    /// </summary>
+    public bool PacksOffForSession { get; set; }
 
     public static Mw3ReWindowMode WindowModeForSettings(string savedWindowMode) => savedWindowMode switch
     {
@@ -278,9 +320,9 @@ public sealed class NativeGameRunner
     /// When at least one such pack is installed, the launcher passes --pack-library &lt;folder&gt;
     /// to the native runtime (#646).
     /// </summary>
-    public static bool HasInstalledRuntimePack(string dataRoot, out string modsFolder)
+    public static bool HasInstalledRuntimePack(string packLibraryRoot, out string modsFolder)
     {
-        modsFolder = Path.GetFullPath(Path.Combine(GameCatalog.PackBase(dataRoot, GameCatalog.Mw3), "mods"));
+        modsFolder = PackLibrary.ModsRoot(packLibraryRoot, GameCatalog.Mw3);
         if (!Directory.Exists(modsFolder)) return false;
 
         foreach (var dir in Directory.GetDirectories(modsFolder))
@@ -305,15 +347,25 @@ public sealed class NativeGameRunner
         return false;
     }
 
-    public static IReadOnlyList<string> PackLibraryArguments(string dataRoot)
+    public static IReadOnlyList<string> PackLibraryArguments(string packLibraryRoot)
     {
-        if (HasInstalledRuntimePack(dataRoot, out var folder))
+        if (HasInstalledRuntimePack(packLibraryRoot, out var folder))
             return new[] { "--pack-library", folder };
         return Array.Empty<string>();
     }
 
-    public static IReadOnlyList<string> GameplayLaunchArguments(string dataRoot) =>
-        new[] { "--launcher-ticks" }.Concat(PackLibraryArguments(dataRoot)).ToArray();
+    public static IReadOnlyList<string> GameplayLaunchArguments(string packLibraryRoot) =>
+        new[] { "--launcher-ticks" }.Concat(PackLibraryArguments(packLibraryRoot)).ToArray();
+
+    /// <summary>The pack-library arguments for one launch: none without packs or the folder.</summary>
+    public static IReadOnlyList<string> LaunchPackLibraryArguments(LauncherSettings settings,
+        string dataRoot, bool packsOffForSession)
+    {
+        if (packsOffForSession) return Array.Empty<string>();
+        var packLibrary = PackLibrary.Resolve(settings, dataRoot);
+        if (!packLibrary.IsAvailable) return Array.Empty<string>();
+        return PackLibraryArguments(packLibrary.Root);
+    }
 
     /// <summary>Project saved choices and prepared inputs; the planner applies shadow dependencies.</summary>
     public static Mw3RePlanningOptions PlanningOptionsForSettings(LauncherSettings settings,
@@ -364,7 +416,9 @@ public sealed class NativeGameRunner
                 StockEffectCatalog = contract.FindDeclaredFile("resources/stock-effect-lights.bin"),
                 StockHeadlightCatalog = contract.FindDeclaredFile("resources/stock-headlights.bin"),
                 // An older runtime refuses the unknown flag, so send the level only when declared.
-                MechNormalMaps = contract.SupportsMechNormalMaps ? settings.MechNormalMaps : null
+                MechNormalMaps = contract.SupportsMechNormalMaps ? settings.MechNormalMaps : null,
+                // Same reason: an older runtime would refuse --cc-missile-exhaust.
+                MissileExhaust = contract.SupportsMissileExhaust ? settings.MissileExhaust : null
             }
         };
     }
@@ -373,6 +427,14 @@ public sealed class NativeGameRunner
     public Process Launch(LauncherSettings settings, IEnumerable<string> activeModDirs, Action<string>? log = null,
         IReadOnlyList<string>? extraArguments = null)
     {
+        // Every launch (PLAY, arena matches, replays) comes through here: never a second game beside one the
+        // launcher lost track of, for example after a restart it could not follow (issue 854). Checked before
+        // anything of this launch exists, so a refused launch leaves no session folder.
+        // The check runs before this session's log exists, so a skipped check is captured
+        // here and written through Log once that exists, where it reaches mw3-re.log.
+        string? skippedCheck = null;
+        var running = RunningGamesOrNone(_dataRoot, line => skippedCheck = line);
+        if (running.Count > 0) throw new GameAlreadyRunningException(running);
         var session = Path.Combine(_dataRoot, "sessions", Guid.NewGuid().ToString("N"));
         // Guards the pending-log buffer shared by process reader threads and the launch thread.
         var logLock = new object();
@@ -393,6 +455,7 @@ public sealed class NativeGameRunner
             try { log?.Invoke(line); }
             catch (Exception error) { Debug.WriteLine("Native log callback failed: " + error.Message); }
         }
+        if (skippedCheck != null) Log(skippedCheck);
 
         void PublishLog()
         {
@@ -524,6 +587,8 @@ public sealed class NativeGameRunner
             environments, headlightBindings, uiPacks, skinPacks);
         if (!contract.SupportsMechNormalMaps)
             log("Mech normal maps: this runtime has no strength setting; using its built-in strength.");
+        if (!contract.SupportsMissileExhaust)
+            log("Missile exhaust: this runtime has no exhaust setting; the option is not applied.");
         var indeoCodec = GameInstallation.FindVerifiedIndeoCodec(validation.GameDirectory, _dataRoot);
         var request = Mw3ReLaunchRequest.Create(contract, options, validation.GameDirectory, _dataRoot,
             ProfileId, indeoCodec);
@@ -593,7 +658,7 @@ public sealed class NativeGameRunner
             log("Music pack not used for this launch: " + error.Message);
         }
 
-        var packLibraryArguments = PackLibraryArguments(_dataRoot);
+        var packLibraryArguments = LaunchPackLibraryArguments(settings, _dataRoot, PacksOffForSession);
         argv.Add("--launcher-ticks");
         argv.AddRange(packLibraryArguments);
         if (packLibraryArguments.Count == 2)
