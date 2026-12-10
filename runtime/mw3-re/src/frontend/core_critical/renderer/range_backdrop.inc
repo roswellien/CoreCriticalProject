@@ -150,7 +150,7 @@ bool copy_zoom_backdrop(const Scene &scene, bool upload) {
         return false;
     // The zoom window belongs to the same internal-resolution world image.
     // Promoting here would end the reduced phase before its scene is drawn.
-    const bool copy_reduced_world = !legacy_world_reconstruction_for_test_ &&
+    const bool copy_reduced_world =
         reduced_world_phase_ == ReducedWorldPhase::world && reduced_world_active;
     if (!copy_reduced_world)
         select_world_target(false, false);
@@ -262,7 +262,7 @@ void capture_range_backdrops(Scene &original, bool upload, bool readback) {
         return;
     // Capture the main sky at the size render_scene will use, so the world
     // and the zoom window that copies from it share one set of backdrops.
-    if (!legacy_world_reconstruction_for_test_ && worldColor.image &&
+    if (worldColor.image &&
         reduced_world_phase_ == ReducedWorldPhase::world && !readback &&
         (leading_full_clear(original) & 1)) {
         quality_world_dirty = false;

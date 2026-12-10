@@ -472,18 +472,18 @@ void check_radial_world_visibility() {
         // reports the dedicated seam or depth-edge failure before broader coverage checks.
         require(sample(1530, 0, Sample::zoom) == width * height / 4, "Zoom scissor lost coverage");
         for (float angle : {0.f, .7f}) {
-            const unsigned world_coverage = sample(1150, angle);
+            const unsigned near_coverage = sample(1150, angle);
             if (!explicit_output_size)
-                require(world_coverage == width * height && renderer.reduced_world_scenes > 0 &&
+                require(near_coverage == width * height && renderer.reduced_world_scenes > 0 &&
                         renderer.world_phase_promotions > 0,
                         "Reduced world resolution needed an explicit output resolution");
-            require(world_coverage == width * height, "Near terrain lost radial coverage");
+            require(near_coverage == width * height, "Near terrain lost radial coverage");
             const unsigned tinted_coverage = sample(1150, angle, Sample::tinted);
-            require(tinted_coverage > 0 && tinted_coverage == world_coverage,
+            require(tinted_coverage > 0 && tinted_coverage == near_coverage,
                     "Tinted draw lost radial coverage");
             const unsigned diffuse_alpha_coverage =
                 sample(1150, angle, Sample::tinted_textured_diffuse_alpha);
-            require(diffuse_alpha_coverage == world_coverage,
+            require(diffuse_alpha_coverage == near_coverage,
                     "Textured tinted draw without texture alpha lost coverage");
             const unsigned textured_coverage = sample(1150, angle, Sample::tinted_textured);
             if (scale == 100)
@@ -492,7 +492,7 @@ void check_radial_world_visibility() {
             // cutout boundary, times the boundary length measured at output resolution.
             const unsigned cutout_limit = scale == 100 ? 0 :
                 2 * 2 * reference_cutout_boundary_length[angle_index];
-            require(textured_coverage > 0 && textured_coverage < world_coverage &&
+            require(textured_coverage > 0 && textured_coverage < near_coverage &&
                     std::abs(int(textured_coverage) - int(reference_textured_coverage[angle_index])) <=
                         int(cutout_limit),
                     "Textured tinted draw changed depth coverage beyond its cutout boundary limit");
