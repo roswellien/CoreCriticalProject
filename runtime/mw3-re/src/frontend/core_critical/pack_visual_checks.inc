@@ -1109,7 +1109,8 @@ static void check_pack_visuals(const std::string &rework_case = "") {
     const Json registry{{"registry", "registry.json"}};
     const Json cockpit_files{
         {"mesh", "registry.json"}, {"textures", "registry.json"}, {"marks", "registry.json"}};
-    const Json cockpit{{"kind", "cockpit"}, {"target", "mech-model:thor"}, {"files", cockpit_files}};
+    const Json cockpit{
+        {"kind", "cockpit"}, {"target", "mech-model:thor"}, {"files", cockpit_files}};
     write_pack("deferred",
                Json::array({{{"kind", "environment"}, {"target", "world:c1"}, {"files", registry}},
                             {{"kind", "ui"}, {"target", "game:mw3"}, {"files", registry}},
