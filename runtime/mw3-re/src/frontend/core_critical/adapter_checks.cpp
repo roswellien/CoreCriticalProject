@@ -4589,7 +4589,8 @@ void check_hemisphere_display_ambient() {
 }
 
 void check_hemisphere_uniform_layout() {
-  require(sizeof(mw34::sun::Uniform) == 1072 &&
+  require(sizeof(mw34::sun::Uniform) == 1088 &&
+              offsetof(mw34::sun::Uniform, skin) == 1072 &&
               offsetof(mw34::sun::Uniform, hemisphere) == 1056,
           "Hemisphere ground fill must append one std140 vec4 to the sun uniform");
   std::fprintf(stderr, "check_hemisphere_uniform_layout: passed\n");

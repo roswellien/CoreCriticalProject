@@ -647,6 +647,14 @@ class CompleteMechBuilderTests(unittest.TestCase):
                 ("zero-thigh", "zero-length leg segments"),
                 ("lateral-thigh", "zero-length leg segments"),
                 ("zero-calf", "zero-length leg segments"),
+                # "lateral-calf" leaves the ankle at (1, 0, 0) in the calf frame: an
+                # X-only segment the YZ length refuses. "rotated-lateral-calf" gives
+                # lthigh a Matrix transform holding a half turn about Z, so the ankle
+                # is (0.5, 0, 0) in the calf frame only when inverse_point's rotation
+                # terms are applied; ignoring them would give about (-0.5, 3.8, 0),
+                # which the YZ length would admit.
+                ("lateral-calf", "zero-length leg segments"),
+                ("rotated-lateral-calf", "zero-length leg segments"),
             ):
                 with self.subTest(lod=lod, case=case):
                     tree = json.loads(original)
@@ -669,12 +677,28 @@ class CompleteMechBuilderTests(unittest.TestCase):
                         nodes[indices[parent]]["child_indices"].append(index)
                     elif case == "cycle":
                         foot["child_indices"].append(indices["hip"])
+                    elif case == "rotated-lateral-calf":
+                        # Half turn about Z on lthigh: r00 = r11 = -1, r22 = 1, the
+                        # other rotation entries 0, the r3x entries the translation.
+                        matrix = {
+                            "r00": -1, "r01": 0, "r02": 0,
+                            "r10": 0, "r11": -1, "r12": 0,
+                            "r20": 0, "r21": 0, "r22": 1,
+                            "r30": -1, "r31": -0.6, "r32": 0,
+                        }  # fmt: skip
+                        thigh = nodes[indices["lthigh"]]
+                        thigh["data"]["Object3d"]["transform"] = {"Matrix": matrix}
+                        transform = foot["data"]["Object3d"]["transform"]
+                        transform["RotateTranslateScale"]["translate"] = dict(
+                            zip("xyz", (-1.5, 1.3, 0.2))
+                        )
                     else:
-                        child = foot if case == "zero-calf" else calf
+                        child = foot if case in ("zero-calf", "lateral-calf") else calf
                         position = {
                             "zero-thigh": (0, 0, 0),
                             "lateral-thigh": (1, 0, 0),
                             "zero-calf": (-1, -2.5, 0.2),
+                            "lateral-calf": (0, -2.5, 0.2),
                         }[case]
                         transform = child["data"]["Object3d"]["transform"]
                         transform["RotateTranslateScale"]["translate"] = dict(zip("xyz", position))

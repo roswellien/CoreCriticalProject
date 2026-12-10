@@ -309,7 +309,7 @@ void fixture_trace_prepared(const PreparedBatchDraw& source,int texture) {
   }
   FixtureTraceGeometry geometry;
   if(source.batch && source.texture) {
-    const auto& vertices=source.deformed.empty() ? source.batch->vertices:source.deformed;
+    const auto& vertices=source.cpu_vertices();
     if(vertices.size()>4096*3) geometry.status="prepared_vertex_limit";
     else {
       geometry.status="prepared_batch_original_polygon_unavailable";
@@ -711,7 +711,7 @@ capture_fixture_prepared(const PreparedBatchDraw &source, int texture) {
   const auto key = fixture_visual_key(texture);
   if (!mw34::native_fixtures::match(key))
     return {};
-  const auto &vertices = source.deformed.empty() ? source.batch->vertices : source.deformed;
+  const auto &vertices = source.cpu_vertices();
   if (vertices.size() % 3 || vertices.size() > mw34::native_fixtures::maximum_triangles * 3) {
     fixture_reject("prepared fixture exceeds triangle-list contract");
     return {};
@@ -730,7 +730,8 @@ capture_fixture_prepared(const PreparedBatchDraw &source, int texture) {
   }
   // Prepared batches can carry donor-bone attachment transforms that the
   // native ancestry receipt does not describe. Observe per-view; do not retain.
-  auto receipt=source.deformed.empty() ? fixture_source_receipt(texture, 0xffffffffU, false) : nullptr;
+  auto receipt = source.batch->donor_indices.empty()
+      ? fixture_source_receipt(texture, 0xffffffffU, false) : nullptr;
   return fixture_observation(key, triangles, true, std::move(receipt));
 }
 
