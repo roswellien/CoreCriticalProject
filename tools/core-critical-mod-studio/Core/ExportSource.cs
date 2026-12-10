@@ -91,9 +91,9 @@ public sealed class ExportSource
             var original = Path.Combine(selected.Directory, overlay.Artifact.Path);
             var destination = Path.Combine(payload, overlay.Destination);
             RequireUnlinkedPath(original);
-            RequireUnlinkedPath(destination, allowMissing: true, exactCase: true);
+            RequireUnlinkedPath(destination, allowMissing: true, exactCaseRoot: payload);
             var parent = Path.GetDirectoryName(destination)!;
-            RequireUnlinkedPath(parent, allowMissing: true, exactCase: true);
+            RequireUnlinkedPath(parent, allowMissing: true, exactCaseRoot: payload);
             System.IO.Directory.CreateDirectory(parent);
             RequireUnlinkedPath(parent);
             // Read verified bytes once, rather than allowing a second file read to choose
@@ -102,7 +102,7 @@ public sealed class ExportSource
             if (bytes.LongLength != overlay.Artifact.Bytes
                 || !Hash(bytes).Equals(overlay.Artifact.Sha256, StringComparison.OrdinalIgnoreCase))
                 throw new InvalidDataException("The converted artifact changed before overlay.");
-            RequireUnlinkedPath(destination, allowMissing: true, exactCase: true);
+            RequireUnlinkedPath(destination, allowMissing: true, exactCaseRoot: payload);
             File.WriteAllBytes(destination, bytes);
             RequireUnlinkedPath(destination);
             if (HashFile(destination) != Hash(bytes))
@@ -180,7 +180,7 @@ public sealed class ExportSource
         var path = Path.Combine(payload, relative);
         if (!AtOrInside(path, payload))
             throw new InvalidDataException("An overlay destination leaves the payload.");
-        RequireUnlinkedPath(path, allowMissing: true, exactCase: true);
+        RequireUnlinkedPath(path, allowMissing: true, exactCaseRoot: payload);
         if (System.IO.Directory.Exists(path))
             throw new InvalidDataException($"Overlay '{relative}' is an existing directory.");
         var parent = Path.GetDirectoryName(path)!;
@@ -220,8 +220,14 @@ public sealed class ExportSource
                 StringComparison.OrdinalIgnoreCase);
     }
 
+    /// <summary>
+    /// Refuses a reparse point at the path or any ancestor. With <paramref name="exactCaseRoot"/>,
+    /// every name below that root must also match the disk's spelling exactly; the root and its
+    /// ancestors are not compared, since the project folder may be spelled with any case or as an
+    /// 8.3 short name and listing every ancestor can be denied.
+    /// </summary>
     internal static void RequireUnlinkedPath(
-        string path, bool allowMissing = false, bool exactCase = false)
+        string path, bool allowMissing = false, string? exactCaseRoot = null)
     {
         var fullPath = Path.GetFullPath(path);
         var current = Path.GetPathRoot(fullPath)!;
@@ -238,7 +244,7 @@ public sealed class ExportSource
             if (index == parts.Length) return;
             if (!attributes.HasFlag(FileAttributes.Directory))
                 throw new InvalidDataException($"Expected a directory at '{current}'.");
-            if (exactCase)
+            if (exactCaseRoot is not null && AtOrInside(current, exactCaseRoot))
             {
                 var requestedName = parts[index];
                 var matches = System.IO.Directory.EnumerateFileSystemEntries(

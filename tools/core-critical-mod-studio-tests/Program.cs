@@ -2263,6 +2263,20 @@ async Task ExportSourceMapping()
     // Role existence belongs to builder admission; staging preserves the missing role verbatim.
     Require(File.ReadAllText(Path.Combine(missingStage.Source, "payload", "pack.json"))
         .Contains("visuals/lod0.bwnrm", StringComparison.Ordinal), "Staging removed a missing normal role.");
+
+    // A project folder spelled with different case (a typed path, or an 8.3 short name) is the
+    // same folder on Windows. Exact-case overlay checks apply inside payload/, not to its ancestors.
+    var spelled = await ExportFixture("export-folder-spelling");
+    var respelledFolder = spelled.Project.Folder.ToUpperInvariant();
+    Require(respelledFolder != spelled.Project.Folder, "The respelled fixture folder must differ in case.");
+    var respelled = MechProject.Open(respelledFolder);
+    var respelledRuns = new ConversionRuns(respelled, new BridgeClient("bridge.py",
+            (_, _, _) => throw new InvalidOperationException("Staging must not convert.")),
+        new ModStudioSettings(Path.Combine(spelled.Project.Folder, "machine-settings.json")));
+    var respelledStage = new ExportSource(respelled, respelledRuns, ExportTime).Stage(spelled.Stock);
+    Require(Sha256Hex(File.ReadAllBytes(Path.Combine(respelledStage.Source, "payload", "visuals", "lod0.bwmesh")))
+        == respelledRuns.NewestSuccessful!.Report.Lods[0].BwMesh.Sha256,
+        "A differently spelled project folder did not stage its converted LOD.");
 }
 
 async Task ExportDestinationRefusals()
