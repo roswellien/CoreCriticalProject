@@ -11,6 +11,7 @@ import http.server
 import json
 import os
 import socket
+import struct
 import subprocess
 import sys
 import webbrowser
@@ -34,6 +35,7 @@ import zipfile
 from editor.core.map_pack import MapPackProject, MapPackBuilder, pack_directory
 from editor.core.campaign import CampaignProject, CampaignBuilder, campaign_directory
 from editor.core.content_authoring import ContentAuthoring, ContentToolError, configure_content, templates
+from editor.core.mech_emission import read_emission_request
 from editor.config import (
     game_directory,
     is_game_installed,
@@ -75,6 +77,9 @@ class StudioRequestHandler(http.server.SimpleHTTPRequestHandler):
         if not self.check_local_request():
             self.drain_body_safely()
             return
+        if self.path in ("/api/emission/import", "/api/emission/export"):
+            self.handle_emission()
+            return
         if (
             self.headers.get("Content-Type", "").split(";", 1)[0].strip().lower()
             != "application/json"
@@ -100,6 +105,33 @@ class StudioRequestHandler(http.server.SimpleHTTPRequestHandler):
             self.handle_content()
         else:
             self.send_error(404, "Endpoint not found")
+
+    def handle_emission(self):
+        if self.headers.get("Content-Type") != "application/octet-stream":
+            self.send_error(415, "Use application/octet-stream")
+            return
+        previous_timeout = self.connection.gettimeout()
+        self.connection.settimeout(30)
+        try:
+            if self.headers.get("Transfer-Encoding"):
+                raise ValueError("Transfer-Encoding is not supported.")
+            importing = self.path.endswith("/import")
+            result = read_emission_request(
+                self.rfile, int(self.headers.get("Content-Length", "0")), importing
+            )
+        except (ValueError, TypeError, KeyError, OverflowError, OSError, ImportError, struct.error) as error:
+            self.send_json_response(400, {"message": str(error)})
+            return
+        finally:
+            self.connection.settimeout(previous_timeout)
+        if importing:
+            self.send_json_response(200, {"records": result})
+            return
+        self.send_response(200)
+        self.send_header("Content-Type", "application/zip")
+        self.send_header("Content-Length", str(len(result)))
+        self.end_headers()
+        self.wfile.write(result)
 
     def handle_content(self):
         """Route native content operations without compiling catalogue semantics here."""

@@ -28,6 +28,24 @@ or via Python directly:
 & ".venv-mod-tools/Scripts/python.exe" games/mw3/mod-tools/run_editor.py --operation c1 --mission c1m1
 ```
 
+## Author mech emission
+
+Open **Mech emission** from Mod Studio. For each LOD, load its prepared
+`.bwmesh` and matching `.bwtex`. Choose a rigid batch, drag rectangles on its
+texture, and set the brightness. Use **Place light** to pick a point on that
+batch in the 3D view, then adjust its local position, color, radius, and
+intensity. The **Glow** and **Light spill** switches let you inspect each
+effect separately. The browser approximates the game's lighting and shows
+spill for the selected batch.
+
+To revise an existing effect, use **Import emission** with the matching
+`.emission` file. **Export both LODs** saves a ZIP containing
+`visuals/close.emission`, `visuals/distance.emission`, and the corresponding
+entries for your `pack.json`. Copy the sidecars into the pack source and merge
+the `emission` file reference into each existing LOD's `files` object.
+The pack builder can regenerate file sizes and hashes. The game needs an
+emission-capable launcher and runtime.
+
 ## Running the Automated Test Suite
 
 The browser-based 3D Map Studio is an additional prototype, launched with
