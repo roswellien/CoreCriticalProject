@@ -8,7 +8,7 @@ No file here comes from the game. Each pack is an unpacked folder: what a `.mw3p
 archive holds once extracted.
 
 - `valid/`: one pack of each shape. `gameplay-only`, `visuals-only`,
-  `gameplay-and-visuals`, `hud-legacy` and `hud-named-artwork`.
+  `gameplay-and-visuals`, `hud-legacy`, `hud-named-artwork` and `cockpit-binding`.
 - `broken/`: one pack per rule. Each folder is named for the problem code it must
   produce — with a suffix when one code has more than one example, as
   `manifest-invalid-nan` — and breaks that rule only.
