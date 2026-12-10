@@ -423,6 +423,12 @@ void definition_shapes(zrdr::Node *tree) {
         }
     }
 }
+enum class WeaponUse { fitted, burst_projectile };
+
+bool has_lab_mass(const WeaponLab &lab) {
+    return lab.weight[0] > 0 || lab.weight[1] > 0;
+}
+
 struct Context {
     fs::path payload, root;
     std::string roster, model_name;
@@ -605,6 +611,21 @@ struct Context {
              found ? "explicit stock service"
                    : "intentionally absent stock WAV (optional native sound)");
     }
+    void projectile_model_animation(const std::string &name) {
+        const auto normalized = content_io::lower(name);
+        const auto key = "model-animation/" + normalized;
+        if (!absent_services.count(key)) {
+            service("effect", name);
+            return;
+        }
+        // The native flyout attaches its tracer model when MODEL_ANIMATION is null.
+        // Absence differs from an authored stock animation with missing node resources.
+        require(!stock_effects.empty(), "no admitted stock worlds");
+        require(!stock_effect_names.count(normalized),
+                "stock projectile model animation is present " + name);
+        used_services.insert(key);
+        note("model animation", name, "intentionally absent stock flyout animation");
+    }
     std::shared_ptr<zrdr::Node> stock_reader(const char *name) {
         StockReadScope scope(stocks);
         auto saved = std::move(zrdr::state());
@@ -684,10 +705,16 @@ struct Context {
                 stock_images.insert(content_io::lower(bank.library.entries[i].name));
         }
     }
-    void weapon(const std::string &name) {
+    void weapon(const std::string &name, WeaponUse use = WeaponUse::fitted) {
         const auto key = content_io::lower(name);
-        if (weapons.count(key))
+        const auto require_fitted_mass = [&](const WeaponLab &lab) {
+            require(use == WeaponUse::burst_projectile || has_lab_mass(lab),
+                    "stock weapon has no native lab mass " + name);
+        };
+        if (const auto found = weapons.find(key); found != weapons.end()) {
+            require_fitted_mass(found->second);
             return;
+        }
         auto reader = stock_reader("zbd/weapons.zrd");
         auto *list = zrdr::find(reader.get(), "BALLISTICS");
         require(list && list->type == zrdr::List, "stock weapon reader is missing BALLISTICS");
@@ -731,7 +758,10 @@ struct Context {
         // observations, never simulated API success or resources used in play.
         zwep::Effect effect;
         zwep::read_effect(body, &effect, "FIRE");
-        zwep::read_effect(body, &effect, "FLYOUT");
+        zwep::read_effect(body, &effect, "FLYOUT", [](const char *value) -> void * {
+            dependency_sink->emplace_back("model-animation", value);
+            return nullptr;
+        });
         if (auto *impact = zrdr::find(body, "IMPACT"))
             for (const auto &soil : zmod::soil_names())
                 zwep::read_effect(impact, &effect, soil.c_str());
@@ -744,8 +774,7 @@ struct Context {
             lab.slots[i] = type.lab[i].slots;
         }
         lab.ammo_weight = type.tons_per_round;
-        require(lab.weight[0] > 0 || lab.weight[1] > 0,
-                "stock weapon has no native lab mass " + name);
+        require_fitted_mass(lab);
         weapons.emplace(key, lab);
         for (const auto &[kind, target] : dependencies)
             note("weapon reference", target, "native " + kind + " lookup (validation follows)");
@@ -753,10 +782,13 @@ struct Context {
         for (const auto &[kind, target] : dependencies) {
             require(kind != "procedural-effect",
                     "complete v1 cannot validate procedural weapon effect " + target);
-            service(kind, target);
+            if (kind == "model-animation")
+                projectile_model_animation(target);
+            else
+                service(kind, target);
         }
         if (const char *burst = zrdr::get_string(zrdr::find(body, "BURST"), "wep"))
-            weapon(burst);
+            weapon(burst, WeaponUse::burst_projectile);
         if (const char *strike = zrdr::get_string(body, "U_DESIGNATE_AIRSTRIKE"))
             weapon(strike);
     }
@@ -870,6 +902,24 @@ void visuals(Context &c, const Json &manifest, const Tree &close, const Tree &di
 }
 } // namespace
 
+void mech_source_detail::check_stock_weapon_closure(
+    const std::vector<std::string> &stock_roots, const std::vector<std::string> &services,
+    const std::vector<std::string> &fitted, const StockWeaponFixture &fixture) {
+    std::vector<std::string> notes;
+    Context context;
+    context.notes = &notes;
+    context.stocks = stock_roots;
+    context.services.insert(services.begin(), services.end());
+    context.absent_services.insert(fixture.absent_services.begin(), fixture.absent_services.end());
+    context.services.insert(fixture.absent_services.begin(), fixture.absent_services.end());
+    context.stock_nodes["fixture"].insert(fixture.world_nodes.begin(), fixture.world_nodes.end());
+    context.stock_effect_names.insert(fixture.animation_names.begin(), fixture.animation_names.end());
+    context.stock_effects.try_emplace("fixture");
+    for (const auto &name : fitted)
+        context.weapon(name);
+    require(context.used_services == context.services, "unused/untraversed stock service declaration");
+}
+
 std::string check_mech_source(const fs::path &source, const std::vector<std::string> &stocks,
                               std::vector<std::string> *notes) {
     // This function is an isolated CLI tool, not callable during a running
@@ -968,12 +1018,16 @@ std::string check_mech_source(const fs::path &source, const std::vector<std::str
                         name.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789_.-") ==
                             std::string::npos,
                     "unsafe stock service name");
-            require(kind == "sound" || kind == "effect" || kind == "node" || kind == "weapon",
+            require(kind == "sound" || kind == "effect" || kind == "node" || kind == "weapon" ||
+                        kind == "model-animation",
                     "unsupported stock service kind");
             require(c.services.insert(kind + "/" + name).second, "duplicate stock service");
             const auto origin = identifier(entry["source"]);
-            require(origin == "stock" || (origin == "absent" && kind == "sound"),
-                    "only optional native sounds may be intentionally absent");
+            if (kind == "model-animation")
+                require(origin == "absent", "model-animation must declare an absent stock flyout");
+            else
+                require(origin == "stock" || (origin == "absent" && kind == "sound"),
+                        "only optional native sounds or flyout model animations may be absent");
             if (origin == "absent")
                 c.absent_services.insert(kind + "/" + name);
         }
@@ -1149,7 +1203,9 @@ std::string check_mech_source(const fs::path &source, const std::vector<std::str
         lab_values = &c.weapons;
         set_weapon_lab([](const char *name) -> const WeaponLab * {
             const auto found = lab_values->find(content_io::lower(name));
-            return found == lab_values->end() ? nullptr : &found->second;
+            if (found == lab_values->end() || !has_lab_mass(found->second))
+                return nullptr;
+            return &found->second;
         });
         for (auto *config : dfn.configs->configs) {
             config->recount();

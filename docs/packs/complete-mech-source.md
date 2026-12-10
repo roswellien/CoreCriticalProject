@@ -28,7 +28,7 @@ The [recipe schema](schemas/mech-source-v1.schema.json) is closed. Required fiel
 | `version` | Integer `1`. |
 | `roster` | One new `mech=` roster in the payload's own `mod.txt`. |
 | `model` | That row's new model identity, independently named from the roster. |
-| `stock_services` | Exact existing common native `sound`, `effect`, `node` and `weapon` dependencies, each with `name` and `source`. |
+| `stock_services` | Exact common native `sound`, `effect`, `node` and `weapon` dependencies, plus explicit `model-animation` omissions, each with `name` and `source`. |
 | `soils` | All eleven slots, independently for `sound` and footprint `effect`, each with `source: own`, `stock` or `absent`. |
 
 The optional `omissions` array may name `narc_visual` and `chassis_voice`
@@ -41,10 +41,14 @@ other mech sounds retain their normal behavior.
 
 `stock_services` describes existing common engine/world lookups; it creates no
 aliases and cannot route a model-derived slot to a donor. Every declared service
-must be traversed, and every required common dependency must be declared. Only
-an optional native sound can declare `source: absent`, and its admitted stock
-definition/WAV must actually be unavailable. There is no blanket missing-resource
-switch. Soil `stock` and `absent` refer exclusively to the native
+must be traversed, and every required common dependency must be declared.
+Optional native sounds may declare `source: absent` when the admitted stock
+definition or WAV is unavailable. A `model-animation` omission uses
+`source: absent` only for a native weapon's `FLYOUT.MODEL_ANIMATION`
+when `FLYOUT.MODEL` supplies the tracer fallback. The checker requires the
+tracer node and verifies that no admitted stock world defines that animation.
+Stock animations that exist use the ordinary `effect` stock service.
+Soil `stock` and `absent` refer exclusively to the native
 `soil<CapitalizedSlot>` fallback. The native checker verifies the exact outcome,
 including the stock sound groups and existing 1.0/1.2 footfall compatibility rule.
 Footprint names use the native case-sensitive effect comparison; sound lookups
