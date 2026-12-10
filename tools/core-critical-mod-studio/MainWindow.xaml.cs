@@ -170,21 +170,21 @@ public partial class MainWindow : Window
                 TargetHeightEditor.Text, DonorHeightEditor.Text).Apply(project);
             if (viewport?.Camera is PerspectiveCamera camera)
             {
-                project.Studio["camera"] = new JsonObject
+                SetViewPreference(project, "camera", new JsonObject
                 {
                     ["position"] = Array(camera.Position.X, camera.Position.Y, camera.Position.Z),
                     ["look"] = Array(camera.LookDirection.X, camera.LookDirection.Y,
                         camera.LookDirection.Z),
                     ["up"] = Array(camera.UpDirection.X, camera.UpDirection.Y, camera.UpDirection.Z)
-                };
+                });
             }
-            project.Studio["layout"] = new JsonObject
+            SetViewPreference(project, "layout", new JsonObject
             {
                 ["width"] = ActualWidth,
                 ["height"] = ActualHeight,
                 ["objects_width"] = ObjectsColumn.ActualWidth,
                 ["lod"] = LodTabs.SelectedIndex
-            };
+            });
             project.Save();
             edited = false;
             Status.Text = "Project saved.";
@@ -194,6 +194,17 @@ public partial class MainWindow : Window
     }
 
     private static JsonArray Array(double x, double y, double z) => new(x, y, z);
+
+    // studio.json saves through the byte-preserving writer, which refuses to change a value
+    // between object, array and scalar or an array's length. A damaged view entry (the
+    // project opened with the default view instead) is left as it is, so it cannot block
+    // saving project.json or converting.
+    private static void SetViewPreference(MechProject current, string key, JsonObject value)
+    {
+        bool existed = current.Studio.TryGetPropertyValue(key, out var existing);
+        if (existed && !JsonFieldWriter.CanReplace(existing, value)) return;
+        current.Studio[key] = value;
+    }
 
     private void RestoreView()
     {
@@ -399,8 +410,12 @@ public partial class MainWindow : Window
         Details.Text = errorDetails ?? (selected is null ? "" :
             $"{selected.Name}\n{selected.Description}\n{selected.Mapping}");
         if (selected is not null) ObjectList.ScrollIntoView(selected);
-        BonePicker.SelectedItem = selected is null ? null :
-            PartFor(Math.Clamp(LodTabs.SelectedIndex, 0, 1), selected.Name)?["bone"]?.GetValue<string>();
+        // A hand-edited part may hold a non-string bone; GetValue<string> would throw on the
+        // UI thread and close the app, so read it as MappingFor does.
+        var selectedPart = selected is null ? null
+            : PartFor(Math.Clamp(LodTabs.SelectedIndex, 0, 1), selected.Name);
+        BonePicker.SelectedItem = selectedPart?["bone"] is JsonValue boneValue
+            && boneValue.TryGetValue<string>(out var boneName) ? boneName : null;
         UpdateBoneButton();
     }
 

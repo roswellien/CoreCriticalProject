@@ -30,6 +30,8 @@ try
     Check("GLB import drops Blender-only LOD selectors", BlenderSelectors);
     await CheckAsync("conversion errors route from bridge failures to fields and LOD rows", ConversionErrorRouting);
     Check("WPF pending edits, contextual feedback and conversion guards", WindowEditorFeedback);
+    Check("damaged studio.json view and non-string bone neither block Save nor crash",
+        WindowMalformedProjectData);
     Check("malformed studio.json falls back to the default view", StudioViewFallback);
     Check("per-machine settings round trip and validation", PerMachineSettings);
     Check("legacy blender key in studio.json stays untouched", LegacyBlenderKey);
@@ -544,6 +546,67 @@ void WindowEditorFeedback()
     thread.Start();
     Require(thread.Join(TimeSpan.FromSeconds(20)), "WPF editor fixture did not complete promptly.");
     if (failure is not null) throw new Exception("WPF editor fixture failed.", failure);
+}
+
+void WindowMalformedProjectData()
+{
+    // A damaged studio.json view entry opens with the default view; it must not block
+    // saving project.json. A hand-edited non-string bone must not crash selection.
+    const string studio = """{"layout":null,"camera":{"position":[1,2]}}""";
+    WriteProject("window-malformed", """
+        {"version":1,"model":"hatamoto","motion_donor":"orion","target_height":12.5,
+        "donor_height":12.4,"rig":{"bones":[{"name":"Pelvis"}]},
+        "lods":[{"parts":{"Torso":{"bone":5}}},{"parts":{}}]}
+        """);
+    var folder = Path.Combine(root, "window-malformed");
+    File.WriteAllText(Path.Combine(folder, "studio.json"), studio);
+    var project = MechProject.Open(folder);
+    Exception? failure = null;
+    var thread = new Thread(() =>
+    {
+        var window = new CoreCriticalModStudio.MainWindow();
+        const BindingFlags privateInstance = BindingFlags.Instance | BindingFlags.NonPublic;
+        var windowType = window.GetType();
+        object? Invoke(string name, params object[] arguments) =>
+            windowType.GetMethod(name, privateInstance)!.Invoke(window, arguments);
+        try
+        {
+            windowType.GetField("project", privateInstance)!.SetValue(window, project);
+            Invoke("LoadEditors");
+            Invoke("SetBusy", false);
+            var rowType = windowType.GetNestedType("ObjectRow", BindingFlags.NonPublic)!;
+            var constructor = rowType.GetConstructors().Single();
+            var geometryType = constructor.GetParameters()[3].ParameterType;
+            var row = constructor.Invoke(["Torso", 0, "fixture",
+                Activator.CreateInstance(geometryType)!]);
+            var rows = (Array)windowType.GetField("objects", privateInstance)!.GetValue(window)!;
+            ((System.Collections.IList)rows.GetValue(0)!).Add(row);
+            Invoke("RefreshLod");
+            var list = (System.Windows.Controls.ListBox)window.FindName("ObjectList");
+            list.SelectedItem = row;
+            var picker = (System.Windows.Controls.ComboBox)window.FindName("BonePicker");
+            Require(ReferenceEquals(list.SelectedItem, row) && picker.SelectedItem is null,
+                "Selecting a part with a non-string bone did not leave the picker empty.");
+
+            ((System.Windows.Controls.TextBox)window.FindName("ModelEditor")).Text = "hatamoto_x";
+            Require(Invoke("SaveCurrentProject") is true,
+                "A damaged studio.json view entry blocked saving project.json.");
+            Require(File.ReadAllText(Path.Combine(folder, "project.json")).Contains("\"hatamoto_x\"")
+                && File.ReadAllText(Path.Combine(folder, "studio.json")) == studio,
+                "Save did not write project.json or changed the damaged view entries.");
+        }
+        catch (Exception error) { failure = error; }
+        finally
+        {
+            windowType.GetField("edited", privateInstance)!.SetValue(window, false);
+            window.Close();
+            System.Windows.Threading.Dispatcher.CurrentDispatcher.InvokeShutdown();
+        }
+    }) { IsBackground = true };
+    thread.SetApartmentState(ApartmentState.STA);
+    thread.Start();
+    Require(thread.Join(TimeSpan.FromSeconds(20)), "WPF malformed-data fixture did not complete.");
+    if (failure is not null) throw new Exception("WPF malformed-data fixture failed.", failure);
 }
 
 void StudioViewFallback()

@@ -88,6 +88,36 @@ internal sealed class JsonFieldWriter
 
     public JsonObject CreateEditableModel() => Model.DeepClone().AsObject();
 
+    /// <summary>
+    /// True when <paramref name="replacement"/> can take the place of
+    /// <paramref name="existing"/> using only edits <see cref="Prepare"/> supports: no value
+    /// changes between object, array and scalar, and no array changes length.
+    /// </summary>
+    public static bool CanReplace(JsonNode? existing, JsonNode? replacement)
+    {
+        if (existing is JsonObject existingObject)
+        {
+            if (replacement is not JsonObject replacementObject) return false;
+            foreach (var property in replacementObject)
+            {
+                bool existed = existingObject.TryGetPropertyValue(property.Key, out var old);
+                if (existed && !CanReplace(old, property.Value)) return false;
+            }
+            return true;
+        }
+        if (existing is JsonArray existingArray)
+        {
+            if (replacement is not JsonArray replacementArray
+                || replacementArray.Count != existingArray.Count) return false;
+            for (int i = 0; i < existingArray.Count; i++)
+            {
+                if (!CanReplace(existingArray[i], replacementArray[i])) return false;
+            }
+            return true;
+        }
+        return replacement is not JsonObject and not JsonArray;
+    }
+
     public bool Matches(ReadOnlySpan<byte> diskBytes) =>
         originalBytes.AsSpan().SequenceEqual(diskBytes);
 
