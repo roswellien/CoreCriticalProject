@@ -58,6 +58,10 @@ struct NativeBindingContext {
   // retain only the completed values, never these native pointers.
   ::platform::prepared::Matrix fixture_world{};
   bool fixture_eligible{};
+  mw34::headlights::LensPayload headlight_lenses{};
+  std::uint64_t headlight_lens_generation{};
+  std::uintptr_t headlight_lens_root{};
+  ::platform::ProducerView headlight_lens_view{};
 } native_context_;
 std::uint64_t binding_rejected_mismatch_{};
 std::uint64_t native_fingerprint_evaluations_{};
@@ -69,6 +73,10 @@ struct NativeDeferredBinding final : ::platform::DeferredMaterialBinding {
   std::array<float, 4> surface_parameters{};
   std::shared_ptr<const mw34::materials::HeightBinding> height_binding;
   std::shared_ptr<const mw34::native_fixtures::Observation> fixture;
+  mw34::headlights::LensPayload headlight_lenses{};
+  std::uint64_t headlight_lens_generation{};
+  std::uintptr_t headlight_lens_root{};
+  ::platform::ProducerView headlight_lens_view{};
 };
 const std::shared_ptr<const int> material_binding_owner_ =
     std::make_shared<const int>(0);

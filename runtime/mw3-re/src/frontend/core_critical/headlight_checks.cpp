@@ -346,6 +346,157 @@ void check_catalog() {
         }
     }
 }
+
+void check_headlight_lenses() {
+    require(stock_annihilator_id == 0, "stock annihilator wire id changed");
+    require(max_lens_count == 5, "stock annihilator lens limit changed");
+    require(lens_radius > 0.f && lens_depth_tolerance > 0.f,
+            "lens bounds must be positive");
+
+    Lamp lamp;
+    lamp.id = "torso_polys-01";
+    lamp.space = "guest_node";
+    lamp.attachment = "torso_polys";
+    lamp.position = {1.75f, 2.70f, -0.21f};
+    lamp.direction = {0.0f, 0.0f, -1.0f};
+    lamp.color = {1.0f, 0.95f, 0.85f};
+    lamp.intensity = 0.80f;
+    lamp.range = 315.0f;
+    lamp.inner_angle = 15.0f;
+    lamp.outer_angle = 25.5f;
+
+    const std::array<double, 16> identity_world{
+        1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+    const std::array<double, 16> rotated_world{
+        0, 0, 1, 10, 0, 1, 0, 20, -1, 0, 0, 30, 0, 0, 0, 1};
+
+    // Unchanged spotlight data and matching lens pose/fade.
+    const auto spot = spotlight(lamp, rotated_world, 0.5, 42);
+    const auto lens = lens_emitter(lamp, rotated_world, 0.5, 42);
+    require(spot.has_value() && lens.has_value(),
+            "valid guest_node lens or spotlight rejected");
+    for (unsigned axis = 0; axis < 3; ++axis) {
+        require(lens->position[axis] == spot->light.start[axis],
+                "lens position diverged from spotlight");
+        require(lens->direction[axis] == spot->light.end[axis],
+                "lens direction diverged from spotlight");
+        require(lens->color[axis] == lamp.color[axis], "lens color mismatch");
+    }
+    require(lens->fade == 0.5f && lens->radius == lens_radius &&
+                lens->depth_tolerance == lens_depth_tolerance,
+            "lens fade or bounds mismatch");
+    require(spot->light.start[3] == 315.0f && spot->light.end[3] == 2.0f &&
+                std::abs(spot->light.color[3] - 0.40f) < 1e-6f,
+            "spotlight data changed");
+
+    // Reject donor_bone, invalid fade, zero source, invalid color/bounds/pose.
+    Lamp donor = lamp;
+    donor.space = "donor_bone";
+    require(!lens_emitter(donor, identity_world, 1.0, 1),
+            "donor_bone lamp accepted as stock lens");
+    require(!lens_emitter(lamp, identity_world, 0.0, 1), "zero fade accepted");
+    require(!lens_emitter(lamp, identity_world, -0.1, 1), "negative fade accepted");
+    require(!lens_emitter(lamp, identity_world, 1.1, 1), "fade > 1 accepted");
+    require(!lens_emitter(lamp, identity_world, std::numeric_limits<double>::quiet_NaN(), 1),
+            "NaN fade accepted");
+    require(!lens_emitter(lamp, identity_world, 1.0, 0), "zero source accepted");
+    require(!lens_emitter(lamp, identity_world, 1.0, 1, 0.0f, lens_depth_tolerance),
+            "zero radius accepted");
+    require(!lens_emitter(lamp, identity_world, 1.0, 1, lens_radius, 0.0f),
+            "zero depth tolerance accepted");
+    auto bad_world = identity_world;
+    bad_world[3] = std::numeric_limits<double>::quiet_NaN();
+    require(!lens_emitter(lamp, bad_world, 1.0, 1), "nonfinite world accepted");
+    Lamp bad_color = lamp;
+    bad_color.color[0] = -0.1f;
+    require(!lens_emitter(bad_color, identity_world, 1.0, 1), "negative color accepted");
+
+    // Packing bounds and row layout (params.z = count, 3 Float4 rows per lens).
+    const auto empty = pack_lens_payload({});
+    require(empty.has_value() && empty->empty() && empty->row_count() == 0 &&
+                empty->params[0] == 0.f && empty->params[1] == 0.f &&
+                empty->params[2] == 0.f && empty->params[3] == 0.f,
+            "empty lens payload mismatch");
+
+    std::vector<LensEmitter> five(max_lens_count, *lens);
+    const auto packed = pack_lens_payload(five);
+    require(packed.has_value() && packed->count == max_lens_count &&
+                packed->row_count() == max_lens_count * 3 &&
+                packed->params[0] == 0.f && packed->params[1] == 0.f &&
+                packed->params[2] == 5.f && packed->params[3] == 0.f,
+            "five-lens payload packing mismatch");
+    require(packed->rows[0][0] == lens->position[0] &&
+                packed->rows[0][3] == lens->radius &&
+                packed->rows[1][0] == lens->direction[0] &&
+                packed->rows[1][3] == lens->depth_tolerance &&
+                packed->rows[2][0] == lens->color[0] &&
+                packed->rows[2][3] == lens->fade,
+            "packed lens row layout mismatch");
+
+    std::vector<LensEmitter> six(max_lens_count + 1, *lens);
+    require(!pack_lens_payload(six).has_value(), "payload accepted >5 lenses");
+    LensEmitter bad_lens = *lens;
+    bad_lens.direction = {0.f, 0.f, 0.f};
+    require(!pack_lens_payload({bad_lens}).has_value(), "zero direction packed");
+
+    // Mount ancestry matching: exact mount, transform-only parent, wrong actor,
+    // detached subtree, and retired mount handling.
+    Lamp hand_lamp = lamp;
+    hand_lamp.id = "rhand-04";
+    hand_lamp.attachment = "rhand";
+    const std::uintptr_t player_root = 100;
+    const std::uintptr_t other_root = 900;
+    const std::uintptr_t torso_mount = 200;
+    const std::uintptr_t rhand_mount = 300;
+    const std::uintptr_t rhand_child = 301;
+    const std::uintptr_t leg_node = 400;
+    const std::vector<LiveLensMount> mounts{
+        {lamp, torso_mount, 1}, {hand_lamp, rhand_mount, 2}};
+
+    std::set<std::string> retired;
+    const auto torso_match =
+        match_live_lens_mounts({torso_mount, player_root}, player_root, mounts, retired);
+    require(torso_match.size() == 1 && torso_match[0] == 0,
+            "exact mount node did not match");
+    const auto child_match =
+        match_live_lens_mounts({rhand_child, rhand_mount, player_root}, player_root, mounts,
+                               retired);
+    require(child_match.size() == 1 && child_match[0] == 1,
+            "child of transform-only mount parent did not match");
+    require(match_live_lens_mounts({leg_node, player_root}, player_root, mounts, retired).empty(),
+            "unrelated limb under same player root matched");
+    require(match_live_lens_mounts({torso_mount, other_root}, player_root, mounts, retired).empty(),
+            "same-asset wrong actor root matched");
+    require(match_live_lens_mounts({rhand_child, rhand_mount}, player_root, mounts, retired).empty(),
+            "detached subtree matched without player root");
+    require(match_live_lens_mounts({}, player_root, mounts, retired).empty(),
+            "empty ancestry matched");
+    require(match_live_lens_mounts({torso_mount, player_root}, 0, mounts, retired).empty(),
+            "zero owner root matched");
+
+    // Retiring rhand leaves torso active.
+    Owner owner;
+    owner.generation = 3;
+    owner.bind_root(player_root);
+    owner.source_ancestry = {
+        {lamp.id, {torso_mount, player_root}},
+        {hand_lamp.id, {rhand_mount, player_root}}};
+    require(owner.retire_node(rhand_mount, 3), "hand mount retirement failed");
+    require(match_live_lens_mounts({rhand_child, rhand_mount, player_root}, owner.root, mounts,
+                                   owner.retired_emitters)
+                .empty(),
+            "retired hand mount still matched");
+    const auto surviving = match_live_lens_mounts({torso_mount, player_root}, owner.root, mounts,
+                                                  owner.retired_emitters);
+    require(surviving.size() == 1 && surviving[0] == 0,
+            "surviving torso mount lost after hand retirement");
+    require(owner.retire_node(player_root, 3) && owner.root == 0,
+            "player root retirement failed");
+    require(match_live_lens_mounts({torso_mount, player_root}, owner.root, mounts,
+                                   owner.retired_emitters)
+                .empty(),
+            "retired player root still matched");
+}
 } // namespace
 int main() {
     try {
@@ -355,6 +506,7 @@ int main() {
         check_player_state();
         check_spotlight();
         check_catalog();
+        check_headlight_lenses();
         std::printf("Headlight state: %u checks passed\n", checks);
         return 0;
     } catch (const std::exception &error) {

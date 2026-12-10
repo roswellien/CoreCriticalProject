@@ -527,6 +527,32 @@ void shadeScene() {
         }
         rgb += texel.rgb * (fixtureEmissive * bulb);
     }
+    if(sun.emissionParams.x <= 0.5 && sun.emissionParams.z > 0.5 && sun.extra.w <= 3.5){
+        int lensCount = min(int(sun.emissionParams.z + 0.5), 5);
+        for(int i = 0; i < lensCount; ++i){
+            vec4 posRad = sun.emissionRegions[i * 3];
+            vec4 dirTol = sun.emissionRegions[i * 3 + 1];
+            vec4 colFade = sun.emissionRegions[i * 3 + 2];
+            if(posRad.w <= 0.0 || dirTol.w <= 0.0 || colFade.w <= 0.0)
+                continue;
+            vec3 delta = shadowPosition - posRad.xyz;
+            float axial = dot(delta, dirTol.xyz);
+            float absAxial = abs(axial);
+            if(absAxial >= dirTol.w)
+                continue;
+            vec3 radialVec = delta - dirTol.xyz * axial;
+            float radialDist = length(radialVec);
+            if(radialDist >= posRad.w)
+                continue;
+            float facing = dot(N, dirTol.xyz);
+            if(facing <= 0.2)
+                continue;
+            float facingWeight = smoothstep(0.2, 0.65, facing);
+            float radialFalloff = 1.0 - smoothstep(posRad.w * 0.45, posRad.w, radialDist);
+            float axialFalloff = 1.0 - smoothstep(dirTol.w * 0.5, dirTol.w, absAxial);
+            rgb += colFade.rgb * (colFade.w * radialFalloff * axialFalloff * facingWeight);
+        }
+    }
 #else
     vec3 rgb = operation(colorOperation).rgb*(sun.extra.w>3.5?vec3(1.0):illumination);
 #endif

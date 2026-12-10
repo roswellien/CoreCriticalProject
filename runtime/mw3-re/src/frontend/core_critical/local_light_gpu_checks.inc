@@ -976,3 +976,406 @@ void check_native_fixture_gpu(SDL_Window *window, sdlfe::RendererBackend backend
 
   std::fprintf(stderr, "[NATIVE_FIXTURE_GPU] cases=%u failures=0\n", cases);
 }
+
+void check_stock_annihilator_headlight_lens_gpu(SDL_Window *window,
+                                                sdlfe::RendererBackend backend) {
+  struct Cleanup {
+    std::function<void()> operation;
+    ~Cleanup() { operation(); }
+  };
+  constexpr unsigned kTestKey = 38; // DIK_L
+  const auto saved_projection = zmth::projection();
+  const auto saved_view = zmth::view();
+  const auto saved_lights = zmod::light_list();
+  const auto saved_clock = ztimer::state();
+  const auto saved_kbd_ready = zin::state().kbd_ready;
+  const auto saved_modifiers = zin::state().modifiers;
+  const auto saved_char_cb = zin::state().char_callback;
+  const auto saved_key_state = zin::state().keys[kTestKey].state;
+  std::vector<std::pair<std::string, std::optional<std::string>>> environment;
+  for (const char *name : {"MW34_EFFECT_LIGHT_CATALOG", "MW34_EFFECT_LIGHTS",
+                           "MW34_FIXTURE_LIGHTS", "MW34_MECH_HEADLIGHTS",
+                           "MW34_STOCK_HEADLIGHTS", "MW34_HEADLIGHT_BINDINGS"})
+    environment.push_back(
+        {name, std::getenv(name) ? std::optional<std::string>(std::getenv(name))
+                                 : std::nullopt});
+  const auto stamp = std::to_string(SDL_GetTicksNS());
+  const auto effect_catalog_path =
+      std::filesystem::temp_directory_path() / ("mw34-lens-fx-" + stamp + ".bin");
+  const auto stock_catalog_path =
+      std::filesystem::temp_directory_path() / ("mw34-lens-hdlt-" + stamp + ".bin");
+  const auto bindings_path =
+      std::filesystem::temp_directory_path() / ("mw34-lens-bind-" + stamp + ".txt");
+  Cleanup cleanup{[&] {
+    mw34::materials::clear_active_surface_key();
+    zmth::projection() = saved_projection;
+    zmth::view() = saved_view;
+    zmod::light_list() = saved_lights;
+    ztimer::state() = saved_clock;
+    zin::state().kbd_ready = saved_kbd_ready;
+    zin::state().modifiers = saved_modifiers;
+    zin::state().char_callback = saved_char_cb;
+    zin::state().keys[kTestKey].state = saved_key_state;
+    for (const auto &entry : environment)
+      local_light_test_env(entry.first.c_str(),
+                           entry.second ? entry.second->c_str() : nullptr);
+    std::error_code ignored;
+    std::filesystem::remove(effect_catalog_path, ignored);
+    std::filesystem::remove(stock_catalog_path, ignored);
+    std::filesystem::remove(bindings_path, ignored);
+  }};
+
+  // Minimal valid effect-light catalog (unused key).
+  {
+    std::ofstream stream(effect_catalog_path, std::ios::binary);
+    prepared_fixture::Bytes catalog;
+    catalog.value.assign("MWFX1\0\0\0", 8);
+    catalog.u32(1);
+    for (auto word : {1U, 1U, 1U, 2U})
+      catalog.u32(word);
+    catalog.u64(19);
+    for (float scalar : {10.f, 1.f, .25f, 1.f, 1.f, 1.f})
+      catalog.f32(scalar);
+    stream << catalog.value;
+    require(bool(stream), "Cannot write headlight-lens effect catalog");
+  }
+  const std::string stock_hash(64, 'a');
+  // Stock Annihilator (stock_id = 0, original) with torso_polys and rhand mounts.
+  {
+    std::ofstream stream(stock_catalog_path, std::ios::binary);
+    prepared_fixture::Bytes catalog;
+    auto put_text = [&](const std::string &text) {
+      catalog.u32(std::uint32_t(text.size()));
+      catalog.value.append(text);
+    };
+    catalog.value.assign("MWHDLT1\0", 8);
+    catalog.u32(1); // 1 profile
+    catalog.u32(0); // stock_id = 0 (mech_annihilator.flt)
+    catalog.u32(0); // kind = 0 (original)
+    put_text(stock_hash);
+    catalog.u32(0); // mesh 0 empty
+    catalog.u32(0); // mesh 1 empty
+    catalog.value.append(32, '\xaa');
+    catalog.u32(2); // 2 lamps
+    auto put_lamp = [&](const std::string &id, const std::string &attachment) {
+      put_text(id);
+      put_text("guest_node");
+      put_text(attachment);
+      // Position (0, 0, 2), direction (-0.6, 0, -0.8) so both front lens face
+      // (N = (0,0,-1), dot = 0.8) and side beam receiver (+X) are illuminated.
+      for (float v : {0.f, 0.f, 2.f, -0.6f, 0.f, -0.8f, 1.f, 0.95f, 0.85f,
+                      2.0f, 315.f, 15.f, 35.f})
+        catalog.f32(v);
+    };
+    put_lamp("torso_polys-01", "torso_polys");
+    put_lamp("rhand-04", "rhand");
+    stream << catalog.value;
+    require(bool(stream), "Cannot write headlight-lens stock catalog");
+  }
+  {
+    std::ofstream stream(bindings_path);
+    stream << "CC_MW3_HEADLIGHTS_V2 " << kTestKey << " -1 0";
+    require(bool(stream), "Cannot write headlight-lens binding file");
+  }
+
+  local_light_test_env("MW34_EFFECT_LIGHT_CATALOG", effect_catalog_path.string().c_str());
+  local_light_test_env("MW34_STOCK_HEADLIGHTS", stock_catalog_path.string().c_str());
+  local_light_test_env("MW34_HEADLIGHT_BINDINGS", bindings_path.string().c_str());
+  local_light_test_env("MW34_EFFECT_LIGHTS", "1");
+  local_light_test_env("MW34_MECH_HEADLIGHTS", "1");
+
+  zmod::light_list() = {};
+  zmth::projection() = {};
+  auto &projection = zmth::projection();
+  projection.near_z = 1;
+  projection.fx_near = projection.fy_near = 16;
+  projection.cx = projection.cy = 16;
+  projection.far_z = 100;
+  const std::array<float, 12> identity{1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0};
+  std::memcpy(zmth::view().camera.m, identity.data(), sizeof identity);
+
+  auto source_asset = std::make_shared<zcls::SourceAsset>();
+  source_asset->name = "mech_annihilator.flt";
+  source_asset->member_sha256 = stock_hash;
+  source_asset->nodes = {
+      {"annihilator", 1}, {"torso_polys", 1}, {"rhand", 1}, {"rhand_mesh", 1}};
+
+  // Quad centered at (0, 0, 2) covering x,y in [-0.75, 0.75] (screen [10..22]).
+  float positions[]{-0.75f, -0.75f, 2.f, -0.75f, 0.75f, 2.f,
+                    0.75f,  0.75f,  2.f, 0.75f,  -0.75f, 2.f};
+  std::uint32_t indices[]{0, 1, 2, 3};
+  float uv[]{0.2f, 0.3f, 0.2f, 0.7f, 0.6f, 0.7f, 0.6f, 0.3f};
+  zvid::D3DTexture d3d_tex{};
+  d3d_tex.type = 1;
+  d3d_tex.address_u = d3d_tex.address_v = 3;
+  zimg::TextureEntry tex_entry{};
+  tex_entry.surface = &d3d_tex;
+  zmod::Material mat{};
+  mat.alpha = 255;
+  mat.flags = 1;
+  mat.r = mat.g = mat.b = 255;
+  mat.texture = &tex_entry;
+  zmod::Polygon poly{};
+  poly.flags = 4;
+  poly.vertex_indices = indices;
+  poly.uvs = uv;
+  poly.material = &mat;
+  zmod::Model model{};
+  model.vertices = positions;
+  model.polygons = &poly;
+  const std::uint32_t vcount = 4, pcount = 1;
+  std::memcpy(model.header + 0x14, &vcount, 4);
+  std::memcpy(model.header + 0x10, &pcount, 4);
+  cc::geometry::Polygon geo_poly{};
+  geo_poly.count = 4;
+  geo_poly.positions = indices;
+  geo_poly.uv = uv;
+  geo_poly.two_sided = true;
+  model.render_geometry =
+      cc::geometry::register_resource(positions, 4, nullptr, 0, {geo_poly});
+  model.render_materials = {&mat};
+
+  zcls::Node *player_root = zcls::object3d_create();
+  zcls::Node *torso_node = zcls::object3d_create();
+  zcls::Node *rhand_mount = zcls::object3d_create(); // Transform-only parent (model == nullptr).
+  zcls::Node *rhand_mesh = zcls::object3d_create();
+  zcls::Node *other_root = zcls::object3d_create();
+  zcls::Node *other_torso = zcls::object3d_create();
+  Cleanup free_nodes{[&] {
+    auto release = [](zcls::Node *parent, zcls::Node *child) {
+      if (!child)
+        return;
+      zcls::node_set_model(child, nullptr);
+      if (parent)
+        zcls::node_unlink(parent, child);
+      zcls::node_unlist(child);
+      zcls::node_free(child);
+    };
+    release(rhand_mount, rhand_mesh);
+    release(player_root, rhand_mount);
+    release(player_root, torso_node);
+    release(nullptr, player_root);
+    release(other_root, other_torso);
+    release(nullptr, other_root);
+  }};
+
+  for (zcls::Node *n :
+       {player_root, torso_node, rhand_mount, rhand_mesh, other_root, other_torso}) {
+    zcls::object3d_set_matrix(n, identity.data());
+    n->source_asset = source_asset;
+  }
+  player_root->source_asset_root = true;
+  player_root->source_asset_root_name = "annihilator";
+  zcls::node_set_name(torso_node, "torso_polys");
+  zcls::node_set_model(torso_node, &model);
+  zcls::node_link(player_root, torso_node);
+  zcls::node_set_name(rhand_mount, "rhand");
+  zcls::node_link(player_root, rhand_mount);
+  zcls::node_set_name(rhand_mesh, "rhand_mesh");
+  zcls::node_set_model(rhand_mesh, &model);
+  zcls::node_link(rhand_mount, rhand_mesh);
+
+  other_root->source_asset_root = true;
+  other_root->source_asset_root_name = "annihilator";
+  zcls::node_set_name(other_torso, "torso_polys");
+  zcls::node_set_model(other_torso, &model);
+  zcls::node_link(other_root, other_torso);
+
+  auto channel_sum = [](std::uint32_t pixel) {
+    return int(pixel & 255) + int((pixel >> 8) & 255) + int((pixel >> 16) & 255);
+  };
+  unsigned cases = 0;
+  auto check = [&](bool condition, const char *message) {
+    require(condition, message);
+    ++cases;
+  };
+
+  enum class Control { off, beam_only_replay, live_player, other_actor, rhand_child,
+                       retired_rhand, replay_zero_clear, occluded, zoom_view,
+                       deferred_legacy, uv_fixture_conflict };
+
+  auto run_case = [&](const char *mode, Control control) {
+    const bool enable_fixtures = (control == Control::uv_fixture_conflict);
+    local_light_test_env("MW34_FIXTURE_LIGHTS", enable_fixtures ? "1" : "0");
+    sdlfe::CoreCriticalAssets assets{};
+    assets.lighting = "flat";
+    assets.geometry = mode;
+    auto renderer = make_check_renderer(window, backend, {}, assets);
+    renderer->mission_changed({2, 6}); // C3M6 uses the zero-based C3 world index.
+    renderer->set_viewport(0, 0, 32, 32);
+
+    const std::uint8_t grey[]{96, 96, 96, 255};
+    mw34::materials::set_active_surface_key({1, 1, 1, 456});
+    platform::DrawState plain{};
+    plain.texture = renderer->create_texture(1, 1, grey, 1);
+    const mw34::materials::SurfaceKey glow_key{256, 512, 1, 0xc1eea6a84cfc28a3ULL};
+    mw34::materials::set_active_surface_key(glow_key);
+    platform::DrawState fixture_state{};
+    fixture_state.texture = renderer->create_texture(1, 1, grey, 1);
+    mw34::materials::clear_active_surface_key();
+
+    const bool use_fixture = (control == Control::uv_fixture_conflict);
+    const auto active_state = use_fixture ? fixture_state : plain;
+    d3d_tex.handle = active_state.texture;
+
+    zin::state().kbd_ready = 1;
+    zin::state().modifiers = 0;
+    zin::state().char_callback = nullptr;
+    if (control == Control::beam_only_replay) {
+      const void *replay_nodes[]{player_root};
+      renderer->replay_headlights(replay_nodes, 1);
+    } else if (control != Control::off) {
+      zin::state().keys[kTestKey].state = 0;
+      renderer->player_headlight_tick({player_root, 1, 0.f, false, 1});
+      zin::state().keys[kTestKey].state = zin::kPressed;
+      renderer->player_headlight_tick({player_root, 2, 1.f, false, 1});
+      if (control == Control::retired_rhand)
+        renderer->retire_headlight_node(reinterpret_cast<std::uintptr_t>(rhand_mount));
+      else if (control == Control::replay_zero_clear)
+        renderer->replay_headlights(nullptr, 0);
+    }
+
+    platform::ProducerViewRestoreToken zoom_token{};
+    if (control == Control::zoom_view) {
+      platform::ProducerView zoom{};
+      zoom.record_version = platform::kProducerViewRecordVersion;
+      zoom.purpose = platform::ProducerPurpose::WorldZoom;
+      zoom.present = true;
+      zoom.producer_generation = 1;
+      zoom.mission_epoch = 1;
+      std::memcpy(&zoom.projection, &projection, sizeof projection);
+      std::memcpy(zoom.camera, identity.data(), sizeof identity);
+      zoom_token = renderer->exchange_producer_view(zoom);
+    }
+
+    renderer->clear(true, 0, 0, 0);
+    renderer->begin_scene();
+
+    // Side-facing beam receiver at x ~= -0.8, z in [1.3, 1.9], facing +X/-Z so
+    // both the camera and the angled spotlight see pixel (8, 16) outside lens radius.
+    const platform::TLVertex beam_quad[]{
+        {5.f, 12.f, 1.f / 1.3f, 1.f / 1.3f, 0xffffffff, 0, 0, 0},
+        {10.f, 12.f, 1.f / 1.9f, 1.f / 1.9f, 0xffffffff, 0, 1, 0},
+        {10.f, 20.f, 1.f / 1.9f, 1.f / 1.9f, 0xffffffff, 0, 1, 1},
+        {5.f, 20.f, 1.f / 1.3f, 1.f / 1.3f, 0xffffffff, 0, 0, 1}};
+    renderer->draw(platform::Primitive::kFan, beam_quad, 4, plain);
+
+    zcls::Node *draw_node = torso_node;
+    if (control == Control::other_actor)
+      draw_node = other_torso;
+    else if (control == Control::rhand_child || control == Control::retired_rhand)
+      draw_node = rhand_mesh;
+
+    platform::ModelDrawContext context{};
+    context.node = draw_node;
+    context.model_to_world = context.model_to_camera = identity.data();
+    context.ordinary = true;
+    context.source_vertices = 4;
+    context.source_polygons = 1;
+    context.near_z = context.clip_near = 1;
+    context.far_z = 100;
+    context.fx_near = context.fy_near = 16;
+    context.cx = context.cy = 16;
+
+    const platform::TLVertex mech_quad[]{
+        {10.f, 10.f, 0.5f, 0.5f, 0xffffffff, 0, 0.2f, 0.3f},
+        {22.f, 10.f, 0.5f, 0.5f, 0xffffffff, 0, 0.6f, 0.3f},
+        {22.f, 22.f, 0.5f, 0.5f, 0xffffffff, 0, 0.6f, 0.7f},
+        {10.f, 22.f, 0.5f, 0.5f, 0xffffffff, 0, 0.2f, 0.7f}};
+
+    if (std::string_view(mode) == "legacy") {
+      renderer->begin_model_draw(context);
+      renderer->begin_material_draw({&model, &mat, &tex_entry, 0});
+      if (control == Control::deferred_legacy) {
+        auto receipt = renderer->capture_deferred_material_binding(active_state.texture);
+        check(receipt != nullptr,
+              "Deferred legacy headlight lens receipt was null without normals/fixture");
+        renderer->end_material_draw();
+        renderer->end_model_draw();
+        renderer->begin_deferred_material_draw(std::move(receipt));
+        renderer->draw(platform::Primitive::kFan, mech_quad, 4, active_state);
+        renderer->end_deferred_material_draw();
+      } else {
+        renderer->draw(platform::Primitive::kFan, mech_quad, 4, active_state);
+        renderer->end_material_draw();
+        renderer->end_model_draw();
+      }
+    } else {
+      cc::geometry::Material owned_mat;
+      owned_mat.texture = active_state.texture;
+      owned_mat.address_u = owned_mat.address_v = 3;
+      require(renderer->submit_model_geometry(model.render_geometry, context, {owned_mat}, {}) ==
+                  cc::geometry::Submission::submitted,
+              "Stock Annihilator lens geometry was not submitted");
+    }
+
+    // Ordinary unrelated draw immediately after the lens draw.
+    quad(*renderer, 24, 30, 0.5f, 0xffffffff, plain);
+
+    // Foreground occluder closer than z = 2.0 covering the lens center.
+    if (control == Control::occluded)
+      quad(*renderer, 12, 20, 1.f / 1.5f, 0xffffffff, plain);
+
+    renderer->end_scene();
+    if (zoom_token.active)
+      renderer->restore_producer_view(zoom_token);
+
+    std::vector<std::uint32_t> pixels;
+    int w = 0, h = 0;
+    require(renderer->read_back(&pixels, &w, &h) && w == 32 && h == 32,
+            "Headlight lens GPU readback failed");
+    return pixels;
+  };
+
+  constexpr std::size_t lens_px = 16 * 32 + 16;
+  constexpr std::size_t off_lens_px = 11 * 32 + 11;
+  constexpr std::size_t beam_px = 16 * 32 + 8;
+  constexpr std::size_t after_px = 27 * 32 + 27;
+
+  for (const char *mode : {"legacy", "partial", "cpu-reference"}) {
+    const auto off = run_case(mode, Control::off);
+    const auto beam_only = run_case(mode, Control::beam_only_replay);
+    const auto live = run_case(mode, Control::live_player);
+    const auto other = run_case(mode, Control::other_actor);
+    const auto rhand = run_case(mode, Control::rhand_child);
+    const auto retired = run_case(mode, Control::retired_rhand);
+    const auto cleared = run_case(mode, Control::replay_zero_clear);
+    const auto occluded = run_case(mode, Control::occluded);
+    const auto zoom = run_case(mode, Control::zoom_view);
+
+    check(channel_sum(beam_only.at(beam_px)) > channel_sum(off.at(beam_px)),
+          "Headlight beam control did not illuminate the side receiver");
+    check(live.at(beam_px) == beam_only.at(beam_px),
+          "Live lens path altered the headlight beam on the side receiver");
+    check(channel_sum(live.at(lens_px)) > channel_sum(beam_only.at(lens_px)),
+          "Stock Annihilator lens did not emit above the beam-only control");
+    check(live.at(off_lens_px) == beam_only.at(off_lens_px),
+          "Lens emission bled outside its conservative radius");
+    check(live.at(after_px) == beam_only.at(after_px),
+          "Ordinary draw after a lens draw leaked lens emission");
+    check(other.at(lens_px) == beam_only.at(lens_px),
+          "Second same-asset Annihilator instance emitted player lens glow");
+    check(channel_sum(rhand.at(lens_px)) > channel_sum(beam_only.at(lens_px)),
+          "Child of transform-only rhand mount parent did not emit lens glow");
+    check(retired.at(lens_px) == beam_only.at(lens_px),
+          "Retired rhand mount still emitted lens glow");
+    check(cleared.at(lens_px) == off.at(lens_px),
+          "Zero-count replay_headlights did not clear live lens receipt");
+    check(channel_sum(occluded.at(lens_px)) < channel_sum(live.at(lens_px)),
+          "Foreground occluder did not block stock Annihilator lens glow");
+    check(zoom.at(lens_px) == beam_only.at(lens_px),
+          "WorldZoom view emitted stock Annihilator lens glow");
+  }
+
+  const auto legacy_live = run_case("legacy", Control::live_player);
+  const auto legacy_deferred = run_case("legacy", Control::deferred_legacy);
+  check(legacy_deferred.at(lens_px) == legacy_live.at(lens_px),
+        "Deferred legacy receipt without normals/fixture lost lens emission");
+
+  const auto fixture_slot = run_case("legacy", Control::uv_fixture_conflict);
+  const auto legacy_off = run_case("legacy", Control::off);
+  check(channel_sum(fixture_slot.at(lens_px)) > channel_sum(legacy_off.at(lens_px)),
+        "Existing UV fixture emission did not retain priority on its slot");
+
+  std::fprintf(stderr, "[STOCK_ANNIHILATOR_LENS_GPU] cases=%u failures=0\n", cases);
+}
