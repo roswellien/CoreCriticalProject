@@ -433,6 +433,97 @@ class VisualKindRules(unittest.TestCase):
                 problems = check_pack.check_pack(folder)
                 self.assertEqual([problem.code for problem in problems], ["manifest-invalid"])
 
+    def cockpit(self, target: str = "mech-model:thor", marks: str = "visuals/marks.json") -> dict:
+        return {
+            "target": target,
+            "kind": "cockpit",
+            "files": {
+                "mesh": "visuals/cockpit.bwmesh",
+                "textures": "visuals/cockpit.bwtex",
+                "marks": marks,
+            },
+        }
+
+    def cockpit_payloads(self, marks: Any) -> dict[str, bytes]:
+        """Placeholder cockpit files; marks is written as JSON unless it is already bytes."""
+        marks_bytes = marks if isinstance(marks, bytes) else json.dumps(marks).encode("utf-8")
+        return {
+            "visuals/cockpit.bwmesh": b"placeholder cockpit mesh",
+            "visuals/cockpit.bwtex": b"placeholder cockpit textures",
+            "visuals/marks.json": marks_bytes,
+        }
+
+    VALID_MARKS = {
+        "version": 1,
+        "glass": ["canopy_glass"],
+        "screens": [{"slot": 0, "material": "screen_left"}, {"slot": 3, "material": "radar"}],
+    }
+
+    def cockpit_manifest(self, visuals: list[dict]) -> dict:
+        manifest = base_manifest(visuals)
+        manifest["min_engine_version"] = "1.0.0"
+        return manifest
+
+    def test_cockpit_shapes_are_valid(self) -> None:
+        # Screens are optional; glass alone is a complete marks file.
+        for marks in (self.VALID_MARKS, {"version": 1, "glass": ["canopy_glass"]}):
+            with self.subTest(marks=marks):
+                manifest = self.cockpit_manifest([self.cockpit()])
+                self.assertEqual(self.codes_for(manifest, self.cockpit_payloads(marks)), [])
+
+    def test_cockpit_field_rules(self) -> None:
+        payloads = self.cockpit_payloads(self.VALID_MARKS)
+        for field, value in (("lod", 0), ("name", "Cockpit")):
+            with self.subTest(field=field):
+                visual = self.cockpit()
+                visual[field] = value
+                codes = self.codes_for(self.cockpit_manifest([visual]), payloads)
+                self.assertEqual(codes, ["visual-field-forbidden"])
+        visual = self.cockpit()
+        del visual["files"]["marks"]
+        codes = self.codes_for(self.cockpit_manifest([visual]), payloads)
+        self.assertEqual(codes, ["visual-role-missing"])
+        visual = self.cockpit(target="world:c1")
+        codes = self.codes_for(self.cockpit_manifest([visual]), payloads)
+        self.assertEqual(codes, ["visual-kind-target-mismatch"])
+
+    def test_two_cockpits_on_one_target(self) -> None:
+        payloads = self.cockpit_payloads(self.VALID_MARKS)
+        visuals = [self.cockpit(), self.cockpit()]
+        codes = self.codes_for(self.cockpit_manifest(visuals), payloads)
+        self.assertEqual(codes, ["visual-duplicate-binding"])
+        visuals = [self.cockpit(), self.cockpit(target="mech-model:atlas")]
+        self.assertEqual(self.codes_for(self.cockpit_manifest(visuals), payloads), [])
+
+    def test_cockpit_needs_min_engine_version(self) -> None:
+        payloads = self.cockpit_payloads(self.VALID_MARKS)
+        codes = self.codes_for(base_manifest([self.cockpit()]), payloads)
+        self.assertEqual(codes, ["cockpit-min-engine-missing"])
+
+    def test_bad_cockpit_marks(self) -> None:
+        bad_marks = {
+            "not JSON": b"{not json",
+            "repeated key": b'{"version": 1, "version": 1, "glass": ["a"]}',
+            "no glass": {"version": 1, "glass": []},
+            "other version": {"version": 2, "glass": ["a"]},
+            "unknown field": {"version": 1, "glass": ["a"], "lights": []},
+            "slot out of range": {
+                "version": 1,
+                "glass": ["a"],
+                "screens": [{"slot": 16, "material": "s"}],
+            },
+            "repeated slot": {
+                "version": 1,
+                "glass": ["a"],
+                "screens": [{"slot": 2, "material": "s"}, {"slot": 2, "material": "t"}],
+            },
+        }
+        for label, marks in bad_marks.items():
+            with self.subTest(marks=label):
+                manifest = self.cockpit_manifest([self.cockpit()])
+                codes = self.codes_for(manifest, self.cockpit_payloads(marks))
+                self.assertEqual(codes, ["cockpit-marks-invalid"])
+
     def test_schema_kind_enum_matches_the_checker_table(self) -> None:
         # VISUAL_KINDS and the schema's kind enum must name the same kinds, or a
         # kind the schema accepts could crash the checker instead of being judged.
