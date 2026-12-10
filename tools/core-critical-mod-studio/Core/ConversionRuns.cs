@@ -58,6 +58,7 @@ public sealed class ConversionRuns
     private readonly ModStudioSettings settings;
     private readonly Func<DateTimeOffset> utcNow;
     private List<string> cleanupWarnings = new();
+    private string? selectedReportHash;
 
     public ConversionRun? NewestSuccessful { get; private set; }
     public IReadOnlyList<string> CleanupWarnings => cleanupWarnings;
@@ -73,6 +74,7 @@ public sealed class ConversionRuns
         this.settings = settings ?? throw new ArgumentNullException(nameof(settings));
         this.utcNow = utcNow ?? (() => DateTimeOffset.UtcNow);
         NewestSuccessful = ResolveNewestSuccessful();
+        RememberSelectedReport();
     }
 
     public async Task<ConversionRun> ConvertAsync(CancellationToken cancellation = default)
@@ -137,9 +139,85 @@ public sealed class ConversionRuns
         var run = new ConversionRun(timestamp, absoluteDirectory, model, projectHash, report!);
         PersistRunRecord(run, relativeDirectory);
         NewestSuccessful = run;
+        RememberSelectedReport();
 
         PruneOldRuns(run);
         return run;
+    }
+
+    /// <summary>Checks the selected run in place, without selecting a fallback or saving files.</summary>
+    public ConversionRun RevalidateNewestSuccessful()
+    {
+        var selected = NewestSuccessful
+            ?? throw new InvalidDataException("No successful conversion. Save and convert again.");
+        RevalidateSelected(selected);
+        return selected;
+    }
+
+    public void RevalidateSelected(ConversionRun selected)
+    {
+        if (!ReferenceEquals(selected, NewestSuccessful))
+            throw new InvalidDataException("The selected conversion changed. Save and convert again.");
+        ExportSource.RequireUnlinkedPath(project.Folder);
+        if (!TryVerifyProjectAndBuildNotLinked(true, out var reason)
+            || !TryParseTimestamp(selected.Timestamp, out _)
+            || !selected.Directory.Equals(
+                Path.Combine(project.Folder, "build", "convert-" + selected.Timestamp),
+                StringComparison.Ordinal))
+            throw new IOException(reason ?? "The selected conversion is not an owned run.");
+
+        // Check both the editable bookkeeping and the saved record. External edits must not
+        // cause export to trust a registration that only survives in memory.
+        VerifySelectedRecord(project.Studio, selected);
+        var studioPath = Path.Combine(project.Folder, "studio.json");
+        ExportSource.RequireUnlinkedPath(studioPath);
+        VerifySelectedRecord(JsonFieldWriter.Parse(File.ReadAllBytes(studioPath), "studio.json").Model,
+            selected);
+
+        var projectPath = Path.Combine(project.Folder, "project.json");
+        ExportSource.RequireUnlinkedPath(projectPath);
+        var savedBytes = File.ReadAllBytes(projectPath);
+        var saved = JsonFieldWriter.Parse(savedBytes, "project.json").Model;
+        if (!TryReadString(saved, "model", out var model) || model != selected.Model
+            || !ComputeSha256Hex(savedBytes).Equals(selected.ProjectHash,
+                StringComparison.OrdinalIgnoreCase))
+            throw new InvalidDataException("The saved project changed. Save and convert again.");
+
+        ExportSource.RequireUnlinkedPath(selected.Directory);
+        var reportPath = Path.Combine(selected.Directory, "report.json");
+        if (!TryVerifyNoReparsePointsInTree(selected.Directory, out reason)
+            || !TryVerifyReportAndFiles(selected.Directory, reportPath, selected.Model,
+                out var currentReport, out reason))
+            throw new InvalidDataException(reason);
+        if (JsonSerializer.Serialize(currentReport) != JsonSerializer.Serialize(selected.Report))
+            throw new InvalidDataException("The selected conversion changed. Save and convert again.");
+        ExportSource.RequireUnlinkedPath(reportPath);
+        if (ComputeSha256Hex(File.ReadAllBytes(reportPath)) != selectedReportHash)
+            throw new InvalidDataException("The selected conversion report changed. Save and convert again.");
+    }
+
+    private void RememberSelectedReport()
+    {
+        selectedReportHash = NewestSuccessful is null ? null : ComputeSha256Hex(
+            File.ReadAllBytes(Path.Combine(NewestSuccessful.Directory, "report.json")));
+    }
+
+    private static void VerifySelectedRecord(JsonObject studio, ConversionRun selected)
+    {
+        if (studio["runs"] is JsonObject runs)
+        {
+            foreach (var entry in runs)
+            {
+                if (TryParseRunRecord(entry.Key, entry.Value, out var record, out _)
+                    && record.Timestamp == selected.Timestamp
+                    && record.Directory == DirectoryPrefix + selected.Timestamp
+                    && record.Model == selected.Model
+                    && record.ProjectHash.Equals(selected.ProjectHash,
+                        StringComparison.OrdinalIgnoreCase))
+                    return;
+            }
+        }
+        throw new InvalidDataException("The selected conversion record changed. Save and convert again.");
     }
 
     public static string FormatTimestamp(DateTimeOffset utcTimestamp) =>

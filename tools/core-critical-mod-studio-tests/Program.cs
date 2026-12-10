@@ -54,6 +54,16 @@ try
         ConversionRetentionAndStudioSave);
     await CheckAsync("conversion prune refusals for invalid paths, unverified reports and links",
         ConversionPruneRefusals);
+    await CheckAsync("export staging maps both LODs and preserves the complete authored source",
+        ExportSourceMapping);
+    await CheckAsync("export destinations reject ambiguous, unsafe and aliased paths",
+        ExportDestinationRefusals);
+    await CheckAsync("export revalidates the selected conversion and saved project",
+        ExportConversionRefusals);
+    await CheckAsync("export snapshots reject mutation and copy failures without changing earlier runs",
+        ExportCopyRefusals);
+    await CheckAsync("export rejects stock overlap and linked source/build paths before writes",
+        ExportPathRefusals);
     Console.WriteLine($"Mod Studio checks: {passed} passed.");
     return 0;
 }
@@ -1848,6 +1858,405 @@ async Task CheckReparsePointRefusals(string authored, ModStudioSettings settings
                 Directory.Delete(createdLinks[index], recursive: false);
         }
     }
+}
+
+
+async Task<(MechProject Project, ConversionRuns Runs, ConversionRun Run, string Stock)> ExportFixture(string name)
+{
+    const string authored = """{"version":1,"model":"hatamoto","motion_donor":"orion","target_height":12.5,"lods":[{"source":"a.glb","parts":{}},{"source":"b.glb","parts":{}}]}""";
+    WriteProject(name, authored);
+    var folder = Path.Combine(root, name);
+    var payload = Path.Combine(folder, "source", "payload");
+    var manifest = new JsonObject
+    {
+        ["schema_version"] = 3, ["game_id"] = "mw3", ["id"] = "example-export",
+        ["name"] = "Authored export", ["version"] = "1.0.0",
+        ["gameplay"] = new JsonObject { ["root"] = "mod" },
+        ["visuals"] = new JsonArray(Enumerable.Range(0, 2).Select(lod => (JsonNode)new JsonObject
+        {
+            ["target"] = "mech-model:hatamoto", ["kind"] = "model", ["lod"] = lod,
+            ["files"] = new JsonObject
+            {
+                ["mesh"] = $"visuals/lod{lod}.bwmesh", ["textures"] = $"visuals/lod{lod}.bwtex",
+                ["normals"] = $"visuals/lod{lod}.bwnrm"
+            }
+        }).ToArray())
+    };
+    File.WriteAllText(Path.Combine(payload, "pack.json"), manifest.ToJsonString() + "\n");
+    Directory.CreateDirectory(Path.Combine(payload, "visuals"));
+    for (int lod = 0; lod < 2; lod++)
+    {
+        foreach (var suffix in new[] { "bwmesh", "bwtex", "bwnrm" })
+            File.WriteAllText(Path.Combine(payload, "visuals", $"lod{lod}.{suffix}"),
+                $"authored:{lod}:{suffix}");
+    }
+    Directory.CreateDirectory(Path.Combine(payload, "mod", "zbd"));
+    File.WriteAllText(Path.Combine(payload, "mod", "zbd", "controls.json"), "authored controls");
+    File.WriteAllText(Path.Combine(payload, "mod", "zbd", "base.bin"), "authored native base");
+    Directory.CreateDirectory(Path.Combine(folder, "source", "future", "empty"));
+    File.WriteAllText(Path.Combine(folder, "source", "future", "cockpit.bin"), "future source payload");
+    var project = MechProject.Open(folder);
+    var bridge = new BridgeClient("bridge.py", (arguments, _, _) =>
+    {
+        var output = ArgValue(arguments, "--output")!;
+        WriteValidConversionOutput(output, "hatamoto", Path.GetFileName(output));
+        return Task.FromResult(new JsonObject
+        {
+            ["ok"] = true, ["output"] = output, ["report"] = Path.Combine(output, "report.json")
+        });
+    });
+    var time = new DateTimeOffset(2026, 12, 10, 10, 0, 0, TimeSpan.Zero);
+    var settings = new ModStudioSettings(Path.Combine(folder, "machine-settings.json"));
+    var runs = new ConversionRuns(project, bridge, settings, () => time = time.AddSeconds(1));
+    var run = await runs.ConvertAsync();
+    var previous = Path.Combine(folder, "build", "pack-previous");
+    Directory.CreateDirectory(previous);
+    File.WriteAllText(Path.Combine(previous, "keep.bin"), "previous build bytes");
+    var stock = Folder(name + "-stock");
+    File.WriteAllText(Path.Combine(stock, "stock.bin"), "read only stock");
+    return (project, runs, run, stock);
+}
+
+DateTimeOffset ExportTime() => new(2026, 12, 10, 12, 0, 0, TimeSpan.Zero);
+
+Dictionary<string, string> ExportPreservedBytes(string folder)
+{
+    var result = new Dictionary<string, string>(StringComparer.Ordinal);
+    foreach (var name in new[] { "source", "build" })
+    {
+        var directory = Path.Combine(folder, name);
+        foreach (var entry in Directory.EnumerateFileSystemEntries(directory, "*", SearchOption.AllDirectories))
+        {
+            var relative = Path.GetRelativePath(folder, entry);
+            var packRun = Path.Combine("build", "pack-20261210T1200000000000Z");
+            if (relative == packRun || relative.StartsWith(packRun + Path.DirectorySeparatorChar,
+                StringComparison.Ordinal)) continue;
+            result[relative] = Directory.Exists(entry) ? "directory" : Sha256Hex(File.ReadAllBytes(entry));
+        }
+    }
+    foreach (var name in new[] { "project.json", "studio.json" })
+        result[name] = Sha256Hex(File.ReadAllBytes(Path.Combine(folder, name)));
+    return result;
+}
+
+void RequireExportPreserved(Dictionary<string, string> before, string folder)
+{
+    var after = ExportPreservedBytes(folder);
+    Require(before.Count == after.Count && before.All(entry =>
+        after.TryGetValue(entry.Key, out var bytes) && bytes == entry.Value),
+        "Export changed authored source, saved documents or an earlier build.");
+}
+
+void EditExportManifest(MechProject project, Action<JsonObject> edit)
+{
+    var path = Path.Combine(project.Folder, "source", "payload", "pack.json");
+    var manifest = JsonNode.Parse(File.ReadAllText(path))!.AsObject();
+    edit(manifest);
+    File.WriteAllText(path, manifest.ToJsonString() + "\n");
+}
+
+async Task ExportSourceMapping()
+{
+    var (project, runs, conversion, stock) = await ExportFixture("export-mapping");
+    // The disk manifest changed after Open: export must use it without a whole-project save.
+    EditExportManifest(project, manifest =>
+    {
+        manifest["visuals"]![0]!["files"]!["mesh"] = "fresh/lod0.bwmesh";
+        manifest["visuals"]![1]!["files"]!["textures"] = "fresh/lod1.bwtex";
+    });
+    project.SetModel("unsaved_edit");
+    var before = ExportPreservedBytes(project.Folder);
+    var stockBefore = File.ReadAllBytes(Path.Combine(stock, "stock.bin"));
+    var staged = new ExportSource(project, runs, ExportTime).Stage(stock);
+    Require(staged.Directory == Path.Combine(project.Folder, "build", "pack-20261210T1200000000000Z")
+        && staged.Source == Path.Combine(staged.Directory, "source")
+        && staged.Output == Path.Combine(staged.Directory, "output")
+        && !Directory.Exists(staged.Output) && staged.Conversion == conversion,
+        "The staged source/output paths or selected conversion were wrong.");
+    var stagedPayload = Path.Combine(staged.Source, "payload");
+    foreach (var (artifact, destination) in new[]
+    {
+        (conversion.Report.Lods[0].BwMesh, "fresh/lod0.bwmesh"),
+        (conversion.Report.Lods[0].BwTex, "visuals/lod0.bwtex"),
+        (conversion.Report.Lods[1].BwMesh, "visuals/lod1.bwmesh"),
+        (conversion.Report.Lods[1].BwTex, "fresh/lod1.bwtex")
+    })
+        Require(Sha256Hex(File.ReadAllBytes(Path.Combine(stagedPayload, destination))) == artifact.Sha256,
+            "A converted LOD file was mapped to the wrong role.");
+    foreach (var relative in new[] { "payload/pack.json", "payload/visuals/lod0.bwnrm",
+        "payload/visuals/lod1.bwnrm", "payload/mod/zbd/controls.json", "payload/mod/zbd/base.bin",
+        "future/cockpit.bin", "mech-source.json", "payload/visuals/lod0.bwmesh" })
+        Require(File.ReadAllBytes(Path.Combine(staged.Source, relative)).SequenceEqual(
+            File.ReadAllBytes(Path.Combine(project.Folder, "source", relative))),
+            "Staging lost or rewrote an unrelated source file: " + relative);
+    Require(Directory.Exists(Path.Combine(staged.Source, "future", "empty")), "An empty source directory was lost.");
+    RequireExportPreserved(before, project.Folder);
+    Require(File.ReadAllBytes(Path.Combine(stock, "stock.bin")).SequenceEqual(stockBefore), "Stock changed.");
+    Require(project.Project["model"]!.GetValue<string>() == "unsaved_edit", "Export saved unsaved project edits.");
+    Expect<IOException>(() => new ExportSource(project, runs, ExportTime).Stage(stock));
+    RequireExportPreserved(before, project.Folder);
+
+    var missing = await ExportFixture("export-missing-normal");
+    File.Delete(Path.Combine(missing.Project.Folder, "source", "payload", "visuals", "lod0.bwnrm"));
+    var missingStage = new ExportSource(missing.Project, missing.Runs, ExportTime).Stage(missing.Stock);
+    Require(!File.Exists(Path.Combine(missingStage.Source, "payload", "visuals", "lod0.bwnrm")),
+        "Staging invented a missing normal instead of leaving it for builder validation.");
+    // Role existence belongs to builder admission; staging preserves the missing role verbatim.
+    Require(File.ReadAllText(Path.Combine(missingStage.Source, "payload", "pack.json"))
+        .Contains("visuals/lod0.bwnrm", StringComparison.Ordinal), "Staging removed a missing normal role.");
+}
+
+async Task ExportDestinationRefusals()
+{
+    var cases = new (string Name, Action<JsonObject> Edit)[]
+    {
+        ("duplicate-lod", manifest => manifest["visuals"]!.AsArray().Add(manifest["visuals"]![0]!.DeepClone())),
+        ("missing-lod", manifest => manifest["visuals"]!.AsArray().RemoveAt(1)),
+        ("wrong-kind", manifest => manifest["visuals"]![1]!["kind"] = "skin"),
+        ("wrong-model", manifest => manifest["visuals"]![1]!["target"] = "mech-model:other"),
+        ("duplicate-destination", manifest => manifest["visuals"]![1]!["files"]!["mesh"] = "visuals/lod0.bwmesh"),
+        ("case-destination", manifest => manifest["visuals"]![1]!["files"]!["mesh"] = "VISUALS/LOD0.BWMESH"),
+        ("normal-alias", manifest => manifest["visuals"]![0]!["files"]!["normals"] = "visuals/lod0.bwmesh"),
+        ("normal-prefix-alias", manifest => manifest["visuals"]![0]!["files"]!["normals"] = "visuals/lod0.bwmesh/child"),
+        ("new-directory-case-clash", manifest =>
+        {
+            manifest["visuals"]![0]!["files"]!["mesh"] = "fresh/first.bwmesh";
+            manifest["visuals"]![1]!["files"]!["mesh"] = "FRESH/second.bwmesh";
+        }),
+        ("other-binding-alias", manifest => manifest["visuals"]!.AsArray().Add(new JsonObject
+        {
+            ["kind"] = "skin", ["target"] = "mech-model:other",
+            ["files"] = new JsonObject { ["textures"] = "visuals/lod0.bwmesh" }
+        })),
+        ("manifest-alias", manifest => manifest["visuals"]![0]!["files"]!["mesh"] = "PACK.JSON"),
+        ("manifest-prefix", manifest => manifest["visuals"]![0]!["files"]!["mesh"] = "pack.json/mesh"),
+        ("gameplay-child", manifest => manifest["visuals"]![0]!["files"]!["mesh"] = "mod/new.bwmesh"),
+        ("gameplay-root", manifest => manifest["visuals"]![0]!["files"]!["mesh"] = "mod"),
+        ("prefix-destination", manifest =>
+        {
+            manifest["visuals"]![0]!["files"]!["mesh"] = "new/mesh";
+            manifest["visuals"]![1]!["files"]!["mesh"] = "new/mesh/child";
+        }),
+        ("existing-directory", manifest => manifest["visuals"]![0]!["files"]!["mesh"] = "visuals"),
+        ("existing-file-prefix", manifest => manifest["visuals"]![0]!["files"]!["mesh"] = "visuals/lod0.bwmesh/child"),
+        ("case-existing-file", manifest => manifest["visuals"]![0]!["files"]!["mesh"] = "visuals/LOD0.BWMESH"),
+        ("case-existing-directory", manifest => manifest["visuals"]![0]!["files"]!["mesh"] = "VISUALS/new.bwmesh"),
+        ("escape", manifest => manifest["visuals"]![0]!["files"]!["mesh"] = "../escape.bwmesh"),
+        ("backslash", manifest => manifest["visuals"]![0]!["files"]!["mesh"] = @"visuals\unsafe.bwmesh"),
+        ("reserved-name", manifest => manifest["visuals"]![0]!["files"]!["mesh"] = "visuals/CON.bwmesh")
+    };
+    foreach (var item in cases)
+    {
+        var fixture = await ExportFixture("export-reject-" + item.Name);
+        EditExportManifest(fixture.Project, item.Edit);
+        var before = ExportPreservedBytes(fixture.Project.Folder);
+        Expect<InvalidDataException>(() => new ExportSource(fixture.Project, fixture.Runs, ExportTime).Stage(fixture.Stock));
+        RequireExportPreserved(before, fixture.Project.Folder);
+    }
+    var duplicate = await ExportFixture("export-duplicate-json");
+    var manifestPath = Path.Combine(duplicate.Project.Folder, "source", "payload", "pack.json");
+    var manifestBytes = File.ReadAllText(manifestPath);
+    File.WriteAllText(manifestPath, manifestBytes.Replace("\"schema_version\":3", "\"schema_version\":3,\"schema_version\":3"));
+    var duplicateBefore = ExportPreservedBytes(duplicate.Project.Folder);
+    Expect<InvalidDataException>(() => new ExportSource(duplicate.Project, duplicate.Runs, ExportTime).Stage(duplicate.Stock));
+    RequireExportPreserved(duplicateBefore, duplicate.Project.Folder);
+}
+
+async Task ExportConversionRefusals()
+{
+    foreach (var change in new[] { "project-bytes", "project-model", "artifact", "report", "record-memory", "record-disk" })
+    {
+        var fixture = await ExportFixture("export-stale-" + change);
+        var previousSelection = fixture.Run;
+        var selected = await fixture.Runs.ConvertAsync();
+        Require(selected != previousSelection, "The stale fixture needs an older valid fallback.");
+        switch (change)
+        {
+            case "project-bytes": File.AppendAllText(Path.Combine(fixture.Project.Folder, "project.json"), "\n"); break;
+            case "project-model":
+                File.WriteAllText(Path.Combine(fixture.Project.Folder, "project.json"),
+                    File.ReadAllText(Path.Combine(fixture.Project.Folder, "project.json")).Replace("hatamoto", "other"));
+                break;
+            case "artifact": File.AppendAllText(Path.Combine(selected.Directory, "hatamoto-lod0.bwmesh"), "bad"); break;
+            case "report": File.AppendAllText(Path.Combine(selected.Directory, "report.json"), "\n"); break;
+            case "record-memory": fixture.Project.Studio["runs"]!.AsObject().Remove(selected.Timestamp); break;
+            case "record-disk":
+                var path = Path.Combine(fixture.Project.Folder, "studio.json");
+                var studio = JsonNode.Parse(File.ReadAllText(path))!.AsObject();
+                studio["runs"]!.AsObject().Remove(selected.Timestamp);
+                File.WriteAllText(path, studio.ToJsonString());
+                break;
+        }
+        var before = ExportPreservedBytes(fixture.Project.Folder);
+        try
+        {
+            new ExportSource(fixture.Project, fixture.Runs, ExportTime).Stage(fixture.Stock);
+            throw new Exception("A stale conversion unexpectedly staged.");
+        }
+        catch (InvalidDataException error)
+        {
+            if (change.StartsWith("project", StringComparison.Ordinal))
+                Require(error.Message.Contains("Save and convert again.", StringComparison.Ordinal),
+                    "A changed saved project did not explain how to recover.");
+        }
+        Require(fixture.Runs.NewestSuccessful == selected, "Revalidation silently substituted the older run.");
+        Require(!Directory.Exists(Path.Combine(fixture.Project.Folder, "build", "pack-20261210T1200000000000Z")),
+            "Stale conversion refusal created a pack run.");
+        RequireExportPreserved(before, fixture.Project.Folder);
+    }
+}
+
+async Task ExportCopyRefusals()
+{
+    foreach (var change in new[] { "addition", "removal", "bytes", "empty-directory", "corrupt-copy", "copy-failure", "converted-bytes", "source-junction", "directory-removal" })
+    {
+        var fixture = await ExportFixture("export-copy-" + change);
+        var source = Path.Combine(fixture.Project.Folder, "source");
+        var original = Path.Combine(source, "future", "cockpit.bin");
+        var originalBytes = File.ReadAllBytes(original);
+        var converted = Path.Combine(fixture.Run.Directory, "hatamoto-lod1.bwtex");
+        var convertedBytes = File.ReadAllBytes(converted);
+        var before = ExportPreservedBytes(fixture.Project.Folder);
+        bool injected = false;
+        string? injectedLink = null;
+        string? movedPayload = null;
+        void Copy(string from, string to)
+        {
+            if (change == "copy-failure") throw new IOException("injected copy failure");
+            File.Copy(from, to);
+            if (injected) return;
+            injected = true;
+            switch (change)
+            {
+                case "addition": File.WriteAllText(Path.Combine(source, "added.bin"), "external addition"); break;
+                case "removal": File.Delete(original); break;
+                case "bytes": File.WriteAllText(original, "external edit"); break;
+                case "empty-directory": Directory.CreateDirectory(Path.Combine(source, "added-empty")); break;
+                case "corrupt-copy": File.AppendAllText(to, "corrupted copy"); break;
+                case "converted-bytes": File.AppendAllText(Path.Combine(fixture.Run.Directory, "hatamoto-lod1.bwtex"), "tampered"); break;
+                case "directory-removal": Directory.Delete(Path.Combine(source, "future", "empty")); break;
+                case "source-junction":
+                    injectedLink = Path.Combine(source, "payload");
+                    movedPayload = Path.Combine(fixture.Project.Folder, "payload-original");
+                    Directory.Move(injectedLink, movedPayload);
+                    Require(TryCreateDirLink(injectedLink, movedPayload, out var reason),
+                        "Mid-copy junction fixture unavailable: " + reason);
+                    break;
+            }
+        }
+        bool refused = false;
+        try { new ExportSource(fixture.Project, fixture.Runs, ExportTime, Copy).Stage(fixture.Stock); }
+        catch (Exception error) when (error is IOException or InvalidDataException) { refused = true; }
+        Require(refused, "Export accepted a changed source, conversion or failed copy: " + change);
+        Require(Directory.Exists(Path.Combine(fixture.Project.Folder, "build", "pack-20261210T1200000000000Z")),
+            "Failed pack runs should remain for diagnosis.");
+        // Restore only deliberate external fixture edits, then prove staging made no authored changes.
+        if (injectedLink is not null)
+        {
+            Directory.Delete(injectedLink, recursive: false);
+            Directory.Move(movedPayload!, injectedLink);
+            Require(!File.Exists(Path.Combine(fixture.Project.Folder, "build",
+                "pack-20261210T1200000000000Z", "source", "payload", "pack.json")),
+                "A source junction introduced mid-copy was materialized in the snapshot.");
+        }
+        if (change == "directory-removal") Directory.CreateDirectory(Path.Combine(source, "future", "empty"));
+        File.WriteAllBytes(original, originalBytes);
+        if (change == "converted-bytes") File.WriteAllBytes(converted, convertedBytes);
+        if (File.Exists(Path.Combine(source, "added.bin"))) File.Delete(Path.Combine(source, "added.bin"));
+        if (Directory.Exists(Path.Combine(source, "added-empty"))) Directory.Delete(Path.Combine(source, "added-empty"));
+        RequireExportPreserved(before, fixture.Project.Folder);
+    }
+}
+
+async Task ExportPathRefusals()
+{
+    foreach (var location in new[] { "project", "build", "inside-build", "sibling", "volume-root" })
+    {
+        var fixture = await ExportFixture("export-overlap-" + location);
+        var build = Path.Combine(fixture.Project.Folder, "build");
+        var stock = location switch
+        {
+            "project" => fixture.Project.Folder,
+            "build" => build,
+            "inside-build" => Path.Combine(build, "stock"),
+            "volume-root" => Path.GetPathRoot(build)!,
+            _ => build + "-stock"
+        };
+        if (location != "volume-root") Directory.CreateDirectory(stock);
+        var before = ExportPreservedBytes(fixture.Project.Folder);
+        var exporter = new ExportSource(fixture.Project, fixture.Runs, ExportTime);
+        if (location == "sibling") exporter.Stage(stock);
+        else
+        {
+            Expect<IOException>(() => exporter.Stage(stock));
+            Require(!Directory.Exists(Path.Combine(build, "pack-20261210T1200000000000Z")),
+                "Stock overlap refusal created a pack run.");
+        }
+        RequireExportPreserved(before, fixture.Project.Folder);
+    }
+    foreach (var location in new[] { "source", "source-child", "build", "project", "ancestor" })
+    {
+        var fixture = await ExportFixture("export-link-" + location);
+        var folder = fixture.Project.Folder;
+        var outside = Folder("export-link-target-" + location);
+        File.WriteAllText(Path.Combine(outside, "keep.bin"), "precious outside bytes");
+        var before = ExportPreservedBytes(folder);
+        string link;
+        string target;
+        MechProject project = fixture.Project;
+        ConversionRuns runs = fixture.Runs;
+        if (location is "project" or "ancestor")
+        {
+            target = location == "project" ? folder : Path.GetDirectoryName(folder)!;
+            link = Path.Combine(root, "project-alias-" + location);
+        }
+        else
+        {
+            link = location == "source-child" ? Path.Combine(folder, "source", "linked-child") : Path.Combine(folder, location);
+            target = outside;
+            if (Directory.Exists(link))
+            {
+                var moved = link + "-original";
+                Directory.Move(link, moved);
+                target = moved;
+            }
+        }
+        if (!TryCreateDirLink(link, target, out var reason))
+            throw new Exception("Required directory junction fixture unavailable: " + reason);
+        try
+        {
+            if (location is "project" or "ancestor")
+            {
+                var alias = location == "project" ? link : Path.Combine(link, Path.GetFileName(folder));
+                project = MechProject.Open(alias);
+                runs = new ConversionRuns(project, new BridgeClient("bridge.py", (_, _, _) => throw new Exception("unexpected bridge")),
+                    new ModStudioSettings(Path.Combine(folder, "unused-settings.json")));
+            }
+            Expect<IOException>(() => new ExportSource(project, runs, ExportTime).Stage(fixture.Stock));
+            Require(File.ReadAllText(Path.Combine(outside, "keep.bin")) == "precious outside bytes", "A linked target was modified.");
+        }
+        finally
+        {
+            Directory.Delete(link, recursive: false);
+            if (location is "source" or "build") Directory.Move(target, link);
+        }
+        RequireExportPreserved(before, folder);
+    }
+    var fileFixture = await ExportFixture("export-file-link");
+    var fileLink = Path.Combine(fileFixture.Project.Folder, "source", "file-link.bin");
+    var fileTarget = Path.Combine(fileFixture.Stock, "stock.bin");
+    try { File.CreateSymbolicLink(fileLink, fileTarget); }
+    catch (Exception error) when (error is UnauthorizedAccessException or IOException)
+    {
+        Console.WriteLine("SKIP export file-symlink fixture: " + error.Message);
+        return;
+    }
+    try
+    {
+        Expect<IOException>(() => new ExportSource(fileFixture.Project, fileFixture.Runs, ExportTime).Stage(fileFixture.Stock));
+        Require(File.ReadAllText(fileTarget) == "read only stock", "A source symlink target was changed.");
+    }
+    finally { File.Delete(fileLink); }
 }
 
 bool TryCreateDirLink(string linkPath, string targetPath, out string? reason)
