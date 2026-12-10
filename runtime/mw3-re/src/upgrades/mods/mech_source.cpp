@@ -317,6 +317,12 @@ void definition_shapes(zrdr::Node *tree) {
         }
     }
 }
+enum class WeaponUse { fitted, burst_projectile };
+
+bool has_lab_mass(const WeaponLab &lab) {
+    return lab.weight[0] > 0 || lab.weight[1] > 0;
+}
+
 struct Context {
     fs::path payload, root;
     std::string roster, model_name;
@@ -578,10 +584,16 @@ struct Context {
                 stock_images.insert(content_io::lower(bank.library.entries[i].name));
         }
     }
-    void weapon(const std::string &name) {
+    void weapon(const std::string &name, WeaponUse use = WeaponUse::fitted) {
         const auto key = content_io::lower(name);
-        if (weapons.count(key))
+        const auto require_fitted_mass = [&](const WeaponLab &lab) {
+            require(use == WeaponUse::burst_projectile || has_lab_mass(lab),
+                    "stock weapon has no native lab mass " + name);
+        };
+        if (const auto found = weapons.find(key); found != weapons.end()) {
+            require_fitted_mass(found->second);
             return;
+        }
         auto reader = stock_reader("zbd/weapons.zrd");
         auto *list = zrdr::find(reader.get(), "BALLISTICS");
         require(list && list->type == zrdr::List, "stock weapon reader is missing BALLISTICS");
@@ -638,8 +650,7 @@ struct Context {
             lab.slots[i] = type.lab[i].slots;
         }
         lab.ammo_weight = type.tons_per_round;
-        require(lab.weight[0] > 0 || lab.weight[1] > 0,
-                "stock weapon has no native lab mass " + name);
+        require_fitted_mass(lab);
         weapons.emplace(key, lab);
         for (const auto &[kind, target] : dependencies)
             note("weapon reference", target, "native " + kind + " lookup (validation follows)");
@@ -650,7 +661,7 @@ struct Context {
             service(kind, target);
         }
         if (const char *burst = zrdr::get_string(zrdr::find(body, "BURST"), "wep"))
-            weapon(burst);
+            weapon(burst, WeaponUse::burst_projectile);
         if (const char *strike = zrdr::get_string(body, "U_DESIGNATE_AIRSTRIKE"))
             weapon(strike);
     }
@@ -752,6 +763,18 @@ void visuals(Context &c, const Json &manifest, const Tree &close, const Tree &di
     require(seen.size() == 2, "complete mech requires HD LOD 0 and 1");
 }
 } // namespace
+
+void mech_source_detail::check_stock_weapon_closure(
+    const std::vector<std::string> &stock_roots, const std::vector<std::string> &services,
+    const std::vector<std::string> &fitted) {
+    std::vector<std::string> notes;
+    Context context;
+    context.notes = &notes;
+    context.stocks = stock_roots;
+    context.services.insert(services.begin(), services.end());
+    for (const auto &name : fitted)
+        context.weapon(name);
+}
 
 std::string check_mech_source(const fs::path &source, const std::vector<std::string> &stocks,
                               std::vector<std::string> *notes) {
@@ -1002,7 +1025,9 @@ std::string check_mech_source(const fs::path &source, const std::vector<std::str
         lab_values = &c.weapons;
         set_weapon_lab([](const char *name) -> const WeaponLab * {
             const auto found = lab_values->find(content_io::lower(name));
-            return found == lab_values->end() ? nullptr : &found->second;
+            if (found == lab_values->end() || !has_lab_mass(found->second))
+                return nullptr;
+            return &found->second;
         });
         for (auto *config : dfn.configs->configs) {
             config->recount();

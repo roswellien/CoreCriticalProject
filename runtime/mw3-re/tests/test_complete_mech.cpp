@@ -1,6 +1,7 @@
 #include "check.h"
 #include "named_resource_fixture.h"
 #include "platform/prepared_visuals.h"
+#include "upgrades/mods/mech_source.h"
 #include "upgrades/mods/mp_mods.h"
 
 #include <fstream>
@@ -74,4 +75,43 @@ TEST(complete_mech_multiplayer_fixture_matches_and_refuses_absent_or_changed_gam
                 static_cast<unsigned long long>(first), static_cast<unsigned long long>(absent),
                 static_cast<unsigned long long>(changed));
     mech3::mods_pack_library() = saved_library;
+}
+
+TEST(complete_mech_stock_burst_keeps_equipment_mass_and_projectile_closure) {
+    using mech3::mech_source_detail::check_stock_weapon_closure;
+    PackTest test;
+    const auto stock = test.root / "stock";
+    const auto weapons = stock / "zbd/weapons.zrd";
+    const std::vector<std::string> roots{stock.generic_string()};
+    const std::vector<std::string> services{"weapon/owner", "weapon/pellet"};
+    const auto publish = [&](const std::string &pellet) {
+        put(weapons, "(\"VERSION\" (2) \"BALLISTICS\" (\"OWNER\" "
+                     "(\"MASS\" (\"sphere\" (5.0 2.0)) "
+                     "\"BURST\" (\"wep\" (\"Pellet\") \"count\" (2))) " +
+                         pellet + "))");
+    };
+    const auto refusal = [&](const std::vector<std::string> &declarations,
+                             const std::vector<std::string> &fitted) -> std::string {
+        try {
+            check_stock_weapon_closure(roots, declarations, fitted);
+        } catch (const std::runtime_error &error) {
+            return error.what();
+        }
+        return {};
+    };
+
+    publish("\"Pellet\" () \"Ordinary\" (\"MASS\" (\"sphere\" (1.0 1.0)))");
+    EXPECT(refusal({"weapon/ordinary"}, {"Ordinary"}).empty());
+    EXPECT(refusal(services, {"Owner"}).empty());
+    EXPECT(refusal(services, {"Owner", "pELLet"}) ==
+           "stock weapon has no native lab mass pELLet");
+    EXPECT(refusal({"weapon/owner"}, {"Owner"}) == "undeclared stock service weapon/pellet");
+
+    publish("");
+    EXPECT(refusal(services, {"Owner"}) == "unresolved stock weapon Pellet");
+
+    publish("\"Pellet\" (\"FLYOUT\" (\"SOUND\" (\"fixture_missing\")))");
+    EXPECT(refusal(services, {"Owner"}) == "undeclared stock service sound/fixture_missing");
+    EXPECT(refusal({"weapon/owner", "weapon/pellet", "sound/fixture_missing"}, {"Owner"}) ==
+           "stock service outcome differs from declaration sound/fixture_missing");
 }
