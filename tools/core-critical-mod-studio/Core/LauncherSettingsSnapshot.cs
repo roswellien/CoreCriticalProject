@@ -28,7 +28,9 @@ public static class LauncherSettingsSnapshot
         }
         if (settings is null || string.IsNullOrWhiteSpace(settings.GamePath))
             throw new InvalidDataException("Launcher settings are missing the game location.");
-        settings.ActivePacks ??= new();
+        settings.ActivePacks = (settings.ActivePacks ?? new())
+            .Where(id => !string.IsNullOrWhiteSpace(id))
+            .Distinct(StringComparer.Ordinal).ToList();
         return settings;
     }
 

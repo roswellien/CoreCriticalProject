@@ -1,4 +1,6 @@
 using System.IO;
+using System.IO.Compression;
+using System.Diagnostics;
 using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
@@ -67,6 +69,10 @@ try
     await CheckAsync("pack bridge arguments, paths, deadlines and cancellation", BridgePackContract);
     Check("launcher snapshot validates read-only settings and normalized inputs", LauncherSnapshotContract);
     await CheckAsync("export composition publishes only unchanged checked bytes and clears failures", PackExportContract);
+    await CheckAsync("install admission refuses unsafe inputs before creating storage", InstallAdmissionRefusals);
+    await CheckAsync("checked authored packs install through the real temporary library", RealStudioInstallation);
+    await CheckAsync("install cancellation, launch argv, warnings and pack order stay session-local", InstallTransactionContract);
+    await CheckAsync("Studio observes delayed and faulted sessions and disposes exactly once", StudioSessionObservation);
     Console.WriteLine($"Mod Studio checks: {passed} passed.");
     return 0;
 }
@@ -2409,6 +2415,12 @@ void LauncherSnapshotContract()
     snapshot.ActivePacks.Add("detached");
     Require(LauncherSettingsSnapshot.Load(fixture.Data).ActivePacks.Count == 0,
         "Detached settings leaked changes.");
+    var orderedSettings = JsonNode.Parse(before)!.AsObject();
+    orderedSettings["ActivePacks"] = new JsonArray("second", null, "", "second", "first", "  ", "first");
+    File.WriteAllText(path, orderedSettings.ToJsonString());
+    Require(LauncherSettingsSnapshot.Load(fixture.Data).ActivePacks.SequenceEqual(new[] { "second", "first" }),
+        "Detached active-pack cleanup did not retain first-occurrence order.");
+    File.WriteAllBytes(path, before);
     foreach (var gamePath in new[] { Path.Combine(fixture.Stock, "Mech3.exe"), fixture.Stock + "\\" })
     {
         snapshot.GamePath = gamePath;
@@ -2600,6 +2612,343 @@ async Task PackExportContract()
                     "Export changed authored bytes: " + entry.Key);
             }
         }
+    }
+}
+
+ExportRun StudioCheckedArchive(string directory, string id = "studio-authored")
+{
+    Directory.CreateDirectory(directory);
+    var archive = Path.Combine(directory, id + ".mw3pack");
+    var layout = ModStudioLayout.Discover(AppContext.BaseDirectory, () => Environment.ProcessPath);
+    var fixture = Path.Combine(layout.InstallRoot, "tests", "fixtures", "packs", "valid", "gameplay-and-visuals");
+    ZipFile.CreateFromDirectory(fixture, archive);
+    using (var zip = ZipFile.Open(archive, ZipArchiveMode.Update))
+    {
+        var original = zip.GetEntry("pack.json")!;
+        JsonObject manifest;
+        using (var reader = new StreamReader(original.Open()))
+            manifest = JsonNode.Parse(reader.ReadToEnd())!.AsObject();
+        original.Delete();
+        manifest["id"] = id;
+        manifest["name"] = "Authored Studio fixture";
+        using var writer = new StreamWriter(zip.CreateEntry("pack.json").Open());
+        writer.Write(manifest.ToJsonString());
+    }
+    return new ExportRun(directory, archive, PackExports.HashArchive(archive));
+}
+
+BridgeClient StudioChecker(Action<IReadOnlyList<string>, CancellationToken>? inspect = null) =>
+    new("studio-bridge.py", (arguments, timeout, token) =>
+    {
+        Require(arguments.Take(4).SequenceEqual(new[] { "-I", "-B", "studio-bridge.py", "check-pack" })
+            && timeout == BridgeClient.CheckTimeout, "Install admission did not rerun isolated checking.");
+        inspect?.Invoke(arguments, token);
+        return Task.FromResult(new JsonObject
+        {
+            ["ok"] = true, ["pack"] = ArgValue(arguments, "--pack"), ["message"] = "checked authored fixture"
+        });
+    });
+
+async Task InstallAdmissionRefusals()
+{
+    foreach (var refusal in new[] { "missing-settings", "runtime", "stock", "library", "data-inside-stock",
+        "stock-inside-data", "mods-inside-stock", "stock-inside-mods", "data-link", "mods-link", "modular",
+        "running", "tamper-before", "tamper-during", "check-failure", "check-cancel", "pre-cancel" })
+    {
+        var fixture = LauncherInputFixture("admission-" + refusal);
+        var settings = LauncherSettingsSnapshot.Load(fixture.Data);
+        var data = fixture.Data;
+        var stock = fixture.Stock;
+        var export = StudioCheckedArchive(Folder("admission-export-" + refusal));
+        string? link = null;
+        if (refusal == "library") settings.PackFolder = Path.Combine(root, "missing-library");
+        if (refusal == "data-inside-stock") data = Path.Combine(stock, "studio-data");
+        if (refusal == "stock-inside-data") data = Path.GetDirectoryName(stock)!;
+        if (refusal == "mods-inside-stock") settings.PackFolder = stock;
+        if (refusal == "stock-inside-mods")
+        {
+            settings.PackFolder = Folder("admission-parent-library");
+            var destination = Path.Combine(settings.PackFolder, "mods", "stock");
+            Directory.CreateDirectory(Path.GetDirectoryName(destination)!);
+            Directory.Move(stock, destination);
+            stock = destination;
+            settings.GamePath = Path.Combine(stock, "Mech3.exe");
+        }
+        if (refusal == "data-link")
+        {
+            data = Path.Combine(root, "admission-linked-data");
+            Require(TryCreateDirLink(data, fixture.Data, out var reason), "Data junction unavailable: " + reason);
+            link = data;
+        }
+        if (refusal == "mods-link")
+        {
+            settings.PackFolder = Folder("admission-linked-library");
+            link = Path.Combine(settings.PackFolder, "mods");
+            Require(TryCreateDirLink(link, Folder("admission-mods-target"), out var reason), "Mods junction unavailable: " + reason);
+        }
+        if (refusal == "modular") settings.ModularContentProfile = "authored-modular-profile";
+        if (refusal == "tamper-before") File.AppendAllText(export.Archive, "tampered");
+        if (refusal == "missing-settings") File.Delete(Path.Combine(fixture.Data, "settings.json"));
+        if (refusal == "runtime") File.Delete(Path.Combine(Path.GetDirectoryName(fixture.Runtime)!, "runtime.json"));
+        if (refusal == "stock") File.Delete(Path.Combine(stock, "Mech3.exe"));
+        var settingsPath = Path.Combine(fixture.Data, "settings.json");
+        var settingsBytes = File.Exists(settingsPath) ? File.ReadAllBytes(settingsPath) : null;
+        var stockPath = Path.Combine(stock, "Mech3.exe");
+        var stockBytes = File.Exists(stockPath) ? File.ReadAllBytes(stockPath) : null;
+        // Top-level inventories catch mods, coordination, sessions and profile roots without
+        // traversing any deliberately linked folder in these fixtures.
+        var watched = new[] { data, settings.PackFolder }.Where(path => !string.IsNullOrWhiteSpace(path)
+            && Directory.Exists(path)).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+        var before = watched.ToDictionary(path => path,
+            path => Directory.GetFileSystemEntries(path).Order(StringComparer.Ordinal).ToArray());
+        int factories = 0;
+        int checkerCalls = 0;
+        using var cancellation = new CancellationTokenSource();
+        if (refusal == "pre-cancel") cancellation.Cancel();
+        var checker = StudioChecker((_, _) =>
+        {
+            checkerCalls++;
+            if (refusal == "tamper-during") File.AppendAllText(export.Archive, "changed while checking");
+            if (refusal == "check-failure") throw new BridgeException("checker", "protected: checker refused");
+            if (refusal == "check-cancel") cancellation.Cancel();
+        });
+        var service = new InstallAndTest(fixture.Layout, data, checker,
+            loadInputs: () => refusal == "missing-settings"
+                ? LauncherSettingsSnapshot.Resolve(fixture.Layout, fixture.Data)
+                : LauncherSettingsSnapshot.Resolve(settings, fixture.Layout, fixture.Data),
+            runningGames: () => refusal == "running" ? new[] { 701, 702 } : Array.Empty<int>(),
+            createInstaller: (_, _) => { factories++; throw new Exception("Refused admission constructed an installer."); });
+        try
+        {
+            await service.InstallAsync(export, cancellation: cancellation.Token);
+            throw new Exception("Unsafe install admission succeeded: " + refusal);
+        }
+        catch (Exception error) when (error is IOException or InvalidDataException
+            or InvalidOperationException or OperationCanceledException)
+        {
+            if (refusal == "modular") Require(error.Message == NativeGameRunner.ModularExtraArgumentsRefusal,
+                "Studio did not preserve the runner's exact modular profile refusal.");
+            if (refusal == "running") Require(error is GameAlreadyRunningException
+                && error.Message == new GameAlreadyRunningException(new[] { 701, 702 }).Message,
+                "Studio did not preserve the exact running-game refusal.");
+        }
+        finally { if (link is not null) Directory.Delete(link, recursive: false); }
+        Require(factories == 0, "Refusal created pack storage: " + refusal);
+        Require(checkerCalls == (refusal is "tamper-during" or "check-failure" or "check-cancel" ? 1 : 0),
+            "A refused guard did not stop before subsequent checking: " + refusal);
+        foreach (var path in watched)
+        {
+            var expected = before[path].Where(entry => entry != link).ToArray();
+            if (path == link) continue;
+            Require(Directory.GetFileSystemEntries(path).Order(StringComparer.Ordinal).SequenceEqual(expected),
+                "Install refusal created storage, a probe or a lock: " + refusal);
+        }
+        Require(settingsBytes is null || File.ReadAllBytes(settingsPath).SequenceEqual(settingsBytes), "Refusal rewrote settings.");
+        Require(stockBytes is null || File.ReadAllBytes(stockPath).SequenceEqual(stockBytes), "Refusal changed stock bytes.");
+    }
+}
+
+async Task RealStudioInstallation()
+{
+    foreach (var custom in new[] { false, true })
+    {
+        var fixture = LauncherInputFixture("real-install-" + custom);
+        var settingsPath = Path.Combine(fixture.Data, "settings.json");
+        var settings = JsonNode.Parse(File.ReadAllText(settingsPath))!.AsObject();
+        var library = custom ? Folder("real-install-library") : fixture.Data;
+        settings["PackFolder"] = custom ? library : "";
+        settings["ActivePacks"] = new JsonArray("studio-authored", "studio-authored", "", null, "   ");
+        File.WriteAllText(settingsPath, settings.ToJsonString());
+        var settingsBefore = File.ReadAllBytes(settingsPath);
+        var stockBefore = File.ReadAllBytes(Path.Combine(fixture.Stock, "Mech3.exe"));
+        var export = StudioCheckedArchive(Folder("real-install-export-" + custom));
+        byte[] authoredMesh;
+        using (var zip = ZipFile.OpenRead(export.Archive))
+        using (var stream = zip.GetEntry("visuals/thor_close.bwmesh")!.Open())
+        using (var bytes = new MemoryStream())
+        {
+            stream.CopyTo(bytes);
+            authoredMesh = bytes.ToArray();
+        }
+        var progress = new StudioProgress();
+        var process = new StudioProcess();
+        var completion = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var checker = StudioChecker((arguments, _) => Require(ArgValue(arguments, "--runtime") == fixture.Runtime
+            && ArgValue(arguments, "--install") == fixture.Stock, "Install checker lost current runtime or normalized stock."));
+        var service = new InstallAndTest(fixture.Layout, fixture.Data, checker,
+            runningGames: () => Array.Empty<int>(),
+            // The owner may be playing MW3. Suppress only this test fixture's global
+            // game-presence probe; the real PackManager transaction still handles authored bytes.
+            createInstaller: (data, resolvedLibrary) => new StudioRealInstaller(new PackManager(data,
+                entryTicks: new PackEntryTicks(data, gameIsRunning: () => false), packLibraryRoot: resolvedLibrary)),
+            launch: (saved, directories, _, arguments) =>
+            {
+                Require(saved.ActivePacks.SequenceEqual(new[] { "studio-authored" }), "Snapshot retained duplicate or blank IDs.");
+                Require(arguments.SequenceEqual(new[] { "--open-ia" }), "Studio did not request Instant Action.");
+                Require(directories.SequenceEqual(new[] { Path.Combine(library, "mods", "studio-authored") }),
+                    "Session launch did not use the installed pack from the resolved library.");
+                return new StudioLaunch(process, completion.Task);
+            });
+        var result = await service.InstallAsync(export, progress);
+        Require(result.Launched && result.InstalledPack.DirectoryPath == Path.Combine(library, "mods", "studio-authored")
+            && result.InstalledPack.SchemaVersion == 3
+            && File.ReadAllBytes(Path.Combine(result.InstalledPack.DirectoryPath, "visuals", "thor_close.bwmesh")).SequenceEqual(authoredMesh),
+            "Production PackManager did not install the authored pack in the resolved library.");
+        Require(progress.Values.Any(value => value.IsComplete), "Real installation did not report completed progress.");
+        Require(result.Message.Contains(result.InstalledPack.DirectoryPath)
+            && result.Message.Contains("Refresh or restart"), "Install result omitted location or launcher refresh advice.");
+        Require(process.DisposeCount == 0, "A live observed process was disposed immediately after launch.");
+        completion.SetResult(0);
+        await result.SessionObservation!;
+        Require(process.DisposeCount == 1, "Real installation launch process was not disposed exactly once.");
+        Require(File.ReadAllBytes(settingsPath).SequenceEqual(settingsBefore)
+            && File.ReadAllBytes(Path.Combine(fixture.Stock, "Mech3.exe")).SequenceEqual(stockBefore),
+            "Real installation changed saved pack order/settings or stock bytes.");
+        if (custom) Require(!Directory.Exists(Path.Combine(fixture.Data, "mods")), "Custom library install fell back to data mods.");
+    }
+}
+
+async Task InstallTransactionContract()
+{
+    foreach (var mode in new[] { "success", "cancel-during-install", "install-failure", "launch-failure", "running-race", "cancel-before-launch" })
+    {
+        var fixture = LauncherInputFixture("transaction-" + mode);
+        var settings = LauncherSettingsSnapshot.Load(fixture.Data);
+        settings.ActivePacks = new List<string> { "first", null!, "", "first", "new", "last", "new", "   " };
+        var savedOrder = settings.ActivePacks.ToArray();
+        var export = StudioCheckedArchive(Folder("transaction-export-" + mode));
+        var installed = new PackManifest { Id = "new", DirectoryPath = Path.Combine(fixture.Data, "mods", "new") };
+        typeof(PackManifest).GetProperty(nameof(PackManifest.DefaultTickWarnings))!.SetValue(installed,
+            new[] { new PackEntryWarning("authored-entry", "default tick warning") });
+        var events = new List<string>();
+        var logs = new List<string>();
+        var transaction = new TaskCompletionSource<PackManifest>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var process = new StudioProcess();
+        int runningChecks = 0;
+        using var cancellation = new CancellationTokenSource();
+        var installer = new StudioInstaller
+        {
+            Directories = new[] { Path.Combine(fixture.Data, "mods", "first"), installed.DirectoryPath,
+                Path.Combine(fixture.Data, "mods", "last"), installed.DirectoryPath.ToUpperInvariant() },
+            RefreshAction = ids =>
+            {
+                events.Add("refresh");
+                Require(ids.SequenceEqual(new[] { "first", "new", "last" }), "Refresh lost first-occurrence pack order.");
+                ids.Add("installer-local-edit");
+            },
+            InstallAction = (_, _) => { events.Add("install"); return transaction.Task; }
+        };
+        var service = new InstallAndTest(fixture.Layout, fixture.Data, StudioChecker((_, _) => events.Add("check")),
+            loadInputs: () => LauncherSettingsSnapshot.Resolve(settings, fixture.Layout, fixture.Data),
+            runningGames: () =>
+            {
+                runningChecks++;
+                if (runningChecks == 2 && mode == "cancel-before-launch") cancellation.Cancel();
+                return runningChecks == 2 && mode == "running-race" ? new[] { 909 } : Array.Empty<int>();
+            },
+            createInstaller: (data, library) =>
+            {
+                events.Add("factory");
+                Require(data == fixture.Data && library == fixture.Data, "Factory confused application and data/library roots.");
+                return installer;
+            },
+            launch: (_, directories, _, arguments) =>
+            {
+                events.Add("launch");
+                if (mode == "launch-failure") throw new IOException("protected launch failure");
+                Require(arguments.SequenceEqual(new[] { "--open-ia" })
+                    && directories.SequenceEqual(new[] { installer.Directories[0], installer.Directories[2], installed.DirectoryPath }),
+                    "Session-local pack list did not append the new pack exactly once in order.");
+                return new StudioLaunch(process, Task.FromResult(0));
+            });
+        var pending = service.InstallAsync(export, log: logs.Add, cancellation: cancellation.Token);
+        Require(events.SequenceEqual(new[] { "check", "factory", "refresh", "install" }) && !pending.IsCompleted,
+            "Install did not await its non-cancellable transaction after admission.");
+        if (mode == "cancel-during-install")
+        {
+            cancellation.Cancel();
+            Require(!pending.IsCompleted, "Cancellation abandoned the installation transaction.");
+        }
+        if (mode == "install-failure")
+        {
+            transaction.SetException(new IOException("protected install failure"));
+            await ExpectAsync<IOException>(() => pending);
+            Require(!events.Contains("launch"), "Failed installation launched the game.");
+            process.Dispose();
+            continue;
+        }
+        transaction.SetResult(installed);
+        var result = await pending;
+        Require(result.InstalledPack == installed && result.Warnings.Single().Reason == "default tick warning"
+            && logs.Any(line => line.Contains("default tick warning")), "Install warnings were not surfaced.");
+        Require(settings.ActivePacks.SequenceEqual(savedOrder), "Install reordered or rewrote the snapshot's active pack list.");
+        if (mode is "cancel-during-install" or "cancel-before-launch")
+        {
+            Require(result.Cancelled && !result.Launched && !events.Contains("launch")
+                && result.Message.Contains("Installation completed"), "Deferred cancellation lost installed success or launched.");
+            process.Dispose();
+        }
+        else if (mode is "launch-failure" or "running-race")
+        {
+            var expected = mode == "launch-failure" ? "protected launch failure"
+                : new GameAlreadyRunningException(new[] { 909 }).Message;
+            Require(!result.Launched && result.LaunchFailure == expected
+                && result.Message.Contains("Pack installed; launch failed"), "Partial launch failure lost installed result or exact error.");
+            process.Dispose();
+        }
+        else
+        {
+            Require(result.Launched && !result.Cancelled && result.LaunchFailure is null, "Successful installation did not launch.");
+            await result.SessionObservation!;
+            Require(process.DisposeCount == 1, "Completed session was not disposed exactly once.");
+        }
+    }
+}
+
+async Task StudioSessionObservation()
+{
+    foreach (var mode in new[] { "delayed", "faulted", "fallback", "fallback-faulted", "closed-log" })
+    {
+        var fixture = LauncherInputFixture("observation-" + mode);
+        var export = StudioCheckedArchive(Folder("observation-export-" + mode));
+        var installed = new PackManifest { Id = "observed", DirectoryPath = Path.Combine(fixture.Data, "mods", "observed") };
+        var process = new StudioProcess();
+        var completion = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var fallback = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
+        int fallbackCalls = 0;
+        var logs = new List<string>();
+        using var cancellation = new CancellationTokenSource();
+        var service = new InstallAndTest(fixture.Layout, fixture.Data, StudioChecker(),
+            runningGames: () => Array.Empty<int>(),
+            createInstaller: (_, _) => new StudioInstaller { InstallAction = (_, _) => Task.FromResult(installed) },
+            launch: (_, _, _, _) => new StudioLaunch(process, mode.StartsWith("fallback") ? null : completion.Task),
+            waitForCompletion: observed =>
+            {
+                Require(ReferenceEquals(observed, process), "Fallback waited for another process.");
+                fallbackCalls++;
+                return fallback.Task;
+            });
+        Action<string> log = mode == "closed-log" ? _ => throw new ObjectDisposedException("closed window") : logs.Add;
+        var result = await service.InstallAsync(export, log: log, cancellation: cancellation.Token);
+        cancellation.Cancel();
+        Require(result.Launched && !result.SessionObservation!.IsCompleted && process.DisposeCount == 0,
+            "UI cancellation stopped observation or disposed a running process.");
+        if (mode.StartsWith("fallback"))
+        {
+            Require(fallbackCalls == 1, "Missing session task did not use the launcher process-wait fallback exactly once.");
+            if (mode == "fallback-faulted") fallback.SetException(new IOException("protected fallback fault"));
+            else fallback.SetResult(0);
+        }
+        else
+        {
+            Require(fallbackCalls == 0, "Captured session completion incorrectly used process fallback.");
+            if (mode is "faulted" or "closed-log") completion.SetException(new IOException("protected session fault"));
+            else completion.SetResult(0);
+        }
+        await result.SessionObservation!;
+        Require(process.DisposeCount == 1, "Session observation did not dispose the returned Process exactly once.");
+        if (mode.Contains("faulted")) Require(logs.Any(line => line.Contains("Could not read game exit status")),
+            "Faulted observation was not caught and logged.");
     }
 }
 
@@ -2815,4 +3164,40 @@ internal static class NativeJunctions
             return false;
         }
     }
+}
+
+
+internal sealed class StudioInstaller : IStudioPackInstaller
+{
+    public IReadOnlyList<string> Directories { get; set; } = Array.Empty<string>();
+    public Action<List<string>> RefreshAction { get; set; } = _ => { };
+    public Func<string, IProgress<PackInstallProgress>?, Task<PackManifest>> InstallAction { get; set; } =
+        (_, _) => throw new Exception("Unexpected installation.");
+    public void Refresh(List<string> activePacks) => RefreshAction(activePacks);
+    public IReadOnlyList<string> ActiveDirectories => Directories;
+    public Task<PackManifest> InstallAsync(string archive, IProgress<PackInstallProgress>? progress) => InstallAction(archive, progress);
+}
+
+internal sealed class StudioProcess : Process
+{
+    public int DisposeCount { get; private set; }
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing) DisposeCount++;
+        base.Dispose(disposing);
+    }
+}
+
+internal sealed class StudioProgress : IProgress<PackInstallProgress>
+{
+    public List<PackInstallProgress> Values { get; } = new();
+    public void Report(PackInstallProgress value) => Values.Add(value);
+}
+
+internal sealed class StudioRealInstaller(PackManager manager) : IStudioPackInstaller
+{
+    public void Refresh(List<string> activePacks) => manager.RefreshPacks(activePacks);
+    public IReadOnlyList<string> ActiveDirectories => manager.GetActivePackDirectories();
+    public Task<PackManifest> InstallAsync(string archive, IProgress<PackInstallProgress>? progress) =>
+        manager.InstallPackAsync(archive, progress);
 }

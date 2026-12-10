@@ -257,7 +257,8 @@ public static class PackLibrary
         return first.Equals(second, StringComparison.OrdinalIgnoreCase);
     }
 
-    private static bool IsAtOrInside(string path, string parent)
+    /// <summary>Compares normalized absolute paths, including equality and directory boundaries.</summary>
+    public static bool IsAtOrInside(string path, string parent)
     {
         var prefix = Path.EndsInDirectorySeparator(parent) ? parent : parent + Path.DirectorySeparatorChar;
         return SamePath(path, parent) || path.StartsWith(prefix, StringComparison.OrdinalIgnoreCase);
