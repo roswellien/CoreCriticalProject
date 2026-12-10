@@ -591,7 +591,7 @@ static void check_pack_visuals(const std::string &rework_case = "") {
     const auto skin_normal_hash = mw34::materials::normal_hash(skin_normal_bytes.data() + 68, 8);
     for (unsigned byte = 0; byte != 8; ++byte)
         skin_normal_bytes[60 + byte] = char(skin_normal_hash >> (byte * 8));
-    const std::map<std::string, std::string> payloads{{"close.bwtex", lod_textures(false)},
+    std::map<std::string, std::string> payloads{{"close.bwtex", lod_textures(false)},
                                                       {"far.bwtex", lod_textures(true)},
                                                       {"model.mesh", mesh_bytes},
                                                       {"model.tex", prepared_fixture::textures()},
@@ -629,6 +629,88 @@ static void check_pack_visuals(const std::string &rework_case = "") {
     };
 #include "pack_visual_rework_checks.inc"
 #include "pack_visual_review_checks.inc"
+    if (rework_case.empty() || rework_case == "skin_lod_emission") {
+        reset_catalog();
+        auto close = model;
+        close["files"] = {{"mesh", "model.mesh"}, {"textures", "close.bwtex"}, {"emission", "eyes.emission"}};
+        auto far = close;
+        far["lod"] = 1;
+
+        // The same emissive image moves to slot 1 in the compatible skin.
+        // The incompatible skin retains its material name, size, and opaque
+        // tag but changes one pixel.
+        auto compatible = lod_textures(true);
+        auto image = compatible.begin() + 20; // The header and one batch index.
+        std::rotate(image, image + 50, compatible.end()); // 48-byte header and one RGB565 pixel.
+        auto changed = compatible;
+        changed.back() ^= 1;
+        payloads["keep.bwtex"] = compatible;
+        payloads["changed.bwtex"] = changed;
+
+        const std::array<char, 2> pixels{0, char(0xf8)};
+        prepared_fixture::Bytes emitter;
+        emitter.value.assign("BWMEM1\0\0", 8);
+        emitter.u32(1);
+        emitter.u64(mw34::materials::compute_mesh_uv_hash(mesh.batches, 0, mesh.batches.size()));
+        emitter.name("eyes");
+        emitter.u32(0);
+        emitter.name(mesh.batches.front().owner.c_str());
+        emitter.name("authored-red");
+        emitter.u32(1);
+        emitter.u32(1);
+        emitter.u64(mw34::materials::normal_hash(pixels.data(), pixels.size()));
+        emitter.f32(.35f);
+        emitter.u32(1);
+        emitter.u32(1);
+        for (auto value : {0.f, 0.f, 1.f, 1.f}) emitter.f32(value);
+        emitter.name("eye-light");
+        for (auto value : {0.f, 0.f, 2.f, 1.f, .01f, .01f, 1.f, .1f}) emitter.f32(value);
+        payloads["eyes.emission"] = emitter.value;
+
+        auto repaint = skin, keep = skin;
+        repaint["name"] = "Changed";
+        repaint["files"] = {{"textures", "changed.bwtex"}};
+        keep["name"] = "Preserved";
+        keep["files"] = {{"textures", "keep.bwtex"}};
+        write_pack("emission-skins", Json::array({close, far, repaint, keep}));
+        std::vector<std::string> messages;
+        sdlfe::CoreCriticalAssets options;
+        register_selected_pack_visuals(directory.string(), {"emission-skins"}, {}, options, messages);
+        const auto catalog = platform::prepared::configured_skin_catalog();
+        require(catalog->size() == 2 && catalog->front().name == "Changed" && catalog->back().name == "Preserved",
+                "Emission fixture lost its two named skins");
+        cc_mw3_re::PreparedModels loaded(options);
+        for (const auto *asset : {"mech_authored.flt", "mech_authored_1.flt"}) {
+            prepared_fixture::DonorTree tree("", false);
+            tree.asset->name = asset;
+            auto *panel = tree.controls.at("panel");
+            const auto check = [&](int index, bool skinned, bool emits) {
+                panel->prepared_skin_index = index;
+                const auto draw = loaded.draw(tree.context());
+                require(draw.replace && draw.batches.size() == 1 && draw.batches[0].texture &&
+                            bool(draw.batches[0].texture_owner) == skinned,
+                        "Emission test lost its expected prepared draw or skin");
+                const auto *emission = draw.batches[0].emission;
+                require(bool(emission) == emits, "Wrong emission policy for the selected skin");
+                if (emission)
+                    require(emission->regions.size() == 1 && emission->anchors.size() == 1,
+                            "Emission test lost the glow region or spill anchor");
+            };
+            check(0, false, true);
+            check(-3, true, true);
+            check(-2, true, false);
+            check(-3, true, true);
+            check(-99, false, true);
+            loaded.clear_skin_cache();
+            check(-3, true, true);
+        }
+        payloads.erase("keep.bwtex");
+        payloads.erase("changed.bwtex");
+        payloads.erase("eyes.emission");
+        reset_catalog();
+        std::puts("ok pack_visuals_skin_lod_emission");
+        if (!rework_case.empty()) return;
+    }
     // Exercise the real registered catalogue, lazy cache and draw for both LODs.
     if (rework_case.empty() || rework_case.rfind("skin_lod_normals_", 0) == 0) {
         for (const auto *name : {"pair", "legacy", "fallback", "fallback_far", "absent",

@@ -87,6 +87,10 @@ class PreparedModels {
                            std::vector<std::uintptr_t> *ancestry = nullptr) const;
 
   private:
+    struct SkinEmission {
+        std::weak_ptr<const PreparedSkinVisual> skin;
+        std::set<size_t> batches;
+    };
     struct Model {
         std::string source_asset, pack;
         bool distance_lod{};
@@ -103,6 +107,7 @@ class PreparedModels {
         ::platform::prepared::Textures textures;
         ::platform::prepared::Normals normals;
         std::map<size_t, ::mw34::emission::Record> emissions;
+        mutable std::map<int32_t, SkinEmission> skin_emissions;
         std::shared_ptr<::mw34::materials::SurfaceMaterialPack> surface_materials;
         std::vector<std::shared_ptr<const ::mw34::materials::HeightBinding>> height_bindings;
     };

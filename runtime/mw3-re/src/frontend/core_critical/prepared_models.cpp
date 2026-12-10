@@ -852,6 +852,25 @@ PreparedModelDraw PreparedModels::draw_impl(const platform::ModelDrawContext &co
     const auto &textures = skin ? skin->textures : selected->textures;
     const auto &normals =
         skin && !skin->normals.bindings.empty() ? skin->normals : selected->normals;
+    const std::set<size_t> *skin_emissions = nullptr;
+    if (skin && !selected->emissions.empty()) {
+        auto &entry = selected->skin_emissions[node->prepared_skin_index];
+        if (entry.skin.lock() != skin) {
+            // Compare actual color data once for each decoded skin. Texture
+            // header hashes are cache tags, and a skin can reorder its images.
+            std::set<size_t> matches;
+            for (const auto &emission : selected->emissions) {
+                const auto index = emission.first;
+                const auto &base = selected->textures.images.at(selected->textures.bindings.at(index));
+                const auto &paint = textures.images.at(textures.bindings.at(index));
+                if (base.name == paint.name && base.width == paint.width &&
+                    base.height == paint.height && base.pixels == paint.pixels)
+                    matches.insert(index);
+            }
+            entry = {skin, std::move(matches)};
+        }
+        skin_emissions = &entry.batches;
+    }
     for (size_t index = 0; index < selected->mesh.batches.size(); ++index) {
         const auto &batch = selected->mesh.batches[index];
         const auto &visibility = batch.visibility.empty() ? batch.owner : batch.visibility;
@@ -862,7 +881,7 @@ PreparedModelDraw PreparedModels::draw_impl(const platform::ModelDrawContext &co
         draw.batch = &batch;
         draw.texture_owner = skin_owner;
         draw.texture = &textures.images.at(textures.bindings[index]);
-        if (!skin_owner) {
+        if (!skin_emissions || skin_emissions->count(index)) {
             const auto emission = selected->emissions.find(index);
             if (emission != selected->emissions.end())
                 draw.emission = &emission->second;
