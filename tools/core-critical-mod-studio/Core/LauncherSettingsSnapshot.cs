@@ -1,0 +1,66 @@
+using System.IO;
+using System.Text.Json;
+using MW3RemasterLauncher.Core;
+
+namespace CoreCriticalModStudio.Core;
+
+public sealed record LauncherInputs(
+    LauncherSettings Settings, string StockRoot, string RuntimeExecutable);
+
+/// <summary>Reads detached launcher settings and resolves export inputs without writes or migrations.</summary>
+public static class LauncherSettingsSnapshot
+{
+    public static LauncherSettings Load(string dataRoot)
+    {
+        var path = Path.Combine(dataRoot, "settings.json");
+        ExportSource.RequireUnlinkedPath(path);
+        LauncherSettings? settings;
+        try
+        {
+            var bytes = File.ReadAllBytes(path);
+            // Also reject duplicate keys, so validation and deserialization agree on the selected path.
+            JsonFieldWriter.Parse(bytes, "launcher settings");
+            settings = JsonSerializer.Deserialize<LauncherSettings>(bytes);
+        }
+        catch (JsonException error)
+        {
+            throw new InvalidDataException("Launcher settings are malformed.", error);
+        }
+        if (settings is null || string.IsNullOrWhiteSpace(settings.GamePath))
+            throw new InvalidDataException("Launcher settings are missing the game location.");
+        settings.ActivePacks ??= new();
+        return settings;
+    }
+
+    public static LauncherInputs Resolve(ModStudioLayout layout, string dataRoot) =>
+        Resolve(Load(dataRoot), layout, dataRoot);
+
+    public static LauncherInputs Resolve(LauncherSettings settings, ModStudioLayout layout,
+        string dataRoot)
+    {
+        if (string.IsNullOrWhiteSpace(settings.GamePath)
+            || !Path.IsPathFullyQualified(settings.GamePath))
+            throw new InvalidDataException("The saved game location must be an absolute path.");
+        ExportSource.RequireUnlinkedPath(settings.GamePath);
+        var supplied = Path.GetFullPath(settings.GamePath);
+        var directory = File.Exists(supplied) ? Path.GetDirectoryName(supplied)! : supplied;
+        ExportSource.RequireUnlinkedPath(directory);
+        // Validate hashes the executable: reject its links before that first read.
+        var executable = GameValidator.FindExecutableInDirectory(directory);
+        if (executable is not null) ExportSource.RequireUnlinkedPath(executable);
+        var validation = GameValidator.Validate(supplied);
+        if (!validation.IsValid) throw new InvalidDataException(validation.StatusMessage);
+        var stock = Path.TrimEndingDirectorySeparator(Path.GetFullPath(validation.GameDirectory));
+        ExportSource.RequireUnlinkedPath(stock);
+        ExportSource.RequireUnlinkedPath(validation.ExecutablePath);
+
+        var runner = new NativeGameRunner(layout.InstallRoot, dataRoot);
+        var runtimeRoot = runner.FindRuntimeRoot()
+            ?? throw new FileNotFoundException("The bundled MW3-RE runtime is missing.");
+        ExportSource.RequireUnlinkedPath(runtimeRoot);
+        ExportSource.RequireUnlinkedPath(Path.Combine(runtimeRoot, "runtime.json"));
+        var runtime = Mw3ReRuntimeContract.ReadStructure(runtimeRoot).Executable;
+        ExportSource.RequireUnlinkedPath(runtime);
+        return new LauncherInputs(settings, stock, runtime);
+    }
+}
