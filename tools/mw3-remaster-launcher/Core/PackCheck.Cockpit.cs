@@ -38,7 +38,7 @@ public static partial class PackCheck
         JsonDocument document;
         try
         {
-            RefuseHudLinks(packFolder, marksPath, "marks file");
+            RefuseLinkedFiles(packFolder, marksPath, "marks file");
             if (new FileInfo(path).Length > MaxCockpitMarksBytes)
                 throw new InvalidDataException(limitMessage);
             using var stream = File.OpenRead(path);
