@@ -125,6 +125,10 @@ TEST(fixed_step_screen_tint_shows_on_every_frame_until_the_next_step) {
   const auto saved_quad = quad;
   device = 1;  // the Direct3D path: the tint goes to the quad hook
   quad = count_tint_quad;
+  ztwod::WeatherLayer& layer = ztwod::weather_layer();
+  const ztwod::Rect* saved_rect0 = layer.rects[0];
+  const ztwod::Rect* saved_rect1 = layer.rects[1];
+  const ztwod::Rect* saved_tint_rect = layer.tint.rect;
   ztwod::Rect screen{};
   screen.right = 640, screen.bottom = 480;
   ztwod::weather_rect(0, &screen);
@@ -140,6 +144,10 @@ TEST(fixed_step_screen_tint_shows_on_every_frame_until_the_next_step) {
   EXPECT(tint_frames_drawn(5) == 0);
   ztwod::weather_tint(0x7fff, 0.5);
   EXPECT(tint_frames_drawn(5) == 5);
+  // Photo mode's frozen frames leave the held flash out.
+  g_tint_quads = 0;
+  ztwod::weather_draw_photo();
+  EXPECT(g_tint_quads == 0);
   // Leaving held mode hides a held tint rather than leaving it on for good.
   ztwod::weather_hold_tint_until_step(false);
   EXPECT(tint_frames_drawn(1) == 0);
@@ -154,7 +162,11 @@ TEST(fixed_step_screen_tint_shows_on_every_frame_until_the_next_step) {
   EXPECT(tint_frames_drawn(3) == 3);
 
   ztwod::weather_hold_tint_until_step(false);
-  ztwod::weather_rect(0, nullptr);
+  // The layer's rects and the tint's copy of the first point at `screen`,
+  // which ends with this test.
+  ztwod::weather_rect(0, saved_rect0);
+  ztwod::weather_rect(1, saved_rect1);
+  layer.tint.rect = saved_tint_rect;
   quad = saved_quad;
   device = saved_device;
 }

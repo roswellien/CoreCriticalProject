@@ -968,6 +968,7 @@ void CoreState::leave() {
   en.cd_stop();
   en.reader_close_archives(0);
   en.anim_stop(1);
+  ztwod::weather_hold_tint_until_step(false);  // ours (#950): no held flash outlives the mission
   const Handle s = en.sound_listener();
   en.sound_stop_all(s);
   en.sound_release_all(s);

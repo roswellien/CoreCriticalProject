@@ -365,6 +365,10 @@ void weather_draw_photo() {
     for (Object2D *o = g_layer.head; o; o = o->next) {
         if (o->flags & kHidden)
             continue;
+        // Ours (#950): a flash held until the next step is not frozen over
+        // the photo (the original hid it after one update, so no photo had it).
+        if (o == &g_layer.tint)
+            continue;
         auto *manager_object = dynamic_cast<ManagerObject *>(o);
         const Rect *saved_rect = manager_object ? manager_object->rect : nullptr;
         auto *weather = dynamic_cast<Weather *>(o);
