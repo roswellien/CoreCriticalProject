@@ -112,6 +112,27 @@ Admission checks:
   executable recipes and untraversed data refuse the build. License text is
   required. Authored overlays/effects cannot replace another mech's global names.
 
+## Cockpit and eye
+
+A complete mech has its own native cockpit, `mod/zbd/mechlib/mech_<model>_hud.flt.json`,
+or borrows a stock one through a `cockpit` share with slot `hud`, for example
+`{"mech":"x","kind":"cockpit","slot":"hud","stock":"mech_orion_hud"}`. Having
+neither, or both, refuses the build. The definition's `hud` `cage` node must be in
+whichever cockpit is used; a borrowed cockpit is checked from the admitted stock.
+
+An own cockpit needs an explicit eye: the definition's `camera` → `attach` →
+`desired_pos` (x y z), the key the game's camera reads. The build is refused when the
+eye is missing, not finite, the game's default (0, 2, 0), or outside the cockpit's
+model box grown by 0.25 units on each side. The box is the union of every cockpit
+node's vertices in their world pose. It catches a forgotten or gross eye only; the
+Mod Studio preview is the real check. A borrowed cockpit keeps the stock mech's eye,
+so this rule does not apply to it.
+
+Cockpit images follow the existing image rules: materials use own `<model>_` images,
+and no payload image may replace a stock image such as the `cpit*` set. The payload may
+also hold one HD `cockpit` visual on `mech-model:<model>`
+([contract 4](contracts.md#cockpits)) beside its two model LODs.
+
 Motion JSON keeps the historical Mech3AX field order: named rotation fields
 `x, y, z, w` are written in file order and read by the native sampler as
 `w, x, y, z`. To serialize native WXYZ samples, assign them to JSON XYZW fields

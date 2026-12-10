@@ -435,6 +435,16 @@ select_pack_visuals(const std::string &library, const std::vector<std::string> &
                 // which logs its own problems; saying "not handled" here would be wrong.
                 if (mech3::is_named_hud_binding(visual))
                     continue;
+                // A binding the manifest reader dropped on its own (today only a
+                // cockpit, contract 4 Cockpits) is never used; say why, so the log
+                // explains the native cockpit the player sees instead.
+                if (!visual.binding_problems.empty()) {
+                    for (const auto &fault : visual.binding_problems)
+                        log.push_back("Pack visuals " + id + ": " + visual.target + " " +
+                                      visual.kind + " dropped: " + fault.code + ": " +
+                                      fault.message);
+                    continue;
+                }
                 if (visual.kind != "model" && visual.kind != "skin") {
                     if (unsupported.insert(visual.kind).second)
                         log.push_back("Pack visuals " + id + ": " + visual.kind +

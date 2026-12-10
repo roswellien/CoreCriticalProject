@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
+#include <limits>
 #include <memory>
 #include <nlohmann-json/json.hpp>
 #include <numeric>
@@ -169,6 +170,92 @@ std::unique_ptr<Tree> model(const fs::path &root, const std::string &path,
     draw_workspace(result->root);
     inventory(*result, result->root);
     return result;
+}
+namespace math = mw34::donor;
+// A node's pose in its tree's space: its parents' transforms applied over its
+// own. poses caches each node's result, so use one map per tree.
+math::Mat tree_pose(std::map<const zcls::Node *, math::Mat> &poses, const zcls::Node *node) {
+    if (const auto found = poses.find(node); found != poses.end())
+        return found->second;
+    const auto *m = zcls::object3d_matrix(const_cast<zcls::Node *>(node));
+    const math::Mat local = {m[0], m[3], m[6], m[9],  m[1], m[4], m[7], m[10],
+                             m[2], m[5], m[8], m[11], 0,    0,    0,    1};
+    const bool has_parent = node->parent_count() == 1;
+    const math::Mat pose =
+        has_parent ? math::product(tree_pose(poses, node->parents[0]), local) : local;
+    poses[node] = pose;
+    return pose;
+}
+// A borrowed cockpit (stock share cockpit.hud) is the stock tree <stock>.flt,
+// read from the admitted stock mechlib only, as hud_model reads it in the game.
+std::unique_ptr<Tree> stock_cockpit(const std::vector<std::string> &stocks,
+                                    const std::string &stock) {
+    auto result = std::make_unique<Tree>();
+    {
+        StockReadScope scope(stocks);
+        zcls::MechLib library;
+        zutl_zar::init(library.archive);
+        const std::string name = stock + ".flt";
+        if (zcls::mechlib_open(library, "zbd\\mechlib.zbd"))
+            result->root = zcls::mechlib_load(library, name.c_str());
+        zcls::mechlib_close(library);
+        zutl_zar::destroy(library.archive);
+    }
+    require(result->root != nullptr, stock + ": borrowed stock cockpit failed native read");
+    draw_workspace(result->root);
+    inventory(*result, result->root);
+    return result;
+}
+// The cockpit view's eye is the definition's camera -> attach -> desired_pos,
+// which make_cameras reads into the cockpit camera (player_view.cpp). The game
+// defaults it to (0, 2, 0), so a forgotten eye still loads and sits wherever
+// that lands. An own cockpit must therefore set it, inside its own model.
+void cockpit_eye(zrdr::Node *reader, const Tree &cockpit) {
+    float eye[3] = {};
+    zrdr::Node *camera = zrdr::find(reader, "camera");
+    zrdr::Node *attach = camera ? zrdr::find(camera, "attach") : nullptr;
+    require(attach && zrdr::get_vec3(attach, "desired_pos", eye),
+            "cockpit eye (camera attach desired_pos) is required");
+    require(std::isfinite(eye[0]) && std::isfinite(eye[1]) && std::isfinite(eye[2]),
+            "cockpit eye is not finite");
+    const bool game_default = eye[0] == 0.0f && eye[1] == 2.0f && eye[2] == 0.0f;
+    require(!game_default, "cockpit eye is the game default; set it explicitly");
+    // The box around every cockpit vertex, in the cockpit tree's space.
+    constexpr double kUnset = std::numeric_limits<double>::infinity();
+    double lowest[3] = {kUnset, kUnset, kUnset}, highest[3] = {-kUnset, -kUnset, -kUnset};
+    std::map<const zcls::Node *, math::Mat> poses;
+    for (const auto &[name, node] : cockpit.nodes) {
+        // Skip a model with no vertices: model_box would leave the box unset,
+        // and a facade (type 1) then mirrors that unset box to an infinite one
+        // that would hold any eye. It would also write a non-finite centre
+        // into the model header.
+        if (!node->model || node->model->count(0x14) == 0)
+            continue;
+        float box[6] = {float(kUnset),  float(kUnset),  float(kUnset),
+                        float(-kUnset), float(-kUnset), float(-kUnset)};
+        zmod::model_box(node->model, box);
+        if (!(box[0] <= box[3]))
+            continue;
+        const auto pose = tree_pose(poses, node);
+        for (int corner = 0; corner != 8; ++corner) {
+            const double point[3] = {box[(corner & 1) ? 3 : 0], box[(corner & 2) ? 4 : 1],
+                                     box[(corner & 4) ? 5 : 2]};
+            for (int axis = 0; axis != 3; ++axis) {
+                const double placed = pose[axis * 4] * point[0] + pose[axis * 4 + 1] * point[1] +
+                                      pose[axis * 4 + 2] * point[2] + pose[axis * 4 + 3];
+                lowest[axis] = std::min(lowest[axis], placed);
+                highest[axis] = std::max(highest[axis], placed);
+            }
+        }
+    }
+    // A box test only catches a forgotten or grossly misplaced eye; the margin
+    // lets an eye sit just inside a thin canopy shell.
+    constexpr double kEyeMargin = 0.25;
+    bool inside = lowest[0] <= highest[0];
+    for (int axis = 0; axis != 3; ++axis)
+        inside = inside && eye[axis] >= lowest[axis] - kEyeMargin &&
+                 eye[axis] <= highest[axis] + kEyeMargin;
+    require(inside, "cockpit eye is outside the cockpit");
 }
 // Leg::setup reads feet in hip space and Leg::reach writes hip-frame targets
 // directly. All stock controllers use hip-parented feet; nesting them under
@@ -677,10 +764,12 @@ struct Context {
                   const Nodes &nodes, const Nodes *low_nodes = nullptr) {
         identifier(name, kind == "voice" ? 63 : 31);
         const auto found = shares.find(kind + "/" + slot);
-        const bool own = kind == "motion"   ? fs::exists(root / ("zbd/motion/" + name + ".json"))
-                         : kind == "effect" ? effects.count(name) != 0
-                         : kind == "voice"  ? own_sound(name, true)
-                                            : own_image(name);
+        const auto own_cockpit_tree = root / ("zbd/mechlib/" + name + ".flt.json");
+        const bool own = kind == "motion"    ? fs::exists(root / ("zbd/motion/" + name + ".json"))
+                         : kind == "effect"  ? effects.count(name) != 0
+                         : kind == "voice"   ? own_sound(name, true)
+                         : kind == "cockpit" ? fs::exists(own_cockpit_tree)
+                                             : own_image(name);
         require(!(own && found != shares.end()),
                 kind + "." + slot + ": both own and shared: " + name);
         require(own || found != shares.end(),
@@ -712,9 +801,23 @@ struct Context {
 };
 void visuals(Context &c, const Json &manifest, const Tree &close, const Tree &distant) {
     std::set<int> seen;
+    bool seen_cockpit = false;
     require(manifest.contains("visuals") && manifest["visuals"].is_array(),
             "missing HD visual bindings");
     for (const auto &v : manifest["visuals"]) {
+        // One optional HD cockpit (contract 4, Cockpits). The pack check validates
+        // its roles and marks; nothing here can decode it yet (issue 971), but
+        // its files are read so admission counts them as traversed.
+        if (v.at("kind") == "cockpit") {
+            require(v.at("target") == "mech-model:" + c.model_name &&
+                        v.value("needs_gameplay", false) == true && !seen_cockpit,
+                    "complete source allows one own cockpit visual with needs_gameplay true");
+            seen_cockpit = true;
+            for (const auto &[role, path] : v.at("files").items())
+                read(c.payload, path.get<std::string>(), 256 * 1024 * 1024);
+            c.note("visual", "cockpit", "payload, roles and marks checked by the pack check");
+            continue;
+        }
         require(v.at("kind") == "model" && v.at("target") == "mech-model:" + c.model_name &&
                     v.at("needs_gameplay") == true && v.at("lod").is_number_integer(),
                 "complete source requires own model visuals with needs_gameplay true");
@@ -746,21 +849,10 @@ void visuals(Context &c, const Json &manifest, const Tree &close, const Tree &di
         for (const auto &ref : mesh.rig.references)
             require(nodes.count(ref.name),
                     "HD LOD " + std::to_string(lod) + ": missing reference control " + ref.name);
-        namespace math = mw34::donor;
         std::map<const zcls::Node *, math::Mat> poses;
-        const auto world = [&](const auto &self, const zcls::Node *node) -> math::Mat {
-            if (poses.count(node))
-                return poses.at(node);
-            const auto *m = zcls::object3d_matrix(const_cast<zcls::Node *>(node));
-            math::Mat local = {m[0], m[3], m[6], m[9],  m[1], m[4], m[7], m[10],
-                               m[2], m[5], m[8], m[11], 0,    0,    0,    1};
-            return poses[node] = node->parent_count() == 1
-                                     ? math::product(self(self, node->parents[0]), local)
-                                     : local;
-        };
         for (const auto &ref : mesh.rig.references) {
             const auto expected =
-                math::product(math::product(math::axis(), world(world, nodes.at(ref.name))),
+                math::product(math::product(math::axis(), tree_pose(poses, nodes.at(ref.name))),
                               math::inverse(math::axis()));
             for (size_t i = 0; i < expected.size(); ++i)
                 require(std::abs(expected[i] - ref.rest[i]) < .0001,
@@ -977,8 +1069,15 @@ std::string check_mech_source(const fs::path &source, const std::vector<std::str
                         "material requires an own named image");
         auto close = model(c.root, "zbd/mechlib/mech_" + c.model_name + ".flt.json", materials);
         auto distant = model(c.root, "zbd/mechlib/mech_" + c.model_name + "_1.flt.json", materials);
-        auto cockpit =
-            model(c.root, "zbd/mechlib/mech_" + c.model_name + "_hud.flt.json", materials);
+        // The cockpit is the mech's own tree or a borrowed stock one, never both
+        // (resource refuses both and neither).
+        const std::string cockpit_name = "mech_" + c.model_name + "_hud";
+        c.resource("cockpit", "hud", cockpit_name, close->nodes);
+        const auto cockpit_share = c.shares.find("cockpit/hud");
+        const bool own_cockpit = cockpit_share == c.shares.end();
+        auto cockpit = own_cockpit
+                           ? model(c.root, "zbd/mechlib/" + cockpit_name + ".flt.json", materials)
+                           : stock_cockpit(c.stocks, cockpit_share->second.stock);
         rig(*close, "LOD 0", false);
         rig(*distant, "LOD 1", true);
         visuals(c, manifest, *close, *distant);
@@ -1006,7 +1105,11 @@ std::string check_mech_source(const fs::path &source, const std::vector<std::str
                 "definition has no usable configuration");
         const auto *cage = zrdr::get_string(zrdr::find(reader, "hud"), "cage");
         require(cage && cockpit->nodes.count(cage),
-                "definition HUD cage is missing from own cockpit");
+                "definition HUD cage is missing from the cockpit");
+        // A borrowed cockpit keeps the stock mech's eye, so only an own cockpit
+        // needs one of its own.
+        if (own_cockpit)
+            cockpit_eye(reader, *cockpit);
         for (const auto *fp : *dfn.firepoints) {
             require(fp && fp->name, "invalid firepoint part");
             const std::string_view logical_name = part_name(fp->part);

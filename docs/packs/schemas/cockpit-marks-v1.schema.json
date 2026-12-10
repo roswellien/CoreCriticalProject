@@ -1,0 +1,57 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "cockpit-marks-v1.schema.json",
+  "title": "Cockpit marks, version 1",
+  "description": "The marks role of a cockpit visual. Names are HD mesh material names; the pack checks validate shape and unique slots, and the runtime matches names when it loads the cockpit.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "version",
+    "glass"
+  ],
+  "properties": {
+    "version": {
+      "const": 1
+    },
+    "glass": {
+      "description": "Materials that together form the cockpit's glass surface.",
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 64,
+      "uniqueItems": true,
+      "items": {
+        "$ref": "#/$defs/material"
+      }
+    },
+    "screens": {
+      "description": "Numbered screen slots. Each slot number appears at most once.",
+      "type": "array",
+      "maxItems": 16,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "slot",
+          "material"
+        ],
+        "properties": {
+          "slot": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 15
+          },
+          "material": {
+            "$ref": "#/$defs/material"
+          }
+        }
+      }
+    }
+  },
+  "$defs": {
+    "material": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64
+    }
+  }
+}
