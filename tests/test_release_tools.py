@@ -209,6 +209,10 @@ catch {{ Write-Output $_.Exception.Message }}
                     self.assertFalse(output.exists())
 
     def test_release_receipt_consumers_reject_missing_malformed_and_mismatched_receipts(self):
+        # build_ccupdate.ps1 checks the installer with Get-AuthenticodeSignature, which only
+        # exists in PowerShell on Windows.
+        if sys.platform != "win32":
+            self.skipTest("Authenticode signature checks need Windows")
         shell = shutil.which("pwsh") or shutil.which("powershell.exe")
         if not shell:
             self.skipTest("PowerShell is unavailable")
@@ -295,7 +299,9 @@ if ($SigningKey -ne 'unused' -or $KeyId -ne 'unused') { throw 'Unexpected test k
 '@)
 function Get-AuthenticodeSignature {
     param($LiteralPath)
-    if ($LiteralPath -ne $setup) { throw 'Signature seam used outside the authored fixture' }
+    # Compare file contents, not path text: the temp folder can arrive as an 8.3 short
+    # path on one side and a long path on the other.
+    if ((Get-FileHash -LiteralPath $LiteralPath -Algorithm SHA256).Hash.ToLowerInvariant() -cne $hash) { throw 'Signature seam used outside the authored fixture' }
     [pscustomobject]@{Status='Valid';TimeStamperCertificate=$true}
 }
 foreach ($expected in @($true, $false)) {
