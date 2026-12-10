@@ -21,14 +21,18 @@ public static class AssetPackUpdateCatalog
     public const int MaximumMetadataBytes = ReleaseCatalog.MaximumMetadataBytes;
     public const long MaximumArchiveBytes = PackStorage.MaxExpandedBytes;
 
+    // This capability says the launcher can install the store pack container. The launcher
+    // declares it, not the runtime's runtime.json, because the runtime never opens pack
+    // archives. The name and version are part of the signed catalog contract in
+    // docs/packs/contracts.md, so do not change them without changing published catalogs.
     public const string StoreContainerCapability = "pack-store-container";
     public const int StoreContainerCapabilityVersion = 1;
 
-    // This capability describes what this launcher can install, not what the runtime can
-    // read: the runtime never opens pack archives, so only the launcher can say which
-    // container versions it installs. Plan's bundled path compares only capabilities, and
-    // launchers before this change pass only the runtime's capabilities, so a catalog entry
-    // that requires "pack-store-container" is never offered to them (issue 990).
+    // Returns the runtime's capabilities plus the ones this launcher declares itself, for
+    // the bundled path of Plan, which compares capabilities only. Launchers before issue
+    // 990 pass only the runtime's capabilities, so an entry that requires a launcher
+    // capability is never offered by them. This does nothing for the legacy path, which
+    // compares minimum_runtime_version only.
     public static IReadOnlyDictionary<string, IReadOnlyList<int>> WithLauncherCapabilities(
         IReadOnlyDictionary<string, IReadOnlyList<int>> runtimeCapabilities)
     {

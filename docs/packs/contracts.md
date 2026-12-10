@@ -523,10 +523,14 @@ Both install the same folder tree; the container is only how the files travel.
 - A launcher that predates the store container refuses such an archive before installing
   anything.
 - A store-container pack published in the signed asset pack catalog must list
-  `"pack-store-container": 1` in `bundled_runtime_capabilities` and set
-  `minimum_runtime_version` to the first release whose launcher declares it. The launcher
-  adds this capability itself when it plans offers (issue 990), so launchers that cannot
-  install the container are never offered the pack.
+  `"pack-store-container": 1` in `bundled_runtime_capabilities`. The launcher adds this
+  capability itself when it plans offers for the bundled MW3-RE runtime (issue 990). An older
+  launcher passes only the runtime's capabilities, so it is never offered the pack.
+- That capability only gates installs that use the bundled runtime. For an install on the
+  older separate ("legacy") runtime, the launcher compares only `minimum_runtime_version` with
+  that runtime's version and cannot say what the launcher itself can install. So the entry's
+  `minimum_runtime_version` must also be higher than every legacy runtime version ever
+  published; store-container packs are then offered to bundled-runtime installs only.
 - Today `tools/remaster-launcher/build_environment_packs.py --container store` and
   `tools/remaster-launcher/pack_store.py convert` (which repacks an existing zip pack) write
   the store container, and the builder's default is still `zip`. The lighting repackager
