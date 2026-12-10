@@ -215,6 +215,9 @@ Matrix placed(const Matrix &root, const Poses &poses, const Batch &batch) {
 math::Rig rig_for(const platform::prepared::Rig &source) {
     math::Rig rig;
     rig.ground_reference = source.ground_reference;
+    rig.source_joint_pose = source.source_joint_pose;
+    rig.authored_arm_rest = source.authored_arm_rest;
+
     rig.hip_drop = source.hip_drop;
     rig.walk_x = source.walk_x;
     rig.walk_z = source.walk_z;
@@ -259,7 +262,8 @@ math::Pose donor_pose(const math::Rig &rig, const Poses &poses) {
                                                         math::inverse(rig.reference.at(ancestor))),
                                           reference));
         }
-    return math::retarget(rig, display, math::locomotion(rig, display));
+    const double gait = rig.source_joint_pose ? 0.0 : math::locomotion(rig, display);
+    return math::retarget(rig, display, gait);
 }
 
 } // namespace
