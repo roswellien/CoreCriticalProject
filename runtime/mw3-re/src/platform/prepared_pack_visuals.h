@@ -28,7 +28,7 @@ struct PackFileSet {
 };
 struct PackModelSource {
     std::string pack;
-    std::optional<std::string> normals, materials;
+    std::optional<std::string> normals, materials, emission;
     std::shared_ptr<const PackFileSet> files;
 };
 struct PackVisualBinding {
@@ -117,6 +117,8 @@ void register_pack_visuals(const std::string &library, const std::vector<std::st
             auto source = std::make_shared<PackModelSource>();
             source->pack = binding.pack;
             source->files = binding.files;
+            if (const auto emission = visual.files.find("emission"); emission != visual.files.end())
+                source->emission = emission->second;
             if (visual.files.count("normals")) {
                 source->normals = visual.files.at("normals");
                 assets.normals.push_back({model, lod, *source->normals});

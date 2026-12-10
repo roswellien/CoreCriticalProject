@@ -1,0 +1,26 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net8.0-windows</TargetFramework>
+    <UseWPF>true</UseWPF>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <RestorePackagesWithLockFile>true</RestorePackagesWithLockFile>
+    <RuntimeIdentifiers>win-x64</RuntimeIdentifiers>
+    <AssemblyName>Core Critical Mod Studio</AssemblyName>
+    <RootNamespace>CoreCriticalModStudio</RootNamespace>
+    <Version>0.1.0-preview</Version>
+    <!-- The launcher is referenced for Core types, not started as another application. -->
+    <ValidateExecutableReferencesMatchSelfContained>
+      false
+    </ValidateExecutableReferencesMatchSelfContained>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../mw3-remaster-launcher/MW3RemasterLauncher.csproj" />
+    <PackageReference Include="HelixToolkit.Wpf.SharpDX" Version="[3.1.2]" />
+    <!-- Preserve both sets of notices when the launcher reference contributes its own file. -->
+    <None Update="THIRD-PARTY-NOTICES.txt" TargetPath="ModStudio-THIRD-PARTY-NOTICES.txt"
+          CopyToOutputDirectory="PreserveNewest"
+          CopyToPublishDirectory="PreserveNewest" />
+  </ItemGroup>
+</Project>

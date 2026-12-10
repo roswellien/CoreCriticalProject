@@ -1,6 +1,6 @@
 #include "platform/prepared_visuals.h"
-#include "platform/loading.hpp"
 #include "frontend/core_critical/renderer/donor_retarget.hpp"
+#include "platform/loading.hpp"
 #include "frontend/core_critical/renderer/normal_codec.hpp"
 #include "frontend/core_critical/renderer/surface_materials.hpp"
 
@@ -125,11 +125,14 @@ Rig read_rig(Reader &reader) {
     constexpr uint32_t shoulder_limits = 16;
     if (flags == 6 || flags == 7)
         Reader::fail("legacy measured rig flags; re-export the prepared mesh");
-    if ((flags & ~(ground_reference | measured_hinges | shoulder_limits)) ||
-        ((flags & shoulder_limits) && !(flags & measured_hinges)))
+    const bool atlas = flags == 2 || flags == 3;
+    if (!atlas && ((flags & ~(ground_reference | measured_hinges | shoulder_limits)) ||
+        ((flags & shoulder_limits) && !(flags & measured_hinges))))
         Reader::fail("unsupported rig flags");
     reader.need(40 + uint64_t(bones) * 196 + uint64_t(references) * 160);
-    rig.ground_reference = (flags & ground_reference) != 0;
+    rig.ground_reference = !atlas && (flags & ground_reference) != 0;
+    rig.source_joint_pose = atlas;
+    rig.authored_arm_rest = flags == 3;
     rig.hinge_axes = (flags & measured_hinges) != 0;
     rig.shoulder_limits = (flags & shoulder_limits) != 0;
     rig.hip_drop = reader.f64();
@@ -144,6 +147,10 @@ Rig read_rig(Reader &reader) {
         Bone bone;
         bone.name = reader.name();
         bone.control = reader.name(true);
+        if (atlas && (bone.name.rfind("HingeAxis_", 0) == 0 ||
+                      bone.name.rfind("HingeMin_", 0) == 0 ||
+                      bone.name.rfind("HingeMax_", 0) == 0))
+            Reader::fail("legacy measured rig flags; re-export the prepared mesh");
         const auto parent = reader.u32();
         if (parent != 0xffffffff && parent >= i)
             Reader::fail("invalid bone parent");
@@ -405,6 +412,8 @@ void validate_bindings(const Mesh &mesh, const Textures &textures) {
 mw34::donor::Rig rig_for(const Rig &source) {
     mw34::donor::Rig rig;
     rig.ground_reference = source.ground_reference;
+    rig.source_joint_pose = source.source_joint_pose;
+    rig.authored_arm_rest = source.authored_arm_rest;
     rig.hinge_axes = source.hinge_axes;
     rig.shoulder_limits = source.shoulder_limits;
     rig.hip_drop = source.hip_drop;
@@ -436,6 +445,8 @@ void validate_mech_rig(const Mesh &mesh) {
             throw std::runtime_error(std::string("Prepared donor rig is missing a required source reference: ") + name);
     if (mesh.rig.hinge_axes)
         mw34::donor::validate_hinge_metadata(rig_for(mesh.rig));
+    if (mesh.rig.authored_arm_rest)
+        mw34::donor::validate_arm_rest(rig_for(mesh.rig));
 }
 
 mw34::materials::SurfaceMaterialPack

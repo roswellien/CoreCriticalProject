@@ -1,0 +1,16 @@
+{
+  "version": 1,
+  "glass": [
+    "thor_canopy_glass"
+  ],
+  "screens": [
+    {
+      "slot": 0,
+      "material": "thor_radar_screen"
+    },
+    {
+      "slot": 0,
+      "material": "thor_damage_screen"
+    }
+  ]
+}

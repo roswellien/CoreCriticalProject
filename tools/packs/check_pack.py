@@ -34,6 +34,10 @@ HUD_SCHEMA_PATH = REPO_ROOT / "docs/packs/schemas/hud-artwork-v1.schema.json"
 HUD_PROFILE = "modular-hud-v1"
 MAX_HUD_REGISTRY_BYTES = 1_048_576
 MAX_HUD_DECODED_BYTES = 536_870_912
+COCKPIT_MARKS_SCHEMA_PATH = REPO_ROOT / "docs/packs/schemas/cockpit-marks-v1.schema.json"
+# A marks file names at most 64 glass materials and 16 screens, so a few KiB is
+# plenty; the bound only stops the check from reading a huge file into memory.
+MAX_COCKPIT_MARKS_BYTES = 65_536
 
 # Contract 1, "Data only": a pack never carries anything that can run.
 EXECUTABLE_SUFFIXES = {
@@ -64,6 +68,8 @@ class VisualKind:
     optional_roles: frozenset[str]
     # Fields the visual must have besides target, kind and files ("lod", "name").
     required_fields: frozenset[str]
+    # Fields the visual must not have, because the kind gives them no meaning.
+    forbidden_fields: frozenset[str] = frozenset()
 
 
 # Contract 4, "Kinds and their files". The manifest schema's kind enum must list
@@ -78,7 +84,7 @@ VISUAL_KINDS: dict[str, VisualKind] = {
     "model": VisualKind(
         allowed_target_kinds=frozenset({"mech-model"}),
         required_roles=frozenset({"mesh", "textures"}),
-        optional_roles=frozenset({"normals", "materials"}),
+        optional_roles=frozenset({"normals", "materials", "emission"}),
         required_fields=frozenset({"lod"}),
     ),
     "skin": VisualKind(
@@ -86,6 +92,15 @@ VISUAL_KINDS: dict[str, VisualKind] = {
         required_roles=frozenset({"textures"}),
         optional_roles=frozenset({"normals"}),
         required_fields=frozenset({"name"}),
+    ),
+    # Contract 4, "Cockpits": one HD cockpit per mech model, so it has no LOD and no
+    # Mech Lab name. "marks" names the glass and screen materials.
+    "cockpit": VisualKind(
+        allowed_target_kinds=frozenset({"mech-model"}),
+        required_roles=frozenset({"mesh", "textures", "marks"}),
+        optional_roles=frozenset({"normals", "materials"}),
+        required_fields=frozenset(),
+        forbidden_fields=frozenset({"lod", "name"}),
     ),
     "environment": VisualKind(
         allowed_target_kinds=frozenset({"world", "mission"}),
@@ -249,6 +264,9 @@ def _visual_problems(
     # occupied key is a duplicate.
     seen_model_keys: set[tuple[str, Any]] = set()
     seen_skin_keys: set[tuple[str, Any, int]] = set()
+    # A cockpit is keyed by its target alone.
+    seen_cockpit_targets: set[str] = set()
+    has_cockpit_binding = False
     seen_hud_profile = False
     for index, visual in enumerate(manifest.get("visuals", [])):
         is_typed_hud = _is_typed_hud(visual)
@@ -295,6 +313,10 @@ def _visual_problems(
             if field not in visual:
                 message = f"visual {index}: a {kind} needs a {field}"
                 problems.append(Problem("visual-field-missing", message))
+        for field in sorted(kind_rule.forbidden_fields):
+            if field in visual:
+                message = f"visual {index}: remove {field}; a {kind} does not use it"
+                problems.append(Problem("visual-field-forbidden", message))
         if kind == "model":
             key = (target, visual.get("lod"))
             if key in seen_model_keys:
@@ -318,6 +340,12 @@ def _visual_problems(
                 problems.append(Problem("visual-duplicate-binding", message))
             for lod in occupied_lods:
                 seen_skin_keys.add((target, name, lod))
+        elif kind == "cockpit":
+            has_cockpit_binding = True
+            if target in seen_cockpit_targets:
+                message = f"visual {index}: {target} already has a cockpit"
+                problems.append(Problem("visual-duplicate-binding", message))
+            seen_cockpit_targets.add(target)
         for role, path in sorted(files.items()):
             if path not in file_table:
                 message = f"visual {index}, {role}: {path} is not listed in files"
@@ -326,6 +354,13 @@ def _visual_problems(
             # Only the first supported profile reaches registry checks, so its
             # decoded-image budget is also the pack's named-image budget.
             problems += _hud_registry_problems(pack_folder, visual, index, file_table)
+        if kind == "cockpit":
+            problems += _cockpit_marks_problems(pack_folder, visual, index, file_table)
+    # Older runtimes and launchers reject the cockpit kind outright, so a pack that
+    # uses it must say which release it needs (contract 4, Cockpits).
+    if has_cockpit_binding and "min_engine_version" not in manifest:
+        message = "set min_engine_version to the first release that supports cockpit visuals"
+        problems.append(Problem("cockpit-min-engine-missing", message))
     return problems
 
 
@@ -466,7 +501,12 @@ def _hud_registry_problems(
     # Keep their string types in the shape check, then use the original rules below.
     schema["$defs"]["artwork_name"] = {"type": "string"}
     schema["properties"]["artwork"]["items"]["properties"]["image"] = {"type": "string"}
-    violations = json_schema_subset.find_violations(registry, schema)
+    try:
+        violations = json_schema_subset.find_violations(registry, schema)
+    except RecursionError as error:
+        # A registry that parses can still be nested too deeply for the schema walk.
+        message = f"{where}: nest the registry less deeply ({error})"
+        return [Problem("hud-registry-invalid", message)]
     if violations:
         detail = "; ".join(f"{item.path or '/'}: {item.message}" for item in violations)
         return [Problem("hud-registry-invalid", f"{where}: fix the registry ({detail})")]
@@ -514,6 +554,57 @@ def _hud_registry_problems(
         decoded_total += decoded_bytes
     return problems
 
+
+def _cockpit_marks_problems(
+    pack_folder: Path, visual: dict[str, Any], index: int, file_table: dict[str, Any]
+) -> list[Problem]:
+    """Check a cockpit's marks file: bounded, link-free, schema-valid, unique slots.
+
+    The marked names are not matched against the mesh here: "mesh" and "materials" are
+    binary prepared-model files. The runtime matches them when it loads the cockpit.
+    """
+    marks_path = visual["files"].get("marks")
+    if marks_path is None:
+        # visual-role-missing already reports the absent role.
+        return []
+    path = pack_folder / marks_path
+    where = f"visual {index}, {marks_path}"
+    # An undeclared, unsafe or missing file is already reported under its own code.
+    if marks_path not in file_table or not path_is_safe(marks_path) or not path.is_file():
+        return []
+    try:
+        _refuse_links(pack_folder, marks_path, "marks file")
+        if path.stat().st_size > MAX_COCKPIT_MARKS_BYTES:
+            raise ValueError(f"reduce the marks file to at most {MAX_COCKPIT_MARKS_BYTES} bytes")
+        with path.open("rb") as stream:
+            raw = stream.read(MAX_COCKPIT_MARKS_BYTES + 1)
+        if len(raw) > MAX_COCKPIT_MARKS_BYTES:
+            raise ValueError(f"reduce the marks file to at most {MAX_COCKPIT_MARKS_BYTES} bytes")
+        marks = json.loads(
+            raw.decode("utf-8"),
+            object_pairs_hook=_reject_duplicate_keys,
+            parse_constant=_reject_non_json_constant,
+        )
+    except (OSError, ValueError, RecursionError) as error:
+        return [Problem("cockpit-marks-invalid", f"{where}: supply valid marks JSON ({error})")]
+    schema = json.loads(COCKPIT_MARKS_SCHEMA_PATH.read_text(encoding="utf-8"))
+    try:
+        violations = json_schema_subset.find_violations(marks, schema)
+    except RecursionError as error:
+        # Marks that parse can still be nested too deeply for the schema walk.
+        return [Problem("cockpit-marks-invalid", f"{where}: nest the marks less deeply ({error})")]
+    if violations:
+        detail = "; ".join(f"{item.path or '/'}: {item.message}" for item in violations)
+        return [Problem("cockpit-marks-invalid", f"{where}: fix the marks ({detail})")]
+    # JSON Schema cannot say "each slot number once", so check it here.
+    seen_slots = set()
+    for screen in marks.get("screens", []):
+        slot = screen["slot"]
+        if slot in seen_slots:
+            message = f"{where}: screen slot {slot} appears more than once"
+            return [Problem("cockpit-marks-invalid", message)]
+        seen_slots.add(slot)
+    return []
 
 
 def _named_overlay_problems(

@@ -1,0 +1,34 @@
+{
+  "schema_version": 3,
+  "game_id": "mw3",
+  "id": "example-broken",
+  "name": "Example: a cockpit without min_engine_version",
+  "version": "1.0.0",
+  "author": "Core Critical examples",
+  "description": "A cockpit binding in a pack that does not say which engine release it needs.",
+  "visuals": [
+    {
+      "target": "mech-model:thor",
+      "kind": "cockpit",
+      "files": {
+        "mesh": "visuals/thor_cockpit.bwmesh",
+        "textures": "visuals/thor_cockpit.bwtex",
+        "marks": "visuals/thor_cockpit_marks.json"
+      }
+    }
+  ],
+  "files": {
+    "visuals/thor_cockpit.bwmesh": {
+      "sha256": "8b21991c3952fa155b5a2462cc083884db8d53585afdd170b4cbed2e6a89e349",
+      "bytes": 82
+    },
+    "visuals/thor_cockpit.bwtex": {
+      "sha256": "0f3e1ed9090db6cf959ce6b36818d00ca1c974c058053891946d57181ddd38b9",
+      "bytes": 83
+    },
+    "visuals/thor_cockpit_marks.json": {
+      "sha256": "3bcea463c14a75caff8bb9dae8b91e6b5318db2433ba17fff6e0b95cbfa62eb4",
+      "bytes": 217
+    }
+  }
+}

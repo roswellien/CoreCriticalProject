@@ -1094,6 +1094,15 @@ std::string content_report(const std::string &install, const std::string &write_
                 !(source.selected &&
                   (source.owns_entry || !source.value["ticked_for"].empty())))
                 used = false;
+            // A dropped binding (today only a cockpit, contract 4 Cockpits) is
+            // listed as not used, with its own problems. The pack itself stays
+            // used and its other visuals are judged as usual.
+            if (!visual.binding_problems.empty()) {
+                used = false;
+                for (const auto &fault : visual.binding_problems)
+                    source.value["problems"].push_back(
+                        issue(fault.code, fault.severity, fault.message, fault.file));
+            }
             std::string report_name = visual.name;
             const auto texture_file = visual.files.find("textures");
             const std::string textures = texture_file != visual.files.end() &&

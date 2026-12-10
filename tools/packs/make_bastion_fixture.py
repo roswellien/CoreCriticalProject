@@ -308,6 +308,7 @@ def main():
 "lod_range" (35.0 30.0)
 "torso_limits" (-20.0 20.0 90.0)
 "hud" ("cage" ("bastion_cage"))
+"camera" ("attach" ("desired_pos" (0.0 0.02 0.0)))
 "skins" ("Bastion Blue" ())
 "animations" ("canned" (
  "eject" ("bastion_eject" "node" ("bastion_print.flt") "ofs" (0.0 6.0 0.0))

@@ -1379,19 +1379,29 @@ void shoulder_checks() {
 }
 void admission_checks() {
     constexpr auto read = platform::prepared::read_mesh;
-    for (const auto flags : {0u, 1u, 8u, 9u, 24u, 25u}) {
+    for (const auto flags : {0u, 1u, 2u, 3u, 8u, 9u, 24u, 25u}) {
         auto bytes = prepared_fixture::build_valid_v4_mesh();
         bytes[20] = static_cast<char>(flags);
         std::istringstream input(bytes);
         const auto prepared = read(input);
         const auto rig = platform::prepared::rig_for(prepared.rig);
-        require(rig.ground_reference == ((flags & 1) != 0), "Unexpected ground-reference mode");
+        require(rig.ground_reference == (flags == 1 || flags == 9 || flags == 25), "Unexpected ground-reference mode");
+        require(rig.source_joint_pose == (flags == 2 || flags == 3), "Atlas source mode drift");
+        require(rig.authored_arm_rest == (flags == 3), "Atlas authored arm mode drift");
         require(rig.hinge_axes == ((flags & 8) != 0), "Unexpected measured-hinge mode");
         require(rig.shoulder_limits == ((flags & 16) != 0), "Unexpected shoulder-limit mode");
     }
-    for (const auto flags : {2u, 3u, 4u, 6u, 7u, 10u, 16u, 17u, 26u, 32u}) {
+    for (const auto flags : {4u, 6u, 7u, 10u, 16u, 17u, 26u, 32u}) {
         auto bytes = prepared_fixture::build_valid_v4_mesh();
         bytes[20] = static_cast<char>(flags);
+        rejects(bytes, read);
+    }
+
+    // Old measured mode used the same low values later assigned to Atlas.
+    for (const auto flags : {2u, 3u}) {
+        auto bytes = prepared_fixture::build_valid_v4_mesh();
+        bytes[20] = static_cast<char>(flags);
+        bytes.replace(64, 18, "HingeAxis_Calf_Lef");
         rejects(bytes, read);
     }
 

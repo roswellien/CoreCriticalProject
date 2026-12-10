@@ -14,12 +14,13 @@
     <ApplicationIcon>Assets\app-icon.ico</ApplicationIcon>
     <AssemblyName>Core Critical Launcher</AssemblyName>
     <RootNamespace>MW3RemasterLauncher</RootNamespace>
-    <Version>1.0.69-preview</Version>
+    <Version>1.0.71-preview</Version>
     <Authors>MW3 Remaster Team</Authors>
   </PropertyGroup>
 
   <ItemGroup>
     <PackageReference Include="System.Management" Version="[8.0.0]" />
+    <PackageReference Include="ZstdSharp.Port" Version="[0.9.1]" />
     <None Update="online-updates.json" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
     <None Update="asset-pack-updates.json" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
     <None Update="update-trust.json" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
@@ -29,6 +30,7 @@
     <EmbeddedResource Include="../remaster-launcher/legacy_content_capabilities.json" Link="Core/legacy_content_capabilities.json" LogicalName="MW3RemasterLauncher.Core.legacy_content_capabilities.json" />
     <EmbeddedResource Include="../../docs/packs/schemas/pack-manifest-v3.schema.json" Link="Core/pack-manifest-v3.schema.json" LogicalName="MW3RemasterLauncher.Core.pack-manifest-v3.schema.json" />
     <EmbeddedResource Include="../../docs/packs/schemas/hud-artwork-v1.schema.json" Link="Core/hud-artwork-v1.schema.json" LogicalName="MW3RemasterLauncher.Core.hud-artwork-v1.schema.json" />
+    <EmbeddedResource Include="../../docs/packs/schemas/cockpit-marks-v1.schema.json" Link="Core/cockpit-marks-v1.schema.json" LogicalName="MW3RemasterLauncher.Core.cockpit-marks-v1.schema.json" />
     <Resource Include="Assets\Fonts\*.ttf" />
     <Resource Include="Assets\Plates\*.png" />
     <Resource Include="Assets\app-icon.ico" />
