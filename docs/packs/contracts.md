@@ -817,13 +817,18 @@ A name is lowercase letters, digits, `_` and `-`, at most 32 characters.
 
 | `kind` | Allowed targets | `files` roles |
 | --- | --- | --- |
-| `model` | `mech-model` | `mesh`, `textures`; optional `normals`, `materials` |
+| `model` | `mech-model` | `mesh`, `textures`; optional `normals`, `materials`, `emission` |
 | `skin` | `mech-model` | `textures`; optional `normals` |
 | `environment` | `world`, `mission` | `registry` |
 | `ui`, `music`, `cinematic` | `game` | `registry` |
 
 - A `model` has a `lod`: 0 is the close version and 1 the distant one. A target may have
   one of each.
+- Model `emission` files use BWMEM1. Each file binds to that LOD's mesh, UVs
+  and full RGB565 albedo. It defines emissive UV regions and optional point
+  lights on rigid batches. The lighting, effect-light and fixture-light
+  switches control emission. Alternate prepared skin textures use their own
+  texture binding and do not inherit the model's emission.
 - A `skin` has a `name`, shown once per target and name in the Mech Lab when either
   LOD is bound. Its optional `lod` is 0 (close) or 1 (distant). Without `lod`, its
   `textures` and optional `normals` files serve both LODs, preserving existing packs.

@@ -420,6 +420,14 @@ PreparedModels::PreparedModels(const sdlfe::CoreCriticalAssets &options,
             throw std::runtime_error("Orion guard fit requires the stock Orion chassis");
         model.textures = platform::prepared::read_textures(*textures);
         platform::prepared::validate_bindings(model.mesh, model.textures);
+        if (source && source->emission) {
+            if (source->files->files.at(*source->emission) > mw34::emission::maximum_bytes)
+                throw std::runtime_error("Prepared model emission exceeds its byte limit");
+            auto emission = open_payload(*source->emission, true);
+            for (auto &record : platform::prepared::read_model_emission(*emission, model.mesh,
+                                                                        model.textures))
+                model.emissions.emplace(record.batch, std::move(record));
+        }
         const auto normal = normals.find({binding.chassis, binding.lod});
         if (normal != normals.end()) {
             auto input = open_payload(normal->second, source && source->normals && *source->normals == normal->second);
@@ -863,6 +871,25 @@ PreparedModelDraw PreparedModels::draw_impl(const platform::ModelDrawContext &co
     const auto &textures = skin ? skin->textures : selected->textures;
     const auto &normals =
         skin && !skin->normals.bindings.empty() ? skin->normals : selected->normals;
+    const std::set<size_t> *skin_emissions = nullptr;
+    if (skin && !selected->emissions.empty()) {
+        auto &entry = selected->skin_emissions[node->prepared_skin_index];
+        if (entry.skin.lock() != skin) {
+            // Compare actual color data once for each decoded skin. Texture
+            // header hashes are cache tags, and a skin can reorder its images.
+            std::set<size_t> matches;
+            for (const auto &emission : selected->emissions) {
+                const auto index = emission.first;
+                const auto &base = selected->textures.images.at(selected->textures.bindings.at(index));
+                const auto &paint = textures.images.at(textures.bindings.at(index));
+                if (base.name == paint.name && base.width == paint.width &&
+                    base.height == paint.height && base.pixels == paint.pixels)
+                    matches.insert(index);
+            }
+            entry = {skin, std::move(matches)};
+        }
+        skin_emissions = &entry.batches;
+    }
     for (size_t index = 0; index < selected->mesh.batches.size(); ++index) {
         const auto &batch = selected->mesh.batches[index];
         const auto &visibility = batch.visibility.empty() ? batch.owner : batch.visibility;
@@ -873,6 +900,11 @@ PreparedModelDraw PreparedModels::draw_impl(const platform::ModelDrawContext &co
         draw.batch = &batch;
         draw.texture_owner = skin_owner;
         draw.texture = &textures.images.at(textures.bindings[index]);
+        if (!skin_emissions || skin_emissions->count(index)) {
+            const auto emission = selected->emissions.find(index);
+            if (emission != selected->emissions.end())
+                draw.emission = &emission->second;
+        }
         if (!skin_owner && index < selected->height_bindings.size())
             draw.height_binding = selected->height_bindings[index];
         if (!normals.bindings.empty()) {

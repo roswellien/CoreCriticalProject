@@ -38,7 +38,7 @@
 #include "mech3/mods.h"
 #include "mech3/patch12.h"
 #include "mech3/weapon.h"
-#include "platform/prepared_visuals.h"
+#include "platform/prepared_model_emission.h"
 #include "upgrades/mods/anim_defs.h"
 #include "upgrades/mods/content_io.h"
 #include "upgrades/mods/mech_stock_shares.h"
@@ -733,6 +733,12 @@ void visuals(Context &c, const Json &manifest, const Tree &close, const Tree &di
         platform::prepared::validate_mech_rig(mesh);
         const auto textures = platform::prepared::read_textures(tex_stream);
         platform::prepared::validate_bindings(mesh, textures);
+        if (files.contains("emission")) {
+            const std::string path = files.at("emission");
+            std::istringstream emission_stream(read(c.payload, path, mw34::emission::maximum_bytes),
+                                               std::ios::binary);
+            platform::prepared::read_model_emission(emission_stream, mesh, textures);
+        }
         if (files.contains("normals")) {
             auto normal_stream = stream("normals");
             platform::prepared::read_normals(normal_stream, textures);
