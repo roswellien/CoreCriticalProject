@@ -188,8 +188,22 @@ void check_radial_world_visibility() {
     enum class Sample {
         world, tinted, tinted_textured_diffuse_alpha, tinted_textured, sky, haze, crossing, layered, zoom
     };
-    std::vector<std::uint16_t> reference_color, reference_depth;
+    std::vector<std::uint16_t> reference_depth;
     unsigned reference_textured_coverage[2]{};
+    unsigned reference_cutout_boundary_length[2]{};
+    const auto interior_pixel = [](const std::vector<std::uint16_t> &depth, unsigned x, unsigned y) {
+        const bool drawn = depth[y * width + x] != 0;
+        // Clamp at the image border so a uniformly drawn surface still has interior there.
+        for (int dy = -1; dy <= 1; ++dy) {
+            for (int dx = -1; dx <= 1; ++dx) {
+                const unsigned neighbour_x = unsigned(std::clamp(int(x) + dx, 0, int(width) - 1));
+                const unsigned neighbour_y = unsigned(std::clamp(int(y) + dy, 0, int(height) - 1));
+                if ((depth[neighbour_y * width + neighbour_x] != 0) != drawn)
+                    return false;
+            }
+        }
+        return true;
+    };
     struct Configuration {
         unsigned scale;
         bool explicit_output_size;
@@ -206,17 +220,38 @@ void check_radial_world_visibility() {
         config.world_scale_percent = scale;
         vk::Renderer renderer(vk::Renderer::ColorTarget::rgba8, {}, {1,1,1,false},
                               false, {}, false, config);
-        // These configurations cover coverage replay, which the game itself will no longer use.
-        if (scale < 100)
-            renderer.set_legacy_world_reconstruction_for_test(true);
+        unsigned angle_index = 0;
         auto sample = [&](float radius, float angle, Sample sample = Sample::world) {
             auto [scene, draw] = make_world_visibility_fixture();
             if (sample == Sample::zoom)
                 for (std::size_t i = 0; i < scene.color.size(); ++i)
                     scene.color[i] = i % width < width/2 ? 0x07e0 : 0x001f;
-            // Start with a resident backdrop. A subsequent opaque batch
-            // exercises the actual high-resolution coverage replay at 75%.
-            renderer.render(scene, true, false);
+            const auto world_phase_promotions = renderer.world_phase_promotions;
+            const auto other_promotions = renderer.other_promotions;
+            if (scale == 100) {
+                renderer.render(scene, true, false);
+            } else {
+                renderer.begin_gameplay_world();
+                // A leading full clear admits the scene to the reduced world target.
+                const vk::Clear full_clear{3, {0, 0, 1, 1}, 0, {{{0, 0}, {width, height}}}};
+                if (sample == Sample::zoom) {
+                    auto main_world = make_world_visibility_fixture().first;
+                    main_world.clears.push_back(full_clear);
+                    main_world.order.push_back({true, 0});
+                    // Colour-only halves leave depth zero outside the later zoom scissor.
+                    main_world.clears.push_back({1, {0, 1, 0, 1}, 0,
+                                                 {{{0, 0}, {width/2, height}}}});
+                    main_world.order.push_back({true, 1});
+                    main_world.clears.push_back({1, {0, 0, 1, 1}, 0,
+                                                 {{{int(width/2), 0}, {width/2, height}}}});
+                    main_world.order.push_back({true, 2});
+                    renderer.render(main_world, false, false);
+                    // A colour clear here would prevent copying the resident zoom backdrop.
+                } else {
+                    scene.clears.push_back(full_clear);
+                    scene.order.push_back({true, 0});
+                }
+            }
             if (sample == Sample::tinted || sample == Sample::tinted_textured_diffuse_alpha ||
                 sample == Sample::tinted_textured) {
                 draw.push.mode[0] |= 128U | 32U;
@@ -225,7 +260,7 @@ void check_radial_world_visibility() {
                 draw.push.mode[1] = 0x0000ffU;
                 // As a float this is about 0.5, a normal tint weight. As an alpha
                 // operation it is SUBTRACT (10) of diffuse from diffuse: alpha 0
-                // discards every pixel, so a replay misreading mode.z covers nothing.
+                // discards every pixel, so misreading mode.z covers nothing.
                 // Only flag 512 selects cutout alpha; other tinted draws use vertex alpha 0xff.
                 draw.push.mode[2] = 0x3f00000aU;
             }
@@ -287,21 +322,53 @@ void check_radial_world_visibility() {
             // Texture alpha must ignore diffuse alpha when flag 512 is set.
             append(false, depth, sample == Sample::tinted_textured ? 0x00ff0000 : 0xffff0000);
             renderer.render(scene, false, false);
+            if (scale < 100)
+                renderer.end_gameplay_world();
             renderer.fetch_resident(scene);
+            if (scale < 100)
+                require(renderer.world_phase_promotions == world_phase_promotions + 1 &&
+                            renderer.other_promotions == other_promotions,
+                        "Reduced sample did not promote exactly once at the gameplay-world boundary");
+            if (sample == Sample::zoom) {
+                // These edges map to whole internal pixels at 75%; nearest depth cannot
+                // move them. Check the entire mask before colour so shifts name this failure.
+                for (unsigned y = 0; y < height; ++y) {
+                    for (unsigned x = 0; x < width; ++x) {
+                        const bool inside = x >= width/4 && x < 3*width/4 &&
+                                            y >= height/4 && y < 3*height/4;
+                        require((scene.depth[y * width + x] != 0) == inside,
+                                "Zoom depth edges moved from their exact scissor");
+                    }
+                }
+            }
             unsigned drawn = 0;
             for (std::size_t i = 0; i < scene.depth.size(); ++i) {
+                const unsigned pixel_x = unsigned(i % width), pixel_y = unsigned(i / width);
                 if (sample == Sample::zoom) {
-                    const unsigned x = unsigned(i % width), y = unsigned(i / width);
+                    const unsigned x = pixel_x, y = pixel_y;
                     const bool inside = x >= width/4 && x < 3*width/4 && y >= height/4 && y < 3*height/4;
+                    drawn += scene.depth[i] != 0;
+                    // Linear colour filtering can mix the two sides within one output pixel
+                    // of a scissor edge or the green/blue seam, unlike nearest depth.
+                    const bool vertical_edge = y >= height/4 - 1 && y <= 3*height/4 + 1 &&
+                        (std::abs(float(x) - width/4) <= 1.f ||
+                         std::abs(float(x) - 3*width/4) <= 1.f);
+                    const bool horizontal_edge = x >= width/4 - 1 && x <= 3*width/4 + 1 &&
+                        (std::abs(float(y) - height/4) <= 1.f ||
+                         std::abs(float(y) - 3*height/4) <= 1.f);
+                    const bool colour_edge = vertical_edge || horizontal_edge ||
+                        std::abs(float(x) - width/2) <= 1.f;
+                    if (scale < 100 && (colour_edge || !interior_pixel(scene.depth, x, y)))
+                        continue;
                     const auto color = scene.color[i];
                     if (inside) {
-                        ++drawn;
-                        require(scene.depth[i] && ((color >> 11) == 3 || (color >> 11) == 4) &&
+                        // At 1530 m the fade leaves about 12% red over the retained backdrop.
+                        require(((color >> 11) == 3 || (color >> 11) == 4) &&
                             (x < width/2 ? ((color >> 5) & 63) >= 54 && !(color & 31) :
                                            (color & 31) >= 27 && !(color & 0x07e0)),
                             "Zoom fade did not sample its retained scissor backdrop");
                     } else {
-                        require(!scene.depth[i] && color == (x < width/2 ? 0x07e0 : 0x001f),
+                        require(color == (x < width/2 ? 0x07e0 : 0x001f),
                                 "Zoom backdrop changed pixels outside its scissor");
                     }
                 } else if (sample == Sample::layered) {
@@ -313,40 +380,87 @@ void check_radial_world_visibility() {
                     const float remaining = 1.f - fade * fade * (3.f - 2.f * fade);
                     const bool green = i % width < width/2;
                     const auto color = scene.color[i];
-                    if (!(std::abs(int(color >> 11) - remaining * 31.f) <= 1.01f &&
-                            std::abs(int((color >> 5) & 63) - (green ? (1.f - remaining) * 63.f : 0.f)) <= 1.01f &&
-                            std::abs(int(color & 31) - (green ? 0.f : (1.f - remaining) * 31.f)) <= 1.01f)) {
-                        std::fprintf(stderr, "range fixture scale=%u pixel=%zu,%zu color=%x expected=%.3f depth=%u r=%.2f\n",
-                                     scale,i%width,i/width,color,remaining,scene.depth[i],r);
-                        require(false, "World sample did not fade continuously against its own sky pixel");
+                    // One internal pixel spans 4/3 output pixels at 75%; a two-pixel seam
+                    // band excludes colours for which neither sky half's fade formula applies.
+                    if (scale == 100 || std::abs(float(pixel_x) - width/2) > 2.f) {
+                        const std::array<float, 3> errors{
+                            std::abs(int(color >> 11) - remaining * 31.f),
+                            std::abs(int((color >> 5) & 63) - (green ? (1.f - remaining) * 63.f : 0.f)),
+                            std::abs(int(color & 31) - (green ? 0.f : (1.f - remaining) * 31.f))};
+                        // Internal RGBA8 rounding, linear promotion and RGB565 rounding
+                        // measured at most 0.7036 of a channel step at 75% on the RX 9070.
+                        // The 100% tolerance of 1.01 steps covers that with room for other GPUs.
+                        const float tolerance = 1.01f;
+                        for (unsigned channel = 0; channel < errors.size(); ++channel) {
+                            require(errors[channel] <= tolerance,
+                                    "World sample did not fade continuously against its own sky pixel");
+                        }
                     }
 
                     const auto foreground = scene.depth[(height / 2) * width + width / 2];
                     const auto background = scene.depth[0];
                     require(foreground > background && background > 0, "Layered sky depth was lost");
-                    if (std::abs(r - range) > .01f)
+                    const float contour_radius = std::sqrt(float(range * range) - radius * radius) *
+                                                 depth * projection.fx_near;
+                    // Nearest depth may move the radial contour by one internal pixel,
+                    // rounded up to two output pixels; away from it both depths must agree.
+                    const bool contour_band = scale < 100 &&
+                        std::abs(std::hypot(x, y) - contour_radius) <= 2.f;
+                    // At 100% the tiny radial epsilon avoids the shader's exact cutoff;
+                    // one depth unit allows the existing readback quantization rounding.
+                    if (!contour_band && std::abs(r - range) > .01f)
                         require(std::abs(int(scene.depth[i]) - int(r < range ? foreground : background)) <= 1,
                                 "Smooth world fade wrote incorrect depth");
+                    if (scale < 100 && !contour_band)
+                        require(scene.depth[i] == reference_depth[i],
+                                "Reduced world changed depth away from the radial contour");
                     drawn += r < range;
-                } else if (scene.depth[i]) {
-                    ++drawn;
-                    // Reconstruction can filter RGB across cutout edges; depth still
-                    // distinguishes passing texels from discarded ones at output resolution.
-                    require(sample == Sample::tinted_textured || scene.color[i] == 0xf800,
-                            "Admitted world sample lost its surface color");
                 } else {
-                    require(scene.color[i] == 0x001f, "Culled world sample changed backdrop");
+                    const bool admitted = scene.depth[i] != 0;
+                    drawn += admitted;
+                    // Perspective texture RHWs can slope the cutout boundary. Count its
+                    // output-pixel edges so the coverage limit follows its actual length.
+                    if (scale == 100 && sample == Sample::tinted_textured) {
+                        if (pixel_x + 1 < width)
+                            reference_cutout_boundary_length[angle_index] +=
+                                admitted != (scene.depth[i + 1] != 0);
+                        if (pixel_y + 1 < height)
+                            reference_cutout_boundary_length[angle_index] +=
+                                admitted != (scene.depth[i + width] != 0);
+                    }
+                    // Crossing coverage is pinned at its centre and corner below; its
+                    // dithered fade and cutout edges can mix colour during promotion.
+                    const bool crossing_witness = i == 0 || i == (height/2) * width + width/2;
+                    const bool check_colour = scale == 100 ||
+                        ((sample != Sample::crossing || crossing_witness) &&
+                         interior_pixel(scene.depth, pixel_x, pixel_y));
+                    if (check_colour) {
+                        if (admitted) {
+                            require((scale == 100 && sample == Sample::tinted_textured) ||
+                                        scene.color[i] == 0xf800,
+                                    "Admitted world sample lost its surface color");
+                        } else {
+                            require(scene.color[i] == 0x001f, "Culled world sample changed backdrop");
+                        }
+                    }
                 }
             }
             if (sample == Sample::layered) {
                 require(drawn > 0 && drawn < scene.depth.size(), "Layered fixture missed the fade boundary");
                 if (scale == 100) {
-                    reference_color = scene.color;
                     reference_depth = scene.depth;
-                } else {
-                    require(scene.color == reference_color && scene.depth == reference_depth,
-                            "Reduced coverage changed color or depth along a varying radial boundary");
                 }
+            }
+            if (sample == Sample::zoom) {
+                unsigned blended = 0;
+                // This row is above the scissor, so only promotion can blend the sky seam.
+                // Two pixels on either side include the linear filter's entire footprint.
+                for (unsigned x = width/2 - 2; x <= width/2 + 2; ++x) {
+                    const auto color = scene.color[(height/8) * width + x];
+                    blended += color != 0x07e0 && color != 0x001f;
+                }
+                require(scale < 100 ? blended > 0 : blended == 0,
+                        "Zoom backdrop seam did not use linear colour promotion only below 100%");
             }
             if (sample == Sample::crossing) {
                 require(scene.depth[(height / 2) * width + width / 2] && scene.depth[0] == 0,
@@ -354,17 +468,19 @@ void check_radial_world_visibility() {
             }
             return drawn;
         };
-        unsigned angle_index = 0;
+        // Run the exact zoom witnesses first so broken promotion filtering or placement
+        // reports the dedicated seam or depth-edge failure before broader coverage checks.
+        require(sample(1530, 0, Sample::zoom) == width * height / 4, "Zoom scissor lost coverage");
         for (float angle : {0.f, .7f}) {
             const unsigned world_coverage = sample(1150, angle);
             if (!explicit_output_size)
                 require(world_coverage == width * height && renderer.reduced_world_scenes > 0 &&
-                        renderer.coverage_scenes > 0,
+                        renderer.world_phase_promotions > 0,
                         "Reduced world resolution needed an explicit output resolution");
             require(world_coverage == width * height, "Near terrain lost radial coverage");
             const unsigned tinted_coverage = sample(1150, angle, Sample::tinted);
             require(tinted_coverage > 0 && tinted_coverage == world_coverage,
-                    "Tinted draw lost coverage in world coverage replay");
+                    "Tinted draw lost radial coverage");
             const unsigned diffuse_alpha_coverage =
                 sample(1150, angle, Sample::tinted_textured_diffuse_alpha);
             require(diffuse_alpha_coverage == world_coverage,
@@ -372,11 +488,18 @@ void check_radial_world_visibility() {
             const unsigned textured_coverage = sample(1150, angle, Sample::tinted_textured);
             if (scale == 100)
                 reference_textured_coverage[angle_index] = textured_coverage;
+            // One internal pixel rounds up to two output pixels on each side of every
+            // cutout boundary, times the boundary length measured at output resolution.
+            const unsigned cutout_limit = scale == 100 ? 0 :
+                2 * 2 * reference_cutout_boundary_length[angle_index];
             require(textured_coverage > 0 && textured_coverage < world_coverage &&
-                    textured_coverage == reference_textured_coverage[angle_index],
-                    "Textured tinted draw changed coverage in world coverage replay");
+                    std::abs(int(textured_coverage) - int(reference_textured_coverage[angle_index])) <=
+                        int(cutout_limit),
+                    "Textured tinted draw changed depth coverage beyond its cutout boundary limit");
             ++angle_index;
             const unsigned retained = sample(1530, angle);
+            // Bayer dithering retains about 12% at 1530 m; this band allows its phase
+            // to change with internal resolution while rejecting a missing radial fade.
             require(retained >= width * height * .115f && retained <= width * height * .135f, "1530 m coverage should be about 12 percent");
             require(sample(1620, angle) == 0, "Beyond-range world geometry still writes depth");
         }
@@ -385,8 +508,8 @@ void check_radial_world_visibility() {
                 "Haze-routed scenery beyond the radial range remained visible");
         sample(1000, 0, Sample::crossing);
         sample(1000, 0, Sample::layered);
-        require(sample(1530, 0, Sample::zoom) == width * height / 4, "Zoom scissor lost coverage");
-        require(scale == 100 || renderer.coverage_scenes > 0, "Reduced world coverage pass was skipped");
+        require(scale == 100 || renderer.world_phase_promotions > 0,
+                "Reduced gameplay-world promotion was skipped");
         vk::Scene resized{};
         resized.width = resized.height = 32;
         resized.has_depth = true;
