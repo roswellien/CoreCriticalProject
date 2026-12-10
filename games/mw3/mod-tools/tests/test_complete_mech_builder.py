@@ -84,7 +84,9 @@ class CompleteMechBuilderTests(unittest.TestCase):
                 with self.subTest(lod=suffix, field=field):
                     value = json.loads(original)
                     values = value["models"][0][field]
-                    sample = values[0] if values else {"x": 0, "y": 0, "z": 1}
+                    # Repeat a point the model already has, so the cockpit's
+                    # vertex box still holds its explicit eye.
+                    sample = values[0] if values else value["models"][0]["vertices"][0]
                     values.extend([sample] * (1024 - len(values)))
                     if field == "morphs":
                         value["models"][0]["vertices"] = [sample] * 1024
@@ -595,6 +597,38 @@ class CompleteMechBuilderTests(unittest.TestCase):
                 "control",
             ),
             ("payload/visuals/colour.bwtex", lambda b: b[:20], "prepared"),
+            # An own cockpit needs an explicit eye inside its own model.
+            (
+                "payload/mod/zbd/dfn_bastion.zrd",
+                lambda b: b.replace(b'"camera" ("attach" ("desired_pos" (0.0 0.02 0.0)))\n', b""),
+                "cockpit eye (camera attach desired_pos) is required",
+            ),
+            (
+                "payload/mod/zbd/dfn_bastion.zrd",
+                lambda b: b.replace(b"(0.0 0.02 0.0)", b"(0.0 2.0 0.0)"),
+                "cockpit eye is the game default",
+            ),
+            (
+                "payload/mod/zbd/dfn_bastion.zrd",
+                lambda b: b.replace(b"(0.0 0.02 0.0)", b"(0.0 5.0 0.0)"),
+                "cockpit eye is outside the cockpit",
+            ),
+            # Cockpit materials use own images, and no payload image may replace a
+            # stock cockpit image (existing rules, cockpit cases).
+            (
+                "payload/mod/zbd/mechlib/materials.json",
+                lambda b: b.replace(
+                    b"[", b'[{"Textured": {"texture_name": "cpit_anib", "ptr": 1}},', 1
+                ),
+                "own named image",
+            ),
+            (
+                "payload/mod/zbd/named-overlays.json",
+                lambda b: b.replace(
+                    b'"images": [', b'"images": [{"name": "cpit_anib", "file": "icons/grey.zimg"},'
+                ),
+                "cannot replace another mech/global image: cpit_anib",
+            ),
         ]
         for i, (name, mutate, message) in enumerate(mutations):
             with self.subTest(mutation=name, expected=message):
@@ -620,6 +654,85 @@ class CompleteMechBuilderTests(unittest.TestCase):
         hidden.unlink()
         self.assertEqual(snapshot(source), before)
         self.assertEqual(snapshot(stock), stock_before)
+
+    @unittest.skipUnless(
+        os.environ.get("MW3_COMPLETE_RUNTIME") and os.environ.get("MW3_COMPLETE_STOCK"),
+        "requires the built native checker and admitted stock",
+    )
+    def test_cockpit_is_own_or_borrowed_and_may_carry_an_hd_visual(self):
+        runtime = Path(os.environ["MW3_COMPLETE_RUNTIME"])
+        stock = Path(os.environ["MW3_COMPLETE_STOCK"])
+        builder = self.builder()
+
+        def build(source, name):
+            return builder.build_complete_mech(
+                source, self.root / name, native_runtime=runtime, stock_root=stock
+            )
+
+        def refused(source, name, message):
+            with self.assertRaises(pack_builder.PackBuildError) as refusal:
+                build(source, name)
+            self.assertIn(message.lower(), str(refusal.exception).lower())
+            self.assertEqual(list((self.root / name).glob("*.mw3pack")), [])
+
+        # Borrow Orion's stock cockpit. Its cage node is the stock tree's root,
+        # and the stock eye is kept, so no own cockpit tree is needed.
+        source = self.root / "borrow-source"
+        shutil.copytree(TOOLS.parents[2] / "tests/fixtures/complete-mech", source)
+        mod = source / "payload/mod/zbd"
+        own_cockpit = mod / "mechlib/mech_bastion_hud.flt.json"
+        own_cockpit_bytes = own_cockpit.read_bytes()
+        shares_path = mod / "mech-stock-shares.json"
+        shares = json.loads(shares_path.read_text(encoding="utf-8"))
+        shares["shares"].append(
+            {"mech": "bastion", "kind": "cockpit", "slot": "hud", "stock": "mech_orion_hud"}
+        )
+        shares_path.write_text(json.dumps(shares, indent=2) + "\n", encoding="utf-8")
+        definition = mod / "dfn_bastion.zrd"
+        definition.write_bytes(
+            definition.read_bytes().replace(b'("bastion_cage")', b'("mech_orion_hud.flt")')
+        )
+        own_cockpit.unlink()
+        self.assertTrue(build(source, "borrowed").is_file())
+        # Own and borrowed together is ambiguous.
+        own_cockpit.write_bytes(own_cockpit_bytes)
+        refused(source, "both", "cockpit.hud: both own and shared")
+        # Neither own nor borrowed leaves the mech without a cockpit.
+        own_cockpit.unlink()
+        shares["shares"].pop()
+        shares_path.write_text(json.dumps(shares, indent=2) + "\n", encoding="utf-8")
+        refused(source, "neither", "cockpit.hud: missing own resource or explicit stock share")
+
+        # An own cockpit with one HD cockpit visual is admitted and packaged.
+        source = self.root / "visual-source"
+        shutil.copytree(TOOLS.parents[2] / "tests/fixtures/complete-mech", source)
+        visuals = source / "payload/visuals"
+        (visuals / "cockpit.bwmesh").write_bytes(b"placeholder cockpit mesh")
+        (visuals / "cockpit.bwtex").write_bytes(b"placeholder cockpit textures")
+        marks = {"version": 1, "glass": ["bastion_glass"]}
+        (visuals / "cockpit_marks.json").write_text(json.dumps(marks), encoding="utf-8")
+        manifest_path = source / "payload/pack.json"
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        manifest["min_engine_version"] = "1.0.0"
+        cockpit_visual = {
+            "target": "mech-model:bastion",
+            "kind": "cockpit",
+            "needs_gameplay": True,
+            "files": {
+                "mesh": "visuals/cockpit.bwmesh",
+                "textures": "visuals/cockpit.bwtex",
+                "marks": "visuals/cockpit_marks.json",
+            },
+        }
+        manifest["visuals"].append(cockpit_visual)
+        manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+        archive = build(source, "hd-cockpit")
+        with zipfile.ZipFile(archive) as packed:
+            self.assertIn("visuals/cockpit_marks.json", packed.namelist())
+        # A second cockpit visual on the same model is refused.
+        manifest["visuals"].append(cockpit_visual)
+        manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+        refused(source, "two-cockpits", "one own cockpit visual")
 
     @unittest.skipUnless(
         os.environ.get("MW3_COMPLETE_RUNTIME") and os.environ.get("MW3_COMPLETE_STOCK"),
