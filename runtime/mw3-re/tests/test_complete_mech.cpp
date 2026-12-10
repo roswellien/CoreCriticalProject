@@ -152,4 +152,7 @@ TEST(complete_mech_stock_flyout_model_animation_requires_explicit_proven_absence
     EXPECT(closure_result(declared) == "undeclared stock service effect/turn");
     publish("\"FLYOUT\" (\"MODEL_ANIMATION\" (\"turn\"))");
     EXPECT(closure_result(declared) == "undeclared stock service effect/turn");
+
+    publish("\"FLYOUT\" (\"EFFECT\" () \"MODEL\" (\"tracer\") \"MODEL_ANIMATION\" (\"turn\"))");
+    EXPECT(closure_result(declared) == "undeclared stock service effect/turn");
 }

@@ -652,13 +652,10 @@ struct Context {
         // observations, never simulated API success or resources used in play.
         zwep::Effect effect;
         zwep::read_effect(body, &effect, "FIRE");
-        const auto flyout_model = zrdr::get_string(zrdr::find(body, "FLYOUT"), "MODEL");
-        const auto collect_model_animation = [](const char *value) -> void * {
+        zwep::read_effect(body, &effect, "FLYOUT", [](const char *value) -> void * {
             dependency_sink->emplace_back("model-animation", value);
             return nullptr;
-        };
-        zwep::read_effect(body, &effect, "FLYOUT",
-                          flyout_model ? +collect_model_animation : nullptr);
+        });
         if (auto *impact = zrdr::find(body, "IMPACT"))
             for (const auto &soil : zmod::soil_names())
                 zwep::read_effect(impact, &effect, soil.c_str());
