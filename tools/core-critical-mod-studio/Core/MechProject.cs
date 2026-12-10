@@ -1,4 +1,5 @@
 using System.IO;
+using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
 
@@ -141,7 +142,11 @@ public sealed class MechProject
         if (!IdentifierPattern.IsMatch(value))
             throw new ArgumentException(
                 $"{field} must match ^[a-z][a-z0-9_]{{0,14}}$ (schema identifier).", nameof(value));
-        Project[field] = value;
+        // Save commits every editor on each Save and Convert. Keep the parsed token when the
+        // value is unchanged, so an unedited field keeps its original spelling on disk.
+        bool unchanged = Project[field] is JsonValue existing
+            && existing.TryGetValue<string>(out var current) && current == value;
+        if (!unchanged) Project[field] = value;
     }
 
     private void SetPositiveNumberField(string field, double value)
@@ -149,7 +154,12 @@ public sealed class MechProject
         if (!double.IsFinite(value) || value <= 0)
             throw new ArgumentOutOfRangeException(nameof(value),
                 $"{field} must be a positive finite number (schema exclusiveMinimum 0).");
-        Project[field] = value;
+        // An equal number may be spelled differently on disk (13.0, 1.25e1); writing the
+        // double back would respell it although the user changed nothing.
+        bool unchanged = Project[field] is JsonValue existing
+            && existing.GetValueKind() == JsonValueKind.Number
+            && existing.TryGetValue<double>(out var current) && current == value;
+        if (!unchanged) Project[field] = value;
     }
 
     /// <summary>

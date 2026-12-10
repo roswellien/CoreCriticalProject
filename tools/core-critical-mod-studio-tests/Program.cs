@@ -833,6 +833,16 @@ void FieldEdits()
         Require(project.Project.ToJsonString() == beforeValidation,
             "Rejected pending values partially changed the project.");
     }
+    // Save and Convert commit every editor. Unchanged editor text must not respell numbers
+    // such as 13.0 or 1.25e1, or saving without edits would change project.json.
+    const string spelled = """{"version":1,"model":"hatamoto","motion_donor":"orion","target_height":13.0,"donor_height":1.25e1,"lods":[{"source":"a.glb","parts":{}},{}]}""";
+    WriteProject("fields-spelling", spelled);
+    var spelledProject = MechProject.Open(Path.Combine(root, "fields-spelling"));
+    ConversionEditorValues.Parse("hatamoto", "orion", "13.0", "1.25e1").Apply(spelledProject);
+    spelledProject.Save();
+    Require(File.ReadAllText(Path.Combine(root, "fields-spelling", "project.json")) == spelled,
+        "Committing unchanged editor values respelled project.json numbers.");
+
     ConversionEditorValues.Parse("hatamoto", "orion", "15", "12.5").Apply(project);
     Require(project.Project["target_height"]!.GetValue<double>() == 15
         && project.Project["donor_height"]!.GetValue<double>() == 12.5,
