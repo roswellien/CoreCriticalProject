@@ -13,7 +13,7 @@ param(
     [string]$SigningDlib = '',
     [string]$SigningMetadata = '',
     [string]$InstallerId = '6B5D7A9E-3D8B-4C2E-99F1-23F7E5A4B101',
-    [switch]$IncludeModStudio,
+    [switch]$IncludeModStudio = $true,
     [string]$PillowWheel = ''
 )
 $ErrorActionPreference = 'Stop'
@@ -214,58 +214,30 @@ function Resolve-PillowWheel {
 function Expand-WheelArchive {
     param(
         [Parameter(Mandatory = $true)][string]$WheelPath,
-        [Parameter(Mandatory = $true)][string]$Destination
+        [Parameter(Mandatory = $true)][string]$Destination,
+        $Inventory
     )
-
-    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    if ($null -eq $Inventory) {
+        $hash = (Get-FileHash -LiteralPath $WheelPath -Algorithm SHA256).Hash.ToLowerInvariant()
+        $Inventory = Get-WheelInventory -WheelPath $WheelPath -ExpectedSha256 $hash
+    }
     $destFull = [IO.Path]::GetFullPath($Destination)
     Assert-UnlinkedPath -Path $destFull -IncludeParents
-    if (Test-Path -LiteralPath $destFull) {
-        throw "Wheel extraction target already exists: $destFull"
-    }
-    New-Item -ItemType Directory -Path $destFull | Out-Null
-    $destPrefix = $destFull.TrimEnd('\', '/') + [IO.Path]::DirectorySeparatorChar
-    $seenEntries = [System.Collections.Generic.HashSet[string]]::new(
-        [System.StringComparer]::OrdinalIgnoreCase
-    )
-
-    $archive = [System.IO.Compression.ZipFile]::OpenRead($WheelPath)
+    if (Test-Path -LiteralPath $destFull) { throw "Wheel extraction target already exists: $destFull" }
+    [IO.Directory]::CreateDirectory($destFull) | Out-Null
+    $memory = [IO.MemoryStream]::new($Inventory.ArchiveBytes, $false)
+    $archive = [IO.Compression.ZipArchive]::new($memory, [IO.Compression.ZipArchiveMode]::Read)
     try {
         foreach ($entry in $archive.Entries) {
-            $entryName = $entry.FullName.Replace('\', '/')
-            if (-not $entryName -or $entryName.EndsWith('/')) {
-                continue
-            }
-            if ($entryName.StartsWith('/') -or $entryName.Contains(':')) {
-                throw "Wheel entry uses an absolute path: $entryName"
-            }
-            foreach ($segment in $entryName.Split('/')) {
-                if (-not $segment -or $segment -eq '.' -or $segment -eq '..') {
-                    throw "Wheel entry contains an invalid path segment: $entryName"
-                }
-            }
-            if (-not $seenEntries.Add($entryName)) {
-                throw "Wheel contains duplicate or case-colliding entries: $entryName"
-            }
-            $targetPath = [IO.Path]::GetFullPath(
-                (Join-Path $destFull ($entryName.Replace('/', '\')))
-            )
-            $escapesRoot = -not $targetPath.StartsWith(
-                $destPrefix,
-                [System.StringComparison]::OrdinalIgnoreCase
-            )
-            if ($escapesRoot) {
-                throw "Wheel entry escapes extraction root: $entryName"
-            }
-            $targetDir = [IO.Path]::GetDirectoryName($targetPath)
-            if (-not (Test-Path -LiteralPath $targetDir -PathType Container)) {
-                [IO.Directory]::CreateDirectory($targetDir) | Out-Null
-            }
-            [System.IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $targetPath, $false)
+            if ($entry.FullName.EndsWith('/')) { continue }
+            # Inventory validation rejected every unsafe/colliding archive path before any writes.
+            if (-not $Inventory.Files.ContainsKey($entry.FullName)) { throw 'Wheel snapshot does not match inventory' }
+            $target = Join-Path $destFull $entry.FullName.Replace('/', '\')
+            [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($target)) | Out-Null
+            [IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $target, $false)
         }
-    } finally {
-        $archive.Dispose()
-    }
+    } finally { $archive.Dispose(); $memory.Dispose() }
+    Assert-WheelInventory -Root $destFull -Inventory $Inventory
 }
 
 function Copy-ModToolsFiles {
@@ -379,6 +351,7 @@ if ($MyInvocation.InvocationName -ne '.') {
     $Compiler = [IO.Path]::GetFullPath($Compiler)
     if ($PreparationBundle -and $NativePreviewDirectory) { throw 'Choose source preparation or the MW3-RE runtime, not both' }
     if ($NativePreviewUpgradeOnly -and !$NativePreviewDirectory) { throw 'An in-place MW3-RE update requires a staged runtime' }
+    if ($NativePreviewUpgradeOnly -and -not $PSBoundParameters.ContainsKey('IncludeModStudio')) { $IncludeModStudio = $false }
     if ($IncludeModStudio -and $NativePreviewUpgradeOnly) { throw 'Cannot combine -IncludeModStudio with -NativePreviewUpgradeOnly' }
     if ($PillowWheel -and !$IncludeModStudio) { throw 'Supply -IncludeModStudio when providing -PillowWheel' }
     if (!(Test-Path -LiteralPath $Compiler -PathType Leaf)) { throw 'Select an installed Inno Setup ISCC.exe compiler. No compiler is downloaded or installed by this build.' }
@@ -448,10 +421,15 @@ if ($MyInvocation.InvocationName -ne '.') {
         Copy-Item -LiteralPath (Join-Path $PSScriptRoot "../benchmark/fixtures/$fixture") -Destination (Join-Path $benchmarkRoot "fixtures/$fixture")
     }
     $pythonRoot = Join-Path $PublishDirectory 'Tools/PlannerPython'
-    if ($NativePreviewDirectory -or $PlannerPythonArchive) {
+    if ($NativePreviewDirectory -or $PlannerPythonArchive -or $IncludeModStudio) {
         # Windows x64 embeddable package from the official Python 3.14.10 release.
         $archivePin = '90905e64a840557d8c1bc4f5b74db3d7ee85e3ffb217611cac1c7813acea4159'
         if (!$PlannerPythonArchive) {
+            if ($PSVersionTable.PSVersion.Major -lt 6) {
+                [Net.ServicePointManager]::SecurityProtocol = (
+                    [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+                )
+            }
             $PlannerPythonArchive = Join-Path $OutputDirectory 'python-3.14.10-embed-amd64.zip'
             Invoke-WebRequest 'https://www.python.org/ftp/python/3.14.10/python-3.14.10-embed-amd64.zip' -OutFile $PlannerPythonArchive
         }
@@ -478,6 +456,10 @@ if ($MyInvocation.InvocationName -ne '.') {
         }
     }
     $modToolsStaged = $false
+    $wheelInventory = $null
+    $sitePackagesRoot = ''
+    $wheelInclude = ''
+    $verifiedPeHashes = [Collections.Generic.Dictionary[string,string]]::new([StringComparer]::Ordinal)
     if ($IncludeModStudio) {
         $repoRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '../..'))
         $modStudioProject = Join-Path $repoRoot 'tools/core-critical-mod-studio/CoreCriticalModStudio.csproj'
@@ -509,60 +491,64 @@ if ($MyInvocation.InvocationName -ne '.') {
             -AllowedNewPrefix 'ModStudio/'
 
         $bundledPython = Join-Path $pythonRoot 'python.exe'
-        if (Test-Path -LiteralPath $bundledPython -PathType Leaf) {
-            $modToolsRoot = [IO.Path]::GetFullPath((Join-Path $PublishDirectory 'Tools/ModTools'))
-            $manifestPath = Join-Path $repoRoot 'tools/release/mod-tools-files.json'
-            $requirementsPath = Join-Path $repoRoot 'tools/release/mod-tools-requirements.txt'
-            Copy-ModToolsFiles `
-                -RepoRoot $repoRoot `
-                -ManifestPath $manifestPath `
-                -Destination $modToolsRoot
-
-            $pillowPin = Get-PillowPin -RequirementsPath $requirementsPath
-            $pillowWheelInfo = Resolve-PillowWheel `
-                -PillowPin $pillowPin `
-                -DownloadDirectory $OutputDirectory `
-                -WheelPath $PillowWheel
-            $sitePackagesRoot = [IO.Path]::GetFullPath((Join-Path $modToolsRoot 'site-packages'))
-            Expand-WheelArchive -WheelPath $pillowWheelInfo.Path -Destination $sitePackagesRoot
-
-            Write-ModToolsVersionManifest `
-                -ModToolsRoot $modToolsRoot `
-                -ToolsVersion $InstallerVersion `
-                -MinModStudioVersion $modStudioVersion `
-                -PillowVersion $pillowPin.Version `
-                -PillowWheelSha256 $pillowWheelInfo.Sha256
-
-            # Pass -B so the smoke test does not leave __pycache__ files inside Tools/ModTools.
-            $bridgeScript = Join-Path $modToolsRoot 'games/mw3/mod-tools/studio_bridge.py'
-            $bridgeLines = & $bundledPython -I -B $bridgeScript version
-            if ($LASTEXITCODE) {
-                throw "Bundled studio_bridge.py version check failed (exit $LASTEXITCODE)"
-            }
-            $bridgeText = ($bridgeLines -join "`n").Trim()
-            $bridgeInfo = $bridgeText | ConvertFrom-Json
-            if (-not $bridgeInfo.ok -or ([string]$bridgeInfo.pillow -cne $pillowPin.Version)) {
-                $expectedVersion = $pillowPin.Version
-                throw "Bundled studio_bridge.py did not report pinned Pillow ${expectedVersion}: $bridgeText"
-            }
-            $modToolsStaged = $true
-        } elseif ($PillowWheel) {
-            throw 'Supply -PlannerPythonArchive or -NativePreviewDirectory when providing -PillowWheel'
+        if (-not (Test-Path -LiteralPath $bundledPython -PathType Leaf)) {
+            throw 'Studio requires the bundled Planner Python interpreter'
         }
+        $modToolsRoot = [IO.Path]::GetFullPath((Join-Path $PublishDirectory 'Tools/ModTools'))
+        $manifestPath = Join-Path $repoRoot 'tools/release/mod-tools-files.json'
+        $requirementsPath = Join-Path $repoRoot 'tools/release/mod-tools-requirements.txt'
+        Copy-ModToolsFiles `
+            -RepoRoot $repoRoot `
+            -ManifestPath $manifestPath `
+            -Destination $modToolsRoot
+
+        $pillowPin = Get-PillowPin -RequirementsPath $requirementsPath
+        $pillowWheelInfo = Resolve-PillowWheel `
+            -PillowPin $pillowPin `
+            -DownloadDirectory $OutputDirectory `
+            -WheelPath $PillowWheel
+        $sitePackagesRoot = [IO.Path]::GetFullPath((Join-Path $modToolsRoot 'site-packages'))
+        $wheelInventory = Get-WheelInventory -WheelPath $pillowWheelInfo.Path -ExpectedSha256 $pillowWheelInfo.Sha256
+        Expand-WheelArchive -WheelPath $pillowWheelInfo.Path -Destination $sitePackagesRoot -Inventory $wheelInventory
+        Assert-WheelInventory -Root $sitePackagesRoot -Inventory $wheelInventory
+        foreach ($relative in $wheelInventory.PeFiles.Keys) {
+            $verifiedPeHashes.Add('Tools/ModTools/site-packages/' + $relative, $wheelInventory.PeFiles[$relative])
+        }
+        $wheelInclude = Join-Path $OutputDirectory 'mod-tools-wheel.iss'
+        Write-WheelInnoInclude -PublishDirectory $PublishDirectory -Inventory $wheelInventory -IncludePath $wheelInclude
+
+        Write-ModToolsVersionManifest `
+            -ModToolsRoot $modToolsRoot `
+            -ToolsVersion $InstallerVersion `
+            -MinModStudioVersion $modStudioVersion `
+            -PillowVersion $pillowPin.Version `
+            -PillowWheelSha256 $pillowWheelInfo.Sha256
+
+        # Pass -B so the smoke test does not leave __pycache__ files inside Tools/ModTools.
+        $bridgeScript = Join-Path $modToolsRoot 'games/mw3/mod-tools/studio_bridge.py'
+        $bridgeLines = & $bundledPython -I -B $bridgeScript version
+        if ($LASTEXITCODE) {
+            throw "Bundled studio_bridge.py version check failed (exit $LASTEXITCODE)"
+        }
+        $bridgeText = ($bridgeLines -join "`n").Trim()
+        $bridgeInfo = $bridgeText | ConvertFrom-Json
+        if (-not $bridgeInfo.ok -or ([string]$bridgeInfo.pillow -cne $pillowPin.Version)) {
+            $expectedVersion = $pillowPin.Version
+            throw "Bundled studio_bridge.py did not report pinned Pillow ${expectedVersion}: $bridgeText"
+        }
+        $modToolsStaged = $true
     }
+    if ($wheelInventory) { Assert-WheelInventory -Root $sitePackagesRoot -Inventory $wheelInventory }
+    Assert-ModToolsPeFiles -PublishDirectory $PublishDirectory -VerifiedPeHashes $verifiedPeHashes
     if ($WindowsSignTool -or $SigningDlib -or $SigningMetadata) {
-        # Preserve the staged native runtime pins and the verified upstream Python package bytes.
-        $previewPrefix = [IO.Path]::GetFullPath((Join-Path $PublishDirectory 'NativePreview')).TrimEnd('\', '/') + [IO.Path]::DirectorySeparatorChar
-        $pythonPrefix = [IO.Path]::GetFullPath($pythonRoot).TrimEnd('\', '/') + [IO.Path]::DirectorySeparatorChar
-        $sitePackagesPrefix = [IO.Path]::GetFullPath((Join-Path $PublishDirectory 'Tools/ModTools/site-packages')).TrimEnd('\', '/') + [IO.Path]::DirectorySeparatorChar
-        $peFiles = @(Get-ChildItem -LiteralPath $PublishDirectory -Recurse -File | Where-Object {
-                $_.Extension -in @('.exe', '.dll', '.pyd') -and
-                !$_.FullName.StartsWith($previewPrefix, [StringComparison]::OrdinalIgnoreCase) -and
-                !$_.FullName.StartsWith($pythonPrefix, [StringComparison]::OrdinalIgnoreCase) -and
-                !$_.FullName.StartsWith($sitePackagesPrefix, [StringComparison]::OrdinalIgnoreCase)
-            } | Select-Object -ExpandProperty FullName)
-        & (Join-Path $PSScriptRoot 'sign_windows.ps1') -File $peFiles -SignTool $WindowsSignTool -Dlib $SigningDlib -Metadata $SigningMetadata -ReceiptPath (Join-Path $OutputDirectory 'application-signatures.json')
+        Invoke-ApplicationSigning -PublishDirectory $PublishDirectory -VerifiedPeHashes $verifiedPeHashes `
+            -WheelInventory $wheelInventory -SitePackagesRoot $sitePackagesRoot `
+            -SignScript (Join-Path $PSScriptRoot 'sign_windows.ps1') `
+            -WindowsSignTool $WindowsSignTool -SigningDlib $SigningDlib -SigningMetadata $SigningMetadata `
+            -ReceiptPath (Join-Path $OutputDirectory 'application-signatures.json')
     }
+    if ($wheelInventory) { Assert-WheelInventory -Root $sitePackagesRoot -Inventory $wheelInventory }
+    Assert-ModToolsPeFiles -PublishDirectory $PublishDirectory -VerifiedPeHashes $verifiedPeHashes
     & dotnet run --project (Join-Path $PSScriptRoot '../mw3-remaster-launcher-tests/LauncherChecks.csproj') -c Release "--property:BaseOutputPath=$checksOutput" -- --verify-media-tools (Join-Path $PublishDirectory 'Tools/Unshield')
     if ($LASTEXITCODE) { throw 'Published media extractor failed the actual launcher admission check after signing' }
     if ($NativePreviewDirectory) {
@@ -572,20 +558,22 @@ if ($MyInvocation.InvocationName -ne '.') {
         if ($LASTEXITCODE) { throw 'Published NativePreview failed the launcher contract verification after staging' }
     }
     if ($WindowsSignTool) {
-        Assert-AllBinariesSigned -Root $PublishDirectory
+        Assert-AllBinariesSigned -Root $PublishDirectory -VerifiedPeHashes $verifiedPeHashes
     }
     $arguments = @('/Qp', ('/O' + $OutputDirectory), ('/DPublishDirectory=' + $PublishDirectory),
         ('/DMyAppVersion=' + $InstallerVersion), ('/DInstallerAppId={{' + $id + '}'), (Join-Path $PSScriptRoot 'installer.iss'))
     if ($PreparationBundle) { $arguments = @('/DSourcePreparationIncluded=1') + $arguments }
     if ($NativePreviewDirectory) { $arguments = @('/DNativePreviewIncluded=1') + $arguments }
     if ($NativePreviewUpgradeOnly) { $arguments = @('/DNativePreviewUpgradeOnly=1') + $arguments }
-    if ($IncludeModStudio) { $arguments = @('/DIncludeModStudio=1') + $arguments }
+    if ($IncludeModStudio) { $arguments = @('/DIncludeModStudio=1', ('/DModToolsWheelInclude=' + $wheelInclude)) + $arguments }
     if ($WindowsSignTool) {
         $signCommand = '$q' + [IO.Path]::GetFullPath($WindowsSignTool) + '$q sign /fd SHA256 /tr http://timestamp.acs.microsoft.com /td SHA256 /dlib $q' + [IO.Path]::GetFullPath($SigningDlib) + '$q /dmdf $q' + [IO.Path]::GetFullPath($SigningMetadata) + '$q $f'
         $arguments = @('/DWindowsSigning=1', ('/Sartifact-signing=' + $signCommand)) + $arguments
     }
     & $Compiler @arguments
     if ($LASTEXITCODE) { throw 'Inno Setup compilation failed' }
+    if ($wheelInventory) { Assert-WheelInventory -Root $sitePackagesRoot -Inventory $wheelInventory }
+    Assert-ModToolsPeFiles -PublishDirectory $PublishDirectory -VerifiedPeHashes $verifiedPeHashes
     $setupFilename = "corecriticalinstaller-$InstallerVersion.exe"
     $setup = Join-Path $OutputDirectory $setupFilename
     if (!(Test-Path -LiteralPath $setup -PathType Leaf)) { throw 'Compiler did not produce the expected installer' }
@@ -612,11 +600,10 @@ if ($MyInvocation.InvocationName -ne '.') {
         native_preview_source_commit = $(if ($publishedPreviewManifest) { [string]$publishedPreviewManifest.provenance.source_commit } else { $null })
         windows_signed               = [bool]$WindowsSignTool
         clean_windows_verified       = $false
+        mod_studio_included          = [bool]$IncludeModStudio
+        mod_tools_included           = [bool]$modToolsStaged
     }
-    if ($IncludeModStudio) {
-        $receipt['mod_studio_included'] = $true
-        $receipt['mod_tools_included'] = [bool]$modToolsStaged
-    }
+    Assert-InstallerStudioReceipt -Receipt ([pscustomobject]$receipt) -IncludeModStudio ([bool]$IncludeModStudio)
     $receipt | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $OutputDirectory 'installer-build.json')
     Write-Output "Launcher preview installer: $setup"
 }

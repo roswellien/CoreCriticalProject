@@ -79,10 +79,18 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{
 Name: "addtosteam"; Description: "Add Core Critical Launcher to my Steam library (with custom grid artwork)"; GroupDescription: "Integrations:"; Flags: unchecked
 
 [Files]
+#ifdef IncludeModStudio
+#ifndef ModToolsWheelInclude
+#error IncludeModStudio requires a verified ModToolsWheelInclude
+#endif
+#define ModStudioExcludes ",ModStudio\hostfxr.dll,ModStudio\Core Critical Mod Studio.exe,Tools\PlannerPython\python.exe,Tools\ModTools\games\mw3\mod-tools\studio_bridge.py,Tools\ModTools\tools-version.json,Tools\ModTools\site-packages\*"
+#else
+#define ModStudioExcludes ",ModStudio\*,Tools\ModTools\*"
+#endif
 ; Publish self-contained and run stage_media_tools.ps1 first (see setup handoff).
 ; The optional Preparation payload contains tools and metadata, not original
 ; game files or a precompiled translated game module. Clean Windows remains a gate.
-Source: "{#PublishDirectory}\*"; Excludes: "Runtime\*,user\*,hostfxr.dll,Tools\Unshield\unshield.exe,Tools\Unshield\zlib1.dll,Tools\Unshield\LICENSE-unshield.txt,Tools\Unshield\LICENSE-zlib.txt,Tools\Unshield\provenance.json,Tools\Unshield\LOCAL-DEVELOPMENT.txt,NativePreview\*,Planner\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "{#PublishDirectory}\*"; Excludes: "Runtime\*,user\*,hostfxr.dll,Tools\Unshield\unshield.exe,Tools\Unshield\zlib1.dll,Tools\Unshield\LICENSE-unshield.txt,Tools\Unshield\LICENSE-zlib.txt,Tools\Unshield\provenance.json,Tools\Unshield\LOCAL-DEVELOPMENT.txt,NativePreview\*,Planner\*{#ModStudioExcludes}"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 ; Required explicit entries make missing runtime/extractor staging a compile error.
 Source: "{#PublishDirectory}\hostfxr.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#PublishDirectory}\Tools\Unshield\unshield.exe"; DestDir: "{app}\Tools\Unshield"; Flags: ignoreversion
@@ -95,6 +103,11 @@ Source: "{#PublishDirectory}\Tools\Unshield\provenance.json"; DestDir: "{app}\To
 ; keeps them in the installer and turns a missing publish into a compile error.
 Source: "{#PublishDirectory}\ModStudio\hostfxr.dll"; DestDir: "{app}\ModStudio"; Flags: ignoreversion
 Source: "{#PublishDirectory}\ModStudio\Core Critical Mod Studio.exe"; DestDir: "{app}\ModStudio"; Flags: ignoreversion
+Source: "{#PublishDirectory}\Tools\PlannerPython\python.exe"; DestDir: "{app}\Tools\PlannerPython"; Flags: ignoreversion
+Source: "{#PublishDirectory}\Tools\ModTools\games\mw3\mod-tools\studio_bridge.py"; DestDir: "{app}\Tools\ModTools\games\mw3\mod-tools"; Flags: ignoreversion
+Source: "{#PublishDirectory}\Tools\ModTools\tools-version.json"; DestDir: "{app}\Tools\ModTools"; Flags: ignoreversion
+; Every verified wheel member is copied explicitly without changing upstream signatures.
+#include ModToolsWheelInclude
 #endif
 #ifndef NativePreviewIncluded
 ; A launcher-only upgrade preserves the installed native-runtime delivery marker.
@@ -132,6 +145,12 @@ Name: "{group}\{cm:UninstallProgram,{#MyAppName}}"; Filename: "{uninstallexe}"
 Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: desktopicon
 
 [InstallDelete]
+; These folders are installer-owned; user projects must live outside the installation.
+Type: filesandordirs; Name: "{app}\ModStudio"
+Type: filesandordirs; Name: "{app}\Tools\ModTools"
+#ifndef IncludeModStudio
+Type: files; Name: "{group}\Core Critical Mod Studio.lnk"
+#endif
 ; Retire only the old installer-owned application files and shortcuts. The
 ; AppId, installation directory and external user data store remain stable.
 Type: files; Name: "{app}\MW3RemasterLauncher.exe"
@@ -149,6 +168,10 @@ Type: filesandordirs; Name: "{app}\Planner"
 Type: files; Name: "{app}\Preparation\initial.mw3update"
 Type: files; Name: "{app}\Preparation\initial.zip"
 #endif
+
+[UninstallDelete]
+Type: filesandordirs; Name: "{app}\ModStudio"
+Type: filesandordirs; Name: "{app}\Tools\ModTools"
 
 [Run]
 Filename: "{app}\{#MyAppExeName}"; Parameters: "--setup-game"; Description: "{cm:LaunchProgram,{#StringChange(MyAppName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent

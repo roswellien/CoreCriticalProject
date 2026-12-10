@@ -7,6 +7,9 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import re
+import shutil
+import subprocess
 import sys
 import tempfile
 import threading
@@ -30,6 +33,298 @@ def load_release_module(name):
 
 builder = load_release_module("build_mod_tools")
 setup = load_release_module("setup_mod_tools")
+
+
+class InstallerBundleTests(unittest.TestCase):
+    launcher = ROOT / "tools/mw3-remaster-launcher"
+
+    def read(self, name):
+        return (self.launcher / name).read_text(encoding="utf-8")
+
+    def inno_sections(self, **options):
+        """Select compile-time branches; leave source/flag checks to the caller."""
+        selected = []
+        stack = []
+        active = True
+        for line in self.read("installer.iss").splitlines():
+            directive = re.match(r"#(ifdef|ifndef) (\w+)", line)
+            if directive:
+                kind, name = directive.groups()
+                condition = bool(options.get(name, False))
+                if kind == "ifndef":
+                    condition = not condition
+                stack.append((active, condition))
+                active = active and condition
+            elif line.startswith("#elif defined("):
+                parent, previous = stack[-1]
+                condition = not previous and bool(options.get(line[14:-1], False))
+                stack[-1] = (parent, previous or condition)
+                active = parent and condition
+            elif line == "#else":
+                parent, previous = stack[-1]
+                active = parent and not previous
+                stack[-1] = (parent, True)
+            elif line == "#endif":
+                active = stack.pop()[0]
+            elif active:
+                selected.append(line)
+        self.assertEqual(stack, [])
+        sections = {}
+        section = ""
+        for line in selected:
+            if re.fullmatch(r"\[\w+\]", line):
+                section = line
+            else:
+                sections.setdefault(section, []).append(line)
+        return {name: "\n".join(lines) for name, lines in sections.items()}
+
+    def test_inno_owned_cleanup_and_required_payloads(self):
+        for studio in (False, True):
+            for runtime_only in (False, True):
+                with self.subTest(studio=studio, runtime_only=runtime_only):
+                    sections = self.inno_sections(IncludeModStudio=studio,
+                        NativePreviewUpgradeOnly=runtime_only, NativePreviewIncluded=runtime_only,
+                        WindowsSigning=True, ModToolsWheelInclude=True)
+                    for section in ("[InstallDelete]", "[UninstallDelete]"):
+                        cleanup = sections.get(section, "")
+                        for folder in (r"{app}\ModStudio", r"{app}\Tools\ModTools"):
+                            entry = f'Type: filesandordirs; Name: "{folder}"'
+                            self.assertEqual(entry in cleanup, not runtime_only)
+                        entries = "\n".join(line for line in cleanup.splitlines() if line.startswith("Type:"))
+                        self.assertNotRegex(entries, r"(?i)(packs|projects|settings|PlannerPython)")
+                    link = r'Type: files; Name: "{group}\Core Critical Mod Studio.lnk"'
+                    self.assertEqual(link in sections.get("[InstallDelete]", ""),
+                                     not studio and not runtime_only)
+                    files = sections["[Files]"]
+                    wildcard = next(line for line in files.splitlines()
+                                    if line.startswith('Source: "{#PublishDirectory}\\*"'))
+                    exclusions = re.search(r'#define ModStudioExcludes "([^"]+)"', files).group(1)
+                    self.assertIn("{#ModStudioExcludes}", wildcard)
+                    if studio:
+                        for payload in (r"Tools\PlannerPython\python.exe",
+                                        r"Tools\ModTools\games\mw3\mod-tools\studio_bridge.py",
+                                        r"Tools\ModTools\tools-version.json"):
+                            self.assertIn(f'Source: "{{#PublishDirectory}}\\{payload}"', files)
+                            self.assertIn("," + payload, exclusions)
+                        for payload in (r"ModStudio\hostfxr.dll", r"ModStudio\Core Critical Mod Studio.exe",
+                                        r"Tools\ModTools\site-packages\*"):
+                            self.assertIn("," + payload, exclusions)
+                        self.assertIn("#include ModToolsWheelInclude", files)
+                    else:
+                        self.assertEqual(exclusions, r",ModStudio\*,Tools\ModTools\*")
+                        self.assertNotIn('Source: "{#PublishDirectory}\\ModStudio\\', files)
+                        self.assertNotIn('Source: "{#PublishDirectory}\\Tools\\ModTools\\', files)
+                    self.assertNotRegex(wildcard, r"(?i)Flags:[^\n]*\bsign(once|check)?\b")
+                    self.assertIn("SignedUninstaller=yes", sections["[Setup]"])
+        self.assertRegex(self.read("installer.iss"),
+                         r"(?s)#ifndef ModToolsWheelInclude\s+#error")
+
+    def test_release_defaults_signing_order_and_receipt_forwarding(self):
+        installer = self.read("build_installer.ps1")
+        wrapper = self.read("build_launcher_release.ps1")
+        for source in (installer, wrapper):
+            self.assertRegex(source, r"\[switch\]\$IncludeModStudio\s*=\s*\$true")
+        self.assertIn("$PSBoundParameters.ContainsKey('IncludeModStudio')", installer)
+        self.assertRegex(installer, r"if \(\$NativePreviewDirectory -or \$PlannerPythonArchive -or \$IncludeModStudio\)")
+        self.assertLess(installer.index("[Net.SecurityProtocolType]::Tls12", installer.index("$pythonRoot =")),
+                        installer.index("Invoke-WebRequest 'https://www.python.org"))
+        self.assertIn("Assert-LauncherPublishUnchanged", installer)
+        self.assertIn("-AllowedNewPrefix 'ModStudio/'", installer)
+        for source in (installer, wrapper, self.read("build_ccupdate.ps1")):
+            self.assertIn("mod_studio_included", source)
+            self.assertIn("mod_tools_included", source)
+        for option in ("IncludeModStudio", "PlannerPythonArchive", "PillowWheel"):
+            self.assertRegex(wrapper, rf"{option}\s*=\s*\${option}")
+        self.assertNotIn("-Encoding utf8NoBOM", wrapper)
+        self.assertIn("[Text.UTF8Encoding]::new($false)", wrapper)
+        self.assertLess(wrapper.index("Assert-InstallerStudioReceipt"),
+                        wrapper.index("'build_ccupdate.ps1'"))
+        self.assertGreaterEqual(wrapper.count("Assert-InstallerStudioReceipt"), 2)
+
+    def test_studio_receipts_require_actual_matching_booleans(self):
+        shell = shutil.which("pwsh") or shutil.which("powershell.exe")
+        if not shell:
+            self.skipTest("PowerShell is unavailable")
+        helpers = str(self.launcher / "native_preview_helpers.ps1").replace("'", "''")
+        with tempfile.TemporaryDirectory() as temporary:
+            script = Path(temporary) / "receipts.ps1"
+            script.write_text(f". '{helpers}'\n" + r"""
+$ErrorActionPreference = 'Stop'
+foreach ($expected in @($true, $false)) {
+    foreach ($studio in @($true, $false, 'true', 'false', 0, 1, $null)) {
+        foreach ($tools in @($true, $false, 'true', 'false', 0, 1, $null)) {
+            $receipt = [pscustomobject]@{ mod_studio_included=$studio; mod_tools_included=$tools }
+            $accepted = $true
+            try { Assert-InstallerStudioReceipt -Receipt $receipt -IncludeModStudio $expected }
+            catch { $accepted = $false }
+            $valid = $studio -is [bool] -and $tools -is [bool] -and $studio -eq $expected -and $tools -eq $expected
+            if ($accepted -ne $valid) { throw "Wrong receipt admission for $expected / $studio / $tools" }
+        }
+    }
+    foreach ($receipt in @([pscustomobject]@{}, [pscustomobject]@{mod_studio_included=$expected}, $null)) {
+        $accepted = $true
+        try { Assert-InstallerStudioReceipt -Receipt $receipt -IncludeModStudio $expected }
+        catch { $accepted = $false }
+        if ($accepted) { throw 'Missing receipt fields accepted' }
+    }
+}
+""", encoding="utf-8")
+            result = subprocess.run([shell, "-NoProfile", "-NonInteractive", "-File", str(script)],
+                                    capture_output=True, text=True, timeout=60)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_installer_option_combinations_refuse_before_output(self):
+        shell = shutil.which("pwsh") or shutil.which("powershell.exe")
+        if not shell:
+            self.skipTest("PowerShell is unavailable")
+        installer = str(self.launcher / "build_installer.ps1").replace("'", "''")
+        cases = [
+            ("ordinary", "", "Select an installed Inno Setup"),
+            ("omitted", "IncludeModStudio=$false;", "Select an installed Inno Setup"),
+            ("runtime-default", "NativePreviewDirectory='unused';NativePreviewUpgradeOnly=$true;",
+             "Select an installed Inno Setup"),
+            ("runtime-omitted", "NativePreviewDirectory='unused';NativePreviewUpgradeOnly=$true;IncludeModStudio=$false;",
+             "Select an installed Inno Setup"),
+            ("runtime-explicit", "NativePreviewDirectory='unused';NativePreviewUpgradeOnly=$true;IncludeModStudio=$true;",
+             "Cannot combine"),
+            ("wheel-without-studio", "IncludeModStudio=$false;PillowWheel='unused';",
+             "Supply -IncludeModStudio"),
+        ]
+        with tempfile.TemporaryDirectory() as temporary:
+            for name, options, expected in cases:
+                with self.subTest(name=name):
+                    output = Path(temporary) / name
+                    script = Path(temporary) / "options.ps1"
+                    escaped_output = str(output).replace("'", "''")
+                    script.write_text(f"""
+$ErrorActionPreference = 'Stop'
+$arguments = @{{Compiler='missing-compiler.exe';OutputDirectory='{escaped_output}';{options}}}
+try {{ & '{installer}' @arguments; throw 'Unexpected installer success' }}
+catch {{ Write-Output $_.Exception.Message }}
+""", encoding="utf-8")
+                    result = subprocess.run([shell, "-NoProfile", "-NonInteractive", "-File", str(script)],
+                                            capture_output=True, text=True, timeout=60)
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    self.assertIn(expected, result.stdout)
+                    self.assertFalse(output.exists())
+
+    def test_release_receipt_consumers_reject_missing_malformed_and_mismatched_receipts(self):
+        shell = shutil.which("pwsh") or shutil.which("powershell.exe")
+        if not shell:
+            self.skipTest("PowerShell is unavailable")
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            escaped_launcher = str(self.launcher).replace("'", "''")
+            escaped_root = str(root).replace("'", "''")
+            script = root / "consumers.ps1"
+            script.write_text(f"$launcher = '{escaped_launcher}'\n$root = '{escaped_root}'\n" + r"""
+$ErrorActionPreference = 'Stop'
+. (Join-Path $launcher 'native_preview_helpers.ps1')
+# Execute the production receipt reader without release signing/key side effects.
+$tokens = $null
+$errors = $null
+$ast = [Management.Automation.Language.Parser]::ParseFile((Join-Path $launcher 'build_launcher_release.ps1'), [ref]$tokens, [ref]$errors)
+$function = $ast.Find({ param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Assert-ReleaseInstallerReceipt' }, $true)
+if ($null -eq $function) { throw 'Missing release receipt reader' }
+Invoke-Expression $function.Extent.Text
+$Version = '1.2.3'
+$setup = Join-Path $root 'corecriticalinstaller-1.2.3.exe'
+[IO.File]::WriteAllText($setup, 'authored non-executable installer fixture')
+$hash = (Get-FileHash -LiteralPath $setup -Algorithm SHA256).Hash.ToLowerInvariant()
+$receiptPath = Join-Path $root 'installer-build.json'
+foreach ($IncludeModStudio in @($true, $false)) {
+    foreach ($native in @($true, $false)) {
+        foreach ($mutation in @('valid', 'missing', 'malformed', 'state', 'tools', 'version', 'hash', 'bytes', 'native', 'signed')) {
+            $receipt = [ordered]@{ mod_studio_included=$IncludeModStudio;mod_tools_included=$IncludeModStudio;windows_signed=$true
+                native_preview_included=$native;native_preview_upgrade_only=$false;source_preparation_included=$false
+                version=$Version;setup_sha256=$hash;setup_filename=[IO.Path]::GetFileName($setup);setup_bytes=(Get-Item -LiteralPath $setup).Length }
+            switch ($mutation) {
+                'state' { $receipt.mod_studio_included = -not $IncludeModStudio }
+                'tools' { $receipt.mod_tools_included = 'true' }
+                'version' { $receipt.version = '1.2.4' }
+                'hash' { $receipt.setup_sha256 = '0' * 64 }
+                'bytes' { $receipt.setup_bytes++ }
+                'native' { $receipt.native_preview_included = -not $native }
+                'signed' { $receipt.windows_signed = 'true' }
+            }
+            $receipt | ConvertTo-Json | Set-Content -LiteralPath $receiptPath
+            if ($mutation -eq 'missing') { Remove-Item -LiteralPath $receiptPath }
+            if ($mutation -eq 'malformed') { Set-Content -LiteralPath $receiptPath -Value '{' }
+            $accepted = $true
+            try { $null = Assert-ReleaseInstallerReceipt -Directory $root -NativeIncluded $native }
+            catch { $accepted = $false }
+            if ($accepted -ne ($mutation -eq 'valid')) { throw "Release receipt accepted wrong case $mutation" }
+        }
+    }
+}
+# Run the actual update builder up to its signature gate with an unsigned fixture.
+# Reaching that gate proves receipt admission; no wrapping/signing can occur.
+foreach ($case in @('included', 'omitted', 'mismatch', 'missing', 'string', 'runtime', 'runtime-explicit')) {
+    $runtime = $case.StartsWith('runtime')
+    $included = $case -notin @('omitted', 'runtime', 'runtime-explicit')
+    $receipt = @{mod_studio_included=$included;mod_tools_included=$included;windows_signed=$true
+        native_preview_included=$runtime;native_preview_upgrade_only=$runtime;source_preparation_included=$false
+        native_preview_source_commit=('a' * 40);kind='mw3-re-in-place-update';version=$Version;setup_sha256=$hash}
+    if ($case -eq 'mismatch') { $receipt.mod_tools_included = $false }
+    if ($case -eq 'missing') { $receipt.Remove('mod_tools_included') }
+    if ($case -eq 'string') { $receipt.mod_tools_included = 'true' }
+    $receipt | ConvertTo-Json | Set-Content -LiteralPath $receiptPath
+    $arguments = @{Installer=$setup;InstallerReceipt=$receiptPath;Version=$Version;Sequence=1;SigningKey='unused';KeyId='unused';OutputDirectory=(Join-Path $root ($case + '-out'))}
+    if ($case -eq 'omitted') { $arguments.IncludeModStudio = $false }
+    if ($case -eq 'runtime-explicit') { $arguments.IncludeModStudio = $true }
+    $message = ''
+    try { & (Join-Path $launcher 'build_ccupdate.ps1') @arguments }
+    catch { $message = $_.Exception.Message }
+    $expected = if ($case -eq 'runtime-explicit') { 'runtime-only update cannot include' }
+        elseif ($case -in @('mismatch', 'missing', 'string')) { 'does not match requested Studio state' }
+        else { 'valid timestamped Windows signature' }
+    if (-not $message.Contains($expected)) { throw "Wrong update receipt rejection for ${case}: $message" }
+    if (Test-Path -LiteralPath $arguments.OutputDirectory) { throw 'Update wrote output before validation' }
+}
+# Qualify the actual wrapping/manifest writer too. Only the signature/key operation
+# is stubbed, in a disposable copy; no signing service or network is used.
+$copy = Join-Path $root 'scripts'
+New-Item -ItemType Directory -Path $copy | Out-Null
+foreach ($name in @('build_ccupdate.ps1', 'native_preview_helpers.ps1')) {
+    Copy-Item -LiteralPath (Join-Path $launcher $name) -Destination (Join-Path $copy $name)
+}
+[IO.File]::WriteAllText((Join-Path $copy 'sign_runtime_update.ps1'), @'
+param($Manifest, $SigningKey, $KeyId, $OutputFile)
+if ($SigningKey -ne 'unused' -or $KeyId -ne 'unused') { throw 'Unexpected test key' }
+[IO.File]::WriteAllText($OutputFile, 'authored envelope fixture')
+'@)
+function Get-AuthenticodeSignature {
+    param($LiteralPath)
+    if ($LiteralPath -ne $setup) { throw 'Signature seam used outside the authored fixture' }
+    [pscustomobject]@{Status='Valid';TimeStamperCertificate=$true}
+}
+foreach ($expected in @($true, $false)) {
+    $receipt = @{mod_studio_included=$expected;mod_tools_included=$expected;windows_signed=$true
+        native_preview_included=$false;native_preview_upgrade_only=$false;source_preparation_included=$false
+        version=$Version;setup_sha256=$hash}
+    $receipt | ConvertTo-Json | Set-Content -LiteralPath $receiptPath
+    $out = Join-Path $root ('wrapped-' + $expected)
+    & (Join-Path $copy 'build_ccupdate.ps1') -Installer $setup -InstallerReceipt $receiptPath -Version $Version -Sequence 1 -SigningKey unused -KeyId unused -OutputDirectory $out -IncludeModStudio:$expected
+    $manifestFile = Join-Path $out '1.2.3.manifest.json'
+    $manifestBytes = [IO.File]::ReadAllBytes($manifestFile)
+    if ($manifestBytes.Length -ge 3 -and $manifestBytes[0] -eq 0xEF -and $manifestBytes[1] -eq 0xBB -and $manifestBytes[2] -eq 0xBF) { throw 'Update manifest has a UTF-8 BOM' }
+    $manifest = [Text.Encoding]::UTF8.GetString($manifestBytes) | ConvertFrom-Json
+    if ($manifest.installer.sha256 -cne $hash -or $manifest.package_sha256 -cne (Get-FileHash -LiteralPath (Join-Path $out '1.2.3.zip')).Hash.ToLowerInvariant()) { throw 'Update manifest pins differ' }
+    $zip = [IO.Compression.ZipFile]::OpenRead((Join-Path $out '1.2.3.zip'))
+    try {
+        if ($zip.Entries.Count -ne 1 -or $zip.Entries[0].FullName -cne 'CoreCriticalSetup.exe') { throw 'Unexpected update ZIP inventory' }
+        $stream = $zip.Entries[0].Open()
+        $sha = [Security.Cryptography.SHA256]::Create()
+        try { $insideHash = [BitConverter]::ToString($sha.ComputeHash($stream)).Replace('-', '').ToLowerInvariant() }
+        finally { $sha.Dispose(); $stream.Dispose() }
+        if ($insideHash -cne $hash) { throw 'Update ZIP changed installer bytes' }
+    } finally { $zip.Dispose() }
+    if (-not (Test-Path -LiteralPath (Join-Path $out '1.2.3.ccupdate'))) { throw 'Envelope fixture was not written' }
+}
+""", encoding="utf-8")
+            result = subprocess.run([shell, "-NoProfile", "-NonInteractive", "-File", str(script)],
+                                    capture_output=True, text=True, timeout=60)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
 
 class ReleaseToolsTests(unittest.TestCase):
