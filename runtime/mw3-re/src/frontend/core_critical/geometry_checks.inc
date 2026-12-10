@@ -428,16 +428,16 @@ void check_radial_world_visibility() {
                             reference_cutout_boundary_length[angle_index] +=
                                 admitted != (scene.depth[i + width] != 0);
                     }
-                    // Crossing coverage is pinned at its centre and corner below; its
-                    // dithered fade and cutout edges can mix colour during promotion.
+                    // Crossing colour is checked only at its centre and corner, both far from
+                    // its dithered fade, which promotion can mix; other samples check colour
+                    // on interior pixels, away from edges the linear colour blit blends.
                     const bool crossing_witness = i == 0 || i == (height/2) * width + width/2;
                     const bool check_colour = scale == 100 ||
-                        ((sample != Sample::crossing || crossing_witness) &&
-                         interior_pixel(scene.depth, pixel_x, pixel_y));
+                        (sample == Sample::crossing ? crossing_witness
+                                                    : interior_pixel(scene.depth, pixel_x, pixel_y));
                     if (check_colour) {
                         if (admitted) {
-                            require((scale == 100 && sample == Sample::tinted_textured) ||
-                                        scene.color[i] == 0xf800,
+                            require(scene.color[i] == 0xf800,
                                     "Admitted world sample lost its surface color");
                         } else {
                             require(scene.color[i] == 0x001f, "Culled world sample changed backdrop");

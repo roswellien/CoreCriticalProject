@@ -110,8 +110,8 @@ filter and depth with a nearest one.
 
 **The exit line** now reads "World resolution: reduced frames, reduced scenes,
 promotions, world-phase promotions, other promotions". Before #983 it ended with a
-"coverage replays" field, and a "World reconstruction" line followed it when a replay
-had run; the replay figures below were measured before that removal.
+"coverage replays" field, and a "World reconstruction" line was logged before it when
+a replay had run; the replay figures below were measured before that removal.
 World-phase promotions are the ones made at the end of the gameplay world; any
 other switch from the reduced to the output target is counted separately.
 
@@ -194,6 +194,13 @@ The canonical host accepts `MW34_WORLD_SCALE_PERCENT=50..100` (integer, default
 `MW34_REMASTER_WIDTH` / `MW34_REMASTER_HEIGHT`; reduced mode supports AA Off or
 FXAA and rejects SSAA. FXAA retains its existing resident-rendering/GPU-HUD
 requirements. This control is intentionally absent from launcher settings.
+
+The next three paragraphs describe the canonical host's path, whose frozen copy
+is under `tools/m4-crt-heap-carry/host/`. The live MW3-RE renderer no longer has
+coverage replay or colour reconstruction since
+[#983](https://github.com/roswellien/CoreCriticalProject/issues/983): it draws the
+gameplay world on the reduced pair and promotes it once, as described above, and
+everything else stays on the output target.
 
 The renderer owns a second color/D32-depth image pair and framebuffer. A leading
 full color clear can begin reduced work. Otherwise resident opaque world runs
