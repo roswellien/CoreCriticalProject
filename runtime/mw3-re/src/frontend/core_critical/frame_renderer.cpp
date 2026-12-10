@@ -25,6 +25,7 @@
 #include "prepared_draw_cache.hpp"
 #include "prepared_models.hpp"
 #include "scenery_placeholder.hpp"
+#include "scenery_packs.hpp"
 #include "render_worker.hpp"
 
 #include "frontend/sdl/arena_benchmark.h"
@@ -565,7 +566,10 @@ public:
                                  group.model_slots.end());
       requests.push_back(std::move(request));
     }
-    if (scenery_placeholder_enabled_) {
+    scenery_pack_selected_ = !assets.scenery_packs.empty();
+    scenery_packs_.load(assets.scenery_packs);
+    scenery_packs_.add_source_request(requests);
+    if (scenery_placeholder_enabled_ && !scenery_pack_selected_) {
       auto scenery = scenery_placeholder::source_request();
       const auto existing = std::find_if(requests.begin(), requests.end(), [&](const auto &request) {
         return request.member == scenery.member;
@@ -1158,7 +1162,7 @@ public:
              bridge_config_.trace_native_bindings));
   }
   bool wants_model_context() const override {
-    return scenery_placeholder_enabled_ || !prepared_.empty() || wants_material_context();
+    return (scenery_placeholder_enabled_ || scenery_pack_selected_) || !prepared_.empty() || wants_material_context();
   }
   void
   begin_material_draw(const ::platform::MaterialDrawContext &context) override {
@@ -1270,8 +1274,7 @@ public:
 
   std::optional<SceneryBinding>
   scenery_binding(const ::platform::ModelDrawContext &context) const {
-    if (!scenery_placeholder_enabled_ || context.morphing || context.overlay ||
-        context.second_pass || !context.model_to_camera || !context.model_to_world)
+    if (!scenery_placeholder_enabled_ || scenery_pack_selected_ || !scenery_context(context))
       return std::nullopt;
     const auto *node = static_cast<const zcls::Node *>(context.node);
     const int part = scenery_placeholder::bound_part(node);
@@ -1282,7 +1285,15 @@ public:
                           {world[9], world[10], world[11]}};
   }
 
+  static bool scenery_context(const ::platform::ModelDrawContext &context) {
+    return !context.morphing && !context.overlay && !context.second_pass &&
+        context.model_to_camera && context.model_to_world;
+  }
+
   bool wants_scenery_facade(const ::platform::ModelDrawContext &context) const override {
+    if (scenery_pack_selected_)
+      return scenery_context(context) &&
+          scenery_packs_.has_binding(static_cast<const zcls::Node*>(context.node), true);
     const auto binding = scenery_binding(context);
     return binding && binding->part == int(scenery_placeholder::far_mesh);
   }
@@ -1309,6 +1320,15 @@ public:
     fixture_model_scope(context);
     if(fixture_trace_run().open()) fixture_trace_model(context);
     ensure_extent();
+    if (scenery_pack_selected_ && scenery_context(context)) {
+      if (const auto draw = scenery_packs_.draw(context)) {
+        ensure_geometry_scene();
+        emit_prepared(draw->batch, context);
+        scenery_packs_.note(*draw);
+        suppress_model_draws_ = true;
+        return;
+      }
+    }
     if (const auto binding = scenery_binding(context)) {
       ensure_geometry_scene();
       emit_prepared(scenery_placeholder::draw(unsigned(binding->part), context), context);
@@ -1344,7 +1364,8 @@ public:
     mission_world_loaded_ = world_loaded;
     mission_changed(identity);
     scenery_drawn_.clear();
-    if (!scenery_placeholder_enabled_ || !world_loaded)
+    scenery_packs_.bind(world_loaded);
+    if (scenery_pack_selected_ || !scenery_placeholder_enabled_ || !world_loaded)
       return;
     std::string loaded(zcls::zbd_path());
     std::replace(loaded.begin(), loaded.end(), '\\', '/');
@@ -3079,10 +3100,14 @@ private:
           "Strict GPU geometry: prepared deformation is not implemented");
     if (geometry_mode_ != cc::geometry::Mode::legacy)
       ++prepared_cpu_fallback_batches_;
+    // A scenery-only legacy session may have no model pipeline. Prepared
+    // models in legacy sessions that have the pipeline can still use a VBO.
+    const auto geometry = renderer_ && renderer_->gpu_models()
+        ? prepared_geometry(*source.batch) : nullptr;
     const auto staged = prepared_draw_cache_.get(
         source, context, viewport_, scene_.width, scene_.height,
-        prepared_geometry(*source.batch), lighting_.enabled,
-        cpu_profile_ ? &prepared_cpu_ : nullptr, prepared_cache_enabled_);
+        geometry, lighting_.enabled, cpu_profile_ ? &prepared_cpu_ : nullptr,
+        prepared_cache_enabled_);
     auto draw = staged->draw;
     draw.prepared_model = true;
     draw.producer_view = producer_view_;
@@ -3952,6 +3977,8 @@ private:
   std::optional<std::tuple<std::uint64_t, std::uint32_t, int32_t, int32_t>> streamed_height_cell_;
   std::vector<std::size_t> streamed_height_deferred_;
   std::uint64_t streamed_height_sample_{};
+  SceneryPacks scenery_packs_;
+  bool scenery_pack_selected_{};
   const bool scenery_placeholder_enabled_ = [] {
     const auto *value = SDL_getenv("MW34_SCENERY_PLACEHOLDER");
     return value && std::string_view(value) == "1";

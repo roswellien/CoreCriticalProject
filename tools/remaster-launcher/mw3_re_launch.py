@@ -29,7 +29,7 @@ _MAX_MANIFEST_BYTES = 4 * 1024 * 1024
 _MAX_PREVIEW_PACKS = 64
 _MAX_REGISTRY_MODELS = 256
 _PREVIEW_FIELDS = frozenset({"draw_distance", "fog_distance", "hud", "hud_text", "geometry", "model_packs",
-                             "environment_packs", "ui_packs", "skin_packs", "dynamic_lighting", "shadows",
+                             "environment_packs", "ui_packs", "skin_packs", "scenery_packs", "dynamic_lighting", "shadows",
                              "headlights", "water_detail", "cloud_detail", "mech_normal_maps",
                              "missile_exhaust", "headlight_bindings", "stock_effect_catalog",
                              "stock_headlight_catalog"})
@@ -456,7 +456,10 @@ def _read_pack_json(path):
         raise ValueError(f"Pack file is missing: {path}")
     if path.stat().st_size > _MAX_MANIFEST_BYTES:
         raise ValueError(f"Pack file is too large: {path}")
-    text = path.read_text(encoding="utf-8-sig")
+    return _decode_pack_json(path.read_text(encoding="utf-8-sig"), path)
+
+
+def _decode_pack_json(text, path):
     _check_depth(text)
 
     def unique_object(pairs):
@@ -499,6 +502,61 @@ def _pack_payload(root, profile):
     if type(payload) is not dict or payload.get("profile") != profile:
         raise ValueError(f"Pack is not a {profile} pack: {root}")
     return manifest, payload
+
+
+def verify_scenery_pack(root, host):
+    """Admit the manifest and registry; native admission verifies each resource."""
+    from content_capabilities import require
+
+    manifest, payload = _pack_payload(root, "prepared-scenery-v1")
+    ident = manifest.get("id", str(root))
+    require(host, payload, ident)
+    registry = "scenery/scenery.json"
+    if (manifest.get("schema_version") != 2 or manifest.get("game_id") != "mw3"
+            or payload.get("registry") != registry or payload.get("path_base") != "pack-root"):
+        raise ValueError(f"Invalid scenery pack contract: {ident}")
+    path = Path(_pack_member(root, registry))
+    files = manifest.get("files")
+    pin = files.get(registry) if isinstance(files, dict) and len(files) <= 256 else None
+    length = path.stat().st_size
+    if (not isinstance(pin, dict) or length > 256 * 1024
+            or type(pin.get("bytes")) is not int or pin["bytes"] != length):
+        raise ValueError(f"Invalid scenery registry size: {ident}")
+    with path.open("rb") as stream:
+        data = stream.read(256 * 1024 + 1)
+    digest = pin.get("sha256")
+    if len(data) != length or not isinstance(digest, str) or hashlib.sha256(data).hexdigest() != digest.lower():
+        raise ValueError(f"Scenery registry digest mismatch: {ident}")
+    _validate_scenery_registry(_decode_pack_json(data.decode("utf-8-sig"), path), files, ident)
+
+
+def _validate_scenery_registry(registry, files, ident):
+    def integer(value, maximum):
+        return type(value) is int and 0 <= value <= maximum
+
+    def member(value):
+        if (not isinstance(value, str) or len(value) > 160 or
+                not all(re.fullmatch(r"[a-z0-9_.-]+", part) and not part.endswith(".")
+                        for part in value.split("/"))):
+            return False
+        pin = files.get(value)
+        return (isinstance(pin, dict) and integer(pin.get("bytes"), 4 * 1024 * 1024) and
+                isinstance(pin.get("sha256"), str) and re.fullmatch(r"[0-9a-fA-F]{64}", pin["sha256"]))
+
+    if (not isinstance(registry, dict) or type(registry.get("version")) is not int
+            or registry["version"] != 1):
+        raise ValueError(f"Unsupported scenery registry version: {ident}")
+    archive, resources, placements = (registry.get(key) for key in ("archive", "resources", "placements"))
+    if (not isinstance(archive, dict) or archive.get("member") != "zbd/c1/gamez.zbd"
+            or not integer(archive.get("bytes"), 512 * 1024 * 1024) or not archive["bytes"]
+            or not isinstance(archive.get("sha256"), str) or not re.fullmatch(r"[0-9a-f]{64}", archive["sha256"])
+            or not isinstance(resources, list) or len(resources) > 77
+            or not isinstance(placements, list) or len(placements) > 32):
+        raise ValueError(f"Invalid scenery registry: {ident}")
+    for resource in resources:
+        if not isinstance(resource, dict) or not all(member(resource.get(key)) for key in ("mesh", "textures")):
+            raise ValueError(f"Undeclared or invalid scenery resource: {ident}")
+    # Native admission diagnoses malformed placements and keeps other trees eligible.
 
 
 def _model_pack_arguments(root, taken=None):
@@ -787,6 +845,7 @@ def _preview_choices(preview):
         "geometry": None,
         "model_packs": [],
         "environment_packs": [],
+        "scenery_packs": [],
         "ui_packs": [],
         "skin_packs": [],
         "dynamic_lighting": False,
@@ -818,7 +877,7 @@ def _preview_choices(preview):
             raise ValueError("Native preview HUD text needs the core-critical HUD")
     if choices["geometry"] is not None and choices["geometry"] not in _PREVIEW_GEOMETRY:
         raise ValueError("Unknown native preview geometry mode")
-    for field in ("model_packs", "environment_packs", "ui_packs", "skin_packs"):
+    for field in ("model_packs", "environment_packs", "ui_packs", "skin_packs", "scenery_packs"):
         packs = choices[field]
         if type(packs) is not list or len(packs) > _MAX_PREVIEW_PACKS:
             raise ValueError(f"Invalid native preview {field}")
@@ -938,7 +997,7 @@ def plan_launch(request):
         if write.is_relative_to(protected) or protected.is_relative_to(write):
             raise ValueError("Native write root overlaps a read-only input root")
     if preview is not None:
-        for pack in preview["model_packs"] + preview["environment_packs"]:
+        for pack in preview["model_packs"] + preview["environment_packs"] + preview["scenery_packs"]:
             root = Path(str(_windows_path(pack)))
             if write.is_relative_to(root) or root.is_relative_to(write):
                 raise ValueError("Native write root overlaps a preview pack")
@@ -1134,6 +1193,17 @@ def plan_launch(request):
                            for item in skipped_materials)
         argv = _compact_skin_arguments(argv, write, skipped)
         argv.extend(_skin_pack_arguments(preview["skin_packs"], argv, write, skipped))
+        for pack in preview["scenery_packs"]:
+            try:
+                descriptor = _read_pack_json(Path(str(runtime)) / "runtime.json")
+                if not isinstance(descriptor, dict):
+                    raise ValueError("Invalid native runtime descriptor")
+                verify_scenery_pack(pack, {"content_capabilities": descriptor.get("capabilities", {})})
+                if argv.count("--cc-scenery-pack") >= 8:
+                    raise ValueError("at most eight scenery packs may be enabled")
+                argv.extend(("--cc-scenery-pack", pack))
+            except (OSError, ValueError, KeyError, TypeError) as problem:
+                skipped.append({"root": pack, "feature": "scenery", "reason": str(problem)})
         effect_catalog = None
         effect_catalog_problem = None
         detail_catalogs = {"water": None, "surf": None, "cloud": None}

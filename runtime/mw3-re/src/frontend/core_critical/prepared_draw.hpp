@@ -163,7 +163,7 @@ prepare_draw(const PreparedBatchDraw &source,
   fog.inverse_altitude = mission_fog.inv_alt;
   fog.edge_start = edge.start;
   fog.edge_inverse_range = edge.inverse_range;
-  bool gpu = source.deformed.empty() && source.donor_world.empty();
+  bool gpu = geometry && source.deformed.empty() && source.donor_world.empty();
   std::vector<PreparedVertex> staged;
   staged.reserve(vertices.size());
   if (statistics)

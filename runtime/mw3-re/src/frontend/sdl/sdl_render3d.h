@@ -75,6 +75,7 @@ inline bool lighting_uses_hdr(SDL_Window* window, DisplayMode mode) {
 struct CoreCriticalAssets {
   std::vector<std::string> environment_packs;
   bool environment_packs_explicit = false;
+  std::vector<std::string> scenery_packs;
   std::shared_ptr<const platform::prepared::EnvironmentSelection> environment;
   bool render_thread = false;
   benchmark::Run* benchmark_run = nullptr;

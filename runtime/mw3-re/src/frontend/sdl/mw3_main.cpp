@@ -853,6 +853,8 @@ bool parse(int argc, char** argv, Args& a) {
       a.cc_assets.environment_packs.push_back(argv[++i]);
     } else if (s == "--cc-environment-packs-explicit") {
       a.cc_assets.environment_packs_explicit = true;
+    } else if (s == "--cc-scenery-pack" && next(1) && a.cc_assets.scenery_packs.size() < 8) {
+      a.cc_assets.scenery_packs.push_back(argv[++i]);
     } else if (s == "--cc-skin-bindings" && next(1)) {
       try {
         std::ifstream input(std::filesystem::u8path(argv[++i]), std::ios::binary);

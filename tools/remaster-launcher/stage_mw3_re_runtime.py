@@ -625,6 +625,11 @@ def _source_capabilities(source):
             and _file_contains_bytes(planner, br'BWMESH7\0')):
         caps.extend((("prepared-mechs", (1,)), ("mesh-payload", tuple(range(1, 8))),
                      ("normal-map", (1, 2, 3)), ("surface-materials", (1,))))
+    scenery_reader = source / "runtime/mw3-re/src/frontend/core_critical/scenery_packs.hpp"
+    if (_file_contains_bytes(main_source, b"--cc-scenery-pack")
+            and _file_contains_bytes(renderer_source, b"scenery_packs_.load(assets.scenery_packs)")
+            and _file_contains_bytes(scenery_reader, b"prepared-scenery-v1")):
+        caps.append(("scenery-replacements", (1,)))
     environment_reader = source / "runtime/mw3-re/src/platform/prepared_environment.inc"
     if (_file_contains_bytes(environment_reader, b"MW34-c1-height-stream-v1")
             and _file_contains_bytes(renderer_source, b"void select_terrain_cell(")):

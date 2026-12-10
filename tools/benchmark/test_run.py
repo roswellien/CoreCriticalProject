@@ -1,5 +1,6 @@
 """Asset-free checks for the benchmark's Play settings and argv."""
 
+import hashlib
 import json
 import os
 import sys
@@ -198,6 +199,41 @@ class BenchmarkLaunchTest(unittest.TestCase):
         self.assertEqual(planner.call_args.args[0], expected)
         self.assertNotIn("fog_distance", expected["preview"])
         self.assertTrue(expected["preview"]["hud_text"])
+
+    def test_scenery_benchmark_requires_the_benchmarked_executable(self):
+        self.saved["ActivePacks"] = ["trees"]
+        self.pack("trees", "prepared-scenery-v1")
+        self.exe.parent.mkdir()
+        self.exe.write_bytes(b"benchmark build")
+        runtime_file = self.runtime / "runtime.json"
+        executable_role = "bin/mw3.exe"
+        descriptor = {
+            "roles": {"executable": executable_role},
+            "files": {executable_role: {"sha256": hashlib.sha256(b"older build").hexdigest()}},
+            "capabilities": {"scenery-replacements": [1]},
+        }
+        plan = {"ok": True, "argv": ["staged.exe"]}
+        with patch.object(run, "plan_launch", return_value=plan) as planner:
+            self.write(runtime_file, descriptor)
+            with self.assertRaisesRegex(ValueError, "stage the exact"):
+                self.build({})
+            planner.assert_not_called()
+
+            descriptor["files"][executable_role]["sha256"] = run.sha256(self.exe)
+            self.write(runtime_file, descriptor)
+            self.assertEqual(self.build({})["argv"][0], str(self.exe))
+
+            play_runtime = self.root / "older-preview"
+            play_request = {
+                **planner.call_args.args[0],
+                "runtime_root": str(play_runtime),
+                "executable": str(play_runtime / executable_role),
+            }
+            descriptor["capabilities"].clear()
+            self.write(play_runtime / "runtime.json", descriptor)
+            with patch.dict(os.environ, {"MW3_BENCHMARK_PLAY_REQUEST": json.dumps(play_request)}):
+                with self.assertRaisesRegex(ValueError, "scenery-replacements version 1"):
+                    self.build({})
 
     def test_malformed_play_request_is_a_benchmark_error(self):
         for value in ("{broken", "null", "[]", '{"preview": null}'):

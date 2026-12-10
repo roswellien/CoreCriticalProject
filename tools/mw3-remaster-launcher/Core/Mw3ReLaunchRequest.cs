@@ -44,6 +44,7 @@ public sealed record Mw3RePreviewOptions
     public IReadOnlyList<string> ModelPacks { get; init; } = Array.Empty<string>();
     public IReadOnlyList<string> SkinPacks { get; init; } = Array.Empty<string>();
     public IReadOnlyList<string> EnvironmentPacks { get; init; } = Array.Empty<string>();
+    public IReadOnlyList<string> SceneryPacks { get; init; } = Array.Empty<string>();
     public IReadOnlyList<string> UiPacks { get; init; } = Array.Empty<string>();
     public bool DynamicLighting { get; init; }
     public bool Shadows { get; init; }
@@ -171,6 +172,8 @@ public static class Mw3ReLaunchRequest
                 ["stock_headlight_catalog"] = preview.StockHeadlightCatalog
             }
         };
+        if (preview.SceneryPacks.Count > 0)
+            ((JsonObject)request["preview"]!)["scenery_packs"] = Paths(preview.SceneryPacks);
         if (preview.MechNormalMaps is not null)
             ((JsonObject)request["preview"]!)["mech_normal_maps"] = preview.MechNormalMaps;
         if (preview.MissileExhaust is bool missileExhaust)

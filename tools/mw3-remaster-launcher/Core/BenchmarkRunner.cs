@@ -83,11 +83,12 @@ public sealed class BenchmarkRunner
     public static Mw3RePlanningOptions PlanningOptions(LauncherSettings settings, Mw3ReRuntimeContract contract,
         IReadOnlyList<string> activePacks, string dataRoot)
     {
-        var (models, environments) = NativeGameRunner.SelectPreviewPacks(activePacks);
+        var scenery = new List<string>();
+        var (models, environments) = NativeGameRunner.SelectPreviewPacks(activePacks, scenery);
         return NativeGameRunner.PlanningOptionsForSettings(settings, contract,
             NativeGameRunner.PreviewDrawDistance(settings.DrawDistance, out _), models, environments,
             Path.Combine(dataRoot, "mw3-re/profiles/native-preview/mw3-headlights.txt"),
-            NativeGameRunner.SelectUiPacks(activePacks), NativeGameRunner.SelectSkinPacks(activePacks))
+            NativeGameRunner.SelectUiPacks(activePacks), NativeGameRunner.SelectSkinPacks(activePacks), scenery)
             with { RenderThread = true, Vsync = false, DiskCache = false };
     }
 

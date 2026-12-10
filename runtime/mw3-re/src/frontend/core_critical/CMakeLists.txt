@@ -6,7 +6,7 @@ add_library(mw3ccvulkan OBJECT frame_renderer.cpp prepared_models.cpp)
 target_compile_features(mw3ccvulkan PRIVATE cxx_std_20)
 target_compile_definitions(mw3ccvulkan PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
 target_include_directories(mw3ccvulkan PRIVATE
-  "${PROJECT_SOURCE_DIR}/src" "${MW3_VULKAN_HEADERS}" . platform renderer "${CMAKE_CURRENT_BINARY_DIR}")
+  "${PROJECT_SOURCE_DIR}/src" "${PROJECT_SOURCE_DIR}/third_party" "${MW3_VULKAN_HEADERS}" . platform renderer "${CMAKE_CURRENT_BINARY_DIR}")
 target_link_libraries(mw3ccvulkan PRIVATE SDL3::SDL3 user32 gdi32 dxgi d3d11)
 if(MSVC)
   target_compile_options(mw3ccvulkan PRIVATE /EHsc)

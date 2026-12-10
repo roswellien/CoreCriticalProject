@@ -136,6 +136,208 @@ void check_scene_bindings(SDL_Window *window, sdlfe::RendererBackend backend) {
       renderer->end_scene();
     }
     std::fprintf(stderr, "scene-bindings: scenery admission controls=10\n");
+
+    // Keep the prototype enabled to ensure a rejected pack placement cannot
+    // re-enter through the original model-slot diagnostic.
+    char previous_member[0x30];
+    std::memcpy(previous_member, zcls::zbd_path(), sizeof previous_member);
+    std::snprintf(zcls::zbd_path(), sizeof previous_member, "%s", scenery::member.data());
+    struct Tree {
+      zcls::Node *root{};
+      std::array<zcls::Node *, scenery::slots_per_set> parts{};
+    };
+    std::array<Tree, 2> trees;
+    Restore clear_trees{[&] {
+      for (const auto &tree : trees) {
+        for (auto *part : tree.parts)
+          if (part)
+            part->model = nullptr;
+        if (tree.root)
+          zcls::tree_destroy(tree.root);
+      }
+      std::memcpy(zcls::zbd_path(), previous_member, sizeof previous_member);
+      zcls::invalidate_world_source_proofs();
+    }};
+    slots.resize(scenery::slot_bases.front() + scenery::slots_per_set);
+    const auto prove = [&](zcls::Node *node, int model_slot) {
+      const auto index = zcls::node_index_of(node);
+      require(index >= 0, "Scenery fixture node must have a canonical pool slot");
+      node->model = zmod::model_at(model_slot);
+      node->world_node_proof = {epoch, static_cast<unsigned>(index), model_slot, node->model};
+    };
+    for (auto &tree : trees) {
+      tree.root = zcls::object3d_create();
+      require(tree.root, "Cannot create scenery fixture root");
+      prove(tree.root, -1);
+      for (unsigned i = 0; i < tree.parts.size(); ++i) {
+        auto *part = tree.parts[i] = zcls::object3d_create();
+        require(part && zcls::object3d_add_child(tree.root, part) == 0,
+                "Cannot link scenery fixture role");
+        prove(part, static_cast<int>(scenery::slot_bases.front() + i));
+        if (i == scenery::far_mesh)
+          part->source_asset = part->model->world_source_asset = identity;
+      }
+    }
+    std::filesystem::create_directory(folder / "scenery");
+    Restore clear_pack{[&] {
+      std::error_code ignored;
+      std::filesystem::remove(folder / "pack.json", ignored);
+      std::filesystem::remove(folder / "scenery" / "scenery.json", ignored);
+      std::filesystem::remove(folder / "scenery" / "invalid.bin", ignored);
+      std::filesystem::remove(folder / "scenery" / "large.tex", ignored);
+      std::filesystem::remove(folder / "scenery", ignored);
+    }};
+    const auto pin = [&](std::ostream &manifest, std::string_view path, const std::string &bytes) {
+      platform::integrity::Sha256 hash;
+      hash.update(bytes.data(), bytes.size());
+      auto digest = hash.hex();
+      for (auto &digit : digest)
+        if (digit >= 'a' && digit <= 'f')
+          digit = static_cast<char>(digit - 'a' + 'A');
+      manifest << '"' << path << "\":{\"bytes\":" << bytes.size()
+               << ",\"sha256\":\"" << digest << "\"}";
+    };
+    const auto mesh = prepared_fixture::mesh(2);
+    const auto textures = prepared_fixture::textures();
+    enum class PackCase { good, wrong_slot, malformed_role, duplicate_root, invalid_texture,
+                          rejected_budget, unused_budget };
+    for (const auto test : {PackCase::good, PackCase::wrong_slot, PackCase::malformed_role,
+                            PackCase::duplicate_root, PackCase::invalid_texture,
+                            PackCase::rejected_budget, PackCase::unused_budget}) {
+      // Eight rejected pairs would consume 64 MiB if decoding failures were charged.
+      const unsigned rejected_resources = test == PackCase::rejected_budget ? 8 : 0;
+      const std::string rejected_payload(rejected_resources ? 4u * 1024u * 1024u : 0u, 'x');
+      if (rejected_resources)
+        std::ofstream(folder / "scenery" / "invalid.bin", std::ios::binary) << rejected_payload;
+      // Sixteen unused valid records can leave too little room for the one used by the trees.
+      const unsigned unused_resources = test == PackCase::unused_budget ? 16 : 0;
+      prepared_fixture::Bytes large_texture;
+      if (unused_resources) {
+        constexpr unsigned width = 2047;
+        constexpr unsigned height = 1024;
+        large_texture.value.assign("BWTEX1\0\0", 8);
+        large_texture.u32(1);
+        large_texture.u32(1);
+        large_texture.u32(0);
+        large_texture.name("authored");
+        large_texture.u32(width);
+        large_texture.u32(height);
+        large_texture.u64(0);
+        large_texture.value.append(width * height * 2, 'x');
+        std::ofstream(folder / "scenery" / "large.tex", std::ios::binary) << large_texture.value;
+      }
+      std::ostringstream registry;
+      registry << R"({"version":1,"archive":{"member":")" << scenery::member
+               << R"(","sha256":")" << scenery::sha256 << "\",\"bytes\":" << scenery::bytes
+               << R"(},"resources":[)";
+      for (unsigned i = 0; i < rejected_resources; ++i)
+        registry << R"({"mesh":"scenery/invalid.bin","textures":"scenery/invalid.bin"},)";
+      const auto texture_member = unused_resources ? "scenery/large.tex" : "textures.bin";
+      for (unsigned i = 0; i <= unused_resources; ++i) {
+        if (i)
+          registry << ',';
+        registry << R"({"mesh":"mesh.bin","textures":")" << texture_member << R"("})";
+      }
+      registry << R"(],"placements":[)";
+      const auto record_count = trees.size() + (test == PackCase::duplicate_root ? 1 : 0);
+      for (unsigned t = 0; t < record_count; ++t) {
+        if (t)
+          registry << ',';
+        const auto &tree = trees[t % trees.size()];
+        registry << "{\"root\":" << zcls::node_index_of(tree.root) << ",\"roles\":[";
+        for (unsigned i = 0; i < tree.parts.size(); ++i) {
+          if (i == scenery::shadow)
+            continue;
+          if (i)
+            registry << ',';
+          const auto *part = tree.parts[i];
+          const bool wrong_slot = (test == PackCase::wrong_slot && t == 0) ||
+                                  (test == PackCase::duplicate_root && t == trees.size());
+          const auto claimed_slot = wrong_slot && i == scenery::far_mesh
+              ? scenery::slot_bases[1] + i : scenery::slot_bases.front() + i;
+          registry << "{\"node\":" << zcls::node_index_of(part);
+          if (test != PackCase::malformed_role || t != 0 || i != scenery::far_mesh)
+            registry << ",\"slot\":" << claimed_slot;
+          const auto role_index = i - unsigned(i > scenery::shadow);
+          const unsigned resource = t == 0 && rejected_resources
+              ? std::min(role_index, rejected_resources - 1)
+              : rejected_resources + unused_resources;
+          registry << ",\"resource\":" << resource << '}';
+        }
+        registry << "]}";
+      }
+      registry << "]}";
+      std::ofstream(folder / "scenery" / "scenery.json", std::ios::binary) << registry.str();
+      {
+        std::ofstream manifest(folder / "pack.json", std::ios::binary);
+        manifest << R"({"schema_version":2,"game_id":"mw3","id":"fixture.scenery","native_payload":)"
+                    R"({"profile":"prepared-scenery-v1","path_base":"pack-root","registry":"scenery/scenery.json"},"files":{)";
+        pin(manifest, "mesh.bin", mesh);
+        manifest << ',';
+        auto pinned_textures = textures;
+        if (test == PackCase::invalid_texture)
+          pinned_textures.back() ^= 1;
+        pin(manifest, "textures.bin", pinned_textures);
+        manifest << ',';
+        pin(manifest, "scenery/scenery.json", registry.str());
+        if (rejected_resources) {
+          manifest << ',';
+          pin(manifest, "scenery/invalid.bin", rejected_payload);
+        }
+        if (unused_resources) {
+          manifest << ',';
+          pin(manifest, "scenery/large.tex", large_texture.value);
+        }
+        manifest << "}}";
+      }
+      for (const char *mode : {"legacy", "cpu-reference"}) {
+        sdlfe::CoreCriticalAssets assets{};
+        assets.geometry = mode;
+        assets.scenery_packs.push_back(folder.string());
+        auto renderer = make_check_renderer(window, backend, {}, assets);
+        renderer->mission_scene_changed({1, 1}, true);
+        renderer->set_viewport(0, 0, 64, 64);
+        renderer->clear(true, 0, 0, 0);
+        renderer->begin_scene();
+        const auto check_tree = [&](const Tree &tree, bool admitted) {
+          for (unsigned i = 0; i < tree.parts.size(); ++i) {
+            const bool expected = admitted && i != scenery::shadow;
+            scenery_context.node = tree.parts[i];
+            scenery_context.ordinary = i != scenery::far_mesh;
+            if (std::string_view(mode) == "legacy") {
+              renderer->begin_model_draw(scenery_context);
+              require(renderer->replaces_model_geometry() == expected,
+                      "Incorrect placement-wide legacy scenery admission");
+              renderer->end_model_draw();
+            } else {
+              require(renderer->submit_prepared_geometry(scenery_context, {}) ==
+                          (expected ? cc::geometry::Submission::submitted : cc::geometry::Submission::unsupported),
+                      "Incorrect placement-wide early scenery admission");
+            }
+          }
+        };
+        const bool first_admitted = test == PackCase::good || test == PackCase::unused_budget;
+        const bool second_admitted = test != PackCase::invalid_texture;
+        check_tree(trees[0], first_admitted);
+        check_tree(trees[1], second_admitted);
+        const auto role_proof = trees[1].parts.back()->world_node_proof;
+        trees[1].parts.back()->world_node_proof = {};
+        check_tree(trees[1], false);
+        trees[1].parts.back()->world_node_proof = role_proof;
+        renderer->end_scene();
+        renderer->mission_scene_changed({1, 1}, false);
+        renderer->begin_scene();
+        check_tree(trees[0], false);
+        check_tree(trees[1], false);
+        renderer->end_scene();
+        renderer->mission_scene_changed({1, 1}, true);
+        renderer->begin_scene();
+        check_tree(trees[0], first_admitted);
+        check_tree(trees[1], second_admitted);
+        renderer->end_scene();
+      }
+    }
+    std::fprintf(stderr, "scene-bindings: checked per-tree scenery admission across all 11 roles\n");
   }
 
   std::unique_ptr<zcls::Node, int (*)(zcls::Node *)> root(
