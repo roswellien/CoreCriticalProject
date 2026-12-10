@@ -366,6 +366,58 @@ namespace MW3RemasterLauncherTests
                     try { CheckCockpit(new[] { Cockpit() }, "cockpit-marks-invalid"); }
                     catch (Exception error) { throw new Exception($"Marks {badMarks}: {error.Message}", error); }
                 }
+
+                // The 64 KiB marks cap: valid marks padded with trailing spaces, so only
+                // the size can refuse them.
+                const int marksCap = 64 * 1024;
+                const string smallMarks = """{"version":1,"glass":["a"]}""";
+                WriteMarks(smallMarks + new string(' ', marksCap - smallMarks.Length));
+                CheckCockpit(new[] { Cockpit() });
+                WriteMarks(smallMarks + new string(' ', marksCap - smallMarks.Length + 1));
+                CheckCockpit(new[] { Cockpit() }, "cockpit-marks-invalid");
+                WriteMarks(validMarks);
+
+                // A marks file reached through a link is refused, as a HUD registry is.
+                // Link targets sit outside this pack in their own temporary folder.
+                var outside = Directory.CreateTempSubdirectory("MW3CockpitMarksTarget-");
+                try
+                {
+                    var marksFile = Path.Combine(temporary.FullName, "marks.json");
+                    var marksTarget = Path.Combine(outside.FullName, "marks.json");
+                    File.Copy(marksFile, marksTarget);
+                    // A junction needs no symlink privilege, so the parent-folder case always runs.
+                    var linkedFolder = Path.Combine(temporary.FullName, "linked");
+                    PackEntryTickChecks.CreateJunction(linkedFolder, outside.FullName);
+                    try
+                    {
+                        fileTable["linked/marks.json"] = fileTable["marks.json"];
+                        var throughJunction = Cockpit();
+                        ((Dictionary<string, string>)throughJunction["files"])["marks"] =
+                            "linked/marks.json";
+                        CheckCockpit(new[] { throughJunction }, "cockpit-marks-invalid");
+                    }
+                    finally
+                    {
+                        fileTable.Remove("linked/marks.json");
+                        Directory.Delete(linkedFolder);
+                    }
+                    File.Delete(marksFile);
+                    bool linked = true;
+                    try { File.CreateSymbolicLink(marksFile, marksTarget); }
+                    catch (Exception error) when (
+                        error is UnauthorizedAccessException or IOException)
+                    {
+                        Console.WriteLine("NOT RUN cockpit marks file link " +
+                            "(no symlink privilege): " + error.Message);
+                        linked = false;
+                    }
+                    if (linked)
+                    {
+                        try { CheckCockpit(new[] { Cockpit() }, "cockpit-marks-invalid"); }
+                        finally { File.Delete(marksFile); }
+                    }
+                }
+                finally { outside.Delete(recursive: true); }
                 WriteMarks(validMarks);
 
                 var manifestPath = Path.Combine(temporary.FullName, "pack.json");
