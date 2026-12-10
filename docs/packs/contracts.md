@@ -105,7 +105,8 @@ startup, supplies the ordered selection to `GpuHud` in `core-critical` mode, and
 contextual pre-draw `hud` resolution in `--content-report`. The four resolver/draw codes are warnings and
 leave the record available; they explain why it did not draw. The other HUD codes are
 errors. Every install-time error rejects the pack. At runtime, a manifest error, including
-an invalid or unsupported typed binding, excludes the whole pack. Repeating
+an invalid or unsupported typed binding, excludes the whole pack, except that a cockpit
+binding's own rule errors exclude only that binding (contract 4, Cockpits). Repeating
 the typed HUD profile is `visual-duplicate-binding` and excludes the whole pack, not
 just either binding. A bad registry or repeated artwork name excludes that registry's
 binding. A bad image or unknown artwork name excludes its record. File table failures
@@ -932,8 +933,8 @@ cockpit, drawn in its place. Contract 4 version 1.5 adds this kind.
 - **The runtime drops only the binding.** At runtime a cockpit binding with the wrong
   target kind, a missing or unknown role, a forbidden field or a duplicate key is
   dropped: the rest of the pack loads, the content report lists the binding as
-  `<target>/cockpit` with `used: false` and the problem's code, and the mech shows its
-  native cockpit. An unsafe or undeclared path is still a pack problem, as for every
+  `<target>/cockpit` with `used: false` and the problem's code, the game's log names
+  the code when the pack is selected, and the mech shows its native cockpit. An unsafe or undeclared path is still a pack problem, as for every
   kind. The pack checks refuse all of these, so an author finds them at build time.
 - **`min_engine_version`.** A pack with a cockpit binding must set
   `min_engine_version` to the first release that supports this kind; a pack without

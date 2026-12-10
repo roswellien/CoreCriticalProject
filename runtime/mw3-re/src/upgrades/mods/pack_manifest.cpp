@@ -165,6 +165,18 @@ void read_visuals(PackManifest &pack, const Json &document) {
         visual.target = string_value(value, "target");
         visual.kind = string_value(value, "kind");
         visual.name = string_value(value, "name");
+        // Where a binding-rule fault goes. A cockpit only decorates a mech that
+        // already has its native cockpit, so a bad cockpit binding is dropped on
+        // its own and the rest of the pack loads (contract 4, Cockpits). Every
+        // other kind keeps the rule that any fault refuses the whole pack. Shape,
+        // path and file-table faults always refuse the pack, whatever the kind.
+        const bool faults_drop_only_this_binding = visual.kind == "cockpit";
+        const auto fault = [&](const char *code, const char *message) {
+            if (faults_drop_only_this_binding)
+                visual.binding_problems.push_back({code, "error", message, "pack.json"});
+            else
+                problem(pack, code, message);
+        };
         if (value.contains("lod")) {
             if (value["lod"].is_number_integer() && (value["lod"] == 0 || value["lod"] == 1))
                 visual.lod = value["lod"].get<int>();
@@ -208,6 +220,15 @@ void read_visuals(PackManifest &pack, const Json &document) {
             targets = {"mech-model"};
             if (!value.contains("name"))
                 problem(pack, "visual-field-missing", "A skin visual needs a name.");
+        } else if (visual.kind == "cockpit") {
+            required = {"mesh", "textures", "marks"};
+            allowed = {"mesh", "textures", "marks", "normals", "materials"};
+            targets = {"mech-model"};
+            // One cockpit per mech model: it has no LOD and no Mech Lab name.
+            if (value.contains("lod"))
+                fault("visual-field-forbidden", "A cockpit visual must not have a LOD.");
+            if (value.contains("name"))
+                fault("visual-field-forbidden", "A cockpit visual must not have a name.");
         } else if (visual.kind == "environment" || visual.kind == "ui" || visual.kind == "music" ||
                    visual.kind == "cinematic") {
             required = allowed = {"registry"};
@@ -217,8 +238,8 @@ void read_visuals(PackManifest &pack, const Json &document) {
             problem(pack, "manifest-invalid", "A visual kind is unknown.");
         if (target_valid && !targets.empty() &&
             !targets.count(visual.target.substr(0, visual.target.find(':'))))
-            problem(pack, "visual-kind-target-mismatch",
-                    "The visual kind cannot dress this kind of target.");
+            fault("visual-kind-target-mismatch",
+                  "The visual kind cannot dress this kind of target.");
         if (visual.kind == "skin" || visual.kind == "model") {
             const std::string key =
                 visual.target + "/" + visual.kind + "/" +
@@ -233,20 +254,22 @@ void read_visuals(PackManifest &pack, const Json &document) {
             } else
                 repeated = !bindings.insert(key).second;
             if (repeated)
-                problem(pack, "visual-duplicate-binding",
-                        "Two visuals in the pack have the same binding key.");
+                fault("visual-duplicate-binding",
+                      "Two visuals in the pack have the same binding key.");
+        } else if (visual.kind == "cockpit") {
+            // The first cockpit on a target is kept; a later one is dropped.
+            if (!bindings.insert(visual.target + "/cockpit").second)
+                fault("visual-duplicate-binding", "A mech model has more than one cockpit visual.");
         }
         if (!value["files"].is_object())
             problem(pack, "manifest-invalid", "A visual file table must be an object.");
         else {
             for (const auto &role : required)
                 if (!value["files"].contains(role))
-                    problem(pack, "visual-role-missing",
-                            "A visual is missing a required file role.");
+                    fault("visual-role-missing", "A visual is missing a required file role.");
             for (auto it = value["files"].begin(); it != value["files"].end(); ++it) {
                 if (!allowed.count(it.key()))
-                    problem(pack, "visual-role-unknown",
-                            "A visual file role is unknown for its kind.");
+                    fault("visual-role-unknown", "A visual file role is unknown for its kind.");
                 if (!it.value().is_string()) {
                     problem(pack, "manifest-invalid", "A visual file path must be a string.");
                     continue;
