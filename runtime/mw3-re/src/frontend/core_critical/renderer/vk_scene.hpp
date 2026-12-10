@@ -864,10 +864,13 @@ public:
       f.vkCmdPipelineBarrier(presentCmd, ss, ds, 0, 0, nullptr, 0, nullptr, 1,
                              &b);
     };
-    if (in_attachment_layout)
-      bar(colorImage.image, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+    if (in_attachment_layout || output_images_undefined)
+      bar(colorImage.image,
+          output_images_undefined ? VK_IMAGE_LAYOUT_UNDEFINED
+                                  : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
           VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-          VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
+          output_images_undefined ? 0 : VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+          VK_ACCESS_TRANSFER_READ_BIT,
           VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
           VK_PIPELINE_STAGE_TRANSFER_BIT);
     if (dxgi.active())
@@ -948,10 +951,12 @@ public:
             VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
         VK_PIPELINE_STAGE_TRANSFER_BIT,
         VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT);
-    if (!in_attachment_layout)
-      bar(depthImage.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+    if (!in_attachment_layout || output_images_undefined)
+      bar(depthImage.image,
+          output_images_undefined ? VK_IMAGE_LAYOUT_UNDEFINED
+                                  : VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
           VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
-          VK_ACCESS_TRANSFER_READ_BIT,
+          output_images_undefined ? 0 : VK_ACCESS_TRANSFER_READ_BIT,
           VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
               VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
           VK_PIPELINE_STAGE_TRANSFER_BIT,
@@ -980,6 +985,7 @@ public:
 #endif
     check(f.vkQueueSubmit(queue, 1, &si, presentFence),
           "submit resident present");
+    output_images_undefined = false;
     if (dxgi.active()) {
       presentInFlight = true;
       if (dxgi.present(bridge_config.vsync)) {
@@ -1082,16 +1088,20 @@ public:
     bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     check(f.vkBeginCommandBuffer(cmd, &bi), "begin dump");
-    if (in_attachment_layout) {
-      barrier(colorImage.image, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+    if (in_attachment_layout || output_images_undefined) {
+      barrier(colorImage.image,
+              output_images_undefined ? VK_IMAGE_LAYOUT_UNDEFINED
+                                      : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
               VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-              VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
+              output_images_undefined ? 0 : VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+              VK_ACCESS_TRANSFER_READ_BIT,
               VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
               VK_PIPELINE_STAGE_TRANSFER_BIT, VK_IMAGE_ASPECT_COLOR_BIT);
       barrier(depthImage.image,
-              VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+              output_images_undefined ? VK_IMAGE_LAYOUT_UNDEFINED
+                                      : VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
               VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-              VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+              output_images_undefined ? 0 : VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
               VK_ACCESS_TRANSFER_READ_BIT,
               VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
               VK_PIPELINE_STAGE_TRANSFER_BIT, VK_IMAGE_ASPECT_DEPTH_BIT);
@@ -1116,6 +1126,7 @@ public:
     si.commandBufferCount = 1;
     si.pCommandBuffers = &cmd;
     check(f.vkQueueSubmit(queue, 1, &si, fence), "submit dump");
+    output_images_undefined = false;
     check(f.vkWaitForFences(device, 1, &fence, VK_TRUE, 10000000000ULL),
           "wait dump");
     in_attachment_layout = false;
@@ -1168,16 +1179,20 @@ public:
     bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     check(f.vkBeginCommandBuffer(cmd, &bi), "begin capture");
-    if (in_attachment_layout) {
-      barrier(colorImage.image, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+    if (in_attachment_layout || output_images_undefined) {
+      barrier(colorImage.image,
+              output_images_undefined ? VK_IMAGE_LAYOUT_UNDEFINED
+                                      : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
               VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-              VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
+              output_images_undefined ? 0 : VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+              VK_ACCESS_TRANSFER_READ_BIT,
               VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
               VK_PIPELINE_STAGE_TRANSFER_BIT, VK_IMAGE_ASPECT_COLOR_BIT);
       barrier(depthImage.image,
-              VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+              output_images_undefined ? VK_IMAGE_LAYOUT_UNDEFINED
+                                      : VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
               VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-              VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+              output_images_undefined ? 0 : VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
               VK_ACCESS_TRANSFER_READ_BIT,
               VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
               VK_PIPELINE_STAGE_TRANSFER_BIT, VK_IMAGE_ASPECT_DEPTH_BIT);
@@ -1202,6 +1217,7 @@ public:
     si.commandBufferCount = 1;
     si.pCommandBuffers = &cmd;
     check(f.vkQueueSubmit(queue, 1, &si, fence), "submit capture");
+    output_images_undefined = false;
     check(f.vkWaitForFences(device, 1, &fence, VK_TRUE, 10000000000ULL),
           "wait capture");
     in_attachment_layout = false;
@@ -1246,16 +1262,20 @@ public:
     bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     check(f.vkBeginCommandBuffer(cmd, &bi), "begin capture");
-    if (in_attachment_layout) {
-      barrier(colorImage.image, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+    if (in_attachment_layout || output_images_undefined) {
+      barrier(colorImage.image,
+              output_images_undefined ? VK_IMAGE_LAYOUT_UNDEFINED
+                                      : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
               VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-              VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
+              output_images_undefined ? 0 : VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+              VK_ACCESS_TRANSFER_READ_BIT,
               VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
               VK_PIPELINE_STAGE_TRANSFER_BIT, VK_IMAGE_ASPECT_COLOR_BIT);
       barrier(depthImage.image,
-              VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+              output_images_undefined ? VK_IMAGE_LAYOUT_UNDEFINED
+                                      : VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
               VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-              VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+              output_images_undefined ? 0 : VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
               VK_ACCESS_TRANSFER_READ_BIT,
               VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
               VK_PIPELINE_STAGE_TRANSFER_BIT, VK_IMAGE_ASPECT_DEPTH_BIT);
@@ -1280,6 +1300,7 @@ public:
     si.commandBufferCount = 1;
     si.pCommandBuffers = &cmd;
     check(f.vkQueueSubmit(queue, 1, &si, fence), "submit capture");
+    output_images_undefined = false;
     check(f.vkWaitForFences(device, 1, &fence, VK_TRUE, 10000000000ULL),
           "wait capture");
     in_attachment_layout = false;
@@ -1311,7 +1332,10 @@ public:
   mw34::display::Samples sample_grid() const {
     return {quality_settings.samples_x, quality_settings.samples_y};
   }
+  enum class WorldPromotionReason { world_phase, other };
   void begin_gameplay_world() {
+    if (world_scale_percent() < 100)
+      reduced_world_phase_ = ReducedWorldPhase::world;
     if (!bridge_config.lens_flare)
       return;
     gameplay_phase_ = GameplayPhase::world;
@@ -1319,19 +1343,51 @@ public:
     reset_zoom_flare_depth();
   }
   void end_gameplay_world() {
+    if (reduced_world_phase_ == ReducedWorldPhase::world) {
+      // An early promotion can leave FXAA pending on the output pair.
+      // Flare-on FXAA stays with the gameplay phase transition below.
+      if (!legacy_world_reconstruction_for_test_)
+        finish_world(WorldPromotionReason::world_phase);
+      reduced_world_phase_ = ReducedWorldPhase::after;
+    }
     if (gameplay_phase_ != GameplayPhase::world)
       return;
     gameplay_phase_ = GameplayPhase::hud;
     finish_world();
   }
   void reset_gameplay_world() noexcept {
+    // A discarded 100% frame leaves its partly drawn output in place. Use the
+    // ordinary promotion to do the same at reduced scale, with no separate
+    // layout handling to get wrong when end_gameplay_world was never reached.
+    if (worldColor.image &&
+        (reduced_world_active || reduced_world_phase_ == ReducedWorldPhase::world)) {
+      try {
+        select_world_target(false, false, WorldPromotionReason::other);
+      } catch (const std::exception &error) {
+        MW3_LOG(E, "Could not reset discarded gameplay world: %s\n", error.what());
+      } catch (...) {
+        MW3_LOG(E, "Could not reset discarded gameplay world\n");
+      }
+      // At 100%, reset leaves quality_world_dirty unchanged without applying
+      // FXAA. Preserve that pending state at reduced scale as well.
+      // This frame was not presented: do not let a later presentation count its
+      // reduced work. Completed frames retain the marker until presentation.
+      frame_has_reduced_world = false;
+      discarded_reduced_world = true;
+    }
+    reduced_world_phase_ = ReducedWorldPhase::outside;
     gameplay_phase_ = GameplayPhase::implicit;
     reset_zoom_flare_depth();
   }
+  bool reduced_world_active_for_test() const noexcept { return reduced_world_active; }
+  bool zoom_backdrop_resident_for_test() const noexcept {
+    const auto &zoom = range_backdrops()[1];
+    return zoom.view.present && zoom.resident;
+  }
   // Called before the performance overlay/presentation if no HUD followed the
   // world.
-  void finish_world() {
-    select_world_target(false, false);
+  void finish_world(WorldPromotionReason promotion_reason = WorldPromotionReason::other) {
+    select_world_target(false, false, promotion_reason);
     if (gameplay_phase_ == GameplayPhase::world ||
         !fxaa_enabled() || !quality_world_dirty || !colorImage.image)
       return;
@@ -1369,11 +1425,13 @@ public:
     if (!depthImage.image || target_frontend)
       return;
     if (before_zoom) {
-      copy_zoom_flare_depth(zoom_main_depth_);
+      if (!copy_zoom_flare_depth(zoom_main_depth_))
+        return;
       flare_zoom_bounds_ = bounds;
       flare_zoom_started_ = true;
     } else if (flare_zoom_started_) {
-      copy_zoom_flare_depth(zoom_pass_depth_);
+      if (!copy_zoom_flare_depth(zoom_pass_depth_))
+        return;
       flare_zoom_ready_ = true;
       flare_zoom_started_ = false;
     }
@@ -1494,8 +1552,11 @@ public:
   // Successful DXGI/WSI presents (including WSI suboptimal) with pending reduced world work.
   // Failed DXGI/WSI presents and world-target destruction discard that pending work.
   std::uint64_t reduced_world_frames{};
-  std::uint64_t reduced_world_scenes{}, world_promotions{}, coverage_scenes{},
-      coverage_draws{};
+  std::uint64_t reduced_world_scenes{}, world_promotions{}, world_phase_promotions{},
+      other_promotions{}, coverage_scenes{}, coverage_draws{};
+  // Times a set of range backdrop images was destroyed, by a target resize or teardown.
+  // It must not grow from frame to frame while the target sizes stay the same.
+  std::uint64_t range_backdrop_releases{};
   unsigned raster_width() const { return rw; }
   unsigned raster_height() const { return rh; }
   // A scene without copy-back is not waited for; the next scene or copy-back
@@ -1904,7 +1965,7 @@ public:
       }
     }
     apply_atmosphere(s, lighting_settings);
-    capture_range_backdrops(s, upload_in);
+    capture_range_backdrops(s, upload_in, readback_out);
     if (can_reconstruct_world(s, upload_in, readback_out))
       render_reconstructed_world(s);
     else
@@ -1918,6 +1979,7 @@ public:
 
 private:
   bool frame_has_reduced_world{};
+  bool legacy_world_reconstruction_for_test_ = false;
   void count_reduced_world_frame() {
     if (frame_has_reduced_world) {
       ++reduced_world_frames;
@@ -1931,8 +1993,9 @@ private:
     if (s.width != width || s.height != height || scale_req != scale ||
         s.frontend_canvas != target_frontend)
       target(s.width, s.height, s.frontend_canvas);
-    if (!recording_backdrop && worldColor.image &&
-        reconstruction_stage == ReconstructionStage::normal) {
+    const bool select_scene_target = !recording_backdrop && worldColor.image &&
+        reconstruction_stage == ReconstructionStage::normal;
+    if (select_scene_target && legacy_world_reconstruction_for_test_) {
       // A depth-only frame may retain full-resolution HUD color. Reduce
       // only when a full color clear replaces every retained pixel.
       const auto cleared = leading_full_clear(s);
@@ -1954,9 +2017,21 @@ private:
       // submission proves a complete color replacement with a clear.
       if (s.hud || s.guest_surface_write || readback_out || s.frontend_canvas ||
           (upload_in && !restart))
-        select_world_target(false, false);
+        select_world_target(false, false, WorldPromotionReason::other);
       else if (restart)
-        select_world_target(true, upload_in);
+        select_world_target(true, upload_in, WorldPromotionReason::other);
+      settle();
+    } else if (select_scene_target) {
+      const bool inside_gameplay_world = reduced_world_phase_ == ReducedWorldPhase::world;
+      const bool must_use_output_target =
+          !inside_gameplay_world || s.guest_surface_write || readback_out || s.frontend_canvas;
+      const bool starts_reduced_world = !must_use_output_target && (leading_full_clear(s) & 1);
+      if (must_use_output_target) {
+        select_world_target(false, false, WorldPromotionReason::other);
+      } else if (starts_reduced_world) {
+        quality_world_dirty = false;
+        select_world_target(true, upload_in, WorldPromotionReason::other);
+      }
       settle();
     }
     if (upload_in)
@@ -2443,7 +2518,7 @@ private:
             " textures=" + std::to_string(bound.size()));
       Tex *t = d.texture >= 0 ? bound[size_t(d.texture)] : &white;
       const unsigned backdrop = range_backdrop(s, d);
-      if (backdrop) visibility_flags[i] = (1U << 15) | (range_backdrops[backdrop-1].resident ? (1U << 14) : 0U);
+      if (backdrop) visibility_flags[i] = (1U << 15) | (range_backdrops()[backdrop-1].resident ? (1U << 14) : 0U);
       auto &sets = material_sets[backdrop];
       auto it = sets.find({t, d.sampler});
       if (it == sets.end()) {
@@ -2464,7 +2539,7 @@ private:
         w.pImageInfo = &info;
         f.vkUpdateDescriptorSets(device, 1, &w, 0, nullptr);
         VkDescriptorImageInfo sky{sampler(3U | (3U << 4) | (3U << 8)),
-            backdrop ? range_backdrops[backdrop - 1].color.view : white.view,
+            backdrop ? range_backdrops()[backdrop - 1].color.view : white.view,
             VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
         w.dstBinding = 2;
         w.pImageInfo = &sky;
@@ -2698,7 +2773,7 @@ private:
               VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
               VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
               VK_IMAGE_ASPECT_COLOR_BIT);
-      barrier(range_backdrop_depth.image, VK_IMAGE_LAYOUT_UNDEFINED,
+      barrier(range_backdrop_sets[range_backdrop_set].depth.image, VK_IMAGE_LAYOUT_UNDEFINED,
               VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
               0,
               VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
@@ -2709,12 +2784,25 @@ private:
       // Keep the resident content: from the layout the previous scene left
       // (attachment, or transfer source after a copy-out).
       const bool att = in_attachment_layout;
+      auto color_layout = att ? VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL
+                              : VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+      auto depth_layout = att ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL
+                              : VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+      VkAccessFlags color_access = att ? VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT
+                                      : VK_ACCESS_TRANSFER_READ_BIT;
+      VkAccessFlags depth_access = att ? VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT
+                                      : VK_ACCESS_TRANSFER_READ_BIT;
+      // Discard only fully replaced contents or the fresh output pair, which
+      // has no previous contents even without a leading full clear.
+      if ((leading_full_clear(s) & 3) == 3 ||
+          (output_images_undefined && !reduced_world_active)) {
+        color_layout = depth_layout = VK_IMAGE_LAYOUT_UNDEFINED;
+        color_access = depth_access = 0;
+      }
       barrier(colorImage.image,
-              att ? VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL
-                  : VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+              color_layout,
               VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-              att ? VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT
-                  : VK_ACCESS_TRANSFER_READ_BIT,
+              color_access,
               VK_ACCESS_COLOR_ATTACHMENT_READ_BIT |
                   VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
               att ? VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT
@@ -2722,11 +2810,9 @@ private:
               VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
               VK_IMAGE_ASPECT_COLOR_BIT);
       barrier(depthImage.image,
-              att ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL
-                  : VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+              depth_layout,
               VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
-              att ? VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT
-                  : VK_ACCESS_TRANSFER_READ_BIT,
+              depth_access,
               VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
                   VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
               att ? VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT
@@ -2764,8 +2850,15 @@ private:
     }
     in_attachment_layout = true;
     // Apply world AA before the first HUD pass so text and overlays stay sharp.
-    if (gameplay_phase_ == GameplayPhase::implicit &&
-        (s.hud || (s.guest_surface_write && worldColor.image)) &&
+    const bool defer_reduced_world_fxaa =
+        !legacy_world_reconstruction_for_test_ && worldColor.image &&
+        reduced_world_phase_ == ReducedWorldPhase::world;
+    // Guest writes need AA before adding full-resolution UI to a promoted
+    // reduced world (a5cdd3428). After a discard, leave AA pending just as at
+    // 100%: a guest write must not filter the abandoned picture. Selecting a
+    // new reduced world restores the guest-write boundary for live work.
+    if (gameplay_phase_ == GameplayPhase::implicit && !defer_reduced_world_fxaa &&
+        (s.hud || (s.guest_surface_write && worldColor.image && !discarded_reduced_world)) &&
         quality_world_dirty && fxaa_enabled())
       record_fxaa();
     if (!recording_backdrop && (!world_scene_prepared || !world_shadow_recorded)) {
@@ -3158,6 +3251,8 @@ private:
     si.commandBufferCount = 1;
     si.pCommandBuffers = &cmd;
     check(f.vkQueueSubmit(queue, 1, &si, fence), "submit");
+    if (!recording_backdrop && !reduced_world_active)
+      output_images_undefined = false;
     // Keep retirement/reuse blocked even when a later readback wait fails.
     scene_pending = true;
     for (const auto &upload : pending_heights) {
@@ -3275,16 +3370,20 @@ public:
            mw34::depth::offset(size_t(colorBytes)) +
                VkDeviceSize(rw) * rh * sizeof(float),
            VK_BUFFER_USAGE_TRANSFER_DST_BIT);
-    if (in_attachment_layout) {
-      barrier(colorImage.image, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+    if (in_attachment_layout || output_images_undefined) {
+      barrier(colorImage.image,
+              output_images_undefined ? VK_IMAGE_LAYOUT_UNDEFINED
+                                      : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
               VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-              VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
+              output_images_undefined ? 0 : VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+              VK_ACCESS_TRANSFER_READ_BIT,
               VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
               VK_PIPELINE_STAGE_TRANSFER_BIT, VK_IMAGE_ASPECT_COLOR_BIT);
       barrier(depthImage.image,
-              VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+              output_images_undefined ? VK_IMAGE_LAYOUT_UNDEFINED
+                                      : VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
               VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-              VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+              output_images_undefined ? 0 : VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
               VK_ACCESS_TRANSFER_READ_BIT,
               VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
               VK_PIPELINE_STAGE_TRANSFER_BIT, VK_IMAGE_ASPECT_DEPTH_BIT);
@@ -3304,6 +3403,7 @@ public:
     si.commandBufferCount = 1;
     si.pCommandBuffers = &cmd;
     check(f.vkQueueSubmit(queue, 1, &si, fence), "submit readback");
+    output_images_undefined = false;
     check(f.vkWaitForFences(device, 1, &fence, VK_TRUE, 10000000000ULL),
           "wait readback");
     in_attachment_layout = false;
@@ -4183,6 +4283,10 @@ private:
   bool quality_world_dirty{};
   enum class GameplayPhase { implicit, world, hud };
   GameplayPhase gameplay_phase_{GameplayPhase::implicit};
+  // Keep reduced targets separate: gameplay_phase_ is gated on the lens flare
+  // and also controls FXAA at 100% world scale.
+  enum class ReducedWorldPhase { outside, world, after };
+  ReducedWorldPhase reduced_world_phase_{ReducedWorldPhase::outside};
   // Render scale (lazy residency on the presenter device): the target images
   // are rw x rh = round(width/height * scale); guest-resolution staging images
   // (colorLo/depthLo) carry uploads and copy-backs through blits. scale_req is
@@ -5051,6 +5155,12 @@ public:
     preload_allocation_attempts_ = preload_allocation_successes_ = 0;
     preload_batch_submissions_ = preload_peak_pending_ = 0;
     preload_peak_bytes_ = 0;
+  }
+  // The reduced world target follows the gameplay boundary and the game cannot reach
+  // coverage replay (issue #925). Checks covering the old reconstruction path set this
+  // until that path is removed in a follow-up.
+  void set_legacy_world_reconstruction_for_test(bool enabled) {
+    legacy_world_reconstruction_for_test_ = enabled;
   }
   void set_preload_batch_cap_for_test(VkDeviceSize bytes) {
     if (preload_active_ || preload_pending_count() || bytes < 4 || bytes > kPreloadBatchCap)
@@ -6468,6 +6578,7 @@ private:
               VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
               lens_flare_depth_usage(),
           VK_IMAGE_ASPECT_DEPTH_BIT);
+    output_images_undefined = true;
     softDepthLayout = VK_IMAGE_LAYOUT_UNDEFINED;
     image(softDepthImage.image, softDepthImage.memory, softDepthImage.view, rw, rh,
           VK_FORMAT_D32_SFLOAT, VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
@@ -7222,10 +7333,13 @@ private:
         world_promotions || coverage_scenes) {
       MW3_LOG(I,
                    "World resolution: reduced frames %llu, reduced scenes %llu, "
-                   "promotions %llu, coverage replays %llu\n",
+                   "promotions %llu, world-phase promotions %llu, other promotions %llu, "
+                   "coverage replays %llu\n",
                    (unsigned long long)reduced_world_frames,
                    (unsigned long long)reduced_world_scenes,
                    (unsigned long long)world_promotions,
+                   (unsigned long long)world_phase_promotions,
+                   (unsigned long long)other_promotions,
                    (unsigned long long)coverage_scenes);
     }
     destroy_world_target();

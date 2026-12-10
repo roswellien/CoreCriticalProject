@@ -4245,6 +4245,7 @@ void check_prepared(SDL_Window *window, sdlfe::RendererBackend backend,
 }
 } // namespace
 
+#include "world_promotion_checks.inc"
 #include "geometry_checks.inc"
 #include "scene_binding_checks.inc"
 #include "producer_view_checks.inc"
