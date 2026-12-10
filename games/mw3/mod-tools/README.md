@@ -248,6 +248,7 @@ project's complete source. These remain external steps; see the
 own Blender 4.2?5.x, selected with **Set Blender?**. Export also requires valid saved launcher game
 settings, the original MW3 installation, and a bundled MW3-RE runtime that supports the source.
 Keep projects outside the application installation and original game folders.
+In source mode, the application installation is the checkout, so projects must also stay outside it.
 
 Ordinary launcher installers include the separately published `ModStudio/` application, shared
 Planner Python and `Tools/ModTools/` with hash-checked Pillow 12.3.0. Source-mode dependencies

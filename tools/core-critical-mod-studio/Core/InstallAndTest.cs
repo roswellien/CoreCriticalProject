@@ -114,6 +114,11 @@ public sealed class InstallAndTest
             return new InstallAndTestResult(installed, true, false, installedMessage,
                 null, observation);
         }
+        catch (OperationCanceledException) when (cancellation.IsCancellationRequested)
+        {
+            return new InstallAndTestResult(installed, false, true,
+                installedMessage + " Installation completed; launch cancelled.", null, null);
+        }
         catch (Exception error)
         {
             Log(log, "Pack installed; launch failed. " + error.Message);

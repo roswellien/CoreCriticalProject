@@ -64,7 +64,7 @@ public sealed class MechProject
                 installRoot = application.Parent!.FullName;
             else
             {
-                // Source mode has no packaged tools/Python prerequisite for opening a project.
+                // The checkout is the source-mode install root, so project writes stay outside it.
                 for (var ancestor = application; ancestor is not null; ancestor = ancestor.Parent)
                     if (File.Exists(Path.Combine(ancestor.FullName, "games", "mw3", "mod-tools",
                         "studio_bridge.py")))

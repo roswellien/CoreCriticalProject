@@ -142,7 +142,11 @@ public partial class MainWindow : Window
         if (busy || !ConfirmDiscard()) return;
         var picker = new OpenFolderDialog { Title = "Open a mech project folder" };
         if (picker.ShowDialog(this) != true) return;
-        try { await UseProject(MechProject.Open(picker.FolderName)); }
+        try
+        {
+            layout ??= ModStudioLayout.Discover(AppContext.BaseDirectory);
+            await UseProject(MechProject.Open(picker.FolderName, layout.InstallRoot));
+        }
         catch (Exception error) { ShowError(error); }
     }
 
@@ -626,6 +630,8 @@ public partial class MainWindow : Window
 
     private void ShowPhase(string phase) => OnUi(() =>
     {
+        if (phase is "Installing" or "Starting")
+            operationCancellation?.Token.ThrowIfCancellationRequested();
         Status.Text = phase + "…";
         OperationProgress.IsIndeterminate = true;
         if (phase == "Installing")
@@ -713,7 +719,6 @@ public partial class MainWindow : Window
     {
         if (busy || checkedExport is null) return;
         var export = checkedExport;
-        ClearCheckedExport();
         using var cancellation = BeginOperation();
         ShowPhase("Checking");
         var progress = new InstallProgress(ShowInstallProgress);
@@ -724,7 +729,8 @@ public partial class MainWindow : Window
             var service = new InstallAndTest(layout, LauncherPaths.DataRoot, createBridge(layout),
                 loadInputs: resolveLauncherInputs,
                 createInstaller: (data, library) => new WindowPackInstaller(
-                    new PackManager(data, packLibraryRoot: library), () => ShowPhase("Installing")),
+                    new PackManager(data, packLibraryRoot: library), () => ShowPhase("Installing"),
+                    () => OnUi(ClearCheckedExport)),
                 launch: (settings, directories, log, arguments) =>
                 {
                     // This callback is synchronous, before Launch, so Cancel cannot race a
@@ -737,6 +743,7 @@ public partial class MainWindow : Window
             var result = await Task.Run(() => installPack is null
                 ? service.InstallAsync(export, progress, Log, cancellation.Token)
                 : installPack(export, progress, Log, cancellation.Token));
+            ClearCheckedExport();
             Status.Text = result.Message;
             Details.AppendText(result.Message + "\n");
             foreach (var warning in result.Warnings)
@@ -763,7 +770,7 @@ public partial class MainWindow : Window
         public void Report(PackInstallProgress value) => report(value);
     }
 
-    private sealed class WindowPackInstaller(PackManager manager, Action starting)
+    private sealed class WindowPackInstaller(PackManager manager, Action starting, Action started)
         : IStudioPackInstaller
     {
         public void Refresh(List<string> activePacks) => manager.RefreshPacks(activePacks);
@@ -771,7 +778,9 @@ public partial class MainWindow : Window
         public Task<PackManifest> InstallAsync(string archive, IProgress<PackInstallProgress>? progress)
         {
             starting();
-            return manager.InstallPackAsync(archive, progress);
+            var installation = manager.InstallPackAsync(archive, progress);
+            started();
+            return installation;
         }
     }
 
@@ -804,7 +813,9 @@ public partial class MainWindow : Window
             {
                 var (editor, message) = FieldControls(field);
                 message.Text = bridgeError.Detail;
-                OnUi(() => { editor.Focus(); editor.SelectAll(); });
+                void FocusEditor() { editor.Focus(); editor.SelectAll(); }
+                if (Dispatcher.CheckAccess()) Dispatcher.InvokeAsync(FocusEditor);
+                else OnUi(FocusEditor);
             }
             foreach (var target in errorTarget.Objects)
                 foreach (var row in objects[target.Lod].Where(row => row.Name == target.Name))
