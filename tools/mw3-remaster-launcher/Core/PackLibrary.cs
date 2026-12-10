@@ -212,6 +212,12 @@ public static class PackLibrary
             withBackslashes.StartsWith(@"\??\", StringComparison.Ordinal);
     }
 
+    /// <summary>Refuses device spellings that would bypass ordinary folder comparisons.</summary>
+    public static void RequireOrdinaryPath(string path)
+    {
+        if (IsDevicePath(path)) throw new IOException(DevicePathRefusal);
+    }
+
     /// <summary>
     /// True for a path that starts with a drive letter, such as D:\Packs. The game launch
     /// script (tools/remaster-launcher/mw3_re_launch.py, _windows_path) accepts only such

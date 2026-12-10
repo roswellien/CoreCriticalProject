@@ -56,6 +56,7 @@ public sealed class MechProject
 
     private static void RequireOutsideInstall(string folder, string? installRoot)
     {
+        PackLibrary.RequireOrdinaryPath(folder);
         if (installRoot is null)
         {
             var application = new DirectoryInfo(AppContext.BaseDirectory);
@@ -74,8 +75,11 @@ public sealed class MechProject
                 installRoot ??= application.FullName;
             }
         }
+        PackLibrary.RequireOrdinaryPath(installRoot);
         var projectFolder = Path.TrimEndingDirectorySeparator(Path.GetFullPath(folder));
         var applicationRoot = Path.TrimEndingDirectorySeparator(Path.GetFullPath(installRoot));
+        PackLibrary.RequireOrdinaryPath(projectFolder);
+        PackLibrary.RequireOrdinaryPath(applicationRoot);
         if (PackLibrary.IsAtOrInside(projectFolder, applicationRoot))
             throw new IOException("Choose a project folder outside the launcher install.");
         try { ExportSource.RequireUnlinkedPath(projectFolder, allowMissing: true); }

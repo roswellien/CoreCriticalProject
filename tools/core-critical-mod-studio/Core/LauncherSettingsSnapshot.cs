@@ -12,6 +12,9 @@ public static class LauncherSettingsSnapshot
 {
     public static LauncherSettings Load(string dataRoot)
     {
+        PackLibrary.RequireOrdinaryPath(dataRoot);
+        dataRoot = Path.GetFullPath(dataRoot);
+        PackLibrary.RequireOrdinaryPath(dataRoot);
         var path = Path.Combine(dataRoot, "settings.json");
         ExportSource.RequireUnlinkedPath(path);
         LauncherSettings? settings;
@@ -20,7 +23,8 @@ public static class LauncherSettingsSnapshot
             var bytes = File.ReadAllBytes(path);
             // Also reject duplicate keys, so validation and deserialization agree on the selected path.
             JsonFieldWriter.Parse(bytes, "launcher settings");
-            settings = JsonSerializer.Deserialize<LauncherSettings>(bytes);
+            var bomOffset = bytes.AsSpan().StartsWith(new byte[] { 0xEF, 0xBB, 0xBF }) ? 3 : 0;
+            settings = JsonSerializer.Deserialize<LauncherSettings>(bytes.AsSpan(bomOffset));
         }
         catch (JsonException error)
         {
@@ -40,11 +44,23 @@ public static class LauncherSettingsSnapshot
     public static LauncherInputs Resolve(LauncherSettings settings, ModStudioLayout layout,
         string dataRoot)
     {
+        PackLibrary.RequireOrdinaryPath(dataRoot);
+        dataRoot = Path.GetFullPath(dataRoot);
+        PackLibrary.RequireOrdinaryPath(dataRoot);
+        if (!string.IsNullOrWhiteSpace(settings.PackFolder))
+        {
+            var packFolder = settings.PackFolder.Trim();
+            PackLibrary.RequireOrdinaryPath(packFolder);
+            PackLibrary.RequireOrdinaryPath(Path.GetFullPath(packFolder));
+        }
+        if (!string.IsNullOrWhiteSpace(settings.GamePath))
+            PackLibrary.RequireOrdinaryPath(settings.GamePath);
         if (string.IsNullOrWhiteSpace(settings.GamePath)
             || !Path.IsPathFullyQualified(settings.GamePath))
             throw new InvalidDataException("The saved game location must be an absolute path.");
         ExportSource.RequireUnlinkedPath(settings.GamePath);
         var supplied = Path.GetFullPath(settings.GamePath);
+        PackLibrary.RequireOrdinaryPath(supplied);
         var directory = File.Exists(supplied) ? Path.GetDirectoryName(supplied)! : supplied;
         ExportSource.RequireUnlinkedPath(directory);
         // Validate hashes the executable: reject its links before that first read.

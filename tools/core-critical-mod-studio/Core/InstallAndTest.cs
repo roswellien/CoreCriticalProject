@@ -42,9 +42,11 @@ public sealed class InstallAndTest
         Func<LauncherSettings, IReadOnlyList<string>, Action<string>?, IReadOnlyList<string>, StudioLaunch>? launch = null,
         Func<Process, Task<int>>? waitForCompletion = null)
     {
+        PackLibrary.RequireOrdinaryPath(dataRoot);
         if (!Path.IsPathFullyQualified(dataRoot))
             throw new ArgumentException("The launcher data root must be an absolute path.", nameof(dataRoot));
         this.dataRoot = Path.TrimEndingDirectorySeparator(Path.GetFullPath(dataRoot));
+        PackLibrary.RequireOrdinaryPath(this.dataRoot);
         this.bridge = bridge;
         this.loadInputs = loadInputs ?? (() => LauncherSettingsSnapshot.Resolve(layout, this.dataRoot));
         this.runningGames = runningGames ?? (() => NativeGameRunner.RunningGamesOrNone(this.dataRoot, null));
@@ -135,8 +137,12 @@ public sealed class InstallAndTest
 
     private static void RequireWritableRootOutsideStock(string writable, string stock)
     {
+        PackLibrary.RequireOrdinaryPath(writable);
+        PackLibrary.RequireOrdinaryPath(stock);
         var root = Path.TrimEndingDirectorySeparator(Path.GetFullPath(writable));
         var stockRoot = Path.TrimEndingDirectorySeparator(Path.GetFullPath(stock));
+        PackLibrary.RequireOrdinaryPath(root);
+        PackLibrary.RequireOrdinaryPath(stockRoot);
         ExportSource.RequireUnlinkedPath(root, allowMissing: true);
         ExportSource.RequireUnlinkedPath(stockRoot);
         if (PackLibrary.IsAtOrInside(root, stockRoot) || PackLibrary.IsAtOrInside(stockRoot, root))

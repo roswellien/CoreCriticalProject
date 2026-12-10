@@ -36,9 +36,11 @@ public sealed class ExportSource
 
     public StagedExportSource Stage(string stockInstallRoot)
     {
+        PackLibrary.RequireOrdinaryPath(stockInstallRoot);
         if (!Path.IsPathFullyQualified(stockInstallRoot))
             throw new ArgumentException("The validated stock installation must be an absolute path.");
         var stock = Path.TrimEndingDirectorySeparator(Path.GetFullPath(stockInstallRoot));
+        PackLibrary.RequireOrdinaryPath(stock);
         RequireUnlinkedPath(stock);
         if (!System.IO.Directory.Exists(stock))
             throw new DirectoryNotFoundException("The stock installation directory is unavailable.");

@@ -70,6 +70,8 @@ try
         ExportPathRefusals);
     await CheckAsync("pack bridge arguments, paths, deadlines and cancellation", BridgePackContract);
     Check("launcher snapshot validates read-only settings and normalized inputs", LauncherSnapshotContract);
+    await CheckAsync("device-path spellings are refused before export and install access",
+        DevicePathRefusals);
     await CheckAsync("export composition publishes only unchanged checked bytes and clears failures", PackExportContract);
     await CheckAsync("install admission refuses unsafe inputs before creating storage", InstallAdmissionRefusals);
     await CheckAsync("checked authored packs install through the real temporary library", RealStudioInstallation);
@@ -2673,6 +2675,11 @@ void LauncherSnapshotContract()
     snapshot.ActivePacks.Add("detached");
     Require(LauncherSettingsSnapshot.Load(fixture.Data).ActivePacks.Count == 0,
         "Detached settings leaked changes.");
+    var withBom = Encoding.UTF8.GetPreamble().Concat(before).ToArray();
+    File.WriteAllBytes(path, withBom);
+    Require(LauncherSettingsSnapshot.Load(fixture.Data).GamePath == snapshot.GamePath
+        && File.ReadAllBytes(path).SequenceEqual(withBom),
+        "BOM settings did not load unchanged.");
     var orderedSettings = JsonNode.Parse(before)!.AsObject();
     orderedSettings["ActivePacks"] = new JsonArray("second", null, "", "second", "first", "  ", "first");
     File.WriteAllText(path, orderedSettings.ToJsonString());
@@ -2754,6 +2761,57 @@ void LauncherSnapshotContract()
     Require(File.ReadAllBytes(path).SequenceEqual(before)
         && File.ReadAllBytes(Path.Combine(fixture.Stock, "Mech3.exe")).SequenceEqual(stockBefore),
         "Input resolution changed settings or stock bytes.");
+}
+
+async Task DevicePathRefusals()
+{
+    var fixture = LauncherInputFixture("device-path-inputs");
+    var export = await ExportFixture("device-path-export");
+    var bridge = new BridgeClient("bridge.py",
+        (_, _, _) => throw new Exception("Device paths must be refused before bridge access."));
+    foreach (var prefix in new[] { @"\\?\", @"\\.\", @"\??\", "//?/", "//./", "/??/" })
+    {
+        var devicePath = prefix + fixture.Stock;
+        var settings = new LauncherSettings { GamePath = fixture.Stock };
+        foreach (var action in new Action[]
+        {
+            () => PackLibrary.RequireOrdinaryPath(devicePath),
+            () => LauncherSettingsSnapshot.Resolve(new LauncherSettings { GamePath = devicePath },
+                fixture.Layout, fixture.Data),
+            () => LauncherSettingsSnapshot.Resolve(settings, fixture.Layout, devicePath),
+            () => LauncherSettingsSnapshot.Load(devicePath),
+            () => LauncherSettingsSnapshot.Resolve(new LauncherSettings
+                { GamePath = fixture.Stock, PackFolder = devicePath },
+                fixture.Layout, fixture.Data),
+            () => new ExportSource(export.Project, export.Runs, ExportTime).Stage(devicePath),
+            () => MechProject.Open(devicePath, fixture.Layout.InstallRoot),
+            () => MechProject.Open(export.Project.Folder, devicePath),
+            () => new InstallAndTest(fixture.Layout, devicePath, bridge)
+        })
+        {
+            try { action(); throw new Exception("Accepted device path: " + devicePath); }
+            catch (IOException error)
+            {
+                Require(error.Message.Contains("ordinary folder path"),
+                    "Device path refusal lost its guidance: " + error.Message);
+            }
+        }
+        var service = new InstallAndTest(fixture.Layout, fixture.Data, bridge,
+            loadInputs: () => new LauncherInputs(settings, devicePath, fixture.Runtime),
+            createInstaller: (_, _) => throw new Exception("Device path created an installer."));
+        try
+        {
+            await service.InstallAsync(new ExportRun("unused", "unused.mw3pack", "unused"));
+            throw new Exception("Accepted device stock path during install.");
+        }
+        catch (IOException error)
+        {
+            Require(error.Message.Contains("ordinary folder path"),
+                "Install device path refusal lost its guidance.");
+        }
+    }
+    Require(!Directory.Exists(Path.Combine(export.Project.Folder, "build",
+        "pack-20261210T1200000000000Z")), "Device path staging created a pack run.");
 }
 
 async Task PackExportContract()
