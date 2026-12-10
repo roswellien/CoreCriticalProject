@@ -244,7 +244,8 @@ using TypeCallback = void (*)(zrdr::Node* node, WeaponDef* def);
 int init(Handle world, const char* path, int32_t arg, TypeCallback callback);  // 0x00583880
 // 0x00584930: the game's per-def cleanup first (0x004b0090 frees the WeaponType).
 void shutdown(void (*per_def)(WeaponDef* def));
-void read_effect(zrdr::Node* parent, Effect* out, const char* key);            // 0x00584bb0
+void read_effect(zrdr::Node* parent, Effect* out, const char* key,
+                 Handle (*model_animation)(const char*) = nullptr); // 0x00584bb0
 WeaponDef* find_def(const char* name);                                          // 0x00581ed0
 inline void set_callback(WeaponDef* def, DefCallback fn) { def->callback = fn; }  // 0x00584de0
 

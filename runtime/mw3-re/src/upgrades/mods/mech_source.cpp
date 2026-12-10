@@ -505,6 +505,21 @@ struct Context {
              found ? "explicit stock service"
                    : "intentionally absent stock WAV (optional native sound)");
     }
+    void projectile_model_animation(const std::string &name) {
+        const auto normalized = content_io::lower(name);
+        const auto key = "model-animation/" + normalized;
+        if (!absent_services.count(key)) {
+            service("effect", name);
+            return;
+        }
+        // The native flyout attaches its tracer model when MODEL_ANIMATION is null.
+        // Absence differs from an authored stock animation with missing node resources.
+        require(!stock_effects.empty(), "no admitted stock worlds");
+        require(!stock_effect_names.count(normalized),
+                "stock projectile model animation is present " + name);
+        used_services.insert(key);
+        note("model animation", name, "intentionally absent stock flyout animation");
+    }
     std::shared_ptr<zrdr::Node> stock_reader(const char *name) {
         StockReadScope scope(stocks);
         auto saved = std::move(zrdr::state());
@@ -637,7 +652,13 @@ struct Context {
         // observations, never simulated API success or resources used in play.
         zwep::Effect effect;
         zwep::read_effect(body, &effect, "FIRE");
-        zwep::read_effect(body, &effect, "FLYOUT");
+        const auto flyout_model = zrdr::get_string(zrdr::find(body, "FLYOUT"), "MODEL");
+        const auto collect_model_animation = [](const char *value) -> void * {
+            dependency_sink->emplace_back("model-animation", value);
+            return nullptr;
+        };
+        zwep::read_effect(body, &effect, "FLYOUT",
+                          flyout_model ? +collect_model_animation : nullptr);
         if (auto *impact = zrdr::find(body, "IMPACT"))
             for (const auto &soil : zmod::soil_names())
                 zwep::read_effect(impact, &effect, soil.c_str());
@@ -658,7 +679,10 @@ struct Context {
         for (const auto &[kind, target] : dependencies) {
             require(kind != "procedural-effect",
                     "complete v1 cannot validate procedural weapon effect " + target);
-            service(kind, target);
+            if (kind == "model-animation")
+                projectile_model_animation(target);
+            else
+                service(kind, target);
         }
         if (const char *burst = zrdr::get_string(zrdr::find(body, "BURST"), "wep"))
             weapon(burst, WeaponUse::burst_projectile);
@@ -766,14 +790,20 @@ void visuals(Context &c, const Json &manifest, const Tree &close, const Tree &di
 
 void mech_source_detail::check_stock_weapon_closure(
     const std::vector<std::string> &stock_roots, const std::vector<std::string> &services,
-    const std::vector<std::string> &fitted) {
+    const std::vector<std::string> &fitted, const StockWeaponFixture &fixture) {
     std::vector<std::string> notes;
     Context context;
     context.notes = &notes;
     context.stocks = stock_roots;
     context.services.insert(services.begin(), services.end());
+    context.absent_services.insert(fixture.absent_services.begin(), fixture.absent_services.end());
+    context.services.insert(fixture.absent_services.begin(), fixture.absent_services.end());
+    context.stock_nodes["fixture"].insert(fixture.world_nodes.begin(), fixture.world_nodes.end());
+    context.stock_effect_names.insert(fixture.animation_names.begin(), fixture.animation_names.end());
+    context.stock_effects.try_emplace("fixture");
     for (const auto &name : fitted)
         context.weapon(name);
+    require(context.used_services == context.services, "unused/untraversed stock service declaration");
 }
 
 std::string check_mech_source(const fs::path &source, const std::vector<std::string> &stocks,
@@ -861,12 +891,16 @@ std::string check_mech_source(const fs::path &source, const std::vector<std::str
                         name.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789_.-") ==
                             std::string::npos,
                     "unsafe stock service name");
-            require(kind == "sound" || kind == "effect" || kind == "node" || kind == "weapon",
+            require(kind == "sound" || kind == "effect" || kind == "node" || kind == "weapon" ||
+                        kind == "model-animation",
                     "unsupported stock service kind");
             require(c.services.insert(kind + "/" + name).second, "duplicate stock service");
             const auto origin = identifier(entry["source"]);
-            require(origin == "stock" || (origin == "absent" && kind == "sound"),
-                    "only optional native sounds may be intentionally absent");
+            if (kind == "model-animation")
+                require(origin == "absent", "model-animation must declare an absent stock flyout");
+            else
+                require(origin == "stock" || (origin == "absent" && kind == "sound"),
+                        "only optional native sounds or flyout model animations may be absent");
             if (origin == "absent")
                 c.absent_services.insert(kind + "/" + name);
         }

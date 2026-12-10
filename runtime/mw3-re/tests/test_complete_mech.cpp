@@ -115,3 +115,41 @@ TEST(complete_mech_stock_burst_keeps_equipment_mass_and_projectile_closure) {
     EXPECT(refusal({"weapon/owner", "weapon/pellet", "sound/fixture_missing"}, {"Owner"}) ==
            "stock service outcome differs from declaration sound/fixture_missing");
 }
+
+TEST(complete_mech_stock_flyout_model_animation_requires_explicit_proven_absence) {
+    using mech3::mech_source_detail::check_stock_weapon_closure;
+    using mech3::mech_source_detail::StockWeaponFixture;
+    PackTest test;
+    const auto stock = test.root / "stock";
+    const auto weapons = stock / "zbd/weapons.zrd";
+    const std::vector<std::string> roots{stock.generic_string()};
+    const std::vector<std::string> services{"weapon/owner", "weapon/pellet", "node/tracer"};
+    const auto publish = [&](const std::string &flyout) {
+        put(weapons, "(\"VERSION\" (2) \"BALLISTICS\" (\"OWNER\" "
+                     "(\"MASS\" (\"sphere\" (5.0 2.0)) "
+                     "\"BURST\" (\"wep\" (\"Pellet\") \"count\" (2))) "
+                     "\"Pellet\" (" + flyout + ")))");
+    };
+    const auto closure_result = [&](const StockWeaponFixture &fixture) -> std::string {
+        try {
+            check_stock_weapon_closure(roots, services, {"Owner"}, fixture);
+        } catch (const std::runtime_error &error) {
+            return error.what();
+        }
+        return {};
+    };
+
+    const StockWeaponFixture declared{{"model-animation/turn"}, {"tracer"}, {}};
+    publish("\"FLYOUT\" (\"MODEL\" (\"tracer\") \"MODEL_ANIMATION\" (\"turn\"))");
+    EXPECT(closure_result(declared).empty());
+    EXPECT(closure_result({{}, {"tracer"}, {}}) == "undeclared stock service effect/turn");
+    EXPECT(closure_result({{"model-animation/turn"}, {"tracer"}, {"turn"}}) ==
+           "stock projectile model animation is present turn");
+    EXPECT(closure_result({{"model-animation/turn"}, {}, {}}) ==
+           "stock service outcome differs from declaration node/tracer");
+
+    publish("\"FLYOUT\" (\"MODEL\" (\"tracer\") \"ANIMATION\" (\"turn\"))");
+    EXPECT(closure_result(declared) == "undeclared stock service effect/turn");
+    publish("\"FLYOUT\" (\"MODEL_ANIMATION\" (\"turn\"))");
+    EXPECT(closure_result(declared) == "undeclared stock service effect/turn");
+}
