@@ -27,8 +27,14 @@ def test_studio_api():
         with urllib.request.urlopen(f"http://127.0.0.1:{port}/") as resp:
             assert resp.status == 200
             html = resp.read().decode("utf-8")
-            assert "Visual 3D Map Studio" in html
+            assert "<title>MechWarrior 3 - Mod Studio</title>" in html
+            assert 'href="mech-emission.html"' in html
             print("[OK] GET / returned 200 with Studio HTML")
+
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/mech-emission.html") as resp:
+            assert resp.status == 200
+            assert b"Export both LODs" in resp.read()
+            print("[OK] GET /mech-emission.html returned the emission workspace")
 
         # 1b. Test GET /api/status
         with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/status") as resp:
