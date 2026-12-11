@@ -806,6 +806,8 @@ std::shared_ptr<const mw34::native_fixtures::Observation> deferred_fixture_obser
 // Producer-owned local light state; packets receive only the fixed Uniform.
 mw34::effects::Catalog local_catalog_;
 mw34::effects::ObservedLights local_observed_;
+// Each fire animation frame's brightness, measured once per frame (#921).
+mw34::effects::FlameBrightness local_flame_brightness_;
 std::vector<mw34::effects::Candidate> local_native_;
 std::vector<mw34::headlights::StockProfile> headlight_catalog_;
 std::vector<mw34::effects::Candidate> headlight_candidates_;
@@ -863,6 +865,7 @@ void local_lights_load() {
     }
   }
   local_catalog_ = std::move(composed);
+  local_flame_brightness_.clear();
   if (!bridge_config_.mech_headlights)
     return;
   if (bridge_config_.stock_headlights.empty()) {
@@ -1118,7 +1121,13 @@ void local_lights_observe(const TLVertex *vertices, int count,
     }
     points.push_back(point);
   }
-  local_observed_.observe(it->second, points, local_time_);
+  // A fire's or explosion's light follows how bright the frame now showing
+  // is (#921). The slot holds that frame's pixels; its key names the frame.
+  double flame_share = 1.0;
+  if (it->second.kind == mw34::effects::kFlameCatalogKind)
+    flame_share = local_flame_brightness_.share(textures_[state.texture].surface_key, it->second,
+                                                textures_[state.texture].pixels);
+  local_observed_.observe(it->second, points, local_time_, flame_share);
   ++local_observations_;
 }
 

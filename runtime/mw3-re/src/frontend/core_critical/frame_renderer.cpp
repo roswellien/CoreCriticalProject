@@ -31,6 +31,7 @@
 #include "renderer/campaign_sun_settings.hpp"
 #include "renderer/terrain_albedo.hpp"
 #include "renderer/effect_light_observations.hpp"
+#include "renderer/flame_brightness.hpp"
 #include "renderer/lens_flare.hpp"
 #include "renderer/missile_exhaust.hpp"
 #include "renderer/soft_sprite_edges.hpp"

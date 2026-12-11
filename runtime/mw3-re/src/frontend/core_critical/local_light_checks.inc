@@ -639,6 +639,93 @@ void check_local_light_core() {
     require(weapon.fire_glows(0.0).empty(), "impact flashes do not glow");
   }
 
+  // --- Part 2d: a fire's light follows its animation frame (#921) ---
+  {
+    // Brightness: luminance weighted by alpha, 0 to 1.
+    const vector<uint32_t> white(16, 0xFFFFFFFFu);
+    const vector<uint32_t> clear(16, 0x00FFFFFFu);  // white colour, no alpha
+    const vector<uint32_t> half_alpha_white(16, 0x80FFFFFFu);
+    require(fabs(frame_brightness(white) - 1.0) < 1e-9, "opaque white frame is full brightness");
+    require(frame_brightness(clear) == 0.0, "clear pixels count as dark");
+    require(fabs(frame_brightness(half_alpha_white) - 128.0 / 255.0) < 1e-9,
+            "brightness is weighted by alpha");
+    require(frame_brightness({}) == 0.0, "an empty frame is dark");
+
+    Emitter fire{};
+    fire.kind = kFlameCatalogKind;
+    fire.radius = 28.0f;
+    fire.intensity = 2.5f;
+    fire.lifetime = 1.0f;
+    fire.color = {1.0f, 0.42f, 0.08f};
+    Emitter nuke = fire;
+    nuke.radius = 45.0f;
+    nuke.intensity = 4.0f;
+    const mw34::materials::SurfaceKey opening{32, 32, 1, 501};
+    const mw34::materials::SurfaceKey fading{32, 32, 1, 502};
+    const mw34::materials::SurfaceKey blast{32, 32, 1, 503};
+    const mw34::materials::SurfaceKey empty_frame{32, 32, 1, 504};
+
+    FlameBrightness flames;
+    require(fabs(flames.share(opening, fire, white) - 1.0) < 1e-9,
+            "the brightest frame lights at full strength");
+    require(fabs(flames.share(fading, fire, half_alpha_white) - 128.0 / 255.0) < 1e-9,
+            "a fading frame lights by its share of the brightest");
+    // A frame is measured once: its key, not the pixels passed later, decides.
+    require(fabs(flames.share(fading, fire, white) - 128.0 / 255.0) < 1e-9,
+            "a frame's brightness is remembered by its key");
+    // An explosion compares with its own frames, not the fire's.
+    require(fabs(flames.share(blast, nuke, half_alpha_white) - 1.0) < 1e-9,
+            "each fire look has its own brightest frame");
+    require(flames.share(empty_frame, Emitter{7, 1.0f, 1.0f, 1.0f, {}}, clear) == 1.0,
+            "a look with no bright frame keeps the catalog strength");
+    // A dim first frame lights fully until a brighter one is seen.
+    FlameBrightness late;
+    require(fabs(late.share(fading, fire, half_alpha_white) - 1.0) < 1e-9 &&
+                fabs(late.share(opening, fire, white) - 1.0) < 1e-9 &&
+                fabs(late.share(fading, fire, half_alpha_white) - 128.0 / 255.0) < 1e-9,
+            "the brightest frame seen so far is the reference");
+    flames.clear();
+    require(fabs(flames.share(fading, fire, half_alpha_white) - 1.0) < 1e-9,
+            "clear forgets measured frames");
+
+    // The share scales the sprite's light: a burning fire at 0.5 becomes 0.25.
+    ObservedLights obs;
+    obs.observe(fire, {{0.0f, 0.0f, 0.0f}}, 0.0, 0.5);
+    auto lights = obs.candidates(0.0);
+    require(lights.size() == 1 && fabs(lights[0].light.color[3] - 0.25f) < 1e-5,
+            "a fire sprite's light follows its frame's share");
+    // A sprite seen again takes its new frame's share.
+    obs.observe(fire, {{0.0f, 0.0f, 0.0f}}, 0.0, 1.0);
+    lights = obs.candidates(0.0);
+    require(lights.size() == 1 && fabs(lights[0].light.color[3] - 0.5f) < 1e-5,
+            "a sprite's light brightens with its next frame");
+
+    // A fresh puff beside a fading one: the light takes the fresh puff's
+    // strength and its middle leans towards it, (0 * 1 + 4 * 0.25) / 1.25.
+    ObservedLights puffs;
+    puffs.observe(fire, {{4.0f, 0.0f, 0.0f}}, 0.0, 0.25);
+    puffs.observe(fire, {{0.0f, 0.0f, 0.0f}}, 0.0, 1.0);
+    lights = puffs.candidates(0.0);
+    require(lights.size() == 1 && fabs(lights[0].light.color[3] - 0.5f) < 1e-5 &&
+                fabs(lights[0].light.start[0] - 0.8f) < 1e-5,
+            "a fire's light leans towards its brightest puff");
+    // The glow follows the same light.
+    const auto glows = puffs.fire_glows(0.0);
+    require(glows.size() == 1 && fabs(glows[0].position[0] - 0.8f) < 1e-5,
+            "the fire glow follows the brightest puff");
+
+    for (const double bad : {-0.1, 1.1, numeric_limits<double>::quiet_NaN()}) {
+      bool threw = false;
+      try {
+        ObservedLights rejected;
+        rejected.observe(fire, {{0.0f, 0.0f, 0.0f}}, 0.0, bad);
+      } catch (const std::runtime_error &) {
+        threw = true;
+      }
+      require(threw, "a flame share outside 0..1 is refused");
+    }
+  }
+
   // --- Part 3: Beam kind 1 ---
   {
     ObservedLights obs;
