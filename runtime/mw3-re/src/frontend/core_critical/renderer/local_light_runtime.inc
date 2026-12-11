@@ -1146,12 +1146,13 @@ void player_headlight_tick(const ::platform::PlayerHeadlightTick &tick) override
     const std::uint64_t stable_id = (1ULL << 63) + i;
     // Native fixture IDs occupy the low range, while weapons have a separate namespace.
     if (auto candidate = mw34::headlights::spotlight(lamp, *pose, intensity, stable_id)) {
-      headlight_candidates_.push_back(*candidate);
       if (stock_lens_profile && lamp.space == "guest_node" && mount_node != 0 &&
           ancestry_rooted &&
           headlight_lens_receipt_.entries.size() < mw34::headlights::max_lens_count) {
+        candidate->cone[3] = 1.f;
         headlight_lens_receipt_.entries.push_back({lamp, mount_node, stable_id});
       }
+      headlight_candidates_.push_back(*candidate);
     }
   }
   if (!headlight_lens_receipt_.entries.empty()) {

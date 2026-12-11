@@ -1197,7 +1197,7 @@ void check_stock_annihilator_headlight_lens_gpu(SDL_Window *window,
   };
 
   enum class Control { off, beam_only_replay, live_player, other_actor, rhand_child,
-                       retired_rhand, replay_zero_clear, occluded, zoom_view,
+                       retired_rhand, retired_other_actor, replay_zero_clear, occluded, zoom_view,
                        deferred_legacy, uv_fixture_conflict };
 
   auto run_case = [&](const char *mode, Control control) {
@@ -1235,7 +1235,7 @@ void check_stock_annihilator_headlight_lens_gpu(SDL_Window *window,
       renderer->player_headlight_tick({player_root, 1, 0.f, false, 1});
       zin::state().keys[kTestKey].state = zin::kPressed;
       renderer->player_headlight_tick({player_root, 2, 1.f, false, 1});
-      if (control == Control::retired_rhand)
+      if (control == Control::retired_rhand || control == Control::retired_other_actor)
         renderer->retire_headlight_node(reinterpret_cast<std::uintptr_t>(rhand_mount));
       else if (control == Control::replay_zero_clear)
         renderer->replay_headlights(nullptr, 0);
@@ -1267,7 +1267,7 @@ void check_stock_annihilator_headlight_lens_gpu(SDL_Window *window,
     renderer->draw(platform::Primitive::kFan, beam_quad, 4, plain);
 
     zcls::Node *draw_node = torso_node;
-    if (control == Control::other_actor)
+    if (control == Control::other_actor || control == Control::retired_other_actor)
       draw_node = other_torso;
     else if (control == Control::rhand_child || control == Control::retired_rhand)
       draw_node = rhand_mesh;
@@ -1346,33 +1346,34 @@ void check_stock_annihilator_headlight_lens_gpu(SDL_Window *window,
     const auto other = run_case(mode, Control::other_actor);
     const auto rhand = run_case(mode, Control::rhand_child);
     const auto retired = run_case(mode, Control::retired_rhand);
+    const auto retired_other = run_case(mode, Control::retired_other_actor);
     const auto cleared = run_case(mode, Control::replay_zero_clear);
     const auto occluded = run_case(mode, Control::occluded);
     const auto zoom = run_case(mode, Control::zoom_view);
 
     check(channel_sum(beam_only.at(beam_px)) > channel_sum(off.at(beam_px)),
           "Headlight beam control did not illuminate the side receiver");
-    check(live.at(beam_px) == beam_only.at(beam_px),
-          "Live lens path altered the headlight beam on the side receiver");
-    check(channel_sum(live.at(lens_px)) > channel_sum(beam_only.at(lens_px)),
-          "Stock Annihilator lens did not emit above the beam-only control");
-    check(channel_sum(live.at(off_lens_px)) > channel_sum(beam_only.at(off_lens_px)),
+    check(channel_sum(live.at(beam_px)) > channel_sum(beam_only.at(beam_px)),
+          "Stock headlight haze did not brighten the side receiver");
+    check(live.at(beam_px) == other.at(beam_px),
+          "Local lens glow altered the separate beam receiver");
+    check(channel_sum(live.at(lens_px)) > channel_sum(other.at(lens_px)),
+          "Stock lens did not emit above the other actor's haze-only draw");
+    check(channel_sum(live.at(off_lens_px)) > channel_sum(other.at(off_lens_px)),
           "Armor spill did not reach beyond the lens");
-    check(channel_sum(live.at(outer_mount_px)) > channel_sum(beam_only.at(outer_mount_px)) + 120,
+    check(channel_sum(live.at(outer_mount_px)) > channel_sum(other.at(outer_mount_px)) + 120,
           "Seventh torso lens did not emit beyond the centered lens spill");
-    check(live.at(after_px) == beam_only.at(after_px),
+    check(live.at(after_px) == other.at(after_px),
           "Ordinary draw after a lens draw leaked lens emission");
-    check(other.at(lens_px) == beam_only.at(lens_px),
-          "Second same-asset Annihilator instance emitted player lens glow");
-    check(channel_sum(rhand.at(lens_px)) > channel_sum(beam_only.at(lens_px)),
+    check(channel_sum(rhand.at(lens_px)) > channel_sum(other.at(lens_px)),
           "Child of transform-only rhand mount parent did not emit lens glow");
-    check(retired.at(lens_px) == beam_only.at(lens_px),
-          "Retired rhand mount still emitted lens glow");
+    check(retired.at(lens_px) == retired_other.at(lens_px),
+          "Retired rhand mount still emitted lens glow after removal");
     check(cleared.at(lens_px) == off.at(lens_px),
           "Zero-count replay_headlights did not clear live lens receipt");
     check(channel_sum(occluded.at(lens_px)) < channel_sum(live.at(lens_px)),
           "Foreground occluder did not block stock Annihilator lens glow");
-    check(zoom.at(lens_px) == beam_only.at(lens_px),
+    check(zoom.at(lens_px) == other.at(lens_px),
           "WorldZoom view emitted stock Annihilator lens glow");
   }
 

@@ -345,6 +345,18 @@ void check_local_light_core() {
     const Uniform v = rank_frame_lights(lamps, eye, 64, 16);
     require(v.params[0] == 48 && v.params[1] == 0 && v.params[2] == 48,
             "Headlights and lamps took more than the non-weapon slots");
+    require(v.params[3] == 3, "Fixture prefix is excluded from haze check");
+
+    for (auto &lamp : lamps) {
+        if (lamp.headlight) {
+            lamp.cone[3] = 0.f;
+        }
+    }
+
+    const Uniform v2 = rank_frame_lights(lamps, eye, 64, 16);
+    require(v2.params[0] == 48 && v2.params[1] == 0 && v2.params[2] == 48,
+            "Headlights and lamps took more than the non-weapon slots");
+    require(v2.params[3] == 0, "Haze check should exclude headlights even if fixtures are tagged");
     // A headlight cannot also be a weapon light.
     bool refused = false;
     try {

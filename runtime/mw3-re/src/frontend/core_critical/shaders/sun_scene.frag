@@ -126,6 +126,52 @@ vec3 effectIllumination(vec3 p,vec3 n){
  }
  return illumination;
 }
+
+// Integrate only the portion of each short haze cone in front of this surface.
+// The receiver bounds the view ray, so the contribution cannot pass through it.
+vec3 headlightBeamScatter(vec3 eye, vec3 receiver) {
+    vec3 ray = receiver - eye;
+    float rayLength = length(ray);
+    if (rayLength <= 1e-4)
+        return vec3(0.0);
+    vec3 rayAxis = ray / rayLength;
+    vec3 scatter = vec3(0.0);
+    const float beamLength = 28.0;
+    const float baseRadius = 0.16;
+    const float coneSlope = 0.30;
+    const float boundRadius = 16.45;
+    for (int i = int(effects.params.y); i < int(effects.params.w); ++i) {
+        if (effects.cones[i].w <= 0.5)
+            continue;
+        EffectLight lamp = effects.lights[i];
+        vec3 startToEye = eye - lamp.start.xyz;
+        vec3 centerToEye = startToEye - lamp.end.xyz * (0.5 * beamLength);
+        float projection = dot(centerToEye, rayAxis);
+        float discriminant = projection * projection - dot(centerToEye, centerToEye) + boundRadius * boundRadius;
+        if (discriminant <= 0.0)
+            continue;
+        float halfChord = sqrt(discriminant);
+        float first = max(0.0, -projection - halfChord);
+        float last = min(rayLength, -projection + halfChord);
+        if (last <= first)
+            continue;
+        const int sampleCount = 20;
+        float stride = (last - first) / float(sampleCount);
+        float density = 0.0;
+        for (int sampleIndex = 0; sampleIndex < sampleCount; ++sampleIndex) {
+            vec3 offset = startToEye + rayAxis * (first + (float(sampleIndex) + 0.5) * stride);
+            float along = dot(offset, lamp.end.xyz);
+            if (along < 0.0 || along >= beamLength)
+                continue;
+            float radius = baseRadius + along * coneSlope;
+            float radial = length(offset - lamp.end.xyz * along);
+            float edge = 1.0 - smoothstep(radius * 0.3, radius, radial);
+            density += edge * (1.0 - smoothstep(8.0, beamLength, along));
+        }
+        scatter += lamp.color.rgb * lamp.color.w * min(density * stride * 0.08, 0.22);
+    }
+    return min(scatter, vec3(0.24));
+}
 #endif
 
 layout(set=0,binding=0) uniform sampler2D image;
@@ -632,6 +678,12 @@ void shadeScene() {
                     (f == 5u && alpha > r) || (f == 6u && alpha != r) || (f == 7u && alpha >= r);
         if (!pass) discard;
     }
+#ifdef MW34_EFFECT_LIGHTING
+    if (effects.params.w > effects.params.y && alpha >= 0.99 && sun.extra.w < 1.5 && sun.skyEye.w > 0.5 &&
+        sun.detailMotion.w >= 0.0 && sun.ambient.w <= 0.5) {
+        rgb += headlightBeamScatter(sun.skyEye.xyz, shadowPosition);
+    }
+#endif
     // Effect sprites routed here by campaign haze (#892): the same fade and
     // fireball brightness as d3d_scene.frag's MW34_SOFT_EDGES variant.
     applySoftSpriteEdge(flags, draw.softEdge, softEdgeDepth, rgb, alpha);
