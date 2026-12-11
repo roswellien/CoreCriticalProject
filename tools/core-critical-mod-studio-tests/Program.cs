@@ -1,4 +1,6 @@
 using System.IO;
+using System.IO.Compression;
+using System.Diagnostics;
 using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
@@ -27,6 +29,8 @@ try
 {
     Check("project byte preservation, field edit and external-edit protection", ProjectRoundTrip);
     Check("new project template and non-empty folder refusal", NewProject);
+    Check("projects refuse launcher install folders before reading or copying", ProjectInstallLocation);
+    await CheckAsync("WPF checked exports, read-only input guards and installation lifecycle", WindowExportLifecycle);
     Check("GLB import drops Blender-only LOD selectors", BlenderSelectors);
     await CheckAsync("conversion errors route from bridge failures to fields and LOD rows", ConversionErrorRouting);
     Check("WPF pending edits, contextual feedback and conversion guards", WindowEditorFeedback);
@@ -54,6 +58,25 @@ try
         ConversionRetentionAndStudioSave);
     await CheckAsync("conversion prune refusals for invalid paths, unverified reports and links",
         ConversionPruneRefusals);
+    await CheckAsync("export staging maps both LODs and preserves the complete authored source",
+        ExportSourceMapping);
+    await CheckAsync("export destinations reject ambiguous, unsafe and aliased paths",
+        ExportDestinationRefusals);
+    await CheckAsync("export revalidates the selected conversion and saved project",
+        ExportConversionRefusals);
+    await CheckAsync("export snapshots reject mutation and copy failures without changing earlier runs",
+        ExportCopyRefusals);
+    await CheckAsync("export rejects stock overlap and linked source/build paths before writes",
+        ExportPathRefusals);
+    await CheckAsync("pack bridge arguments, paths, deadlines and cancellation", BridgePackContract);
+    Check("launcher snapshot validates read-only settings and normalized inputs", LauncherSnapshotContract);
+    await CheckAsync("device-path spellings are refused before export and install access",
+        DevicePathRefusals);
+    await CheckAsync("export composition publishes only unchanged checked bytes and clears failures", PackExportContract);
+    await CheckAsync("install admission refuses unsafe inputs before creating storage", InstallAdmissionRefusals);
+    await CheckAsync("checked authored packs install through the real temporary library", RealStudioInstallation);
+    await CheckAsync("install cancellation, launch argv, warnings and pack order stay session-local", InstallTransactionContract);
+    await CheckAsync("Studio observes delayed and faulted sessions and disposes exactly once", StudioSessionObservation);
     Console.WriteLine($"Mod Studio checks: {passed} passed.");
     return 0;
 }
@@ -364,6 +387,258 @@ void NewProject()
     Require(Directory.GetFiles(occupied).Length == 1, "Refused creation changed the target.");
 }
 
+void ProjectInstallLocation()
+{
+    var install = Folder("project-install-root");
+    var template = Folder("guard-template");
+    File.WriteAllText(Path.Combine(template, "project.example.json"),
+        """{"version":1,"lods":[{},{}],"model":"guard"}""");
+    foreach (var target in new[] { install, Path.Combine(install, "ModStudio", "projects", "new") })
+    {
+        foreach (var action in new Action[] { () => MechProject.Create(target, template, install),
+            () => MechProject.Open(target, install),
+            () => MechProject.Open(target, install + Path.DirectorySeparatorChar) })
+        {
+            try { action(); throw new Exception("Accepted project inside install."); }
+            catch (IOException error)
+            {
+                Require(error.Message.Contains("outside the launcher install"), "Install location guard lost guidance.");
+            }
+        }
+    }
+    Require(!Directory.EnumerateFileSystemEntries(install).Any(), "Refused project creation wrote inside install.");
+    var alias = Path.Combine(root, "project-install-alias");
+    Require(TryCreateDirLink(alias, install, out var linkReason),
+        "Install guard junction fixture unavailable: " + linkReason);
+    try
+    {
+        foreach (var action in new Action[] { () => MechProject.Open(alias, install),
+            () => MechProject.Create(Path.Combine(alias, "new"), template, install) })
+        {
+            try { action(); throw new Exception("Accepted a project through a linked install alias."); }
+            catch (IOException error)
+            {
+                Require(error.Message.Contains("outside the launcher install")
+                    && error.Message.Contains("without linked folders"), "Linked install guard lost guidance.");
+            }
+        }
+        Require(!Directory.EnumerateFileSystemEntries(install).Any(),
+            "A project through an install junction created files or folders in the target.");
+    }
+    finally { Directory.Delete(alias, recursive: false); }
+    var beside = install + "-beside";
+    MechProject.Create(beside, template, install);
+    Require(MechProject.Open(beside, install).Project["model"]!.GetValue<string>() == "guard",
+        "A folder beside the install root was refused.");
+    // The default install root is found from the running app's folder (the folder itself, the
+    // parent of a ModStudio folder, or a source checkout above it). CI builds into a temp folder
+    // outside the repository, so test a path under the app's own folder, which is always inside.
+    var absent = Path.Combine(AppContext.BaseDirectory, "guard-never-create");
+    Expect<IOException>(() => MechProject.Open(absent));
+    Expect<IOException>(() => MechProject.Create(absent, template));
+    Require(!Directory.Exists(absent), "Default source-layout guard wrote inside its install root.");
+}
+
+async Task WindowExportLifecycle()
+{
+    var fixture = await ExportFixture("window-export");
+    fixture.Project.SetDonorHeight(12.4);
+    fixture.Project.Save();
+    await fixture.Runs.ConvertAsync();
+    var reopened = MechProject.Open(fixture.Project.Folder);
+    var layout = new ModStudioLayout(Folder("window-app"), "tools", "python", false);
+    var calls = new List<string>();
+    bool holdBuild = false;
+    var buildEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+    var bridge = new BridgeClient("fixture-bridge", async (arguments, _, cancellation) =>
+    {
+        cancellation.ThrowIfCancellationRequested();
+        string command = arguments[3];
+        calls.Add(command);
+        if (command == "build-pack")
+        {
+            if (holdBuild)
+            {
+                buildEntered.SetResult();
+                await Task.Delay(Timeout.InfiniteTimeSpan, cancellation);
+            }
+            var output = ArgValue(arguments, "--output")!;
+            Directory.CreateDirectory(output);
+            var archive = Path.Combine(output, "window.mw3pack");
+            File.WriteAllText(archive, "checked window fixture");
+            return new JsonObject { ["ok"] = true, ["archive"] = archive };
+        }
+        return new JsonObject { ["ok"] = true,
+            ["pack"] = ArgValue(arguments, "--pack"), ["message"] = "fixture checked" };
+    });
+    var inputs = new LauncherInputs(new LauncherSettings(), fixture.Stock, Path.Combine(root, "runtime.exe"));
+    Exception? failure = null;
+    var thread = new Thread(() =>
+    {
+        var dispatcher = System.Windows.Threading.Dispatcher.CurrentDispatcher;
+        SynchronizationContext.SetSynchronizationContext(
+            new System.Windows.Threading.DispatcherSynchronizationContext(dispatcher));
+        var window = new CoreCriticalModStudio.MainWindow();
+        const BindingFlags flags = BindingFlags.Instance | BindingFlags.NonPublic;
+        var type = window.GetType();
+        object? Invoke(string name, params object[] arguments) => type.GetMethod(name, flags)!.Invoke(window, arguments);
+        void Set(string name, object? value) => type.GetField(name, flags)!.SetValue(window, value);
+        object? Get(string name) => type.GetField(name, flags)!.GetValue(window);
+        T Control<T>(string name) where T : System.Windows.UIElement => (T)window.FindName(name);
+        var status = Control<System.Windows.Controls.TextBlock>("Status");
+        var details = Control<System.Windows.Controls.TextBox>("Details");
+        var exportButton = Control<System.Windows.Controls.Button>("ExportButton");
+        var installButton = Control<System.Windows.Controls.Button>("InstallButton");
+        var cancelButton = Control<System.Windows.Controls.Button>("CancelButton");
+        dispatcher.BeginInvoke(new Action(async () =>
+        {
+            try
+            {
+                Set("layout", layout);
+                Set("createBridge", (Func<ModStudioLayout, BridgeClient>)(_ => bridge));
+                Set("resolveLauncherInputs", (Func<LauncherInputs>)(() => inputs));
+                await (Task)Invoke("UseProject", reopened)!;
+                Require(exportButton.IsEnabled && !installButton.IsEnabled,
+                    "Reopening did not resolve a verified conversion, or restored an install-ready export.");
+                var projectPath = Path.Combine(reopened.Folder, "project.json");
+                var studioPath = Path.Combine(reopened.Folder, "studio.json");
+                var savedProject = File.ReadAllBytes(projectPath);
+                var savedStudio = File.ReadAllBytes(studioPath);
+                var inMemory = reopened.Project.ToJsonString();
+                var model = Control<System.Windows.Controls.TextBox>("ModelEditor");
+                foreach (var mode in new[] { "edited", "pending", "memory", "disk" })
+                {
+                    Set("checkedExport", new ExportRun("old", "old.mw3pack", "old"));
+                    if (mode is "edited" or "pending") model.Text = "hatamoto_x";
+                    if (mode == "pending") Set("edited", false);
+                    if (mode == "memory") reopened.Project["model"] = "hatamoto_x";
+                    if (mode == "disk") File.WriteAllText(projectPath,
+                        Encoding.UTF8.GetString(savedProject).Replace("hatamoto", "hatamoto_x"));
+                    await (Task)Invoke("ExportCurrentAsync")!;
+                    Require(Get("checkedExport") is null && !installButton.IsEnabled && calls.Count == 0
+                        && status.Text.Contains("Save and convert again."), "Unsaved export escaped refusal: " + mode);
+                    Require(File.ReadAllBytes(studioPath).SequenceEqual(savedStudio), "Refused export saved studio.json.");
+                    reopened.Project["model"] = "hatamoto";
+                    File.WriteAllBytes(projectPath, savedProject);
+                    Set("edited", false);
+                    Invoke("LoadEditors");
+                }
+                Require(reopened.Project.ToJsonString() == inMemory, "Export applied detached editor values.");
+                var manifest = Path.Combine(reopened.Folder, "source", "payload", "pack.json");
+                File.AppendAllText(manifest, "\n ");
+                var external = File.ReadAllBytes(manifest);
+                await (Task)Invoke("ExportCurrentAsync")!;
+                Require(calls.SequenceEqual(new[] { "build-pack", "check-pack" })
+                    && Get("checkedExport") is ExportRun && installButton.IsEnabled,
+                    "Window did not stage/build/check the reopened conversion.");
+                Require(File.ReadAllBytes(projectPath).SequenceEqual(savedProject)
+                    && File.ReadAllBytes(studioPath).SequenceEqual(savedStudio)
+                    && File.ReadAllBytes(manifest).SequenceEqual(external), "Export wrote an authored document.");
+                var checkedRun = (ExportRun)Get("checkedExport")!;
+                holdBuild = true;
+                var cancelledExport = (Task)Invoke("ExportCurrentAsync")!;
+                await buildEntered.Task;
+                Require((bool)Get("busy")! && cancelButton.IsEnabled, "Building did not expose cancellation.");
+                Invoke("CancelOperation", window, new System.Windows.RoutedEventArgs());
+                await cancelledExport;
+                Require(Get("checkedExport") is null && !installButton.IsEnabled
+                    && status.Text.Contains("Export cancelled"), "Cancelled build retained an install-ready artifact.");
+                holdBuild = false;
+                Set("checkedExport", checkedRun); Invoke("SetBusy", false);
+                model.Text = "hatamoto_x";
+                Require(Get("checkedExport") is null && !installButton.IsEnabled, "Field edit retained install success.");
+                Set("edited", false); Invoke("LoadEditors");
+                Set("checkedExport", checkedRun);
+                await (Task)Invoke("InspectSource", Path.Combine(root, "missing.blend"), 0, true)!;
+                Require(Get("checkedExport") is null, "Failed import preflight retained install success.");
+                Set("checkedExport", checkedRun);
+                model.Text = "INVALID";
+                Invoke("ConvertProject", window, new System.Windows.RoutedEventArgs());
+                Require(Get("checkedExport") is null, "Failed conversion validation retained install success.");
+                Set("edited", false); Invoke("LoadEditors");
+                Invoke("ShowError", new BridgeException("model", "pack check diagnostic: all details"));
+                Require(Control<System.Windows.Controls.TextBlock>("ModelError").Text == ""
+                    && details.Text.Contains("pack check diagnostic: all details"),
+                    "Pack error targeted a converter field or discarded full diagnostics.");
+                var installed = new PackManifest { Id = "fixture", DirectoryPath = Path.Combine(root, "installed") };
+                foreach (var mode in new[] { "cancel", "launch-failure", "launched" })
+                {
+                    var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                    var finish = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                    CancellationToken observed = default;
+                    Set("installPack", (Func<ExportRun, IProgress<PackInstallProgress>, Action<string>, CancellationToken,
+                        Task<InstallAndTestResult>>)(async (_, progress, log, token) =>
+                    {
+                        observed = token;
+                        InvokeOnDispatcher(() => Invoke("ShowPhase", "Installing"));
+                        progress.Report(new PackInstallProgress("copying", 25, 100));
+                        entered.SetResult();
+                        await finish.Task;
+                        if (mode == "cancel") return new(installed, false, true,
+                            "Pack installed at fixture. Installation completed; launch cancelled.", null, null);
+                        InvokeOnDispatcher(() =>
+                        {
+                            Invoke("ShowPhase", "Starting");
+                            Require(!cancelButton.IsEnabled, "Cancellation stayed enabled after launch started.");
+                            var startingClose = new System.ComponentModel.CancelEventArgs();
+                            Invoke("WindowClosing", window, startingClose);
+                            Require(startingClose.Cancel, "Window closed while launch was starting.");
+                        });
+                        if (mode == "launch-failure") return new(installed, false, false,
+                            "Pack installed; launch failed. full diagnostic", "full diagnostic", null);
+                        return new(installed, true, false, "Pack installed at fixture.", null, Task.Delay(100));
+                    }));
+                    Set("checkedExport", checkedRun); Invoke("SetBusy", false);
+                    var operation = (Task)Invoke("InstallCurrentAsync")!;
+                    await entered.Task;
+                    Require((bool)Get("busy")! && cancelButton.IsEnabled && !exportButton.IsEnabled
+                        && !installButton.IsEnabled && !Control<System.Windows.Controls.Menu>("ProjectMenu").IsEnabled,
+                        "Install busy state left conflicting controls enabled.");
+                    var progressBar = Control<System.Windows.Controls.ProgressBar>("OperationProgress");
+                    Require(!progressBar.IsIndeterminate && progressBar.Value == 25, "Install bytes did not drive actual progress.");
+                    var closing = new System.ComponentModel.CancelEventArgs();
+                    Invoke("WindowClosing", window, closing);
+                    Require(closing.Cancel, "Window closed during the install transaction.");
+                    if (mode == "cancel")
+                    {
+                        Invoke("CancelOperation", window, new System.Windows.RoutedEventArgs());
+                        Require(observed.IsCancellationRequested && !operation.IsCompleted
+                            && Control<System.Windows.Controls.TextBlock>("CancellationNote").Text.Contains("Waiting for installation"),
+                            "Cancellation abandoned the transaction or omitted deferred-cancel advice.");
+                    }
+                    finish.SetResult();
+                    await operation;
+                    Require(!(bool)Get("busy")! && !cancelButton.IsEnabled && Get("checkedExport") is null,
+                        "Install did not clear busy at launch return or retained stale success.");
+                    Require(status.Text.Contains(mode == "cancel" ? "launch cancelled" : mode == "launch-failure"
+                        ? "Pack installed; launch failed." : "arrival is not yet confirmed"), "Partial completion status was lost: " + mode);
+                }
+                Set("checkedExport", checkedRun);
+                await (Task)Invoke("UseProject", reopened)!;
+                Require(Get("checkedExport") is null && !installButton.IsEnabled, "Project reopen retained install success.");
+                Invoke("WindowClosing", window, new System.ComponentModel.CancelEventArgs());
+                bool calledAfterClose = false;
+                Invoke("OnUi", (Action)(() => calledAfterClose = true));
+                Require(!calledAfterClose, "Session callback touched a closed window.");
+            }
+            catch (Exception error) { failure = error; }
+            finally
+            {
+                Set("edited", false);
+                Set("busy", false);
+                if (!(bool)Get("closed")!) window.Close();
+                dispatcher.InvokeShutdown();
+            }
+        }));
+        void InvokeOnDispatcher(Action action) => dispatcher.Invoke(action);
+        System.Windows.Threading.Dispatcher.Run();
+    }) { IsBackground = true };
+    thread.SetApartmentState(ApartmentState.STA);
+    thread.Start();
+    Require(thread.Join(TimeSpan.FromSeconds(30)), "WPF export/install fixture did not finish.");
+    if (failure is not null) throw new Exception("WPF export/install fixture failed.", failure);
+}
+
 async Task ConversionErrorRouting()
 {
     string[] lod0 = ["Torso", "Torso Extra", "Gun", "Gun, material Paint", "Only LOD0"];
@@ -466,7 +741,7 @@ void WindowEditorFeedback()
             lods.SelectedIndex = 0;
             Require(!IsEdited(), "Switching LODs marked the project dirty.");
 
-            Invoke("ShowError", new BridgeException("model", "stale field failure"));
+            Invoke("ShowConversionError", new BridgeException("model", "stale field failure"));
             var inline = Control<System.Windows.Controls.TextBlock>("ModelError");
             Require(inline.Text == "stale field failure"
                 && status.Text.Contains("stale field failure"),
@@ -491,12 +766,12 @@ void WindowEditorFeedback()
             ((System.Collections.IList)rows.GetValue(0)!).Add(row0);
             ((System.Collections.IList)rows.GetValue(1)!).Add(row1);
             Invoke("RefreshLod");
-            Invoke("ShowError", new BridgeException("LOD 1, object Torso", "bad geometry"));
+            Invoke("ShowConversionError", new BridgeException("LOD 1, object Torso", "bad geometry"));
             var list = Control<System.Windows.Controls.ListBox>("ObjectList");
             Require(lods.SelectedIndex == 1 && ReferenceEquals(list.SelectedItem, row1)
                 && details.Text.Contains("LOD 1, object Torso: bad geometry"),
                 "An inactive LOD error did not switch/select while preserving its full context.");
-            Invoke("ShowError", new BridgeException("Torso", "ambiguous geometry"));
+            Invoke("ShowConversionError", new BridgeException("Torso", "ambiguous geometry"));
             var rowError = rowType.GetProperty("Error")!;
             Require((string)rowError.GetValue(row0)! == "ambiguous geometry"
                 && (string)rowError.GetValue(row1)! == "ambiguous geometry"
@@ -1125,7 +1400,7 @@ async Task BridgeContract()
     var result = await client.InspectAsync(projectPath, 1, geometryPath, "my blender.exe");
     string[] expectedArguments =
     [
-        "-I", "bridge path.py", "inspect-source", "--project", projectPath,
+        "-I", "-B", "bridge path.py", "inspect-source", "--project", projectPath,
         "--lod", "1", "--geometry-out", geometryPath, "--blender", "my blender.exe"
     ];
     Require(actualArguments!.SequenceEqual(expectedArguments),
@@ -1162,6 +1437,13 @@ async Task BridgeContract()
     }));
     await ExpectAsync<InvalidDataException>(() => wrongPath.InspectAsync(projectPath, 1,
         geometryPath, null));
+    var relativeGeometry = new BridgeClient("fake", (_, _, _) => Task.FromResult(new JsonObject
+    {
+        ["ok"] = true, ["lod"] = 1, ["objects"] = new JsonArray(),
+        ["geometry"] = "relative-geometry.json"
+    }));
+    await ExpectAsync<InvalidDataException>(() => relativeGeometry.InspectAsync(projectPath, 1,
+        Path.Combine(Environment.CurrentDirectory, "relative-geometry.json"), null));
 }
 
 async Task ContentProcess()
@@ -1226,7 +1508,7 @@ async Task BridgeConvertContract()
     var conversion = await client.ConvertAsync(projectPath, outputPath, "my blender.exe", cts.Token);
     string[] expectedArguments =
     [
-        "-I", "bridge path.py", "convert", "--project", projectPath,
+        "-I", "-B", "bridge path.py", "convert", "--project", projectPath,
         "--output", outputPath, "--blender", "my blender.exe"
     ];
     Require(actualArguments!.SequenceEqual(expectedArguments),
@@ -1471,6 +1753,12 @@ async Task ConversionRunLifecycle()
 
     // If all runs are corrupted on disk, reopen resolves to null.
     File.Delete(Path.Combine(first.Directory, "report.json"));
+    typeof(ConversionRuns).GetMethod("RememberSelectedReport",
+        BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(fallback, null);
+    Require(fallback.NewestSuccessful is null
+        && typeof(ConversionRuns).GetField("selectedReportHash",
+            BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(fallback) is null,
+        "A report removed after selection left a newest successful run or report hash.");
     var noneValid = new ConversionRuns(MechProject.Open(folder), bridge, settings, () => clock);
     Require(noneValid.NewestSuccessful is null,
         "Reopen must return null when no registered run verifies.");
@@ -1699,25 +1987,14 @@ async Task CheckReparsePointRefusals(string authored, ModStudioSettings settings
     var createdFileLinks = new List<string>();
     try
     {
-        // 1. Linked project root: ConvertAsync refuses before bridge; reopen returns null.
+        // 1. A linked project root is refused on open, before conversion can read or write.
         WriteProject("real-root", authored);
         var realRoot = Path.Combine(root, "real-root");
         var linkedRoot = Path.Combine(root, "linked-root");
         if (TryCreateDirLink(linkedRoot, realRoot, out var dirLinkReason))
         {
             createdLinks.Add(linkedRoot);
-            var rootProject = MechProject.Open(linkedRoot);
-            bool called = false;
-            var guardBridge = new BridgeClient("bridge.py", (_, _, _) =>
-            {
-                called = true;
-                throw new Exception("Bridge must not run on a linked project root.");
-            });
-            var linkedRootRuns = new ConversionRuns(rootProject, guardBridge, settings);
-            Require(linkedRootRuns.NewestSuccessful is null,
-                "Linked project root must not report a newest successful run.");
-            await ExpectAsync<IOException>(() => linkedRootRuns.ConvertAsync());
-            Require(!called, "Linked project root was not rejected before calling the bridge.");
+            Expect<IOException>(() => MechProject.Open(linkedRoot));
         }
         else
         {
@@ -1847,6 +2124,1176 @@ async Task CheckReparsePointRefusals(string authored, ModStudioSettings settings
             if (Path.Exists(createdLinks[index]))
                 Directory.Delete(createdLinks[index], recursive: false);
         }
+    }
+}
+
+
+async Task<(MechProject Project, ConversionRuns Runs, ConversionRun Run, string Stock)> ExportFixture(string name)
+{
+    const string authored = """{"version":1,"model":"hatamoto","motion_donor":"orion","target_height":12.5,"lods":[{"source":"a.glb","parts":{}},{"source":"b.glb","parts":{}}]}""";
+    WriteProject(name, authored);
+    var folder = Path.Combine(root, name);
+    var payload = Path.Combine(folder, "source", "payload");
+    var manifest = new JsonObject
+    {
+        ["schema_version"] = 3, ["game_id"] = "mw3", ["id"] = "example-export",
+        ["name"] = "Authored export", ["version"] = "1.0.0",
+        ["gameplay"] = new JsonObject { ["root"] = "mod" },
+        ["visuals"] = new JsonArray(Enumerable.Range(0, 2).Select(lod => (JsonNode)new JsonObject
+        {
+            ["target"] = "mech-model:hatamoto", ["kind"] = "model", ["lod"] = lod,
+            ["files"] = new JsonObject
+            {
+                ["mesh"] = $"visuals/lod{lod}.bwmesh", ["textures"] = $"visuals/lod{lod}.bwtex",
+                ["normals"] = $"visuals/lod{lod}.bwnrm"
+            }
+        }).ToArray())
+    };
+    File.WriteAllText(Path.Combine(payload, "pack.json"), manifest.ToJsonString() + "\n");
+    Directory.CreateDirectory(Path.Combine(payload, "visuals"));
+    for (int lod = 0; lod < 2; lod++)
+    {
+        foreach (var suffix in new[] { "bwmesh", "bwtex", "bwnrm" })
+            File.WriteAllText(Path.Combine(payload, "visuals", $"lod{lod}.{suffix}"),
+                $"authored:{lod}:{suffix}");
+    }
+    Directory.CreateDirectory(Path.Combine(payload, "mod", "zbd"));
+    File.WriteAllText(Path.Combine(payload, "mod", "zbd", "controls.json"), "authored controls");
+    File.WriteAllText(Path.Combine(payload, "mod", "zbd", "base.bin"), "authored native base");
+    Directory.CreateDirectory(Path.Combine(folder, "source", "future", "empty"));
+    File.WriteAllText(Path.Combine(folder, "source", "future", "cockpit.bin"), "future source payload");
+    var project = MechProject.Open(folder);
+    var bridge = new BridgeClient("bridge.py", (arguments, _, _) =>
+    {
+        var output = ArgValue(arguments, "--output")!;
+        WriteValidConversionOutput(output, "hatamoto", Path.GetFileName(output));
+        return Task.FromResult(new JsonObject
+        {
+            ["ok"] = true, ["output"] = output, ["report"] = Path.Combine(output, "report.json")
+        });
+    });
+    var time = new DateTimeOffset(2026, 12, 10, 10, 0, 0, TimeSpan.Zero);
+    var settings = new ModStudioSettings(Path.Combine(folder, "machine-settings.json"));
+    var runs = new ConversionRuns(project, bridge, settings, () => time = time.AddSeconds(1));
+    var run = await runs.ConvertAsync();
+    var previous = Path.Combine(folder, "build", "pack-previous");
+    Directory.CreateDirectory(previous);
+    File.WriteAllText(Path.Combine(previous, "keep.bin"), "previous build bytes");
+    var stock = Folder(name + "-stock");
+    File.WriteAllText(Path.Combine(stock, "stock.bin"), "read only stock");
+    return (project, runs, run, stock);
+}
+
+DateTimeOffset ExportTime() => new(2026, 12, 10, 12, 0, 0, TimeSpan.Zero);
+
+Dictionary<string, string> ExportPreservedBytes(string folder)
+{
+    var result = new Dictionary<string, string>(StringComparer.Ordinal);
+    foreach (var name in new[] { "source", "build" })
+    {
+        var directory = Path.Combine(folder, name);
+        foreach (var entry in Directory.EnumerateFileSystemEntries(directory, "*", SearchOption.AllDirectories))
+        {
+            var relative = Path.GetRelativePath(folder, entry);
+            var packRun = Path.Combine("build", "pack-20261210T1200000000000Z");
+            if (relative == packRun || relative.StartsWith(packRun + Path.DirectorySeparatorChar,
+                StringComparison.Ordinal)) continue;
+            result[relative] = Directory.Exists(entry) ? "directory" : Sha256Hex(File.ReadAllBytes(entry));
+        }
+    }
+    foreach (var name in new[] { "project.json", "studio.json" })
+        result[name] = Sha256Hex(File.ReadAllBytes(Path.Combine(folder, name)));
+    return result;
+}
+
+void RequireExportPreserved(Dictionary<string, string> before, string folder)
+{
+    var after = ExportPreservedBytes(folder);
+    Require(before.Count == after.Count && before.All(entry =>
+        after.TryGetValue(entry.Key, out var bytes) && bytes == entry.Value),
+        "Export changed authored source, saved documents or an earlier build.");
+}
+
+void EditExportManifest(MechProject project, Action<JsonObject> edit)
+{
+    var path = Path.Combine(project.Folder, "source", "payload", "pack.json");
+    var manifest = JsonNode.Parse(File.ReadAllText(path))!.AsObject();
+    edit(manifest);
+    File.WriteAllText(path, manifest.ToJsonString() + "\n");
+}
+
+async Task ExportSourceMapping()
+{
+    var (project, runs, conversion, stock) = await ExportFixture("export-mapping");
+    // The disk manifest changed after Open: export must use it without a whole-project save.
+    EditExportManifest(project, manifest =>
+    {
+        manifest["visuals"]![0]!["files"]!["mesh"] = "fresh/lod0.bwmesh";
+        manifest["visuals"]![1]!["files"]!["textures"] = "fresh/lod1.bwtex";
+    });
+    project.SetModel("unsaved_edit");
+    var before = ExportPreservedBytes(project.Folder);
+    var stockBefore = File.ReadAllBytes(Path.Combine(stock, "stock.bin"));
+    var staged = new ExportSource(project, runs, ExportTime).Stage(stock);
+    Require(staged.Directory == Path.Combine(project.Folder, "build", "pack-20261210T1200000000000Z")
+        && staged.Source == Path.Combine(staged.Directory, "source")
+        && staged.Output == Path.Combine(staged.Directory, "output")
+        && !Directory.Exists(staged.Output) && staged.Conversion == conversion,
+        "The staged source/output paths or selected conversion were wrong.");
+    var stagedPayload = Path.Combine(staged.Source, "payload");
+    foreach (var (artifact, destination) in new[]
+    {
+        (conversion.Report.Lods[0].BwMesh, "fresh/lod0.bwmesh"),
+        (conversion.Report.Lods[0].BwTex, "visuals/lod0.bwtex"),
+        (conversion.Report.Lods[1].BwMesh, "visuals/lod1.bwmesh"),
+        (conversion.Report.Lods[1].BwTex, "fresh/lod1.bwtex")
+    })
+        Require(Sha256Hex(File.ReadAllBytes(Path.Combine(stagedPayload, destination))) == artifact.Sha256,
+            "A converted LOD file was mapped to the wrong role.");
+    foreach (var relative in new[] { "payload/pack.json", "payload/visuals/lod0.bwnrm",
+        "payload/visuals/lod1.bwnrm", "payload/mod/zbd/controls.json", "payload/mod/zbd/base.bin",
+        "future/cockpit.bin", "mech-source.json", "payload/visuals/lod0.bwmesh" })
+        Require(File.ReadAllBytes(Path.Combine(staged.Source, relative)).SequenceEqual(
+            File.ReadAllBytes(Path.Combine(project.Folder, "source", relative))),
+            "Staging lost or rewrote an unrelated source file: " + relative);
+    Require(Directory.Exists(Path.Combine(staged.Source, "future", "empty")), "An empty source directory was lost.");
+    RequireExportPreserved(before, project.Folder);
+    Require(File.ReadAllBytes(Path.Combine(stock, "stock.bin")).SequenceEqual(stockBefore), "Stock changed.");
+    Require(project.Project["model"]!.GetValue<string>() == "unsaved_edit", "Export saved unsaved project edits.");
+    Expect<IOException>(() => new ExportSource(project, runs, ExportTime).Stage(stock));
+    RequireExportPreserved(before, project.Folder);
+
+    var readOnly = await ExportFixture("export-read-only-overlay");
+    var placeholder = Path.Combine(readOnly.Project.Folder, "source", "payload", "visuals",
+        "lod0.bwmesh");
+    var originalAttributes = File.GetAttributes(placeholder);
+    var placeholderBytes = File.ReadAllBytes(placeholder);
+    File.SetAttributes(placeholder, originalAttributes | FileAttributes.ReadOnly);
+    try
+    {
+        var readOnlyStage = new ExportSource(readOnly.Project, readOnly.Runs, ExportTime)
+            .Stage(readOnly.Stock);
+        var destination = Path.Combine(readOnlyStage.Source, "payload", "visuals", "lod0.bwmesh");
+        Require(Sha256Hex(File.ReadAllBytes(destination))
+            == readOnly.Run.Report.Lods[0].BwMesh.Sha256
+            && (File.GetAttributes(destination) & FileAttributes.ReadOnly) == 0,
+            "The staged read-only placeholder was not replaced by writable converted bytes.");
+        Require(File.ReadAllBytes(placeholder).SequenceEqual(placeholderBytes)
+            && (File.GetAttributes(placeholder) & FileAttributes.ReadOnly) != 0,
+            "Staging changed the authored placeholder bytes or read-only attribute.");
+    }
+    finally { File.SetAttributes(placeholder, originalAttributes); }
+
+    var missing = await ExportFixture("export-missing-normal");
+    File.Delete(Path.Combine(missing.Project.Folder, "source", "payload", "visuals", "lod0.bwnrm"));
+    var missingStage = new ExportSource(missing.Project, missing.Runs, ExportTime).Stage(missing.Stock);
+    Require(!File.Exists(Path.Combine(missingStage.Source, "payload", "visuals", "lod0.bwnrm")),
+        "Staging invented a missing normal instead of leaving it for builder validation.");
+    // Role existence belongs to builder admission; staging preserves the missing role verbatim.
+    Require(File.ReadAllText(Path.Combine(missingStage.Source, "payload", "pack.json"))
+        .Contains("visuals/lod0.bwnrm", StringComparison.Ordinal), "Staging removed a missing normal role.");
+
+    // A project folder spelled with different case (a typed path, or an 8.3 short name) is the
+    // same folder on Windows. Exact-case overlay checks apply inside payload/, not to its ancestors.
+    var spelled = await ExportFixture("export-folder-spelling");
+    var respelledFolder = spelled.Project.Folder.ToUpperInvariant();
+    Require(respelledFolder != spelled.Project.Folder, "The respelled fixture folder must differ in case.");
+    var respelled = MechProject.Open(respelledFolder);
+    var respelledRuns = new ConversionRuns(respelled, new BridgeClient("bridge.py",
+            (_, _, _) => throw new InvalidOperationException("Staging must not convert.")),
+        new ModStudioSettings(Path.Combine(spelled.Project.Folder, "machine-settings.json")));
+    var respelledStage = new ExportSource(respelled, respelledRuns, ExportTime).Stage(spelled.Stock);
+    Require(Sha256Hex(File.ReadAllBytes(Path.Combine(respelledStage.Source, "payload", "visuals", "lod0.bwmesh")))
+        == respelledRuns.NewestSuccessful!.Report.Lods[0].BwMesh.Sha256,
+        "A differently spelled project folder did not stage its converted LOD.");
+}
+
+async Task ExportDestinationRefusals()
+{
+    var cases = new (string Name, Action<JsonObject> Edit)[]
+    {
+        ("duplicate-lod", manifest => manifest["visuals"]!.AsArray().Add(manifest["visuals"]![0]!.DeepClone())),
+        ("missing-lod", manifest => manifest["visuals"]!.AsArray().RemoveAt(1)),
+        ("wrong-kind", manifest => manifest["visuals"]![1]!["kind"] = "skin"),
+        ("wrong-model", manifest => manifest["visuals"]![1]!["target"] = "mech-model:other"),
+        ("duplicate-destination", manifest => manifest["visuals"]![1]!["files"]!["mesh"] = "visuals/lod0.bwmesh"),
+        ("case-destination", manifest => manifest["visuals"]![1]!["files"]!["mesh"] = "VISUALS/LOD0.BWMESH"),
+        ("normal-alias", manifest => manifest["visuals"]![0]!["files"]!["normals"] = "visuals/lod0.bwmesh"),
+        ("normal-prefix-alias", manifest => manifest["visuals"]![0]!["files"]!["normals"] = "visuals/lod0.bwmesh/child"),
+        ("new-directory-case-clash", manifest =>
+        {
+            manifest["visuals"]![0]!["files"]!["mesh"] = "fresh/first.bwmesh";
+            manifest["visuals"]![1]!["files"]!["mesh"] = "FRESH/second.bwmesh";
+        }),
+        ("other-binding-alias", manifest => manifest["visuals"]!.AsArray().Add(new JsonObject
+        {
+            ["kind"] = "skin", ["target"] = "mech-model:other",
+            ["files"] = new JsonObject { ["textures"] = "visuals/lod0.bwmesh" }
+        })),
+        ("manifest-alias", manifest => manifest["visuals"]![0]!["files"]!["mesh"] = "PACK.JSON"),
+        ("manifest-prefix", manifest => manifest["visuals"]![0]!["files"]!["mesh"] = "pack.json/mesh"),
+        ("gameplay-child", manifest => manifest["visuals"]![0]!["files"]!["mesh"] = "mod/new.bwmesh"),
+        ("gameplay-root", manifest => manifest["visuals"]![0]!["files"]!["mesh"] = "mod"),
+        ("prefix-destination", manifest =>
+        {
+            manifest["visuals"]![0]!["files"]!["mesh"] = "new/mesh";
+            manifest["visuals"]![1]!["files"]!["mesh"] = "new/mesh/child";
+        }),
+        ("existing-directory", manifest => manifest["visuals"]![0]!["files"]!["mesh"] = "visuals"),
+        ("existing-file-prefix", manifest => manifest["visuals"]![0]!["files"]!["mesh"] = "visuals/lod0.bwmesh/child"),
+        ("case-existing-file", manifest => manifest["visuals"]![0]!["files"]!["mesh"] = "visuals/LOD0.BWMESH"),
+        ("case-existing-directory", manifest => manifest["visuals"]![0]!["files"]!["mesh"] = "VISUALS/new.bwmesh"),
+        ("escape", manifest => manifest["visuals"]![0]!["files"]!["mesh"] = "../escape.bwmesh"),
+        ("backslash", manifest => manifest["visuals"]![0]!["files"]!["mesh"] = @"visuals\unsafe.bwmesh"),
+        ("reserved-name", manifest => manifest["visuals"]![0]!["files"]!["mesh"] = "visuals/CON.bwmesh")
+    };
+    foreach (var item in cases)
+    {
+        var fixture = await ExportFixture("export-reject-" + item.Name);
+        EditExportManifest(fixture.Project, item.Edit);
+        var before = ExportPreservedBytes(fixture.Project.Folder);
+        Expect<InvalidDataException>(() => new ExportSource(fixture.Project, fixture.Runs, ExportTime).Stage(fixture.Stock));
+        RequireExportPreserved(before, fixture.Project.Folder);
+    }
+    var duplicate = await ExportFixture("export-duplicate-json");
+    var manifestPath = Path.Combine(duplicate.Project.Folder, "source", "payload", "pack.json");
+    var manifestBytes = File.ReadAllText(manifestPath);
+    File.WriteAllText(manifestPath, manifestBytes.Replace("\"schema_version\":3", "\"schema_version\":3,\"schema_version\":3"));
+    var duplicateBefore = ExportPreservedBytes(duplicate.Project.Folder);
+    Expect<InvalidDataException>(() => new ExportSource(duplicate.Project, duplicate.Runs, ExportTime).Stage(duplicate.Stock));
+    RequireExportPreserved(duplicateBefore, duplicate.Project.Folder);
+}
+
+async Task ExportConversionRefusals()
+{
+    foreach (var change in new[] { "project-bytes", "project-model", "artifact", "report", "record-memory", "record-disk" })
+    {
+        var fixture = await ExportFixture("export-stale-" + change);
+        var previousSelection = fixture.Run;
+        var selected = await fixture.Runs.ConvertAsync();
+        Require(selected != previousSelection, "The stale fixture needs an older valid fallback.");
+        switch (change)
+        {
+            case "project-bytes": File.AppendAllText(Path.Combine(fixture.Project.Folder, "project.json"), "\n"); break;
+            case "project-model":
+                File.WriteAllText(Path.Combine(fixture.Project.Folder, "project.json"),
+                    File.ReadAllText(Path.Combine(fixture.Project.Folder, "project.json")).Replace("hatamoto", "other"));
+                break;
+            case "artifact": File.AppendAllText(Path.Combine(selected.Directory, "hatamoto-lod0.bwmesh"), "bad"); break;
+            case "report": File.AppendAllText(Path.Combine(selected.Directory, "report.json"), "\n"); break;
+            case "record-memory": fixture.Project.Studio["runs"]!.AsObject().Remove(selected.Timestamp); break;
+            case "record-disk":
+                var path = Path.Combine(fixture.Project.Folder, "studio.json");
+                var studio = JsonNode.Parse(File.ReadAllText(path))!.AsObject();
+                studio["runs"]!.AsObject().Remove(selected.Timestamp);
+                File.WriteAllText(path, studio.ToJsonString());
+                break;
+        }
+        var before = ExportPreservedBytes(fixture.Project.Folder);
+        try
+        {
+            new ExportSource(fixture.Project, fixture.Runs, ExportTime).Stage(fixture.Stock);
+            throw new Exception("A stale conversion unexpectedly staged.");
+        }
+        catch (InvalidDataException error)
+        {
+            if (change.StartsWith("project", StringComparison.Ordinal))
+                Require(error.Message.Contains("Save and convert again.", StringComparison.Ordinal),
+                    "A changed saved project did not explain how to recover.");
+        }
+        Require(fixture.Runs.NewestSuccessful == selected, "Revalidation silently substituted the older run.");
+        Require(!Directory.Exists(Path.Combine(fixture.Project.Folder, "build", "pack-20261210T1200000000000Z")),
+            "Stale conversion refusal created a pack run.");
+        RequireExportPreserved(before, fixture.Project.Folder);
+    }
+}
+
+async Task ExportCopyRefusals()
+{
+    foreach (var change in new[] { "addition", "removal", "bytes", "empty-directory", "corrupt-copy", "copy-failure", "converted-bytes", "source-junction", "directory-removal" })
+    {
+        var fixture = await ExportFixture("export-copy-" + change);
+        var source = Path.Combine(fixture.Project.Folder, "source");
+        var original = Path.Combine(source, "future", "cockpit.bin");
+        var originalBytes = File.ReadAllBytes(original);
+        var converted = Path.Combine(fixture.Run.Directory, "hatamoto-lod1.bwtex");
+        var convertedBytes = File.ReadAllBytes(converted);
+        var before = ExportPreservedBytes(fixture.Project.Folder);
+        bool injected = false;
+        string? injectedLink = null;
+        string? movedPayload = null;
+        void Copy(string from, string to)
+        {
+            if (change == "copy-failure") throw new IOException("injected copy failure");
+            File.Copy(from, to);
+            if (injected) return;
+            injected = true;
+            switch (change)
+            {
+                case "addition": File.WriteAllText(Path.Combine(source, "added.bin"), "external addition"); break;
+                case "removal": File.Delete(original); break;
+                case "bytes": File.WriteAllText(original, "external edit"); break;
+                case "empty-directory": Directory.CreateDirectory(Path.Combine(source, "added-empty")); break;
+                case "corrupt-copy": File.AppendAllText(to, "corrupted copy"); break;
+                case "converted-bytes": File.AppendAllText(Path.Combine(fixture.Run.Directory, "hatamoto-lod1.bwtex"), "tampered"); break;
+                case "directory-removal": Directory.Delete(Path.Combine(source, "future", "empty")); break;
+                case "source-junction":
+                    injectedLink = Path.Combine(source, "payload");
+                    movedPayload = Path.Combine(fixture.Project.Folder, "payload-original");
+                    Directory.Move(injectedLink, movedPayload);
+                    Require(TryCreateDirLink(injectedLink, movedPayload, out var reason),
+                        "Mid-copy junction fixture unavailable: " + reason);
+                    break;
+            }
+        }
+        bool refused = false;
+        try { new ExportSource(fixture.Project, fixture.Runs, ExportTime, Copy).Stage(fixture.Stock); }
+        catch (Exception error) when (error is IOException or InvalidDataException) { refused = true; }
+        Require(refused, "Export accepted a changed source, conversion or failed copy: " + change);
+        Require(Directory.Exists(Path.Combine(fixture.Project.Folder, "build", "pack-20261210T1200000000000Z")),
+            "Failed pack runs should remain for diagnosis.");
+        // Restore only deliberate external fixture edits, then prove staging made no authored changes.
+        if (injectedLink is not null)
+        {
+            Directory.Delete(injectedLink, recursive: false);
+            Directory.Move(movedPayload!, injectedLink);
+            Require(!File.Exists(Path.Combine(fixture.Project.Folder, "build",
+                "pack-20261210T1200000000000Z", "source", "payload", "pack.json")),
+                "A source junction introduced mid-copy was materialized in the snapshot.");
+        }
+        if (change == "directory-removal") Directory.CreateDirectory(Path.Combine(source, "future", "empty"));
+        File.WriteAllBytes(original, originalBytes);
+        if (change == "converted-bytes") File.WriteAllBytes(converted, convertedBytes);
+        if (File.Exists(Path.Combine(source, "added.bin"))) File.Delete(Path.Combine(source, "added.bin"));
+        if (Directory.Exists(Path.Combine(source, "added-empty"))) Directory.Delete(Path.Combine(source, "added-empty"));
+        RequireExportPreserved(before, fixture.Project.Folder);
+    }
+}
+
+async Task ExportPathRefusals()
+{
+    foreach (var location in new[] { "project", "build", "inside-build", "sibling", "volume-root" })
+    {
+        var fixture = await ExportFixture("export-overlap-" + location);
+        var build = Path.Combine(fixture.Project.Folder, "build");
+        var stock = location switch
+        {
+            "project" => fixture.Project.Folder,
+            "build" => build,
+            "inside-build" => Path.Combine(build, "stock"),
+            "volume-root" => Path.GetPathRoot(build)!,
+            _ => build + "-stock"
+        };
+        if (location != "volume-root") Directory.CreateDirectory(stock);
+        var before = ExportPreservedBytes(fixture.Project.Folder);
+        var exporter = new ExportSource(fixture.Project, fixture.Runs, ExportTime);
+        if (location == "sibling") exporter.Stage(stock);
+        else
+        {
+            Expect<IOException>(() => exporter.Stage(stock));
+            Require(!Directory.Exists(Path.Combine(build, "pack-20261210T1200000000000Z")),
+                "Stock overlap refusal created a pack run.");
+        }
+        RequireExportPreserved(before, fixture.Project.Folder);
+    }
+    foreach (var location in new[] { "source", "source-child", "build", "project", "ancestor" })
+    {
+        var fixture = await ExportFixture("export-link-" + location);
+        var folder = fixture.Project.Folder;
+        var outside = Folder("export-link-target-" + location);
+        File.WriteAllText(Path.Combine(outside, "keep.bin"), "precious outside bytes");
+        var before = ExportPreservedBytes(folder);
+        string link;
+        string target;
+        MechProject project = fixture.Project;
+        ConversionRuns runs = fixture.Runs;
+        if (location is "project" or "ancestor")
+        {
+            target = location == "project" ? folder : Path.GetDirectoryName(folder)!;
+            link = Path.Combine(root, "project-alias-" + location);
+        }
+        else
+        {
+            link = location == "source-child" ? Path.Combine(folder, "source", "linked-child") : Path.Combine(folder, location);
+            target = outside;
+            if (Directory.Exists(link))
+            {
+                var moved = link + "-original";
+                Directory.Move(link, moved);
+                target = moved;
+            }
+        }
+        if (!TryCreateDirLink(link, target, out var reason))
+            throw new Exception("Required directory junction fixture unavailable: " + reason);
+        try
+        {
+            if (location is "project" or "ancestor")
+            {
+                var alias = location == "project" ? link : Path.Combine(link, Path.GetFileName(folder));
+                Expect<IOException>(() => MechProject.Open(alias));
+            }
+            else
+            {
+                Expect<IOException>(() => new ExportSource(project, runs, ExportTime).Stage(fixture.Stock));
+            }
+            Require(File.ReadAllText(Path.Combine(outside, "keep.bin")) == "precious outside bytes", "A linked target was modified.");
+        }
+        finally
+        {
+            Directory.Delete(link, recursive: false);
+            if (location is "source" or "build") Directory.Move(target, link);
+        }
+        RequireExportPreserved(before, folder);
+    }
+    var fileFixture = await ExportFixture("export-file-link");
+    var fileLink = Path.Combine(fileFixture.Project.Folder, "source", "file-link.bin");
+    var fileTarget = Path.Combine(fileFixture.Stock, "stock.bin");
+    try { File.CreateSymbolicLink(fileLink, fileTarget); }
+    catch (Exception error) when (error is UnauthorizedAccessException or IOException)
+    {
+        Console.WriteLine("SKIP export file-symlink fixture: " + error.Message);
+        return;
+    }
+    try
+    {
+        Expect<IOException>(() => new ExportSource(fileFixture.Project, fileFixture.Runs, ExportTime).Stage(fileFixture.Stock));
+        Require(File.ReadAllText(fileTarget) == "read only stock", "A source symlink target was changed.");
+    }
+    finally { File.Delete(fileLink); }
+}
+
+async Task BridgePackContract()
+{
+    var source = Path.Combine(root, "bridge pack", "source");
+    var output = Path.Combine(root, "bridge pack", "output");
+    var archive = Path.Combine(output, "authored.mw3pack");
+    var runtime = Path.Combine(root, "runtime space", "mw3.exe");
+    var stock = Path.Combine(root, "stock space");
+    using var cancellation = new CancellationTokenSource();
+    var calls = new List<string>();
+    var bridge = new BridgeClient("bridge path.py", (arguments, timeout, token) =>
+    {
+        var command = arguments[3];
+        calls.Add(command);
+        Require(token == cancellation.Token, "Pack commands lost cancellation.");
+        var expected = command == "build-pack"
+            ? new[] { "-I", "-B", "bridge path.py", command, "--source", source,
+                "--output", output, "--runtime", runtime, "--install", stock }
+            : new[] { "-I", "-B", "bridge path.py", command, "--pack", archive,
+                "--runtime", runtime, "--install", stock };
+        Require(arguments.SequenceEqual(expected), "Pack arguments split, reordered or lost isolation/-B.");
+        Require(timeout == (command == "build-pack" ? TimeSpan.FromMinutes(12)
+            : TimeSpan.FromMinutes(6)), "Wrong pack command deadline.");
+        return Task.FromResult(command == "build-pack"
+            ? new JsonObject { ["ok"] = true, ["archive"] = archive }
+            : new JsonObject { ["ok"] = true, ["pack"] = archive, ["message"] = "checked: authored" });
+    });
+    Require(await bridge.BuildPackAsync(source, output, runtime, stock, cancellation.Token) == archive,
+        "Build did not return the owned archive.");
+    Require(await bridge.CheckPackAsync(archive, runtime, stock, cancellation.Token) == "checked: authored",
+        "Check lost diagnostics.");
+    Require(calls.SequenceEqual(new[] { "build-pack", "check-pack" }), "Wrong pack command order.");
+    foreach (var command in new[] { "build-pack", "check-pack" })
+    {
+        Task Invoke(BridgeClient client, CancellationToken token = default) => command == "build-pack"
+            ? client.BuildPackAsync(source, output, runtime, stock, token)
+            : client.CheckPackAsync(archive, runtime, stock, token);
+        var field = command == "build-pack" ? "archive" : "pack";
+        var badPaths = new[] { "relative.mw3pack", Path.Combine(output, "..", "escape.mw3pack"),
+            Path.Combine(output + "-other", "escape.mw3pack"), output, archive + "\0bad" };
+        foreach (var bad in badPaths)
+        {
+            var client = new BridgeClient("fake", (_, _, _) => Task.FromResult(new JsonObject
+            {
+                ["ok"] = true, [field] = bad, ["message"] = "checked"
+            }));
+            await ExpectAsync<InvalidDataException>(() => Invoke(client));
+        }
+        foreach (var response in new[]
+        {
+            new JsonObject { ["ok"] = "true", [field] = archive, ["message"] = "checked" },
+            new JsonObject { ["ok"] = true, [field] = 42, ["message"] = "checked" },
+            new JsonObject { ["ok"] = true, ["message"] = "checked" },
+            new JsonObject { ["ok"] = true, [field] = archive, ["message"] = 42 }
+        })
+        {
+            if (command == "build-pack" && response["message"] is JsonValue value
+                && value.TryGetValue<int>(out _)) continue;
+            await ExpectAsync<InvalidDataException>(() => Invoke(new BridgeClient("fake",
+                (_, _, _) => Task.FromResult(response))));
+        }
+        foreach (var transportError in new[] { false, true })
+        {
+            var rejected = new JsonObject
+            {
+                ["ok"] = false, ["context"] = command, ["message"] = "invalid: native contract"
+            };
+            var client = new BridgeClient("fake", (_, _, _) => transportError
+                ? Task.FromException<JsonObject>(new ContentToolException(rejected, "stderr"))
+                : Task.FromResult(rejected));
+            try { await Invoke(client); throw new Exception("Bridge rejection was accepted."); }
+            catch (BridgeException error)
+            {
+                Require(error.Context == command && error.Detail == "invalid: native contract",
+                    "Pack failure lost its exact context/message.");
+            }
+        }
+        var timedOut = new BridgeClient("fake", (_, _, _) =>
+            Task.FromException<JsonObject>(new OperationCanceledException()));
+        try { await Invoke(timedOut); throw new Exception("Pack deadline was accepted."); }
+        catch (TimeoutException error) { Require(error.Message.Contains(command), "Deadline lost step name."); }
+        using var cancelled = new CancellationTokenSource();
+        var cancelDuringRun = new BridgeClient("fake", (_, _, _) =>
+        {
+            cancelled.Cancel();
+            return Task.FromCanceled<JsonObject>(cancelled.Token);
+        });
+        await ExpectAsync<OperationCanceledException>(() => Invoke(cancelDuringRun, cancelled.Token));
+        var notCalled = new BridgeClient("fake", (_, _, _) => throw new Exception("Cancelled command ran."));
+        await ExpectAsync<OperationCanceledException>(() => Invoke(notCalled, cancelled.Token));
+    }
+}
+
+(ModStudioLayout Layout, string Data, string Stock, string Runtime) LauncherInputFixture(string name)
+{
+    var app = Folder(name + "-app");
+    var data = Folder(name + "-data");
+    var stock = Folder(name + "-stock");
+    File.WriteAllText(Path.Combine(stock, "Mech3.exe"), "authored stock executable bytes");
+    var runtimeRoot = Path.Combine(app, NativeGameRunner.RuntimeFolder);
+    Directory.CreateDirectory(runtimeRoot);
+    var runtime = Path.Combine(runtimeRoot, "mw3.exe");
+    File.Copy(Environment.ProcessPath!, runtime);
+    File.WriteAllText(Path.Combine(runtimeRoot, "profile.json"), "{}");
+    var files = new JsonObject();
+    foreach (var relative in new[] { "mw3.exe", "profile.json" })
+    {
+        var bytes = File.ReadAllBytes(Path.Combine(runtimeRoot, relative));
+        files[relative] = new JsonObject { ["bytes"] = bytes.Length, ["sha256"] = Sha256Hex(bytes) };
+    }
+    var descriptor = new JsonObject
+    {
+        ["schema_version"] = 2, ["engine"] = "mw3-re",
+        ["roles"] = new JsonObject { ["executable"] = "mw3.exe", ["profile"] = "profile.json" },
+        ["dependencies"] = new JsonArray(), ["files"] = files,
+        ["provenance"] = new JsonObject
+        {
+            ["source_commit"] = new string('a', 40), ["build_id"] = "authored", ["builder"] = "tests"
+        },
+        ["capabilities"] = new JsonObject()
+    };
+    File.WriteAllText(Path.Combine(runtimeRoot, "runtime.json"), descriptor.ToJsonString());
+    File.WriteAllText(Path.Combine(data, "settings.json"), new JsonObject
+    {
+        ["GamePath"] = Path.Combine(stock, "Mech3.exe"), ["ActivePacks"] = null,
+        ["future"] = "keep: exact bytes", ["Blender"] = "untrusted-project-value"
+    }.ToJsonString());
+    return (new ModStudioLayout(app, app, Environment.ProcessPath!, true), data, stock, runtime);
+}
+
+void LauncherSnapshotContract()
+{
+    var fixture = LauncherInputFixture("snapshot");
+    var path = Path.Combine(fixture.Data, "settings.json");
+    var before = File.ReadAllBytes(path);
+    var stockBefore = File.ReadAllBytes(Path.Combine(fixture.Stock, "Mech3.exe"));
+    var snapshot = LauncherSettingsSnapshot.Load(fixture.Data);
+    Require(snapshot.ActivePacks.Count == 0, "Null ActivePacks was not normalized.");
+    snapshot.ActivePacks.Add("detached");
+    Require(LauncherSettingsSnapshot.Load(fixture.Data).ActivePacks.Count == 0,
+        "Detached settings leaked changes.");
+    var withBom = Encoding.UTF8.GetPreamble().Concat(before).ToArray();
+    File.WriteAllBytes(path, withBom);
+    Require(LauncherSettingsSnapshot.Load(fixture.Data).GamePath == snapshot.GamePath
+        && File.ReadAllBytes(path).SequenceEqual(withBom),
+        "BOM settings did not load unchanged.");
+    var orderedSettings = JsonNode.Parse(before)!.AsObject();
+    orderedSettings["ActivePacks"] = new JsonArray("second", null, "", "second", "first", "  ", "first");
+    File.WriteAllText(path, orderedSettings.ToJsonString());
+    Require(LauncherSettingsSnapshot.Load(fixture.Data).ActivePacks.SequenceEqual(new[] { "second", "first" }),
+        "Detached active-pack cleanup did not retain first-occurrence order.");
+    File.WriteAllBytes(path, before);
+    foreach (var gamePath in new[] { Path.Combine(fixture.Stock, "Mech3.exe"), fixture.Stock + "\\" })
+    {
+        snapshot.GamePath = gamePath;
+        var inputs = LauncherSettingsSnapshot.Resolve(snapshot, fixture.Layout, fixture.Data);
+        Require(inputs.StockRoot == fixture.Stock && inputs.RuntimeExecutable == fixture.Runtime,
+            "Saved executable/directory did not resolve normalized stock and installed runtime.");
+    }
+    foreach (var bad in new[] { "relative", "", Path.Combine(root, "missing-stock") })
+    {
+        snapshot.GamePath = bad;
+        Expect<Exception>(() => LauncherSettingsSnapshot.Resolve(snapshot, fixture.Layout, fixture.Data));
+    }
+    var missing = Path.Combine(root, "snapshot-absent", "data");
+    Expect<IOException>(() => LauncherSettingsSnapshot.Load(missing));
+    Require(!Directory.Exists(Path.Combine(root, "snapshot-absent")), "Missing settings created directories.");
+    foreach (var invalid in new[] { "{", "null", "[]", "{}", "{\"GamePath\":null}",
+        "{\"GamePath\":42}", "{\"GamePath\":\"a\",\"GamePath\":\"b\"}" })
+    {
+        File.WriteAllText(path, invalid);
+        Expect<InvalidDataException>(() => LauncherSettingsSnapshot.Load(fixture.Data));
+        Require(Directory.GetFileSystemEntries(fixture.Data).SequenceEqual(new[] { path }),
+            "Corrupt settings created a backup, migration or directory.");
+        Require(File.ReadAllText(path) == invalid, "Corrupt settings were rewritten.");
+    }
+    File.WriteAllBytes(path, before);
+    var alias = Path.Combine(root, "snapshot-data-link");
+    Require(TryCreateDirLink(alias, fixture.Data, out var linkReason), "Settings junction unavailable: " + linkReason);
+    try { Expect<IOException>(() => LauncherSettingsSnapshot.Load(alias)); }
+    finally { Directory.Delete(alias, recursive: false); }
+    var stockAlias = Path.Combine(root, "snapshot-stock-link");
+    Require(TryCreateDirLink(stockAlias, fixture.Stock, out linkReason), "Stock junction unavailable: " + linkReason);
+    try
+    {
+        snapshot.GamePath = Path.Combine(stockAlias, "Mech3.exe");
+        Expect<IOException>(() => LauncherSettingsSnapshot.Resolve(snapshot, fixture.Layout, fixture.Data));
+    }
+    finally { Directory.Delete(stockAlias, recursive: false); }
+    var runtimeRoot = Path.GetDirectoryName(fixture.Runtime)!;
+    var moved = runtimeRoot + "-original";
+    Directory.Move(runtimeRoot, moved);
+    Require(TryCreateDirLink(runtimeRoot, moved, out linkReason), "Runtime junction unavailable: " + linkReason);
+    try
+    {
+        snapshot.GamePath = fixture.Stock;
+        Expect<IOException>(() => LauncherSettingsSnapshot.Resolve(snapshot, fixture.Layout, fixture.Data));
+    }
+    finally { Directory.Delete(runtimeRoot, recursive: false); Directory.Move(moved, runtimeRoot); }
+    foreach (var linkedFile in new[] { path, Path.Combine(fixture.Stock, "Mech3.exe"),
+        Path.Combine(runtimeRoot, "runtime.json") })
+    {
+        var original = linkedFile + ".original";
+        File.Move(linkedFile, original);
+        try
+        {
+            try { File.CreateSymbolicLink(linkedFile, original); }
+            catch (Exception error) when (error is UnauthorizedAccessException or IOException)
+            {
+                Console.WriteLine("SKIP launcher snapshot file-symlink fixture "
+                    + Path.GetFileName(linkedFile) + ": " + error.Message);
+                continue;
+            }
+            if (linkedFile == path) Expect<IOException>(() => LauncherSettingsSnapshot.Load(fixture.Data));
+            else Expect<IOException>(() => LauncherSettingsSnapshot.Resolve(snapshot, fixture.Layout, fixture.Data));
+        }
+        finally
+        {
+            if (File.Exists(linkedFile)) File.Delete(linkedFile);
+            File.Move(original, linkedFile);
+        }
+    }
+    File.Delete(Path.Combine(runtimeRoot, "runtime.json"));
+    Expect<FileNotFoundException>(() => LauncherSettingsSnapshot.Resolve(snapshot, fixture.Layout, fixture.Data));
+    Require(File.ReadAllBytes(path).SequenceEqual(before)
+        && File.ReadAllBytes(Path.Combine(fixture.Stock, "Mech3.exe")).SequenceEqual(stockBefore),
+        "Input resolution changed settings or stock bytes.");
+}
+
+async Task DevicePathRefusals()
+{
+    var fixture = LauncherInputFixture("device-path-inputs");
+    var export = await ExportFixture("device-path-export");
+    var bridge = new BridgeClient("bridge.py",
+        (_, _, _) => throw new Exception("Device paths must be refused before bridge access."));
+    foreach (var prefix in new[] { @"\\?\", @"\\.\", @"\??\", "//?/", "//./", "/??/" })
+    {
+        var devicePath = prefix + fixture.Stock;
+        var settings = new LauncherSettings { GamePath = fixture.Stock };
+        foreach (var action in new Action[]
+        {
+            () => PackLibrary.RequireOrdinaryPath(devicePath),
+            () => LauncherSettingsSnapshot.Resolve(new LauncherSettings { GamePath = devicePath },
+                fixture.Layout, fixture.Data),
+            () => LauncherSettingsSnapshot.Resolve(settings, fixture.Layout, devicePath),
+            () => LauncherSettingsSnapshot.Load(devicePath),
+            () => LauncherSettingsSnapshot.Resolve(new LauncherSettings
+                { GamePath = fixture.Stock, PackFolder = devicePath },
+                fixture.Layout, fixture.Data),
+            () => new ExportSource(export.Project, export.Runs, ExportTime).Stage(devicePath),
+            () => MechProject.Open(devicePath, fixture.Layout.InstallRoot),
+            () => MechProject.Open(export.Project.Folder, devicePath),
+            () => new InstallAndTest(fixture.Layout, devicePath, bridge)
+        })
+        {
+            try { action(); throw new Exception("Accepted device path: " + devicePath); }
+            catch (IOException error)
+            {
+                Require(error.Message.Contains("ordinary folder path"),
+                    "Device path refusal lost its guidance: " + error.Message);
+            }
+        }
+        var service = new InstallAndTest(fixture.Layout, fixture.Data, bridge,
+            loadInputs: () => new LauncherInputs(settings, devicePath, fixture.Runtime),
+            createInstaller: (_, _) => throw new Exception("Device path created an installer."));
+        try
+        {
+            await service.InstallAsync(new ExportRun("unused", "unused.mw3pack", "unused"));
+            throw new Exception("Accepted device stock path during install.");
+        }
+        catch (IOException error)
+        {
+            Require(error.Message.Contains("ordinary folder path"),
+                "Install device path refusal lost its guidance.");
+        }
+    }
+    Require(!Directory.Exists(Path.Combine(export.Project.Folder, "build",
+        "pack-20261210T1200000000000Z")), "Device path staging created a pack run.");
+}
+
+async Task PackExportContract()
+{
+    foreach (var failure in new[] { "inputs", "staging", "build", "check", "tamper", "build-cancel",
+        "check-cancel", "build-deadline", "check-deadline", "linked-archive", "bad-build-response",
+        "runtime-unavailable", "stock-unavailable", "pre-cancel" })
+    {
+        var fixture = await ExportFixture("chain-" + failure);
+        var inputs = LauncherInputFixture("chain-input-" + failure);
+        var settings = LauncherSettingsSnapshot.Load(inputs.Data);
+        // The export fixture's stock is the admitted stock for both staging and bridge calls.
+        File.Copy(Path.Combine(inputs.Stock, "Mech3.exe"), Path.Combine(fixture.Stock, "Mech3.exe"));
+        settings.GamePath = Path.Combine(fixture.Stock, "Mech3.exe");
+        var before = ExportPreservedBytes(fixture.Project.Folder);
+        var settingsBefore = File.ReadAllBytes(Path.Combine(inputs.Data, "settings.json"));
+        var stockBefore = File.ReadAllBytes(Path.Combine(fixture.Stock, "Mech3.exe"));
+        var phases = new List<string>();
+        var calls = new List<string>();
+        string? mode = null;
+        string? lastArchive = null;
+        string? archiveLink = null;
+        using var cancellation = new CancellationTokenSource();
+        var bridge = new BridgeClient("bridge.py", (arguments, _, token) =>
+        {
+            var command = arguments[3];
+            calls.Add(command);
+            Require(ArgValue(arguments, "--runtime") == inputs.Runtime
+                && ArgValue(arguments, "--install") == fixture.Stock,
+                "Export did not forward current runtime executable and normalized stock directory.");
+            if (mode == command.Replace("-pack", "") + "-cancel")
+            {
+                cancellation.Cancel();
+                return Task.FromCanceled<JsonObject>(token);
+            }
+            if (mode == command.Replace("-pack", "") + "-deadline")
+                return Task.FromException<JsonObject>(new OperationCanceledException());
+            if (mode == command.Replace("-pack", ""))
+                return Task.FromResult(new JsonObject
+                {
+                    ["ok"] = false, ["context"] = command, ["message"] = "protected: failure"
+                });
+            if (command == "build-pack")
+            {
+                var output = ArgValue(arguments, "--output")!;
+                Directory.CreateDirectory(output);
+                lastArchive = Path.Combine(output, "authored.mw3pack");
+                if (mode == "linked-archive")
+                {
+                    var target = Folder("chain-linked-target");
+                    archiveLink = Path.Combine(output, "linked");
+                    Require(TryCreateDirLink(archiveLink, target, out var reason), reason ?? "link failed");
+                    lastArchive = Path.Combine(archiveLink, "authored.mw3pack");
+                }
+                File.WriteAllText(lastArchive, "authored archive bytes");
+                return Task.FromResult(new JsonObject
+                {
+                    ["ok"] = true, ["archive"] = mode == "bad-build-response" ? "relative.mw3pack" : lastArchive
+                });
+            }
+            if (mode == "tamper") File.AppendAllText(lastArchive!, "changed while checking");
+            return Task.FromResult(new JsonObject
+            {
+                ["ok"] = true, ["pack"] = lastArchive, ["message"] = "checked"
+            });
+        });
+        var time = ExportTime();
+        var exports = new PackExports(new ExportSource(fixture.Project, fixture.Runs, () => time),
+            bridge, inputs.Layout, inputs.Data, () =>
+            {
+                if (mode == "inputs") throw new FileNotFoundException("input unavailable");
+                return LauncherSettingsSnapshot.Resolve(settings, inputs.Layout, inputs.Data);
+            });
+        Require(exports.CheckedExport is null, "New export service trusted an old run.");
+        var successful = await exports.ExportAsync(cancellation.Token, phases.Add);
+        Require(exports.CheckedExport == successful && successful.Sha256 == PackExports.HashArchive(successful.Archive)
+            && phases.SequenceEqual(new[] { "Preparing", "Building", "Checking" })
+            && calls.SequenceEqual(new[] { "build-pack", "check-pack" }), "Composed export order/hash failed.");
+        var successfulBytes = File.ReadAllBytes(successful.Archive);
+        time = time.AddSeconds(1);
+        calls.Clear();
+        mode = failure;
+        if (mode == "runtime-unavailable") File.Delete(Path.Combine(Path.GetDirectoryName(inputs.Runtime)!, "runtime.json"));
+        if (mode == "stock-unavailable") File.Delete(Path.Combine(fixture.Stock, "Mech3.exe"));
+        if (mode == "pre-cancel") cancellation.Cancel();
+        if (mode == "staging") File.WriteAllText(Path.Combine(fixture.Project.Folder, "source", "payload", "pack.json"), "{}");
+        try { await exports.ExportAsync(cancellation.Token); throw new Exception("Failed export was accepted: " + mode); }
+        catch (Exception error) when (error is IOException or InvalidDataException or OperationCanceledException or TimeoutException)
+        {
+            if (mode.EndsWith("-cancel")) Require(error is OperationCanceledException, "Cancellation became timeout.");
+            if (mode.EndsWith("-deadline")) Require(error is TimeoutException, "Deadline became cancellation.");
+            if (mode is "build" or "check") Require(error.Message.Contains("protected: failure"), "Failure message lost.");
+        }
+        finally { if (archiveLink is not null) Directory.Delete(archiveLink, recursive: false); }
+        Require(exports.CheckedExport is null, "A failed export retained install-ready success: " + mode);
+        Require(File.ReadAllBytes(successful.Archive).SequenceEqual(successfulBytes), "Retry changed earlier archive bytes.");
+        var beforeStaging = mode is "inputs" or "runtime-unavailable" or "stock-unavailable" or "pre-cancel";
+        Require(calls.Count == (beforeStaging || mode == "staging" ? 0 : mode.StartsWith("check") || mode == "tamper" ? 2 : 1),
+            "A failed step did not stop the chain: " + mode);
+        var expectedRuns = beforeStaging ? 2 : 3; // Includes the pre-existing pack-previous fixture.
+        Require(Directory.GetDirectories(Path.Combine(fixture.Project.Folder, "build"), "pack-*").Length == expectedRuns,
+            "Failed export runs were pruned or created before input admission.");
+        if (mode == "stock-unavailable") File.WriteAllBytes(Path.Combine(fixture.Stock, "Mech3.exe"), stockBefore);
+        Require(File.ReadAllBytes(Path.Combine(inputs.Data, "settings.json")).SequenceEqual(settingsBefore)
+            && File.ReadAllBytes(Path.Combine(fixture.Stock, "Mech3.exe")).SequenceEqual(stockBefore),
+            "Export modified launcher settings or stock bytes.");
+        if (mode != "staging")
+        {
+            // Compare the authored files and documents; pack runs are intentionally retained.
+            foreach (var entry in before.Where(entry => !entry.Key.StartsWith("build")))
+            {
+                var path = Path.Combine(fixture.Project.Folder, entry.Key);
+                Require((Directory.Exists(path) ? "directory" : Sha256Hex(File.ReadAllBytes(path))) == entry.Value,
+                    "Export changed authored bytes: " + entry.Key);
+            }
+        }
+    }
+}
+
+ExportRun StudioCheckedArchive(string directory, string id = "studio-authored")
+{
+    Directory.CreateDirectory(directory);
+    var archive = Path.Combine(directory, id + ".mw3pack");
+    // CI builds into a temp folder outside the checkout, so the app folder may not sit under
+    // the repository. The checks run from the repository root, so find it from there.
+    var layout = ModStudioLayout.Discover(Directory.GetCurrentDirectory(), () => Environment.ProcessPath);
+    var fixture = Path.Combine(layout.InstallRoot, "tests", "fixtures", "packs", "valid", "gameplay-and-visuals");
+    ZipFile.CreateFromDirectory(fixture, archive);
+    using (var zip = ZipFile.Open(archive, ZipArchiveMode.Update))
+    {
+        var original = zip.GetEntry("pack.json")!;
+        JsonObject manifest;
+        using (var reader = new StreamReader(original.Open()))
+            manifest = JsonNode.Parse(reader.ReadToEnd())!.AsObject();
+        original.Delete();
+        manifest["id"] = id;
+        manifest["name"] = "Authored Studio fixture";
+        using var writer = new StreamWriter(zip.CreateEntry("pack.json").Open());
+        writer.Write(manifest.ToJsonString());
+    }
+    return new ExportRun(directory, archive, PackExports.HashArchive(archive));
+}
+
+BridgeClient StudioChecker(Action<IReadOnlyList<string>, CancellationToken>? inspect = null) =>
+    new("studio-bridge.py", (arguments, timeout, token) =>
+    {
+        Require(arguments.Take(4).SequenceEqual(new[] { "-I", "-B", "studio-bridge.py", "check-pack" })
+            && timeout == BridgeClient.CheckTimeout, "Install admission did not rerun isolated checking.");
+        inspect?.Invoke(arguments, token);
+        return Task.FromResult(new JsonObject
+        {
+            ["ok"] = true, ["pack"] = ArgValue(arguments, "--pack"), ["message"] = "checked authored fixture"
+        });
+    });
+
+async Task InstallAdmissionRefusals()
+{
+    foreach (var refusal in new[] { "missing-settings", "runtime", "stock", "library", "data-inside-stock",
+        "stock-inside-data", "mods-inside-stock", "stock-inside-mods", "data-link", "mods-link", "modular",
+        "running", "tamper-before", "tamper-during", "check-failure", "check-cancel", "pre-cancel" })
+    {
+        var fixture = LauncherInputFixture("admission-" + refusal);
+        var settings = LauncherSettingsSnapshot.Load(fixture.Data);
+        var data = fixture.Data;
+        var stock = fixture.Stock;
+        var export = StudioCheckedArchive(Folder("admission-export-" + refusal));
+        string? link = null;
+        if (refusal == "library") settings.PackFolder = Path.Combine(root, "missing-library");
+        if (refusal == "data-inside-stock") data = Path.Combine(stock, "studio-data");
+        if (refusal == "stock-inside-data") data = Path.GetDirectoryName(stock)!;
+        if (refusal == "mods-inside-stock") settings.PackFolder = stock;
+        if (refusal == "stock-inside-mods")
+        {
+            settings.PackFolder = Folder("admission-parent-library");
+            var destination = Path.Combine(settings.PackFolder, "mods", "stock");
+            Directory.CreateDirectory(Path.GetDirectoryName(destination)!);
+            Directory.Move(stock, destination);
+            stock = destination;
+            settings.GamePath = Path.Combine(stock, "Mech3.exe");
+        }
+        if (refusal == "data-link")
+        {
+            data = Path.Combine(root, "admission-linked-data");
+            Require(TryCreateDirLink(data, fixture.Data, out var reason), "Data junction unavailable: " + reason);
+            link = data;
+        }
+        if (refusal == "mods-link")
+        {
+            settings.PackFolder = Folder("admission-linked-library");
+            link = Path.Combine(settings.PackFolder, "mods");
+            Require(TryCreateDirLink(link, Folder("admission-mods-target"), out var reason), "Mods junction unavailable: " + reason);
+        }
+        if (refusal == "modular") settings.ModularContentProfile = "authored-modular-profile";
+        if (refusal == "tamper-before") File.AppendAllText(export.Archive, "tampered");
+        if (refusal == "missing-settings") File.Delete(Path.Combine(fixture.Data, "settings.json"));
+        if (refusal == "runtime") File.Delete(Path.Combine(Path.GetDirectoryName(fixture.Runtime)!, "runtime.json"));
+        if (refusal == "stock") File.Delete(Path.Combine(stock, "Mech3.exe"));
+        var settingsPath = Path.Combine(fixture.Data, "settings.json");
+        var settingsBytes = File.Exists(settingsPath) ? File.ReadAllBytes(settingsPath) : null;
+        var stockPath = Path.Combine(stock, "Mech3.exe");
+        var stockBytes = File.Exists(stockPath) ? File.ReadAllBytes(stockPath) : null;
+        // Top-level inventories catch mods, coordination, sessions and profile roots without
+        // traversing any deliberately linked folder in these fixtures.
+        var watched = new[] { data, settings.PackFolder }.Where(path => !string.IsNullOrWhiteSpace(path)
+            && Directory.Exists(path)).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+        var before = watched.ToDictionary(path => path,
+            path => Directory.GetFileSystemEntries(path).Order(StringComparer.Ordinal).ToArray());
+        int factories = 0;
+        int checkerCalls = 0;
+        using var cancellation = new CancellationTokenSource();
+        if (refusal == "pre-cancel") cancellation.Cancel();
+        var checker = StudioChecker((_, _) =>
+        {
+            checkerCalls++;
+            if (refusal == "tamper-during") File.AppendAllText(export.Archive, "changed while checking");
+            if (refusal == "check-failure") throw new BridgeException("checker", "protected: checker refused");
+            if (refusal == "check-cancel") cancellation.Cancel();
+        });
+        var service = new InstallAndTest(fixture.Layout, data, checker,
+            loadInputs: () => refusal == "missing-settings"
+                ? LauncherSettingsSnapshot.Resolve(fixture.Layout, fixture.Data)
+                : LauncherSettingsSnapshot.Resolve(settings, fixture.Layout, fixture.Data),
+            runningGames: () => refusal == "running" ? new[] { 701, 702 } : Array.Empty<int>(),
+            createInstaller: (_, _) => { factories++; throw new Exception("Refused admission constructed an installer."); });
+        try
+        {
+            await service.InstallAsync(export, cancellation: cancellation.Token);
+            throw new Exception("Unsafe install admission succeeded: " + refusal);
+        }
+        catch (Exception error) when (error is IOException or InvalidDataException
+            or InvalidOperationException or OperationCanceledException)
+        {
+            if (refusal == "modular") Require(error.Message == NativeGameRunner.ModularExtraArgumentsRefusal,
+                "Studio did not preserve the runner's exact modular profile refusal.");
+            if (refusal == "running") Require(error is GameAlreadyRunningException
+                && error.Message == new GameAlreadyRunningException(new[] { 701, 702 }).Message,
+                "Studio did not preserve the exact running-game refusal.");
+        }
+        finally { if (link is not null) Directory.Delete(link, recursive: false); }
+        Require(factories == 0, "Refusal created pack storage: " + refusal);
+        Require(checkerCalls == (refusal is "tamper-during" or "check-failure" or "check-cancel" ? 1 : 0),
+            "A refused guard did not stop before subsequent checking: " + refusal);
+        foreach (var path in watched)
+        {
+            var expected = before[path].Where(entry => entry != link).ToArray();
+            if (path == link) continue;
+            Require(Directory.GetFileSystemEntries(path).Order(StringComparer.Ordinal).SequenceEqual(expected),
+                "Install refusal created storage, a probe or a lock: " + refusal);
+        }
+        Require(settingsBytes is null || File.ReadAllBytes(settingsPath).SequenceEqual(settingsBytes), "Refusal rewrote settings.");
+        Require(stockBytes is null || File.ReadAllBytes(stockPath).SequenceEqual(stockBytes), "Refusal changed stock bytes.");
+    }
+}
+
+async Task RealStudioInstallation()
+{
+    foreach (var custom in new[] { false, true })
+    {
+        var fixture = LauncherInputFixture("real-install-" + custom);
+        var settingsPath = Path.Combine(fixture.Data, "settings.json");
+        var settings = JsonNode.Parse(File.ReadAllText(settingsPath))!.AsObject();
+        var library = custom ? Folder("real-install-library") : fixture.Data;
+        settings["PackFolder"] = custom ? library : "";
+        settings["ActivePacks"] = new JsonArray("studio-authored", "studio-authored", "", null, "   ");
+        File.WriteAllText(settingsPath, settings.ToJsonString());
+        var settingsBefore = File.ReadAllBytes(settingsPath);
+        var stockBefore = File.ReadAllBytes(Path.Combine(fixture.Stock, "Mech3.exe"));
+        var export = StudioCheckedArchive(Folder("real-install-export-" + custom));
+        byte[] authoredMesh;
+        using (var zip = ZipFile.OpenRead(export.Archive))
+        using (var stream = zip.GetEntry("visuals/thor_close.bwmesh")!.Open())
+        using (var bytes = new MemoryStream())
+        {
+            stream.CopyTo(bytes);
+            authoredMesh = bytes.ToArray();
+        }
+        var progress = new StudioProgress();
+        var process = new StudioProcess();
+        var completion = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var checker = StudioChecker((arguments, _) => Require(ArgValue(arguments, "--runtime") == fixture.Runtime
+            && ArgValue(arguments, "--install") == fixture.Stock, "Install checker lost current runtime or normalized stock."));
+        var service = new InstallAndTest(fixture.Layout, fixture.Data, checker,
+            runningGames: () => Array.Empty<int>(),
+            // The owner may be playing MW3. Suppress only this test fixture's global
+            // game-presence probe; the real PackManager transaction still handles authored bytes.
+            createInstaller: (data, resolvedLibrary) => new StudioRealInstaller(new PackManager(data,
+                entryTicks: new PackEntryTicks(data, gameIsRunning: () => false), packLibraryRoot: resolvedLibrary)),
+            launch: (saved, directories, _, arguments) =>
+            {
+                Require(saved.ActivePacks.SequenceEqual(new[] { "studio-authored" }), "Snapshot retained duplicate or blank IDs.");
+                Require(arguments.SequenceEqual(new[] { "--open-ia" }), "Studio did not request Instant Action.");
+                Require(directories.SequenceEqual(new[] { Path.Combine(library, "mods", "studio-authored") }),
+                    "Session launch did not use the installed pack from the resolved library.");
+                return new StudioLaunch(process, completion.Task);
+            });
+        var result = await service.InstallAsync(export, progress);
+        Require(result.Launched && result.InstalledPack.DirectoryPath == Path.Combine(library, "mods", "studio-authored")
+            && result.InstalledPack.SchemaVersion == 3
+            && File.ReadAllBytes(Path.Combine(result.InstalledPack.DirectoryPath, "visuals", "thor_close.bwmesh")).SequenceEqual(authoredMesh),
+            "Production PackManager did not install the authored pack in the resolved library.");
+        Require(progress.Values.Any(value => value.IsComplete), "Real installation did not report completed progress.");
+        Require(result.Message.Contains(result.InstalledPack.DirectoryPath)
+            && result.Message.Contains("Refresh or restart"), "Install result omitted location or launcher refresh advice.");
+        Require(process.DisposeCount == 0, "A live observed process was disposed immediately after launch.");
+        completion.SetResult(0);
+        await result.SessionObservation!;
+        Require(process.DisposeCount == 1, "Real installation launch process was not disposed exactly once.");
+        Require(File.ReadAllBytes(settingsPath).SequenceEqual(settingsBefore)
+            && File.ReadAllBytes(Path.Combine(fixture.Stock, "Mech3.exe")).SequenceEqual(stockBefore),
+            "Real installation changed saved pack order/settings or stock bytes.");
+        if (custom) Require(!Directory.Exists(Path.Combine(fixture.Data, "mods")), "Custom library install fell back to data mods.");
+    }
+}
+
+async Task InstallTransactionContract()
+{
+    foreach (var mode in new[] { "success", "cancel-during-install", "install-failure", "launch-failure", "running-race", "cancel-before-launch" })
+    {
+        var fixture = LauncherInputFixture("transaction-" + mode);
+        var settings = LauncherSettingsSnapshot.Load(fixture.Data);
+        settings.ActivePacks = new List<string> { "first", null!, "", "first", "new", "last", "new", "   " };
+        var savedOrder = settings.ActivePacks.ToArray();
+        var export = StudioCheckedArchive(Folder("transaction-export-" + mode));
+        var installed = new PackManifest { Id = "new", DirectoryPath = Path.Combine(fixture.Data, "mods", "new") };
+        typeof(PackManifest).GetProperty(nameof(PackManifest.DefaultTickWarnings))!.SetValue(installed,
+            new[] { new PackEntryWarning("authored-entry", "default tick warning") });
+        var events = new List<string>();
+        var logs = new List<string>();
+        var transaction = new TaskCompletionSource<PackManifest>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var process = new StudioProcess();
+        int runningChecks = 0;
+        using var cancellation = new CancellationTokenSource();
+        var installer = new StudioInstaller
+        {
+            Directories = new[] { Path.Combine(fixture.Data, "mods", "first"), installed.DirectoryPath,
+                Path.Combine(fixture.Data, "mods", "last"), installed.DirectoryPath.ToUpperInvariant() },
+            RefreshAction = ids =>
+            {
+                events.Add("refresh");
+                Require(ids.SequenceEqual(new[] { "first", "new", "last" }), "Refresh lost first-occurrence pack order.");
+                ids.Add("installer-local-edit");
+            },
+            InstallAction = (_, _) => { events.Add("install"); return transaction.Task; }
+        };
+        var service = new InstallAndTest(fixture.Layout, fixture.Data, StudioChecker((_, _) => events.Add("check")),
+            loadInputs: () => LauncherSettingsSnapshot.Resolve(settings, fixture.Layout, fixture.Data),
+            runningGames: () =>
+            {
+                runningChecks++;
+                if (runningChecks == 2 && mode == "cancel-before-launch") cancellation.Cancel();
+                return runningChecks == 2 && mode == "running-race" ? new[] { 909 } : Array.Empty<int>();
+            },
+            createInstaller: (data, library) =>
+            {
+                events.Add("factory");
+                Require(data == fixture.Data && library == fixture.Data, "Factory confused application and data/library roots.");
+                return installer;
+            },
+            launch: (_, directories, _, arguments) =>
+            {
+                events.Add("launch");
+                if (mode == "launch-failure") throw new IOException("protected launch failure");
+                Require(arguments.SequenceEqual(new[] { "--open-ia" })
+                    && directories.SequenceEqual(new[] { installer.Directories[0], installer.Directories[2], installed.DirectoryPath }),
+                    "Session-local pack list did not append the new pack exactly once in order.");
+                return new StudioLaunch(process, Task.FromResult(0));
+            });
+        var pending = service.InstallAsync(export, log: logs.Add, cancellation: cancellation.Token);
+        Require(events.SequenceEqual(new[] { "check", "factory", "refresh", "install" }) && !pending.IsCompleted,
+            "Install did not await its non-cancellable transaction after admission.");
+        if (mode == "cancel-during-install")
+        {
+            cancellation.Cancel();
+            Require(!pending.IsCompleted, "Cancellation abandoned the installation transaction.");
+        }
+        if (mode == "install-failure")
+        {
+            transaction.SetException(new IOException("protected install failure"));
+            await ExpectAsync<IOException>(() => pending);
+            Require(!events.Contains("launch"), "Failed installation launched the game.");
+            process.Dispose();
+            continue;
+        }
+        transaction.SetResult(installed);
+        var result = await pending;
+        Require(result.InstalledPack == installed && result.Warnings.Single().Reason == "default tick warning"
+            && logs.Any(line => line.Contains("default tick warning")), "Install warnings were not surfaced.");
+        Require(settings.ActivePacks.SequenceEqual(savedOrder), "Install reordered or rewrote the snapshot's active pack list.");
+        if (mode is "cancel-during-install" or "cancel-before-launch")
+        {
+            Require(result.Cancelled && !result.Launched && !events.Contains("launch")
+                && result.Message.Contains("Installation completed"), "Deferred cancellation lost installed success or launched.");
+            process.Dispose();
+        }
+        else if (mode is "launch-failure" or "running-race")
+        {
+            var expected = mode == "launch-failure" ? "protected launch failure"
+                : new GameAlreadyRunningException(new[] { 909 }).Message;
+            Require(!result.Launched && result.LaunchFailure == expected
+                && result.Message.Contains("Pack installed; launch failed"), "Partial launch failure lost installed result or exact error.");
+            process.Dispose();
+        }
+        else
+        {
+            Require(result.Launched && !result.Cancelled && result.LaunchFailure is null, "Successful installation did not launch.");
+            await result.SessionObservation!;
+            Require(process.DisposeCount == 1, "Completed session was not disposed exactly once.");
+        }
+    }
+}
+
+async Task StudioSessionObservation()
+{
+    foreach (var mode in new[] { "delayed", "faulted", "fallback", "fallback-faulted", "closed-log" })
+    {
+        var fixture = LauncherInputFixture("observation-" + mode);
+        var export = StudioCheckedArchive(Folder("observation-export-" + mode));
+        var installed = new PackManifest { Id = "observed", DirectoryPath = Path.Combine(fixture.Data, "mods", "observed") };
+        var process = new StudioProcess();
+        var completion = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var fallback = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
+        int fallbackCalls = 0;
+        var logs = new List<string>();
+        using var cancellation = new CancellationTokenSource();
+        var service = new InstallAndTest(fixture.Layout, fixture.Data, StudioChecker(),
+            runningGames: () => Array.Empty<int>(),
+            createInstaller: (_, _) => new StudioInstaller { InstallAction = (_, _) => Task.FromResult(installed) },
+            launch: (_, _, _, _) => new StudioLaunch(process, mode.StartsWith("fallback") ? null : completion.Task),
+            waitForCompletion: observed =>
+            {
+                Require(ReferenceEquals(observed, process), "Fallback waited for another process.");
+                fallbackCalls++;
+                return fallback.Task;
+            });
+        Action<string> log = mode == "closed-log" ? _ => throw new ObjectDisposedException("closed window") : logs.Add;
+        var result = await service.InstallAsync(export, log: log, cancellation: cancellation.Token);
+        cancellation.Cancel();
+        Require(result.Launched && !result.SessionObservation!.IsCompleted && process.DisposeCount == 0,
+            "UI cancellation stopped observation or disposed a running process.");
+        if (mode.StartsWith("fallback"))
+        {
+            Require(fallbackCalls == 1, "Missing session task did not use the launcher process-wait fallback exactly once.");
+            if (mode == "fallback-faulted") fallback.SetException(new IOException("protected fallback fault"));
+            else fallback.SetResult(0);
+        }
+        else
+        {
+            Require(fallbackCalls == 0, "Captured session completion incorrectly used process fallback.");
+            if (mode is "faulted" or "closed-log") completion.SetException(new IOException("protected session fault"));
+            else completion.SetResult(0);
+        }
+        await result.SessionObservation!;
+        Require(process.DisposeCount == 1, "Session observation did not dispose the returned Process exactly once.");
+        if (mode.Contains("faulted")) Require(logs.Any(line => line.Contains("Could not read game exit status")),
+            "Faulted observation was not caught and logged.");
     }
 }
 
@@ -2062,4 +3509,40 @@ internal static class NativeJunctions
             return false;
         }
     }
+}
+
+
+internal sealed class StudioInstaller : IStudioPackInstaller
+{
+    public IReadOnlyList<string> Directories { get; set; } = Array.Empty<string>();
+    public Action<List<string>> RefreshAction { get; set; } = _ => { };
+    public Func<string, IProgress<PackInstallProgress>?, Task<PackManifest>> InstallAction { get; set; } =
+        (_, _) => throw new Exception("Unexpected installation.");
+    public void Refresh(List<string> activePacks) => RefreshAction(activePacks);
+    public IReadOnlyList<string> ActiveDirectories => Directories;
+    public Task<PackManifest> InstallAsync(string archive, IProgress<PackInstallProgress>? progress) => InstallAction(archive, progress);
+}
+
+internal sealed class StudioProcess : Process
+{
+    public int DisposeCount { get; private set; }
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing) DisposeCount++;
+        base.Dispose(disposing);
+    }
+}
+
+internal sealed class StudioProgress : IProgress<PackInstallProgress>
+{
+    public List<PackInstallProgress> Values { get; } = new();
+    public void Report(PackInstallProgress value) => Values.Add(value);
+}
+
+internal sealed class StudioRealInstaller(PackManager manager) : IStudioPackInstaller
+{
+    public void Refresh(List<string> activePacks) => manager.RefreshPacks(activePacks);
+    public IReadOnlyList<string> ActiveDirectories => manager.GetActivePackDirectories();
+    public Task<PackManifest> InstallAsync(string archive, IProgress<PackInstallProgress>? progress) =>
+        manager.InstallPackAsync(archive, progress);
 }

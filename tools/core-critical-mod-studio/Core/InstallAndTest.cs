@@ -1,0 +1,181 @@
+using System.Diagnostics;
+using System.IO;
+using MW3RemasterLauncher.Core;
+
+namespace CoreCriticalModStudio.Core;
+
+/// <summary>The admitted install transaction; implementations must finish even if the UI cancels.</summary>
+public interface IStudioPackInstaller
+{
+    void Refresh(List<string> activePacks);
+    IReadOnlyList<string> ActiveDirectories { get; }
+    Task<PackManifest> InstallAsync(string archive, IProgress<PackInstallProgress>? progress);
+}
+
+public sealed record StudioLaunch(Process Process, Task<int>? SessionCompletion);
+
+public sealed record InstallAndTestResult(PackManifest InstalledPack, bool Launched,
+    bool Cancelled, string Message, string? LaunchFailure, Task? SessionObservation)
+{
+    public IReadOnlyList<PackEntryWarning> Warnings => InstalledPack.DefaultTickWarnings;
+}
+
+/// <summary>
+/// Admits a checked export before creating launcher storage, then installs and starts Instant Action.
+/// Settings stay detached. Once started, session observation owns the process independently of UI cancellation.
+/// </summary>
+public sealed class InstallAndTest
+{
+    private readonly string dataRoot;
+    private readonly BridgeClient bridge;
+    private readonly Func<LauncherInputs> loadInputs;
+    private readonly Func<IReadOnlyList<int>> runningGames;
+    private readonly Func<string, string, IStudioPackInstaller> createInstaller;
+    private readonly Func<LauncherSettings, IReadOnlyList<string>, Action<string>?,
+        IReadOnlyList<string>, StudioLaunch> launch;
+    private readonly Func<Process, Task<int>> waitForCompletion;
+
+    public InstallAndTest(ModStudioLayout layout, string dataRoot, BridgeClient bridge,
+        Func<LauncherInputs>? loadInputs = null,
+        Func<IReadOnlyList<int>>? runningGames = null,
+        Func<string, string, IStudioPackInstaller>? createInstaller = null,
+        Func<LauncherSettings, IReadOnlyList<string>, Action<string>?, IReadOnlyList<string>, StudioLaunch>? launch = null,
+        Func<Process, Task<int>>? waitForCompletion = null)
+    {
+        PackLibrary.RequireOrdinaryPath(dataRoot);
+        if (!Path.IsPathFullyQualified(dataRoot))
+            throw new ArgumentException("The launcher data root must be an absolute path.", nameof(dataRoot));
+        this.dataRoot = Path.TrimEndingDirectorySeparator(Path.GetFullPath(dataRoot));
+        PackLibrary.RequireOrdinaryPath(this.dataRoot);
+        this.bridge = bridge;
+        this.loadInputs = loadInputs ?? (() => LauncherSettingsSnapshot.Resolve(layout, this.dataRoot));
+        this.runningGames = runningGames ?? (() => NativeGameRunner.RunningGamesOrNone(this.dataRoot, null));
+        this.createInstaller = createInstaller ?? ((data, library) =>
+            new LauncherPackInstaller(new PackManager(data, packLibraryRoot: library)));
+        this.launch = launch ?? ((settings, directories, log, arguments) =>
+        {
+            var runner = new NativeGameRunner(layout.InstallRoot, this.dataRoot);
+            var process = runner.Launch(settings, directories, log, extraArguments: arguments);
+            return new StudioLaunch(process, runner.LastSessionCompletion);
+        });
+        this.waitForCompletion = waitForCompletion ?? GameRunner.WaitForCompletionAsync;
+    }
+
+    public async Task<InstallAndTestResult> InstallAsync(ExportRun export,
+        IProgress<PackInstallProgress>? progress = null, Action<string>? log = null,
+        CancellationToken cancellation = default)
+    {
+        cancellation.ThrowIfCancellationRequested();
+        var inputs = loadInputs();
+        var settings = inputs.Settings;
+        var library = PackLibrary.Resolve(settings, dataRoot);
+        if (!library.IsAvailable)
+            throw new IOException("The pack folder is not available. Choose a folder on the MODS & PACKS tab.");
+        RequireWritableRootOutsideStock(dataRoot, inputs.StockRoot);
+        RequireWritableRootOutsideStock(PackLibrary.ModsRoot(library.Root, GameCatalog.Mw3), inputs.StockRoot);
+        if (!string.IsNullOrWhiteSpace(settings.ModularContentProfile))
+            throw new InvalidOperationException(NativeGameRunner.ModularExtraArgumentsRefusal);
+        RequireGameClosed();
+        RequireCheckedBytes(export);
+        await bridge.CheckPackAsync(export.Archive, inputs.RuntimeExecutable, inputs.StockRoot, cancellation);
+        RequireCheckedBytes(export);
+        cancellation.ThrowIfCancellationRequested();
+
+        // Both construction and Refresh create coordination/storage files. They belong strictly
+        // after the read-only guards and final cancellation check.
+        var installer = createInstaller(dataRoot, library.Root);
+        var activePacks = (settings.ActivePacks ?? new()).Where(id => !string.IsNullOrWhiteSpace(id))
+            .Distinct(StringComparer.Ordinal).ToList();
+        installer.Refresh(new List<string>(activePacks));
+        var activeDirectories = installer.ActiveDirectories.ToArray();
+        cancellation.ThrowIfCancellationRequested();
+        var installed = await installer.InstallAsync(export.Archive, progress);
+        foreach (var warning in installed.DefaultTickWarnings)
+            Log(log, warning.EntryId + ": " + warning.Reason);
+        var installedMessage = "Pack installed at " + installed.DirectoryPath
+            + ". Refresh or restart the launcher to list it.";
+        if (cancellation.IsCancellationRequested)
+            return new InstallAndTestResult(installed, false, true,
+                installedMessage + " Installation completed; launch cancelled.", null, null);
+
+        try
+        {
+            RequireGameClosed();
+            if (cancellation.IsCancellationRequested)
+                return new InstallAndTestResult(installed, false, true,
+                    installedMessage + " Installation completed; launch cancelled.", null, null);
+            var installedDirectory = Path.GetFullPath(installed.DirectoryPath);
+            var directories = activeDirectories.Where(directory => !Path.GetFullPath(directory)
+                .Equals(installedDirectory, StringComparison.OrdinalIgnoreCase)).ToList();
+            directories.Add(installed.DirectoryPath);
+            var started = launch(settings, directories, log, ["--open-ia"]);
+            // Capture completion at launch, before a later launch could replace a runner's property.
+            var observation = ObserveSessionAsync(started, log);
+            return new InstallAndTestResult(installed, true, false, installedMessage,
+                null, observation);
+        }
+        catch (OperationCanceledException) when (cancellation.IsCancellationRequested)
+        {
+            return new InstallAndTestResult(installed, false, true,
+                installedMessage + " Installation completed; launch cancelled.", null, null);
+        }
+        catch (Exception error)
+        {
+            Log(log, "Pack installed; launch failed. " + error.Message);
+            return new InstallAndTestResult(installed, false, false,
+                installedMessage + " Pack installed; launch failed. " + error.Message,
+                error.Message, null);
+        }
+    }
+
+    private void RequireGameClosed()
+    {
+        var running = runningGames();
+        if (running.Count > 0) throw new GameAlreadyRunningException(running);
+    }
+
+    private static void RequireCheckedBytes(ExportRun export)
+    {
+        if (!PackExports.HashArchive(export.Archive).Equals(export.Sha256, StringComparison.OrdinalIgnoreCase))
+            throw new InvalidDataException("The checked pack changed. Export again before installing.");
+    }
+
+    private static void RequireWritableRootOutsideStock(string writable, string stock)
+    {
+        PackLibrary.RequireOrdinaryPath(writable);
+        PackLibrary.RequireOrdinaryPath(stock);
+        var root = Path.TrimEndingDirectorySeparator(Path.GetFullPath(writable));
+        var stockRoot = Path.TrimEndingDirectorySeparator(Path.GetFullPath(stock));
+        PackLibrary.RequireOrdinaryPath(root);
+        PackLibrary.RequireOrdinaryPath(stockRoot);
+        ExportSource.RequireUnlinkedPath(root, allowMissing: true);
+        ExportSource.RequireUnlinkedPath(stockRoot);
+        if (PackLibrary.IsAtOrInside(root, stockRoot) || PackLibrary.IsAtOrInside(stockRoot, root))
+            throw new IOException("The launcher data or pack storage folder overlaps the stock installation.");
+    }
+
+    private async Task ObserveSessionAsync(StudioLaunch started, Action<string>? log)
+    {
+        try
+        {
+            if (started.SessionCompletion is not null) await started.SessionCompletion.ConfigureAwait(false);
+            else await waitForCompletion(started.Process).ConfigureAwait(false);
+        }
+        catch (Exception error) { Log(log, "Could not read game exit status: " + error.Message); }
+        finally { started.Process.Dispose(); }
+    }
+
+    private static void Log(Action<string>? log, string message)
+    {
+        try { log?.Invoke(message); }
+        catch (Exception error) { Debug.WriteLine("Studio log callback failed: " + error.Message); }
+    }
+
+    private sealed class LauncherPackInstaller(PackManager manager) : IStudioPackInstaller
+    {
+        public void Refresh(List<string> activePacks) => manager.RefreshPacks(activePacks);
+        public IReadOnlyList<string> ActiveDirectories => manager.GetActivePackDirectories();
+        public Task<PackManifest> InstallAsync(string archive, IProgress<PackInstallProgress>? progress) =>
+            manager.InstallPackAsync(archive, progress);
+    }
+}
