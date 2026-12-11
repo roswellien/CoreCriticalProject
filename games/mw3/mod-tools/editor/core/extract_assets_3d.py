@@ -150,43 +150,6 @@ def extract_gamez_node(nodes, models, root_idx, ignore=None):
     return {"vertices": all_verts, "faces": all_faces}
 
 
-def extract_welded_terrain(nodes, models):
-    """Extract and weld authentic in-game terrain mesh from GameZ nodes."""
-    all_verts = []
-    all_faces = []
-    vert_map = {}
-    terrain_nodes = [n for n in nodes if n.get("flags", {}).get("terrain") and n.get("model_index", -1) >= 0]
-
-    for n in terrain_nodes:
-        mi = n["model_index"]
-        m = models[mi]
-        tr = n.get("data", {}).get("Object3d", {}).get("transform", {})
-        t = {"x": 0, "y": 0, "z": 0}
-        if isinstance(tr, dict) and "RotateTranslateScale" in tr:
-            t = tr["RotateTranslateScale"]["translate"]
-
-        local_to_global = []
-        for v in m.get("vertices", []):
-            gx = round(v["x"] + t["x"], 1)
-            gy = round(v["y"] + t["y"], 1)
-            gz = round(v["z"] + t["z"], 1)
-            key = (gx, gy, gz)
-            if key not in vert_map:
-                vert_map[key] = len(all_verts)
-                all_verts.append([gx, gy, gz])
-            local_to_global.append(vert_map[key])
-
-        for p in m.get("polygons", []):
-            idx_list = p.get("vertex_indices", [])
-            if len(idx_list) == 3:
-                all_faces.append([local_to_global[idx_list[0]], local_to_global[idx_list[1]], local_to_global[idx_list[2]]])
-            elif len(idx_list) == 4:
-                all_faces.append([local_to_global[idx_list[0]], local_to_global[idx_list[1]], local_to_global[idx_list[2]]])
-                all_faces.append([local_to_global[idx_list[0]], local_to_global[idx_list[2]], local_to_global[idx_list[3]]])
-
-    return {"vertices": all_verts, "faces": all_faces}
-
-
 def extract_mech_data(data):
     """Flatten a static MechLib scene and lift its lowest point to preview ground.
 
@@ -243,6 +206,29 @@ def extract_mech_data(data):
     return {"vertices": all_verts, "faces": all_faces}
 
 
+def polygon_triangles(corners, is_strip):
+    """Split one GameZ polygon into triangles, as lists of its vertex indices.
+
+    MW3 polygons can have any number of corners (C1 terrain has up to seven), so every
+    polygon is split, not only triangles and quads. An ordinary polygon becomes a fan from
+    its first corner, which assumes it is convex, as the game's own inside test does.
+
+    A polygon flagged as a strip uses the order the game's ground query reads it in.
+    Triangle k takes corners k-2, (k-1)|1 and k&~1, which flips the winding every other
+    triangle so all face one way. Fewer than three corners give no triangles.
+
+    sub_0054C5F0: tests a model's polygons, splitting strips this way (confirmed; evidence:
+    its strip loop in Ghidra 12.1.4, docs/terrain-ground-query-findings-2026-12-11.md).
+    """
+    triangles = []
+    for k in range(2, len(corners)):
+        if is_strip:
+            triangles.append([corners[k - 2], corners[(k - 1) | 1], corners[k & ~1]])
+        else:
+            triangles.append([corners[0], corners[k - 1], corners[k]])
+    return triangles
+
+
 def extract_welded_terrain(nodes, models):
     """Extract and weld authentic in-game terrain mesh from GameZ nodes."""
     all_verts = []
@@ -270,12 +256,10 @@ def extract_welded_terrain(nodes, models):
             local_to_global.append(vert_map[key])
 
         for p in m.get("polygons", []):
-            idx_list = p.get("vertex_indices", [])
-            if len(idx_list) == 3:
-                all_faces.append([local_to_global[idx_list[0]], local_to_global[idx_list[1]], local_to_global[idx_list[2]]])
-            elif len(idx_list) == 4:
-                all_faces.append([local_to_global[idx_list[0]], local_to_global[idx_list[1]], local_to_global[idx_list[2]]])
-                all_faces.append([local_to_global[idx_list[0]], local_to_global[idx_list[2]], local_to_global[idx_list[3]]])
+            corners = p.get("vertex_indices", [])
+            is_strip = p.get("flags", {}).get("tri_strip", False)
+            for triangle in polygon_triangles(corners, is_strip):
+                all_faces.append([local_to_global[corner] for corner in triangle])
 
     return {"vertices": all_verts, "faces": all_faces}
 
