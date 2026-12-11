@@ -104,7 +104,14 @@ transform (data +0x30) and, while valid, its cached world transform (+0x60)
 after every step. Before a frame is drawn it writes each moved node's blend at
 `alpha`, how far the frame is towards the next step: position and per-row scale
 in a straight line, rotation by quaternion slerp. A node that moved more than
-50 m in one step (spawned, placed, a camera cut) is drawn where it is.
+50 m in one step (spawned, placed, a camera cut) is drawn where it is. So is
+a node shown again since the last step, with every node under it (#954): a
+hidden node keeps the transform it was hidden with, and a weapon's beam keeps
+its segment nodes between shots and only hides them, so each new shot was
+drawn sweeping in from where that weapon's last shot ended, plainest in an
+outside view. The nodes under it count too: the beam's FLYOUT model, what is
+actually drawn, is a child of the segment node and is drawn from its own
+cached world matrix.
 
 Cameras are no object3d: the player's view places its camera in the world
 each step (`PlayerView::place`, a position and three angles), so `interp`

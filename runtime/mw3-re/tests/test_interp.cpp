@@ -103,6 +103,83 @@ TEST(interp_apply_blends_restore_gives_back_the_exact_matrix) {
   zcls::interp::clear();
 }
 
+// #954: a weapon's beam keeps its segment nodes between shots and only hides
+// them, so a segment shown again starts from the last shot's transform. The
+// step that shows it again is a cut: drawn where it is, not swept in from
+// where it was hidden. A node that stays shown still blends.
+TEST(interp_a_node_shown_again_is_drawn_where_it_is) {
+  constexpr uint32_t kActive = 4;
+  zcls::interp::clear();
+  zcls::Node* node = zcls::object3d_create();
+  EXPECT(node != nullptr);
+  if (!node) return;
+  float m[12];
+  // The last shot ends at x 0 and the beam is hidden there.
+  node->set_flags(node->flags() & ~kActive);
+  yaw_at(0, 0, m);
+  zcls::object3d_set_matrix(node, m);
+  zcls::interp::record();
+  // The next shot shows it again at x 10.
+  yaw_at(0, 10, m);
+  zcls::object3d_set_matrix(node, m);
+  node->set_flags(node->flags() | kActive);
+  zcls::interp::record();
+  zcls::interp::apply(0.25f);
+  EXPECT(local_of(node)[9] == 10.0f);
+  zcls::interp::restore();
+  // Still shown on the next step: it moves to x 12 and blends again.
+  yaw_at(0, 12, m);
+  zcls::object3d_set_matrix(node, m);
+  zcls::interp::record();
+  zcls::interp::apply(0.25f);
+  EXPECT(near(local_of(node)[9], 10.5f));
+  zcls::interp::restore();
+  EXPECT(local_of(node)[9] == 12.0f);
+  zcls::interp::clear();
+}
+
+// #954: what a beam draws is its FLYOUT model, a child of the segment node,
+// and only the segment is hidden and shown. A child in the world tree keeps a
+// cached world matrix, which the draw uses as it is, so the child of a node
+// shown again is drawn where it is too, not swept in from the last shot.
+TEST(interp_the_child_of_a_node_shown_again_is_drawn_where_it_is) {
+  constexpr uint32_t kActive = 4;
+  zcls::interp::clear();
+  zcls::Node* segment = zcls::object3d_create();
+  zcls::Node* model = zcls::object3d_create();
+  EXPECT(segment != nullptr && model != nullptr);
+  if (!segment || !model) return;
+  zcls::node_link(segment, model);
+  zcls::node_set_tree_valid(segment, 1);
+  zcls::object3d_set_translation(model, 0.0f, 0.0f, 1.0f);
+  auto* model_data = static_cast<zcls::Object3d*>(model->data);
+  // The last shot ends at x 0 and the segment is hidden there.
+  segment->set_flags(segment->flags() & ~kActive);
+  zcls::object3d_set_translation(segment, 0.0f, 0.0f, 0.0f);
+  zcls::interp::settle_world_caches();
+  zcls::interp::record();
+  // The next shot shows it again at x 10.
+  zcls::object3d_set_translation(segment, 10.0f, 0.0f, 0.0f);
+  segment->set_flags(segment->flags() | kActive);
+  zcls::interp::settle_world_caches();
+  zcls::interp::record();
+  EXPECT((model_data->get<uint32_t>(0) & 0x20) == 0);
+  zcls::interp::apply(0.25f);
+  EXPECT(model_data->floats(0x60)[9] == 10.0f);
+  zcls::interp::restore();
+  // Still shown on the next step: the model follows the segment and blends.
+  zcls::object3d_set_translation(segment, 12.0f, 0.0f, 0.0f);
+  zcls::interp::settle_world_caches();
+  zcls::interp::record();
+  zcls::interp::apply(0.25f);
+  EXPECT(near(model_data->floats(0x60)[9], 10.5f));
+  zcls::interp::restore();
+  zcls::interp::clear();
+  zcls::node_unlink(segment, model);
+  zcls::node_delete(model);
+  zcls::node_delete(segment);
+}
+
 // A node update during the draw builds the local matrix from the angles and
 // clears that flag (1); the stale flag (0x20) may change too. Restore gives
 // back the whole data flags word as the draw found it, with the local.

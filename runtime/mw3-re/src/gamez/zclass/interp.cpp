@@ -47,6 +47,8 @@ struct Transforms {
   float local[12];
   float world[12];
   bool world_valid;
+  // The node's active flag (node flags bit 4): false while it is hidden.
+  bool shown;
 };
 
 struct Record {
@@ -278,7 +280,23 @@ Transforms read_transforms(Node* node) {
   std::memcpy(t.local, data->floats(kLocalOffset), kMatrixBytes);
   std::memcpy(t.world, data->floats(kWorldOffset), kMatrixBytes);
   t.world_valid = (data->get<uint32_t>(kFlagsOffset) & kWorldStale) == 0;
+  t.shown = (node->flags() & kActive) != 0;
   return t;
+}
+
+// The nodes under a node shown again were not drawn while it was hidden
+// either, though their own active flag never changed. What a beam draws is
+// its FLYOUT model under the segment node; a child in the world tree is drawn
+// from its cached world matrix, which would still blend from the last shot.
+// So their records, all taken this pass, start at this step too.
+void start_subtree_at_current(const Node* node) {
+  for (int32_t i = 0; i < node->child_count(); ++i) {
+    const Node* child = node->children[i];
+    if (!child) continue;
+    auto found = g_records.find(child);
+    if (found != g_records.end()) found->second.previous = found->second.current;
+    start_subtree_at_current(child);
+  }
 }
 
 bool same_matrix(const float a[12], const float b[12]) { return std::memcmp(a, b, kMatrixBytes) == 0; }
@@ -378,6 +396,7 @@ void record() {
   ++g_pass;
   std::vector<std::pair<const Node*, Record*>> order;
   order.reserve(g_order.size());
+  std::vector<const Node*> shown_again_nodes;
   for (ListItem* item = list_head(kAllNodes); item; item = item->next) {
     Node* node = item->node;
     if (is_live_camera(node)) {
@@ -390,8 +409,14 @@ void record() {
     order.emplace_back(node, &r);
     r.pass = g_pass;
     const Transforms now = read_transforms(node);
-    if (r.blended || !r.has_previous) {
-      // A first record (or one left over from an unfinished draw): both ends are now.
+    // A hidden node keeps the transform it was hidden with, and the game may
+    // show it again somewhere else: a weapon's beam keeps its segment nodes
+    // between shots and only hides them (zwep_beam's beam_stop), so the next
+    // shot would be drawn sweeping in from where the last one ended (#954).
+    const bool shown_again = r.has_previous && !r.current.shown && now.shown;
+    if (r.blended || !r.has_previous || shown_again) {
+      // A first record (or one left over from an unfinished draw, or a node
+      // shown again since the last step): both ends are now.
       r.previous = now;
     } else {
       r.previous = r.current;
@@ -399,7 +424,10 @@ void record() {
     r.current = now;
     r.has_previous = true;
     r.blended = false;
+    if (shown_again) shown_again_nodes.push_back(node);
   }
+  // After the walk: list 6 need not list a child after its parent.
+  for (const Node* node : shown_again_nodes) start_subtree_at_current(node);
   if (g_records.size() != order.size())
     for (auto it = g_records.begin(); it != g_records.end();) {
       if (it->second.pass != g_pass) it = g_records.erase(it);
