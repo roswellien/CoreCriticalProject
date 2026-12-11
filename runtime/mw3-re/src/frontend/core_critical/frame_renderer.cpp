@@ -1115,7 +1115,8 @@ public:
         (!bridge_config_.native_material_sidecar.empty() ||
          has_environment_pom_sources());
     const auto fixture = capture_fixture_polygon(texture);
-    if (!normal_admission && !fixture)
+    const bool has_headlight_lenses = !native_context_.headlight_lenses.empty();
+    if (!normal_admission && !fixture && !has_headlight_lenses)
       return {};
     if (normal_admission)
       surface_normals_load(); // Reset can make a deferred draw first.
@@ -1127,6 +1128,12 @@ public:
     receipt->version = textures_[texture].version;
     receipt->texture = texture;
     receipt->fixture = fixture;
+    if (has_headlight_lenses) {
+      receipt->headlight_lenses = native_context_.headlight_lenses;
+      receipt->headlight_lens_generation = native_context_.headlight_lens_generation;
+      receipt->headlight_lens_root = native_context_.headlight_lens_root;
+      receipt->headlight_lens_view = native_context_.headlight_lens_view;
+    }
     if (normal_admission) {
       receipt->surface_parameters = native_surface_parameters(key, texture);
       receipt->height_binding = native_height_binding(key, texture);
@@ -1151,7 +1158,8 @@ public:
     native_context_.fingerprint.reset();
   }
   bool wants_material_context() const override {
-    return fixture_producer_enabled() || fixture_trace_run().open() ||
+    return fixture_producer_enabled() || headlight_lens_producer_enabled() ||
+           fixture_trace_run().open() ||
            (lighting_.normals &&
             (!bridge_config_.native_material_sidecar.empty() ||
              has_environment_pom_sources() ||
@@ -1319,8 +1327,10 @@ public:
     const bool gpu_skinning = geometry_mode_ != cc::geometry::Mode::legacy &&
                               geometry_mode_ != cc::geometry::Mode::cpu_reference;
     const auto draws = prepared_.draw(context, gpu_skinning, lab_preview_lighting_);
-    if (!draws.replace)
+    if (!draws.replace) {
+      capture_native_headlight_lenses(context);
       return;
+    }
     if (benchmark_run_ && benchmark_run_->armed())
       ++benchmark_run_->prepared_model_draws;
     if (scene_.hud && !scene_.draws.empty()) {
@@ -2730,8 +2740,20 @@ private:
                             : (state.alpha_modulate ? 4 : 2) | texture;
     draw.scissor = producer_scissor(hud);
     if (native_ground_draw_eligible(state, hud, depth_only, geometry_debug_,
-                                    primitive == Primitive::kPoints))
+                                    primitive == Primitive::kPoints)) {
       apply_fixture_observation(draw, deferred_fixture_observation(state.texture));
+      const bool usable_tl_view =
+          draw.sun_tl && projection.near_z > 0 && projection.fx_near > 0 &&
+          projection.fy_near > 0 && viewport[2] > 0 && viewport[3] > 0 &&
+          std::isfinite(projection.near_z) && std::isfinite(projection.fx_near) &&
+          std::isfinite(projection.fy_near) && std::isfinite(projection.cx) &&
+          std::isfinite(projection.cy) &&
+          std::all_of(draw.sun_tl->camera_world.begin(),
+                      draw.sun_tl->camera_world.end(),
+                      [](float value) { return std::isfinite(value); });
+      if (usable_tl_view && state.texture >= 0)
+        apply_headlight_lens_payload(draw, deferred_headlight_lens_payload(state.texture));
+    }
     if (!scene_.order.empty() && !scene_.order.back().clear) {
       auto &previous = scene_.draws.back();
       if (!previous.model && previous.depth_only == draw.depth_only &&
