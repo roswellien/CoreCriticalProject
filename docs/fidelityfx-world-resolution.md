@@ -1,11 +1,177 @@
 # Independent world resolution (FidelityFX P1)
 
-This development-only renderer step separates world raster dimensions from the
-output/HUD target. It implements issue #99, following the
-[implementation plan in PR #96](https://github.com/roswellien/MW3Recomp-Private/pull/96)
-and the [P0 feasibility work in PR #98](https://github.com/roswellien/MW3Recomp-Private/pull/98).
-It does not load FidelityFX, dispatch FSR, add motion vectors or generate frames.
-Neither earlier PR is implicitly merged by this change.
+## MW3-RE runtime (December 2026)
+
+Everything below this section describes the old translated host of October 2026.
+This section says what holds in the MW3-RE runtime today
+([issue #896](https://github.com/roswellien/CoreCriticalProject/issues/896), phase
+P1a of the [FidelityFX plan](fidelityfx-implementation-plan.md)).
+
+**Switching it on.** Development builds of `mw3.exe` accept
+`--cc-world-scale N`, an integer from 50 to 100: the percentage of each output
+dimension the world is shaded at. Packaged builds reject the option, the launcher
+never passes it, and the old `MW34_WORLD_SCALE_PERCENT` variable is no longer
+read. Without the option, or at 100, the renderer allocates and draws exactly as
+before. Reduced scale needs `--cc-aa fxaa` or `--cc-aa off`; with SSAA the game
+stops at renderer setup with "--cc-world-scale below 100 requires AA off or
+FXAA, not SSAA". A benchmark run refuses a reduced scale.
+
+**What was fixed to get here.**
+
+- Tinted (damaged) parts keep their tint weight in `mode.z`. The coverage replay
+  shader read that word as the alpha operation; it now chooses the alpha
+  operation the way the two scene shaders do.
+- The reduced path demanded an explicit output resolution, which the live game
+  never sets. It now uses the output size the renderer already has.
+
+**What was measured** (December 6, 2026; 2560x1440 mission size, the owner's
+installed packs; captures with `--seed 1 --frame-ms 33`):
+
+- At 100%, frame 400 of `c2m1` is byte-identical between `develop`, this change
+  with no option, and this change with `--cc-world-scale 100`, on the RX 9070 and
+  on the integrated GPU. Two runs of the same build are byte-identical to each
+  other, so this comparison is exact.
+- On the RX 9070, `c2m1` and the first Training mission (`t1`) ran without errors
+  at 100, 75 and 50, with FXAA and with AA off, with dynamic lighting on and off
+  (24 runs). The world is visibly softer at reduced scale; HUD text, panels and
+  the reticle stay sharp. Of the saturated-green HUD pixels in each 100% capture,
+  about 95.8% are identical at 75% and 50% in `c2m1`, and 835 to 838 of 855 in
+  `t1`. The rest were not examined one by one; the colour test also catches some
+  bright grass and blended HUD edges.
+- Scripted play-throughs on the RX 9070 at 100, 75 and 50 with FXAA ran without
+  errors: one Instant Action scenario from the main menu to the win screen, and a
+  new campaign's first mission from the menus through the Mech Lab, the mission
+  and the debriefing to the next briefing. The renderer recreated the reduced
+  world target at each change between menu and mission size.
+- Per presented mission frame in `c2m1`: 2 scenes rendered at reduced resolution,
+  2 promotions to output size and 1 coverage replay. In `t1` there are 2
+  promotions per frame and no coverage replay. Those `c2m1` figures are with
+  dynamic lighting on; with it off the capture runs logged twice the reduced
+  scenes (1,360 against 682) for the same 679 promotions and 339 replays, which
+  was not looked into. The exit log prints these counts
+  as "World resolution: reduced frames ..."; the frame count is of presented
+  frames, so a hidden `--shot` capture run reports 0 frames. The line is printed
+  once for each renderer the game creates, so a run that passes through menus
+  can log it more than once; the mission's counts are in the line with nonzero
+  values.
+- Frame time on the RX 9070 (`c2m1`, 300 timed frames, two runs per setting):
+  7.4 to 9.0 ms mean at every scale and AA mode, with runs of one setting
+  differing by up to about 1.3 ms. The reduced scale makes no measurable
+  difference there.
+
+**Limits.**
+
+- No speed gain is claimed. On the RX 9070 there is none. Integrated-GPU timings
+  taken so far were disturbed by another program and are not reliable.
+- After a coverage replay the depth buffer is at output resolution, and the world
+  is promoted more than once per frame. Temporal upscaling needs the world kept
+  at internal resolution and upscaled once, before the HUD. That is P1b.
+- SSAA cannot be combined with reduced scale.
+- Not shown: the zoom window and the sun glare at reduced scale in a scripted
+  run, and Instant Action or the campaign play-through with AA off or lighting
+  off. One integrated-GPU run at 50% with AA off stopped with an out-of-memory
+  error while another game was running; it did not repeat, and the same setting
+  ran cleanly on the RX 9070, but its cause is not known.
+
+### One promotion per frame (P1b, December 7, 2026)
+
+[Issue #925](https://github.com/roswellien/CoreCriticalProject/issues/925)
+changed how a mission frame uses the reduced target. The measurements in the
+part above describe the path before this change.
+
+**Frame shape at reduced scale.** The game brackets the gameplay world of each
+mission frame with `begin_gameplay_world` and `end_gameplay_world`
+(`mech3/app_states.cpp`): the world view, the zoom window pass, weather, the
+cockpit parts and the sun glare are drawn between them, and the HUD after. Below
+100% the renderer now:
+
+1. receives those two signals in every lighting mode (before, only with the lens
+   flare on);
+2. renders everything between them into the internal-resolution colour and depth
+   images, starting at the frame's full clear. That includes the zoom window,
+   which is therefore as soft as the world at reduced scale;
+3. promotes once, in `Renderer::end_gameplay_world`
+   (`renderer/vk_scene.hpp`), through `finish_world`. **This is the hook for
+   later phases:** the internal-resolution colour and depth are complete and
+   untouched at that point, so P2 samples depth there and P4 replaces the
+   promotion with the FSR dispatch;
+4. renders everything else at output resolution: the HUD, the mech status panel
+   and anything drawn when no gameplay world is open, such as menus.
+
+Coverage replay is no longer reachable from the game. Its code, shader and checks
+remain until a follow-up removes them; the checks reach it through a test-only
+switch.
+
+**The exit line** now reads "World resolution: reduced frames, reduced scenes,
+promotions, world-phase promotions, other promotions, coverage replays".
+World-phase promotions are the ones made at the end of the gameplay world; any
+other switch from the reduced to the output target is counted separately.
+
+**What was measured** (RX 9070, 2560x1440 mission size, the owner's packs,
+`--seed 1 --frame-ms 33`):
+
+| `c2m1` at 75%, presented run | Reduced scenes per frame | Promotions per frame | Coverage replays per frame |
+| --- | --- | --- | --- |
+| Before, dynamic lighting on | 2 | 2 | 1 |
+| Before, dynamic lighting off | 4 | 2 | 1 |
+| After, lighting on or off | 2 | 1 (all world-phase; 0 other) | 0 |
+
+- "Reduced scenes" counts every scene rendered on the reduced target, including
+  the replay that records a view's sky backdrop, so 2 per frame here is the world
+  and its backdrop, not two views. The number depends on the installed content:
+  on December 9 the same mission drew 5 reduced
+  scenes per frame on both builds; `develop` then made 5 promotions and 4 replays
+  per frame, this change 1 promotion and none. What changed on the machine
+  between the two days was not identified.
+- The doubled scene count with lighting off came from the lens-flare gate: with
+  the flare off the gameplay boundary never reached the renderer, so the frame's
+  scenes took the older implicit path. With the boundary signalled in every
+  mode, both lighting modes behave the same.
+- Every reduced run showed world-phase promotions equal to its frames (or, for
+  hidden capture runs that present nothing, equal to half its reduced scenes),
+  zero other promotions and zero coverage replays: `c2m1` and Training (`t1`) at
+  75 and 50 with FXAA and with AA off, lighting on and off; one Instant Action
+  scenario and a new campaign's first mission from the menus at 75 and 50. (The
+  50% campaign run landed on the integrated GPU because the RX 9070 could not
+  present at that moment; its counts were the same.)
+- At 100%, captures from `develop` and from this change taken one after the
+  other are byte-identical, with lighting on, with lighting off and with
+  `--cc-world-scale 100`. A `develop` capture taken an hour before a capture of this
+  change differed from it by 4,960 pixels around the reticle, while captures of
+  the two builds taken together match, so comparisons are only made between
+  captures taken together.
+- The mech status panel region of the `c2m1` capture is closer to the 100%
+  capture than before: 64 to 65% of its pixels differ, by 1.9 to 2.6 levels on
+  average, against 96 to 97% and 2.9 to 3.8 before. The panel is translucent over
+  the softer world, so it cannot match exactly.
+
+- Range backdrop images are kept per target size. Before that fix, a frame that
+  captured backdrops at both internal and output size (the world, then the mech
+  status panel) freed and reallocated them at each switch; a check now requires
+  no release between frames.
+
+**Limits.**
+
+- The zoom window is part of the internal-resolution image and is soft at reduced
+  scale. A scripted run did not manage to open it, so it has not been looked at
+  in a capture; only the automated check covers it.
+- If a mission draws part of the main view after `end_gameplay_world`, that part
+  renders at output resolution over the promoted world. None was seen in the
+  missions run.
+- Frame times were not measured for this change: the card was short of video
+  memory during the timing runs. No speed claim is made.
+- Photo and spectator modes, which end the gameplay world from other call sites,
+  were not run.
+- At reduced scale FXAA runs after the promotion, so HUD-flagged draws made inside
+  the gameplay world (the tint and weather draws) are filtered with the world.
+  At 100% that already happens whenever the lens flare is on; with the flare off
+  FXAA runs before them. In the check fixture the difference is four pixels at
+  the corners of such a draw.
+- A gameplay frame discarded before it ends (a mission change, a reset, a
+  rejected benchmark frame) is promoted through the ordinary path, so the output
+  image holds the partly drawn frame, as it does at 100%. That promotion is
+  counted under "other promotions". A check compares it with a 100% render of the
+  same sequence, including a discard on a new renderer's first frame.
 
 ## Contract
 

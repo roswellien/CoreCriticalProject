@@ -41,6 +41,7 @@ inline std::optional<effects::Candidate> spotlight(const Lamp &lamp,
     candidate.cone = {float(std::cos(lamp.inner_angle * radians_per_degree)),
                       float(std::cos(lamp.outer_angle * radians_per_degree)), 1, 0};
     candidate.source = source;
+    candidate.headlight = true;  // admitted before every other light (#913)
     return candidate;
 }
 

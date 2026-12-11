@@ -28,15 +28,27 @@ The [recipe schema](schemas/mech-source-v1.schema.json) is closed. Required fiel
 | `version` | Integer `1`. |
 | `roster` | One new `mech=` roster in the payload's own `mod.txt`. |
 | `model` | That row's new model identity, independently named from the roster. |
-| `stock_services` | Exact existing common native `sound`, `effect`, `node` and `weapon` dependencies, each with `name` and `source`. |
+| `stock_services` | Exact common native `sound`, `effect`, `node` and `weapon` dependencies, plus explicit `model-animation` omissions, each with `name` and `source`. |
 | `soils` | All eleven slots, independently for `sound` and footprint `effect`, each with `source: own`, `stock` or `absent`. |
+
+The optional `omissions` array may name `narc_visual` and `chassis_voice`
+once each. Use it to preserve a mech's gameplay when its source has no
+chassis-specific visual for receiving a NARC beacon or spoken target name.
+The checker refuses an omission if the definition supplies the NARC visual or
+if the voice is authored, stock-shared, or registered under the model's stock
+sound name. The NARC beacon's targeting logic, shared weapon effects and
+other mech sounds retain their normal behavior.
 
 `stock_services` describes existing common engine/world lookups; it creates no
 aliases and cannot route a model-derived slot to a donor. Every declared service
-must be traversed, and every required common dependency must be declared. Only
-an optional native sound can declare `source: absent`, and its admitted stock
-definition/WAV must actually be unavailable. There is no blanket missing-resource
-switch. Soil `stock` and `absent` refer exclusively to the native
+must be traversed, and every required common dependency must be declared.
+Optional native sounds may declare `source: absent` when the admitted stock
+definition or WAV is unavailable. A `model-animation` omission uses
+`source: absent` only for a native weapon's `FLYOUT.MODEL_ANIMATION`
+when `FLYOUT.MODEL` supplies the tracer fallback. The checker requires the
+tracer node and verifies that no admitted stock world defines that animation.
+Stock animations that exist use the ordinary `effect` stock service.
+Soil `stock` and `absent` refer exclusively to the native
 `soil<CapitalizedSlot>` fallback. The native checker verifies the exact outcome,
 including the stock sound groups and existing 1.0/1.2 footfall compatibility rule.
 Footprint names use the native case-sensitive effect comparison; sound lookups
@@ -73,7 +85,11 @@ Admission checks:
   remain directly editable. Definition text is `zbd/dfn_<roster>.zrd`; typed
   reader JSON is `zbd/reader/dfn_<roster>.zrd.json`. Supplying both is ambiguous.
 - Native FLT topology, indices, finite transforms, Object3d classes, unique
-  controls and real leg lengths. The constructor clones the library root's first
+  controls and real leg lengths. Each native model has at most 1,024 vertices
+  and 1,024 normals, including unused entries, matching the draw and projected
+  shadow workspaces. HD replacement does not bypass native shadow casting.
+  Split dense base geometry into bounded drawable children under its existing
+  controls; this requires no animation change. The constructor clones the library root's first
   child as the instance, and its first child as the distance render root; required
   controls must survive those actual subtrees. Parts follow the native hip,
   torso and arm/hand hierarchy. Thighs are children of `hip`, calves of their
@@ -93,12 +109,33 @@ Admission checks:
   both LODs must support their channels. Native collapse-left mirroring remains.
 - All 33 name-derived effects, local compiled effect nodes, authored sound and
   animation references, eject/NARC canned effects (and jumpjets when equipped),
-  voice, four decoded icons,
+  chassis voice, four decoded icons,
   every soil outcome, the 24 common mech sounds and common world/stub/weapon
   dependencies. Stock effect nodes are checked against each admitted stock world.
 - All payload files must have been traversed by admission. Opaque ZBD/ZIP banks,
   executable recipes and untraversed data refuse the build. License text is
   required. Authored overlays/effects cannot replace another mech's global names.
+
+## Cockpit and eye
+
+A complete mech has its own native cockpit, `mod/zbd/mechlib/mech_<model>_hud.flt.json`,
+or borrows a stock one through a `cockpit` share with slot `hud`, for example
+`{"mech":"x","kind":"cockpit","slot":"hud","stock":"mech_orion_hud"}`. Having
+neither, or both, refuses the build. The definition's `hud` `cage` node must be in
+whichever cockpit is used; a borrowed cockpit is checked from the admitted stock.
+
+An own cockpit needs an explicit eye: the definition's `camera` → `attach` →
+`desired_pos` (x y z), the key the game's camera reads. The build is refused when the
+eye is missing, not finite, the game's default (0, 2, 0), or outside the cockpit's
+model box grown by 0.25 units on each side. The box is the union of every cockpit
+node's vertices in their world pose. It catches a forgotten or gross eye only; the
+Mod Studio preview is the real check. A borrowed cockpit keeps the stock mech's eye,
+so this rule does not apply to it.
+
+Cockpit images follow the existing image rules: materials use own `<model>_` images,
+and no payload image may replace a stock image such as the `cpit*` set. The payload may
+also hold one HD `cockpit` visual on `mech-model:<model>`
+([contract 4](contracts.md#cockpits)) beside its two model LODs.
 
 Motion JSON keeps the historical Mech3AX field order: named rotation fields
 `x, y, z, w` are written in file order and read by the native sampler as

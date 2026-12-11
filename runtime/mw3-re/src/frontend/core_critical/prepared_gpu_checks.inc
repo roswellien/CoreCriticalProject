@@ -144,6 +144,85 @@ void check_gpu_donor_toes(SDL_Window *window, sdlfe::RendererBackend backend) {
                                    (folder / "textures.bin").u8string()});
     mixed_assets.normals.push_back({"authored", "1", (folder / "normals.bin").u8string()});
     mixed_assets.materials.push_back({"authored", "1", (folder / "materials.bin").u8string()});
+    // Compare the production VS path with the existing independent CPU emitter,
+    // including strict early admission and a moving mixed-bone seam.
+    std::array<std::vector<std::uint32_t>, 2> mixed_reference;
+    for (const char *mode : {"cpu-reference", "partial", "gpu"}) {
+        mixed_assets.geometry = mode;
+        auto renderer = make_check_renderer(window, backend, {}, mixed_assets);
+        renderer->set_viewport(0, 0, 64, 64);
+        prepared_fixture::DonorTree tree("rtoe02", false);
+        for (unsigned pose = 0; pose < 2; ++pose) {
+            if (pose) tree.pose_foot();
+            renderer->clear(true, 0, 0, 0);
+            const auto context = tree.context();
+            require(renderer->submit_prepared_geometry(context, {}) ==
+                        cc::geometry::Submission::submitted,
+                    "Mixed-bone strict/partial early submission declined");
+            std::vector<std::uint32_t> pixels;
+            int width{}, height{};
+            require(renderer->read_back(&pixels, &width, &height) &&
+                        width == 64 && height == 64,
+                    "Mixed-bone production readback failed");
+            require(std::any_of(pixels.begin(), pixels.end(),
+                               [](auto pixel) { return (pixel & 0xffffff) != 0; }),
+                    "Mixed-bone production draw rendered no pixels");
+            if (std::string_view(mode) == "cpu-reference")
+                mixed_reference[pose] = pixels;
+            else
+                same_pixels(pixels, mixed_reference[pose]);
+            require(renderer->asset_statistics().prepared_cpu_fallback_batches == 0,
+                    "Mixed-bone strict/partial draw used CPU fallback");
+        }
+    }
+    // Extend play-time VRAM fault coverage to GPU-skinned prepared geometry.
+    // Both allocation attempts fail: descriptor setup must omit this draw too.
+    {
+        using namespace cc_mw3_re::testing;
+        mixed_assets.geometry = "partial";
+        auto skipped = make_check_renderer(window, backend, {}, mixed_assets);
+        skipped->set_viewport(0, 0, 64, 64);
+        mw34::vkscene::PreloadFaultInjection fault{};
+        fault.fail_next_play_model_allocations = 2;
+        fault.injected_result = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+        set_preload_fault_injection(*skipped, fault);
+        prepared_fixture::DonorTree tree("rtoe02", false);
+        const auto frame = [&] {
+            skipped->clear(true, 0, 0, 0);
+            require(skipped->submit_prepared_geometry(tree.context(), {}) ==
+                        cc::geometry::Submission::submitted,
+                    "VRAM-pressure fixture did not submit its skinned draw");
+            std::vector<std::uint32_t> pixels;
+            int width{}, height{};
+            require(skipped->read_back(&pixels, &width, &height) &&
+                        width == 64 && height == 64,
+                    "Skipped skinned model lost its readback extent");
+            return pixels;
+        };
+        const auto omitted = frame();
+        const auto failed_at = scene_render_frame(*skipped);
+        require(omitted != mixed_reference[0] &&
+                    skipped->asset_statistics().geometry_uploads == 0 &&
+                    video_memory_full_log_count(*skipped) == 1,
+                "Skinned model was not omitted after both allocations failed");
+        // Only the identity bone: the omitted model's palette is not uploaded. This scene
+        // holds exactly one skinned model, so the frame total stands for that model.
+        require(frame_skin_palette_bones(*skipped) == 1,
+                "Skipped skinned model still uploaded its palette");
+        require(frame() == omitted && skipped->asset_statistics().geometry_uploads == 0,
+                "Skipped skinned model ignored its retry back-off");
+        while (scene_render_frame(*skipped) + 1 < failed_at + 30)
+            frame();
+        same_pixels(frame(), mixed_reference[0]);
+        require(frame_skin_palette_bones(*skipped) > 1,
+                "Re-admitted skinned model drew without uploading its palette");
+        require(skipped->asset_statistics().geometry_uploads == 1 &&
+                    skipped->asset_statistics().prepared_cpu_fallback_batches == 0 &&
+                    video_memory_full_log_count(*skipped) == 1,
+                "Skipped skinned model did not recover without CPU fallback");
+        std::printf("Skinned VRAM omission/back-off/recovery pass\n");
+    }
+    mixed_assets.geometry = "partial";
     auto mixed_renderer = make_check_renderer(window, backend, {}, mixed_assets);
     mixed_renderer->set_viewport(0, 0, 64, 64);
     prepared_fixture::DonorTree mixed_distance("rtoe02", false);
@@ -226,9 +305,9 @@ void check_gpu_donor_toes(SDL_Window *window, sdlfe::RendererBackend backend) {
         mixed_renderer->end_model_draw();
         emission.end_emission();
     }
-    require(mixed_renderer->asset_statistics().prepared_cpu_fallback_batches >
+    require(mixed_renderer->asset_statistics().prepared_cpu_fallback_batches ==
                 unbound_fallback_before,
-            "Unbound control did not reach the deformed prepared fallback");
+            "Unbound mixed-bone draw used a CPU fallback");
     std::vector<std::uint32_t> unbound_pixels;
     int unbound_width{}, unbound_height{};
     require(mixed_renderer->read_back(&unbound_pixels, &unbound_width,
@@ -376,9 +455,9 @@ void check_gpu_donor_toes(SDL_Window *window, sdlfe::RendererBackend backend) {
                   "Deformed prepared WorldZoom draw missed its appended camera scissor",
                   production_draws, {4, 4}, {16, 24}).c_str());
     const auto mixed_statistics = mixed_renderer->asset_statistics();
-    require(mixed_statistics.prepared_cpu_fallback_batches > production_fallback_before &&
-                production_fallback_before > fallback_before,
-            "Deformed prepared batch did not use the partial CPU fallback");
+    require(mixed_statistics.prepared_cpu_fallback_batches == production_fallback_before &&
+                production_fallback_before == fallback_before,
+            "Mixed-bone prepared batch used a CPU fallback");
     std::vector<std::uint32_t> mixed_pixels;
     int mixed_width{}, mixed_height{};
     require(mixed_renderer->read_back(&mixed_pixels, &mixed_width, &mixed_height) &&
@@ -1333,14 +1412,35 @@ void check_gpu_prepared_skin_eviction(SDL_Window *window, sdlfe::RendererBackend
     options.models.push_back({"authored", "0", (folder / "mesh.bin").u8string(),
                               (folder / "textures.bin").u8string()});
     options.normals.push_back({"authored", "0", (folder / "normals.bin").u8string()});
+    const auto previous_catalog = platform::prepared::configured_skin_catalog();
+    struct RestoreSkinCatalog {
+        std::shared_ptr<const platform::prepared::SkinCatalog> previous;
+        ~RestoreSkinCatalog() { platform::prepared::configured_skin_catalog() = previous; }
+    } restore_catalog{previous_catalog};
+    platform::prepared::SkinCatalog catalog;
+    auto pack_files = std::make_shared<platform::prepared::PackFileSet>();
     for (int index = 1; index <= 2; ++index) {
         // Same layout as the primary, different pixels, so each is a separate set.
         auto bytes = prepared_fixture::textures();
         bytes[bytes.size() - 4] = char(index);
         const auto path = folder / ("skin-" + std::to_string(index) + ".bin");
         std::ofstream(path, std::ios::binary) << bytes;
-        options.skins.push_back({"authored", "0", path.u8string(), index});
+        const auto normal_path = folder / ("normal-" + std::to_string(index) + ".bin");
+        auto normals = prepared_fixture::normals(index == 1 ? 0xffff80ff : 0xffff0080);
+        normals[52] = 2; // Match the two-pixel albedo.
+        normals += normals.substr(normals.size() - 4);
+        const auto hash = mw34::materials::normal_hash(normals.data() + 68, 8);
+        for (unsigned byte = 0; byte != 8; ++byte) normals[60 + byte] = char(hash >> (byte * 8));
+        std::ofstream(normal_path, std::ios::binary) << normals;
+        const auto texture_key = path.generic_string(), normal_key = normal_path.generic_string();
+        pack_files->files[texture_key] = bytes.size();
+        pack_files->files[normal_key] = normals.size();
+        catalog.push_back({"authored:" + std::to_string(index), "Paint", "authored",
+                           {texture_key, texture_key}, {pack_files, pack_files},
+                           {normal_key, normal_key}});
     }
+    platform::prepared::configured_skin_catalog() =
+        std::make_shared<const platform::prepared::SkinCatalog>(std::move(catalog));
     std::unique_ptr<zcls::Node, int (*)(zcls::Node *)> root(zcls::object3d_create(),
                                                             zcls::tree_destroy);
     auto *control = zcls::object3d_create(), *panel = zcls::object3d_create();
@@ -1380,12 +1480,25 @@ void check_gpu_prepared_skin_eviction(SDL_Window *window, sdlfe::RendererBackend
     context.cx = context.cy = 32;
     auto renderer = make_check_renderer(window, backend, {}, options);
     renderer->set_viewport(0, 0, 64, 64);
+    panel->prepared_skin_index = -2;
+    renderer->mission_changed({});
+    std::size_t preloaded_normals = 0;
+    for (const auto handle :
+         cc_mw3_re::testing::preload_test_state(*renderer).completed_texture_handles)
+        if (cc_mw3_re::testing::is_texture_gpu_resident(*renderer, handle) &&
+            cc_mw3_re::testing::texture_source(*renderer, handle) ==
+                mw34::vkscene::TextureSource::normal)
+            ++preloaded_normals;
+    require(preloaded_normals == 2,
+            "Mission preload omitted the selected skin normal from resident texture memory");
+    // Retain the warmed slots: the eviction checks below also verify preload
+    // attached skin ownership, so both warmed planes retire with their skin.
     cc_mw3_re::testing::set_skin_cache_budget(*renderer, 1);
     renderer->clear(true, 0, 0, 0);
     // Skin 1, then 2 (evicting 1), then 1 again (evicting 2, possibly reusing its
     // address): every draw stays in the same producer scene with a usable projection.
     for (const int index : {1, 2, 1}) {
-        panel->prepared_skin_index = index;
+        panel->prepared_skin_index = -1 - index;
         require(renderer->submit_prepared_geometry(context, {}) ==
                     cc::geometry::Submission::submitted,
                 "Skinned prepared draw was not admitted");
@@ -1422,15 +1535,15 @@ void check_gpu_prepared_skin_eviction(SDL_Window *window, sdlfe::RendererBackend
     }
     // Evicted sets' slots wait for a scene boundary; a mission reset releases all of
     // them once (no double release later) and a fresh scene draws normally.
-    require(cc_mw3_re::testing::pending_skin_retirements(*renderer) > 0,
-            "Same-scene skin evictions left nothing to retire");
+    require(cc_mw3_re::testing::pending_skin_retirements(*renderer) >= 4,
+            "Same-scene evictions failed to retire both skin albedo and normals");
     renderer->reset_scene_resources();
     require(cc_mw3_re::testing::pending_skin_retirements(*renderer) == 0,
             "Mission reset did not release retiring skin slots");
     renderer->set_viewport(0, 0, 64, 64);
     renderer->clear(true, 0, 0, 0);
     for (const int index : {2, 1}) {
-        panel->prepared_skin_index = index;
+        panel->prepared_skin_index = -1 - index;
         require(renderer->submit_prepared_geometry(context, {}) ==
                     cc::geometry::Submission::submitted,
                 "Skinned prepared draw after a reset was not admitted");

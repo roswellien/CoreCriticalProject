@@ -125,11 +125,33 @@ For an MW3-RE runtime-only update with no new launcher or installer:
    exact receipt filenames and SHA-256 values; do not rename the built installer
    or either update file.
 
+   Optional Mod Studio bundling sits behind `-IncludeModStudio` on
+   `build_installer.ps1` (off by default until part 1 finishes in PR 3, so
+   standard launcher releases remain unchanged). When enabled,
+   `build_installer.ps1` publishes
+   `tools/core-critical-mod-studio/CoreCriticalModStudio.csproj` self-contained
+   (`win-x64`) into `ModStudio\` (verifying every launcher publish file's
+   SHA-256 before and after so no launcher file changes) and adds a Start-menu
+   shortcut to `ModStudio\Core Critical Mod Studio.exe`. When
+   `Tools\PlannerPython\` is staged, it also copies the file list from
+   `tools/release/mod-tools-files.json` into `Tools\ModTools\`, verifies the
+   pinned Pillow `12.3.0` (`cp314` `win_amd64`) wheel against
+   `tools/release/mod-tools-requirements.txt` (downloading from PyPI or taking a
+   local `-PillowWheel` path) and extracts it into
+   `Tools\ModTools\site-packages\`, writes `Tools\ModTools\tools-version.json`
+   with per-file SHA-256 hashes, and runs
+   `Tools\PlannerPython\python.exe -I -B Tools\ModTools\games\mw3\mod-tools\studio_bridge.py version`
+   to require Pillow `12.3.0`. `Tools\ModTools\site-packages\` is excluded from
+   re-signing. Unlike the Python embeddable package, Pillow's upstream `.pyd`
+   files are not Authenticode-signed, so a signed build with `-IncludeModStudio`
+   currently fails the all-binaries-signed check; #824 PR 3 must settle that
+   before it turns the switch on.
+
 5. **Review and test before upload.** Verify the source SHA and artifact hashes
    in the receipts; verify every Windows signature and timestamp across the
    staged publication (including `NativePreview\`, `Tools\PlannerPython\` and
    `Tools\Unshield\`, which `build_installer.ps1` enforces before invoking
-   `ISCC.exe`); inspect the installer contents and confirm the original game
+   `ISCC.exe`, plus `ModStudio\` when `-IncludeModStudio` is enabled); inspect the installer contents and confirm the original game
    media and signing material are absent. On an isolated Windows test account
    or VM, install the signed setup with user-supplied original game files,
    upgrade an existing supported install using the signed `.ccupdate` and
@@ -248,6 +270,22 @@ For an MW3-RE runtime-only update with no new launcher or installer:
     [launcher publication gate](github-workflow.md#launcher-publication-gate)
     to verify the GitHub Release and Discord announcement and record their
     URLs and the signed catalog sequence on the release checklist issue.
+
+
+## Asset pack updates
+
+Asset pack archives and their signed catalog are published separately from
+launcher and runtime releases, on the `core-critical-asset-catalog` Worker.
+The launcher downloads an installed pack's update itself, checks it against the
+signed catalog and installs it. Archives are public at
+`/packs/<release>/<file>.mw3pack` on that Worker (owner decision 2026-12-05,
+issue #852); the catalog is a static asset. Worker source, what is public and
+the publish steps are in
+[`tools/asset-catalog-service/README.md`](../tools/asset-catalog-service/README.md).
+Upload each new archive to a new `packs/<release>/` folder in
+`core-critical-playtests`, point the catalog entry's `archive.url` at the
+Worker, then re-sign and promote the catalog. Never promote a catalog whose
+entries need a newer runtime before that runtime update is live.
 
 ## Website deployment
 

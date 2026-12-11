@@ -52,16 +52,27 @@ namespace MW3RemasterLauncher.Core
             string[] AllowedTargetKinds,
             string[] RequiredRoles,
             string[] OptionalRoles,
-            string[] RequiredFields);
+            string[] RequiredFields)
+        {
+            // Fields the kind gives no meaning; only the cockpit row sets any.
+            public string[] ForbiddenFields { get; init; } = Array.Empty<string>();
+        }
 
         // Keep this table aligned with contract 4 and the Python pack checker so
         // installation and authoring reject the same visual bindings.
         private static readonly Dictionary<string, VisualKindRule> VisualKinds = new(StringComparer.Ordinal)
         {
             ["model"] = new(new[] { "mech-model" }, new[] { "mesh", "textures" },
-                new[] { "normals", "materials" }, new[] { "lod" }),
+                new[] { "normals", "materials", "emission" }, new[] { "lod" }),
             ["skin"] = new(new[] { "mech-model" }, new[] { "textures" },
                 new[] { "normals" }, new[] { "name" }),
+            // Contract 4, "Cockpits": one HD cockpit per mech model, so no LOD and no
+            // Mech Lab name. "marks" names the glass and screen materials.
+            ["cockpit"] = new(new[] { "mech-model" }, new[] { "mesh", "textures", "marks" },
+                new[] { "normals", "materials" }, Array.Empty<string>())
+            {
+                ForbiddenFields = new[] { "lod", "name" }
+            },
             ["environment"] = new(new[] { "world", "mission" }, new[] { "registry" },
                 Array.Empty<string>(), Array.Empty<string>()),
             ["ui"] = new(new[] { "game" }, new[] { "registry" },
@@ -268,6 +279,9 @@ namespace MW3RemasterLauncher.Core
             bool hasGameplay = root.TryGetProperty("gameplay", out var gp) && gp.ValueKind == JsonValueKind.Object;
             var seenModelKeys = new HashSet<(string Target, int? Lod)>();
             var seenSkinKeys = new HashSet<(string Target, string? Name, int Lod)>();
+            // A cockpit is keyed by its target alone.
+            var seenCockpitTargets = new HashSet<string>(StringComparer.Ordinal);
+            bool hasCockpitBinding = false;
             bool seenHudProfile = false;
             if (root.TryGetProperty("visuals", out var visualsElem) && visualsElem.ValueKind == JsonValueKind.Array)
             {
@@ -352,6 +366,15 @@ namespace MW3RemasterLauncher.Core
                         }
                     }
 
+                    foreach (var field in kindRule.ForbiddenFields.OrderBy(field => field, StringComparer.Ordinal))
+                    {
+                        if (visual.TryGetProperty(field, out _))
+                        {
+                            problems.Add(new PackProblem("visual-field-forbidden",
+                                $"visual {index}: remove {field}; a {kind} does not use it"));
+                        }
+                    }
+
                     // Missing lod/name still participates in duplicate detection,
                     // matching Python's (target, None) key after schema validation.
                     if (kind == "model")
@@ -385,6 +408,15 @@ namespace MW3RemasterLauncher.Core
                                 "on an overlapping LOD"));
                         }
                     }
+                    else if (kind == "cockpit")
+                    {
+                        hasCockpitBinding = true;
+                        if (!seenCockpitTargets.Add(target))
+                        {
+                            problems.Add(new PackProblem("visual-duplicate-binding",
+                                $"visual {index}: {target} already has a cockpit"));
+                        }
+                    }
 
                     if (visualFiles.ValueKind == JsonValueKind.Object)
                     {
@@ -401,8 +433,18 @@ namespace MW3RemasterLauncher.Core
                     if (typedHud)
                         problems.AddRange(HudRegistryProblems(packFolder, visual, index, fileTable,
                             registryLimit, decodedLimit));
+                    if (kind == "cockpit")
+                        problems.AddRange(CockpitMarksProblems(packFolder, visual, index, fileTable));
                     index++;
                 }
+            }
+
+            // Older runtimes and launchers reject the cockpit kind outright, so a pack
+            // that uses it must say which release it needs (contract 4, Cockpits).
+            if (hasCockpitBinding && !root.TryGetProperty("min_engine_version", out _))
+            {
+                problems.Add(new PackProblem("cockpit-min-engine-missing",
+                    "set min_engine_version to the first release that supports cockpit visuals"));
             }
 
             return problems;

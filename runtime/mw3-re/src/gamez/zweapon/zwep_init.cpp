@@ -84,18 +84,23 @@ WeaponDef* find_def(const char* name) {
 }
 
 // Mech3.exe 1.2 @ 0x00584bb0
-void read_effect(Node* parent, Effect* e, const char* key) {
+void read_effect(Node* parent, Effect* e, const char* key, Handle (*model_animation)(const char*)) {
   e->attach_node = nullptr;
   Node* b = zrdr::find(parent, key);
   if (!b) return;
+  bool reads_model = false;
   if (Node* n = zrdr::find(b, "EFFECT")) {
     if (count(n) > 1) e->effect = g_hooks.effect ? g_hooks.effect(item(n, 1).s) : 0;
   } else if ((n = zrdr::find(b, "MODEL")) && count(n) > 1) {
+    reads_model = true;
     e->model = g_hooks.find_node ? g_hooks.find_node(6, item(n, 1).s) : nullptr;
   }
   if (Node* n = zrdr::find(b, "ANIMATION_ATTACHED"); n && count(n) > 1) e->animation_attached = anim(item(n, 1).s);
   if (Node* n = zrdr::find(b, "ANIMATION_MIN_RANGE"); n && count(n) > 1) e->animation_min_range = anim(item(n, 1).s);
-  if (Node* n = zrdr::find(b, "MODEL_ANIMATION"); n && count(n) > 1) e->model_animation = anim(item(n, 1).s);
+  if (Node* n = zrdr::find(b, "MODEL_ANIMATION"); n && count(n) > 1) {
+    const auto resolve_animation = reads_model && model_animation ? model_animation : anim;
+    e->model_animation = resolve_animation(item(n, 1).s);
+  }
   if (Node* n = zrdr::find(b, "SURFACE_ANIMATION"); n && count(n) > 1) e->surface_animation = anim(item(n, 1).s);
   if (Node* n = zrdr::find(b, "ANIMATION")) {
     if (count(n) > 1) e->animation = anim(item(n, 1).s);

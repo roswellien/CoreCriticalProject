@@ -1,7 +1,9 @@
 #include "platform/prepared_pack_visuals.h"
 
 #include "platform/sha256.hpp"
+#include "upgrades/hud/hud_records.h"
 #include "upgrades/mods/content_io.h"
+#include "upgrades/mods/mod_declaration.h"
 #include "frontend/sdl/log.h"
 
 #include <array>
@@ -399,6 +401,26 @@ select_pack_visuals(const std::string &library, const std::vector<std::string> &
                 log.push_back(std::move(message));
                 continue;
             }
+            // A pack whose gameplay mod.txt would not load is left out and named, as in
+            // the content report (whose source `used` is then false) and the HUD
+            // selection (upgrades/hud/hud_startup), which read it with the same reader.
+            mech3::PackGameplayFault gameplay_fault;
+            try {
+                gameplay_fault = mech3::pack_gameplay_fault(folder, pack.gameplay_root);
+            } catch (const std::exception &) {
+                // Not a manifest fault: name it as the payload's, as HUD startup does.
+                gameplay_fault = {"mod-unreadable",
+                                  "The gameplay payload could not be inspected safely."};
+            }
+            // The payload read follows a path under the pack folder; recheck the folder
+            // is still the one the manifest came from before trusting any of it.
+            guard.verify();
+            if (!gameplay_fault.code.empty()) {
+                log.push_back(
+                    gameplay_fault.code + ": Pack visuals " + id +
+                    ": skipped; its gameplay payload would not load: " + gameplay_fault.message);
+                continue;
+            }
             const auto gameplay = folder / fs::u8path(pack.gameplay_root);
             const bool mounted =
                 !pack.gameplay_root.empty() &&
@@ -409,6 +431,20 @@ select_pack_visuals(const std::string &library, const std::vector<std::string> &
                             });
             std::set<std::string> unsupported;
             for (auto visual : pack.visuals) {
+                // Typed HUD bindings are read by the HUD startup path (upgrades/hud/hud_startup),
+                // which logs its own problems; saying "not handled" here would be wrong.
+                if (mech3::is_named_hud_binding(visual))
+                    continue;
+                // A binding the manifest reader dropped on its own (today only a
+                // cockpit, contract 4 Cockpits) is never used; say why, so the log
+                // explains the native cockpit the player sees instead.
+                if (!visual.binding_problems.empty()) {
+                    for (const auto &fault : visual.binding_problems)
+                        log.push_back("Pack visuals " + id + ": " + visual.target + " " +
+                                      visual.kind + " dropped: " + fault.code + ": " +
+                                      fault.message);
+                    continue;
+                }
                 if (visual.kind != "model" && visual.kind != "skin") {
                     if (unsupported.insert(visual.kind).second)
                         log.push_back("Pack visuals " + id + ": " + visual.kind +

@@ -12,17 +12,19 @@ changes: [Changing a contract](workstreams.md#changing-a-contract).
 | [1. Pack manifest](#1-pack-manifest) | 1.3 | The fields of `pack.json` | Everyone |
 | [2. Installed layout](#2-installed-layout) | 1.1 | Where payloads sit on disk and how ticks are stored | Runtime, launcher |
 | [3. Runtime content report](#3-runtime-content-report) | 1.5 | What the runtime says it found | Launcher, Mod Studio |
-| [4. Visual binding rules](#4-visual-binding-rules) | 1.4 | How visuals find the thing they dress | Runtime, mod tools, pack authors |
+| [4. Visual binding rules](#4-visual-binding-rules) | 1.5 | How visuals find the thing they dress | Runtime, mod tools, pack authors |
 | [5. Feed format](#5-feed-format) | 0 (draft) | The catalogue a launcher downloads | Launcher, pack publishers |
 
 A version of 1.x means the contract is fixed enough to build against. It does not mean
 everything is implemented. What is built today is the status in [README.md](README.md).
 
 The Python pack check and the launcher's install check enforce typed HUD bindings,
-registry checks, catalogue names, MW3H-v1 resources and byte limits. The runtime can read
-and resolve named HUD records, and the GPU HUD can look up and draw named artwork when
-given the resolved winners. Nothing selects packs or supplies those winners at start yet,
-so nothing is drawn from packs at startup, and the contextual report is pending.
+registry checks, catalogue names, MW3H-v1 resources and byte limits. The runtime reads
+`visuals.txt`, resolves selected named and legacy HUD records at startup, passes the
+ordered `HudArtworkSelection` through `SdlScreen2D` to `GpuHud` in `core-critical` mode,
+and emits the contextual `hud` section and UI binding fields in `--content-report`.
+A native c1m1 run drew two packs' `compass/frame` and `heat/meter` this way (issue 899).
+Layout and data-only elements are not built.
 The example tests also validate the binding and registry schemas directly. The runtime's
 content report emits version 1.4. Both report readers check only the first version number
 and validate against the shared report schema. Built with this schema, they accept report
@@ -65,7 +67,10 @@ launcher use the same codes, so a pack author sees the same word everywhere.
 | `visual-role-missing` | A role the kind requires is absent from the visual's `files` | error | Pack check |
 | `visual-role-unknown` | A role the kind's row in contract 4 does not list | error | Pack check |
 | `visual-field-missing` | A `model` without `lod`, or a `skin` without `name` | error | Pack check |
-| `visual-duplicate-binding` | Two bindings in one pack share a target, kind and `lod` (models), a target, `name` and overlapping LODs (skins; no `lod` covers both), or the typed HUD profile | error | Pack check |
+| `visual-duplicate-binding` | Two bindings in one pack share a target, kind and `lod` (models), a target, `name` and overlapping LODs (skins; no `lod` covers both), a target's cockpit, or the typed HUD profile | error | Pack check |
+| `visual-field-forbidden` | A visual has a field its kind does not allow: `lod` or `name` on a `cockpit` | error | Pack check |
+| `cockpit-marks-invalid` | A cockpit's `marks` file is bad JSON, fails its schema or repeats a screen slot | error | Pack check |
+| `cockpit-min-engine-missing` | A pack with a cockpit binding has no `min_engine_version` | error | Pack check |
 | `visual-target-unknown` | Nothing enabled provides the visual's target | error | Runtime |
 | `pack-id-clash` | A pack's `id` is also a folder in the player's `mods\` | error | Runtime |
 | `pack-dependency-missing` | A pack this one depends on is absent, off or too old | error | Runtime |
@@ -95,13 +100,13 @@ explains. A new runtime rule gets its code here only. "Pack check" codes are all
 The runtime adds its existing mod warnings under codes starting `mod-`.
 
 The Python pack check and the launcher's install check enforce the typed HUD error
-rules. The runtime can read and resolve named HUD records, and the GPU HUD can look up
-and draw named artwork when given the resolved winners. Nothing selects packs or supplies
-those winners at start yet, so nothing is drawn from packs at startup, and the contextual
-report is pending. The four resolver/draw codes are warnings and
+rules. The runtime reads `visuals.txt`, resolves selected named and legacy HUD records at
+startup, supplies the ordered selection to `GpuHud` in `core-critical` mode, and reports
+contextual pre-draw `hud` resolution in `--content-report`. The four resolver/draw codes are warnings and
 leave the record available; they explain why it did not draw. The other HUD codes are
 errors. Every install-time error rejects the pack. At runtime, a manifest error, including
-an invalid or unsupported typed binding, excludes the whole pack. Repeating
+an invalid or unsupported typed binding, excludes the whole pack, except that a cockpit
+binding's own rule errors exclude only that binding (contract 4, Cockpits). Repeating
 the typed HUD profile is `visual-duplicate-binding` and excludes the whole pack, not
 just either binding. A bad registry or repeated artwork name excludes that registry's
 binding. A bad image or unknown artwork name excludes its record. File table failures
@@ -170,10 +175,9 @@ bindings.
 
 The Python pack check and the launcher's install check enforce these typed-profile
 rules and contract 4's HUD rules. The base schema still accepts these bindings as legacy;
-the checks also apply the closed binding schema below. The runtime can read and resolve
-named HUD records, and the GPU HUD can look up and draw named artwork when given the
-resolved winners. Nothing selects packs or supplies those winners at start yet, so nothing
-is drawn from packs at startup, and the contextual report is pending.
+the checks also apply the closed binding schema below. The runtime resolves selected HUD
+packs from `visuals.txt` at startup, supplies the ordered selection to `GpuHud` in
+`core-critical` mode, and emits the contextual pre-draw `hud` section in `--content-report`.
 
 A named artwork binding has `kind: ui`, `target: game:mw3` and
 `files: {"registry": "ui/hud.json"}`. The path is an example, relative to the pack root.
@@ -229,13 +233,14 @@ It adds no fields to `pack.json`, `mod.txt` or named overlays. Example:
 
 The owning root must declare that added roster in `mod.txt`. A stock roster or
 another root's mech cannot receive mappings. Roster and model remain separate:
-`voice.model`, motion and effect slots expand the row's model; icons expand its
-roster. Each `(mech, kind, slot)` occurs once. No paths, wildcards, chains, global
+`voice.model`, `cockpit.hud`, motion and effect slots expand the row's model;
+icons expand its roster. Each `(mech, kind, slot)` occurs once. No paths, wildcards, chains, global
 name replacements, automatic copies or intentional-missing declarations exist.
 
 - Slots: seven `motion` suffixes `fallf`, `fallb`, `landf`, `landb`, `getupf`,
-  `getupb`, `collapser`; `voice.model`; four `icon` colours `red`, `green`,
-  `yellow`, `grey`. `effect` slots are the eight death suffixes, `landing_effects`,
+  `getupb`, `collapser`; `voice.model`; `cockpit.hud`, the native cockpit model
+  `mech_<model>_hud` (for example `"stock":"mech_orion_hud"`); four `icon` colours
+  `red`, `green`, `yellow`, `grey`. `effect` slots are the eight death suffixes, `landing_effects`,
   and `<part>_<use>` for `lthigh`, `rthigh`, `larm`, `rarm` and `destroy`,
   `detach`, `stub`, `mdestroy`, `mdetach`, `mstub`.
 - Usable own resource wins, then the declared **stock-only** target, then the
@@ -258,8 +263,8 @@ name replacements, automatic copies or intentional-missing declarations exist.
 - Maximum registry size 128 KiB, nesting depth 6, 1..1024 records; no links or
   reparse points at/below the gameplay root, duplicate JSON keys, unknown fields,
   kinds, slots or versions. Lowercase ASCII letters/digits/`_`/`-`: roster 1..40
-  bytes, exact stock target 1..31. Expanded own motion/effect/icon names must fit
-  31 bytes, voice 63. At mount, at most 64 declaring roots and 4096 total records. These limits are checked before native lookup, never truncated.
+  bytes, exact stock target 1..31. Expanded own motion/effect/icon/cockpit names must
+  fit 31 bytes, voice 63. At mount, at most 64 declaring roots and 4096 total records. These limits are checked before native lookup, never truncated.
 - Mount and `--check-mod` use the same native declaration validator. Bad registry
   data refuses all added rows in that declaring root with roster/slot/target where
   available. Other roots and stock rosters remain usable. Remount retires mappings;
@@ -273,7 +278,9 @@ name replacements, automatic copies or intentional-missing declarations exist.
   startup/profile writes and require its `stock-shares-v1: valid` result. An older
   runtime, missing input, malformed registry or unresolved target refuses packaging
   with `stock-share-invalid` and no archive. The native check reads actual motion,
-  image and sound formats and stock definitions in every admitted stock world;
+  image and sound formats, confirms a cockpit target is an entry of the admitted stock
+  `zbd/mechlib.zbd` (the game then loads that tree from the stock library only), and
+  checks stock definitions in every admitted stock world;
   selected-world scene binding is still a live-load check. It does not establish
   rig compatibility, effect execution or complete-mech closure.
 
@@ -491,6 +498,51 @@ runtime's existing ones: `mw3` (the game's campaign), `ia` (Instant Action), `mp
   from `visuals.txt`, when that file exists, leaving an empty file if no line remains.
   Saves are left alone; the runtime already names a missing mech or weapon.
 
+### Archive containers
+
+A `.mw3pack` archive is a zip with `pack.json` at its root, in one of two containers.
+Both install the same folder tree; the container is only how the files travel.
+
+- Zip container: every file in `pack.json` `files` is a zip member with the same path.
+- Store container, which stores each texture once to make downloads smaller:
+  - `pack.json` is byte-identical to the zip container's, so the installed manifest hash
+    is the same. A store container needs manifest schema 2.
+  - An index member `mw3pack-store.json`:
+    `{"schema_version": 1, "files": {"<path>": [{"blob": "<64 lowercase hex>", "bytes": <n>}]}}`.
+    Every path in `pack.json` `files` appears once; the installed file is its parts joined
+    in order; an empty file has an empty list.
+  - Blob members `blobs/<SHA-256 of the uncompressed part>.zst`: stored in the zip without
+    zip compression. The builder writes one zstd frame that records its content size; the
+    launcher accepts any zstd data that expands to exactly the part's declared bytes.
+  - A texture bank (`ZBD-texture-v1`) is split into its header and table as one part and
+    each entry as one part, so an entry used by several banks is stored once. Every other
+    file is one part.
+  - Nothing else may be in the archive.
+- The launcher treats an archive as a store container exactly when a root member named
+  `mw3pack-store.json` is present, so a schema 1 or 3 pack carrying that name is refused.
+  Limits it enforces: at most 65,535 members (10,000 for the zip container), an index of
+  at most 8 MiB, at most 262,144 parts, a zstd window of at most 128 MiB, and each part
+  must be at least 1 byte and expand to exactly its declared bytes. The 8 MiB index limit
+  is reached first, at about 97,000 parts. The blob sizes added up over every part that
+  names them (a blob named by two parts counts twice) may be at most 16 GiB, the same
+  ceiling as the installed size. Every installed file is then checked against the size
+  and SHA-256 in `pack.json`, as for the zip container.
+- A launcher that predates the store container refuses such an archive before installing
+  anything.
+- A store-container pack published in the signed asset pack catalog must list
+  `"pack-store-container": 1` in `bundled_runtime_capabilities`. The launcher adds this
+  capability itself when it plans offers for the bundled MW3-RE runtime (issue 990). An older
+  launcher passes only the runtime's capabilities, so it is never offered the pack.
+- That capability only gates installs that use the bundled runtime. For an install on the
+  older separate ("legacy") runtime, the launcher compares only `minimum_runtime_version` with
+  that runtime's version and cannot say what the launcher itself can install. So the entry's
+  `minimum_runtime_version` must also be higher than every legacy runtime version ever
+  published; store-container packs are then offered to bundled-runtime installs only.
+- Today `tools/remaster-launcher/build_environment_packs.py --container store` and
+  `tools/remaster-launcher/pack_store.py convert` (which repacks an existing zip pack) write
+  the store container, and the builder's default is still `zip`. The lighting repackager
+  follows in [issue 836](https://github.com/roswellien/CoreCriticalProject/issues/836).
+
 ### Settled questions
 
 - Multiplayer takes a new gameplay pack by default, as the owner decided. The launcher
@@ -499,14 +551,24 @@ runtime's existing ones: `mw3` (the game's campaign), `ia` (Instant Action), `mp
 - A state file was chosen over command-line arguments by the owner on 2026-11-28, so
   that the list lives in one place beside the packs, reads the same however the game is
   started with that pack library, and can later be written from the in-game MODS screen.
+- The owner decided on 2026-12-04 that environment packs store each unique texture once
+  with zstd and rebuild the banks at install, gated by the minimum runtime version
+  (issue 829), and on 2026-12-05 that a store pack picked by hand in an older launcher is
+  refused with the existing error.
 
 ## 3. Runtime content report
 
 One command prints one JSON document and exits:
 
 ```text
-mw3 --content-report --install <game folder> --write-dir <folder> --pack-library <folder>
+mw3 --content-report --install <game folder> --write-dir <folder> --pack-library <folder> \
+    [--cc-hud original|core-critical] [--entry <id>] [--game-mode single|network] \
+    [--cc-hud-artwork <folder>]...
 ```
+
+Optional HUD context flags default to `--cc-hud original`, `--entry mw3`, `--game-mode single`,
+and no standalone `--cc-hud-artwork` inputs. Repeated `--cc-hud-artwork` arguments preserve
+order and duplicates up to 64 entries; more than 64 are rejected visibly with exit status 2.
 
 It mounts nothing and starts no game. The document's form is
 [schemas/content-report-v1.schema.json](schemas/content-report-v1.schema.json), and
@@ -521,8 +583,8 @@ Report 1.4 splits skin inventory items by authored LOD as described below.
 Report 1.3 adds the optional `hud` object and binding details below. Report 1.0 remains
 valid without them. The written contract's version 1.1 clarified campaign names and
 version 1.2 added the `visuals.txt` rules. Neither changed the document's fields, so
-there is no report 1.1 or 1.2 document form. Today's runtime emits report 1.4 with per-LOD
-skin inventory items, but not these HUD fields. Reader behavior and the remaining reader
+there is no report 1.1 or 1.2 document form. Today's runtime emits report 1.4 with per-LOD skin inventory items, UI binding fields,
+and the contextual pre-draw `hud` object. Reader behavior and the remaining reader
 work are stated in the status above.
 
 Contract 3 version 1.5 clarifies the legacy asset boundary without changing the report document
@@ -645,7 +707,18 @@ in the command's report. Only live status can call it `resolved` after draw look
 
 The selected pack order is [contract 2](#2-installed-layout)'s `visuals.txt`.
 `pack_order` holds the usable packs listed there, in file order. A pack that is not
-listed is not selected. When the file is there, a start reads the same file, so report
+listed is not selected. For HUD selection a pack is usable when its manifest is usable,
+its gameplay `mod.txt` (if it has a gameplay root) loads, and it passes the player-mod
+clash check and its required dependencies for the context's entry. Report and launch read
+that `mod.txt` with the same reader, so a pack whose gameplay payload would not load is
+left out of both and named: the report as a source problem, the launch as a log line.
+The selection does not stop the game; the next listed pack can win. Other faults that make
+a source's `used` false (an unreadable tick file, a content lookup, a campaign path) do
+not change HUD selection on either path; the source row still names them. Model and skin
+registration skips the same broken-`mod.txt` pack. A link or junction on any folder of the
+gameplay root counts as a `mod.txt` that would not load. `mod-report-limit` is a
+report-only bound: a source that exceeds the report's read budget is left out of the
+report's HUD context, while a start, which has no such budget, can still select it. When the file is there, a start reads the same file, so report
 and launch agree on the order. When it is absent there is no selected order: the
 report is the plain inventory described under [Rules](#rules-2), it omits `context`,
 and `resolution` is `unavailable`. Report and launch must also receive the same mode,
@@ -654,8 +727,8 @@ decided at start. A visual-only HUD pack requires the pack library too. How mode
 entry reach the report belongs to the later report/launch tasks.
 Optional `context.legacy_inputs` lists the effective standalone legacy inputs in order,
 each with `location`, at most 64. Omission means none. These are not pack-library
-sources. The runtime has no such cap on its inputs today; the report task must say what
-is reported when there are more.
+sources. `--content-report` rejects more than 64 `--cc-hud-artwork` inputs visibly with
+exit status 2 rather than silently truncating them.
 
 Inventory `artwork` lists the catalogue keys found in named records, sorted by key.
 Live status also adds a row for any catalogue key dressed solely by a legacy match,
@@ -800,18 +873,34 @@ A name is lowercase letters, digits, `_` and `-`, at most 32 characters.
 
 | `kind` | Allowed targets | `files` roles |
 | --- | --- | --- |
-| `model` | `mech-model` | `mesh`, `textures`; optional `normals`, `materials` |
+| `model` | `mech-model` | `mesh`, `textures`; optional `normals`, `materials`, `emission` |
 | `skin` | `mech-model` | `textures`; optional `normals` |
+| `cockpit` | `mech-model` | `mesh`, `textures`, `marks`; optional `normals`, `materials` |
 | `environment` | `world`, `mission` | `registry` |
 | `ui`, `music`, `cinematic` | `game` | `registry` |
 
 - A `model` has a `lod`: 0 is the close version and 1 the distant one. A target may have
   one of each.
+- Model `emission` files use BWMEM1. Each file binds to that LOD's mesh, UVs
+  and full RGB565 albedo. It defines emissive UV regions and optional point
+  lights on rigid batches. The lighting, effect-light and fixture-light
+  switches control emission. Alternate prepared skin textures use their own
+  texture binding and do not inherit the model's emission.
 - A `skin` has a `name`, shown once per target and name in the Mech Lab when either
   LOD is bound. Its optional `lod` is 0 (close) or 1 (distant). Without `lod`, its
-  `textures` file serves both LODs, preserving existing packs.
+  `textures` and optional `normals` files serve both LODs, preserving existing packs.
+  Each winning LOD keeps its own companion normals. A missing LOD inherits both
+  files from the other LOD after selection; a winning binding without `normals`
+  uses that LOD model's normals, never the other winning skin binding's normals.
+  Skin normals use the model normal reader (BWNRM1/2/3), including its material,
+  binding, hash and decoded-size checks. Each bound normal image must also match
+  its skin albedo dimensions. A refused skin payload reports its decode error
+  and uses the primary model appearance. Albedo and normal planes share the skin
+  cache budget and stay alive together while a draw owns them.
   Before 1.4, `lod` on a skin had no defined meaning and no pack we know of set it;
   under 1.4 it selects that LOD.
+- A `cockpit` is the HD cockpit drawn over a mech's native cockpit; see
+  [Cockpits](#cockpits) below.
 - `registry` is the existing registry file for that kind of payload. Those four kinds
   keep their present inner format unless a binding selects the typed HUD profile below.
 
@@ -829,6 +918,43 @@ HUD registry. It may hold at most one binding with `hud_profile: modular-hud-v1`
 Repeating that profile is `visual-duplicate-binding`, regardless of the registry paths.
 Legacy untyped UI bindings retain their existing meaning and multiplicity. Their
 registries need no migration. This new duplicate rule does not reject an old pack.
+
+### Cockpits
+
+A mech's cockpit has two layers. The native cockpit is the gameplay root's
+`zbd/mechlib/mech_<model>_hud.flt.json` (or a borrowed stock cockpit, declared with the
+`cockpit` slot of [stock sharing](#explicit-mech-stock-sharing)). It holds the node the
+definition's `hud` `cage` names, and the definition sets its eye. An optional `cockpit` visual adds the HD
+cockpit, drawn in its place. Contract 4 version 1.5 adds this kind.
+
+- **Roles.** `mesh` and `textures` are a prepared model's files, as for a `model`;
+  `normals` and `materials` are optional. `marks` is a `cockpit-marks-v1` JSON file,
+  [schema](schemas/cockpit-marks-v1.schema.json): `version` 1, `glass`, the material
+  names that form the glass surface (at least one), and optional `screens`, each a
+  `slot` from 0 to 15 and a `material` name. A slot appears at most once.
+- **Space.** The HD mesh is authored in the torso node's space, the space the native
+  cockpit already uses, so the runtime applies no placement transform.
+- **One per target.** A pack holds at most one `cockpit` per target; a second is
+  `visual-duplicate-binding`. A cockpit has no `lod` and no `name`; either is
+  `visual-field-forbidden`.
+- **Marks.** The pack checks validate the marks file's shape and slots
+  (`cockpit-marks-invalid`). They do not match the names against the mesh, because
+  `mesh` and `materials` are binary prepared files. The runtime checks the names when
+  it loads the HD cockpit, and the mech exporter writes them from the scene.
+- **The runtime drops only the binding.** At runtime a cockpit binding with the wrong
+  target kind, a missing or unknown role, a forbidden field or a duplicate key is
+  dropped: the rest of the pack loads, the content report lists the binding as
+  `<target>/cockpit` with `used: false` and the problem's code, the game's log names
+  the code when the pack is selected, and the mech shows its native cockpit. An unsafe or undeclared path is still a pack problem, as for every
+  kind. The pack checks refuse all of these, so an author finds them at build time.
+- **`min_engine_version`.** A pack with a cockpit binding must set
+  `min_engine_version` to the first release that supports this kind; a pack without
+  it is `cockpit-min-engine-missing`. Older runtimes and launchers reject the unknown
+  kind as `manifest-invalid`. The release number is assigned at release time, not here.
+- **Replacement packs** may bind a cockpit to a stock model. The stock native cockpit
+  and its eye do not change.
+
+Nothing draws the HD cockpit yet; the runtime accepts and reports the binding only.
 
 ### Rules
 
@@ -886,9 +1012,10 @@ registries need no migration. This new duplicate rule does not reject an old pac
   `visual-duplicate-binding`, regardless of their file paths or array order.
   It holds at most one binding with `hud_profile: modular-hud-v1`, as stated above.
 - **A named skin with only one winning LOD stays listed.** After all eligible packs
-  are resolved, the unbound LOD draws the bound LOD's file, as the existing one-file
-  behavior does. Emit `visual-skin-lod-fallback` once per target and name in the start
-  log and on the owning source in the selected content report. Its message names
+  are resolved, the unbound LOD draws the bound LOD's textures and optional normals,
+  as the existing one-file behavior does. Emit `visual-skin-lod-fallback` once per
+  target and name in the start log and on the owning source in the selected content
+  report. Its message names
   the model by its plain name (for example, `thor`, without the `mech-model:` prefix
   or any colon), the missing and source LOD numbers, and the source pack id. It must
   not quote the skin name. The problem's `file` is the pack-relative path of the
@@ -982,10 +1109,9 @@ For each native draw, first try standalone legacy inputs in effective order. Rep
 `--cc-hud-artwork` inputs keep command-line occurrence order and first identity wins.
 When such arguments are present they replace saved `cc_hud_artwork` inputs; otherwise
 saved inputs keep configuration-file order. These legacy matches outrank all
-pack-library matches. Today only that standalone legacy path draws: the GPU HUD can
-look up pack-library named/legacy records when given resolved winners, but nothing
-supplies them at start, so no pack artwork is drawn yet. Do not reorder or deduplicate
-the standalone input list.
+pack-library matches. Startup resolves selected packs from `visuals.txt` and supplies the
+ordered named and legacy HUD candidates to `GpuHud` in `core-critical` mode. Do not
+reorder or deduplicate the standalone input list.
 
 After that prefix, walk selected eligible packs in order. Within each pack, try its
 valid named record first, then matching legacy `hud` bindings by ascending manifest

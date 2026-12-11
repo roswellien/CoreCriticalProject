@@ -148,6 +148,7 @@ class BenchmarkLaunchTest(unittest.TestCase):
             "Headlights": True,
             "WaterDetail": False,
             "CloudDetail": False,
+            "MissileExhaust": False,
             "GamePath": "override",
             "ActivePacks": ["ui"],
         }
@@ -174,6 +175,7 @@ class BenchmarkLaunchTest(unittest.TestCase):
                     "shadows",
                     "water_detail",
                     "cloud_detail",
+                    "missile_exhaust",
                 )
             )
         )
@@ -223,6 +225,25 @@ class BenchmarkLaunchTest(unittest.TestCase):
                     self.build(overrides)
                 request = planner.call_args.args[0]
                 self.assertEqual(request["preview"]["mech_normal_maps"], expected)
+
+    def test_missile_exhaust_follows_the_saved_setting(self):
+        # #895: no saved key means on, like Play; a saved choice and a CLI override both reach
+        # the request.
+        fake_plan = {"ok": True, "argv": ["installed.exe"]}
+        for saved, overrides, expected in (
+            (None, {}, True),
+            (False, {}, False),
+            (False, {"MissileExhaust": True}, True),
+        ):
+            with self.subTest(saved=saved, overrides=overrides):
+                if saved is None:
+                    self.saved.pop("MissileExhaust", None)
+                else:
+                    self.saved["MissileExhaust"] = saved
+                with patch.object(run, "plan_launch", return_value=fake_plan) as planner:
+                    self.build(overrides)
+                request = planner.call_args.args[0]
+                self.assertIs(request["preview"]["missile_exhaust"], expected)
 
     @unittest.skipUnless(os.name == "nt", "The Play planner needs Windows paths")
     def test_saved_parallax_quality_reaches_the_native_arguments(self):
@@ -417,6 +438,7 @@ class BenchmarkLaunchTest(unittest.TestCase):
             "headlights",
             "water_detail",
             "cloud_detail",
+            "missile_exhaust",
         ):
             self.assertFalse(preview[field])
         for field in ("model_packs", "skin_packs", "environment_packs", "ui_packs"):
@@ -454,6 +476,7 @@ class BenchmarkLaunchTest(unittest.TestCase):
             "--cc-sun-shadows",
             "--cc-water-detail",
             "--cc-cloud-detail",
+            "--cc-missile-exhaust",
         ):
             self.assertEqual(value_of(flag), "0")
         for flag in (

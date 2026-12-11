@@ -75,7 +75,7 @@ public static partial class PackCheck
 
     // Check every component below the pack root, even a dangling link. A reparse point
     // can redirect a portable spelling outside the pack or to a different in-pack file.
-    private static void RefuseHudLinks(string packFolder, string relativePath, string what)
+    private static void RefuseLinkedFiles(string packFolder, string relativePath, string what)
     {
         // Path.GetDirectoryName drops a trailing separator (except on a drive root, which
         // the trim also leaves alone), so a root that keeps one would never match and the
@@ -102,7 +102,7 @@ public static partial class PackCheck
 
     private static long? HudImageBytes(string packFolder, string image)
     {
-        RefuseHudLinks(packFolder, image, "image");
+        RefuseLinkedFiles(packFolder, image, "image");
         var path = Path.Combine(packFolder, image);
         FileAttributes attributes;
         try { attributes = File.GetAttributes(path); }
@@ -164,7 +164,7 @@ public static partial class PackCheck
         JsonDocument document;
         try
         {
-            RefuseHudLinks(packFolder, registryPath, "registry");
+            RefuseLinkedFiles(packFolder, registryPath, "registry");
             if (new FileInfo(path).Length > registryLimit)
                 return new() { new("hud-limit-exceeded", limitMessage) };
             using var stream = File.OpenRead(path);
