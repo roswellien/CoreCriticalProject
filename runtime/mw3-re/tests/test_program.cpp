@@ -14198,6 +14198,23 @@ TEST(modern_blast_sheets) {
   EXPECT(screen_width(lingering, BlastSheet::FireballRadial) >
          screen_width(sheets_of(mech3::BlastType::Component, 1.4f), BlastSheet::FireballRadial));
   EXPECT(sheets_of(mech3::BlastType::Component, 4.5f).empty());
+  // The reactor's mushroom stands for most of the blast's life, with a stem
+  // under its cap, and the cap climbs (up is larger screen y here).
+  auto screen_middle_y = [&](const std::vector<mech3::BlastParticle>& sheets, BlastSheet sheet) {
+    for (const auto& particle : sheets) {
+      if (particle.sheet != static_cast<std::uint8_t>(sheet)) continue;
+      float sum = 0.0f;
+      for (int i = 0; i < particle.fan.count; ++i) sum += particle.fan.v[i].sy;
+      return sum / static_cast<float>(particle.fan.count);
+    }
+    return 0.0f;
+  };
+  const auto standing = sheets_of(mech3::BlastType::MechBlast, 8.0f);
+  EXPECT(has(standing, BlastSheet::ReactorMushroom) && has(standing, BlastSheet::SmokeBillow));
+  // Its stem goes with the cap instead of standing alone as a column after it.
+  EXPECT(sheets_of(mech3::BlastType::MechBlast, 9.5f).empty());
+  EXPECT(screen_middle_y(sheets_of(mech3::BlastType::MechBlast, 6.0f), BlastSheet::ReactorMushroom) >
+         screen_middle_y(sheets_of(mech3::BlastType::MechBlast, 1.0f), BlastSheet::ReactorMushroom));
 }
 
 // Ours (#895): the thirteen rocket keys get an exhaust, nothing else does.

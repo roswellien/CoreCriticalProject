@@ -648,6 +648,17 @@ class SheetBlast {
     draw(sheet, part, t_ - clip_seconds, centre, size * ignition_scale(sheet, clip_seconds), opacity);
   }
 
+  // `sheet` at `clip_seconds`, its frame's bottom edge `height` R above the
+  // ground: a clip standing on the ground and lifted off it.
+  void play_clip_above_ground(platform::BlastSheet sheet, SheetPart part, float clip_seconds, float size,
+                              float height, float opacity = 1.0f) {
+    const float shown = size * ignition_scale(sheet, clip_seconds);
+    float centre[3];
+    offset(part, 0.0f, centre);
+    centre[1] = ground_under(b_, radius_) + radius_ * (height + shown * kSheetGroundLift);
+    draw(sheet, part, t_ - clip_seconds, centre, shown, opacity);
+  }
+
   // The same, standing on the ground `along` R to one side of the blast.
   void play_on_ground(platform::BlastSheet sheet, SheetPart part, float start, float size,
                       float opacity = 1.0f, float side = 0.0f) {
@@ -723,6 +734,60 @@ void sheet_secondaries(const platform::Blast& b, float radius, float t, int coun
   }
 }
 
+// The reactor's mushroom cloud. The sheet is a mushroom (a cap on a short
+// stem) that is smoke after its first second and gone at 5 s, and it stays
+// where it started, so in the game it read as a dark ball that vanished
+// (owner, 2026-12-11). Here its smoke plays at half speed, to about 9 s; the
+// cap climbs and widens; smoke clouds fill the stem from the ground up to the
+// cap as it rises; and smoke stays rolling along the ground at its foot.
+void sheet_mushroom(const platform::Blast& b, float radius, float t, SheetBlast& blast) {
+  using platform::BlastSheet;
+  constexpr float kFireSeconds = 1.0f;  // clip seconds: the cap is smoke from here
+  constexpr float kSmokeSlowdown = 2.0f;
+  constexpr float kCapSize = 2.4f;
+  constexpr float kCapGrowth = 0.35f;   // how much wider the cap is at the end
+  constexpr float kCapClimb = 1.8f;     // R the cap rises in all, quickly at first
+  const float smoke_time = std::max(0.0f, t - kFireSeconds);
+  const float clip = std::min(t, kFireSeconds) + smoke_time / kSmokeSlowdown;
+  const float settled = smoothstep(kFireSeconds, 9.0f, t);  // 0 at the fire, 1 as the cloud goes
+  const float climb = kCapClimb * (1.0f - std::exp(-0.35f * smoke_time));
+  const float cap_size = kCapSize * (1.0f + kCapGrowth * settled);
+  blast.play_clip_above_ground(BlastSheet::ReactorMushroom, SheetPart::Fireball, clip, cap_size, climb);
+
+  // The stem: clouds starting one after another at heights spread between the
+  // ground and the cap's own short stem, carried up as the cap climbs, each
+  // played at two-thirds speed (6 s). The stem thins away with the cap, from
+  // 7 s to 9 s, instead of standing alone after it as a column. The billow
+  // sheet's grey is close to the mushroom's smoke (about 16% against 20%).
+  constexpr int kStemClouds = 8;
+  static constexpr float kStemHeights[kStemClouds] = {0.15f, 0.65f, 0.95f, 0.4f, 0.8f, 0.25f, 0.55f, 0.9f};
+  constexpr float kStemSize = 0.7f;
+  constexpr float kStemSlowdown = 1.5f;
+  // The sheet's own stem ends 16% of the frame above its bottom edge (the
+  // frame is 2 x size R tall); the clouds reach a little into it.
+  constexpr float kSheetStemFoot = 0.16f;
+  const float stem_top = radius * (climb + kSheetStemFoot * 2.0f * cap_size + 0.2f);
+  for (int k = 0; k < kStemClouds; ++k) {
+    const float start = 1.0f + 0.75f * static_cast<float>(k);
+    if (t < start) continue;
+    const float cloud_clip = (t - start) / kStemSlowdown;
+    const float wander = (random01(b.id, kSheetSalt + 2, k, 0) - 0.5f) * 0.3f * radius;
+    float centre[3] = {b.position[0] + wander, ground_under(b, radius) + stem_top * kStemHeights[k],
+                       b.position[2]};
+    const float fade = std::min(1.0f, (t - start) / 0.6f) * (1.0f - smoothstep(7.0f, 9.0f, t));
+    if (fade <= 0.0f) continue;
+    blast.play_clip(BlastSheet::SmokeBillow, SheetPart::Smoke, cloud_clip, centre, kStemSize, fade);
+  }
+
+  // Smoke rolling out along the ground at the foot, lasting about 8 s.
+  constexpr float kFootSize = 1.4f;
+  if (t >= 0.8f) {
+    const float foot_clip = (t - 0.8f) / 2.0f;
+    const float fade = std::min(1.0f, (t - 0.8f) / 0.8f);
+    blast.play_clip_above_ground(BlastSheet::SmokeBillow, SheetPart::Dust, foot_clip, kFootSize, 0.0f, fade);
+  }
+}
+
 void add_sheet_blast(const platform::Blast& b, BlastType type, float radius, float t, Collector& out) {
   using platform::BlastSheet;
   SheetBlast blast(b, radius, t, out);
@@ -784,7 +849,7 @@ void add_sheet_blast(const platform::Blast& b, BlastType type, float radius, flo
       break;
     case BlastType::MechBlast:
       // The reactor going critical: the mushroom cloud over a ring of dust.
-      blast.play_on_ground(BlastSheet::ReactorMushroom, SheetPart::Fireball, 0.0f, 2.4f);
+      sheet_mushroom(b, radius, t, blast);
       blast.play_on_ground(BlastSheet::DustBurst, SheetPart::Dust, 0.1f, 3.2f);
       break;
     case BlastType::Sprite:
