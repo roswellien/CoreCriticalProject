@@ -14172,6 +14172,25 @@ TEST(modern_blast_sheets) {
     if (particle.sheet == static_cast<std::uint8_t>(BlastSheet::FireballRadial)) ++fireballs;
   EXPECT(fireballs >= 3);  // the first and the secondaries going off
   EXPECT(sheets_of(mech3::BlastType::MechFall, mech3::kBlastLifetime).empty());
+  // The fireball swells from a point instead of popping in at full size, and
+  // the smoke is already thickening out of it by the time it turns smoky.
+  auto screen_width = [&](const std::vector<mech3::BlastParticle>& sheets, BlastSheet sheet) {
+    for (const auto& particle : sheets) {
+      if (particle.sheet != static_cast<std::uint8_t>(sheet)) continue;
+      float low = particle.fan.v[0].sx, high = low;
+      for (int i = 1; i < particle.fan.count; ++i)
+        low = std::min(low, particle.fan.v[i].sx), high = std::max(high, particle.fan.v[i].sx);
+      return high - low;
+    }
+    return 0.0f;
+  };
+  const float opening = screen_width(sheets_of(mech3::BlastType::Vehicle, 0.0f), BlastSheet::FireballRadial);
+  const float grown = screen_width(sheets_of(mech3::BlastType::Vehicle, 0.5f), BlastSheet::FireballRadial);
+  EXPECT(opening > 0.0f && opening < grown * 0.5f);
+  EXPECT(has(sheets_of(mech3::BlastType::Vehicle, 1.2f), BlastSheet::SmokeBillow));
+  // An arm's fireball is about the limb's size, well under a vehicle's.
+  EXPECT(screen_width(sheets_of(mech3::BlastType::Component, 0.5f), BlastSheet::FireballRadial) <
+         grown * 0.5f);
 }
 
 // Ours (#895): the thirteen rocket keys get an exhaust, nothing else does.

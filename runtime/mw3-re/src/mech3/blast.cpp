@@ -612,6 +612,24 @@ constexpr float kSheetGroundLift = 0.88f;
 // object was, about 0.6 R above the ground for the original blast sprite.
 float ground_under(const platform::Blast& b, float radius) { return b.position[1] - radius * 0.6f; }
 
+// The fireball sheets open at about half their full size, so drawn as they
+// are a blast pops into view. Their first 0.3 s swells them from a third of
+// their size instead, easing out, so the fire bursts from a point. Smoke and
+// the looping flames keep their size.
+float ignition_scale(platform::BlastSheet sheet, float clip_seconds) {
+  const auto& info = platform::blast_sheet_info(sheet);
+  if (!info.fire || info.loops) return 1.0f;
+  const float progress = std::clamp(clip_seconds / 0.3f, 0.0f, 1.0f);
+  const float eased = 1.0f - (1.0f - progress) * (1.0f - progress) * (1.0f - progress);
+  return 0.35f + 0.65f * eased;
+}
+
+// 0 at `start`, rising to 1 over `seconds`: smoke thickening out of the fire
+// rather than appearing at once.
+float fade_in(float t, float start, float seconds) {
+  return std::clamp((t - start) / seconds, 0.0f, 1.0f);
+}
+
 class SheetBlast {
  public:
   SheetBlast(const platform::Blast& b, float radius, float t, Collector& out)
@@ -620,29 +638,28 @@ class SheetBlast {
   // `sheet` playing from `start`, centred on `centre`, faded by `opacity`.
   void play(platform::BlastSheet sheet, SheetPart part, float start, const float centre[3], float size,
             float opacity = 1.0f) {
-    SheetFrame frame;
-    if (!sheet_frame_at(sheet, t_ - start, frame)) return;
-    const bool mirror = random01(b_.id, kSheetSalt, static_cast<int>(part), 0) < 0.5f;
-    out_.sheet(sheet, frame, centre, radius_ * size, push_for(part), mirror, opacity);
+    draw(sheet, part, start, centre, size * ignition_scale(sheet, t_ - start), opacity);
   }
 
   // The same, standing on the ground `along` R to one side of the blast.
   void play_on_ground(platform::BlastSheet sheet, SheetPart part, float start, float size,
                       float opacity = 1.0f, float side = 0.0f) {
+    // Swelling from the ground up: the base stays put while the clip grows.
+    const float shown = size * ignition_scale(sheet, t_ - start);
     float centre[3];
     offset(part, side, centre);
-    centre[1] = ground_under(b_, radius_) + radius_ * size * kSheetGroundLift;
-    play(sheet, part, start, centre, size, opacity);
+    centre[1] = ground_under(b_, radius_) + radius_ * shown * kSheetGroundLift;
+    draw(sheet, part, start, centre, shown, opacity);
   }
 
   // A clip rising from the blast: centred `lift` R above it plus `rise` R per
   // second since it started.
   void play_rising(platform::BlastSheet sheet, SheetPart part, float start, float size, float lift,
-                   float rise, float side = 0.0f) {
+                   float rise, float opacity = 1.0f, float side = 0.0f) {
     float centre[3];
     offset(part, side, centre);
     centre[1] += radius_ * (lift + rise * std::max(0.0f, t_ - start));
-    play(sheet, part, start, centre, size);
+    play(sheet, part, start, centre, size, opacity);
   }
 
   // A fire left burning on the ground from `start` to `end`: it flares up
@@ -656,6 +673,14 @@ class SheetBlast {
 
 
  private:
+  void draw(platform::BlastSheet sheet, SheetPart part, float start, const float centre[3], float size,
+            float opacity) {
+    SheetFrame frame;
+    if (!sheet_frame_at(sheet, t_ - start, frame)) return;
+    const bool mirror = random01(b_.id, kSheetSalt, static_cast<int>(part), 0) < 0.5f;
+    out_.sheet(sheet, frame, centre, radius_ * size, push_for(part), mirror, opacity);
+  }
+
   // The blast's position moved `side` R sideways, in a direction that
   // differs per blast and part.
   void offset(SheetPart part, float side, float out[3]) const {
@@ -670,21 +695,23 @@ class SheetBlast {
   Collector& out_;
 };
 
-// Smaller fireballs going off around the first, `count` of them from 0.35 s
-// on: a fuel tank, a falling mech's ammunition cooking off.
+// Smaller fireballs bursting out of the first, `count` of them from 0.2 s on:
+// a fuel tank, a falling mech's ammunition cooking off. They start inside the
+// first fireball while it is still growing, so they read as the same blast.
 void sheet_secondaries(const platform::Blast& b, float radius, float t, int count, Collector& out) {
   for (int k = 0; k < count; ++k) {
-    const float delay = 0.35f + 0.45f * static_cast<float>(k) + 0.1f * random01(b.id, kSheetSalt + 1, k, 0);
+    const float delay = 0.2f + 0.35f * static_cast<float>(k) + 0.1f * random01(b.id, kSheetSalt + 1, k, 0);
     float direction[3];
     random_direction(b.id, kSheetSalt + 1, k, direction);
     direction[1] = std::fabs(direction[1]) * 0.5f;
     float centre[3];
-    for (int c = 0; c < 3; ++c) centre[c] = b.position[c] + direction[c] * radius * 0.7f;
+    for (int c = 0; c < 3; ++c) centre[c] = b.position[c] + direction[c] * radius * 0.45f;
     SheetFrame frame;
     if (!sheet_frame_at(platform::BlastSheet::FireballRadial, t - delay, frame)) continue;
+    const float size = 0.65f * ignition_scale(platform::BlastSheet::FireballRadial, t - delay);
     const bool mirror = random01(b.id, kSheetSalt + 1, k, 1) < 0.5f;
     // Each a little nearer the camera than the last, so their order holds.
-    out.sheet(platform::BlastSheet::FireballRadial, frame, centre, radius * 0.75f,
+    out.sheet(platform::BlastSheet::FireballRadial, frame, centre, radius * size,
               push_for(SheetPart::SecondFireball) * static_cast<float>(k + 1), mirror, 1.0f);
   }
 }
@@ -694,25 +721,28 @@ void add_sheet_blast(const platform::Blast& b, BlastType type, float radius, flo
   SheetBlast blast(b, radius, t, out);
   switch (type) {
     case BlastType::Component:
-      // An arm or leg blown off: a small fireball and a plume rising after it.
-      blast.play(BlastSheet::FireballRadial, SheetPart::Fireball, 0.0f, b.position, 1.3f);
-      blast.play_on_ground(BlastSheet::SmokeWisp, SheetPart::Wisp, 1.2f, 1.4f);
+      // An arm or leg blown off: a small fireball, about the size of the limb,
+      // and a thin plume rising out of it.
+      blast.play(BlastSheet::FireballRadial, SheetPart::Fireball, 0.0f, b.position, 0.75f);
+      blast.play_on_ground(BlastSheet::SmokeWisp, SheetPart::Wisp, 0.7f, 0.9f, fade_in(t, 0.7f, 0.6f));
       break;
     case BlastType::Vehicle:
       // A vehicle: a fireball, its fuel going up a moment later, the wreck
       // left burning under oily smoke.
       blast.play(BlastSheet::FireballRadial, SheetPart::Fireball, 0.0f, b.position, 1.5f);
       sheet_secondaries(b, radius, t, 1, out);
-      blast.burn(0.8f, 9.0f, 0.75f);
-      blast.play_rising(BlastSheet::SmokeBillow, SheetPart::Smoke, 1.4f, 1.7f, 0.5f, 0.4f);
-      blast.play_on_ground(BlastSheet::SmokeWisp, SheetPart::Wisp, 4.0f, 1.6f);
+      blast.burn(0.6f, 9.0f, 0.75f);
+      blast.play_rising(BlastSheet::SmokeBillow, SheetPart::Smoke, 0.9f, 1.7f, 0.15f, 0.4f,
+                        fade_in(t, 0.9f, 0.6f));
+      blast.play_on_ground(BlastSheet::SmokeWisp, SheetPart::Wisp, 3.6f, 1.6f, fade_in(t, 3.6f, 1.0f));
       break;
     case BlastType::Structure:
       // A building, turret or target: a fireball on the ground, a wide bank of
       // dust and pale smoke rising after.
       blast.play_on_ground(BlastSheet::FireballDome, SheetPart::Fireball, 0.0f, 1.5f);
       blast.play_on_ground(BlastSheet::DustBurst, SheetPart::Dust, 0.05f, 2.4f);
-      blast.play_rising(BlastSheet::SmokeBillow, SheetPart::Smoke, 1.8f, 1.6f, 0.6f, 0.35f);
+      blast.play_rising(BlastSheet::SmokeBillow, SheetPart::Smoke, 1.0f, 1.6f, 0.25f, 0.35f,
+                        fade_in(t, 1.0f, 0.6f));
       break;
     case BlastType::MechFall:
       // A mech falling dead: the first fireball, more going off as it goes
@@ -720,9 +750,10 @@ void add_sheet_blast(const platform::Blast& b, BlastType type, float radius, flo
       blast.play(BlastSheet::FireballRadial, SheetPart::Fireball, 0.0f, b.position, 1.4f);
       sheet_secondaries(b, radius, t, 3, out);
       blast.play_on_ground(BlastSheet::DustBurst, SheetPart::Dust, 0.1f, 2.0f);
-      blast.burn(1.2f, 10.0f, 0.65f);
-      blast.play_rising(BlastSheet::SmokeBillow, SheetPart::Smoke, 1.5f, 1.8f, 0.5f, 0.4f);
-      blast.play_on_ground(BlastSheet::SmokeWisp, SheetPart::Wisp, 4.5f, 1.6f);
+      blast.burn(0.8f, 10.0f, 0.65f);
+      blast.play_rising(BlastSheet::SmokeBillow, SheetPart::Smoke, 0.9f, 1.8f, 0.15f, 0.4f,
+                        fade_in(t, 0.9f, 0.6f));
+      blast.play_on_ground(BlastSheet::SmokeWisp, SheetPart::Wisp, 4.0f, 1.6f, fade_in(t, 4.0f, 1.0f));
       break;
     case BlastType::MechBlast:
       // The reactor going critical: the mushroom cloud over a ring of dust.
@@ -733,7 +764,8 @@ void add_sheet_blast(const platform::Blast& b, BlastType type, float radius, flo
     case BlastType::None:
       // A blast sprite with nothing to say what exploded.
       blast.play(BlastSheet::FireballRadial, SheetPart::Fireball, 0.0f, b.position, 1.4f);
-      blast.play_rising(BlastSheet::SmokeBillow, SheetPart::Smoke, 1.6f, 1.6f, 0.4f, 0.5f);
+      blast.play_rising(BlastSheet::SmokeBillow, SheetPart::Smoke, 0.9f, 1.6f, 0.15f, 0.5f,
+                        fade_in(t, 0.9f, 0.6f));
       break;
   }
 }
