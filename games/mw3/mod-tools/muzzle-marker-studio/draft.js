@@ -3,6 +3,7 @@
 const schema = "mw3-muzzle-authoring-v1";
 const axisNames = ["+X", "-X", "+Y", "-Y", "+Z", "-Z"];
 const markerLimit = 1000;
+const headlightLimit = 8;
 const firepointPattern = /^firepoint(?:0[1-9]|[1-9][0-9])$/;
 
 function normalizeNodeName(name) {
@@ -21,6 +22,14 @@ function validAxes(axis) {
     );
 }
 
+function normalizeDirection(value) {
+    if (!Array.isArray(value) || value.length !== 3 || !value.every(Number.isFinite)) return null;
+    const length = Math.hypot(...value);
+    return Number.isFinite(length) && length > 0
+        ? value.map((component) => component / length)
+        : null;
+}
+
 function validateDraft(data, model) {
     if (
         data?.schema !== schema ||
@@ -34,6 +43,7 @@ function validateDraft(data, model) {
 
     const seenIds = new Set();
     const markers = [];
+    let headlightCount = 0;
     for (const marker of data.markers) {
         if (
             !marker ||
@@ -55,6 +65,11 @@ function validateDraft(data, model) {
         ) {
             return null;
         }
+        let direction;
+        if (marker.direction !== undefined) {
+            direction = normalizeDirection(marker.direction);
+            if (!direction || marker.firepoint || ++headlightCount > headlightLimit) return null;
+        }
         seenIds.add(marker.id);
         markers.push({
             id: marker.id,
@@ -62,9 +77,23 @@ function validateDraft(data, model) {
             xyz: [...marker.xyz],
             node: marker.node,
             ...(marker.firepoint ? { firepoint: normalizeNodeName(marker.firepoint) } : {}),
+            ...(direction ? { direction } : {}),
         });
     }
 
     const { up, forward, units } = data.axis;
     return { schema, model: { ...model }, axis: { up, forward, units }, markers };
+}
+
+function headlightExport(draft) {
+    const mounts = draft.markers
+        .filter((marker) => marker.direction)
+        .map((marker) => ({
+            id: marker.id,
+            label: marker.label,
+            xyz: marker.xyz,
+            direction: marker.direction,
+            node: marker.node,
+        }));
+    return { schema: "mw3-headlight-placement-v1", model: draft.model, axis: draft.axis, mounts };
 }

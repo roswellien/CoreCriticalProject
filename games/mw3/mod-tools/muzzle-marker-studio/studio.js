@@ -4,6 +4,7 @@ const get = (id) => document.getElementById(id);
 const viewport = get("viewport");
 const pinLayer = get("pins");
 const coordinates = ["x", "y", "z"].map(get);
+const aimCoordinates = ["aim-x", "aim-y", "aim-z"].map(get);
 const scene = new THREE.Scene();
 const camera = new THREE.PerspectiveCamera(43, 1, 0.01, 1000);
 const ray = new THREE.Raycaster();
@@ -19,7 +20,14 @@ const headings = {
 const ambient = new THREE.HemisphereLight(0xffffff, 0x928fb0, 1.6);
 const key = new THREE.DirectionalLight(0xffffff, 2);
 key.position.set(3, 6, 4);
-scene.add(ambient, key);
+const aimArrow = new THREE.ArrowHelper(
+    new THREE.Vector3(1, 0, 0),
+    new THREE.Vector3(),
+    1,
+    0xffcf59,
+);
+aimArrow.visible = false;
+scene.add(ambient, key, aimArrow);
 
 let renderer;
 let controls;
@@ -85,7 +93,22 @@ function refresh() {
     for (const id of ["up", "forward", "units", "markers", "save", "draft-file"])
         get(id).disabled = !enabled;
     get("add").disabled = !enabled || markers.length >= markerLimit;
-    get("firepoint").disabled = !selected || modelFormat !== "bwmesh";
+    const headlight = Boolean(selected?.direction);
+    const lampCount = markers.filter((marker) => marker.direction).length;
+    get("add-headlight").disabled = get("add").disabled || lampCount >= headlightLimit;
+    get("export-headlights").disabled = !enabled || lampCount === 0;
+    get("headlight-fields").hidden = !headlight;
+    get("firepoint-field").hidden = headlight;
+    get("firepoint").disabled = !selected || headlight || modelFormat !== "bwmesh";
+    aimCoordinates.forEach((input, index) => {
+        input.value = selected?.direction?.[index] ?? "";
+    });
+    aimArrow.visible = headlight;
+    if (headlight) {
+        aimArrow.position.fromArray(selected.xyz);
+        aimArrow.setDirection(new THREE.Vector3().fromArray(selected.direction));
+        aimArrow.setLength(radius * 0.5);
+    }
     get("export-mw3").disabled =
         modelFormat !== "bwmesh" || !markers.some((marker) => marker.firepoint);
     for (const id of ["move", "remove", "label", "node", "x", "y", "z"])
@@ -107,6 +130,7 @@ function refresh() {
     pins = markers.map((marker, index) => {
         const pin = document.createElement("button");
         pin.className = "pin";
+        if (marker.direction) pin.classList.add("headlight-pin");
         pin.textContent = index + 1;
         pin.setAttribute("aria-label", marker.label || "Marker " + (index + 1));
         pin.setAttribute("aria-pressed", String(marker === selected));
@@ -286,6 +310,11 @@ async function openModel(file) {
             ).join(""),
         };
         modelFormat = extension;
+        const preparedPreview = extension === "bwmesh";
+        ambient.intensity = preparedPreview ? 0.75 : 1.6;
+        key.intensity = preparedPreview ? 1.25 : 2;
+        if (preparedPreview) key.position.set(5, -4, 7);
+        else key.position.set(3, 6, 4);
         center.copy(sphere.center);
         radius = sphere.radius;
         setAxis(
@@ -342,13 +371,27 @@ function place(event) {
     }
     const xyz = hit.point.toArray();
     const node = meshPath(hit.object);
+    if (mode === "aim") {
+        const direction = normalizeDirection(
+            xyz.map((value, index) => value - selected.xyz[index]),
+        );
+        if (!direction) {
+            status("Choose an aim point away from the headlight.");
+            return;
+        }
+        selected.direction = direction;
+        select(selected);
+        status("Headlight aim updated.");
+        return;
+    }
     if (mode === "move") {
         Object.assign(selected, { xyz, node });
         select(selected);
     } else {
         const marker = {
             id: crypto.randomUUID(),
-            label: "Weapon " + (markers.length + 1),
+            label: (mode === "add-headlight" ? "Headlight " : "Weapon ") + (markers.length + 1),
+            ...(mode === "add-headlight" ? { direction: [...headings[axis().forward]] } : {}),
             xyz,
             node,
         };
@@ -412,9 +455,131 @@ function exportBindings() {
     status("Saved MW3 bindings. Build the gameplay pack with the local export helper.");
 }
 
+function exportHeadlights() {
+    const draft = validateDraft({ schema, model, axis: axis(), markers }, model);
+    if (!draft) {
+        status("Fix the model axes or headlight aim before exporting.");
+        return;
+    }
+    downloadJson(headlightExport(draft), ".mw3-headlights.json");
+    status("Exported headlight positions and aim in model coordinates.");
+}
+
+function installAimHandle() {
+    const handle = get("aim-handle");
+    let drag = null;
+
+    function projectedTip() {
+        return new THREE.Vector3()
+            .fromArray(selected.xyz)
+            .addScaledVector(new THREE.Vector3().fromArray(selected.direction), radius * 0.5)
+            .project(camera);
+    }
+
+    function writeAim(direction) {
+        selected.direction = direction;
+        aimArrow.setDirection(new THREE.Vector3().fromArray(direction));
+        aimCoordinates.forEach((input, i) => {
+            input.value = direction[i];
+        });
+    }
+
+    function finish(cancel) {
+        const old = drag;
+        drag = null;
+        if (handle.hasPointerCapture(old.id)) handle.releasePointerCapture(old.id);
+        if (selected !== old.marker) return;
+        if (cancel) {
+            writeAim(old.original);
+            status("Headlight aim restored.");
+        } else {
+            status("Headlight aim updated.");
+        }
+    }
+
+    handle.addEventListener("pointerdown", (event) => {
+        if (event.button === 0 && event.isPrimary && !drag && selected?.direction && !mode) {
+            event.preventDefault();
+            const bounds = renderer.domElement.getBoundingClientRect();
+            if (bounds.width === 0 || bounds.height === 0) return;
+            const tip = projectedTip();
+            drag = {
+                id: event.pointerId,
+                marker: selected,
+                original: selected.direction.slice(),
+                depth: tip.z,
+                offsetX: event.clientX - bounds.left - ((tip.x + 1) * bounds.width) / 2,
+                offsetY: event.clientY - bounds.top - ((1 - tip.y) * bounds.height) / 2,
+            };
+            handle.setPointerCapture(event.pointerId);
+        }
+    });
+
+    window.addEventListener("pointermove", (event) => {
+        if (drag && drag.id === event.pointerId && selected === drag.marker && !mode) {
+            const bounds = renderer.domElement.getBoundingClientRect();
+            if (bounds.width === 0 || bounds.height === 0) return;
+            const x = (2 * (event.clientX - bounds.left - drag.offsetX)) / bounds.width - 1;
+            const y = 1 - (2 * (event.clientY - bounds.top - drag.offsetY)) / bounds.height;
+            const target = new THREE.Vector3(x, y, drag.depth).unproject(camera);
+            const direction = normalizeDirection(
+                target.sub(new THREE.Vector3().fromArray(drag.marker.xyz)).toArray(),
+            );
+            if (direction) {
+                writeAim(direction);
+            }
+        }
+    });
+
+    window.addEventListener("pointerup", (event) => {
+        if (drag && drag.id === event.pointerId) {
+            finish(false);
+        }
+    });
+
+    window.addEventListener("pointercancel", (event) => {
+        if (drag && drag.id === event.pointerId) {
+            finish(true);
+        }
+    });
+
+    handle.addEventListener("lostpointercapture", (event) => {
+        if (drag && drag.id === event.pointerId) {
+            finish(true);
+        }
+    });
+
+    window.addEventListener("keydown", (event) => {
+        if (event.key === "Escape" && drag) {
+            finish(true);
+        }
+    });
+
+    return function draw() {
+        if (drag && (!selected || selected !== drag.marker || mode)) {
+            finish(true);
+        }
+        handle.hidden = !selected?.direction || mode;
+        if (selected?.direction && !mode) {
+            const tip = projectedTip();
+            const clipped =
+                Math.abs(tip.x) > 1 ||
+                Math.abs(tip.y) > 1 ||
+                Math.abs(tip.z) > 1 ||
+                ![tip.x, tip.y, tip.z].every(Number.isFinite);
+            handle.hidden = clipped && !drag;
+            handle.style.left = (tip.x + 1) * 50 + "%";
+            handle.style.top = (1 - tip.y) * 50 + "%";
+        }
+    };
+}
+
+const drawAimHandle = installAimHandle();
+
 function draw() {
     if (modelRoot) {
         camera.updateMatrixWorld();
+        drawAimHandle();
         const projection = new THREE.Vector3();
         pins.forEach((pin, i) => {
             projection.fromArray(markers[i].xyz).project(camera);
@@ -464,6 +629,25 @@ get("add").addEventListener("click", () => {
     setMode("add");
     status("Click a surface to add a marker. Press Esc to cancel.");
 });
+get("add-headlight").addEventListener("click", () => {
+    setMode("add-headlight");
+    status("Click a surface to place the headlight. Press Esc to cancel.");
+});
+get("aim-headlight").addEventListener("click", () => {
+    setMode("aim");
+    status("Click a surface in the desired direction. Press Esc to cancel.");
+});
+get("apply-aim").addEventListener("click", () => {
+    if (!selected?.direction) return;
+    const direction = normalizeDirection(aimCoordinates.map((field) => field.valueAsNumber));
+    if (!direction) {
+        status("Enter three numbers and a nonzero aim vector.");
+        return;
+    }
+    selected.direction = direction;
+    select(selected);
+    status("Headlight aim updated.");
+});
 get("move").addEventListener("click", () => {
     setMode("move");
     status("Click the marker’s new surface position. Press Esc to cancel.");
@@ -500,6 +684,7 @@ get("remove").addEventListener("click", () => {
 });
 get("save").addEventListener("click", saveDraft);
 get("export-mw3").addEventListener("click", exportBindings);
+get("export-headlights").addEventListener("click", exportHeadlights);
 window.addEventListener("keydown", (event) => {
     if (event.key === "Escape" && mode) {
         setMode(null);

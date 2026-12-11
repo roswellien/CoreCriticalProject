@@ -5,7 +5,7 @@ No game installation or account is required. The package contains no game assets
 
 1. Choose **Open model** and select one GLB 2.0 or STL.
    In Blender, choose glTF Binary (.glb) and leave mesh compression off.
-2. Choose **Add marker** and click a weapon muzzle. Use **Move on model** to
+2. Choose **Add firepoint marker** and click a weapon muzzle. Use **Move on model** to
    pick a new position, or enter XYZ directly. Drag to orbit, scroll to zoom,
    and right-drag to pan. Use **Front**, **Right**, and **Left** to check placement.
 3. Choose **Save markers**. To resume, load the identical model file and use
@@ -20,6 +20,20 @@ directly clears the hint.
 
 The file digest identifies the model bytes. A fresh export, even with the
 same name, may have a different digest.
+
+## Place and aim headlights
+
+Choose **Add headlight** and click the model. New headlights point along the
+model's configured forward axis. Select a headlight and use **Move on model**
+or XYZ to reposition it. Drag the tip of the yellow arrow to aim into open
+space. Orbit for a better angle and press Esc during the drag to restore the
+previous direction. You can also use **Aim on model** to pick a second surface
+point or enter Aim X, Y, and Z and choose **Apply aim**.
+
+**Save markers** keeps headlights and firepoints together in the editable
+draft. **Export headlights** saves a separate `.mw3-headlights.json` with up
+to eight positions and unit directions in model coordinates. This file
+records placement for authoring. The game does not load it.
 
 ## Build a gameplay pack
 
