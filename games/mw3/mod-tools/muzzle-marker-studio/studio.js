@@ -310,6 +310,11 @@ async function openModel(file) {
             ).join(""),
         };
         modelFormat = extension;
+        const preparedPreview = extension === "bwmesh";
+        ambient.intensity = preparedPreview ? 0.75 : 1.6;
+        key.intensity = preparedPreview ? 1.25 : 2;
+        if (preparedPreview) key.position.set(5, -4, 7);
+        else key.position.set(3, 6, 4);
         center.copy(sphere.center);
         radius = sphere.radius;
         setAxis(
@@ -460,9 +465,121 @@ function exportHeadlights() {
     status("Exported headlight positions and aim in model coordinates.");
 }
 
+function installAimHandle() {
+    const handle = get("aim-handle");
+    let drag = null;
+
+    function projectedTip() {
+        return new THREE.Vector3()
+            .fromArray(selected.xyz)
+            .addScaledVector(new THREE.Vector3().fromArray(selected.direction), radius * 0.5)
+            .project(camera);
+    }
+
+    function writeAim(direction) {
+        selected.direction = direction;
+        aimArrow.setDirection(new THREE.Vector3().fromArray(direction));
+        aimCoordinates.forEach((input, i) => {
+            input.value = direction[i];
+        });
+    }
+
+    function finish(cancel) {
+        const old = drag;
+        drag = null;
+        if (handle.hasPointerCapture(old.id)) handle.releasePointerCapture(old.id);
+        if (selected !== old.marker) return;
+        if (cancel) {
+            writeAim(old.original);
+            status("Headlight aim restored.");
+        } else {
+            status("Headlight aim updated.");
+        }
+    }
+
+    handle.addEventListener("pointerdown", (event) => {
+        if (event.button === 0 && event.isPrimary && !drag && selected?.direction && !mode) {
+            event.preventDefault();
+            const bounds = renderer.domElement.getBoundingClientRect();
+            if (bounds.width === 0 || bounds.height === 0) return;
+            const tip = projectedTip();
+            drag = {
+                id: event.pointerId,
+                marker: selected,
+                original: selected.direction.slice(),
+                depth: tip.z,
+                offsetX: event.clientX - bounds.left - ((tip.x + 1) * bounds.width) / 2,
+                offsetY: event.clientY - bounds.top - ((1 - tip.y) * bounds.height) / 2,
+            };
+            handle.setPointerCapture(event.pointerId);
+        }
+    });
+
+    window.addEventListener("pointermove", (event) => {
+        if (drag && drag.id === event.pointerId && selected === drag.marker && !mode) {
+            const bounds = renderer.domElement.getBoundingClientRect();
+            if (bounds.width === 0 || bounds.height === 0) return;
+            const x = (2 * (event.clientX - bounds.left - drag.offsetX)) / bounds.width - 1;
+            const y = 1 - (2 * (event.clientY - bounds.top - drag.offsetY)) / bounds.height;
+            const target = new THREE.Vector3(x, y, drag.depth).unproject(camera);
+            const direction = normalizeDirection(
+                target.sub(new THREE.Vector3().fromArray(drag.marker.xyz)).toArray(),
+            );
+            if (direction) {
+                writeAim(direction);
+            }
+        }
+    });
+
+    window.addEventListener("pointerup", (event) => {
+        if (drag && drag.id === event.pointerId) {
+            finish(false);
+        }
+    });
+
+    window.addEventListener("pointercancel", (event) => {
+        if (drag && drag.id === event.pointerId) {
+            finish(true);
+        }
+    });
+
+    handle.addEventListener("lostpointercapture", (event) => {
+        if (drag && drag.id === event.pointerId) {
+            finish(true);
+        }
+    });
+
+    window.addEventListener("keydown", (event) => {
+        if (event.key === "Escape" && drag) {
+            finish(true);
+        }
+    });
+
+    return function draw() {
+        if (drag && (!selected || selected !== drag.marker || mode)) {
+            finish(true);
+        }
+        handle.hidden = !selected?.direction || mode;
+        if (selected?.direction && !mode) {
+            const tip = projectedTip();
+            const clipped =
+                Math.abs(tip.x) > 1 ||
+                Math.abs(tip.y) > 1 ||
+                Math.abs(tip.z) > 1 ||
+                ![tip.x, tip.y, tip.z].every(Number.isFinite);
+            handle.hidden = clipped && !drag;
+            handle.style.left = (tip.x + 1) * 50 + "%";
+            handle.style.top = (1 - tip.y) * 50 + "%";
+        }
+    };
+}
+
+const drawAimHandle = installAimHandle();
+
 function draw() {
     if (modelRoot) {
         camera.updateMatrixWorld();
+        drawAimHandle();
         const projection = new THREE.Vector3();
         pins.forEach((pin, i) => {
             projection.fromArray(markers[i].xyz).project(camera);
