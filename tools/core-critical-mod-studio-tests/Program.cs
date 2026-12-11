@@ -1,4 +1,5 @@
 using System.IO;
+using System.Numerics;
 using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
@@ -39,6 +40,7 @@ try
     Check("cancellation versus bridge deadline status", CancellationStatus);
     Check("installed and source tool layouts", LayoutModes);
     Check("normalized scene and version, size and vertex limits", SceneLimits);
+    Check("source normalization and Z-up to Y-up display frame", ViewFrameChecks);
     Check("top-level field edits follow converter constraints", FieldEdits);
     Check("byte-exact LOD isolation for bone assignment", LodIsolation);
     Check("bone choices come from the project rig only", BoneChoices);
@@ -65,6 +67,61 @@ catch (Exception error)
 finally
 {
     Directory.Delete(root, recursive: true);
+}
+
+void ViewFrameChecks()
+{
+    var identity = ViewFrame.FromNormalization(JsonNode.Parse("""
+        {"axes":["+X","+Y","+Z"],"units":1,"offset":[0,0,0]}
+        """));
+    Require(identity.Position(new Vector3(0, 0, 10)) == new Vector3(0, 10, 0),
+        "Source Z height must become viewport Y height.");
+    var signed = ViewFrame.FromNormalization(JsonNode.Parse("""
+        {"axes":["+X","+Z","-Y"],"units":1,"offset":[0,0,0]}
+        """));
+    Require(signed.Position(new Vector3(1, 2, 3)) == new Vector3(1, -2, -3),
+        "Signed source axes must be applied before the display rotation.");
+    var config = JsonNode.Parse("""
+        {"axes":["+X","+Z","-Y"],"units":2,"offset":[4,5,6]}
+        """)!;
+    // Editors can create CLR numeric JsonValues instead of parsed JsonElements.
+    config["units"] = 2;
+    config["offset"]![0] = 4.0;
+    var scaled = ViewFrame.FromNormalization(config);
+    Require(scaled.Position(new Vector3(1, 2, 3)) == new Vector3(6, 2, -11),
+        "Units and offset must be applied in the game frame before rotation.");
+    var normal = scaled.Normal(new Vector3(0, 3, 4));
+    Require(Vector3.Distance(normal, new Vector3(0, -0.6f, -0.8f)) < 0.00001f
+        && Math.Abs(normal.Length() - 1) < 0.00001f,
+        "Normals must rotate and normalize without units or offset.");
+    Require(scaled.Normal(Vector3.Zero) == Vector3.Zero, "Zero normals must stay finite.");
+    Require(Vector3.Distance(identity.Normal(new Vector3(float.MaxValue, 0, 0)),
+        Vector3.UnitX) < 0.00001f, "Large finite normals must normalize without overflow.");
+    Require(Vector3.Cross(identity.Normal(Vector3.UnitX), identity.Normal(Vector3.UnitY))
+        == identity.Normal(Vector3.UnitZ), "The display rotation must preserve handedness.");
+
+    foreach (var invalid in new string?[]
+    {
+        null, "{}", "[]", "false",
+        """{"axes":["+X","+X","+Z"],"units":1,"offset":[0,0,0]}""",
+        """{"axes":["X","+Y","+Z"],"units":1,"offset":[0,0,0]}""",
+        """{"axes":[1,"+Y","+Z"],"units":1,"offset":[0,0,0]}""",
+        """{"axes":["+X","+Y","+Z"],"units":0,"offset":[0,0,0]}""",
+        """{"axes":["+X","+Y","+Z"],"units":10001,"offset":[0,0,0]}""",
+        """{"axes":["+X","+Y","+Z"],"units":"2","offset":[4,5,6]}""",
+        """{"axes":["+X","+Y","+Z"],"units":2,"offset":[4,5]}""",
+        """{"axes":["+X","+Y","+Z"],"units":2,"offset":[4,true,6]}""",
+        """{"axes":["+X","+Y","+Z"],"units":1e400,"offset":[0,0,0]}""",
+        """{"axes":["+X","+Y","+Z"],"units":2,"offset":[4,5,6],"extra":0}"""
+    })
+    {
+        var fallback = ViewFrame.FromNormalization(invalid is null ? null : JsonNode.Parse(invalid));
+        Require(fallback.Position(new Vector3(1, 2, 3)) == new Vector3(1, 3, -2),
+            $"Invalid normalization must fall back entirely to identity: {invalid}");
+        Require(Vector3.Distance(fallback.Normal(new Vector3(0, 3, 4)),
+            new Vector3(0, 0.8f, -0.6f)) < 0.00001f,
+            "Fallback normals must still rotate and normalize.");
+    }
 }
 
 void Check(string name, Action action)
