@@ -22,6 +22,18 @@ class CameraMode;
 // its sliders, 9..11 the mouse); null devices read 0.
 float source_value(int32_t src, const platform::JoyState* j, const zin::MouseInfo* m);
 
+// Ours (#751): the player controls' easing, `v` moved toward `target` at 6/s and
+// snapped to it within 0.05 (0x00427d60's pitch, twist and free look). The step
+// and the live view (live_view.h) share it so both give the same float result.
+void controls_approach(float& v, float target, float dt);
+
+// Ours (#751): read_axes' mouse targets (0x00427870, views 0, 1 and 3). The
+// motions are the twist and pitch bindings' deltas this read; a pixel a step is
+// turned into a rate. Views 0 and 3 write the pitch and twist targets, view 1
+// the free look's, at 1.5x; other views write nothing.
+void mouse_look_targets(int32_t view, float yaw_motion, float pitch_motion, float dt, float* pitch,
+                        float* twist, float* look_pitch, float* look_yaw);
+
 // exp(x) the game's way (ftol(x * 2^23 / ln 2) + 0x3f800000 as float bits; 0x00426960 and others).
 float fast_exp(float x);
 
