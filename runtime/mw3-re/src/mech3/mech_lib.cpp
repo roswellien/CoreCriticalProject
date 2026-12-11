@@ -8,6 +8,7 @@
 #include "gamez/zsound/zsnd.h"
 #include "mech3/mech_names.h"
 #include "mech3/mech_reader.h"
+#include "upgrades/mods/mech_stock_shares.h"
 
 namespace mech3 {
 
@@ -33,6 +34,31 @@ zcls::Node* load_in_group_3(const char* name) {
   const int32_t group = t.group;  // 0x00518f60
   t.group = 3;                    // 0x00518f50
   zcls::Node* root = load_tree(name);
+  if (root) g_hooks->load_textures(3);
+  t.group = group;
+  return root;
+}
+
+// Ours: a stock cockpit borrowed through stock sharing (kind cockpit, slot
+// hud). The tree is read from the admitted stock mechlib only, so a pack that
+// replaces the target name cannot supply it; its textures then load in group
+// 3 with the normal mounts, as load_in_group_3 does.
+zcls::Node* load_stock_hud_in_group_3(const char* stock_name) {
+  char name[0x40];
+  std::snprintf(name, sizeof name, "%s.flt", stock_name);
+  zimg::TextureTable& t = zimg::textures();
+  const int32_t group = t.group;
+  t.group = 3;
+  zcls::Node* root = nullptr;
+  {
+    StockReadScope scope;
+    zcls::MechLib library;
+    zutl_zar::init(library.archive);
+    if (zcls::mechlib_open(library, "zbd\\mechlib.zbd")) root = zcls::mechlib_load(library, name);
+    // The tree stays: its nodes and resolved materials belong to the world.
+    zcls::mechlib_close(library);
+    zutl_zar::destroy(library.archive);
+  }
   if (root) g_hooks->load_textures(3);
   t.group = group;
   return root;
@@ -79,7 +105,11 @@ zcls::Node* mech_model(int32_t roster, int32_t variant) {
 zcls::Node* hud_model(int32_t roster) {
   char name[0x40];
   std::snprintf(name, sizeof name, "mech_%s_hud.flt", mech_model_name(roster));
-  return load_in_group_3(name);
+  // Ours: an added mech may declare a borrowed stock cockpit. A stock roster
+  // has no declaration, so it loads its own cockpit exactly as before. A
+  // refused share returns null and the caller keeps its no-cockpit fallback.
+  return resolve_mech_resource(roster, "cockpit", "hud", name, load_in_group_3,
+                               load_stock_hud_in_group_3, nullptr);
 }
 
 // Mech3.exe 1.2 @ 0x004844b0

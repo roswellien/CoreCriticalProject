@@ -64,7 +64,7 @@ public sealed class AssetPackUpdateService : IDisposable
         var runtime = ReadSelectedRuntime();
         if (runtime == null) return Array.Empty<AssetPackRelease>();
         return AssetPackUpdateCatalog.Plan(_catalog, ReadInstalled(), _game,
-            runtime.LegacyVersion, runtime.Bundled?.Capabilities);
+            runtime.LegacyVersion, OfferCapabilities(runtime));
     }
 
     /// <summary>
@@ -194,9 +194,18 @@ public sealed class AssetPackUpdateService : IDisposable
     private AssetPackRelease PlannedRelease(VerifiedAssetPackCatalog catalog, PackRuntime runtime,
         string id) =>
         AssetPackUpdateCatalog.Plan(catalog, ReadInstalled(), _game,
-            runtime.LegacyVersion, runtime.Bundled?.Capabilities)
+            runtime.LegacyVersion, OfferCapabilities(runtime))
             .SingleOrDefault(item => item.Id == id)
         ?? throw new InvalidDataException("This asset pack update is no longer applicable.");
+
+    // The bundled path of Plan compares capabilities only, so the launcher adds its own
+    // capabilities (such as the store pack container) to the runtime's. The legacy path
+    // stays null and keeps using the runtime version.
+    private static IReadOnlyDictionary<string, IReadOnlyList<int>>? OfferCapabilities(
+        PackRuntime runtime) =>
+        runtime.Bundled is { } bundled
+            ? AssetPackUpdateCatalog.WithLauncherCapabilities(bundled.Capabilities)
+            : null;
 
     private PackRuntime? ReadSelectedRuntime()
     {

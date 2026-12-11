@@ -1,5 +1,6 @@
 {
   "valid": [
+    "cockpit-binding",
     "gameplay-and-visuals",
     "gameplay-only",
     "hud-legacy",
@@ -7,6 +8,14 @@
     "visuals-only"
   ],
   "broken": {
+    "cockpit-marks-invalid": {
+      "code": "cockpit-marks-invalid",
+      "found_by": "pack-check"
+    },
+    "cockpit-min-engine-missing": {
+      "code": "cockpit-min-engine-missing",
+      "found_by": "pack-check"
+    },
     "file-hash-mismatch": {
       "code": "file-hash-mismatch",
       "found_by": "pack-check"
@@ -85,6 +94,10 @@
     },
     "visual-duplicate-binding-skin-lod": {
       "code": "visual-duplicate-binding",
+      "found_by": "pack-check"
+    },
+    "visual-field-forbidden": {
+      "code": "visual-field-forbidden",
       "found_by": "pack-check"
     },
     "visual-field-missing": {

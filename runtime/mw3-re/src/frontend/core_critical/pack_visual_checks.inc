@@ -1107,15 +1107,20 @@ static void check_pack_visuals(const std::string &rework_case = "") {
     require(gated.models.size() == 1, "Mounted gameplay root did not enable its visual");
 
     const Json registry{{"registry", "registry.json"}};
+    const Json cockpit_files{
+        {"mesh", "registry.json"}, {"textures", "registry.json"}, {"marks", "registry.json"}};
+    const Json cockpit{
+        {"kind", "cockpit"}, {"target", "mech-model:thor"}, {"files", cockpit_files}};
     write_pack("deferred",
                Json::array({{{"kind", "environment"}, {"target", "world:c1"}, {"files", registry}},
                             {{"kind", "ui"}, {"target", "game:mw3"}, {"files", registry}},
                             {{"kind", "music"}, {"target", "game:mw3"}, {"files", registry}},
-                            {{"kind", "cinematic"}, {"target", "game:mw3"}, {"files", registry}}}));
+                            {{"kind", "cinematic"}, {"target", "game:mw3"}, {"files", registry}},
+                            cockpit}));
     sdlfe::CoreCriticalAssets deferred;
     log.clear();
     register_selected_pack_visuals(directory.string(), {"deferred"}, {}, deferred, log);
-    require(deferred.models.empty() && log_count(log, "not handled here yet") == 4,
+    require(deferred.models.empty() && log_count(log, "not handled here yet") == 5,
             "Deferred kinds were not recognised and logged");
     model.erase("needs_gameplay");
     model["options"] = {{"headlights", Json::object()}};
@@ -1124,6 +1129,18 @@ static void check_pack_visuals(const std::string &rework_case = "") {
     register_selected_pack_visuals(directory.string(), {"options"}, {}, deferred, log);
     require(log_count(log, "options ignored") == 1, "Model options were silently ignored");
     model.erase("options");
+    // A broken cockpit binding is dropped with its reason logged; the pack's
+    // model is still registered (contract 4, Cockpits).
+    auto cockpit_with_lod = cockpit;
+    cockpit_with_lod["lod"] = 0;
+    write_pack("dropped", Json::array({cockpit_with_lod, model}));
+    sdlfe::CoreCriticalAssets dropped;
+    log.clear();
+    register_selected_pack_visuals(directory.string(), {"dropped"}, {}, dropped, log);
+    require(dropped.models.size() == 1 &&
+                log_count(log, "cockpit dropped: visual-field-forbidden") == 1 &&
+                log_count(log, "not handled here yet") == 0,
+            "A broken cockpit binding was not dropped alone with its reason");
 
     auto noisy = write_pack("noisy", Json::array());
     for (int index = 0; index < 100; ++index)
