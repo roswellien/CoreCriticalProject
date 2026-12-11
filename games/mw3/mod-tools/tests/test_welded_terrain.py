@@ -59,8 +59,8 @@ class WeldedTerrainTriangulation(unittest.TestCase):
         self.assertEqual(terrain["faces"], [[0, 1, 2], [0, 2, 3], [0, 3, 4]])
 
     def test_strip_polygon_uses_the_games_strip_order(self):
-        # The game's ground query (sub_0054C5F0) reads triangle k of a strip as corners
-        # k-2, (k-1)|1 and k&~1, which alternates the winding every triangle.
+        # sub_0054C5F0: the game's polygon test, which splits strips in this order (likely;
+        # evidence: games/mw3/docs/functions/terrain.md#sub_0054c5f0).
         model = {
             "vertices": flat_vertices(6),
             "polygons": [polygon([0, 1, 2, 3, 4, 5], tri_strip=True)],
@@ -69,6 +69,38 @@ class WeldedTerrainTriangulation(unittest.TestCase):
         terrain = extract_welded_terrain([terrain_node(0)], [model])
 
         self.assertEqual(terrain["faces"], [[0, 1, 2], [1, 3, 2], [2, 3, 4], [3, 5, 4]])
+
+    def test_ordinary_triangle_and_quad_keep_their_old_split(self):
+        model = {
+            "vertices": flat_vertices(4),
+            "polygons": [polygon([0, 1, 2]), polygon([0, 1, 2, 3])],
+        }
+
+        terrain = extract_welded_terrain([terrain_node(0)], [model])
+
+        self.assertEqual(terrain["faces"], [[0, 1, 2], [0, 1, 2], [0, 2, 3]])
+
+    def test_short_and_odd_length_strips(self):
+        # Each case is (corner count, expected faces). A strip quad differs from an ordinary
+        # quad on purpose: its second triangle is [1, 3, 2], not [0, 2, 3].
+        cases = [
+            (0, []),
+            (1, []),
+            (2, []),
+            (3, [[0, 1, 2]]),
+            (4, [[0, 1, 2], [1, 3, 2]]),
+            (5, [[0, 1, 2], [1, 3, 2], [2, 3, 4]]),
+        ]
+        for corner_count, expected_faces in cases:
+            with self.subTest(corners=corner_count):
+                model = {
+                    "vertices": flat_vertices(max(corner_count, 1)),
+                    "polygons": [polygon(list(range(corner_count)), tri_strip=True)],
+                }
+
+                terrain = extract_welded_terrain([terrain_node(0)], [model])
+
+                self.assertEqual(terrain["faces"], expected_faces)
 
     def test_shared_corners_of_neighbouring_nodes_are_welded(self):
         # Two cells whose edge vertices land on the same world position share one vertex.
@@ -82,6 +114,43 @@ class WeldedTerrainTriangulation(unittest.TestCase):
 
         self.assertEqual(len(terrain["vertices"]), 5)
         self.assertEqual(terrain["faces"], [[0, 1, 2], [2, 3, 4]])
+
+    def test_corners_are_looked_up_and_welded_for_ngons_and_strips(self):
+        # Out-of-order corner indices, and a second node whose vertices weld onto the first
+        # node's, so a wrong corner lookup or a missing remap would change the faces.
+        model = {
+            "vertices": flat_vertices(6),
+            "polygons": [
+                polygon([5, 3, 1, 0, 2]),
+                polygon([4, 2, 0, 1], tri_strip=True),
+            ],
+        }
+        nodes = [
+            terrain_node(0),
+            terrain_node(0, translate={"x": 3.0, "y": 0.0, "z": 0.0}),
+        ]
+
+        terrain = extract_welded_terrain(nodes, [model])
+
+        # The second node's local vertex i sits at x = i + 3, which is the first node's
+        # vertex i + 3 for i < 3, and new vertices 6, 7 and 8 for i = 3, 4 and 5.
+        second_node = {0: 3, 1: 4, 2: 5, 3: 6, 4: 7, 5: 8}
+        first_faces = [[5, 3, 1], [5, 1, 0], [5, 0, 2], [4, 2, 0], [2, 1, 0]]
+        second_faces = [[second_node[corner] for corner in face] for face in first_faces]
+        self.assertEqual(len(terrain["vertices"]), 9)
+        self.assertEqual(terrain["faces"], first_faces + second_faces)
+
+    def test_polygon_without_flags_is_an_ordinary_polygon(self):
+        for flags in ("missing", None):
+            with self.subTest(flags=flags):
+                quad = {"vertex_indices": [0, 1, 2, 3]}
+                if flags is None:
+                    quad["flags"] = None
+                model = {"vertices": flat_vertices(4), "polygons": [quad]}
+
+                terrain = extract_welded_terrain([terrain_node(0)], [model])
+
+                self.assertEqual(terrain["faces"], [[0, 1, 2], [0, 2, 3]])
 
     def test_degenerate_polygons_are_ignored(self):
         model = {

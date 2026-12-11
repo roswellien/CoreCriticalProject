@@ -213,19 +213,23 @@ def polygon_triangles(corners, is_strip):
     polygon is split, not only triangles and quads. An ordinary polygon becomes a fan from
     its first corner, which assumes it is convex, as the game's own inside test does.
 
-    A polygon flagged as a strip uses the order the game's ground query reads it in.
-    Triangle k takes corners k-2, (k-1)|1 and k&~1, which flips the winding every other
-    triangle so all face one way. Fewer than three corners give no triangles.
+    A polygon flagged as a strip is split the way the game's ground query splits it: each
+    triangle takes the next three corners, and every odd-numbered triangle swaps its last
+    two so that all of them keep the same winding. Fewer than three corners give none.
 
-    sub_0054C5F0: tests a model's polygons, splitting strips this way (confirmed; evidence:
-    its strip loop in Ghidra 12.1.4, docs/terrain-ground-query-findings-2026-12-11.md).
+    sub_0054C5F0: tests probe points against a model's polygons, splitting strips this way
+    (likely; evidence: games/mw3/docs/functions/terrain.md#sub_0054c5f0).
     """
     triangles = []
     for k in range(2, len(corners)):
-        if is_strip:
-            triangles.append([corners[k - 2], corners[(k - 1) | 1], corners[k & ~1]])
-        else:
+        if not is_strip:
             triangles.append([corners[0], corners[k - 1], corners[k]])
+            continue
+        triangle_is_odd = k % 2 == 1
+        if triangle_is_odd:
+            triangles.append([corners[k - 2], corners[k], corners[k - 1]])
+        else:
+            triangles.append([corners[k - 2], corners[k - 1], corners[k]])
     return triangles
 
 
@@ -257,7 +261,8 @@ def extract_welded_terrain(nodes, models):
 
         for p in m.get("polygons", []):
             corners = p.get("vertex_indices", [])
-            is_strip = p.get("flags", {}).get("tri_strip", False)
+            flags = p.get("flags") or {}
+            is_strip = flags.get("tri_strip", False)
             for triangle in polygon_triangles(corners, is_strip):
                 all_faces.append([local_to_global[corner] for corner in triangle])
 
