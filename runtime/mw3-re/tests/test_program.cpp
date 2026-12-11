@@ -27405,7 +27405,9 @@ struct ScopedMenuWideEnv {
 // One object's place on its screen: its rect, or its point twice when it has none.
 struct ObjectPlace {
   int32_t left, top, right, bottom;
-  bool operator==(const ObjectPlace&) const = default;
+  bool operator==(const ObjectPlace& o) const {
+    return left == o.left && top == o.top && right == o.right && bottom == o.bottom;
+  }
 };
 std::vector<ObjectPlace> object_places(mech3::MenuScreen* s) {
   std::vector<ObjectPlace> places;
