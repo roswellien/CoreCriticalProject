@@ -284,6 +284,7 @@ public partial class MainWindow : Window
             layout ??= ModStudioLayout.Discover(AppContext.BaseDirectory);
             var client = new BridgeClient(layout);
             workspace.WriteSnapshot(current.CreateInspectionSnapshot(lod, source, changeSource));
+            var viewFrame = ViewFrame.FromNormalization(current.Project["normalization"]);
             var results = await Task.Run(async () =>
             {
                 await client.InspectAsync(workspace.ProjectPath, lod, workspace.GeometryPath,
@@ -292,7 +293,7 @@ public partial class MainWindow : Window
                 return scene.Objects.GroupBy(item => item.Name).Select(group => new ObjectRow(
                     group.Key, group.Sum(item => item.Vertices.Count / 3),
                     string.Join(", ", group.Select(item => item.Material).Distinct()),
-                    group.Select(BuildGeometry).ToList())).ToList();
+                    group.Select(item => BuildGeometry(item, viewFrame)).ToList())).ToList();
             }, lifetime.Token);
             objects[lod] = results;
             if (changeSource)
@@ -330,7 +331,7 @@ public partial class MainWindow : Window
         }
     }
 
-    private static MeshGeometry3D BuildGeometry(SceneObject item)
+    private static MeshGeometry3D BuildGeometry(SceneObject item, ViewFrame viewFrame)
     {
         var geometry = new MeshGeometry3D
         {
@@ -342,9 +343,10 @@ public partial class MainWindow : Window
         foreach (var vertex in item.Vertices)
         {
             geometry.Indices.Add(geometry.Positions.Count);
-            geometry.Positions.Add(new Vector3(
-                vertex.Position[0], vertex.Position[1], vertex.Position[2]));
-            geometry.Normals.Add(new Vector3(vertex.Normal[0], vertex.Normal[1], vertex.Normal[2]));
+            geometry.Positions.Add(viewFrame.Position(new Vector3(
+                vertex.Position[0], vertex.Position[1], vertex.Position[2])));
+            geometry.Normals.Add(viewFrame.Normal(new Vector3(
+                vertex.Normal[0], vertex.Normal[1], vertex.Normal[2])));
             geometry.TextureCoordinates.Add(new Vector2(vertex.Uv[0], vertex.Uv[1]));
         }
         return geometry;
