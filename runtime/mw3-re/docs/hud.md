@@ -1718,3 +1718,43 @@ line fidelity, off-clip/empty-core rejection, joined polylines and per-segment
 fallback, stroke/pixel mixing, frame budget decline/reset, FP state
 preservation, and CPU canvas/coverage identity; live rendering and
 output-resolution captures need separate validation.
+
+## 29. Panel static as a GPU overlay (issue #957)
+
+Damage and heat raise the HUD's panel static: heat from 0.8 through
+`heat_haze` -> `Hud::raise_static` (between the 0.7 warning beep and the 0.95
+voiced shutdown warning), and low torso or head internal structure through
+`Hud::static_tick`. `zrndr::static_fill` paints the noise into the target,
+MFD, weapons and equipment panel rectangles. It used to report each painted
+pixel as an unknown CPU write, so the GPU HUD dropped the frame's drawing and
+showed the whole 640x480 canvas: all HD text, strokes, artwork and the reticle
+went blocky while the static showed.
+
+`static_fill` now records which pixels it painted, in a mask for a rectangle
+wholly inside the target, and offers it once through
+`DrawObserver::static_overlay`. Its loops, random calls, table reads and writes
+are unchanged, and nothing is recorded when no observer is set (Original HUD,
+headless runs). `GpuHud` draws the painted pixels as one nearest-sampled
+overlay at the rectangle, transparent elsewhere, so the HD panel shows through
+untouched pixels. Each painted pixel follows the coverage plane's rule
+(`cover_blend`):
+
+- It still holds the colour an earlier blend recorded there. The canvas would
+  show that one blend, which the frame's GPU list has already drawn, so the
+  overlay leaves the pixel transparent instead of blending it a second time.
+- It is the layer key (`0xf81f` without a plane). The canvas would erase it to
+  the world, which an overlay drawn on top cannot do, so the whole static
+  declines.
+- Any other colour is opaque.
+
+Every overlay texel is therefore fully opaque or fully transparent. Each
+static texture is used for one frame and released when the next frame begins,
+so it never fills the long-lived artwork cache.
+
+The overlay declines, and the old single `damage static` write and fallback
+apply, for another target, an RGB555 target, bad geometry, a key-colour pixel,
+an exhausted resolved-region budget, a frame already on the CPU canvas, menu
+frames or the menu-coverage observation. A rectangle not wholly inside the
+target keeps the per-pixel notification. The radar's noisy rings and lines
+(`circle16_noisy`, `line16_noisy`) keep their pixel path, because the scatter
+is the effect.

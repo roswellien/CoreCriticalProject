@@ -88,6 +88,8 @@ class GpuHud final : public zrndr::DrawObserver {
     uint64_t circles{};
     uint64_t text_hits{};
     uint64_t resolved_regions{};
+    // Panel static drawn as an overlay (#957); also counted in resolved_regions.
+    uint64_t static_overlays{};
     // HD menu stage D: images drawn from a registered high-resolution artwork pack.
     uint64_t artwork_hits{};
     bool fallback{};
@@ -137,6 +139,10 @@ class GpuHud final : public zrndr::DrawObserver {
   void span(const uint16_t* destination, uint32_t count, uint16_t colour) override;
   void resolved_region(const uint16_t* destination, uint32_t width, uint32_t height,
                        uint32_t pitch_bytes, const char* operation) override;
+  // HUD panel static (#957): the painted noise pixels as one nearest-sampled overlay over the
+  // HD panel, transparent elsewhere; false (the caller falls back) in resolved_region's refusals.
+  bool static_overlay(const uint16_t* origin, uint32_t width, uint32_t height,
+                      uint32_t pitch_bytes, const uint8_t* painted) override;
   bool ripple(const void *target, int32_t x, int32_t y, int32_t inner, int32_t outer,
               int32_t amplitude, float wavelength, float phase, const int32_t *clip_rect) override;
   void framebuffer_write(const void* target, const char* operation) override;
@@ -266,6 +272,7 @@ class GpuHud final : public zrndr::DrawObserver {
   void record_redundant(const std::string& key, const std::string& source, size_t binding,
                         size_t legacy_binding);
   void evict_old_resources();
+  void release_transient_resources();
   void remove_resolved_cache_entry(const platform::HudImage* image);
   struct StrokeVertex {
     float x, y, alpha;
@@ -305,6 +312,8 @@ class GpuHud final : public zrndr::DrawObserver {
   std::map<uint64_t, std::string> artwork_roots_;
   std::map<const platform::HudImage*, Resource> resources_;
   std::map<uint64_t, std::vector<std::shared_ptr<const platform::HudImage>>> resolved_cache_;
+  // Per-frame static overlay images; their textures are released when the next frame begins.
+  std::vector<const platform::HudImage*> transient_resources_;
   std::map<const zimg::Texture*, Source> sources_;
   std::vector<platform::TLVertex> vertices_;
   std::vector<Command> commands_;
@@ -313,7 +322,7 @@ class GpuHud final : public zrndr::DrawObserver {
   int width_{}, height_{}, pitch_{};
   float density_{1};
   float output_pixel_width_{1};
-  uint64_t lines_{}, circles_{};
+  uint64_t lines_{}, circles_{}, static_overlays_{};
   uint64_t frame_{}, layers_{}, images_{}, hits_{}, text_hits_{}, points_{}, spans_{},
       resolved_regions_{};
   size_t max_cached_resources_{kDefaultMaxCachedResources};
