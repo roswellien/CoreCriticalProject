@@ -641,6 +641,13 @@ class SheetBlast {
     draw(sheet, part, start, centre, size * ignition_scale(sheet, t_ - start), opacity);
   }
 
+  // `sheet` at `clip_seconds` into its clip, for a clip played at a changing
+  // speed instead of from a start time.
+  void play_clip(platform::BlastSheet sheet, SheetPart part, float clip_seconds, const float centre[3],
+                 float size, float opacity = 1.0f) {
+    draw(sheet, part, t_ - clip_seconds, centre, size * ignition_scale(sheet, clip_seconds), opacity);
+  }
+
   // The same, standing on the ground `along` R to one side of the blast.
   void play_on_ground(platform::BlastSheet sheet, SheetPart part, float start, float size,
                       float opacity = 1.0f, float side = 0.0f) {
@@ -721,11 +728,31 @@ void add_sheet_blast(const platform::Blast& b, BlastType type, float radius, flo
   SheetBlast blast(b, radius, t, out);
   switch (type) {
     case BlastType::Component:
+    {
       // An arm or leg blown off: a small fireball, about the size of the limb,
-      // and a thin plume rising out of it.
-      blast.play(BlastSheet::FireballRadial, SheetPart::Fireball, 0.0f, b.position, 0.75f);
-      blast.play_on_ground(BlastSheet::SmokeWisp, SheetPart::Wisp, 0.7f, 0.9f, fade_in(t, 0.7f, 0.6f));
+      // whose smoke ball then drifts up, spreads and thins away as a ball.
+      // The fireball sheet turns to smoke by about 1.4 s and its smoke is gone
+      // a second later, too fast for a cloud that size, so from 1.4 s its
+      // last second plays three times slower while the ball grows and rises.
+      // Handing over to another smoke sheet showed a jump in colour (the
+      // billow sheet is far darker), and a thin plume read as the ball
+      // turning into a column, which smoke does not do (owner, 2026-12-10).
+      constexpr float kFireballSize = 0.75f;
+      constexpr float kSmokeFrom = 1.4f;   // clip seconds: the fireball is smoke from here
+      constexpr float kSmokeSlowdown = 3.0f;
+      constexpr float kSmokeGrowth = 0.6f;  // how much wider the ball gets while it thins
+      constexpr float kSmokeRise = 0.25f;  // R per second
+      const float clip_seconds = platform::blast_sheet_info(BlastSheet::FireballRadial).seconds;
+      const float smoke_time = std::max(0.0f, t - kSmokeFrom);
+      const float smoke_clip_time = smoke_time / kSmokeSlowdown;
+      const float clip = std::min(t, kSmokeFrom) + smoke_clip_time;
+      // 0 when the fireball has just turned to smoke, 1 when its smoke is gone.
+      const float thinned = std::min(1.0f, smoke_clip_time / (clip_seconds - kSmokeFrom));
+      float centre[3] = {b.position[0], b.position[1] + radius * kSmokeRise * smoke_time, b.position[2]};
+      blast.play_clip(BlastSheet::FireballRadial, SheetPart::Fireball, clip, centre,
+                      kFireballSize * (1.0f + kSmokeGrowth * thinned));
       break;
+    }
     case BlastType::Vehicle:
       // A vehicle: a fireball, its fuel going up a moment later, the wreck
       // left burning under oily smoke.

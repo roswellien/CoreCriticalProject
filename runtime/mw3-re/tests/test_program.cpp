@@ -14191,6 +14191,13 @@ TEST(modern_blast_sheets) {
   // An arm's fireball is about the limb's size, well under a vehicle's.
   EXPECT(screen_width(sheets_of(mech3::BlastType::Component, 0.5f), BlastSheet::FireballRadial) <
          grown * 0.5f);
+  // The arm's smoke ball lingers as the fireball's own smoke, growing as it
+  // thins, instead of turning into a plume or another sheet's darker cloud.
+  const auto lingering = sheets_of(mech3::BlastType::Component, 3.5f);
+  EXPECT(lingering.size() == 1 && has(lingering, BlastSheet::FireballRadial));
+  EXPECT(screen_width(lingering, BlastSheet::FireballRadial) >
+         screen_width(sheets_of(mech3::BlastType::Component, 1.4f), BlastSheet::FireballRadial));
+  EXPECT(sheets_of(mech3::BlastType::Component, 4.5f).empty());
 }
 
 // Ours (#895): the thirteen rocket keys get an exhaust, nothing else does.
